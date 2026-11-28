@@ -134,3 +134,9 @@ separately reviewed shared-mode installation binds actual native operation
 manifests, typed executors, approved current grants and the existing plan
 database. Disposable signed test fixtures prove routing and recovery only;
 they are not live maintenance or production release acceptance.
+
+Integration coordination: #2734. Reviewed its exact head
+`d607b2a805a2fa64bbafe21a9abbd92330d55cc5`: IT Glue adds separate provider
+foundation and invoker registrations. The reviewed two-head merge tree
+`e00b98bb358c06715130bbeb9e126ce8049805d4` was conflict-free. Recheck if either
+head changes before merge; neither source change grants production authority.
