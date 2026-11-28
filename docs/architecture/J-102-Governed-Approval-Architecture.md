@@ -244,3 +244,18 @@ review, current grants, independently authenticated activation and actual
 Teams-to-native execution/readback acceptance. Do not install the older
 isolated documentation-only campaign as a workaround or reinterpret an old
 OAuth proof as Teams evidence.
+
+Native activation acceptance is distinct from shared Runtime source acceptance:
+
+| Gate | Required evidence |
+| --- | --- |
+| Installed trust | Current Root-owned executor, reviewed code closure, exact policy, and pinned Teams gateway key. |
+| Operation binding | Registered native profile derived from the actual release or maintenance manifest, with current actor grants and independently checked rollback baseline. |
+| Shared composition | Existing Runtime issuer and plan database, typed native executor, and bounded transport recovery; no isolated approval service or duplicate human decision. |
+| Production acceptance | One authentic Teams card and decision, original evidence retained across interruption, exactly one native consumption, verified execution and independent readback. Changed scope, invalid signature, revoked authority, or denied operation must cause no mutation. |
+
+The previous documentation-publisher installer is not evidence of these gates:
+its isolated Runtime, documentation-only grants and historical release-policy
+baseline cannot be treated as a current native infrastructure installation.
+The shared Runtime integration is independently deployable only with the
+native route inactive until the native activation gate is satisfied.
