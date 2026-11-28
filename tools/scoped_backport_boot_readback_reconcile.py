@@ -78,10 +78,17 @@ def make_plan(before, historical, actual, fingerprints, *, host_revision,
          and j["scope_sha256"] == old["scope_sha256"] == manifest["scope_sha256"]
          and j["candidate_ids"] == {k: v["container_id"] for k, v in old["components"].items()},
          "ORIGINAL_TRANSACTION_MISMATCH")
-    need(consumed["schema_version"] == "2.0"
-         and consumed["one_use"] is True
-         and consumed["release_id"] == old["release_id"]
-         and consumed["approval_id"] == j["approval_id"], "ORIGINAL_APPROVAL_MISMATCH")
+    if j.get("authority_kind") == "verified_original_teams_plan":
+        need(j.get("teams_claim_consumed") is True
+             and consumed == j.get("teams_claim")
+             and consumed.get("approval_id") == j["approval_id"],
+             "ORIGINAL_TEAMS_APPROVAL_MISMATCH")
+    else:
+        need("authority_kind" not in j and "teams_claim" not in j
+             and consumed["schema_version"] == "2.0"
+             and consumed["one_use"] is True
+             and consumed["release_id"] == old["release_id"]
+             and consumed["approval_id"] == j["approval_id"], "ORIGINAL_APPROVAL_MISMATCH")
     need(set(actual) == set(readback.COMPONENTS)
          and fingerprints == j.get("candidate_configs", j["original_configs"]),
          "CONFIGURATION_DRIFT")
@@ -174,24 +181,29 @@ def live_plan(host, m):
     jpath = host._journal_path(m)
     historical = live.exact_file(jpath, uid=0, mode=0o600, max_size=131072)
     j = json.loads(historical)
-    need(j.get("outcome") == "production_components_verified"
-         and live.APPROVAL.fullmatch(j.get("approval_id", "")), "UNRESOLVED_RELEASE")
-    receipt = live.root_json(CONSUMED / (j["approval_id"] + ".json"))
-    # Validate the historical signature at its original consumption time. It
-    # is evidence only and is NEVER reused to authorize this maintenance.
-    envelope = json.loads(live.exact_file(
-        dispatcher.AUTH / "owner-approvals" / (m["release_id"] + ".json"),
-        uid=pwd.getpwnam("al").pw_uid, mode=0o600, max_size=32768))
-    signed = signing.verify_exact_owner_release(
-        envelope["signed_owner_proof"],
-        public_key=signing.read_pinned_root_owner_public_key(live.TRUST_KEY),
-        expected_candidate_sha=m["candidate_sha"], expected_rollback_sha=m["rollback_sha"],
-        expected_release_id=m["release_id"], expected_scope_sha256=m["scope_sha256"],
-        expected_manifest_sha256=digest(m),
-        expected_release_policy_sha256=m["release_policy_sha256"],
-        at=datetime.fromisoformat(receipt["consumed_at"]))
-    need(signed["approval_id"] == receipt["approval_id"] == j["approval_id"],
-         "HISTORICAL_SIGNED_DECISION_MISMATCH")
+    need(j.get("outcome") == "production_components_verified", "UNRESOLVED_RELEASE")
+    if j.get("authority_kind") == "verified_original_teams_plan":
+        need(host.authorization_consumed(m, j), "HISTORICAL_TEAMS_DECISION_MISMATCH")
+        receipt = host.verify_teams_claim(m, j["teams_claim"])
+    else:
+        need("authority_kind" not in j and "teams_claim" not in j
+             and live.APPROVAL.fullmatch(j.get("approval_id", "")), "UNRESOLVED_RELEASE")
+        receipt = live.root_json(CONSUMED / (j["approval_id"] + ".json"))
+        # Validate the historical signature at its original consumption time.
+        # It is evidence only, never authority for a new maintenance action.
+        envelope = json.loads(live.exact_file(
+            dispatcher.AUTH / "owner-approvals" / (m["release_id"] + ".json"),
+            uid=pwd.getpwnam("al").pw_uid, mode=0o600, max_size=32768))
+        signed = signing.verify_exact_owner_release(
+            envelope["signed_owner_proof"],
+            public_key=signing.read_pinned_root_owner_public_key(live.TRUST_KEY),
+            expected_candidate_sha=m["candidate_sha"], expected_rollback_sha=m["rollback_sha"],
+            expected_release_id=m["release_id"], expected_scope_sha256=m["scope_sha256"],
+            expected_manifest_sha256=digest(m),
+            expected_release_policy_sha256=m["release_policy_sha256"],
+            at=datetime.fromisoformat(receipt["consumed_at"]))
+        need(signed["approval_id"] == receipt["approval_id"] == j["approval_id"],
+             "HISTORICAL_SIGNED_DECISION_MISMATCH")
     before = live.exact_file(readback.READBACK, uid=0, mode=0o644, max_size=65536)
     old = readback.read()
     need(json.loads(before) == old, "BEFORE_IMAGE_CHANGED")

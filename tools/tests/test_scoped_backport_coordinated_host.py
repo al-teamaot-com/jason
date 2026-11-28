@@ -181,6 +181,7 @@ def test_frozen_transaction_preserves_marker(monkeypatch):
     h.freeze_before={"raw":b"immutable"}
     monkeypatch.setattr(h,"_frozen",lambda m:h.freeze_before)
     monkeypatch.setattr(h,"consumed_approvals",lambda:frozenset({"a"}))
+    monkeypatch.setattr(h,"_journal",lambda m:{"approval_id":"a"})
     statuses=[]
     monkeypatch.setattr(h,"_journal_update",lambda m,status,**kw:statuses.append(status))
     with h.frozen_transaction(m,{"approval_id":"a"}):

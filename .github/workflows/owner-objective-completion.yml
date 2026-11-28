@@ -53,6 +53,12 @@ jobs:
               tools/tests/test_owner_objective_root_io.py \
               tools/tests/test_registered_native_root_worker.py \
               tools/tests/test_pmv4_objective_documentation.py \
+              tools/tests/test_pmv4_objective_controller_upgrade.py \
+              tools/tests/test_pmv4_objective_coordinated_release.py \
+              tools/tests/test_scoped_backport_controller_upgrade.py \
+              tools/tests/test_scoped_backport_coordinated.py \
+              tools/tests/test_scoped_backport_coordinated_host.py \
+              tools/tests/test_scoped_backport_boot_readback_reconcile.py \
               tools/tests/test_owner_objective_teams_delivery.py \
               tools/tests/test_owner_objective_live_authority.py \
               tools/tests/test_owner_objective_source_verifier.py \

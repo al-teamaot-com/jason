@@ -1,0 +1,117 @@
+"""Bind a Root-reviewed normal coordinated release to the shared Teams plan.
+
+Only the installed Root worker constructs this typed binding. Staging, source,
+CI, image/rollback, freeze, native health, transaction, recovery and readback
+remain owned by the existing coordinated release controller.
+"""
+from __future__ import annotations
+
+from copy import deepcopy
+import os
+from pathlib import Path
+import sys
+
+from tools import scoped_backport_coordinated as co
+from tools import scoped_backport_coordinated_host as live
+from tools import scoped_backport_coordinated_root as dispatcher
+from tools import scoped_backport_controller_upgrade_root as maintenance
+from tools.pmv4_teams_objective_admission import ReviewedNativeProfile, need
+from tools.scoped_backport_release import digest
+
+ENTRY = Path("/usr/local/lib/jason/owner-objective/trusted/tools/pmv4_objective_coordinated_release.py")
+
+
+def profile_for(manifest, native_profile, policy_digest):
+    m = co.validate_manifest(manifest)
+    co.validate_profile(native_profile, m)
+    args = co.teams_release_arguments(m)
+    targets = ", ".join(row["name"] for row in m["targets"])
+    peers = ", ".join(m["protected_services"])
+    return ReviewedNativeProfile(
+        co.TEAMS_RELEASE_COMPONENT, policy_digest,
+        "Deploy the exact reviewed Jason release",
+        "Replace only these reviewed components: " + targets +
+        ". Verify each component and native release readback; restore the exact "
+        "retained originals if verification fails.",
+        "Protected components: " + peers + ". No provider data writes, "
+        "new grants, standing authority or release policy changes.",
+        ({"capability_name": co.TEAMS_RELEASE_CAPABILITY,
+          "capability_version": "1.0.0", "arguments": args},),
+        maximum_lifetime_seconds=900)
+
+
+class CoordinatedReleaseObjective:
+    def __init__(self, manifest, native_profile, policy_digest):
+        self._manifest = deepcopy(manifest)
+        self._native_profile = deepcopy(native_profile)
+        self.profile = profile_for(self._manifest, self._native_profile, policy_digest)
+
+    def _offer(self, *, before_attempt):
+        need(os.geteuid() == 0 and sys.flags.isolated == 1
+             and sys.dont_write_bytecode and Path(__file__).resolve() == ENTRY,
+             "COORDINATED_RELEASE_OBJECTIVE_INSTALLED_ROOT_REQUIRED")
+        host, m, p = dispatcher.load_installed()
+        need(m == self._manifest and p == self._native_profile
+             and m["schema_version"] == "3.0", "COORDINATED_RELEASE_OBJECTIVE_SCOPE_CHANGED")
+        offer = live.active_staged_offer()
+        need(isinstance(offer, dict) and offer.get("manifest") == m
+             and offer.get("profile") == p, "COORDINATED_RELEASE_OBJECTIVE_OFFER")
+        actual = offer.get("eligibility")
+        expected = dispatcher.eligibility_record(m)
+        need(isinstance(actual, dict) and set(actual) == set(expected)
+             and all(actual[k] == v for k, v in expected.items() if k != "observed_at"),
+             "COORDINATED_RELEASE_OBJECTIVE_ELIGIBILITY")
+        if before_attempt:
+            need(not os.path.lexists(host._journal_path(m)),
+                 "COORDINATED_RELEASE_OBJECTIVE_PRIOR_ATTEMPT")
+            # The legacy bearer route must not be independently pending for
+            # the same offer. The actual native transaction checks its shared
+            # lock and prior journal again before any mutation.
+            need(not os.path.lexists(dispatcher.AUTH / "owner-approvals" /
+                                     (m["release_id"] + ".json")),
+                 "COORDINATED_RELEASE_OBJECTIVE_OTHER_APPROVAL")
+        return host, m, p
+
+    def preflight(self, *, step_index, after_attempt):
+        need(type(step_index) is int and step_index == 0, "COORDINATED_RELEASE_OBJECTIVE_STEP")
+        self._offer(before_attempt=not after_attempt)
+        return True
+
+    def _reference(self, claim):
+        need(claim.get("step_index") == 0 and
+             {k: claim["step_material"].get(k) for k in
+              ("capability_name", "capability_version", "arguments")} ==
+             self.profile.expected_steps()[0], "COORDINATED_RELEASE_OBJECTIVE_EXACT_STEP")
+        return co.teams_reference(claim, capability=co.TEAMS_RELEASE_CAPABILITY,
+                                  arguments=co.teams_release_arguments(self._manifest))
+
+    def execute(self, claim, *, reauthorize):
+        expected = self._reference(claim)
+        host, m, p = self._offer(before_attempt=True)
+        def current():
+            verified = reauthorize()
+            need(self._reference(verified) == expected,
+                 "COORDINATED_RELEASE_OBJECTIVE_CLAIM_CHANGED")
+            return verified
+        co.governed_promote_teams(m, p, host=host, original_claim=claim, reauthorize=current)
+
+    def readback(self, claim):
+        reference = self._reference(claim)
+        host, m, _ = self._offer(before_attempt=False)
+        with host.release_lock(m):
+            host._require_current_staged_scope()
+            journal = host._journal(m)
+            need(journal.get("outcome") == "production_components_verified"
+                 and journal.get("authority_kind") == "verified_original_teams_plan"
+                 and journal.get("teams_claim") == reference
+                 and journal.get("approval_id") == reference["approval_id"]
+                 and journal.get("manifest_sha256") == digest(m)
+                 and journal.get("scope_sha256") == m["scope_sha256"]
+                 and host.authorization_consumed(m, journal),
+                 "COORDINATED_RELEASE_OBJECTIVE_READBACK")
+            maintenance.verify_successful_predecessor(m, journal)
+        return {"status": "verified",
+                **{k: reference[k] for k in
+                   ("approval_id", "plan_fingerprint", "step_index", "claim_id")},
+                "candidate_sha": m["candidate_sha"], "scope_sha256": m["scope_sha256"],
+                "manifest_sha256": digest(m)}

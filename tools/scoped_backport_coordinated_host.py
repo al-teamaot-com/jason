@@ -41,6 +41,7 @@ INSTALL = Path("/usr/local/lib/jason/scoped-backport")
 INSTALLED = INSTALL / "tools/scoped_backport_coordinated_host.py"
 POLICY = Path("/etc/jason-owner-release/scoped-backport-coordinated-installed.json")
 PRIVATE = ROOT_STATE / "coordinated"
+TEAMS_OBJECTIVES = Path("/var/lib/jason-owner-release/objectives")
 MANIFEST = PRIVATE / "manifest.json"
 PROFILE = PRIVATE / "profile.json"
 REPO = PRIVATE / "source.git"
@@ -821,6 +822,49 @@ class CoordinatedHost(NativeScopedBackportHost):
         })
         self._journal_update(self.active_offer, "one_use_owner_proof_consumed")
 
+    def verify_teams_claim(self, manifest: Mapping, reference: Mapping) -> dict:
+        self._bound(manifest)
+        self._locked()
+        aid = reference.get("approval_id")
+        if type(aid) is not str or not re.fullmatch(r"planapproval-(?:objective-)?[0-9a-f]{32}", aid):
+            deny("COORDINATED_TEAMS_REFERENCE")
+        directory = TEAMS_OBJECTIVES / aid
+        trusted_directory(directory)
+        root_directory(TEAMS_OBJECTIVES)
+        root_directory(directory)
+        return co.retained_teams_claim(reference,
+            read_record=lambda name: root_json(directory / name, max_size=196608),
+            capability=co.TEAMS_RELEASE_CAPABILITY, arguments=co.teams_release_arguments(manifest))
+
+    def consume_teams_claim(self, manifest: Mapping, reference: Mapping) -> None:
+        self._bound(manifest)
+        self._locked()
+        journal = self._journal(manifest)
+        if (journal.get("authority_kind") != "verified_original_teams_plan"
+                or journal.get("teams_claim") != reference
+                or journal.get("teams_claim_consumed") is not False
+                or journal.get("approval_id") != reference.get("approval_id")):
+            deny("COORDINATED_TEAMS_CONSUMPTION")
+        self.verify_teams_claim(manifest, reference)
+        # The Root claim is already one-use; this native transaction receipt
+        # binds its consumption to this exact release, not another ledger.
+        self._journal_update(manifest, "one_use_teams_claim_consumed",
+                             teams_claim_consumed=True)
+
+    def authorization_consumed(self, manifest: Mapping, journal: Mapping) -> bool:
+        self._bound(manifest)
+        self._locked()
+        if journal.get("authority_kind") == "verified_original_teams_plan":
+            if (journal.get("teams_claim_consumed") is not True
+                    or not isinstance(journal.get("teams_claim"), dict)
+                    or journal["teams_claim"].get("approval_id") != journal.get("approval_id")):
+                return False
+            self.verify_teams_claim(manifest, journal["teams_claim"])
+            return True
+        if "authority_kind" in journal or "teams_claim" in journal:
+            deny("COORDINATED_UNKNOWN_NATIVE_AUTHORITY")
+        return journal["approval_id"] in self.consumed_approvals()
+
     def snapshot_protected(self) -> dict:
         self._require_root_trust()
         return {name: peer_snapshot(required_container(name), name)
@@ -829,8 +873,17 @@ class CoordinatedHost(NativeScopedBackportHost):
     def record_intent(self, manifest: Mapping, decision: Mapping, protected: Mapping) -> None:
         self._bound(manifest)
         self._locked()
+        authority = {}
+        if decision.get("authority_kind") == "verified_original_teams_plan":
+            reference = self.verify_teams_claim(manifest, decision["teams_claim"])
+            if decision["approval_id"] != reference["approval_id"]:
+                deny("COORDINATED_TEAMS_INTENT_REFERENCE")
+            authority = {"authority_kind": "verified_original_teams_plan",
+                         "teams_claim": reference, "teams_claim_consumed": False}
+        elif "authority_kind" in decision or "teams_claim" in decision:
+            deny("COORDINATED_UNKNOWN_NATIVE_AUTHORITY")
         atomic_root_json(self._journal_path(manifest), {
-            "schema_version":"2.0", "manifest_sha256":digest(manifest),
+            **authority, "schema_version":"2.0", "manifest_sha256":digest(manifest),
             "release_id":manifest["release_id"], "scope_sha256":manifest["scope_sha256"],
             "approval_id":decision["approval_id"], "protected_before":protected,
             "original_configs":self.original_configs, "original_components":self.original_components,
@@ -843,7 +896,10 @@ class CoordinatedHost(NativeScopedBackportHost):
     def frozen_transaction(self, manifest: Mapping, decision: Mapping):
         self._bound(manifest)
         self._locked()
-        if decision["approval_id"] not in self.consumed_approvals() or self._frozen(manifest) != self.freeze_before:
+        journal = self._journal(manifest)
+        if (journal["approval_id"] != decision["approval_id"]
+                or not self.authorization_consumed(manifest, journal)
+                or self._frozen(manifest) != self.freeze_before):
             deny("COORDINATED_FROZEN_TRANSACTION_NOT_AUTHORIZED")
         if manifest["schema_version"] == "3.0":
             require_normal_deployment_enabled(FREEZE.parent, manifest["release_policy_sha256"])
@@ -866,7 +922,7 @@ class CoordinatedHost(NativeScopedBackportHost):
         if m["schema_version"] == "3.0":
             require_normal_deployment_enabled(FREEZE.parent, m["release_policy_sha256"])
         journal = self._journal(m)
-        if (journal["approval_id"] not in self.consumed_approvals()
+        if (not self.authorization_consumed(m, journal)
                 or not exact_original(required_container(t["name"]), t)
                 or config_fingerprint(required_container(t["name"])) != journal["original_configs"][t["name"]]):
             deny("COORDINATED_PREMUTATION_BASELINE_CHANGED")
@@ -1051,7 +1107,7 @@ class CoordinatedHost(NativeScopedBackportHost):
                     return {"status":"resolved_prior_attempt_no_action"}
                 self.open_breaker("SCOPED_BACKPORT_COORDINATED_INTERRUPTED_TRANSACTION")
                 if journal.get("mutation_attempted"):
-                    if journal["approval_id"] not in self.consumed_approvals():
+                    if not self.authorization_consumed(m, journal):
                         deny("COORDINATED_RECOVERY_NO_CONSUMED_PROOF")
                     for t in reversed(m["targets"]):
                         self.restore_exact_target(m,t)
