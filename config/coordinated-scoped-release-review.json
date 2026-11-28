@@ -1,8 +1,8 @@
 {
   "schema_version": "3.0",
-  "profile": "registry-approval-intelligence",
-  "scope_sha256": "f7002ebcf9985a3c5f70f7a0fc96d57115afc94a942abe0a41e60179d684ef0e",
-  "candidate_sha": "e8b7238b183c818b7725e2379785dd22b266d03a",
-  "manifest_sha256": "07fbfdc7bcd3eae2554dc617510a43b4731ee0c2cfb35617ee803c4ce22f081d",
+  "profile": "coordinated-core-release",
+  "scope_sha256": "17f00a21ff8707108897539631984f6afdba2d1310f0deedbdb6eef5cbe7eeff",
+  "candidate_sha": "72aa8de0e1c0194239c9fd9fc9e5e5619f35cce6",
+  "manifest_sha256": "960c04b3713efefac5f46aa9b6717d4cd23ba9acc3b84654e86380c09948d245",
   "production_authority": false
 }
