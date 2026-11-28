@@ -327,6 +327,24 @@ class SQLiteGovernedExecutionLedger:
                 raise PermissionError("approval reconciliation state mismatch")
             c.commit()
 
+    def completed_plan_result(self, request, *, parent_approval_id, plan_fingerprint):
+        """Historical exact result, not a reservation or execution authorization."""
+        fp=intent_fingerprint(principal_id=request.principal_id,organization_id=request.organization_id,
+            client_id=request.client_id,capability_name=request.capability_name,arguments=request.arguments)
+        row=self.evidence(request.approval_id or "")
+        if (row is None or row["state"]!="succeeded" or not row["result_json"]
+                or row["parent_approval_id"]!=parent_approval_id
+                or row["approved_plan_fingerprint"]!=plan_fingerprint
+                or row["request_id"]!=request.execution_id
+                or row["execution_id"]!=request.execution_id
+                or row["intent_fingerprint"]!=fp or row["idempotency_key"]!=request.idempotency_key):
+            raise PermissionError("no exact completed plan result")
+        result=self._result_from_json(json.loads(row["result_json"]))
+        if (result.status is not OrchestrationStatus.SUCCEEDED or result.execution_id!=request.execution_id
+                or result.capability_name!=request.capability_name):
+            raise PermissionError("completed plan result changed")
+        return result
+
     def evidence(self, approval_id: str) -> dict[str, Any] | None:
         with self._connect() as c:
             r=c.execute("SELECT * FROM governed_action_approvals WHERE approval_id=?", (approval_id,)).fetchone()

@@ -143,3 +143,24 @@ def test_lost_root_result_reads_back_without_second_execution(native,monkeypatch
                                                   prepared=plan)
     assert result.output == native.outcome
     assert native.calls == ["execute","readback"]
+
+
+def test_historical_receipt_requires_consumed_exact_plan_and_never_executes(native,monkeypatch):
+    import json
+    plan=native.invoker.prepare_execution_plan(request=native.request,resolution=native.resolution).plan
+    native.request.idempotency_key="retained-child"
+    native.request.authority_allowed=False
+    native.request.authority_context_id=None
+    evidence=dict(parent_approval_id=PARENT,approved_plan_fingerprint=FP,
+        state="consumed",request_id=native.request.execution_id,execution_id=native.request.execution_id,
+        idempotency_key=native.request.idempotency_key,execution_plan_fingerprint=plan.fingerprint,
+        execution_plan_json=json.dumps(plan.canonical_material()))
+    monkeypatch.setattr(native.invoker.execution_ledger,"evidence",lambda _:evidence)
+    assert native.invoker.historical_receipt(native.request)==native.outcome
+    for key,value in (("state","reserved"),("execution_plan_fingerprint","0"*64),
+                      ("idempotency_key","different")):
+        old=evidence[key];evidence[key]=value
+        with pytest.raises(PermissionError):
+            native.invoker.historical_receipt(native.request)
+        evidence[key]=old
+    assert native.calls==["receipt"]

@@ -2716,6 +2716,10 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
                     raise PermissionError("no registered independent readback for ordinary plan")
                 return previous_readback(request)
             universal_approval_handler.plan_runner.indeterminate_readback = shared_readback
+            from .native_approval_boundary import requires_native_enrollment
+            universal_approval_handler.plan_runner.native_plan_selector = (
+                lambda steps: requires_native_enrollment(steps,capabilities))
+            universal_approval_handler.plan_runner.historical_native_receipt = native_invoker.historical_receipt
             universal_approval_handler = replace_dataclass(universal_approval_handler,
                 native_boundary=native_approval_boundary)
         universal_approval_handler = replace_dataclass(universal_approval_handler,

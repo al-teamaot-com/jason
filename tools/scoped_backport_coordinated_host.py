@@ -800,6 +800,45 @@ class CoordinatedHost(NativeScopedBackportHost):
         for path in self.root.joinpath("transactions").glob("release-*.json"):
             if path == self._journal_path(manifest) or root_json(path).get("outcome") not in RESOLVED:
                 deny("COORDINATED_PRIOR_ATTEMPT")
+        self.require_previous_teams_readback(manifest)
+
+    def require_previous_teams_readback(self, manifest):
+        # A new offer cannot replace the only live profile before the prior
+        # Root worker has independently retained its verified completion.
+        if not self._staging:
+            return
+        self._locked()
+        prior = active_staged_offer()
+        if prior is None or prior["manifest"]["release_id"] == manifest["release_id"]:
+            return
+        previous = prior["manifest"]
+        path = self._journal_path(previous)
+        if not os.path.lexists(path):
+            return
+        j = root_json(path)
+        if (j.get("authority_kind") != "verified_original_teams_plan"
+                or j.get("outcome") != "production_components_verified"):
+            return
+        ref = j.get("teams_claim")
+        if (not isinstance(ref,dict) or ref.get("approval_id") != j.get("approval_id")
+                or not isinstance(ref.get("approval_id"),str)
+                or not re.fullmatch(r"planapproval-(?:objective-)?[0-9a-f]{32}",ref["approval_id"])):
+            deny("COORDINATED_PRIOR_TEAMS_CLAIM")
+        directory = TEAMS_OBJECTIVES / ref["approval_id"]
+        trusted_directory(directory)
+        root_directory(directory)
+        co.retained_teams_claim(ref, read_record=lambda name:root_json(directory/name,max_size=196608),
+            capability=co.TEAMS_RELEASE_CAPABILITY,arguments=co.teams_release_arguments(previous))
+        outcome = directory / ("outcome-" + str(ref["step_index"]) + ".json")
+        if not os.path.lexists(outcome):
+            deny("COORDINATED_PRIOR_TEAMS_READBACK_PENDING")
+        row=root_json(outcome,max_size=196608)
+        if (row.get("status")!="verified" or any(row.get(k)!=ref[k] for k in
+                ("approval_id","plan_fingerprint","step_index","claim_id"))
+                or row.get("candidate_sha")!=previous["candidate_sha"]
+                or row.get("scope_sha256")!=previous["scope_sha256"]
+                or row.get("manifest_sha256")!=digest(previous)):
+            deny("COORDINATED_PRIOR_TEAMS_READBACK_CHANGED")
 
     def consumed_approvals(self) -> frozenset[str]:
         folder = ROOT_STATE / "consumed-owner-approvals"

@@ -68,6 +68,10 @@ def issue(app, *, component, scope, request_id):
         return {"approval_id": approval_id, "status": progress["state"], "reissued": False}
     pending = handler.service.teams_flow.approval_service.repository.get(approval_id)
     if pending is not None:
+        retained = handler.requests.steps(approval_id)
+        if not retained or any(s.arguments.get("component_id") != component
+                               or s.arguments.get("scope_sha256") != scope for s in retained):
+            raise PermissionError("native objective request ID belongs to a different scope")
         return {"approval_id": approval_id, "status": pending.status.value, "reissued": False}
     profile, digest, steps = review(boundary, component, scope)
     now = issuer.clock()

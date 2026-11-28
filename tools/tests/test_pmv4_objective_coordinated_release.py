@@ -122,3 +122,31 @@ def test_native_release_fails_closed_or_restores_original(release_case,fault):
     assert h.frozen
     if fault!="rollback":
         assert not h.consumed
+
+
+def test_historical_receipt_is_read_only_and_bound_to_original_claim(release_case,monkeypatch):
+    store,m,p,adapter,claim,args=release_case
+    ports=args["verify_ports"]
+    read=dict(approval_id=claim["approval_id"],step_index=0,
+              signed_envelope=args["signed_envelope"],authenticator=ports["authenticator"],
+              allowed_machine_identities=ports["allowed_machine_identities"])
+    before={f.name:f.read_bytes() for f in (store.root/claim["approval_id"]).glob("*.json")}
+    retained,outcome=store.historical_native_claim(**read)
+    assert retained=={k:v for k,v in claim.items() if k!="already_verified"} and outcome is None
+    assert before=={f.name:f.read_bytes() for f in (store.root/claim["approval_id"]).glob("*.json")}
+    h=TeamsHost(store,m,claim)
+    monkeypatch.setattr(adapter,"_offer",lambda **kw:(h,m,p))
+    adapter.execute(claim,reauthorize=lambda:store.claim(**args,readback_only=True))
+    monkeypatch.setattr(binding.maintenance,"verify_successful_predecessor",lambda *a:None)
+    verified=store.complete_from_native_readback(approval_id=claim["approval_id"],step_index=0,
+                                                  native_readback=adapter.readback)
+    # After expiry, authorization to execute is gone, but the historical
+    # proof of the already completed effect remains readable.
+    with pytest.raises(TeamsObjectiveDenied):
+        store.claim(**{**args,"at":NOW+timedelta(days=1)},readback_only=True)
+    assert store.historical_native_claim(**read)==(retained,verified)
+    bad=deepcopy(read["signed_envelope"])
+    bad["interaction"]["selections"]["card_challenge"]="0"*48
+    with pytest.raises(TeamsObjectiveDenied):
+        store.historical_native_claim(**{**read,"signed_envelope":bad})
+    assert h.events.count("teams_consume")==1

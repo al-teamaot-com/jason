@@ -314,7 +314,7 @@ def process(message: dict, config: dict, context) -> dict:
     if (op != "status" and (activation.get("ready") is not True
             or activation.get("source_sha") != config["source_sha"])):
         raise PermissionError("OBJECTIVE_INSTALLATION_ACCEPTANCE_PENDING")
-    if op in ("readback", "status", "execute", "review"):
+    if op in ("readback", "status", "execute", "review", "receipt"):
         observation = message.get("observation_id")
         if not isinstance(observation, str) or not re.fullmatch(r"[0-9a-f]{32}", observation):
             raise PermissionError("OBJECTIVE_READBACK_OBSERVATION_ID")
@@ -386,6 +386,19 @@ def process(message: dict, config: dict, context) -> dict:
     if op == "admit" and set(message) == {"schema_version", "operation", "approval_id", "signed_envelope"}:
         return store.admit(approval_id=approval_id, signed_envelope=message["signed_envelope"],
                            at=now, verify_ports=ports)
+    if op == "receipt" and registered and set(message) == {
+            "schema_version", "operation", "approval_id", "step_index", "signed_envelope"}:
+        index = message["step_index"]
+        claim, outcome = store.historical_native_claim(approval_id=approval_id, step_index=index,
+            signed_envelope=message["signed_envelope"], authenticator=ports["authenticator"],
+            allowed_machine_identities=ports["allowed_machine_identities"])
+        if outcome is not None:
+            return outcome
+        # Only an already existing native claim can reach this read-only port.
+        # Its handler cannot execute or reauthorize a mutation.
+        handler = selected(store._enrollment(store._plan(approval_id)))
+        return store.complete_from_native_readback(approval_id=approval_id,
+            step_index=index,native_readback=handler.readback)
     if op in ("execute", "readback") and set(message) == {
             "schema_version", "operation", "approval_id", "step_index", "signed_envelope"}:
         index = message["step_index"]
@@ -545,7 +558,7 @@ def drain_one(config, context, *, spool=SPOOL, private=PRIVATE,
                         reason = (raw_reason if re.fullmatch(r"[A-Z][A-Z0-9_]{2,120}", raw_reason)
                                   else type(exc).__name__)
                         claimed = False
-                        if (isinstance(message, dict) and message.get("operation") in ("execute", "readback")
+                        if (isinstance(message, dict) and message.get("operation") in ("execute", "readback", "receipt")
                                 and type(message.get("step_index")) is int
                                 and 0 <= message["step_index"] < 12):
                             try:

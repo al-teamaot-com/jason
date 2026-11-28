@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+import json
 from typing import Callable
 import re
 
@@ -99,12 +100,19 @@ class ObjectiveRootInvoker:
     execution_ledger: object
     native_registry: object | None = None
 
-    def _context(self, request):
+    def _context(self, request, *, historical_receipt=False):
         h = self.handler()
         evidence = self.execution_ledger.evidence(request.approval_id or "")
-        if (evidence is None or not evidence.get("parent_approval_id")
-                or not request.authority_context_id or not request.authority_allowed):
-            raise PermissionError("original plan reservation and current JKD authority are required")
+        if evidence is None or not evidence.get("parent_approval_id"):
+            raise PermissionError("original plan reservation is required")
+        if historical_receipt:
+            if (self.native_registry is None or evidence.get("state") not in ("consumed","succeeded")
+                    or evidence.get("request_id") != request.execution_id
+                    or evidence.get("execution_id") != request.execution_id
+                    or evidence.get("idempotency_key") != request.idempotency_key):
+                raise PermissionError("historical native receipt requires an existing consumed exact step")
+        elif not request.authority_context_id or not request.authority_allowed:
+            raise PermissionError("current JKD authority is required")
         parent_id = evidence["parent_approval_id"]
         proposal = h.proposals.require(parent_id)
         h.requests.verify_proposal(proposal)
@@ -135,13 +143,21 @@ class ObjectiveRootInvoker:
         if accepted is None or accepted.status != "approved":
             raise PermissionError("no canonical authenticated parent decision")
         signed = h.requests.transport_evidence(accepted.authentication_evidence_hash)
+        if historical_receipt:
+            plan=self._execution_plan(request,parent_id,index)
+            if (evidence.get("execution_plan_fingerprint")!=plan.fingerprint
+                    or json.loads(evidence.get("execution_plan_json") or "{}")!=plan.canonical_material()):
+                raise PermissionError("historical native concrete plan changed")
         return parent_id, index, signed
 
     def prepare_execution_plan(self, *, request, resolution):
         parent, index, _ = self._context(request)
         if resolution.selected_provider_id != PROVIDER:
             raise PermissionError("Root step resolved to an unregistered provider")
-        return PreparedExecutionPlan(ExecutionPlan(
+        return PreparedExecutionPlan(self._execution_plan(request,parent,index))
+
+    def _execution_plan(self,request,parent,index):
+        return ExecutionPlan(
             principal_id=request.principal_id, organization_id=request.organization_id,
             client_id=request.client_id, canonical_capability=request.capability_name,
             selected_provider_id=PROVIDER, provider_capability=request.capability_name,
@@ -149,7 +165,18 @@ class ObjectiveRootInvoker:
             resource_type=("native_objective" if self.native_registry is not None else "documentation_publisher"),
             resource_identifier=request.arguments["component_id"],
             normalized_path="/owner-objectives/" + parent + "/steps/" + str(index),
-            normalized_payload=dict(request.arguments)))
+            normalized_payload=dict(request.arguments))
+
+    def historical_receipt(self, request):
+        """Read an existing verified result; this path never calls execute."""
+        parent,index,signed=self._context(request,historical_receipt=True)
+        try:
+            result=self.root_client.call("receipt",approval_id=parent,
+                                         step_index=index,signed_envelope=signed)
+        except (ObjectiveRootRequestDenied,TimeoutError):
+            return None
+        self._verify_outcome(request,parent,index,result)
+        return result
 
     def invoke_execution_plan(self, *, request, resolution, prepared):
         expected = self.prepare_execution_plan(request=request, resolution=resolution)

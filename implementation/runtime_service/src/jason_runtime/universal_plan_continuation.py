@@ -36,6 +36,8 @@ class UniversalPlanContinuationMaintenance:
     interval_seconds: int = 5
     indeterminate_readback: Callable | None = None
     native_handoff_recovery: Callable | None = None
+    native_plan_selector: Callable | None = None
+    historical_native_receipt: Callable | None = None
     _next_due: datetime | None = field(default=None,init=False)
 
     def tick(self) -> bool:
@@ -48,6 +50,19 @@ class UniversalPlanContinuationMaintenance:
         for approval_id in self.requests.candidate_ids(limit=32):
             self.process(approval_id)
             return True  # One bounded plan per maintenance iteration.
+        if self.native_plan_selector is not None and self.historical_native_receipt is not None:
+            # Only current typed native plans receive automatic independent
+            # readback retries. Ordinary indeterminate provider steps stay held.
+            for approval_id in self.requests.candidate_ids(limit=32,include_indeterminate=True):
+                progress=self.requests.progress(approval_id)
+                if (not progress or progress["state"]!="indeterminate"
+                        or now<datetime.fromisoformat(progress["updated_at"])+timedelta(seconds=15)):
+                    continue
+                try: native=self.native_plan_selector(self.requests.steps(approval_id))
+                except (PermissionError,LookupError,ValueError): continue
+                if native:
+                    self.process(approval_id)
+                    return True
         return False
 
     def _progress(self, approval_id, state, *, completed=0, execution_id=None, reason=None):
@@ -153,6 +168,43 @@ class UniversalPlanContinuationMaintenance:
                 raise PermissionError('persisted Teams approver binding changed')
             self.requests.verify_proposal(proposal)
             steps=self.requests.steps(approval_id)
+            if (self.native_plan_selector is not None and self.historical_native_receipt is not None
+                    and self.native_plan_selector(steps)):
+                # Recover already consumed effects even if their original
+                # execution deadline passed while Runtime was replaced. This
+                # port cannot execute, reserve, extend or reissue an approval.
+                stage="native_readback"
+                for original in steps:
+                    current_execution_id=original.execution_id
+                    prior=self.requests.step_result(approval_id,current_execution_id)
+                    if prior is not None:
+                        if prior["status"]!="succeeded": break
+                        completed+=1
+                        continue
+                    child_id="planstep-"+hashlib.sha256(
+                        (approval_id+"|"+original.execution_id+"|"+proposal.plan_fingerprint).encode()).hexdigest()
+                    evidence=self.execution_ledger.evidence(child_id)
+                    if not evidence or evidence.get("state") not in ("consumed","succeeded"):break
+                    historical=replace(original,approval_id=child_id,idempotency_key=evidence["idempotency_key"])
+                    output=self.historical_native_receipt(historical)
+                    if output is None:
+                        if self.clock()>=min(accepted.expires_at,proposal.scope.expires_at):
+                            self._progress(approval_id,"indeterminate",completed=completed,
+                                execution_id=current_execution_id,reason="native_verified_receipt_pending")
+                            return
+                        break
+                    self.execution_ledger.reconcile_consumed_success(historical,output=output)
+                    result=self.execution_ledger.completed_plan_result(historical,
+                        parent_approval_id=approval_id,plan_fingerprint=proposal.plan_fingerprint)
+                    if dict(result.output)!=dict(output):
+                        raise PermissionError("native verified receipt disagrees with canonical completion")
+                    self.requests.record_step_result(approval_id,result,now=self.clock())
+                    completed+=1
+                if completed==len(steps):
+                    self._progress(approval_id,"completed",completed=completed)
+                    return
+                completed=0
+                stage="decision_validation"
             self._require_policy(proposal,accepted,steps)
             self._require_or_recover_grant(proposal,accepted,steps[0])
             for original in steps:
