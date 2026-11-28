@@ -1518,7 +1518,13 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
     if (native_approval_boundary is None and maintenance_profile != "ticket_worker"
             and settings.universal_approval_mode == "enforced"):
         from .native_approval_boundary import load_installed_native_boundary
-        native_approval_boundary = load_installed_native_boundary(settings)
+        # Drift in the optional native registration must fail closed for native
+        # execution, not stop ordinary ticket and approval HTTP traffic.
+        try:
+            native_approval_boundary = load_installed_native_boundary(settings)
+        except (OSError, ValueError, PermissionError, TypeError):
+            import logging
+            logging.getLogger(__name__).error("Native objective registration unavailable; native execution disabled")
 
     authority_store = SQLiteIdentityAuthorityStore(settings.authority_db)
     approval_repository = SQLiteApprovalRepository(authority_store)
