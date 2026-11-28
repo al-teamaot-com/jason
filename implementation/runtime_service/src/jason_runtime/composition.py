@@ -2669,6 +2669,7 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
             allowed_machine_identities=settings.allowed_machine_identities,
             orchestrator=orchestrator,
             governed_execution_ledger=governed_execution_ledger,
+            capabilities=capabilities,
         )
     if universal_approval_handler is not None and settings.universal_approval_mode == "enforced":
         from dataclasses import replace as replace_dataclass
@@ -2677,7 +2678,8 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
         universal_approval_handler = replace_dataclass(universal_approval_handler,
             issuer=UniversalPlanIssuer(
                 handler=universal_approval_handler,
-                policy=UniversalApprovalPolicyFile(settings.universal_approval_policy),
+                policy=(universal_approval_handler.policy or UniversalApprovalPolicyFile(
+                    settings.universal_approval_policy, capabilities=capabilities)),
                 authority=identity_authority, capabilities=capabilities, bindings=durable_bindings,
                 delivery=ExistingTeamsApprovalDelivery(
                     gateway_url=settings.teams_gateway_internal_url,

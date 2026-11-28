@@ -80,6 +80,12 @@ class UniversalPlanIssuer:
                                    microsoft_object_id=identity.microsoft_object_id)
         if binding is None or binding.status!='active' or binding.jason_identity_id!=first.principal_id:
             raise PermissionError('requester does not match active Teams identity binding')
+        if self.policy.is_registry_policy():
+            record = self.authority.identities.get(first.principal_id)
+            if (record is None or record.status != 'active' or record.identity_type != 'human'
+                    or record.organization_id != first.organization_id
+                    or any(r.requester_kind != 'human' or r.client_id != binding.client_id for r in requests)):
+                raise PermissionError('requester identity or client binding does not cover the reviewed plan')
         return self._submit_plan(
             requests=requests, title=title, summary=summary, production=production,
             ttl_seconds=ttl_seconds, tenant_id=identity.microsoft_tenant_id,
@@ -106,8 +112,7 @@ class UniversalPlanIssuer:
                 or record.organization_id != principal.organization_id):
             raise PermissionError('workload identity is not active in this organization')
         policy = self.policy.for_organization(principal.organization_id)
-        configured = policy.get('service_requesters', {})
-        entry = configured.get(principal.principal_id) if isinstance(configured, dict) else None
+        entry = self.policy.service_requester(principal.organization_id, principal.principal_id)
         if (not isinstance(entry, dict)
                 or set(entry) != {'microsoft_tenant_id', 'maximum_plan_steps'}
                 or type(entry['microsoft_tenant_id']) is not str
@@ -157,6 +162,9 @@ class UniversalPlanIssuer:
             if request.principal_id!=first.principal_id or request.organization_id!=first.organization_id:
                 raise PermissionError('approval plan cannot mix requesters or organizations')
             self.policy.assert_request_allowed(request)
+            binding_token = self.policy.contract_binding(request)
+            if binding_token is not None and request.permission_mode == 'execute' and not production:
+                raise PermissionError('registered mutation cannot be classified as nonproduction')
             cap=self.capabilities.get_current(capability_name=request.capability_name,allow_pilot=True)
             if cap.lifecycle_status not in {CapabilityLifecycle.ACTIVE,CapabilityLifecycle.PILOT}:
                 raise PermissionError('approval plan capability is not executable')
@@ -182,12 +190,14 @@ class UniversalPlanIssuer:
                 allow_pilot_capability=cap.lifecycle_status is CapabilityLifecycle.PILOT,
                 allow_pilot_provider=cap.lifecycle_status is CapabilityLifecycle.PILOT,
                 data_handling=replace(request.data_handling,retention_allowed=True),
+                policy_ids=(*request.policy_ids, binding_token) if binding_token else request.policy_ids,
                 idempotency_key=(request.idempotency_key or ('plan-'+request.execution_id)
                                  if cap.idempotency_key_required else request.idempotency_key))
             request_material(normalized)
             pinned.append(normalized)
             candidates=set(self.policy.candidates(organization_id=request.organization_id,
-                capability=request.capability_name,requester_id=request.principal_id))
+                capability=request.capability_name,requester_id=request.principal_id,
+                requested_mode=request.permission_mode))
             candidates={actor for actor in candidates if self.handler.service.teams_flow.approval_service.authority.can_approve(
                 approver_identity_id=actor,organization_id=request.organization_id,client_id=request.client_id,
                 capability=request.capability_name,requested_mode=request.permission_mode)}
@@ -200,6 +210,9 @@ class UniversalPlanIssuer:
             recipient=self.bindings.find_active_by_jason_identity(jason_identity_id=actor)
             if recipient is None or recipient.status!='active' or recipient.microsoft_tenant_id!=tenant_id:
                 raise PermissionError('approver delivery binding is unavailable or outside request tenant')
+            if self.policy.is_registry_policy() and recipient.client_id is not None and any(
+                    r.client_id != recipient.client_id for r in pinned):
+                raise PermissionError('approver delivery binding is outside reviewed client scope')
         pinned=tuple(pinned)
         first=pinned[0]
         approval_id=self.approval_id_factory()

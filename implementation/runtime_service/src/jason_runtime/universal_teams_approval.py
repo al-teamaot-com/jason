@@ -118,8 +118,13 @@ class UniversalTeamsApprovalInteractionFlow:
     def request_approval(self, *, request, identity):
         if self.issuer is None:
             raise RuntimeError('universal approval issuance is not composed')
+        title = request.capability_name
+        if self.policy is not None and self.policy.is_registry_policy():
+            cap = self.policy.capabilities.get_current(capability_name=request.capability_name,
+                                                        allow_pilot=False)
+            title = cap.display_name
         return self.issuer.submit_plan(requests=(request,),identity=identity,
-            title='Approval required: '+request.capability_name,
+            title=('Approval required: '+title)[:180],
             summary='Review the exact action and target below. One decision covers this bounded plan only.',
             production=request.permission_mode not in {'observe','recommend'},ttl_seconds=1800)
 
@@ -180,7 +185,7 @@ class UniversalTeamsApprovalInteractionFlow:
         # The human must be authorized for every reviewed step, not just the first.
         for step in self.requests.steps(approval_id):
             if self.policy is not None:
-                self.policy.assert_request_allowed(step, required=step.requester_kind == 'service')
+                self.policy.assert_request_allowed(step, required=step.requester_kind == 'service', pinned=True)
             elif step.requester_kind == 'service':
                 raise PermissionError('workload approval has no exact request containment policy')
             if not self.service.teams_flow.approval_service.authority.can_approve(
@@ -188,6 +193,9 @@ class UniversalTeamsApprovalInteractionFlow:
                     organization_id=step.organization_id, client_id=step.client_id,
                     capability=step.capability_name, requested_mode=step.permission_mode):
                 raise PermissionError('approver lacks current authority for a reviewed plan step')
+        # Check the same immutable policy and request again after the live
+        # checks. An atomic config replacement cannot silently authorize a vote.
+        self.requests.verify_proposal(proposal)
         # Store the actual non-bearer signed decision as well as its digest, so a
         # restarted worker re-verifies cryptography instead of trusting an audit label.
         self.requests.store_transport_evidence(principal.authentication_evidence_hash, signed_envelope)
@@ -248,17 +256,58 @@ class UniversalApprovalPolicyFile:
     """Versioned routing constraints, always subordinate to live JKD-001 grants."""
     path: Any
     clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc)
+    capabilities: Any = None
 
     def document(self) -> dict:
-        from pathlib import Path
-        raw = Path(self.path).read_bytes()
+        import os
+        import stat
+        # Atomic replacements are supported; a dangling symlink, missing file,
+        # unsafe mode or malformed replacement must never restore stale authority.
+        fd = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError('approval policy must be a regular file')
+            raw = stream.read(65537)
         if len(raw) > 65536:
             raise ValueError('approval policy exceeds bounded configuration size')
-        data = json.loads(raw)
-        if (not isinstance(data, dict) or data.get('schema_version') != '1.0'
+        def unique_keys(pairs):
+            result = {}
+            for key, value in pairs:
+                if key in result:
+                    raise ValueError('duplicate approval policy field')
+                result[key] = value
+            return result
+        data = json.loads(raw, object_pairs_hook=unique_keys)
+        if (not isinstance(data, dict) or data.get('schema_version') not in {'1.0','2.0'}
                 or not isinstance(data.get('organizations'), dict)):
             raise ValueError('invalid universal approval policy')
+        if data['schema_version'] == '2.0':
+            if info.st_mode & 0o022:
+                raise ValueError('registry approval policy must not be writable by others')
+            from .registry_approval_policy import validate_document
+            validate_document(data)
         return data
+
+    def is_registry_policy(self) -> bool:
+        return self.document()['schema_version'] == '2.0'
+
+    def service_requester(self, organization_id, principal_id):
+        policy = self.for_organization(organization_id)
+        entries = policy.get('service_requesters', {})
+        entry = entries.get(principal_id) if isinstance(entries, dict) else None
+        # Keep the existing v1 shape/validation in the issuer. The v2
+        # document additionally constrains permitted routes and exact clients.
+        if self.is_registry_policy() and entry is not None:
+            return {k:entry[k] for k in ('microsoft_tenant_id','maximum_plan_steps')}
+        return entry
+
+    def contract_binding(self, request):
+        if not self.is_registry_policy():
+            return None
+        from .registry_approval_policy import validate_request
+        return validate_request(self.for_organization(request.organization_id),
+                                self.capabilities, request)
 
     def digest(self) -> str:
         import hashlib
@@ -266,9 +315,18 @@ class UniversalApprovalPolicyFile:
                                           allow_nan=False).encode()).hexdigest()
 
     def for_organization(self, organization_id: str) -> dict:
-        value = self.document()['organizations'].get(organization_id)
+        doc = self.document()
+        value = doc['organizations'].get(organization_id)
         if not isinstance(value, dict):
             raise PermissionError('no approval policy for organization')
+        if doc['schema_version'] == '2.0':
+            if not doc['enabled']:
+                raise PermissionError('registry approval policy is disabled')
+            if 'valid_until' in value:
+                expiration = datetime.fromisoformat(value['valid_until'].replace('Z', '+00:00'))
+                if expiration.tzinfo is None or self.clock() >= expiration:
+                    raise PermissionError('registry approval policy has expired')
+            return value
         if (not isinstance(value.get('role_members'), dict)
                 or not isinstance(value.get('capability_roles'), dict)
                 or type(value.get('max_risk')) is not int
@@ -293,7 +351,7 @@ class UniversalApprovalPolicyFile:
                 raise PermissionError('source-reviewed approval pilot has expired')
         return value
 
-    def assert_request_allowed(self, request, *, required: bool = False) -> None:
+    def assert_request_allowed(self, request, *, required: bool = False, pinned: bool = False) -> None:
         """Optional exact-intent containment; mandatory for workload issuance.
 
         This narrows existing JKD authority. It never adds a grant, actor, tenant
@@ -301,6 +359,10 @@ class UniversalApprovalPolicyFile:
         internal-only visibility and the target test ticket in the initial pilot.
         """
         policy = self.for_organization(request.organization_id)
+        if self.is_registry_policy():
+            from .registry_approval_policy import validate_request
+            validate_request(policy, self.capabilities, request, pinned=pinned)
+            return
         rules = policy.get('request_allowlist')
         if rules is None:
             if required:
@@ -331,9 +393,14 @@ class UniversalApprovalPolicyFile:
         if not matched:
             raise PermissionError('request is outside the exact approval pilot allowlist')
 
-    def candidates(self, *, organization_id: str, capability: str, requester_id: str) -> tuple[str, ...]:
+    def candidates(self, *, organization_id: str, capability: str, requester_id: str,
+                   requested_mode: str = 'observe') -> tuple[str, ...]:
         from orchestrator.approval_role_routing import TenantApprovalPolicy, route_approval_candidates
         value = self.for_organization(organization_id)
+        if self.is_registry_policy():
+            from .registry_approval_policy import resolve_route, route_candidates
+            _, route = resolve_route(value, self.capabilities, capability, requested_mode)
+            return route_candidates(value, route, requester_id)
         policy = TenantApprovalPolicy(organization_id,
             {k:frozenset(v) for k,v in value['role_members'].items()},
             {k:frozenset(v) for k,v in value['capability_roles'].items()},
@@ -351,9 +418,14 @@ class ConfiguredPlanApprovalAuthority:
             client_id: str | None, capability: str, requested_mode: str) -> bool:
         try:
             candidates = self.policy.candidates(organization_id=organization_id,
-                                               capability=capability, requester_id='__role_lookup_only__')
+                                               capability=capability, requester_id='__role_lookup_only__',
+                                               requested_mode=requested_mode)
             if approver_identity_id not in candidates:
                 return False
+            if self.policy.is_registry_policy():
+                identity = self.kernel_checker.identities.get(approver_identity_id)
+                if identity is None or identity.identity_type != 'human':
+                    return False
         except (ValueError, PermissionError):
             return False
         return self.kernel_checker.can_approve(approver_identity_id=approver_identity_id,
@@ -364,7 +436,7 @@ class ConfiguredPlanApprovalAuthority:
 def build_universal_teams_approval_runtime(*, mode: str, database_path, policy_path,
         bindings, identities, grants, formal_approvals, authority,
         authenticator, allowed_machine_identities, orchestrator, governed_execution_ledger,
-        clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc)):
+        clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc), capabilities=None):
     """Compose real durable ports; no monkey-patching, fake token source or grants."""
     if mode == 'off':
         return None
@@ -382,8 +454,10 @@ def build_universal_teams_approval_runtime(*, mode: str, database_path, policy_p
     from orchestrator.teams_plan_proposal_repository import PlanProposalRepository
     from orchestrator.teams_plan_request_repository import PlanRequestRepository
     path = Path(database_path)
-    policy = UniversalApprovalPolicyFile(Path(policy_path), clock=clock)
+    policy = UniversalApprovalPolicyFile(Path(policy_path), clock=clock, capabilities=capabilities)
     policy.digest()  # Fail startup closed on missing or invalid activation configuration.
+    if policy.is_registry_policy() and capabilities is None:
+        raise PermissionError('registry approval policy requires live capability registry')
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     requests = PlanRequestRepository(path, current_policy_digest=policy.digest)
     proposals = PlanProposalRepository(path)

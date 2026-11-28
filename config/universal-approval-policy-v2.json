@@ -1,0 +1,76 @@
+{
+  "schema_version": "2.0",
+  "policy_version": "aot-registry-approval-20261128-v1",
+  "enabled": true,
+  "organizations": {
+    "aot": {
+      "role_members": {
+        "owner": [
+          "person-entra-bee80bdcffb04c50b453c09d4d411f5f"
+        ]
+      },
+      "class_roles": {
+        "owner": [
+          "owner"
+        ]
+      },
+      "disabled_principals": [],
+      "max_risk": 2,
+      "production_allowed": true,
+      "request_retention_allowed": true,
+      "max_ttl_seconds": 1800,
+      "routes": [
+        {
+          "id": "service-management-records",
+          "approval_classes": [
+            "owner"
+          ],
+          "risk_levels": [
+            "high"
+          ],
+          "data_classifications": [
+            "internal"
+          ],
+          "permission_modes": [
+            "execute"
+          ],
+          "registry_metadata": {
+            "read_only": [
+              "false"
+            ],
+            "write_capability": [
+              "true"
+            ],
+            "resource_types": [
+              "service_ticket,ticket",
+              "service_ticket_note,ticket_note"
+            ],
+            "operation": [
+              "create",
+              "update"
+            ],
+            "pilot_scope": [
+              "aot_owner_organization_scope"
+            ]
+          },
+          "requester_kinds": [
+            "human",
+            "service"
+          ]
+        }
+      ],
+      "service_requesters": {
+        "jason-autonomy-worker": {
+          "microsoft_tenant_id": "f7054323-d52b-4863-8c2f-1898f0b6077c",
+          "maximum_plan_steps": 32,
+          "route_ids": [
+            "service-management-records"
+          ],
+          "client_ids": [
+            null
+          ]
+        }
+      }
+    }
+  }
+}

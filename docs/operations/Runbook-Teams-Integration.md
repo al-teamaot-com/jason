@@ -520,3 +520,56 @@ The source-pinned pilot default is runtime-only. The MCP application embeds the
 same composition but has its own registered MCP resource URL; its unset approval
 mode remains OFF. It does not instantiate the pilot just because it shares a
 source revision. Explicit operator-selected modes retain their existing semantics.
+
+### Registry-driven approval policy (schema 2.0)
+
+The universal approval service is no longer inherently tied to a list of
+pre-hashed test actions. It selects a unique configured route from the current
+registered capability's approval classes, risk, data classification, permission
+mode and authoritative metadata. The configured approver-role candidates are
+intersected with current exact JKD-001 authority and active Teams bindings for
+every step. Unknown, inactive, unclassified, ambiguous, or unauthorized requests
+are blocked rather than guessed. A registered mutation additionally needs its
+existing verification and idempotency contracts. Financial, provider,
+disruption, identity, and protected production-release controls remain
+independent and must never be replaced with generic approval routing.
+
+Persistent configuration:
+- Canonical operator policy: /var/lib/jason/authority/universal-approval-policy.json
+- Existing identity/grant database: /var/lib/jason/authority/authority.sqlite3
+- Existing approval, plan, receipt, and status database:
+  /var/lib/jason/openclaw/universal-approvals.sqlite3
+- Initial reviewed source seed: config/universal-approval-policy-v2.json
+- Shared presentation and calendar settings: the existing
+  TeamsWorkflowConfigurationFile, independently reviewed and activated.
+
+The initial runtime migration is part of the exact reviewed release scope.
+It creates the private policy atomically only when absent, preserves existing
+operator configuration and old approvals, and records the source revision and
+SHA-256 in the existing approval database. A missing file after initialization
+does not restore a previous test pilot or stale policy. The runtime-only default
+never activates in MCP or explicit OFF environments. The initial policy matches
+the reviewed service-management resource classifications and grants no new
+authority. It is not a purchasing, disruption, or release-control authorization.
+
+Subsequent policy edits must follow the existing Owner/governed configuration
+review. Use atomic replacement of the same private JSON file (mode 0600). The
+running issuer, callback and continuation reread the same configuration; no
+image rebuild is required for a new eligible route, approver roster, or workload
+scope inside the approved governance envelope. Re-enabling an explicitly
+stopped approval service requires its normal governed runtime activation. A
+fresh installation lacking the existing approval database does not bootstrap
+this migration; it must use normal explicit policy activation. Config cannot create a capability,
+provider authority or JKD grant. New or expanded financial, security, production,
+or disruptive authority remains separately governed.
+
+Every request still becomes an exact immutable reviewed plan. A human approval
+is not a standing permission: the original arguments, capability version,
+registered contract hash, policy digest, organization, client, requester,
+expiry, approver and decision are pinned. The same worker independently
+revalidates them before each action; altered policy, capability contract, or
+authority blocks execution. Retain immutable historical evidence. V1 exact-hash
+policies remain readable for legacy explicitly selected deployments; they do
+not grant authority to V2 requests. Complete the existing pending plans or
+reconcile them before changing an active policy. This source change does not
+prove live production activation or provider-specific acceptance.
