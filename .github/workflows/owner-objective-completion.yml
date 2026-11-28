@@ -4,6 +4,7 @@ on:
     paths:
       - 'tools/*objective*'
       - 'tools/tests/test_*objective*'
+      - 'tools/tests/test_registered_native_root_worker.py'
       - 'implementation/kernel/identity_authority/**'
       - 'implementation/orchestrator/**'
       - 'implementation/runtime_service/src/jason_runtime/**'
@@ -38,7 +39,7 @@ jobs:
         env:
           PYTHONPATH: .:tools:implementation:implementation/runtime_service/src:implementation/connectors/openclaw/src:implementation/cap-007/src
         run: |
-          python -B -m pytest -q implementation/runtime_service/tests/test_universal*.py implementation/runtime_service/tests/test_owner_objective*.py
+          python -B -m pytest -q implementation/runtime_service/tests/test_universal*.py implementation/runtime_service/tests/test_owner_objective*.py implementation/runtime_service/tests/test_native_objective_executor.py implementation/runtime_service/tests/test_shared_native_approval_boundary.py
           node --test infrastructure/jason-teams-gateway/test/objective-approval-route.test.mjs
       - name: Disposable UID0 native receipts and path defenses
         shell: bash
@@ -50,6 +51,7 @@ jobs:
               tools/tests/test_pmv4_teams_objective_admission.py \
               tools/tests/test_pmv4_teams_objective_store.py \
               tools/tests/test_owner_objective_root_io.py \
+              tools/tests/test_registered_native_root_worker.py \
               tools/tests/test_pmv4_objective_documentation.py \
               tools/tests/test_owner_objective_teams_delivery.py \
               tools/tests/test_owner_objective_live_authority.py \

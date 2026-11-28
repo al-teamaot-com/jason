@@ -54,6 +54,7 @@ class NativeApprovalBoundary:
     """Transport adapter to the already governed native enrollment consumer."""
     client: object
     clock: object
+    contracts: tuple[tuple[str, str], ...] = ()
 
     def stage(self, *, proposal, requests, pending):
         if len(pending.authorized_approver_ids) != 1:

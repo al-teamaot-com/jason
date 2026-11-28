@@ -1512,6 +1512,8 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
     settings.validate()
     if maintenance_profile not in {"all", "ticket_worker", "auxiliary"}:
         raise ValueError("unknown maintenance profile")
+    if maintenance_profile == "ticket_worker" and native_approval_boundary is not None:
+        raise PermissionError("native objectives cannot be hosted in protected Ticket Core")
 
     authority_store = SQLiteIdentityAuthorityStore(settings.authority_db)
     approval_repository = SQLiteApprovalRepository(authority_store)
@@ -2679,14 +2681,30 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
         from .native_approval_boundary import NativeApprovalBoundary
         if (not isinstance(native_approval_boundary, NativeApprovalBoundary)
                 or universal_approval_handler is None
-                or settings.universal_approval_mode != "enforced"
-                or not settings.universal_approval_worker_enabled):
-            raise PermissionError("native approval requires the canonical installed approval worker")
+                or settings.universal_approval_mode != "enforced"):
+            raise PermissionError("native approval requires the canonical enforced approval service")
     if universal_approval_handler is not None and settings.universal_approval_mode == "enforced":
         from dataclasses import replace as replace_dataclass
         from .universal_plan_issuance import UniversalPlanIssuer, ExistingTeamsApprovalDelivery
         from .universal_teams_approval import UniversalApprovalPolicyFile
         if native_approval_boundary is not None:
+            from .owner_objective_capabilities import register_native_objective_actions, ObjectiveRootInvoker
+            register_native_objective_actions(capabilities=capabilities, providers=providers,
+                now=now, contracts=native_approval_boundary.contracts)
+            native_invoker = ObjectiveRootInvoker(lambda: universal_approval_handler,
+                native_approval_boundary.client, governed_execution_ledger, native_registry=capabilities)
+            for name, _ in native_approval_boundary.contracts:
+                invokers.register(name, native_invoker)
+            previous_readback = universal_approval_handler.plan_runner.indeterminate_readback
+            def shared_readback(request):
+                # A retained native binding may never fall back to an ordinary provider.
+                from .native_approval_boundary import requires_native_enrollment
+                if requires_native_enrollment((request,), capabilities):
+                    return native_invoker.readback(request)
+                if previous_readback is None:
+                    raise PermissionError("no registered independent readback for ordinary plan")
+                return previous_readback(request)
+            universal_approval_handler.plan_runner.indeterminate_readback = shared_readback
             universal_approval_handler = replace_dataclass(universal_approval_handler,
                 native_boundary=native_approval_boundary)
         universal_approval_handler = replace_dataclass(universal_approval_handler,
