@@ -3,12 +3,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from typing import Callable
+import re
 
 from kernel.capabilities import CapabilityApproval, CapabilityLifecycle, CapabilityRisk
 from kernel.execution_providers import ProviderApproval, ProviderHealth, ProviderLifecycle
 from orchestrator.execution_plan import ExecutionPlan, PreparedExecutionPlan
 from orchestrator.service import InvocationResult, ProviderOutcomeIndeterminate
 from .owner_objective_root_client import ObjectiveRootRequestDenied
+from .native_approval_boundary import requires_native_enrollment
 from .autonomous_repair_deployment import _apply_capability, _provider
 
 RESTORE = "release.documentation.publisher.restore"
@@ -41,11 +43,61 @@ def register_objective_actions(*, capabilities, providers, now):
         limits=replace(provider.limits, maximum_execution_seconds=300)))
 
 
+def register_native_objective_actions(*, capabilities, providers, now, contracts):
+    """Register only reviewed native contracts supplied by installed composition.
+
+    Root still validates the entire exact operation profile and original signed
+    decision. This creates neither grants nor an approval; the canonical policy
+    and identity authority must independently authorize every operation.
+    """
+    if not isinstance(contracts, tuple) or not 1 <= len(contracts) <= 32:
+        raise PermissionError("reviewed native contracts required")
+    names = {}
+    for item in contracts:
+        if (not isinstance(item, tuple) or len(item) != 2
+                or not all(type(value) is str for value in item)):
+            raise PermissionError("invalid native capability contract")
+        name, version = item
+        if (not re.fullmatch(r"[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*){1,10}", name)
+                or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version)
+                or name in names or name in (TEST_CAPABILITY, *CAPABILITIES)):
+            raise PermissionError("invalid or overlapping native capability contract")
+        names[name] = version
+    if ({cap.capability_name for cap in capabilities.list_all()} & names.keys()
+            or PROVIDER in {provider.provider_id for provider in providers.list_all()}):
+        raise PermissionError("native registration overlaps existing capability or provider")
+    prototype = _apply_capability(now)
+    for name, version in names.items():
+        capabilities.register(replace(prototype, capability_name=name, version=version,
+            display_name=name, lifecycle_status=CapabilityLifecycle.ACTIVE,
+            business_purpose="Execute a reviewed native operation through the existing Owner approval lifecycle.",
+            risk_level=CapabilityRisk.CRITICAL,
+            approval=CapabilityApproval(required=True, approver_classes=("owner",)),
+            timeout_seconds=300, maximum_attempts=1,
+            input_schema_reference="schema://jason/native-objective/exact-profile/1.0",
+            output_schema_reference="schema://jason/native-objective/verified-receipt/1.0",
+            failure_behavior="Deny changed or unauthorized native material; require independent readback before retry.",
+            evidence=replace(prototype.evidence, requirements=("exact reviewed native profile",
+                "original authenticated Teams decision", "independent Root execution claim"),
+                verification_requirements=("exact plan fingerprint", "native scope and manifest readback")),
+            metadata={"native_objective": "true", "provider_neutral": "true",
+                "read_only": "false", "write_capability": "true",
+                "resource_types": "native_objective", "operation": name.rsplit(".", 1)[1],
+                "mcp_action_enabled": "false"}))
+    provider = _provider(now)
+    providers.register(replace(provider, provider_id=PROVIDER,
+        display_name="Jason governed objective Root executor",
+        lifecycle_status=ProviderLifecycle.AVAILABLE, health_status=ProviderHealth.HEALTHY,
+        approval_status=ProviderApproval.APPROVED, capabilities=frozenset(names),
+        limits=replace(provider.limits, maximum_execution_seconds=300)))
+
+
 @dataclass(frozen=True)
 class ObjectiveRootInvoker:
     handler: Callable
     root_client: object
     execution_ledger: object
+    native_registry: object | None = None
 
     def _context(self, request):
         h = self.handler()
@@ -64,8 +116,16 @@ class ObjectiveRootInvoker:
             raise PermissionError("execution is not exactly one retained plan step")
         index = indices[0]
         original = steps[index]
-        if (request.capability_name not in CAPABILITIES
-                or request.capability_name != original.capability_name
+        if self.native_registry is None:
+            if request.capability_name not in CAPABILITIES or "native_profile_sha256" in request.arguments:
+                raise PermissionError("unregistered legacy Root action")
+        elif not requires_native_enrollment(steps, self.native_registry):
+            raise PermissionError("unregistered native Root plan")
+        if (request.capability_name != original.capability_name
+                or request.capability_version != original.capability_version
+                or request.requester_kind != original.requester_kind
+                or request.permission_mode != original.permission_mode
+                or request.risk != original.risk
                 or request.principal_id != original.principal_id
                 or request.organization_id != original.organization_id
                 or request.client_id != original.client_id
@@ -85,7 +145,8 @@ class ObjectiveRootInvoker:
             principal_id=request.principal_id, organization_id=request.organization_id,
             client_id=request.client_id, canonical_capability=request.capability_name,
             selected_provider_id=PROVIDER, provider_capability=request.capability_name,
-            action_method="LOCAL_ROOT_QUEUE", resource_type="documentation_publisher",
+            action_method="LOCAL_ROOT_QUEUE",
+            resource_type=("native_objective" if self.native_registry is not None else "documentation_publisher"),
             resource_identifier=request.arguments["component_id"],
             normalized_path="/owner-objectives/" + parent + "/steps/" + str(index),
             normalized_payload=dict(request.arguments)))
@@ -106,11 +167,7 @@ class ObjectiveRootInvoker:
                                              step_index=index, signed_envelope=signed)
             except (TimeoutError, PermissionError, OSError) as readback_error:
                 raise ProviderOutcomeIndeterminate("native Root readback is required") from readback_error
-        if (result.get("status") != "verified" or result.get("approval_id") != parent
-                or result.get("step_index") != index
-                or result.get("candidate_sha") != request.arguments["candidate_sha"]
-                or result.get("scope_sha256") != request.arguments["scope_sha256"]):
-            raise ProviderOutcomeIndeterminate("native Root outcome is not verified for this exact step")
+        self._verify_outcome(request, parent, index, result)
         return InvocationResult(output=result, attempts=1)
 
     def readback(self, request):
@@ -126,6 +183,10 @@ class ObjectiveRootInvoker:
             # SAME canonical consumed claim and original human decision.
             result = self.root_client.call("execute", approval_id=parent,
                                          step_index=index, signed_envelope=signed)
+        self._verify_outcome(request, parent, index, result)
+        return result
+
+    def _verify_outcome(self, request, parent, index, result):
         proposal = self.handler().proposals.require(parent)
         args = request.arguments
         if (result.get("status") != "verified" or result.get("approval_id") != parent
@@ -134,7 +195,6 @@ class ObjectiveRootInvoker:
                 or any(result.get(key) != args[key] for key in
                        ("candidate_sha", "scope_sha256", "manifest_sha256"))):
             raise ProviderOutcomeIndeterminate("exact native Root readback is unavailable")
-        return result
 
     def invoke(self, **kwargs):
         raise PermissionError("a prepared canonical execution plan is required")

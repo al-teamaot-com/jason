@@ -106,3 +106,37 @@ implementation must bind the reviewed profile to the actual native release
 and maintenance executors and independently authenticated grant policy, then
 obtain an exact activation approval. This source extension creates no new
 Root authority, grants, approval store, signer or production release.
+
+## Shared executor composition (source-only)
+
+The existing Runtime capability and provider registries accept an explicitly
+reviewed installed native contract set without overwriting an ordinary
+capability or existing provider. Native execution uses the same canonical
+execution reservation and original accepted Teams evidence. The executor
+requires matching step version, principal, organization, risk, permission,
+arguments, current registered profile and exact readback (including the
+parent fingerprint and manifest digest). Transport loss invokes independent
+readback, not a repeat of an unknown mutation. The HTTP callback host can
+recognize the same contracts when the existing auxiliary worker owns
+continuation; protected Ticket Core never receives the native composition.
+
+The Root worker accepts an internal typed profile/handler binding, selects
+only the exact complete retained profile, renders the registered card with
+the existing Teams gateway, and uses the original signed decision and claim
+store. The typed native handler must revalidate that claim with current
+authority inside the native transaction before mutation; an independently
+verified result is required. No spool request names a handler, script,
+command or arbitrary execution path. Legacy behavior remains unchanged
+when no native registry is composed.
+
+This change is intentionally inactive in the installed runtime until a
+separately reviewed shared-mode installation binds actual native operation
+manifests, typed executors, approved current grants and the existing plan
+database. Disposable signed test fixtures prove routing and recovery only;
+they are not live maintenance or production release acceptance.
+
+Integration coordination: #2734. Reviewed its exact head
+`d607b2a805a2fa64bbafe21a9abbd92330d55cc5`: IT Glue adds separate provider
+foundation and invoker registrations. The reviewed two-head merge tree
+`e00b98bb358c06715130bbeb9e126ce8049805d4` was conflict-free. Recheck if either
+head changes before merge; neither source change grants production authority.

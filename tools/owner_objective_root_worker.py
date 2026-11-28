@@ -2,6 +2,7 @@
 """Root entrypoint for typed, exact objective operations; no shell interface."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from hashlib import sha256
 import importlib.util
@@ -156,8 +157,58 @@ def runtime(config):
     return store, actions, ports, native, canonical
 
 
+@dataclass(frozen=True)
+class NativeOperationBinding:
+    """Internal installed binding. Neither a spool request nor config names a callable.
+
+    The typed handler owns live manifest/rollback/host preflight, exact mutation
+    and independent readback. It must call reauthorize inside its native
+    transaction before mutation. Only the trusted installed composition creates
+    these bindings from reviewed native manifests.
+    """
+    profile: object
+    handler: object
+
+
+class RegisteredNativeOperations:
+    def __init__(self, bindings):
+        from tools.pmv4_teams_objective_admission import ReviewedNativeProfile
+        if (not isinstance(bindings, tuple) or not 1 <= len(bindings) <= 32
+                or any(not isinstance(b, NativeOperationBinding)
+                    or not isinstance(b.profile, ReviewedNativeProfile)
+                    or not all(callable(getattr(b.handler, method, None))
+                        for method in ("preflight", "execute", "readback"))
+                    for b in bindings)):
+            raise PermissionError("OBJECTIVE_TYPED_NATIVE_REGISTRATION_REQUIRED")
+        digests = {b.profile.sha256 for b in bindings}
+        if len(digests) != len(bindings):
+            raise PermissionError("OBJECTIVE_DUPLICATE_NATIVE_PROFILE")
+        self.bindings = bindings
+
+    @property
+    def profiles(self):
+        return tuple(binding.profile for binding in self.bindings)
+
+    def select(self, enrollment, ports):
+        from tools.pmv4_teams_objective_admission import resolve_registered_profile
+        if ports.get("registered_profiles") != self.profiles:
+            raise PermissionError("OBJECTIVE_NATIVE_PROFILE_REGISTRY_CHANGED")
+        profile = resolve_registered_profile(enrollment["material"]["requests"],
+            profiles=self.profiles, policy_digest=ports["policy_digest"],
+            allowed_components=ports["allowed_components"])
+        return next(binding.handler for binding in self.bindings
+                    if binding.profile.sha256 == profile.sha256)
+
+
 def process(message: dict, config: dict, context) -> dict:
     store, actions, ports, native, canonical = context
+    registered = isinstance(actions, RegisteredNativeOperations)
+    profiles = actions.profiles if registered else None
+    if ports.get("registered_profiles") != profiles:
+        raise PermissionError("OBJECTIVE_NATIVE_PROFILE_REGISTRY_CHANGED")
+    registry_args = ({"registered_profiles": profiles} if registered else {})
+    def selected(enrollment):
+        return actions.select(enrollment, ports) if registered else actions
     op = message.get("operation")
     activation = json.loads(root_read(Path(config["activation_path"])))
     if (op != "status" and (activation.get("ready") is not True
@@ -176,6 +227,9 @@ def process(message: dict, config: dict, context) -> dict:
         # Every Root argument must equal the separately prepared native manifest;
         # a valid-looking arbitrary hash or caller projection cannot stage a card.
         def preflight(candidate):
+            if registered:
+                handler = selected(candidate)
+                return handler.preflight(step_index=0, after_attempt=False)
             steps = candidate["material"]["requests"]
             if ([step.get("capability_name") for step in steps] != [
                     "release.documentation.publisher.restore", "release.documentation.publisher.verify"]):
@@ -187,20 +241,37 @@ def process(message: dict, config: dict, context) -> dict:
         staged = store.stage(approval_id=approval_id, material=message["material"], at=now,
             policy_digest=ports["policy_digest"], allowed_components=ports["allowed_components"],
             allowed_requesters=frozenset({config["requester_identity_id"]}),
-            native_preflight=preflight)
+            native_preflight=preflight, **registry_args)
         return {k: staged[k] for k in ("approval_id", "plan_fingerprint", "card_instance_challenge")}
     if op == "deliver" and set(message) == {"schema_version", "operation", "approval_id"}:
         from tools.owner_objective_teams_delivery import send
-        if (active_owner(config, config["tenant_id"], config["owner_oid"]) != config["owner_identity_id"]
-                or actions.preflight() is not True):
+        if registered:
+            enrolled = store._read(store._plan(approval_id) / "enrollment.json")
+            handler = selected(enrolled)
+            owner = ports["current_owner_identity"](config["tenant_id"], config["owner_oid"])
+            ready = handler.preflight(step_index=0, after_attempt=False)
+        else:
+            owner = active_owner(config, config["tenant_id"], config["owner_oid"])
+            ready = actions.preflight()
+        if owner != config["owner_identity_id"] or ready is not True:
             raise PermissionError("OBJECTIVE_DELIVERY_LIVE_PREFLIGHT")
+        def deliver(enrolled):
+            if registered:
+                return send(enrolled, config, native, registered_profiles=profiles,
+                    policy_digest=ports["policy_digest"], allowed_components=ports["allowed_components"])
+            return send(enrolled, config, native)
         provider_id = store.deliver(approval_id=approval_id, at=now,
             policy_digest=ports["policy_digest"], allowed_components=ports["allowed_components"],
-            native_delivery=lambda enrolled: send(enrolled, config, native))
+            native_delivery=deliver, **registry_args)
         return {"approval_id": approval_id, "provider_message_id": provider_id}
     if op == "delivery" and set(message) == {"schema_version", "operation", "approval_id", "provider_message_id"}:
-        enrolled = store._enrollment(store._plan(approval_id))
-        if enrolled["provider_message_id"] != message["provider_message_id"]:
+        try:
+            enrolled = store._enrollment(store._plan(approval_id))
+        except FileNotFoundError as exc:
+            raise PermissionError("OBJECTIVE_ROOT_DELIVERY_NOT_CONFIRMED") from exc
+        if (not isinstance(enrolled["provider_message_id"], str)
+                or not enrolled["provider_message_id"]
+                or enrolled["provider_message_id"] != message["provider_message_id"]):
             raise PermissionError("OBJECTIVE_ROOT_DELIVERY_NOT_CONFIRMED")
         return {"approval_id": approval_id, "delivery_recorded": True}
     if op == "admit" and set(message) == {"schema_version", "operation", "approval_id", "signed_envelope"}:
@@ -212,17 +283,41 @@ def process(message: dict, config: dict, context) -> dict:
         if type(index) is not int or not 0 <= index < 12:
             raise PermissionError("OBJECTIVE_ROOT_STEP_INDEX")
         existing_claim = store._plan(approval_id) / ("claim-" + str(index) + ".json")
-        after_restore = index > 0 or existing_claim.exists()
+        after_attempt = existing_claim.exists()
+        after_restore = index > 0 or after_attempt
+        handler = selected(store._enrollment(store._plan(approval_id))) if registered else actions
+        def preflight(enrolled, step):
+            if registered:
+                return (selected(enrolled) is handler and
+                        handler.preflight(step_index=index, after_attempt=after_attempt))
+            return (step["arguments"] == actions.manifest["step_arguments"]
+                    and actions.preflight(after_restore=after_restore))
         claim = store.claim(approval_id=approval_id, step_index=index,
             signed_envelope=message["signed_envelope"], at=now, verify_ports=ports,
-            native_preflight=lambda enrolled, step: (
-                step["arguments"] == actions.manifest["step_arguments"]
-                and actions.preflight(after_restore=after_restore)),
-            readback_only=op == "readback")
+            native_preflight=preflight, readback_only=op == "readback")
         if op == "execute" and not claim["already_verified"]:
-            actions.execute(claim)
+            if registered:
+                reauthorized = False
+                def reauthorize():
+                    nonlocal reauthorized
+                    # Read the original signed decision, exact stored claim and
+                    # live authority again while the typed native host holds
+                    # its independent mutation lock. Never mint another vote.
+                    current = store.claim(approval_id=approval_id, step_index=index,
+                        signed_envelope=message["signed_envelope"], at=datetime.now(timezone.utc),
+                        verify_ports=ports, native_preflight=preflight, readback_only=True)
+                    if (current["claim_id"] != claim["claim_id"]
+                            or current["already_verified"] is True):
+                        raise PermissionError("OBJECTIVE_NATIVE_CLAIM_CHANGED")
+                    reauthorized = True
+                    return current
+                handler.execute(claim, reauthorize=reauthorize)
+                if not reauthorized:
+                    raise PermissionError("OBJECTIVE_NATIVE_TRANSACTION_AUTHORIZATION_REQUIRED")
+            else:
+                actions.execute(claim)
         return store.complete_from_native_readback(
-            approval_id=approval_id, step_index=index, native_readback=actions.readback)
+            approval_id=approval_id, step_index=index, native_readback=handler.readback)
     if op == "status" and set(message) == {"schema_version", "operation", "approval_id"}:
         return store.status(approval_id=approval_id)
     raise PermissionError("OBJECTIVE_UNREGISTERED_ROOT_OPERATION")
