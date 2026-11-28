@@ -2935,6 +2935,7 @@ def main():
     capacity.add_argument("--reserve-capacity", action="store_true")
     capacity.add_argument("--assess-capacity", action="store_true")
     capacity.add_argument("--reconcile-capacity-binding", action="store_true")
+    capacity.add_argument("--reconcile-failed-retention-source")
     cli.add_argument("--reservation-source")
     cli.add_argument("--recover-binding-fault", action="store_true")
     cli.add_argument("--retire-production-freeze",action="store_true")
@@ -2954,11 +2955,16 @@ def main():
     need(not a.retry_retirement or (a.normal_manager_successor and a.retire_production_freeze
          and not (a.resume or a.recover or a.verify_activation or a.restore_failed_activation)),
          "FINAL_RETRY_REQUIRES_EXACT_RETIREMENT_CONTEXT")
-    need(not (a.reserve_capacity or a.assess_capacity or a.reconcile_capacity_binding) or a.rollback_retention,
+    need(not (a.reserve_capacity or a.assess_capacity or a.reconcile_capacity_binding
+         or a.reconcile_failed_retention_source) or a.rollback_retention,
          "CAPACITY_REQUIRES_RETENTION_PROFILE")
     need((a.reservation_source is not None)==a.reconcile_capacity_binding,"CAPACITY_BINDING_SOURCE_REQUIRED")
     need(not a.recover_binding_fault or a.reconcile_capacity_binding,"BINDING_FAULT_REQUIRES_RECONCILIATION")
     need(not a.assess_capacity or not (a.apply or a.resume or a.scope_sha), "CAPACITY_ASSESSMENT_READ_ONLY")
+    need(not a.reconcile_failed_retention_source or not (
+         a.apply or a.resume or a.scope_sha or a.recover or a.verify_activation
+         or a.activate_retirement or a.recover_retirement or a.restore_failed_activation),
+         "FAILED_RETENTION_RECONCILIATION_NO_REMOVAL")
     n,p = native()
     if a.rollback_retention:
         need(a.release_id is not None and not (a.retire_production_freeze

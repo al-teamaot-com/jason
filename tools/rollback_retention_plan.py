@@ -28,6 +28,8 @@ V2_POLICY_FIELDS = POLICY_FIELDS | frozenset({
     "cold_restore_required",
     "automatic_assessment_required",
 })
+V2_EXTENDED_POLICY_FIELDS = V2_POLICY_FIELDS | {"maximum_image_layers"}
+
 ROLE_NAME = re.compile(r"(jason-[a-z0-9][a-z0-9-]{0,63})-rollback-([A-Za-z0-9][A-Za-z0-9_.-]{0,127})\Z")
 HISTORICAL_FIELDS = frozenset({
     "scope.rollback_container_capacity_before.existing_names.[]",
@@ -52,7 +54,7 @@ def digest(value):
 def validate_policy(policy):
     need(isinstance(policy, dict) and (
         (set(policy) == POLICY_FIELDS and policy.get("schema_version") == "1.0") or
-        (set(policy) == V2_POLICY_FIELDS and policy.get("schema_version") == "2.0")
+        (set(policy) in (V2_POLICY_FIELDS, V2_EXTENDED_POLICY_FIELDS) and policy.get("schema_version") == "2.0")
     ), "POLICY_SCHEMA")
     if policy["schema_version"] == "2.0":
         need(type(policy["minimum_verified_retained_per_service"]) is int
@@ -60,6 +62,10 @@ def validate_policy(policy):
              and policy["cold_restore_required"] is True
              and policy["automatic_assessment_required"] is True,
              "VERIFIED_SERVICE_RETENTION_POLICY")
+        if "maximum_image_layers" in policy:
+            need(type(policy["maximum_image_layers"]) is int and
+                 128 <= policy["maximum_image_layers"] <= 1024, "IMAGE_LAYER_POLICY_BOUNDS")
+
     ranges = {"minimum_stopped_age_days": (7, 365),
               "minimum_retained_per_equivalent_group": (1, 16),
               "maximum_retirements_per_approved_transaction": (1, 6),

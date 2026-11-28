@@ -11,5 +11,6 @@
   "configuration_equivalence": "archive_historical_environment",
   "minimum_verified_retained_per_service": 2,
   "cold_restore_required": true,
-  "automatic_assessment_required": true
+  "automatic_assessment_required": true,
+  "maximum_image_layers": 512
 }

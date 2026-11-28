@@ -248,3 +248,11 @@ def test_bounded_cleanup_even_with_available_capacity_and_no_delete_of_protected
 def test_v2_requires_verified_floor_and_restoration(key,value):
     with pytest.raises(PermissionError):
         p.validate_policy({**V2,key:value})
+
+
+@pytest.mark.parametrize("value",[True,0,127,1025,"512"])
+def test_historical_layer_limit_is_bounded_reviewed_configuration(value):
+    with pytest.raises(PermissionError,match="IMAGE_LAYER_POLICY_BOUNDS"):
+        p.validate_policy({**V2,"maximum_image_layers":value})
+    legacy=dict(V2);legacy.pop("maximum_image_layers")
+    assert p.validate_policy(legacy)==legacy
