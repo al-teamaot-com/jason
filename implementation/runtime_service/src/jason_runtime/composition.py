@@ -1506,7 +1506,8 @@ def _shadow_processes_targeted_wakes(settings: RuntimeSettings) -> bool:
 
 def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile: str = "all",
                               health_probe=None, universal_approval_handler=None,
-        teams_workflow_approval_handlers: Mapping[str, Any] | None = None
+        teams_workflow_approval_handlers: Mapping[str, Any] | None = None,
+        native_approval_boundary=None
         ) -> RuntimeHttpApplication | TicketWorkerComponentRuntime:
     settings.validate()
     if maintenance_profile not in {"all", "ticket_worker", "auxiliary"}:
@@ -2671,13 +2672,26 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
             governed_execution_ledger=governed_execution_ledger,
             capabilities=capabilities,
         )
+    if native_approval_boundary is not None:
+        # This is an internal composition port for a separately reviewed,
+        # installed native consumer. Configuration or request fields alone
+        # must not create the port or authority.
+        from .native_approval_boundary import NativeApprovalBoundary
+        if (not isinstance(native_approval_boundary, NativeApprovalBoundary)
+                or universal_approval_handler is None
+                or settings.universal_approval_mode != "enforced"
+                or not settings.universal_approval_worker_enabled):
+            raise PermissionError("native approval requires the canonical installed approval worker")
     if universal_approval_handler is not None and settings.universal_approval_mode == "enforced":
         from dataclasses import replace as replace_dataclass
         from .universal_plan_issuance import UniversalPlanIssuer, ExistingTeamsApprovalDelivery
         from .universal_teams_approval import UniversalApprovalPolicyFile
+        if native_approval_boundary is not None:
+            universal_approval_handler = replace_dataclass(universal_approval_handler,
+                native_boundary=native_approval_boundary)
         universal_approval_handler = replace_dataclass(universal_approval_handler,
             issuer=UniversalPlanIssuer(
-                handler=universal_approval_handler,
+                handler=universal_approval_handler, native_boundary=native_approval_boundary,
                 policy=(universal_approval_handler.policy or UniversalApprovalPolicyFile(
                     settings.universal_approval_policy, capabilities=capabilities)),
                 authority=identity_authority, capabilities=capabilities, bindings=durable_bindings,
@@ -2689,6 +2703,9 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
                 ),
             ),
         )
+        if native_approval_boundary is not None:
+            universal_approval_handler.plan_runner.native_handoff_recovery = (
+                universal_approval_handler.recover_native_handoffs)
     constant_contact_import_workflow = None
     if constant_contact_import_invoker is not None:
         from .constant_contact_import_workflow import ConstantContactImportWorkflow
