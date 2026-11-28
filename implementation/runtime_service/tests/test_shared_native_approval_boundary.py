@@ -234,3 +234,43 @@ def test_expired_unaccepted_callback_is_not_reauthenticated(tmp_path):
     assert root.admit_attempts==1 and not env.provider.calls
     assert not env.handler.requests.pending_objective_handoffs(prefix=identifier)
     assert env.handler.service.teams_flow.approval_service.repository.accepted_decision(identifier) is None
+
+
+@pytest.mark.parametrize("verified",[True,False])
+def test_indeterminate_native_after_expiry_recovers_only_existing_receipt(tmp_path,verified):
+    from orchestrator.execution_plan import ExecutionPlan
+    env,root,ordinary,request,issuer,registry=native_env(tmp_path)
+    parent=issue(issuer,request)["approval_id"]
+    proposal=env.handler.proposals.require(parent)
+    assert click(env,signed(env,proposal))["plan_status"]=="queued"
+    runner=env.handler.plan_runner
+    ledger=runner.execution_ledger
+    original=runner.requests.steps(parent)[0]
+    child="planstep-"+sha256((parent+"|"+original.execution_id+"|"+proposal.plan_fingerprint).encode()).hexdigest()
+    accepted=env.handler.service.teams_flow.approval_service.repository.accepted_decision(parent)
+    reservation=ledger.reserve_approved_plan_step(approval_id=child,parent_approval_id=parent,
+        plan_fingerprint=proposal.plan_fingerprint,request=original,
+        expires_at=min(accepted.expires_at,proposal.scope.expires_at))
+    claimed=replace(original,approval_id=child,idempotency_key=reservation.idempotency_key)
+    plan=ExecutionPlan(principal_id=original.principal_id,organization_id=original.organization_id,
+        client_id=original.client_id,canonical_capability=original.capability_name,
+        selected_provider_id="jason_owner_objective_root",provider_capability=original.capability_name,
+        action_method="LOCAL_ROOT_QUEUE",resource_type="native_objective",
+        resource_identifier=original.arguments["component_id"],normalized_path="/owner-objectives/"+parent+"/steps/0",
+        normalized_payload=dict(original.arguments))
+    ledger.authorize_execution_plan(claimed,plan)
+    runner.requests.record_progress(parent,state="indeterminate",now=NOW,current_execution_id=original.execution_id,
+                                    reason_code="native_readback_required")
+    runner.clock=lambda:proposal.scope.expires_at+timedelta(seconds=30)
+    runner.native_plan_selector=lambda steps:requires_native_enrollment(steps,registry)
+    receipts=[]
+    def readback(actual):
+        assert actual==claimed
+        receipts.append(actual.approval_id)
+        return {"status":"verified","approval_id":parent} if verified else None
+    runner.historical_native_receipt=readback
+    assert runner.tick()
+    assert receipts==[child]
+    assert runner.requests.progress(parent)["state"]==("completed" if verified else "indeterminate")
+    assert ledger.evidence(child)["state"]==("succeeded" if verified else "consumed")
+    assert not env.provider.calls and len(root.delivered)==1 and root.admit_attempts==1

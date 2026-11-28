@@ -261,6 +261,50 @@ class RootObjectiveStore:
             _atomic_json(target, claim)
             return dict(claim, already_verified=False)
 
+    @staticmethod
+    def _validate_outcome(claim, outcome):
+        args = claim["step_material"]["arguments"]
+        need(outcome.get("status") == "verified"
+             and outcome.get("approval_id") == claim["approval_id"]
+             and outcome.get("plan_fingerprint") == claim["plan_fingerprint"]
+             and outcome.get("step_index") == claim["step_index"]
+             and outcome.get("claim_id") == claim["claim_id"]
+             and outcome.get("candidate_sha") == args["candidate_sha"]
+             and outcome.get("scope_sha256") == args["scope_sha256"]
+             and outcome.get("manifest_sha256") == args["manifest_sha256"],
+             "NATIVE_OUTCOME_NOT_VERIFIED")
+        return outcome
+
+    def historical_native_claim(self, *, approval_id, step_index, signed_envelope,
+                                authenticator, allowed_machine_identities):
+        """Read existing Root evidence only. Never grant or create a claim.
+
+        A consumed native action may finish after the plan's deadline (or its
+        Runtime may restart before retaining the verified receipt). Historical
+        evidence is not current execution authority. No new step can use it.
+        """
+        from tools import scoped_backport_coordinated as co
+        path = self._plan(approval_id)
+        with self._locked(path):
+            need(type(step_index) is int and 0 <= step_index < 12, "STEP_INDEX")
+            claim = self._read(path / ("claim-" + str(step_index) + ".json"))
+            step = claim["step_material"]
+            args = {k:v for k,v in step["arguments"].items() if k != "native_profile_sha256"}
+            reference = co.teams_reference(claim, capability=step["capability_name"],
+                                           arguments=args, version=step["capability_version"])
+            need(reference["approval_id"] == approval_id and reference["step_index"] == step_index,
+                 "HISTORICAL_CLAIM_SCOPE")
+            co.retained_teams_claim(reference, read_record=lambda name:self._read(path/name),
+                capability=step["capability_name"], arguments=args, version=step["capability_version"])
+            decision = self._read(path/"verified-decision.json")
+            need(decision["signed_envelope"] == signed_envelope, "ORIGINAL_DECISION_CHANGED")
+            try: machine = authenticator.authenticate(signed_envelope)
+            except Exception as exc: raise TeamsObjectiveDenied("HISTORICAL_GATEWAY_SIGNATURE") from exc
+            need(machine in allowed_machine_identities, "HISTORICAL_GATEWAY_NOT_REGISTERED")
+            target = path / ("outcome-" + str(step_index) + ".json")
+            outcome = self._validate_outcome(claim,self._read(target)) if target.exists() else None
+            return claim, outcome
+
     def complete_from_native_readback(
         self, *, approval_id: str, step_index: int,
         native_readback: Callable[[dict], Mapping[str, Any]],
@@ -270,16 +314,9 @@ class RootObjectiveStore:
         with self._locked(path):
             claim = self._read(path / ("claim-" + str(step_index) + ".json"))
             outcome = dict(native_readback(claim))
-            args = claim["step_material"]["arguments"]
-            need(outcome.get("status") == "verified"
-                 and outcome.get("approval_id") == approval_id
-                 and outcome.get("plan_fingerprint") == claim["plan_fingerprint"]
-                 and outcome.get("step_index") == step_index
-                 and outcome.get("claim_id") == claim["claim_id"]
-                 and outcome.get("candidate_sha") == args["candidate_sha"]
-                 and outcome.get("scope_sha256") == args["scope_sha256"]
-                 and outcome.get("manifest_sha256") == args["manifest_sha256"],
-                 "NATIVE_OUTCOME_NOT_VERIFIED")
+            need(claim["approval_id"] == approval_id and claim["step_index"] == step_index,
+                 "NATIVE_OUTCOME_CLAIM_SCOPE")
+            self._validate_outcome(claim,outcome)
             target = path / ("outcome-" + str(step_index) + ".json")
             if target.exists():
                 need(self._read(target) == outcome, "NATIVE_OUTCOME_CHANGED")
