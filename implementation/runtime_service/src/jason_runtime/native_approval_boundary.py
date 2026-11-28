@@ -7,6 +7,11 @@ continuation path. No signing credential, new approval endpoint or grant.
 """
 from dataclasses import dataclass
 import re
+import json
+import os
+from pathlib import Path
+import stat
+from datetime import datetime, timezone
 
 from kernel.capabilities import CapabilityLifecycle
 
@@ -55,6 +60,8 @@ class NativeApprovalBoundary:
     client: object
     clock: object
     contracts: tuple[tuple[str, str], ...] = ()
+    requester_identity_id: str | None = None
+    policy_digest: str | None = None
 
     def stage(self, *, proposal, requests, pending):
         if len(pending.authorized_approver_ids) != 1:
@@ -84,3 +91,68 @@ class NativeApprovalBoundary:
                 or result.get("owner_decision_recorded") is not True):
             raise PermissionError("native original decision did not match exact plan")
         return result
+
+# These are fixed deployment ports, not request-selected paths. The result
+# directory and registration are on the existing Root-owned read-only mount.
+REGISTRATION = Path("/etc/jason-owner-release/coordinated-readback/owner-objective-registration.json")
+RESULTS = REGISTRATION.parent / "owner-objective-results"
+SPOOL = Path("/var/lib/jason/authority/owner-objective-inbox")
+CONTRACTS = {
+    "coordinated-release": ("release.production.native.promote", "1.0.0"),
+    "coordinated-controller": ("release.controller.maintenance.upgrade", "1.0.0"),
+}
+
+
+def parse_registration(raw):
+    data = json.loads(raw)
+    if (not isinstance(data, dict) or set(data) != {"schema_version", "ready",
+            "source_sha", "policy_digest", "requester_identity_id", "contracts"}
+            or data["schema_version"] != "2.0" or data["ready"] is not True
+            or data["requester_identity_id"] != "jason-autonomy-worker"
+            or not re.fullmatch(r"[0-9a-f]{40}", data["source_sha"])
+            or not re.fullmatch(r"[0-9a-f]{64}", data["policy_digest"])
+            or not isinstance(data["contracts"], list) or not data["contracts"]
+            or any(not isinstance(x, list) or tuple(x) not in CONTRACTS.values()
+                   for x in data["contracts"])
+            or len({tuple(x) for x in data["contracts"]}) != len(data["contracts"])):
+        raise PermissionError("invalid native objective registration")
+    return data
+
+
+def read_registration(path=REGISTRATION, *, uid=0):
+    # Root custody is checked on the opened file; a symlink is never treated
+    # as an absent registration. Ordinary deployments with no file stay off.
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != uid
+                or info.st_gid != uid or info.st_nlink != 1
+                or stat.S_IMODE(info.st_mode) != 0o444
+                or not 0 < info.st_size <= 4096):
+            raise PermissionError("untrusted native objective registration")
+        raw = stream.read(4097)
+        if len(raw) != info.st_size:
+            raise PermissionError("native objective registration changed")
+    return parse_registration(raw)
+
+
+def load_installed_native_boundary(settings):
+    data = read_registration()
+    if data is None:
+        return None
+    from .universal_teams_approval import UniversalApprovalPolicyFile
+    from .owner_objective_root_client import ObjectiveRootClient
+    if (settings.universal_approval_mode != "enforced"
+            or settings.universal_approval_policy != Path("/var/lib/jason/authority/universal-approval-policy.json")
+            or settings.universal_approval_db != Path("/var/lib/jason/openclaw/universal-approvals.sqlite3")
+            or settings.authority_db != Path("/var/lib/jason/authority/authority.sqlite3")
+            or settings.bindings_db != Path("/var/lib/jason/governed-ticket-shared/teams-identity-bindings.sqlite3")
+            or UniversalApprovalPolicyFile(settings.universal_approval_policy).digest() != data["policy_digest"]):
+        raise PermissionError("native objective requires the current canonical approval policy and stores")
+    return NativeApprovalBoundary(ObjectiveRootClient(SPOOL, results_directory=RESULTS),
+        lambda: datetime.now(timezone.utc),
+        tuple(tuple(x) for x in data["contracts"]),
+        data["requester_identity_id"], data["policy_digest"])

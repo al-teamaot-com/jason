@@ -73,7 +73,7 @@ def register_native_objective_actions(*, capabilities, providers, now, contracts
             business_purpose="Execute a reviewed native operation through the existing Owner approval lifecycle.",
             risk_level=CapabilityRisk.CRITICAL,
             approval=CapabilityApproval(required=True, approver_classes=("owner",)),
-            timeout_seconds=300, maximum_attempts=1,
+            timeout_seconds=300, maximum_attempts=1, idempotency_key_required=True,
             input_schema_reference="schema://jason/native-objective/exact-profile/1.0",
             output_schema_reference="schema://jason/native-objective/verified-receipt/1.0",
             failure_behavior="Deny changed or unauthorized native material; require independent readback before retry.",

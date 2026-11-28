@@ -1,0 +1,9 @@
+[Unit]
+Description=Jason current canonical native Teams objective queue
+
+[Path]
+DirectoryNotEmpty=/var/lib/jason/authority/owner-objective-inbox/requests
+Unit=jason-owner-objective-executor.service
+
+[Install]
+WantedBy=multi-user.target
