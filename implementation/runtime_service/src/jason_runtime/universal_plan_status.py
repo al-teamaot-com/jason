@@ -66,10 +66,7 @@ class UniversalPlanStatusMaintenance:
                         or self.handler.policy is None):
                     continue
                 try:
-                    policy=self.handler.policy.for_organization(proposal.organization_id)
-                    requesters=policy.get('service_requesters')
-                    entry=(requesters.get(proposal.requester_id)
-                           if isinstance(requesters,dict) else None)
+                    entry=self.handler.policy.service_requester(proposal.organization_id,proposal.requester_id)
                 except (ValueError,TypeError,PermissionError,KeyError):
                     continue
                 if (not isinstance(entry,dict)
