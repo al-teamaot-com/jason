@@ -247,3 +247,15 @@ native recovery unit result, exact sealed advisory report, unchanged
 protected components, rollback inventory and clean native health. If the
 receipt is delayed, resume the same transaction; never treat installation
 alone as scheduled verification.
+
+### Terminal recovery contention
+
+A normal maintenance operation may hold the shared native host transaction
+lease when the periodic recovery worker wakes. The observed November 28
+failure occurred while attempting to re-read an already verified terminal
+release. The controller may report an explicit deferred/no-mutation outcome
+only on exact lock-acquisition contention and independently read root-
+custodied terminal journal identity. This is not a recovery-success or
+health receipt. The existing periodic scheduler retries. Unresolved or
+changed journals, untrusted locks and failures inside actual recovery
+continue to fail closed; no breaker is closed by this path.

@@ -28,7 +28,7 @@ from implementation.kernel.signed_owner_release_v2 import (
     read_retired_release_policy, require_retired_release_mode,
     require_normal_deployment_enabled, OWNER_PRINCIPAL,
 )
-from tools.pmv4_host_release_guard import IndependentHostGuard
+from tools.pmv4_host_release_guard import IndependentHostGuard, HostGateDenied
 from tools.scoped_backport_native_host import (
     NativeScopedBackportHost, ROOT_STATE, CONTROL, DRIFT, FREEZE,
     TRUST_KEY, APPROVAL, exact_file, root_directory, root_json,
@@ -1039,22 +1039,44 @@ class CoordinatedHost(NativeScopedBackportHost):
     def recover(self, m: Mapping) -> dict:
         """Crash recovery only; never promotes or closes a breaker."""
         self._bound(m)
-        with self.release_lock(m):
-            self._require_current_staged_scope()
-            journal = self._journal(m)
-            if journal["manifest_sha256"] != digest(m) or journal["scope_sha256"] != m["scope_sha256"]:
-                deny("COORDINATED_RECOVERY_SCOPE")
-            if journal.get("outcome") in RESOLVED:
-                return {"status":"resolved_prior_attempt_no_action"}
-            self.open_breaker("SCOPED_BACKPORT_COORDINATED_INTERRUPTED_TRANSACTION")
-            if journal.get("mutation_attempted"):
-                if journal["approval_id"] not in self.consumed_approvals():
-                    deny("COORDINATED_RECOVERY_NO_CONSUMED_PROOF")
-                for t in reversed(m["targets"]):
-                    self.restore_exact_target(m,t)
-                self.verify_rollback(m)
-                self.clear_component_readback(m)
-            self.verify_protected_unchanged(journal["protected_before"])
-            self.verify_freeze_restored(m)
-            self.record_outcome(m,"rollback_verified" if journal.get("mutation_attempted") else "failed_before_mutation")
-            return {"status":"interrupted_rollback_verified_breaker_open"}
+        entered = False
+        try:
+            with self.release_lock(m):
+                entered = True
+                self._require_current_staged_scope()
+                journal = self._journal(m)
+                if journal["manifest_sha256"] != digest(m) or journal["scope_sha256"] != m["scope_sha256"]:
+                    deny("COORDINATED_RECOVERY_SCOPE")
+                if journal.get("outcome") in RESOLVED:
+                    return {"status":"resolved_prior_attempt_no_action"}
+                self.open_breaker("SCOPED_BACKPORT_COORDINATED_INTERRUPTED_TRANSACTION")
+                if journal.get("mutation_attempted"):
+                    if journal["approval_id"] not in self.consumed_approvals():
+                        deny("COORDINATED_RECOVERY_NO_CONSUMED_PROOF")
+                    for t in reversed(m["targets"]):
+                        self.restore_exact_target(m,t)
+                    self.verify_rollback(m)
+                    self.clear_component_readback(m)
+                self.verify_protected_unchanged(journal["protected_before"])
+                self.verify_freeze_restored(m)
+                self.record_outcome(m,"rollback_verified" if journal.get("mutation_attempted") else "failed_before_mutation")
+                return {"status":"interrupted_rollback_verified_breaker_open"}
+        except HostGateDenied as exc:
+            # Only actual lock-acquisition contention on an independently
+            # root-custodied TERMINAL transaction is an expected deferral.
+            # Never suppress a failure inside recovery, a changed/unresolved
+            # journal, an untrusted lock, or a failure to read exact evidence.
+            # No release mutation, rollback, breaker reset or success receipt
+            # occurs here. The existing scheduler retries on its next tick.
+            if entered or str(exc) != "PMV4_HOST_TRANSACTION_BUSY":
+                raise
+            journal = root_json(self._journal_path(m))
+            if (journal.get("release_id") != m["release_id"]
+                    or journal.get("manifest_sha256") != digest(m)
+                    or journal.get("scope_sha256") != m["scope_sha256"]
+                    or journal.get("status") != "outcome_recorded"
+                    or journal.get("outcome") not in RESOLVED):
+                raise
+            return {"status": "coordinated_recovery_deferred_host_transaction_busy",
+                    "release_id": m["release_id"], "mutation_attempted": False,
+                    "recovery_verified": False, "retry": "next_scheduled_run"}
