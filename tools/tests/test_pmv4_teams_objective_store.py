@@ -134,3 +134,51 @@ def test_foreign_or_hardlinked_enrollment_is_rejected(store_case):
     os.link(enrollment, store.root / "foreign-hardlink")
     with pytest.raises(TeamsObjectiveDenied, match="ROOT_FILE_IDENTITY"):
         claim(store_case, 0)
+
+
+def test_reviewed_native_profile_uses_existing_enrollment_delivery_claim_and_readback(case,tmp_path):
+    from test_pmv4_teams_objective_admission import registered_case
+    from tools.owner_objective_teams_delivery import review
+    from dataclasses import replace
+    original,envelope,sign,profile,ports=registered_case(case,component="native-maintenance",
+        names=("infrastructure.maintenance.apply","infrastructure.maintenance.verify"))
+    with tempfile.TemporaryDirectory(prefix="jason-native-profile-test-",dir="/tmp") as temp:
+        root=Path(temp);root.chmod(0o700)
+        store=RootObjectiveStore(root=root,production=False)
+        registry=dict(policy_digest=profile.policy_digest,
+            allowed_components=ports["allowed_components"],registered_profiles=(profile,))
+        staged=store.stage(approval_id=original["approval_id"],material=original["material"],
+            at=NOW-timedelta(seconds=10),allowed_requesters=frozenset({"jason-release-manager"}),
+            native_preflight=lambda _:True,**registry)
+        sent=[]
+        def deliver(enrollment):
+            card=review(enrollment,**registry)
+            facts=card["card"]["body"][-1]["facts"]
+            assert {f["title"]:f["value"] for f in facts}["Production impact"]==profile.impact
+            assert card["card"]["body"][1]["text"]==profile.title
+            assert card["card"]["actions"][0]["data"]["card_challenge"]==staged["card_instance_challenge"]
+            sent.append(card)
+            return original["provider_message_id"]
+        assert store.deliver(approval_id=staged["approval_id"],at=NOW,native_delivery=deliver,**registry)==original["provider_message_id"]
+        assert store.deliver(approval_id=staged["approval_id"],at=NOW,native_delivery=deliver,**registry)==original["provider_message_id"]
+        assert len(sent)==1
+        envelope["interaction"]["selections"]["card_challenge"]=staged["card_instance_challenge"]
+        sign()
+        first=store.claim(approval_id=staged["approval_id"],step_index=0,signed_envelope=envelope,
+            at=NOW,verify_ports=ports,native_preflight=lambda *a:True)
+        store.complete_from_native_readback(approval_id=staged["approval_id"],step_index=0,
+            native_readback=native_verified)
+        restarted=RootObjectiveStore(root=root,production=False)
+        with pytest.raises(TeamsObjectiveDenied,match="NATIVE_PROFILE_EXACT_MATCH"):
+            restarted.claim(approval_id=staged["approval_id"],step_index=1,
+                signed_envelope=envelope,at=NOW,verify_ports={**ports,
+                    "registered_profiles":(replace(profile,exclusions="Changed exclusions"),)},
+                native_preflight=lambda *a:True)
+        second=restarted.claim(approval_id=staged["approval_id"],step_index=1,
+            signed_envelope=envelope,at=NOW+timedelta(minutes=15),verify_ports=ports,
+            native_preflight=lambda *a:True)
+        restarted.complete_from_native_readback(approval_id=staged["approval_id"],step_index=1,
+            native_readback=native_verified)
+        assert first["claim_id"]!=second["claim_id"]
+        assert restarted.status(approval_id=staged["approval_id"])["state"]=="verified_complete"
+        assert len(list((root/staged["approval_id"]).glob("verified-decision.json")))==1
