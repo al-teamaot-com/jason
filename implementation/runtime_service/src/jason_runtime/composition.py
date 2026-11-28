@@ -1515,6 +1515,11 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
     if maintenance_profile == "ticket_worker" and native_approval_boundary is not None:
         raise PermissionError("native objectives cannot be hosted in protected Ticket Core")
 
+    if (native_approval_boundary is None and maintenance_profile != "ticket_worker"
+            and settings.universal_approval_mode == "enforced"):
+        from .native_approval_boundary import load_installed_native_boundary
+        native_approval_boundary = load_installed_native_boundary(settings)
+
     authority_store = SQLiteIdentityAuthorityStore(settings.authority_db)
     approval_repository = SQLiteApprovalRepository(authority_store)
     context_validator = ExecutionContextValidator(contexts=authority_store)
