@@ -52,3 +52,32 @@ completed effects through independent readback under the same original grant.
 Never reset a consumed claim, forge success or blindly repeat an unknown effect.
 Rollback preserves all newer decisions and evidence. Completion needs live
 operational acceptance, not just code, green CI, installation or a card send.
+
+## Reviewed native operation profiles (source-only extension)
+
+The existing independently verified Root enrollment, Teams original decision,
+one-use claims and native readbacks are shared across operation types. The
+optional ReviewedNativeProfile is an exact ordered contract produced by an
+independently reviewed typed native handler from its protected operation
+manifest. It contains the registered capability/version, component, exact
+candidate, rollback, scope and manifest digests, any additional typed
+identity/digest bindings, plan lifetime and the human-visible impact and
+exclusions. The complete profile digest is included in every canonical step.
+There is no arbitrary command, script, executable path, credential, dynamic
+handler selection or caller-supplied approval field.
+
+The same validator, enrollment, Root card delivery, signature verification,
+current Owner identity, revocation, claims and independent readback code can
+accept an explicitly supplied current Root registry. A changed description,
+argument, order, version, profile, policy or lifetime invalidates the old plan.
+An empty or ambiguous registry denies rather than falling back. The original
+documentation-only profile and card bytes remain supported when no new
+registry has been adopted. Native source, grants, preflight, disruption,
+health, release and rollback gates remain independent of this profile.
+
+The release and maintenance regression fixtures are not installed operation
+handlers and cannot promote or change production. A separate protected
+implementation must bind the reviewed profile to the actual native release
+and maintenance executors and independently authenticated grant policy, then
+obtain an exact activation approval. This source extension creates no new
+Root authority, grants, approval store, signer or production release.

@@ -107,7 +107,8 @@ class RootObjectiveStore:
 
     def stage(self, *, approval_id: str, material: dict, at: datetime,
               policy_digest: str, allowed_components: frozenset[str],
-              allowed_requesters: frozenset[str], native_preflight: Callable[[dict], bool]) -> dict:
+              allowed_requesters: frozenset[str], native_preflight: Callable[[dict], bool],
+              registered_profiles=None) -> dict:
         """Preflight and retain exact candidate facts BEFORE presenting a card."""
         need(type(approval_id) is str and _ID.fullmatch(approval_id) is not None,
              "ROOT_PLAN_ID")
@@ -117,7 +118,8 @@ class RootObjectiveStore:
             card_instance_challenge=secrets.token_hex(24), provider_message_id=None,
             staged_at=at.isoformat())
         scope, steps = validate_enrollment(candidate, policy_digest=policy_digest,
-            allowed_components=allowed_components, delivery_required=False)
+            allowed_components=allowed_components, delivery_required=False,
+            registered_profiles=registered_profiles)
         need(all(s["principal_id"] in allowed_requesters for s in steps),
              "REQUESTER_NOT_REGISTERED")
         need(timestamp(candidate["staged_at"]) < timestamp(scope["expires_at"]),
@@ -138,13 +140,15 @@ class RootObjectiveStore:
         return candidate
 
     def record_delivery(self, *, approval_id: str, provider_message_id: str,
-                        policy_digest: str, allowed_components: frozenset[str]) -> None:
+                        policy_digest: str, allowed_components: frozenset[str],
+                        registered_profiles=None) -> None:
         path = self._plan(approval_id)
         with self._locked(path):
             enrollment = self._read(path / "enrollment.json")
             enrollment["provider_message_id"] = provider_message_id
             validate_enrollment(enrollment, policy_digest=policy_digest,
-                                allowed_components=allowed_components)
+                                allowed_components=allowed_components,
+                                registered_profiles=registered_profiles)
             delivery = path / "delivery.json"
             facts = {"provider_message_id": provider_message_id,
                      "plan_fingerprint": enrollment["plan_fingerprint"]}
@@ -153,13 +157,15 @@ class RootObjectiveStore:
                 return
             _atomic_json(delivery, facts)
 
-    def deliver(self, *, approval_id, at, policy_digest, allowed_components, native_delivery):
+    def deliver(self, *, approval_id, at, policy_digest, allowed_components, native_delivery,
+                registered_profiles=None):
         """Root sends its own exact review. A caller cannot attest a delivery."""
         path = self._plan(approval_id)
         with self._locked(path):
             enrollment = self._read(path / "enrollment.json")
             validate_enrollment(enrollment, policy_digest=policy_digest,
-                allowed_components=allowed_components, delivery_required=False)
+                allowed_components=allowed_components, delivery_required=False,
+                registered_profiles=registered_profiles)
             need(at < timestamp(enrollment["material"]["scope"]["expires_at"]), "DELIVERY_PLAN_EXPIRED")
             delivery = path / "delivery.json"
             if delivery.exists():
@@ -171,7 +177,8 @@ class RootObjectiveStore:
             message = native_delivery(enrollment)
             bound = dict(enrollment, provider_message_id=message)
             validate_enrollment(bound, policy_digest=policy_digest,
-                                allowed_components=allowed_components)
+                                allowed_components=allowed_components,
+                                registered_profiles=registered_profiles)
             _atomic_json(delivery, {"provider_message_id": message,
                                    "plan_fingerprint": enrollment["plan_fingerprint"]})
             return message
