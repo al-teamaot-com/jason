@@ -10,6 +10,7 @@ import json
 import hashlib
 import hmac
 import re
+import sqlite3
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping
@@ -114,6 +115,76 @@ class UniversalTeamsApprovalInteractionFlow:
     plan_runner: Any | None = None
     issuer: Any | None = None
     policy: Any | None = None
+    native_boundary: Any | None = None
+
+    @staticmethod
+    def _native_handoff_pending(approval_id):
+        return {"status": "blocked", "approval_id": approval_id, "executed": False,
+                "plan_status": "decision_handoff_pending",
+                "reply": {"text": "Your signed decision is retained for independent verification. "
+                          "Do not submit a second approval for this plan."}}
+
+    def _recover_native_recorded_decision(self, approval_id, evidence_hash):
+        accepted = self.service.teams_flow.approval_service.repository.accepted_decision(approval_id)
+        if accepted is None:
+            return None
+        if (accepted.status != "approved" or accepted.channel != "microsoft_teams"
+                or accepted.authentication_evidence_hash != evidence_hash):
+            raise PermissionError("different or nonaffirmative canonical decision")
+        self.requests.finish_objective_handoff(approval_id, evidence_hash,
+                                               state="recorded", now=self.clock())
+        # The existing continuation worker independently verifies the
+        # accepted decision, policy and every execution claim.
+        return {"status": "completed", "approval_id": approval_id,
+                "approval_status": "approved", "executed": False,
+                "reply": {"text": "The original decision was recorded. Jason will verify continuation."}}
+
+    def recover_native_handoffs(self):
+        """One bounded recovery pass from the existing maintenance worker."""
+        if self.native_boundary is None:
+            return False
+        from .native_approval_boundary import requires_native_enrollment
+        for approval_id, evidence_hash in self.requests.pending_objective_handoffs(
+                prefix="planapproval-", limit=8):
+            steps = self.requests.steps(approval_id)
+            # Legacy isolated objective records are not adopted here.
+            if not any("native_profile_sha256" in step.arguments for step in steps):
+                continue
+            try:
+                if not requires_native_enrollment(steps, getattr(self.policy, "capabilities", None)):
+                    raise PermissionError("native registration changed")
+                proposal = self.proposals.require(approval_id)
+                self.requests.verify_proposal(proposal)
+                if self._recover_native_recorded_decision(approval_id, evidence_hash) is not None:
+                    return True
+                envelope = self.requests.transport_evidence(evidence_hash)
+                token = json.dumps(envelope, sort_keys=True, separators=(",", ":"))
+                _, parsed = self.evidence_verifier.parse(token)
+                principal = self.evidence_verifier.verify(token)
+                submit = parsed.approval_submit
+                if (principal.authentication_evidence_hash != evidence_hash
+                        or submit.approval_id != approval_id or submit.decision != "approve"):
+                    raise PermissionError("retained native evidence changed")
+                self.handle(approval_id=approval_id, decision=submit.decision,
+                    microsoft_tenant_id=parsed.microsoft_tenant_id,
+                    microsoft_object_id=parsed.microsoft_object_id,
+                    conversation_id=parsed.conversation_id,
+                    channel_response_id=submit.channel_response_id,
+                    decided_at=parsed.issued_at, selections=submit.selections,
+                    signed_envelope=envelope)
+            except PermissionError:
+                # Do not revive an expired/denied callback or overwrite a
+                # terminal outcome already written by handle().
+                pending = self.requests.pending_objective_handoffs(prefix=approval_id, limit=1)
+                if (approval_id, evidence_hash) in pending:
+                    self.requests.finish_objective_handoff(approval_id, evidence_hash,
+                        state="rejected", now=self.clock())
+            except (OSError, TimeoutError, sqlite3.OperationalError):
+                # A transient error retains the immutable pointer; never
+                # extend signature freshness or synthesize an approval.
+                pass
+            return True
+        return False
 
     def request_approval(self, *, request, identity):
         if self.issuer is None:
@@ -196,16 +267,55 @@ class UniversalTeamsApprovalInteractionFlow:
         # Check the same immutable policy and request again after the live
         # checks. An atomic config replacement cannot silently authorize a vote.
         self.requests.verify_proposal(proposal)
+        from .native_approval_boundary import requires_native_enrollment
+        native = requires_native_enrollment(self.requests.steps(approval_id),
+                    getattr(self.policy, "capabilities", None))
+        if native and self.native_boundary is None:
+            raise PermissionError("native approval enrollment is not installed")
+        if native and decision == "approve":
+            # Keep the same canonical DB and immutable original signed
+            # evidence. This scheduling pointer is NOT authority. Root must
+            # independently accept the original card and current exact scope.
+            self.requests.retain_objective_handoff(approval_id,
+                principal.authentication_evidence_hash, signed_envelope, now=now)
+            try:
+                self.native_boundary.admit(proposal=proposal, signed_envelope=signed_envelope)
+            except PermissionError:
+                self.requests.finish_objective_handoff(approval_id,
+                    principal.authentication_evidence_hash, state="rejected", now=self.clock())
+                raise
+            except (OSError, TimeoutError, sqlite3.OperationalError):
+                return self._native_handoff_pending(approval_id)
         # Store the actual non-bearer signed decision as well as its digest, so a
         # restarted worker re-verifies cryptography instead of trusting an audit label.
         self.requests.store_transport_evidence(principal.authentication_evidence_hash, signed_envelope)
-        result = self.service.handle_response(
-            token=token, payload={'approval_id': approval_id, 'decision': decision,
-                'organization_id': original.organization_id,
-                'channel_response_id': channel_response_id},
-            original_request=original, proposal=proposal, decided_at=now, now=now,
-        )
+        try:
+            result = self.service.handle_response(
+                token=token, payload={'approval_id': approval_id, 'decision': decision,
+                    'organization_id': original.organization_id,
+                    'channel_response_id': channel_response_id},
+                original_request=original, proposal=proposal, decided_at=now, now=now,
+            )
+        except (PermissionError, OSError, TimeoutError, sqlite3.OperationalError) as exc:
+            if not native or decision != "approve":
+                raise
+            recovered = self._recover_native_recorded_decision(
+                approval_id, principal.authentication_evidence_hash)
+            if recovered is not None:
+                return recovered
+            if isinstance(exc, PermissionError):
+                self.requests.finish_objective_handoff(approval_id,
+                    principal.authentication_evidence_hash, state="rejected", now=self.clock())
+                raise
+            return self._native_handoff_pending(approval_id)
         accepted = result.accepted_approval
+        if native and decision == "approve":
+            if accepted.status != "approved":
+                self.requests.finish_objective_handoff(approval_id,
+                    principal.authentication_evidence_hash, state="rejected", now=self.clock())
+                raise PermissionError("native canonical approval was not accepted")
+            self.requests.finish_objective_handoff(approval_id,
+                principal.authentication_evidence_hash, state="recorded", now=self.clock())
         if accepted.status != 'approved':
             text = ('Changes requested. The plan was not executed.'
                     if accepted.status == 'changes_requested' else 'Denied. The plan was not executed.')

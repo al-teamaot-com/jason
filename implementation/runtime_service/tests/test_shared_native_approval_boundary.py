@@ -1,0 +1,236 @@
+"""Shared canonical DB and signed callback; disposable native port only.
+
+No live Root directory, provider, signing credential or authority is changed.
+The installed native worker must separately enforce the complete profile,
+exact Root card, current grants and one-use native execution.
+"""
+from dataclasses import replace
+from datetime import timedelta
+from decimal import Decimal
+from hashlib import sha256
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from autonomous_remediation.autonomous_principal import AutonomousPrincipal
+from kernel.capabilities import CapabilityLifecycle, CapabilityRisk
+from kernel.execution_policy import DataHandlingPolicy, ExecutionBudget
+from kernel.identity_authority import AuthorityGrant, IdentityRecord, PermissionMode
+from orchestrator.contracts import OrchestrationMode, OrchestrationRequest
+from jason_runtime.native_approval_boundary import NativeApprovalBoundary, requires_native_enrollment
+from jason_runtime.universal_plan_issuance import UniversalPlanIssuer
+from jason_runtime.universal_teams_approval import UniversalApprovalPolicyFile
+from test_universal_plan_issuance import Delivery, RegisteredCapabilities, identity
+from test_universal_teams_approval_runtime import setup, NOW, signed, click
+
+NATIVE = "synthetic.native.maintain"
+PROFILE = "a"*64
+
+
+class Registry(RegisteredCapabilities):
+    active = True
+    native = True
+    def get_current(self, *, capability_name, allow_pilot):
+        cap = super().get_current(capability_name=capability_name, allow_pilot=allow_pilot)
+        if capability_name == NATIVE:
+            cap.version = "2.0.0"
+            cap.risk_level = CapabilityRisk.CRITICAL
+            cap.metadata = {"native_objective": "true"} if self.native else {}
+            if not self.active:
+                cap.lifecycle_status = CapabilityLifecycle.PILOT
+        return cap
+
+
+class DisposableRoot:
+    """Recording boundary; production Root verification is independently tested."""
+    def __init__(self):
+        self.staged = {}
+        self.delivered = {}
+        self.admitted = {}
+        self.admit_attempts = 0
+        self.failure = None
+
+    def stage(self, *, proposal, requests, pending):
+        assert pending.authorized_approver_ids == ("approver-a",)
+        assert tuple(r.capability_name for r in requests) == (NATIVE,)
+        assert requests[0].arguments["native_profile_sha256"] == PROFILE
+        self.staged[proposal.approval_id] = proposal.plan_fingerprint
+        return {"approval_id": proposal.approval_id, "plan_fingerprint": proposal.plan_fingerprint,
+                "card_instance_challenge": "b"*48}
+
+    def call(self, operation, *, approval_id, signed_envelope=None):
+        assert approval_id in self.staged
+        if operation == "deliver":
+            assert approval_id not in self.delivered
+            self.delivered[approval_id] = "real-fixture-message-"+approval_id
+            return {"approval_id":approval_id, "provider_message_id":self.delivered[approval_id]}
+        assert operation == "admit" and approval_id in self.delivered
+        self.admit_attempts += 1
+        if self.failure:
+            raise self.failure
+        assert signed_envelope["interaction"]["selections"] == {"card_challenge":"b"*48}
+        assert signed_envelope["interaction"]["approval_id"] == approval_id
+        previous = self.admitted.setdefault(approval_id, signed_envelope)
+        assert previous == signed_envelope
+        return {"approval_id":approval_id,"owner_decision_recorded":True,
+                "plan_fingerprint":self.staged[approval_id]}
+
+    def record_delivery(self, *, approval_id, receipt):
+        assert receipt.channel_reference_id == self.delivered[approval_id]
+        return {"approval_id":approval_id,"delivery_recorded":True}
+
+
+def native_env(tmp_path):
+    env = setup(tmp_path)
+    env.identities.put(IdentityRecord("worker","service","org"))
+    for subject in ("worker","approver-a"):
+        env.grants.put(AuthorityGrant("native-"+subject,subject,NATIVE,"org",None,
+            PermissionMode.EXECUTE,approval_required=subject=="worker"))
+    request = OrchestrationRequest("native-exec","native-corr","worker","org",
+        NATIVE,"2.0.0","deterministic",OrchestrationMode.EXECUTE,False,False,"critical",
+        DataHandlingPolicy("internal",False,retention_allowed=True),
+        ExecutionBudget(Decimal("0"),maximum_attempts=1),
+        arguments={"native_profile_sha256":PROFILE,"component_id":"controlled-native-fixture"},
+        requester_kind="service",permission_mode="execute")
+    doc=json.loads(env.policy.read_text());org=doc["organizations"]["org"]
+    org["role_members"]["owner"]=["approver-a"]
+    org["capability_roles"][NATIVE]=["owner"]
+    org.update(production_allowed=True,max_risk=3,
+        service_requesters={"worker":{"microsoft_tenant_id":"tenant","maximum_plan_steps":2}},
+        request_allowlist=[{"principal_id":"worker","capability":NATIVE,"permission_mode":"execute",
+            "client_id":None,"arguments_sha256":sha256(json.dumps(dict(request.arguments),
+                sort_keys=True,separators=(",",":"),allow_nan=False).encode()).hexdigest()},
+            {"principal_id":"requester-a","capability":"synthetic.resource.read",
+             "permission_mode":"observe","client_id":"client",
+             "arguments_sha256":sha256(b'{"resource_id":"controlled-test"}').hexdigest()}])
+    env.policy.write_text(json.dumps(doc))
+    registry=Registry()
+    policy=UniversalApprovalPolicyFile(env.policy,capabilities=registry)
+    root=DisposableRoot()
+    native=NativeApprovalBoundary(root,lambda:NOW)
+    ordinary=Delivery()
+    env.handler=replace(env.handler,policy=policy,native_boundary=native)
+    env.handler.plan_runner.policy=policy
+    issuer=UniversalPlanIssuer(env.handler,policy,env.handler.service.teams_flow.resume_bridge.authority,
+        registry,env.bindings,ordinary,clock=lambda:NOW,
+        approval_id_factory=lambda:"planapproval-native-fixture",native_boundary=native)
+    env.handler=replace(env.handler,issuer=issuer)
+    env.handler.plan_runner.native_handoff_recovery=env.handler.recover_native_handoffs
+    return env,root,ordinary,request,issuer,registry
+
+
+def issue(issuer, request):
+    return issuer.submit_service_plan(requests=(request,),principal=AutonomousPrincipal("worker","org"),
+        title="Reviewed native fixture",summary="No production effect in this test.",production=True)
+
+
+def test_one_canonical_service_routes_native_and_ordinary_cards_separately(tmp_path):
+    env,root,ordinary,request,issuer,registry=native_env(tmp_path)
+    result=issue(issuer,request);identifier=result["approval_id"]
+    assert result["delivery_reference"]==root.delivered[identifier]
+    assert not ordinary.requests and not env.provider.calls
+    proposal=env.handler.proposals.require(identifier)
+    assert click(env,signed(env,proposal))["plan_status"]=="queued"
+    assert identifier in root.admitted
+    assert env.handler.plan_runner.tick()
+    assert env.handler.requests.progress(identifier)["state"]=="completed"
+    assert len(env.provider.calls)==1
+    # Same issuer, same canonical database, different route; ordinary
+    # ticket/provider-style requests must not accidentally enter Root.
+    ordinary_request=replace(request,execution_id="ordinary-exec",correlation_id="ordinary-corr",
+        principal_id="requester-a",requester_kind="human",capability_name="synthetic.resource.read",
+        capability_version="1.0",risk="low",arguments={"resource_id":"controlled-test"},
+        client_id="client",permission_mode="observe")
+    ordinary_issuer=replace(issuer,approval_id_factory=lambda:"planapproval-ordinary-fixture")
+    out=ordinary_issuer.submit_plan(requests=(ordinary_request,),identity=identity(),
+        title="Ordinary request",summary="Reviewed ordinary action",production=False)
+    assert len(ordinary.requests)==1 and len(root.delivered)==1
+    assert env.handler.requests.contains(out["approval_id"])
+    assert len(env.provider.calls)==1
+
+
+def test_transient_native_admission_reuses_original_signed_decision(tmp_path):
+    env,root,ordinary,request,issuer,_=native_env(tmp_path)
+    identifier=issue(issuer,request)["approval_id"]
+    proposal=env.handler.proposals.require(identifier)
+    envelope=signed(env,proposal)
+    root.failure=TimeoutError("disposable native transport interrupted")
+    result=click(env,envelope)
+    assert result["plan_status"]=="decision_handoff_pending"
+    assert env.handler.service.teams_flow.approval_service.repository.accepted_decision(identifier) is None
+    assert not env.provider.calls
+    assert len(env.handler.requests.pending_objective_handoffs(prefix=identifier))==1
+    root.failure=None
+    assert env.handler.plan_runner.tick()
+    assert root.admit_attempts==2 and root.admitted[identifier]==envelope
+    assert len(root.delivered)==1 and len(env.provider.calls)==1
+    assert env.handler.requests.progress(identifier)["state"]=="completed"
+    assert not env.handler.requests.pending_objective_handoffs(prefix=identifier)
+
+
+def test_native_denial_does_not_admit_or_execute(tmp_path):
+    env,root,_,request,issuer,_=native_env(tmp_path)
+    identifier=issue(issuer,request)["approval_id"]
+    result=click(env,signed(env,env.handler.proposals.require(identifier),decision="deny"))
+    assert result["approval_status"]=="denied"
+    assert root.admit_attempts==0
+    env.handler.plan_runner.tick()
+    assert not env.provider.calls
+
+
+def test_native_gate_denial_never_falls_back_to_canonical_only(tmp_path):
+    env,root,_,request,issuer,_=native_env(tmp_path)
+    identifier=issue(issuer,request)["approval_id"]
+    root.failure=PermissionError("native exact scope changed")
+    with pytest.raises(PermissionError):
+        click(env,signed(env,env.handler.proposals.require(identifier)))
+    assert not env.provider.calls
+    assert env.handler.service.teams_flow.approval_service.repository.accepted_decision(identifier) is None
+    assert not env.handler.requests.pending_objective_handoffs(prefix=identifier)
+
+
+@pytest.mark.parametrize("fault",["no_boundary","missing_marker","removed_contract","pilot","mixed_profile","mixed_route"])
+def test_native_route_cannot_silently_fall_back(tmp_path,fault):
+    env,root,ordinary,request,issuer,registry=native_env(tmp_path)
+    if fault=="no_boundary":
+        with pytest.raises(PermissionError,match="not installed"):
+            issue(replace(issuer,native_boundary=None),request)
+    else:
+        steps=(request,)
+        if fault=="missing_marker":
+            steps=(replace(request,arguments={}),)
+        elif fault=="removed_contract":registry.native=False
+        elif fault=="pilot":registry.active=False
+        elif fault=="mixed_profile":
+            steps+=(replace(request,arguments={**request.arguments,"native_profile_sha256":"c"*64}),)
+        else:
+            steps+=(replace(request,capability_name="synthetic.resource.read",
+                            capability_version="1.0",arguments={}),)
+        with pytest.raises(PermissionError):
+            requires_native_enrollment(steps,registry)
+    assert not root.delivered and not ordinary.requests
+
+
+def test_changed_native_registration_blocks_original_callback(tmp_path):
+    env,root,_,request,issuer,registry=native_env(tmp_path)
+    identifier=issue(issuer,request)["approval_id"]
+    registry.native=False
+    with pytest.raises(PermissionError,match="registered profile"):
+        click(env,signed(env,env.handler.proposals.require(identifier)))
+    assert root.admit_attempts==0 and not env.provider.calls
+
+
+def test_expired_unaccepted_callback_is_not_reauthenticated(tmp_path):
+    env,root,_,request,issuer,_=native_env(tmp_path)
+    identifier=issue(issuer,request)["approval_id"]
+    root.failure=TimeoutError("interrupted")
+    click(env,signed(env,env.handler.proposals.require(identifier)))
+    root.failure=None
+    later=NOW+timedelta(minutes=5)
+    env.handler=replace(env.handler,clock=lambda:later,
+        evidence_verifier=replace(env.handler.evidence_verifier,clock=lambda:later))
+    assert env.handler.recover_native_handoffs()
+    assert root.admit_attempts==1 and not env.provider.calls
+    assert not env.handler.requests.pending_objective_handoffs(prefix=identifier)
+    assert env.handler.service.teams_flow.approval_service.repository.accepted_decision(identifier) is None

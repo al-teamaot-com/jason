@@ -35,6 +35,7 @@ class UniversalPlanContinuationMaintenance:
     clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc)
     interval_seconds: int = 5
     indeterminate_readback: Callable | None = None
+    native_handoff_recovery: Callable | None = None
     _next_due: datetime | None = field(default=None,init=False)
 
     def tick(self) -> bool:
@@ -42,6 +43,8 @@ class UniversalPlanContinuationMaintenance:
         if self._next_due is not None and now < self._next_due:
             return False
         self._next_due=now+timedelta(seconds=self.interval_seconds)
+        if self.native_handoff_recovery is not None:
+            self.native_handoff_recovery()
         for approval_id in self.requests.candidate_ids(limit=32):
             self.process(approval_id)
             return True  # One bounded plan per maintenance iteration.

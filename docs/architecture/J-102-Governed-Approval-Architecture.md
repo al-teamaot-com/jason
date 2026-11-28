@@ -210,3 +210,52 @@ The resulting operating lifecycle is:
 `Draft -> Tested/Accepted -> Production Autonomy Candidate -> Teams Owner Review -> Durable Promotion -> Autonomous Safe Branch`
 
 A material change creates a new review fingerprint and requires new owner approval before that changed scope can gain standing autonomy.
+
+## Shared native objective enrollment (source-reviewed extension)
+
+Native infrastructure and release approval must use the existing canonical
+universal plan service, configured policy and database. The Root consumer is
+an independent verifier of exact reviewed native material, not a second human
+approval service. A current registered capability contract tagged
+native_objective=true must bind its exact Root native profile digest in every
+step. This classification is derived from the live registry and retained
+plan, not an approval flag returned by a requester. Missing, inactive or
+changed native registration fails closed. Native and ordinary provider plans
+are not silently combined in this version; mixed authority scopes require a
+separately reviewed composite contract before such a plan can be admitted.
+
+The existing issuer selectively delegates only native enrollment and delivery
+to the installed Root verifier. Ordinary requests keep their current delivery
+route. The same canonical approval service checks the real signed callback,
+current approver grants and immutable plan. A native affirmative decision
+also requires the independent Root original-card admission before canonical
+acceptance. The existing universal_objective_decision_handoffs and retained
+transport evidence in the same universal plan DB support interrupted handoff
+recovery; the existing maintenance worker reuses the original callback while
+its transport remains valid. No new vote, signer, credentials, standing
+permission, approval database or worker is introduced. Denial or expired
+unaccepted evidence cannot authorize an action.
+
+The internal Runtime composition port is disabled absent a separately
+reviewed native installation. No live capability registrations or grants
+are created by this source change. Production adoption requires the current
+Root-owned profile and typed executor registrations, exact source/install
+review, current grants, independently authenticated activation and actual
+Teams-to-native execution/readback acceptance. Do not install the older
+isolated documentation-only campaign as a workaround or reinterpret an old
+OAuth proof as Teams evidence.
+
+Native activation acceptance is distinct from shared Runtime source acceptance:
+
+| Gate | Required evidence |
+| --- | --- |
+| Installed trust | Current Root-owned executor, reviewed code closure, exact policy, and pinned Teams gateway key. |
+| Operation binding | Registered native profile derived from the actual release or maintenance manifest, with current actor grants and independently checked rollback baseline. |
+| Shared composition | Existing Runtime issuer and plan database, typed native executor, and bounded transport recovery; no isolated approval service or duplicate human decision. |
+| Production acceptance | One authentic Teams card and decision, original evidence retained across interruption, exactly one native consumption, verified execution and independent readback. Changed scope, invalid signature, revoked authority, or denied operation must cause no mutation. |
+
+The previous documentation-publisher installer is not evidence of these gates:
+its isolated Runtime, documentation-only grants and historical release-policy
+baseline cannot be treated as a current native infrastructure installation.
+The shared Runtime integration is independently deployable only with the
+native route inactive until the native activation gate is satisfied.
