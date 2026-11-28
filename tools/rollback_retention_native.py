@@ -754,6 +754,96 @@ def completed_active_offer(host_module, release_id):
             "journal_sha256": digest(journal), "outcome": journal["outcome"]}
 
 
+def post_release_review(host, manifest, policy, planner, host_module, *,
+                        command, readback, publish, review_root):
+    """Read-only retention selection after one exact verified release.
+
+    The normal recovery scheduler owns timing. No approval, archive, Docker
+    mutation, capacity increase, release retry or standing removal authority.
+    Reuse the exact native reference and verified-retention checks. Only the
+    immutable review receipt is written; native preflight must select again
+    against the next actual release and independently authorize removal.
+    """
+    policy=planner["validate_policy"](policy)
+    need(policy["schema_version"]=="2.0" and policy["automatic_assessment_required"],
+         "POST_RELEASE_RETENTION_POLICY")
+    release_id=manifest["release_id"]
+    need(re.fullmatch(r"release-[0-9a-f]{16}",release_id),"POST_RELEASE_RETENTION_ID")
+    policy_sha=planner["digest"](policy)
+    name=release_id+"-"+policy_sha[:16]+".json"
+    path=review_root/name
+    identity={"schema_version":"1.0","release_id":release_id,
+        "manifest_sha256":digest(manifest),"scope_sha256":manifest["scope_sha256"],
+        "retention_policy_sha256":policy_sha,
+        "read_only":True,"production_release_approved":False,
+        "retirement_authorized":False}
+    # A completed receipt is advisory, never live authority. Avoid repeated
+    # costly archive/reference scans every recovery timer tick.
+    if os.path.lexists(path):
+        host_module.trusted_directory(review_root)
+        host_module.root_directory(review_root)
+        prior=host_module.root_json(path)
+        need(all(prior.get(k)==v for k,v in identity.items())
+             and prior.get("status") in ("retention_review_required","retention_review_no_eligible_targets"),
+             "POST_RELEASE_RETENTION_RECEIPT")
+        return {**prior,"reused":True}
+    with host.release_lock(manifest):
+        host._require_current_staged_scope()
+        journal=host._journal(manifest)
+        need(journal.get("status")=="outcome_recorded"
+             and journal.get("outcome")=="production_components_verified"
+             and journal.get("manifest_sha256")==identity["manifest_sha256"]
+             and journal.get("scope_sha256")==identity["scope_sha256"],
+             "POST_RELEASE_RETENTION_TERMINAL_SCOPE")
+        need(host.guard.host_mutation_quiescent() and audit_accepted(),
+             "POST_RELEASE_RETENTION_HEALTH")
+        actual=readback.verify_live()
+        need(actual is not None and actual==journal.get("proposed_readback")
+             and actual.get("release_id")==release_id,
+             "POST_RELEASE_RETENTION_LIVE_COMPONENTS")
+        # Every other unresolved release continues to protect its original IDs.
+        for folder in (host_module.PRIVATE/"transactions",
+                       host_module.ROOT_STATE/"transactions"):
+            for item in folder.glob("release-*.json"):
+                prior=host_module.root_json(item)
+                need(prior.get("outcome") in ("production_components_verified",
+                    "production_pair_verified","rollback_verified","failed_before_mutation"),
+                    "POST_RELEASE_RETENTION_UNRESOLVED_RELEASE")
+        desired=host_module.root_json(DESIRED)
+        names,rows=all_stopped(command,desired["rollback_container_prefixes"])
+        targets=[d for row in rows.values()
+            if (d:=planner["descriptor"](row,now=now(),policy=policy))]
+        excluded=scan_references(planner,targets,historical_audit_accepted=True)
+        points=verified_rollback_points(host_module,policy)
+        assessment=planner["assess"](list(rows.values()),inventory=names,
+            maximum=desired["max_stopped_rollback_containers"],free_slots=1,
+            now=now(),policy=policy,excluded_ids=excluded,verified_points=points)
+        eligible=assessment["eligible_retirements"]
+        selected=eligible[:policy["maximum_retirements_per_approved_transaction"]]
+        report={**identity,"status":("retention_review_required" if eligible else
+                         "retention_review_no_eligible_targets"),
+            "observed_at":now().isoformat(),"retained":len(names),
+            "limit":desired["max_stopped_rollback_containers"],
+            "available_slots":assessment["available_slots"],
+            "eligible_historical_retirements":len(eligible),
+            "verified_retained_per_service":assessment["verified_retained_per_service"],
+            "proposed_batch":[r["target"]["name"] for r in selected],
+            "proposed_batch_sha256":planner["digest"](selected),
+            "inventory_sha256":inventory_digest(planner,names,rows),
+            "native_preflight_required":True,"owner_exact_approval_required":True}
+        # The snapshot is a recommendation, not an authorization or recovery
+        # reference. Recheck the current health and actual live component
+        # identities immediately before publishing it.
+        need(host.guard.host_mutation_quiescent() and readback.verify_live()==actual,
+             "POST_RELEASE_RETENTION_STATE_CHANGED")
+        if not review_root.exists():
+            review_root.mkdir(mode=0o700)
+        host_module.trusted_directory(review_root)
+        host_module.root_directory(review_root)
+        publish(path,report)
+        return {**report,"reused":False}
+
+
 def state(host, manifest, p, n, pending):
     host.freshly_validate_live_scope(manifest)
     host.deny_unresolved_attempt(manifest)

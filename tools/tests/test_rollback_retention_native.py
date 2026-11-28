@@ -698,3 +698,62 @@ def test_failed_retention_reconciliation_does_not_abandon_mutated_or_unresolved_
     with pytest.raises(PermissionError):
         n.reconcile_failed_retention(native,command,vars(p),prior,manifest)
     assert not (prior/"result.json").exists()
+
+
+def test_post_release_review_uses_same_verified_floor_and_references(monkeypatch,tmp_path):
+    from contextlib import contextmanager
+    monkeypatch.setattr(n,"now",lambda:NOW)
+    monkeypatch.setattr(n,"audit_accepted",lambda:True)
+    rows=[row(i,f"{day:02}") for i,day in enumerate((10,11,24,25),1)]
+    names=sorted(r["Name"][1:] for r in rows)
+    index={r["Name"][1:]:r for r in rows}
+    manifest={"release_id":"release-"+"a"*16,"scope_sha256":"b"*64}
+    actual={"release_id":manifest["release_id"]}
+    journal={"status":"outcome_recorded","outcome":"production_components_verified",
+             "manifest_sha256":n.digest(manifest),"scope_sha256":manifest["scope_sha256"],
+             "proposed_readback":actual}
+    root=tmp_path/"private";root.mkdir()
+    (root/"transactions").mkdir()
+    reviews=root/"retention-reviews"
+    points={r["Id"]:{"role":"jason-runtime","image":r["Image"],
+         "revision":r["Config"]["Labels"]["com.teamaot.jason.source_revision"],
+         "receipt_sha256":"a"*64} for r in rows[2:]}
+    events=[]
+    @contextmanager
+    def lock(m):
+        assert m==manifest
+        events.append("lock")
+        yield
+    host=SimpleNamespace(release_lock=lock,_require_current_staged_scope=lambda:None,
+         _journal=lambda m:journal,guard=SimpleNamespace(host_mutation_quiescent=lambda:True))
+    module=SimpleNamespace(PRIVATE=root,ROOT_STATE=root,
+         root_json=lambda path:json.loads(path.read_bytes()) if path!=n.DESIRED else
+         {"rollback_container_prefixes":["jason-runtime-rollback-"],"max_stopped_rollback_containers":4},
+         trusted_directory=lambda path:None,root_directory=lambda path:None)
+    monkeypatch.setattr(n,"all_stopped",lambda *a:(names,index))
+    monkeypatch.setattr(n,"scan_references",lambda *a,**k:{rows[0]["Id"]})
+    monkeypatch.setattr(n,"verified_rollback_points",lambda *a:points)
+    readback=SimpleNamespace(verify_live=lambda:actual)
+    def publish(path,report):
+        events.append("publish")
+        path.write_text(json.dumps(report))
+    kw=dict(command=lambda args:pytest.fail("unexpected command"),
+        readback=readback,publish=publish,review_root=reviews)
+    result=n.post_release_review(host,manifest,V2,vars(p),module,**kw)
+    assert result["status"]=="retention_review_required"
+    assert result["proposed_batch"]==[rows[1]["Name"][1:]]
+    assert result["retained"]==4 and result["retirement_authorized"] is False
+    assert result["verified_retained_per_service"]=={"jason-runtime":2}
+    assert result["owner_exact_approval_required"] is True
+    assert n.post_release_review(host,manifest,V2,vars(p),module,**kw)["reused"] is True
+    assert events==["lock","publish"]
+    for path in reviews.iterdir():path.unlink()
+    journal["outcome"]="recovery_required"
+    with pytest.raises(PermissionError,match="TERMINAL_SCOPE"):
+        n.post_release_review(host,manifest,V2,vars(p),module,**kw)
+    assert not list(reviews.iterdir())
+    journal["outcome"]="production_components_verified"
+    host.guard.host_mutation_quiescent=lambda:False
+    with pytest.raises(PermissionError,match="HEALTH"):
+        n.post_release_review(host,manifest,V2,vars(p),module,**kw)
+    assert not list(reviews.iterdir())

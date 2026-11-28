@@ -550,3 +550,16 @@ def test_owner_uat_configuration_is_losslessly_bound_to_exact_container_delta(mo
         native.owner_uat_environment(Path("/unused"), m, now=now)
     with pytest.raises(ScopedBackportDenied, match="OWNER_UAT_TARGET_SCOPE"):
         native.owner_uat_environment(Path("/unused"), dict(m, targets=m["targets"][:1]), now=now)
+
+
+def test_retention_schedule_requires_exact_optional_installed_closure():
+    old={"schema_version":"3.0","file_sha256":{k:"a"*64 for k in native.FILES}}
+    assert not native.retention_review_installed(old)
+    new={**old,"file_sha256":{**old["file_sha256"],**{k:"a"*64 for k in native.RETENTION_REVIEW_FILES}}}
+    assert native.retention_review_installed(new)
+    for name in native.RETENTION_REVIEW_FILES:
+        changed=deepcopy(new);changed["file_sha256"].pop(name)
+        with pytest.raises(ScopedBackportDenied,match="INSTALL_CLOSURE"):
+            native.retention_review_installed(changed)
+    with pytest.raises(ScopedBackportDenied,match="INSTALL_CLOSURE"):
+        native.retention_review_installed({**new,"schema_version":"2.0"})
