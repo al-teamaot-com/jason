@@ -1,0 +1,52 @@
+{
+  "schema_version": "1.0",
+  "required_runtime_revision": "e8b7238b183c818b7725e2379785dd22b266d03a",
+  "required_policy_sha256": "df0bf7b642fd21907e0c70d48731a89721bc01dba936afa186ecb83688cd7746",
+  "expires_at": "2026-11-30T23:00:00Z",
+  "campaign": {
+    "schema_version": "2.0",
+    "requester_id": "jason-autonomy-worker",
+    "organization_id": "aot",
+    "cases": {
+      "approve": {
+        "approval_id": "planapproval-aot-registry-20261128-acceptance",
+        "title": "Verify persistent approval policy \u2014 controlled test ticket",
+        "summary": "One approval for two exact updates on closed XYZ Test Company test ticket T20191013.0001 (8870). Append a registry-policy test marker, verify, restore original resolution, verify. No status, assignment, queue, notification or device changes. Deny means no execution.",
+        "steps": [
+          {
+            "execution_id": "exec-aot-registry-20261128-mark",
+            "capability": "service.ticket.update",
+            "arguments": {
+              "payload": {
+                "id": 8870,
+                "resolution": "Jason governed resolution-field acceptance test 2026-09-30. Controlled XYZ Test Company ticket; no client impact. [Jason registry approval acceptance 20261128]"
+              },
+              "expected_before": {
+                "id": 8870,
+                "companyID": 1158,
+                "status": 5,
+                "resolution": "Jason governed resolution-field acceptance test 2026-09-30. Controlled XYZ Test Company ticket; no client impact."
+              }
+            }
+          },
+          {
+            "execution_id": "exec-aot-registry-20261128-restore",
+            "capability": "service.ticket.update",
+            "arguments": {
+              "payload": {
+                "id": 8870,
+                "resolution": "Jason governed resolution-field acceptance test 2026-09-30. Controlled XYZ Test Company ticket; no client impact."
+              },
+              "expected_before": {
+                "id": 8870,
+                "companyID": 1158,
+                "status": 5,
+                "resolution": "Jason governed resolution-field acceptance test 2026-09-30. Controlled XYZ Test Company ticket; no client impact. [Jason registry approval acceptance 20261128]"
+              }
+            }
+          }
+        ]
+      }
+    }
+  }
+}
