@@ -573,3 +573,36 @@ policies remain readable for legacy explicitly selected deployments; they do
 not grant authority to V2 requests. Complete the existing pending plans or
 reconcile them before changing an active policy. This source change does not
 prove live production activation or provider-specific acceptance.
+
+### Registry-policy live acceptance (source-reviewed operator test)
+
+Use the existing source-reviewed acceptance caller in
+tools/registry_approval_acceptance.py and its exact bounded configuration
+config/universal-approval-registry-acceptance-v1.json only against the
+already deployed reviewed Runtime revision e8b7238b183c818b7725e2379785dd22b266d03a.
+The caller is not installed or scheduled in production. It validates the
+exact campaign digest, runtime identity, persistent V2 policy bytes,
+expiry, private policy custody and enabled worker before invoking the
+existing canonical test-plan issuance port. The legacy pilot CLI's
+legacy-policy restrictions remain unchanged. Run only the protected-main
+reviewed operator test; do not supply arbitrary campaign bytes, change
+the live policy, register a new grant, issue a decision on behalf of the
+Owner, or call a provider directly.
+
+The acceptance campaign targets the previously verified closed XYZ Test
+Company ticket 8870 (T20191013.0001). Verify the original ticket through
+the existing governed read before requesting a single card. The two
+steps update only the resolution field, append a different test marker,
+then restore the exact original value. Both steps bind expected-before
+company/status/resolution. No queue, status, assignment, notification
+or device mutation. The real signed Owner decision and normal live
+continuation worker own execution. The deterministic approval ID
+prevents blind resend. A provider receipt or queued decision is not
+completion: independently verify both step receipts, one genuine
+decision, completion notification and original ticket state.
+
+This validation does not expand the operational policy, prove purchasing
+or other provider approvals, or authorize automatic deletion. Any new
+campaign or changed deployed revision/policy requires reviewed exact
+acceptance material; changed action scope requires a fresh human
+decision in the existing governed workflow.
