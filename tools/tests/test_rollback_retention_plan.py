@@ -178,3 +178,73 @@ def test_reviewed_registry_approval_runtime_slot_reservation():
     assert p.reserve_capacity({"max_stopped_rollback_containers":30},inventory_count=30,free_slots=1,policy=RESERVATION)=={"max_stopped_rollback_containers":31}
     with pytest.raises(PermissionError):
         p.reserve_capacity({"max_stopped_rollback_containers":30},inventory_count=30,free_slots=2,policy=RESERVATION)
+
+
+V2=json.loads((Path(__file__).resolve().parents[2]/"config/operations/rollback-retention-v2.json").read_text())
+
+
+def verified(row):
+    return {"role":row["Name"][1:].split("-rollback-",1)[0],
+            "image":row["Image"],"revision":row["Config"]["Labels"]["com.teamaot.jason.source_revision"],
+            "receipt_sha256":"e"*64}
+
+
+def verified_plan(rows, proof, **kwargs):
+    return p.choose(rows,inventory=sorted(r["Name"][1:] for r in rows),
+        maximum=kwargs.pop("maximum",len(rows)),free_slots=kwargs.pop("free_slots",1),
+        now=NOW,policy=V2,verified_points=proof,**kwargs)
+
+
+def test_verified_per_service_retention_can_select_unique_old_images():
+    old=[row("runtime","20261110",1,image="a"),row("runtime","20261111",2,image="b")]
+    latest=[row("runtime","20261126",3,image="c"),row("runtime","20261125",4,image="d")]
+    proof={r["Id"]:verified(r) for r in latest}
+    result=verified_plan(old+latest,proof)
+    assert [r["target"]["id"] for r in result["retirements"]]==[r["Id"] for r in old]
+    assert all(set(r["retained_verified_receipts"])==set(proof) for r in result["retirements"])
+    assert all(r["cold_restore_required"] for r in result["retirements"])
+    assert set(result["after_names"])=={r["Name"][1:] for r in latest}
+
+
+def test_verified_service_floor_preserves_active_references_and_recent_points():
+    old=[row("mcp-pilot","20261110",1,image="a"),row("mcp-pilot","20261111",2,image="b")]
+    recent=[row("mcp-pilot","20261126",3,image="c"),row("mcp-pilot","20261125",4,image="d")]
+    proof={r["Id"]:verified(r) for r in recent}
+    other=row("runtime","20261110",5)
+    result=verified_plan(old+recent+[other],proof,excluded_ids={old[0]["Id"]})
+    assert [r["target"]["id"] for r in result["retirements"]]==[old[1]["Id"]]
+    assert other["Name"][1:] in result["after_names"]
+
+
+def test_two_independently_verified_points_required_even_if_two_recent_exist():
+    rows=[row("runtime","20261110",1),row("runtime","20261125",2),row("runtime","20261126",3)]
+    wrong={**verified(rows[1]),"image":"sha256:"+"f"*64}
+    with pytest.raises(PermissionError,match="INSUFFICIENT_VERIFIED"):
+        verified_plan(rows,{rows[1]["Id"]:wrong,rows[2]["Id"]:verified(rows[2])})
+    with pytest.raises(PermissionError,match="EVIDENCE_REQUIRED"):
+        verified_plan(rows,None)
+
+
+def test_scoped_recent_points_are_protected_but_special_names_not_retired():
+    rows=[row("runtime","20261110",1),row("runtime","20261125",2),row("runtime","20261126",3)]
+    for r in rows[1:]:
+        r["Created"]=r["State"]["FinishedAt"]
+        r["Name"]="/jason-runtime-rollback-scoped-"+r["Id"][-12:]
+    result=verified_plan(rows,{r["Id"]:verified(r) for r in rows[1:]})
+    assert len(result["retirements"])==1
+    assert result["retirements"][0]["target"]["id"]==rows[0]["Id"]
+
+
+def test_bounded_cleanup_even_with_available_capacity_and_no_delete_of_protected():
+    rows=[row("runtime",f"202611{i:02}",i) for i in range(10,16)]
+    proof={r["Id"]:verified(r) for r in rows[-2:]}
+    result=verified_plan(rows,proof,maximum=30)
+    assert len(result["retirements"])==V2["maximum_retirements_per_approved_transaction"]
+    assert {r["Id"] for r in rows[-2:]}.isdisjoint({r["target"]["id"] for r in result["retirements"]})
+
+
+@pytest.mark.parametrize("key,value",[("minimum_verified_retained_per_service",1),
+    ("cold_restore_required",False),("automatic_assessment_required",False)])
+def test_v2_requires_verified_floor_and_restoration(key,value):
+    with pytest.raises(PermissionError):
+        p.validate_policy({**V2,key:value})
