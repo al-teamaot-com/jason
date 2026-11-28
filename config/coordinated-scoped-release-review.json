@@ -1,8 +1,8 @@
 {
   "schema_version": "3.0",
-  "profile": "teams-approval-execution",
-  "scope_sha256": "70513f74fe1bfab79729fe38b939a3ede65996c570111acce0ecc97f010d09c9",
-  "candidate_sha": "f58584c31d573f1245b7569affe77a8992a6b835",
-  "manifest_sha256": "d6032b68bab04638a0049c606144e9dd641ab663e129e83ed6127db05af3f5ca",
+  "profile": "registry-approval-intelligence",
+  "scope_sha256": "f7002ebcf9985a3c5f70f7a0fc96d57115afc94a942abe0a41e60179d684ef0e",
+  "candidate_sha": "e8b7238b183c818b7725e2379785dd22b266d03a",
+  "manifest_sha256": "07fbfdc7bcd3eae2554dc617510a43b4731ee0c2cfb35617ee803c4ce22f081d",
   "production_authority": false
 }
