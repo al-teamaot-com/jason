@@ -5919,6 +5919,12 @@ def _deploy_production_locked(
         # queued. Never call GitHub or the notification system while holding
         # the production transaction/freeze exception. The existing five-minute
         # timer performs these tasks after deployment, with bounded retries.
+        # Advisory observation only; a review failure cannot reverse a
+        # separately verified production release.
+        try:
+            reconcile_stopped_rollback_retention()
+        except Exception as exc:
+            print("ROLLBACK_RETENTION_NATIVE_REVIEW_FAILED="+type(exc).__name__,flush=True)
         return record
     finally:
         remove_worktree(repo, deploy_worktree)
@@ -7665,22 +7671,28 @@ def production_gate_result(repo: Path, record: dict[str, Any]) -> dict[str, Any]
 
 
 def reconcile_stopped_rollback_retention(*, keep: int = 16) -> int:
-    """Reserve room for rollback containers created during a promotion.
+    """Observe rollback inventory; the native archive/approval gate owns removal.
 
-    Only historical exited rollback containers qualify. Image-based rollback
-    authority, live containers, and durable release records are never touched.
+    Retain the compatibility argument for existing callers. An aggregate age
+    cutoff is not a verified per-service floor or authority to delete.
     """
     output = run(['docker', 'ps', '-a', '--filter', 'status=exited',
                   '--format', '{{.CreatedAt}}|{{.Names}}'])
-    eligible = []
+    names = []
     for line in output.splitlines():
         created, sep, name = line.partition('|')
-        if sep and re.fullmatch(r'jason-(?:runtime|mcp-pilot|mcp|teams-gateway)-rollback-[0-9T]+Z', name):
-            eligible.append((created, name))
-    eligible.sort(reverse=True)
-    for _, name in eligible[keep:]:
-        run(['docker', 'rm', name])
-    return len(eligible[:keep])
+        if not sep or not created or not name:
+            raise ReleaseManagerError('rollback inventory malformed')
+        if re.fullmatch(r'jason-[a-z0-9][a-z0-9-]{0,63}-rollback-[A-Za-z0-9][A-Za-z0-9_.-]{0,127}',name):
+            names.append(name)
+    if len(names) != len(set(names)):
+        raise ReleaseManagerError('rollback inventory duplicate')
+    print("ROLLBACK_RETENTION_NATIVE_REVIEW="+json.dumps({
+        "stopped_rollback_containers":len(names),
+        "archive_and_exact_approval_required":True,
+        "production_containers_removed":0,
+    },sort_keys=True),flush=True)
+    return len(names)
 
 
 def authoritative_auto_promotion_head(repo: Path) -> str:

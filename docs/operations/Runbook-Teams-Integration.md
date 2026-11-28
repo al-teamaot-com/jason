@@ -480,6 +480,33 @@ create another note. A queued callback is not execution success. Record the
 actual request/execution/receipt IDs and provider readback before declaring the
 pilot functional. Broader universal rollout remains separate.
 
+### Licensed Owner execution acceptance (November 28, 2026)
+
+The prior live nonexecuting Deny/Approve campaign verified real card visibility,
+signed callbacks, the licensed Owner and exactly one receipt per decision.
+The next source-reviewed campaign uses the same service-plan issuer, existing
+active service and Owner grants, and exactly two ordered resolution-field
+updates on the closed XYZ Test Company ticket 8870. One real approval covers
+append-marker, readback, restore-original, readback. A deny performs neither
+step; no second test-only vote is required. The policy binds both complete
+argument hashes, including expected ticket identity/company/status/current
+resolution, and expires on November 30 at 23:00 UTC. The connector checks the
+expected before-state in its governed prepared execution path, then performs
+its existing post-write readback; this is not provider-atomic compare-and-set.
+A concurrent change or failed/unknown result stops the plan for review rather
+than overwriting or blindly retrying it. No status, queue, assignment, customer
+notification, grant, device action or risk classification is changed.
+
+Only a reviewed runtime deployment activates this pilot. Issue the one exact
+card using `python -m jason_runtime.universal_approval_pilot approve` in the
+existing runtime. The user decides in Teams, and the existing maintenance
+worker continues the immutable plan. Verify both step receipts, provider
+readback of the original resolution, and actual final status delivery. No
+provider write or fabricated decision is allowed during preflight. This is a
+bounded acceptance pilot, not activation of all unrestricted business actions
+or the real production release-card scanner. Expiry and rollback restore the
+existing activation boundaries.
+
 ### Known deployment timing dependency
 
 The usage-attribution Prometheus job scrapes every two minutes. Host exporter
@@ -493,3 +520,89 @@ The source-pinned pilot default is runtime-only. The MCP application embeds the
 same composition but has its own registered MCP resource URL; its unset approval
 mode remains OFF. It does not instantiate the pilot just because it shares a
 source revision. Explicit operator-selected modes retain their existing semantics.
+
+### Registry-driven approval policy (schema 2.0)
+
+The universal approval service is no longer inherently tied to a list of
+pre-hashed test actions. It selects a unique configured route from the current
+registered capability's approval classes, risk, data classification, permission
+mode and authoritative metadata. The configured approver-role candidates are
+intersected with current exact JKD-001 authority and active Teams bindings for
+every step. Unknown, inactive, unclassified, ambiguous, or unauthorized requests
+are blocked rather than guessed. A registered mutation additionally needs its
+existing verification and idempotency contracts. Financial, provider,
+disruption, identity, and protected production-release controls remain
+independent and must never be replaced with generic approval routing.
+
+Persistent configuration:
+- Canonical operator policy: /var/lib/jason/authority/universal-approval-policy.json
+- Existing identity/grant database: /var/lib/jason/authority/authority.sqlite3
+- Existing approval, plan, receipt, and status database:
+  /var/lib/jason/openclaw/universal-approvals.sqlite3
+- Initial reviewed source seed: config/universal-approval-policy-v2.json
+- Shared presentation and calendar settings: the existing
+  TeamsWorkflowConfigurationFile, independently reviewed and activated.
+
+The initial runtime migration is part of the exact reviewed release scope.
+It creates the private policy atomically only when absent, preserves existing
+operator configuration and old approvals, and records the source revision and
+SHA-256 in the existing approval database. A missing file after initialization
+does not restore a previous test pilot or stale policy. The runtime-only default
+never activates in MCP or explicit OFF environments. The initial policy matches
+the reviewed service-management resource classifications and grants no new
+authority. It is not a purchasing, disruption, or release-control authorization.
+
+Subsequent policy edits must follow the existing Owner/governed configuration
+review. Use atomic replacement of the same private JSON file (mode 0600). The
+running issuer, callback and continuation reread the same configuration; no
+image rebuild is required for a new eligible route, approver roster, or workload
+scope inside the approved governance envelope. Re-enabling an explicitly
+stopped approval service requires its normal governed runtime activation. A
+fresh installation lacking the existing approval database does not bootstrap
+this migration; it must use normal explicit policy activation. Config cannot create a capability,
+provider authority or JKD grant. New or expanded financial, security, production,
+or disruptive authority remains separately governed.
+
+Every request still becomes an exact immutable reviewed plan. A human approval
+is not a standing permission: the original arguments, capability version,
+registered contract hash, policy digest, organization, client, requester,
+expiry, approver and decision are pinned. The same worker independently
+revalidates them before each action; altered policy, capability contract, or
+authority blocks execution. Retain immutable historical evidence. V1 exact-hash
+policies remain readable for legacy explicitly selected deployments; they do
+not grant authority to V2 requests. Complete the existing pending plans or
+reconcile them before changing an active policy. This source change does not
+prove live production activation or provider-specific acceptance.
+
+### Registry-policy live acceptance (source-reviewed operator test)
+
+Use the existing source-reviewed acceptance caller in
+tools/registry_approval_acceptance.py and its exact bounded configuration
+config/universal-approval-registry-acceptance-v1.json only against the
+already deployed reviewed Runtime revision e8b7238b183c818b7725e2379785dd22b266d03a.
+The caller is not installed or scheduled in production. It validates the
+exact campaign digest, runtime identity, persistent V2 policy bytes,
+expiry, private policy custody and enabled worker before invoking the
+existing canonical test-plan issuance port. The legacy pilot CLI's
+legacy-policy restrictions remain unchanged. Run only the protected-main
+reviewed operator test; do not supply arbitrary campaign bytes, change
+the live policy, register a new grant, issue a decision on behalf of the
+Owner, or call a provider directly.
+
+The acceptance campaign targets the previously verified closed XYZ Test
+Company ticket 8870 (T20191013.0001). Verify the original ticket through
+the existing governed read before requesting a single card. The two
+steps update only the resolution field, append a different test marker,
+then restore the exact original value. Both steps bind expected-before
+company/status/resolution. No queue, status, assignment, notification
+or device mutation. The real signed Owner decision and normal live
+continuation worker own execution. The deterministic approval ID
+prevents blind resend. A provider receipt or queued decision is not
+completion: independently verify both step receipts, one genuine
+decision, completion notification and original ticket state.
+
+This validation does not expand the operational policy, prove purchasing
+or other provider approvals, or authorize automatic deletion. Any new
+campaign or changed deployed revision/policy requires reviewed exact
+acceptance material; changed action scope requires a fresh human
+decision in the existing governed workflow.

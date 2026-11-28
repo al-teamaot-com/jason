@@ -7,15 +7,17 @@ locks, source attestation, readback and root-private receipt custody. This
 operation is maintenance, not approval or promotion of the application release.
 """
 from datetime import datetime, timezone
+import gzip
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
 
 INSTALL = Path("/usr/local/lib/jason/scoped-backport")
 LEDGER = Path("/var/lib/jason-owner-release/rollback-retention")
@@ -28,6 +30,13 @@ AUDIT = Path("/var/lib/jason-audit-journal")
 DOCKER = "/usr/bin/docker"
 ACTION = "ARCHIVE-EXACT-HISTORICAL-ROLLBACK-CAPACITY"
 CONFIG = "config/operations/rollback-retention-v1.json"
+CONFIG_V2 = "config/operations/rollback-retention-v2.json"
+RESERVATION_CONFIG = "config/operations/rollback-capacity-reservation-v1.json"
+RESERVATION_ACTION = "RESERVE-EXACT-ROLLBACK-CAPACITY"
+RESERVATION_LEDGER = Path("/var/lib/jason-owner-release") / "rollback-capacity-reservations"
+BINDING = Path("/etc/jason-owner-release/scoped-backport-coordinated-installed.json")
+BINDING_ACTION = "RECONCILE-EXACT-ROLLBACK-CAPACITY-BINDING"
+BINDING_LEDGER = Path("/var/lib/jason-owner-release") / "rollback-capacity-bindings"
 OWNER_RECORDS = Path("/var/lib/jason-owner-release")
 REFERENCE_ROOTS = (
     MANAGER/"records", MANAGER/"protected-readback",
@@ -108,6 +117,56 @@ def all_stopped(command, prefixes):
     return names, {r["Name"][1:]:r for r in rows}
 
 
+def verified_rollback_points(host_module, policy):
+    """Root-custodied successful coordinated receipts; no caller asserts verification.
+
+    Protect historical references independently. A retained point need not be
+    an eligible retirement target. A receipt must bind the actual old component
+    ID, image, revision and exact successful terminal transaction.
+    """
+    if policy["schema_version"] != "2.0":
+        return None
+    folder = host_module.PRIVATE / "offers"
+    transactions = host_module.PRIVATE / "transactions"
+    host_module.trusted_directory(folder)
+    host_module.trusted_directory(transactions)
+    points = {}
+    for path in sorted(folder.glob("release-*.json")):
+        need(re.fullmatch(r"release-[0-9a-f]{16}\.json", path.name), "VERIFIED_OFFER_NAME")
+        offer = host_module.validate_staged_offer(host_module.root_json(path,max_size=2_000_000))
+        manifest = offer["manifest"]
+        need(path.stem == manifest["release_id"], "VERIFIED_OFFER_ID")
+        jpath = transactions / path.name
+        if not jpath.exists():
+            continue
+        journal = host_module.root_json(jpath,max_size=2_000_000)
+        need(journal.get("release_id") == manifest["release_id"]
+             and journal.get("manifest_sha256") == digest(manifest)
+             and journal.get("scope_sha256") == manifest["scope_sha256"], "VERIFIED_JOURNAL_SCOPE")
+        if (journal.get("status") != "outcome_recorded"
+                or journal.get("outcome") != "production_components_verified"
+                or journal.get("mutation_attempted") is not True):
+            continue
+        for target in manifest["targets"]:
+            role = target["name"]
+            expected = {"container_id":target["rollback_container_id"],
+                "image_id":target["rollback_image"],"revision":target["rollback_revision"]}
+            need(journal["original_components"].get(role) == expected,
+                 "VERIFIED_ORIGINAL_COMPONENT")
+            proof = {"role":role,"image":expected["image_id"],"revision":expected["revision"],
+                "receipt_sha256":digest({"offer":offer,"journal":journal})}
+            old = points.get(expected["container_id"])
+            need(old is None or all(old[k]==proof[k] for k in ("role","image","revision")),
+                 "VERIFIED_POINT_CONFLICT")
+            points[expected["container_id"]] = proof
+    return points
+
+
+def verified_kwargs(host_module, policy):
+    points = verified_rollback_points(host_module, policy)
+    return {} if points is None else {"verified_points":points}
+
+
 def scan_references(planner, targets, *, roots=REFERENCE_ROOTS, historical_audit_accepted=False,
                     current_record=None):
     """Bounded native record scan; no raw provider/credential data is emitted."""
@@ -144,11 +203,21 @@ def scan_references(planner, targets, *, roots=REFERENCE_ROOTS, historical_audit
                     result=json.loads(read(path.parent/"result.json",private=True))
                     need(approved["scope_sha256"]==digest(approved["scope"])
                          and result["scope_sha256"]==approved["scope_sha256"]
-                         and result["status"]=="historical_rollback_capacity_verified"
                          and approved["scope"]["action"]==ACTION,"HISTORICAL_RETENTION_RECEIPT")
                     value=json.loads(canonical(approved))
-                    for key in ("before_names","after_names","before_ids"):
-                        value["scope"]["plan"].pop(key)
+                    if result.get("status")=="historical_rollback_retention_aborted_before_removal":
+                        validate_aborted_retention(approved,result)
+                        # This exact plan terminated with every original still
+                        # present; its historical intent is not a live recovery
+                        # dependency. Preserve all other fields and every other
+                        # independently scanned recovery record.
+                        value["scope"].pop("plan")
+                        value["scope"].pop("installation_targets")
+                    else:
+                        need(result["status"]=="historical_rollback_capacity_verified",
+                             "HISTORICAL_RETENTION_RECEIPT")
+                        for key in ("before_names","after_names","before_ids"):
+                            value["scope"]["plan"].pop(key)
                 allowed=historical_audit_accepted and (
                     path.is_relative_to(AUDIT/"private") or
                     (path.is_relative_to(OWNER_RECORDS) and path.relative_to(OWNER_RECORDS).parts[0].startswith("audit-journal")))
@@ -245,6 +314,267 @@ def archive_exact(native, planner, directory, scope_sha, retirement, row, maximu
     return archive_proof(native,planner,directory,scope_sha,retirement,maximum)
 
 
+def rootfs_fingerprint(path, maximum):
+    """Canonical filesystem contents/ownership/permissions/link metadata.
+
+    Never extract untrusted paths onto the host. Compare full trees, omitting
+    only the archive root entry and timestamps, not application files.
+    """
+    entries = {}
+    total = 0
+    with tarfile.open(path, mode="r:*") as archive:
+        for member in archive:
+            raw = member.name
+            name = PurePosixPath(raw)
+            need(not name.is_absolute() and ".." not in name.parts, "RESTORE_TAR_PATH")
+            key = str(name)
+            if key == ".":
+                need(member.isdir(), "RESTORE_ROOT_ENTRY")
+                continue
+            need(key not in entries and len(entries)<250000, "RESTORE_TAR_DUPLICATE_OR_LIMIT")
+            kind = member.type.decode("ascii")
+            need(member.isfile() or member.isdir() or member.issym() or member.islnk()
+                 or member.ischr() or member.isblk() or member.isfifo(), "RESTORE_TAR_TYPE")
+            payload = None
+            if member.isfile():
+                total += member.size
+                need(0 <= member.size and total <= maximum, "RESTORE_TAR_SIZE")
+                stream = archive.extractfile(member)
+                need(stream is not None, "RESTORE_TAR_MEMBER")
+                h = hashlib.sha256()
+                count = 0
+                with stream:
+                    for chunk in iter(lambda:stream.read(1024*1024),b""):
+                        count += len(chunk);h.update(chunk)
+                need(count == member.size,"RESTORE_TAR_MEMBER_SIZE")
+                payload = h.hexdigest()
+            entries[key] = {"type":kind,"mode":member.mode,"uid":member.uid,"gid":member.gid,
+                "size":member.size if member.isfile() else 0,"content":payload,
+                "link":member.linkname,"devmajor":member.devmajor,"devminor":member.devminor,
+                "xattrs":{k:v for k,v in member.pax_headers.items()
+                          if k.startswith(("SCHILY.xattr.","LIBARCHIVE.xattr.","SCHILY.acl."))}}
+    need(bool(entries), "RESTORE_TAR_EMPTY")
+    return {"tree_sha256":digest(entries),"entries":len(entries),"regular_file_bytes":total}
+
+
+def image_archive_identity(path, image, maximum, *, maximum_layers=128):
+    """Verify the exact image and every layer; the bounded count is policy."""
+    need(type(maximum_layers) is int and 128 <= maximum_layers <= 1024,
+         "IMAGE_ARCHIVE_LAYER_POLICY")
+    with tarfile.open(path, mode="r:*") as archive:
+        files = {}
+        for member in archive:
+            name = PurePosixPath(member.name)
+            need(not name.is_absolute() and ".." not in name.parts, "IMAGE_ARCHIVE_PATH")
+            key = str(name)
+            need(key not in files and len(files)<10000,"IMAGE_ARCHIVE_DUPLICATE_OR_LIMIT")
+            files[key] = member
+        def member_stream(key):
+            need(isinstance(key,str) and key in files and files[key].isfile()
+                 and 0 < files[key].size <= maximum, "IMAGE_ARCHIVE_MEMBER")
+            value = archive.extractfile(files[key])
+            need(value is not None, "IMAGE_ARCHIVE_MEMBER")
+            return value
+        def small_json(key):
+            with member_stream(key) as stream:
+                raw = stream.read(4_000_001)
+            need(len(raw)<=4_000_000,"IMAGE_ARCHIVE_JSON_SIZE")
+            return raw,json.loads(raw)
+        _,manifest = small_json("manifest.json")
+        need(isinstance(manifest,list) and len(manifest)==1, "IMAGE_ARCHIVE_MANIFEST")
+        item = manifest[0]
+        raw,config = small_json(item["Config"])
+        config_id="sha256:"+digest(raw)
+        layers = item["Layers"]
+        diffs = config["rootfs"]["diff_ids"]
+        need(config["rootfs"]["type"]=="layers" and isinstance(layers,list)
+             and isinstance(diffs,list) and len(layers)==len(diffs)
+             and 0<len(layers)<=maximum_layers, "IMAGE_ARCHIVE_LAYER_COUNT")
+        identity_kind="docker_config"
+        selected_manifest=None
+        if config_id != image:
+            # Docker's containerd image store exposes the OCI index or
+            # manifest digest rather than the traditional config digest.
+            # Prove the selected host-native manifest is reachable from
+            # that exact immutable image identity. Other platforms need
+            # not be present in a host-native Docker save.
+            need("index.json" in files,"IMAGE_ARCHIVE_IDENTITY")
+            _,index=small_json("index.json")
+            roots=[x for x in index["manifests"] if x.get("digest")==image]
+            need(len(roots)==1,"IMAGE_ARCHIVE_OCI_ROOT_IDENTITY")
+            matches=[]
+            def blob_json(desc):
+                identifier=desc["digest"]
+                need(identifier.startswith("sha256:") and HEX.fullmatch(identifier[7:]),
+                     "IMAGE_ARCHIVE_OCI_DESCRIPTOR")
+                path="blobs/sha256/"+identifier[7:]
+                data,value=small_json(path)
+                need(type(desc["size"]) is int and desc["size"]==len(data)
+                     and "sha256:"+digest(data)==identifier,"IMAGE_ARCHIVE_OCI_BLOB")
+                return value
+            def visit(desc,depth):
+                need(depth<=4,"IMAGE_ARCHIVE_OCI_DEPTH")
+                identifier=desc["digest"]
+                if "blobs/sha256/"+identifier[7:] not in files:
+                    return  # Docker save can omit other platform manifests.
+                value=blob_json(desc)
+                if "manifests" in value:
+                    need(isinstance(value["manifests"],list)
+                         and 0<len(value["manifests"])<=128,"IMAGE_ARCHIVE_OCI_CHILDREN")
+                    for child in value["manifests"]: visit(child,depth+1)
+                elif value.get("config",{}).get("digest")==config_id:
+                    expected_layers=["blobs/sha256/"+x["digest"].split(":",1)[1]
+                                     for x in value["layers"]]
+                    need(expected_layers==layers
+                         and item["Config"]=="blobs/sha256/"+config_id[7:],
+                         "IMAGE_ARCHIVE_OCI_NATIVE_LAYER_ORDER")
+                    need(value["config"]["size"]==len(raw),"IMAGE_ARCHIVE_OCI_CONFIG_SIZE")
+                    matches.append((identifier,value["layers"]))
+            visit(roots[0],0)
+            need(len(matches)==1,"IMAGE_ARCHIVE_OCI_NATIVE_MANIFEST")
+            selected_manifest,oci_layers=matches[0]
+            for layer,desc in zip(layers,oci_layers):
+                with member_stream(layer) as stream:
+                    h=hashlib.sha256()
+                    size=0
+                    for chunk in iter(lambda:stream.read(1024*1024),b""):
+                        size+=len(chunk);h.update(chunk)
+                need(size==desc["size"] and "sha256:"+h.hexdigest()==desc["digest"],
+                     "IMAGE_ARCHIVE_OCI_COMPRESSED_LAYER_DIGEST")
+            identity_kind="oci_host_native"
+        total = 0
+        for layer,expected in zip(layers,diffs):
+            with member_stream(layer) as stream:
+                magic=stream.read(2);stream.seek(0)
+                source=gzip.GzipFile(fileobj=stream) if magic==b"\x1f\x8b" else stream
+                h=hashlib.sha256()
+                try:
+                    for chunk in iter(lambda:source.read(1024*1024),b""):
+                        total+=len(chunk)
+                        need(total<=maximum*4,"IMAGE_ARCHIVE_EXPANSION_LIMIT")
+                        h.update(chunk)
+                finally:
+                    if source is not stream: source.close()
+            need("sha256:"+h.hexdigest()==expected,"IMAGE_ARCHIVE_LAYER_DIGEST")
+        return {"image":image,"layers":len(layers),"diff_ids_sha256":digest(diffs),
+                "identity_kind":identity_kind,"config_id":config_id,
+                "native_manifest":selected_manifest}
+
+
+def bounded_docker_archive(args, path, maximum):
+    """Write a single bounded private archive; caller owns immutable custody."""
+    fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+    with os.fdopen(fd,"wb") as stream:
+        result=subprocess.run(["/usr/bin/prlimit","--fsize="+str(maximum)+":"+str(maximum),
+             "--",DOCKER,*args],stdout=stream,stderr=subprocess.DEVNULL,
+             timeout=240,check=False)
+        need(result.returncode==0,"COLD_ARCHIVE_FAILED")
+        stream.flush();os.fchmod(stream.fileno(),0o400);os.fsync(stream.fileno())
+
+
+def cold_rehearsal(rootfs, maximum, *, command, scope_sha, target_id, scratch):
+    """Reconstruct archive in a disposable stopped, networkless Docker fixture.
+
+    No production mounts, no provider calls, no start. Original image/metadata
+    remain separate. Never reuse or remove a preexisting object. Exact artifacts
+    must be absent before the rehearsal and after successful cleanup.
+    """
+    need(HEX.fullmatch(scope_sha) and HEX.fullmatch(target_id),"COLD_SCOPE")
+    token=scope_sha[:16]+"-"+target_id[:12]
+    tag="jason-cold-restore-test:"+token
+    name="jason-cold-restore-test-"+token
+    expected=rootfs_fingerprint(rootfs,maximum)
+    names=command([DOCKER,"ps","-a","--format","{{.Names}}"]).decode().splitlines()
+    tags=command([DOCKER,"image","ls","--format","{{.Repository}}:{{.Tag}}"]).decode().splitlines()
+    need(name not in names and tag not in tags,"COLD_REHEARSAL_EXISTING_ARTIFACT")
+    restored=scratch/"restored-rootfs.tar"
+    image_id=None;container_id=None
+    try:
+        image_id=command([DOCKER,"import","--change","LABEL com.teamaot.jason.cold-restore-scope="+scope_sha,
+                          str(rootfs),tag]).decode().strip()
+        need(image_id.startswith("sha256:") and HEX.fullmatch(image_id[7:]),"COLD_REHEARSAL_IMAGE")
+        info=json.loads(command([DOCKER,"image","inspect",tag]))
+        need(len(info)==1 and info[0]["Id"]==image_id and
+             info[0]["Config"]["Labels"].get("com.teamaot.jason.cold-restore-scope")==scope_sha,
+             "COLD_REHEARSAL_IMAGE_BINDING")
+        container_id=command([DOCKER,"create","--name",name,"--network","none","--read-only",
+             "--cap-drop","ALL","--security-opt","no-new-privileges:true","--entrypoint","/bin/true",image_id]).decode().strip()
+        need(HEX.fullmatch(container_id),"COLD_REHEARSAL_CONTAINER")
+        item=json.loads(command([DOCKER,"inspect","--type","container",container_id]))
+        need(len(item)==1 and item[0]["Id"]==container_id and item[0]["Image"]==image_id
+             and item[0]["Name"]=="/"+name and item[0]["State"]["Status"]=="created"
+             and item[0]["State"]["Running"] is False and item[0]["State"]["Pid"]==0
+             and item[0]["HostConfig"]["NetworkMode"]=="none"
+             and item[0]["HostConfig"]["ReadonlyRootfs"] is True and not item[0]["Mounts"],
+             "COLD_REHEARSAL_ISOLATION")
+        bounded_docker_archive(["export",container_id],restored,maximum)
+        actual=rootfs_fingerprint(restored,maximum)
+        need(actual==expected,"COLD_REHEARSAL_FILESYSTEM_MISMATCH")
+    finally:
+        if container_id is not None and HEX.fullmatch(container_id):
+            item=json.loads(command([DOCKER,"inspect","--type","container",container_id]))
+            need(len(item)==1 and item[0]["Id"]==container_id and item[0]["Name"]=="/"+name
+                 and item[0]["State"]["Running"] is False and item[0]["State"]["Pid"]==0,
+                 "COLD_REHEARSAL_CLEANUP_SCOPE")
+            command([DOCKER,"rm",container_id])
+        if image_id is not None and image_id.startswith("sha256:") and HEX.fullmatch(image_id[7:]):
+            info=json.loads(command([DOCKER,"image","inspect",tag]))
+            need(len(info)==1 and info[0]["Id"]==image_id and
+                 info[0]["Config"]["Labels"].get("com.teamaot.jason.cold-restore-scope")==scope_sha,
+                 "COLD_REHEARSAL_IMAGE_CLEANUP_SCOPE")
+            # Remove only the newly created test tag, never an original image ID.
+            command([DOCKER,"image","rm",tag])
+        if restored.exists():
+            restored.unlink()
+    need(name not in command([DOCKER,"ps","-a","--format","{{.Names}}"]).decode().splitlines()
+         and tag not in command([DOCKER,"image","ls","--format","{{.Repository}}:{{.Tag}}"]).decode().splitlines(),
+         "COLD_REHEARSAL_CLEANUP_READBACK")
+    return {"status":"cold_filesystem_restored_verified","filesystem":expected,
+            "container_started":False,"production_mounts":False,
+            "original_container_id_recreation_supported":False}
+
+
+def cold_restore_proof(native, planner, directory, scope_sha, retirement, maximum, *, maximum_layers=128):
+    archive=archive_proof(native,planner,directory,scope_sha,retirement,maximum)
+    image=retirement["target"]["image"]
+    proof=json.loads(read(directory/"cold-restore.json",private=True))
+    expected={"schema_version":"2.0","scope_sha256":scope_sha,
+        "retirement":retirement,"archive_receipt_sha256":digest(archive),
+        "image_archive":tar_proof(directory/"image.tar",maximum),
+        "image_identity":image_archive_identity(directory/"image.tar",image,maximum,maximum_layers=maximum_layers),
+        "rehearsal":{"status":"cold_filesystem_restored_verified",
+            "filesystem":rootfs_fingerprint(directory/"rootfs.tar",maximum),
+            "container_started":False,"production_mounts":False,
+            "original_container_id_recreation_supported":False}}
+    need(proof==expected,"COLD_RESTORE_PROOF_BINDING")
+    return proof
+
+
+def cold_restore_exact(native, command, planner, directory, scope_sha, retirement, maximum, *, maximum_layers=128):
+    archive=archive_proof(native,planner,directory,scope_sha,retirement,maximum)
+    receipt=directory/"cold-restore.json"
+    if not receipt.exists():
+        image=retirement["target"]["image"]
+        final=directory/"image.tar"
+        if not final.exists():
+            temp=directory/".image.tar.incomplete"
+            # Interrupted output is not accepted as evidence or silently reused.
+            need(not os.path.lexists(temp),"COLD_IMAGE_INTERRUPTED_ARCHIVE")
+            bounded_docker_archive(["image","save",image],temp,maximum)
+            tar_proof(temp,maximum)
+            image_archive_identity(temp,image,maximum,maximum_layers=maximum_layers)
+            os.link(temp,final,follow_symlinks=False);temp.unlink();native["sync_dir"](directory)
+        image_proof=tar_proof(final,maximum)
+        identity=image_archive_identity(final,image,maximum,maximum_layers=maximum_layers)
+        with tempfile.TemporaryDirectory(prefix=".cold-rehearsal-",dir=directory) as temp:
+            rehearsal=cold_rehearsal(directory/"rootfs.tar",maximum,command=command,
+                scope_sha=scope_sha,target_id=retirement["target"]["id"],scratch=Path(temp))
+        immutable_record(native,receipt,{"schema_version":"2.0","scope_sha256":scope_sha,
+            "retirement":retirement,"archive_receipt_sha256":digest(archive),
+            "image_archive":image_proof,"image_identity":identity,"rehearsal":rehearsal})
+    return cold_restore_proof(native,planner,directory,scope_sha,retirement,maximum,maximum_layers=maximum_layers)
+
+
 def verify_inventory(plan, names, rows, planner, policy):
     """No new target selection after approval; recognize only exact absences."""
     retired={r["target"]["name"]:r for r in plan["retirements"]}
@@ -254,13 +584,72 @@ def verify_inventory(plan, names, rows, planner, policy):
         for d in retirement["retained_siblings"]+[retirement["target"]]:
             if d["name"] not in names and d["name"] in retired:
                 continue
-            need(d["name"] in rows and planner["descriptor"](rows[d["name"]],now=now(),policy=policy)==d,
+            options={"retained_point":True} if policy["schema_version"]=="2.0" and d in retirement["retained_siblings"] else {}
+            need(d["name"] in rows and planner["descriptor"](rows[d["name"]],now=now(),policy=policy,**options)==d,
                  "APPROVED_CONTAINER_METADATA_CHANGED")
     return sorted(set(plan["before_names"])-set(names))
 
 
+def validate_aborted_retention(approval,result):
+    scope=approval["scope"]
+    need(approval["scope_sha256"]==digest(scope) and scope["action"]==ACTION
+         and approval["owner_oid"]=="bee80bdc-ffb0-4c50-b453-c09d4d411f5f",
+         "ABORTED_RETENTION_APPROVAL")
+    expected={"schema_version":"1.0","scope_sha256":approval["scope_sha256"],
+        "release_id":scope["release_id"],
+        "status":"historical_rollback_retention_aborted_before_removal",
+        "approval_sha256":digest(approval),
+        "verified_original_ids_sha256":digest(scope["plan"]["before_ids"]),
+        "removed":0,"provider_writes":False,"production_release_approved":False}
+    need(result==expected,"ABORTED_RETENTION_RECEIPT")
+
+
+def reconcile_failed_retention(native,command,planner,prior_record,manifest):
+    """Close only an interrupted no-removal attempt, under the native lock.
+
+    No removal or authority grant; immutable approval and archive bytes remain
+    untouched. Unknown/changed inventory and partial removal require recovery,
+    never a fresh batch. Caller already verified exact current source/health.
+    """
+    private_directory(LEDGER,native)
+    private_directory(prior_record.parent,native)
+    private_directory(prior_record,native)
+    need({x.name for x in prior_record.iterdir()} in
+         ({"approval.json"},{"approval.json","result.json"}), "FAILED_RETENTION_HAS_OTHER_RECEIPTS")
+    approval=json.loads(read(prior_record/"approval.json",private=True))
+    scope=approval["scope"]
+    need(approval["scope_sha256"]==digest(scope) and scope["action"]==ACTION
+         and approval["owner_oid"]=="bee80bdc-ffb0-4c50-b453-c09d4d411f5f"
+         and scope["policy"]["candidate_sha"]==prior_record.parent.name
+         and scope["release_id"]==prior_record.name==manifest["release_id"]
+         and scope["manifest_sha256"]==digest(manifest),
+         "FAILED_RETENTION_SCOPE")
+    old_policy=planner["validate_policy"](scope["retention_policy"])
+    plan=scope["plan"]
+    need(bool(plan["retirements"]),"FAILED_RETENTION_EMPTY")
+    names,rows=all_stopped(command,plan["prefixes"])
+    need(names==plan["before_names"] and not verify_inventory(plan,names,rows,planner,old_policy),
+         "FAILED_RETENTION_ORIGINALS_NOT_INTACT")
+    # An unknown temporary rehearsal is not safe to abandon.
+    names=command([DOCKER,"ps","-a","--format","{{.Names}}"]).decode().splitlines()
+    tags=command([DOCKER,"image","ls","--format","{{.Repository}}:{{.Tag}}"]).decode().splitlines()
+    token=approval["scope_sha256"][:16]+"-"
+    need(not any(x.startswith("jason-cold-restore-test-"+token) for x in names)
+         and not any(x.startswith("jason-cold-restore-test:"+token) for x in tags),
+         "FAILED_RETENTION_REHEARSAL_UNRESOLVED")
+    result={"schema_version":"1.0","scope_sha256":approval["scope_sha256"],
+        "release_id":scope["release_id"],
+        "status":"historical_rollback_retention_aborted_before_removal",
+        "approval_sha256":digest(approval),
+        "verified_original_ids_sha256":digest(plan["before_ids"]),
+        "removed":0,"provider_writes":False,"production_release_approved":False}
+    validate_aborted_retention(approval,result)
+    immutable_record(native,prior_record/"result.json",result)
+    return result
+
+
 def retire_archived_exact(native, command, planner, policy, record, directory,
-                          scope_sha, plan, retirement, current_source, healthy):
+                          scope_sha, plan, retirement, current_source, healthy, verified_reader=None):
     """The only removal port: sealed exact archive + current approved identity."""
     d=retirement["target"]
     maximum=policy["maximum_archive_bytes_per_container"]
@@ -272,6 +661,19 @@ def retire_archived_exact(native, command, planner, policy, record, directory,
          and 0<=(now()-datetime.fromisoformat(approval["approved_at"])).total_seconds()<=28800,
          "REMOVAL_EXACT_APPROVAL_REQUIRED")
     proof=archive_proof(native,planner,directory,scope_sha,retirement,maximum)
+    if policy["schema_version"]=="2.0":
+        need(retirement.get("cold_restore_required") is True and verified_reader is not None,
+             "COLD_RESTORE_AND_VERIFIED_RETENTION_REQUIRED")
+        proof=cold_restore_proof(native,planner,directory,scope_sha,retirement,maximum,maximum_layers=policy.get("maximum_image_layers",128))
+        retained=retirement["retained_siblings"]
+        proofs=retirement["retained_verified_receipts"]
+        need(len({v["id"] for v in retained})>=policy["minimum_verified_retained_per_service"]
+             and set(proofs)=={v["id"] for v in retained}
+             and all(v["role"]==d["role"] and v["id"]!=d["id"] for v in retained),
+             "VERIFIED_SERVICE_FLOOR")
+        latest=verified_reader()
+        need(isinstance(latest,dict) and all(latest.get(k)==v for k,v in proofs.items()),
+             "RETAINED_VERIFIED_EVIDENCE_CHANGED")
     names,rows=all_stopped(command,plan["prefixes"])
     missing=verify_inventory(plan,names,rows,planner,policy)
     if d["name"] not in missing:
@@ -320,8 +722,126 @@ def archive_destination(native, count, maximum, policy):
          and not parent.st_mode&0o022,"ARCHIVE_PARENT_CUSTODY")
     private_directory(ARCHIVE,native)
     space=os.statvfs(ARCHIVE)
-    need(space.f_bavail*space.f_frsize>=count*maximum+policy["minimum_archive_free_bytes_after_reservation"],
+    # V2 holds rootfs + original image and one bounded transient rehearsal.
+    required=count*maximum if policy["schema_version"]=="1.0" else (2*count+1)*maximum
+    need(space.f_bavail*space.f_frsize>=required+policy["minimum_archive_free_bytes_after_reservation"],
          "ARCHIVE_CAPACITY")
+    if policy["schema_version"]=="2.0":
+        docker_space=os.statvfs("/var/lib/docker")
+        need(docker_space.f_bavail*docker_space.f_frsize>=10*2**30+maximum,
+             "COLD_RESTORE_DOCKER_HEADROOM")
+
+
+def completed_active_offer(host_module, release_id):
+    """Capture a terminal prior offer without removing its pointer or audit."""
+    offer = host_module.active_staged_offer()
+    if offer is None:
+        return None
+    manifest = offer["manifest"]
+    prior_id = manifest["release_id"]
+    need(prior_id != release_id and re.fullmatch(r"release-[0-9a-f]{16}", prior_id),
+         "ACTIVE_OFFER_EXISTS")
+    path = host_module.PRIVATE / "transactions" / (prior_id + ".json")
+    need(path.is_file() and not path.is_symlink(), "ACTIVE_OFFER_UNRESOLVED")
+    journal = host_module.root_json(path)
+    need(journal.get("release_id") == prior_id
+         and journal.get("manifest_sha256") == digest(manifest)
+         and journal.get("scope_sha256") == manifest["scope_sha256"]
+         and journal.get("outcome") in ("production_components_verified", "rollback_verified",
+                                        "failed_before_mutation"),
+         "ACTIVE_OFFER_UNRESOLVED")
+    return {"release_id": prior_id, "offer_sha256": digest(offer),
+            "journal_sha256": digest(journal), "outcome": journal["outcome"]}
+
+
+def post_release_review(host, manifest, policy, planner, host_module, *,
+                        command, readback, publish, review_root):
+    """Read-only retention selection after one exact verified release.
+
+    The normal recovery scheduler owns timing. No approval, archive, Docker
+    mutation, capacity increase, release retry or standing removal authority.
+    Reuse the exact native reference and verified-retention checks. Only the
+    immutable review receipt is written; native preflight must select again
+    against the next actual release and independently authorize removal.
+    """
+    policy=planner["validate_policy"](policy)
+    need(policy["schema_version"]=="2.0" and policy["automatic_assessment_required"],
+         "POST_RELEASE_RETENTION_POLICY")
+    release_id=manifest["release_id"]
+    need(re.fullmatch(r"release-[0-9a-f]{16}",release_id),"POST_RELEASE_RETENTION_ID")
+    policy_sha=planner["digest"](policy)
+    name=release_id+"-"+policy_sha[:16]+".json"
+    path=review_root/name
+    identity={"schema_version":"1.0","release_id":release_id,
+        "manifest_sha256":digest(manifest),"scope_sha256":manifest["scope_sha256"],
+        "retention_policy_sha256":policy_sha,
+        "read_only":True,"production_release_approved":False,
+        "retirement_authorized":False}
+    # A completed receipt is advisory, never live authority. Avoid repeated
+    # costly archive/reference scans every recovery timer tick.
+    if os.path.lexists(path):
+        host_module.trusted_directory(review_root)
+        host_module.root_directory(review_root)
+        prior=host_module.root_json(path)
+        need(all(prior.get(k)==v for k,v in identity.items())
+             and prior.get("status") in ("retention_review_required","retention_review_no_eligible_targets"),
+             "POST_RELEASE_RETENTION_RECEIPT")
+        return {**prior,"reused":True}
+    with host.release_lock(manifest):
+        host._require_current_staged_scope()
+        journal=host._journal(manifest)
+        need(journal.get("status")=="outcome_recorded"
+             and journal.get("outcome")=="production_components_verified"
+             and journal.get("manifest_sha256")==identity["manifest_sha256"]
+             and journal.get("scope_sha256")==identity["scope_sha256"],
+             "POST_RELEASE_RETENTION_TERMINAL_SCOPE")
+        need(host.guard.host_mutation_quiescent() and audit_accepted(),
+             "POST_RELEASE_RETENTION_HEALTH")
+        actual=readback.verify_live()
+        need(actual is not None and actual==journal.get("proposed_readback")
+             and actual.get("release_id")==release_id,
+             "POST_RELEASE_RETENTION_LIVE_COMPONENTS")
+        # Every other unresolved release continues to protect its original IDs.
+        for folder in (host_module.PRIVATE/"transactions",
+                       host_module.ROOT_STATE/"transactions"):
+            for item in folder.glob("release-*.json"):
+                prior=host_module.root_json(item)
+                need(prior.get("outcome") in ("production_components_verified",
+                    "production_pair_verified","rollback_verified","failed_before_mutation"),
+                    "POST_RELEASE_RETENTION_UNRESOLVED_RELEASE")
+        desired=host_module.root_json(DESIRED)
+        names,rows=all_stopped(command,desired["rollback_container_prefixes"])
+        targets=[d for row in rows.values()
+            if (d:=planner["descriptor"](row,now=now(),policy=policy))]
+        excluded=scan_references(planner,targets,historical_audit_accepted=True)
+        points=verified_rollback_points(host_module,policy)
+        assessment=planner["assess"](list(rows.values()),inventory=names,
+            maximum=desired["max_stopped_rollback_containers"],free_slots=1,
+            now=now(),policy=policy,excluded_ids=excluded,verified_points=points)
+        eligible=assessment["eligible_retirements"]
+        selected=eligible[:policy["maximum_retirements_per_approved_transaction"]]
+        report={**identity,"status":("retention_review_required" if eligible else
+                         "retention_review_no_eligible_targets"),
+            "observed_at":now().isoformat(),"retained":len(names),
+            "limit":desired["max_stopped_rollback_containers"],
+            "available_slots":assessment["available_slots"],
+            "eligible_historical_retirements":len(eligible),
+            "verified_retained_per_service":assessment["verified_retained_per_service"],
+            "proposed_batch":[r["target"]["name"] for r in selected],
+            "proposed_batch_sha256":planner["digest"](selected),
+            "inventory_sha256":inventory_digest(planner,names,rows),
+            "native_preflight_required":True,"owner_exact_approval_required":True}
+        # The snapshot is a recommendation, not an authorization or recovery
+        # reference. Recheck the current health and actual live component
+        # identities immediately before publishing it.
+        need(host.guard.host_mutation_quiescent() and readback.verify_live()==actual,
+             "POST_RELEASE_RETENTION_STATE_CHANGED")
+        if not review_root.exists():
+            review_root.mkdir(mode=0o700)
+        host_module.trusted_directory(review_root)
+        host_module.root_directory(review_root)
+        publish(path,report)
+        return {**report,"reused":False}
 
 
 def state(host, manifest, p, n, pending):
@@ -340,8 +860,15 @@ def state(host, manifest, p, n, pending):
     need(type(desired["max_stopped_rollback_containers"]) is int,"NATIVE_LIMIT")
     control=json.loads(p["read"](n["ROOT_CONTROL"],0,0o600))
     baseline=control["last_known_good"]["manifest"]
-    need(baseline["complete"] is True and baseline["host_revision"]==manifest["rollback_sha"],
-         "HOST_ROLLBACK_ANCHOR")
+    need(baseline["complete"] is True, "HOST_ROLLBACK_ANCHOR")
+    previous = host.previous_readback
+    if previous is None:
+        need(baseline["host_revision"] == manifest["rollback_sha"], "HOST_ROLLBACK_ANCHOR")
+    else:
+        # The retained host LKG and the rollback image of the first target
+        # are distinct in a coordinated component release.
+        from tools import scoped_backport_component_readback as readback
+        readback.verify_legacy_anchor(previous, baseline)
     hold=p["read"](n["HOLD"],1000,0o664)
     need(digest(hold)==n["HOLD_HASH"],"INCIDENT_HOLD_CHANGED")
     config=p["read"](NORMAL/"deployment.json",0,0o644)
@@ -353,11 +880,13 @@ def state(host, manifest, p, n, pending):
     return desired,preserved
 
 
-def run_action(args, n, p, code, planner, pending, verify_source, wait_fresh):
+def run_action(args, n, p, code, planner, pending, verify_source, wait_fresh, *,
+               replace_policy=None, cleanup_policy=None, replace_binding=None, cleanup_binding=None,
+               recover_native=None, reporter_pins=None):
     need(os.geteuid()==0 and sys.flags.isolated==1,"ROOT_ISOLATED_REQUIRED")
     need(SHA.fullmatch(args.candidate) and re.fullmatch(r"release-[0-9a-f]{16}",args.release_id or ""),
          "EXACT_RELEASE_ID")
-    policy=planner["validate_policy"](json.loads(code[CONFIG]))
+    policy=planner["validate_policy"](json.loads(code[CONFIG_V2] if CONFIG_V2 in code else code[CONFIG]))
     source_hashes={name:digest(raw) for name,raw in code.items()}
     # Only the existing installed root-owned coordinator supplies the actual
     # release offer, trusted source admission and live Docker identities.
@@ -368,9 +897,55 @@ def run_action(args, n, p, code, planner, pending, verify_source, wait_fresh):
     from tools import scoped_backport_coordinated_root as entry
     from tools import scoped_backport_coordinated_host as host_module
     manifest,profile,review_sha=entry.exact_public_offer(args.release_id)
-    need(host_module.active_staged_offer() is None,"ACTIVE_OFFER_EXISTS")
+    if getattr(args,"reconcile_capacity_binding",False):
+        need(replace_binding is not None and cleanup_binding is not None,"NATIVE_BINDING_REPLACEMENT_PORT")
+        return reconcile_binding(args,n,p,code,planner,pending,verify_source,wait_fresh,
+                                 host_module,manifest,profile,review_sha,replace_binding,cleanup_binding,
+                                 recover_native=recover_native,reporter_pins=reporter_pins)
+    if getattr(args,"reserve_capacity",False) and args.resume:
+        restore_interrupted_pair(args,n,p,code,planner,pending,verify_source,wait_fresh,
+            host_module,manifest,profile,review_sha,replace_policy,cleanup_policy,replace_binding,cleanup_binding)
     host=host_module.CoordinatedHost()
     host.bind_for_stage(manifest,profile,review_sha)
+    failed_source=getattr(args,"reconcile_failed_retention_source",None)
+    if failed_source is not None:
+        need(SHA.fullmatch(failed_source) and failed_source!=args.candidate
+             and not (args.apply or args.resume or args.scope_sha
+                      or args.assess_capacity or args.reserve_capacity
+                      or args.reconcile_capacity_binding), "FAILED_RETENTION_MODE")
+        wait_fresh()
+        with host.release_lock(manifest):
+            need(p["command"]([*p["USER"],"/usr/bin/git","ls-remote",
+                "https://github.com/al-teamaot-com/jason.git","refs/heads/main"]).decode().split()
+                ==[args.candidate,"refs/heads/main"],"PROTECTED_SOURCE_ADVANCED")
+            state(host,manifest,p,n,pending)
+            result=reconcile_failed_retention(n,p["command"],planner,
+                LEDGER/failed_source/args.release_id,manifest)
+            print(json.dumps(result,sort_keys=True))
+        return
+    if getattr(args, "assess_capacity", False):
+        need(not (args.apply or args.resume or args.scope_sha),"CAPACITY_ASSESSMENT_READ_ONLY")
+        wait_fresh()
+        with host.release_lock(manifest):
+            need(p["command"]([*p["USER"],"/usr/bin/git","ls-remote",
+                "https://github.com/al-teamaot-com/jason.git","refs/heads/main"]).decode().split()
+                ==[args.candidate,"refs/heads/main"],"PROTECTED_SOURCE_ADVANCED")
+            desired,_=state(host,manifest,p,n,pending)
+            completed_active_offer(host_module,manifest["release_id"])
+            names,rows=all_stopped(p["command"],desired["rollback_container_prefixes"])
+            candidates=[d for r in rows.values() if (d:=planner["descriptor"](r,now=now(),policy=policy))]
+            excluded=scan_references(planner,candidates,historical_audit_accepted=True)
+            reservation=planner["validate_reservation_policy"](json.loads(code[RESERVATION_CONFIG]))
+            report=capacity_report(planner,policy,reservation,desired,names,rows,len(manifest["targets"]),excluded,**verified_kwargs(host_module,policy))
+            print(json.dumps({**report,"release_id":args.release_id,"read_only":True,
+                "production_release_approved":False},sort_keys=True))
+        return
+    if getattr(args, "reserve_capacity", False):
+        need(replace_policy is not None and cleanup_policy is not None,"NATIVE_POLICY_REPLACEMENT_PORT")
+        return run_reservation(args,n,p,code,planner,pending,verify_source,wait_fresh,
+                               host,manifest,review_sha,host_module,policy,source_hashes,
+                               replace_policy,cleanup_policy,replace_binding=replace_binding,
+                               cleanup_binding=cleanup_binding)
     record=LEDGER/args.candidate/args.release_id
     destination=ARCHIVE/args.candidate/args.release_id
     maximum=policy["maximum_archive_bytes_per_container"]
@@ -380,12 +955,15 @@ def run_action(args, n, p, code, planner, pending, verify_source, wait_fresh):
              ==[args.candidate,"refs/heads/main"],"PROTECTED_SOURCE_ADVANCED")
     def inspect():
         desired,preserved=state(host,manifest,p,n,pending)
+        prior = completed_active_offer(host_module, manifest["release_id"])
+        if prior is not None:
+            preserved["completed_active_offer"] = prior
         names,rows=all_stopped(p["command"],desired["rollback_container_prefixes"])
         candidates=[d for r in rows.values() if (d:=planner["descriptor"](r,now=now(),policy=policy))]
         excluded=scan_references(planner,candidates,historical_audit_accepted=True)
         plan=planner["choose"](list(rows.values()),inventory=names,
              maximum=desired["max_stopped_rollback_containers"],free_slots=len(manifest["targets"]),
-             now=now(),policy=policy,excluded_ids=excluded)
+             now=now(),policy=policy,excluded_ids=excluded,**verified_kwargs(host_module,policy))
         plan["before_ids"]={name:rows[name]["Id"] for name in names}
         plan["prefixes"]=desired["rollback_container_prefixes"]
         archive_destination(n,len(plan["retirements"]),maximum,policy)
@@ -398,12 +976,17 @@ def run_action(args, n, p, code, planner, pending, verify_source, wait_fresh):
                    +[r["target"]["name"] for r in plan["retirements"]]+[str(record)],
                "queue_cutover":False,"plan":plan,"preserved":preserved,
                "image_or_volume_removal_allowed":False,"provider_writes":False,"standing_authority":False,
-               "original_container_id_recreation_supported":False}
+                "original_container_id_recreation_supported":False}
+        if policy["schema_version"]=="2.0":
+            scope["cold_restore_rehearsal"]={"network":"none","container_start_allowed":False,
+                 "production_mounts_allowed":False,"only_exact_temporary_artifact_cleanup":True,
+                 "original_image_archive_required":True}
         return scope
     if args.resume:
         private_directory(LEDGER,n)
         private_directory(record.parent,n)
         private_directory(record,n)
+        need(not os.path.lexists(record/"result.json"),"RETENTION_ALREADY_TERMINAL")
         approval=json.loads(read(record/"approval.json",private=True))
         scope=approval["scope"]
         scope_sha=digest(scope)
@@ -449,6 +1032,9 @@ def run_action(args, n, p, code, planner, pending, verify_source, wait_fresh):
     with host.release_lock(manifest):
         current_source()
         desired,preserved=state(host,manifest,p,n,pending)
+        prior = completed_active_offer(host_module, manifest["release_id"])
+        if prior is not None:
+            preserved["completed_active_offer"] = prior
         need(preserved==scope["preserved"] and desired["rollback_container_prefixes"]==plan["prefixes"]
              and desired["max_stopped_rollback_containers"]==plan["maximum"],"PROTECTED_SCOPE_CHANGED")
         archive_destination(n,len(plan["retirements"]),maximum,policy)
@@ -467,12 +1053,19 @@ def run_action(args, n, p, code, planner, pending, verify_source, wait_fresh):
                 need(not scan_references(planner,[d],historical_audit_accepted=True,
                                          current_record=record),"REFERENCE_SCOPE_CHANGED")
                 archive_exact(n,planner,sub,scope_sha,retirement,rows[d["name"]],maximum)
+            if policy["schema_version"]=="2.0":
+                if d["name"] in missing:
+                    cold_restore_proof(n,planner,sub,scope_sha,retirement,maximum,maximum_layers=policy.get("maximum_image_layers",128))
+                else:
+                    cold_restore_exact(n,p["command"],planner,sub,scope_sha,retirement,maximum,maximum_layers=policy.get("maximum_image_layers",128))
         for retirement in plan["retirements"]:
             d=retirement["target"]
             sub=destination/d["id"]
             retire_archived_exact(n,p["command"],planner,policy,record,sub,
                                   scope_sha,plan,retirement,current_source,
-                                  host.guard.host_mutation_quiescent)
+                                  host.guard.host_mutation_quiescent,
+                                  verified_reader=(lambda:verified_rollback_points(host_module,policy))
+                                      if policy["schema_version"]=="2.0" else None)
         names,rows=all_stopped(p["command"],plan["prefixes"])
         need(names==plan["after_names"],"AFTER_INVENTORY")
         verify_inventory(plan,names,rows,planner,policy)
@@ -484,6 +1077,8 @@ def run_action(args, n, p, code, planner, pending, verify_source, wait_fresh):
              and digest(p["read"](DESIRED,0,0o600))==scope["preserved"]["desired_policy_sha256"]
              and digest(p["read"](n["HOLD"],1000,0o664))==scope["preserved"]["hold_sha256"]
              and digest(p["read"](NORMAL/"deployment.json",0,0o644))==scope["preserved"]["deployment_config_sha256"]
+             and completed_active_offer(host_module, manifest["release_id"])
+                 == scope["preserved"].get("completed_active_offer")
              and host._frozen(manifest)==host.freeze_before,
              "PROTECTED_PEERS_OR_POLICY_CHANGED")
         result={"schema_version":"1.0","scope_sha256":scope_sha,"release_id":args.release_id,
@@ -492,3 +1087,504 @@ def run_action(args, n, p, code, planner, pending, verify_source, wait_fresh):
                 "provider_writes":False,"production_release_approved":False}
         immutable_record(n,record/"result.json",result)
         print(json.dumps(result,sort_keys=True))
+
+
+def reservation_space(policy, command):
+    # Space is independently observed at each gate, not embedded as a volatile
+    # exact byte count in the approval. No pruning, exports or cleanup here.
+    need(ARCHIVE_MOUNT.is_mount() and ARCHIVE_MOUNT.stat().st_dev != Path("/").stat().st_dev,
+         "RESERVATION_ARCHIVE_MOUNT")
+    docker_root=Path(command([DOCKER,"info","--format","{{.DockerRootDir}}"]).decode().strip())
+    need(docker_root.is_absolute() and docker_root.is_dir(),"RESERVATION_DOCKER_STORAGE")
+    for path, key in ((docker_root, "minimum_docker_free_bytes"),
+                      (ARCHIVE_MOUNT, "minimum_archive_free_bytes")):
+        space=os.statvfs(path)
+        need(space.f_bavail*space.f_frsize >= policy[key], "RESERVATION_STORAGE_HEADROOM")
+
+def inventory_digest(planner,names,rows):
+    # Hash full normalized inspect metadata; never put container environments or
+    # old IDs in a capacity receipt or a new historical reference exemption.
+    return digest({name:digest(planner["normalize_inspect"](rows[name])) for name in names})
+
+def reservation_plan(planner, policy, retention, desired, names, rows, targets, excluded, *, verified_points=None):
+    # Keep the native archival rule intact. A reservation is a separate
+    # approved policy operation, only when duplicate archival cannot suffice.
+    assessment=planner["assess"](list(rows.values()),inventory=names,
+        maximum=desired["max_stopped_rollback_containers"],free_slots=targets,
+        now=now(),policy=retention,excluded_ids=excluded,
+        **({"verified_points":verified_points} if retention["schema_version"]=="2.0" else {}))
+    need(assessment["required_retirements"] > len(assessment["eligible_retirements"]),
+         "RESERVATION_USE_EXISTING_CAPACITY_OR_ARCHIVAL")
+    return planner["reserve_capacity"](desired,inventory_count=len(names),free_slots=targets,policy=policy)
+
+def run_reservation(args,n,p,code,planner,pending,verify_source,wait_fresh,host,manifest,
+                    review_sha,host_module,retention,source_hashes,replace_policy,cleanup_policy,*,
+                    replace_binding=None,cleanup_binding=None):
+    policy=planner["validate_reservation_policy"](json.loads(code[RESERVATION_CONFIG]))
+    need(replace_binding is not None and cleanup_binding is not None,"NATIVE_BINDING_REPLACEMENT_PORT")
+    record=RESERVATION_LEDGER/args.candidate/args.release_id
+    def current_source():
+        need(p["command"]([*p["USER"],"/usr/bin/git","ls-remote",
+             "https://github.com/al-teamaot-com/jason.git","refs/heads/main"]).decode().split()
+             ==[args.candidate,"refs/heads/main"],"PROTECTED_SOURCE_ADVANCED")
+    def inspect(before=None,binding_before=None):
+        desired,preserved=state(host,manifest,p,n,pending)
+        raw=p["read"](DESIRED,0,0o600)
+        need(json.loads(raw)==desired and digest(raw)==preserved["desired_policy_sha256"],
+             "RESERVATION_POLICY_CHANGED")
+        prior=completed_active_offer(host_module,manifest["release_id"])
+        if prior is not None: preserved["completed_active_offer"]=prior
+        reservation_space(policy,p["command"])
+        # During authenticated crash recovery the file may already contain the
+        # exact approved after-image. Recompute the original plan using the
+        # sealed before-image, not a caller's guessed capacity.
+        base=raw if before is None else before
+        original=json.loads(base)
+        need(set(original)==set(desired) and all(original[k]==desired[k] for k in original
+             if k!="max_stopped_rollback_containers"),"RESERVATION_FOREIGN_POLICY")
+        names,rows=all_stopped(p["command"],original["rollback_container_prefixes"])
+        candidates=[d for r in rows.values() if (d:=planner["descriptor"](r,now=now(),policy=retention))]
+        excluded=scan_references(planner,candidates,historical_audit_accepted=True)
+        target=reservation_plan(planner,policy,retention,original,names,rows,len(manifest["targets"]),excluded,**verified_kwargs(host_module,retention))
+        after=(json.dumps(target,sort_keys=True,indent=2)+"\n").encode()
+        need(raw in (base,after),"RESERVATION_FOREIGN_POLICY")
+        preserved["desired_policy_sha256"]=digest(base)
+        current_binding=p["read"](BINDING,0,0o600)
+        binding_base=current_binding if binding_before is None else binding_before
+        binding_after=capacity_binding_image(binding_base,digest(base),digest(after))
+        need(current_binding in (binding_base,binding_after),"RESERVATION_FOREIGN_BINDING")
+        scope={"schema_version":"1.0","action":RESERVATION_ACTION,
+            "policy":{"candidate_sha":args.candidate,"rollback_sha":manifest["rollback_sha"]},
+            "release_id":args.release_id,"manifest_sha256":digest(manifest),
+            "release_scope_sha256":manifest["scope_sha256"],"review_source_sha":review_sha,
+            "source_files_sha256":source_hashes,"reservation_policy":policy,
+            "retention_policy":retention,"installation_targets":[str(DESIRED),str(BINDING),str(record)],
+            "plan":{"before_limit":original["max_stopped_rollback_containers"],
+                    "after_limit":target["max_stopped_rollback_containers"],
+                    "count":len(names),"required_slots":len(manifest["targets"]),
+                    "inventory_sha256":inventory_digest(planner,names,rows),
+                    "before_policy_sha256":digest(base),"after_policy_sha256":digest(after),
+                    "before_binding_sha256":digest(binding_base),"after_binding_sha256":digest(binding_after)},
+            "preserved":preserved,"queue_cutover":False,"provider_writes":False,
+            "standing_authority":False,"container_image_volume_removal_allowed":False}
+        return scope,base,after,raw,binding_base,binding_after,current_binding
+    def exact_approval():
+        private_directory(RESERVATION_LEDGER,n)
+        private_directory(record.parent,n)
+        private_directory(record,n)
+        approval=json.loads(read(record/"approval.json",private=True))
+        need(approval["scope_sha256"]==args.scope_sha==digest(approval["scope"])
+             and approval["scope"]["action"]==RESERVATION_ACTION
+             and approval["owner_oid"]=="bee80bdc-ffb0-4c50-b453-c09d4d411f5f"
+             and 0<=(now()-datetime.fromisoformat(approval["approved_at"])).total_seconds()<=28800,
+             "RESERVATION_APPROVAL_SCOPE")
+        before=read(record/"before-policy.json",private=True)
+        need(digest(before)==approval["scope"]["plan"]["before_policy_sha256"],"RESERVATION_BEFORE_IMAGE")
+        binding_before=read(record/"before-binding.json",private=True)
+        need(digest(binding_before)==approval["scope"]["plan"]["before_binding_sha256"],"RESERVATION_BEFORE_BINDING")
+        return approval["scope"],before,binding_before
+    if args.resume:
+        scope,before,binding_before=exact_approval()
+    else:
+        need(not os.path.lexists(record),"RESERVATION_ALREADY_ATTEMPTED")
+        wait_fresh()
+        with host.release_lock(manifest):
+            current_source()
+            scope,before,after,raw,binding_before,binding_after,current_binding=inspect()
+        sha=digest(scope)
+        if not args.apply:
+            print(json.dumps({"status":"exact_rollback_capacity_reservation_preflight_passed",
+                              "scope_sha256":sha,"scope":scope},sort_keys=True)); return
+        need(args.scope_sha==sha,"EXACT_REVIEWED_RESERVATION_SCOPE")
+        owner=n["owner"](scope)
+        need(owner=="bee80bdc-ffb0-4c50-b453-c09d4d411f5f","OWNER_IDENTITY")
+        need(verify_source()==code,"APPROVED_SOURCE_CHANGED")
+        wait_fresh()
+        with host.release_lock(manifest):
+            current_source()
+            need(inspect()==(scope,before,after,raw,binding_before,binding_after,current_binding),"APPROVED_RESERVATION_CHANGED")
+            private_directory(RESERVATION_LEDGER,n,create=True)
+            private_directory(record.parent,n,create=True)
+            private_directory(record,n,create=True)
+            n["write"](record/"before-policy.json",before,0o400)
+            n["write"](record/"before-binding.json",binding_before,0o400)
+            immutable_record(n,record/"approval.json",{"scope":scope,"scope_sha256":sha,
+                            "owner_oid":owner,"approved_at":now().isoformat()})
+    need(verify_source()==code,"APPROVED_SOURCE_CHANGED")
+    wait_fresh()
+    with host.release_lock(manifest):
+        current_source()
+        need(not os.path.lexists(record/"result.json"),"RESERVATION_ALREADY_RESOLVED")
+        approved,base,pin=exact_approval()
+        need(approved==scope and base==before and pin==binding_before,"RESERVATION_DURABLE_APPROVAL")
+        current,base,after,raw,pin,binding_after,current_binding=inspect(before,binding_before)
+        need(current==scope and base==before and pin==binding_before,"RESERVATION_SCOPE_CHANGED")
+        cleanup_policy(before,after)
+        cleanup_binding(binding_before,binding_after)
+        try:
+            if raw==before: replace_policy(before,after)
+            if current_binding==binding_before: replace_binding(binding_before,binding_after)
+            need(p["read"](DESIRED,0,0o600)==after and p["read"](BINDING,0,0o600)==binding_after,
+                 "RESERVATION_POLICY_READBACK")
+            host_module.verify_installed_policy()
+            # Use the existing effective native admission gate and actual
+            # independent drift evaluator, not a manufactured PASS record.
+            host.ensure_breaker_closed_and_workers_quiescent()
+            guard=json.loads(p["command"](["/usr/bin/python3",
+                "/opt/jason/current/tools/production_drift_guard.py","--config",str(DESIRED)]))
+            need(guard.get("status")=="pass" and guard.get("problems")==[],"RESERVATION_DRIFT")
+            need(inspect(before,binding_before)==(scope,before,after,after,binding_before,binding_after,binding_after),"RESERVATION_POSTFLIGHT_CHANGED")
+        except BaseException:
+            actual_binding=p["read"](BINDING,0,0o600)
+            if actual_binding==binding_after: replace_binding(binding_after,binding_before)
+            else: need(actual_binding==binding_before,"RESERVATION_ROLLBACK_FOREIGN_BINDING")
+            actual=p["read"](DESIRED,0,0o600)
+            if actual==after: replace_policy(after,before)
+            else: need(actual==before,"RESERVATION_ROLLBACK_FOREIGN_POLICY")
+            need(p["read"](DESIRED,0,0o600)==before and p["read"](BINDING,0,0o600)==binding_before,"RESERVATION_ROLLBACK_READBACK")
+            host_module.verify_installed_policy()
+            immutable_record(n,record/"result.json",{"status":"rollback_capacity_reservation_rolled_back",
+                             "scope_sha256":args.scope_sha})
+            raise
+        result={"status":"rollback_capacity_reservation_verified","scope_sha256":args.scope_sha,
+                "release_id":args.release_id,"before_limit":scope["plan"]["before_limit"],
+                "capacity":scope["plan"]["after_limit"],"remaining":scope["plan"]["count"],
+                "removed":0,"provider_writes":False,"production_release_approved":False}
+        immutable_record(n,record/"result.json",result)
+        print(json.dumps(result,sort_keys=True))
+
+
+def capacity_report(planner,retention,reservation,desired,names,rows,targets,excluded, *, verified_points=None):
+    assessment=planner["assess"](list(rows.values()),inventory=names,
+        maximum=desired["max_stopped_rollback_containers"],free_slots=targets,
+        now=now(),policy=retention,excluded_ids=excluded,
+        **({"verified_points":verified_points} if retention["schema_version"]=="2.0" else {}))
+    needed=assessment["required_retirements"]
+    eligible=len(assessment["eligible_retirements"])
+    report={"retained":len(names),"limit":desired["max_stopped_rollback_containers"],
+        "available_slots":assessment["available_slots"],"release_slots_required":targets,
+        "required_retirements":needed,"eligible_duplicate_retirements":eligible,
+        "historical_equivalence_groups":assessment["historical_equivalence_groups"],
+        "historical_candidates":assessment["historical_candidates"],
+        "reservation_ceiling":reservation["maximum_stopped_rollback_containers"],
+        "maximum_retirements_per_transaction":retention["maximum_retirements_per_approved_transaction"]}
+    if retention["schema_version"]=="2.0":
+        report["eligible_historical_retirements"]=report.pop("eligible_duplicate_retirements")
+        report["verified_retained_per_service"]=assessment["verified_retained_per_service"]
+        report["retention_mode"]=assessment["retention_mode"]
+        if eligible and eligible>=needed:
+            report["status"]="verified_cold_archival_review_required"
+            return report
+    if not needed: report["status"]="capacity_available"
+    elif eligible>=needed:
+        report["status"]=("duplicate_archival_available" if needed<=report["maximum_retirements_per_transaction"]
+                          else "duplicate_archival_batches_required")
+    else:
+        try: proposed=planner["reserve_capacity"](desired,inventory_count=len(names),free_slots=targets,policy=reservation)
+        except PermissionError: report["status"]="capacity_policy_review_required"
+        else:
+            report.update(status="reservation_review_required",proposed_limit=proposed["max_stopped_rollback_containers"])
+    return report
+
+
+def capacity_binding_image(raw, before_hash, after_hash):
+    """Change only the exact dependent pin, never another installed hash."""
+    policy=json.loads(raw)
+    need(isinstance(policy,dict) and policy.get("schema_version")=="3.0"
+         and policy.get("per_release_review_required") is True
+         and isinstance(policy.get("file_sha256"),dict)
+         and HEX.fullmatch(before_hash) and HEX.fullmatch(after_hash) and before_hash!=after_hash
+         and policy["file_sha256"].get("desired_state")==before_hash
+         and raw.count(before_hash.encode())==1,"BINDING_BEFORE_PIN")
+    after=raw.replace(before_hash.encode(),after_hash.encode(),1)
+    expected={**policy,"file_sha256":{**policy["file_sha256"],"desired_state":after_hash}}
+    need(json.loads(after)==expected,"BINDING_ONLY_DESIRED_PIN")
+    return after
+
+
+def reservation_evidence(n,planner,record,manifest,review_sha,source,*,completed,scope_sha=None):
+    """Trust only the native root-custodied, exact previously approved transaction."""
+    for path in (RESERVATION_LEDGER,record.parent,record):private_directory(path,n)
+    approval_raw=read(record/"approval.json",private=True); approval=json.loads(approval_raw)
+    scope=approval["scope"]; plan=scope["plan"]
+    need(approval["scope_sha256"]==digest(scope)
+         and (scope_sha is None or approval["scope_sha256"]==scope_sha)
+         and approval["owner_oid"]=="bee80bdc-ffb0-4c50-b453-c09d4d411f5f"
+         and 0<=(now()-datetime.fromisoformat(approval["approved_at"])).total_seconds()<=28800
+         and scope["action"]==RESERVATION_ACTION and scope["policy"]["candidate_sha"]==source
+         and scope["policy"]["rollback_sha"]==manifest["rollback_sha"]
+         and scope["release_id"]==manifest["release_id"] and scope["manifest_sha256"]==digest(manifest)
+         and scope["release_scope_sha256"]==manifest["scope_sha256"] and scope["review_source_sha"]==review_sha
+         and all(scope[k] is False for k in ("queue_cutover","provider_writes","standing_authority","container_image_volume_removal_allowed")),
+         "BINDING_RESERVATION_APPROVAL")
+    before=read(record/"before-policy.json",private=True)
+    need(digest(before)==plan["before_policy_sha256"]==scope["preserved"]["desired_policy_sha256"],"BINDING_RESERVATION_BEFORE")
+    desired=json.loads(before)
+    need(desired["max_stopped_rollback_containers"]==plan["before_limit"] and plan["required_slots"]==len(manifest["targets"]),"BINDING_RESERVATION_LIMIT")
+    proposed=planner["reserve_capacity"](desired,inventory_count=plan["count"],free_slots=plan["required_slots"],policy=scope["reservation_policy"])
+    after=(json.dumps(proposed,sort_keys=True,indent=2)+"\n").encode()
+    need(digest(after)==plan["after_policy_sha256"] and proposed["max_stopped_rollback_containers"]==plan["after_limit"],"BINDING_RESERVATION_AFTER")
+    if completed:
+        # Legacy verified capacity receipts did not authorize modification of the
+        # dependent controller pin. They cannot serve as binding-write authority.
+        need(scope["installation_targets"]==[str(DESIRED),str(record)] and not os.path.lexists(record/"before-binding.json"),"BINDING_LEGACY_RESERVATION_REQUIRED")
+        result_raw=read(record/"result.json",private=True); result=json.loads(result_raw)
+        need(result=={"status":"rollback_capacity_reservation_verified","scope_sha256":approval["scope_sha256"],
+              "release_id":manifest["release_id"],"before_limit":plan["before_limit"],"capacity":plan["after_limit"],
+              "remaining":plan["count"],"removed":0,"provider_writes":False,"production_release_approved":False},"BINDING_RESERVATION_RESULT")
+        return scope,before,after,{"approval_sha256":digest(approval_raw),"result_sha256":digest(result_raw)}
+    need(not os.path.lexists(record/"result.json") and scope["installation_targets"]==[str(DESIRED),str(BINDING),str(record)],"RESERVATION_ALREADY_RESOLVED_OR_LEGACY")
+    binding_before=read(record/"before-binding.json",private=True)
+    binding_after=capacity_binding_image(binding_before,digest(before),digest(after))
+    need(digest(binding_before)==plan["before_binding_sha256"] and digest(binding_after)==plan["after_binding_sha256"],"RESERVATION_APPROVED_BINDING_PAIR")
+    return scope,before,after,binding_before,binding_after
+
+
+def verify_binding_predecessor(h,pin,allowed_desired_hashes):
+    # Maintenance-only inspection. The production release verifier itself is
+    # unchanged. Never bless unrelated drift or grant a release while mismatched.
+    policy=json.loads(pin)
+    need(h.POLICY==BINDING and h.DESIRED==DESIRED and set(policy)==h.REUSABLE_POLICY_FIELDS
+         and policy["schema_version"]=="3.0" and policy["allowed_targets"]==list(h.co.TARGET_ORDER)
+         and policy["per_release_review_required"] is True and SHA.fullmatch(policy["source_sha"])
+         and set(policy["file_sha256"])==set(h.FILES),"BINDING_INSTALLED_POLICY")
+    need(policy["file_sha256"]["desired_state"] in allowed_desired_hashes,"BINDING_APPROVED_PIN")
+    for key,path in h.FILES.items():
+        actual=digest(h.trusted_bytes(path))
+        need(actual in allowed_desired_hashes if key=="desired_state" else actual==policy["file_sha256"][key],"BINDING_UNRELATED_DRIFT:"+key)
+    h.verify_effective_schedule()
+    raw=h.trusted_bytes(h.MIGRATION)
+    need(digest(raw)==policy["native_reader_migration_receipt_sha256"],"BINDING_READER_DRIFT")
+    h.verify_reader_migration(json.loads(raw),policy)
+    for unit in ("jason-scoped-backport-recovery.timer","jason-scoped-backport-requests.path"):
+        for verb,value in (("is-enabled",b"enabled"),("is-active",b"active")):
+            need(h.run("systemctl",verb,unit,timeout=12).stdout.strip()==value,"BINDING_TRIGGER_STATE")
+    for path in (h.PRIVATE,h.PRIVATE/"offers",h.PRIVATE/"transactions",h.PRIVATE/"freeze-backups",h.ROOT_STATE/"consumed-owner-approvals"):
+        h.trusted_directory(path); h.root_directory(path)
+    h.trusted_directory(h.REPO); h.read_pinned_root_owner_public_key(h.TRUST_KEY)
+    return policy
+
+
+def verify_binding_live(args,n,p,planner,pending,h,manifest,scope,guard,*,recovery=False,repaired=False,reporter_pins=None):
+    need(p["command"]([*p["USER"],"/usr/bin/git","ls-remote","https://github.com/al-teamaot-com/jason.git","refs/heads/main"]).decode().split()==[args.candidate,"refs/heads/main"],"BINDING_CURRENT_SOURCE")
+    if recovery:
+        verify_binding_fault(n,p,h,guard,scope["preserved"]["host_anchor"],repaired=repaired,reporter_pins=reporter_pins)
+    else:
+        need(guard.host_mutation_quiescent(),"BINDING_NATIVE_HEALTH")
+    need(audit_accepted(),"BINDING_AUDIT_HEALTH")
+    pending(SimpleNamespaceForPending(p))
+    prior=completed_active_offer(h,manifest["release_id"]); preserved=scope["preserved"]
+    need(prior==preserved.get("completed_active_offer"),"BINDING_PREDECESSOR_CHANGED")
+    for path in (h.PRIVATE/"transactions").glob("release-*.json"):
+        need(h.root_json(path).get("outcome") in h.RESOLVED,"BINDING_UNRESOLVED_RELEASE")
+    h.require_normal_deployment_enabled(h.FREEZE.parent,manifest["release_policy_sha256"])
+    readback=h.readback.verify_live()
+    need(readback is not None and readback["host_revision"]==preserved["host_anchor"]
+         and h.readback.inspect_components()==preserved["components"]
+         and {name:h.peer_snapshot(h.required_container(name),name) for name in manifest["protected_services"]}==preserved["protected"]
+         and {t["name"]:h.config_fingerprint(h.required_container(t["name"])) for t in manifest["targets"]}==preserved["target_configuration"],"BINDING_PROTECTED_COMPONENTS_CHANGED")
+    need(digest(p["read"](n["HOLD"],1000,0o664))==preserved["hold_sha256"]
+         and digest(p["read"](NORMAL/"deployment.json",0,0o644))==preserved["deployment_config_sha256"],"BINDING_HOLD_OR_FREEZE_CHANGED")
+    desired=json.loads(p["read"](DESIRED,0,0o600)); names,rows=all_stopped(p["command"],desired["rollback_container_prefixes"])
+    need(len(names)==scope["plan"]["count"] and inventory_digest(planner,names,rows)==scope["plan"]["inventory_sha256"],"BINDING_INVENTORY_CHANGED")
+    reservation_space(scope["reservation_policy"],p["command"])
+
+
+class SimpleNamespaceForPending:
+    def __init__(self,p):self.p=p
+
+
+def restore_interrupted_pair(args,n,p,code,planner,pending,verify_source,wait_fresh,h,manifest,profile,review_sha,replace_policy,cleanup_policy,replace_binding,cleanup_binding):
+    """Recover an interrupted two-file reservation using only its original scope."""
+    need(HEX.fullmatch(args.scope_sha or ""),"RESERVATION_RECOVERY_EXACT_SCOPE")
+    record=RESERVATION_LEDGER/args.candidate/args.release_id
+    scope,before,after,pin_before,pin_after=reservation_evidence(n,planner,record,manifest,review_sha,args.candidate,completed=False,scope_sha=args.scope_sha)
+    need(verify_source()==code,"RESERVATION_RECOVERY_SOURCE")
+    wait_fresh()
+    guard=h.IndependentHostGuard()
+    with guard.host_release_transaction():
+        need(reservation_evidence(n,planner,record,manifest,review_sha,args.candidate,completed=False,scope_sha=args.scope_sha)==(scope,before,after,pin_before,pin_after),"RESERVATION_RECOVERY_SCOPE_CHANGED")
+        raw=p["read"](DESIRED,0,0o600); pin=p["read"](BINDING,0,0o600)
+        need(raw in (before,after) and pin in (pin_before,pin_after),"RESERVATION_RECOVERY_FOREIGN_PAIR")
+        if (raw==before)==(pin==pin_before):return
+        verify_binding_predecessor(h,pin,{digest(before),digest(after)})
+        verify_binding_live(args,n,p,planner,pending,h,manifest,scope,guard)
+        cleanup_policy(before,after);cleanup_binding(pin_before,pin_after)
+        # Restore only the interrupted half to the exact approved rollback bytes.
+        if raw==after:replace_policy(after,before)
+        else:replace_binding(pin_after,pin_before)
+        h.verify_installed_policy(profile)
+        need(p["read"](DESIRED,0,0o600)==before and p["read"](BINDING,0,0o600)==pin_before,"RESERVATION_RECOVERY_READBACK")
+
+
+def reconcile_binding(args,n,p,code,planner,pending,verify_source,wait_fresh,h,manifest,profile,review_sha,replace_binding,cleanup_binding,*,recover_native=None,reporter_pins=None):
+    """Repair a completed legacy reservation under a separate exact Owner decision."""
+    recovery=getattr(args,"recover_binding_fault",False)
+    need(not recovery or (recover_native is not None and reporter_pins),"BINDING_RECOVERY_NATIVE_PORTS")
+    def wait_health():
+        if not recovery:wait_fresh()
+    def check_live(old,guard,*,repaired=False,final=False):
+        if recovery and not final:
+            verify_binding_live(args,n,p,planner,pending,h,manifest,old,guard,recovery=True,repaired=repaired,reporter_pins=reporter_pins)
+        else:verify_binding_live(args,n,p,planner,pending,h,manifest,old,guard)
+    source=args.reservation_source
+    need(isinstance(source,str) and SHA.fullmatch(source),"BINDING_RESERVATION_SOURCE")
+    prior=RESERVATION_LEDGER/source/args.release_id
+    record=BINDING_LEDGER/args.candidate/args.release_id
+    def inspect(pin_before=None):
+        old,before,after,evidence=reservation_evidence(n,planner,prior,manifest,review_sha,source,completed=True)
+        need(p["read"](DESIRED,0,0o600)==after,"BINDING_LIVE_APPROVED_POLICY")
+        pin=p["read"](BINDING,0,0o600); base=pin if pin_before is None else pin_before
+        target=capacity_binding_image(base,digest(before),digest(after))
+        need(pin in (base,target),"BINDING_FOREIGN_POLICY")
+        verify_binding_predecessor(h,pin,{digest(before),digest(after)})
+        scope={"schema_version":"1.0","action":BINDING_ACTION,
+            "policy":{"candidate_sha":args.candidate,"rollback_sha":manifest["rollback_sha"]},
+            "release_id":args.release_id,"reservation_source":source,"reservation_scope_sha256":digest(old),
+            "reservation_evidence":evidence,"source_files_sha256":{k:digest(v) for k,v in code.items()},
+            "installation_targets":[str(BINDING),str(record)],"before_binding_sha256":digest(base),
+            "after_binding_sha256":digest(target),"desired_policy_sha256":digest(after),
+            "approved_capacity":old["plan"]["after_limit"],"queue_cutover":False,"provider_writes":False,"standing_authority":False}
+        if recovery:
+            scope.update(recovery_fault="exact_stale_capacity_pin_failed_recovery_service",
+                recovery_steps=[RECOVERY_UNIT,DRIFT_REPORTER_UNIT,"native_root_breaker_revalidation"],
+                retain_verified_binding_if_native_revalidation_pending=True)
+        return old,base,target,pin,scope
+    def locked():return h.IndependentHostGuard()
+    if args.resume:
+        for path in (BINDING_LEDGER,record.parent,record):private_directory(path,n)
+        a=json.loads(read(record/"approval.json",private=True)); base=read(record/"before-binding.json",private=True); scope=a["scope"]
+        need(a["scope_sha256"]==args.scope_sha==digest(scope) and a["owner_oid"]=="bee80bdc-ffb0-4c50-b453-c09d4d411f5f" and 0<=(now()-datetime.fromisoformat(a["approved_at"])).total_seconds()<=28800 and digest(base)==scope["before_binding_sha256"],"BINDING_RESUME_APPROVAL")
+    else:
+        need(not os.path.lexists(record),"BINDING_ALREADY_ATTEMPTED")
+        wait_health();guard=locked()
+        with guard.host_release_transaction():
+            old,base,target,pin,scope=inspect()
+            check_live(old,guard)
+        sha=digest(scope)
+        if not args.apply:
+            print(json.dumps({"status":"exact_rollback_capacity_binding_preflight_passed","scope_sha256":sha,"scope":scope},sort_keys=True));return
+        need(args.scope_sha==sha,"BINDING_EXACT_SCOPE")
+        owner=n["owner"](scope);need(owner=="bee80bdc-ffb0-4c50-b453-c09d4d411f5f","BINDING_OWNER_IDENTITY")
+        need(verify_source()==code,"BINDING_SOURCE_CHANGED")
+        wait_health();guard=locked()
+        with guard.host_release_transaction():
+            need(inspect()==(old,base,target,pin,scope),"BINDING_APPROVED_STATE_CHANGED")
+            check_live(old,guard)
+            for path in (BINDING_LEDGER,record.parent,record):private_directory(path,n,create=True)
+            n["write"](record/"before-binding.json",base,0o400)
+            immutable_record(n,record/"approval.json",{"scope":scope,"scope_sha256":sha,"owner_oid":owner,"approved_at":now().isoformat()})
+    need(verify_source()==code,"BINDING_SOURCE_CHANGED")
+    wait_health();guard=locked()
+    with guard.host_release_transaction():
+        need(not os.path.lexists(record/"result.json"),"BINDING_ALREADY_RESOLVED")
+        old,base2,target,pin,current=inspect(base)
+        need(base2==base and current==scope and digest(scope)==args.scope_sha,"BINDING_APPROVED_SCOPE_CHANGED")
+        approval=json.loads(read(record/"approval.json",private=True));need(approval["scope"]==scope and approval["scope_sha256"]==args.scope_sha and approval["owner_oid"]=="bee80bdc-ffb0-4c50-b453-c09d4d411f5f" and 0<=(now()-datetime.fromisoformat(approval["approved_at"])).total_seconds()<=28800 and read(record/"before-binding.json",private=True)==base,"BINDING_DURABLE_APPROVAL")
+        check_live(old,guard,repaired=pin==target)
+        cleanup_binding(base,target)
+        try:
+            if pin==base:replace_binding(base,target)
+            h.verify_installed_policy(profile)
+            need(inspect(base)==(old,base,target,target,scope),"BINDING_POSTFLIGHT_CHANGED")
+            if recovery:
+                check_live(old,guard,repaired=True)
+                immutable_record(n,record/"binding-verified.json",{"scope_sha256":args.scope_sha,
+                    "status":"exact_binding_verified_native_revalidation_pending","binding_sha256":digest(target)})
+            else:
+                verify_binding_drift_pass(p)
+                check_live(old,guard)
+        except BaseException:
+            actual=p["read"](BINDING,0,0o600)
+            if actual==target:replace_binding(target,base)
+            else:need(actual==base,"BINDING_ROLLBACK_FOREIGN_POLICY")
+            need(p["read"](BINDING,0,0o600)==base,"BINDING_ROLLBACK_READBACK")
+            immutable_record(n,record/"result.json",{"status":"rollback_capacity_binding_rolled_back","scope_sha256":args.scope_sha})
+            raise
+        if not recovery:
+            record_binding_success(n,record,scope,args)
+            return
+    # The failed unit and native root breaker transition take the same shared
+    # locks themselves. Never hold those locks while asking them to run. The
+    # installed pin is independently verified; the original open breaker is
+    # left to its native revalidation, never edited or forcibly closed here.
+    recover_native()
+    wait_fresh()
+    guard=locked()
+    with guard.host_release_transaction():
+        need(verify_source()==code and not os.path.lexists(record/"result.json"),"BINDING_FINAL_SOURCE_OR_RESULT")
+        need(inspect(base)==(old,base,target,target,scope),"BINDING_FINAL_SCOPE_CHANGED")
+        h.verify_installed_policy(profile)
+        verify_binding_drift_pass(p)
+        check_live(old,guard,final=True)
+        record_binding_success(n,record,scope,args)
+
+
+RECOVERY_UNIT="jason-scoped-backport-recovery.service"
+DRIFT_REPORTER_UNIT="jason-production-drift-watchdog.service"
+RECOVERY_FAULT={"kind":"failed_system_unit","state":"failed","unit":RECOVERY_UNIT}
+REPORTER_FAULT={"kind":"failed_system_unit","state":"failed","unit":DRIFT_REPORTER_UNIT}
+DRIFT_EVALUATOR=Path("/opt/jason/current/tools/production_drift_guard.py")
+
+
+def verify_binding_drift_pass(p):
+    report=json.loads(p["command"](["/usr/bin/python3",str(DRIFT_EVALUATOR),"--config",str(DESIRED)]))
+    need(report.get("status")=="pass" and report.get("problems")==[],"BINDING_POSTFLIGHT_DRIFT")
+
+
+def record_binding_success(n,record,scope,args):
+    result={"status":"rollback_capacity_binding_verified","scope_sha256":args.scope_sha,"release_id":args.release_id,"capacity":scope["approved_capacity"],"removed":0,"production_release_approved":False,"provider_writes":False}
+    if scope.get("recovery_fault"):result["native_breaker_revalidated"]=True
+    immutable_record(n,record/"result.json",result);print(json.dumps(result,sort_keys=True))
+
+
+def exact_binding_fault(control,recorded,evaluated,*,repaired,anchor):
+    """Maintenance admission for this single known failed-unit fault only."""
+    baseline=control["last_known_good"]["manifest"]; breaker=control["circuit_breaker"]
+    need(baseline.get("complete") is True and all(baseline.get(k)==anchor for k in
+         ("revision","host_revision","runtime_revision","mcp_revision")),"BINDING_RECOVERY_LKG")
+    need(breaker.get("state")=="open" and breaker.get("source")=="production_drift_watchdog"
+         and breaker.get("reason")=="continuous_production_drift_detected"
+         and breaker.get("problem_count")==1 and breaker.get("problem_kinds")==["failed_system_unit"],"BINDING_RECOVERY_BREAKER")
+    for report in (recorded,evaluated):
+        stamp=datetime.fromisoformat(report["observed_at"])
+        need(stamp.utcoffset() is not None and 0<=(now()-stamp).total_seconds()<=180,"BINDING_RECOVERY_STALE_DRIFT")
+    recorded_fault=recorded.get("status")=="drift_detected" and recorded.get("problems")==[RECOVERY_FAULT]
+    recorded_clean=recorded.get("status")=="pass" and recorded.get("problems")==[]
+    need(recorded_fault or (repaired and recorded_clean),"BINDING_RECOVERY_RECORDED_DRIFT")
+    problems=evaluated.get("problems"); expected=sorted([RECOVERY_FAULT,REPORTER_FAULT],key=lambda r:r["unit"])
+    failed=evaluated.get("status")=="drift_detected" and problems in ([RECOVERY_FAULT],expected)
+    recovering=repaired and ((evaluated.get("status")=="drift_detected" and problems==[REPORTER_FAULT]) or
+                             (evaluated.get("status")=="pass" and problems==[]))
+    need(failed or recovering,"BINDING_RECOVERY_UNRELATED_DRIFT")
+    return problems
+
+
+def unit_properties(p,unit,keys):
+    raw=p["command"](["/usr/bin/systemctl","show",unit,*["-p"+k for k in keys]]).decode()
+    values=dict(line.split("=",1) for line in raw.splitlines() if "=" in line)
+    need(set(values)==set(keys),"BINDING_RECOVERY_UNIT_PROPERTIES")
+    return values
+
+
+def verify_binding_fault(n,p,h,guard,anchor,*,repaired,reporter_pins):
+    need(guard._held and guard._source_sha()==anchor,"BINDING_RECOVERY_LOCK_OR_SOURCE")
+    if repaired and guard.host_mutation_quiescent():return
+    control=json.loads(p["read"](n["ROOT_CONTROL"],0,0o600));recorded=json.loads(p["read"](MANAGER/"production-drift.json",0,0o600))
+    h.readback.verify_legacy_anchor(h.readback.verify_live(),control["last_known_good"]["manifest"])
+    need(digest(p["read"](DRIFT_EVALUATOR,0))==p["PINNED"][str(DRIFT_EVALUATOR)],"BINDING_RECOVERY_DRIFT_EVALUATOR_PIN")
+    probe=("import json,sys;from pathlib import Path;p=Path(sys.argv[1]);n={'__name__':'native_drift_preflight','__file__':str(p)};"
+           "exec(compile(p.read_bytes(),str(p),'exec'),n);print(json.dumps(n['evaluate'](json.loads(Path(sys.argv[2]).read_text()))))")
+    evaluated=json.loads(p["command"](["/usr/bin/python3","-I","-B","-c",probe,str(DRIFT_EVALUATOR),str(DESIRED)],75))
+    problems=exact_binding_fault(control,recorded,evaluated,repaired=repaired,anchor=anchor)
+    if RECOVERY_FAULT in problems:
+        keys=("LoadState","ActiveState","MainPID","Result","InvocationID")
+        unit=unit_properties(p,RECOVERY_UNIT,keys); invocation=unit.pop("InvocationID")
+        need(unit=={"LoadState":"loaded","ActiveState":"failed","MainPID":"0","Result":"exit-code"} and re.fullmatch(r"[0-9a-f]{32}",invocation),"BINDING_RECOVERY_UNIT_STATE")
+        log=p["command"](["/usr/bin/journalctl","--no-pager","--output=cat","_SYSTEMD_INVOCATION_ID="+invocation])
+        need(b"ScopedBackportDenied: SCOPED_BACKPORT_COORDINATED_INSTALLED_SOURCE_DRIFT" in log,"BINDING_RECOVERY_CAUSE")
+    if REPORTER_FAULT in problems:
+        need(bool(reporter_pins) and all(digest(p["read"](Path(path),0))==pin for path,pin in reporter_pins.items()),"BINDING_RECOVERY_REPORTER_PIN")
+        keys=("LoadState","ActiveState","MainPID","Result","ExecMainCode","ExecMainStatus")
+        need(unit_properties(p,DRIFT_REPORTER_UNIT,keys)=={"LoadState":"loaded","ActiveState":"failed","MainPID":"0","Result":"exit-code","ExecMainCode":"1","ExecMainStatus":"2"},"BINDING_RECOVERY_REPORTER_STATE")
+    need(not list((MANAGER/"protected-transitions/requests").glob("*.json")),"BINDING_RECOVERY_PENDING_TRANSITION")

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import ast
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
 import os
@@ -19,15 +19,16 @@ import re
 import shlex
 import stat
 import tempfile
+import time
 from typing import Mapping
 
 from tools import scoped_backport_coordinated as co
 from tools import scoped_backport_component_readback as readback
 from implementation.kernel.signed_owner_release_v2 import (
     read_retired_release_policy, require_retired_release_mode,
-    require_normal_deployment_enabled,
+    require_normal_deployment_enabled, OWNER_PRINCIPAL,
 )
-from tools.pmv4_host_release_guard import IndependentHostGuard
+from tools.pmv4_host_release_guard import IndependentHostGuard, HostGateDenied
 from tools.scoped_backport_native_host import (
     NativeScopedBackportHost, ROOT_STATE, CONTROL, DRIFT, FREEZE,
     TRUST_KEY, APPROVAL, exact_file, root_directory, root_json,
@@ -53,6 +54,11 @@ HEALTH = {
     "jason-teams-gateway": (3979, "node"),
 }
 RESOLVED = {"production_components_verified", "rollback_verified", "failed_before_mutation"}
+OWNER_UAT_SOURCE = "config/communications/owner-uat-coordinated-canary.json"
+OWNER_UAT_COMPONENTS = ("jason-runtime", "jason-mcp-pilot")
+OWNER_UAT_READBACK_DIRECTORY = "/etc/jason-owner-release/coordinated-readback"
+OWNER_UAT_BIND = ("bind", OWNER_UAT_READBACK_DIRECTORY, OWNER_UAT_READBACK_DIRECTORY, False)
+
 
 # These exact paths are part of the independently reviewed installation.
 # In particular, an installed host adapter without a native recovery dispatcher
@@ -78,6 +84,27 @@ FILES = {
     "normal_approval_watch": Path("/etc/systemd/system/jason-scoped-backport-requests.path.d/95-coordinated-normal-release.conf"),
     "normal_recovery_dispatch": Path("/etc/systemd/system/jason-scoped-backport-recovery.service.d/95-coordinated-normal-release.conf"),
 }
+RETENTION_REVIEW_FILES = {
+    "retention_review_planner": INSTALL / "tools/rollback_retention_plan.py",
+    "retention_review_native": INSTALL / "tools/rollback_retention_native.py",
+    "retention_review_policy": Path("/etc/jason-owner-release/rollback-retention-policy-v2.json"),
+}
+
+
+def installed_file_closure(policy):
+    keys=set(policy["file_sha256"])
+    base=set(FILES)
+    if keys==base:
+        return FILES
+    if policy["schema_version"]=="3.0" and keys==base|set(RETENTION_REVIEW_FILES):
+        return {**FILES,**RETENTION_REVIEW_FILES}
+    deny("COORDINATED_INSTALL_CLOSURE")
+
+
+def retention_review_installed(policy):
+    return set(RETENTION_REVIEW_FILES) <= set(installed_file_closure(policy))
+
+
 POLICY_FIELDS = {
     "schema_version", "manifest_sha256", "profile_sha256", "source_sha",
     "file_sha256", "native_reader_migration_receipt_sha256",
@@ -335,9 +362,7 @@ def verify_installed_policy(profile: Mapping | None = None) -> dict:
     else:
         deny("COORDINATED_ROOT_INSTALL_POLICY")
     require_sha(p["source_sha"], "ROOT_SOURCE")
-    if set(p["file_sha256"]) != set(FILES):
-        deny("COORDINATED_INSTALL_CLOSURE")
-    for name, path in FILES.items():
+    for name, path in installed_file_closure(p).items():
         if sha256(trusted_bytes(path)).hexdigest() != p["file_sha256"][name]:
             deny("COORDINATED_INSTALLED_SOURCE_DRIFT")
     verify_effective_schedule()
@@ -383,7 +408,18 @@ def required_container(name: str) -> dict:
     return item
 
 
-def config_fingerprint(item: Mapping) -> str:
+def extra_mount_required(mounts: list[tuple], expected: tuple) -> bool:
+    """Preserve a pre-existing exact read-only bind; deny any conflict or duplicate."""
+    matches = [mount for mount in mounts if mount[2] == expected[2]]
+    if not matches:
+        return True
+    if matches != [expected]:
+        deny("COORDINATED_OWNER_UAT_MOUNT_CONFLICT")
+    return False
+
+
+def config_fingerprint(item: Mapping, *, environment: Mapping | None = None,
+                       extra_mount: tuple | None = None) -> str:
     """Compare configuration without writing environment secrets to receipts."""
     c, h = item["Config"], item["HostConfig"]
     values = {}
@@ -393,6 +429,11 @@ def config_fingerprint(item: Mapping) -> str:
             deny("COORDINATED_ENVIRONMENT_AMBIGUOUS")
         values[key] = value
     values.pop("JASON_SOURCE_REVISION", None)
+    values.update(environment or {})
+    mounts = [(m["Type"], m["Source"], m["Destination"], m["RW"])
+              for m in item.get("Mounts") or []]
+    if extra_mount is not None and extra_mount_required(mounts, extra_mount):
+        mounts.append(extra_mount)
     # Retain the prior security settings, identities, networks and all mounts.
     return digest({
         "environment": values,
@@ -400,10 +441,53 @@ def config_fingerprint(item: Mapping) -> str:
         "host": {k:h.get(k) for k in ("ReadonlyRootfs","Privileged","CapDrop","CapAdd",
                    "SecurityOpt","Memory","NanoCpus","PidsLimit","NetworkMode","RestartPolicy",
                    "PortBindings","Devices","Tmpfs","PidMode","IpcMode")},
-        "mounts": sorted((m["Type"], m["Source"], m["Destination"], m["RW"])
-                         for m in item.get("Mounts") or []),
+        "mounts": sorted(mounts),
         "networks": sorted(item.get("NetworkSettings", {}).get("Networks", {})),
     })
+
+
+def owner_uat_environment(repo: Path, manifest: Mapping, *, now: datetime) -> dict[str, dict[str, str]]:
+    """Admit only the source-pinned nonexecuting canary, never arbitrary env or mounts."""
+    projections = manifest["projections"]
+    opted_in = [p for p in projections.values() if OWNER_UAT_SOURCE in p["changed_files"]]
+    if not opted_in:
+        return {}
+    targets = tuple(t["name"] for t in manifest["targets"])
+    if (manifest["schema_version"] != "3.0" or targets != OWNER_UAT_COMPONENTS
+            or len(opted_in) != len(projections)):
+        deny("COORDINATED_OWNER_UAT_TARGET_SCOPE")
+    blobs = [co._git(repo, "show", p["candidate_sha"] + ":" + OWNER_UAT_SOURCE) for p in opted_in]
+    if not 0 < len(blobs[0]) <= 4096 or any(raw != blobs[0] for raw in blobs):
+        deny("COORDINATED_OWNER_UAT_SOURCE_DIFFERS")
+    try:
+        campaign = json.loads(blobs[0])
+        expires = datetime.fromisoformat(campaign["expires_at"])
+        if (
+            set(campaign) != {"schema_version", "purpose", "organization_id", "recipient",
+                              "capability", "execution_permitted", "session_id", "expires_at"}
+            or campaign["schema_version"] != "1.0"
+            or campaign["purpose"] != "owner_teams_nonexecuting_uat"
+            or campaign["organization_id"] != "aot"
+            or campaign["recipient"] != OWNER_PRINCIPAL
+            or campaign["capability"] != "interaction.owner.acceptance.record"
+            or campaign["execution_permitted"] is not False
+            or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_:-]{4,87}", campaign["session_id"])
+            or expires.utcoffset() != timedelta(0) or not timedelta(0) < expires - now <= timedelta(hours=48)
+        ):
+            deny("COORDINATED_OWNER_UAT_CONFIGURATION")
+    except (ValueError, TypeError, KeyError):
+        deny("COORDINATED_OWNER_UAT_CONFIGURATION")
+    return {
+        name: {
+            "JASON_OWNER_UAT_MODE": "nonexecuting_test_only",
+            "JASON_OWNER_UAT_WORKER_ENABLED": "true" if name == "jason-runtime" else "false",
+            "JASON_OWNER_UAT_SESSION_ID": campaign["session_id"],
+            "JASON_OWNER_UAT_COORDINATED_RELEASE_ID": manifest["release_id"],
+            "JASON_OWNER_UAT_COMPONENT": name,
+            "JASON_OWNER_UAT_CAMPAIGN_EXPIRES_AT": expires.isoformat(),
+        } for name in targets
+    }
+
 
 
 def exact_original(item: Mapping, target: Mapping) -> bool:
@@ -487,6 +571,8 @@ class CoordinatedHost(NativeScopedBackportHost):
         self.active_profile = None
         self.active_review_sha = None
         self._staging = False
+        self.canary_environment: dict[str, dict[str, str]] = {}
+        self.candidate_configs: dict[str, str] = {}
 
     def enforce_installed_root_trust(self, profile: Mapping) -> None:
         self._staging = False
@@ -570,11 +656,20 @@ class CoordinatedHost(NativeScopedBackportHost):
         bootstrap = ("import runpy,sys;sys.path.insert(0,"
                      + repr(str(INSTALL)) + ");"
                      "runpy.run_module('tools.coordinated_deploy_live_container',run_name='__main__')")
-        return ["/usr/bin/python3", "-I", "-B", "-c", bootstrap, "--live", name,
+        args = ["/usr/bin/python3", "-I", "-B", "-c", bootstrap, "--live", name,
                 "--image", t["candidate_image"],
                 "--rollback", self._rollback_name(name, m),
                 "--source-revision", m["projections"][t["projection"]]["candidate_sha"],
                 "--health-url", f"http://127.0.0.1:{port}/healthz", "--health-runtime", runtime]
+        environment = self.canary_environment.get(name)
+        if environment:
+            for key, value in sorted(environment.items()):
+                args.extend(("--set-env", key + "=" + value))
+            mounts = [(row["Type"], row["Source"], row["Destination"], row["RW"])
+                      for row in required_container(name).get("Mounts", [])]
+            if extra_mount_required(mounts, OWNER_UAT_BIND):
+                args.extend(("--add-readonly-bind", OWNER_UAT_READBACK_DIRECTORY + ":" + OWNER_UAT_READBACK_DIRECTORY))
+        return args
 
     def _frozen(self, manifest: Mapping) -> dict:
         """Revalidate the exact current policy; never retire a marker here."""
@@ -636,6 +731,10 @@ class CoordinatedHost(NativeScopedBackportHost):
         self.previous_readback = readback.verify_live()
         self.original_components = readback.inspect_components()
         self.original_configs = {}
+        self.candidate_configs = {}
+        self.canary_environment = owner_uat_environment(self.repo, manifest, now=datetime.now(timezone.utc))
+        if self.canary_environment:
+            trusted_directory(Path(OWNER_UAT_READBACK_DIRECTORY))
         for t in manifest["targets"]:
             name = t["name"]
             item = required_container(name)
@@ -643,6 +742,9 @@ class CoordinatedHost(NativeScopedBackportHost):
                 deny("COORDINATED_ORIGINAL_IDENTITY_OR_RETAINED_NAME")
             assert_healthy(item, name)
             self.original_configs[name] = config_fingerprint(item)
+            environment = self.canary_environment.get(name)
+            self.candidate_configs[name] = config_fingerprint(
+                item, environment=environment, extra_mount=OWNER_UAT_BIND if environment else None)
             for key, rev in (("candidate_image", manifest["projections"][t["projection"]]["candidate_sha"]),
                              ("rollback_image", t["rollback_revision"])):
                 image = json.loads(run("docker", "image", "inspect", t[key], timeout=15).stdout)
@@ -732,6 +834,7 @@ class CoordinatedHost(NativeScopedBackportHost):
             "release_id":manifest["release_id"], "scope_sha256":manifest["scope_sha256"],
             "approval_id":decision["approval_id"], "protected_before":protected,
             "original_configs":self.original_configs, "original_components":self.original_components,
+            "candidate_configs":self.candidate_configs,
             "previous_readback":self.previous_readback, "host_anchor":self.host_anchor,
             "mutation_attempted":False, "status":"intent_durable_no_mutation", "created_at":utcnow(),
         })
@@ -780,15 +883,41 @@ class CoordinatedHost(NativeScopedBackportHost):
         ids = dict(self._journal(m).get("candidate_ids", {}))
         ids[t["name"]] = item["Id"]
         self._journal_update(m, "candidate_identity_durable", candidate_ids=ids)
-        self._verify_candidate(m, t, item)
+        self._wait_candidate_ready(m, t, item)
         self._journal_update(m, "component_replacement_verified")
 
-    def _verify_candidate(self, m: Mapping, t: Mapping, item: Mapping) -> None:
-        assert_healthy(item, t["name"])
-        if (item["Image"] != t["candidate_image"]
+    def _verify_candidate_identity(self, m: Mapping, t: Mapping, item: Mapping) -> None:
+        name = t["name"]
+        journal = self._journal(m)
+        if (item["Id"] != journal["candidate_ids"].get(name)
+                or item["Image"] != t["candidate_image"]
                 or source(item) != m["projections"][t["projection"]]["candidate_sha"]
-                or config_fingerprint(item) != self._journal(m)["original_configs"][t["name"]]):
+                or config_fingerprint(item) != journal.get("candidate_configs", journal["original_configs"])[name]):
             deny("COORDINATED_CANDIDATE_OR_CONFIGURATION_DRIFT")
+
+    def _wait_candidate_ready(self, m: Mapping, t: Mapping, item: Mapping) -> None:
+        # The deploy helper has passed the HTTP health probe. Docker's own
+        # health check runs on a separate schedule and can still be starting.
+        started_at = item["State"]["StartedAt"]
+        deadline = time.monotonic() + 60
+        while True:
+            self._verify_candidate_identity(m, t, item)
+            state = item["State"]
+            if state["StartedAt"] != started_at:
+                deny("COORDINATED_CANDIDATE_RESTARTED_DURING_READINESS")
+            health = (state.get("Health") or {}).get("Status")
+            if not (state["Running"] and state["Status"] == "running" and health == "starting"):
+                assert_healthy(item, t["name"])
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                deny("COORDINATED_CANDIDATE_READINESS_TIMEOUT")
+            time.sleep(min(2, remaining))
+            item = required_container(t["name"])
+
+    def _verify_candidate(self, m: Mapping, t: Mapping, item: Mapping) -> None:
+        self._verify_candidate_identity(m, t, item)
+        assert_healthy(item, t["name"])
 
     def verify_candidate_targets(self, m: Mapping) -> None:
         for t in m["targets"]:
@@ -852,7 +981,7 @@ class CoordinatedHost(NativeScopedBackportHost):
             if expected_id is not None:
                 if current["Id"] != expected_id:
                     deny("COORDINATED_REPLACEMENT_ID_DRIFT")
-            elif config_fingerprint(current) != journal["original_configs"][name]:
+            elif config_fingerprint(current) != journal.get("candidate_configs", journal["original_configs"])[name]:
                 deny("COORDINATED_INTERRUPTED_CANDIDATE_UNVERIFIED")
             run("docker", "rm", "-f", name, timeout=90)
         run("docker", "rename", retained_name, name, timeout=30)
@@ -873,7 +1002,6 @@ class CoordinatedHost(NativeScopedBackportHost):
             else:
                 code = "fetch('http://127.0.0.1:%d/healthz',{signal:AbortSignal.timeout(3000)}).then(r=>{if(r.status!==200)process.exit(1)}).catch(()=>process.exit(1))" % port
                 probe = ["node", "-e", code]
-            import time
             for _ in range(30):
                 if run("docker", "exec", t["name"], *probe, timeout=8, allow_failure=True).returncode == 0:
                     try:
@@ -911,22 +1039,44 @@ class CoordinatedHost(NativeScopedBackportHost):
     def recover(self, m: Mapping) -> dict:
         """Crash recovery only; never promotes or closes a breaker."""
         self._bound(m)
-        with self.release_lock(m):
-            self._require_current_staged_scope()
-            journal = self._journal(m)
-            if journal["manifest_sha256"] != digest(m) or journal["scope_sha256"] != m["scope_sha256"]:
-                deny("COORDINATED_RECOVERY_SCOPE")
-            if journal.get("outcome") in RESOLVED:
-                return {"status":"resolved_prior_attempt_no_action"}
-            self.open_breaker("SCOPED_BACKPORT_COORDINATED_INTERRUPTED_TRANSACTION")
-            if journal.get("mutation_attempted"):
-                if journal["approval_id"] not in self.consumed_approvals():
-                    deny("COORDINATED_RECOVERY_NO_CONSUMED_PROOF")
-                for t in reversed(m["targets"]):
-                    self.restore_exact_target(m,t)
-                self.verify_rollback(m)
-                self.clear_component_readback(m)
-            self.verify_protected_unchanged(journal["protected_before"])
-            self.verify_freeze_restored(m)
-            self.record_outcome(m,"rollback_verified" if journal.get("mutation_attempted") else "failed_before_mutation")
-            return {"status":"interrupted_rollback_verified_breaker_open"}
+        entered = False
+        try:
+            with self.release_lock(m):
+                entered = True
+                self._require_current_staged_scope()
+                journal = self._journal(m)
+                if journal["manifest_sha256"] != digest(m) or journal["scope_sha256"] != m["scope_sha256"]:
+                    deny("COORDINATED_RECOVERY_SCOPE")
+                if journal.get("outcome") in RESOLVED:
+                    return {"status":"resolved_prior_attempt_no_action"}
+                self.open_breaker("SCOPED_BACKPORT_COORDINATED_INTERRUPTED_TRANSACTION")
+                if journal.get("mutation_attempted"):
+                    if journal["approval_id"] not in self.consumed_approvals():
+                        deny("COORDINATED_RECOVERY_NO_CONSUMED_PROOF")
+                    for t in reversed(m["targets"]):
+                        self.restore_exact_target(m,t)
+                    self.verify_rollback(m)
+                    self.clear_component_readback(m)
+                self.verify_protected_unchanged(journal["protected_before"])
+                self.verify_freeze_restored(m)
+                self.record_outcome(m,"rollback_verified" if journal.get("mutation_attempted") else "failed_before_mutation")
+                return {"status":"interrupted_rollback_verified_breaker_open"}
+        except HostGateDenied as exc:
+            # Only actual lock-acquisition contention on an independently
+            # root-custodied TERMINAL transaction is an expected deferral.
+            # Never suppress a failure inside recovery, a changed/unresolved
+            # journal, an untrusted lock, or a failure to read exact evidence.
+            # No release mutation, rollback, breaker reset or success receipt
+            # occurs here. The existing scheduler retries on its next tick.
+            if entered or str(exc) != "PMV4_HOST_TRANSACTION_BUSY":
+                raise
+            journal = root_json(self._journal_path(m))
+            if (journal.get("release_id") != m["release_id"]
+                    or journal.get("manifest_sha256") != digest(m)
+                    or journal.get("scope_sha256") != m["scope_sha256"]
+                    or journal.get("status") != "outcome_recorded"
+                    or journal.get("outcome") not in RESOLVED):
+                raise
+            return {"status": "coordinated_recovery_deferred_host_transaction_busy",
+                    "release_id": m["release_id"], "mutation_attempted": False,
+                    "recovery_verified": False, "retry": "next_scheduled_run"}

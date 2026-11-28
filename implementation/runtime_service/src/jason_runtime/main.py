@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from multiprocessing import get_context
+import os
 from threading import Event, Thread
 
 from .composition import RuntimeSettings, build_runtime_application
@@ -16,6 +17,8 @@ from .server import serve
 
 
 def main() -> None:
+    from .universal_approval_pilot import initialize_registry_policy
+    initialize_registry_policy(os.environ)
     settings = RuntimeSettings.from_env()
     settings.validate()
     # Embedded dispatch owns its exclusive kernel lock inside the worker

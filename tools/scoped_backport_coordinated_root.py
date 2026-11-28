@@ -255,6 +255,29 @@ def scheduled_approved(host, m, profile):
     return promote(host, m, profile)
 
 
+def scheduled_retention_review(host,m):
+    # The installed root policy independently pins the entire optional
+    # closure. Legacy installations do not import or run the new assessor.
+    from tools import scoped_backport_coordinated_host as host_module
+    if not host_module.retention_review_installed(host.policy):
+        return {"status":"retention_review_not_installed"}
+    try:
+        from tools import rollback_retention_native as retention
+        from tools import rollback_retention_plan as planner
+        from tools import scoped_backport_component_readback as readback
+        from tools.scoped_backport_native_host import run
+        policy=json.loads(host_module.trusted_bytes(host_module.RETENTION_REVIEW_FILES["retention_review_policy"]))
+        return retention.post_release_review(host,m,policy,vars(planner),host_module,
+            command=lambda args:run(*args,timeout=90).stdout,readback=readback,
+            publish=atomic_root_json,review_root=PRIVATE/"retention-reviews")
+    except Exception as exc:
+        # A failed advisory check must not turn an otherwise successful
+        # native recovery into a deployment failure, close the breaker, or
+        # grant any deletion authority. Reevaluate on the next timer tick.
+        return {"status":"retention_review_deferred","reason":type(exc).__name__,
+                "retirement_authorized":False}
+
+
 def run_scheduled(action):
     # A missing successor policy is not an implicit authorization and must
     # not interfere with the unchanged legacy v1 unit. Any present but
@@ -279,7 +302,13 @@ def run_scheduled(action):
         return scheduled_approved(host,m,profile)
     if not os.path.lexists(host._journal_path(m)):
         return {"status":"no_coordinated_journal"}
-    return host.recover(m)
+    result=host.recover(m)
+    if (m["schema_version"]=="3.0" and
+            result.get("status")=="resolved_prior_attempt_no_action"):
+        journal=root_json(host._journal_path(m))
+        if journal.get("outcome")=="production_components_verified":
+            result={**result,"retention_review":scheduled_retention_review(host,m)}
+    return result
 
 
 def main():
