@@ -464,3 +464,138 @@ def test_binding_recovery_fault_is_exact_and_does_not_waive_unrelated_drift(monk
         assert n.exact_binding_fault(control,recorded,evaluated,repaired=repaired,anchor=anchor)==evaluated["problems"]
     else:
         with pytest.raises(PermissionError):n.exact_binding_fault(control,recorded,evaluated,repaired=repaired,anchor=anchor)
+
+
+V2=json.loads((Path(__file__).resolve().parents[2]/"config/operations/rollback-retention-v2.json").read_bytes())
+
+
+def test_verified_points_bind_successful_root_offer_and_journal(tmp_path):
+    private=tmp_path/"private";private.mkdir()
+    offers=private/"offers";offers.mkdir()
+    transactions=private/"transactions";transactions.mkdir()
+    target={"name":"jason-runtime","rollback_container_id":"a"*64,
+            "rollback_image":"sha256:"+"b"*64,"rollback_revision":"c"*40}
+    manifest={"release_id":"release-"+"d"*16,"scope_sha256":"e"*64,
+              "targets":[target]}
+    offer={"manifest":manifest}
+    journal={"release_id":manifest["release_id"],"manifest_sha256":n.digest(manifest),
+        "scope_sha256":manifest["scope_sha256"],"status":"outcome_recorded",
+        "outcome":"production_components_verified","mutation_attempted":True,
+        "original_components":{"jason-runtime":{"container_id":target["rollback_container_id"],
+            "image_id":target["rollback_image"],"revision":target["rollback_revision"]}}}
+    path=offers/(manifest["release_id"]+".json");path.write_text(json.dumps(offer))
+    jpath=transactions/path.name;jpath.write_text(json.dumps(journal))
+    host=SimpleNamespace(PRIVATE=private,trusted_directory=Mock(),
+        root_json=lambda path,**kw:json.loads(path.read_bytes()),validate_staged_offer=lambda v:v)
+    result=n.verified_rollback_points(host,V2)
+    assert result[target["rollback_container_id"]]=={
+        "role":"jason-runtime","image":target["rollback_image"],
+        "revision":target["rollback_revision"],"receipt_sha256":n.digest({"offer":offer,"journal":journal})}
+    journal["outcome"]="rollback_verified";jpath.write_text(json.dumps(journal))
+    assert n.verified_rollback_points(host,V2)=={}
+    journal["scope_sha256"]="f"*64;jpath.write_text(json.dumps(journal))
+    with pytest.raises(PermissionError,match="VERIFIED_JOURNAL_SCOPE"):
+        n.verified_rollback_points(host,V2)
+
+
+def synthetic_tar(path, entries):
+    with tarfile.open(path,"w") as archive:
+        for name, data in entries:
+            member=tarfile.TarInfo(name);member.size=len(data);member.mode=0o644
+            archive.addfile(member,io.BytesIO(data))
+
+
+def test_rootfs_fingerprint_binds_contents_and_rejects_traversal(tmp_path):
+    first=tmp_path/"first.tar";second=tmp_path/"second.tar"
+    synthetic_tar(first,[("etc/config",b"original"),("app/file",b"payload")])
+    synthetic_tar(second,[("app/file",b"payload"),("etc/config",b"original")])
+    assert n.rootfs_fingerprint(first,4096)==n.rootfs_fingerprint(second,4096)
+    synthetic_tar(second,[("app/file",b"payload"),("etc/config",b"changed")])
+    assert n.rootfs_fingerprint(first,4096)!=n.rootfs_fingerprint(second,4096)
+    synthetic_tar(second,[("../escape",b"blocked")])
+    with pytest.raises(PermissionError,match="RESTORE_TAR_PATH"):
+        n.rootfs_fingerprint(second,4096)
+    synthetic_tar(second,[("same",b"one"),("./same",b"two")])
+    with pytest.raises(PermissionError,match="RESTORE_TAR_DUPLICATE"):
+        n.rootfs_fingerprint(second,4096)
+
+
+def test_saved_image_requires_original_config_id_and_all_layer_digests(tmp_path):
+    import gzip
+    layer=b"synthetic original filesystem layer"
+    config=json.dumps({"rootfs":{"type":"layers","diff_ids":["sha256:"+n.digest(layer)]}}).encode()
+    image="sha256:"+n.digest(config)
+    manifest=json.dumps([{"Config":"config.json","Layers":["layer.tar.gz"]}]).encode()
+    archive=tmp_path/"image.tar"
+    synthetic_tar(archive,[("manifest.json",manifest),("config.json",config),
+        ("layer.tar.gz",gzip.compress(layer))])
+    result=n.image_archive_identity(archive,image,1024)
+    assert result["image"]==image and result["layers"]==1
+    with pytest.raises(PermissionError,match="IMAGE_ARCHIVE_IDENTITY"):
+        n.image_archive_identity(archive,"sha256:"+"f"*64,1024)
+    synthetic_tar(archive,[("manifest.json",manifest),("config.json",config),
+        ("layer.tar.gz",gzip.compress(b"changed"))])
+    with pytest.raises(PermissionError,match="IMAGE_ARCHIVE_LAYER_DIGEST"):
+        n.image_archive_identity(archive,image,1024)
+
+
+def test_v2_removal_refuses_missing_restore_or_changed_verified_points(monkeypatch,tmp_path):
+    monkeypatch.setattr(n,"now",lambda:NOW)
+    rows=[row(1,"10"),row(2,"11"),row(3,"12")]
+    points={r["Id"]:{"role":"jason-runtime","image":r["Image"],
+        "revision":r["Config"]["Labels"]["com.teamaot.jason.source_revision"],
+        "receipt_sha256":"a"*64} for r in rows[1:]}
+    index={r["Name"][1:]:r for r in rows}
+    plan=p.choose(rows,inventory=sorted(index),maximum=3,free_slots=1,now=NOW,
+                  policy=V2,verified_points=points)
+    plan["before_ids"]={k:v["Id"] for k,v in index.items()}
+    plan["prefixes"]=["jason-runtime-rollback-"]
+    retirement=plan["retirements"][0];scope={"action":n.ACTION,"plan":plan};sha=n.digest(scope)
+    approval={"scope":scope,"scope_sha256":sha,"approved_at":NOW.isoformat(),
+              "owner_oid":"bee80bdc-ffb0-4c50-b453-c09d4d411f5f"}
+    monkeypatch.setattr(n,"read",lambda *a,**kw:n.canonical(approval))
+    monkeypatch.setattr(n,"archive_proof",lambda *a:{"rootfs":"verified"})
+    command=Mock()
+    monkeypatch.setattr(n,"cold_restore_proof",Mock(side_effect=PermissionError("missing cold proof")))
+    with pytest.raises(PermissionError,match="missing cold proof"):
+        n.retire_archived_exact({},command,vars(p),V2,tmp_path,tmp_path,
+            sha,plan,retirement,lambda:None,lambda:True,verified_reader=lambda:points)
+    command.assert_not_called()
+    monkeypatch.setattr(n,"cold_restore_proof",Mock(return_value={"status":"verified"}))
+    with pytest.raises(PermissionError,match="RETAINED_VERIFIED_EVIDENCE_CHANGED"):
+        n.retire_archived_exact({},command,vars(p),V2,tmp_path,tmp_path,
+            sha,plan,retirement,lambda:None,lambda:True,verified_reader=lambda:{})
+    command.assert_not_called()
+
+
+@pytest.mark.skipif(os.environ.get("JASON_COLD_RESTORE_DOCKER_FIXTURE")!="1",
+                    reason="explicit isolated local Docker rehearsal only")
+def test_actual_isolated_cold_archive_roundtrip(tmp_path):
+    import subprocess,uuid
+    # Use a preexisting public base image, never a production image or mounts.
+    # This fixture does not start any container or contact a provider.
+    command=lambda args:subprocess.check_output(args,stderr=subprocess.DEVNULL,timeout=240)
+    image=command([n.DOCKER,"image","inspect","--format","{{.Id}}","python:3.12-slim"]).decode().strip()
+    name="jason-cold-restore-fixture-"+uuid.uuid4().hex
+    identity=None
+    try:
+        identity=command([n.DOCKER,"create","--name",name,"--network","none",
+            "--read-only","--cap-drop","ALL","--security-opt","no-new-privileges:true",
+            "--entrypoint","/bin/true",image]).decode().strip()
+        info=json.loads(command([n.DOCKER,"inspect","--type","container",identity]))[0]
+        assert info["Name"]=="/"+name and info["State"]["Status"]=="created"
+        assert not info["Mounts"] and info["HostConfig"]["NetworkMode"]=="none"
+        rootfs=tmp_path/"rootfs.tar";saved=tmp_path/"image.tar"
+        n.bounded_docker_archive(["export",identity],rootfs,536870912)
+        n.bounded_docker_archive(["image","save",image],saved,536870912)
+        assert n.image_archive_identity(saved,image,536870912)["image"]==image
+        proof=n.cold_rehearsal(rootfs,536870912,command=command,
+            scope_sha=n.digest(name.encode()),target_id=identity,scratch=tmp_path)
+        assert proof["status"]=="cold_filesystem_restored_verified"
+        assert proof["container_started"] is False and proof["production_mounts"] is False
+        print("COLD_IMAGE_AND_FILESYSTEM_ROUNDTRIP_VERIFIED",proof["filesystem"])
+    finally:
+        if identity:
+            info=json.loads(command([n.DOCKER,"inspect","--type","container",identity]))[0]
+            assert info["Id"]==identity and info["Name"]=="/"+name and info["State"]["Status"]=="created"
+            command([n.DOCKER,"rm",identity])

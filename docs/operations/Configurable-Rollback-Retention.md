@@ -135,3 +135,45 @@ permission to remove unique originals. The exact release additionally includes
 one-time creation of the private registry approval policy and its initialization
 receipt in the existing approval database. The initial policy does not grant
 new provider, financial, disruption or production-release authority.
+
+## Verified per-service historical retention (policy 2.0)
+
+The successor policy in `config/operations/rollback-retention-v2.json` retains
+at least two independently verified stopped rollback points for each service.
+The two newest observed points are also preserved if verification is
+incomplete. A verified point must match the exact original container ID,
+image, revision and successful root-custodied coordinated release receipt.
+The existing native reference scanner continues to protect all unresolved or
+otherwise referenced identities. Legacy timestamp-named historical containers
+are the first cold-retirement scope; special recovery containers remain
+protected pending their own reference-schema reconciliation.
+
+When the verified floor and reference checks permit it, the planner selects
+oldest eligible containers in bounded batches, even before capacity is full.
+The old aggregate age-only removal path is replaced by an inventory review
+signal. The existing native source/approval/lock/health transaction remains
+the sole removal port. Existing exact authenticated approval per batch is
+unchanged; the policy is not standing authority for unattended deletion.
+
+Before removal, retain the private exact inspect metadata, flattened rootfs
+archive and original Docker image archive on the separate archive filesystem.
+Verify the original image configuration and layers; containerd OCI-index
+identities additionally require the native platform manifest and its exact
+compressed layer digests. A disposable stopped Docker reconstruction must
+match the complete filesystem contents and metadata (excluding the archive
+root entry and timestamps), with no live mounts, no network and no start.
+Verify cleanup of those exact test artifacts and seal the receipt. Recheck
+the receipt, exact target, retained points, live references and native health
+before the existing non-force removal. An interrupted or unknown rehearsal
+fails closed; it does not authorize deletion.
+
+Cold archives preserve image/configuration/filesystem recovery material; they
+do not recreate the original Docker ID, copy live bind-mounted databases, or
+establish historical live-service health. Existing provider/data and recovery
+controls govern any later operational restore. No original image or volume is
+deleted. The native stopped-container capacity limit is unchanged.
+
+Automatic inventory review is distinct from automatic deletion. Protected
+host activation, native post-deployment scheduling and exact Owner-approved
+retirement acceptance must be verified in production before claiming the
+retention lifecycle operational.

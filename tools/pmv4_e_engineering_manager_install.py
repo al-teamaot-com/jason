@@ -439,6 +439,7 @@ RETENTION_SOURCE_FILES = frozenset({
     "tools/rollback_retention_native.py",
     "tools/production_freeze_retirement.py",
     "config/operations/rollback-retention-v1.json",
+    "config/operations/rollback-retention-v2.json",
     "config/operations/rollback-capacity-reservation-v1.json",
 })
 
