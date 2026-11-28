@@ -201,3 +201,49 @@ not eligible. The old plan and archive stay immutable; later scans disregard
 only the verified aborted plan's historical inventory/intent, retaining all
 other independently discovered recovery references. A fresh source and
 scope require a new authenticated exact approval before any removal.
+
+### Native post-release retention assessment
+
+The existing coordinated recovery scheduler may assess one completed exact
+production release after its terminal verified outcome, current component
+readback, fresh native health, verified retained points and protected
+reference scan all pass. The optional installed root artifact closure must
+pin the existing retention planner, native assessor and reviewed V2
+configuration in addition to the current coordinator files. A legacy
+closure does not activate the assessor. No new timer, provider permission,
+approval signer or deletion path is introduced.
+
+The report is an immutable advisory receipt per release and policy digest
+under the coordinator's root-private retention-reviews directory. It lists
+the bounded oldest eligible batch, current capacity and retained verified
+service floors; it is not a recovery reference or execution authorization.
+Unknown, stale or unhealthy state defers review, never relaxes the breaker.
+The next actual retirement must revalidate through the existing native
+exact-batch preflight, authenticated Owner approval and archive restoration.
+No standing deletion permission or capacity increase is conferred.
+
+Production activation requires separately reviewed native installation of
+the extended file closure and its updated exact installed policy, followed
+by scheduled acceptance. Source-only tests and a previous successful
+manual retirement do not establish scheduled activation.
+
+Activation uses the same existing authenticated native engineering manager,
+with the typed rollback-retention-scheduler profile and exact current
+protected-main candidate and completed release ID. The preflight projects
+only the two installed coordinator modules, the existing planner/native
+assessor and reviewed V2 policy, and the root installed file-digest closure.
+The prior installed source/reader receipt remains the rollback anchor; the
+new maintenance source is independently recorded with its exact before and
+after bytes. The approved transaction temporarily pauses only the existing
+recovery timer and request path, verifies the services are quiescent, uses
+the existing exact file replacement and rollback helpers, resumes the
+triggers outside the native mutation lock, and verifies the installed
+closure. No service/container restart, capacity change, provider write or
+removal is in scope. Resume reuses the same immutable approval and refuses
+any foreign file identity.
+
+Final acceptance requires a new actual scheduled timer trigger, successful
+native recovery unit result, exact sealed advisory report, unchanged
+protected components, rollback inventory and clean native health. If the
+receipt is delayed, resume the same transaction; never treat installation
+alone as scheduled verification.

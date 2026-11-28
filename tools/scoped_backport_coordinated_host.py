@@ -84,6 +84,27 @@ FILES = {
     "normal_approval_watch": Path("/etc/systemd/system/jason-scoped-backport-requests.path.d/95-coordinated-normal-release.conf"),
     "normal_recovery_dispatch": Path("/etc/systemd/system/jason-scoped-backport-recovery.service.d/95-coordinated-normal-release.conf"),
 }
+RETENTION_REVIEW_FILES = {
+    "retention_review_planner": INSTALL / "tools/rollback_retention_plan.py",
+    "retention_review_native": INSTALL / "tools/rollback_retention_native.py",
+    "retention_review_policy": Path("/etc/jason-owner-release/rollback-retention-policy-v2.json"),
+}
+
+
+def installed_file_closure(policy):
+    keys=set(policy["file_sha256"])
+    base=set(FILES)
+    if keys==base:
+        return FILES
+    if policy["schema_version"]=="3.0" and keys==base|set(RETENTION_REVIEW_FILES):
+        return {**FILES,**RETENTION_REVIEW_FILES}
+    deny("COORDINATED_INSTALL_CLOSURE")
+
+
+def retention_review_installed(policy):
+    return set(RETENTION_REVIEW_FILES) <= set(installed_file_closure(policy))
+
+
 POLICY_FIELDS = {
     "schema_version", "manifest_sha256", "profile_sha256", "source_sha",
     "file_sha256", "native_reader_migration_receipt_sha256",
@@ -341,9 +362,7 @@ def verify_installed_policy(profile: Mapping | None = None) -> dict:
     else:
         deny("COORDINATED_ROOT_INSTALL_POLICY")
     require_sha(p["source_sha"], "ROOT_SOURCE")
-    if set(p["file_sha256"]) != set(FILES):
-        deny("COORDINATED_INSTALL_CLOSURE")
-    for name, path in FILES.items():
+    for name, path in installed_file_closure(p).items():
         if sha256(trusted_bytes(path)).hexdigest() != p["file_sha256"][name]:
             deny("COORDINATED_INSTALLED_SOURCE_DRIFT")
     verify_effective_schedule()
