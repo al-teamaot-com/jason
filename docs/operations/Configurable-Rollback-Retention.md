@@ -120,3 +120,18 @@ rollback identities and run full native integrity and independent drift
 verification before staging the release. Both the exact reservation and
 exact release require their existing independently authenticated evidence;
 reviewing this source does not authorize either production action.
+
+### Registry-driven approval release headroom
+
+The generalized approval Runtime-only release has a reviewed exact source
+candidate and one required rollback slot. Live inventory was 30/30 with zero
+eligible duplicate retirements and 52.9 GiB free Docker storage. Preserve all
+existing rollback identities rather than risk an unproven cold restoration.
+The reviewed reservation ceiling is 31 for this minimum one-slot reservation;
+the existing authenticated native dual-file transaction, disk floors and
+independent integrity gates remain required. This is not a permanent solution
+to retention exhaustion, automatic authorization to increase limits, or a
+permission to remove unique originals. The exact release additionally includes
+one-time creation of the private registry approval policy and its initialization
+receipt in the existing approval database. The initial policy does not grant
+new provider, financial, disruption or production-release authority.
