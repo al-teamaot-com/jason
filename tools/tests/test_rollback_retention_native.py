@@ -599,3 +599,102 @@ def test_actual_isolated_cold_archive_roundtrip(tmp_path):
             info=json.loads(command([n.DOCKER,"inspect","--type","container",identity]))[0]
             assert info["Id"]==identity and info["Name"]=="/"+name and info["State"]["Status"]=="created"
             command([n.DOCKER,"rm",identity])
+
+
+def test_layer_bound_is_policy_and_all_layers_still_checked(tmp_path):
+    import gzip
+    layer=b"verified repeated historical Docker layer"
+    diff="sha256:"+n.digest(layer)
+    layers=["layer.tar.gz"]*151
+    config=json.dumps({"rootfs":{"type":"layers","diff_ids":[diff]*151}}).encode()
+    image="sha256:"+n.digest(config)
+    manifest=json.dumps([{"Config":"config.json","Layers":layers}]).encode()
+    archive=tmp_path/"image.tar"
+    synthetic_tar(archive,[("manifest.json",manifest),("config.json",config),
+        ("layer.tar.gz",gzip.compress(layer))])
+    with pytest.raises(PermissionError,match="IMAGE_ARCHIVE_LAYER_COUNT"):
+        n.image_archive_identity(archive,image,1024*1024)
+    assert n.image_archive_identity(archive,image,1024*1024,
+        maximum_layers=V2["maximum_image_layers"])["layers"]==151
+    changed=json.dumps({"rootfs":{"type":"layers","diff_ids":[diff]*150+["sha256:"+"f"*64]}}).encode()
+    synthetic_tar(archive,[("manifest.json",manifest),("config.json",changed),
+        ("layer.tar.gz",gzip.compress(layer))])
+    with pytest.raises(PermissionError,match="IMAGE_ARCHIVE_LAYER_DIGEST"):
+        n.image_archive_identity(archive,"sha256:"+n.digest(changed),1024*1024,maximum_layers=512)
+
+
+@pytest.fixture
+def failed_retention_fixture(tmp_path,monkeypatch,fixture):
+    rows,plan=fixture
+    plan["prefixes"]=["jason-runtime-rollback-"]
+    manifest={"release_id":"release-"+"b"*16}
+    root=tmp_path/"ledger"
+    prior=root/("a"*40)/manifest["release_id"]
+    prior.mkdir(parents=True)
+    scope={"action":n.ACTION,"plan":plan,"policy":{"candidate_sha":"a"*40},
+           "release_id":manifest["release_id"],"manifest_sha256":n.digest(manifest),
+           "retention_policy":POLICY,
+           "installation_targets":[r["target"]["name"] for r in plan["retirements"]],
+           "preserved":{}}
+    approval={"scope":scope,"scope_sha256":n.digest(scope),
+              "owner_oid":"bee80bdc-ffb0-4c50-b453-c09d4d411f5f","approved_at":NOW.isoformat()}
+    (prior/"approval.json").write_bytes(n.canonical(approval))
+    monkeypatch.setattr(n,"LEDGER",root)
+    monkeypatch.setattr(n,"private_directory",lambda *a,**kw:None)
+    read=n.read
+    monkeypatch.setattr(n,"read",lambda path,**kw:read(path))
+    def write(path,raw,mode):
+        assert mode==0o400
+        with path.open("xb") as stream:stream.write(raw)
+    native={"write":write}
+    def command(args):
+        if args[1:3]==["ps","-a"] and "--filter" in args:
+            return "\n".join(sorted(rows)).encode()
+        if args[1]=="inspect":
+            return n.canonical([rows[name] for name in args[5:]])
+        if args[1:3]==["ps","-a"]:
+            return "\n".join(sorted(rows)).encode()
+        if args[1:3]==["image","ls"]:
+            return b""
+        raise AssertionError("unexpected mutation")
+    return native,command,prior,manifest,rows,approval
+
+
+def test_verified_failed_attempt_can_be_closed_without_removal_or_new_authority(failed_retention_fixture):
+    native,command,prior,manifest,rows,approval=failed_retention_fixture
+    d=approval["scope"]["plan"]["retirements"][0]["target"]
+    assert n.scan_references(vars(p),[d],roots=(prior.parent,))=={d["id"]}
+    result=n.reconcile_failed_retention(native,command,vars(p),prior,manifest)
+    assert result["status"]=="historical_rollback_retention_aborted_before_removal"
+    assert result["removed"]==0 and result["production_release_approved"] is False
+    assert (prior/"approval.json").read_bytes()==n.canonical(approval)
+    assert n.reconcile_failed_retention(native,command,vars(p),prior,manifest)==result
+    assert n.scan_references(vars(p),[d],roots=(prior.parent,))==set()
+    foreign=prior.parent/"foreign.json"
+    foreign.write_bytes(n.canonical({"original_container_id":d["id"]}))
+    assert n.scan_references(vars(p),[d],roots=(prior.parent,))=={d["id"]}
+    result["approval_sha256"]="f"*64
+    (prior/"result.json").write_bytes(n.canonical(result))
+    with pytest.raises(PermissionError,match="ABORTED_RETENTION_RECEIPT"):
+        n.scan_references(vars(p),[d],roots=(prior.parent,))
+
+
+@pytest.mark.parametrize("fault",["missing","changed","removed_receipt","active_rehearsal"])
+def test_failed_retention_reconciliation_does_not_abandon_mutated_or_unresolved_work(failed_retention_fixture,fault):
+    native,command,prior,manifest,rows,approval=failed_retention_fixture
+    d=approval["scope"]["plan"]["retirements"][0]["target"]
+    if fault=="missing":
+        rows.pop(d["name"])
+    elif fault=="changed":
+        rows[d["name"]]["Config"]["Env"]=["CHANGED=1"]
+    elif fault=="removed_receipt":
+        (prior/(d["id"]+".json")).write_text("{}")
+    else:
+        original=command
+        def command(args):
+            if args[1:3]==["image","ls"]:
+                return ("jason-cold-restore-test:"+approval["scope_sha256"][:16]+"-unresolved").encode()
+            return original(args)
+    with pytest.raises(PermissionError):
+        n.reconcile_failed_retention(native,command,vars(p),prior,manifest)
+    assert not (prior/"result.json").exists()

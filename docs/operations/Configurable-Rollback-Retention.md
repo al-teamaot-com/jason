@@ -177,3 +177,27 @@ Automatic inventory review is distinct from automatic deletion. Protected
 host activation, native post-deployment scheduling and exact Owner-approved
 retirement acceptance must be verified in production before claiming the
 retention lifecycle operational.
+
+### Historical OCI image depth and failed-attempt reconciliation
+
+The first V2 production batch preserved all original containers: the oldest
+MCP Pilot image has 136 verified layer descriptors, exceeding the initial
+128-layer assumption. Historical images on the host span 8–151 layers.
+The reviewed V2 policy now sets maximum_image_layers to 512 (validated
+128–1024). Every layer, configuration identity, OCI descriptor, layer order,
+archive byte limit and total decompressed byte limit remains enforced. This
+is not a waiver of verification. The original failed archive and exact
+signed approval remain immutable.
+
+The same native manager supports --reconcile-failed-retention-source with
+an exact earlier protected source SHA, the existing reviewed release ID,
+and current exact protected main. Under the normal native lock and health
+gates it can append a root-private terminal no-removal result only if the
+prior approval is exact, no retirement receipts exist, every original ID
+and selected target/sibling configuration is unchanged, and no prior cold
+rehearsal object remains. This records a failed attempt, not a successful
+retirement or fresh authority. A completed or partially removed batch is
+not eligible. The old plan and archive stay immutable; later scans disregard
+only the verified aborted plan's historical inventory/intent, retaining all
+other independently discovered recovery references. A fresh source and
+scope require a new authenticated exact approval before any removal.

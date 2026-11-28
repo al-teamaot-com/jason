@@ -203,11 +203,21 @@ def scan_references(planner, targets, *, roots=REFERENCE_ROOTS, historical_audit
                     result=json.loads(read(path.parent/"result.json",private=True))
                     need(approved["scope_sha256"]==digest(approved["scope"])
                          and result["scope_sha256"]==approved["scope_sha256"]
-                         and result["status"]=="historical_rollback_capacity_verified"
                          and approved["scope"]["action"]==ACTION,"HISTORICAL_RETENTION_RECEIPT")
                     value=json.loads(canonical(approved))
-                    for key in ("before_names","after_names","before_ids"):
-                        value["scope"]["plan"].pop(key)
+                    if result.get("status")=="historical_rollback_retention_aborted_before_removal":
+                        validate_aborted_retention(approved,result)
+                        # This exact plan terminated with every original still
+                        # present; its historical intent is not a live recovery
+                        # dependency. Preserve all other fields and every other
+                        # independently scanned recovery record.
+                        value["scope"].pop("plan")
+                        value["scope"].pop("installation_targets")
+                    else:
+                        need(result["status"]=="historical_rollback_capacity_verified",
+                             "HISTORICAL_RETENTION_RECEIPT")
+                        for key in ("before_names","after_names","before_ids"):
+                            value["scope"]["plan"].pop(key)
                 allowed=historical_audit_accepted and (
                     path.is_relative_to(AUDIT/"private") or
                     (path.is_relative_to(OWNER_RECORDS) and path.relative_to(OWNER_RECORDS).parts[0].startswith("audit-journal")))
@@ -347,8 +357,10 @@ def rootfs_fingerprint(path, maximum):
     return {"tree_sha256":digest(entries),"entries":len(entries),"regular_file_bytes":total}
 
 
-def image_archive_identity(path, image, maximum):
-    """Verify the saved Docker image config and every uncompressed layer digest."""
+def image_archive_identity(path, image, maximum, *, maximum_layers=128):
+    """Verify the exact image and every layer; the bounded count is policy."""
+    need(type(maximum_layers) is int and 128 <= maximum_layers <= 1024,
+         "IMAGE_ARCHIVE_LAYER_POLICY")
     with tarfile.open(path, mode="r:*") as archive:
         files = {}
         for member in archive:
@@ -374,6 +386,10 @@ def image_archive_identity(path, image, maximum):
         raw,config = small_json(item["Config"])
         config_id="sha256:"+digest(raw)
         layers = item["Layers"]
+        diffs = config["rootfs"]["diff_ids"]
+        need(config["rootfs"]["type"]=="layers" and isinstance(layers,list)
+             and isinstance(diffs,list) and len(layers)==len(diffs)
+             and 0<len(layers)<=maximum_layers, "IMAGE_ARCHIVE_LAYER_COUNT")
         identity_kind="docker_config"
         selected_manifest=None
         if config_id != image:
@@ -426,9 +442,6 @@ def image_archive_identity(path, image, maximum):
                 need(size==desc["size"] and "sha256:"+h.hexdigest()==desc["digest"],
                      "IMAGE_ARCHIVE_OCI_COMPRESSED_LAYER_DIGEST")
             identity_kind="oci_host_native"
-        diffs = config["rootfs"]["diff_ids"]
-        need(config["rootfs"]["type"]=="layers" and len(layers)==len(diffs)
-             and 0<len(layers)<=128, "IMAGE_ARCHIVE_LAYER_COUNT")
         total = 0
         for layer,expected in zip(layers,diffs):
             with member_stream(layer) as stream:
@@ -521,14 +534,14 @@ def cold_rehearsal(rootfs, maximum, *, command, scope_sha, target_id, scratch):
             "original_container_id_recreation_supported":False}
 
 
-def cold_restore_proof(native, planner, directory, scope_sha, retirement, maximum):
+def cold_restore_proof(native, planner, directory, scope_sha, retirement, maximum, *, maximum_layers=128):
     archive=archive_proof(native,planner,directory,scope_sha,retirement,maximum)
     image=retirement["target"]["image"]
     proof=json.loads(read(directory/"cold-restore.json",private=True))
     expected={"schema_version":"2.0","scope_sha256":scope_sha,
         "retirement":retirement,"archive_receipt_sha256":digest(archive),
         "image_archive":tar_proof(directory/"image.tar",maximum),
-        "image_identity":image_archive_identity(directory/"image.tar",image,maximum),
+        "image_identity":image_archive_identity(directory/"image.tar",image,maximum,maximum_layers=maximum_layers),
         "rehearsal":{"status":"cold_filesystem_restored_verified",
             "filesystem":rootfs_fingerprint(directory/"rootfs.tar",maximum),
             "container_started":False,"production_mounts":False,
@@ -537,7 +550,7 @@ def cold_restore_proof(native, planner, directory, scope_sha, retirement, maximu
     return proof
 
 
-def cold_restore_exact(native, command, planner, directory, scope_sha, retirement, maximum):
+def cold_restore_exact(native, command, planner, directory, scope_sha, retirement, maximum, *, maximum_layers=128):
     archive=archive_proof(native,planner,directory,scope_sha,retirement,maximum)
     receipt=directory/"cold-restore.json"
     if not receipt.exists():
@@ -549,17 +562,17 @@ def cold_restore_exact(native, command, planner, directory, scope_sha, retiremen
             need(not os.path.lexists(temp),"COLD_IMAGE_INTERRUPTED_ARCHIVE")
             bounded_docker_archive(["image","save",image],temp,maximum)
             tar_proof(temp,maximum)
-            image_archive_identity(temp,image,maximum)
+            image_archive_identity(temp,image,maximum,maximum_layers=maximum_layers)
             os.link(temp,final,follow_symlinks=False);temp.unlink();native["sync_dir"](directory)
         image_proof=tar_proof(final,maximum)
-        identity=image_archive_identity(final,image,maximum)
+        identity=image_archive_identity(final,image,maximum,maximum_layers=maximum_layers)
         with tempfile.TemporaryDirectory(prefix=".cold-rehearsal-",dir=directory) as temp:
             rehearsal=cold_rehearsal(directory/"rootfs.tar",maximum,command=command,
                 scope_sha=scope_sha,target_id=retirement["target"]["id"],scratch=Path(temp))
         immutable_record(native,receipt,{"schema_version":"2.0","scope_sha256":scope_sha,
             "retirement":retirement,"archive_receipt_sha256":digest(archive),
             "image_archive":image_proof,"image_identity":identity,"rehearsal":rehearsal})
-    return cold_restore_proof(native,planner,directory,scope_sha,retirement,maximum)
+    return cold_restore_proof(native,planner,directory,scope_sha,retirement,maximum,maximum_layers=maximum_layers)
 
 
 def verify_inventory(plan, names, rows, planner, policy):
@@ -575,6 +588,64 @@ def verify_inventory(plan, names, rows, planner, policy):
             need(d["name"] in rows and planner["descriptor"](rows[d["name"]],now=now(),policy=policy,**options)==d,
                  "APPROVED_CONTAINER_METADATA_CHANGED")
     return sorted(set(plan["before_names"])-set(names))
+
+
+def validate_aborted_retention(approval,result):
+    scope=approval["scope"]
+    need(approval["scope_sha256"]==digest(scope) and scope["action"]==ACTION
+         and approval["owner_oid"]=="bee80bdc-ffb0-4c50-b453-c09d4d411f5f",
+         "ABORTED_RETENTION_APPROVAL")
+    expected={"schema_version":"1.0","scope_sha256":approval["scope_sha256"],
+        "release_id":scope["release_id"],
+        "status":"historical_rollback_retention_aborted_before_removal",
+        "approval_sha256":digest(approval),
+        "verified_original_ids_sha256":digest(scope["plan"]["before_ids"]),
+        "removed":0,"provider_writes":False,"production_release_approved":False}
+    need(result==expected,"ABORTED_RETENTION_RECEIPT")
+
+
+def reconcile_failed_retention(native,command,planner,prior_record,manifest):
+    """Close only an interrupted no-removal attempt, under the native lock.
+
+    No removal or authority grant; immutable approval and archive bytes remain
+    untouched. Unknown/changed inventory and partial removal require recovery,
+    never a fresh batch. Caller already verified exact current source/health.
+    """
+    private_directory(LEDGER,native)
+    private_directory(prior_record.parent,native)
+    private_directory(prior_record,native)
+    need({x.name for x in prior_record.iterdir()} in
+         ({"approval.json"},{"approval.json","result.json"}), "FAILED_RETENTION_HAS_OTHER_RECEIPTS")
+    approval=json.loads(read(prior_record/"approval.json",private=True))
+    scope=approval["scope"]
+    need(approval["scope_sha256"]==digest(scope) and scope["action"]==ACTION
+         and approval["owner_oid"]=="bee80bdc-ffb0-4c50-b453-c09d4d411f5f"
+         and scope["policy"]["candidate_sha"]==prior_record.parent.name
+         and scope["release_id"]==prior_record.name==manifest["release_id"]
+         and scope["manifest_sha256"]==digest(manifest),
+         "FAILED_RETENTION_SCOPE")
+    old_policy=planner["validate_policy"](scope["retention_policy"])
+    plan=scope["plan"]
+    need(bool(plan["retirements"]),"FAILED_RETENTION_EMPTY")
+    names,rows=all_stopped(command,plan["prefixes"])
+    need(names==plan["before_names"] and not verify_inventory(plan,names,rows,planner,old_policy),
+         "FAILED_RETENTION_ORIGINALS_NOT_INTACT")
+    # An unknown temporary rehearsal is not safe to abandon.
+    names=command([DOCKER,"ps","-a","--format","{{.Names}}"]).decode().splitlines()
+    tags=command([DOCKER,"image","ls","--format","{{.Repository}}:{{.Tag}}"]).decode().splitlines()
+    token=approval["scope_sha256"][:16]+"-"
+    need(not any(x.startswith("jason-cold-restore-test-"+token) for x in names)
+         and not any(x.startswith("jason-cold-restore-test:"+token) for x in tags),
+         "FAILED_RETENTION_REHEARSAL_UNRESOLVED")
+    result={"schema_version":"1.0","scope_sha256":approval["scope_sha256"],
+        "release_id":scope["release_id"],
+        "status":"historical_rollback_retention_aborted_before_removal",
+        "approval_sha256":digest(approval),
+        "verified_original_ids_sha256":digest(plan["before_ids"]),
+        "removed":0,"provider_writes":False,"production_release_approved":False}
+    validate_aborted_retention(approval,result)
+    immutable_record(native,prior_record/"result.json",result)
+    return result
 
 
 def retire_archived_exact(native, command, planner, policy, record, directory,
@@ -593,7 +664,7 @@ def retire_archived_exact(native, command, planner, policy, record, directory,
     if policy["schema_version"]=="2.0":
         need(retirement.get("cold_restore_required") is True and verified_reader is not None,
              "COLD_RESTORE_AND_VERIFIED_RETENTION_REQUIRED")
-        proof=cold_restore_proof(native,planner,directory,scope_sha,retirement,maximum)
+        proof=cold_restore_proof(native,planner,directory,scope_sha,retirement,maximum,maximum_layers=policy.get("maximum_image_layers",128))
         retained=retirement["retained_siblings"]
         proofs=retirement["retained_verified_receipts"]
         need(len({v["id"] for v in retained})>=policy["minimum_verified_retained_per_service"]
@@ -746,6 +817,22 @@ def run_action(args, n, p, code, planner, pending, verify_source, wait_fresh, *,
             host_module,manifest,profile,review_sha,replace_policy,cleanup_policy,replace_binding,cleanup_binding)
     host=host_module.CoordinatedHost()
     host.bind_for_stage(manifest,profile,review_sha)
+    failed_source=getattr(args,"reconcile_failed_retention_source",None)
+    if failed_source is not None:
+        need(SHA.fullmatch(failed_source) and failed_source!=args.candidate
+             and not (args.apply or args.resume or args.scope_sha
+                      or args.assess_capacity or args.reserve_capacity
+                      or args.reconcile_capacity_binding), "FAILED_RETENTION_MODE")
+        wait_fresh()
+        with host.release_lock(manifest):
+            need(p["command"]([*p["USER"],"/usr/bin/git","ls-remote",
+                "https://github.com/al-teamaot-com/jason.git","refs/heads/main"]).decode().split()
+                ==[args.candidate,"refs/heads/main"],"PROTECTED_SOURCE_ADVANCED")
+            state(host,manifest,p,n,pending)
+            result=reconcile_failed_retention(n,p["command"],planner,
+                LEDGER/failed_source/args.release_id,manifest)
+            print(json.dumps(result,sort_keys=True))
+        return
     if getattr(args, "assess_capacity", False):
         need(not (args.apply or args.resume or args.scope_sha),"CAPACITY_ASSESSMENT_READ_ONLY")
         wait_fresh()
@@ -809,6 +896,7 @@ def run_action(args, n, p, code, planner, pending, verify_source, wait_fresh, *,
         private_directory(LEDGER,n)
         private_directory(record.parent,n)
         private_directory(record,n)
+        need(not os.path.lexists(record/"result.json"),"RETENTION_ALREADY_TERMINAL")
         approval=json.loads(read(record/"approval.json",private=True))
         scope=approval["scope"]
         scope_sha=digest(scope)
@@ -877,9 +965,9 @@ def run_action(args, n, p, code, planner, pending, verify_source, wait_fresh, *,
                 archive_exact(n,planner,sub,scope_sha,retirement,rows[d["name"]],maximum)
             if policy["schema_version"]=="2.0":
                 if d["name"] in missing:
-                    cold_restore_proof(n,planner,sub,scope_sha,retirement,maximum)
+                    cold_restore_proof(n,planner,sub,scope_sha,retirement,maximum,maximum_layers=policy.get("maximum_image_layers",128))
                 else:
-                    cold_restore_exact(n,p["command"],planner,sub,scope_sha,retirement,maximum)
+                    cold_restore_exact(n,p["command"],planner,sub,scope_sha,retirement,maximum,maximum_layers=policy.get("maximum_image_layers",128))
         for retirement in plan["retirements"]:
             d=retirement["target"]
             sub=destination/d["id"]
