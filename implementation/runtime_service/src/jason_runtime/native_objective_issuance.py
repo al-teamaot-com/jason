@@ -12,9 +12,10 @@ from decimal import Decimal
 from hashlib import sha256
 import json
 import re
+import sys
 
 from .native_approval_boundary import (
-    CONTRACTS, MAINTENANCE_V2, MAINTENANCE_V2_SCOPES,
+    CONTRACTS, MAINTENANCE_V2, MAINTENANCE_V2_SCOPES, JSON_SELECTION_PUBLICATION,
     admitted_component_contract, validate_reviewed_contract_arguments,
 )
 
@@ -48,7 +49,37 @@ def review(boundary, component, scope):
     return p, digest, expected
 
 
-def prepare_review(app, *, component, candidate, reviewed, rollback, action_id=None, scope_schema_id=None):
+def _selection_policy_material(value):
+    """Validate only the existing typed document; no path, publication or authority."""
+    from .json_registered_shadow import ReviewedShadowPolicyFile, JsonShadowBoundaryError
+    from .owner_objective_root_client import encoded
+    if not isinstance(value, dict):
+        raise PermissionError("exact JSON selection policy mapping required")
+    try:
+        raw = encoded(value)
+        entries = ReviewedShadowPolicyFile.parse_bytes(raw)
+        ReviewedShadowPolicyFile.ticket_holds(entries)
+    except (TypeError, ValueError, UnicodeError, RecursionError, JsonShadowBoundaryError) as exc:
+        raise PermissionError("exact bounded JSON selection policy required") from exc
+    # A detached copy prevents a caller from changing material during Root review.
+    return json.loads(raw), sha256(raw).hexdigest()
+
+
+def _selection_policy_stdin():
+    from .json_registered_shadow import ReviewedShadowPolicyFile, JsonShadowBoundaryError
+    raw = getattr(sys.stdin, "buffer", sys.stdin).read(ReviewedShadowPolicyFile.MAX_BYTES + 1)
+    if isinstance(raw, str):
+        raw = raw.encode("utf-8")
+    try:
+        entries = ReviewedShadowPolicyFile.parse_bytes(raw)
+        ReviewedShadowPolicyFile.ticket_holds(entries)
+    except (TypeError, ValueError, UnicodeError, JsonShadowBoundaryError) as exc:
+        raise PermissionError("exact bounded JSON selection policy required on standard input") from exc
+    return json.loads(raw)
+
+
+def prepare_review(app, *, component, candidate, reviewed, rollback, action_id=None, scope_schema_id=None,
+                   selection_policy=None):
     """Request Root-owned review only; no card, approval or action is issued."""
     handler = app.universal_approval_handler
     issuer = handler.issuer if handler else None
@@ -70,6 +101,14 @@ def prepare_review(app, *, component, candidate, reviewed, rollback, action_id=N
         # The legacy selector means closure refresh; omission cannot enroll authority.
         action_id = "REFRESH-EXACT-NATIVE-APPROVAL-CLOSURE"
         scope_schema_id = MAINTENANCE_V2_SCOPES[action_id]
+    selection_digest = None
+    if (action_id, scope_schema_id) == JSON_SELECTION_PUBLICATION:
+        if contract != MAINTENANCE_V2 or not selectors or selection_policy is None:
+            raise PermissionError("publication requires an explicit admitted selector and exact selection policy")
+        selected, selection_digest = _selection_policy_material(selection_policy)
+        selectors["selection_policy"] = selected
+    elif selection_policy is not None:
+        raise PermissionError("selection policy is only allowed for exact JSON selection publication")
     result = boundary.client.call("prepare", component_id=component,
         candidate_sha=candidate, reviewed_sha=reviewed, rollback_sha=rollback, **selectors)
     profile = result["profile"]
@@ -81,10 +120,13 @@ def prepare_review(app, *, component, candidate, reviewed, rollback, action_id=N
                    or s["arguments"]["rollback_sha"] != rollback for s in expected)
             or (contract == MAINTENANCE_V2 and any(
                 s["arguments"]["action_id"] != action_id
-                or s["arguments"]["scope_schema_id"] != scope_schema_id for s in expected))):
+                or s["arguments"]["scope_schema_id"] != scope_schema_id for s in expected))
+            or (selection_digest is not None and any(
+                s["arguments"].get("selection_policy_sha256") != selection_digest for s in expected))):
         raise PermissionError("prepared native review changed")
     return {"status": "reviewed_not_approved", "component_id": component,
-            "scope_sha256": scope, "profile_sha256": digest, "profile": profile}
+            "scope_sha256": scope, "profile_sha256": digest, "profile": profile,
+            **({"selection_policy_sha256": selection_digest} if selection_digest is not None else {})}
 
 
 def issue(app, *, component, scope, request_id):
@@ -151,22 +193,30 @@ def main():
     parser.add_argument("--rollback-sha")
     parser.add_argument("--action-id", choices=tuple(MAINTENANCE_V2_SCOPES))
     parser.add_argument("--scope-schema-id", choices=tuple(MAINTENANCE_V2_SCOPES.values()))
+    parser.add_argument("--selection-policy-stdin", action="store_true",
+        help="Read the bounded typed selection policy only for exact publication review.")
     args = parser.parse_args()
     if args.prepare_review:
         if (args.scope_sha256 or args.request_id or
                 not all((args.candidate_sha, args.reviewed_sha, args.rollback_sha))
                 or bool(args.action_id) != bool(args.scope_schema_id)):
             parser.error("review requires candidate, reviewed and rollback SHA only")
+        publication = (args.action_id, args.scope_schema_id) == JSON_SELECTION_PUBLICATION
+        if args.selection_policy_stdin != publication:
+            parser.error("exact selection publication review requires --selection-policy-stdin only for its typed action")
     elif (not args.scope_sha256 or not args.request_id or
-            any((args.candidate_sha, args.reviewed_sha, args.rollback_sha))):
+            any((args.candidate_sha, args.reviewed_sha, args.rollback_sha,
+                 args.action_id, args.scope_schema_id, args.selection_policy_stdin))):
         parser.error("issuance requires exact scope and stable request ID only")
+    selection_policy = _selection_policy_stdin() if args.selection_policy_stdin else None
     from .composition import RuntimeSettings, build_runtime_application
     from .maintenance_process import http_runtime_settings
     app = build_runtime_application(http_runtime_settings(RuntimeSettings.from_env()))
     if args.prepare_review:
         result = prepare_review(app, component=args.component, candidate=args.candidate_sha,
                                 reviewed=args.reviewed_sha, rollback=args.rollback_sha,
-                                action_id=args.action_id, scope_schema_id=args.scope_schema_id)
+                                action_id=args.action_id, scope_schema_id=args.scope_schema_id,
+                                selection_policy=selection_policy)
     else:
         result = issue(app, component=args.component, scope=args.scope_sha256,
                        request_id=args.request_id)

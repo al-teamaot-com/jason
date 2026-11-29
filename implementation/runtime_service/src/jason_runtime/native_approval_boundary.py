@@ -106,10 +106,25 @@ CONTRACTS = {
 # may replace the existing maintenance contract with this separately reviewed one.
 MAINTENANCE_V2 = ("release.approval.maintenance.refresh", "2.0.0")
 SUPPORTED_CONTRACTS = frozenset((*CONTRACTS.values(), MAINTENANCE_V2))
+JSON_SELECTION_PUBLICATION = (
+    "PUBLISH-EXACT-REGISTERED-JSON-SELECTION", "registered-json-selection-v1")
+MAINTENANCE_ANCHOR_SUCCESSOR = (
+    "UPGRADE-EXACT-INDEPENDENT-MAINTENANCE-ANCHOR", "maintenance-anchor-successor-v1")
+JSON_PLAYBOOK_ADMIN_ENROLLMENT = (
+    "ENROLL-EXACT-JSON-PLAYBOOK-ADMINISTRATION", "json-playbook-admin-enrollment-v1")
 MAINTENANCE_V2_SCOPES = {
     "ENROLL-EXACT-FINITE-CLIENT-AUTHORITY": "authority-enrollment-v1",
     "REFRESH-EXACT-NATIVE-APPROVAL-CLOSURE": "native-approval-closure-v2",
+    JSON_SELECTION_PUBLICATION[0]: JSON_SELECTION_PUBLICATION[1],
+    MAINTENANCE_ANCHOR_SUCCESSOR[0]: MAINTENANCE_ANCHOR_SUCCESSOR[1],
+    JSON_PLAYBOOK_ADMIN_ENROLLMENT[0]: JSON_PLAYBOOK_ADMIN_ENROLLMENT[1],
 }
+# Exact policy/data enrollment can have effects without changing source revision.
+# Code refresh and independent-anchor replacement retain distinct rollback source.
+MAINTENANCE_SAME_SOURCE_ACTIONS = frozenset({
+    "ENROLL-EXACT-FINITE-CLIENT-AUTHORITY", JSON_SELECTION_PUBLICATION[0],
+    JSON_PLAYBOOK_ADMIN_ENROLLMENT[0],
+})
 
 
 def admitted_component_contract(boundary, component):
@@ -124,11 +139,16 @@ def admitted_component_contract(boundary, component):
 
 def validate_reviewed_contract_arguments(contract, arguments):
     if contract != MAINTENANCE_V2:
-        if "action_id" in arguments or "scope_schema_id" in arguments:
+        if any(key in arguments for key in ("action_id", "scope_schema_id",
+                                            "selection_policy", "selection_policy_sha256")):
             raise PermissionError("versioned maintenance scope requires independent v2 admission")
         return
     fields = {"component_id", "candidate_sha", "rollback_sha", "scope_sha256",
               "manifest_sha256", "action_id", "scope_schema_id"}
+    publication = (isinstance(arguments, dict) and
+        (arguments.get("action_id"), arguments.get("scope_schema_id")) == JSON_SELECTION_PUBLICATION)
+    if publication:
+        fields.add("selection_policy_sha256")
     if (not isinstance(arguments, dict) or set(arguments) != fields
             or not all(isinstance(value, str) for value in arguments.values())
             or arguments["component_id"] != "approval-infrastructure"
@@ -136,7 +156,10 @@ def validate_reviewed_contract_arguments(contract, arguments):
             or any(not isinstance(arguments[k], str) or re.fullmatch(r"[0-9a-f]{40}", arguments[k]) is None
                    for k in ("candidate_sha", "rollback_sha"))
             or any(not isinstance(arguments[k], str) or re.fullmatch(r"[0-9a-f]{64}", arguments[k]) is None
-                   for k in ("scope_sha256", "manifest_sha256"))):
+                   for k in ("scope_sha256", "manifest_sha256"))
+            or (publication and re.fullmatch(r"[0-9a-f]{64}", arguments["selection_policy_sha256"]) is None)
+            or (arguments["candidate_sha"] == arguments["rollback_sha"]
+                and arguments["action_id"] not in MAINTENANCE_SAME_SOURCE_ACTIONS)):
         raise PermissionError("exact reviewed v2 maintenance action and scope required")
 
 
