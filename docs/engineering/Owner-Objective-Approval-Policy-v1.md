@@ -208,3 +208,19 @@ do not issue an unrelated card or fabricate consent. A real Teams-approved
 upgrade of that boundary's dependent approval worker and subsequent approval
 must be independently demonstrated before closing this workstream. This is
 an unresolved enrollment/activation boundary, not production acceptance.
+
+The prepared signed refresh transaction uses the existing RootObjectiveStore,
+ReviewedNativeProfile and original Teams claim. It reauthenticates the exact
+current decision under the native transaction lock, retains an immutable
+intent bound to the original claim, preserves the original approval records,
+and accepts completion only from independent native file, listener, authority
+and health readback. The same canonical receipt can be reconciled after a
+transport interruption and expiry without executing the change again. Only
+the exact independently verified maintenance plan's own lifecycle is removed
+from the pre-card host observation; its retained evidence is checked
+separately. All other protected plan evidence remains in the scope.
+The source contract is deliberately dormant until a separately authorized
+stable maintenance consumer and canonical registration exist. The current
+two native contracts cannot be used to activate this third contract. A draft
+PR, a disposable signature fixture and a successful unit test are not live
+authority or an operational Teams approval.

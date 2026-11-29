@@ -933,29 +933,49 @@ files=w.verify_code_closure(cfg)
 auth,machines=w.gateway_verifier(cfg,files)
 store=RootObjectiveStore()
 records={}
+own=json.loads(sys.argv[1]) if len(sys.argv)>1 else None
+own_records=None
 for directory in sorted(store.root.iterdir()):
     if not directory.name.startswith('planapproval-'):continue
     store._plan(directory.name)
     enrollment=store._enrollment(directory)
     plan_status=store.status(approval_id=directory.name)
+    is_own=own is not None and directory.name==own['reference']['approval_id']
+    if is_own:
+        assert len(enrollment['material']['requests'])==1
+        assert plan_status['state']=='indeterminate'
     for index,step in enumerate(enrollment['material']['requests']):
         cp=directory/('claim-'+str(index)+'.json')
-        if not os.path.lexists(cp):continue
+        if not os.path.lexists(cp):
+            assert not is_own
+            continue
         signed=store._read(directory/'verified-decision.json')['signed_envelope']
         claim,outcome=store.historical_native_claim(approval_id=directory.name,step_index=index,
             signed_envelope=signed,authenticator=auth,allowed_machine_identities=machines)
-        if outcome is None:
+        if is_own:
+            assert outcome is None and index==0
+            assert step['capability_name']=='release.approval.maintenance.refresh'
+            args=claim['step_material']['arguments']
+            assert args['component_id']=='approval-infrastructure'
+            assert args['scope_sha256']==args['manifest_sha256']==own['scope_sha256']
+            assert l.co.teams_reference(claim,capability=step['capability_name'],
+                arguments={k:v for k,v in args.items() if k!='native_profile_sha256'})==own['reference']
+        elif outcome is None:
             assert not started and step['capability_name']==l.co.TEAMS_RELEASE_CAPABILITY
             assert claim['step_material']['arguments']['scope_sha256']==m['scope_sha256']
             assert claim['step_material']['arguments']['manifest_sha256']==l.digest(m)
-    records[directory.name]={'status':plan_status['state'],'records':{
+    row={'status':plan_status['state'],'records':{
         f.name:hashlib.sha256(w.root_read(f,0o600,maximum=196608)).hexdigest()
         for f in sorted(directory.glob('*.json'))}}
+    if is_own:own_records=row
+    else:records[directory.name]=row
+assert own is None or own_records is not None
 names=sorted(set(l.co.TARGET_ORDER)|set(l.co.ALWAYS_PROTECTED))
 peers={n:l.peer_snapshot(l.required_container(n),n) for n in names}
 assert all(row['running'] and not row['oom'] for n,row in peers.items() if n!='jason-pmv4-shadow-gateway')
 print(json.dumps(dict(effective=effective,staged_release=m['release_id'],staged_scope=m['scope_sha256'],
-                     native_intent_present=started,peers=peers,retained_plans=records),sort_keys=True))
+                     native_intent_present=started,peers=peers,retained_plans=records,
+                     own_plan_records=own_records),sort_keys=True))
 """
 
 
@@ -967,7 +987,25 @@ class RefreshHost(Host):
     verification; it retains every queued signed decision.
     """
     def native_observation(self):
-        return json.loads(run("/usr/bin/python3","-I","-B","-c",REFRESH_PROBE,timeout=120))
+        own=getattr(self,"_own_refresh",None)
+        observed=json.loads(run("/usr/bin/python3","-I","-B","-c",REFRESH_PROBE,
+                               json.dumps(own,sort_keys=True),timeout=120))
+        records=observed.pop("own_plan_records")
+        if own is None:
+            need(records is None,"REFRESH_UNEXPECTED_OWN_PLAN")
+        else:
+            need(isinstance(records,dict) and records.get("status")=="indeterminate",
+                 "REFRESH_OWN_PLAN_READBACK")
+            old=getattr(self,"_own_plan_records",None)
+            need(old is None or old==records,"REFRESH_OWN_PLAN_CHANGED")
+            self._own_plan_records=records
+        return observed
+
+    def inspect_for_teams(self,plan,reference):
+        # The independently reauthenticated original claim is the only plan
+        # whose expected lifecycle may differ from the pre-card review.
+        self._own_refresh=dict(reference=reference,scope_sha256=plan.digest)
+        return self.inspect()
 
     def predecessor(self,observed):
         p=self.p
@@ -1043,6 +1081,24 @@ class RefreshHost(Host):
         return p.build_refresh_plan(source_sha=self.candidate,reviewed_sha=self.reviewed,
             observed=observed,source=source,grants=grants,evidence=evidence)
 
+    def record_teams_refresh_intent(self,plan,reference):
+        # The independently enrolled maintenance port must call this only
+        # after SignedRefreshDecision revalidates the retained original
+        # signed claim under the native transaction locks.
+        p=self.p
+        root_dir(p.LEDGER)
+        need(stat.S_IMODE(p.LEDGER.stat().st_mode)==0o700,"LEDGER_MODE")
+        encode=lambda raw:base64.b64encode(raw).decode()
+        need(getattr(self,"_own_refresh",None)==dict(reference=reference,scope_sha256=plan.digest)
+             and isinstance(getattr(self,"_own_plan_records",None),dict),"REFRESH_CLAIM_READBACK_REQUIRED")
+        row=dict(scope=plan.scope(),scope_sha256=plan.digest,owner_oid=p.OWNER_OID,
+                 authenticated_at=datetime.now(timezone.utc).isoformat(),
+                 authority_kind="verified_original_teams_plan",teams_claim=reference,
+                 own_plan_records=self._own_plan_records,
+                 images=[dict(path=str(f.path),before=encode(f.before),after=encode(f.after))
+                         for f in plan.files])
+        write_root(p.LEDGER/(plan.digest+".intent.json"),None,p.canonical(row),0o400)
+
     def pause_refresh(self):
         p=self.p
         if state(p.UNITS[1])=="active":systemctl("stop",p.UNITS[1])
@@ -1075,6 +1131,24 @@ class RefreshHost(Host):
                 p.TRUSTED/"tools/owner_objective_root_worker.py","--verify-only",timeout=60))
             need(actual==dict(status="native_approval_worker_verified",source_sha=plan.source_sha,
                               policy_digest=config["policy_digest"]),"REFRESH_ROOT_WORKER_READBACK")
+
+    def readback_teams_refresh(self,plan,reference):
+        p=self.p
+        row=json.loads(read(p.LEDGER/(plan.digest+".intent.json"),0,0o400,maximum=16_000_000))
+        result=json.loads(read(p.LEDGER/(plan.digest+".result.json"),0,0o400))
+        need(row["scope"]==plan.scope() and row["scope_sha256"]==plan.digest
+             and row["authority_kind"]=="verified_original_teams_plan"
+             and row["teams_claim"]==reference
+             and result["scope_sha256"]==plan.digest
+             and result["status"] in ("refresh_verified","refresh_verified_recovered")
+             and self.refresh_ready_retained(plan),"REFRESH_NATIVE_RESULT_REQUIRED")
+        need(getattr(self,"_own_refresh",None)==dict(reference=reference,scope_sha256=plan.digest)
+             and self._own_plan_records==row["own_plan_records"],"REFRESH_READBACK_ORIGINAL_CLAIM")
+        need(state(p.UNITS[1])=="active","REFRESH_LISTENER_READBACK")
+        self.verify_refresh(plan,after=True)
+        return dict(status="verified",
+            **{k:reference[k] for k in ("approval_id","plan_fingerprint","step_index","claim_id")},
+            candidate_sha=plan.source_sha,scope_sha256=plan.digest,manifest_sha256=plan.digest)
 
     def record_refresh_ready(self,plan):
         p=self.p
@@ -1129,6 +1203,26 @@ class RefreshHost(Host):
             observed=observed,source=source,grants=tuple(scope["grants_preserved"]),evidence=scope["observed"])
         need(plan.scope()==scope and plan.digest==digest and len(images)==len(plan.files),
              "REFRESH_RECOVERY_MATERIAL")
+        if row.get("authority_kind")=="verified_original_teams_plan":
+            ref=row["teams_claim"]
+            need(set(ref)=={"approval_id","plan_fingerprint","step_index","claim_id","owner_evidence_sha256"}
+                 and re.fullmatch(r"planapproval-(?:objective-)?[0-9a-f]{32}",ref["approval_id"])
+                 and ref["step_index"]==0
+                 and all(re.fullmatch(r"[0-9a-f]{64}",ref[k]) for k in
+                         ("plan_fingerprint","claim_id","owner_evidence_sha256")),
+                 "REFRESH_RECOVERY_TEAMS_REFERENCE")
+            records=row["own_plan_records"]
+            directory=p.PRIVATE/ref["approval_id"]
+            root_dir(directory)
+            # Recovery consumes only immutable, Root-custodied original
+            # transaction evidence. Do not import a partly replaced worker.
+            need(records["status"]=="indeterminate"
+                 and records["records"]=={
+                     f.name:p.hash_bytes(read(f,0,0o600,maximum=196608))
+                     for f in sorted(directory.glob("*.json"))},
+                 "REFRESH_RECOVERY_ORIGINAL_CLAIM_CHANGED")
+            self._own_refresh=dict(reference=ref,scope_sha256=digest)
+            self._own_plan_records=records
         return plan
 
     def recover_refresh(self,plan):

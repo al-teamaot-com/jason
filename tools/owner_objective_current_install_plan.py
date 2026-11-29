@@ -459,11 +459,134 @@ def build_refresh_plan(*,source_sha,reviewed_sha,observed,source,grants,evidence
     return RefreshPlan(source_sha,reviewed_sha,files,tuple(grants),evidence)
 
 
-def transact_refresh(plan,actor,*,host):
-    need(actor==OWNER_OID,"REFRESH_OWNER")
+def refresh_profile(plan):
+    """Exact typed review for the existing canonical native approval service.
+
+    The maintenance profile is not registration or a grant. Its independent
+    stable execution boundary must already be enrolled and authorized before
+    a card can be issued or this transaction can run.
+    """
+    from tools.pmv4_teams_objective_admission import ReviewedNativeProfile
+    need(isinstance(plan,RefreshPlan),"REFRESH_PLAN_TYPE")
+    observed={f.path:f.before for f in plan.files}
+    source={name:next(f.after for f in plan.files if f.path==TRUSTED/name)
+            for name in TRUSTED_FILES}
+    rebuilt=build_refresh_plan(source_sha=plan.source_sha,reviewed_sha=plan.reviewed_sha,
+        observed=observed,source=source,grants=plan.grants,evidence=plan.evidence)
+    need(rebuilt==plan,"REFRESH_PLAN_EXACT")
+    cfg=json.loads(observed[CONFIG])
+    return ReviewedNativeProfile(
+        "approval-infrastructure",cfg["policy_digest"],
+        "Repair the existing Jason approval infrastructure",
+        "Update only the exact reviewed approval-worker files and their registration pins. "
+        "Pause the existing listener, verify the new worker independently, restore the listener "
+        "and preserve every existing decision. Restore exact previous bytes if verification fails.",
+        "No provider writes, production container replacements, new grants, standing authority, "
+        "new approval channel, or policy expansion.",
+        ({"capability_name":"release.approval.maintenance.refresh","capability_version":"1.0.0",
+          "arguments":{"component_id":"approval-infrastructure","candidate_sha":plan.source_sha,
+                       "rollback_sha":cfg["source_sha"],"scope_sha256":plan.digest,
+                       "manifest_sha256":plan.digest}},),maximum_lifetime_seconds=900)
+
+
+class SignedRefreshDecision:
+    """Reauthenticate a retained original Teams claim at the native write boundary.
+
+    Only a separately enrolled stable Root consumer can compose the real
+    store and live verification ports. A caller cannot supply an actor name,
+    boolean approval, alternate capability, or another transport as proof.
+    No production endpoint or authority is installed by this source.
+    """
+    def __init__(self,*,store,approval_id,signed_envelope,verify_ports,clock):
+        from tools.pmv4_teams_objective_store import RootObjectiveStore
+        need(isinstance(store,RootObjectiveStore),"REFRESH_CANONICAL_STORE")
+        self.store=store
+        self.approval_id=approval_id
+        self.signed_envelope=signed_envelope
+        self.verify_ports=verify_ports
+        self.clock=clock
+
+    def authorize(self,plan,*,native_preflight):
+        from tools.scoped_backport_coordinated import teams_reference
+        profile=refresh_profile(plan)
+        ports=self.verify_ports
+        need(profile in ports.get("registered_profiles",())
+             and profile.component_id in ports.get("allowed_components",())
+             and profile.policy_digest==ports.get("policy_digest"),
+             "REFRESH_NOT_INDEPENDENTLY_REGISTERED")
+        need(ports["current_owner_identity"](TENANT,OWNER_OID)==OWNER,
+             "REFRESH_CURRENT_OWNER")
+        retained,outcome=self.store.historical_native_claim(
+            approval_id=self.approval_id,step_index=0,signed_envelope=self.signed_envelope,
+            authenticator=ports["authenticator"],
+            allowed_machine_identities=ports["allowed_machine_identities"])
+        need(outcome is None,"REFRESH_CLAIM_ALREADY_RESOLVED")
+        # Inspect the exact live host under the native transaction lock,
+        # before acquiring the plan lock. Its readback may inspect the plan
+        # store itself; doing that from claim() would invert the lock order.
+        expected=profile.expected_steps()[0]
+        need({k:retained["step_material"].get(k) for k in expected}==expected,
+             "REFRESH_ORIGINAL_CLAIM_SCOPE")
+        args=profile.material()["steps"][0]["arguments"]
+        reference=teams_reference(retained,capability=profile.steps[0]["capability_name"],arguments=args)
+        need(native_preflight(reference) is True,"REFRESH_LIVE_SCOPE_CHANGED")
+        def preflight(enrollment,step):
+            return (len(enrollment["material"]["requests"])==1
+                    and {k:step.get(k) for k in expected}==expected)
+        claim=self.store.claim(approval_id=self.approval_id,step_index=0,
+            signed_envelope=self.signed_envelope,at=self.clock(),verify_ports=ports,
+            native_preflight=preflight,readback_only=True)
+        need(claim["already_verified"] is False,"REFRESH_CLAIM_ALREADY_RESOLVED")
+        need(reference==teams_reference(claim,capability=profile.steps[0]["capability_name"],arguments=args),
+             "REFRESH_ORIGINAL_CLAIM_CHANGED")
+        return reference
+
+    def complete(self,plan,*,native_readback):
+        """Retain only independently verified historical native success.
+
+        This may finish after expiry because no additional mutation is
+        authorized. Read the native result before acquiring the plan lock;
+        the independent observer may itself inspect the canonical store.
+        """
+        from tools.scoped_backport_coordinated import teams_reference
+        profile=refresh_profile(plan)
+        ports=self.verify_ports
+        retained,outcome=self.store.historical_native_claim(
+            approval_id=self.approval_id,step_index=0,signed_envelope=self.signed_envelope,
+            authenticator=ports["authenticator"],
+            allowed_machine_identities=ports["allowed_machine_identities"])
+        expected=profile.expected_steps()[0]
+        need({k:retained["step_material"].get(k) for k in expected}==expected,
+             "REFRESH_READBACK_ORIGINAL_SCOPE")
+        args=profile.material()["steps"][0]["arguments"]
+        reference=teams_reference(retained,capability=profile.steps[0]["capability_name"],arguments=args)
+        receipt=dict(status="verified",
+            **{k:reference[k] for k in ("approval_id","plan_fingerprint","step_index","claim_id")},
+            **{k:args[k] for k in ("candidate_sha","scope_sha256","manifest_sha256")})
+        if outcome is not None:
+            need(outcome==receipt,"REFRESH_READBACK_TERMINAL_OUTCOME")
+            return outcome
+        actual=native_readback(reference)
+        need(actual==receipt,"REFRESH_NATIVE_READBACK_REQUIRED")
+        def exact(claim):
+            need(teams_reference(claim,capability=profile.steps[0]["capability_name"],
+                                 arguments=args)==reference,"REFRESH_READBACK_CLAIM_CHANGED")
+            return actual
+        return self.store.complete_from_native_readback(approval_id=self.approval_id,
+                    step_index=0,native_readback=exact)
+
+
+def transact_refresh(plan,*,host,decision):
+    """Run only after independent current signed Teams admission.
+
+    This is the shared native transaction port, not a CLI approval path.
+    Its host must run outside the listener being replaced. The complete
+    transaction and its rollback remain independently verified.
+    """
+    need(isinstance(decision,SignedRefreshDecision),"REFRESH_SIGNED_TEAMS_REQUIRED")
     with host.lock():
-        need(host.inspect()==plan,"REFRESH_LIVE_SCOPE_CHANGED")
-        host.record_intent(plan,actor)
+        reference=decision.authorize(plan,native_preflight=lambda ref:host.inspect_for_teams(plan,ref)==plan)
+        host.record_teams_refresh_intent(plan,reference)
         try:
             host.pause_refresh()
             for file in plan.files:
@@ -482,3 +605,4 @@ def transact_refresh(plan,actor,*,host):
         # interrupted listener restore resumes, never rolls back verified code.
         host.resume_refresh()
         host.record_result(plan,"refresh_verified")
+        return decision.complete(plan,native_readback=lambda ref:host.readback_teams_refresh(plan,ref))
