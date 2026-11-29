@@ -52,6 +52,7 @@ SHARED_RECOVERY = (
     "tests/test_json_playbook_isolated_trace.py",
     "implementation/runtime_service/tests/test_json_governed_mutation_bridge.py",
     "implementation/runtime_service/tests/test_autonomy_indeterminate_recovery.py",
+    "implementation/runtime_service/tests/test_json_preprod_ticket_hold.py",
 )
 BOUNDARY_TESTS = ("tests/test_legacy_json_preprod_boundary.py",)
 

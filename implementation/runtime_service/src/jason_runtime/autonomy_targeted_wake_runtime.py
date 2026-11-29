@@ -158,6 +158,7 @@ class TargetedWakeMaintenance:
         maximum_per_tick: int = 20,
         event_ingress: AutonomyAttentionEventIngress | None = None,
         now: Callable[[], datetime] | None = None,
+        legacy_ticket_holds=None,
     ) -> None:
         if retry_seconds < 60:
             raise ValueError("retry_seconds must be at least 60")
@@ -171,10 +172,14 @@ class TargetedWakeMaintenance:
         self.maximum_per_tick = maximum_per_tick
         self.event_ingress = event_ingress
         self.now = now or (lambda: datetime.now(timezone.utc))
+        self.legacy_ticket_holds = legacy_ticket_holds
 
     def tick(self) -> bool:
         current = self.now()
-        due = self.store.due(now=current, limit=self.maximum_per_tick)
+        excluded = (frozenset(str(ident) for ident in self.legacy_ticket_holds())
+                    if self.legacy_ticket_holds is not None else frozenset())
+        scope = {"excluded_resource_ids": excluded} if excluded else {}
+        due = self.store.due(now=current, limit=self.maximum_per_tick, **scope)
         if not due:
             return False
 

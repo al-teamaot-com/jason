@@ -40,6 +40,7 @@ def setup(tmp_path):
     worker.store = store
     worker.completion_notifier = notifier
     worker.audit = None
+    worker.legacy_ticket_holds = None
     return worker, store, notifier
 
 
