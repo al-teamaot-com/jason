@@ -153,6 +153,42 @@ Proceed with work that has already been authorized; do not demand redundant appr
   production verification. The standard cannot guarantee compliance merely
   by existing in source; deployment and live verification are required.
 
+## JES-010 — Every human approval uses the shared Teams process
+
+- **Owner direction, November 29, 2026:** Every Jason human approval, not
+  merely ordinary ticket or release approvals, must use the existing
+  authenticated Microsoft Teams approval process. This includes privileged
+  host maintenance, deployments, recovery decisions requiring authorization,
+  security, provider and financial operations, configuration/authority changes,
+  and maintenance of the approval infrastructure itself.
+- An already authorized standing-safe action or a subordinate step of an
+  unchanged, valid approved objective does not require a new human approval.
+  Where governance requires a new decision, issue one exact immutable plan
+  through the shared approval service and consume the original signed Teams
+  decision. Chat text, direct MCP confirmation flags, shell confirmations,
+  ordinary Teams messages and test-only votes are not alternative approval
+  evidence. Preserve exact identity, scope, risk, expiry, replay prevention,
+  existing independent safety gates and rollback.
+- Keep the independently established root execution boundary distinct from
+  approval presentation. The Owner permitted the necessary one-time initial
+  trust setup on November 29, 2026, under separately authenticated exact
+  enrollment/deployment authorization. That is not a standing exception or
+  authority to approve future operations outside Teams. A failed or unavailable
+  approval service pauses new human-authorized mutations safely; it does not
+  authorize an alternate channel or synthetic receipt.
+- Reuse the existing canonical approval service, registry, gateway, audit,
+  scheduler and typed native executors. Future maintenance and configuration
+  must use the same exact signed approval contract, not a general root shell,
+  new per-task approval mechanism, or self-authorizing policy change.
+- Verify the deployed entrypoints, not just repository coverage. Inventory
+  all current approval paths and migrate every human decision path; prove
+  genuine Teams approve/deny, automatic execution and independent outcome,
+  wrong identity/scope, expiry, replay, concurrent work and interruption.
+  The initial native release registration alone is not universal acceptance.
+- Enforcement: mandatory AI/source preflight and engineering standards CI
+  record this requirement. Production enforcement is not established by this
+  source document; independently review and activate the actual migration.
+
 ## Conflict and priority
 These standards do not replace existing human-governance, production-freeze, non-disruptive-operation or security requirements. More restrictive safeguards remain in force.
 

@@ -17,3 +17,17 @@ For every Jason approval, Owner-only task, and authorization troubleshooting ope
 ## Mandatory configuration-first preflight (JES-008)
 
 Keep configurable settings in the existing validated configuration or database, not hardcoded values, new per-workflow services, or image rebuilds for routine changes. Reuse existing policy readers, schedulers, workers and audit interfaces. Document approved bounds, validation, live reload/readback, immutable before/after evidence and rollback. Settings outside the approved safety envelope require the existing exact authorization; configuration cannot grant itself production, identity, provider, or client authority.
+
+## Mandatory Teams approval preflight (JES-010)
+
+Route every human approval through the existing authenticated Teams approval
+service. This includes native host and approval-infrastructure maintenance,
+production release, recovery, configuration, authority, technician and financial
+decisions. Do not treat chat/terminal confirmations or caller approval flags as
+alternate approval evidence, or require repeated decisions for an unchanged
+valid approved objective. Verify the effective deployed approval route; any
+remaining alternative human approval entrypoint is an implementation gap.
+Preserve existing exact-action, independent trust and production safety gates.
+The one-time initial trust setup permitted on November 29, 2026 is not a
+standing approval-channel exception. Fail closed if the Teams route is
+unavailable; do not fabricate or widen authorization.
