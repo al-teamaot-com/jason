@@ -46,6 +46,8 @@ SHARED_RECOVERY = (
     "tests/test_legacy_json_isolated_preprod_acceptance.py",
     "tests/test_legacy_json_preprod_recovery_all19.py",
     "tests/test_all_legacy_json_candidates_isolated_registry.py",
+    "implementation/runtime_service/tests/test_json_playbook_readonly_preprod.py",
+    "implementation/runtime_service/tests/test_autonomy_shadow_runtime.py",
     "tests/test_json_governed_shadow_integration.py",
     "tests/test_json_playbook_isolated_trace.py",
     "implementation/runtime_service/tests/test_json_governed_mutation_bridge.py",
