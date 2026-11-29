@@ -664,11 +664,15 @@ class ExternalJsonSelectionHost(ticket.TicketCoreReleaseHost):
         row = self._consumer(ticket.CONTAINER)
         process = self._process(row)
         proof = self._continuous_fence(plan, reference, row)
-        kind = "continuously-blocked-restart"
-        if proof is None:
-            need(row["State"]["Running"], "STOPPED_CHILD_REQUIRES_ORIGINAL_FENCE")
-            proof = barrier.fence_ticket_core(container_id=row["Id"], owner_lock_inode=plan.evidence["owner_lock_inode"])
+        if row["State"]["Running"]:
+            # A running replacement must itself finish a scan after its newly
+            # retained child intent; the old child's scan is insufficient.
+            proof = barrier.fence_ticket_core(container_id=row["Id"],
+                owner_lock_inode=plan.evidence["owner_lock_inode"], original_fence=proof)
             kind = "completed-local-scan"
+        else:
+            need(proof is not None, "STOPPED_CHILD_REQUIRES_ORIGINAL_FENCE")
+            kind = "continuously-blocked-restart"
         suffix = "fenced-" + _hash(process) + "-" + str(proof["cycle"])
         path = self._path(plan, suffix)
         if not os.path.lexists(path):

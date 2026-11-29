@@ -593,6 +593,8 @@ class ActualRestartHost(e.ExternalJsonSelectionHost):
         if failure == "after":
             state.update(Running=False, Pid=0)
             raise TimeoutError("private start response lost after child died")
+        if failure == "after-running":
+            raise TimeoutError("private start response lost with child running")
         return b""
 
 
@@ -799,3 +801,40 @@ def test_actual_result_write_rechecks_original_policy_custody_immediately(actual
         with pytest.raises(PermissionError, match="FOREIGN_POLICY_CHANGE"):
             h.record_result(plan, ref, e.RESULT, {})
         assert not h._path(plan, "result").exists()
+
+
+@pytest.mark.parametrize("fresh_scan", [True, False])
+def test_actual_running_same_cycle_replacement_requires_its_own_new_scan(actual_restart, fresh_scan):
+    c = actual_restart
+    with c.host.lock():
+        h, plan, ref = prepare_actual_pause(c)
+        original = deepcopy(c.native.load(plan.digest)["history"][-1]["observed"])
+        h.fail_next_start = "after-running"
+        with pytest.raises(TimeoutError, match="child running"):
+            h.resume_consumers(plan, ref)
+        assert h.rows[e.ticket.CONTAINER]["State"]["Running"]
+        assert not list(c.ledger.glob(plan.digest+".restart-observed-*.json"))
+        # Root restart receipt and the consumer response were lost. The exact
+        # retained intent may identify the child, but its predecessor's failed
+        # scan must not prove the new running child has finished local work.
+        h._admission.close()
+        h._admission = None
+        normal_scan = c.native.ticket_scan
+        calls = []
+        def scan():
+            calls.append(True)
+            return normal_scan() if fresh_scan and len(calls) > 1 else deepcopy(original["scan"])
+        c.native.ticket_scan = scan
+        if fresh_scan:
+            h.arm_and_drain(plan, ref)
+            current = c.native.load(plan.digest)["history"][-1]["observed"]
+            assert current["ticket_owner"]["container_started_at"] == h.rows[e.ticket.CONTAINER]["State"]["StartedAt"]
+            assert current["ticket_owner"] != original["ticket_owner"]
+            assert current["scan"]["last_started_at"] > current["confirmed_fence_at"]
+            assert len(calls) >= 2
+        else:
+            before_events = list(h.events)
+            with pytest.raises(PermissionError, match="LOCAL_PROJECTION_NOT_PROVEN_COMPLETE"):
+                h.arm_and_drain(plan, ref)
+            assert h.events == before_events and c.policy.read_bytes() == plan.after
+            assert c.native.load(plan.digest)["phase"] == "fencing"
