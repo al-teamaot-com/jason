@@ -36,6 +36,8 @@ BOOTSTRAP_FILES = (
     "tools/owner_objective_ci.py",
     "tools/pmv4_e_ci_refresh.py",
     "tools/scoped_backport_four_unit_drift_reconcile.py",
+    "tools/release_breaker_recovery_manager.py",
+    "tools/owner_objective_manual_revalidation.py",
 )
 KEYS = Path("/var/lib/jason/openclaw/trusted-keys/registry.json")
 TOKEN = Path("/var/lib/jason/openclaw/teams-proactive-token")
@@ -470,11 +472,18 @@ def main():
     mode=ap.add_mutually_exclusive_group(required=True)
     mode.add_argument("--inspect",action="store_true");mode.add_argument("--apply",action="store_true")
     mode.add_argument("--recover",action="store_true")
+    mode.add_argument("--inspect-breaker",action="store_true")
+    mode.add_argument("--revalidate-breaker",action="store_true")
     ap.add_argument("--scope")
     args=ap.parse_args()
     need(not args.recover or args.scope is not None,"RECOVERY_SCOPE")
     p=verify_bundle(args.candidate,args.reviewed,recovery_scope=args.scope if args.recover else None)
     host=Host(p,args.candidate,args.reviewed)
+    if args.inspect_breaker or args.revalidate_breaker:
+        from tools.owner_objective_manual_revalidation import run_cli
+        run_cli(host=host, inspect_only=args.inspect_breaker, expected_scope=args.scope,
+                verify_bundle=verify_bundle)
+        return
     if args.recover:
         with host.lock():
             plan=host.retained_plan(args.scope)
