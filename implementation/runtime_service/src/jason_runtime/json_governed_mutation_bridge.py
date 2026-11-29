@@ -71,6 +71,7 @@ class SQLiteJsonMutationCheckpoint:
             capability TEXT NOT NULL, state TEXT NOT NULL,
             evidence_sha256 TEXT,
             verification_step_id TEXT, terminal_step_id TEXT,
+            pending_note_intent_json TEXT, verified_note_receipt_json TEXT,
             PRIMARY KEY(run_id,step_id)
         );
         """)
@@ -81,7 +82,8 @@ class SQLiteJsonMutationCheckpoint:
             self.db.execute("BEGIN IMMEDIATE")
             columns = {r[1] for r in self.db.execute(
                 "PRAGMA table_info(json_mutation_checkpoints)")}
-            for name in ("verification_step_id", "terminal_step_id"):
+            for name in ("verification_step_id", "terminal_step_id", "pending_note_intent_json",
+                         "verified_note_receipt_json"):
                 if name not in columns:
                     self.db.execute(
                         "ALTER TABLE json_mutation_checkpoints ADD COLUMN " + name + " TEXT")
@@ -108,16 +110,41 @@ class SQLiteJsonMutationCheckpoint:
                 if any(row[key] != value for key, value in required.items()):
                     raise JsonGovernedMutationBoundaryError("MUTATION_INTENT_SCOPE_CHANGED")
                 return str(row["state"]), False
+            # All unresolved actions for the same exact playbook/target must
+            # be reconciled before a new action can be claimed. In particular,
+            # a changed source activity fingerprint cannot bypass an uncertain
+            # provider write by constructing a different run identifier.
+            pending = self.db.execute(
+                "SELECT 1 FROM json_mutation_checkpoints WHERE client_id=? AND target_id=?"
+                " AND playbook_id=? AND state='indeterminate' LIMIT 1",
+                (plan.client_id, plan.target_id, plan.playbook_id),
+            ).fetchone()
+            if pending is not None:
+                raise JsonGovernedMutationBoundaryError("MUTATION_PRIOR_TARGET_ACTION_UNRESOLVED")
+            note_material = None
+            if (isinstance(plan.evidence_binding, Mapping)
+                    and plan.evidence_binding.get("kind") == "managed_internal_note_v1"):
+                # Persist only the exact already-projected internal-note intent
+                # needed to settle uncertain effects. No raw provider record,
+                # credential or approval token is retained here.
+                note_material = _canonical({
+                    **{key: getattr(plan, key) for key in (
+                        "run_id", "client_id", "target_id", "document_fingerprint",
+                        "playbook_id", "playbook_version", "step_id", "capability",
+                        "arguments", "intent_fingerprint", "approval_classification",
+                        "evidence_binding")},
+                    "expected_verified_fields": sorted(plan.expected_verified_fields),
+                })
             self.db.execute(
                 "INSERT INTO json_mutation_checkpoints("
                 "run_id,step_id,client_id,target_id,playbook_id,"
                 "playbook_version,document_fingerprint,intent_fingerprint,"
-                "capability,state) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                "capability,state,pending_note_intent_json) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     plan.run_id, plan.step_id, plan.client_id, plan.target_id,
                     plan.playbook_id, plan.playbook_version,
                     plan.document_fingerprint, plan.intent_fingerprint,
-                    plan.capability, "indeterminate",
+                    plan.capability, "indeterminate", note_material,
                 ),
             )
             return "indeterminate", True
@@ -138,14 +165,21 @@ class SQLiteJsonMutationCheckpoint:
             "terminal_step_id": terminal,
             "observed": evidence,
         }).encode()).hexdigest()
+        note_receipt = None
+        if (isinstance(plan.evidence_binding, Mapping)
+                and plan.evidence_binding.get("kind") == "managed_internal_note_v1"):
+            # Retain only non-secret verified identity/body hashes after the
+            # exact pending note payload has been reconciled.
+            note_receipt = _canonical(evidence)
         with self.db:
             updated = self.db.execute(
                 "UPDATE json_mutation_checkpoints SET state='verified',"
-                "evidence_sha256=?, verification_step_id=?, terminal_step_id=?"
+                "evidence_sha256=?, verification_step_id=?, terminal_step_id=?,"
+                " pending_note_intent_json=NULL, verified_note_receipt_json=?"
                 " WHERE run_id=? AND step_id=? AND client_id=? AND target_id=?"
                 " AND playbook_id=? AND playbook_version=? AND document_fingerprint=?"
                 " AND intent_fingerprint=? AND capability=? AND state='indeterminate'",
-                (digest, verification.step_id, terminal, plan.run_id, plan.step_id,
+                (digest, verification.step_id, terminal, note_receipt, plan.run_id, plan.step_id,
                  plan.client_id, plan.target_id, plan.playbook_id, plan.playbook_version,
                  plan.document_fingerprint, plan.intent_fingerprint, plan.capability),
             )
@@ -159,6 +193,82 @@ class SQLiteJsonMutationCheckpoint:
             (plan.run_id, plan.step_id),
         ).fetchone()
         return dict(record) if record is not None else None
+
+    def latest_activity_note_receipts(self, *, client_id: str,
+                                     target_id: str) -> Mapping[str, Mapping[str, Any]]:
+        """Previously verified note identity/hashes from the existing ledger."""
+        rows = self.db.execute(
+            "SELECT * FROM json_mutation_checkpoints WHERE client_id=? AND target_id=?"
+            " AND playbook_id='jason_activity_log' AND state='verified'"
+            " AND verified_note_receipt_json IS NOT NULL ORDER BY rowid LIMIT 10001",
+            (client_id, target_id),
+        ).fetchall()
+        if len(rows) > 10000:
+            raise JsonGovernedMutationBoundaryError("ACTIVITY_NOTE_RECEIPT_LIMIT")
+        latest = {}
+        for row in rows:
+            try:
+                receipt = json.loads(row["verified_note_receipt_json"])
+                if (not isinstance(receipt, dict) or set(receipt) != {
+                        "ticket_id", "client_id", "note_id", "creator_resource_id",
+                        "body_sha256", "ticket_lifecycle_sha256", "title"}
+                        or receipt["ticket_id"] != target_id or receipt["client_id"] != client_id
+                        or type(receipt["note_id"]) is not int or receipt["note_id"] < 1
+                        or type(receipt["creator_resource_id"]) is not int
+                        or receipt["creator_resource_id"] < 1
+                        or not isinstance(receipt["title"], str)
+                        or not re.fullmatch(r"Jason Activity(?: [2-9][0-9]*| 1[0-9]+)?",
+                                            receipt["title"])
+                        or not all(isinstance(receipt[k], str) and re.fullmatch(
+                            r"[0-9a-f]{64}", receipt[k]) for k in
+                            ("body_sha256", "ticket_lifecycle_sha256"))):
+                    raise ValueError("invalid activity receipt")
+                if (row["verification_step_id"] != "verify_note"
+                        or row["terminal_step_id"] != "verified_complete"
+                        or _digest({
+                            "intent_fingerprint": row["intent_fingerprint"],
+                            "verification_step_id": row["verification_step_id"],
+                            "verified_fact": "exact_creator_visibility_note_body_and_sha_readback",
+                            "terminal_step_id": row["terminal_step_id"],
+                            "observed": receipt,
+                        }) != row["evidence_sha256"]):
+                    raise ValueError("changed activity receipt")
+            except (ValueError, TypeError, KeyError) as exc:
+                raise JsonGovernedMutationBoundaryError("ACTIVITY_NOTE_RECEIPT_UNTRUSTED") from exc
+            latest[receipt["title"]] = receipt
+        if len({r["note_id"] for r in latest.values()}) != len(latest):
+            raise JsonGovernedMutationBoundaryError("ACTIVITY_NOTE_RECEIPT_ID_AMBIGUOUS")
+        return latest
+
+    def pending_managed_note(self, *, document: PlaybookDocument,
+                             client_id: str, target_id: str) -> JsonMutationPlan | None:
+        """Recover the original exact pending intent; never mint a retry."""
+        rows = self.db.execute(
+            "SELECT * FROM json_mutation_checkpoints WHERE client_id=? AND target_id=?"
+            " AND playbook_id=? AND state='indeterminate'",
+            (client_id, target_id, document.playbook_id),
+        ).fetchall()
+        if not rows:
+            return None
+        if len(rows) != 1:
+            raise JsonGovernedMutationBoundaryError("NOTE_PENDING_TARGET_AMBIGUOUS")
+        row = rows[0]
+        try:
+            raw = row["pending_note_intent_json"]
+            if not isinstance(raw, str) or not 0 < len(raw) <= 100000:
+                raise ValueError("missing or oversized exact pending intent")
+            data = json.loads(raw)
+            data["expected_verified_fields"] = frozenset(data["expected_verified_fields"])
+            plan = JsonMutationPlan(**data)
+        except (ValueError, TypeError, KeyError) as exc:
+            raise JsonGovernedMutationBoundaryError("NOTE_PENDING_INTENT_UNAVAILABLE") from exc
+        _assert_projected_note_intent(plan, document)
+        if any(row[k] != getattr(plan, k) for k in (
+                "run_id", "step_id", "client_id", "target_id", "playbook_id",
+                "playbook_version", "document_fingerprint", "intent_fingerprint",
+                "capability")) or plan.client_id != client_id or plan.target_id != target_id:
+            raise JsonGovernedMutationBoundaryError("NOTE_PENDING_INTENT_SCOPE_CHANGED")
+        return plan
 
     def close(self) -> None:
         self.db.close()
@@ -854,6 +964,7 @@ def _note_after(reads: Any, plan: JsonMutationPlan,
                and _note_text_digest(note["description"]) == plan.evidence_binding["revised_sha256"],
                "NOTE_READBACK_BODY_MISMATCH")
     return {"ticket_id": plan.target_id, "client_id": plan.client_id, "note_id": note_id,
+            "title": plan.arguments["payload"]["title"],
             "creator_resource_id": plan.evidence_binding["creator_resource_id"],
             "body_sha256": plan.evidence_binding["revised_sha256"],
             "ticket_lifecycle_sha256": plan.evidence_binding["ticket_lifecycle_sha256"]}
