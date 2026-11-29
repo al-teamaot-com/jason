@@ -24,6 +24,9 @@ from kernel.identity_authority.contracts import permission_rank
 
 from .contracts import OrchestrationRequest
 
+# Reserved server-owned marker retained in the canonical plan fingerprint.
+REQUESTER_ORIGIN_PREFIX = "approval-requester-origin:"
+
 
 class IdentityLookup(Protocol):
     def get(self, identity_id: str) -> IdentityRecord | None: ...
@@ -116,6 +119,26 @@ class ApprovalResumeBridge:
         if not authentication_assurance.strip():
             raise ValueError("authentication_assurance must be non-empty")
 
+        # The verified human authorizes the action; they do not become the
+        # executing workload. Preserve the existing autonomous identity model
+        # instead of claiming that a service authenticated as a Teams human.
+        requester_assurance = (
+            'workload_identity' if original_request.requester_kind == 'service'
+            else authentication_assurance
+        )
+        origin = tuple(p for p in original_request.policy_ids
+                       if p.startswith(REQUESTER_ORIGIN_PREFIX))
+        if origin:
+            if (origin != (REQUESTER_ORIGIN_PREFIX + 'entra-oauth-bearer',)
+                    or original_request.requester_kind != 'human'
+                    or accepted.channel != 'microsoft_teams'
+                    or authentication_assurance != 'botframework-authenticated'
+                    or not accepted.authentication_evidence_hash):
+                raise PermissionError("invalid retained approval requester origin")
+            # The issuer validated the human request independently. Do not
+            # relabel that requester as a Teams-authenticated approver.
+            requester_assurance = 'entra-oauth-bearer'
+
         self.approvals.put(ApprovalRecord(
             approval_id=accepted.approval_id,
             request_id=accepted.request_id,
@@ -136,13 +159,6 @@ class ApprovalResumeBridge:
             )
         except ValueError as exc:
             raise PermissionError("orchestration requested mode is not a JKD-001 mode") from exc
-        # The verified human authorizes the action; they do not become the
-        # executing workload. Preserve the existing autonomous identity model
-        # instead of claiming that a service authenticated as a Teams human.
-        requester_assurance = (
-            'workload_identity' if original_request.requester_kind == 'service'
-            else authentication_assurance
-        )
         decision = self.authority.evaluate(AuthorityRequest(
             request_id=original_request.execution_id,
             correlation_id=original_request.correlation_id,
