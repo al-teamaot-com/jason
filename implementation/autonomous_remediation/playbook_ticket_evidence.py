@@ -35,6 +35,44 @@ def _records(response: Mapping[str, Any], *, capability: str) -> list[Mapping[st
     return items
 
 
+def exact_ticket_search_record(
+    response: Mapping[str, Any], *, ticket_id: str | int, client_id: str,
+) -> Mapping[str, Any]:
+    """Verify the existing exact-ID, two-record governed Autotask search.
+
+    This checks the returned evidence; callers must already have authorized
+    the declared search and bound its exact resource_id and page_size=2.
+    A missing record, foreign company, incomplete page or inconsistent
+    provider metadata is uncertainty, never a successful observation.
+    """
+    items = _records(response, capability="service.ticket.search")
+    if len(items) != 1:
+        raise UntrustedTicketEvidence("EXACT_TICKET_READ_NOT_UNIQUE")
+    data = response["evidence"]["data"]
+    page = data.get("pageDetails")
+    pagination = data.get("jasonPagination")
+    if (not isinstance(page, Mapping) or not isinstance(pagination, Mapping)
+            or type(page.get("count")) is not int or page["count"] != 1
+            or type(page.get("requestCount")) is not int or page["requestCount"] != 2
+            or type(pagination.get("itemCount")) is not int or pagination["itemCount"] != 1
+            or type(pagination.get("pagesFetched")) is not int or pagination["pagesFetched"] != 1
+            or type(pagination.get("requestedMaxRecords")) is not int
+            or pagination["requestedMaxRecords"] != 2
+            or pagination.get("requestedLimitSatisfied") is not False):
+        raise UntrustedTicketEvidence("EXACT_TICKET_SEARCH_COMPLETENESS_UNVERIFIED")
+    for container in (data, page, pagination):
+        if any(container.get(k) for k in ("nextPageUrl", "next_page_url",
+                "next_cursor", "nextCursor", "has_more", "hasMore")):
+            raise UntrustedTicketEvidence("EXACT_TICKET_SEARCH_TRUNCATED")
+    record = items[0]
+    if (not str(ticket_id).isdigit() or int(ticket_id) <= 0
+            or str(record.get("id")) != str(ticket_id)):
+        raise UntrustedTicketEvidence("TICKET_IDENTITY_CHANGED")
+    if not str(client_id).strip() or str(record.get("companyID")) != client_id:
+        raise UntrustedTicketEvidence("TICKET_CLIENT_CHANGED")
+    return record
+
+
 def handoff_identity_facts(
     *,
     source_snapshot: Mapping[str, Any],

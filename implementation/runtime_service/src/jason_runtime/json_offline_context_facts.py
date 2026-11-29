@@ -16,6 +16,9 @@ from autonomous_remediation.offline_ticket_augmentation import (
     SiteContextEvidence, SiteWitness, classify_site_context,
     is_offline_ticket, render_site_context_note,
 )
+from autonomous_remediation.playbook_ticket_evidence import (
+    exact_ticket_search_record, UntrustedTicketEvidence,
+)
 from .autonomy_worker_runtime import OperationalAutonomyMaintenance
 
 
@@ -55,8 +58,18 @@ def reduce_offline_context_shadow(
 ) -> Mapping[str, Any]:
     if not isinstance(at, datetime) or at.tzinfo is None:
         raise JsonShadowBoundaryError("OFFLINE_AWARE_CLOCK_REQUIRED")
-    if capability == "service.ticket.read":
-        ticket = _one_record(result)
+    if capability in {"service.ticket.read", "service.ticket.search"}:
+        # The historical immutable read-only draft used the single-resource
+        # read. The new declaration explicitly uses the existing worker's
+        # exact-ID search; never translate the capability at runtime.
+        if capability == "service.ticket.search":
+            try:
+                ticket = exact_ticket_search_record(
+                    result, ticket_id=facts["target_id"], client_id=facts["client_id"])
+            except (UntrustedTicketEvidence, KeyError) as exc:
+                raise JsonShadowBoundaryError("OFFLINE_TICKET_SEARCH_EVIDENCE_UNVERIFIED") from exc
+        else:
+            ticket = _one_record(result)
         if _id(ticket.get("id")) != _id(facts.get("target_id")):
             raise JsonShadowBoundaryError("OFFLINE_TICKET_IDENTITY_CHANGED")
         if _id(ticket.get("companyID")) != _id(facts.get("client_id")):

@@ -6,7 +6,7 @@
       "endpoint.device.read",
       "endpoint.device.search",
       "service.configuration.read",
-      "service.ticket.read"
+      "service.ticket.search"
     ],
     "approval_bound_branches": [],
     "disruptive_branches": []
@@ -15,6 +15,7 @@
     "terminal_disposition": "read-only diagnostic only; leave original ticket, lifecycle, note, and client untouched"
   },
   "expected_state": {
+    "cannot_infer_site_from_icmp": true,
     "classification_states": [
       "site_confirmed_up",
       "site_likely_up",
@@ -22,14 +23,13 @@
       "partial_or_segment_outage_suspected",
       "site_status_unknown"
     ],
-    "cannot_infer_site_from_icmp": true,
     "notes_not_implemented_in_this_read_only_projection": true
   },
   "migration": {
-    "source_conversion": "partial_readonly_classifier_candidate_not_accepted",
-    "legacy_source_blob_sha": "1af96e8b0cdd22fd24a60bf3841711cf1ab8b8c9",
+    "accepted_for_execution": false,
+    "existing_worker_read_contract": "Exact resource_id and page_size=2; complete unique same-company response; no implicit alternate capability or authority.",
     "legacy_registry_version": "0.1.0",
-    "source_map": "docs/playbooks/json/migration/source_maps/offline_ticket_context_augmentation.source-map.json",
+    "legacy_source_blob_sha": "1af96e8b0cdd22fd24a60bf3841711cf1ab8b8c9",
     "missing_or_unimplemented_parity": [
       "10-minute source-version conditional recheck and durable augmentation state",
       "same-site role refresh, active fixed-server read-only Get-NetIPConfiguration witness and complete evidence correlation",
@@ -38,7 +38,8 @@
       "full worker source-to-JSON isolation and live preproduction provider acceptance"
     ],
     "production_activation_authorized": false,
-    "accepted_for_execution": false
+    "source_conversion": "partial_readonly_classifier_candidate_not_accepted",
+    "source_map": "docs/playbooks/json/migration/source_maps/offline_ticket_context_augmentation.source-map.json"
   },
   "playbook": {
     "id": "offline_ticket_context_augmentation",
@@ -47,18 +48,19 @@
     "owner": "AOT",
     "source": "docs/playbooks/Jason-Offline-Ticket-Context-Augmentation.md",
     "target_type": "ticket",
-    "version": "0.1.0-migration.2"
+    "version": "0.1.0-migration.3"
   },
   "schema_version": 1,
   "scope": {
+    "cross_client_evidence_forbidden": true,
     "direct_provider_access": false,
-    "read_only_shadow": true,
-    "no_provider_or_ticket_mutation": true,
     "no_contact_assignment": true,
+    "no_provider_or_ticket_mutation": true,
     "no_ticket_owner_or_queue_change": true,
-    "cross_client_evidence_forbidden": true
+    "read_only_shadow": true
   },
   "state_model": {
+    "cadence_seconds": 600,
     "entry_step": "read_ticket",
     "persist": [
       "client_id",
@@ -70,92 +72,89 @@
       "assessment_fingerprint",
       "last_checked_at"
     ],
-    "cadence_seconds": 600,
     "source_version_change_recheck": true
   },
   "steps": [
     {
-      "id": "read_ticket",
-      "type": "diagnostic",
-      "capability": "service.ticket.read",
       "arguments": {
-        "ticket_id": {
-          "$fact": "target_id"
+        "page_size": 2,
+        "resource_id": {
+          "$fact": "ticket_id"
         }
       },
-      "next": "ticket_gate"
+      "capability": "service.ticket.search",
+      "id": "read_ticket",
+      "next": "ticket_gate",
+      "type": "diagnostic"
     },
     {
-      "id": "ticket_gate",
-      "type": "decision",
       "branches": [
         {
+          "next": "read_ci",
           "when": {
             "fact": "exact_same_client_offline_ticket",
             "operator": "eq",
             "value": true
-          },
-          "next": "read_ci"
+          }
         }
       ],
-      "default": "unrelated_ticket"
+      "default": "unrelated_ticket",
+      "id": "ticket_gate",
+      "type": "decision"
     },
     {
-      "id": "read_ci",
-      "type": "diagnostic",
-      "capability": "service.configuration.read",
       "arguments": {
         "resource_id": {
           "$fact": "configuration_item_id"
         }
       },
-      "next": "ci_gate"
+      "capability": "service.configuration.read",
+      "id": "read_ci",
+      "next": "ci_gate",
+      "type": "diagnostic"
     },
     {
-      "id": "ci_gate",
-      "type": "decision",
       "branches": [
         {
+          "next": "read_target",
           "when": {
             "fact": "exact_active_same_company_ci",
             "operator": "eq",
             "value": true
-          },
-          "next": "read_target"
+          }
         }
       ],
-      "default": "inconclusive"
+      "default": "inconclusive",
+      "id": "ci_gate",
+      "type": "decision"
     },
     {
-      "id": "read_target",
-      "type": "diagnostic",
-      "capability": "endpoint.device.read",
       "arguments": {
         "resource_id": {
           "$fact": "device_uid"
         }
       },
-      "next": "target_gate"
+      "capability": "endpoint.device.read",
+      "id": "read_target",
+      "next": "target_gate",
+      "type": "diagnostic"
     },
     {
-      "id": "target_gate",
-      "type": "decision",
       "branches": [
         {
+          "next": "read_backup",
           "when": {
             "fact": "exact_target_device_identity",
             "operator": "eq",
             "value": true
-          },
-          "next": "read_backup"
+          }
         }
       ],
-      "default": "inconclusive"
+      "default": "inconclusive",
+      "id": "target_gate",
+      "type": "decision"
     },
     {
-      "id": "read_backup",
-      "type": "diagnostic",
-      "capability": "backup.endpoint.asset.search",
       "arguments": {
         "company_id": {
           "$fact": "company_id"
@@ -165,33 +164,36 @@
         },
         "page_size": 100
       },
-      "next": "read_peers"
+      "capability": "backup.endpoint.asset.search",
+      "id": "read_backup",
+      "next": "read_peers",
+      "type": "diagnostic"
     },
     {
-      "id": "read_peers",
-      "type": "diagnostic",
-      "capability": "endpoint.device.search",
       "arguments": {
         "site": {
           "$fact": "site_name"
         }
       },
-      "next": "peer_gate"
+      "capability": "endpoint.device.search",
+      "id": "read_peers",
+      "next": "peer_gate",
+      "type": "diagnostic"
     },
     {
-      "id": "peer_gate",
-      "type": "decision",
       "branches": [
         {
+          "next": "classified",
           "when": {
             "fact": "peer_inventory_scope_verified",
             "operator": "eq",
             "value": true
-          },
-          "next": "classified"
+          }
         }
       ],
-      "default": "inconclusive"
+      "default": "inconclusive",
+      "id": "peer_gate",
+      "type": "decision"
     },
     {
       "id": "classified",
@@ -207,10 +209,10 @@
     }
   ],
   "trigger": {
-    "provider": "Autotask",
+    "cannot_claim_ticket": true,
     "exact_ticket_only": true,
     "offline_text_or_ci_required": true,
-    "cannot_claim_ticket": true
+    "provider": "Autotask"
   },
   "verification": {
     "authoritative_source": "current Autotask ticket/CI and exact DRMM endpoint/site witnesses; DEB availability when verified",
