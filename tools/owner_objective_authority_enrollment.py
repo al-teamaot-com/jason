@@ -626,9 +626,68 @@ from datetime import datetime, timezone
 import os
 import sqlite3
 import stat
+import subprocess
 import time
 
 _HEALTH_PORTS = {"jason-runtime": 8080, "jason-mcp-pilot": 8000}
+# The deployed MCP process has no Docker HEALTHCHECK. Its fixed loopback
+# endpoint is the existing readiness authority; this does not alter its config.
+MCP_HEALTH_PROGRAM = """import sys,urllib.request
+with urllib.request.urlopen('http://127.0.0.1:8000/healthz',timeout=5) as response:
+ assert response.status==200
+ raw=response.read(65537);assert 0<len(raw)<=65536
+ sys.stdout.buffer.write(raw)
+"""
+
+
+def validate_mcp_readiness(raw):
+    try:
+        value = document(raw, 65536)
+    except (PermissionError, ValueError, TypeError) as exc:
+        raise PermissionError("AUTHORITY_ENROLLMENT_MCP_READINESS_RESPONSE") from exc
+    capabilities = value.get("write_capabilities")
+    enabled = value.get("write_tools_enabled")
+    need(value.get("status") == "ok" and value.get("service") == "jason-mcp"
+         and value.get("mcp_path") == "/mcp"
+         and isinstance(capabilities, list)
+         and all(isinstance(item, str) and item and item.strip() == item for item in capabilities)
+         and len(capabilities) == len(set(capabilities))
+         and type(enabled) is bool and enabled == bool(capabilities)
+         and value.get("mode") == ("governed-read-plus-actions" if enabled else "read-only"),
+         "MCP_READINESS_RESPONSE")
+    return value
+
+
+def mcp_process_identity(row):
+    # This is the existing canonical configuration projection. A local import
+    # avoids the authority/domain module cycle and never imports an application.
+    from tools.owner_objective_ticket_core_release import config_fingerprint
+    state = row.get("State", {}) if isinstance(row, dict) else {}
+    need(isinstance(row, dict) and row.get("Name") == "/jason-mcp-pilot"
+         and isinstance(row.get("Id"), str) and re.fullmatch(r"[0-9a-f]{64}", row["Id"])
+         and isinstance(row.get("Image"), str) and re.fullmatch(r"sha256:[0-9a-f]{64}", row["Image"])
+         and isinstance(row.get("Config"), dict) and isinstance(row.get("HostConfig"), dict)
+         and isinstance(state, dict) and state.get("Running") is True
+         and type(state.get("Pid")) is int and state["Pid"] > 0
+         and isinstance(state.get("StartedAt"), str) and state["StartedAt"],
+         "ACTUAL_MCP_PROCESS_REQUIRED")
+    return dict(container_id=row["Id"], image_id=row["Image"],
+        configuration_sha256=config_fingerprint(row), running=True,
+        pid=state["Pid"], started_at=state["StartedAt"])
+
+
+def mcp_readiness(row, *, docker, read_container):
+    """Read the fixed endpoint of one unchanged, actually running MCP process."""
+    need(callable(docker) and callable(read_container), "FIXED_MCP_READINESS_PORTS")
+    before = mcp_process_identity(row)
+    raw = docker("exec", "--user", "1000:1000", before["container_id"],
+                 "python3", "-I", "-B", "-c", MCP_HEALTH_PROGRAM, timeout=15)
+    validate_mcp_readiness(raw)
+    current = read_container()
+    need(mcp_process_identity(current) == before, "MCP_PROCESS_CHANGED_DURING_READINESS")
+    return current
+
+
 _HEALTH_CODE = """import json,sys,urllib.request
 port=int(sys.argv[1]);assert port in (8080,8000)
 with urllib.request.urlopen('http://127.0.0.1:'+str(port)+'/healthz',timeout=5) as response:
@@ -701,6 +760,15 @@ class AuthorityEnrollmentHost(install.RefreshHost):
             need(identity == expected, "SAME_CONSUMER_IMAGE_REQUIRED")
         return row, identity
 
+    def _consumer_healthy(self, name, row):
+        need(name in CONSUMERS, "FIXED_CONSUMER")
+        if name == "jason-mcp-pilot":
+            mcp_readiness(row,
+                docker=lambda *args, **kwargs: install.run("/usr/bin/docker", *args, **kwargs),
+                read_container=lambda: self._container(name)[0])
+            return True
+        return row["State"]["Running"] is True and (row["State"].get("Health") or {}).get("Status") == "healthy"
+
     def _db(self):
         # Read-only observers never instantiate or migrate the canonical store.
         info = p.AUTHORITY.lstat()
@@ -753,8 +821,7 @@ class AuthorityEnrollmentHost(install.RefreshHost):
         consumers = {}; contracts = None
         for name in CONSUMERS:
             row, identity = self._container(name)
-            need(row["State"]["Running"] and row["State"].get("Health", {}).get("Status") == "healthy",
-                 "HEALTHY_EXISTING_CONSUMER")
+            need(self._consumer_healthy(name, row), "HEALTHY_EXISTING_CONSUMER")
             consumers[name] = identity
             # Pure candidate contract construction, not application composition
             # or loaded-state proof. Actual readiness uses the running HTTP process.
@@ -865,9 +932,12 @@ class AuthorityEnrollmentHost(install.RefreshHost):
                 install.run("/usr/bin/docker", "start", row["Id"], timeout=90)
         deadline = time.monotonic() + 180
         while True:
-            ready = all(self._container(name, plan.evidence["consumers"][name])[0]["State"].get("Health", {}).get("Status")
-                        == "healthy" for name in CONSUMERS)
-            if ready: return
+            try:
+                ready = all(self._consumer_healthy(name,
+                    self._container(name, plan.evidence["consumers"][name])[0]) for name in CONSUMERS)
+                if ready: return
+            except (PermissionError, ValueError, OSError, subprocess.SubprocessError):
+                pass  # The same bounded wait covers a process still starting.
             need(time.monotonic() < deadline, "CONSUMER_READINESS_TIMEOUT")
             time.sleep(1)
 
@@ -896,8 +966,7 @@ class AuthorityEnrollmentHost(install.RefreshHost):
         results = {}
         for name in CONSUMERS:
             row, identity = self._container(name, plan.evidence["consumers"][name])
-            results[name] = dict(identity, healthy=row["State"]["Running"] and
-                row["State"].get("Health", {}).get("Status") == "healthy",
+            results[name] = dict(identity, healthy=self._consumer_healthy(name, row),
                 authority_grant_enrollment=self._health(name))
         return verify_loaded_readbacks(plan, results)
 
@@ -934,7 +1003,7 @@ class AuthorityEnrollmentHost(install.RefreshHost):
         for name in CONSUMERS:
             row, _ = self._container(name, plan.evidence["consumers"][name])
             state = self._health(name)
-            need(row["State"]["Running"] and row["State"].get("Health", {}).get("Status") == "healthy"
+            need(self._consumer_healthy(name, row)
                  and state["status"] == "inactive" and state["loaded_policy_sha256"] is None
                  and state["current_policy_sha256"] is None and state["contracts"] == []
                  and state["workflow_ready"] is False
