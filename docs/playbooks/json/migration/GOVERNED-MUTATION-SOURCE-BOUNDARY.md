@@ -89,3 +89,23 @@ update for each of the two families), stale and foreign evidence, missing
 promotion, malformed receipts, and restart/no-replay. Activity rollover
 batch execution, real service-identity provider acceptance, and runtime
 selection/coexistence with the legacy worker remain unverified.
+
+## Durable declared verification and terminal receipts (2026-11-29)
+
+The existing one-shot mutation checkpoint now binds successful governed
+readback to the exact immutable JSON document's declared verification step
+and completion branch. The same interpreter validates that missing evidence
+cannot reach a successful terminal. Unsupported handoff now uses the existing
+declared `service.ticket.search` exact-ID verification instead of a different
+undeclared read capability; its complete, unique same-company response is
+required. The managed-note compositions use the declared verification
+selector and retain their existing owner, visibility, body, and ticket
+lifecycle checks.
+
+The checkpoint commits source-bound verification and terminal identifiers
+with the evidence digest only after the existing governed readback succeeds.
+Historical verified checkpoints remain non-replayable, and their missing
+terminal identifiers are not filled with invented evidence. Changed
+verification selectors, gates or fallback branches deny before dispatch.
+This extends the existing isolated source composition; it is not a
+production activation, provider grant, or claim of live parity.

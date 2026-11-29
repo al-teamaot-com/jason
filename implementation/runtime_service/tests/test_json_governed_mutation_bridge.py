@@ -45,21 +45,18 @@ class CurrentGovernedReadPort:
         self.calls.append((capability, dict(arguments)))
         if capability == "service.ticket.search":
             assert arguments == {"resource_id": 143305, "page_size": 2}
+            current = snapshot()
+            if self.updated:
+                current.update(queueID=29682833, status=37)
+            if self.mismatch:
+                current["companyID"] = "other-client"
             return {"status": "succeeded", "evidence": {"data": {
-                "items": [snapshot()]}}}
+                "items": [current]}}}
         if capability == "service.ticket.notes.search":
             assert arguments == {"ticket_id": 143305}
             return {"status": "succeeded", "evidence": {"data": {
                 "items": [] if self.missing_note else [{
                     "title": MANAGED_NOTE_TITLE, "description": NOTE,
-                }]}}}
-        if capability == "service.ticket.read":
-            assert arguments == {"ticket_id": 143305}
-            return {"status": "succeeded", "evidence": {"data": {
-                "items": [{
-                    "id": 143305, "companyID": "other-client" if self.mismatch else CLIENT,
-                    "queueID": 29682833 if self.updated else 101,
-                    "status": 37 if self.updated else "In Progress",
                 }]}}}
         raise AssertionError("unexpected read capability")
 
@@ -177,9 +174,11 @@ def test_verified_action_requires_both_existing_gateway_and_fresh_provider_readb
         assert result["state"] == "verified"
         assert result["provider_call_attempted"]
         assert [name for name, _ in p[3].calls] == [
-            "service.ticket.search", "service.ticket.notes.search", "service.ticket.read"]
+            "service.ticket.search", "service.ticket.notes.search", "service.ticket.search"]
         assert len(p[4].calls) == len(p[5].calls) == 1
         assert len(p[-1].read(p[1])["evidence_sha256"]) == 64
+        assert p[-1].read(p[1])["verification_step_id"] == "readback"
+        assert p[-1].read(p[1])["terminal_step_id"] == "handoff_complete"
         second = execute(p)
         assert second["provider_call_attempted"] is False
         assert len(p[4].calls) == 1
@@ -274,6 +273,8 @@ def test_reconciliation_performs_new_authoritative_read_no_passed_boolean(tmp_pa
             plan=p[1], document=p[0], checkpoint=p[-1],
             read_port=p[3]) is True
         assert p[-1].read(p[1])["state"] == "verified"
+        assert p[-1].read(p[1])["terminal_step_id"] == "handoff_complete"
+        assert p[3].calls[-1] == ("service.ticket.search", {"resource_id":143305,"page_size":2})
         assert not p[4].calls
     finally:
         close(p)
@@ -289,6 +290,7 @@ def test_wrong_tenant_provider_readback_does_not_reconcile(tmp_path):
             plan=p[1], document=p[0], checkpoint=p[-1],
             read_port=p[3]) is False
         assert p[-1].read(p[1])["state"] == "indeterminate"
+        assert p[-1].read(p[1])["terminal_step_id"] is None
     finally:
         close(p)
 
@@ -394,7 +396,8 @@ def note_case(tmp_path, family="activity", update=False, approved=True):
             self.truncated = False
         def execute(self, capability, arguments):
             self.calls.append((capability,dict(arguments)))
-            assert arguments == {"ticket_id": 321}
+            assert arguments == {"ticket_id": 321} or (
+                capability == "service.ticket.notes.search" and arguments == {"ticket_id": "321"})
             if capability == "service.ticket.read":
                 items = [dict(self.ticket)]
             elif capability == "service.ticket.notes.search":
@@ -500,6 +503,10 @@ def test_shared_note_family_executes_exact_json_plan_once(tmp_path,family,update
         assert p.arguments==c.projection.arguments
         assert note_execute(c,p)=={"state":"verified","provider_call_attempted":True}
         assert c.checkpoint.read(p)["state"]=="verified"
+        assert c.checkpoint.read(p)["verification_step_id"]=="verify_note"
+        assert c.checkpoint.read(p)["terminal_step_id"]==(
+            "verified_complete" if family=="activity" else "verified")
+        assert c.reads.calls[-1]==("service.ticket.notes.search",{"ticket_id":"321"})
         assert len(c.provider.calls)==1
         assert note_execute(c,p)=={"state":"verified","provider_call_attempted":False}
         assert len(c.provider.calls)==1
@@ -552,6 +559,7 @@ def test_managed_note_recovery_never_replays_provider_write(tmp_path,failure):
         expected=failure in {"lost_response","bad_receipt"}
         assert note_reconcile(c,p) is expected
         assert c.checkpoint.read(p)["state"]==("verified" if expected else "indeterminate")
+        assert c.checkpoint.read(p)["terminal_step_id"]==("verified_complete" if expected else None)
         assert len(c.provider.calls)==1
     finally:note_close(c)
 
@@ -567,3 +575,92 @@ def test_managed_note_plan_binding_tamper_denied_before_reads(tmp_path):
         assert c.checkpoint.read(p) is None and c.provider.calls==[]
         assert len(c.reads.calls)==before
     finally:note_close(c)
+
+
+@pytest.mark.parametrize("changed",["selector","verification_type","gate","fallback"])
+def test_reviewed_verification_graph_must_be_exact_before_any_provider_read(tmp_path, changed):
+    from hashlib import sha256
+    from jason_runtime.json_governed_mutation_bridge import _canonical
+    p=build(tmp_path)
+    try:
+        doc=json.loads(p[0].canonical_json)
+        steps={s["id"]:s for s in doc["steps"]}
+        if changed=="selector":
+            steps["readback"]["arguments"]["page_size"]=100
+        elif changed=="verification_type":
+            steps["readback"]["type"]="diagnostic"
+        elif changed=="gate":
+            steps["readback_gate"]["branches"][0]["when"]["fact"]="invented_verified_fact"
+        elif changed=="fallback":
+            steps["readback_gate"]["default"]="handoff_complete"
+        document=validate_playbook_document(doc)
+        plan=replace(p[1],document_fingerprint=document.fingerprint)
+        intent={"run_id":plan.run_id,"client_id":plan.client_id,"target_id":plan.target_id,
+                "source_fingerprint":document.fingerprint,"step_id":plan.step_id,
+                "capability":plan.capability,"arguments":dict(plan.arguments),
+                "approval_classification":plan.approval_classification,
+                "required_readback_fields":sorted(plan.expected_verified_fields)}
+        plan=replace(plan,intent_fingerprint=sha256(_canonical(intent).encode()).hexdigest())
+        with pytest.raises(JsonGovernedMutationBoundaryError, match="MUTATION_VERIFICATION_"):
+            execute(p,document=document,plan=plan)
+        assert p[3].calls==[] and p[4].calls==[]
+        assert p[-1].read(plan) is None
+    finally:close(p)
+
+
+def test_exact_search_readback_rejects_incomplete_page(tmp_path):
+    p=build(tmp_path)
+    try:
+        original=p[3].execute
+        def truncated(capability, arguments):
+            r=original(capability,arguments)
+            if capability=="service.ticket.search" and p[3].updated:
+                r["evidence"]["data"]["jasonPagination"]={
+                    "pagesFetched":1,"itemCount":1,"requestedMaxRecords":2,
+                    "requestedLimitSatisfied":True}
+            return r
+        p[3].execute=truncated
+        result=execute(p)
+        assert result["state"]=="indeterminate"
+        assert p[-1].read(p[1])["terminal_step_id"] is None
+        assert reconcile_indeterminate_json_mutation(
+            plan=p[1],document=p[0],checkpoint=p[-1],read_port=p[3]) is False
+        assert len(p[4].calls)==1
+    finally:close(p)
+
+
+def test_historical_verified_checkpoint_migration_does_not_invent_terminal_or_replay(tmp_path):
+    import sqlite3
+    p=build(tmp_path)
+    try:
+        assert execute(p)["state"]=="verified"
+        p[-1].close()
+        with sqlite3.connect(tmp_path/"claim.sqlite3") as db:
+            db.execute("ALTER TABLE json_mutation_checkpoints DROP COLUMN verification_step_id")
+            db.execute("ALTER TABLE json_mutation_checkpoints DROP COLUMN terminal_step_id")
+        reopened=SQLiteJsonMutationCheckpoint(tmp_path/"claim.sqlite3")
+        try:
+            old=reopened.read(p[1])
+            assert old["state"]=="verified"
+            assert old["verification_step_id"] is None and old["terminal_step_id"] is None
+            assert execute(p,checkpoint=reopened)["provider_call_attempted"] is False
+            assert len(p[4].calls)==1
+        finally:reopened.close()
+    finally:p[2].close()
+
+
+def test_verified_terminal_is_persisted_with_exact_claim_on_restart(tmp_path):
+    p=build(tmp_path)
+    try:
+        assert execute(p)["state"]=="verified"
+        receipt=p[-1].read(p[1])
+        p[-1].close()
+        reopened=SQLiteJsonMutationCheckpoint(tmp_path/"claim.sqlite3")
+        try:
+            assert reopened.read(p[1])==receipt
+            assert receipt["verification_step_id"]=="readback"
+            assert receipt["terminal_step_id"]=="handoff_complete"
+            assert execute(p,checkpoint=reopened)["provider_call_attempted"] is False
+            assert len(p[4].calls)==1
+        finally:reopened.close()
+    finally:p[2].close()
