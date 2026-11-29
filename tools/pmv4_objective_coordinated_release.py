@@ -85,6 +85,45 @@ class CoordinatedReleaseObjective:
         return co.teams_reference(claim, capability=co.TEAMS_RELEASE_CAPABILITY,
                                   arguments=co.teams_release_arguments(self._manifest))
 
+    def prove_unattempted(self, claim):
+        """A claimed release may still be before its durable native intent.
+
+        Absence is checked only in trusted Root custody under both host
+        transaction locks. A journal, including a failed or rolled-back
+        transaction, always means readback/recovery only. The actual execute
+        path repeats full admission, one-use intent absence, live authority
+        and original signed claim checks under the same native locks.
+        """
+        reference = self._reference(claim)
+        host, m, _ = self._offer(before_attempt=False)
+        with host.release_lock(m):
+            host._require_current_staged_scope()
+            journal = host._journal_path(m)
+            live.trusted_directory(journal.parent)
+            live.root_directory(journal.parent)
+            try:
+                journal.lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                return False
+            host.verify_teams_claim(m, reference)
+            # This is a historical no-effect observation, not current
+            # execution admission. Do not require network/CI or an open
+            # execution window to establish that the intent never existed.
+            # The actual native execute repeats every original gate.
+            effective = live.readback.verify_live()
+            need(effective is not None and effective["release_id"] != m["release_id"],
+                 "COORDINATED_RELEASE_OBJECTIVE_NO_EFFECT_READBACK")
+            for target in m["targets"]:
+                need(live.exact_original(live.required_container(target["name"]), target)
+                     and live.inspect_container(host._rollback_name(target["name"], m)) is None,
+                     "COORDINATED_RELEASE_OBJECTIVE_ORIGINAL_CHANGED")
+            need(not os.path.lexists(dispatcher.AUTH / "owner-approvals" /
+                                     (m["release_id"] + ".json")),
+                 "COORDINATED_RELEASE_OBJECTIVE_OTHER_APPROVAL")
+            return True
+
     def execute(self, claim, *, reauthorize):
         expected = self._reference(claim)
         host, m, p = self._offer(before_attempt=True)

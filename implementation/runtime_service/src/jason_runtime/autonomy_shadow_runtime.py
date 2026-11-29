@@ -46,6 +46,12 @@ class GovernedAutonomyReadPort:
             client_id=self.client_id,
             policy_id=self.policy_id,
         )
+        if self.client_id is not None and (
+            getattr(request, "client_id", None) != self.client_id
+            or getattr(request, "capability_name", None) != capability
+            or getattr(request, "arguments", None) != arguments
+        ):
+            raise PermissionError("AUTONOMY_READ_REQUEST_SCOPE_CHANGED")
         result = self.orchestrator.execute(request)
         return {
             "status": result.status.value,

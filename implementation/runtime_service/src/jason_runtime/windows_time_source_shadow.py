@@ -210,6 +210,7 @@ class WindowsTimeSourceShadowMaintenance:
         cadence: timedelta = timedelta(minutes=15),
         now=lambda: datetime.now(timezone.utc),
         audit=None,
+        registered_classifier=None,
     ) -> None:
         if cadence < timedelta(minutes=1):
             raise ValueError("cadence must be at least one minute")
@@ -218,6 +219,7 @@ class WindowsTimeSourceShadowMaintenance:
         self.cadence = cadence
         self.now = now
         self.audit = audit
+        self.registered_classifier = registered_classifier
 
     def tick(self) -> bool:
         now = self.now()
@@ -250,7 +252,15 @@ class WindowsTimeSourceShadowMaintenance:
             if not is_time_source_alert(alert):
                 continue
             summary["matched"] += 1
-            decision = self._classify(alert, now=now)
+            # The existing scheduler remains the sole dispatch owner.
+            # Once an exact alert is selected for registered JSON, retirement,
+            # denial, or inconclusive evidence must not fall back to legacy.
+            selected = False
+            decision = None
+            if self.registered_classifier is not None:
+                selected, decision = self.registered_classifier.classify(alert, now=now)
+            if not selected:
+                decision = self._classify(alert, now=now)
             if decision is None:
                 summary["inconclusive"] += 1
                 continue

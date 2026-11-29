@@ -417,3 +417,283 @@ print("FIXED_UID_DROP_WITHOUT_CAPABILITIES_VERIFIED")
     result=subprocess.run(cmd,capture_output=True,text=True,timeout=30)
     assert result.returncode==0,result.stdout+result.stderr
     assert "FIXED_UID_DROP_WITHOUT_CAPABILITIES_VERIFIED" in result.stdout
+
+
+def successor_fixture():
+    original=p.build_plan(**fixture())
+    observed={f.path:f.after for f in original.files if f.path in p.SUCCESSOR_TARGETS}
+    source={name:observed[p.TRUSTED/name] for name in p.TRUSTED_FILES}
+    source["tools/owner_objective_root_worker.py"]+=b"\n# reviewed successor\n"
+    return dict(source_sha="c"*40,reviewed_sha="d"*40,observed=observed,
+                source=source,prior_grants=original.grants,
+                evidence={"prior_activation_scope":original.digest,
+                          "native":original.evidence["native"],"unchanged_files":{}})
+
+
+def test_successor_preserves_existing_policy_and_authority():
+    args=successor_fixture()
+    original=deepcopy(args["observed"])
+    plan=p.build_successor_plan(**args)
+    files={f.path:f for f in plan.files}
+    before=json.loads(files[p.APPROVAL_POLICY].before)
+    after=json.loads(files[p.APPROVAL_POLICY].after)
+    expected=deepcopy(before)
+    expected["policy_version"]+="+controller-maintenance-v1"
+    route=expected["organizations"]["aot"]["routes"][-1]
+    route["registry_metadata"]["operation"]=["promote","upgrade"]
+    assert after==expected
+    config=json.loads(files[p.CONFIG].after)
+    registration=json.loads(files[p.REGISTRATION].after)
+    assert config["operations"]==list(p.SUCCESSOR_OPERATIONS)
+    assert config["controller_reviewed_offers"] is True
+    assert registration==p.registration_for(config)
+    assert len(config["required_grants_sha256"])==4
+    assert plan.prior_grants==args["prior_grants"]
+    assert plan.grants==p.exact_grants(("coordinated-controller",))
+    assert config["policy_digest"]==p.hash_bytes(files[p.APPROVAL_POLICY].after)
+    assert files[p.EXECUTOR_UNIT].after==p.maintenance_unit(files[p.EXECUTOR_UNIT].before)
+    assert files[p.EXECUTOR_UNIT].before.count(b"NoNewPrivileges=yes")==1
+    assert files[p.EXECUTOR_UNIT].after.count(b"NoNewPrivileges=yes")==1
+    assert p.APPROVAL_DB not in files and p.NATIVE_POLICY not in files and p.HOST_POLICY not in files
+    assert plan.files[-1].path==p.REGISTRATION
+    assert plan.scope()["reload_same_containers"]==list(p.CONSUMERS)
+    assert not plan.scope()["production_container_replacement_allowed"]
+    assert not plan.scope()["provider_mutations_allowed"] and not plan.scope()["standing_authority"]
+    assert args["observed"]==original
+    assert replace(plan,evidence={**plan.evidence,"prior_activation_scope":"e"*64}).digest!=plan.digest
+
+
+@pytest.mark.parametrize("fault",["registration","policy","trusted","grant","unit","predecessor","foreign_file"])
+def test_successor_rejects_changed_or_unreviewed_baseline(fault):
+    args=successor_fixture(); observed=args["observed"]
+    if fault=="registration":
+        row=json.loads(observed[p.REGISTRATION]);row["ready"]=False
+        observed[p.REGISTRATION]=p.canonical(row)
+    elif fault=="policy":
+        row=json.loads(observed[p.APPROVAL_POLICY])
+        row["organizations"]["aot"]["routes"][-1]["registry_metadata"]["operation"]=["promote","upgrade","other"]
+        observed[p.APPROVAL_POLICY]=p.canonical(row)
+        cfg=json.loads(observed[p.CONFIG]);cfg["policy_digest"]=p.hash_bytes(observed[p.APPROVAL_POLICY])
+        observed[p.CONFIG]=p.canonical(cfg)
+        observed[p.REGISTRATION]=p.canonical(p.registration_for(cfg))
+    elif fault=="trusted": observed[p.TRUSTED/p.TRUSTED_FILES[0]]=b"foreign"
+    elif fault=="grant":
+        args["prior_grants"]=tuple(dict(g,approval_required=False) for g in args["prior_grants"])
+    elif fault=="unit": observed[p.EXECUTOR_UNIT]=b"foreign"
+    elif fault=="predecessor": args["evidence"]["prior_activation_scope"]="invalid"
+    else: observed[Path("/etc/foreign")]=b"foreign"
+    with pytest.raises(PermissionError):
+        p.build_successor_plan(**args)
+
+
+class SuccessorPort(Host):
+    def __init__(self,plan,fault=None):
+        super().__init__(plan,fault)
+        self.grants=list(plan.prior_grants)
+        self.consumers=True
+        self.ready=True
+        self.root_path=True
+    def pause_successor(self):
+        self.root_path=False
+        self.pause_existing()
+    def install_successor_grants(self,plan):
+        self.grants.extend(plan.grants);self.event("successor-grants")
+    def stop_consumers(self,plan):
+        self.consumers=False;self.event("stop-consumers")
+    def apply_file(self,file):
+        assert self.files.get(file.path)==file.before and not self.consumers and not self.root_path
+        self.files[file.path]=file.after
+        if file.path==p.REGISTRATION:
+            assert self.listeners and len(self.grants)==4
+        self.event("file")
+    def verify_successor(self,plan):
+        assert not self.root_path and self.listeners
+        assert self.files=={f.path:f.after for f in plan.files}
+        self.consumers=True;self.root_path=True
+        self.event("verify")
+    def rollback_successor(self,plan):
+        self.rollback(plan)
+        self.consumers=self.root_path=self.ready=True
+        self.grants=list(plan.prior_grants)
+
+
+def test_successor_transaction_all_effect_boundaries_restore_original():
+    plan=p.build_successor_plan(**successor_fixture())
+    good=SuccessorPort(plan)
+    p.transact_successor(plan,p.OWNER_OID,host=good)
+    assert good.outcome=="successor_activation_verified"
+    assert good.log[0]=="intent" and good.log[-1]=="verify"
+    assert good.grants==list(plan.prior_grants+plan.grants)
+    assert good.consumers and good.root_path and good.listeners
+    for n in range(1,good.effects+1):
+        host=SuccessorPort(plan,n)
+        with pytest.raises(RuntimeError,match="fault:"):
+            p.transact_successor(plan,p.OWNER_OID,host=host)
+        assert host.outcome=="successor_rollback_verified" and host.files==host.before
+        assert host.grants==list(plan.prior_grants)
+        assert host.consumers and host.root_path and host.listeners
+    host=SuccessorPort(plan)
+    with pytest.raises(PermissionError,match="SUCCESSOR_OWNER"):
+        p.transact_successor(plan,"foreign",host=host)
+    with pytest.raises(PermissionError,match="SUCCESSOR_LIVE_SCOPE_CHANGED"):
+        p.transact_successor(replace(plan,reviewed_sha="e"*40),p.OWNER_OID,host=host)
+    assert not host.intent and not host.log
+
+
+def test_successor_host_requires_verified_exact_predecessor(tmp_path,monkeypatch):
+    import sqlite3
+    from tools import owner_objective_current_install as installer
+    ledger=tmp_path/"ledger";ledger.mkdir()
+    authority=tmp_path/"authority.db"
+    with sqlite3.connect(authority) as db:
+        db.execute("CREATE TABLE authority_grants(grant_id TEXT PRIMARY KEY,payload TEXT NOT NULL)")
+    monkeypatch.setattr(p,"LEDGER",ledger)
+    monkeypatch.setattr(p,"AUTHORITY",authority)
+    monkeypatch.setattr(installer,"root_dir",lambda path: None if path==ledger else pytest.fail("foreign directory"))
+    monkeypatch.setattr(installer,"read",lambda path,*a,**kw:path.read_bytes())
+    original=p.build_plan(**fixture())
+    observed={f.path:f.after for f in original.files if f.path in p.SUCCESSOR_TARGETS}
+    args=successor_fixture()
+    args["observed"]=observed
+    args["evidence"]["prior_activation_scope"]=original.digest
+    successor=p.build_successor_plan(**args)
+    def retain(plan,status):
+        (ledger/(plan.digest+".intent.json")).write_bytes(p.canonical(
+            dict(scope=plan.scope(),scope_sha256=plan.digest,owner_oid=p.OWNER_OID)))
+        (ledger/(plan.digest+".result.json")).write_bytes(p.canonical(
+            dict(scope_sha256=plan.digest,status=status)))
+    retain(original,"activation_verified")
+    host=installer.SuccessorHost(p,"c"*40,"d"*40)
+    assert host.history(observed)==(original.digest,original.grants,None)
+    retain(successor,"successor_rollback_verified")
+    assert host.history(observed)==(original.digest,original.grants,successor.digest)
+    with sqlite3.connect(authority) as db:
+        g=successor.grants[0]
+        db.execute("INSERT INTO authority_grants VALUES (?,?)",(g["grant_id"],json.dumps(g)))
+    with pytest.raises(PermissionError,match="HISTORICAL_GRANT_ACTIVE"):
+        host.history(observed)
+    with sqlite3.connect(authority) as db:
+        db.execute("UPDATE authority_grants SET payload=?",(json.dumps(dict(g,status="revoked")),))
+    assert host.history(observed)[2]==successor.digest
+    with pytest.raises(PermissionError,match="PREDECESSOR_BYTES"):
+        host.history({**observed,p.EXECUTOR_UNIT:b"foreign"})
+    (ledger/(successor.digest+".result.json")).unlink()
+    with pytest.raises(OSError):
+        host.history(observed)
+
+
+def test_successor_recovery_reconstructs_only_exact_retained_scope(tmp_path,monkeypatch):
+    from tools import owner_objective_current_install as installer
+    import base64
+    plan=p.build_successor_plan(**successor_fixture())
+    ledger=tmp_path/"ledger";ledger.mkdir()
+    monkeypatch.setattr(p,"LEDGER",ledger)
+    monkeypatch.setattr(installer,"read",lambda path,*a,**kw:path.read_bytes())
+    host=installer.SuccessorHost(p,plan.source_sha,plan.reviewed_sha)
+    row=dict(scope=plan.scope(),scope_sha256=plan.digest,owner_oid=p.OWNER_OID,
+        images=[dict(path=str(f.path),before=base64.b64encode(f.before).decode(),
+                     after=base64.b64encode(f.after).decode()) for f in plan.files])
+    path=ledger/(plan.digest+".intent.json")
+    path.write_bytes(p.canonical(row))
+    assert host.retained_successor(plan.digest)==plan
+    bad=deepcopy(row);bad["images"][0]["before"]=base64.b64encode(b"foreign").decode()
+    path.write_bytes(p.canonical(bad))
+    with pytest.raises(PermissionError,match="RECOVERY_MATERIAL"):
+        host.retained_successor(plan.digest)
+    path.write_bytes(p.canonical(row))
+    (ledger/(plan.digest+".result.json")).touch()
+    with pytest.raises(PermissionError,match="RECOVERY_SCOPE"):
+        host.retained_successor(plan.digest)
+
+
+def refresh_fixture():
+    prior=p.build_successor_plan(**successor_fixture())
+    observed={f.path:f.after for f in prior.files if f.path in p.REFRESH_TARGETS}
+    source={name:observed[p.TRUSTED/name] for name in p.TRUSTED_FILES}
+    source["tools/pmv4_teams_objective_store.py"]+=b"\n# reviewed retained-claim repair\n"
+    cfg=json.loads(observed[p.CONFIG])
+    return dict(source_sha="e"*40,reviewed_sha="f"*40,observed=observed,source=source,
+        grants=prior.prior_grants+prior.grants,evidence=dict(predecessor_scope=prior.digest,
+            policy_digest=cfg["policy_digest"],native={"native_intent_present":False,"peers":{"runtime":"exact"}},
+            unchanged_files={},gates={"breaker_state":"closed"}))
+
+
+def test_closure_refresh_changes_only_existing_pins_and_reviewed_code():
+    args=refresh_fixture()
+    plan=p.build_refresh_plan(**args)
+    changed={f.path for f in plan.files if f.before!=f.after}
+    assert changed=={p.CONFIG,p.REGISTRATION,p.TRUSTED/"tools/pmv4_teams_objective_store.py"}
+    files={f.path:f for f in plan.files}
+    before=json.loads(files[p.CONFIG].before)
+    after=json.loads(files[p.CONFIG].after)
+    assert {k:v for k,v in before.items() if k not in ("source_sha","files_sha256")}=={
+        k:v for k,v in after.items() if k not in ("source_sha","files_sha256")}
+    assert plan.grants==args["grants"]
+    assert p.APPROVAL_DB not in files and p.APPROVAL_POLICY not in files
+    assert p.EXECUTOR_UNIT not in files and p.NATIVE_POLICY not in files
+    assert plan.files[-1].path==p.REGISTRATION
+    assert plan.scope()["temporarily_paused_listeners"]==[p.UNITS[1]]
+    assert not plan.scope()["production_container_replacement_allowed"]
+    assert not plan.scope()["provider_mutations_allowed"] and not plan.scope()["standing_authority"]
+
+
+@pytest.mark.parametrize("fault",["wrong_pin","foreign_file","wrong_grant","policy_drift","wrong_registration","no_delta"])
+def test_closure_refresh_rejects_unreviewed_baseline(fault):
+    args=refresh_fixture();obs=args["observed"]
+    if fault=="wrong_pin":obs[p.TRUSTED/p.TRUSTED_FILES[0]]=b"foreign"
+    elif fault=="foreign_file":args["source"]["tools/arbitrary.py"]=b"foreign"
+    elif fault=="wrong_grant":args["grants"]=tuple(dict(g,approval_required=False) for g in args["grants"])
+    elif fault=="policy_drift":args["evidence"]["policy_digest"]="0"*64
+    elif fault=="wrong_registration":
+        reg=json.loads(obs[p.REGISTRATION]);reg["contracts"]=[]
+        obs[p.REGISTRATION]=p.canonical(reg)
+    else:args["source"]={n:obs[p.TRUSTED/n] for n in p.TRUSTED_FILES}
+    with pytest.raises(PermissionError):p.build_refresh_plan(**args)
+
+
+class RefreshPort(Host):
+    def __init__(self,plan,fault=None):
+        super().__init__(plan,fault)
+        self.grants=list(plan.grants)
+    def pause_refresh(self):
+        self.listeners=False;self.event("pause")
+    def apply_file(self,file):
+        assert not self.listeners and self.files[file.path]==file.before
+        self.files[file.path]=file.after;self.event("file")
+    def verify_refresh(self,plan,*,after):
+        assert self.files=={f.path:f.after if after else f.before for f in plan.files}
+        assert not self.listeners and self.grants==list(plan.grants)
+        self.event("verify")
+    def record_refresh_ready(self,plan):
+        self.event("ready");self.ready=True
+    def refresh_ready_retained(self,plan):return self.ready
+    def resume_refresh(self):
+        assert self.ready
+        self.event("resume");self.listeners=True
+    def rollback_refresh(self,plan):
+        assert not self.ready
+        self.files=deepcopy(self.before);self.listeners=True
+        self.log.append("rollback")
+
+
+def test_closure_refresh_rolls_back_before_ready_and_never_after_ready():
+    plan=p.build_refresh_plan(**refresh_fixture())
+    good=RefreshPort(plan)
+    p.transact_refresh(plan,p.OWNER_OID,host=good)
+    assert good.outcome=="refresh_verified" and good.ready and good.listeners
+    for n in range(1,good.effects+1):
+        host=RefreshPort(plan,n)
+        with pytest.raises(RuntimeError,match="fault:"):
+            p.transact_refresh(plan,p.OWNER_OID,host=host)
+        if host.ready:
+            assert host.outcome is None and host.files=={f.path:f.after for f in plan.files}
+        else:
+            assert host.outcome=="refresh_rollback_verified" and host.files==host.before
+            assert host.listeners
+        assert host.grants==list(plan.grants)
+    host=RefreshPort(plan)
+    with pytest.raises(PermissionError,match="REFRESH_OWNER"):
+        p.transact_refresh(plan,"foreign",host=host)
+    with pytest.raises(PermissionError,match="REFRESH_LIVE_SCOPE_CHANGED"):
+        p.transact_refresh(replace(plan,reviewed_sha="0"*40),p.OWNER_OID,host=host)
+    assert not host.intent and not host.log

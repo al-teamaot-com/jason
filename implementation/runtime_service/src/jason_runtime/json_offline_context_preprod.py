@@ -11,10 +11,10 @@ from .json_playbook_readonly_preprod import build_json_readonly_preprod_candidat
 from .json_offline_context_facts import reduce_offline_context_shadow
 
 PLAYBOOK_ID = "offline_ticket_context_augmentation"
-PLAYBOOK_VERSION = "0.1.0-migration.2"
-PLAYBOOK_FINGERPRINT = "feeb7e6e0379487f65906a712d1955d1e7da97769ce6a57aaaa17a91f82dd698"
+PLAYBOOK_VERSION = "0.1.0-migration.3"
+PLAYBOOK_FINGERPRINT = "0ab72803eb8ada6790c20fe485e95e4b204283525e94eeeded8040c642f062d5"
 READ_CAPABILITIES = frozenset({
-    "service.ticket.read",
+    "service.ticket.search",
     "service.configuration.read",
     "endpoint.device.read",
     "backup.endpoint.asset.search",

@@ -86,6 +86,41 @@ def verified_source(installer: str, reviewed: str, candidate: str, rollback: str
             deny("CONTROLLER_UPGRADE_INSTALLER_BYTES_CHANGED")
 
 
+def verified_teams_source(installer: str, reviewed: str, candidate: str, rollback: str, *, historical=False) -> None:
+    """Separate the installed trust anchor from each later exact reviewed repair.
+
+    No new source can execute as Root. The existing installed helpers remain
+    byte-pinned to their activation source; the candidate is data for the
+    fixed two-file transaction, independently admitted from protected main.
+    The legacy bearer installer retains its original stricter admission.
+    """
+    for revision in (installer, reviewed, candidate, rollback):
+        require_sha(revision, "CONTROLLER_UPGRADE_SOURCE")
+    live.trusted_directory(live.REPO)
+    if git("remote", "get-url", "origin").strip() != b"https://github.com/al-teamaot-com/jason.git":
+        deny("CONTROLLER_UPGRADE_ORIGIN")
+    git("merge-base", "--is-ancestor", rollback, candidate)
+    if git("rev-parse", candidate + "^{tree}") != git("rev-parse", reviewed + "^{tree}"):
+        deny("CONTROLLER_UPGRADE_REVIEWED_TREE_MISMATCH")
+    # Historical readback or rollback is bound to an existing Root intent;
+    # it must remain possible during a GitHub outage or a subsequent edit.
+    # Never use this mode for a new mutation or issuance.
+    if not historical:
+        remote = git("ls-remote", "origin", "refs/heads/main").decode().split()
+        if len(remote) != 2 or remote[1] != "refs/heads/main":
+            deny("CONTROLLER_UPGRADE_PROTECTED_MAIN")
+        require_sha(remote[0], "CONTROLLER_UPGRADE_PROTECTED_MAIN")
+        git("merge-base", "--is-ancestor", installer, remote[0])
+        git("merge-base", "--is-ancestor", candidate, remote[0])
+        if git("log", "--format=", "--name-only", candidate + ".." + remote[0], "--", SOURCE).strip():
+            deny("CONTROLLER_UPGRADE_REVIEWED_SOURCE_CHANGED")
+        require_ci_green(reviewed)
+    source = Path(__file__).absolute().parents[1]
+    for name in BUNDLE_FILES:
+        if live.trusted_bytes(source / name) != git("show", installer + ":" + name):
+            deny("CONTROLLER_UPGRADE_INSTALLER_BYTES_CHANGED")
+
+
 def verify_successful_predecessor(manifest, journal):
     # The native readback includes authenticated post-boot identity repairs.
     # It independently checks current container IDs, health, host and policy.

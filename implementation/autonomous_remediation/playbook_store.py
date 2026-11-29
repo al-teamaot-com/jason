@@ -316,6 +316,38 @@ class SQLitePlaybookRegistry:
                     raise RuntimeError("PLAYBOOK_SNAPSHOT_AUDIT_CHAIN_INVALID")
             if len(active) > 200 or len({item.document.playbook_id for item in active}) != len(active):
                 raise RuntimeError("PLAYBOOK_SNAPSHOT_ACTIVE_LIMIT_OR_DUPLICATE")
+            # The lifecycle log is authoritative for the active selection.
+            # A coherent generation count alone does not prove that a row
+            # was activated by the governed registry operation.
+            staged = {}
+            selected = {}
+            for event in events:
+                key = (event["playbook_id"], event["version"])
+                fingerprint = event["fingerprint"]
+                if event["event_type"] == "staged":
+                    if key in staged:
+                        raise RuntimeError("PLAYBOOK_SNAPSHOT_LIFECYCLE_INVALID")
+                    staged[key] = fingerprint
+                elif event["event_type"] == "activated":
+                    if staged.get(key) != fingerprint:
+                        raise RuntimeError("PLAYBOOK_SNAPSHOT_LIFECYCLE_INVALID")
+                    selected[key[0]] = (key[1], fingerprint,
+                                         event["actor"], event["occurred_at"])
+                elif event["event_type"] == "retired":
+                    current = selected.get(key[0])
+                    if current is None or current[:2] != (key[1], fingerprint):
+                        raise RuntimeError("PLAYBOOK_SNAPSHOT_LIFECYCLE_INVALID")
+                    del selected[key[0]]
+                else:
+                    raise RuntimeError("PLAYBOOK_SNAPSHOT_LIFECYCLE_INVALID")
+            observed = {
+                item.document.playbook_id: (
+                    item.document.version, item.document.fingerprint,
+                    item.activated_by, item.activated_at,
+                ) for item in active
+            }
+            if observed != selected:
+                raise RuntimeError("PLAYBOOK_SNAPSHOT_ACTIVE_AUDIT_MISMATCH")
             return generation, active
         finally:
             con.execute("ROLLBACK")

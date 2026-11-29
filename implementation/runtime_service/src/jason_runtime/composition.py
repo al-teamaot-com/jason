@@ -627,6 +627,11 @@ class RuntimeSettings:
         "/var/lib/jason/openclaw/windows-time-source-shadow.sqlite3"
     )
     windows_time_source_shadow_cadence_minutes: int = 15
+    # Root-governed, optional registry selection. Default preserves the
+    # current worker and does not mount or activate another scheduler.
+    registered_json_shadow_policy: Path | None = None
+    registered_json_shadow_registry: Path = Path("/var/lib/jason/openclaw/json-playbooks.sqlite3")
+    registered_json_shadow_state_db: Path = Path("/var/lib/jason/openclaw/registered-json-shadow.sqlite3")
     autonomy_review_enabled: bool = False
     # The HTTP process must accept authenticated approval responses even
     # when scheduled review generation runs only in the maintenance child.
@@ -1122,6 +1127,15 @@ class RuntimeSettings:
             windows_time_source_shadow_cadence_minutes=int(
                 os.getenv("JASON_WINDOWS_TIME_SOURCE_SHADOW_CADENCE_MINUTES", "15")
             ),
+            registered_json_shadow_policy=(
+                Path(os.environ["JASON_REGISTERED_JSON_SHADOW_POLICY"])
+                if os.environ.get("JASON_REGISTERED_JSON_SHADOW_POLICY") else None
+            ),
+            registered_json_shadow_registry=Path(os.getenv(
+                "JASON_JSON_PLAYBOOK_DB", "/var/lib/jason/openclaw/json-playbooks.sqlite3")),
+            registered_json_shadow_state_db=Path(os.getenv(
+                "JASON_REGISTERED_JSON_SHADOW_STATE_DB",
+                "/var/lib/jason/openclaw/registered-json-shadow.sqlite3")),
             autonomy_review_enabled=os.getenv(
                 "JASON_PLAYBOOK_AUTONOMY_REVIEW_ENABLED", "false"
             ).strip().casefold() in {"1", "true", "yes", "on"},
@@ -3325,6 +3339,9 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
         promotion_db=settings.autonomy_promotion_db,
         cadence_minutes=settings.windows_time_source_shadow_cadence_minutes,
         audit=reflection_audit,
+        registered_policy_path=settings.registered_json_shadow_policy,
+        registered_registry_path=settings.registered_json_shadow_registry,
+        registered_state_db=settings.registered_json_shadow_state_db,
     )
     universal_plan_maintenance = (
         getattr(universal_approval_handler, "plan_runner", None)

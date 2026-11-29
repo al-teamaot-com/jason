@@ -224,3 +224,221 @@ def test_changed_source_after_next_due_reclassifies_not_reuses_stale_checkpoint(
         assert second["mutations"] == 0
     finally:
         state.close()
+
+
+@pytest.mark.parametrize("case,online,history", [
+    ("current", True, ()),
+    ("recurring", True, (time_alert("old-1",age_days=2),time_alert("old-2",age_days=3))),
+    ("waiting", False, ()),
+])
+def test_existing_cadence_worker_consumes_registry_selected_json_without_second_scheduler(
+        tmp_path,case,online,history):
+    from dataclasses import replace
+    from jason_runtime.json_registered_shadow import RegisteredJsonShadowRuntime, ReviewedShadowSelection
+    from jason_runtime.json_windows_time_sweep import RegisteredWindowsTimeClassifier, ReviewedTimeSourceScope
+    from jason_runtime.json_windows_time_preprod import READ_CAPABILITIES
+    from implementation.runtime_service.tests.test_windows_time_source_shadow import DEVICE
+    db=tmp_path/"registry.sqlite3"
+    registry=SQLitePlaybookRegistry(db)
+    raw=json.loads(CANDIDATE.read_text())
+    doc=registry.stage(raw,actor="synthetic-only").document
+    registry.activate(doc.playbook_id,doc.version,actor="synthetic-owner",
+                      expected_fingerprint=doc.fingerprint)
+    selection=ReviewedShadowSelection(doc.playbook_id,doc.version,doc.fingerprint,
+        "riggins-company",ALERT,READ_CAPABILITIES)
+    reviewed=[ReviewedTimeSourceScope(selection,"Riggins Company",DEVICE,"CR412LT")]
+    factory=ExactObserveFactory()
+    scoped_provider=Reads([time_alert()],history,online=online)
+    discovery=Reads([time_alert()],history,online=online)
+    legacy=Reads([time_alert()],history,online=online)
+    legacy_state=SQLiteWindowsTimeSourceShadowState(tmp_path/"legacy.sqlite3")
+    audit=Audit()
+    legacy_audit=Audit()
+    state=SQLiteWindowsTimeSourceShadowState(tmp_path/"same-worker-state.sqlite3")
+    runtime=RegisteredJsonShadowRuntime(registry_path=db,state_path=tmp_path/"json-runs.sqlite3",
+        request_factory=factory,orchestrator=SyntheticOrchestrator(scoped_provider),clock=lambda:NOW)
+    classifier=RegisteredWindowsTimeClassifier(runtime=runtime,
+        selection_for_alert=lambda uid:reviewed[0] if uid==ALERT else None,audit=audit)
+    service=WindowsTimeSourceShadowMaintenance(reads=discovery,state=state,
+        now=lambda:NOW,audit=audit,registered_classifier=classifier)
+    old=WindowsTimeSourceShadowMaintenance(reads=legacy,state=legacy_state,
+        now=lambda:NOW,audit=legacy_audit)
+    try:
+        assert service.run_once(now=NOW)==old.run_once(now=NOW)
+        assert audit.events==legacy_audit.events
+        assert discovery.calls==[("management.alert.search",{"status":"open"})]
+        assert len(factory.calls)==(3 if online else 2)
+        assert all(x["client_id"]=="riggins-company" for x in factory.calls)
+        assert service.tick() is False
+        # Registry retirement does not let the old selected alert silently
+        # revert to the legacy handler, or trigger a second provider read.
+        registry.retire(doc.playbook_id,actor="synthetic-owner")
+        count=len(scoped_provider.calls)
+        summary=service.run_once(now=NOW+timedelta(minutes=15))
+        assert summary["matched"]==1 and summary["identified"]==0
+        assert summary["inconclusive"]==1 and summary["mutations"]==0
+        assert len(scoped_provider.calls)==count
+        assert all(c[0]=="management.alert.search" for c in discovery.calls)
+    finally:
+        registry.close()
+        state.close()
+        legacy_state.close()
+
+
+def _registered_policy_row(doc, *, enabled=True):
+    from implementation.runtime_service.tests.test_windows_time_source_shadow import DEVICE
+    return {
+        "playbook_id": doc.playbook_id, "version": doc.version,
+        "fingerprint": doc.fingerprint, "client_id": "riggins-company",
+        "target_id": ALERT, "enabled": enabled,
+        "allowed_read_capabilities": sorted(doc.capabilities),
+        "selector_context": {"site_name": "Riggins Company", "device_uid": DEVICE,
+                             "hostname": "CR412LT"},
+    }
+
+
+def _publish_reviewed_test_policy(path, rows):
+    # Only this disposable test directory simulates Root-published policy.
+    # No live policy, credential or identity grant is written.
+    candidate = path.with_suffix(".new")
+    candidate.write_text(json.dumps({"schema_version": "1.0",
+        "organization_id": "aot", "entries": rows}))
+    candidate.chmod(0o444)
+    candidate.replace(path)
+
+
+def test_configured_existing_worker_reloads_and_denies_disabled_scope_without_fallback(
+        tmp_path, monkeypatch):
+    import os
+    from jason_runtime import windows_time_source_shadow_composition as composition
+    from jason_runtime import json_registered_shadow as registered
+    from jason_runtime.windows_time_source_shadow import WindowsTimeSourceShadowMaintenance
+
+    registry_path = tmp_path / "registry.sqlite3"
+    registry = SQLitePlaybookRegistry(registry_path)
+    doc = registry.stage(json.loads(CANDIDATE.read_text()), actor="synthetic-only").document
+    registry.activate(doc.playbook_id, doc.version, actor="synthetic-owner",
+                      expected_fingerprint=doc.fingerprint)
+    policy_path = tmp_path / "policy.json"
+    row = _registered_policy_row(doc)
+    _publish_reviewed_test_policy(policy_path, [row])
+    original_reader = registered.ReviewedShadowPolicyFile
+    monkeypatch.setattr(registered, "ReviewedShadowPolicyFile",
+                       lambda path: original_reader(path, trusted_uid=os.geteuid()))
+    calls = []
+    class Factory:
+        def __init__(self, **kwargs):
+            pass
+        def build_observe(self, **kwargs):
+            calls.append(dict(kwargs))
+            return SimpleNamespace(**kwargs)
+    monkeypatch.setattr(composition, "AutonomousRequestFactory", Factory)
+    provider = Reads([time_alert()], online=True)
+    service = composition.build_windows_time_source_shadow_maintenance(
+        enabled=True, identity_authority=object(), capabilities=object(),
+        approvals=object(), execution_ledger=object(),
+        orchestrator=SyntheticOrchestrator(provider),
+        state_db=tmp_path/"existing-state.sqlite3", promotion_db=tmp_path/"promotions.sqlite3",
+        registered_policy_path=policy_path, registered_registry_path=registry_path,
+        registered_state_db=tmp_path/"registered-runs.sqlite3", audit=Audit())
+    try:
+        assert isinstance(service, WindowsTimeSourceShadowMaintenance)
+        assert service.registered_classifier is not None
+        assert service.run_once(now=NOW)["identified"] == 1
+        assert [x["client_id"] for x in calls] == [None] + ["riggins-company"]*3
+        # A normal policy reload does not create a scheduler or rebuild the
+        # existing factory. Disabled selected targets are held, not sent
+        # back to the legacy classifier.
+        _publish_reviewed_test_policy(policy_path, [dict(row,enabled=False)])
+        calls.clear()
+        summary = service.run_once(now=NOW+timedelta(minutes=15))
+        assert summary["inconclusive"] == 1 and summary["identified"] == 0
+        assert [x["client_id"] for x in calls] == [None]
+        _publish_reviewed_test_policy(policy_path, [row])
+        calls.clear()
+        assert service.run_once(now=NOW+timedelta(minutes=30))["identified"] == 1
+        assert [x["client_id"] for x in calls] == [None] + ["riggins-company"]*3
+        # Missing configured policy is a denial; no silent legacy fallback.
+        policy_path.unlink()
+        calls.clear()
+        assert service.run_once(now=NOW+timedelta(minutes=45))["inconclusive"] == 1
+        assert [x["client_id"] for x in calls] == [None]
+    finally:
+        service.state.close()
+        registry.close()
+
+
+@pytest.mark.parametrize("defect", ["duplicate_target", "duplicate_key", "symlink",
+                                    "writable", "parent_writable", "unknown_key",
+                                    "invalid_capability", "non_boolean"])
+def test_reviewed_policy_fails_closed_for_untrusted_input(tmp_path, defect):
+    import os
+    from jason_runtime.json_registered_shadow import ReviewedShadowPolicyFile
+    from autonomous_remediation.playbook_document import validate_playbook_document
+    doc = validate_playbook_document(json.loads(CANDIDATE.read_text()))
+    row = _registered_policy_row(doc)
+    path = tmp_path/"policy.json"
+    _publish_reviewed_test_policy(path,[row])
+    if defect == "duplicate_target":
+        _publish_reviewed_test_policy(path,[row,row])
+    elif defect == "duplicate_key":
+        path.chmod(0o600)
+        path.write_text(path.read_text().replace('"organization_id": "aot"',
+            '"organization_id": "aot", "organization_id": "aot"'))
+        path.chmod(0o444)
+    elif defect == "symlink":
+        path.rename(tmp_path/"real.json")
+        path.symlink_to(tmp_path/"real.json")
+    elif defect == "writable":
+        path.chmod(0o644)
+    elif defect == "parent_writable":
+        tmp_path.chmod(0o777)
+    elif defect == "unknown_key":
+        _publish_reviewed_test_policy(path,[dict(row,caller_approval=True)])
+    elif defect == "invalid_capability":
+        _publish_reviewed_test_policy(path,[dict(row,allowed_read_capabilities=["*"])])
+    else:
+        _publish_reviewed_test_policy(path,[dict(row,enabled=1)])
+    try:
+        with pytest.raises(JsonShadowBoundaryError, match="REGISTERED_SHADOW_POLICY_"):
+            ReviewedShadowPolicyFile(path,trusted_uid=os.geteuid()).entries()
+    finally:
+        tmp_path.chmod(0o700)
+
+
+def test_policy_revoked_during_provider_read_never_projects_or_runs_legacy(tmp_path):
+    import os
+    from jason_runtime.json_registered_shadow import RegisteredJsonShadowRuntime, ReviewedShadowPolicyFile
+    from jason_runtime.json_windows_time_sweep import RegisteredWindowsTimeClassifier, reviewed_time_scope_from_policy
+    registry=SQLitePlaybookRegistry(tmp_path/"registry.sqlite3")
+    doc=registry.stage(json.loads(CANDIDATE.read_text()),actor="synthetic-only").document
+    registry.activate(doc.playbook_id,doc.version,actor="synthetic-owner",
+                      expected_fingerprint=doc.fingerprint)
+    path=tmp_path/"policy.json"
+    row=_registered_policy_row(doc)
+    _publish_reviewed_test_policy(path,[row])
+    policy=ReviewedShadowPolicyFile(path,trusted_uid=os.geteuid())
+    factory=ExactObserveFactory()
+    provider=Reads([time_alert()],online=True)
+    original=provider.execute
+    def revoked(cap,args):
+        response=original(cap,args)
+        _publish_reviewed_test_policy(path,[dict(row,enabled=False)])
+        return response
+    provider.execute=revoked
+    runtime=RegisteredJsonShadowRuntime(registry_path=tmp_path/"registry.sqlite3",
+        state_path=tmp_path/"runs.sqlite3",request_factory=factory,
+        orchestrator=SyntheticOrchestrator(provider),clock=lambda:NOW)
+    discovery=Reads([time_alert()])
+    svc=WindowsTimeSourceShadowMaintenance(reads=discovery,
+        state=SQLiteWindowsTimeSourceShadowState(tmp_path/"existing.sqlite3"),
+        now=lambda:NOW, audit=Audit(),registered_classifier=RegisteredWindowsTimeClassifier(
+            runtime=runtime,selection_for_alert=lambda uid:reviewed_time_scope_from_policy(policy,uid)))
+    try:
+        result=svc.run_once(now=NOW)
+        assert result["identified"]==0 and result["inconclusive"]==1 and result["mutations"]==0
+        assert len(provider.calls)==1
+        assert discovery.calls==[("management.alert.search",{"status":"open"})]
+    finally:
+        svc.state.close()
+        registry.close()

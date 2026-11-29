@@ -229,3 +229,256 @@ def transact(plan, actor, *, host):
             host.record_result(plan, "rollback_verified")
             raise
         host.record_result(plan, "activation_verified")
+
+
+# A successor reuses the original exact activation ledger, grants repository,
+# signed Owner authentication, and host transaction. It never overwrites the
+# initial activation receipt or moves an existing approval database.
+SUCCESSOR_ACTION = "EXTEND-EXACT-NATIVE-APPROVAL-REGISTRATION"
+SUCCESSOR_OPERATIONS = ("coordinated-controller", "coordinated-release")
+CONSUMERS = ("jason-runtime",)
+EXECUTOR_UNIT = Path("/etc/systemd/system") / UNITS[0]
+SUCCESSOR_TARGETS = {
+    **{TRUSTED / name: (0, 0o444) for name in TRUSTED_FILES},
+    EXECUTOR_UNIT: (0, 0o644),
+    APPROVAL_POLICY: (1000, 0o600),
+    CONFIG: (0, 0o600),
+    REGISTRATION: (0, 0o444),
+}
+
+
+def maintenance_unit(before):
+    # Atomic replace/rollback needs write access to the containing directories.
+    # Only the installed, byte-pinned typed transaction selects the two files;
+    # retain every other sandbox setting and the existing fixed entry point.
+    line = b"ReadWritePaths=/run/docker.sock /var/run/docker.sock\n"
+    addition = b"ReadWritePaths=/usr/local/lib/jason/scoped-backport/tools /etc/jason-owner-release\n"
+    need(before.count(line) == 1 and addition not in before, "SUCCESSOR_SANDBOX")
+    return before.replace(line, addition + line, 1)
+
+
+def registration_for(config):
+    return dict(schema_version="2.0", ready=True, source_sha=config["source_sha"],
+                policy_digest=config["policy_digest"], requester_identity_id=SERVICE,
+                contracts=[["release.controller.maintenance.upgrade", "1.0.0"]
+                           for op in config["operations"] if op == "coordinated-controller"]
+                          + [["release.production.native.promote", "1.0.0"]
+                             for op in config["operations"] if op == "coordinated-release"])
+
+
+def extend_policy(raw):
+    before = json.loads(raw)
+    # Reconstruct and independently validate the exact original native route,
+    # rather than accepting a caller-supplied route or widening other roles.
+    base = json.loads(raw)
+    org = base["organizations"]["aot"]
+    service = org["service_requesters"][SERVICE]
+    suffix = "+native-owner-v1"
+    need(base["policy_version"].endswith(suffix) and org["max_risk"] == 3,
+         "SUCCESSOR_INITIAL_POLICY")
+    base["policy_version"] = base["policy_version"][:-len(suffix)]
+    org["max_risk"] = 2
+    service["route_ids"].remove("native-owner-objectives")
+    org["routes"] = [r for r in org["routes"] if r["id"] != "native-owner-objectives"]
+    need(desired_approval_policy(base, OPERATIONS) == before, "SUCCESSOR_POLICY_DELTA")
+    after = desired_approval_policy(base, SUCCESSOR_OPERATIONS)
+    after["policy_version"] = before["policy_version"] + "+controller-maintenance-v1"
+    return canonical(after)
+
+
+@dataclass(frozen=True)
+class SuccessorPlan:
+    source_sha: str
+    reviewed_sha: str
+    files: tuple[FileChange, ...]
+    prior_grants: tuple[dict, ...]
+    grants: tuple[dict, ...]
+    evidence: dict
+
+    def scope(self):
+        return dict(action=SUCCESSOR_ACTION, source_sha=self.source_sha,
+                    reviewed_sha=self.reviewed_sha, operations=list(SUCCESSOR_OPERATIONS),
+                    files=[f.scope() for f in self.files], prior_grants=list(self.prior_grants),
+                    grants=list(self.grants), observed=self.evidence,
+                    canonical_database=str(APPROVAL_DB), activation_ledger=str(LEDGER),
+                    temporarily_paused_listeners=[UNITS[1], "jason-scoped-backport-requests.path",
+                                                 "jason-scoped-backport-recovery.timer"],
+                    reload_same_containers=list(CONSUMERS),
+                    production_container_replacement_allowed=False,
+                    provider_mutations_allowed=False, standing_authority=False,
+                    rollback="restore-exact-before-images-revoke-only-new-grants-and-reload-original-consumers")
+
+    @property
+    def digest(self):
+        return hash_bytes(canonical(self.scope()))
+
+
+def build_successor_plan(*, source_sha, reviewed_sha, observed, source, prior_grants, evidence):
+    need(all(isinstance(x,str) and re.fullmatch("[0-9a-f]{40}",x)
+             for x in (source_sha, reviewed_sha)), "SUCCESSOR_SOURCE")
+    need(set(observed) == set(SUCCESSOR_TARGETS) and set(source) == set(TRUSTED_FILES),
+         "SUCCESSOR_EXACT_FILES")
+    need(all(isinstance(raw, bytes) and 0 < len(raw) <= 1_000_000
+             for raw in (*observed.values(), *source.values())), "SUCCESSOR_FILE_BOUNDS")
+    before = json.loads(observed[CONFIG])
+    need(before["schema_version"] == "2.0" and before["enabled"] is True
+         and before["operations"] == list(OPERATIONS)
+         and before["requester_identity_id"] == SERVICE
+         and before["owner_identity_id"] == OWNER
+         and before["owner_oid"] == OWNER_OID and before["tenant_id"] == TENANT
+         and before["policy_path"] == str(APPROVAL_POLICY)
+         and before["authority_db"] == str(AUTHORITY) and before["bindings_db"] == str(BINDINGS)
+         and before["activation_path"] == str(REGISTRATION)
+         and before["source_sha"] != source_sha
+         and "controller_scope" not in before and "controller_reviewed_offers" not in before,
+         "SUCCESSOR_INITIAL_REGISTRATION")
+    need(json.loads(observed[REGISTRATION]) == registration_for(before)
+         and before["policy_digest"] == hash_bytes(observed[APPROVAL_POLICY])
+         and before["files_sha256"] == {
+             name:hash_bytes(observed[TRUSTED / name]) for name in TRUSTED_FILES},
+         "SUCCESSOR_INITIAL_PINS")
+    need(len(prior_grants) == 2 and
+         before["required_grants_sha256"] == {
+             g["grant_id"]:hash_bytes(canonical(g)) for g in prior_grants}
+         and {(g["subject_id"],g["capability"]) for g in prior_grants} ==
+             {(subject,"release.production.native.promote") for subject in (OWNER,SERVICE)}
+         and all(g == dict(g,organization_id="aot",client_id=None,permission="execute",
+                          approval_required=g["subject_id"]==SERVICE,effective_from=None,
+                          effective_until=None,status="active") for g in prior_grants),
+         "SUCCESSOR_PRIOR_GRANTS")
+    need(re.fullmatch("[0-9a-f]{64}",evidence.get("prior_activation_scope","")) is not None,
+         "SUCCESSOR_PREDECESSOR")
+    grants = exact_grants(("coordinated-controller",), evidence.get("prior_successor_rollback_scope"))
+    policy = extend_policy(observed[APPROVAL_POLICY])
+    after_config = dict(before, source_sha=source_sha, operations=list(SUCCESSOR_OPERATIONS),
+        controller_reviewed_offers=True, policy_digest=hash_bytes(policy),
+        files_sha256={name:hash_bytes(source[name]) for name in TRUSTED_FILES},
+        required_grants_sha256={**before["required_grants_sha256"],
+            **{g["grant_id"]:hash_bytes(canonical(g)) for g in grants}})
+    after = {**{TRUSTED / name:raw for name,raw in source.items()},
+             EXECUTOR_UNIT:maintenance_unit(observed[EXECUTOR_UNIT]),
+             APPROVAL_POLICY:policy, CONFIG:canonical(after_config),
+             REGISTRATION:canonical(registration_for(after_config))}
+    need(set(after) == set(SUCCESSOR_TARGETS), "SUCCESSOR_TARGETS")
+    files = tuple(FileChange(path,*SUCCESSOR_TARGETS[path],observed[path],after[path])
+                  for path in sorted(after) if path != REGISTRATION)
+    files += (FileChange(REGISTRATION,*SUCCESSOR_TARGETS[REGISTRATION],
+                         observed[REGISTRATION],after[REGISTRATION]),)
+    return SuccessorPlan(source_sha,reviewed_sha,files,tuple(prior_grants),grants,evidence)
+
+
+def transact_successor(plan, actor, *, host):
+    need(actor == OWNER_OID, "SUCCESSOR_OWNER")
+    with host.lock():
+        need(host.inspect() == plan, "SUCCESSOR_LIVE_SCOPE_CHANGED")
+        host.record_intent(plan,actor)
+        try:
+            host.pause_successor()
+            # Canonical grant repository is hosted by the existing runtime.
+            # Install the exact inactive-route grants before quiescing both
+            # consumers; no new contract is visible until publication.
+            host.install_successor_grants(plan)
+            host.stop_consumers(plan)
+            for file in plan.files[:-1]:
+                if file.before != file.after:
+                    host.apply_file(file)
+            host.reload_units()
+            host.resume_existing()
+            host.apply_file(plan.files[-1])
+            host.verify_successor(plan)
+        except BaseException:
+            host.rollback_successor(plan)
+            host.record_result(plan,"successor_rollback_verified")
+            raise
+        host.record_result(plan,"successor_activation_verified")
+
+
+REFRESH_ACTION = "REFRESH-EXACT-NATIVE-APPROVAL-CLOSURE"
+REFRESH_TARGETS = {**{TRUSTED/name:(0,0o444) for name in TRUSTED_FILES},
+                   CONFIG:(0,0o600), REGISTRATION:(0,0o444)}
+
+
+@dataclass(frozen=True)
+class RefreshPlan:
+    source_sha: str
+    reviewed_sha: str
+    files: tuple[FileChange,...]
+    grants: tuple[dict,...]
+    evidence: dict
+
+    def scope(self):
+        return dict(action=REFRESH_ACTION,source_sha=self.source_sha,reviewed_sha=self.reviewed_sha,
+            files=[f.scope() for f in self.files],grants_preserved=list(self.grants),observed=self.evidence,
+            canonical_database=str(APPROVAL_DB),activation_ledger=str(LEDGER),
+            temporarily_paused_listeners=[UNITS[1]],
+            production_container_replacement_allowed=False,provider_mutations_allowed=False,
+            standing_authority=False,rollback="restore-exact-trusted-closure-and-original-registration")
+
+    @property
+    def digest(self):
+        return hash_bytes(canonical(self.scope()))
+
+
+def build_refresh_plan(*,source_sha,reviewed_sha,observed,source,grants,evidence):
+    need(all(isinstance(x,str) and re.fullmatch("[0-9a-f]{40}",x)
+             for x in (source_sha,reviewed_sha)),"REFRESH_SOURCE")
+    need(set(observed)==set(REFRESH_TARGETS) and set(source)==set(TRUSTED_FILES)
+         and all(isinstance(b,bytes) and 0<len(b)<=1_000_000
+                 for b in (*observed.values(),*source.values())),"REFRESH_EXACT_FILES")
+    before=json.loads(observed[CONFIG])
+    need(before["schema_version"]=="2.0" and before["enabled"] is True
+         and before["operations"]==list(SUCCESSOR_OPERATIONS)
+         and before.get("controller_reviewed_offers") is True
+         and before["source_sha"]!=source_sha
+         and before["policy_path"]==str(APPROVAL_POLICY)
+         and before["authority_db"]==str(AUTHORITY) and before["bindings_db"]==str(BINDINGS)
+         and before["activation_path"]==str(REGISTRATION)
+         and before["requester_identity_id"]==SERVICE and before["owner_identity_id"]==OWNER
+         and before["owner_oid"]==OWNER_OID and before["tenant_id"]==TENANT,
+         "REFRESH_EXISTING_REGISTRATION")
+    need(json.loads(observed[REGISTRATION])==registration_for(before)
+         and before["files_sha256"]=={name:hash_bytes(observed[TRUSTED/name]) for name in TRUSTED_FILES}
+         and before["required_grants_sha256"]=={g["grant_id"]:hash_bytes(canonical(g)) for g in grants}
+         and len(grants)==4 and evidence.get("policy_digest")==before["policy_digest"]
+         and re.fullmatch("[0-9a-f]{64}",evidence.get("predecessor_scope","")) is not None,
+         "REFRESH_EXISTING_PINS")
+    need({(g["subject_id"],g["capability"]) for g in grants}==
+         {(subject,cap) for subject in (OWNER,SERVICE) for cap in
+          ("release.controller.maintenance.upgrade","release.production.native.promote")}
+         and all(g==dict(g,organization_id="aot",client_id=None,permission="execute",
+                        approval_required=g["subject_id"]==SERVICE,effective_from=None,effective_until=None,
+                        status="active") for g in grants),"REFRESH_GRANTS_PRESERVED")
+    updated=dict(before,source_sha=source_sha,
+                 files_sha256={name:hash_bytes(source[name]) for name in TRUSTED_FILES})
+    after={**{TRUSTED/name:raw for name,raw in source.items()},
+           CONFIG:canonical(updated),REGISTRATION:canonical(registration_for(updated))}
+    need(any(after[TRUSTED/n]!=observed[TRUSTED/n] for n in TRUSTED_FILES),"REFRESH_NO_CHANGE")
+    files=tuple(FileChange(path,*REFRESH_TARGETS[path],observed[path],after[path])
+                for path in sorted(after) if path!=REGISTRATION)
+    files+=(FileChange(REGISTRATION,*REFRESH_TARGETS[REGISTRATION],observed[REGISTRATION],after[REGISTRATION]),)
+    return RefreshPlan(source_sha,reviewed_sha,files,tuple(grants),evidence)
+
+
+def transact_refresh(plan,actor,*,host):
+    need(actor==OWNER_OID,"REFRESH_OWNER")
+    with host.lock():
+        need(host.inspect()==plan,"REFRESH_LIVE_SCOPE_CHANGED")
+        host.record_intent(plan,actor)
+        try:
+            host.pause_refresh()
+            for file in plan.files:
+                if file.before!=file.after:host.apply_file(file)
+            host.verify_refresh(plan,after=True)
+            host.record_refresh_ready(plan)
+        except BaseException:
+            # Atomic publication may have succeeded before the response was lost.
+            # Never reverse a retained verified-ready commit.
+            if not host.refresh_ready_retained(plan):
+                host.rollback_refresh(plan)
+                host.record_result(plan,"refresh_rollback_verified")
+            raise
+        # The verified immutable ready receipt precedes re-enabling the path.
+        # After publication, an already authorized effect could proceed; an
+        # interrupted listener restore resumes, never rolls back verified code.
+        host.resume_refresh()
+        host.record_result(plan,"refresh_verified")

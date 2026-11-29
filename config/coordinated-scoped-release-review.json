@@ -1,8 +1,8 @@
 {
   "schema_version": "3.0",
   "profile": "coordinated-core-release",
-  "scope_sha256": "4d956d1113b1ce9f1ab881a9cf2fa78ae9b0ab813fde023c73444da383c0d1cb",
-  "candidate_sha": "72aa8de0e1c0194239c9fd9fc9e5e5619f35cce6",
-  "manifest_sha256": "4a2d003a41ab9c655f0944a90ba02befee1d8accce30fc2546f009a99df0ecab",
+  "scope_sha256": "8a29507f1e5525ba9945b9ee8be8793f7f1c808c03cebed405f8ab8eacb90096",
+  "candidate_sha": "decda284b85d3f03b50fffca12ab1828306332d7",
+  "manifest_sha256": "3f0f8d546000c2c3049f2bed2c5bc5122df1f087257841ac76761aa929feb09b",
   "production_authority": false
 }
