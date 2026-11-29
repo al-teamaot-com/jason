@@ -360,9 +360,13 @@ This does not constitute a live action or service-principal acceptance.
 
 The offline-context successor `0.1.0-migration.3` declares the existing
 legacy worker's exact Autotask ticket search (resource_id from the immutable
-ticket identity, page_size=2). The existing service-principal Observe grant
-already covers this capability and all other reads in this read-only
-candidate. The shared evidence guard requires a unique same-company record
+ticket identity, page_size=2). The existing worker has active organization-
+scoped Observe grants for all five read capabilities, but the actual
+IdentityAuthorityService requires an exact client_id match. Independently
+read live authority state confirms zero matching XYZ (1158) client-bound
+grants. The new candidate does not confer authority or weaken client binding;
+client-scoped autonomous acceptance remains held to the existing approval
+process. The shared evidence guard requires a unique same-company record
 and complete consistent provider pagination; missing, ambiguous, foreign or
 truncated evidence denies. The former immutable `0.1.0-migration.2` draft and
 its historical read receipt are preserved. No hidden capability substitution,
