@@ -183,3 +183,24 @@ def test_fixed_selection_readiness_is_independent_of_admin_enrollment(tmp_path):
     assert state["selection_status"] == "ready" and len(state["selection_bindings_sha256"]) == 64
     assert state["contracts"] == [] and state["loaded_policy_sha256"] is None
     assert not env.executor.calls
+
+
+def test_readback_captures_actual_store_instances_and_detects_instance_drift(tmp_path):
+    env, probe = ready(tmp_path)
+    state = probe()
+    assert state["registry_path"] == str(env.workflow.invoker.registry.path)
+    assert state["promotion_db"] == str(env.workflow.invoker.autonomy_store.path)
+    env.workflow.invoker.registry.path = tmp_path / "foreign.sqlite3"
+    assert probe()["status"] == "drifted"
+    assert probe()["workflow_ready"] is False
+    assert not env.executor.calls
+
+
+def test_readback_rejects_configured_path_that_is_not_the_instantiated_store(tmp_path):
+    env = environment(tmp_path)
+    with pytest.raises(ValueError, match="store settings and instances differ"):
+        build_json_admin_readback(policy=env.enrollment, workflow=env.workflow,
+            capabilities=env.capabilities, handler=env.handler, selection_path=admin.SELECTION_POLICY_PATH,
+            selection_loader=lambda: env.selections, policy_loader=lambda: env.enrollment,
+            registry_path=tmp_path / "foreign.sqlite3", promotion_db=env.workflow.invoker.autonomy_store.path)
+    assert not env.executor.calls

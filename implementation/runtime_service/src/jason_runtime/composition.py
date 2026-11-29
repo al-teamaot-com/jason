@@ -528,7 +528,8 @@ def _compose_json_playbook_admin(*, settings, handler, authority, capabilities,
         workflow = admin.JsonPlaybookAdminWorkflow(handler.issuer, invoker, AutonomousPrincipal())
     readback = build_json_admin_readback(policy=policy, workflow=workflow,
         capabilities=capabilities, handler=handler, selection_path=selection_path,
-        selection_loader=selections, policy_loader=admin.load_installed_policy)
+        selection_loader=selections, registry_path=settings.registered_json_shadow_registry,
+        promotion_db=settings.autonomy_promotion_db, policy_loader=admin.load_installed_policy)
     return workflow, readback, action_invokers
 
 

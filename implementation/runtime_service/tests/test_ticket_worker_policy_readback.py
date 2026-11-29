@@ -51,6 +51,7 @@ def test_recent_old_scan_does_not_prove_new_worker_consumption(loaded_worker):
     proof = read(c)
     assert proof["selection_status"] == "ready" and proof["selection_count"] == 1
     assert proof["held_ticket_count"] == 1
+    assert proof["ticket_holds"] == sorted([ticket, client] for ticket, client in c.worker.legacy_ticket_holds().items())
     assert proof["binding_catalogue"][0]["playbook_id"] == "unsupported_triage_human_review"
     assert proof["work_db"] == str(c.work.path)
     assert proof["promotion_db"] == str(c.promotion.path)
@@ -175,3 +176,30 @@ def test_reader_rejects_new_scan_failure_even_before_publisher_runs(loaded_worke
     c.publisher.publish(force=True)
     assert read(c)["status"] == "ready"
     assert c.requests == []
+
+
+def test_readback_includes_dynamic_child_holds_from_the_actual_worker(loaded_worker):
+    from jason_runtime.ticket_worker_readback import digest
+    c = loaded_worker
+    c.worker.tick()
+    original = c.worker.legacy_ticket_holds
+    c.worker.legacy_ticket_holds = lambda: {**original(), 654321: 777}
+    c.publisher.publish(force=True)
+    proof = read(c)
+    assert [654321, 777] in proof["ticket_holds"]
+    assert proof["held_ticket_count"] == len(proof["ticket_holds"])
+    assert proof["ticket_holds_sha256"] == digest(proof["ticket_holds"])
+    assert c.requests == []
+
+
+def test_dynamic_hold_readback_preserves_supported_large_set_with_finite_bound(loaded_worker):
+    from jason_runtime.ticket_worker_readback import MAX_READBACK_BYTES
+    c = loaded_worker
+    c.worker.tick()
+    original = c.worker.legacy_ticket_holds
+    c.worker.legacy_ticket_holds = lambda: {**original(),
+        **{900000000000000000+i: 800000000000000000 for i in range(4000)}}
+    c.publisher.publish(force=True)
+    proof = read(c)
+    assert proof["held_ticket_count"] == 4001
+    assert 65536 < len(json.dumps(proof).encode()) < MAX_READBACK_BYTES

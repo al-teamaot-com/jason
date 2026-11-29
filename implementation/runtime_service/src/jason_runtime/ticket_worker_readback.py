@@ -17,6 +17,7 @@ import time
 
 TABLE = "autonomy_ticket_worker_policy_readback"
 SCHEMA_VERSION = "1.0"
+MAX_READBACK_BYTES = 262144
 
 
 def canonical(value):
@@ -143,7 +144,9 @@ class TicketWorkerReadbackPublisher:
         result.update(selection_status="ready", selection_count=len(bindings),
             selection_bindings_sha256=digest(bindings),
             ticket_holds_sha256=digest(sorted([ticket, client] for ticket, client in holds.items())),
-            held_ticket_count=len(holds), binding_catalogue=catalogue,
+            held_ticket_count=len(holds),
+            ticket_holds=sorted([ticket, client] for ticket, client in holds.items()),
+            binding_catalogue=catalogue,
             delegated_playbook_ids=sorted(adapters[2].delegated_playbook_ids))
         # Detect a replacement between the selection and hold reads.
         if digest(_binding_rows(adapters[2].policy.entries())) != result["selection_bindings_sha256"]:
@@ -200,7 +203,7 @@ def read_loaded_worker(db, *, now=None, maximum_age_seconds=30, identity_reader=
         row = connection.execute(f"SELECT payload FROM {TABLE} WHERE singleton_id=1").fetchone()
         scan = connection.execute("SELECT last_completed_at,state FROM autonomy_ticket_worker_heartbeat "
                                   "WHERE singleton_id=1").fetchone()
-    if row is None or len(row[0].encode()) > 65536:
+    if row is None or len(row[0].encode()) > MAX_READBACK_BYTES:
         raise ValueError("actual ticket worker readback is missing or oversized")
     value = json.loads(row[0])
     if (value.get("schema_version") != SCHEMA_VERSION
