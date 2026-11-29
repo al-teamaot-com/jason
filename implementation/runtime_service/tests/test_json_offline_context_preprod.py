@@ -26,7 +26,7 @@ class Factory:
         self.calls.append(dict(kwargs))
         assert kwargs["client_id"] == "777"
         assert kwargs["policy_id"] == "json-migration-readonly-preprod-v1"
-        return SimpleNamespace(**kwargs)
+        return SimpleNamespace(**kwargs, execution_id="fixture-execution", correlation_id="fixture-correlation")
 
 
 class Orchestrator:
@@ -42,7 +42,7 @@ class Orchestrator:
             capability_name=request.capability_name,
             provider_id="synthetic-only",
             reason_codes=(), error_code=None,
-            correlation_id="isolated-fixture",
+            correlation_id=request.correlation_id, execution_id=request.execution_id,
             output=evidence["evidence"],
         )
 

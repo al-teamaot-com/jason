@@ -32,6 +32,7 @@ class ServiceIdentityRequestFactory:
             capability_name=kwargs["capability_name"],
             arguments=kwargs["arguments"], client_id=kwargs["client_id"],
             policy_id=kwargs["policy_id"],
+                execution_id="fixture-execution", correlation_id="fixture-correlation",
         )
 
 
@@ -51,7 +52,7 @@ class MockExistingCentralOrchestrator:
             capability_name=request.capability_name,
             provider_id="synthetic-provider-no-live-access",
             reason_codes=(), error_code=None,
-            correlation_id="synthetic-only",
+            correlation_id=request.correlation_id, execution_id=request.execution_id,
             output=response["evidence"],
         )
 
