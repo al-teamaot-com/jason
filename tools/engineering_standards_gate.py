@@ -7,7 +7,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 REGISTRY = Path("docs/engineering/JASON_ENGINEERING_STANDARDS.md")
 AGENTS = Path("AGENTS.md")
-REQUIRED = ("JES-001", "JES-002", "JES-003", "JES-004", "JES-008", "JES-009")
+REQUIRED = ("JES-001", "JES-002", "JES-003", "JES-004", "JES-008", "JES-009", "JES-010")
 STATUS_FIELDS = ("Status:", "Completed:", "Still required:", "What I'm doing next:", "What you need to do:")
 
 
@@ -32,6 +32,10 @@ def validate(registry: str, agents: str) -> list[str]:
                 errors.append("Missing canonical Owner preflight: " + phrase)
     if "JES-008" not in agents or "validated configuration or database" not in agents:
         errors.append("Missing mandatory configuration-first preflight")
+    if ("JES-010" not in agents
+            or "every human approval" not in agents.casefold()
+            or "authenticated Teams approval" not in agents):
+        errors.append("Missing mandatory shared Teams approval preflight")
     return errors
 
 
