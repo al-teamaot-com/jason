@@ -71,7 +71,7 @@ def controller(tmp_path, monkeypatch):
         if args == ("show",scope["candidate_sha"]+":"+native.SOURCE):
             return plan.files[0].after
         raise AssertionError(args)
-    monkeypatch.setattr(handler,"_verify_source",lambda: None)
+    monkeypatch.setattr(handler,"_verify_source",lambda **kw: None)
     monkeypatch.setattr(native,"LEDGER",ledger)
     monkeypatch.setattr(native,"terminal_offer",lambda:(host,manifest))
     monkeypatch.setattr(native,"make_plan",lambda *_:plan)
@@ -160,3 +160,47 @@ def test_foreign_native_intent_is_not_readback_authority(controller):
     intent.write_text(json.dumps(row))
     with pytest.raises(PermissionError,match="NATIVE_INTENT"):
         c.handler.readback(c.claim)
+
+
+def test_teams_source_admission_separates_installed_trust_from_reviewed_candidate(monkeypatch):
+    installer, reviewed, candidate, rollback, main = ("a"*40,"b"*40,"c"*40,"d"*40,"e"*40)
+    calls=[]
+    later=[b""]
+    foreign=[False]
+    def git(*args):
+        calls.append(args)
+        if args==("remote","get-url","origin"):
+            return b"https://github.com/al-teamaot-com/jason.git\n"
+        if args==("ls-remote","origin","refs/heads/main"):
+            return (main+" refs/heads/main\n").encode()
+        if args[0]=="merge-base":
+            return b""
+        if args[0]=="rev-parse":
+            return b"same-reviewed-tree\n"
+        if args[0]=="log":
+            return later[0]
+        if args[0]=="show":
+            return b"pinned installer"
+        raise AssertionError(args)
+    monkeypatch.setattr(native,"git",git)
+    monkeypatch.setattr(native.live,"trusted_directory",lambda _:None)
+    monkeypatch.setattr(native.live,"trusted_bytes",lambda _:b"foreign" if foreign[0] else b"pinned installer")
+    checked=[]
+    monkeypatch.setattr(native,"require_ci_green",checked.append)
+    native.verified_teams_source(installer,reviewed,candidate,rollback)
+    assert ("merge-base","--is-ancestor",candidate,main) in calls
+    assert ("merge-base","--is-ancestor",installer,main) in calls
+    assert ("merge-base","--is-ancestor",candidate,installer) not in calls
+    assert checked==[reviewed]
+    assert all(("show",installer+":"+name) in calls for name in native.BUNDLE_FILES)
+    later[0]=(native.SOURCE+"\n").encode()
+    with pytest.raises(PermissionError,match="REVIEWED_SOURCE_CHANGED"):
+        native.verified_teams_source(installer,reviewed,candidate,rollback)
+    calls.clear()
+    checked.clear()
+    native.verified_teams_source(installer,reviewed,candidate,rollback,historical=True)
+    assert not any(c[0] in ("ls-remote","log") for c in calls)
+    assert not checked
+    later[0]=b"";foreign[0]=True
+    with pytest.raises(PermissionError,match="INSTALLER_BYTES_CHANGED"):
+        native.verified_teams_source(installer,reviewed,candidate,rollback)

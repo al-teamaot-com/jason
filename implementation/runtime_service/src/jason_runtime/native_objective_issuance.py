@@ -44,6 +44,31 @@ def review(boundary, component, scope):
     return p, digest, expected
 
 
+def prepare_review(app, *, component, candidate, reviewed, rollback):
+    """Request Root-owned review only; no card, approval or action is issued."""
+    handler = app.universal_approval_handler
+    issuer = handler.issuer if handler else None
+    boundary = issuer.native_boundary if issuer else None
+    if (boundary is None or component not in CONTRACTS
+            or CONTRACTS[component] not in boundary.contracts
+            or boundary.requester_identity_id != "jason-autonomy-worker"
+            or any(not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{40}", value)
+                   for value in (candidate, reviewed, rollback))):
+        raise PermissionError("registered exact native review required")
+    result = boundary.client.call("prepare", component_id=component,
+        candidate_sha=candidate, reviewed_sha=reviewed, rollback_sha=rollback)
+    profile = result["profile"]
+    scope = profile["steps"][0]["arguments"]["scope_sha256"]
+    actual, digest, expected = review(boundary, component, scope)
+    if (actual != profile or result["profile_sha256"] != digest
+            or result["expected_steps"] != expected
+            or any(s["arguments"]["candidate_sha"] != candidate
+                   or s["arguments"]["rollback_sha"] != rollback for s in expected)):
+        raise PermissionError("prepared native review changed")
+    return {"status": "reviewed_not_approved", "component_id": component,
+            "scope_sha256": scope, "profile_sha256": digest, "profile": profile}
+
+
 def issue(app, *, component, scope, request_id):
     from autonomous_remediation.autonomous_principal import AutonomousPrincipal
     from kernel.execution_policy import DataHandlingPolicy, ExecutionBudget
@@ -100,14 +125,30 @@ def issue(app, *, component, scope, request_id):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--component", choices=tuple(CONTRACTS), required=True)
-    parser.add_argument("--scope-sha256", required=True)
-    parser.add_argument("--request-id", required=True)
+    parser.add_argument("--scope-sha256")
+    parser.add_argument("--request-id")
+    parser.add_argument("--prepare-review", action="store_true")
+    parser.add_argument("--candidate-sha")
+    parser.add_argument("--reviewed-sha")
+    parser.add_argument("--rollback-sha")
     args = parser.parse_args()
+    if args.prepare_review:
+        if (args.scope_sha256 or args.request_id or
+                not all((args.candidate_sha, args.reviewed_sha, args.rollback_sha))):
+            parser.error("review requires candidate, reviewed and rollback SHA only")
+    elif (not args.scope_sha256 or not args.request_id or
+            any((args.candidate_sha, args.reviewed_sha, args.rollback_sha))):
+        parser.error("issuance requires exact scope and stable request ID only")
     from .composition import RuntimeSettings, build_runtime_application
     from .maintenance_process import http_runtime_settings
     app = build_runtime_application(http_runtime_settings(RuntimeSettings.from_env()))
-    print(json.dumps(issue(app, component=args.component, scope=args.scope_sha256,
-                           request_id=args.request_id), sort_keys=True, default=str))
+    if args.prepare_review:
+        result = prepare_review(app, component=args.component, candidate=args.candidate_sha,
+                                reviewed=args.reviewed_sha, rollback=args.rollback_sha)
+    else:
+        result = issue(app, component=args.component, scope=args.scope_sha256,
+                       request_id=args.request_id)
+    print(json.dumps(result, sort_keys=True, default=str))
 
 
 if __name__ == "__main__":

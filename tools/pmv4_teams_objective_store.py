@@ -105,6 +105,101 @@ class RootObjectiveStore:
             fcntl.flock(fd, fcntl.LOCK_UN)
             os.close(fd)
 
+    def reviewed_offer(self, component_id):
+        """Read the active exact reviewed profile from existing Root custody."""
+        need(isinstance(component_id, str) and re.fullmatch(
+            r"[a-z][a-z0-9-]{0,79}", component_id) is not None, "REVIEW_COMPONENT")
+        pointer = self.root / ("review-" + component_id + ".json")
+        if not os.path.lexists(pointer):
+            return None
+        ref = self._read(pointer)
+        need(set(ref) == {"component_id", "profile_sha256"}
+             and ref["component_id"] == component_id
+             and re.fullmatch(r"[0-9a-f]{64}", ref["profile_sha256"]) is not None,
+             "REVIEW_POINTER")
+        row = self._read(self.root / ("review-" + component_id + "-"
+                                     + ref["profile_sha256"] + ".json"))
+        need(set(row) == {"component_id", "profile_sha256", "scope", "profile"}
+             and all(row[k] == ref[k] for k in ref)
+             and plan_digest(row["profile"]) == ref["profile_sha256"], "REVIEW_MATERIAL")
+        return row
+
+    def require_review_replaceable(self, prior, *, at):
+        """Retire a review only after its cards and native claims are resolved."""
+        if prior is None:
+            return
+        for path in self.root.iterdir():
+            if not _ID.fullmatch(path.name):
+                continue
+            self._directory(path)
+            enrollment = self._read(path / "enrollment.json")
+            steps = enrollment["material"]["requests"]
+            if not any(step["arguments"].get("native_profile_sha256") ==
+                       prior["profile_sha256"] for step in steps):
+                continue
+            status = self.status(approval_id=path.name)
+            if status["state"] == "verified_complete":
+                continue
+            # A retained claim without independent completion is never
+            # made obsolete merely by expiry or replacement of an offer.
+            need(not any(path.glob("claim-*.json")), "REVIEW_UNRESOLVED_NATIVE_CLAIM")
+            need((path / "revoked.json").exists() or
+                 at >= timestamp(enrollment["material"]["scope"]["expires_at"]),
+                 "REVIEW_ACTIVE_APPROVAL")
+
+    def retain_reviewed_offer(self, *, scope, profile, at):
+        """Retain a typed review, not an approval or a grant.
+
+        Called only by the installed worker under its existing serialization
+        lock. Never supersede a live card or an unresolved native claim.
+        """
+        from tools.pmv4_teams_objective_admission import ReviewedNativeProfile
+        from tools.scoped_backport_release import digest
+        need(isinstance(profile, ReviewedNativeProfile) and isinstance(scope, dict),
+             "REVIEW_TYPED_PROFILE")
+        component = profile.component_id
+        material = profile.material()
+        need(all(step["arguments"].get("component_id") == component
+                 and step["arguments"].get("scope_sha256") == digest(scope)
+                 for step in material["steps"]), "REVIEW_EXACT_SCOPE")
+        row = dict(component_id=component, profile_sha256=profile.sha256,
+                   scope=scope, profile=material)
+        prior = self.reviewed_offer(component)
+        if prior == row:
+            return row
+        self.require_review_replaceable(prior, at=at)
+        path = self.root / ("review-" + component + "-" + profile.sha256 + ".json")
+        if os.path.lexists(path):
+            need(self._read(path) == row, "REVIEW_HISTORICAL_SCOPE_CHANGED")
+        else:
+            _atomic_json(path, row)
+        pointer = self.root / ("review-" + component + ".json")
+        ref = {key: row[key] for key in ("component_id", "profile_sha256")}
+        if prior is None:
+            _atomic_json(pointer, ref)
+        else:
+            # The pointer and immutable history share the existing Root store.
+            # Under the worker lock, replace only the verified previous pointer.
+            need(self.reviewed_offer(component) == prior, "REVIEW_POINTER_CHANGED")
+            fd, temp = tempfile.mkstemp(prefix=".review-", dir=self.root)
+            try:
+                with os.fdopen(fd, "wb") as stream:
+                    os.fchmod(stream.fileno(), 0o600)
+                    stream.write(canonical(ref))
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(temp, pointer)
+                directory = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
+            finally:
+                if os.path.lexists(temp):
+                    os.unlink(temp)
+        need(self.reviewed_offer(component) == row, "REVIEW_READBACK")
+        return row
+
     def stage(self, *, approval_id: str, material: dict, at: datetime,
               policy_digest: str, allowed_components: frozenset[str],
               allowed_requesters: frozenset[str], native_preflight: Callable[[dict], bool],
