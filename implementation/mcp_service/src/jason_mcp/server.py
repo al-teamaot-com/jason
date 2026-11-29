@@ -1282,6 +1282,28 @@ def _internal_note_arguments(
     }
 
 
+def _shared_teams_required(app=None):
+    """Use the existing enforced-mode setting, not handler availability.
+
+    Missing or failed composition must never reactivate an authenticated-chat
+    decision path. The existing off mode is retained for governed rollback
+    and unmigrated deployments; it is not JES-010 acceptance.
+    """
+    from jason_runtime.universal_approval_pilot import settings_defaults
+    mode, _ = settings_defaults(os.environ)
+    if mode not in ("off", "enforced"):
+        raise PermissionError("SHARED_TEAMS_APPROVAL_MODE_INVALID")
+    return mode == "enforced" or getattr(app, "universal_approval_handler", None) is not None
+
+
+def _reject_legacy_human_decision():
+    # Called only by legacy human-decision ingress, before any mutation.
+    # Registration and typed execution migration are separate; do not
+    # manufacture a plan for an unregistered authority operation.
+    if _shared_teams_required():
+        raise PermissionError("SIGNED_TEAMS_DECISION_REQUIRED")
+
+
 def _request_shared_teams_approval(
     app, *, capability_name, principal, organization, client_id,
     execution_id, correlation_id, arguments, risk, policy_ids,
@@ -1292,8 +1314,10 @@ def _request_shared_teams_approval(
     any caller decision. Missing routes and unknown delivery fail closed.
     """
     from types import SimpleNamespace
-    handler = app.universal_approval_handler
     try:
+        handler = getattr(app, "universal_approval_handler", None)
+        if handler is None:
+            raise PermissionError("SHARED_TEAMS_APPROVAL_HANDLER_UNAVAILABLE")
         tenant_id, object_id = _authenticated_microsoft_transport_identity()
         identity = SimpleNamespace(
             microsoft_tenant_id=tenant_id, microsoft_object_id=object_id,
@@ -1414,7 +1438,7 @@ def _governed_internal_note_create(
     idempotency_key = f"idem_mcp_write_{uuid4().hex}"
 
     if decision.outcome is AuthorityOutcome.APPROVAL_REQUIRED:
-        if getattr(app, "universal_approval_handler", None) is not None:
+        if _shared_teams_required(app):
             return _request_shared_teams_approval(
                 app, capability_name=SERVICE_TICKET_NOTE_CREATE,
                 principal=principal, organization=organization, client_id=client_id,
@@ -4042,7 +4066,7 @@ def _governed_execute(
                     "DATTO_COMPONENT_STANDING_APPROVAL_STALE"
                 )
 
-    shared_approval = getattr(app, "universal_approval_handler", None) is not None
+    shared_approval = _shared_teams_required(app)
     remediation_policy_id: str | None = None
     remediation_impact: str | None = None
     pending_disruption_decision = False
@@ -4785,6 +4809,11 @@ def provider_health_canary_status() -> dict[str, Any]:
 def approve_provider_health_canaries() -> dict[str, Any]:
     """Owner-only: grant exact observe-only authority for synthetic provider canaries."""
     try:
+        _reject_legacy_human_decision()
+    except (PermissionError, ValueError) as exc:
+        return {"status": "rejected", "error_code": str(exc), "executed": False}
+
+    try:
         admin, organization = _authority_admin_owner()
         if organization != "aot":
             raise PermissionError("PROVIDER_CANARY_ORGANIZATION_MISMATCH")
@@ -4869,6 +4898,11 @@ def approve_provider_health_canaries() -> dict[str, Any]:
 def revoke_provider_health_canaries() -> dict[str, Any]:
     """Owner-only: revoke only the exact provider-canary observe grants."""
     try:
+        _reject_legacy_human_decision()
+    except (PermissionError, ValueError) as exc:
+        return {"status": "rejected", "error_code": str(exc), "executed": False}
+
+    try:
         admin, organization = _authority_admin_owner()
         app = _runtime()
         expected = set(
@@ -4942,6 +4976,11 @@ def grant_exact_authority(
 ) -> dict[str, Any]:
     """Owner-only: add one exact authority grant; execute grants always require approval."""
     try:
+        _reject_legacy_human_decision()
+    except (PermissionError, ValueError) as exc:
+        return {"status": "rejected", "error_code": str(exc), "executed": False}
+
+    try:
         app = _runtime()
         admin, organization, catalog_only = _authority_admin_or_catalog_self(app)
         # Narrow fallback validates raw request before resolving another subject
@@ -5001,6 +5040,11 @@ def grant_exact_authority(
 @mcp.tool()
 def revoke_exact_authority_grant(grant_id: str) -> dict[str, Any]:
     """Owner-only: revoke one exact Jason authority grant by grant ID."""
+    try:
+        _reject_legacy_human_decision()
+    except (PermissionError, ValueError) as exc:
+        return {"status": "rejected", "error_code": str(exc), "executed": False}
+
     try:
         app = _runtime()
         admin, organization, catalog_only = _authority_admin_or_catalog_self(app)
@@ -5171,6 +5215,11 @@ def autonomous_ticket_worker_status() -> dict[str, Any]:
 def approve_autonomous_ticket_worker() -> dict[str, Any]:
     """Owner-only: enable exact standing authority for the production ticket worker."""
     try:
+        _reject_legacy_human_decision()
+    except (PermissionError, ValueError) as exc:
+        return {"status": "rejected", "error_code": str(exc), "executed": False}
+
+    try:
         admin, organization = _authority_admin_owner()
         if organization != "aot":
             raise PermissionError("AUTONOMOUS_TICKET_WORKER_ORGANIZATION_MISMATCH")
@@ -5243,6 +5292,11 @@ def revoke_autonomous_ticket_worker(
     reason: str = "owner_disabled",
 ) -> dict[str, Any]:
     """Owner-only: revoke standing ticket-worker execution authority."""
+    try:
+        _reject_legacy_human_decision()
+    except (PermissionError, ValueError) as exc:
+        return {"status": "rejected", "error_code": str(exc), "executed": False}
+
     try:
         admin, organization = _authority_admin_owner()
         app = _runtime()
@@ -5391,6 +5445,11 @@ def autonomy_execution_acceptance_status() -> dict[str, Any]:
 def approve_autonomy_execution_acceptance() -> dict[str, Any]:
     """Owner-only: approve the exact 30-minute first autonomous-write acceptance policy."""
     try:
+        _reject_legacy_human_decision()
+    except (PermissionError, ValueError) as exc:
+        return {"status": "rejected", "error_code": str(exc), "executed": False}
+
+    try:
         principal, organization = _authority_admin_owner()
         if organization != "aot":
             raise PermissionError("AUTONOMY_ACCEPTANCE_ORGANIZATION_MISMATCH")
@@ -5445,6 +5504,11 @@ def revoke_autonomy_execution_acceptance(
     reason: str = "acceptance_complete",
 ) -> dict[str, Any]:
     """Owner-only: revoke the exact first autonomous-write acceptance promotion."""
+    try:
+        _reject_legacy_human_decision()
+    except (PermissionError, ValueError) as exc:
+        return {"status": "rejected", "error_code": str(exc), "executed": False}
+
     try:
         principal, _ = _authority_admin_owner()
         current = _active_autonomy_acceptance_promotion()
@@ -5603,13 +5667,27 @@ def approve_release_candidate(
 ) -> dict[str, Any]:
     """Owner-only: approve one exact production-eligible Jason release candidate.
 
-    This records an exact-SHA approval request in shared governed state. It does
-    not promote production directly; the host Release Manager independently
-    validates and consumes the request before its normal promotion transaction.
+    In shared mode, request the existing reviewed native release through
+    Teams; this call never records the human decision. Retained legacy
+    deployment mode still uses its separately governed exact release record.
+    No production mutation occurs at request time.
     """
 
     try:
         principal, organization = _release_approval_owner()
+        if _shared_teams_required():
+            # The caller is authenticated only to select a reviewed release.
+            # The canonical issuer uses its own configured service identity;
+            # the human decision can come only from the original Teams card.
+            if (organization != "aot" or not re.fullmatch(r"[0-9a-f]{40}",candidate_sha)
+                    or release_id != "release-" + candidate_sha[:16]):
+                raise PermissionError("EXACT_REVIEWED_RELEASE_REQUIRED")
+            from jason_runtime.native_objective_issuance import request_reviewed
+            result = request_reviewed(_runtime(),component="coordinated-release",
+                                      candidate=candidate_sha)
+            return {**result,"release_id":release_id,"candidate_sha":candidate_sha,
+                    "channel":"microsoft_teams","request_only":True,
+                    "instruction":"Review the existing Teams card if awaiting approval."}
         state_root = Path(
             os.getenv(
                 "JASON_RELEASE_MANAGER_STATE_ROOT",
@@ -5664,6 +5742,11 @@ def approve_catalog_scoped_runtime_mcp_release(
     Host root independently rechecks public-key signature and full manifest.
     """
     try:
+        _reject_legacy_human_decision()
+    except (PermissionError, ValueError) as exc:
+        return {"status": "rejected", "error_code": str(exc), "executed": False}
+
+    try:
         principal, organization = _release_approval_owner()
         token = get_access_token()
         if token is None:
@@ -5708,6 +5791,11 @@ def approve_audit_journal_adoption(
     installed Root source, freeze, and the live migration scope before cutover.
     Disabled unless a separately governed installed Root consumer is enabled.
     """
+    try:
+        _reject_legacy_human_decision()
+    except (PermissionError, ValueError) as exc:
+        return {"status": "rejected", "error_code": str(exc), "executed": False}
+
     try:
         if os.getenv("JASON_AUDIT_JOURNAL_OWNER_ISSUER_ENABLED") != "true":
             raise PermissionError("AUDIT_JOURNAL_OWNER_ISSUER_NOT_ACTIVATED")
@@ -5754,6 +5842,11 @@ def approve_independent_component_release(
     must independently validate and consume the time-limited signed receipt.
     Disabled until a matching governed component offer and signer are present.
     """
+    try:
+        _reject_legacy_human_decision()
+    except (PermissionError, ValueError) as exc:
+        return {"status": "rejected", "error_code": str(exc), "executed": False}
+
     try:
         principal, organization = _release_approval_owner()
         signer_path = os.getenv("JASON_OWNER_RELEASE_ED25519_KEY_PATH", "").strip()
@@ -5808,6 +5901,11 @@ def authorize_pmv4_shadow_release(
     Disabled until the separately governed host trust installation.
     """
     try:
+        _reject_legacy_human_decision()
+    except (PermissionError, ValueError) as exc:
+        return {"status": "rejected", "error_code": str(exc), "executed": False}
+
+    try:
         if os.environ.get("JASON_PMV4_OWNER_ISSUER_ENABLED") != "true":
             raise PermissionError("PMV4_OWNER_ISSUER_NOT_INSTALLED")
         principal, organization = _release_approval_owner()
@@ -5850,6 +5948,11 @@ def authorize_pmv4_stage_a0_install(
     standing release authority. This tool is disabled until its separately
     governed, exact-release source profile is enabled.
     """
+    try:
+        _reject_legacy_human_decision()
+    except (PermissionError, ValueError) as exc:
+        return {"status": "rejected", "error_code": str(exc), "executed": False}
+
     try:
         if os.environ.get("JASON_PMV4_STAGE_A0_ISSUER_ENABLED") != "true":
             raise PermissionError("PMV4_STAGE_A0_OWNER_ISSUER_NOT_INSTALLED")
@@ -5906,6 +6009,11 @@ def authorize_pmv4_stage_e_cutover(
     request to perform the six-unit cutover after its own production gates.
     No standing authority is granted. Disabled by default.
     """
+    try:
+        _reject_legacy_human_decision()
+    except (PermissionError, ValueError) as exc:
+        return {"status": "rejected", "error_code": str(exc), "executed": False}
+
     try:
         if os.environ.get("JASON_PMV4_STAGE_E_ISSUER_ENABLED") != "true":
             raise PermissionError("PMV4_STAGE_E_OWNER_ISSUER_NOT_INSTALLED")
@@ -6037,6 +6145,11 @@ def approve_datto_component_for_unsupervised_use(
     """
 
     try:
+        _reject_legacy_human_decision()
+    except (PermissionError, ValueError) as exc:
+        return {"status": "rejected", "error_code": str(exc), "executed": False}
+
+    try:
         principal, _ = _component_approval_owner()
         live = _resolve_live_datto_component_record(component_name)
         blocked = _component_unsupervised_block_reason(live)
@@ -6093,6 +6206,11 @@ def revoke_datto_component_unsupervised_approval(
     reason: str = "",
 ) -> dict[str, Any]:
     """Owner-only: revoke standing approval and return the component to per-run."""
+
+    try:
+        _reject_legacy_human_decision()
+    except (PermissionError, ValueError) as exc:
+        return {"status": "rejected", "error_code": str(exc), "executed": False}
 
     try:
         principal, _ = _component_approval_owner()
@@ -6175,6 +6293,11 @@ def bulk_approve_datto_components_for_unsupervised_use(
     """Owner-only bulk standing approval for selected live Datto components."""
 
     try:
+        _reject_legacy_human_decision()
+    except (PermissionError, ValueError) as exc:
+        return {"status": "rejected", "error_code": str(exc), "executed": False}
+
+    try:
         principal, _ = _component_approval_owner()
         names = _component_bulk_names(component_names)
     except (PermissionError, ValueError) as exc:
@@ -6237,6 +6360,11 @@ def bulk_revoke_datto_component_unsupervised_approvals(
     reason: str = "",
 ) -> dict[str, Any]:
     """Owner-only bulk revoke of standing Datto component approvals."""
+
+    try:
+        _reject_legacy_human_decision()
+    except (PermissionError, ValueError) as exc:
+        return {"status": "rejected", "error_code": str(exc), "executed": False}
 
     try:
         principal, _ = _component_approval_owner()
@@ -8554,14 +8682,17 @@ def workflow_approval(approval_id: str, decision: str = "review",
                       reviewed_scope_sha256: str = "") -> dict[str, Any]:
     """Review or decide an existing configured purchase or Owner acceptance test in Jason.
 
-    Review first and show the actual purchase facts to the human. Approve/deny
-    only on an explicit human decision, using that exact reviewed scope digest.
-    Identity comes exclusively from validated Entra OAuth, never input text.
-    This reuses existing purchase authority, receipt and one-use execution.
+    Review first and show the actual purchase facts to the human. When shared
+    Teams approval mode is enforced, this interface is review-only; approve
+    and deny must use the original Teams card. The separately governed legacy
+    mode retains exact reviewed-scope decisions with validated Entra identity.
+    Identity never comes from input text.
     An Owner acceptance test records a decision without any execution. No
     release or role grant is authorized by this tool.
     """
     try:
+        if decision != "review":
+            _reject_legacy_human_decision()
         principal, organization, assurance, client_id = _authenticated_identity()
         token = get_access_token()
         claims = (token.claims or {}) if token is not None else {}
@@ -8606,7 +8737,7 @@ def workflow_approval(approval_id: str, decision: str = "review",
             return {"status": request.status.value, "approval_id": approval_id,
                     "reviewed_scope_sha256": submission["digest"],
                     "expires_at": request.expires_at.isoformat(),
-                    "can_decide": (principal in request.authorized_approver_ids
+                    "can_decide": (not _shared_teams_required() and principal in request.authorized_approver_ids
                         and principal != request.requested_by
                         and request.status.value == "pending" and now < request.expires_at),
                     "review": card}
@@ -8936,11 +9067,11 @@ def execute_governed_capability(
     remain authoritative. For Datto component execution, Jason derives
     approval server-side. The exact reviewed ad-hoc PowerShell component may
     execute a narrowly classified deterministic read-only command under standing
-    policy. For a per-run component, the authenticated technician's direct
-    imperative to run that exact component on that exact endpoint is itself the
-    approval; callers must carry that same-turn instruction as
-    arguments.explicit_approval=true. Autonomous selection of a per-run
-    component must not set that flag and must stop for technician instruction.
+    policy. With the shared Teams approval mode enforced, a per-run component
+    requiring human approval enters the canonical Teams request path; chat
+    text and explicit_approval flags never authorize execution. A missing
+    approved route or unavailable handler blocks safely. The explicit_approval
+    flag is retained only for separately governed legacy-mode compatibility.
     Classification is never accepted from action arguments. For a modifying
     device/client management action, include `jason_remediation_review` with
     Jason's evidence references, expected improvement, verification and review

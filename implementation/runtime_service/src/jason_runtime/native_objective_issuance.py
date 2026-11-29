@@ -69,6 +69,36 @@ def prepare_review(app, *, component, candidate, reviewed, rollback):
             "scope_sha256": scope, "profile_sha256": digest, "profile": profile}
 
 
+def request_reviewed(app, *, component, candidate):
+    """Select the current exact Root-reviewed operation, without approving it.
+
+    Used by authenticated request origins; the canonical issuer independently
+    checks the service requester, installed contract, grants, policy, expiry
+    and reviewed scope. No legacy signer or caller-supplied decision.
+    """
+    handler = getattr(app,"universal_approval_handler",None)
+    issuer = getattr(handler,"issuer",None)
+    boundary = getattr(issuer,"native_boundary",None)
+    if (boundary is None or component not in CONTRACTS
+            or CONTRACTS[component] not in boundary.contracts
+            or not isinstance(candidate,str) or not re.fullmatch(r"[0-9a-f]{40}",candidate)):
+        raise PermissionError("exact registered reviewed native candidate required")
+    observed = boundary.client.call("review",component_id=component)
+    try:
+        profile = observed["profile"]
+        scope = profile["steps"][0]["arguments"]["scope_sha256"]
+    except (KeyError,IndexError,TypeError) as exc:
+        raise PermissionError("exact native review missing") from exc
+    actual,digest,steps = review(boundary,component,scope)
+    if (actual != profile or observed["profile_sha256"] != digest
+            or observed["expected_steps"] != steps
+            or any(s["arguments"]["candidate_sha"] != candidate for s in steps)):
+        raise PermissionError("requested candidate does not match current Root review")
+    # Repeated requests for the exact same scope return the retained status.
+    # An expired/unknown effect is not a reason to mint another approval ID.
+    return issue(app,component=component,scope=scope,request_id=scope[:32])
+
+
 def issue(app, *, component, scope, request_id):
     from autonomous_remediation.autonomous_principal import AutonomousPrincipal
     from kernel.execution_policy import DataHandlingPolicy, ExecutionBudget

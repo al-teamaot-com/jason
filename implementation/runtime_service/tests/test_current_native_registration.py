@@ -129,3 +129,35 @@ def test_prepare_review_rechecks_root_scope_without_issuing_card():
         prepare_review(app,**{**args,"rollback":"f"*40})
     with pytest.raises(PermissionError):
         prepare_review(app,**{**args,"component":"coordinated-release"})
+
+
+def test_request_reviewed_binds_exact_candidate_and_reuses_existing_issuer(monkeypatch):
+    from jason_runtime import native_objective_issuance as issuance
+    comp="coordinated-release"
+    name,version=CONTRACTS[comp]
+    profile=dict(component_id=comp,policy_digest="b"*64,title="Review",impact="Bounded",
+        exclusions="No other effects",maximum_lifetime_seconds=900,steps=[dict(
+            capability_name=name,capability_version=version,arguments=dict(
+                component_id=comp,candidate_sha="a"*40,rollback_sha="b"*40,
+                scope_sha256="c"*64,manifest_sha256="d"*64))])
+    digest=hashlib.sha256(json.dumps(profile,sort_keys=True,separators=(",",":")).encode()).hexdigest()
+    result=dict(profile=profile,profile_sha256=digest,expected_steps=[{
+        **profile["steps"][0],"arguments":{**profile["steps"][0]["arguments"],"native_profile_sha256":digest}}])
+    boundary=NativeApprovalBoundary(SimpleNamespace(call=lambda *a,**kw:deepcopy(result)),
+        lambda:datetime.now(timezone.utc),(CONTRACTS[comp],),SERVICE,"b"*64)
+    app=SimpleNamespace(universal_approval_handler=SimpleNamespace(issuer=SimpleNamespace(native_boundary=boundary)))
+    calls=[]
+    def issue(actual,**kw):
+        assert actual is app
+        calls.append(kw)
+        return {"status":"awaiting_approval"}
+    monkeypatch.setattr(issuance,"issue",issue)
+    assert issuance.request_reviewed(app,component=comp,candidate="a"*40)["status"]=="awaiting_approval"
+    assert calls==[dict(component=comp,scope="c"*64,request_id="c"*32)]
+    for candidate in ("e"*40,"main"):
+        with pytest.raises(PermissionError):
+            issuance.request_reviewed(app,component=comp,candidate=candidate)
+    result["expected_steps"][0]["arguments"]["scope_sha256"]="e"*64
+    with pytest.raises(PermissionError):
+        issuance.request_reviewed(app,component=comp,candidate="a"*40)
+    assert len(calls)==1

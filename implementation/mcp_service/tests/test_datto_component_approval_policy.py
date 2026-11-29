@@ -570,3 +570,17 @@ def test_shared_approval_preserves_existing_standing_safe_policy(monkeypatch):
     assert len(calls) == len(approvals) == 1
     assert approvals[0].decided_by == "policy:datto-standing-safe"
     assert requests == []
+
+
+def test_enforced_mode_with_missing_handler_never_falls_back_to_chat_approval(monkeypatch):
+    set_scope(monkeypatch)
+    approvals,calls=install_runtime(monkeypatch)
+    monkeypatch.setenv("JASON_UNIVERSAL_APPROVAL_MODE","enforced")
+    result=server._governed_execute(
+        capability_name="automation.component.execute",
+        arguments={"device_uid":"other-managed-device","component_uid":"component-reboot",
+                   "jason_remediation_review":remediation_review("other-managed-device",reboot=True)},
+        explicit_approval=True)
+    assert result["status"]=="blocked"
+    assert result["error_code"]=="SHARED_TEAMS_APPROVAL_NOT_AVAILABLE"
+    assert not result["executed"] and not approvals and not calls

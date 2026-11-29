@@ -19,6 +19,15 @@ PRINCIPAL = 'person-entra-bee80bdcffb04c50b453c09d4d411f5f'
 KEY = Ed25519PrivateKey.generate()
 
 
+@pytest.fixture(autouse=True)
+def isolate_release_mode(monkeypatch):
+    # These disposable fixtures describe legacy frozen release records by
+    # default. Never consult the live host's retired policy or eligible offer.
+    from jason_mcp import release_approval_request as issuer
+    monkeypatch.setattr(issuer, "read_retired_release_policy", lambda: None)
+    monkeypatch.setattr(issuer, "_coordinated_eligibility", lambda _: None)
+
+
 def _record(root: Path, *, state: str = 'production_eligible', sha: str = SHA):
     path = root / 'records' / f'{RID}.json'
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -280,3 +289,27 @@ def test_existing_owner_tool_routes_only_exact_normal_coordinated_offer(tmp_path
     _record(tmp_path)
     with pytest.raises(PermissionError,match='AMBIGUOUS_RELEASE_ROUTE'):
         queue_release_approval_request(**args)
+
+
+def test_shared_release_requests_existing_teams_review_instead_of_signing(monkeypatch):
+    from types import SimpleNamespace
+    from jason_mcp import server
+    from jason_runtime import native_objective_issuance
+    app=SimpleNamespace()
+    calls=[]
+    monkeypatch.setenv("JASON_UNIVERSAL_APPROVAL_MODE","enforced")
+    monkeypatch.setattr(server,"_release_approval_owner",lambda:(PRINCIPAL,"aot"))
+    monkeypatch.setattr(server,"_runtime",lambda:app)
+    monkeypatch.setattr(server,"queue_release_approval_request",
+                        lambda **kw:pytest.fail("legacy signer called"))
+    def request(actual,**kwargs):
+        assert actual is app
+        calls.append(kwargs)
+        return {"status":"awaiting_approval","approval_id":"planapproval-controlled"}
+    monkeypatch.setattr(native_objective_issuance,"request_reviewed",request)
+    result=server.approve_release_candidate(RID,SHA,"Approve this release")
+    assert calls==[{"component":"coordinated-release","candidate":SHA}]
+    assert result["status"]=="awaiting_approval" and result["request_only"]
+    assert result["channel"]=="microsoft_teams" and "approved_by" not in result
+    result=server.approve_release_candidate(RID,PREV)
+    assert result["status"]=="rejected" and len(calls)==1
