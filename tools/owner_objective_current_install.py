@@ -40,6 +40,7 @@ BOOTSTRAP_FILES = (
     "tools/scoped_backport_four_unit_drift_reconcile.py",
     "tools/release_breaker_recovery_manager.py",
     "tools/owner_objective_manual_revalidation.py",
+    "tools/owner_objective_enrollment_rebind.py",
 )
 KEYS = Path("/var/lib/jason/openclaw/trusted-keys/registry.json")
 TOKEN = Path("/var/lib/jason/openclaw/teams-proactive-token")
@@ -1272,6 +1273,12 @@ head=co._git(repo,'ls-remote','origin','refs/heads/main').decode().split()[0]
 assert co._ancestor(repo,review,head) and co._ancestor(repo,m['protected_main_sha'],review)
 assert r['manifest_sha256']==digest(m) and r['scope_sha256']==m['scope_sha256']
 assert r['candidate_sha']==m['candidate_sha'] and r['production_authority'] is False
+for key,revision in (('candidate_image',m['candidate_sha']),('rollback_image',t['rollback_revision'])):
+    image=json.loads(l.run('/usr/bin/docker','image','inspect',t[key],timeout=30).stdout)
+    assert len(image)==1 and image[0]['Id']==t[key]
+    labels=image[0]['Config'].get('Labels',{})
+    assert labels.get('org.opencontainers.image.revision')==revision
+    assert labels.get('com.teamaot.jason.source_revision',revision)==revision
 print(json.dumps(dict(release_id=release,candidate_sha=m['candidate_sha'],rollback_sha=m['rollback_sha'],
     scope_sha256=m['scope_sha256'],manifest_sha256=digest(m),candidate_image=t['candidate_image'],
     original_image=t['rollback_image'],original_container_id=t['rollback_container_id'],
@@ -1639,16 +1646,25 @@ def main():
     mode.add_argument("--inspect-maintenance-enrollment",action="store_true")
     mode.add_argument("--apply-maintenance-enrollment",action="store_true")
     mode.add_argument("--resume-maintenance-enrollment",action="store_true")
+    mode.add_argument("--inspect-maintenance-runtime-rebind",action="store_true")
+    mode.add_argument("--apply-maintenance-runtime-rebind",action="store_true")
+    mode.add_argument("--recover-maintenance-runtime-rebind",action="store_true")
+    ap.add_argument("--enrollment-scope")
     ap.add_argument("--runtime-release-id")
     mode.add_argument("--inspect-breaker",action="store_true")
     mode.add_argument("--revalidate-breaker",action="store_true")
     ap.add_argument("--scope")
     args=ap.parse_args()
+    rebinding=args.inspect_maintenance_runtime_rebind or args.apply_maintenance_runtime_rebind or args.recover_maintenance_runtime_rebind
     enrolling=args.inspect_maintenance_enrollment or args.apply_maintenance_enrollment
-    recovering=args.recover or args.recover_successor or args.recover_refresh or args.resume_maintenance_enrollment
+    recovering=args.recover or args.recover_successor or args.recover_refresh or args.resume_maintenance_enrollment or args.recover_maintenance_runtime_rebind
     need(not recovering or args.scope is not None,"RECOVERY_SCOPE")
     p=verify_bundle(args.candidate,args.reviewed,recovery_scope=args.scope if recovering else None,
-                    refresh_review=args.inspect_refresh or args.apply_refresh or enrolling)
+                    refresh_review=args.inspect_refresh or args.apply_refresh or enrolling or rebinding)
+    if rebinding:
+        from tools.owner_objective_enrollment_rebind import run_cli
+        run_cli(args,p)
+        return
     if enrolling or args.resume_maintenance_enrollment:
         host=EnrollmentHost(p,args.candidate,args.reviewed,args.runtime_release_id)
         if args.resume_maintenance_enrollment:
