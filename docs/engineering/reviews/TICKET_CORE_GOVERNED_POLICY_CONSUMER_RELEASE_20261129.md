@@ -1,6 +1,6 @@
 # Governed Ticket Core policy-consumer release
 
-Status: source preparation under review hold. The existing host lock/breaker does not drain in-flight provider work; the production handler must not be admitted until the typed existing-journal barrier/drain adapter described in `TICKET_CORE_REGISTRY_AND_PUBLICATION_DESIGN_20261129.md` is implemented and verified. No live image, container, policy, database, grant, registration, independent trust or production-freeze change is authorized by this document. This unit does not establish acceptance of any provider playbook.
+Status: source preparation under independent review. The shared retained journal drain, actual producer proof and bounded old-worker local-completion fence are implemented in `TICKET_CORE_RETAINED_DRAIN_20261129.md`. No live image, container, admission barrier, policy, database, grant, registration, independent trust or production-freeze change is authorized by this document. This unit does not establish acceptance of any provider playbook.
 
 ## Problem and exact scope
 
@@ -23,7 +23,7 @@ The existing production version 1 contract and its target exclusions are unchang
 
 The existing native prepare transport accepts only the exact component and selectors plus reviewed candidate/rollback source identities. It accepts no image identifier, path, environment, mount, policy, grant, command or credential supplied by the caller. Root obtains the candidate image from the existing retained coordinated image offer and independently verifies its immutable source. The existing issuer creates the Owner plan from Root's retained exact review.
 
-`owner_objective_ticket_core_release.py` binds the original and candidate image IDs, configuration hashes, exact source identities, fixed read-only policy mount, two path environment values, canonical database inodes, existing worker-owner lock inode, protected peer identities, existing policy content hash and the active global-freeze hash. The human review discloses the exact image replacement, fixed mount and exact-action exception while the global freeze remains active.
+`owner_objective_ticket_core_release.py` binds the original and candidate image IDs, configuration hashes, exact source identities, fixed read-only policy mount, two path environment values, canonical database inodes, existing worker-owner lock inode, protected peer identities, existing policy content hash and the active global-freeze hash. The human review discloses the exact image replacement, fixed mount, temporary global admission pause/drain/restore (including the fresh local-completion fence) and exact-action exception while the global freeze remains active.
 
 The host uses the existing shared release locks and breaker, original authenticated Owner decision, consumed Root claim, immutable intent, deploy helper and retained rollback container. It verifies current material again under the shared lock before writing intent or replacing the container. The deployment does not grant authority, change provider credentials, edit policy content, copy databases or seed work history.
 

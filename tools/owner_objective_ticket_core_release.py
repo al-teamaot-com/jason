@@ -22,6 +22,7 @@ import time
 from tools import owner_objective_current_install_plan as p
 from tools import owner_objective_current_install as install
 from tools import owner_objective_authority_enrollment as a
+from tools import owner_objective_journal_admission as journal
 
 ACTION = "RELEASE-EXACT-TICKET-CORE-POLICY-CONSUMER"
 SCHEMA = "ticket-core-policy-consumer-release-v1"
@@ -48,7 +49,7 @@ def need(value, code):
 
 def admission(pins):
     from tools.owner_objective_anchor_successor import admitted_action
-    need({IMPLEMENTATION, "tools/pmv4_host_release_guard.py"}.issubset(pins.get("files_sha256", {})),
+    need(({IMPLEMENTATION, "tools/pmv4_host_release_guard.py"} | set(journal.SOURCE_FILES)).issubset(pins.get("files_sha256", {})),
          "PINNED_PRODUCTION_HANDLER_REQUIRED")
     return admitted_action(pins, ACTION, SCHEMA, contract=CONTRACT, component_id=COMPONENT)
 
@@ -60,6 +61,17 @@ def environment(row):
         need(sep and key not in result, "EXACT_ENVIRONMENT")
         result[key] = value
     return result
+
+
+def source_revision(row):
+    labels = row["Config"].get("Labels") or {}
+    values = [environment(row).get("JASON_SOURCE_REVISION"),
+              labels.get("org.opencontainers.image.revision"),
+              labels.get("com.teamaot.jason.source_revision")]
+    present = [value for value in values if value not in (None, "")]
+    need(present and all(_hex(value, 40) for value in present) and len(set(present)) == 1,
+         "EXACT_ORIGINAL_SOURCE_IDENTITY")
+    return present[0]
 
 
 def mounts(row):
@@ -104,9 +116,14 @@ def exact_baseline(row):
              ["CMD-SHELL", "python -m jason_runtime.ticket_worker_health"]), "EXACT_PROCESS_ISOLATION")
     expected = sorted((x["Type"], x["Source"], x["Destination"], x["RW"])
                       for x in expected_docker_mounts())
+    # Preserve the separately adopted audit journal closure. These are the
+    # existing finite audit projection, not extra caller-selected mounts.
+    adopted = [(item["Type"], item["Source"], item["Target"], not item["ReadOnly"])
+               for item in journal.consumers.readonly_binds(CONTAINER)]
+    expected = sorted(set(expected + adopted))
     actual = mounts(row)
     # A previously governed release may already have the same fixed RO mount.
-    need(actual in (expected, sorted(expected + [READBACK_MOUNT])), "EXACT_MOUNT_BASELINE")
+    need(actual in (expected, sorted(set(expected + [READBACK_MOUNT]))), "EXACT_MOUNT_BASELINE")
     env = environment(row)
     need(env.get("JASON_TICKET_WORKER_HOSTING") == "external"
          and env.get("JASON_AUTONOMY_WORKER_ENABLED") == "true"
@@ -143,7 +160,9 @@ class TicketCoreReleasePlan:
             native_config_sha256=sha256(self.native_config).hexdigest(),
             target=CONTAINER, observed=self.evidence,
             permitted_effects=["replace-exact-ticket-core-image", "add-fixed-read-only-policy-directory",
-                               "set-reviewed-selection-and-registry-paths", "publish-actual-child-readback"],
+                               "set-reviewed-selection-and-registry-paths", "publish-actual-child-readback",
+                                "temporary-global-admission-pause-drain-and-exact-restore"],
+            journal_admission_effect=journal.scope_effect(self.evidence["journal_admission"]),
             canonical_work_database=str(WORK_DB), canonical_promotion_database=str(PROMOTION_DB),
             global_freeze="preserved-active-exact-owner-scope-exception",
             rollback="restore-retained-exact-original-container-without-replaying-release",
@@ -166,7 +185,7 @@ def build_plan(*, source_sha, reviewed_sha, rollback_sha, owner_policy, native_c
     fields = {"original_id", "original_image", "candidate_image", "original_config_sha256",
               "candidate_config_sha256", "environment_delta", "canonical_files", "protected_peers",
               "freeze_sha256", "policy_state", "staged_image_offer_sha256", "registry_path",
-              "admin_store_parity", "owner_lock_inode"}
+              "admin_store_parity", "owner_lock_inode", "journal_admission"}
     need(isinstance(evidence, dict) and set(evidence) == fields, "EXACT_EVIDENCE")
     need(_hex(evidence["original_id"])
          and all(_hex(evidence[key]) for key in ("original_config_sha256", "candidate_config_sha256",
@@ -193,16 +212,19 @@ def build_plan(*, source_sha, reviewed_sha, rollback_sha, owner_policy, native_c
                  for row in evidence["canonical_files"].values()), "PRESERVED_CANONICAL_FILES")
     need(type(evidence["owner_lock_inode"]) is int and evidence["owner_lock_inode"] > 0
          and set(evidence["protected_peers"]) == set(PEERS), "PROTECTED_PEERS_AND_OWNER")
-    for row in evidence["protected_peers"].values():
-        need(set(row) == {"container_id", "image_id", "config_sha256"}
+    for name, row in evidence["protected_peers"].items():
+        need(set(row) == {"container_id", "image_id", "config_sha256", "running"}
              and _hex(row["container_id"]) and _hex(row["config_sha256"])
-             and re.fullmatch(r"sha256:[0-9a-f]{64}", row["image_id"]), "PROTECTED_PEER")
+             and re.fullmatch(r"sha256:[0-9a-f]{64}", row["image_id"])
+              and type(row["running"]) is bool
+              and (row["running"] or name == "jason-pmv4-shadow-gateway"), "PROTECTED_PEER")
     state = evidence["policy_state"]
     need(isinstance(state, dict) and set(state) == {
              "file_sha256", "selection_bindings_sha256", "selection_count"}
          and _hex(state["file_sha256"]) and _hex(state["selection_bindings_sha256"])
          and type(state["selection_count"]) is int and 0 <= state["selection_count"] <= 100,
          "EXISTING_REVIEWED_POLICY_REQUIRED")
+    journal.validate_before(evidence["journal_admission"])
     return TicketCoreReleasePlan(source_sha, reviewed_sha, rollback_sha, owner_policy,
                                  native_config, json.loads(p.canonical(evidence)))
 
@@ -219,11 +241,13 @@ def profile(plan):
     from tools.pmv4_teams_objective_admission import ReviewedNativeProfile
     validate_plan(plan)
     e = plan.evidence
-    impact = ("Replace only " + CONTAINER + " from " + e["original_image"] + " to " + e["candidate_image"]
-        + ". Add the fixed read-only " + str(PUBLIC) + " mount; use the reviewed shared JSON registry "
-        + e["registry_path"] + ". Preserve canonical ticket work/promotion databases, provider authority and credentials. "
-        "This exact production scope is an Owner exception while the global freeze stays active. "
-        "Verify the actual lock-owning child policy and holds; retain and restore the original container on failure.")
+    impact = ("Replace " + CONTAINER + " from " + e["original_image"] + " to " + e["candidate_image"]
+        + ". Add fixed RO mount " + str(PUBLIC) + "; registry " + e["registry_path"]
+        + ". Preserve work/promotion stores and provider authority/credentials. "
+        "Exact Owner exception; global freeze stays active. Pause ALL new governed requests; "
+        "drain work/outcomes and a fresh denied scan (300s each). Restore exact prior admission "
+        "before the fresh lock-owning child scan/policy/hold verification. Rollback pauses/drains again, "
+        "restores the retained original and prior admission. No provider replay.")
     return ReviewedNativeProfile(COMPONENT, a.document(plan.native_config)["policy_digest"],
         "Release the exact Ticket Core policy consumer", impact,
         "No Runtime/MCP/gateway replacement, new grants, policy publication, data migration, provider credential change, "
@@ -339,6 +363,7 @@ class TicketCoreReleaseHost:
         self.plan = None
         self._own_reference = None
         self._held = False
+        self._journal_adapter = None
         from tools.pmv4_host_release_guard import IndependentHostGuard
         self.guard = IndependentHostGuard()
 
@@ -360,6 +385,9 @@ class TicketCoreReleaseHost:
             try:
                 yield
             finally:
+                if self._journal_adapter is not None:
+                    self._journal_adapter.close()
+                    self._journal_adapter = None
                 self._held = False
 
     def _docker(self, *args, **kwargs):
@@ -395,9 +423,11 @@ class TicketCoreReleaseHost:
         values = {}
         for name in PEERS:
             row = self._container(name)
-            need(row["State"]["Running"] is True, "PROTECTED_PEER_RUNNING")
+            running = row["State"]["Running"]
+            need(type(running) is bool and (running or name == "jason-pmv4-shadow-gateway"),
+                 "PROTECTED_PEER_RUNNING")
             values[name] = dict(container_id=row["Id"], image_id=row["Image"],
-                                config_sha256=config_fingerprint(row))
+                                config_sha256=config_fingerprint(row), running=running)
         return values
 
     def _files(self, registry):
@@ -457,7 +487,13 @@ class TicketCoreReleaseHost:
         old_env = exact_baseline(original)
         need(original["State"]["Running"] and original["State"].get("Health", {}).get("Status") == "healthy",
              "HEALTHY_CURRENT_WORKER")
-        rollback = original["Config"]["Labels"].get("org.opencontainers.image.revision")
+        rollback = source_revision(original)
+        loop = journal.inspect_ticket_core_loop(original["Id"])
+        # Legacy containers have no revision labels. Verify the installed files
+        # against the exact preserved source, instead of trusting an env string.
+        for file, digest in loop["files_sha256"].items():
+            raw = install.git("show", rollback + ":implementation/runtime_service/src/jason_runtime/" + file)
+            need(sha256(raw).hexdigest() == digest, "ACTUAL_ORIGINAL_SOURCE_PARITY")
         image, offer_hash = self._candidate()
         admin = self._admin_parity()
         registry = admin["runtime"]["registry_path"]
@@ -471,7 +507,7 @@ class TicketCoreReleaseHost:
             environment_delta=delta, canonical_files=self._files(registry), protected_peers=self._peers(),
             freeze_sha256=self._freeze(), policy_state=policy_state(install.read(POLICY, 0, 0o444, maximum=131072)),
             staged_image_offer_sha256=offer_hash, registry_path=registry, admin_store_parity=admin,
-            owner_lock_inode=owner["lock_inode"])
+            owner_lock_inode=owner["lock_inode"], journal_admission=journal.inspect_before())
         plan = build_plan(source_sha=self.candidate, reviewed_sha=self.reviewed, rollback_sha=rollback,
             owner_policy=install.read(p.OWNER_POLICY, 0, 0o444),
             native_config=install.read(p.CONFIG, 0, 0o600), evidence=evidence)
@@ -522,6 +558,122 @@ class TicketCoreReleaseHost:
         need(policy_state(install.read(POLICY, 0, 0o444, maximum=131072)) == plan.evidence["policy_state"],
              "REVIEWED_POLICY_CHANGED")
 
+    def _journal(self, plan, reference):
+        if self._journal_adapter is None:
+            self._journal_adapter = journal.RetainedJournalAdmission(
+                scope_sha256=plan.digest, reference=reference, before=plan.evidence["journal_admission"],
+                require_original_claim=lambda: self._retained(plan, reference))
+        need(self._journal_adapter.scope == plan.digest and self._journal_adapter.reference == reference,
+             "EXACT_JOURNAL_TRANSACTION")
+        return self._journal_adapter
+
+    def _start_intent(self, plan, reference, kind):
+        path = self._path(plan, kind)
+        if not os.path.lexists(path):
+            return None
+        row = a.document(install.read(path, 0, 0o400, maximum=262144), 262144)
+        need(set(row) == {"scope_sha256", "teams_claim", "kind", "recorded_at", "original_fence"}
+             and row["scope_sha256"] == plan.digest and row["teams_claim"] == reference
+             and row["kind"] == kind, "EXACT_RETAINED_START_INTENT")
+        journal._stamp(row["recorded_at"])
+        need(row["original_fence"].get("scope_sha256") == plan.digest,
+             "START_INTENT_ORIGINAL_FENCE")
+        return row
+
+    def _retain_start_intent(self, plan, reference, kind, fence):
+        existing = self._start_intent(plan, reference, kind)
+        if existing is not None:
+            return existing
+        row = dict(scope_sha256=plan.digest, teams_claim=reference, kind=kind,
+                   recorded_at=self._journal(plan, reference).host.utcnow().isoformat(),
+                   original_fence=fence)
+        self._record(plan, kind, row)
+        return row
+
+    def _blocked_start(self, plan, reference, row, kind):
+        intent = self._start_intent(plan, reference, kind)
+        if intent is None:
+            return None
+        since = journal._stamp(intent["recorded_at"])
+        started = row["State"]["StartedAt"]
+        if kind == "clone-start":
+            need(row["Id"] != plan.evidence["original_id"]
+                 and row["Image"] == plan.evidence["candidate_image"]
+                 and config_fingerprint(row) == plan.evidence["candidate_config_sha256"]
+                 and row["Config"]["Labels"].get("com.teamaot.jason.release-scope") == plan.digest
+                 and journal._stamp(row["Created"]) >= since, "EXACT_CREATED_BLOCKED_CANDIDATE")
+            if not str(started).startswith("0001-"):
+                need(journal._stamp(started) >= journal._stamp(row["Created"]), "EXACT_CANDIDATE_START")
+        else:
+            need(row["Id"] == plan.evidence["original_id"]
+                 and row["Image"] == plan.evidence["original_image"]
+                 and config_fingerprint(row) == plan.evidence["original_config_sha256"], "EXACT_BLOCKED_ORIGINAL_RESTART")
+            if journal._stamp(started) < since:
+                return None
+        try:
+            self._journal(plan, reference).continuously_blocked_since(intent["original_fence"])
+        except PermissionError:
+            # No exemption after any admission resume. A fresh normal fence is
+            # still available for a running child; a stopped unknown start holds.
+            return None
+        return intent["original_fence"]
+
+    def _drain_ticket_core(self, plan, reference):
+        self._retained(plan, reference)
+        row = self._container()
+        original = row["Id"] == plan.evidence["original_id"]
+        if original:
+            need(row["Image"] == plan.evidence["original_image"]
+                 and config_fingerprint(row) == plan.evidence["original_config_sha256"], "ORIGINAL_DRAIN_IDENTITY")
+        else:
+            need(row["Image"] == plan.evidence["candidate_image"]
+                 and config_fingerprint(row) == plan.evidence["candidate_config_sha256"]
+                 and row["Config"]["Labels"].get("com.teamaot.jason.release-scope") == plan.digest,
+                 "CANDIDATE_DRAIN_IDENTITY")
+        barrier = self._journal(plan, reference)
+        barrier.arm_and_drain()
+        blocked = self._blocked_start(plan, reference, row, "restore-start" if original else "clone-start")
+        if row["State"]["Running"]:
+            proof = barrier.fence_ticket_core(container_id=row["Id"],
+                owner_lock_inode=plan.evidence["owner_lock_inode"], original_fence=blocked)
+        elif blocked is not None:
+            proof = blocked
+        else:
+            proof = barrier.fenced_container_start(container_id=row["Id"],
+                                                   container_started_at=row["State"]["StartedAt"])
+        need(self._container()["Id"] == row["Id"], "WORKER_CHANGED_AFTER_LOCAL_FENCE")
+        return proof
+
+    def _prepare_clone_start(self, plan, reference):
+        fence = self._drain_ticket_core(plan, reference)
+        need(fence["ticket_owner"]["container_id"] == plan.evidence["original_id"], "ORIGINAL_CLONE_FENCE")
+        self._retain_start_intent(plan, reference, "clone-start", fence)
+
+    def _original_start_proof(self, plan, reference, row):
+        if self._blocked_start(plan, reference, row, "restore-start") is not None:
+            return
+        self._journal(plan, reference).fenced_container_start(
+            container_id=row["Id"], container_started_at=row["State"]["StartedAt"])
+
+    def _candidate_admission(self, plan, reference):
+        self._retained(plan, reference)
+        row = self._container()
+        need(row["Image"] == plan.evidence["candidate_image"]
+             and row["Id"] != plan.evidence["original_id"]
+             and config_fingerprint(row) == plan.evidence["candidate_config_sha256"]
+             and row["Config"]["Labels"].get("com.teamaot.jason.release-scope") == plan.digest,
+             "EXACT_CANDIDATE_BEFORE_ADMISSION")
+        self._journal(plan, reference).resume()
+
+    def _original_admission(self, plan, reference):
+        self._retained(plan, reference)
+        row = self._container()
+        need(row["Id"] == plan.evidence["original_id"]
+             and row["Image"] == plan.evidence["original_image"]
+             and config_fingerprint(row) == plan.evidence["original_config_sha256"]
+             and row["State"]["Running"], "EXACT_ORIGINAL_BEFORE_ADMISSION")
+        self._journal(plan, reference).resume()
+
     def deploy(self, plan, reference):
         self._retained(plan, reference)
         need(self.guard.host_mutation_quiescent(), "PROTECTED_RELEASE_BREAKER")
@@ -545,7 +697,13 @@ class TicketCoreReleaseHost:
         from contextlib import redirect_stdout
         output = io.StringIO()
         with redirect_stdout(output):
-            status = clone.main(args)
+            barrier = self._journal(plan, reference)
+            status = clone.main(args, lifecycle=clone.DeploymentLifecycle(
+                before_original_stop=lambda: self._prepare_clone_start(plan, reference),
+                after_candidate_start=lambda: self._candidate_admission(plan, reference),
+                before_rollback_stop=lambda: self._drain_ticket_core(plan, reference),
+                after_original_restore=lambda: self._original_admission(plan, reference),
+                caller_owns_rollback=True))
         need(status == 0 and "DEPLOYMENT=PASS" in output.getvalue(), "EXISTING_DEPLOYER_DID_NOT_VERIFY")
 
     def _loaded(self):
@@ -553,7 +711,7 @@ class TicketCoreReleaseHost:
         before = owner_lock.inspect()
         raw = self._docker("exec", "--user", "1000:1000", CONTAINER, "python", "-B",
                            "-m", "jason_runtime.ticket_worker_health", "--policy-readback", timeout=15)
-        need(len(raw) <= 65536, "CHILD_READBACK_BOUND")
+        need(len(raw) <= 262144, "CHILD_READBACK_BOUND")
         proof = json.loads(raw)
         need(owner_lock.inspect() == before, "CHILD_OWNER_CHANGED_DURING_READ")
         pid = before["lock_owner_pid"]
@@ -582,6 +740,11 @@ class TicketCoreReleaseHost:
              and original["Image"] == plan.evidence["original_image"]
              and config_fingerprint(original) == plan.evidence["original_config_sha256"]
              and original["State"]["Running"] is False, "EXACT_RETAINED_ORIGINAL")
+        # Recovery can arrive after candidate start but before admission resume.
+        # Exact identity is proved first; restoring admission allows its fresh scan.
+        self._candidate_admission(plan, reference)
+        from tools import deploy_live_container as clone
+        clone._health(CONTAINER, "docker-health://configured", 60, 2.0, "docker")
         proof, owner = self._loaded()
         need(proof.get("status") == "ready" and proof.get("hosting") == "external"
              and proof.get("source_revision") == plan.source_sha
@@ -594,6 +757,7 @@ class TicketCoreReleaseHost:
              and proof.get("selection_count") == plan.evidence["policy_state"]["selection_count"]
              and owner["lock_inode"] == plan.evidence["owner_lock_inode"]
              and owner["container_id"] == row["Id"], "ACTUAL_CHILD_POLICY_CONSUMPTION")
+        self._journal(plan, reference).assert_restored()
         self._verified_child = dict(container_id=row["Id"], image_id=row["Image"],
                                     child_readback=proof, exclusive_owner=owner)
 
@@ -604,7 +768,9 @@ class TicketCoreReleaseHost:
         if current is not None and current["Id"] == plan.evidence["original_id"]:
             need(old is None, "ORIGINAL_NAME_CONFLICT")
             if not current["State"]["Running"]:
+                self._original_start_proof(plan, reference, current)
                 self._docker("start", CONTAINER, timeout=60)
+            self._original_admission(plan, reference)
             return
         need(old is not None and old["Id"] == plan.evidence["original_id"]
              and old["Image"] == plan.evidence["original_image"]
@@ -613,15 +779,26 @@ class TicketCoreReleaseHost:
             need(current["Image"] == plan.evidence["candidate_image"]
                  and current["Config"]["Labels"].get("com.teamaot.jason.release-scope") == plan.digest
                  and config_fingerprint(current) == plan.evidence["candidate_config_sha256"], "UNRELATED_CONTAINER_BLOCKS_ROLLBACK")
+            fence = self._drain_ticket_core(plan, reference)
+            self._retain_start_intent(plan, reference, "restore-start", fence)
+            need(self._container()["Id"] == current["Id"], "CANDIDATE_CHANGED_AFTER_ROLLBACK_DRAIN")
             self._docker("stop", "--time", "30", current["Id"], timeout=90)
             self._docker("rm", current["Id"], timeout=30)
+        if current is None and self._start_intent(plan, reference, "restore-start") is None:
+            intent = self._start_intent(plan, reference, "clone-start")
+            need(intent is not None, "MISSING_CANDIDATE_REQUIRES_ORIGINAL_START_INTENT")
+            self._journal(plan, reference).continuously_blocked_since(intent["original_fence"])
+            self._retain_start_intent(plan, reference, "restore-start", intent["original_fence"])
+        self._original_start_proof(plan, reference, old)
         self._docker("rename", self.rollback_name(plan), CONTAINER, timeout=30)
         self._docker("start", CONTAINER, timeout=60)
+        self._original_admission(plan, reference)
 
     def verify_original(self, plan, reference):
         from tools import pmv4_e_ticket_owner_readback as owner_lock
         from tools import deploy_live_container as clone
         self._retained(plan, reference)
+        self._original_admission(plan, reference)
         clone._health(CONTAINER, "docker-health://configured", 60, 2.0, "docker")
         row = self._container()
         owner = owner_lock.inspect()
@@ -629,15 +806,22 @@ class TicketCoreReleaseHost:
              and config_fingerprint(row) == plan.evidence["original_config_sha256"]
              and owner["container_id"] == row["Id"] and owner["lock_inode"] == plan.evidence["owner_lock_inode"],
              "EXACT_ORIGINAL_RECOVERY_READBACK")
+        self._journal(plan, reference).assert_restored()
 
     def terminal_result(self, plan, reference):
         path = self._path(plan, "result")
         if not os.path.lexists(path):
             return None
         result = a.document(install.read(path, 0, 0o400))
-        need(set(result) == {"status", "scope_sha256", "teams_claim", "readback"}
+        need(set(result) == {"status", "scope_sha256", "teams_claim", "readback", "journal_admission"}
              and result["scope_sha256"] == plan.digest and result["teams_claim"] == reference,
              "DURABLE_RESULT_BINDING")
+        restoration = result["journal_admission"]
+        need(isinstance(restoration, dict) and restoration.get("status") == "original_admission_restored"
+             and restoration.get("scope_sha256") == plan.digest
+             and restoration.get("pin") == plan.evidence["journal_admission"]["pin"]
+             and restoration.get("barriers") == plan.evidence["journal_admission"]["barriers"],
+             "DURABLE_ADMISSION_RESTORATION")
         status = result["status"]
         need(status in ("ticket_core_release_verified", "ticket_core_rollback_verified"), "TERMINAL_STATUS")
         if status == "ticket_core_release_verified":
@@ -660,7 +844,8 @@ class TicketCoreReleaseHost:
         proof = getattr(self, "_verified_child", None) if status == "ticket_core_release_verified" else None
         need(status != "ticket_core_release_verified" or proof is not None, "ACTUAL_CHILD_PROOF_REQUIRED")
         self._record(plan, "result", dict(status=status, scope_sha256=plan.digest,
-                                         teams_claim=reference, readback=proof))
+                                         teams_claim=reference, readback=proof,
+                                          journal_admission=self._journal(plan, reference).assert_restored()))
 
     def native_readback(self, plan, reference):
         need(self.terminal_result(plan, reference) == "ticket_core_release_verified", "DURABLE_NATIVE_RESULT")
