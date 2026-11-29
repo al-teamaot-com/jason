@@ -66,3 +66,26 @@ a playbook or grant a provider action.
 Source-level one-shot intent and replay safety: PASS only at a passing
 CI revision. Environment-bound operational acceptance: NOT VERIFIED.
 Production activation or legacy retirement: NOT AUTHORIZED.
+
+## Managed internal-note projection extension (2026-11-29)
+
+The same governed action port and durable one-shot mutation checkpoint
+now compose one internal-note intent produced by the existing GPT Insights
+or Jason Activity projector. The canonical interpreter selects the exact
+create/update step and the gateway checks the version/capability promotion
+both before planning and dispatch. The immutable intent binds the exact
+ticket, company, creator resource, complete source snapshot, prior and
+revised note-body hashes, and ticket lifecycle fields. Fresh governed
+ticket/note reads reject stale state, ambiguous or truncated note lists,
+foreign notes, changed visibility, and non-append-only Activity updates.
+Completion requires the connector receipt and independent exact note
+readback; a claimed uncertain outcome permits only fresh readback
+reconciliation, never a second write.
+
+This is an internal source composition for a trusted server-owned
+projector, not an external arbitrary-note API, dispatcher, new approval
+mechanism, or activation. Its tests simulate one note unit (create and
+update for each of the two families), stale and foreign evidence, missing
+promotion, malformed receipts, and restart/no-replay. Activity rollover
+batch execution, real service-identity provider acceptance, and runtime
+selection/coexistence with the legacy worker remain unverified.

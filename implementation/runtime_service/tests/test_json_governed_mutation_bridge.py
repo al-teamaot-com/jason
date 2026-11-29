@@ -354,3 +354,216 @@ def test_client_binding_lost_by_request_factory_never_reaches_provider(tmp_path)
         assert execute(p)["provider_call_attempted"] is False
     finally:
         close(p)
+
+
+# Same persisted claim, same Central Orchestrator action port, two existing
+# source note projection families. All provider responses below are synthetic.
+def note_case(tmp_path, family="activity", update=False, approved=True):
+    from hashlib import sha256
+    from jason_runtime.json_activity_projection import plan_activity_projection
+    from jason_runtime.json_gpt_insights_projection import plan_gpt_insights
+    from jason_runtime.gpt_insights import InsightEvidence
+    from jason_runtime.managed_ticket_notes import render_activity_chunks
+    from jason_runtime.json_governed_mutation_bridge import build_projected_managed_note_plan
+    from autonomous_remediation.playbook_document import validate_playbook_document as validate
+    from autonomous_remediation.playbook_autonomy_approval import (
+        PlaybookAutonomyApproval, SQLitePlaybookAutonomyApprovalStore,
+    )
+    from datetime import timedelta
+    ticket = {
+        "id": 321, "companyID": 777, "queueID": 100, "status": 1,
+        "assignedResourceID": None, "configurationItemID": None,
+        "title": "Network wifi disconnected", "description": "Internet unreliable",
+        "source": 1, "ticketNumber": "T-SYNTHETIC", "lastActivityDate": "old",
+    }
+    rows = [
+        {"phase":"claim","reason":"started","occurred_at":"2026-11-29T10:00:00Z"},
+        {"phase":"waiting_device_access:diagnose","reason":"offline",
+         "occurred_at":"2026-11-29T10:01:00Z"},
+    ]
+    title = "Jason Activity" if family == "activity" else "GPT Insights"
+    oldbody = render_activity_chunks(rows[:1])[0][1] if family == "activity" else "Prior note"
+    note = {"id": 40, "ticketID": 321, "creatorResourceID": 950,
+            "title": title, "description": oldbody, "noteType": 3, "publish": 2}
+    class ReadPort:
+        client_id = "777"
+        def __init__(self):
+            self.ticket = dict(ticket)
+            self.notes = [dict(note)] if update else []
+            self.calls = []
+            self.truncated = False
+        def execute(self, capability, arguments):
+            self.calls.append((capability,dict(arguments)))
+            assert arguments == {"ticket_id": 321}
+            if capability == "service.ticket.read":
+                items = [dict(self.ticket)]
+            elif capability == "service.ticket.notes.search":
+                items = [dict(x) for x in self.notes]
+            else:
+                raise AssertionError("unexpected read")
+            page = {"count":len(items),"requestCount":500}
+            if self.truncated and capability=="service.ticket.notes.search":
+                page["nextPageUrl"]="https://synthetic.invalid/next"
+            return {"status":"succeeded","evidence":{"data":{"items":items,"pageDetails":page}}}
+    reads = ReadPort()
+    response = reads.execute("service.ticket.notes.search", {"ticket_id":321})
+    if family == "activity":
+        identifier = "jason_activity_log"
+        projection, = plan_activity_projection(ticket_id=321, client_id="777",
+            exact_current_ticket=ticket, local_ticket_id=321, local_activity_rows=rows,
+            governed_note_search=response, jason_creator_resource_id=950)
+    else:
+        identifier = "gpt_insights_tech_assist"
+        evidence=InsightEvidence(category="network",ticket_number="T-SYNTHETIC",
+            ticket_title=ticket["title"],device_name=None,unresolved_reason="No exact CI")
+        projection=plan_gpt_insights(ticket=ticket,ticket_id=321,client_id="777",
+            source_queue="Help Desk I",source_status="New",source_label="Phone",
+            device_identity_verified=False,evidence=evidence,notes_response=response,
+            prior_fingerprint="old" if update else None,jason_creator_id=950)
+    path = ROOT/"docs/playbooks/json/migration/candidates"/(identifier+".v1.json")
+    document=validate(json.loads(path.read_text()))
+    promotion=SQLitePlaybookAutonomyApprovalStore(tmp_path/"note-promotions.sqlite3")
+    if approved:
+        promotion.put(PlaybookAutonomyApproval(approval_id="synthetic-never-production",
+            playbook_id=identifier,playbook_version=document.version,
+            policy_id=f"playbook-autonomy:{identifier}",
+            allowed_capabilities=(projection.capability,),approved_by="synthetic-test",
+            approved_at=NOW-timedelta(minutes=1),expires_at=NOW+timedelta(hours=1)))
+    class Factory:
+        def build(self,**kwargs):
+            return SimpleNamespace(**kwargs)
+    class Action:
+        def __init__(self):
+            self.calls=[]
+            self.commit=True
+            self.lose_response=False
+            self.bad_receipt=False
+            self.wrong_company_after=False
+        def execute(self,request):
+            self.calls.append(request)
+            assert request.client_id=="777" and request.capability_name==projection.capability
+            assert request.arguments==projection.arguments
+            payload=request.arguments["payload"]
+            created={**payload,"id":payload.get("id",41),"creatorResourceID":950}
+            if self.commit:
+                reads.notes=[created]
+                reads.ticket["lastActivityDate"]="new"
+                if self.wrong_company_after: reads.ticket["companyID"]=888
+            if self.lose_response: raise TimeoutError("synthetic lost response")
+            verification={"readbackVerified":True,"ticketNoteId":created["id"]}
+            if update:
+                verification.update(ticketId=321,ownerResourceId=950,
+                    priorSha256=sha256(oldbody.encode()).hexdigest(),
+                    revisedSha256=sha256(payload["description"].encode()).hexdigest())
+            else:
+                verification.update(creatorResourceId=950,impersonatorRecorded=False)
+            if self.bad_receipt: verification["ticketNoteId"]=999
+            return SimpleNamespace(status=SimpleNamespace(value="succeeded"),error_code=None,
+                reason_codes=(),output={"data":{"jasonVerification":verification}})
+    provider=Action()
+    actions=GovernedAutonomyActionPort(request_factory=Factory(),orchestrator=provider,
+                                       promotion_store=promotion,client_id="777")
+    checkpoint=SQLiteJsonMutationCheckpoint(tmp_path/"note-claims.sqlite3")
+    def build_plan():
+        return build_projected_managed_note_plan(document=document,projection=projection,
+            run_id="note-unit-1",client_id="777",target_id="321",source_snapshot=ticket,
+            creator_resource_id=950,actions=actions)
+    return SimpleNamespace(document=document,projection=projection,reads=reads,provider=provider,
+        actions=actions,checkpoint=checkpoint,promotion=promotion,build=build_plan)
+
+
+def note_execute(case, plan):
+    from jason_runtime.json_governed_mutation_bridge import dispatch_projected_managed_note_once
+    return dispatch_projected_managed_note_once(plan=plan,document=case.document,
+        checkpoint=case.checkpoint,actions=case.actions,read_port=case.reads)
+
+
+def note_reconcile(case,plan):
+    from jason_runtime.json_governed_mutation_bridge import reconcile_projected_managed_note
+    return reconcile_projected_managed_note(plan=plan,document=case.document,
+        checkpoint=case.checkpoint,read_port=case.reads)
+
+
+def note_close(case):
+    case.checkpoint.close()
+    case.promotion.close()
+
+
+@pytest.mark.parametrize("family",["activity","insights"])
+@pytest.mark.parametrize("update",[False,True])
+def test_shared_note_family_executes_exact_json_plan_once(tmp_path,family,update):
+    c=note_case(tmp_path,family,update)
+    try:
+        p=c.build()
+        assert p.step_id==("update_note" if update else "create_note")
+        assert p.capability==c.projection.capability
+        assert p.arguments==c.projection.arguments
+        assert note_execute(c,p)=={"state":"verified","provider_call_attempted":True}
+        assert c.checkpoint.read(p)["state"]=="verified"
+        assert len(c.provider.calls)==1
+        assert note_execute(c,p)=={"state":"verified","provider_call_attempted":False}
+        assert len(c.provider.calls)==1
+        assert len(c.reads.notes)==1 and c.reads.notes[0]["description"]==p.arguments["payload"]["description"]
+    finally:note_close(c)
+
+
+@pytest.mark.parametrize("family",["activity","insights"])
+def test_shared_note_missing_promotion_never_claims_or_calls_provider(tmp_path,family):
+    c=note_case(tmp_path,family,approved=False)
+    try:
+        with pytest.raises(Exception,match="lacks exact durable owner promotion"):c.build()
+        assert c.provider.calls==[]
+        assert c.checkpoint.db.execute("SELECT count(*) FROM json_mutation_checkpoints").fetchone()[0]==0
+    finally:note_close(c)
+
+
+@pytest.mark.parametrize("failure",["foreign_port","changed_ticket","foreign_note","external_note",
+                                   "prior_body","duplicate","truncated","missing_note"])
+def test_managed_note_preflight_denies_before_claim(tmp_path,failure):
+    c=note_case(tmp_path,update=True)
+    try:
+        p=c.build()
+        if failure=="foreign_port":c.reads.client_id="888"
+        elif failure=="changed_ticket":c.reads.ticket["status"]=5
+        elif failure=="foreign_note":c.reads.notes[0]["creatorResourceID"]=888
+        elif failure=="external_note":c.reads.notes[0]["publish"]=1
+        elif failure=="prior_body":c.reads.notes[0]["description"]="externally edited"
+        elif failure=="duplicate":c.reads.notes.append(dict(c.reads.notes[0],id=42))
+        elif failure=="truncated":c.reads.truncated=True
+        elif failure=="missing_note":c.reads.notes=[]
+        with pytest.raises(JsonGovernedMutationBoundaryError):note_execute(c,p)
+        assert c.provider.calls==[] and c.checkpoint.read(p) is None
+    finally:note_close(c)
+
+
+@pytest.mark.parametrize("failure",["lost_response","bad_receipt","no_commit","foreign_after"])
+def test_managed_note_recovery_never_replays_provider_write(tmp_path,failure):
+    c=note_case(tmp_path,update=True)
+    try:
+        p=c.build()
+        if failure=="lost_response":c.provider.lose_response=True
+        elif failure=="bad_receipt":c.provider.bad_receipt=True
+        elif failure=="no_commit":c.provider.commit=False
+        elif failure=="foreign_after":c.provider.wrong_company_after=True
+        assert note_execute(c,p)["state"]=="indeterminate"
+        c.checkpoint.close()
+        c.checkpoint=SQLiteJsonMutationCheckpoint(tmp_path/"note-claims.sqlite3")
+        assert note_execute(c,p)=={"state":"indeterminate","provider_call_attempted":False}
+        expected=failure in {"lost_response","bad_receipt"}
+        assert note_reconcile(c,p) is expected
+        assert c.checkpoint.read(p)["state"]==("verified" if expected else "indeterminate")
+        assert len(c.provider.calls)==1
+    finally:note_close(c)
+
+
+def test_managed_note_plan_binding_tamper_denied_before_reads(tmp_path):
+    from dataclasses import replace
+    c=note_case(tmp_path,update=True)
+    try:
+        p=c.build(); before=len(c.reads.calls)
+        changed=replace(p,evidence_binding={**p.evidence_binding,"creator_resource_id":999})
+        with pytest.raises(JsonGovernedMutationBoundaryError,match="NOTE_INTENT_FINGERPRINT_CHANGED"):
+            note_execute(c,changed)
+        assert c.checkpoint.read(p) is None and c.provider.calls==[]
+        assert len(c.reads.calls)==before
+    finally:note_close(c)
