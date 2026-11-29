@@ -506,8 +506,9 @@ def integrated_host(case, tmp_path, monkeypatch, request):
     containers = {}
     for name, identity in args["evidence"]["consumers"].items():
         containers[name] = dict(Name="/" + name, Id=identity["container_id"], Image=identity["image_id"],
-            Config={"Labels": {"org.opencontainers.image.revision": identity["revision_sha"]}, "Env": []},
-            State={"Running": True, "Health": {"Status": "healthy"}}, probe=consumer_probe([]))
+            Config={"Labels": {"org.opencontainers.image.revision": identity["revision_sha"]}, "Env": []}, HostConfig={},
+            State={"Running": True, "Health": None if name=="jason-mcp-pilot" else {"Status":"healthy"},
+                   "Pid":101,"StartedAt":"before"}, probe=consumer_probe([]))
     def run(*argv, **kwargs):
         if argv[:3] == ("/usr/bin/docker", "inspect", "--type"):
             assert argv[3] == "container" and argv[4] in j.CONSUMERS
@@ -519,11 +520,17 @@ def integrated_host(case, tmp_path, monkeypatch, request):
             if argv[1] == "stop":
                 assert argv[2:4] == ("--time", "30"); containers[name]["State"]["Running"] = False
             else:
-                containers[name]["State"]["Running"] = True
+                containers[name]["State"].update(Running=True,Pid=102,StartedAt="after")
                 containers[name]["probe"] = consumer_probe(containers[name]["Config"]["Env"])
                 native["peers"][name]["started_at"] = "after"
             event(argv[1] + ":" + name); return b""
         if argv[:2] == ("/usr/bin/docker", "exec"):
+            if argv[-1] == authority.MCP_HEALTH_PROGRAM:
+                from test_owner_objective_authority_enrollment import mcp_health
+                assert argv[2:4] == ("--user", "1000:1000")
+                assert argv[4] == containers["jason-mcp-pilot"]["Id"]
+                assert argv[5:9] == ("python3", "-I", "-B", "-c")
+                return p.canonical(mcp_health())
             if argv[2] == "--user":
                 assert argv[3] == "1000:1000" and argv[4] in j.CONSUMERS
                 assert argv[5:10] == ("python3", "-I", "-B", "-c", j._HEALTH_CODE)

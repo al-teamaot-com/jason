@@ -473,8 +473,9 @@ def integrated_host(case, tmp_path, monkeypatch):
             contracts=plan.evidence["action_contracts"] if policy else [],workflow_ready=bool(policy),process_id=101)
     for name,identity in plan.evidence["consumers"].items():
         containers[name]=dict(Name="/"+name,Id=identity["container_id"],Image=identity["image_id"],
-            Config={"Labels":{"org.opencontainers.image.revision":identity["revision_sha"]}},
-            State={"Running":True,"Health":{"Status":"healthy"}},loaded=loaded(),started="before")
+            Config={"Labels":{"org.opencontainers.image.revision":identity["revision_sha"]}}, HostConfig={},
+            State={"Running":True,"Health":None if name=="jason-mcp-pilot" else {"Status":"healthy"},
+                   "Pid":101,"StartedAt":"before"},loaded=loaded(),started="before")
     def run(*argv,**kwargs):
         if argv[:3]==("/usr/bin/docker","inspect","--type"):
             assert argv[3]=="container" and argv[4] in a.CONSUMERS
@@ -486,10 +487,15 @@ def integrated_host(case, tmp_path, monkeypatch):
                 assert argv[2:4]==("--time","30")
                 containers[name]["State"]["Running"]=False
             else:
-                containers[name]["State"]["Running"]=True
+                containers[name]["State"].update(Running=True,Pid=102,StartedAt="after")
                 containers[name]["loaded"]=loaded();containers[name]["started"]="after"
             event(argv[1]+":"+name);return b""
         if argv[:2]==("/usr/bin/docker","exec"):
+            if argv[-1]==a.MCP_HEALTH_PROGRAM:
+                assert argv[2:4]==("--user","1000:1000")
+                assert argv[4]==containers["jason-mcp-pilot"]["Id"]
+                assert argv[5:9]==("python3","-I","-B","-c")
+                return p.canonical(mcp_health())
             assert argv[2:4]==("--user","1000:1000") and argv[4] in a.CONSUMERS
             assert argv[5:9]==("python3","-I","-B","-c") and argv[9]==a._HEALTH_CODE
             name=argv[4];assert argv[10]==str(a._HEALTH_PORTS[name])
@@ -636,3 +642,67 @@ def test_pinned_owner_reader_loads_without_importing_foreign_regular_kernel_pack
     owner=module.owner_from((repo/p.OWNER_POLICY_SOURCE).read_bytes())
     assert owner.owner_principal==p.OWNER and owner.owner_oid==p.OWNER_OID
     with pytest.raises(PermissionError):module.owner_from(b"{}")
+
+
+def mcp_health():
+    """Same six-field readiness contract observed on the actual MCP process."""
+    return dict(status="ok", service="jason-mcp", mcp_path="/mcp",
+                mode="governed-read-plus-actions", write_capabilities=["service.ticket.note.create"],
+                write_tools_enabled=True)
+
+
+def mcp_row():
+    return dict(Name="/jason-mcp-pilot", Id="a"*64, Image="sha256:"+"b"*64,
+        Config={"Env":[],"Labels":{}}, HostConfig={}, Mounts=[],
+        State=dict(Running=True, Pid=321, StartedAt="2026-11-29T12:33:43Z", Health=None))
+
+
+def test_mcp_readiness_uses_fixed_actual_process_without_docker_health():
+    row = mcp_row()
+    calls = []
+    def docker(*args, **kwargs):
+        calls.append((args, kwargs))
+        return p.canonical(mcp_health())
+    actual = a.mcp_readiness(row, docker=docker, read_container=lambda: deepcopy(row))
+    assert actual == row
+    assert calls == [(("exec","--user","1000:1000",row["Id"],"python3","-I","-B","-c",a.MCP_HEALTH_PROGRAM),
+                     {"timeout":15})]
+    readonly = dict(mcp_health(), mode="read-only", write_capabilities=[], write_tools_enabled=False)
+    assert a.validate_mcp_readiness(p.canonical(readonly)) == readonly
+
+
+@pytest.mark.parametrize("damage", ["id","image","pid","start","config"])
+def test_mcp_readiness_rejects_any_process_or_config_change_across_the_probe(damage):
+    row = mcp_row(); after = deepcopy(row)
+    if damage == "id": after["Id"] = "c"*64
+    elif damage == "image": after["Image"] = "sha256:"+"c"*64
+    elif damage == "pid": after["State"]["Pid"] += 1
+    elif damage == "start": after["State"]["StartedAt"] = "2026-11-29T13:00:00Z"
+    else: after["Config"]["Env"] = ["EXACT_FIXTURE=value"]
+    with pytest.raises(PermissionError, match="MCP_PROCESS_CHANGED_DURING_READINESS"):
+        a.mcp_readiness(row, docker=lambda *args,**kwargs:p.canonical(mcp_health()), read_container=lambda:after)
+
+
+@pytest.mark.parametrize("damage", ["status","service","path","mode","flags","duplicates","types","empty","json"])
+def test_mcp_readiness_requires_the_complete_existing_service_contract(damage):
+    value = mcp_health()
+    if damage == "status": value["status"] = "failed"
+    elif damage == "service": value["service"] = "other"
+    elif damage == "path": value["mcp_path"] = "/alternate"
+    elif damage == "mode": value["mode"] = "read-only"
+    elif damage == "flags": value["write_tools_enabled"] = False
+    elif damage == "duplicates": value["write_capabilities"] *= 2
+    elif damage == "types": value["write_capabilities"] = [False]
+    raw = b"" if damage == "empty" else b"{" if damage == "json" else p.canonical(value)
+    with pytest.raises(PermissionError, match="MCP_READINESS_RESPONSE"):
+        a.validate_mcp_readiness(raw)
+
+
+def test_shared_health_keeps_runtime_docker_health_mandatory():
+    host = object.__new__(a.AuthorityEnrollmentHost)
+    runtime = dict(State=dict(Running=True, Health=None))
+    assert host._consumer_healthy("jason-runtime", runtime) is False
+    runtime["State"]["Health"] = {"Status":"healthy"}
+    assert host._consumer_healthy("jason-runtime", runtime) is True
+    runtime["State"]["Running"] = False
+    assert host._consumer_healthy("jason-runtime", runtime) is False
