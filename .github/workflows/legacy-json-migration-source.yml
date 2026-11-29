@@ -17,6 +17,15 @@ on:
       - "implementation/runtime_service/src/jason_runtime/json_activity_projection.py"
       - "implementation/runtime_service/tests/test_json_activity_projection.py"
       - "implementation/runtime_service/src/jason_runtime/json_gpt_insights_projection.py"
+      - "implementation/runtime_service/src/jason_runtime/json_gpt_insights_worker.py"
+      - "implementation/runtime_service/src/jason_runtime/json_handoff_worker.py"
+      - "implementation/runtime_service/src/jason_runtime/json_registered_ticket_worker.py"
+      - "implementation/runtime_service/src/jason_runtime/json_governed_mutation_bridge.py"
+      - "implementation/runtime_service/src/jason_runtime/autonomy_worker_composition.py"
+      - "implementation/runtime_service/src/jason_runtime/autonomy_worker_runtime.py"
+      - "implementation/autonomous_remediation/autotask_queue_source.py"
+      - "implementation/runtime_service/tests/test_json_gpt_insights_worker.py"
+      - "implementation/runtime_service/tests/test_json_registered_ticket_worker.py"
       - "implementation/runtime_service/tests/test_json_gpt_insights_projection.py"
       - "implementation/runtime_service/src/jason_runtime/json_shutdown_classification.py"
       - "implementation/runtime_service/tests/test_json_shutdown_classification.py"
@@ -105,6 +114,8 @@ jobs:
             implementation/runtime_service/tests/test_json_offline_context_preprod.py \
             implementation/runtime_service/tests/test_json_activity_projection.py \
             implementation/runtime_service/tests/test_json_gpt_insights_projection.py \
+            implementation/runtime_service/tests/test_json_gpt_insights_worker.py \
+            implementation/runtime_service/tests/test_json_registered_ticket_worker.py \
             implementation/runtime_service/tests/test_json_shutdown_classification.py \
             implementation/runtime_service/tests/test_json_client_question_plan.py \
             implementation/runtime_service/tests/test_json_low_disk_classification.py \

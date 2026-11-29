@@ -66,6 +66,12 @@ jobs:
               tools/tests/test_owner_objective_install_scope.py \
               tools/tests/test_owner_objective_current_install.py \
               tools/tests/test_owner_objective_authority_enrollment.py \
+              tools/tests/test_owner_objective_anchor_launcher.py \
+              tools/tests/test_owner_objective_anchor_successor.py \
+              tools/tests/test_owner_objective_json_policy.py \
+              tools/tests/test_owner_objective_json_prepare.py \
+              tools/tests/test_owner_objective_json_binding_probe.py \
+              tools/tests/test_owner_objective_json_ticket_hosting.py \
               tools/tests/test_owner_objective_enrollment_rebind.py \
               tools/tests/test_owner_objective_manual_revalidation.py \
               tools/tests/test_owner_objective_ci.py \

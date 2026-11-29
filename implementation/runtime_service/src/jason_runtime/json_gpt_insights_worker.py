@@ -112,7 +112,21 @@ def _related(response, ticket, client_id):
     ids = [_positive(item.get("id")) for item in items]
     _need(len(ids) == len(set(ids)) and all(str(item.get("companyID")) == client_id
               for item in items), "RELATED_CLIENT_OR_IDENTITY_CHANGED")
-    for part in (data, data.get("pageDetails", {}), data.get("jasonPagination", {})):
+    pagination = data.get("jasonPagination", {})
+    _need(isinstance(pagination, Mapping), "RELATED_PAGINATION_INVALID")
+    for name, expected in (("itemCount", len(items)), ("requestedMaxRecords", 100)):
+        if name in pagination:
+            _need(type(pagination[name]) is int and pagination[name] == expected,
+                  "RELATED_PAGINATION_CHANGED")
+    if "pagesFetched" in pagination:
+        _need(type(pagination["pagesFetched"]) is int
+              and 1 <= pagination["pagesFetched"] <= 100, "RELATED_PAGINATION_CHANGED")
+    if "requestedLimitSatisfied" in pagination:
+        _need(type(pagination["requestedLimitSatisfied"]) is bool,
+              "RELATED_PAGINATION_CHANGED")
+    if len(items) == 100 or pagination.get("requestedLimitSatisfied") is True:
+        return (), "Related ticket evidence is incomplete; no site-wide conclusion is established."
+    for part in (data, data.get("pageDetails", {}), pagination):
         _need(isinstance(part, Mapping), "RELATED_PAGINATION_INVALID")
         if any(part.get(key) for key in ("nextPageUrl", "next_page_url", "next_cursor",
                                          "nextCursor", "has_more", "hasMore")):
@@ -180,6 +194,13 @@ def _current_candidate(context):
     return candidate
 
 
+def _plan_run_id(context, before, after):
+    selection = context.entry.selection
+    return "gpt:" + _digest({"activation": context.run_id,
+        "document": context.document.fingerprint, "client": selection.client_id,
+        "target": selection.target_id, "before": before, "after": after})
+
+
 def execute_gpt_insights(context):
     selection = context.entry.selection
     document = context.document
@@ -202,6 +223,9 @@ def execute_gpt_insights(context):
     if pending is not None:
         _need(pending.evidence_binding["creator_resource_id"] == creator,
               "PENDING_CREATOR_CHANGED")
+        _need(pending.run_id == _plan_run_id(context,
+                  pending.evidence_binding["prior_sha256"],
+                  pending.evidence_binding["revised_sha256"]), "PENDING_REVIEW_CHANGED")
         if not reconcile_projected_managed_note(plan=pending, document=document,
                 checkpoint=context.checkpoint, read_port=context.recovery_reads(pending)):
             return {"status": "indeterminate", "provider_call_attempted": False}
@@ -350,9 +374,10 @@ def execute_gpt_insights(context):
         return {"status": projection.disposition, "evidence_fingerprint": fingerprint,
                 "provider_call_attempted": False, "recovered_writes": recovered}
     _need(projection.disposition in {"create", "update"}, "PROJECTION_INELIGIBLE")
-    run_id = "gpt:" + _digest({"activation": context.run_id,
-        "document": document.fingerprint, "client": client, "target": target,
-        "before": projection.previous_sha256, "after": projection.revised_sha256})
+    if not context.can_start_action():
+        return {"status": "waiting_action_budget", "provider_call_attempted": False,
+                "recovered_writes": recovered}
+    run_id = _plan_run_id(context, projection.previous_sha256, projection.revised_sha256)
     plan = build_projected_managed_note_plan(document=document, projection=projection,
         run_id=run_id, client_id=client, target_id=target, source_snapshot=ticket,
         creator_resource_id=creator, actions=context.actions)

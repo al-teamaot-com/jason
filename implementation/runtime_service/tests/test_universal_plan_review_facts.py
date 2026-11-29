@@ -79,3 +79,56 @@ def test_real_json_pair_card_preserves_every_bound_material_and_version_wide_mea
     # This exact acceptance setup fits the actual adapter's normal small card.
     assert len(facts) <= 30 and len(json.dumps(card).encode()) < 19200
     assert not env.executor.calls and not env.promotions.list_all()
+
+
+def test_real_selection_profile_survives_shared_native_card_and_both_renderers(tmp_path):
+    """Original exact selection impact reaches the real issued native card."""
+    from dataclasses import replace
+    from hashlib import sha256
+    from autonomous_remediation.autonomous_principal import AutonomousPrincipal
+    from test_shared_native_approval_boundary import native_env
+    from tools.owner_objective_json_policy import build_selection_plan, profile
+    from tools.tests.test_owner_objective_json_policy import selection_args
+
+    selection_plan = build_selection_plan(**selection_args())
+    reviewed = profile(selection_plan)
+    env, root, ordinary, request, issuer, _ = native_env(tmp_path)
+    # The disposable Root native contract exercises the existing issuer route;
+    # the real fixed Root profile/contract has its independent signed tests.
+    arguments = {**dict(reviewed.steps[0]["arguments"]),
+                 "native_profile_sha256": request.arguments["native_profile_sha256"]}
+    request = replace(request, arguments=arguments)
+    policy = json.loads(env.policy.read_text())
+    allowed = policy["organizations"]["org"]["request_allowlist"]
+    allowed[0]["arguments_sha256"] = sha256(json.dumps(arguments,
+        sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+    env.policy.write_text(json.dumps(policy))
+    captured = []
+    original_stage = root.stage
+
+    def stage(**kwargs):
+        captured.append(kwargs["pending"])
+        return original_stage(**kwargs)
+
+    root.stage = stage
+    result = issuer.submit_service_plan(requests=(request,),
+        principal=AutonomousPrincipal("worker", "org"), title=reviewed.title,
+        summary=reviewed.impact, production=True, ttl_seconds=900)
+    pending, = captured
+    assert result["approval_id"] in root.delivered and not ordinary.requests
+    assert pending.presentation.summary == reviewed.impact
+    card = TeamsGatewayPlaybookApprovalSender._adaptive_card(render_approval_card(pending))
+    blocks = [item["text"] for item in card["body"] if item["type"] == "TextBlock"]
+    assert reviewed.impact in blocks
+    # The Root profile renderer emits the full original exact before/after
+    # review text, not a digest substituted for target identity.
+    for value in (reviewed.impact,):
+        assert any(value == block for block in blocks)
+    rendered = json.dumps(card, ensure_ascii=False)
+    assert "target" in reviewed.impact.lower() and "hold" in reviewed.impact.lower()
+    for entry in json.loads(selection_plan.files[0].after)["entries"]:
+        for key in ("client_id", "target_id", "playbook_id", "version", "fingerprint"):
+            assert entry[key] in reviewed.impact
+            assert entry[key] in rendered
+    assert "enabled" in reviewed.impact.lower()
+    assert not env.provider.calls and not root.admitted
