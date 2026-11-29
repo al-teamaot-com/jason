@@ -146,8 +146,12 @@ def host_case(private_registry, case, monkeypatch):
     private_journal.producers = producers
     before = journal.inspect_before()
     holder = SimpleNamespace(plan=None, interrupted=None, fail_once=None)
+    # Constructor-time guard discovery must stay inside this private fixture.
+    from tools import pmv4_host_release_guard
+    private_guard = SimpleNamespace(host_mutation_quiescent=lambda: True)
+    monkeypatch.setattr(pmv4_host_release_guard, "IndependentHostGuard", lambda: private_guard)
     host = m.RegistryAlignmentHost("1"*40, "2"*40)
-    host.guard = SimpleNamespace(host_mutation_quiescent=lambda: True)
+    assert host.guard is private_guard
     @contextmanager
     def locked():
         assert not host._held
