@@ -474,3 +474,10 @@ that independent alert-sweep or other provider processing lanes are quiescent.
 Verify those separately for the chosen test target. The hold is not an
 authority grant, and its source tests do not prove live deployment, provider
 acceptance, full legacy behavior parity or legacy retirement.
+
+Verification: 25 dedicated ticket-hold tests passed, including the actual
+existing worker composition and a hold published during discovery. The broader
+runtime regression suite passed 246 tests. The complete isolated matrix passed
+731 tests (239 shared recovery, 35 governance boundary), with zero failures,
+errors or skips and 19/19 source and immutable draft reopens. Matrix receipt
+SHA-256: 2c5eafc70d0fadc3b2ed05b07d02ed52cd4063de1f0f9714f31368691a3ace47.
