@@ -447,3 +447,37 @@ reopens. The actual worker constructor was exercised with synthetic governed
 provider evidence; activation, exact test-client authority and real provider
 acceptance remain unverified. No production configuration or provider
 mutation performed.
+
+## Exact legacy ticket exclusion for isolated provider acceptance (2026-11-29)
+
+Use the existing independently reviewed, Root-custodied JSON selection policy
+to exclude an exact ticket from the legacy worker before provider acceptance.
+The entry's selector_context must contain target_type=ticket and
+legacy_ticket_hold=true (both strings). The target and client IDs must be
+canonical positive numeric IDs. Disabled entries still hold; conflicting
+client declarations and invalid policies fail closed. A same-ticket company
+mismatch does not permit legacy dispatch. Removing the reviewed hold is the
+explicit release operation; disabling JSON is not a release.
+
+The existing ticket worker, targeted wake, client-question reconciliation and
+owner-notification drain honor the same hold. Held records and pending work
+are preserved, and held wakes/outbox rows are excluded before bounded selection.
+Unrelated eligible tickets retain their existing processing path. No scheduler,
+registry, approval engine, provider connection or authority is added.
+
+Before a real provider acceptance run, independently verify the exact target
+and client, publish the reviewed policy through its authorized process, verify
+the running worker has observed the hold, and read back quiescence of any
+previously admitted work, provider jobs and pending wakes, questions and
+notifications. A hold cannot cancel an already dispatched action or establish
+that independent alert-sweep or other provider processing lanes are quiescent.
+Verify those separately for the chosen test target. The hold is not an
+authority grant, and its source tests do not prove live deployment, provider
+acceptance, full legacy behavior parity or legacy retirement.
+
+Verification: 25 dedicated ticket-hold tests passed, including the actual
+existing worker composition and a hold published during discovery. The broader
+runtime regression suite passed 246 tests. The complete isolated matrix passed
+731 tests (239 shared recovery, 35 governance boundary), with zero failures,
+errors or skips and 19/19 source and immutable draft reopens. Matrix receipt
+SHA-256: 2c5eafc70d0fadc3b2ed05b07d02ed52cd4063de1f0f9714f31368691a3ace47.
