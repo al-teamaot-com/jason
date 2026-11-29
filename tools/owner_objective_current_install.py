@@ -1305,14 +1305,71 @@ class EnrollmentHost(RefreshHost):
     def __init__(self,p,candidate,reviewed,release_id=None):
         super().__init__(p,candidate,reviewed);self.release_id=release_id
 
+    def prior_maintenance_rollback(self):
+        """Only terminal, fully restored initial enrollment attempts qualify.
+
+        This is admission for a fresh exact review/decision, never reuse of
+        a consumed human authorization. Preserve the original Root records.
+        """
+        p=self.p
+        root_dir(p.LEDGER)
+        attempts={}
+        for path in p.LEDGER.glob("*.intent.json"):
+            row=json.loads(read(path,0,0o400,maximum=16_000_000))
+            scope=row["scope"]
+            if scope["action"]!=p.ENROLLMENT_ACTION:continue
+            key=path.name.removesuffix(".intent.json")
+            need(re.fullmatch(r"[0-9a-f]{64}",key) and row["scope_sha256"]==key
+                 and p.hash_bytes(p.canonical(scope))==key and row["owner_oid"]==p.OWNER_OID,
+                 "ENROLLMENT_HISTORY")
+            result=json.loads(read(p.LEDGER/(key+".result.json"),0,0o400))
+            need(result["scope_sha256"]==key and result["status"] in (
+                 "maintenance_enrollment_rollback_verified",
+                 "maintenance_enrollment_interrupted_rollback_verified"),
+                 "ENROLLMENT_EXCEPTION_ALREADY_CONSUMED")
+            need(not any(os.path.lexists(p.LEDGER/(key+"."+suffix+".json"))
+                         for suffix in ("phase1-ready","phase1-result","activation-started","activation-ready")),
+                 "ENROLLMENT_HISTORY_CROSSED_READY")
+            parent=scope["refresh_scope"]["observed"].get("prior_maintenance_rollback_scope")
+            grants=p.exact_grants((p.MAINTENANCE_COMPONENT,),parent)
+            need(scope["new_grants"]==list(grants),"ENROLLMENT_HISTORICAL_GRANTS")
+            attempts[key]=(parent,scope,grants)
+        children={}
+        with sqlite3.connect("file:"+str(p.AUTHORITY)+"?mode=ro",uri=True,timeout=2) as db:
+            for key,(parent,scope,grants) in attempts.items():
+                need(parent not in children and (parent is None or parent in attempts),"ENROLLMENT_HISTORY_LINEAGE")
+                children[parent]=key
+                for grant in grants:
+                    row=db.execute("SELECT payload FROM authority_grants WHERE grant_id=?",(grant["grant_id"],)).fetchone()
+                    need(row is None,"ENROLLMENT_HISTORY_GRANT_PRESENT")
+        current=None;visited=set()
+        while current in children:
+            current=children[current]
+            need(current not in visited,"ENROLLMENT_HISTORY_CYCLE")
+            visited.add(current)
+        need(visited==set(attempts),"ENROLLMENT_HISTORY_DISCONNECTED")
+        if current is not None:
+            scope=attempts[current][1]
+            for f in scope["files"]:
+                path=Path(f["path"])
+                if f["before_sha256"] is None:
+                    need(not os.path.lexists(path),"ENROLLMENT_HISTORY_NOT_RESTORED")
+                else:
+                    need(p.hash_bytes(read(path,f["uid"],int(f["mode"],8)))==f["before_sha256"],
+                         "ENROLLMENT_HISTORY_NOT_RESTORED")
+            need(not any(os.path.lexists(Path(path)) for path in scope["directories"]),
+                 "ENROLLMENT_HISTORY_DIRECTORY_PRESENT")
+        return current
+
     def inspect(self):
         p=self.p
         need(not os.path.lexists(p.ANCHOR) and not os.path.lexists(p.ANCHOR_CONFIG),
              "ENROLLMENT_ANCHOR_ALREADY_PRESENT")
-        for path in p.LEDGER.glob("*.intent.json"):
-            row=json.loads(read(path,0,0o400,maximum=16_000_000))
-            need(row["scope"]["action"]!=p.ENROLLMENT_ACTION,"ENROLLMENT_EXCEPTION_ALREADY_CONSUMED")
+        prior=self.prior_maintenance_rollback()
         base=super().inspect()
+        if prior is not None:
+            from dataclasses import replace
+            base=replace(base,evidence={**base.evidence,"prior_maintenance_rollback_scope":prior})
         unit=read(p.EXECUTOR_UNIT,0,0o644)
         old=json.loads(next(f.before for f in base.files if f.path==p.CONFIG))["source_sha"]
         need(unit==p.maintenance_unit(git("show",old+":"+p.UNIT_SOURCES[p.EXECUTOR_UNIT])),"ENROLLMENT_UNIT_SOURCE")
@@ -1601,14 +1658,17 @@ def main():
             return
         need(re.fullmatch("release-[0-9a-f]{16}",args.runtime_release_id or ""),"ENROLLMENT_RELEASE_ID")
         plan=host.inspect()
-        print(json.dumps(dict(status="reviewed_exact_maintenance_enrollment_not_applied",
-            scope_sha256=plan.digest,scope=plan.scope()),sort_keys=True),flush=True)
-        if args.inspect_maintenance_enrollment:return
+        if args.inspect_maintenance_enrollment:
+            print(json.dumps(dict(status="reviewed_exact_maintenance_enrollment_not_applied",
+                scope_sha256=plan.digest,scope=plan.scope()),sort_keys=True),flush=True)
+            return
         need(args.scope==plan.digest and sys.stdin.isatty() and sys.stdout.isatty(),"EXACT_INTERACTIVE_SCOPE")
+        print("Initial Teams maintenance enrollment only. No application deployment or client writes.",flush=True)
+        print("Reviewed scope: "+plan.digest,flush=True)
+        print("Phase two requires the independently verified Teams-approved Runtime release.",flush=True)
         from tools.scoped_backport_four_unit_drift_reconcile import owner_sign_in
         actor=owner_sign_in()
-        need(input("Type "+p.ENROLLMENT_ACTION+" "+plan.digest+" to approve initial trust enrollment only: ").strip()
-             ==p.ENROLLMENT_ACTION+" "+plan.digest,"OWNER_DECISION")
+        need(input("Approve this exact enrollment? Type APPROVE or DENY: ").strip()=="APPROVE","OWNER_DECISION")
         verify_bundle(args.candidate,args.reviewed,refresh_review=True)
         p.transact_enrollment_phase1(plan,actor,host=host)
         print(json.dumps(dict(status="maintenance_anchor_installed_waiting_for_teams_runtime",

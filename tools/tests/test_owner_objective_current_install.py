@@ -967,3 +967,16 @@ def test_enrollment_phase2_gate_rejects_unresolved_or_changed_peers(monkeypatch)
     assert calls==[("exact-teams",observed["retained_plans"])]
     observed["peers"]["jason-mcp"]["id"]="d"*64
     with pytest.raises(PermissionError,match="PROTECTED_PEER_CHANGED"):host.phase2_gate(plan)
+
+
+def test_maintenance_retry_requires_new_scope_and_grant_ids():
+    args=enrollment_fixture()
+    first=p.build_enrollment_plan(**args)
+    refresh=args["refresh"]
+    args["refresh"]=replace(refresh,evidence={**refresh.evidence,
+        "prior_maintenance_rollback_scope":first.digest})
+    second=p.build_enrollment_plan(**args)
+    assert second.digest!=first.digest
+    assert {g["grant_id"] for g in first.new_grants}.isdisjoint(
+        g["grant_id"] for g in second.new_grants)
+    assert second.scope()["refresh_scope"]["observed"]["prior_maintenance_rollback_scope"]==first.digest
