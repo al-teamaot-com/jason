@@ -230,3 +230,17 @@ authority or an operational Teams approval.
 The Owner authorized a one-time, exact initial trust enrollment on November 29, 2026. It is not authorization of any production deployment. The existing Root installer verifies the protected reviewed tree, required CI, current host state, authenticated Entra Owner, and exact scope digest. Phase one installs a fixed independently pinned launcher and repairs the existing native worker. It preserves all current grants, signed decisions, and application containers. The launcher uses the existing systemd executor and queue, with no general command port or separate approval store.
 
 Phase two is part of that same retained enrollment: only after the separately authorized, signed Teams Runtime compatibility release is independently verified and all other consumed plans are terminal may the installer activate the two exact maintenance grants, route metadata, and registration, reloading only the same Runtime container. It verifies consumer and Root readback and restores exact before-images/revokes only newly enrolled grants on failure. The enrollment is one-use; subsequent closure refreshes require the existing original signed Teams decision. The fixed launcher waits for its child worker to exit, then verifies the retained signed claim and exact protected source, applies only the reviewed closure, and independently reads back the result. A rollback is a terminal failure, never a success or renewed authority. The fixed anchor itself is not changed by the ordinary closure refresh. Additional operation contracts remain separately governed and must not be inferred from this enrollment.
+
+The first independent enrollment attempt was authenticated but failed its
+post-install verification and restored all 28 original file states. The
+independent launcher needs to open the same Root objective store through its
+separately pinned copy; the store now verifies the complete anchor closure
+before admitting that exact path. No other source path is trusted. A subsequent
+initial enrollment review may reference the immutable, independently verified
+phase-one rollback lineage only while all original bytes are restored and no
+new grants or ready markers exist. It requires a fresh authenticated exact
+decision and fresh grant IDs, not reuse of the failed decision. The interactive
+prompt binds the entire reviewed scope internally and accepts APPROVE or DENY;
+the digest is not a password. The independent launcher and mutable worker must
+both pass actual installed-path verification in an isolated filesystem before
+a revised production enrollment is presented for authentication.

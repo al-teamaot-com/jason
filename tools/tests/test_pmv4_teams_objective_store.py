@@ -288,3 +288,21 @@ def test_verified_native_rollback_is_terminal_failure_and_cannot_be_replayed(sto
         claim(store_case,0)
     with pytest.raises(TeamsObjectiveDenied,match="TERMINAL"):
         finish(store_case,0)
+
+
+def test_independent_store_requires_its_full_anchor_verification(monkeypatch):
+    from tools import pmv4_teams_objective_store as module
+    from tools import owner_objective_maintenance_anchor as anchor
+    monkeypatch.setattr(module.os,"geteuid",lambda:0)
+    monkeypatch.setattr(module,"__file__",str(module.ANCHOR_ENTRY))
+    calls=[]
+    monkeypatch.setattr(anchor,"verify_anchor",lambda:calls.append("verified"))
+    module.require_installed_store(module.ROOT)
+    assert calls==["verified"]
+    def denied():raise PermissionError("unverified anchor")
+    monkeypatch.setattr(anchor,"verify_anchor",denied)
+    with pytest.raises(PermissionError,match="unverified anchor"):
+        module.require_installed_store(module.ROOT)
+    monkeypatch.setattr(module,"__file__","/tmp/foreign/pmv4_teams_objective_store.py")
+    with pytest.raises(PermissionError,match="INSTALLED_ROOT_STORE_REQUIRED"):
+        module.require_installed_store(module.ROOT)

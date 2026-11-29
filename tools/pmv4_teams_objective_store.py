@@ -48,14 +48,25 @@ def _atomic_json(path, record):
 
 ROOT = Path("/var/lib/jason-owner-release/objectives")
 ENTRY = Path("/usr/local/lib/jason/owner-objective/trusted/tools/pmv4_teams_objective_store.py")
+ANCHOR_ENTRY = Path("/usr/local/lib/jason/owner-objective/anchor/tools/pmv4_teams_objective_store.py")
+
+
+def require_installed_store(root):
+    entry=Path(__file__).resolve()
+    need(os.geteuid()==0 and root==ROOT and entry in (ENTRY,ANCHOR_ENTRY),
+         "INSTALLED_ROOT_STORE_REQUIRED")
+    if entry==ANCHOR_ENTRY:
+        # The independent copy must pass its complete separately enrolled
+        # root-owned closure verification. A second path alone is not trust.
+        from tools.owner_objective_maintenance_anchor import verify_anchor
+        verify_anchor()
 _ID = re.compile(r"planapproval-(?:objective-)?[0-9a-f]{32}\Z")
 
 
 class RootObjectiveStore:
     def __init__(self, *, root: Path = ROOT, production: bool = True):
         if production:
-            need(os.geteuid() == 0 and root == ROOT and Path(__file__).resolve() == ENTRY,
-                 "INSTALLED_ROOT_STORE_REQUIRED")
+            require_installed_store(root)
         else:
             need(root.is_absolute() and Path("/tmp") in root.resolve().parents,
                  "DISPOSABLE_STORE_REQUIRED")

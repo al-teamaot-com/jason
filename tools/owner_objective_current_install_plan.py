@@ -733,7 +733,7 @@ def build_enrollment_plan(*,refresh,anchor_source,unit_before,policy_before,runt
         next(f for f in refresh.files if f.path==REGISTRATION))
     old_config=next(f.after for f in refresh.files if f.path==CONFIG)
     old_registration=next(f.after for f in refresh.files if f.path==REGISTRATION)
-    grants=exact_grants((MAINTENANCE_COMPONENT,))
+    grants=exact_grants((MAINTENANCE_COMPONENT,),refresh.evidence.get("prior_maintenance_rollback_scope"))
     policy=maintenance_policy(policy_before)
     updated=json.loads(old_config)
     updated.update(operations=list(MAINTENANCE_OPERATIONS),policy_digest=hash_bytes(policy),
