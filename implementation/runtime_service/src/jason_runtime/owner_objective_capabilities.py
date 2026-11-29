@@ -109,7 +109,7 @@ class ObjectiveRootInvoker:
         if historical_receipt:
             if (self.native_registry is None or (evidence.get("state") not in ("consumed","succeeded") and
                          not (evidence.get("state")=="failed" and
-                              evidence.get("failure_reason")=="native_expired_verified_not_started"))
+                              evidence.get("failure_reason") in ("native_expired_verified_not_started","native_verified_rolled_back")))
                     or evidence.get("request_id") != request.execution_id
                     or evidence.get("execution_id") != request.execution_id
                     or evidence.get("idempotency_key") != request.idempotency_key):
@@ -230,7 +230,17 @@ class ObjectiveRootInvoker:
                 valid = False
             if not valid:
                 raise ProviderOutcomeIndeterminate("exact expired native no-effect receipt is unavailable")
-        if ((result.get("status") != "verified" and not no_effect) or result.get("approval_id") != parent
+        rollback=historical and result.get("status")=="verified_rolled_back"
+        if rollback:
+            try:
+                valid=(datetime.fromisoformat(result["verified_at"]).tzinfo is not None
+                       and re.fullmatch(r"[0-9a-f]{64}",result["claim_id"]) is not None
+                       and re.fullmatch(r"[0-9a-f]{64}",result["native_result_sha256"]) is not None)
+            except (ValueError,TypeError,KeyError,AttributeError):
+                valid=False
+            if not valid:
+                raise ProviderOutcomeIndeterminate("exact native rollback receipt is unavailable")
+        if ((result.get("status") != "verified" and not no_effect and not rollback) or result.get("approval_id") != parent
                 or result.get("plan_fingerprint") != proposal.plan_fingerprint
                 or result.get("step_index") != index
                 or any(result.get(key) != args[key] for key in

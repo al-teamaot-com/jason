@@ -35,6 +35,7 @@ BOOTSTRAP_FILES = (
     "tools/owner_objective_current_install_plan.py",
     "tools/owner_objective_current_scope.py",
     "tools/owner_objective_ci.py",
+    "tools/manual_release_scope.py",
     "tools/pmv4_e_ci_refresh.py",
     "tools/scoped_backport_four_unit_drift_reconcile.py",
     "tools/release_breaker_recovery_manager.py",
@@ -176,7 +177,41 @@ def write_root(path, before, after, mode):
         if os.path.lexists(tmp):os.unlink(tmp)
 
 
-def verify_bundle(candidate, reviewed, *, recovery_scope=None):
+def verify_refresh_review(candidate, plan):
+    """Use the canonical protected-history policy for the exact root closure.
+
+    A subsequent protected-control or candidate-file change is a real review
+    conflict, not authorization to ignore newer Main. Unrelated merges alone
+    do not substitute a new candidate or invalidate an unchanged decision.
+    This function does not authenticate a human or authorize an installation.
+    """
+    from tools.manual_release_scope import verify_pinned_candidate_against_main
+    root_dir(REPO)
+    need(git("remote","get-url","origin").strip()==b"https://github.com/al-teamaot-com/jason.git","ORIGIN")
+    remote=git("ls-remote","origin","refs/heads/main").decode().split()
+    need(len(remote)==2 and remote[1]=="refs/heads/main"
+         and re.fullmatch(r"[0-9a-f]{40}",remote[0]),"REFRESH_PROTECTED_MAIN")
+    old=json.loads(read(plan.CONFIG,0,0o600))["source_sha"]
+    need(re.fullmatch(r"[0-9a-f]{40}",old) is not None,"REFRESH_INSTALLED_SOURCE")
+    if remote[0]!=candidate:
+        # Refresh only the existing trusted object cache, not any ref or
+        # deployed source. The existing sanitized Root Git port is mandatory.
+        git("fetch","--no-tags","--no-write-fetch-head","origin",remote[0])
+    def root_read_git(argv, cwd=None):
+        need(cwd==REPO and argv[0]=="git","REFRESH_GIT_PORT")
+        raw=git(*argv[1:])
+        need(len(raw)<=6_000_000,"REFRESH_GIT_EVIDENCE_BOUND")
+        return raw.decode()
+    extra=tuple(sorted(set(BOOTSTRAP_FILES)|set(plan.SOURCE_FILES)|set(plan.ANCHOR_FILES)|{
+        "AGENTS.md","docs/engineering/JASON_ENGINEERING_STANDARDS.md",
+        "docs/engineering/Owner-Objective-Approval-Policy-v1.md"}))
+    verify_pinned_candidate_against_main(REPO,old,candidate,current_main=remote[0],
+        read_command=root_read_git,additional_protected_paths=extra)
+    need(git("ls-remote","origin","refs/heads/main").decode().split()==remote,
+         "REFRESH_PROTECTED_MAIN_MOVED_DURING_REVIEW")
+
+
+def verify_bundle(candidate, reviewed, *, recovery_scope=None, refresh_review=False):
     need(os.geteuid()==0 and sys.flags.isolated and sys.dont_write_bytecode,
          "ISOLATED_ROOT_REQUIRED")
     root_dir(BUNDLE);root_dir(REPO)
@@ -202,9 +237,13 @@ def verify_bundle(candidate, reviewed, *, recovery_scope=None):
         sys.path.insert(0,str(BUNDLE))
         from tools import owner_objective_current_install_plan as plan
         return plan
-    remote=git("ls-remote","origin","refs/heads/main").decode().split()
-    need(remote==[candidate,"refs/heads/main"],"PROTECTED_MAIN_MOVED")
     sys.path.insert(0,str(BUNDLE))
+    from tools import owner_objective_current_install_plan as plan
+    if refresh_review:
+        verify_refresh_review(candidate,plan)
+    else:
+        remote=git("ls-remote","origin","refs/heads/main").decode().split()
+        need(remote==[candidate,"refs/heads/main"],"PROTECTED_MAIN_MOVED")
     from tools import pmv4_e_ci_refresh as ci
     from tools.owner_objective_ci import require_acceptance
     ns=ci.load_pinned_attestor(ci.SOURCE,production=True)
@@ -213,7 +252,8 @@ def verify_bundle(candidate, reviewed, *, recovery_scope=None):
     need(evidence["required_ci_passed"] is True and evidence["protected_main_ancestor"] is True,
          "PROTECTED_CI")
     require_acceptance(ns["gh_api"],candidate)
-    from tools import owner_objective_current_install_plan as plan
+    if refresh_review:
+        verify_refresh_review(candidate,plan)
     return plan
 
 
@@ -893,29 +933,49 @@ files=w.verify_code_closure(cfg)
 auth,machines=w.gateway_verifier(cfg,files)
 store=RootObjectiveStore()
 records={}
+own=json.loads(sys.argv[1]) if len(sys.argv)>1 else None
+own_records=None
 for directory in sorted(store.root.iterdir()):
     if not directory.name.startswith('planapproval-'):continue
     store._plan(directory.name)
     enrollment=store._enrollment(directory)
     plan_status=store.status(approval_id=directory.name)
+    is_own=own is not None and directory.name==own['reference']['approval_id']
+    if is_own:
+        assert len(enrollment['material']['requests'])==1
+        assert plan_status['state']=='indeterminate'
     for index,step in enumerate(enrollment['material']['requests']):
         cp=directory/('claim-'+str(index)+'.json')
-        if not os.path.lexists(cp):continue
+        if not os.path.lexists(cp):
+            assert not is_own
+            continue
         signed=store._read(directory/'verified-decision.json')['signed_envelope']
         claim,outcome=store.historical_native_claim(approval_id=directory.name,step_index=index,
             signed_envelope=signed,authenticator=auth,allowed_machine_identities=machines)
-        if outcome is None:
+        if is_own:
+            assert outcome is None and index==0
+            assert step['capability_name']=='release.approval.maintenance.refresh'
+            args=claim['step_material']['arguments']
+            assert args['component_id']=='approval-infrastructure'
+            assert args['scope_sha256']==args['manifest_sha256']==own['scope_sha256']
+            assert l.co.teams_reference(claim,capability=step['capability_name'],
+                arguments={k:v for k,v in args.items() if k!='native_profile_sha256'})==own['reference']
+        elif outcome is None:
             assert not started and step['capability_name']==l.co.TEAMS_RELEASE_CAPABILITY
             assert claim['step_material']['arguments']['scope_sha256']==m['scope_sha256']
             assert claim['step_material']['arguments']['manifest_sha256']==l.digest(m)
-    records[directory.name]={'status':plan_status['state'],'records':{
+    row={'status':plan_status['state'],'records':{
         f.name:hashlib.sha256(w.root_read(f,0o600,maximum=196608)).hexdigest()
         for f in sorted(directory.glob('*.json'))}}
+    if is_own:own_records=row
+    else:records[directory.name]=row
+assert own is None or own_records is not None
 names=sorted(set(l.co.TARGET_ORDER)|set(l.co.ALWAYS_PROTECTED))
 peers={n:l.peer_snapshot(l.required_container(n),n) for n in names}
 assert all(row['running'] and not row['oom'] for n,row in peers.items() if n!='jason-pmv4-shadow-gateway')
 print(json.dumps(dict(effective=effective,staged_release=m['release_id'],staged_scope=m['scope_sha256'],
-                     native_intent_present=started,peers=peers,retained_plans=records),sort_keys=True))
+                     native_intent_present=started,peers=peers,retained_plans=records,
+                     own_plan_records=own_records),sort_keys=True))
 """
 
 
@@ -927,7 +987,25 @@ class RefreshHost(Host):
     verification; it retains every queued signed decision.
     """
     def native_observation(self):
-        return json.loads(run("/usr/bin/python3","-I","-B","-c",REFRESH_PROBE,timeout=120))
+        own=getattr(self,"_own_refresh",None)
+        observed=json.loads(run("/usr/bin/python3","-I","-B","-c",REFRESH_PROBE,
+                               json.dumps(own,sort_keys=True),timeout=120))
+        records=observed.pop("own_plan_records")
+        if own is None:
+            need(records is None,"REFRESH_UNEXPECTED_OWN_PLAN")
+        else:
+            need(isinstance(records,dict) and records.get("status")=="indeterminate",
+                 "REFRESH_OWN_PLAN_READBACK")
+            old=getattr(self,"_own_plan_records",None)
+            need(old is None or old==records,"REFRESH_OWN_PLAN_CHANGED")
+            self._own_plan_records=records
+        return observed
+
+    def inspect_for_teams(self,plan,reference):
+        # The independently reauthenticated original claim is the only plan
+        # whose expected lifecycle may differ from the pre-card review.
+        self._own_refresh=dict(reference=reference,scope_sha256=plan.digest)
+        return self.inspect()
 
     def predecessor(self,observed):
         p=self.p
@@ -942,13 +1020,17 @@ class RefreshHost(Host):
             scope=row["scope"]
             need(row["owner_oid"]==p.OWNER_OID and row["scope_sha256"]==key
                  and p.hash_bytes(p.canonical(scope))==key,"REFRESH_HISTORY")
-            if scope["action"] not in (p.SUCCESSOR_ACTION,p.REFRESH_ACTION):continue
+            if scope["action"] not in (p.SUCCESSOR_ACTION,p.REFRESH_ACTION,
+                                       p.ENROLLMENT_ACTION):continue
             result=json.loads(read(p.LEDGER/(key+".result.json"),0,0o400))
             need(result["scope_sha256"]==key,"REFRESH_HISTORY_RESULT")
             if (scope["source_sha"]==config["source_sha"] and result["status"] in
                     ("successor_activation_verified","successor_activation_verified_recovered",
-                     "refresh_verified","refresh_verified_recovered")):
+                     "refresh_verified","refresh_verified_recovered",
+                     "maintenance_enrollment_verified")):
                 entries={f["path"]:f for f in scope["files"]}
+                if scope["action"]==p.ENROLLMENT_ACTION:
+                    entries.update({f["path"]:f for f in scope["activation_files"]})
                 need(all(entries[str(t)]["after_sha256"]==p.hash_bytes(raw)
                          for t,raw in observed.items()),"REFRESH_PREDECESSOR_BYTES")
                 matches.append(key)
@@ -983,8 +1065,7 @@ class RefreshHost(Host):
 
     def inspect(self):
         p=self.p
-        need(git("ls-remote","origin","refs/heads/main").decode().split()==
-             [self.candidate,"refs/heads/main"],"PROTECTED_MAIN_MOVED")
+        verify_refresh_review(self.candidate,p)
         need(state(p.UNITS[1])=="active","REFRESH_PATH")
         observed={path:read(path,uid,mode) for path,(uid,mode) in p.REFRESH_TARGETS.items()}
         config=json.loads(observed[p.CONFIG])
@@ -1003,6 +1084,24 @@ class RefreshHost(Host):
                       unchanged_files=unchanged,native=self.native_observation(),gates=self.gates())
         return p.build_refresh_plan(source_sha=self.candidate,reviewed_sha=self.reviewed,
             observed=observed,source=source,grants=grants,evidence=evidence)
+
+    def record_teams_refresh_intent(self,plan,reference):
+        # The independently enrolled maintenance port must call this only
+        # after SignedRefreshDecision revalidates the retained original
+        # signed claim under the native transaction locks.
+        p=self.p
+        root_dir(p.LEDGER)
+        need(stat.S_IMODE(p.LEDGER.stat().st_mode)==0o700,"LEDGER_MODE")
+        encode=lambda raw:base64.b64encode(raw).decode()
+        need(getattr(self,"_own_refresh",None)==dict(reference=reference,scope_sha256=plan.digest)
+             and isinstance(getattr(self,"_own_plan_records",None),dict),"REFRESH_CLAIM_READBACK_REQUIRED")
+        row=dict(scope=plan.scope(),scope_sha256=plan.digest,owner_oid=p.OWNER_OID,
+                 authenticated_at=datetime.now(timezone.utc).isoformat(),
+                 authority_kind="verified_original_teams_plan",teams_claim=reference,
+                 own_plan_records=self._own_plan_records,
+                 images=[dict(path=str(f.path),before=encode(f.before),after=encode(f.after))
+                         for f in plan.files])
+        write_root(p.LEDGER/(plan.digest+".intent.json"),None,p.canonical(row),0o400)
 
     def pause_refresh(self):
         p=self.p
@@ -1037,6 +1136,24 @@ class RefreshHost(Host):
             need(actual==dict(status="native_approval_worker_verified",source_sha=plan.source_sha,
                               policy_digest=config["policy_digest"]),"REFRESH_ROOT_WORKER_READBACK")
 
+    def readback_teams_refresh(self,plan,reference):
+        p=self.p
+        row=json.loads(read(p.LEDGER/(plan.digest+".intent.json"),0,0o400,maximum=16_000_000))
+        result=json.loads(read(p.LEDGER/(plan.digest+".result.json"),0,0o400))
+        need(row["scope"]==plan.scope() and row["scope_sha256"]==plan.digest
+             and row["authority_kind"]=="verified_original_teams_plan"
+             and row["teams_claim"]==reference
+             and result["scope_sha256"]==plan.digest
+             and result["status"] in ("refresh_verified","refresh_verified_recovered")
+             and self.refresh_ready_retained(plan),"REFRESH_NATIVE_RESULT_REQUIRED")
+        need(getattr(self,"_own_refresh",None)==dict(reference=reference,scope_sha256=plan.digest)
+             and self._own_plan_records==row["own_plan_records"],"REFRESH_READBACK_ORIGINAL_CLAIM")
+        need(state(p.UNITS[1])=="active","REFRESH_LISTENER_READBACK")
+        self.verify_refresh(plan,after=True)
+        return dict(status="verified",
+            **{k:reference[k] for k in ("approval_id","plan_fingerprint","step_index","claim_id")},
+            candidate_sha=plan.source_sha,scope_sha256=plan.digest,manifest_sha256=plan.digest)
+
     def record_refresh_ready(self,plan):
         p=self.p
         write_root(p.LEDGER/(plan.digest+".ready.json"),None,p.canonical(
@@ -1068,10 +1185,11 @@ class RefreshHost(Host):
         self.verify_refresh(plan,after=False)
         self.resume_refresh()
 
-    def retained_refresh(self,digest):
+    def retained_refresh(self,digest,*,allow_terminal=False):
         p=self.p
         need(re.fullmatch(r"[0-9a-f]{64}",digest)
-             and not os.path.lexists(p.LEDGER/(digest+".result.json")),"REFRESH_RECOVERY_SCOPE")
+             and (allow_terminal or not os.path.lexists(p.LEDGER/(digest+".result.json"))),
+             "REFRESH_RECOVERY_SCOPE")
         row=json.loads(read(p.LEDGER/(digest+".intent.json"),0,0o400,maximum=16_000_000))
         scope=row["scope"]
         need(row["owner_oid"]==p.OWNER_OID and row["scope_sha256"]==digest
@@ -1090,6 +1208,26 @@ class RefreshHost(Host):
             observed=observed,source=source,grants=tuple(scope["grants_preserved"]),evidence=scope["observed"])
         need(plan.scope()==scope and plan.digest==digest and len(images)==len(plan.files),
              "REFRESH_RECOVERY_MATERIAL")
+        if row.get("authority_kind")=="verified_original_teams_plan":
+            ref=row["teams_claim"]
+            need(set(ref)=={"approval_id","plan_fingerprint","step_index","claim_id","owner_evidence_sha256"}
+                 and re.fullmatch(r"planapproval-(?:objective-)?[0-9a-f]{32}",ref["approval_id"])
+                 and ref["step_index"]==0
+                 and all(re.fullmatch(r"[0-9a-f]{64}",ref[k]) for k in
+                         ("plan_fingerprint","claim_id","owner_evidence_sha256")),
+                 "REFRESH_RECOVERY_TEAMS_REFERENCE")
+            records=row["own_plan_records"]
+            directory=p.PRIVATE/ref["approval_id"]
+            root_dir(directory)
+            # Recovery consumes only immutable, Root-custodied original
+            # transaction evidence. Do not import a partly replaced worker.
+            need(records["status"]=="indeterminate"
+                 and records["records"]=={
+                     f.name:p.hash_bytes(read(f,0,0o600,maximum=196608))
+                     for f in sorted(directory.glob("*.json"))},
+                 "REFRESH_RECOVERY_ORIGINAL_CLAIM_CHANGED")
+            self._own_refresh=dict(reference=ref,scope_sha256=digest)
+            self._own_plan_records=records
         return plan
 
     def recover_refresh(self,plan):
@@ -1112,6 +1250,323 @@ class RefreshHost(Host):
         return outcome
 
 
+# This initial trust enrollment is the only interactive exception. The exact
+# compatibility release is independently approved in Teams before activation.
+ENROLLMENT_RELEASE_PROBE = """import sys,json
+from pathlib import Path
+sys.path.insert(0,'/usr/local/lib/jason/scoped-backport')
+from tools import scoped_backport_coordinated_root as d
+from tools import scoped_backport_coordinated_host as l
+from tools import scoped_backport_coordinated as co
+from tools.scoped_backport_release import digest
+release=sys.argv[1]
+m,p,review=d.exact_public_offer(release)
+assert len(m['targets'])==1 and m['targets'][0]['name']=='jason-runtime'
+t=m['targets'][0]
+# The installed coordinated verifier owns the exact review and source gates.
+host,_,_=d.load_installed()
+repo=host.repo
+co.source_admission(repo,m,p)
+r=json.loads(co._git(repo,'show',review+':config/coordinated-scoped-release-review.json'))
+head=co._git(repo,'ls-remote','origin','refs/heads/main').decode().split()[0]
+assert co._ancestor(repo,review,head) and co._ancestor(repo,m['protected_main_sha'],review)
+assert r['manifest_sha256']==digest(m) and r['scope_sha256']==m['scope_sha256']
+assert r['candidate_sha']==m['candidate_sha'] and r['production_authority'] is False
+print(json.dumps(dict(release_id=release,candidate_sha=m['candidate_sha'],rollback_sha=m['rollback_sha'],
+    scope_sha256=m['scope_sha256'],manifest_sha256=digest(m),candidate_image=t['candidate_image'],
+    original_image=t['rollback_image'],original_container_id=t['rollback_container_id'],
+    review_source_sha=review),sort_keys=True))"""
+
+ENROLLMENT_ACTIVATION_PROBE = """import sys,json
+from pathlib import Path
+sys.path.insert(0,'/usr/local/lib/jason/scoped-backport')
+from tools import scoped_backport_coordinated_host as l
+from tools import scoped_backport_coordinated_root as d
+from tools import scoped_backport_coordinated as co
+from tools.scoped_backport_release import digest
+expected=json.loads(sys.argv[1]);host,m,p=d.load_installed()
+assert m['release_id']==expected['release_id'] and digest(m)==expected['manifest_sha256']
+assert m['scope_sha256']==expected['scope_sha256'] and m['candidate_sha']==expected['candidate_sha']
+j=l.root_json(host._journal_path(m));ref=j['teams_claim']
+assert j['outcome']=='production_components_verified' and j['authority_kind']=='verified_original_teams_plan'
+assert j['manifest_sha256']==expected['manifest_sha256'] and j['scope_sha256']==expected['scope_sha256']
+directory=l.TEAMS_OBJECTIVES/ref['approval_id'];l.trusted_directory(directory);l.root_directory(directory)
+co.retained_teams_claim(ref,read_record=lambda name:l.root_json(directory/name,max_size=196608),
+                       capability=co.TEAMS_RELEASE_CAPABILITY,arguments=co.teams_release_arguments(m))
+out=l.root_json(directory/('outcome-'+str(ref['step_index'])+'.json'),max_size=196608)
+assert out['status']=='verified' and all(out[k]==ref[k] for k in ('approval_id','plan_fingerprint','step_index','claim_id'))
+assert out['manifest_sha256']==expected['manifest_sha256'] and out['scope_sha256']==expected['scope_sha256']
+effective=l.readback.verify_live();assert effective['release_id']==m['release_id']
+actual=effective['components']['jason-runtime'];assert actual['revision']==m['candidate_sha'] and actual['image_id']==expected['candidate_image']
+print(json.dumps(dict(approval_id=ref['approval_id'],container_id=actual['container_id'],effective=effective),sort_keys=True))"""
+
+
+class EnrollmentHost(RefreshHost):
+    def __init__(self,p,candidate,reviewed,release_id=None):
+        super().__init__(p,candidate,reviewed);self.release_id=release_id
+
+    def inspect(self):
+        p=self.p
+        need(not os.path.lexists(p.ANCHOR) and not os.path.lexists(p.ANCHOR_CONFIG),
+             "ENROLLMENT_ANCHOR_ALREADY_PRESENT")
+        for path in p.LEDGER.glob("*.intent.json"):
+            row=json.loads(read(path,0,0o400,maximum=16_000_000))
+            need(row["scope"]["action"]!=p.ENROLLMENT_ACTION,"ENROLLMENT_EXCEPTION_ALREADY_CONSUMED")
+        base=super().inspect()
+        unit=read(p.EXECUTOR_UNIT,0,0o644)
+        old=json.loads(next(f.before for f in base.files if f.path==p.CONFIG))["source_sha"]
+        need(unit==p.maintenance_unit(git("show",old+":"+p.UNIT_SOURCES[p.EXECUTOR_UNIT])),"ENROLLMENT_UNIT_SOURCE")
+        anchor={n:git("show",self.candidate+":"+n) for n in p.ANCHOR_FILES}
+        need(all(v==git("show",self.reviewed+":"+n) for n,v in anchor.items()),"ENROLLMENT_ANCHOR_REVIEW")
+        for name,raw in anchor.items():compile(raw,name,"exec")
+        release=json.loads(run("/usr/bin/python3","-I","-B","-c",ENROLLMENT_RELEASE_PROBE,
+                               self.release_id,timeout=180))
+        plan=p.build_enrollment_plan(refresh=base,anchor_source=anchor,unit_before=unit,
+            policy_before=read(p.APPROVAL_POLICY,1000,0o600),runtime_release=release)
+        self.verify_new_grants(plan,allow_installed=False)
+        return plan
+
+    def verify_new_grants(self,plan,*,allow_installed):
+        p=self.p
+        self.identity(plan.refresh.grants,installed=True)
+        present=[]
+        with sqlite3.connect("file:"+str(p.AUTHORITY)+"?mode=ro",uri=True,timeout=2) as db:
+            for grant in plan.new_grants:
+                row=db.execute("SELECT payload FROM authority_grants WHERE grant_id=?",(grant["grant_id"],)).fetchone()
+                if row is not None:
+                    need(allow_installed and json.loads(row[0])==grant,"ENROLLMENT_NEW_GRANT_STATE")
+                    present.append(grant)
+                active=db.execute("SELECT payload FROM authority_grants WHERE "
+                    "json_extract(payload,'$.subject_id')=? AND json_extract(payload,'$.capability')=? "
+                    "AND json_extract(payload,'$.status')='active'",(grant["subject_id"],grant["capability"])).fetchall()
+                need([json.loads(r[0]) for r in active]==([grant] if row else []),"ENROLLMENT_FOREIGN_GRANT")
+        return tuple(present)
+
+    def record_enrollment_intent(self,plan,actor):
+        p=self.p
+        root_dir(p.LEDGER)
+        encode=lambda v:None if v is None else base64.b64encode(v).decode()
+        images=lambda files:[dict(path=str(f.path),before=encode(f.before),after=encode(f.after)) for f in files]
+        row=dict(scope=plan.scope(),scope_sha256=plan.digest,owner_oid=actor,
+                 authenticated_at=datetime.now(timezone.utc).isoformat(),images=images(plan.files),
+                 activation_images=images(plan.activation_files))
+        write_root(p.LEDGER/(plan.digest+".intent.json"),None,p.canonical(row),0o400)
+
+    def enrollment_marker(self,plan,name,status):
+        path=self.p.LEDGER/(plan.digest+"."+name+".json")
+        if not os.path.lexists(path):return False
+        need(json.loads(read(path,0,0o400))==dict(scope_sha256=plan.digest,status=status),
+             "ENROLLMENT_MARKER_CHANGED")
+        return True
+
+    def record_enrollment_marker(self,plan,name,status):
+        p=self.p
+        if not self.enrollment_marker(plan,name,status):
+            write_root(p.LEDGER/(plan.digest+"."+name+".json"),None,
+                       p.canonical(dict(scope_sha256=plan.digest,status=status)),0o400)
+
+    def verify_enrollment_phase1(self,plan):
+        p=self.p
+        need(all(read(f.path,f.uid,f.mode)==f.after for f in plan.files),"ENROLLMENT_PHASE1_READBACK")
+        cfg=json.loads(read(p.CONFIG,0,0o600))
+        hashes,grants=self.preserved(cfg)
+        expected=dict(plan.refresh.evidence["unchanged_files"])
+        expected[str(p.EXECUTOR_UNIT)]=p.hash_bytes(next(f.after for f in plan.files if f.path==p.EXECUTOR_UNIT))
+        need(hashes==expected and grants==plan.refresh.grants,"ENROLLMENT_PRESERVED_AUTHORITY")
+        need(self.native_observation()==plan.refresh.evidence["native"],"ENROLLMENT_NATIVE_CHANGED")
+        run("/usr/bin/python3","-I","-B",p.ANCHOR/p.ANCHOR_ENTRY,"--verify-only",timeout=120)
+        self.verify_new_grants(plan,allow_installed=False)
+        from tools.scoped_backport_four_unit_drift_reconcile import eval_guard
+        report=eval_guard(p.HOST_POLICY)
+        need(report["status"]=="pass" and not report["problems"],"ENROLLMENT_DRIFT")
+
+    def rollback_enrollment_phase1(self,plan):
+        p=self.p
+        need(not self.enrollment_marker(plan,"phase1-ready","maintenance_anchor_ready_verified"),
+             "ENROLLMENT_READY_NO_ROLLBACK")
+        self.pause_refresh()
+        for f in reversed(plan.files):
+            if not os.path.lexists(f.path):
+                need(f.before is None,"ENROLLMENT_ROLLBACK_MISSING")
+                continue
+            raw=read(f.path,f.uid,f.mode)
+            need(raw in (f.before,f.after),"ENROLLMENT_FOREIGN_FILE")
+            if raw==f.before:continue
+            if f.before is None:
+                f.path.unlink();sync(f.path.parent)
+            else:self.apply_file(p.FileChange(f.path,f.uid,f.mode,f.after,f.before))
+        for path in reversed(p.ENROLLMENT_DIRS):
+            if os.path.lexists(path):
+                root_dir(path);path.rmdir();sync(path.parent)
+        self.reload_units()
+        need(all((not os.path.lexists(f.path)) if f.before is None else read(f.path,f.uid,f.mode)==f.before
+                 for f in plan.files),"ENROLLMENT_ROLLBACK_READBACK")
+        self.resume_refresh()
+
+    def retained_enrollment(self,digest):
+        p=self.p
+        row=json.loads(read(p.LEDGER/(digest+".intent.json"),0,0o400,maximum=16_000_000))
+        scope=row["scope"]
+        need(row["scope_sha256"]==digest==p.hash_bytes(p.canonical(scope))
+             and row["owner_oid"]==p.OWNER_OID and scope["action"]==p.ENROLLMENT_ACTION
+             and scope["source_sha"]==self.candidate and scope["reviewed_sha"]==self.reviewed,
+             "ENROLLMENT_RETAINED_AUTHORITY")
+        decode=lambda v:None if v is None else base64.b64decode(v,validate=True)
+        def images(key):
+            return {Path(x["path"]):(decode(x["before"]),decode(x["after"])) for x in row[key]}
+        files=images("images");activation=images("activation_images")
+        r=scope["refresh_scope"]
+        refresh=p.build_refresh_plan(source_sha=self.candidate,reviewed_sha=self.reviewed,
+            observed={path:files[path][0] for path in p.REFRESH_TARGETS},
+            source={n:files[p.TRUSTED/n][1] for n in p.TRUSTED_FILES},
+            grants=tuple(r["grants_preserved"]),evidence=r["observed"])
+        plan=p.build_enrollment_plan(refresh=refresh,anchor_source={n:files[p.ANCHOR/n][1] for n in p.ANCHOR_FILES},
+            unit_before=files[p.EXECUTOR_UNIT][0],policy_before=activation[p.APPROVAL_POLICY][0],
+            runtime_release=scope["runtime_release"])
+        need(plan.digest==digest and plan.scope()==scope
+             and files=={f.path:(f.before,f.after) for f in plan.files}
+             and activation=={f.path:(f.before,f.after) for f in plan.activation_files},"ENROLLMENT_RETAINED_IMAGES")
+        return plan
+
+    def phase2_gate(self,plan):
+        p=self.p
+        proof=json.loads(run("/usr/bin/python3","-I","-B","-c",ENROLLMENT_ACTIVATION_PROBE,
+                             p.canonical(plan.runtime_release).decode(),timeout=120))
+        actual=self.native_observation()
+        before=plan.refresh.evidence["native"]["peers"]
+        need(all(actual["peers"][n]==v for n,v in before.items() if n!="jason-runtime"),
+             "ENROLLMENT_PROTECTED_PEER_CHANGED")
+        need(actual["peers"]["jason-runtime"]["id"]==proof["container_id"],"ENROLLMENT_RUNTIME_ID")
+        self.canonical_terminal(proof["approval_id"],actual["retained_plans"])
+        self.gates()
+        return proof
+
+    def canonical_terminal(self,approval_id,retained_plans):
+        p=self.p
+        with sqlite3.connect("file:"+str(p.APPROVAL_DB)+"?mode=ro",uri=True,timeout=3) as db:
+            need(db.execute("SELECT state FROM universal_plan_progress WHERE approval_id=?",
+                            (approval_id,)).fetchone()==("completed",),"ENROLLMENT_TEAMS_PLAN_NOT_COMPLETE")
+            for aid,state_value,raw in db.execute("SELECT approval_id,state,progress_json FROM universal_plan_progress"):
+                if state_value in ("completed","denied"):continue
+                need(state_value=="blocked" and json.loads(raw).get("reason_code")=="native_expired_verified_not_started"
+                     and retained_plans.get(aid,{}).get("status")=="verified_not_started",
+                     "ENROLLMENT_OTHER_PLAN_UNRESOLVED")
+
+    def runtime_state(self,plan,container_id):
+        row=json.loads(run("/usr/bin/docker","inspect","--type","container","jason-runtime",timeout=20))[0]
+        need(row["Id"]==container_id and row["Image"]==plan.runtime_release["candidate_image"],
+             "ENROLLMENT_RUNTIME_CHANGED")
+        return row["State"]
+
+    def start_runtime(self,plan,container_id):
+        if not self.runtime_state(plan,container_id)["Running"]:
+            run("/usr/bin/docker","start",container_id,timeout=90)
+        deadline=time.monotonic()+180
+        while time.monotonic()<deadline:
+            current=self.runtime_state(plan,container_id)
+            if current["Running"] and current.get("Health",{}).get("Status")=="healthy":return
+            time.sleep(3)
+        need(False,"ENROLLMENT_RUNTIME_HEALTH")
+
+    def phase2_verify(self,plan,container_id,*,after):
+        p=self.p
+        need(all(read(f.path,f.uid,f.mode)==(f.after if after else f.before) for f in plan.activation_files),
+             "ENROLLMENT_ACTIVATION_READBACK")
+        self.start_runtime(plan,container_id)
+        from types import SimpleNamespace
+        SuccessorHost.verify_consumers(self,SimpleNamespace(files=plan.activation_files),after=after)
+        run("/usr/bin/python3","-I","-B",p.ANCHOR/p.ANCHOR_ENTRY,"--verify-only",timeout=120)
+        self.identity(plan.refresh.grants+(plan.new_grants if after else ()),installed=True)
+        from tools.scoped_backport_four_unit_drift_reconcile import eval_guard
+        d=eval_guard(p.HOST_POLICY)
+        need(d["status"]=="pass" and not d["problems"],"ENROLLMENT_ACTIVATION_DRIFT")
+
+    def activate(self,plan):
+        p=self.p
+        need(self.enrollment_marker(plan,"phase1-result","maintenance_anchor_installed_waiting_for_teams_runtime"),
+             "ENROLLMENT_PHASE1_NOT_COMPLETE")
+        for f in plan.files:
+            if f.path not in (p.CONFIG,p.REGISTRATION):
+                need(read(f.path,f.uid,f.mode)==f.after,"ENROLLMENT_PHASE1_CHANGED")
+        result=p.LEDGER/(plan.digest+".result.json")
+        if os.path.lexists(result):
+            saved=json.loads(read(result,0,0o400))
+            need(saved["status"]=="maintenance_enrollment_verified","ENROLLMENT_TERMINAL_FAILURE")
+            return saved["status"]
+        started=p.LEDGER/(plan.digest+".activation-started.json")
+        ready=self.enrollment_marker(plan,"activation-ready","maintenance_enrollment_activation_verified")
+        if os.path.lexists(started):
+            row=json.loads(read(started,0,0o400))
+            need(row["scope_sha256"]==plan.digest and re.fullmatch("[0-9a-f]{64}",row["container_id"]),
+                 "ENROLLMENT_ACTIVATION_INTENT")
+            container_id=row["container_id"]
+        else:
+            proof=self.phase2_gate(plan);container_id=proof["container_id"]
+            need(all(read(f.path,f.uid,f.mode)==f.before for f in plan.activation_files),
+                 "ENROLLMENT_ACTIVATION_BASELINE")
+            self.verify_new_grants(plan,allow_installed=False)
+            retained=self.native_observation()["retained_plans"]
+            row=dict(scope_sha256=plan.digest,container_id=container_id,
+                     approval_id=proof["approval_id"],retained_plans=retained)
+            write_root(started,None,p.canonical(row),0o400)
+        if ready:
+            self.phase2_verify(plan,container_id,after=True)
+            self.resume_refresh()
+            self.record_result(plan,"maintenance_enrollment_verified")
+            return "maintenance_enrollment_verified"
+        try:
+            self.pause_refresh()
+            # If interrupted before changing files, retain any exact newly
+            # installed grants and continue the same authorized enrollment.
+            observed={f.path:read(f.path,f.uid,f.mode) for f in plan.activation_files}
+            need(all(observed[f.path] in (f.before,f.after) for f in plan.activation_files),
+                 "ENROLLMENT_ACTIVATION_FOREIGN_FILE")
+            present=self.verify_new_grants(plan,allow_installed=True)
+            missing=tuple(g for g in plan.new_grants if g not in present)
+            if missing:
+                need(self.runtime_state(plan,container_id)["Running"],"ENROLLMENT_GRANT_CONSUMER_STOPPED")
+                grant_operation(p,"install",missing)
+            self.identity(plan.refresh.grants+plan.new_grants,installed=True)
+            if self.runtime_state(plan,container_id)["Running"]:
+                run("/usr/bin/docker","stop","--time","30",container_id,timeout=90)
+            self.canonical_terminal(row["approval_id"],row["retained_plans"])
+            for f in plan.activation_files:
+                if observed[f.path]==f.before:self.apply_file(f)
+            self.phase2_verify(plan,container_id,after=True)
+            self.record_enrollment_marker(plan,"activation-ready","maintenance_enrollment_activation_verified")
+        except BaseException:
+            if not self.enrollment_marker(plan,"activation-ready","maintenance_enrollment_activation_verified"):
+                self.pause_refresh()
+                observed={f.path:read(f.path,f.uid,f.mode) for f in plan.activation_files}
+                need(all(observed[f.path] in (f.before,f.after) for f in plan.activation_files),
+                     "ENROLLMENT_ACTIVATION_FOREIGN_ROLLBACK")
+                if self.runtime_state(plan,container_id)["Running"]:
+                    run("/usr/bin/docker","stop","--time","30",container_id,timeout=90)
+                for f in reversed(plan.activation_files):
+                    if observed[f.path]==f.after:self.apply_file(p.FileChange(f.path,f.uid,f.mode,f.after,f.before))
+                self.start_runtime(plan,container_id)
+                grant_operation(p,"revoke",plan.new_grants)
+                self.phase2_verify(plan,container_id,after=False)
+                self.resume_refresh()
+                self.record_result(plan,"maintenance_enrollment_activation_rollback_verified")
+            raise
+        self.resume_refresh()
+        self.record_result(plan,"maintenance_enrollment_verified")
+        return "maintenance_enrollment_verified"
+
+    def resume_enrollment(self,plan):
+        p=self.p
+        with self.lock():
+            if not self.enrollment_marker(plan,"phase1-ready","maintenance_anchor_ready_verified"):
+                self.rollback_enrollment_phase1(plan)
+                self.record_result(plan,"maintenance_enrollment_interrupted_rollback_verified")
+                return "maintenance_enrollment_interrupted_rollback_verified"
+            if not self.enrollment_marker(plan,"phase1-result","maintenance_anchor_installed_waiting_for_teams_runtime"):
+                self.verify_enrollment_phase1(plan);self.resume_refresh()
+                self.record_enrollment_marker(plan,"phase1-result","maintenance_anchor_installed_waiting_for_teams_runtime")
+                return "maintenance_anchor_installed_waiting_for_teams_runtime"
+            return self.activate(plan)
+
 def main():
     ap=argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--candidate",required=True);ap.add_argument("--reviewed",required=True)
@@ -1124,13 +1579,41 @@ def main():
     mode.add_argument("--inspect-refresh",action="store_true")
     mode.add_argument("--apply-refresh",action="store_true")
     mode.add_argument("--recover-refresh",action="store_true")
+    mode.add_argument("--inspect-maintenance-enrollment",action="store_true")
+    mode.add_argument("--apply-maintenance-enrollment",action="store_true")
+    mode.add_argument("--resume-maintenance-enrollment",action="store_true")
+    ap.add_argument("--runtime-release-id")
     mode.add_argument("--inspect-breaker",action="store_true")
     mode.add_argument("--revalidate-breaker",action="store_true")
     ap.add_argument("--scope")
     args=ap.parse_args()
-    recovering=args.recover or args.recover_successor or args.recover_refresh
+    enrolling=args.inspect_maintenance_enrollment or args.apply_maintenance_enrollment
+    recovering=args.recover or args.recover_successor or args.recover_refresh or args.resume_maintenance_enrollment
     need(not recovering or args.scope is not None,"RECOVERY_SCOPE")
-    p=verify_bundle(args.candidate,args.reviewed,recovery_scope=args.scope if recovering else None)
+    p=verify_bundle(args.candidate,args.reviewed,recovery_scope=args.scope if recovering else None,
+                    refresh_review=args.inspect_refresh or args.apply_refresh or enrolling)
+    if enrolling or args.resume_maintenance_enrollment:
+        host=EnrollmentHost(p,args.candidate,args.reviewed,args.runtime_release_id)
+        if args.resume_maintenance_enrollment:
+            plan=host.retained_enrollment(args.scope)
+            outcome=host.resume_enrollment(plan)
+            print(json.dumps(dict(status=outcome,scope_sha256=plan.digest)),flush=True)
+            return
+        need(re.fullmatch("release-[0-9a-f]{16}",args.runtime_release_id or ""),"ENROLLMENT_RELEASE_ID")
+        plan=host.inspect()
+        print(json.dumps(dict(status="reviewed_exact_maintenance_enrollment_not_applied",
+            scope_sha256=plan.digest,scope=plan.scope()),sort_keys=True),flush=True)
+        if args.inspect_maintenance_enrollment:return
+        need(args.scope==plan.digest and sys.stdin.isatty() and sys.stdout.isatty(),"EXACT_INTERACTIVE_SCOPE")
+        from tools.scoped_backport_four_unit_drift_reconcile import owner_sign_in
+        actor=owner_sign_in()
+        need(input("Type "+p.ENROLLMENT_ACTION+" "+plan.digest+" to approve initial trust enrollment only: ").strip()
+             ==p.ENROLLMENT_ACTION+" "+plan.digest,"OWNER_DECISION")
+        verify_bundle(args.candidate,args.reviewed,refresh_review=True)
+        p.transact_enrollment_phase1(plan,actor,host=host)
+        print(json.dumps(dict(status="maintenance_anchor_installed_waiting_for_teams_runtime",
+                              scope_sha256=plan.digest)),flush=True)
+        return
     if args.inspect_refresh or args.apply_refresh or args.recover_refresh:
         host=RefreshHost(p,args.candidate,args.reviewed)
         if args.recover_refresh:
@@ -1143,16 +1626,11 @@ def main():
         print(json.dumps(dict(status="reviewed_exact_refresh_not_applied",
                               scope_sha256=plan.digest,scope=plan.scope()),sort_keys=True),flush=True)
         if args.inspect_refresh:return
-        need(args.scope==plan.digest and sys.stdin.isatty() and sys.stdout.isatty(),
-             "EXACT_INTERACTIVE_SCOPE")
-        from tools.scoped_backport_four_unit_drift_reconcile import owner_sign_in
-        actor=owner_sign_in()
-        need(input("Type "+p.REFRESH_ACTION+" "+plan.digest+" to approve only this closure refresh: ").strip()
-             ==p.REFRESH_ACTION+" "+plan.digest,"OWNER_DECISION")
-        verify_bundle(args.candidate,args.reviewed)
-        p.transact_refresh(plan,actor,host=host)
-        print(json.dumps(dict(status="refresh_verified",scope_sha256=plan.digest)),flush=True)
-        return
+        # JES-010: the reviewed transaction is retained for the shared signed
+        # Teams maintenance authority, not a new interactive authorization.
+        # The current installed release/controller contracts do not cover
+        # refreshing their own approval closure. Do not infer a grant.
+        raise PermissionError("NATIVE_OBJECTIVE_INSTALL_SIGNED_TEAMS_MAINTENANCE_REQUIRED")
     if args.inspect_successor or args.apply_successor or args.recover_successor:
         host=SuccessorHost(p,args.candidate,args.reviewed)
         if args.recover_successor:
