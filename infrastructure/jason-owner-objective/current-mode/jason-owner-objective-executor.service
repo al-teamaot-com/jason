@@ -17,4 +17,7 @@ ReadWritePaths=/var/lib/jason-owner-release/objectives /var/lib/jason/authority/
 ReadWritePaths=/var/lib/jason-scoped-backport /var/lib/jason/openclaw/release-manager /etc/jason-owner-release/coordinated-readback
 ReadWritePaths=/run/docker.sock /var/run/docker.sock
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+# The existing native verifier must drop to fixed UID/GID 1000.
+# Keep the address-family and no-new-privileges restrictions in force.
+AmbientCapabilities=CAP_SETUID
 TimeoutStartSec=3600
