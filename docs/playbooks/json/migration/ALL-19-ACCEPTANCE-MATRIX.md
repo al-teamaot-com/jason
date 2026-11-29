@@ -404,3 +404,33 @@ provider credentials, provider mutation or live autonomous acceptance. The
 independent approved-scope configuration, actual deployed composition, provider
 test authority and full legacy acceptance remain open; this source seam does
 not claim completion of the broader authored self-heal behavior.
+
+## Configured registry selection in the existing Runtime composition (2026-11-29)
+
+The existing Windows Time worker now constructs the shared registered JSON
+classifier directly from RuntimeSettings when an independently governed
+selection policy is configured. This closes the prior source-only injection
+seam. JASON_REGISTERED_JSON_SHADOW_POLICY selects a Root-custodied 0444 JSON
+policy; JASON_JSON_PLAYBOOK_DB is the existing registry location and
+JASON_REGISTERED_JSON_SHADOW_STATE_DB selects private run checkpoint state.
+Default absent policy preserves the existing worker. No new scheduler or
+provider is created. The canonical policy contains schema_version=1.0,
+organization_id=aot and bounded entries, each with playbook_id, version,
+fingerprint, client_id, target_id, allowed_read_capabilities, enabled and
+selector_context. Windows Time requires its independently verified site,
+device UID and hostname. Policy entries are not authority grants.
+
+Every configured selection reloads the policy, checks exact registry
+activation and client/target/selector scope, and uses the existing Central
+Orchestrator Observe port. Invalid, missing, duplicated, writable or symlinked
+policy fails closed. A disabled selected entry never falls back to legacy;
+a policy change during a read discards the classification. Remove or change
+a scope only through the existing reviewed policy process; no such change
+has been deployed or approved by these tests.
+
+77 focused composition/selection tests and the complete 668-test isolated
+matrix passed, with zero errors/failures/skips and 19/19 canonical draft
+reopens. The actual worker constructor was exercised with synthetic governed
+provider evidence; activation, exact test-client authority and real provider
+acceptance remain unverified. No production configuration or provider
+mutation performed.

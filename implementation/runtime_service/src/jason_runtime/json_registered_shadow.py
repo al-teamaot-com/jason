@@ -44,6 +44,103 @@ class ReviewedShadowSelection:
             raise JsonShadowBoundaryError("REGISTERED_SHADOW_FINGERPRINT_REQUIRED")
 
 
+@dataclass(frozen=True)
+class ReviewedShadowEntry:
+    selection: ReviewedShadowSelection
+    enabled: bool
+    selector_context: tuple[tuple[str, str], ...]
+
+
+class ReviewedShadowPolicyFile:
+    """Reload independently governed selections, without granting authority.
+
+    No fallback on a missing, malformed, replaced or non-Root-custodied file.
+    A disabled entry is retained as a selection, not a request to dispatch the
+    legacy implementation. Policy publication is separately governed.
+    """
+    MAX_BYTES = 131072
+    MAX_ENTRIES = 100
+
+    def __init__(self, path: Path, *, trusted_uid: int = 0):
+        self.path = Path(path)
+        self.trusted_uid = trusted_uid
+        if not self.path.is_absolute():
+            raise JsonShadowBoundaryError("REGISTERED_SHADOW_POLICY_PATH_INVALID")
+
+    @staticmethod
+    def _strict_object(items):
+        result = {}
+        for key, value in items:
+            if key in result:
+                raise JsonShadowBoundaryError("REGISTERED_SHADOW_POLICY_DUPLICATE_KEY")
+            result[key] = value
+        return result
+
+    def entries(self) -> tuple[ReviewedShadowEntry, ...]:
+        try:
+            parent = self.path.parent.lstat()
+            if (not stat.S_ISDIR(parent.st_mode) or parent.st_uid != self.trusted_uid
+                    or parent.st_mode & 0o022):
+                raise JsonShadowBoundaryError("REGISTERED_SHADOW_POLICY_PARENT_UNTRUSTED")
+            fd = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as stream:
+                before = os.fstat(stream.fileno())
+                if (not stat.S_ISREG(before.st_mode)
+                        or before.st_uid != self.trusted_uid or before.st_nlink != 1
+                        or stat.S_IMODE(before.st_mode) != 0o444
+                        or not 0 < before.st_size <= self.MAX_BYTES):
+                    raise JsonShadowBoundaryError("REGISTERED_SHADOW_POLICY_UNTRUSTED")
+                raw = stream.read(self.MAX_BYTES + 1)
+                after = os.fstat(stream.fileno())
+                if (len(raw) != before.st_size or before.st_size != after.st_size
+                        or before.st_mtime_ns != after.st_mtime_ns
+                        or before.st_ctime_ns != after.st_ctime_ns):
+                    raise JsonShadowBoundaryError("REGISTERED_SHADOW_POLICY_CHANGED")
+            data = json.loads(raw, object_pairs_hook=self._strict_object)
+        except (OSError, ValueError, UnicodeError) as exc:
+            raise JsonShadowBoundaryError("REGISTERED_SHADOW_POLICY_UNAVAILABLE") from exc
+        if (not isinstance(data, dict)
+                or set(data) != {"schema_version", "organization_id", "entries"}
+                or data["schema_version"] != "1.0" or data["organization_id"] != "aot"
+                or not isinstance(data["entries"], list)
+                or len(data["entries"]) > self.MAX_ENTRIES):
+            raise JsonShadowBoundaryError("REGISTERED_SHADOW_POLICY_SCHEMA_INVALID")
+        entries = []
+        seen = set()
+        for row in data["entries"]:
+            if (not isinstance(row, dict) or set(row) != {
+                    "playbook_id", "version", "fingerprint", "client_id", "target_id",
+                    "allowed_read_capabilities", "enabled", "selector_context"}
+                    or type(row["enabled"]) is not bool
+                    or not isinstance(row["allowed_read_capabilities"], list)
+                    or not 0 < len(row["allowed_read_capabilities"]) <= 32
+                    or not all(isinstance(x, str) and re.fullmatch(
+                        r"[a-z][a-z0-9_.:-]{2,127}", x)
+                        for x in row["allowed_read_capabilities"])
+                    or len(set(row["allowed_read_capabilities"])) != len(row["allowed_read_capabilities"])
+                    or not isinstance(row["selector_context"], dict)
+                    or len(row["selector_context"]) > 16
+                    or not all(isinstance(k, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", k)
+                               and isinstance(v, str) and v.strip() == v and 0 < len(v) <= 128
+                               for k, v in row["selector_context"].items())):
+                raise JsonShadowBoundaryError("REGISTERED_SHADOW_POLICY_ENTRY_INVALID")
+            selection = ReviewedShadowSelection(
+                row["playbook_id"], row["version"], row["fingerprint"],
+                row["client_id"], row["target_id"], frozenset(row["allowed_read_capabilities"]))
+            key = (selection.playbook_id, selection.target_id)
+            if key in seen:
+                raise JsonShadowBoundaryError("REGISTERED_SHADOW_POLICY_TARGET_AMBIGUOUS")
+            seen.add(key)
+            entries.append(ReviewedShadowEntry(
+                selection, row["enabled"], tuple(sorted(row["selector_context"].items()))))
+        return tuple(entries)
+
+    def select(self, playbook_id: str, target_id: str) -> ReviewedShadowEntry | None:
+        return next((row for row in self.entries()
+                     if row.selection.playbook_id == playbook_id
+                     and row.selection.target_id == target_id), None)
+
+
 def _read_active(registry_path: Path, selection: ReviewedShadowSelection):
     store = SQLitePlaybookRegistry(registry_path, read_only=True)
     try:
