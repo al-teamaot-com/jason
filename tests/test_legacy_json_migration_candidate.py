@@ -132,7 +132,7 @@ def test_synthetic_registry_stage_restart_without_activation(tmp_path):
     try:
         assert store.generation() == 1
         assert store.active("unsupported_triage_human_review") is None
-        assert store.get("unsupported_triage_human_review", "1.0.0-migration.1").state == "draft"
+        assert store.get("unsupported_triage_human_review", "1.0.0-migration.2").state == "draft"
     finally:
         store.close()
 

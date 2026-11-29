@@ -3,7 +3,7 @@
   "playbook": {
     "id": "unsupported_triage_human_review",
     "name": "Jason - Unsupported Triage Human Review Handoff Pilot",
-    "version": "1.0.0-migration.1",
+    "version": "1.0.0-migration.2",
     "lifecycle": "pilot",
     "target_type": "ticket",
     "owner": "AOT Service Manager",
@@ -310,10 +310,10 @@
     "status": "candidate_not_accepted",
     "legacy_source_blob_sha": "5f28c92f9d44e7f2a58cec30258b7d8f4c08ab27",
     "known_gaps": [
-      "Current interpreter does not persist or enforce the declared workflow state, retries, queue/status field allowlist or live readback.",
-      "A trusted orchestrator must supply fresh facts after each capability call; synthetic facts alone do not prove provider integration.",
-      "No live acceptance or behavioral parity against production ticket write has been performed.",
-      "Source action arguments now match the legacy worker: payload.id/queueID/status; pre-read uses resource_id and page_size=2. Actual returned jasonVerification.verifiedFields remains an external trusted fact and has not been mapped from adapter output."
+      "The normal registered ticket dispatcher, original one-shot mutation checkpoint and independent queue/status readback are source-tested, but the exact selected candidate has not passed provider-connected operational acceptance.",
+      "The source-matched read-only triage and managed-note prerequisites must exist in the canonical worker store; the separate JSON read-only triage-note playbook still lacks a normal-worker producer binding.",
+      "Exact Owner-reviewed pilot tickets, current client scope, immutable activation, finite promotion and separately deployed actual Ticket Core policy consumption are required before execution.",
+      "Live duplicate/restart recovery, continued source exclusion and end-to-end handoff verification remain unaccepted."
     ],
     "production_activation_authorized": false
   }
