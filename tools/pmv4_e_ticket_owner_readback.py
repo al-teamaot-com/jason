@@ -68,7 +68,8 @@ def locks_for_inode(raw:str,meta:os.stat_result)->list[tuple[str,str,int]]:
     return result
 
 
-def docker_state(*,runner:Callable[...,Any]=subprocess.run)->tuple[str,int]:
+def docker_state(*,runner:Callable[...,Any]=subprocess.run, require_healthy:bool=True)->tuple[str,int]:
+    require(type(require_healthy) is bool,"OWNER_HEALTH_MODE")
     fmt="{{.Id}}|{{.State.Pid}}|{{.State.Running}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}"
     p=runner(["/usr/bin/docker","inspect","--format",fmt,CONTAINER],
              capture_output=True,text=True,timeout=18,check=False)
@@ -77,7 +78,7 @@ def docker_state(*,runner:Callable[...,Any]=subprocess.run)->tuple[str,int]:
     values=p.stdout.strip().split("|")
     require(len(values)==4 and ID_RE.fullmatch(values[0]) is not None
             and values[1].isdecimal() and 1<int(values[1])<2**31
-            and values[2]=="true" and values[3]=="healthy",
+            and values[2]=="true" and (values[3]=="healthy" or not require_healthy),
             "TICKET_CONTAINER_NOT_HEALTHY")
     return values[0],int(values[1])
 
@@ -108,7 +109,7 @@ def owner_is_child_of_root(pid:int,container_pid:int, *,
 
 def inspect(*,runner:Callable[...,Any]=subprocess.run,
             lock_path:Path|None=None,locks_path:Path=LOCKS,
-            proc_root:Path=PROC)->dict[str,Any]:
+            proc_root:Path=PROC, require_healthy:bool=True)->dict[str,Any]:
     require(os.geteuid()==0,"ROOT_ONLY")
     lock_path=lock_path or LEDGER.with_name(LEDGER.name+".owner.lock")
     meta=lock_inode(lock_path)
@@ -121,7 +122,7 @@ def inspect(*,runner:Callable[...,Any]=subprocess.run,
             and locks[0][1]=="WRITE" and locks[0][2]>1,
             "EXCLUSIVE_LOCK_OWNER_NOT_UNIQUE")
     owner_pid=locks[0][2]
-    container_id,container_pid=docker_state(runner=runner)
+    container_id,container_pid=docker_state(runner=runner,require_healthy=require_healthy)
     require(owner_is_child_of_root(owner_pid,container_pid,proc=proc_root),
             "LOCK_OWNER_NOT_EXTERNAL_TICKET_CORE")
     # Re-check the lock inode, kernel owner and Docker PID after the
@@ -131,7 +132,7 @@ def inspect(*,runner:Callable[...,Any]=subprocess.run,
             "LOCK_INODE_CHANGED")
     require(locks_for_inode(locks_path.read_text(encoding="ascii"),newer)==locks,
             "LOCK_OWNER_CHANGED")
-    require(docker_state(runner=runner)==(container_id,container_pid),
+    require(docker_state(runner=runner,require_healthy=require_healthy)==(container_id,container_pid),
             "CONTAINER_PID_CHANGED")
     return {
         "status":"live_external_ticket_core_exclusive_owner_verified",

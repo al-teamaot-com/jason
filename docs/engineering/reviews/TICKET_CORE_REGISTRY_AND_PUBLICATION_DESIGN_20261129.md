@@ -1,6 +1,6 @@
 # Ticket Core: retained registry alignment and external publication design
 
-Status: source design only. No action in this document is installed or admitted. The existing production release proposal must not be admitted until its provider-work drain is implemented and independently tested. This note does not authorize a production pause, database copy, new action registration or policy publication.
+Status: source design only. No action in this document is installed or admitted. The shared provider drain, local-completion fence and producer provenance are now implemented and documented in `TICKET_CORE_RETAINED_DRAIN_20261129.md`; their independent review and exact trust admission remain required. This note does not authorize a production pause, database copy, new action registration or policy publication.
 
 ## Verified starting state
 
@@ -22,7 +22,7 @@ The existing audit infrastructure provides the needed primitive:
 
 This is a global producer-admission barrier. It also blocks reads and therefore cannot stay armed while a newly started Ticket Core proves a successful scan. Its use must appear as a temporary effect in the Owner review; the prior audit-release decision cannot authorize this new release.
 
-The smallest reusable implementation is a typed retained barrier adapter plus optional trusted lifecycle ports in the existing deploy helper. No caller-supplied commands or generic CLI hook are accepted. The adapter records the exact before trigger definitions and canonical journal identity under the original claim. An already foreign/unknown barrier is denied; it must not be dropped as cleanup.
+The implemented reusable path is `RetainedJournalAdmission` plus the trusted `DeploymentLifecycle` port in the existing deploy helper. No caller-supplied commands or generic CLI hook are accepted. The adapter records the exact before trigger definitions and canonical journal identity under the original claim. An already foreign/unknown barrier is denied; it must not be dropped as cleanup.
 
 Required phases are: retain intent; arm the existing admission barrier; drain current reservations/outcomes; replace the exact original container; independently prove the new image/configuration and lock-owning process; restore the owned prior barrier state; verify fresh worker policy/scan evidence; retain the result and close the original claim. If verification fails after admission resumes, re-arm and drain before stopping the candidate, then restore the exact retained original and prior barrier state. Recovery uses those retained phases and original claim, without redispatching a replacement or extending approval.
 
