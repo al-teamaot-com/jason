@@ -16,7 +16,7 @@ import sys
 
 from .native_approval_boundary import (
     CONTRACTS, MAINTENANCE_V2, MAINTENANCE_V2_SCOPES, JSON_SELECTION_PUBLICATION,
-    PRODUCTION_V2, TICKET_CORE_PRODUCTION_RELEASE,
+    PRODUCTION_V2, PRODUCTION_V2_SCOPES, EXTERNAL_JSON_SELECTION_PUBLICATION,
     admitted_component_contract, validate_reviewed_contract_arguments,
 )
 
@@ -95,7 +95,8 @@ def prepare_review(app, *, component, candidate, reviewed, rollback, action_id=N
     if action_id is not None or scope_schema_id is not None:
         allowed = ((contract == MAINTENANCE_V2 and isinstance(action_id, str)
                     and MAINTENANCE_V2_SCOPES.get(action_id) == scope_schema_id)
-                   or (contract == PRODUCTION_V2 and (action_id, scope_schema_id) == TICKET_CORE_PRODUCTION_RELEASE))
+                   or (contract == PRODUCTION_V2 and isinstance(action_id, str)
+                       and PRODUCTION_V2_SCOPES.get(action_id) == scope_schema_id))
         if not allowed or not isinstance(action_id, str) or not isinstance(scope_schema_id, str):
             raise PermissionError("independently admitted exact native review selector required")
         selectors = {"action_id": action_id, "scope_schema_id": scope_schema_id}
@@ -104,10 +105,14 @@ def prepare_review(app, *, component, candidate, reviewed, rollback, action_id=N
         action_id = "REFRESH-EXACT-NATIVE-APPROVAL-CLOSURE"
         scope_schema_id = MAINTENANCE_V2_SCOPES[action_id]
     elif contract == PRODUCTION_V2:
-        raise PermissionError("production review requires the exact explicit Ticket Core selector")
+        raise PermissionError("production review requires an exact explicit admitted selector")
     selection_digest = None
-    if (action_id, scope_schema_id) == JSON_SELECTION_PUBLICATION:
-        if contract != MAINTENANCE_V2 or not selectors or selection_policy is None:
+    publication_contract = {
+        JSON_SELECTION_PUBLICATION: MAINTENANCE_V2,
+        EXTERNAL_JSON_SELECTION_PUBLICATION: PRODUCTION_V2,
+    }.get((action_id, scope_schema_id))
+    if publication_contract is not None:
+        if contract != publication_contract or not selectors or selection_policy is None:
             raise PermissionError("publication requires an explicit admitted selector and exact selection policy")
         selected, selection_digest = _selection_policy_material(selection_policy)
         selectors["selection_policy"] = selected

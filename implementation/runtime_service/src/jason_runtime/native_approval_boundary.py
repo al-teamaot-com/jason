@@ -108,6 +108,14 @@ MAINTENANCE_V2 = ("release.approval.maintenance.refresh", "2.0.0")
 PRODUCTION_V2 = ("release.production.native.promote", "2.0.0")
 TICKET_CORE_PRODUCTION_RELEASE = (
     "RELEASE-EXACT-TICKET-CORE-POLICY-CONSUMER", "ticket-core-policy-consumer-release-v1")
+JSON_REGISTRY_ALIGNMENT = (
+    "ALIGN-EXACT-JSON-REGISTRY-CONSUMERS", "json-registry-consumer-alignment-v1")
+EXTERNAL_JSON_SELECTION_PUBLICATION = (
+    "PUBLISH-EXACT-EXTERNAL-TICKET-JSON-SELECTION", "external-ticket-json-selection-v1")
+PRODUCTION_V2_SCOPES = dict((
+    TICKET_CORE_PRODUCTION_RELEASE, JSON_REGISTRY_ALIGNMENT, EXTERNAL_JSON_SELECTION_PUBLICATION))
+PRODUCTION_SAME_SOURCE_ACTIONS = frozenset({
+    JSON_REGISTRY_ALIGNMENT[0], EXTERNAL_JSON_SELECTION_PUBLICATION[0]})
 SUPPORTED_CONTRACTS = frozenset((*CONTRACTS.values(), MAINTENANCE_V2, PRODUCTION_V2))
 JSON_SELECTION_PUBLICATION = (
     "PUBLISH-EXACT-REGISTERED-JSON-SELECTION", "registered-json-selection-v1")
@@ -144,16 +152,23 @@ def validate_reviewed_contract_arguments(contract, arguments):
     if contract == PRODUCTION_V2:
         fields = {"component_id", "candidate_sha", "rollback_sha", "scope_sha256", "manifest_sha256",
                   "action_id", "scope_schema_id"}
+        publication = (isinstance(arguments, dict) and
+            (arguments.get("action_id"), arguments.get("scope_schema_id")) == EXTERNAL_JSON_SELECTION_PUBLICATION)
+        if publication:
+            fields.add("selection_policy_sha256")
         if (not isinstance(arguments, dict) or set(arguments) != fields
+                or not all(isinstance(value, str) for value in arguments.values())
                 or arguments.get("component_id") != "coordinated-release"
-                or (arguments.get("action_id"), arguments.get("scope_schema_id")) != TICKET_CORE_PRODUCTION_RELEASE
-                or any(not isinstance(arguments.get(key), str) or re.fullmatch(r"[0-9a-f]{40}", arguments[key]) is None
+                or PRODUCTION_V2_SCOPES.get(arguments.get("action_id")) != arguments.get("scope_schema_id")
+                or any(re.fullmatch(r"[0-9a-f]{40}", arguments[key]) is None
                        for key in ("candidate_sha", "rollback_sha"))
-                or arguments["candidate_sha"] == arguments["rollback_sha"]
-                or any(not isinstance(arguments.get(key), str) or re.fullmatch(r"[0-9a-f]{64}", arguments[key]) is None
+                or (arguments["candidate_sha"] == arguments["rollback_sha"]
+                    and arguments["action_id"] not in PRODUCTION_SAME_SOURCE_ACTIONS)
+                or any(re.fullmatch(r"[0-9a-f]{64}", arguments[key]) is None
                        for key in ("scope_sha256", "manifest_sha256"))
+                or (publication and re.fullmatch(r"[0-9a-f]{64}", arguments["selection_policy_sha256"]) is None)
                 or arguments["manifest_sha256"] != arguments["scope_sha256"]):
-            raise PermissionError("exact independently admitted Ticket Core production scope required")
+            raise PermissionError("exact independently admitted production action and scope required")
         return
     if contract != MAINTENANCE_V2:
         if any(key in arguments for key in ("action_id", "scope_schema_id",
