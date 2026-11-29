@@ -171,6 +171,37 @@ def _read(context, instruction, expected_id, capability, arguments, *, optional=
     return response
 
 
+def _backup_collection_complete(data, item_count):
+    """Raw provider paging must not hide a second matching DEB asset."""
+    pending = [data]
+    for _ in range(16):
+        if not pending:
+            return True
+        part = pending.pop()
+        if not isinstance(part, Mapping):
+            return False
+        for key in ("nextPageUrl", "next_page_url", "next_cursor", "nextCursor",
+                    "next_page", "nextPage", "next"):
+            if key in part and part[key] is not None and part[key] != "":
+                return False
+        for key in ("has_more", "hasMore", "has_next", "hasNext", "requestedLimitSatisfied"):
+            if key in part and part[key] is not False:
+                return False
+        for key in ("total_count", "totalCount", "total_records", "totalRecords",
+                    "total", "itemCount", "count"):
+            if key in part and (type(part[key]) is not int or part[key] != item_count):
+                return False
+        for key in ("page_number", "pageNumber", "current_page", "currentPage",
+                    "total_pages", "totalPages", "page_count", "pageCount"):
+            if key in part and (type(part[key]) is not int or part[key] != 1):
+                return False
+        for key in ("pageDetails", "page_details", "pagination", "jasonPagination",
+                    "paging", "meta", "links"):
+            if key in part:
+                pending.append(part[key])
+    return False
+
+
 def _inventory(response, facts, *, limit, inventory_limit):
     if response is None:
         return []
@@ -344,7 +375,7 @@ def execute_offline_context(context):
                             _need(isinstance(item, Mapping), "DEB_ITEM_INVALID")
                             for key in ("companyID", "company_id"):
                                 _need(item.get(key) is None or str(item[key]) == client, "DEB_CLIENT_CHANGED")
-                        if not any(data.get(key) for key in ("nextPageUrl", "next_cursor", "has_more")):
+                        if _backup_collection_complete(data, len(items)):
                             facts.update(reduce_offline_context_shadow(
                                 "backup.endpoint.asset.search", response, facts, at=context.now))
             elif step == "read_peers":

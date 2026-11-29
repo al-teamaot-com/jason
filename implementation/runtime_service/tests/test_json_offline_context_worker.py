@@ -64,6 +64,7 @@ def offline_case(gpt_case):
         c.device.update(online=False, site="Site A", siteUid="site-uid-a", device_type="Desktop")
         c.peer_records = [peer("server-1", "Server-A"), peer("desktop-1", "Desktop-A", "Desktop", False)]
         c.deb = [{"id":"deb-71", "name":"Fixture-PC", "status":"offline"}]
+        c.deb_metadata = {}
         c.peer_inventory_override = None
         c.failed_peer_ids = set()
         c.witness_stdout, c.witness_exit = "InterfaceAlias: Ethernet", 0
@@ -89,7 +90,7 @@ def offline_case(gpt_case):
                         output = {"data":{"item":deepcopy(c.configuration)}}
                     elif cap == "backup.endpoint.asset.search":
                         assert args == {"company_id":777, "name":"Fixture-PC", "page_size":100}
-                        output = {"data":{"items":deepcopy(c.deb)}}
+                        output = {"data":{"items":deepcopy(c.deb), **deepcopy(c.deb_metadata)}}
                     elif cap == "endpoint.device.search":
                         assert args == {"site":"Site A"}
                         raw = [{**row, "uid":row["resource_id"], "siteName":row["site"]}
@@ -633,3 +634,43 @@ def test_same_fixture_legacy_and_full_json_note_payload_and_material_fingerprint
     assert legacy.work_store.augmentation_state(321, PLAYBOOK_ID)["classification"] == (
         registered.work_store.augmentation_state(321, PLAYBOOK_ID)["classification"])
     assert legacy.work_store.get(321) is None and registered.work_store.get(321) is None
+
+
+@pytest.mark.parametrize("metadata", [
+    {"hasMore": True},
+    {"nextCursor": "another-page"},
+    {"next_page_url": "https://provider.invalid/page/2"},
+    {"pageDetails": {"nextPageUrl": "https://provider.invalid/page/2"}},
+    {"total_count": 2},
+    {"totalCount": 2},
+    {"total_count": 0},
+    {"total_count": "1"},
+    {"pageDetails": []},
+    {"has_more": "false"},
+    {"pagination": {"has_more": True}},
+    {"meta": {"pagination": {"total_count": 2}}},
+    {"jasonPagination": {"requestedLimitSatisfied": True}},
+    {"page_number": 2},
+])
+def test_incomplete_or_ambiguous_deb_page_is_optional_unknown(offline_case, metadata):
+    c = offline_case()
+    c.deb = [{"id":"deb-one", "name":"Fixture-PC", "status":"online"}]
+    c.deb_metadata = metadata
+    c.tick()
+    assert result(c)["status"] == "verified"
+    assert result(c)["classification"] == "site_confirmed_up"
+    assert len(c.writes) == 1 and "DEBOnline=None" in c.notes[0]["description"]
+    assert len([r for r in c.requests if r.capability_name == "backup.endpoint.asset.search"]) == 1
+    assert_no_legacy(c)
+
+
+def test_explicit_complete_deb_metadata_preserves_corroboration(offline_case):
+    c = offline_case()
+    c.deb = [{"id":"deb-one", "name":"Fixture-PC", "status":"online"}]
+    c.deb_metadata = {"total_count":1, "hasMore":False,
+        "pageDetails":{"count":1, "nextPageUrl":None},
+        "pagination":{"page_number":1, "total_pages":1}}
+    c.tick()
+    assert result(c)["status"] == "verified" and len(c.writes) == 1
+    assert "DEBOnline=True" in c.notes[0]["description"]
+    assert_no_legacy(c)
