@@ -52,3 +52,91 @@ completed effects through independent readback under the same original grant.
 Never reset a consumed claim, forge success or blindly repeat an unknown effect.
 Rollback preserves all newer decisions and evidence. Completion needs live
 operational acceptance, not just code, green CI, installation or a card send.
+
+## Retained callback handoff (source review, 2026-11-27)
+
+A failure between independently verified Root admission and canonical
+approval acceptance is distinct from an explicit denial. The existing
+universal plan database retains the exact signed callback as non-bearer
+transport evidence and an immutable evidence-hash scheduling pointer.
+The existing maintenance worker may reconcile an atomically accepted
+canonical decision or retry the exact callback while the original signed
+transport is still fresh. Every retry uses the unchanged Root verifier,
+current policy and approver binding, and canonical approval service.
+A denial, changed evidence, revoked authority, or expired unaccepted
+callback terminates the handoff; none can create a grant. Do not backdate
+verification or infer a decision from a retained scheduling record.
+Native step claims, independent readback, and release gates remain
+unchanged. No additional approval issuer, signer, scheduler, or authority
+store is introduced. The transport's original lifetime is not extended.
+
+This source change is limited to the already registered Owner-objective
+Teams workflow. It does not register the rollback-retention action,
+enable a ChatGPT maintenance approval transport, or authorize production
+installation. The failed terminal retention confirmation is not a
+recoverable authenticated decision under this policy. Deployment and
+any future action registration remain subject to independent governed
+review and exact authorization. Source review is not live acceptance.
+
+## Reviewed native operation profiles (source-only extension)
+
+The existing independently verified Root enrollment, Teams original decision,
+one-use claims and native readbacks are shared across operation types. The
+optional ReviewedNativeProfile is an exact ordered contract produced by an
+independently reviewed typed native handler from its protected operation
+manifest. It contains the registered capability/version, component, exact
+candidate, rollback, scope and manifest digests, any additional typed
+identity/digest bindings, plan lifetime and the human-visible impact and
+exclusions. The complete profile digest is included in every canonical step.
+There is no arbitrary command, script, executable path, credential, dynamic
+handler selection or caller-supplied approval field.
+
+The same validator, enrollment, Root card delivery, signature verification,
+current Owner identity, revocation, claims and independent readback code can
+accept an explicitly supplied current Root registry. A changed description,
+argument, order, version, profile, policy or lifetime invalidates the old plan.
+An empty or ambiguous registry denies rather than falling back. The original
+documentation-only profile and card bytes remain supported when no new
+registry has been adopted. Native source, grants, preflight, disruption,
+health, release and rollback gates remain independent of this profile.
+
+The release and maintenance regression fixtures are not installed operation
+handlers and cannot promote or change production. A separate protected
+implementation must bind the reviewed profile to the actual native release
+and maintenance executors and independently authenticated grant policy, then
+obtain an exact activation approval. This source extension creates no new
+Root authority, grants, approval store, signer or production release.
+
+## Shared executor composition (source-only)
+
+The existing Runtime capability and provider registries accept an explicitly
+reviewed installed native contract set without overwriting an ordinary
+capability or existing provider. Native execution uses the same canonical
+execution reservation and original accepted Teams evidence. The executor
+requires matching step version, principal, organization, risk, permission,
+arguments, current registered profile and exact readback (including the
+parent fingerprint and manifest digest). Transport loss invokes independent
+readback, not a repeat of an unknown mutation. The HTTP callback host can
+recognize the same contracts when the existing auxiliary worker owns
+continuation; protected Ticket Core never receives the native composition.
+
+The Root worker accepts an internal typed profile/handler binding, selects
+only the exact complete retained profile, renders the registered card with
+the existing Teams gateway, and uses the original signed decision and claim
+store. The typed native handler must revalidate that claim with current
+authority inside the native transaction before mutation; an independently
+verified result is required. No spool request names a handler, script,
+command or arbitrary execution path. Legacy behavior remains unchanged
+when no native registry is composed.
+
+This change is intentionally inactive in the installed runtime until a
+separately reviewed shared-mode installation binds actual native operation
+manifests, typed executors, approved current grants and the existing plan
+database. Disposable signed test fixtures prove routing and recovery only;
+they are not live maintenance or production release acceptance.
+
+Integration coordination: #2734. Reviewed its exact head
+`d607b2a805a2fa64bbafe21a9abbd92330d55cc5`: IT Glue adds separate provider
+foundation and invoker registrations. The reviewed two-head merge tree
+`e00b98bb358c06715130bbeb9e126ce8049805d4` was conflict-free. Recheck if either
+head changes before merge; neither source change grants production authority.

@@ -11,6 +11,7 @@ import base64
 from datetime import datetime, timezone
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -223,6 +224,13 @@ def consumption_path(approval_id):
 
 
 def apply(plan, scope, proof, host, manifest):
+    """Historical bearer-bound entry; its proof verifier is unchanged."""
+    return _apply_native(plan, scope, host, manifest,
+                         authorize=lambda current: (verify_decision(current, scope, proof, host), None))
+
+
+def _apply_native(plan, scope, host, manifest, *, authorize):
+    """Shared native transaction. Only reviewed, internal authority ports call it."""
     scope_hash = digest(scope)
     with host.release_lock(manifest):
         protected = host.snapshot_protected()
@@ -242,22 +250,30 @@ def apply(plan, scope, proof, host, manifest):
 
         def claim(current):
             nonlocal triggers_touched
-            approval_id = verify_decision(current, scope, proof, host)
+            approval_id, teams_claim = authorize(current)
             if not os.path.lexists(LEDGER):
                 LEDGER.mkdir(mode=0o700)
             live.root_directory(LEDGER)
             if os.path.lexists(intent) or os.path.lexists(result):
                 deny("CONTROLLER_UPGRADE_SCOPE_ALREADY_ATTEMPTED")
-            live.atomic_root_json(intent, {
+            row = {
                 "scope": scope, "scope_sha256": scope_hash, "approval_id": approval_id,
                 "before_images": [base64.b64encode(file.before).decode() for file in current.files],
-            })
-            live.atomic_root_json(consumption_path(approval_id), {
-                "schema_version": "2.0", "approval_id": approval_id,
-                "release_id": "release-" + plan.candidate_sha[:16],
-                "action": upgrade.ACTION, "scope_sha256": scope_hash,
-                "consumed_at": live.utcnow(), "one_use": True,
-            })
+            }
+            if teams_claim is not None:
+                # The canonical Root claim already exists, and was independently
+                # reverified under the native release lock. Do not mint or
+                # masquerade as an Entra bearer proof or a second approval.
+                row.update(authority_kind="verified_original_teams_plan",
+                           teams_claim=teams_claim, protected_before=protected)
+            live.atomic_root_json(intent, row)
+            if teams_claim is None:
+                live.atomic_root_json(consumption_path(approval_id), {
+                    "schema_version": "2.0", "approval_id": approval_id,
+                    "release_id": "release-" + plan.candidate_sha[:16],
+                    "action": upgrade.ACTION, "scope_sha256": scope_hash,
+                    "consumed_at": live.utcnow(), "one_use": True,
+                })
             triggers_touched = True
             set_triggers("stop")
             check_workers()
@@ -302,11 +318,32 @@ def recover(installer, reviewed, candidate, rollback, scope_hash):
         scope = row["scope"]
         if row["scope_sha256"] != scope_hash or digest(scope) != scope_hash:
             deny("CONTROLLER_UPGRADE_RECOVERY_SCOPE")
-        consumption = live.root_json(consumption_path(row["approval_id"]))
-        if (consumption.get("action") != upgrade.ACTION
-                or consumption.get("scope_sha256") != scope_hash
-                or consumption.get("approval_id") != row["approval_id"]):
+        if row.get("authority_kind") == "verified_original_teams_plan":
+            from tools import scoped_backport_coordinated as co
+            reference = row.get("teams_claim")
+            aid = row.get("approval_id")
+            if (not isinstance(reference, dict) or reference.get("approval_id") != aid
+                    or not isinstance(aid, str)
+                    or not re.fullmatch(r"planapproval-(?:objective-)?[0-9a-f]{32}", aid)):
+                deny("CONTROLLER_UPGRADE_RECOVERY_AUTHORITY")
+            directory = live.TEAMS_OBJECTIVES / aid
+            live.trusted_directory(directory)
+            live.root_directory(directory)
+            co.retained_teams_claim(reference,
+                read_record=lambda name: live.root_json(directory / name, max_size=196608),
+                capability="release.controller.maintenance.upgrade",
+                arguments={"component_id": "coordinated-controller",
+                    "candidate_sha": candidate, "rollback_sha": rollback,
+                    "scope_sha256": scope_hash, "manifest_sha256": scope_hash,
+                    "release_policy_sha256": scope["release_policy_sha256"]})
+        elif "authority_kind" in row or "teams_claim" in row:
             deny("CONTROLLER_UPGRADE_RECOVERY_AUTHORITY")
+        else:
+            consumption = live.root_json(consumption_path(row["approval_id"]))
+            if (consumption.get("action") != upgrade.ACTION
+                    or consumption.get("scope_sha256") != scope_hash
+                    or consumption.get("approval_id") != row["approval_id"]):
+                deny("CONTROLLER_UPGRADE_RECOVERY_AUTHORITY")
         old_controller, old_policy = [base64.b64decode(raw, validate=True)
                                       for raw in row["before_images"]]
         plan = upgrade.plan_upgrade(

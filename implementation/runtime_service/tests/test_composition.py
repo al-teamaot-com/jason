@@ -1131,3 +1131,36 @@ def test_paid_ai_routes_are_denied_before_runtime_bootstrap(tmp_path):
         with pytest.raises(ValueError, match="PAID_AI_API_PROHIBITED"):
             build_runtime_application(settings)
         assert not settings.authority_db.exists()
+
+
+def test_native_registration_absent_by_default_and_available_to_split_callback(tmp_path):
+    from datetime import datetime, timezone
+    import pytest
+    from jason_runtime.native_approval_boundary import NativeApprovalBoundary
+    from jason_runtime.maintenance_process import http_runtime_settings
+    from kernel.capabilities import CapabilityLifecycle
+
+    settings = _settings(tmp_path)
+    name = "synthetic.native.maintain"
+    app = build_runtime_application(settings)
+    assert name not in app.governed_orchestrator._invoker.registered_capabilities()
+    policy = tmp_path / "shared-approval-policy.json"
+    policy.write_text(json.dumps({"schema_version":"1.0","organizations":{"aot":{
+        "role_members":{"owner":["owner"]},"capability_roles":{name:["owner"]},
+        "disabled_principals":[],"max_risk":3,"production_allowed":True,
+        "request_retention_allowed":True,"max_ttl_seconds":1800}}}))
+    configured = replace(settings,universal_approval_mode="enforced",
+        universal_approval_db=tmp_path/"shared-approval.db",universal_approval_policy=policy)
+    boundary = NativeApprovalBoundary(object(),lambda:datetime.now(timezone.utc),
+                                      contracts=((name,"2.0.0"),))
+    with pytest.raises(PermissionError,match="Ticket Core"):
+        build_runtime_application(configured,maintenance_profile="ticket_worker",
+                                  native_approval_boundary=boundary)
+    with pytest.raises(PermissionError,match="canonical enforced"):
+        build_runtime_application(settings,native_approval_boundary=boundary)
+    http = build_runtime_application(http_runtime_settings(configured),
+                                     native_approval_boundary=boundary)
+    assert http.capabilities.get_current(capability_name=name).lifecycle_status is CapabilityLifecycle.ACTIVE
+    assert name in http.governed_orchestrator._invoker.registered_capabilities()
+    assert http.universal_approval_handler.native_boundary is boundary
+    assert http.universal_approval_handler.plan_runner.indeterminate_readback is not None

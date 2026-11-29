@@ -28,7 +28,7 @@ from implementation.kernel.signed_owner_release_v2 import (
     read_retired_release_policy, require_retired_release_mode,
     require_normal_deployment_enabled, OWNER_PRINCIPAL,
 )
-from tools.pmv4_host_release_guard import IndependentHostGuard
+from tools.pmv4_host_release_guard import IndependentHostGuard, HostGateDenied
 from tools.scoped_backport_native_host import (
     NativeScopedBackportHost, ROOT_STATE, CONTROL, DRIFT, FREEZE,
     TRUST_KEY, APPROVAL, exact_file, root_directory, root_json,
@@ -41,6 +41,7 @@ INSTALL = Path("/usr/local/lib/jason/scoped-backport")
 INSTALLED = INSTALL / "tools/scoped_backport_coordinated_host.py"
 POLICY = Path("/etc/jason-owner-release/scoped-backport-coordinated-installed.json")
 PRIVATE = ROOT_STATE / "coordinated"
+TEAMS_OBJECTIVES = Path("/var/lib/jason-owner-release/objectives")
 MANIFEST = PRIVATE / "manifest.json"
 PROFILE = PRIVATE / "profile.json"
 REPO = PRIVATE / "source.git"
@@ -84,6 +85,27 @@ FILES = {
     "normal_approval_watch": Path("/etc/systemd/system/jason-scoped-backport-requests.path.d/95-coordinated-normal-release.conf"),
     "normal_recovery_dispatch": Path("/etc/systemd/system/jason-scoped-backport-recovery.service.d/95-coordinated-normal-release.conf"),
 }
+RETENTION_REVIEW_FILES = {
+    "retention_review_planner": INSTALL / "tools/rollback_retention_plan.py",
+    "retention_review_native": INSTALL / "tools/rollback_retention_native.py",
+    "retention_review_policy": Path("/etc/jason-owner-release/rollback-retention-policy-v2.json"),
+}
+
+
+def installed_file_closure(policy):
+    keys=set(policy["file_sha256"])
+    base=set(FILES)
+    if keys==base:
+        return FILES
+    if policy["schema_version"]=="3.0" and keys==base|set(RETENTION_REVIEW_FILES):
+        return {**FILES,**RETENTION_REVIEW_FILES}
+    deny("COORDINATED_INSTALL_CLOSURE")
+
+
+def retention_review_installed(policy):
+    return set(RETENTION_REVIEW_FILES) <= set(installed_file_closure(policy))
+
+
 POLICY_FIELDS = {
     "schema_version", "manifest_sha256", "profile_sha256", "source_sha",
     "file_sha256", "native_reader_migration_receipt_sha256",
@@ -341,9 +363,7 @@ def verify_installed_policy(profile: Mapping | None = None) -> dict:
     else:
         deny("COORDINATED_ROOT_INSTALL_POLICY")
     require_sha(p["source_sha"], "ROOT_SOURCE")
-    if set(p["file_sha256"]) != set(FILES):
-        deny("COORDINATED_INSTALL_CLOSURE")
-    for name, path in FILES.items():
+    for name, path in installed_file_closure(p).items():
         if sha256(trusted_bytes(path)).hexdigest() != p["file_sha256"][name]:
             deny("COORDINATED_INSTALLED_SOURCE_DRIFT")
     verify_effective_schedule()
@@ -780,6 +800,45 @@ class CoordinatedHost(NativeScopedBackportHost):
         for path in self.root.joinpath("transactions").glob("release-*.json"):
             if path == self._journal_path(manifest) or root_json(path).get("outcome") not in RESOLVED:
                 deny("COORDINATED_PRIOR_ATTEMPT")
+        self.require_previous_teams_readback(manifest)
+
+    def require_previous_teams_readback(self, manifest):
+        # A new offer cannot replace the only live profile before the prior
+        # Root worker has independently retained its verified completion.
+        if not self._staging:
+            return
+        self._locked()
+        prior = active_staged_offer()
+        if prior is None or prior["manifest"]["release_id"] == manifest["release_id"]:
+            return
+        previous = prior["manifest"]
+        path = self._journal_path(previous)
+        if not os.path.lexists(path):
+            return
+        j = root_json(path)
+        if (j.get("authority_kind") != "verified_original_teams_plan"
+                or j.get("outcome") != "production_components_verified"):
+            return
+        ref = j.get("teams_claim")
+        if (not isinstance(ref,dict) or ref.get("approval_id") != j.get("approval_id")
+                or not isinstance(ref.get("approval_id"),str)
+                or not re.fullmatch(r"planapproval-(?:objective-)?[0-9a-f]{32}",ref["approval_id"])):
+            deny("COORDINATED_PRIOR_TEAMS_CLAIM")
+        directory = TEAMS_OBJECTIVES / ref["approval_id"]
+        trusted_directory(directory)
+        root_directory(directory)
+        co.retained_teams_claim(ref, read_record=lambda name:root_json(directory/name,max_size=196608),
+            capability=co.TEAMS_RELEASE_CAPABILITY,arguments=co.teams_release_arguments(previous))
+        outcome = directory / ("outcome-" + str(ref["step_index"]) + ".json")
+        if not os.path.lexists(outcome):
+            deny("COORDINATED_PRIOR_TEAMS_READBACK_PENDING")
+        row=root_json(outcome,max_size=196608)
+        if (row.get("status")!="verified" or any(row.get(k)!=ref[k] for k in
+                ("approval_id","plan_fingerprint","step_index","claim_id"))
+                or row.get("candidate_sha")!=previous["candidate_sha"]
+                or row.get("scope_sha256")!=previous["scope_sha256"]
+                or row.get("manifest_sha256")!=digest(previous)):
+            deny("COORDINATED_PRIOR_TEAMS_READBACK_CHANGED")
 
     def consumed_approvals(self) -> frozenset[str]:
         folder = ROOT_STATE / "consumed-owner-approvals"
@@ -802,6 +861,49 @@ class CoordinatedHost(NativeScopedBackportHost):
         })
         self._journal_update(self.active_offer, "one_use_owner_proof_consumed")
 
+    def verify_teams_claim(self, manifest: Mapping, reference: Mapping) -> dict:
+        self._bound(manifest)
+        self._locked()
+        aid = reference.get("approval_id")
+        if type(aid) is not str or not re.fullmatch(r"planapproval-(?:objective-)?[0-9a-f]{32}", aid):
+            deny("COORDINATED_TEAMS_REFERENCE")
+        directory = TEAMS_OBJECTIVES / aid
+        trusted_directory(directory)
+        root_directory(TEAMS_OBJECTIVES)
+        root_directory(directory)
+        return co.retained_teams_claim(reference,
+            read_record=lambda name: root_json(directory / name, max_size=196608),
+            capability=co.TEAMS_RELEASE_CAPABILITY, arguments=co.teams_release_arguments(manifest))
+
+    def consume_teams_claim(self, manifest: Mapping, reference: Mapping) -> None:
+        self._bound(manifest)
+        self._locked()
+        journal = self._journal(manifest)
+        if (journal.get("authority_kind") != "verified_original_teams_plan"
+                or journal.get("teams_claim") != reference
+                or journal.get("teams_claim_consumed") is not False
+                or journal.get("approval_id") != reference.get("approval_id")):
+            deny("COORDINATED_TEAMS_CONSUMPTION")
+        self.verify_teams_claim(manifest, reference)
+        # The Root claim is already one-use; this native transaction receipt
+        # binds its consumption to this exact release, not another ledger.
+        self._journal_update(manifest, "one_use_teams_claim_consumed",
+                             teams_claim_consumed=True)
+
+    def authorization_consumed(self, manifest: Mapping, journal: Mapping) -> bool:
+        self._bound(manifest)
+        self._locked()
+        if journal.get("authority_kind") == "verified_original_teams_plan":
+            if (journal.get("teams_claim_consumed") is not True
+                    or not isinstance(journal.get("teams_claim"), dict)
+                    or journal["teams_claim"].get("approval_id") != journal.get("approval_id")):
+                return False
+            self.verify_teams_claim(manifest, journal["teams_claim"])
+            return True
+        if "authority_kind" in journal or "teams_claim" in journal:
+            deny("COORDINATED_UNKNOWN_NATIVE_AUTHORITY")
+        return journal["approval_id"] in self.consumed_approvals()
+
     def snapshot_protected(self) -> dict:
         self._require_root_trust()
         return {name: peer_snapshot(required_container(name), name)
@@ -810,8 +912,17 @@ class CoordinatedHost(NativeScopedBackportHost):
     def record_intent(self, manifest: Mapping, decision: Mapping, protected: Mapping) -> None:
         self._bound(manifest)
         self._locked()
+        authority = {}
+        if decision.get("authority_kind") == "verified_original_teams_plan":
+            reference = self.verify_teams_claim(manifest, decision["teams_claim"])
+            if decision["approval_id"] != reference["approval_id"]:
+                deny("COORDINATED_TEAMS_INTENT_REFERENCE")
+            authority = {"authority_kind": "verified_original_teams_plan",
+                         "teams_claim": reference, "teams_claim_consumed": False}
+        elif "authority_kind" in decision or "teams_claim" in decision:
+            deny("COORDINATED_UNKNOWN_NATIVE_AUTHORITY")
         atomic_root_json(self._journal_path(manifest), {
-            "schema_version":"2.0", "manifest_sha256":digest(manifest),
+            **authority, "schema_version":"2.0", "manifest_sha256":digest(manifest),
             "release_id":manifest["release_id"], "scope_sha256":manifest["scope_sha256"],
             "approval_id":decision["approval_id"], "protected_before":protected,
             "original_configs":self.original_configs, "original_components":self.original_components,
@@ -824,7 +935,10 @@ class CoordinatedHost(NativeScopedBackportHost):
     def frozen_transaction(self, manifest: Mapping, decision: Mapping):
         self._bound(manifest)
         self._locked()
-        if decision["approval_id"] not in self.consumed_approvals() or self._frozen(manifest) != self.freeze_before:
+        journal = self._journal(manifest)
+        if (journal["approval_id"] != decision["approval_id"]
+                or not self.authorization_consumed(manifest, journal)
+                or self._frozen(manifest) != self.freeze_before):
             deny("COORDINATED_FROZEN_TRANSACTION_NOT_AUTHORIZED")
         if manifest["schema_version"] == "3.0":
             require_normal_deployment_enabled(FREEZE.parent, manifest["release_policy_sha256"])
@@ -847,7 +961,7 @@ class CoordinatedHost(NativeScopedBackportHost):
         if m["schema_version"] == "3.0":
             require_normal_deployment_enabled(FREEZE.parent, m["release_policy_sha256"])
         journal = self._journal(m)
-        if (journal["approval_id"] not in self.consumed_approvals()
+        if (not self.authorization_consumed(m, journal)
                 or not exact_original(required_container(t["name"]), t)
                 or config_fingerprint(required_container(t["name"])) != journal["original_configs"][t["name"]]):
             deny("COORDINATED_PREMUTATION_BASELINE_CHANGED")
@@ -1020,22 +1134,44 @@ class CoordinatedHost(NativeScopedBackportHost):
     def recover(self, m: Mapping) -> dict:
         """Crash recovery only; never promotes or closes a breaker."""
         self._bound(m)
-        with self.release_lock(m):
-            self._require_current_staged_scope()
-            journal = self._journal(m)
-            if journal["manifest_sha256"] != digest(m) or journal["scope_sha256"] != m["scope_sha256"]:
-                deny("COORDINATED_RECOVERY_SCOPE")
-            if journal.get("outcome") in RESOLVED:
-                return {"status":"resolved_prior_attempt_no_action"}
-            self.open_breaker("SCOPED_BACKPORT_COORDINATED_INTERRUPTED_TRANSACTION")
-            if journal.get("mutation_attempted"):
-                if journal["approval_id"] not in self.consumed_approvals():
-                    deny("COORDINATED_RECOVERY_NO_CONSUMED_PROOF")
-                for t in reversed(m["targets"]):
-                    self.restore_exact_target(m,t)
-                self.verify_rollback(m)
-                self.clear_component_readback(m)
-            self.verify_protected_unchanged(journal["protected_before"])
-            self.verify_freeze_restored(m)
-            self.record_outcome(m,"rollback_verified" if journal.get("mutation_attempted") else "failed_before_mutation")
-            return {"status":"interrupted_rollback_verified_breaker_open"}
+        entered = False
+        try:
+            with self.release_lock(m):
+                entered = True
+                self._require_current_staged_scope()
+                journal = self._journal(m)
+                if journal["manifest_sha256"] != digest(m) or journal["scope_sha256"] != m["scope_sha256"]:
+                    deny("COORDINATED_RECOVERY_SCOPE")
+                if journal.get("outcome") in RESOLVED:
+                    return {"status":"resolved_prior_attempt_no_action"}
+                self.open_breaker("SCOPED_BACKPORT_COORDINATED_INTERRUPTED_TRANSACTION")
+                if journal.get("mutation_attempted"):
+                    if not self.authorization_consumed(m, journal):
+                        deny("COORDINATED_RECOVERY_NO_CONSUMED_PROOF")
+                    for t in reversed(m["targets"]):
+                        self.restore_exact_target(m,t)
+                    self.verify_rollback(m)
+                    self.clear_component_readback(m)
+                self.verify_protected_unchanged(journal["protected_before"])
+                self.verify_freeze_restored(m)
+                self.record_outcome(m,"rollback_verified" if journal.get("mutation_attempted") else "failed_before_mutation")
+                return {"status":"interrupted_rollback_verified_breaker_open"}
+        except HostGateDenied as exc:
+            # Only actual lock-acquisition contention on an independently
+            # root-custodied TERMINAL transaction is an expected deferral.
+            # Never suppress a failure inside recovery, a changed/unresolved
+            # journal, an untrusted lock, or a failure to read exact evidence.
+            # No release mutation, rollback, breaker reset or success receipt
+            # occurs here. The existing scheduler retries on its next tick.
+            if entered or str(exc) != "PMV4_HOST_TRANSACTION_BUSY":
+                raise
+            journal = root_json(self._journal_path(m))
+            if (journal.get("release_id") != m["release_id"]
+                    or journal.get("manifest_sha256") != digest(m)
+                    or journal.get("scope_sha256") != m["scope_sha256"]
+                    or journal.get("status") != "outcome_recorded"
+                    or journal.get("outcome") not in RESOLVED):
+                raise
+            return {"status": "coordinated_recovery_deferred_host_transaction_busy",
+                    "release_id": m["release_id"], "mutation_attempted": False,
+                    "recovery_verified": False, "retry": "next_scheduled_run"}

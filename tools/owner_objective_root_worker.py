@@ -2,6 +2,7 @@
 """Root entrypoint for typed, exact objective operations; no shell interface."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from hashlib import sha256
 import importlib.util
@@ -19,16 +20,28 @@ ENTRY = TRUSTED / "tools/owner_objective_root_worker.py"
 CONFIG = Path("/etc/jason-owner-release/owner-objective.json")
 SPOOL = Path("/var/lib/jason-owner-release/owner-objective-inbox")
 PRIVATE = Path("/var/lib/jason-owner-release/objectives")
+NATIVE_INSTALL = Path("/usr/local/lib/jason/scoped-backport")
+CURRENT_POLICY = Path("/var/lib/jason/authority/universal-approval-policy.json")
+CURRENT_AUTHORITY = Path("/var/lib/jason/authority/authority.sqlite3")
+CURRENT_BINDINGS = Path("/var/lib/jason/governed-ticket-shared/teams-identity-bindings.sqlite3")
+CURRENT_SPOOL = Path("/var/lib/jason/authority/owner-objective-inbox")
+CURRENT_RESULTS = Path("/etc/jason-owner-release/coordinated-readback/owner-objective-results")
+CURRENT_REGISTRATION = CURRENT_RESULTS.parent / "owner-objective-registration.json"
+CURRENT_PROCESSED = PRIVATE / "processed"
+CURRENT_CONTRACTS = {
+    "coordinated-release": ("release.production.native.promote", "1.0.0"),
+    "coordinated-controller": ("release.controller.maintenance.upgrade", "1.0.0"),
+}
 _ID = re.compile(r"[0-9a-f]{64}\Z")
 
 
-def root_read(path: Path, mode=0o444, maximum=2000000, empty_ok=False) -> bytes:
+def root_read(path: Path, mode=0o444, maximum=2000000, empty_ok=False, *, uid=0) -> bytes:
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as stream:
         m, link = os.fstat(stream.fileno()), path.lstat()
         if (not stat.S_ISREG(m.st_mode) or stat.S_ISLNK(link.st_mode)
                 or (m.st_dev, m.st_ino) != (link.st_dev, link.st_ino)
-                or m.st_uid != 0 or m.st_gid != 0 or m.st_nlink != 1
+                or m.st_uid != uid or m.st_gid != uid or m.st_nlink != 1
                 or stat.S_IMODE(m.st_mode) != mode or not (0 if empty_ok else 1) <= m.st_size <= maximum):
             raise PermissionError("OBJECTIVE_ROOT_FILE_IDENTITY")
         raw = stream.read(maximum + 1)
@@ -48,7 +61,7 @@ def load_verified(path: Path, name: str, expected: str):
     return module
 
 
-def active_owner(config, tenant, oid):
+def active_owner(config, tenant, oid, *, capabilities=None):
     if tenant != config["tenant_id"] or oid != config["owner_oid"]:
         return None
     binding = sqlite3.connect("file:" + config["bindings_db"] + "?mode=ro", uri=True, timeout=2)
@@ -67,10 +80,10 @@ def active_owner(config, tenant, oid):
         service = authority.execute("SELECT payload FROM identities WHERE identity_id=?",
                                     (config["requester_identity_id"],)).fetchone()
         required = config["required_grants_sha256"]
-        if not isinstance(required, dict) or len(required) != 6:
+        caps = ({"release.documentation.publisher.restore", "release.documentation.publisher.verify",
+                 "interaction.owner.acceptance.record"} if capabilities is None else set(capabilities))
+        if not caps or not isinstance(required, dict) or len(required) != 2 * len(caps):
             return None
-        caps = {"release.documentation.publisher.restore", "release.documentation.publisher.verify",
-                "interaction.owner.acceptance.record"}
         needed = {(subject, capability) for subject in (expected, config["requester_identity_id"])
                   for capability in caps}
         found = set()
@@ -83,6 +96,8 @@ def active_owner(config, tenant, oid):
             if (sha256(raw).hexdigest() != digest or grant.get("status") != "active"
                     or grant.get("organization_id") != "aot" or grant.get("client_id") is not None
                     or grant.get("permission") != "execute"
+                    or (capabilities is not None and grant.get("approval_required") is not
+                        (grant.get("subject_id") == config["requester_identity_id"]))
                     or grant.get("effective_from") is not None or grant.get("effective_until") is not None):
                 return None
             found.add((grant.get("subject_id"), grant.get("capability")))
@@ -107,23 +122,22 @@ def active_owner(config, tenant, oid):
     return expected
 
 
-def runtime(config):
-    from tools.pmv4_teams_objective_admission import canonical, plan_digest
-    from tools.pmv4_teams_objective_store import RootObjectiveStore
-    from tools.pmv4_objective_documentation import DocumentationObjectiveActions
-    from tools import owner_objective_source_verifier
+def verify_code_closure(config):
     files = config["files_sha256"]
+    if not isinstance(files, dict) or not 1 <= len(files) <= 512:
+        raise PermissionError("OBJECTIVE_INSTALLED_CODE_CLOSURE_REQUIRED")
     for name, expected in files.items():
+        path = Path(name)
+        if (path.is_absolute() or ".." in path.parts or (config.get("schema_version") == "2.0" and path.suffix != ".py")
+                or path.parts[0] not in ("tools", "implementation")
+                or not isinstance(expected, str) or not _ID.fullmatch(expected)):
+            raise PermissionError("OBJECTIVE_INSTALLED_CODE_PATH")
         if sha256(root_read(TRUSTED / name, empty_ok=True)).hexdigest() != expected:
             raise PermissionError("OBJECTIVE_INSTALLED_CODE_CLOSURE_CHANGED")
-    original_path = TRUSTED / "tools/documentation_publisher_install.py"
-    raw = root_read(original_path)
-    if sha256(raw).hexdigest() != "31af4fcfa40e6e976c10dc2bef8709f32e542358f89929b232dc18b8295f027a":
-        raise PermissionError("OBJECTIVE_REVIEWED_NATIVE_PRIMITIVES_CHANGED")
-    original = {"__name__": "objective_existing_native_primitives", "__file__": str(original_path)}
-    exec(compile(raw, str(original_path), "exec"), original)
-    native, namespace = original["primitives"]()
-    native["objective_host_transaction"] = namespace["locks"]
+    return files
+
+
+def gateway_verifier(config, files):
     signed_path = "implementation/connectors/openclaw/src/jason_openclaw/signed_transport.py"
     signed = load_verified(TRUSTED / signed_path, "objective_existing_signed_transport", files[signed_path])
     from cryptography.hazmat.primitives.serialization import load_pem_public_key, Encoding, PublicFormat
@@ -139,6 +153,93 @@ def runtime(config):
         raise PermissionError("OBJECTIVE_GATEWAY_KEY_SET_REQUIRED")
     machines = {row["key_id"]: row["machine_identity"] for row in config["gateway_keys"]}
     authenticator = signed.Ed25519TransportAuthenticator(public, machines)
+    return authenticator, frozenset(machines.values())
+
+
+def current_registration(config):
+    operations = config.get("operations")
+    if (not isinstance(operations, list) or not operations
+            or len(set(operations)) != len(operations)
+            or not set(operations) <= CURRENT_CONTRACTS.keys()
+            or config.get("requester_identity_id") != "jason-autonomy-worker"
+            or config.get("policy_path") != str(CURRENT_POLICY)
+            or config.get("authority_db") != str(CURRENT_AUTHORITY)
+            or config.get("bindings_db") != str(CURRENT_BINDINGS)
+            or config.get("activation_path") != str(CURRENT_REGISTRATION)
+            or not re.fullmatch(r"[0-9a-f]{40}", config.get("source_sha", ""))
+            or not _ID.fullmatch(config.get("policy_digest", ""))
+            or (("coordinated-controller" in operations) != isinstance(config.get("controller_scope"), dict))):
+        raise PermissionError("OBJECTIVE_CURRENT_REGISTRATION")
+    return {"schema_version": "2.0", "ready": True, "source_sha": config["source_sha"],
+            "policy_digest": config["policy_digest"],
+            "requester_identity_id": config["requester_identity_id"],
+            "contracts": [list(CURRENT_CONTRACTS[name]) for name in sorted(operations)]}
+
+
+def current_policy(config, plan_digest):
+    # Re-read the actual existing canonical policy, not a stale private copy.
+    policy = json.loads(root_read(CURRENT_POLICY, 0o600, maximum=65536, uid=1000))
+    if plan_digest(policy) != config["policy_digest"]:
+        raise PermissionError("OBJECTIVE_POLICY_CHANGED")
+    return policy
+
+
+def current_runtime(config, files, authenticator, machines):
+    from tools.pmv4_teams_objective_admission import canonical, plan_digest
+    from tools.pmv4_teams_objective_store import RootObjectiveStore
+    from tools import scoped_backport_coordinated_host as live
+    from tools.pmv4_objective_coordinated_release import CoordinatedReleaseObjective
+    from tools.pmv4_objective_controller_upgrade import ControllerUpgradeObjective
+    expected = current_registration(config)
+    activation = json.loads(root_read(CURRENT_REGISTRATION))
+    if activation != expected:
+        raise PermissionError("OBJECTIVE_CURRENT_ACTIVATION_CHANGED")
+    bindings = []
+    # Recover an interrupted, already-authorized maintenance before checking a
+    # potentially half-written controller/pin. No new effect or vote is issued.
+    if "coordinated-controller" in config["operations"]:
+        action = ControllerUpgradeObjective(config["controller_scope"], config["policy_digest"])
+        action.recover_interrupted()
+        bindings.append(NativeOperationBinding(action.profile, action))
+    live.verify_installed_policy()
+    current_policy(config, plan_digest)
+    if "coordinated-release" in config["operations"]:
+        offer = live.active_staged_offer()
+        if offer is not None:
+            action = CoordinatedReleaseObjective(offer["manifest"], offer["profile"], config["policy_digest"])
+            bindings.append(NativeOperationBinding(action.profile, action))
+    actions = RegisteredNativeOperations(tuple(bindings))
+    caps = tuple(name for name, version in expected["contracts"])
+
+    def current_owner(tenant, oid):
+        current_policy(config, plan_digest)
+        return active_owner(config, tenant, oid, capabilities=caps)
+
+    ports = dict(authenticator=authenticator, allowed_machine_identities=machines,
+        policy_digest=config["policy_digest"], registered_profiles=actions.profiles,
+        allowed_components=frozenset(p.component_id for p in actions.profiles),
+        current_owner_identity=current_owner)
+    native = {"read": lambda path, uid, mode: live.exact_file(path, uid=uid, mode=mode)}
+    return RootObjectiveStore(), actions, ports, native, canonical
+
+
+def runtime(config):
+    files = verify_code_closure(config)
+    authenticator, machines = gateway_verifier(config, files)
+    if config.get("schema_version") == "2.0":
+        return current_runtime(config, files, authenticator, machines)
+    from tools.pmv4_teams_objective_admission import canonical, plan_digest
+    from tools.pmv4_teams_objective_store import RootObjectiveStore
+    from tools.pmv4_objective_documentation import DocumentationObjectiveActions
+    from tools import owner_objective_source_verifier
+    original_path = TRUSTED / "tools/documentation_publisher_install.py"
+    raw = root_read(original_path)
+    if sha256(raw).hexdigest() != "31af4fcfa40e6e976c10dc2bef8709f32e542358f89929b232dc18b8295f027a":
+        raise PermissionError("OBJECTIVE_REVIEWED_NATIVE_PRIMITIVES_CHANGED")
+    original = {"__name__": "objective_existing_native_primitives", "__file__": str(original_path)}
+    exec(compile(raw, str(original_path), "exec"), original)
+    native, namespace = original["primitives"]()
+    native["objective_host_transaction"] = namespace["locks"]
     policy = json.loads(root_read(Path(config["policy_path"])))
     store = RootObjectiveStore()
     native_manifest = json.loads(root_read(Path(config["documentation_manifest"])))
@@ -150,20 +251,70 @@ def runtime(config):
         verify_source=lambda candidate: owner_objective_source_verifier.verify(config, candidate),
         receipt_directory=PRIVATE / "native-receipts")
     ports = dict(authenticator=authenticator,
-        allowed_machine_identities=frozenset(machines.values()),
+        allowed_machine_identities=machines,
         policy_digest=policy_digest, allowed_components=frozenset({"documentation-publisher"}),
         current_owner_identity=lambda tenant, oid: active_owner(config, tenant, oid))
     return store, actions, ports, native, canonical
 
 
+@dataclass(frozen=True)
+class NativeOperationBinding:
+    """Internal installed binding. Neither a spool request nor config names a callable.
+
+    The typed handler owns live manifest/rollback/host preflight, exact mutation
+    and independent readback. It must call reauthorize inside its native
+    transaction before mutation. Only the trusted installed composition creates
+    these bindings from reviewed native manifests.
+    """
+    profile: object
+    handler: object
+
+
+class RegisteredNativeOperations:
+    def __init__(self, bindings):
+        from tools.pmv4_teams_objective_admission import ReviewedNativeProfile
+        if (not isinstance(bindings, tuple) or not 1 <= len(bindings) <= 32
+                or any(not isinstance(b, NativeOperationBinding)
+                    or not isinstance(b.profile, ReviewedNativeProfile)
+                    or not all(callable(getattr(b.handler, method, None))
+                        for method in ("preflight", "execute", "readback"))
+                    for b in bindings)):
+            raise PermissionError("OBJECTIVE_TYPED_NATIVE_REGISTRATION_REQUIRED")
+        digests = {b.profile.sha256 for b in bindings}
+        if len(digests) != len(bindings):
+            raise PermissionError("OBJECTIVE_DUPLICATE_NATIVE_PROFILE")
+        self.bindings = bindings
+
+    @property
+    def profiles(self):
+        return tuple(binding.profile for binding in self.bindings)
+
+    def select(self, enrollment, ports):
+        from tools.pmv4_teams_objective_admission import resolve_registered_profile
+        if ports.get("registered_profiles") != self.profiles:
+            raise PermissionError("OBJECTIVE_NATIVE_PROFILE_REGISTRY_CHANGED")
+        profile = resolve_registered_profile(enrollment["material"]["requests"],
+            profiles=self.profiles, policy_digest=ports["policy_digest"],
+            allowed_components=ports["allowed_components"])
+        return next(binding.handler for binding in self.bindings
+                    if binding.profile.sha256 == profile.sha256)
+
+
 def process(message: dict, config: dict, context) -> dict:
     store, actions, ports, native, canonical = context
+    registered = isinstance(actions, RegisteredNativeOperations)
+    profiles = actions.profiles if registered else None
+    if ports.get("registered_profiles") != profiles:
+        raise PermissionError("OBJECTIVE_NATIVE_PROFILE_REGISTRY_CHANGED")
+    registry_args = ({"registered_profiles": profiles} if registered else {})
+    def selected(enrollment):
+        return actions.select(enrollment, ports) if registered else actions
     op = message.get("operation")
     activation = json.loads(root_read(Path(config["activation_path"])))
     if (op != "status" and (activation.get("ready") is not True
             or activation.get("source_sha") != config["source_sha"])):
         raise PermissionError("OBJECTIVE_INSTALLATION_ACCEPTANCE_PENDING")
-    if op in ("readback", "status", "execute"):
+    if op in ("readback", "status", "execute", "review", "receipt"):
         observation = message.get("observation_id")
         if not isinstance(observation, str) or not re.fullmatch(r"[0-9a-f]{32}", observation):
             raise PermissionError("OBJECTIVE_READBACK_OBSERVATION_ID")
@@ -171,11 +322,23 @@ def process(message: dict, config: dict, context) -> dict:
     if message.get("schema_version") != "1.0":
         raise PermissionError("OBJECTIVE_REQUEST_SCHEMA")
     now = datetime.now(timezone.utc)
+    if op == "review" and set(message) == {"schema_version", "operation", "component_id"} and registered:
+        matches = [b for b in actions.bindings if b.profile.component_id == message["component_id"]]
+        if (len(matches) != 1
+                or ports["current_owner_identity"](config["tenant_id"], config["owner_oid"]) != config["owner_identity_id"]
+                or matches[0].handler.preflight(step_index=0, after_attempt=False) is not True):
+            raise PermissionError("OBJECTIVE_CURRENT_PROFILE_UNAVAILABLE")
+        profile = matches[0].profile
+        return {"profile": profile.material(), "profile_sha256": profile.sha256,
+                "expected_steps": list(profile.expected_steps())}
     approval_id = message.get("approval_id")
     if op == "stage" and set(message) == {"schema_version", "operation", "approval_id", "material"}:
         # Every Root argument must equal the separately prepared native manifest;
         # a valid-looking arbitrary hash or caller projection cannot stage a card.
         def preflight(candidate):
+            if registered:
+                handler = selected(candidate)
+                return handler.preflight(step_index=0, after_attempt=False)
             steps = candidate["material"]["requests"]
             if ([step.get("capability_name") for step in steps] != [
                     "release.documentation.publisher.restore", "release.documentation.publisher.verify"]):
@@ -187,42 +350,96 @@ def process(message: dict, config: dict, context) -> dict:
         staged = store.stage(approval_id=approval_id, material=message["material"], at=now,
             policy_digest=ports["policy_digest"], allowed_components=ports["allowed_components"],
             allowed_requesters=frozenset({config["requester_identity_id"]}),
-            native_preflight=preflight)
+            native_preflight=preflight, **registry_args)
         return {k: staged[k] for k in ("approval_id", "plan_fingerprint", "card_instance_challenge")}
     if op == "deliver" and set(message) == {"schema_version", "operation", "approval_id"}:
         from tools.owner_objective_teams_delivery import send
-        if (active_owner(config, config["tenant_id"], config["owner_oid"]) != config["owner_identity_id"]
-                or actions.preflight() is not True):
+        if registered:
+            enrolled = store._read(store._plan(approval_id) / "enrollment.json")
+            handler = selected(enrolled)
+            owner = ports["current_owner_identity"](config["tenant_id"], config["owner_oid"])
+            ready = handler.preflight(step_index=0, after_attempt=False)
+        else:
+            owner = active_owner(config, config["tenant_id"], config["owner_oid"])
+            ready = actions.preflight()
+        if owner != config["owner_identity_id"] or ready is not True:
             raise PermissionError("OBJECTIVE_DELIVERY_LIVE_PREFLIGHT")
+        def deliver(enrolled):
+            if registered:
+                return send(enrolled, config, native, registered_profiles=profiles,
+                    policy_digest=ports["policy_digest"], allowed_components=ports["allowed_components"])
+            return send(enrolled, config, native)
         provider_id = store.deliver(approval_id=approval_id, at=now,
             policy_digest=ports["policy_digest"], allowed_components=ports["allowed_components"],
-            native_delivery=lambda enrolled: send(enrolled, config, native))
+            native_delivery=deliver, **registry_args)
         return {"approval_id": approval_id, "provider_message_id": provider_id}
     if op == "delivery" and set(message) == {"schema_version", "operation", "approval_id", "provider_message_id"}:
-        enrolled = store._enrollment(store._plan(approval_id))
-        if enrolled["provider_message_id"] != message["provider_message_id"]:
+        try:
+            enrolled = store._enrollment(store._plan(approval_id))
+        except FileNotFoundError as exc:
+            raise PermissionError("OBJECTIVE_ROOT_DELIVERY_NOT_CONFIRMED") from exc
+        if (not isinstance(enrolled["provider_message_id"], str)
+                or not enrolled["provider_message_id"]
+                or enrolled["provider_message_id"] != message["provider_message_id"]):
             raise PermissionError("OBJECTIVE_ROOT_DELIVERY_NOT_CONFIRMED")
         return {"approval_id": approval_id, "delivery_recorded": True}
     if op == "admit" and set(message) == {"schema_version", "operation", "approval_id", "signed_envelope"}:
         return store.admit(approval_id=approval_id, signed_envelope=message["signed_envelope"],
                            at=now, verify_ports=ports)
+    if op == "receipt" and registered and set(message) == {
+            "schema_version", "operation", "approval_id", "step_index", "signed_envelope"}:
+        index = message["step_index"]
+        claim, outcome = store.historical_native_claim(approval_id=approval_id, step_index=index,
+            signed_envelope=message["signed_envelope"], authenticator=ports["authenticator"],
+            allowed_machine_identities=ports["allowed_machine_identities"])
+        if outcome is not None:
+            return outcome
+        # Only an already existing native claim can reach this read-only port.
+        # Its handler cannot execute or reauthorize a mutation.
+        handler = selected(store._enrollment(store._plan(approval_id)))
+        return store.complete_from_native_readback(approval_id=approval_id,
+            step_index=index,native_readback=handler.readback)
     if op in ("execute", "readback") and set(message) == {
             "schema_version", "operation", "approval_id", "step_index", "signed_envelope"}:
         index = message["step_index"]
         if type(index) is not int or not 0 <= index < 12:
             raise PermissionError("OBJECTIVE_ROOT_STEP_INDEX")
         existing_claim = store._plan(approval_id) / ("claim-" + str(index) + ".json")
-        after_restore = index > 0 or existing_claim.exists()
+        after_attempt = existing_claim.exists()
+        after_restore = index > 0 or after_attempt
+        handler = selected(store._enrollment(store._plan(approval_id))) if registered else actions
+        def preflight(enrolled, step):
+            if registered:
+                return (selected(enrolled) is handler and
+                        handler.preflight(step_index=index, after_attempt=after_attempt))
+            return (step["arguments"] == actions.manifest["step_arguments"]
+                    and actions.preflight(after_restore=after_restore))
         claim = store.claim(approval_id=approval_id, step_index=index,
             signed_envelope=message["signed_envelope"], at=now, verify_ports=ports,
-            native_preflight=lambda enrolled, step: (
-                step["arguments"] == actions.manifest["step_arguments"]
-                and actions.preflight(after_restore=after_restore)),
-            readback_only=op == "readback")
+            native_preflight=preflight, readback_only=op == "readback")
         if op == "execute" and not claim["already_verified"]:
-            actions.execute(claim)
+            if registered:
+                reauthorized = False
+                def reauthorize():
+                    nonlocal reauthorized
+                    # Read the original signed decision, exact stored claim and
+                    # live authority again while the typed native host holds
+                    # its independent mutation lock. Never mint another vote.
+                    current = store.claim(approval_id=approval_id, step_index=index,
+                        signed_envelope=message["signed_envelope"], at=datetime.now(timezone.utc),
+                        verify_ports=ports, native_preflight=preflight, readback_only=True)
+                    if (current["claim_id"] != claim["claim_id"]
+                            or current["already_verified"] is True):
+                        raise PermissionError("OBJECTIVE_NATIVE_CLAIM_CHANGED")
+                    reauthorized = True
+                    return current
+                handler.execute(claim, reauthorize=reauthorize)
+                if not reauthorized:
+                    raise PermissionError("OBJECTIVE_NATIVE_TRANSACTION_AUTHORIZATION_REQUIRED")
+            else:
+                actions.execute(claim)
         return store.complete_from_native_readback(
-            approval_id=approval_id, step_index=index, native_readback=actions.readback)
+            approval_id=approval_id, step_index=index, native_readback=handler.readback)
     if op == "status" and set(message) == {"schema_version", "operation", "approval_id"}:
         return store.status(approval_id=approval_id)
     raise PermissionError("OBJECTIVE_UNREGISTERED_ROOT_OPERATION")
@@ -232,12 +449,26 @@ def once():
     if os.geteuid() != 0 or sys.flags.isolated != 1 or Path(__file__).resolve() != ENTRY:
         raise PermissionError("OBJECTIVE_ISOLATED_INSTALLED_ROOT_REQUIRED")
     config = json.loads(root_read(CONFIG, 0o600))
-    if config.get("schema_version") != "1.0" or config.get("enabled") is not True:
+    if config.get("schema_version") not in ("1.0", "2.0") or config.get("enabled") is not True:
         raise PermissionError("OBJECTIVE_ROOT_POLICY_NOT_ACTIVE")
     # Imports are allowed only from this separately reviewed Root-owned bundle.
     sys.path.insert(0, str(TRUSTED))
+    if config["schema_version"] == "2.0":
+        # Current native modules must load from their own independently
+        # installed root closure, never from an operator checkout or copy.
+        for path in (TRUSTED, TRUSTED / "tools", *TRUSTED.parents,
+                     NATIVE_INSTALL, NATIVE_INSTALL / "tools", *NATIVE_INSTALL.parents):
+            meta = path.lstat()
+            if path.is_symlink() or meta.st_uid != 0 or meta.st_mode & 0o022 or not stat.S_ISDIR(meta.st_mode):
+                raise PermissionError("OBJECTIVE_CURRENT_NATIVE_CUSTODY")
+        current_registration(config)
+        sys.path.insert(0, str(NATIVE_INSTALL))
     context = runtime(config)
-    drain_one(config, context)
+    if config["schema_version"] == "2.0":
+        drain_one(config, context, spool=CURRENT_SPOOL,
+                  results_directory=CURRENT_RESULTS, processed_directory=CURRENT_PROCESSED)
+    else:
+        drain_one(config, context)
 
 
 def read_at(directory_fd, name, *, uid, mode, maximum):
@@ -254,8 +485,26 @@ def read_at(directory_fd, name, *, uid, mode, maximum):
     return raw
 
 
+def open_directory_no_links(path):
+    """Anchor input traversal; an operator-owned ancestor cannot redirect Root."""
+    path = Path(path)
+    if not path.is_absolute() or ".." in path.parts:
+        raise PermissionError("OBJECTIVE_ROOT_DIRECTORY_PATH")
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for name in path.parts[1:]:
+            child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def drain_one(config, context, *, spool=SPOOL, private=PRIVATE,
-              request_uid=1000, result_uid=0):
+              request_uid=1000, result_uid=0, results_directory=None,
+              processed_directory=None):
     """One bounded packet; production once() supplies fixed paths and identities."""
     import fcntl
     lock = os.open(private / "worker.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
@@ -269,7 +518,9 @@ def drain_one(config, context, *, spool=SPOOL, private=PRIVATE,
         try:
             for name, uid, mode in (("requests", request_uid, 0o700), ("results", result_uid, 0o755),
                                     ("processed", result_uid, 0o700)):
-                fd = os.open(spool / name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                location = (results_directory if name == "results" else
+                            processed_directory if name == "processed" else None)
+                fd = open_directory_no_links(location or spool / name)
                 meta = os.fstat(fd)
                 if meta.st_uid != uid or meta.st_gid != uid or stat.S_IMODE(meta.st_mode) != mode:
                     os.close(fd)
@@ -307,7 +558,7 @@ def drain_one(config, context, *, spool=SPOOL, private=PRIVATE,
                         reason = (raw_reason if re.fullmatch(r"[A-Z][A-Z0-9_]{2,120}", raw_reason)
                                   else type(exc).__name__)
                         claimed = False
-                        if (isinstance(message, dict) and message.get("operation") in ("execute", "readback")
+                        if (isinstance(message, dict) and message.get("operation") in ("execute", "readback", "receipt")
                                 and type(message.get("step_index")) is int
                                 and 0 <= message["step_index"] < 12):
                             try:

@@ -1,0 +1,512 @@
+#!/usr/bin/env python3
+"""Reviewed, one-use bootstrap of current-mode native release approval.
+
+Run only from a Root-sealed exact protected-source bundle. Inspection is
+read-only. Apply requires an independently authenticated Entra Owner and the
+exact displayed activation digest. A retained intent permits rollback only.
+Never deploy a container or issue an approval for a production release here.
+"""
+from __future__ import annotations
+import argparse
+import base64
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import re
+import select
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+
+BUNDLE = Path(__file__).resolve().parents[1]
+REPO = Path("/var/lib/jason-scoped-backport/coordinated/source.git")
+NATIVE = Path("/usr/local/lib/jason/scoped-backport")
+AL = ("/usr/sbin/runuser","-u","al","--")
+SAFE_GIT = {"PATH":"/usr/bin:/bin","GIT_CONFIG_NOSYSTEM":"1",
+            "GIT_CONFIG_GLOBAL":"/dev/null","GIT_NO_REPLACE_OBJECTS":"1","GIT_TERMINAL_PROMPT":"0"}
+BOOTSTRAP_FILES = (
+    "tools/owner_objective_current_install.py",
+    "tools/owner_objective_current_install_plan.py",
+    "tools/owner_objective_current_scope.py",
+    "tools/owner_objective_ci.py",
+    "tools/pmv4_e_ci_refresh.py",
+    "tools/scoped_backport_four_unit_drift_reconcile.py",
+)
+KEYS = Path("/var/lib/jason/openclaw/trusted-keys/registry.json")
+TOKEN = Path("/var/lib/jason/openclaw/teams-proactive-token")
+TRIGGERS = ("jason-scoped-backport-requests.path","jason-scoped-backport-recovery.timer")
+WORKERS = ("jason-scoped-backport-requests.service","jason-scoped-backport-recovery.service")
+KEY_PROBE = """const fs=require('node:fs'),c=require('node:crypto');
+const p=c.createPublicKey(fs.readFileSync(process.env.JASON_INGRESS_PRIVATE_KEY_PATH||'/run/jason/ingress.pem'));
+console.log(JSON.stringify({key_id:process.env.JASON_INGRESS_KEY_ID||'openclaw-gateway-2',
+pem:p.export({type:'spki',format:'pem'}),fingerprint:c.createHash('sha256').update(p.export({type:'spki',format:'der'})).digest('hex')}));"""
+# The existing canonical identity repository executes under its existing local
+# service UID. No copy of its database, raw replacement or Owner credential.
+GRANTS_CODE = """import json,sys
+from kernel.identity_authority import SQLiteIdentityAuthorityStore,SQLiteAuthorityGrantRepository,AuthorityGrant,PermissionMode
+from dataclasses import asdict
+store=SQLiteIdentityAuthorityStore(sys.argv[1])
+repo=SQLiteAuthorityGrantRepository(store)
+operation,rows=sys.argv[2],json.loads(sys.argv[3])
+for row in rows:
+    prior=repo.get(row['grant_id'])
+    if operation=='install':
+        assert prior is None,'grant already exists'
+    elif prior is not None:
+        p=asdict(prior);p['permission']=p['permission'].value
+        assert p==row or p==dict(row,status='revoked'),'foreign grant'
+for row in rows:
+    if operation=='install':
+        repo.put(AuthorityGrant(**dict(row,permission=PermissionMode(row['permission']))))
+    else:
+        prior=repo.get(row['grant_id'])
+        if prior is not None and prior.status=='active':repo.revoke(row['grant_id'])
+"""
+# This local UID1000 helper has a fixed target path supplied only by the
+# compiled activation plan. It cannot write a Root-owned directory.
+USER_FILE_CODE = """import os,sys,stat,base64,tempfile
+from pathlib import Path
+p=Path(sys.argv[1]);before=base64.b64decode(sys.argv[2]);after=base64.b64decode(sys.argv[3])
+assert p==Path('/var/lib/jason/authority/universal-approval-policy.json')
+f=os.open(p,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+with os.fdopen(f,'rb') as stream:
+    m=os.fstat(stream.fileno())
+    assert m.st_uid==m.st_gid==1000 and m.st_nlink==1 and stat.S_IMODE(m.st_mode)==0o600 and stat.S_ISREG(m.st_mode)
+    assert stream.read(1000001)==before
+fd,tmp=tempfile.mkstemp(prefix='.native-approval-policy-',dir=p.parent)
+try:
+    with os.fdopen(fd,'wb') as out:
+        os.fchmod(out.fileno(),0o600);out.write(after);out.flush();os.fsync(out.fileno())
+    os.replace(tmp,p)
+    d=os.open(p.parent,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+    try:os.fsync(d)
+    finally:os.close(d)
+finally:
+    if os.path.lexists(tmp):os.unlink(tmp)
+"""
+NATIVE_PROBE = """import sys,json
+sys.path.insert(0,'/usr/local/lib/jason/scoped-backport')
+from tools import scoped_backport_coordinated_host as l
+from tools import scoped_backport_coordinated_root as d
+host,m,p=d.load_installed()
+j=l.root_json(host._journal_path(m))
+assert j['outcome']=='production_components_verified'
+assert j['manifest_sha256']==l.digest(m) and j['scope_sha256']==m['scope_sha256']
+readback=l.readback.verify_live();assert readback is not None
+assert readback['release_id']==m['release_id']
+names=sorted(set(l.co.TARGET_ORDER)|set(l.co.ALWAYS_PROTECTED))
+peers={n:l.peer_snapshot(l.required_container(n),n) for n in names}
+assert all(row['running'] and not row['oom'] for n,row in peers.items() if n!='jason-pmv4-shadow-gateway')
+print(json.dumps({'release_id':m['release_id'],'release_policy_sha256':m['release_policy_sha256'],'readback':readback,'peers':peers},sort_keys=True))"""
+LOCK_PORT = """import sys
+sys.path.insert(0,'/usr/local/lib/jason/scoped-backport')
+from tools.pmv4_host_release_guard import IndependentHostGuard
+with IndependentHostGuard().host_release_transaction():
+    print('LOCKED',flush=True)
+    if sys.stdin.readline()!='RELEASE\\n':raise SystemExit(1)
+"""
+
+
+def need(ok, code):
+    if not ok:
+        raise PermissionError("NATIVE_OBJECTIVE_INSTALL_" + code)
+
+
+def run(*argv, timeout=120, env=None, input=None):
+    p=subprocess.run(list(map(str,argv)),cwd="/",input=input,capture_output=True,timeout=timeout,env=env)
+    need(p.returncode==0,"COMMAND_"+Path(str(argv[0])).name)
+    return p.stdout
+
+
+def git(*args):
+    return run("/usr/bin/git","-C",REPO,"-c","core.hooksPath=/dev/null",*args,
+               timeout=60,env=SAFE_GIT)
+
+
+def root_dir(path):
+    for p in (path,*path.parents):
+        m=p.lstat()
+        need(stat.S_ISDIR(m.st_mode) and m.st_uid==m.st_gid==0
+             and not m.st_mode&0o022 and not p.is_symlink(),"ROOT_DIRECTORY")
+
+
+def read(path, uid, mode, maximum=1_000_000, empty=False, *, fixed_read=False):
+    path=Path(path)
+    if uid==0 and not fixed_read:root_dir(path.parent)
+    need(path.is_absolute() and path.resolve(strict=True)==path,"READ_PATH")
+    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    with os.fdopen(fd,"rb") as stream:
+        m=os.fstat(stream.fileno());link=path.lstat()
+        need(stat.S_ISREG(m.st_mode) and m.st_uid==m.st_gid==uid and m.st_nlink==1
+             and (m.st_dev,m.st_ino)==(link.st_dev,link.st_ino)
+             and stat.S_IMODE(m.st_mode)==mode
+             and (0 if empty else 1)<=m.st_size<=maximum,"FILE_IDENTITY")
+        raw=stream.read(maximum+1)
+    need(len(raw)==m.st_size,"FILE_CHANGED")
+    return raw
+
+
+def sync(path):
+    fd=os.open(path,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+    try:os.fsync(fd)
+    finally:os.close(fd)
+
+
+def write_root(path, before, after, mode):
+    root_dir(path.parent)
+    if before is None:need(not os.path.lexists(path),"NEW_FILE_PRESENT")
+    else:need(read(path,0,mode)==before,"BEFORE_IMAGE_CHANGED")
+    fd,tmp=tempfile.mkstemp(prefix=".native-objective-",dir=path.parent)
+    try:
+        with os.fdopen(fd,"wb") as out:
+            os.fchmod(out.fileno(),mode);out.write(after);out.flush();os.fsync(out.fileno())
+        if before is None:os.link(tmp,path,follow_symlinks=False);os.unlink(tmp)
+        else:os.replace(tmp,path)
+        sync(path.parent)
+        need(read(path,0,mode,maximum=16_000_000)==after,"FILE_READBACK")
+    finally:
+        if os.path.lexists(tmp):os.unlink(tmp)
+
+
+def verify_bundle(candidate, reviewed, *, recovery_scope=None):
+    need(os.geteuid()==0 and sys.flags.isolated and sys.dont_write_bytecode,
+         "ISOLATED_ROOT_REQUIRED")
+    root_dir(BUNDLE);root_dir(REPO)
+    need(all(re.fullmatch(r"[0-9a-f]{40}",v) for v in (candidate,reviewed)),"SOURCE")
+    need(git("remote","get-url","origin").strip()==b"https://github.com/al-teamaot-com/jason.git","ORIGIN")
+    need(git("rev-parse",candidate+"^{tree}")==git("rev-parse",reviewed+"^{tree}"),"REVIEWED_TREE")
+    need({str(p.relative_to(BUNDLE)) for p in BUNDLE.rglob("*") if not p.is_dir()}
+         ==set(BOOTSTRAP_FILES),"BOOTSTRAP_CLOSURE")
+    for name in BOOTSTRAP_FILES:
+        need(read(BUNDLE/name,0,0o444)==git("show",candidate+":"+name),"BOOTSTRAP_SOURCE")
+    if recovery_scope is not None:
+        # Recovery uses the original verified Root intent, not fresh online
+        # approval authority. A newer main or GitHub outage must not prevent
+        # restoration of exact original bytes.
+        need(re.fullmatch(r"[0-9a-f]{64}",recovery_scope),"RECOVERY_SCOPE")
+        ledger=Path("/etc/jason-owner-release/native-objective-current-install-ledger")
+        row=json.loads(read(ledger/(recovery_scope+".intent.json"),0,0o400,maximum=16_000_000))
+        scope=row["scope"]
+        need(row["scope_sha256"]==recovery_scope
+             and sha256(json.dumps(scope,sort_keys=True,separators=(",",":"),allow_nan=False).encode()).hexdigest()==recovery_scope
+             and scope["source_sha"]==candidate and scope["reviewed_sha"]==reviewed
+             and row["owner_oid"]=="bee80bdc-ffb0-4c50-b453-c09d4d411f5f","RECOVERY_AUTHORITY")
+        sys.path.insert(0,str(BUNDLE))
+        from tools import owner_objective_current_install_plan as plan
+        return plan
+    remote=git("ls-remote","origin","refs/heads/main").decode().split()
+    need(remote==[candidate,"refs/heads/main"],"PROTECTED_MAIN_MOVED")
+    sys.path.insert(0,str(BUNDLE))
+    from tools import pmv4_e_ci_refresh as ci
+    from tools.owner_objective_ci import require_acceptance
+    ns=ci.load_pinned_attestor(ci.SOURCE,production=True)
+    ci.paginate_required_checks(ns)
+    evidence=ns["verify_ci"](reviewed)
+    need(evidence["required_ci_passed"] is True and evidence["protected_main_ancestor"] is True,
+         "PROTECTED_CI")
+    require_acceptance(ns["gh_api"],candidate)
+    from tools import owner_objective_current_install_plan as plan
+    return plan
+
+
+def systemctl(*args):
+    return run("/usr/bin/systemctl",*args,timeout=180)
+
+
+def state(unit):
+    return systemctl("show",unit,"-p","ActiveState","--value").decode().strip()
+
+
+def grant_operation(plan,operation,rows):
+    # Use the existing runtime's installed canonical identity API under its
+    # already registered UID. No new provider identity or database migration.
+    run("/usr/bin/docker","exec","--user","1000:1000","jason-runtime",
+        "python3","-I","-B","-c",GRANTS_CODE,plan.AUTHORITY,operation,
+        plan.canonical(rows).decode(),timeout=60)
+
+
+class Host:
+    def __init__(self,plan,candidate,reviewed):
+        self.p,self.candidate,self.reviewed=plan,candidate,reviewed
+
+    @contextmanager
+    def lock(self):
+        # The installed Root guard owns both existing locks. Keep its lease
+        # in a separate process rather than import operator-controlled code.
+        child=subprocess.Popen(["/usr/bin/python3","-I","-B","-u","-c",LOCK_PORT],
+            cwd="/",stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+        try:
+            ready,_,_=select.select([child.stdout],[],[],15)
+            need(bool(ready) and child.stdout.readline().strip()=="LOCKED","SHARED_LOCK")
+            yield
+        finally:
+            if child.poll() is None:
+                try:child.stdin.write("RELEASE\n");child.stdin.flush()
+                except BrokenPipeError:pass
+            try:child.communicate(timeout=15)
+            except subprocess.TimeoutExpired:child.kill();child.communicate()
+
+    def native_observation(self):
+        return json.loads(run("/usr/bin/python3","-I","-B","-c",NATIVE_PROBE,timeout=240))
+
+    def gates(self):
+        p=Path("/var/lib/jason/openclaw/release-manager")
+        ctl=json.loads(read(p/"production-control-state.json",0,0o600,fixed_read=True))
+        drift=json.loads(read(p/"production-drift.json",0,0o600,fixed_read=True))
+        # Metadata/identity is stable; timestamps are revalidated, not part of
+        # the scope. Neither the freeze nor the breaker is changed here.
+        at=datetime.fromisoformat(drift["observed_at"].replace("Z","+00:00"))
+        need(ctl["circuit_breaker"]["state"]=="closed" and drift["status"]=="pass"
+             and drift["problems"]==[] and 0<=(datetime.now(timezone.utc)-at).total_seconds()<=120,
+             "PRODUCTION_GATE")
+        need(all(state(u)=="active" for u in TRIGGERS),"NATIVE_LISTENERS")
+        need(all(state(u) in ("inactive","failed") for u in WORKERS),"NATIVE_WORKER_BUSY")
+        anchor=ctl["last_known_good"]["manifest"]
+        need(anchor.get("complete") is True and anchor.get("revision")==anchor.get("host_revision")
+             and ctl["circuit_breaker"]["revalidated_revision"]==anchor["revision"],"LKG")
+        return {"breaker_state":"closed","legacy_lkg":anchor["revision"]}
+
+    def gateway(self):
+        from cryptography.hazmat.primitives.serialization import load_pem_public_key,Encoding,PublicFormat
+        key=json.loads(run("/usr/bin/docker","exec","--user","node","jason-teams-gateway",
+                           "node","-e",KEY_PROBE,timeout=25))
+        raw=load_pem_public_key(key["pem"].encode()).public_bytes(Encoding.DER,PublicFormat.SubjectPublicKeyInfo)
+        need(sha256(raw).hexdigest()==key["fingerprint"],"GATEWAY_FINGERPRINT")
+        registry=json.loads(read(KEYS,1000,0o600))
+        rows=[r for r in registry["keys"] if r["key_id"]==key["key_id"]
+              and r["sha256_fingerprint"]==key["fingerprint"] and r.get("status","active")=="active"]
+        need(len(rows)==1,"GATEWAY_REGISTRATION")
+        key["machine_identity"]=rows[0]["machine_identity"]
+        return key
+
+    def identity(self,grants,installed=False):
+        p=self.p
+        with sqlite3.connect("file:"+str(p.BINDINGS)+"?mode=ro",uri=True,timeout=2) as db:
+            binding=db.execute("SELECT jason_identity_id,client_id,status FROM microsoft_identity_bindings WHERE microsoft_tenant_id=? AND microsoft_object_id=?",(p.TENANT,p.OWNER_OID)).fetchone()
+        need(binding==(p.OWNER,None,"active"),"OWNER_BINDING")
+        with sqlite3.connect("file:"+str(p.AUTHORITY)+"?mode=ro",uri=True,timeout=2) as db:
+            for subject,kind in ((p.OWNER,"human"),(p.SERVICE,"service")):
+                row=db.execute("SELECT payload FROM identities WHERE identity_id=?",(subject,)).fetchone()
+                need(row is not None and json.loads(row[0])==dict(identity_id=subject,identity_type=kind,organization_id="aot",status="active"),"IDENTITY")
+            for grant in grants:
+                row=db.execute("SELECT payload FROM authority_grants WHERE grant_id=?",(grant["grant_id"],)).fetchone()
+                need((row is not None and json.loads(row[0])==grant) if installed else row is None,"GRANT_STATE")
+        if not installed:
+            with sqlite3.connect("file:"+str(p.APPROVAL_DB)+"?mode=ro",uri=True,timeout=2) as db:
+                need(db.execute("SELECT count(*) FROM universal_plan_progress WHERE state NOT IN ('completed','denied')").fetchone()==(0,),"ACTIVE_APPROVAL_PLAN")
+
+    def inspect(self):
+        p=self.p
+        need(git("ls-remote","origin","refs/heads/main").decode().split()==
+             [self.candidate,"refs/heads/main"],"PROTECTED_MAIN_MOVED")
+        need(all(not os.path.lexists(path) for path in (*p.NEW,*p.DIRS)),"INSTALL_TARGET_PRESENT")
+        source={name:git("show",self.candidate+":"+name) for name in p.SOURCE_FILES}
+        need(all(raw==git("show",self.reviewed+":"+name) for name,raw in source.items()),"SOURCE_BYTES")
+        for name,raw in source.items():
+            if name.endswith(".py"):compile(raw,name,"exec")
+        observed={path:read(path,uid,mode) for path,(uid,mode) in p.EXISTING.items()}
+        self.identity(p.exact_grants(p.OPERATIONS))
+        native=self.native_observation()
+        gates=self.gates()
+        # Check both existing consumers see the same canonical stores and the
+        # existing root-owned read-only receipt mount. No configuration change.
+        mounts={}
+        for name in ("jason-runtime","jason-mcp-pilot"):
+            row=json.loads(run("/usr/bin/docker","inspect","--type","container",name,timeout=20))[0]
+            expected={str(p.SPOOL.parent):True,str(p.APPROVAL_DB.parent):True,str(p.PUBLIC):False}
+            actual={r["Destination"]:r["RW"] for r in row["Mounts"] if r["Destination"] in expected}
+            need(actual==expected,"CANONICAL_MOUNTS")
+            mounts[name]=actual
+        evidence={"native":native,"gates":gates,"mounts":mounts}
+        return p.build_plan(source_sha=self.candidate,reviewed_sha=self.reviewed,
+            observed=observed,source=source,gateway=self.gateway(),token_digest=sha256(read(TOKEN,1000,0o600)).hexdigest(),evidence=evidence)
+
+    def record_intent(self,plan,actor):
+        p=self.p
+        if not os.path.lexists(p.LEDGER):p.LEDGER.mkdir(mode=0o700);sync(p.LEDGER.parent)
+        root_dir(p.LEDGER);need(stat.S_IMODE(p.LEDGER.stat().st_mode)==0o700,"LEDGER_MODE")
+        encode=lambda raw:None if raw is None else base64.b64encode(raw).decode()
+        row=dict(scope=plan.scope(),scope_sha256=plan.digest,owner_oid=actor,
+                 authenticated_at=datetime.now(timezone.utc).isoformat(),
+                 images=[dict(path=str(f.path),before=encode(f.before),after=encode(f.after)) for f in plan.files])
+        write_root(p.LEDGER/(plan.digest+".intent.json"),None,p.canonical(row),0o400)
+
+    def record_result(self,plan,status):
+        p=self.p
+        write_root(p.LEDGER/(plan.digest+".result.json"),None,p.canonical(
+            dict(scope_sha256=plan.digest,status=status,at=datetime.now(timezone.utc).isoformat())),0o400)
+
+    def pause_existing(self):
+        systemctl("stop",*TRIGGERS)
+        need(all(state(u)=="inactive" for u in TRIGGERS),"LISTENER_STOP")
+        need(all(state(u) in ("inactive","failed") for u in WORKERS),"NATIVE_WORKER_BUSY")
+
+    def resume_existing(self):
+        systemctl("start",*TRIGGERS)
+        need(all(state(u)=="active" for u in TRIGGERS),"LISTENER_RESTORE")
+
+    def create_directory(self,path,uid,mode):
+        need(not os.path.lexists(path),"DIRECTORY_PRESENT")
+        if uid==0:
+            root_dir(path.parent);path.mkdir(mode=mode);sync(path.parent)
+        else:run(*AL,"/usr/bin/mkdir","-m",oct(mode)[2:],path)
+        m=path.lstat()
+        need(stat.S_ISDIR(m.st_mode) and m.st_uid==m.st_gid==uid
+             and stat.S_IMODE(m.st_mode)==mode and not path.is_symlink(),"DIRECTORY_READBACK")
+
+    def apply_file(self,file):
+        if file.uid==0:write_root(file.path,file.before,file.after,file.mode)
+        else:
+            need(file.path==self.p.APPROVAL_POLICY and file.before is not None,"UID1000_TARGET")
+            run(*AL,"/usr/bin/python3","-I","-B","-c",USER_FILE_CODE,file.path,
+                base64.b64encode(file.before).decode(),base64.b64encode(file.after).decode())
+            need(read(file.path,file.uid,file.mode)==file.after,"POLICY_READBACK")
+
+    def install_grants(self,grants):
+        grant_operation(self.p,"install",grants);self.identity(grants,installed=True)
+
+    def reload_units(self):
+        systemctl("daemon-reload")
+
+    def verify_native_and_drift(self,plan):
+        need(self.native_observation()==plan.evidence["native"],"PROTECTED_PEER_OR_RELEASE_CHANGED")
+        from tools.scoped_backport_four_unit_drift_reconcile import eval_guard
+        doc=eval_guard(self.p.HOST_POLICY)
+        need(doc["status"]=="pass" and doc["problems"]==[],"INDEPENDENT_DRIFT")
+
+    def verify_and_enable(self,plan):
+        p=self.p
+        need(all(read(f.path,f.uid,f.mode)==f.after for f in plan.files),"ACTIVATION_FILE_READBACK")
+        self.identity(plan.grants,installed=True)
+        self.verify_native_and_drift(plan)
+        need(not any((p.SPOOL/"requests").iterdir()),"QUEUE_NOT_EMPTY")
+        # Actual installed systemd service imports and attests the entire Root
+        # closure and canonical policy. Empty queue means no operation executes.
+        systemctl("start",p.UNITS[0])
+        need(systemctl("show",p.UNITS[0],"-p","Result","--value").strip()==b"success","ROOT_SERVICE_PROBE")
+        systemctl("enable","--now",p.UNITS[1])
+        need(state(p.UNITS[1])=="active" and systemctl("is-enabled",p.UNITS[1]).strip()==b"enabled","ROOT_PATH")
+        self.verify_native_and_drift(plan)
+
+    def rollback(self,plan):
+        p=self.p
+        # Revoke the ready marker and stop the new queue before restoring any
+        # authority. Never overwrite a foreign modification or discard evidence.
+        if os.path.lexists(p.REGISTRATION):
+            file=plan.files[-1];need(read(file.path,0,file.mode)==file.after,"FOREIGN_REGISTRATION")
+            file.path.unlink();sync(file.path.parent)
+        if any(os.path.lexists(path) for path in p.UNIT_SOURCES):
+            # A crash may have created only one unit, before daemon-reload.
+            for f in plan.files:
+                if f.path in p.UNIT_SOURCES and os.path.lexists(f.path):
+                    need(read(f.path,0,f.mode)==f.after,"FOREIGN_UNIT")
+            self.reload_units()
+            if os.path.lexists(Path("/etc/systemd/system")/p.UNITS[1]):
+                systemctl("disable","--now",p.UNITS[1])
+            if os.path.lexists(Path("/etc/systemd/system")/p.UNITS[0]):
+                systemctl("stop",p.UNITS[0])
+        self.pause_existing()
+        grant_operation(p,"revoke",plan.grants)
+        with sqlite3.connect("file:"+str(p.AUTHORITY)+"?mode=ro",uri=True,timeout=2) as db:
+            for grant in plan.grants:
+                row=db.execute("SELECT payload FROM authority_grants WHERE grant_id=?",(grant["grant_id"],)).fetchone()
+                need(row is None or json.loads(row[0])==dict(grant,status="revoked"),
+                     "ROLLBACK_GRANT_READBACK")
+        for f in reversed(plan.files[:-1]):
+            if not os.path.lexists(f.path):
+                need(f.before is None,"MISSING_BEFORE_IMAGE");continue
+            raw=read(f.path,f.uid,f.mode)
+            if raw==f.before:continue
+            need(raw==f.after,"FOREIGN_ROLLBACK_FILE")
+            if f.before is None:
+                need(f.uid==0,"NEW_FILE_UID");f.path.unlink();sync(f.path.parent)
+            else:self.apply_file(p.FileChange(f.path,f.uid,f.mode,f.after,f.before))
+        self.reload_units();self.resume_existing()
+        for path,(uid,mode) in sorted(p.DIRS.items(),key=lambda row:len(row[0].parts),reverse=True):
+            if not os.path.lexists(path):continue
+            m=path.lstat()
+            need(stat.S_ISDIR(m.st_mode) and m.st_uid==m.st_gid==uid
+                 and stat.S_IMODE(m.st_mode)==mode,"FOREIGN_ROLLBACK_DIRECTORY")
+            if any(path.iterdir()):continue  # preserve durable receipts
+            if uid==0:path.rmdir();sync(path.parent)
+            else:run(*AL,"/usr/bin/rmdir",path)
+        self.verify_native_and_drift(plan)
+        need(all((not os.path.lexists(f.path) if f.before is None else
+                  read(f.path,f.uid,f.mode)==f.before) for f in plan.files),"ROLLBACK_READBACK")
+
+    def retained_plan(self,digest):
+        p=self.p
+        need(re.fullmatch(r"[0-9a-f]{64}",digest),"SCOPE")
+        need(not os.path.lexists(p.LEDGER/(digest+".result.json")),"ATTEMPT_RESOLVED")
+        record=json.loads(read(p.LEDGER/(digest+".intent.json"),0,0o400,maximum=16_000_000))
+        scope=record["scope"]
+        need(record["owner_oid"]==p.OWNER_OID and record["scope_sha256"]==digest
+             and sha256(p.canonical(scope)).hexdigest()==digest
+             and scope["source_sha"]==self.candidate and scope["reviewed_sha"]==self.reviewed,
+             "RECOVERY_AUTHORITY")
+        images={r["path"]:r for r in record["images"]}
+        files=[]
+        for item in scope["files"]:
+            path=Path(item["path"]);uid,mode=(p.EXISTING|p.NEW)[path]
+            row=images[str(path)]
+            before=None if row["before"] is None else base64.b64decode(row["before"],validate=True)
+            after=base64.b64decode(row["after"],validate=True)
+            files.append(p.FileChange(path,uid,mode,before,after))
+        plan=p.Plan(self.candidate,self.reviewed,tuple(files),tuple(scope["grants"]),scope["observed"])
+        need(plan.scope()==scope and plan.digest==digest
+             and {f.path for f in files}==set(p.EXISTING)|set(p.NEW)
+             and plan.grants==p.exact_grants(p.OPERATIONS),"RECOVERY_SCOPE")
+        return plan
+
+
+def main():
+    ap=argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--candidate",required=True);ap.add_argument("--reviewed",required=True)
+    mode=ap.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--inspect",action="store_true");mode.add_argument("--apply",action="store_true")
+    mode.add_argument("--recover",action="store_true")
+    ap.add_argument("--scope")
+    args=ap.parse_args()
+    need(not args.recover or args.scope is not None,"RECOVERY_SCOPE")
+    p=verify_bundle(args.candidate,args.reviewed,recovery_scope=args.scope if args.recover else None)
+    host=Host(p,args.candidate,args.reviewed)
+    if args.recover:
+        with host.lock():
+            plan=host.retained_plan(args.scope)
+            # If the process died after final verification but before the
+            # result write, do not undo a demonstrably complete activation.
+            try:
+                need(all(read(f.path,f.uid,f.mode)==f.after for f in plan.files),"RECOVERY_NOT_INSTALLED")
+                host.identity(plan.grants,installed=True)
+                need(state(p.UNITS[1])=="active" and systemctl("is-enabled",p.UNITS[1]).strip()==b"enabled"
+                     and systemctl("show",p.UNITS[0],"-p","Result","--value").strip()==b"success",
+                     "RECOVERY_UNIT_READBACK")
+                host.verify_native_and_drift(plan)
+            except (OSError,ValueError,PermissionError,subprocess.SubprocessError):
+                host.rollback(plan)
+                outcome="interrupted_rollback_verified"
+            else:outcome="activation_verified_recovered"
+            host.record_result(plan,outcome)
+        print(json.dumps(dict(status=outcome,scope_sha256=plan.digest)))
+        return
+    plan=host.inspect()
+    print(json.dumps(dict(status="reviewed_exact_activation_not_applied",scope_sha256=plan.digest,
+                          scope=plan.scope()),sort_keys=True),flush=True)
+    if args.inspect:return
+    need(args.scope==plan.digest and sys.stdin.isatty() and sys.stdout.isatty(),"EXACT_INTERACTIVE_SCOPE")
+    from tools.scoped_backport_four_unit_drift_reconcile import owner_sign_in
+    actor=owner_sign_in()
+    need(input("Type "+p.ACTION+" "+plan.digest+" to approve only this activation: ").strip()
+         ==p.ACTION+" "+plan.digest,"OWNER_DECISION")
+    verify_bundle(args.candidate,args.reviewed)
+    p.transact(plan,actor,host=host)
+    print(json.dumps(dict(status="activation_verified",scope_sha256=plan.digest)),flush=True)
+
+
+if __name__=="__main__":
+    main()

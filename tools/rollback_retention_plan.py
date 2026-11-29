@@ -23,6 +23,14 @@ POLICY_FIELDS = frozenset({
     "archive_and_readback_before_removal_required",
     "preserve_native_capacity_limit", "configuration_equivalence",
 })
+V2_POLICY_FIELDS = POLICY_FIELDS | frozenset({
+    "minimum_verified_retained_per_service",
+    "cold_restore_required",
+    "automatic_assessment_required",
+})
+V2_EXTENDED_POLICY_FIELDS = V2_POLICY_FIELDS | {"maximum_image_layers"}
+
+ROLE_NAME = re.compile(r"(jason-[a-z0-9][a-z0-9-]{0,63})-rollback-([A-Za-z0-9][A-Za-z0-9_.-]{0,127})\Z")
 HISTORICAL_FIELDS = frozenset({
     "scope.rollback_container_capacity_before.existing_names.[]",
     "scope.bounded_objective_continuation.rollback_container_capacity_revalidated.stopped_names.[]",
@@ -44,8 +52,20 @@ def digest(value):
 
 
 def validate_policy(policy):
-    need(isinstance(policy, dict) and set(policy) == POLICY_FIELDS
-         and policy["schema_version"] == "1.0", "POLICY_SCHEMA")
+    need(isinstance(policy, dict) and (
+        (set(policy) == POLICY_FIELDS and policy.get("schema_version") == "1.0") or
+        (set(policy) in (V2_POLICY_FIELDS, V2_EXTENDED_POLICY_FIELDS) and policy.get("schema_version") == "2.0")
+    ), "POLICY_SCHEMA")
+    if policy["schema_version"] == "2.0":
+        need(type(policy["minimum_verified_retained_per_service"]) is int
+             and 2 <= policy["minimum_verified_retained_per_service"] <= 16
+             and policy["cold_restore_required"] is True
+             and policy["automatic_assessment_required"] is True,
+             "VERIFIED_SERVICE_RETENTION_POLICY")
+        if "maximum_image_layers" in policy:
+            need(type(policy["maximum_image_layers"]) is int and
+                 128 <= policy["maximum_image_layers"] <= 1024, "IMAGE_LAYER_POLICY_BOUNDS")
+
     ranges = {"minimum_stopped_age_days": (7, 365),
               "minimum_retained_per_equivalent_group": (1, 16),
               "maximum_retirements_per_approved_transaction": (1, 6),
@@ -69,35 +89,47 @@ def normalize_inspect(row):
     return {**row, "HostConfig": host, "Mounts": sorted(row["Mounts"], key=canonical)}
 
 
-def descriptor(row, *, now, policy):
+def descriptor(row, *, now, policy, retained_point=False):
     policy = validate_policy(policy)
     max_archive = policy["maximum_archive_bytes_per_container"]
     name = row.get("Name", "")[1:]
     m = NAME.fullmatch(name)
+    # Newer scoped rollback names are valid retained points. Keep the legacy
+    # admission format for retirement targets until their recovery-reference
+    # schemas have been separately reconciled. No caller-selected name.
+    if m is None and policy["schema_version"] == "2.0" and retained_point:
+        m = ROLE_NAME.fullmatch(name)
     if m is None:
         return None
-    when = datetime.strptime(m[2], "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
     state = row.get("State", {})
     try:
         stopped_at = datetime.fromisoformat(state["FinishedAt"].replace("Z","+00:00"))
+        if NAME.fullmatch(name):
+            when = datetime.strptime(m[2], "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+        else:
+            when = datetime.fromisoformat(row["Created"].replace("Z","+00:00"))
     except (KeyError, ValueError, TypeError, AttributeError):
         return None
-    if stopped_at.utcoffset() is None or stopped_at.year < 2000:
+    if (stopped_at.utcoffset() is None or stopped_at.year < 2000
+            or when.utcoffset() is None or when.year < 2000 or when > now or stopped_at > now):
         return None
     revision = row.get("Config", {}).get("Labels", {}).get("com.teamaot.jason.source_revision", "")
     mounts = row.get("Mounts")
     image = row.get("Image", "")
     rootfs = row.get("SizeRootFs")
     rw = row.get("SizeRw")
-    if not (now - max(when, stopped_at) >= timedelta(days=policy["minimum_stopped_age_days"])
+    if not ((retained_point and policy["schema_version"] == "2.0" or
+             now - max(when, stopped_at) >= timedelta(days=policy["minimum_stopped_age_days"]))
             and state.get("Status") == "exited" and state.get("Running") is False
             and state.get("Pid") == 0
             and HEX.fullmatch(row.get("Id", "")) and SHA.fullmatch(revision)
             and image.startswith("sha256:") and HEX.fullmatch(image[7:])
             and row.get("HostConfig", {}).get("AutoRemove") is False
             and isinstance(mounts, list) and all(x.get("Type") == "bind" for x in mounts)
-            and type(rootfs) is int and 0 < rootfs < max_archive
-            and type(rw) is int and 0 <= rw < max_archive):
+            and type(rootfs) is int and 0 < rootfs
+            and type(rw) is int and 0 <= rw
+            and ((retained_point and policy["schema_version"] == "2.0")
+                 or (rootfs < max_archive and rw < max_archive))):
         return None
     normalized = normalize_inspect(row)
     config = {k:v for k,v in row["Config"].items() if k != "Hostname"}
@@ -120,7 +152,7 @@ def descriptor(row, *, now, policy):
             "writable_bytes": rw}
 
 
-def assess(rows, *, inventory, maximum, free_slots, now, policy, excluded_ids=()):
+def assess(rows, *, inventory, maximum, free_slots, now, policy, excluded_ids=(), verified_points=None):
     policy = validate_policy(policy)
     need(type(maximum) is int and 0 < maximum <= 100
          and type(free_slots) is int and 1 <= free_slots <= 6, "CAPACITY_POLICY")
@@ -130,6 +162,10 @@ def assess(rows, *, inventory, maximum, free_slots, now, policy, excluded_ids=()
     need(len(rows) == len(inventory)
          and sorted(r["Name"][1:] for r in rows) == inventory
          and len({r["Id"] for r in rows}) == len(rows), "INVENTORY_CHANGED")
+    if policy["schema_version"] == "2.0":
+        return assess_verified_services(rows, inventory=inventory, maximum=maximum,
+            needed=needed, now=now, policy=policy, excluded_ids=excluded_ids,
+            verified_points=verified_points)
     groups = {}
     for row in rows:
         d = descriptor(row, now=now, policy=policy)
@@ -149,14 +185,69 @@ def assess(rows, *, inventory, maximum, free_slots, now, policy, excluded_ids=()
             "available_slots": maximum-len(inventory)}
 
 
-def choose(rows, *, inventory, maximum, free_slots, now, policy, excluded_ids=()):
+def assess_verified_services(rows, *, inventory, maximum, needed, now, policy,
+                             excluded_ids, verified_points):
+    # This is selection only. Native custody and receipt validation provide
+    # verified_points, never a caller-supplied execution permission.
+    need(isinstance(verified_points, dict), "VERIFIED_ROLLBACK_EVIDENCE_REQUIRED")
+    points = {}
+    candidates = []
+    for row in rows:
+        retained = descriptor(row, now=now, policy=policy, retained_point=True)
+        if retained is not None:
+            points.setdefault(retained["role"], []).append(retained)
+        target = descriptor(row, now=now, policy=policy)
+        if target is not None:
+            candidates.append(target)
+    keep = policy["minimum_verified_retained_per_service"]
+    evidence = {}
+    protected = set(excluded_ids)
+    for role, group in points.items():
+        group.sort(key=lambda d: (d["stopped_at"], d["created_name_at"], d["id"]), reverse=True)
+        # Also protect the newest observed points, even if not yet verified.
+        protected.update(d["id"] for d in group[:keep])
+        verified = []
+        for d in group:
+            proof = verified_points.get(d["id"])
+            if (isinstance(proof, dict)
+                    and set(proof) == {"role", "image", "revision", "receipt_sha256"}
+                    and proof["role"] == role and proof["image"] == d["image"]
+                    and proof["revision"] == d["revision"]
+                    and isinstance(proof["receipt_sha256"], str)
+                    and HEX.fullmatch(proof["receipt_sha256"])):
+                verified.append(d)
+        if len(verified) >= keep:
+            retained = verified[:keep]
+            protected.update(d["id"] for d in retained)
+            evidence[role] = retained
+    eligible = []
+    for d in candidates:
+        retained = evidence.get(d["role"])
+        if retained is None or d["id"] in protected:
+            continue
+        eligible.append({"target": d, "retained_siblings": retained,
+            "retained_verified_receipts": {v["id"]: verified_points[v["id"]] for v in retained},
+            "cold_restore_required": True})
+    eligible.sort(key=lambda d: (d["target"]["stopped_at"], d["target"]["created_name_at"], d["target"]["name"]))
+    return {"required_retirements": needed, "eligible_retirements": eligible,
+            "historical_equivalence_groups": len({(d["role"],d["image"],d["revision"],d["equivalence_sha256"]) for d in candidates}),
+            "historical_candidates": len(candidates), "available_slots": maximum-len(inventory),
+            "verified_retained_per_service": {role:len(group) for role,group in evidence.items()},
+            "retention_mode": "verified_per_service"}
+
+
+def choose(rows, *, inventory, maximum, free_slots, now, policy, excluded_ids=(), verified_points=None):
     assessment = assess(rows, inventory=inventory, maximum=maximum, free_slots=free_slots,
-                        now=now, policy=policy, excluded_ids=excluded_ids)
+                        now=now, policy=policy, excluded_ids=excluded_ids, verified_points=verified_points)
     needed = assessment["required_retirements"]
-    need(needed <= policy["maximum_retirements_per_approved_transaction"], "BATCH_LIMIT")
+    batch = policy["maximum_retirements_per_approved_transaction"]
+    need(needed <= batch, "BATCH_LIMIT")
     eligible = assessment["eligible_retirements"]
-    need(len(eligible) >= needed, "INSUFFICIENT_HISTORICAL_DUPLICATES")
-    selected = eligible[:needed]
+    v2 = policy["schema_version"] == "2.0"
+    need(len(eligible) >= needed, "INSUFFICIENT_VERIFIED_HISTORICAL_POINTS" if v2 else "INSUFFICIENT_HISTORICAL_DUPLICATES")
+    # Review a bounded cleanup batch even when the next release fits. Never
+    # reselect or extend this exact set during execution or resume.
+    selected = eligible[:batch if v2 else needed]
     removed = {x["target"]["name"] for x in selected}
     return {"before_names": inventory, "after_names": [n for n in inventory if n not in removed],
             "maximum": maximum, "free_slots_requested": free_slots,

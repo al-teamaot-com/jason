@@ -50,11 +50,11 @@ def test_local_or_explicit_off_never_activates_pilot(tmp_path):
 def test_source_profile_is_explicit_and_expiring(tmp_path):
     root = source_config(tmp_path)
     env = {'JASON_SOURCE_REVISION': 'a'*40}
-    assert settings_defaults(env, root, now=datetime(2026,11,28,tzinfo=timezone.utc)) == ('enforced', str(root/POLICY))
-    assert settings_defaults(env, root, now=datetime(2026,12,1,tzinfo=timezone.utc)) == ('off', DEFAULT_POLICY)
+    assert settings_defaults(env, root, now=datetime(2026,11,28,tzinfo=timezone.utc), persistent_policy=root/'absent-persistent-policy.json') == ('enforced', str(root/POLICY))
+    assert settings_defaults(env, root, now=datetime(2026,12,1,tzinfo=timezone.utc), persistent_policy=root/'absent-persistent-policy.json') == ('off', DEFAULT_POLICY)
     doc=json.loads((root/MANIFEST).read_text());doc['enabled']=False
     (root/MANIFEST).write_text(json.dumps(doc))
-    assert settings_defaults(env, root) == ('off', DEFAULT_POLICY)
+    assert settings_defaults(env, root, persistent_policy=root/'absent-persistent-policy.json') == ('off', DEFAULT_POLICY)
 
 
 def test_modified_policy_never_activates(tmp_path):
@@ -62,7 +62,7 @@ def test_modified_policy_never_activates(tmp_path):
     (root/POLICY).write_text('{}')
     with pytest.raises(ValueError, match='digest'):
         settings_defaults({'JASON_SOURCE_REVISION': 'a'*40}, root,
-            now=datetime(2026,11,28,tzinfo=timezone.utc))
+            now=datetime(2026,11,28,tzinfo=timezone.utc), persistent_policy=root/'absent-persistent-policy.json')
 
 
 def test_independently_configured_existing_mode_is_not_replaced(tmp_path):

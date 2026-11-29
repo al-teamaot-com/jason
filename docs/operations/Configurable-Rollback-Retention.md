@@ -120,3 +120,142 @@ rollback identities and run full native integrity and independent drift
 verification before staging the release. Both the exact reservation and
 exact release require their existing independently authenticated evidence;
 reviewing this source does not authorize either production action.
+
+### Registry-driven approval release headroom
+
+The generalized approval Runtime-only release has a reviewed exact source
+candidate and one required rollback slot. Live inventory was 30/30 with zero
+eligible duplicate retirements and 52.9 GiB free Docker storage. Preserve all
+existing rollback identities rather than risk an unproven cold restoration.
+The reviewed reservation ceiling is 31 for this minimum one-slot reservation;
+the existing authenticated native dual-file transaction, disk floors and
+independent integrity gates remain required. This is not a permanent solution
+to retention exhaustion, automatic authorization to increase limits, or a
+permission to remove unique originals. The exact release additionally includes
+one-time creation of the private registry approval policy and its initialization
+receipt in the existing approval database. The initial policy does not grant
+new provider, financial, disruption or production-release authority.
+
+## Verified per-service historical retention (policy 2.0)
+
+The successor policy in `config/operations/rollback-retention-v2.json` retains
+at least two independently verified stopped rollback points for each service.
+The two newest observed points are also preserved if verification is
+incomplete. A verified point must match the exact original container ID,
+image, revision and successful root-custodied coordinated release receipt.
+The existing native reference scanner continues to protect all unresolved or
+otherwise referenced identities. Legacy timestamp-named historical containers
+are the first cold-retirement scope; special recovery containers remain
+protected pending their own reference-schema reconciliation.
+
+When the verified floor and reference checks permit it, the planner selects
+oldest eligible containers in bounded batches, even before capacity is full.
+The old aggregate age-only removal path is replaced by an inventory review
+signal. The existing native source/approval/lock/health transaction remains
+the sole removal port. Existing exact authenticated approval per batch is
+unchanged; the policy is not standing authority for unattended deletion.
+
+Before removal, retain the private exact inspect metadata, flattened rootfs
+archive and original Docker image archive on the separate archive filesystem.
+Verify the original image configuration and layers; containerd OCI-index
+identities additionally require the native platform manifest and its exact
+compressed layer digests. A disposable stopped Docker reconstruction must
+match the complete filesystem contents and metadata (excluding the archive
+root entry and timestamps), with no live mounts, no network and no start.
+Verify cleanup of those exact test artifacts and seal the receipt. Recheck
+the receipt, exact target, retained points, live references and native health
+before the existing non-force removal. An interrupted or unknown rehearsal
+fails closed; it does not authorize deletion.
+
+Cold archives preserve image/configuration/filesystem recovery material; they
+do not recreate the original Docker ID, copy live bind-mounted databases, or
+establish historical live-service health. Existing provider/data and recovery
+controls govern any later operational restore. No original image or volume is
+deleted. The native stopped-container capacity limit is unchanged.
+
+Automatic inventory review is distinct from automatic deletion. Protected
+host activation, native post-deployment scheduling and exact Owner-approved
+retirement acceptance must be verified in production before claiming the
+retention lifecycle operational.
+
+### Historical OCI image depth and failed-attempt reconciliation
+
+The first V2 production batch preserved all original containers: the oldest
+MCP Pilot image has 136 verified layer descriptors, exceeding the initial
+128-layer assumption. Historical images on the host span 8–151 layers.
+The reviewed V2 policy now sets maximum_image_layers to 512 (validated
+128–1024). Every layer, configuration identity, OCI descriptor, layer order,
+archive byte limit and total decompressed byte limit remains enforced. This
+is not a waiver of verification. The original failed archive and exact
+signed approval remain immutable.
+
+The same native manager supports --reconcile-failed-retention-source with
+an exact earlier protected source SHA, the existing reviewed release ID,
+and current exact protected main. Under the normal native lock and health
+gates it can append a root-private terminal no-removal result only if the
+prior approval is exact, no retirement receipts exist, every original ID
+and selected target/sibling configuration is unchanged, and no prior cold
+rehearsal object remains. This records a failed attempt, not a successful
+retirement or fresh authority. A completed or partially removed batch is
+not eligible. The old plan and archive stay immutable; later scans disregard
+only the verified aborted plan's historical inventory/intent, retaining all
+other independently discovered recovery references. A fresh source and
+scope require a new authenticated exact approval before any removal.
+
+### Native post-release retention assessment
+
+The existing coordinated recovery scheduler may assess one completed exact
+production release after its terminal verified outcome, current component
+readback, fresh native health, verified retained points and protected
+reference scan all pass. The optional installed root artifact closure must
+pin the existing retention planner, native assessor and reviewed V2
+configuration in addition to the current coordinator files. A legacy
+closure does not activate the assessor. No new timer, provider permission,
+approval signer or deletion path is introduced.
+
+The report is an immutable advisory receipt per release and policy digest
+under the coordinator's root-private retention-reviews directory. It lists
+the bounded oldest eligible batch, current capacity and retained verified
+service floors; it is not a recovery reference or execution authorization.
+Unknown, stale or unhealthy state defers review, never relaxes the breaker.
+The next actual retirement must revalidate through the existing native
+exact-batch preflight, authenticated Owner approval and archive restoration.
+No standing deletion permission or capacity increase is conferred.
+
+Production activation requires separately reviewed native installation of
+the extended file closure and its updated exact installed policy, followed
+by scheduled acceptance. Source-only tests and a previous successful
+manual retirement do not establish scheduled activation.
+
+Activation uses the same existing authenticated native engineering manager,
+with the typed rollback-retention-scheduler profile and exact current
+protected-main candidate and completed release ID. The preflight projects
+only the two installed coordinator modules, the existing planner/native
+assessor and reviewed V2 policy, and the root installed file-digest closure.
+The prior installed source/reader receipt remains the rollback anchor; the
+new maintenance source is independently recorded with its exact before and
+after bytes. The approved transaction temporarily pauses only the existing
+recovery timer and request path, verifies the services are quiescent, uses
+the existing exact file replacement and rollback helpers, resumes the
+triggers outside the native mutation lock, and verifies the installed
+closure. No service/container restart, capacity change, provider write or
+removal is in scope. Resume reuses the same immutable approval and refuses
+any foreign file identity.
+
+Final acceptance requires a new actual scheduled timer trigger, successful
+native recovery unit result, exact sealed advisory report, unchanged
+protected components, rollback inventory and clean native health. If the
+receipt is delayed, resume the same transaction; never treat installation
+alone as scheduled verification.
+
+### Terminal recovery contention
+
+A normal maintenance operation may hold the shared native host transaction
+lease when the periodic recovery worker wakes. The observed November 28
+failure occurred while attempting to re-read an already verified terminal
+release. The controller may report an explicit deferred/no-mutation outcome
+only on exact lock-acquisition contention and independently read root-
+custodied terminal journal identity. This is not a recovery-success or
+health receipt. The existing periodic scheduler retries. Unresolved or
+changed journals, untrusted locks and failures inside actual recovery
+continue to fail closed; no breaker is closed by this path.

@@ -181,6 +181,7 @@ def test_frozen_transaction_preserves_marker(monkeypatch):
     h.freeze_before={"raw":b"immutable"}
     monkeypatch.setattr(h,"_frozen",lambda m:h.freeze_before)
     monkeypatch.setattr(h,"consumed_approvals",lambda:frozenset({"a"}))
+    monkeypatch.setattr(h,"_journal",lambda m:{"approval_id":"a"})
     statuses=[]
     monkeypatch.setattr(h,"_journal_update",lambda m,status,**kw:statuses.append(status))
     with h.frozen_transaction(m,{"approval_id":"a"}):
@@ -550,3 +551,51 @@ def test_owner_uat_configuration_is_losslessly_bound_to_exact_container_delta(mo
         native.owner_uat_environment(Path("/unused"), m, now=now)
     with pytest.raises(ScopedBackportDenied, match="OWNER_UAT_TARGET_SCOPE"):
         native.owner_uat_environment(Path("/unused"), dict(m, targets=m["targets"][:1]), now=now)
+
+
+def test_retention_schedule_requires_exact_optional_installed_closure():
+    old={"schema_version":"3.0","file_sha256":{k:"a"*64 for k in native.FILES}}
+    assert not native.retention_review_installed(old)
+    new={**old,"file_sha256":{**old["file_sha256"],**{k:"a"*64 for k in native.RETENTION_REVIEW_FILES}}}
+    assert native.retention_review_installed(new)
+    for name in native.RETENTION_REVIEW_FILES:
+        changed=deepcopy(new);changed["file_sha256"].pop(name)
+        with pytest.raises(ScopedBackportDenied,match="INSTALL_CLOSURE"):
+            native.retention_review_installed(changed)
+    with pytest.raises(ScopedBackportDenied,match="INSTALL_CLOSURE"):
+        native.retention_review_installed({**new,"schema_version":"2.0"})
+
+
+@pytest.mark.parametrize("fault", ["terminal_busy", "unresolved_busy", "foreign_scope",
+    "wrong_release", "nonterminal_status", "untrusted_lock", "inside_body_busy"])
+def test_terminal_recovery_lock_contention_is_only_a_read_only_deferral(monkeypatch, fault):
+    from tools.pmv4_host_release_guard import HostGateDenied
+    m = manifest()
+    h = host_fixture(monkeypatch, m)
+    terminal = {"release_id":m["release_id"], "manifest_sha256":digest(m),
+                "scope_sha256":m["scope_sha256"], "status":"outcome_recorded",
+                "outcome":"production_components_verified"}
+    if fault == "unresolved_busy": terminal["outcome"]="recovery_required"
+    if fault == "foreign_scope": terminal["scope_sha256"]="f"*64
+    if fault == "wrong_release": terminal["release_id"]="release-"+"f"*16
+    if fault == "nonterminal_status": terminal["status"]="intent_durable_no_mutation"
+    @contextmanager
+    def lock(_):
+        if fault != "inside_body_busy":
+            raise HostGateDenied("PMV4_HOST_TRANSACTION_LOCK_UNTRUSTED" if
+                                 fault=="untrusted_lock" else "PMV4_HOST_TRANSACTION_BUSY")
+        yield
+    monkeypatch.setattr(h,"release_lock",lock)
+    monkeypatch.setattr(native,"root_json",lambda p:terminal)
+    monkeypatch.setattr(h,"_require_current_staged_scope",lambda:None)
+    monkeypatch.setattr(h,"_journal",lambda _:(_ for _ in ()).throw(
+        HostGateDenied("PMV4_HOST_TRANSACTION_BUSY")))
+    for name in ("open_breaker","restore_exact_target","verify_rollback",
+                 "clear_component_readback","record_outcome"):
+        monkeypatch.setattr(h,name,lambda *a,**k:pytest.fail("unexpected recovery mutation"))
+    if fault=="terminal_busy":
+        assert h.recover(m)=={"status":"coordinated_recovery_deferred_host_transaction_busy",
+            "release_id":m["release_id"],"mutation_attempted":False,
+            "recovery_verified":False,"retry":"next_scheduled_run"}
+    else:
+        with pytest.raises(HostGateDenied):h.recover(m)

@@ -82,9 +82,113 @@ class VerifiedTeamsObjective:
         })).hexdigest()
 
 
+@dataclass(frozen=True, slots=True)
+class ReviewedNativeProfile:
+    """Exact Root-owned native operation contract, not a permission grant.
+
+    An installed typed native handler must construct this from its independently
+    verified manifest and protected registration. No caller supplies handlers,
+    shell commands, paths, grants or a different approval authority.
+    """
+    component_id: str
+    policy_digest: str
+    title: str
+    impact: str
+    exclusions: str
+    # An ordered list of exact registered capability/version/argument tuples.
+    steps: tuple[Mapping[str, Any], ...]
+    maximum_lifetime_seconds: int = 3600
+
+    def material(self) -> dict:
+        need(type(self.component_id) is str and re.fullmatch(
+            r"[a-z][a-z0-9-]{0,79}", self.component_id) is not None,
+            "NATIVE_PROFILE_COMPONENT")
+        need(type(self.policy_digest) is str and _HEX.fullmatch(self.policy_digest),
+             "NATIVE_PROFILE_POLICY")
+        for value in (self.title, self.impact, self.exclusions):
+            need(type(value) is str and 0 < len(value.strip()) <= 800,
+                 "NATIVE_PROFILE_PRESENTATION")
+        need(type(self.maximum_lifetime_seconds) is int
+             and 300 <= self.maximum_lifetime_seconds <= 86400,
+             "NATIVE_PROFILE_LIFETIME")
+        need(isinstance(self.steps, tuple) and 1 <= len(self.steps) <= 12,
+             "NATIVE_PROFILE_STEPS")
+        material = []
+        for step in self.steps:
+            need(isinstance(step, Mapping) and set(step) ==
+                 {"capability_name", "capability_version", "arguments"},
+                 "NATIVE_PROFILE_STEP_SCHEMA")
+            name, version, args = (step["capability_name"], step["capability_version"],
+                                   step["arguments"])
+            need(type(name) is str and re.fullmatch(
+                r"[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*){1,10}", name)
+                 and type(version) is str and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version),
+                 "NATIVE_PROFILE_CAPABILITY")
+            need(isinstance(args, Mapping)
+                 and {"component_id", "candidate_sha", "rollback_sha",
+                      "scope_sha256", "manifest_sha256"} <= set(args)
+                 and "native_profile_sha256" not in args
+                 and args["component_id"] == self.component_id
+                 and all(type(args[k]) is str and _SHA.fullmatch(args[k])
+                         for k in ("candidate_sha", "rollback_sha"))
+                 and args["candidate_sha"] != args["rollback_sha"]
+                 and all(type(args[k]) is str and _HEX.fullmatch(args[k])
+                         for k in ("scope_sha256", "manifest_sha256")),
+                 "NATIVE_PROFILE_ARTIFACTS")
+            # Native scope manifests carry the actual operation material.
+            # Approval registration is restricted to exact artifact/identity
+            # bindings, never caller commands, scripts, URLs or raw secrets.
+            base = {"component_id", "candidate_sha", "rollback_sha",
+                    "scope_sha256", "manifest_sha256"}
+            for key in set(args) - base:
+                value = args[key]
+                need(type(key) is str and type(value) is str and (
+                    (re.fullmatch(r"[a-z][a-z0-9_]{0,63}_sha256", key)
+                     and _HEX.fullmatch(value)) or
+                    (re.fullmatch(r"[a-z][a-z0-9_]{0,63}_id", key)
+                     and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}", value))),
+                    "NATIVE_PROFILE_BINDING_FIELD")
+            material.append({"capability_name": name, "capability_version": version,
+                             "arguments": dict(args)})
+        value = {"component_id": self.component_id, "policy_digest": self.policy_digest,
+                 "title": self.title, "impact": self.impact, "exclusions": self.exclusions,
+                 "maximum_lifetime_seconds": self.maximum_lifetime_seconds,
+                 "steps": material}
+        need(len(canonical(value)) <= 32768, "NATIVE_PROFILE_SIZE")
+        return value
+
+    @property
+    def sha256(self) -> str:
+        return plan_digest(self.material())
+
+    def expected_steps(self) -> tuple[dict, ...]:
+        material = self.material()
+        digest = plan_digest(material)
+        return tuple({**step, "arguments": {**step["arguments"],
+                      "native_profile_sha256": digest}} for step in material["steps"])
+
+
+def resolve_registered_profile(steps, *, profiles, policy_digest, allowed_components):
+    """Exactly one trusted registration must match the whole ordered plan."""
+    need(isinstance(profiles, tuple) and 0 < len(profiles) <= 32
+         and all(isinstance(profile, ReviewedNativeProfile) for profile in profiles),
+         "NATIVE_PROFILE_REGISTRY")
+    observed = tuple({k: step.get(k) for k in
+                     ("capability_name", "capability_version", "arguments")}
+                     for step in steps)
+    matches = [profile for profile in profiles
+               if profile.policy_digest == policy_digest
+               and profile.component_id in allowed_components
+               and profile.expected_steps() == observed]
+    need(len(matches) == 1, "NATIVE_PROFILE_EXACT_MATCH")
+    return matches[0]
+
+
 def validate_enrollment(enrollment: Mapping[str, Any], *, policy_digest: str,
                         allowed_components: frozenset[str],
-                        delivery_required: bool = True) -> tuple[dict, tuple[dict, ...]]:
+                        delivery_required: bool = True,
+                        registered_profiles: tuple[ReviewedNativeProfile, ...] | None = None
+                        ) -> tuple[dict, tuple[dict, ...]]:
     need(isinstance(enrollment, Mapping) and set(enrollment) == _REQUEST_FIELDS,
          "ENROLLMENT_SCHEMA")
     need(enrollment["schema_version"] == "1.0"
@@ -132,6 +236,9 @@ def validate_enrollment(enrollment: Mapping[str, Any], *, policy_digest: str,
     requesters = {s.get("principal_id") for s in steps}
     need(len(requesters) == 1 and all(type(s) is str and s for s in requesters),
          "REQUESTER_SCOPE")
+    profile = None if registered_profiles is None else resolve_registered_profile(
+        steps, profiles=registered_profiles, policy_digest=policy_digest,
+        allowed_components=allowed_components)
     for step in steps:
         need(step.get("organization_id") == "aot" and step.get("client_id") is None
              and step.get("requester_kind") == "service"
@@ -143,10 +250,16 @@ def validate_enrollment(enrollment: Mapping[str, Any], *, policy_digest: str,
              and step.get("approval_present") is False
              and step.get("authority_context_id") is None
              and step.get("approval_id") is None
-             and step.get("capability_name") in _CAPABILITIES
-             and step.get("capability_version") == "1.0.0",
+             and (profile is not None or
+                  (step.get("capability_name") in _CAPABILITIES
+                   and step.get("capability_version") == "1.0.0")),
              "UNREVIEWED_STEP")
         args = step.get("arguments")
+        if profile is not None:
+            # Whole ordered material already matched the Root-owned profile.
+            # Common requester, tenant, authority, risk and execution checks
+            # above still apply to every step.
+            continue
         need(isinstance(args, dict) and set(args) == _ARGS
              and args["component_id"] in allowed_components
              and all(type(args[k]) is str and _SHA.fullmatch(args[k]) is not None
@@ -156,7 +269,8 @@ def validate_enrollment(enrollment: Mapping[str, Any], *, policy_digest: str,
                      for k in ("scope_sha256", "manifest_sha256", "freeze_sha256", "hold_sha256")),
              "EXACT_ARTIFACT_SCOPE")
     staged, expires = timestamp(enrollment["staged_at"]), timestamp(scope["expires_at"])
-    need(timedelta(0) < expires - staged <= timedelta(hours=24), "PLAN_LIFETIME")
+    maximum = 86400 if profile is None else profile.maximum_lifetime_seconds
+    need(timedelta(0) < expires - staged <= timedelta(seconds=maximum), "PLAN_LIFETIME")
     return scope, tuple(steps)
 
 
@@ -166,6 +280,7 @@ def verify_original_teams_decision(
     policy_digest: str, allowed_components: frozenset[str],
     current_owner_identity: Callable[[str, str], str | None],
     at: datetime, previously_verified_at: datetime | None = None,
+    registered_profiles: tuple[ReviewedNativeProfile, ...] | None = None,
 ) -> VerifiedTeamsObjective:
     """Root must supply its immutable enrollment and prior verification time.
 
@@ -175,7 +290,8 @@ def verify_original_teams_decision(
     """
     need(isinstance(at, datetime) and at.tzinfo is not None, "CURRENT_TIME")
     scope, _ = validate_enrollment(enrollment, policy_digest=policy_digest,
-                                   allowed_components=allowed_components)
+                                   allowed_components=allowed_components,
+                                   registered_profiles=registered_profiles)
     need(timestamp(enrollment["staged_at"]) <= at < timestamp(scope["expires_at"]),
          "PLAN_EXPIRED_OR_FUTURE")
     need(isinstance(signed_envelope, Mapping)

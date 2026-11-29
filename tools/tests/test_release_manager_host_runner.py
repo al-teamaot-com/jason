@@ -2652,7 +2652,7 @@ def test_explicit_promotion_retention_failure_blocks_mutation():
     assert calls == ['unlock']
 
 
-def test_rollback_retention_only_removes_old_exited_named_containers():
+def test_rollback_retention_reports_inventory_without_unarchived_removal():
     from unittest.mock import patch
     names = [f'jason-runtime-rollback-20261011T{i:06d}Z' for i in range(22)]
     rows = '\n'.join(f'2026-10-11 {i:06d}|{name}' for i, name in enumerate(names))
@@ -2661,10 +2661,8 @@ def test_rollback_retention_only_removes_old_exited_named_containers():
         calls.append(args)
         return rows if args[1] == 'ps' else ''
     with patch.object(runner, 'run', side_effect=fake_run):
-        assert runner.reconcile_stopped_rollback_retention() == 16
-    removed = [args[2] for args in calls if args[1] == 'rm']
-    assert removed == list(reversed(names[:6]))
-    assert not any('prune' in args for args in calls)
+        assert runner.reconcile_stopped_rollback_retention() == 22
+    assert calls == [['docker','ps','-a','--filter','status=exited','--format','{{.CreatedAt}}|{{.Names}}']]
 
 
 def test_explicit_prepare_reconciles_retention_before_breaker_revalidation():

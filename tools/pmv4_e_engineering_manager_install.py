@@ -439,7 +439,15 @@ RETENTION_SOURCE_FILES = frozenset({
     "tools/rollback_retention_native.py",
     "tools/production_freeze_retirement.py",
     "config/operations/rollback-retention-v1.json",
+    "config/operations/rollback-retention-v2.json",
     "config/operations/rollback-capacity-reservation-v1.json",
+})
+
+
+RETENTION_SCHEDULER_SOURCE_FILES = frozenset(RETENTION_SOURCE_FILES | {
+    "tools/rollback_retention_schedule_install.py",
+    "tools/scoped_backport_coordinated_host.py",
+    "tools/scoped_backport_coordinated_root.py",
 })
 
 
@@ -458,8 +466,8 @@ def source_review(candidate, p, *, recovery=False, baseline=BASELINE, source_fil
         # Reusable fixed maintenance source closure, not a successor delta.
         # Every operation still requires exact current protected main CI and
         # hash-bound source, configuration and authenticated execution scope.
-        need(operation_profile == "rollback-retention-v1"
-             and set(source_files) == RETENTION_SOURCE_FILES
+        need(((operation_profile == "rollback-retention-v1" and set(source_files) == RETENTION_SOURCE_FILES)
+              or (operation_profile == "rollback-retention-scheduler-v1" and set(source_files) == RETENTION_SCHEDULER_SOURCE_FILES))
              and not supporting_files and not recovery,
              "RETENTION_SOURCE_PROFILE")
     if not recovery:
@@ -2929,11 +2937,13 @@ def main():
     successor.add_argument("--normal-manager-successor",action="store_true")
     successor.add_argument("--post-retirement-manager-successor",action="store_true")
     successor.add_argument("--rollback-retention",action="store_true")
+    successor.add_argument("--rollback-retention-scheduler",action="store_true")
     cli.add_argument("--release-id")
     capacity = cli.add_mutually_exclusive_group()
     capacity.add_argument("--reserve-capacity", action="store_true")
     capacity.add_argument("--assess-capacity", action="store_true")
     capacity.add_argument("--reconcile-capacity-binding", action="store_true")
+    capacity.add_argument("--reconcile-failed-retention-source")
     cli.add_argument("--reservation-source")
     cli.add_argument("--recover-binding-fault", action="store_true")
     cli.add_argument("--retire-production-freeze",action="store_true")
@@ -2953,12 +2963,38 @@ def main():
     need(not a.retry_retirement or (a.normal_manager_successor and a.retire_production_freeze
          and not (a.resume or a.recover or a.verify_activation or a.restore_failed_activation)),
          "FINAL_RETRY_REQUIRES_EXACT_RETIREMENT_CONTEXT")
-    need(not (a.reserve_capacity or a.assess_capacity or a.reconcile_capacity_binding) or a.rollback_retention,
+    need(not (a.reserve_capacity or a.assess_capacity or a.reconcile_capacity_binding
+         or a.reconcile_failed_retention_source) or a.rollback_retention,
          "CAPACITY_REQUIRES_RETENTION_PROFILE")
     need((a.reservation_source is not None)==a.reconcile_capacity_binding,"CAPACITY_BINDING_SOURCE_REQUIRED")
     need(not a.recover_binding_fault or a.reconcile_capacity_binding,"BINDING_FAULT_REQUIRES_RECONCILIATION")
     need(not a.assess_capacity or not (a.apply or a.resume or a.scope_sha), "CAPACITY_ASSESSMENT_READ_ONLY")
+    need(not a.reconcile_failed_retention_source or not (
+         a.apply or a.resume or a.scope_sha or a.recover or a.verify_activation
+         or a.activate_retirement or a.recover_retirement or a.restore_failed_activation),
+         "FAILED_RETENTION_RECONCILIATION_NO_REMOVAL")
     n,p = native()
+    if a.rollback_retention_scheduler:
+        need(a.release_id is not None and not (a.retire_production_freeze
+             or a.retry_retirement or a.recover or a.verify_activation
+             or a.activate_retirement or a.recover_retirement or a.restore_failed_activation),
+             "RETENTION_SCHEDULER_TYPED_OPERATION_ONLY")
+        def reviewed_scheduler_source():
+            return source_review(a.candidate,p,source_files=RETENTION_SCHEDULER_SOURCE_FILES,
+                                 operation_profile="rollback-retention-scheduler-v1")
+        code=reviewed_scheduler_source()
+        planner=load(code["tools/rollback_retention_plan.py"],REPO/"tools/rollback_retention_plan.py")
+        retention=load(code["tools/rollback_retention_native.py"],REPO/"tools/rollback_retention_native.py")
+        runner=load(code["tools/rollback_retention_schedule_install.py"],REPO/"tools/rollback_retention_schedule_install.py")
+        pending=load(code["tools/production_freeze_retirement.py"],REPO/"tools/production_freeze_retirement.py")
+        class SchedulerReadback:pass
+        wait=SchedulerReadback()
+        wait.p=p;wait.command=p["command"]
+        wait.systemctl=lambda args:p["command"](["/usr/bin/systemctl",*args],90)
+        runner["run_action"](a,n,p,code,planner,pending["check_pending"],
+            reviewed_scheduler_source,lambda:PipelineSuccessor.wait_for_fresh_pipeline_readback(wait),
+            globals(),retention)
+        return
     if a.rollback_retention:
         need(a.release_id is not None and not (a.retire_production_freeze
              or a.retry_retirement or a.recover or a.verify_activation
