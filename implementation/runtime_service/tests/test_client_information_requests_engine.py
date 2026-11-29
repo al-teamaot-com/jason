@@ -241,7 +241,7 @@ def test_request_rejects_cross_company_or_disabled_contact(tmp_path, monkeypatch
     assert not actions.calls
 
 
-def test_request_and_reply_resume_only_once(tmp_path, monkeypatch):
+def test_same_recipient_notification_does_not_prove_question_delivery_or_resume(tmp_path, monkeypatch):
     worker, reads, actions, ledger = workflow(tmp_path, monkeypatch)
     assert request(worker) == "delivery_pending"
     history_queries = [args for cap, args in reads.calls
@@ -254,40 +254,58 @@ def test_request_and_reply_resume_only_once(tmp_path, monkeypatch):
     assert record.outbound_note_id == 200
     assert worker.reconcile() == ((1001, "JQ-017", "delivery_pending"),)
     reads.history.append({
-        "id": 12, "ticketID": 1001,
+        "id": 12, "ticketID": 1001, "companyID": 42,
         "recipientEmailAddress": "stranger@example.com",
     })
     assert worker.reconcile() == ((1001, "JQ-017", "delivery_pending"),)
     reads.history.append({
-        "id": 13, "ticketID": 1001,
+        "id": 13, "ticketID": 1001, "companyID": 42,
         "recipientEmailAddress": "customer@example.com",
+        "templateName": "Ticket - Update ticket notification 12082024",
+        "notificationSentTime": "2026-11-29T12:00:01Z",
     })
-    assert worker.reconcile() == ((1001, "JQ-017", "awaiting_reply"),)
+    assert worker.reconcile() == ((1001, "JQ-017", "delivery_correlation_unavailable"),)
     reads.notes.append({
         "id": 202, "ticketID": 1001, "title": "Client response",
         "description": "I can reproduce the problem.",
         "createdByContactID": 99,
     })
-    assert worker.reconcile() == ((1001, "JQ-017", "awaiting_reply"),)
+    assert worker.reconcile() == ((1001, "JQ-017", "delivery_correlation_unavailable"),)
     reads.notes.append({
         "id": 203, "ticketID": 1001, "title": "Client response",
         "description": "The exact error is 0x123.",
         "createdByContactID": 88,
     })
-    assert worker.reconcile() == ((1001, "JQ-017", "resume_pending"),)
+    assert worker.reconcile() == ((1001, "JQ-017", "delivery_correlation_unavailable"),)
     observed = []
     assert worker.reconcile(
         on_verified_reply=lambda row: observed.append(row.reply_note_id) or True
-    ) == ((1001, "JQ-017", "resumed"),)
-    assert observed == [203]
-    assert worker.reconcile() == ()
-    assert ledger.find(1001, "JQ-017", EVIDENCE).state == "resumed"
+    ) == ((1001, "JQ-017", "delivery_correlation_unavailable"),)
+    assert observed == []
+    assert ledger.find(1001, "JQ-017", EVIDENCE).state == "delivery_pending"
+    assert ledger.find(1001, "JQ-017", EVIDENCE).reply_note_id == 0
+    assert len(actions.calls) == 1
     # Subsequent delivery and reply reconciliation must remain company-bound.
     history_queries = [args for cap, args in reads.calls
                        if cap == "service.notification.history.search"]
     assert len(history_queries) >= 2
     assert all(args == {"company_id": 42, "ticket_id": 1001, "page_size": 100}
                for args in history_queries)
+
+
+@pytest.mark.parametrize("state", ["awaiting_reply", "reply_verified"])
+def test_legacy_advanced_state_without_delivery_receipt_cannot_resume(tmp_path, monkeypatch, state):
+    worker, reads, actions, ledger = workflow(tmp_path, monkeypatch)
+    assert request(worker) == "delivery_pending"
+    ledger.transition(ledger.find(1001, "JQ-017", EVIDENCE), "awaiting_reply")
+    if state == "reply_verified":
+        ledger.transition(ledger.find(1001, "JQ-017", EVIDENCE), "reply_verified", reply_note_id=203)
+    reads.notes.append({"id": 203, "ticketID": 1001, "description": "The error is recorded.",
+                        "createdByContactID": 88})
+    assert worker.reconcile(on_verified_reply=lambda _: pytest.fail("unverified resume")) == (
+        (1001, "JQ-017", "delivery_correlation_unavailable"),)
+    assert ledger.find(1001, "JQ-017", EVIDENCE).state == state
+    assert len(actions.calls) == 1
 
 
 def test_uncertain_send_never_retries(tmp_path, monkeypatch):
@@ -510,7 +528,7 @@ def test_original_client_information_disables_redundant_initial_question(
     assert not actions.calls
     reads.ticket["description"] = ""
     reads.notes.append({
-        "id": 15, "createdByContactID": 88,
+        "id": 15, "ticketID": 1001, "createdByContactID": 88,
         "description": "This is a complete detail from the client.",
     })
     assert worker.request(

@@ -29,6 +29,7 @@
     "legacy_source_blob_sha": "d073ca8a92f661f0a546e2ca6cc5c9433ea03b82",
     "source_map": "docs/playbooks/json/migration/source_maps/client_information_request.source-map.json",
     "missing_or_unimplemented_parity": [
+      "The actual NotificationHistory contract has no exact TicketNote/message/body correlation or successful-delivery field; templateName and notificationSentTime alone cannot prove this catalog question was delivered, so delivery_correlation_unavailable remains pending even for historical advanced states",
       "No actual originating JSON diagnostic currently exposes a typed original-run and step continuation; a verified reply remains reply_verified with origin_resume_unavailable, never resumed through a legacy phase callback or by bypassing a legacy hold",
       "The existing ledger now retains exact JSON version, fingerprint, activation, selection, origin, catalog, body and recipient bindings and performs provider-read-only recovery and bounded aging, but no normal-worker client-information binding is registered",
       "Except for the existing legacy JQ-001 intake, an actual originating diagnostic must persist and corroborate the exact missing-fact handoff before a JSON worker can request a catalog question; ticket prose is not diagnostic authority",
@@ -47,7 +48,7 @@
     "owner": "AOT",
     "source": "docs/playbooks/Jason-Client-Information-Requests-Round1.md",
     "target_type": "ticket",
-    "version": "1.0.0-migration.3"
+    "version": "1.0.0-migration.4"
   },
   "schema_version": 1,
   "scope": {
@@ -96,6 +97,14 @@
       "verified_reply_waiting_reason": "origin_resume_unavailable",
       "legacy_phase_fallback_allowed": false,
       "legacy_hold_bypass_allowed": false
+    },
+    "delivery_verification_dependency": {
+      "required": "independent provider proof correlating successful delivery to the exact outbound question and original recipient",
+      "implemented": false,
+      "waiting_reason": "delivery_correlation_unavailable",
+      "same_recipient_history_is_delivery_proof": false,
+      "internal_template_id_is_provider_template_name": false,
+      "provider_contract_reference": "https://www.autotask.net/help/developerhelp/content/apis/REST/Entities/NotificationHistoryEntity.htm"
     },
     "never_resend_indeterminate": true,
     "aging_review_days": 10

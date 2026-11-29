@@ -89,10 +89,14 @@ def row(f):
     return f.ledger.find(1001, "JQ-017", EVIDENCE)
 
 
-def delivered(f, *, reply=False):
-    f.reads.history.append(dict(id=10, ticketID=1001, recipientEmailAddress=CONTACT["emailAddress"]))
+def observed_notification(f, *, reply=False):
+    f.reads.history.append(dict(id=10, ticketID=1001, companyID=42,
+        recipientEmailAddress=CONTACT["emailAddress"],
+        templateName="Ticket - Update ticket notification 12082024",
+        notificationSentTime="2026-11-29T12:00:01Z"))
     if reply:
-        f.reads.notes.append(dict(id=201, createdByContactID=88, description="The exact error is recorded here."))
+        f.reads.notes.append(dict(id=201, ticketID=1001, createdByContactID=88,
+                                 description="The exact error is recorded here."))
 
 
 def test_original_ledger_retains_exact_json_catalog_recipient_and_activation(bound):
@@ -126,13 +130,17 @@ def test_binding_factory_requires_the_shared_validated_document_type():
         bind(unvalidated, policy)
 
 
-def test_verified_json_reply_never_uses_legacy_resume_boolean_or_marks_resumed(bound):
-    f = bound; request(f.service); delivered(f, reply=True)
+def test_historical_json_reply_marker_never_substitutes_for_delivery_or_resume_proof(bound):
+    f = bound; request(f.service); observed_notification(f, reply=True)
     callbacks = []
     result = f.service.reconcile(on_verified_reply=lambda value: callbacks.append(value) or True)
-    assert result == ((1001, "JQ-017", "origin_resume_unavailable"),)
-    assert row(f).state == "reply_verified" and row(f).reply_note_id == 201
+    assert result == ((1001, "JQ-017", "delivery_correlation_unavailable"),)
+    assert row(f).state == "delivery_pending" and row(f).reply_note_id == 0
     assert row(f).resumed_at == "" and callbacks == []
+    # A historical state written under the previous weak history check is
+    # still not an exact provider receipt or originating continuation.
+    f.ledger.transition(row(f), "awaiting_reply")
+    f.ledger.transition(row(f), "reply_verified", reply_note_id=201)
     with pytest.raises(ClientQuestionError, match="JSON_ORIGIN_RESUME_UNAVAILABLE"):
         f.ledger.transition(row(f), "resumed")
     assert f.service.reconcile(on_verified_reply=lambda _: True) == result
@@ -143,10 +151,10 @@ def test_unknown_origin_is_retained_and_visible_without_inventing_a_resume_port(
     f = bound
     binding = replace(f.binding, origin=None, origin_resume_step=None)
     service = f.workflow(json_binding=binding, require_current_binding=lambda: None)
-    request(service, resume_phase=""); delivered(f, reply=True)
+    request(service, resume_phase=""); observed_notification(f, reply=True)
     assert service.reconcile(on_verified_reply=lambda _: pytest.fail("legacy resume called")) == (
-        (1001, "JQ-017", "origin_resume_unavailable"),)
-    assert row(f).json_binding.origin is None and row(f).state == "reply_verified"
+        (1001, "JQ-017", "delivery_correlation_unavailable"),)
+    assert row(f).json_binding.origin is None and row(f).state == "delivery_pending"
 
 
 def test_committed_provider_write_with_lost_response_recovers_after_execute_expiry_without_replay(bound, monkeypatch):
@@ -159,11 +167,11 @@ def test_committed_provider_write_with_lost_response_recovers_after_execute_expi
     assert row(f).state == "send_uncertain" and len(f.actions.calls) == 1
     f.promoted[0] = False
     monkeypatch.delenv(CLIENT_QUESTION_PROFILE_ENV)
-    delivered(f)
+    observed_notification(f)
     restarted = f.workflow()
-    assert restarted.reconcile() == ((1001, "JQ-017", "awaiting_reply"),)
-    assert row(f).state == "awaiting_reply" and len(f.actions.calls) == 1
-    assert restarted.reconcile() == ((1001, "JQ-017", "awaiting_reply"),)
+    assert restarted.reconcile() == ((1001, "JQ-017", "delivery_correlation_unavailable"),)
+    assert row(f).state == "delivery_pending" and len(f.actions.calls) == 1
+    assert restarted.reconcile() == ((1001, "JQ-017", "delivery_correlation_unavailable"),)
     with pytest.raises(ClientQuestionError, match="PROFILE_DISABLED"): request(restarted)
     assert len(f.actions.calls) == 1
 
@@ -193,16 +201,122 @@ def test_original_reservation_time_controls_aging_without_reset_or_nag(bound):
 @pytest.mark.parametrize("defect", ["different_recipient", "old_history", "other_contact_reply"])
 def test_delivery_or_reply_identity_mismatch_cannot_advance_to_resume(bound, defect):
     f = bound
-    f.reads.history = [dict(id=10, ticketID=1001, recipientEmailAddress=CONTACT["emailAddress"])]
+    f.reads.history = [dict(id=10, ticketID=1001, companyID=42, recipientEmailAddress=CONTACT["emailAddress"])]
     request(f.service)
     if defect == "different_recipient":
-        f.reads.history.append(dict(id=11, ticketID=1001, recipientEmailAddress="different@example.invalid"))
+        f.reads.history.append(dict(id=11, ticketID=1001, companyID=42, recipientEmailAddress="different@example.invalid"))
     elif defect == "other_contact_reply":
-        f.reads.history.append(dict(id=11, ticketID=1001, recipientEmailAddress=CONTACT["emailAddress"]))
-        f.reads.notes.append(dict(id=201, createdByContactID=89, description="Other contact reply"))
+        f.reads.history.append(dict(id=11, ticketID=1001, companyID=42, recipientEmailAddress=CONTACT["emailAddress"]))
+        f.reads.notes.append(dict(id=201, ticketID=1001, createdByContactID=89, description="Other contact reply"))
     result = f.service.reconcile(on_verified_reply=lambda _: pytest.fail("resume called"))
-    assert result[0][2] == ("awaiting_reply" if defect == "other_contact_reply" else "delivery_pending")
+    assert result[0][2] == ("delivery_correlation_unavailable" if defect == "other_contact_reply" else "delivery_pending")
     assert row(f).reply_note_id == 0 and len(f.actions.calls) == 1
+
+
+@pytest.mark.parametrize("defect", [
+    "other_ticket", "missing_ticket", "duplicate_id", "missing_id", "boolean_id", "fractional_id",
+    "nonpositive_id", "provider_next_page", "wrong_total", "read_limit", "oversized",
+])
+def test_incomplete_or_wrong_ticket_timeline_denies_before_reservation(bound, defect):
+    f = bound
+    note = dict(id=1, ticketID=1001, title="Unrelated note", description="Existing evidence")
+    f.reads.notes = [note]
+    metadata = {}
+    if defect == "other_ticket": note["ticketID"] = 1002
+    elif defect == "missing_ticket": del note["ticketID"]
+    elif defect == "duplicate_id": f.reads.notes.append({**note, "id": "1"})
+    elif defect == "missing_id": del note["id"]
+    elif defect == "boolean_id": note["id"] = True
+    elif defect == "fractional_id": note["id"] = 1.5
+    elif defect == "nonpositive_id": note["id"] = 0
+    elif defect == "provider_next_page": metadata = {"pageDetails": {"nextPageUrl": "https://example.invalid/next"}}
+    elif defect == "wrong_total": metadata = {"total_count": 2}
+    else:
+        f.reads.notes = [{**note, "id": ident + 1} for ident in range(100 if defect == "read_limit" else 101)]
+    original = f.reads.execute
+    def read(capability, arguments):
+        output = original(capability, arguments)
+        if capability == "service.ticket.notes.search": output["evidence"]["data"].update(metadata)
+        return output
+    f.reads.execute = read
+    with pytest.raises(ClientQuestionError): request(f.service)
+    assert f.actions.calls == [] and f.ledger.waiting() == ()
+
+
+@pytest.mark.parametrize("stage", ["send_readback", "uncertain_recovery", "later_reply"])
+@pytest.mark.parametrize("defect", ["other_ticket", "duplicate_id"])
+def test_wrong_ticket_or_duplicate_note_never_becomes_an_outbound_or_reply_receipt(bound, stage, defect):
+    f = bound
+    def corrupt():
+        note = f.reads.notes[-1]
+        if defect == "other_ticket": note["ticketID"] = 1002
+        else: f.reads.notes.append(dict(note))
+    if stage == "send_readback":
+        original = f.actions.execute
+        def action(*args):
+            output = original(*args); corrupt(); return output
+        f.actions.execute = action
+        with pytest.raises(ClientQuestionError): request(f.service)
+    elif stage == "uncertain_recovery":
+        f.actions.fail_before_write = True
+        with pytest.raises(TimeoutError): request(f.service)
+        question = load_round1_catalog().by_id("JQ-017")
+        f.reads.notes.append(dict(id=200, ticketID=1001, title=question.title,
+            description=render_question(question, TICKET["ticketNumber"])))
+        corrupt()
+    else:
+        request(f.service); observed_notification(f, reply=True); corrupt()
+    original = row(f)
+    assert f.service.reconcile(on_verified_reply=lambda _: pytest.fail("unverified resume")) == (
+        (1001, "JQ-017", "reconcile_blocked"),)
+    assert row(f) == original and row(f).reply_note_id == 0 and len(f.actions.calls) == 1
+    if stage != "later_reply":
+        assert row(f).state == "send_uncertain" and row(f).outbound_note_id == 0
+
+
+@pytest.mark.parametrize("extra", [
+    {}, {"templateName": "Unrelated alert"},
+    {"templateName": "aot-client-question-jq-017-v1"},
+    {"notificationSentTime": None},
+    {"deliveryStatus": "failed"},
+    {"deliveryStatus": "delivered", "ticketNoteID": 200, "status": "success"},
+])
+def test_notification_fields_or_invented_status_never_prove_this_question_delivery(bound, extra):
+    f = bound; request(f.service); observed_notification(f, reply=True)
+    f.reads.history[-1].update(extra)
+    assert f.service.reconcile(on_verified_reply=lambda _: pytest.fail("unverified resume")) == (
+        (1001, "JQ-017", "delivery_correlation_unavailable"),)
+    assert row(f).state == "delivery_pending" and row(f).reply_note_id == 0
+    assert len(f.actions.calls) == 1
+
+
+@pytest.mark.parametrize("defect", ["company", "ticket", "missing_company", "duplicate", "provider_next_page", "wrong_total"])
+def test_notification_history_requires_exact_scope_and_complete_unique_timeline(bound, defect):
+    f = bound; request(f.service); observed_notification(f)
+    history = f.reads.history[-1]; metadata = {}
+    if defect == "company": history["companyID"] = 43
+    elif defect == "ticket": history["ticketID"] = 1002
+    elif defect == "missing_company": del history["companyID"]
+    elif defect == "duplicate": f.reads.history.append(dict(history))
+    elif defect == "provider_next_page": metadata = {"pageDetails": {"nextPageUrl": "https://example.invalid/next"}}
+    else: metadata = {"total_count": 2}
+    original = f.reads.execute
+    def read(capability, arguments):
+        output = original(capability, arguments)
+        if capability == "service.notification.history.search": output["evidence"]["data"].update(metadata)
+        return output
+    f.reads.execute = read
+    assert f.service.reconcile() == ((1001, "JQ-017", "reconcile_blocked"),)
+    assert row(f).state == "delivery_pending" and row(f).reply_note_id == 0
+    assert len(f.actions.calls) == 1
+
+
+def test_uncorrelated_delivery_ages_without_resend_or_false_reply_verification(bound):
+    f = bound; request(f.service); observed_notification(f, reply=True)
+    f.clock[0] += timedelta(days=10)
+    assert f.service.reconcile() == ((1001, "JQ-017", "aging_review_required"),)
+    assert row(f).reply_note_id == 0 and len(f.actions.calls) == 1
+    assert f.service.reconcile() == ((1001, "JQ-017", "aging_review_required"),)
 
 
 @pytest.mark.parametrize("change", ["version", "fingerprint", "activation", "selection", "origin"])

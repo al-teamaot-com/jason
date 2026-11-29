@@ -30,6 +30,41 @@ CLIENT_QUESTION_PROFILE_ENV = "JASON_CLIENT_INFORMATION_REQUEST_PROFILE"
 CLIENT_QUESTION_APPROVED_PROFILE = "approved-round1-v1"
 TICKET_NUMBER_PATTERN = re.compile(r"\AT[0-9]{8}\.[0-9]{4,5}\Z")
 SHA256_PATTERN = re.compile(r"\A[a-f0-9]{64}\Z")
+CLIENT_QUESTION_READ_LIMIT = 100
+
+
+def _provider_id(value: Any) -> int:
+    """Accept exact provider identifiers without bool/float coercion."""
+    if type(value) is int and 0 < value <= 2**63 - 1:
+        return value
+    if isinstance(value, str) and re.fullmatch(r"[1-9][0-9]{0,18}", value):
+        result = int(value)
+        if result <= 2**63 - 1:
+            return result
+    raise ClientQuestionError("CLIENT_QUESTION_PROVIDER_ID_INVALID")
+
+
+def _complete_items(data: Mapping[str, Any], label: str) -> list[dict[str, Any]]:
+    items = data.get("items")
+    if (not isinstance(items, list) or len(items) > CLIENT_QUESTION_READ_LIMIT
+            or not all(isinstance(item, Mapping) for item in items)):
+        raise ClientQuestionError("CLIENT_QUESTION_" + label + "_INCOMPLETE")
+    if any(data.get(key) for key in ("next_cursor", "nextCursor", "has_more")):
+        raise ClientQuestionError("CLIENT_QUESTION_" + label + "_PAGINATION_UNVERIFIED")
+    if "pageDetails" in data:
+        page = data["pageDetails"]
+        if (not isinstance(page, Mapping)
+                or page.get("nextPageUrl") not in (None, "")):
+            raise ClientQuestionError("CLIENT_QUESTION_" + label + "_PAGINATION_UNVERIFIED")
+    if data.get("total_count") is not None:
+        count = data["total_count"]
+        if type(count) is not int or count != len(items):
+            raise ClientQuestionError("CLIENT_QUESTION_" + label + "_PAGINATION_UNVERIFIED")
+    # The connector caps aggregated items at MaxRecords. Reaching the cap is
+    # not evidence that the whole timeline was read, even on its last page.
+    if len(items) == CLIENT_QUESTION_READ_LIMIT:
+        raise ClientQuestionError("CLIENT_QUESTION_" + label + "_PAGINATION_UNVERIFIED")
+    return [dict(item) for item in items]
 
 # Deterministic mapping from verified diagnostic gaps to approved questions.
 # No free-form inference from ticket prose is permitted.
@@ -557,26 +592,33 @@ class ClientQuestionWorkflow:
 
     def _notes(self, ticket_id: int) -> list[dict[str, Any]]:
         data = self._read("service.ticket.notes.search",
-                          {"ticket_id": ticket_id, "page_size": 100})
-        items = data.get("items")
-        if not isinstance(items, list) or not all(isinstance(i, Mapping) for i in items):
-            raise ClientQuestionError("CLIENT_QUESTION_NOTES_INCOMPLETE")
-        if data.get("next_cursor") or data.get("nextCursor") or data.get("has_more"):
-            raise ClientQuestionError("CLIENT_QUESTION_NOTES_PAGINATION_UNVERIFIED")
-        if data.get("total_count") is not None and int(data["total_count"]) > len(items):
-            raise ClientQuestionError("CLIENT_QUESTION_NOTES_PAGINATION_UNVERIFIED")
-        return [dict(item) for item in items]
+                          {"ticket_id": ticket_id, "page_size": CLIENT_QUESTION_READ_LIMIT})
+        items = _complete_items(data, "NOTES")
+        identities = set()
+        for item in items:
+            identity = _provider_id(item.get("id"))
+            if _provider_id(item.get("ticketID")) != ticket_id:
+                raise ClientQuestionError("CLIENT_QUESTION_NOTES_TICKET_MISMATCH")
+            if identity in identities:
+                raise ClientQuestionError("CLIENT_QUESTION_NOTES_DUPLICATE_ID")
+            identities.add(identity)
+        return items
 
     def _history(self, *, ticket_id: int, company_id: int) -> list[dict[str, Any]]:
         data = self._read("service.notification.history.search",
                           {"company_id": company_id, "ticket_id": ticket_id,
-                           "page_size": 100})
-        items = data.get("items")
-        if not isinstance(items, list) or not all(isinstance(i, Mapping) for i in items):
-            raise ClientQuestionError("CLIENT_QUESTION_HISTORY_INCOMPLETE")
-        if data.get("next_cursor") or data.get("nextCursor") or data.get("has_more"):
-            raise ClientQuestionError("CLIENT_QUESTION_HISTORY_PAGINATION_UNVERIFIED")
-        return [dict(item) for item in items]
+                           "page_size": CLIENT_QUESTION_READ_LIMIT})
+        items = _complete_items(data, "HISTORY")
+        identities = set()
+        for item in items:
+            identity = _provider_id(item.get("id"))
+            if (_provider_id(item.get("ticketID")) != ticket_id
+                    or _provider_id(item.get("companyID")) != company_id):
+                raise ClientQuestionError("CLIENT_QUESTION_HISTORY_SCOPE_MISMATCH")
+            if identity in identities:
+                raise ClientQuestionError("CLIENT_QUESTION_HISTORY_DUPLICATE_ID")
+            identities.add(identity)
+        return items
 
     @staticmethod
     def _max_id(items: Sequence[Mapping[str, Any]]) -> int:
@@ -695,8 +737,9 @@ class ClientQuestionWorkflow:
                   ) -> tuple[tuple[int, str, str], ...]:
         """Reconcile using provider reads only; the ledger records verified facts.
 
-        The legacy callback remains limited to unbound legacy rows. JSON rows
-        never acquire continuation authority from that boolean callback.
+        The callback is retained for API compatibility. The current provider
+        history contract cannot prove this question's delivery, so neither
+        JSON nor legacy rows may reach a resume callback from that evidence.
         """
         outcomes = []
         for row in self.ledger.waiting():
@@ -741,54 +784,31 @@ class ClientQuestionWorkflow:
                         row, "delivery_pending", outbound_note_id=int(outgoing[0]["id"])
                     )
                     row = self.ledger.find(row.ticket_id, row.question_id, row.evidence_hash)
-                if row.state == "delivery_pending":
+                if row.state in {"delivery_pending", "awaiting_reply", "reply_verified"}:
                     history = self._history(ticket_id=row.ticket_id, company_id=row.company_id)
                     matching = [
                         h for h in history
                         if int(h.get("ticketID") or 0) == row.ticket_id
                         and int(h.get("id") or 0) > row.baseline_notification_id
                     ]
-                    # History provides the notification's recipient; never
-                    # mistake a notification to someone else for client delivery.
+                    # A matching recipient is useful observation, not proof of
+                    # this question's delivery. NotificationHistory exposes
+                    # templateName and notificationSentTime, but no TicketNote
+                    # or message/body correlation or delivery-success field:
+                    # https://www.autotask.net/help/developerhelp/content/apis/REST/Entities/NotificationHistoryEntity.htm
+                    # The catalog's internal template_id is not a verified
+                    # Autotask notification templateName. Do not invent one.
                     recipient = [
                         h for h in matching
                         if (str(h.get("recipientEmailAddress") or "").strip().casefold()
                             == row.contact_email)
                     ]
-                    if not recipient:
-                        outcomes.append(self._pending(row, "delivery_pending"))
-                        continue
-                    self._transition(row, "awaiting_reply")
-                    row = self.ledger.find(row.ticket_id, row.question_id, row.evidence_hash)
-                if row.state == "awaiting_reply":
-                    replies = [
-                        n for n in notes
-                        if str(n.get("id") or "").isdigit()
-                        and int(n["id"]) > row.outbound_note_id
-                        and int(n.get("createdByContactID") or 0) == row.contact_id
-                        and str(n.get("description") or "").strip()
-                    ]
-                    if not replies:
-                        outcomes.append(self._pending(row, "awaiting_reply"))
-                        continue
-                    self._transition(
-                        row, "reply_verified",
-                        reply_note_id=min(int(n["id"]) for n in replies)
-                    )
-                    row = self.ledger.find(row.ticket_id, row.question_id, row.evidence_hash)
-                if row.state == "reply_verified":
-                    if row.json_binding is not None:
-                        # Restoring a legacy work phase would not resume a
-                        # held JSON ticket. Until an actual originating JSON
-                        # binding exposes its typed continuation, retain the
-                        # exact run/step and verified reply visibly waiting.
-                        outcomes.append((row.ticket_id, row.question_id, "origin_resume_unavailable"))
-                        continue
-                    if on_verified_reply is None or on_verified_reply(row) is not True:
-                        outcomes.append((row.ticket_id, row.question_id, "resume_pending"))
-                        continue
-                    self._transition(row, "resumed")
-                    outcomes.append((row.ticket_id, row.question_id, "resumed"))
+                    reason = ("delivery_correlation_unavailable" if recipient
+                              or row.state != "delivery_pending" else "delivery_pending")
+                    # Older rows may already carry awaiting_reply or
+                    # reply_verified from the previous weak history check.
+                    # Their stored state is not an exact delivery receipt.
+                    outcomes.append(self._pending(row, reason))
             except Exception:
                 # No guessed recipient, no second send, no unverified resume.
                 outcomes.append((row.ticket_id, row.question_id, "reconcile_blocked"))
