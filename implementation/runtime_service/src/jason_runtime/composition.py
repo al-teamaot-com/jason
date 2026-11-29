@@ -251,6 +251,7 @@ from .autonomous_repair_maintenance import (
 from .support_repair_reasoning import (
     LOCAL_ENGINEERING_MAX_PROMPT_BYTES, build_support_repair_reasoning_maintenance,
 )
+from .configured_reasoning import compose_engineering_reasoner
 from .autotask_ticket_create import (
     build_autotask_ticket_create_invoker,
     register_autotask_ticket_create_invoker,
@@ -3279,7 +3280,11 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
     )
     support_repair_reasoning_maintenance = build_support_repair_reasoning_maintenance(
         enabled=settings.support_repair_autonomy_enabled,
-        structured_client=local_structured_client,
+        structured_client=(
+            compose_engineering_reasoner(
+                local_structured_client, spool=settings.support_repair_spool, environment=os.environ,
+            ) if settings.support_repair_autonomy_enabled else local_structured_client
+        ),
         fallback_structured_client=None,
         spool=settings.support_repair_spool,
         local_prompt_max_bytes=LOCAL_ENGINEERING_MAX_PROMPT_BYTES,

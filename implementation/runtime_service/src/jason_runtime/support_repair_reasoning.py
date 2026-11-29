@@ -299,7 +299,12 @@ class SupportRepairReasoningMaintenance:
             ModelRuntimeAdapter, ollama_extended_generation_schema,
             validate_extended_local_result,
         )
+        from .configured_reasoning import ConfiguredReasoningClient
         adapter = self.structured_client
+        if isinstance(adapter, ConfiguredReasoningClient):
+            if adapter.completed_backend != "local":
+                return None
+            adapter = adapter.completed_client
         if (self.local_prompt_max_bytes is None
                 or self.fallback_structured_client is not None
                 or not isinstance(adapter, ModelRuntimeAdapter)
@@ -582,6 +587,11 @@ class SupportRepairReasoningMaintenance:
                     'result': result,
                     'completed_at': _now(),
                 }
+                from .configured_reasoning import ConfiguredReasoningClient
+                if isinstance(self.structured_client, ConfiguredReasoningClient):
+                    route_evidence = self.structured_client.completion_evidence()
+                    if route_evidence is not None:
+                        payload['reasoning_route'] = route_evidence
                 local_route = self.local_route_evidence()
                 if local_route is not None:
                     payload['non_metered_reasoning'] = local_route

@@ -32,8 +32,14 @@ class ConfiguredReasoningClient:
         self.state_dir = Path(state_dir)
         self.clients = dict(clients)
         self.now = now
+        self.completed_backend = None
+        self.completed_client = None
+        self.completed_seconds = None
 
     def complete(self, **request):
+        self.completed_backend = None
+        self.completed_client = None
+        self.completed_seconds = None
         try:
             config = json.loads(self.config_path.read_text(encoding="utf-8"))
             if (not isinstance(config, dict)
@@ -59,6 +65,7 @@ class ConfiguredReasoningClient:
                     raise ReasoningDeferred("configured route cooling down")
         except (OSError, ValueError, TypeError, KeyError) as exc:
             raise ReasoningDeferred("invalid provider pause state") from exc
+        started = time.monotonic()
         try:
             result = self.clients[backend].complete(**request)
         except (ConnectorTransportError, ReasoningDeferred) as exc:
@@ -69,7 +76,19 @@ class ConfiguredReasoningClient:
                                      "reason": "provider_unavailable"})
             raise ReasoningDeferred("configured provider unavailable") from exc
         pause_path.unlink(missing_ok=True)
+        self.completed_backend = backend
+        self.completed_client = self.clients[backend]
+        self.completed_seconds = round(time.monotonic() - started, 3)
         return result
+
+    def completion_evidence(self):
+        if self.completed_backend is None:
+            return None
+        evidence = {"backend": self.completed_backend,
+                    "duration_seconds": self.completed_seconds}
+        if isinstance(self.completed_client, CodexSubscriptionClient):
+            evidence["usage"] = dict(self.completed_client.last_usage)
+        return evidence
 
 
 class CodexSubscriptionClient:
@@ -85,8 +104,10 @@ class CodexSubscriptionClient:
         self.timeout_seconds = timeout_seconds
         self.model = model
         self.run = run
+        self.last_usage = {}
 
     def complete(self, *, system, user, schema, max_output_tokens=160):
+        self.last_usage = {}
         with tempfile.TemporaryDirectory(dir=self.scratch) as directory:
             root = Path(directory)
             # No inherited API key or production/provider credentials.
@@ -136,6 +157,47 @@ class CodexSubscriptionClient:
                 result = json.loads(output.read_text(encoding="utf-8"))
                 result = openai_structured_output_restore_optional_values(result, schema)
                 Draft202012Validator(schema).validate(result)
+                for event in events:
+                    if event.get("type") == "turn.completed" and isinstance(event.get("usage"), dict):
+                        self.last_usage = {
+                            key: value for key, value in event["usage"].items()
+                            if key in {"input_tokens", "cached_input_tokens",
+                                       "cache_write_input_tokens", "output_tokens",
+                                       "reasoning_output_tokens"}
+                            and type(value) is int and value >= 0
+                        }
             except (OSError, ValueError, TypeError, AttributeError, ValidationError) as exc:
                 raise ReasoningDeferred("Codex response unavailable or invalid") from exc
             return result
+
+
+def compose_engineering_reasoner(local_client, *, spool: Path, environment: Mapping[str, str],
+                                api_client=None):
+    """Opt into JAR in the existing maintenance loop, with separately provisioned routes.
+
+    No configuration path means the unchanged local-only production route.
+    The selection file cannot authorize an unprovisioned backend.
+    """
+    config_path = environment.get("JASON_ENGINEERING_REASONING_CONFIG", "").strip()
+    if not config_path:
+        return local_client
+    clients = {"local": local_client}
+    if api_client is not None:
+        clients["openai_api"] = api_client
+    bindings = [environment.get(name, "").strip() for name in (
+        "JASON_ENGINEERING_CODEX_EXECUTABLE",
+        "JASON_ENGINEERING_CODEX_AUTH_HOME",
+        "JASON_ENGINEERING_CODEX_SCRATCH",
+    )]
+    if all(bindings):
+        try:
+            clients["codex_subscription"] = CodexSubscriptionClient(
+                executable=Path(bindings[0]), auth_home=Path(bindings[1]),
+                scratch=Path(bindings[2]), timeout_seconds=int(environment.get(
+                    "JASON_ENGINEERING_CODEX_TIMEOUT_SECONDS", "120")),
+                model=environment.get("JASON_ENGINEERING_CODEX_MODEL") or None,
+            )
+        except (OSError, ValueError):
+            # Unavailable provisioning must not enable an alternative billing route.
+            pass
+    return ConfiguredReasoningClient(Path(config_path), spool / "reasoning" / "provider-pause", clients)

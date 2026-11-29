@@ -100,7 +100,10 @@ def test_existing_queue_remains_pending_then_resumes(tmp_path):
     assert subscription.complete.call_count == 1
     clock[0] += 59
     assert worker.tick() is True
-    assert json.loads(response.read_text())["status"] == "succeeded"
+    receipt = json.loads(response.read_text())
+    assert receipt["status"] == "succeeded"
+    assert receipt["reasoning_route"]["backend"] == "codex_subscription"
+    assert receipt["reasoning_route"]["duration_seconds"] >= 0
     assert worker.tick() is False
     assert subscription.complete.call_count == 2
     fallback.complete.assert_not_called()
@@ -145,7 +148,8 @@ def test_subscription_client_structured_result_and_tool_rejection(tmp_path):
         output = Path(args[args.index("--output-last-message") + 1])
         output.write_text('{"ok":true}')
         events = [{"type": "item.completed", "item": {"type": kind[0]}},
-                  {"type": "turn.completed"}]
+                  {"type": "turn.completed", "usage": {
+                      "input_tokens": 12, "output_tokens": 4, "unknown": 2}}]
         return CompletedProcess(args, 0, "\n".join(map(json.dumps, events)), "")
 
     client = CodexSubscriptionClient(executable=executable, auth_home=auth_home,
@@ -153,6 +157,7 @@ def test_subscription_client_structured_result_and_tool_rejection(tmp_path):
     schema = {"type": "object", "required": ["ok"],
               "properties": {"ok": {"type": "boolean"}}, "additionalProperties": False}
     assert client.complete(system="test", user="test", schema=schema) == {"ok": True}
+    assert client.last_usage == {"input_tokens": 12, "output_tokens": 4}
     kind[0] = "command_execution"
     with pytest.raises(ReasoningDeferred):
         client.complete(system="test", user="test", schema=schema)
@@ -169,3 +174,50 @@ def test_corrupt_pause_fails_closed(tmp_path):
     with pytest.raises(ReasoningDeferred):
         client.complete()
     subscription.complete.assert_not_called()
+
+
+def test_composition_preserves_default_and_refuses_unprovisioned_route(tmp_path):
+    from jason_runtime.configured_reasoning import compose_engineering_reasoner
+
+    local = Mock()
+    assert compose_engineering_reasoner(local, spool=tmp_path, environment={}) is local
+    path = tmp_path / "config.json"
+    config(path)
+    env = {"JASON_ENGINEERING_REASONING_CONFIG": str(path)}
+    route = compose_engineering_reasoner(local, spool=tmp_path, environment=env)
+    with pytest.raises(ReasoningDeferred):
+        route.complete()
+    local.complete.assert_not_called()
+    config(path, "local")
+    local.complete.return_value = {"ok": True}
+    assert route.complete() == {"ok": True}
+    assert route.completed_backend == "local"
+    assert route.completed_client is local
+    config(path, "openai_api")
+    with pytest.raises(ReasoningDeferred):
+        route.complete()
+    assert route.completed_backend is None
+    assert route.completed_client is None
+
+
+def test_composition_provisions_subscription_route_without_paid_fallback(tmp_path, monkeypatch):
+    from jason_runtime import configured_reasoning as module
+
+    local = Mock()
+    subscription = Mock()
+    subscription.complete.return_value = {"ok": True}
+    factory = Mock(return_value=subscription)
+    monkeypatch.setattr(module, "CodexSubscriptionClient", factory)
+    path = tmp_path / "config.json"
+    config(path)
+    env = {
+        "JASON_ENGINEERING_REASONING_CONFIG": str(path),
+        "JASON_ENGINEERING_CODEX_EXECUTABLE": str(tmp_path / "codex"),
+        "JASON_ENGINEERING_CODEX_AUTH_HOME": str(tmp_path / "auth"),
+        "JASON_ENGINEERING_CODEX_SCRATCH": str(tmp_path / "scratch"),
+    }
+    route = module.compose_engineering_reasoner(local, spool=tmp_path, environment=env)
+    assert route.complete() == {"ok": True}
+    assert route.completed_backend == "codex_subscription"
+    local.complete.assert_not_called()
+    factory.assert_called_once()
