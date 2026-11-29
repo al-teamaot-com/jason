@@ -53,6 +53,20 @@ def profile_for(scope, policy_digest):
         maximum_lifetime_seconds=900)
 
 
+def prepare_reviewed_scope(*, installer_sha, candidate_sha, reviewed_sha, rollback_sha, policy_digest):
+    """Prepare only Root-derived exact maintenance material, never authority."""
+    native.verified_teams_source(installer_sha, reviewed_sha, candidate_sha, rollback_sha)
+    host, manifest = native.terminal_offer()
+    plan = native.make_plan(candidate_sha, rollback_sha)
+    scope = native.maintenance_scope(plan, installer_sha, reviewed_sha, manifest)
+    action = ControllerUpgradeObjective(scope, policy_digest)
+    # Verify the actual installed handler, lock-independent live baseline, and
+    # no previous attempt before retaining or presenting a new offer.
+    need(action.preflight(step_index=0, after_attempt=False) is True,
+         "CONTROLLER_MAINTENANCE_REVIEW_PREFLIGHT")
+    return scope, action.profile
+
+
 def claim_reference(claim, profile):
     """Reduce a Root-verified exact claim to durable native provenance."""
     need(isinstance(claim, Mapping) and claim.get("step_index") == 0
@@ -79,13 +93,13 @@ class ControllerUpgradeObjective:
         self._scope = deepcopy(scope)
         self.profile = profile_for(self._scope, policy_digest)
 
-    def _verify_source(self):
+    def _verify_source(self, *, historical=False):
         need(os.geteuid() == 0 and sys.flags.isolated == 1
              and sys.dont_write_bytecode and Path(__file__).resolve() == ENTRY,
              "CONTROLLER_MAINTENANCE_INSTALLED_ROOT_REQUIRED")
         s = self._scope
-        native.verified_source(s["installer_sha"], s["reviewed_sha"],
-                               s["candidate_sha"], s["rollback_sha"])
+        native.verified_teams_source(s["installer_sha"], s["reviewed_sha"],
+                                     s["candidate_sha"], s["rollback_sha"], historical=historical)
         need(native.live.trusted_bytes(ENTRY) ==
              native.git("show", s["installer_sha"] + ":" + SOURCE),
              "CONTROLLER_MAINTENANCE_HANDLER_SOURCE_CHANGED")
@@ -109,7 +123,7 @@ class ControllerUpgradeObjective:
         else:
             # Do not reconstruct a fresh mutation offer after an effect. The
             # exact durable native intent is required for independent readback.
-            self._verify_source()
+            self._verify_source(historical=True)
         return True
 
     def execute(self, claim, *, reauthorize):
@@ -142,7 +156,7 @@ class ControllerUpgradeObjective:
         intent, result = native.attempt_paths(scope_hash)
         if not os.path.lexists(intent) or os.path.lexists(result):
             return False
-        self._verify_source()
+        self._verify_source(historical=True)
         row = native.live.root_json(intent, max_size=2_000_000)
         need(row.get("authority_kind") == "verified_original_teams_plan"
              and row.get("scope") == scope and row.get("scope_sha256") == scope_hash,
@@ -156,7 +170,7 @@ class ControllerUpgradeObjective:
         return True
 
     def readback(self, claim):
-        self._verify_source()
+        self._verify_source(historical=True)
         # An existing verified claim can be read repeatedly, never executed.
         current = dict(claim, already_verified=False)
         reference = claim_reference(current, self.profile)

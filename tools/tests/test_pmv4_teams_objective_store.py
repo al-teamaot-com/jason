@@ -182,3 +182,91 @@ def test_reviewed_native_profile_uses_existing_enrollment_delivery_claim_and_rea
         assert first["claim_id"]!=second["claim_id"]
         assert restarted.status(approval_id=staged["approval_id"])["state"]=="verified_complete"
         assert len(list((root/staged["approval_id"]).glob("verified-decision.json")))==1
+
+
+def reviewed_offer_fixture(scope, *, title="Review exact maintenance"):
+    from tools.pmv4_teams_objective_admission import ReviewedNativeProfile
+    from tools.scoped_backport_release import digest
+    return ReviewedNativeProfile(
+        "native-maintenance", "b"*64, title,
+        "Change only the independently reviewed native material.",
+        "No provider mutation or standing authority.",
+        ({"capability_name": "infrastructure.maintenance.apply",
+          "capability_version": "1.0.0",
+          "arguments": {"component_id": "native-maintenance", "candidate_sha": "a"*40,
+                        "rollback_sha": "c"*40, "scope_sha256": digest(scope),
+                        "manifest_sha256": digest(scope)}},),
+        maximum_lifetime_seconds=900)
+
+
+def test_reviewed_offer_retention_is_generic_and_preserves_exact_history():
+    with tempfile.TemporaryDirectory(prefix="jason-reviewed-offer-",dir="/tmp") as temp:
+        store = RootObjectiveStore(root=Path(temp),production=False)
+        first_scope = {"reviewed_revision":"a"*40}
+        first = reviewed_offer_fixture(first_scope, title="Review approved scope – exact")
+        second_scope = {"reviewed_revision":"d"*40}
+        second = reviewed_offer_fixture(second_scope)
+        assert store.reviewed_offer(first.component_id) is None
+        row = store.retain_reviewed_offer(scope=first_scope,profile=first,at=NOW)
+        assert store.retain_reviewed_offer(scope=first_scope,profile=first,at=NOW)==row
+        old = store.root / ("review-"+first.component_id+"-"+first.sha256+".json")
+        retained = old.read_bytes()
+        assert store.retain_reviewed_offer(scope=second_scope,profile=second,at=NOW)["scope"]==second_scope
+        assert old.read_bytes()==retained
+        assert store.reviewed_offer(first.component_id)["profile_sha256"]==second.sha256
+        assert not list(store.root.glob("planapproval-*"))
+        with pytest.raises(TeamsObjectiveDenied,match="REVIEW_EXACT_SCOPE"):
+            store.retain_reviewed_offer(scope=first_scope,profile=second,at=NOW)
+        with pytest.raises(TeamsObjectiveDenied,match="REVIEW_COMPONENT"):
+            store.reviewed_offer("../foreign")
+
+
+@pytest.mark.parametrize("state",["pending","expired","indeterminate","complete"])
+def test_offer_change_never_invalidates_live_card_or_unresolved_claim(case,state):
+    from dataclasses import replace
+    from test_pmv4_teams_objective_admission import registered_case
+    from tools.pmv4_teams_objective_admission import plan_digest
+    from tools.scoped_backport_release import digest
+    original,envelope,sign,base,ports=registered_case(case,component="native-maintenance",
+        names=("infrastructure.maintenance.apply",))
+    scope={"reviewed_revision":"a"*40}
+    steps=tuple({**step,"arguments":{**step["arguments"],
+                                    "scope_sha256":digest(scope),
+                                    "manifest_sha256":digest(scope)}} for step in base.steps)
+    profile=replace(base,steps=steps)
+    material=deepcopy(original["material"])
+    material["requests"][0]["arguments"]=profile.expected_steps()[0]["arguments"]
+    original["plan_fingerprint"]=plan_digest(material)
+    original["material"]=material
+    ports.update(registered_profiles=(profile,))
+    with tempfile.TemporaryDirectory(prefix="jason-reviewed-offer-",dir="/tmp") as temp:
+        store=RootObjectiveStore(root=Path(temp),production=False)
+        store.retain_reviewed_offer(scope=scope,profile=profile,at=NOW)
+        reg=dict(policy_digest=profile.policy_digest,allowed_components=ports["allowed_components"],
+                 registered_profiles=(profile,))
+        staged=store.stage(approval_id=original["approval_id"],material=material,
+            at=NOW-timedelta(seconds=10),allowed_requesters=frozenset({"jason-release-manager"}),
+            native_preflight=lambda _:True,**reg)
+        store.record_delivery(approval_id=staged["approval_id"],
+            provider_message_id=original["provider_message_id"],**reg)
+        envelope["interaction"]["selections"]["card_challenge"]=staged["card_instance_challenge"]
+        sign()
+        at=NOW
+        if state in ("indeterminate","complete"):
+            store.claim(approval_id=staged["approval_id"],step_index=0,signed_envelope=envelope,
+                        at=NOW,verify_ports=ports,native_preflight=lambda *_:True)
+            if state=="complete":
+                store.complete_from_native_readback(approval_id=staged["approval_id"],step_index=0,
+                    native_readback=native_verified)
+        if state in ("expired","indeterminate"):
+            at=NOW+timedelta(hours=2)
+        new_scope={"reviewed_revision":"d"*40}
+        new_profile=replace(profile,steps=tuple({**step,"arguments":{**step["arguments"],
+                                    "scope_sha256":digest(new_scope),
+                                    "manifest_sha256":digest(new_scope)}} for step in profile.steps))
+        if state in ("pending","indeterminate"):
+            with pytest.raises(TeamsObjectiveDenied,match="REVIEW_ACTIVE_APPROVAL|REVIEW_UNRESOLVED_NATIVE_CLAIM"):
+                store.retain_reviewed_offer(scope=new_scope,profile=new_profile,at=at)
+            assert store.reviewed_offer(profile.component_id)["scope"]==scope
+        else:
+            assert store.retain_reviewed_offer(scope=new_scope,profile=new_profile,at=at)["scope"]==new_scope
