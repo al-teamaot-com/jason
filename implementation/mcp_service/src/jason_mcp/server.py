@@ -4400,27 +4400,53 @@ _UNSUPERVISED_COMPONENT_BLOCK_PATTERNS = (
 )
 
 
-def _licensed_jason_owner() -> tuple[str, str]:
-    """Authenticate Jason's exact licensed Owner, not the Entra admin login.
+def _configured_jason_owner_policy():
+    """Return the approved current policy, or None only for historical mode.
 
-    The upstream signed OAuth middleware independently validates the bearer,
-    tenant, active Entra-to-Jason binding and active human identity. This check
-    must still bind the exact licensed-owner object, its unscoped Jason
-    principal and organization; an email string alone conveys no authority.
+    A present but disabled, invalid or untrusted policy denies all human
+    Owner entrypoints. Current deployment acceptance requires this file.
+    Historical source remains available for separately governed rollback.
     """
-    from jason_mcp.release_owner_identity import (
-        LICENSED_OWNER_OID, LICENSED_OWNER_PRINCIPAL, OWNER_TENANT_ID,
-    )
+    from jason_mcp.owner_policy import read_policy, OwnerPolicyError, CURRENT_ACTIVATION
+    mode = os.environ.get("JASON_AOT_ADMIN_APPROVER_PROFILE", "").strip()
+    try:
+        policy = read_policy()
+    except OwnerPolicyError as exc:
+        if (str(exc) == "JASON_OWNER_POLICY_NOT_INSTALLED"
+                and mode in {"", "admin-separated-v1"}
+                and not os.path.lexists(CURRENT_ACTIVATION)):
+            return None
+        raise
+    if not policy.enabled:
+        raise OwnerPolicyError("JASON_OWNER_POLICY_DISABLED")
+    if mode not in {"", "jason-owner-v1"}:
+        raise OwnerPolicyError("JASON_OWNER_POLICY_CONFLICT")
+    return policy
 
-    principal, organization, assurance, client_id = _authenticated_write_identity()
+
+def _licensed_jason_owner(policy=None) -> tuple[str, str]:
+    """Require a verified existing unscoped human identity; never JIT enroll."""
+    from jason_mcp.owner_policy import OwnerPolicyError
+    if policy is None:
+        policy = _configured_jason_owner_policy()
+    if policy is None:
+        raise OwnerPolicyError("JASON_OWNER_POLICY_NOT_INSTALLED")
     token = get_access_token()
     claims = (getattr(token, "claims", None) or {}) if token is not None else {}
-    if (organization != "aot" or assurance != "entra-oauth-bearer"
-            or client_id is not None or principal != LICENSED_OWNER_PRINCIPAL
-            or claims.get("tid") != OWNER_TENANT_ID
-            or claims.get("oid") != LICENSED_OWNER_OID):
+    if not policy.matches_claims(claims) or policy.tenant != JASON_ENTRA_TENANT_ID:
         raise PermissionError("JASON_LICENSED_OWNER_REQUIRED")
-    return principal, organization
+    app = _runtime()
+    bindings = app.microsoft_identity_bindings
+    binding = bindings.find(microsoft_tenant_id=policy.tenant,
+                            microsoft_object_id=policy.owner_oid) if bindings is not None else None
+    identity = app.identity_authority.identities.get(policy.owner_principal)
+    if (binding is None or binding.status != "active" or binding.client_id is not None
+            or binding.jason_identity_id != policy.owner_principal
+            or identity is None or identity.status != "active"
+            or identity.identity_id != policy.owner_principal
+            or identity.identity_type != "human" or identity.organization_id != policy.organization):
+        raise PermissionError("JASON_OWNER_BINDING_NOT_VERIFIED")
+    return identity.identity_id, identity.organization_id
 
 
 def _authority_admin_owner() -> tuple[str, str]:
@@ -4435,6 +4461,9 @@ def _authority_admin_owner() -> tuple[str, str]:
     bindings. An enabled profile must be attested by source-controlled release
     input and the exact root-owned private policy; unknown profiles fail closed.
     """
+    current = _configured_jason_owner_policy()
+    if current is not None:
+        return _licensed_jason_owner(current)
     principal, organization, assurance, client_id = _authenticated_write_identity()
     mode = os.environ.get("JASON_AOT_ADMIN_APPROVER_PROFILE", "").strip()
     if mode not in {"", "admin-separated-v1", "jason-owner-v1"}:
@@ -5421,8 +5450,9 @@ def run_autonomy_execution_acceptance() -> dict[str, Any]:
 
 
 def _component_approval_owner() -> tuple[str, str]:
-    if os.environ.get("JASON_AOT_ADMIN_APPROVER_PROFILE", "").strip() == "jason-owner-v1":
-        return _licensed_jason_owner()
+    current = _configured_jason_owner_policy()
+    if current is not None:
+        return _licensed_jason_owner(current)
     principal, organization, _, _ = _authenticated_write_identity()
     owners = approval_owner_identities()
     if not owners or principal not in owners:
@@ -5431,8 +5461,9 @@ def _component_approval_owner() -> tuple[str, str]:
 
 
 def _release_approval_owner() -> tuple[str, str]:
-    if os.environ.get("JASON_AOT_ADMIN_APPROVER_PROFILE", "").strip() == "jason-owner-v1":
-        return _licensed_jason_owner()
+    current = _configured_jason_owner_policy()
+    if current is not None:
+        return _licensed_jason_owner(current)
     # Historical profiles remain rollback-compatible until independently retired.
     # Unlike global authority-grant administration, release approval may be
     # performed by the exact licensed Owner's active Entra OAuth subject. The
@@ -6984,6 +7015,36 @@ def _pmv3_engineering_snapshot() -> dict[str, object]:
     }
 
 
+def _owner_identity_policy_readback() -> dict[str, Any]:
+    """Read-only effective policy and caller classification; no raw claims."""
+    from jason_mcp.owner_policy import OwnerPolicyError, POLICY_ID
+    result = {"policy_id": POLICY_ID, "readback_only": True}
+    try:
+        policy = _configured_jason_owner_policy()
+    except OwnerPolicyError as exc:
+        return {**result, "policy_status": str(exc), "caller_status": "not_evaluated"}
+    if policy is None:
+        return {**result, "policy_status": "legacy_policy_not_current",
+                "caller_status": "not_evaluated"}
+    result.update(policy_status="canonical", microsoft_admin_is_jason_owner=False)
+    token = get_access_token()
+    claims = (getattr(token, "claims", None) or {}) if token is not None else {}
+    if claims.get("tid") != policy.tenant:
+        result["caller_status"] = "authentication_unverified"
+    elif claims.get("oid") == policy.microsoft_admin_oid:
+        result["caller_status"] = "microsoft_admin_not_jason_owner"
+    elif not policy.matches_claims(claims):
+        result["caller_status"] = "not_jason_owner"
+    else:
+        try:
+            _licensed_jason_owner(policy)
+        except (PermissionError, LookupError, AttributeError, RuntimeError, OSError):
+            result["caller_status"] = "licensed_owner_binding_not_verified"
+        else:
+            result["caller_status"] = "verified_licensed_jason_owner"
+    return result
+
+
 @mcp.tool()
 def jason_mcp_status() -> dict[str, object]:
     """Return Jason MCP governed capability state."""
@@ -7027,6 +7088,7 @@ def jason_mcp_status() -> dict[str, object]:
 
     return {
         "status": "ok",
+        "owner_identity_policy": _owner_identity_policy_readback(),
         "service": "jason-mcp",
         "mode": (
             "governed-read-plus-actions"
