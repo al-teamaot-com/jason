@@ -273,15 +273,32 @@ def build_snapshot(spool: Path, prior: Mapping[str, Any] | None = None) -> dict[
     if isinstance(audit, Mapping):
         collisions = audit.get("identity_conflicts") or {}
         for identifier in audit.get("unadmitted_p0") or []:
-            if not isinstance(identifier, str) or not re.fullmatch(
-                    r"(?:SUPPORT-[A-Z]+-[0-9]+|SUPPORT-AUTO-[A-F0-9]{12})", identifier):
+            if not isinstance(identifier, str):
                 raise ValueError("invalid unadmitted support identity")
-            if isinstance(collisions, Mapping) and identifier in collisions:
+            issue_number = None
+            if not re.fullmatch(
+                    r"(?:SUPPORT-[A-Z]+-[0-9]+|SUPPORT-AUTO-[A-F0-9]{12})", identifier):
+                invalid_identities = audit.get("invalid_issue_identities")
+                identity = (invalid_identities.get(identifier)
+                            if isinstance(invalid_identities, Mapping) else None)
+                if not isinstance(identity, Mapping):
+                    raise ValueError("invalid unadmitted support identity")
+                numbers = identity.get("issue_numbers")
+                reason = identity.get("reason")
+                if (not isinstance(numbers, list) or len(numbers) != 1
+                        or type(numbers[0]) is not int or numbers[0] <= 0
+                        or identifier != f"SUPPORT-INVALID-ISSUE-{numbers[0]}"
+                        or not isinstance(reason, str) or not reason.strip()):
+                    raise ValueError("invalid unadmitted support identity")
+                issue_number = numbers[0]
+            elif isinstance(collisions, Mapping) and identifier in collisions:
                 support_routes[identifier] = {"category": "human_authority",
                     "next_action": "reconcile_exact_issue_scope_and_owner_authority"}
-            else:
-                support_routes[identifier] = {"category": "needs_triage",
-                    "next_action": "reconcile_canonical_support_admission"}
+                continue
+            support_routes[identifier] = {"category": "needs_triage",
+                "next_action": "reconcile_canonical_support_admission"}
+            if issue_number is not None:
+                support_routes[identifier]["issue_number"] = issue_number
 
     # An unrelated job advancing cannot reset the recovery budget for this
     # exact blocked item. Preserve only evidence-backed per-item observations.
