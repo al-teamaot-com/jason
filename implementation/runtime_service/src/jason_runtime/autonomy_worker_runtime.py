@@ -88,7 +88,7 @@ from .unexpected_shutdown_analysis import (
 )
 from .approved_client_messages import resolve_approved_client_message
 from .technical_notes import TechnicalNote, canonical_title, legacy_technical_note, render_technical_note
-from .ticket_split_runtime import TicketSplitRequest, TicketSplitTarget
+from .ticket_split_runtime import TicketSplitExecutor, TicketSplitRequest, TicketSplitTarget
 from autonomous_remediation.offline_ticket_augmentation import (
     SiteContextEvidence,
     SiteWitness,
@@ -4223,6 +4223,9 @@ class OperationalAutonomyMaintenance:
 
     def _split_multi_device_vulscan(self, candidate, scope: PlaybookScope) -> bool:
         if scope.playbook_id != VULSCAN_SCOPE.playbook_id:
+            return False
+        if TicketSplitExecutor.is_split_child_description(
+                str(candidate.context.get("description") or "")):
             return False
         nodes = self._vulscan_affected_nodes(candidate.context)
         if len(nodes) < 2:

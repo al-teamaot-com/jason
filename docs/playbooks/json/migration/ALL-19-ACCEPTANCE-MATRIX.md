@@ -250,13 +250,26 @@ The following are **unresolved** and must not be counted as passing acceptance:
 ### vulscan_multi_device_split
 Source: `docs/playbooks/Jason-VulScan-Multi-Device-Split.md`
 Candidate: `docs/playbooks/json/migration/candidates/vulscan_multi_device_split.v1.json`
-Immutable candidate fingerprint: `c3b693dd1d5ee17309a8281ef21d3cee5ccad4893e5c0f9f6fa7062a3c6ab318`
-The following are **unresolved** and must not be counted as passing acceptance:
-- JSON v1 interpreter lacks persisted foreach-target orchestration and source-version-aware resume; must REUSE existing TicketSplitExecutor, never implement duplicate engine
-- No independently verified Owner-promoted real provider child creation/readback for all nodes in isolated preproduction
-- Source ticket claim -> child creates -> note -> completion entire transactional/saga boundary not yet wired end-to-end
-- Interrupted or uncertain child create reconciliation must confirm exact marker/provider child before any retry
-- Full source lineage and source-completion rollback/partial failure tests not yet accepted
+Immutable candidate fingerprint: `7a127da8623aa5bc4131e7527dfdccdb17a21c1f46a53cc22c7c4660402d507c`
+The successor `1.0.0-migration.3` declares the actual governed source, CI,
+endpoint, existing-child and verification reads and exact source claim.
+The existing TicketSplitExecutor/SQLiteTicketSplitStore now own one immutable
+source plan and durable pre-dispatch claims for all five modifying steps.
+Independent same-client, exact CI/marker/payload child readback, internal-note
+creator/visibility/body verification and source completion are required.
+No uncertain effect may be re-dispatched. A generated child cannot be
+recursively split. Existing synthetic provider fixtures prove the complete
+two-node workflow and recovery after every individual committed or unproven
+effect, without duplicate writes.
+
+The following remain **unresolved**:
+- Actual production dispatcher integration and exact independently reviewed
+  client/site/picklist/creator selection; prove exclusion of legacy dispatch
+  and child processing until source split completion.
+- Real isolated provider-connected acceptance for all modifying steps and
+  restart/partial failure paths, using existing service identities and
+  exact signed Owner approval.
+- Production activation, full operational parity and legacy retirement.
 
 ### windows_time_source
 Source: `docs/playbooks/Jason-Windows-Time-Source-Self-Heal.md`

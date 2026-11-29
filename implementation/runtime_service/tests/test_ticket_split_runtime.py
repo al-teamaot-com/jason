@@ -135,3 +135,65 @@ def test_split_requires_at_least_two_unique_targets():
                 ),
             ),
         )
+
+
+def test_uncertain_child_create_never_replays_after_restart(tmp_path):
+    class Uncertain(Actions):
+        def execute(self,scope,capability,arguments):
+            super().execute(scope,capability,arguments)
+            raise TimeoutError("response lost after synthetic create")
+    path=tmp_path/"split.sqlite3"
+    actions=Uncertain()
+    store=SQLiteTicketSplitStore(path)
+    try:
+        with pytest.raises(TimeoutError):
+            TicketSplitExecutor(actions=actions,store=store).execute(scope=Scope(),request=request())
+    finally:
+        store.close()
+    store=SQLiteTicketSplitStore(path)
+    try:
+        with pytest.raises(TicketSplitError,match="effect indeterminate"):
+            TicketSplitExecutor(actions=actions,store=store).execute(scope=Scope(),request=request())
+        assert len(actions.calls)==1 and store.list_for_source(123)==()
+    finally:store.close()
+
+
+def test_changed_source_plan_cannot_reuse_child_intent(tmp_path):
+    from dataclasses import replace
+    actions=Actions()
+    store=SQLiteTicketSplitStore(tmp_path/"split.sqlite3")
+    try:
+        executor=TicketSplitExecutor(actions=actions,store=store)
+        executor.execute(scope=Scope(),request=request())
+        changed=replace(request(),priority=2)
+        with pytest.raises(TicketSplitError,match="source plan changed"):
+            executor.execute(scope=Scope(),request=changed)
+        assert len(actions.calls)==2
+    finally:store.close()
+
+
+def test_concurrent_exact_claim_is_one_use(tmp_path):
+    path=tmp_path/"split.sqlite3"
+    first=SQLiteTicketSplitStore(path)
+    second=SQLiteTicketSplitStore(path)
+    try:
+        assert first.claim(123,"child:uid-a","exact") is True
+        assert second.claim(123,"child:uid-a","exact") is False
+        with pytest.raises(TicketSplitError,match="intent changed"):
+            second.claim(123,"child:uid-a","changed")
+    finally:
+        second.close();first.close()
+
+
+def test_duplicate_child_identity_is_rejected(tmp_path):
+    class Duplicate(Actions):
+        def execute(self,scope,capability,arguments):
+            result=super().execute(scope,capability,arguments)
+            result["data"]["jasonVerification"]["ticketId"]=1001
+            return result
+    store=SQLiteTicketSplitStore(tmp_path/"split.sqlite3")
+    try:
+        with pytest.raises(TicketSplitError,match="another target"):
+            TicketSplitExecutor(actions=Duplicate(),store=store).execute(scope=Scope(),request=request())
+        assert len(store.list_for_source(123))==1
+    finally:store.close()
