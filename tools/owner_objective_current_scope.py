@@ -4,6 +4,7 @@ This module does not install, grant, approve or execute anything.
 """
 from copy import deepcopy
 from hashlib import sha256
+import re
 
 OWNER = "person-entra-bee80bdcffb04c50b453c09d4d411f5f"
 SERVICE = "jason-autonomy-worker"
@@ -11,6 +12,7 @@ TENANT = "f7054323-d52b-4863-8c2f-1898f0b6077c"
 CAPABILITIES = {
     "coordinated-release": "release.production.native.promote",
     "coordinated-controller": "release.controller.maintenance.upgrade",
+    "approval-infrastructure": "release.approval.maintenance.refresh",
 }
 ROUTE = "native-owner-objectives"
 UNITS = ("jason-owner-objective-executor.service", "jason-owner-objective-executor.path")
@@ -52,9 +54,20 @@ def desired_approval_policy(before, operations):
     return after
 
 
-def exact_grants(operations):
+def exact_grants(operations, prior_rollback_scope=None):
+    """Fresh IDs only for a new reviewed enrollment after a verified rollback.
+
+    The original grant IDs remain unchanged for historical initial installs.
+    A successor binds its IDs to the exact preceding terminal rollback scope;
+    the host independently verifies that lineage before presenting the plan.
+    """
+    if prior_rollback_scope is not None and (
+            not isinstance(prior_rollback_scope, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", prior_rollback_scope)):
+        raise PermissionError("exact prior rollback scope required")
+    suffix = "" if prior_rollback_scope is None else "|rollback|" + prior_rollback_scope
     return tuple({
-        "grant_id": "native-objective-v1-" + sha256((subject+"|"+cap).encode()).hexdigest()[:32],
+        "grant_id": "native-objective-v1-" + sha256((subject+"|"+cap+suffix).encode()).hexdigest()[:32],
         "subject_id": subject, "capability": cap, "organization_id": "aot",
         "client_id": None, "permission": "execute", "approval_required": subject == SERVICE,
         "effective_from": None, "effective_until": None, "status": "active",

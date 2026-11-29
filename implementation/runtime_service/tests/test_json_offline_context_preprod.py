@@ -26,7 +26,7 @@ class Factory:
         self.calls.append(dict(kwargs))
         assert kwargs["client_id"] == "777"
         assert kwargs["policy_id"] == "json-migration-readonly-preprod-v1"
-        return SimpleNamespace(**kwargs)
+        return SimpleNamespace(**kwargs, execution_id="fixture-execution", correlation_id="fixture-correlation")
 
 
 class Orchestrator:
@@ -42,7 +42,7 @@ class Orchestrator:
             capability_name=request.capability_name,
             provider_id="synthetic-only",
             reason_codes=(), error_code=None,
-            correlation_id="isolated-fixture",
+            correlation_id=request.correlation_id, execution_id=request.execution_id,
             output=evidence["evidence"],
         )
 
@@ -125,3 +125,40 @@ def test_disabled_builder_is_inert(tmp_path):
         orchestrator=None, clock=lambda: NOW,
     ) is None
     assert not path.exists()
+
+
+def test_registered_runtime_reuses_offline_context_governed_selector_contract(tmp_path):
+    from jason_runtime.json_registered_shadow import RegisteredJsonShadowRuntime,ReviewedShadowSelection
+    from jason_runtime.json_offline_context_facts import reduce_offline_context_shadow
+    from jason_runtime.json_offline_context_preprod import READ_CAPABILITIES
+    raw=json.loads(CANDIDATE.read_text())
+    db=tmp_path/"registry.sqlite3"
+    registry=SQLitePlaybookRegistry(db)
+    doc=registry.stage(raw,actor="synthetic-only").document
+    registry.activate(doc.playbook_id,doc.version,actor="synthetic-owner",
+                      expected_fingerprint=doc.fingerprint)
+    provider=Provider(peers=[])
+    factory=Factory()
+    orchestrator=Orchestrator(provider)
+    runtime=RegisteredJsonShadowRuntime(registry_path=db,state_path=tmp_path/"runs.sqlite3",
+        request_factory=factory,orchestrator=orchestrator,clock=lambda:NOW)
+    selection=ReviewedShadowSelection(doc.playbook_id,doc.version,doc.fingerprint,
+                                      "777","123",READ_CAPABILITIES)
+    allowed={
+        "service.ticket.search":{"resource_id":123,"page_size":2},
+        "service.configuration.read":{"resource_id":44},
+        "endpoint.device.read":{"resource_id":"dev-123"},
+    }
+    # Use exact first selector from reviewed test scope. An unrelated ticket
+    # must finish without requesting any downstream endpoint/peer evidence.
+    provider.title="Supply order"
+    def verify(sel,cap,args):
+        return sel==selection and cap in allowed and args==allowed[cap]
+    try:
+        result=runtime.run(enabled=True,selection=selection,run_id="offline-registered",
+            normalize=lambda cap,res,facts:reduce_offline_context_shadow(cap,res,facts,at=NOW),
+            verify_selector=verify)
+        assert result.status=="completed_readonly" and result.step_id=="unrelated_ticket"
+        assert len(factory.calls)==len(orchestrator.calls)==1
+        assert provider.mutations==[]
+    finally:registry.close()

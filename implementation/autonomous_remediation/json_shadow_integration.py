@@ -12,6 +12,7 @@ from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
 import os
+import re
 from pathlib import Path
 import sqlite3
 from typing import Any, Callable, Mapping
@@ -119,6 +120,7 @@ class GovernedJsonShadowIntegration:
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
         promotion_store: Any | None = None,
         promotion_fact_name: str | None = None,
+        checkpoint_binding: str | None = None,
     ) -> None:
         if document.autonomy_activation != "shadow":
             raise JsonShadowBoundaryError("SHADOW_ACTIVATION_REQUIRED")
@@ -133,6 +135,12 @@ class GovernedJsonShadowIntegration:
         self.read_capabilities = read_capabilities
         self.normalize = normalize
         self.clock = clock
+        if checkpoint_binding is not None and (
+            not isinstance(checkpoint_binding, str)
+            or re.fullmatch(r"[0-9a-f]{64}", checkpoint_binding) is None
+        ):
+            raise JsonShadowBoundaryError("CHECKPOINT_BINDING_INVALID")
+        self.checkpoint_binding = checkpoint_binding
         if (promotion_store is None) != (promotion_fact_name is None):
             raise JsonShadowBoundaryError("EXACT_PROMOTION_ADAPTER_INCOMPLETE")
         if promotion_fact_name is not None and (
@@ -153,6 +161,31 @@ class GovernedJsonShadowIntegration:
             and step.get("capability")
         }))
 
+    def _entry_identity_facts(self, target_id: str) -> dict[str, Any]:
+        """Derive only a canonical selector from the immutable run identity.
+
+        No client, health, provider, promotion or completion assertion may be
+        supplied by the caller. Existing provider-specific reducers must still
+        verify every observation and downstream target independently.
+        """
+        step = self.interpreter._steps[self.document.entry_step]
+        if step.get("type") != "diagnostic":
+            return {}
+        args = step.get("arguments") or {}
+        if (step.get("capability") == "service.ticket.search"
+            and args.get("resource_id") == {"$fact": "ticket_id"}):
+            if not re.fullmatch(r"[1-9][0-9]{0,18}", target_id):
+                raise JsonShadowBoundaryError("EXACT_TICKET_TARGET_REQUIRED")
+            return {"ticket_id": int(target_id)}
+        if (step.get("capability") == "endpoint.device.read"
+            and args.get("resource_id") == {"$fact": "device_uid"}
+            and self.document.target_type == "endpoint"):
+            if not target_id.strip() or target_id.strip() != target_id or any(
+                    ch.isspace() or ord(ch) < 32 for ch in target_id):
+                raise JsonShadowBoundaryError("EXACT_ENDPOINT_TARGET_REQUIRED")
+            return {"device_uid": target_id}
+        return {}
+
     def run(
         self, *, run_id: str, client_id: str, target_id: str,
         trusted_seed: Mapping[str, Any], max_steps: int = 100,
@@ -170,6 +203,12 @@ class GovernedJsonShadowIntegration:
             port_client_id = getattr(self.read_port, "bound_client_id", None)
         if str(port_client_id or "") != client_id:
             raise JsonShadowBoundaryError("GOVERNED_READ_PORT_CLIENT_SCOPE_UNVERIFIED")
+        entry_identity = self._entry_identity_facts(target_id)
+        # Registered runs bind the existing checkpoint to the authenticated
+        # registry lifecycle. A retired/reactivated version cannot inherit a
+        # previous activation's terminal result, even with identical JSON.
+        if self.checkpoint_binding is not None:
+            entry_identity["_registry_activation_binding"] = self.checkpoint_binding
         row = self.state.get(run_id)
         if row is None:
             if not isinstance(trusted_seed, Mapping):
@@ -185,6 +224,7 @@ class GovernedJsonShadowIntegration:
                 str(facts.get("target_id") or "") != target_id
             ):
                 raise JsonShadowBoundaryError("SEED_IDENTITY_MISMATCH")
+            facts.update(entry_identity)
             record = {
                 "run_id": run_id, "playbook_id": self.document.playbook_id,
                 "fingerprint": self.document.fingerprint,
@@ -200,6 +240,9 @@ class GovernedJsonShadowIntegration:
                 raise JsonShadowBoundaryError("RUN_RESUME_IDENTITY_OR_VERSION_CHANGED")
             record = dict(row)
             facts = json.loads(row["facts_json"])
+            if (facts.get("_registry_activation_binding") != self.checkpoint_binding
+                    or any(facts.get(k) != v for k, v in entry_identity.items())):
+                raise JsonShadowBoundaryError("RUN_RESUME_ENTRY_IDENTITY_CHANGED")
             history = json.loads(row["history_json"])
             if row["status"] in {
                 "completed_readonly", "blocked_mutation", "needs_human_review",
@@ -298,8 +341,8 @@ class GovernedJsonShadowIntegration:
                         if any(k.endswith("_promotion_verified") or
                                k.endswith("_readback_verified") for k in observed):
                             raise JsonShadowBoundaryError("READ_REDUCER_MUST_NOT_MINT_APPROVAL")
-                        if any(k in {"client_id", "target_id"} and facts.get(k) != v
-                               for k, v in observed.items()):
+                        if any(k in {"client_id", "target_id", *entry_identity}
+                               and facts.get(k) != v for k, v in observed.items()):
                             raise JsonShadowBoundaryError("READ_CHANGED_SCOPE_IDENTITY")
                         facts.update(observed)
                         record["facts_json"] = _json(facts)

@@ -177,16 +177,30 @@ class UniversalPlanContinuationMaintenance:
                 for original in steps:
                     current_execution_id=original.execution_id
                     prior=self.requests.step_result(approval_id,current_execution_id)
-                    if prior is not None:
-                        if prior["status"]!="succeeded": break
+                    if prior is not None and prior["status"]=="succeeded":
                         completed+=1
                         continue
+                    if prior is not None and prior["status"]!="failed":
+                        break
                     child_id="planstep-"+hashlib.sha256(
                         (approval_id+"|"+original.execution_id+"|"+proposal.plan_fingerprint).encode()).hexdigest()
                     evidence=self.execution_ledger.evidence(child_id)
-                    if not evidence or evidence.get("state") not in ("consumed","succeeded"):break
+                    if not evidence or (evidence.get("state") not in ("consumed","succeeded")
+                            and not (evidence.get("state")=="failed" and
+                                     evidence.get("failure_reason") in ("native_expired_verified_not_started","native_verified_rolled_back"))):
+                        break
                     historical=replace(original,approval_id=child_id,idempotency_key=evidence["idempotency_key"])
                     output=self.historical_native_receipt(historical)
+                    if output is not None and output.get("status") in ("verified_not_started","verified_rolled_back"):
+                        result=self.execution_ledger.reconcile_consumed_no_effect(historical,output=output,
+                            parent_approval_id=approval_id,plan_fingerprint=proposal.plan_fingerprint)
+                        if prior is None:
+                            self.requests.record_step_result(approval_id,result,now=self.clock())
+                        self._progress(approval_id,"blocked",completed=completed,
+                            execution_id=current_execution_id,reason=("native_verified_rolled_back" if output["status"]=="verified_rolled_back" else "native_expired_verified_not_started"))
+                        return
+                    if prior is not None:
+                        break
                     if output is None:
                         if self.clock()>=min(accepted.expires_at,proposal.scope.expires_at):
                             self._progress(approval_id,"indeterminate",completed=completed,

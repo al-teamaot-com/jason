@@ -135,3 +135,131 @@ def test_unverified_delivery_cannot_be_acknowledged(registered_worker):
     call("stage",material=original["material"])
     with pytest.raises(PermissionError,match="DELIVERY_NOT_CONFIRMED"):
         call("delivery",provider_message_id=None)
+
+
+def test_prepare_is_review_only_and_rejects_unregistered_authority(tmp_path, monkeypatch):
+    from tools import pmv4_objective_controller_upgrade as maintenance
+    from tools.pmv4_teams_objective_admission import ReviewedNativeProfile
+    from tools.pmv4_teams_objective_store import plan_digest
+    from tools.scoped_backport_release import digest
+    import json
+    monkeypatch.setattr(worker, "root_read", lambda *a: b'{"ready":true,"source_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}')
+    scope = {"action": "test-controller-review", "candidate_sha": "b"*40, "rollback_sha": "c"*40}
+    profile = ReviewedNativeProfile(
+        "coordinated-controller", "d"*64, "Review", "Bounded", "No effects",
+        ({"capability_name":"release.controller.maintenance.upgrade","capability_version":"1.0.0",
+          "arguments":{"component_id":"coordinated-controller","candidate_sha":"b"*40,
+                       "rollback_sha":"c"*40,"scope_sha256":digest(scope),"manifest_sha256":digest(scope)}},),
+        maximum_lifetime_seconds=900)
+    calls=[]
+    def prepare(**kw):
+        calls.append(kw)
+        return scope,profile
+    monkeypatch.setattr(maintenance,"prepare_reviewed_scope",prepare)
+    config=dict(activation_path="/unused",source_sha="a"*40,tenant_id="tenant",owner_oid="oid",
+        owner_identity_id="owner",operations=["coordinated-controller"],controller_reviewed_offers=True)
+    ports=dict(registered_profiles=(),policy_digest="d"*64,
+               current_owner_identity=lambda *a:"owner",allowed_components=frozenset())
+    msg=dict(schema_version="1.0",operation="prepare",observation_id="1"*32,
+             component_id="coordinated-controller",candidate_sha="b"*40,reviewed_sha="e"*40,rollback_sha="c"*40)
+    with tempfile.TemporaryDirectory(prefix="native-review-worker-",dir="/tmp") as temp:
+        store=RootObjectiveStore(root=Path(temp),production=False)
+        ctx=(store,worker.RegisteredNativeOperations((),allow_empty=True),ports,None,canonical)
+        with pytest.raises(PermissionError,match="NOT_REGISTERED"):
+            worker.process(msg,{**config,"controller_reviewed_offers":False},ctx)
+        ports["current_owner_identity"]=lambda *a:None
+        with pytest.raises(PermissionError,match="NOT_REGISTERED"):
+            worker.process(msg,config,ctx)
+        assert not calls
+        ports["current_owner_identity"]=lambda *a:"owner"
+        result=worker.process(msg,config,ctx)
+        assert result["profile_sha256"]==profile.sha256
+        assert store.reviewed_offer("coordinated-controller")["scope"]==scope
+        assert calls==[dict(installer_sha="a"*40,candidate_sha="b"*40,reviewed_sha="e"*40,
+                            rollback_sha="c"*40,policy_digest="d"*64)]
+        assert not list(Path(temp).glob("planapproval-*"))
+
+
+def test_existing_native_claim_can_start_only_after_independent_no_intent_proof(registered_worker):
+    call,stage,handler,_,envelope,_,_,_=registered_worker
+    stage()
+    call("admit",signed_envelope=envelope)
+    def fail_before_intent():
+        raise PermissionError("transient native admission")
+    handler.before_authorize=fail_before_intent
+    handler.prove_unattempted=lambda claim:claim["claim_id"] not in handler.receipts
+    with pytest.raises(PermissionError,match="transient"):
+        call("execute",step_index=0,signed_envelope=envelope)
+    assert call("status")["state"]=="indeterminate"
+    assert not handler.effects
+    with pytest.raises(worker.NativeFirstAttemptNotStarted):
+        call("readback",step_index=0,signed_envelope=envelope)
+    handler.before_authorize=lambda:None
+    assert call("execute",step_index=0,signed_envelope=envelope)["status"]=="verified"
+    assert len(handler.effects)==1
+    assert call("execute",step_index=0,signed_envelope=envelope)["status"]=="verified"
+    assert len(handler.effects)==1
+
+
+@pytest.mark.parametrize("condition",["expired","revoked","changed_decision","native_intent"])
+def test_recovery_never_reuses_expired_or_changed_authority_or_started_intent(registered_worker,condition):
+    call,stage,handler,_,envelope,clock,ports,_=registered_worker
+    stage()
+    call("admit",signed_envelope=envelope)
+    def stop():
+        raise PermissionError("transient native admission")
+    handler.before_authorize=stop
+    handler.prove_unattempted=lambda claim:condition!="native_intent"
+    with pytest.raises(PermissionError,match="transient"):
+        call("execute",step_index=0,signed_envelope=envelope)
+    assert not handler.effects
+    handler.before_authorize=lambda:None
+    if condition=="expired":
+        clock[0]+=timedelta(days=1)
+    elif condition=="revoked":
+        ports["current_owner_identity"]=lambda *a:None
+    elif condition=="changed_decision":
+        envelope=deepcopy(envelope)
+        envelope["interaction"]["selections"]["card_challenge"]="0"*48
+    with pytest.raises(PermissionError):
+        call("execute",step_index=0,signed_envelope=envelope)
+    assert not handler.effects
+    if condition!="native_intent":
+        with pytest.raises(PermissionError) as exc:
+            call("readback",step_index=0,signed_envelope=envelope)
+        assert not isinstance(exc.value,worker.NativeFirstAttemptNotStarted)
+    else:
+        with pytest.raises(KeyError):
+            call("readback",step_index=0,signed_envelope=envelope)
+    assert not handler.effects
+
+
+def test_independent_no_intent_proof_is_not_current_authority(registered_worker):
+    call,stage,handler,_,envelope,_,ports,_=registered_worker
+    stage()
+    call("admit",signed_envelope=envelope)
+    handler.before_authorize=lambda:(_ for _ in ()).throw(PermissionError("transient"))
+    with pytest.raises(PermissionError,match="transient"):
+        call("execute",step_index=0,signed_envelope=envelope)
+    handler.prove_unattempted=lambda _:True
+    handler.before_authorize=lambda:ports.update(current_owner_identity=lambda *a:None)
+    with pytest.raises(PermissionError,match="CURRENT_OWNER_INACTIVE"):
+        call("execute",step_index=0,signed_envelope=envelope)
+    assert not handler.effects
+
+
+def test_receipt_closes_expired_preintent_without_execution(registered_worker):
+    call,stage,handler,_,envelope,clock,_,_=registered_worker
+    stage()
+    call("admit",signed_envelope=envelope)
+    handler.before_authorize=lambda:(_ for _ in ()).throw(PermissionError("transient"))
+    with pytest.raises(PermissionError,match="transient"):
+        call("execute",step_index=0,signed_envelope=envelope)
+    handler.prove_unattempted=lambda _:True
+    clock[0]+=timedelta(days=1)
+    # 'receipt' remains read-only with respect to all native effects.
+    receipt=call("receipt",observation_id="1"*32,step_index=0,signed_envelope=envelope)
+    assert receipt["status"]=="verified_not_started"
+    assert call("status")["state"]=="verified_not_started"
+    assert not handler.effects
+    assert call("receipt",observation_id="2"*32,step_index=0,signed_envelope=envelope)==receipt

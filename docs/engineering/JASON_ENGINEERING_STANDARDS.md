@@ -113,6 +113,82 @@ Proceed with work that has already been authorized; do not demand redundant appr
   without a custom script. Retain immutable before/after, audit, and rollback
   evidence. No additional approval engine, scheduler, or broad root executor.
 
+## JES-009 — Canonical licensed Owner and deployment identity proof
+
+- **Owner direction, November 29, 2026:** The normal licensed AOT identity
+  `al@teamaot.com` is the Jason Owner. The Microsoft administration identity
+  `al_admin@teamaot.com` has no Jason Owner authority. The exact binding is
+  declared in `config/jason-owner-authorization-profile.json`, including the
+  immutable tenant, object and Jason principal. A Microsoft administrative
+  role, old `person-al` alias, email address, chat text, or generic AOT
+  membership does not establish Jason ownership.
+- **Required first check:** Before a Jason Owner authorization or diagnosis,
+  inspect the effective deployed gate, not merely protected-main source or an
+  image label. Distinguish unavailable authentication, incorrect account
+  binding, incorrect authorization policy, and a legacy deployed gate.
+  An Owner denial alone is not evidence that the Owner used the wrong account.
+  Do not recommend an account switch or reconnection until independently
+  verified identity evidence establishes an actual authentication defect.
+- **Separate authority:** Provider work uses Jason's governed service identity.
+  Human Owner verification never substitutes for exact scope, current grants,
+  independent production safety checks, signed consent, expiry, audit,
+  rollback, and one-use verification. No automatic authority escalation.
+- **Release acceptance:** For any change claiming an Owner correction, prove
+  the candidate contains the actual gate implementation AND the required
+  effective policy, not merely a Teams canary identity change. Run the real
+  candidate gate with the licensed Owner allowed, Microsoft administrator
+  denied, mismatched/unscoped/revoked identities denied, and inspect the exact
+  deployed component and policy. Complete a real normal-account post-release
+  readback before claiming completion. Historical images are rollback
+  artifacts, not authorization policy for new releases.
+- **Configuration-first (JES-008):** Read the effective Owner identity and
+  activation setting from the existing validated policy JSON at its governed
+  Root-custodied, read-only installation path. Do not add duplicate hardcoded
+  account IDs or an independent Owner allowlist. Reload validated policy for
+  each authorization decision; changing policy inside its approved envelope
+  needs no new code or image. Identity or authority changes outside the
+  approved envelope still require exact reviewed policy authorization.
+- **Enforcement:** Mandatory AGENTS preflight and existing engineering
+  standards CI, source and candidate-image positive/negative checks, and
+  production verification. The standard cannot guarantee compliance merely
+  by existing in source; deployment and live verification are required.
+
+## JES-010 — Every human approval uses the shared Teams process
+
+- **Owner direction, November 29, 2026:** Every Jason human approval, not
+  merely ordinary ticket or release approvals, must use the existing
+  authenticated Microsoft Teams approval process. This includes privileged
+  host maintenance, deployments, recovery decisions requiring authorization,
+  security, provider and financial operations, configuration/authority changes,
+  and maintenance of the approval infrastructure itself.
+- An already authorized standing-safe action or a subordinate step of an
+  unchanged, valid approved objective does not require a new human approval.
+  Where governance requires a new decision, issue one exact immutable plan
+  through the shared approval service and consume the original signed Teams
+  decision. Chat text, direct MCP confirmation flags, shell confirmations,
+  ordinary Teams messages and test-only votes are not alternative approval
+  evidence. Preserve exact identity, scope, risk, expiry, replay prevention,
+  existing independent safety gates and rollback.
+- Keep the independently established root execution boundary distinct from
+  approval presentation. The Owner permitted the necessary one-time initial
+  trust setup on November 29, 2026, under separately authenticated exact
+  enrollment/deployment authorization. That is not a standing exception or
+  authority to approve future operations outside Teams. A failed or unavailable
+  approval service pauses new human-authorized mutations safely; it does not
+  authorize an alternate channel or synthetic receipt.
+- Reuse the existing canonical approval service, registry, gateway, audit,
+  scheduler and typed native executors. Future maintenance and configuration
+  must use the same exact signed approval contract, not a general root shell,
+  new per-task approval mechanism, or self-authorizing policy change.
+- Verify the deployed entrypoints, not just repository coverage. Inventory
+  all current approval paths and migrate every human decision path; prove
+  genuine Teams approve/deny, automatic execution and independent outcome,
+  wrong identity/scope, expiry, replay, concurrent work and interruption.
+  The initial native release registration alone is not universal acceptance.
+- Enforcement: mandatory AI/source preflight and engineering standards CI
+  record this requirement. Production enforcement is not established by this
+  source document; independently review and activate the actual migration.
+
 ## Conflict and priority
 These standards do not replace existing human-governance, production-freeze, non-disruptive-operation or security requirements. More restrictive safeguards remain in force.
 

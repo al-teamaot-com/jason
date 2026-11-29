@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from datetime import datetime
 import json
 from typing import Callable
 import re
@@ -106,7 +107,9 @@ class ObjectiveRootInvoker:
         if evidence is None or not evidence.get("parent_approval_id"):
             raise PermissionError("original plan reservation is required")
         if historical_receipt:
-            if (self.native_registry is None or evidence.get("state") not in ("consumed","succeeded")
+            if (self.native_registry is None or (evidence.get("state") not in ("consumed","succeeded") and
+                         not (evidence.get("state")=="failed" and
+                              evidence.get("failure_reason") in ("native_expired_verified_not_started","native_verified_rolled_back")))
                     or evidence.get("request_id") != request.execution_id
                     or evidence.get("execution_id") != request.execution_id
                     or evidence.get("idempotency_key") != request.idempotency_key):
@@ -175,7 +178,7 @@ class ObjectiveRootInvoker:
                                          step_index=index,signed_envelope=signed)
         except (ObjectiveRootRequestDenied,TimeoutError):
             return None
-        self._verify_outcome(request,parent,index,result)
+        self._verify_outcome(request,parent,index,result,historical=True)
         return result
 
     def invoke_execution_plan(self, *, request, resolution, prepared):
@@ -213,10 +216,31 @@ class ObjectiveRootInvoker:
         self._verify_outcome(request, parent, index, result)
         return result
 
-    def _verify_outcome(self, request, parent, index, result):
+    def _verify_outcome(self, request, parent, index, result, *, historical=False):
         proposal = self.handler().proposals.require(parent)
         args = request.arguments
-        if (result.get("status") != "verified" or result.get("approval_id") != parent
+        no_effect = historical and result.get("status") == "verified_not_started"
+        if no_effect:
+            try:
+                expires = datetime.fromisoformat(result["scope_expires_at"])
+                observed = datetime.fromisoformat(result["verified_at"])
+                valid = (expires == proposal.scope.expires_at and observed >= expires
+                         and re.fullmatch(r"[0-9a-f]{64}",result["claim_id"]) is not None)
+            except (ValueError, TypeError, KeyError, AttributeError):
+                valid = False
+            if not valid:
+                raise ProviderOutcomeIndeterminate("exact expired native no-effect receipt is unavailable")
+        rollback=historical and result.get("status")=="verified_rolled_back"
+        if rollback:
+            try:
+                valid=(datetime.fromisoformat(result["verified_at"]).tzinfo is not None
+                       and re.fullmatch(r"[0-9a-f]{64}",result["claim_id"]) is not None
+                       and re.fullmatch(r"[0-9a-f]{64}",result["native_result_sha256"]) is not None)
+            except (ValueError,TypeError,KeyError,AttributeError):
+                valid=False
+            if not valid:
+                raise ProviderOutcomeIndeterminate("exact native rollback receipt is unavailable")
+        if ((result.get("status") != "verified" and not no_effect and not rollback) or result.get("approval_id") != parent
                 or result.get("plan_fingerprint") != proposal.plan_fingerprint
                 or result.get("step_index") != index
                 or any(result.get(key) != args[key] for key in

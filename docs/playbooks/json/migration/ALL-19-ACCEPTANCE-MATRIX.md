@@ -15,9 +15,9 @@ Show independently what is accepted, what is source-tested, and what remains unp
 | drmm_recent_alert_reconciliation | `1.0.0-migration.1` | Schema, interpreter and exact legacy authority PASS | NOT ACCEPTED | NOT VERIFIED |
 | gpt_insights_tech_assist | `0.2.1-migration.2` | Schema, interpreter and exact legacy authority PASS | NOT ACCEPTED | NOT VERIFIED |
 | idle_log_off | `1.1.0-migration.2` | Schema, interpreter and exact legacy authority PASS | NOT ACCEPTED | NOT VERIFIED |
-| jason_activity_log | `1.0.0-migration.2` | Schema, interpreter and exact legacy authority PASS | NOT ACCEPTED | NOT VERIFIED |
+| jason_activity_log | `1.0.0-migration.3` | Schema, interpreter and exact legacy authority PASS | NOT ACCEPTED | NOT VERIFIED |
 | low_disk_space | `1.1.0-migration.2` | Schema, interpreter and exact legacy authority PASS | NOT ACCEPTED | NOT VERIFIED |
-| offline_ticket_context_augmentation | `0.1.0-migration.2` | Schema, interpreter and exact legacy authority PASS | NOT ACCEPTED | NOT VERIFIED |
+| offline_ticket_context_augmentation | `0.1.0-migration.3` | Schema, interpreter and exact legacy authority PASS | NOT ACCEPTED | NOT VERIFIED |
 | post_error_investigation | `1.0.0-migration.2` | Schema, interpreter and exact legacy authority PASS | NOT ACCEPTED | NOT VERIFIED |
 | security_log_self_heal | `1.0.0-migration.2` | Schema, interpreter and exact legacy authority PASS | NOT ACCEPTED | NOT VERIFIED |
 | unexpected_shutdown | `1.1.0-migration.2` | Schema, interpreter and exact legacy authority PASS | NOT ACCEPTED | NOT VERIFIED |
@@ -26,6 +26,40 @@ Show independently what is accepted, what is source-tested, and what remains unp
 | vulscan_missing_patch | `1.1.0-migration.2` | Schema, interpreter and exact legacy authority PASS | NOT ACCEPTED | NOT VERIFIED |
 | vulscan_multi_device_split | `1.0.0-migration.2` | Schema, interpreter and exact legacy authority PASS | NOT ACCEPTED | NOT VERIFIED |
 | windows_time_source | `0.1.0-migration.1` | Schema, interpreter and exact legacy authority PASS | NOT ACCEPTED | NOT VERIFIED |
+
+## Staged-registry reconciliation (2026-11-29)
+
+The historical generation-zero boundary described in
+`GOVERNED-PREPROD-PARITY-RECOVERY-20261119.md` was a correct observation
+at that time, not a permanent prerequisite. The live governed registry
+read now returns generation 21, 21 immutable draft versions (19 canonical
+migration fingerprints plus two BackupIQ release-candidate drafts),
+and no active or retired versions.
+
+The preproduction boundary accepts a nonempty registry only when an
+independently reviewed manifest contains an exact
+`production_registry_baseline` object with integer `generation`, integer
+`count`, and `drafts_sha256`. Compute that digest using
+`tools.legacy_json_preprod_boundary.draft_registry_baseline` on the
+fresh governed registry read, not on an inferred count or a fabricated
+record. The digest covers the sorted identifier/version/fingerprint
+triples; every canonical migration version must match the source ledger.
+Every row must remain an unactivated shadow draft, and registry generation
+must equal the draft count. Duplicate versions, missing canonical rows,
+changed fingerprints, activation, retirement, missing readback, or an
+unreviewed generation change fail closed. A subsequent reviewed draft-only
+baseline can be recorded without changing this source code.
+
+The independently observed baseline digest at this checkpoint is
+`b571bb28dfefa5a3e9df67f6436a5ad214e77c749aa92672f6d17d95d15421c2`.
+This observation is not an approval manifest, and the historical
+manifest and report remain unchanged. In-memory reconciliation against
+the observed registry matched all 19 source candidates while preserving
+19/19 live-provider denials (`ADMIN_OWNER_SESSION_NOT_VERIFIED` and
+`EXACT_PLAYBOOK_CASE_NOT_PRESENT`). No execution permission was created,
+no provider was mutated, and no playbook was activated or retired.
+The independent Owner, approved isolated target, exact-action receipt,
+legacy-dispatch isolation and real readback gates remain mandatory.
 
 ## Unresolved per-source gates
 
@@ -121,10 +155,9 @@ The following are **unresolved** and must not be counted as passing acceptance:
 ### jason_activity_log
 Source: `docs/playbooks/Jason-Activity-Log.md`
 Candidate: `docs/playbooks/json/migration/candidates/jason_activity_log.v1.json`
-Immutable candidate fingerprint: `84755d1fc0bccc58ca34dd27dcb536ebd47d03a6d0aee95a2c8bb40137dccdb6`
+Immutable candidate fingerprint: `d8e812e5d15bc33613d62b6b44d9b91fe478ac5a871faa3e09c202a246467fa9`
 The following are **unresolved** and must not be counted as passing acceptance:
-- No live versioned internal persisted activity read adapter attached to the JSON interpreter
-- The JSON v1 runtime does not orchestrate multiple consecutive rollover chunks as one durable batch
+- Source composition now connects the existing persisted Activity batch to the normal ticket worker, including held targets absent from queue discovery; exact document-bound ticket search and original-version recovery are implemented. Effective deployment and provider-connected acceptance remain open
 - No exact owner-promoted provider write/readback acceptance of create/update through this candidate
 - No independent continued/changed source-state and reboot recovery acceptance with real Autotask session
 
@@ -142,7 +175,7 @@ The following are **unresolved** and must not be counted as passing acceptance:
 ### offline_ticket_context_augmentation
 Source: `docs/playbooks/Jason-Offline-Ticket-Context-Augmentation.md`
 Candidate: `docs/playbooks/json/migration/candidates/offline_ticket_context_augmentation.v1.json`
-Immutable candidate fingerprint: `feeb7e6e0379487f65906a712d1955d1e7da97769ce6a57aaaa17a91f82dd698`
+Immutable candidate fingerprint: `0ab72803eb8ada6790c20fe485e95e4b204283525e94eeeded8040c642f062d5`
 The following are **unresolved** and must not be counted as passing acceptance:
 - 10-minute source-version conditional recheck and durable augmentation state
 - same-site role refresh, active fixed-server read-only Get-NetIPConfiguration witness and complete evidence correlation
@@ -217,13 +250,26 @@ The following are **unresolved** and must not be counted as passing acceptance:
 ### vulscan_multi_device_split
 Source: `docs/playbooks/Jason-VulScan-Multi-Device-Split.md`
 Candidate: `docs/playbooks/json/migration/candidates/vulscan_multi_device_split.v1.json`
-Immutable candidate fingerprint: `c3b693dd1d5ee17309a8281ef21d3cee5ccad4893e5c0f9f6fa7062a3c6ab318`
-The following are **unresolved** and must not be counted as passing acceptance:
-- JSON v1 interpreter lacks persisted foreach-target orchestration and source-version-aware resume; must REUSE existing TicketSplitExecutor, never implement duplicate engine
-- No independently verified Owner-promoted real provider child creation/readback for all nodes in isolated preproduction
-- Source ticket claim -> child creates -> note -> completion entire transactional/saga boundary not yet wired end-to-end
-- Interrupted or uncertain child create reconciliation must confirm exact marker/provider child before any retry
-- Full source lineage and source-completion rollback/partial failure tests not yet accepted
+Immutable candidate fingerprint: `7a127da8623aa5bc4131e7527dfdccdb17a21c1f46a53cc22c7c4660402d507c`
+The successor `1.0.0-migration.3` declares the actual governed source, CI,
+endpoint, existing-child and verification reads and exact source claim.
+The existing TicketSplitExecutor/SQLiteTicketSplitStore now own one immutable
+source plan and durable pre-dispatch claims for all five modifying steps.
+Independent same-client, exact CI/marker/payload child readback, internal-note
+creator/visibility/body verification and source completion are required.
+No uncertain effect may be re-dispatched. A generated child cannot be
+recursively split. Existing synthetic provider fixtures prove the complete
+two-node workflow and recovery after every individual committed or unproven
+effect, without duplicate writes.
+
+The following remain **unresolved**:
+- Actual production dispatcher integration and exact independently reviewed
+  client/site/picklist/creator selection; prove exclusion of legacy dispatch
+  and child processing until source split completion.
+- Real isolated provider-connected acceptance for all modifying steps and
+  restart/partial failure paths, using existing service identities and
+  exact signed Owner approval.
+- Production activation, full operational parity and legacy retirement.
 
 ### windows_time_source
 Source: `docs/playbooks/Jason-Windows-Time-Source-Self-Heal.md`
@@ -243,3 +289,222 @@ All 19 canonical source documents are staged only as **drafts** in the same exis
 Before activation: independently verify source-specific trusted client/provider fact adapters and a real isolated preproduction target, approved exact user/Owner authority, durable per-step retry/recovery/no-replay, exact action/readback, audit and rollback, and no duplicate legacy execution paths. Protected PMv4 Ticket Core and Stage E remain untouched.
 
 **Totals: 19 detailed candidates, 0 structural drafts, 0/19 full parity accepted, 0 production activations, 0 legacy retirements.**
+
+## Client-bound governed action composition (source review, 2026-11-29)
+
+The existing governed action gateway now accepts an optional exact client
+binding. The isolated JSON mutation bridge requires that binding before
+claiming or dispatching an intent. The existing authority request factory
+carries the same client through the ordinary Central Orchestrator
+permission and approval reservation path; a changed or missing client in
+the constructed request denies before provider dispatch. Indeterminate
+ticket-update recovery independently verifies the read request and returned
+ticket company against that client before recording success. The legacy
+organization-wide composition retains its existing behavior. These changes
+do not add a grant, authorize an isolated target, or activate a JSON
+playbook.
+
+Isolated source evidence: 180 focused/shared runtime tests passed; the
+all-19 matrix passed 578 tests, with 128 shared recovery and 35 governance
+boundary tests, zero failures/errors/skips and 19/19 draft-reopen checks.
+The source-only matrix performed zero live provider calls and does not
+alter the recorded full-parity or live-acceptance counts. Full execution
+and real isolated provider verification remain required.
+
+## Shared governed diagnostic planning (2026-11-29)
+
+The existing isolated JSON composition now has an explicit planning-only
+mode for documents with remediation steps. Its reviewed read-capability
+allowlist must exactly equal the declared diagnostic/verification set,
+remain disjoint from modifying/document steps, and use a fingerprinted
+immutable draft with no active version. Every read goes through the
+existing client-bound request factory and Central Orchestrator. Dropped
+client, capability or argument selectors deny before dispatch. Initial
+ticket-search and endpoint-read selectors can now be derived from the
+exact run target, without caller-supplied health or approval facts, and
+may not change during observation or recovery.
+
+All 19 canonical candidates are exercised through the same constructor
+with their actual immutable source and independently catalogued read
+scope: an exact first governed request is formed, a simulated denial
+fails closed, and restarting the run does not replay that request. A
+positive simulated DRMM reconciliation reaches the exact proposed action
+under a synthetic version-bound promotion and then stops, with no
+provider mutation. The prior strict read-only mode remains the default.
+No provider-specific normalizer, action, authorization or full-parity
+acceptance is inferred from these entry tests.
+
+The existing fresh-evidence matrix repair from PR #2749 is integrated
+with this source review so all required modules and the new mixed-plan
+composition tests are run and receipt-bound together. No separate
+execution service or additional source acceptance matrix is introduced.
+
+## Shared internal-note execution composition (2026-11-29)
+
+The existing GPT Insights and Jason Activity projection functions now
+compose an exact one-note JSON intent through the existing client-bound
+governed action gateway and shared durable mutation checkpoint. Source
+tests cover both create and update for both families, exact promotion
+denial, stale/cross-client/foreign note evidence, append-only Activity
+updates, connector proof and independent provider readback, and
+indeterminate outcome reconciliation without another dispatch.
+
+This is synthetic source acceptance only: no live note write, new
+promotion, production dispatcher connection, multi-note rollover
+execution, active JSON version, or legacy retirement. Full behavior
+parity and isolated service-identity provider acceptance remain 0/19.
+
+## Declared verifier and terminal checkpoint binding (2026-11-29)
+
+Three existing modifying compositions now persist the exact JSON
+verification/terminal transition after authoritative readback: unsupported
+Human Review handoff, GPT Insights single internal note and Jason Activity
+single internal note. Handoff readback reuses the declared exact ticket
+search (already present in the existing autonomous service's Observe
+authority) rather than requesting a different capability. No new provider
+account, privilege, secret or approval mechanism. The current real Autotask
+requester read of controlled closed ticket 8870 verified the search response
+shape: one record, requested maximum two, complete page, exact company 1158.
+This does not constitute a live action or service-principal acceptance.
+90 focused projection, checkpoint, source-graph and recovery tests pass.
+
+## Existing authorized ticket-search contract (2026-11-29)
+
+The offline-context successor `0.1.0-migration.3` declares the existing
+legacy worker's exact Autotask ticket search (resource_id from the immutable
+ticket identity, page_size=2). The existing worker has active organization-
+scoped Observe grants for all five read capabilities, but the actual
+IdentityAuthorityService requires an exact client_id match. Independently
+read live authority state confirms zero matching XYZ (1158) client-bound
+grants. The new candidate does not confer authority or weaken client binding;
+client-scoped autonomous acceptance remains held to the existing approval
+process. The shared evidence guard requires a unique same-company record
+and complete consistent provider pagination; missing, ambiguous, foreign or
+truncated evidence denies. The former immutable `0.1.0-migration.2` draft and
+its historical read receipt are preserved. No hidden capability substitution,
+new grant, provider credential or write authority. The successor has no
+provider mutations and remains shadow-only; live autonomous acceptance and
+full parity are still separate gates.
+
+## Registry-driven read-only worker composition (2026-11-29)
+
+The existing audited JSON registry is now a source-level runtime selector for
+independently reviewed read-only scopes. The existing interpreter and governed
+Observe port consume the active definition, with a version/fingerprint, exact
+client, target and independent read-selector envelope. A lifecycle event must
+account for the active row, its actor and activation timestamp. The interpreter
+binds its checkpoint to that activation. Retirement, replacement or reactivation
+cannot silently return a previous activation's terminal receipt. Revalidate
+before and after each provider observation; discard a result if its activation
+changed while the read was in flight. No registry setting creates authority.
+
+The same in-process adapter was tested with the DRMM read-only and offline
+ticket context families. The existing Windows Time maintenance worker accepts
+an optional registered classifier for exact reviewed alert scopes, keeping the
+same cadence, classification state and audit projection. Other alerts retain
+their existing legacy path. Once an exact scope is selected for JSON, a denied,
+retired or inconclusive version does not fall back to legacy. The source
+composition remains unconfigured by default; no second scheduler, registry,
+approval engine or provider connector is introduced.
+
+110 focused tests and 658 full isolated matrix tests passed (198 shared
+recovery, 35 governance, zero failures/errors/skips, 19/19 source and immutable
+draft reopens). All source generators rerun without changing candidate
+definitions. Isolated fixtures prove activation/version/review changes,
+retirement, exact read scope, same-worker cadence, and equivalence of the
+existing operational read-only Windows Time outcomes. No production activation,
+provider credentials, provider mutation or live autonomous acceptance. The
+independent approved-scope configuration, actual deployed composition, provider
+test authority and full legacy acceptance remain open; this source seam does
+not claim completion of the broader authored self-heal behavior.
+
+## Configured registry selection in the existing Runtime composition (2026-11-29)
+
+The existing Windows Time worker now constructs the shared registered JSON
+classifier directly from RuntimeSettings when an independently governed
+selection policy is configured. This closes the prior source-only injection
+seam. JASON_REGISTERED_JSON_SHADOW_POLICY selects a Root-custodied 0444 JSON
+policy; JASON_JSON_PLAYBOOK_DB is the existing registry location and
+JASON_REGISTERED_JSON_SHADOW_STATE_DB selects private run checkpoint state.
+Default absent policy preserves the existing worker. No new scheduler or
+provider is created. The canonical policy contains schema_version=1.0,
+organization_id=aot and bounded entries, each with playbook_id, version,
+fingerprint, client_id, target_id, allowed_read_capabilities, enabled and
+selector_context. Windows Time requires its independently verified site,
+device UID and hostname. Policy entries are not authority grants.
+
+Every configured selection reloads the policy, checks exact registry
+activation and client/target/selector scope, and uses the existing Central
+Orchestrator Observe port. Invalid, missing, duplicated, writable or symlinked
+policy fails closed. A disabled selected entry never falls back to legacy;
+a policy change during a read discards the classification. Remove or change
+a scope only through the existing reviewed policy process; no such change
+has been deployed or approved by these tests.
+
+77 focused composition/selection tests and the complete 668-test isolated
+matrix passed, with zero errors/failures/skips and 19/19 canonical draft
+reopens. The actual worker constructor was exercised with synthetic governed
+provider evidence; activation, exact test-client authority and real provider
+acceptance remain unverified. No production configuration or provider
+mutation performed.
+
+## Exact legacy ticket exclusion for isolated provider acceptance (2026-11-29)
+
+Use the existing independently reviewed, Root-custodied JSON selection policy
+to exclude an exact ticket from the legacy worker before provider acceptance.
+The entry's selector_context must contain target_type=ticket and
+legacy_ticket_hold=true (both strings). The target and client IDs must be
+canonical positive numeric IDs. Disabled entries still hold; conflicting
+client declarations and invalid policies fail closed. A same-ticket company
+mismatch does not permit legacy dispatch. Removing the reviewed hold is the
+explicit release operation; disabling JSON is not a release.
+
+The existing ticket worker, targeted wake, client-question reconciliation and
+owner-notification drain honor the same hold. Held records and pending work
+are preserved, and held wakes/outbox rows are excluded before bounded selection.
+Unrelated eligible tickets retain their existing processing path. No scheduler,
+registry, approval engine, provider connection or authority is added.
+
+Before a real provider acceptance run, independently verify the exact target
+and client, publish the reviewed policy through its authorized process, verify
+the running worker has observed the hold, and read back quiescence of any
+previously admitted work, provider jobs and pending wakes, questions and
+notifications. A hold cannot cancel an already dispatched action or establish
+that independent alert-sweep or other provider processing lanes are quiescent.
+Verify those separately for the chosen test target. The hold is not an
+authority grant, and its source tests do not prove live deployment, provider
+acceptance, full legacy behavior parity or legacy retirement.
+
+Verification: 25 dedicated ticket-hold tests passed, including the actual
+existing worker composition and a hold published during discovery. The broader
+runtime regression suite passed 246 tests. The complete isolated matrix passed
+731 tests (239 shared recovery, 35 governance boundary), with zero failures,
+errors or skips and 19/19 source and immutable draft reopens. Matrix receipt
+SHA-256: 2c5eafc70d0fadc3b2ed05b07d02ed52cd4063de1f0f9714f31368691a3ace47.
+
+
+## November 29 Activity worker integration evidence
+
+The Activity successor `1.0.0-migration.3` now reaches the existing worker
+cadence, including reviewed held targets absent from queue discovery. It uses
+the existing exact ticket-search completeness contract and binds that original
+selector in durable mutation/recovery evidence. The previous immutable
+`migration.2` definition remains available for its original pending receipts.
+
+The source validation run recorded **761 passed, zero failures/errors/skips**;
+all 19 candidate source checks and all 19 interrupted draft reopen checks passed.
+Shared recovery contributed 250 passing tests and the governance boundary 35.
+The 19 new worker integration tests use the real autonomous request factory,
+identity authority service, governed ports, private ledgers and actual worker
+tick with a synthetic provider. The existing worker regression suite also passed.
+
+Evidence directory:
+`/srv/jason/archive/engineering-artifacts/json-activity-worker-20261129.x8b4ij6c`
+
+Matrix receipt SHA-256:
+`3024a70425b623afbb6d0743e6828561294d8257e883a73b3c4b4546f5a0d616`
+
+The test result does not establish live provider acceptance, deployment,
+activation, current client grants, exact Owner promotion or legacy retirement.
+No live approval, grant, registry activation or production execution was
+performed by these source tests.

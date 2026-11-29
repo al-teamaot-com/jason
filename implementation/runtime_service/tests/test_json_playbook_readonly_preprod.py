@@ -28,7 +28,7 @@ class ExactFactory:
 
     def build_observe(self, **kwargs):
         self.calls.append(dict(kwargs))
-        return SimpleNamespace(**kwargs)
+        return SimpleNamespace(**kwargs, execution_id="fixture-execution", correlation_id="fixture-correlation")
 
 
 class FakeCentralOrchestrator:
@@ -47,7 +47,7 @@ class FakeCentralOrchestrator:
             capability_name=request.capability_name,
             provider_id="synthetic-only",
             reason_codes=(), error_code=None,
-            correlation_id="fixture-correlation",
+            correlation_id=request.correlation_id, execution_id=request.execution_id,
             output=output["evidence"],
         )
 
@@ -182,3 +182,213 @@ def test_same_run_cross_company_or_modified_source_blocked(tmp_path):
     finally:
         runner.state.close()
     assert not orchestrator.provider.mutations
+
+
+def mixed_compose(tmp_path, *, reads=None, planning=True, approved=False,
+                  changed_request=None):
+    from datetime import timedelta
+    from autonomous_remediation.playbook_autonomy_approval import (
+        PlaybookAutonomyApproval, SQLitePlaybookAutonomyApprovalStore,
+    )
+    from autonomous_remediation.json_shadow_facts import reduce_daily_drmm_alert
+    from jason_runtime.json_playbook_readonly_preprod import build_json_readonly_preprod_candidate
+    from tests.test_json_governed_shadow_integration import READS
+    raw=json.loads((ROOT / "docs/playbooks/json/migration/candidates/drmm_recent_alert_reconciliation.v1.json").read_text())
+    registry=SQLitePlaybookRegistry(tmp_path/"isolated-json-playbooks.sqlite3")
+    try:
+        staged=registry.stage(raw,actor="synthetic-only")
+    finally:
+        registry.close()
+    factory=ExactFactory()
+    if changed_request is not None:
+        original=factory.build_observe
+        def changed(**kwargs):
+            request=original(**kwargs)
+            setattr(request,changed_request,None)
+            return request
+        factory.build_observe=changed
+    orchestrator=FakeCentralOrchestrator("healthy")
+    promotion=None
+    if approved:
+        promotion=SQLitePlaybookAutonomyApprovalStore(tmp_path/"synthetic-promotions.sqlite3")
+        promotion.put(PlaybookAutonomyApproval(
+            approval_id="synthetic-only-never-production",
+            playbook_id=staged.document.playbook_id,
+            playbook_version=staged.document.version,
+            policy_id=f"playbook-autonomy:{staged.document.playbook_id}",
+            allowed_capabilities=tuple(sorted(
+                s["capability"] for s in raw["steps"] if s["type"]=="remediation")),
+            approved_by="synthetic-test", approved_at=NOW-timedelta(hours=1),
+            expires_at=NOW+timedelta(hours=1),
+        ))
+    try:
+        runner=build_json_readonly_preprod_candidate(
+            enabled=True,isolated_root=tmp_path,client_id="company-1",
+            request_factory=factory,orchestrator=orchestrator,clock=lambda:NOW,
+            playbook_id=staged.document.playbook_id,
+            version=staged.document.version,expected_fingerprint=staged.document.fingerprint,
+            allowed_read_capabilities=READS if reads is None else reads,
+            normalize=lambda cap,res,facts: reduce_daily_drmm_alert(cap,res,facts,at=NOW),
+            allow_mutation_planning=planning,promotion_store=promotion,
+            promotion_fact_name="exact_reconciliation_owner_promotion_verified" if promotion else None,
+        )
+    except Exception:
+        if promotion: promotion.close()
+        raise
+    return runner,factory,orchestrator,promotion
+
+
+def test_mixed_candidate_with_exact_promotion_stops_at_mutation(tmp_path):
+    runner,factory,orchestrator,promotion=mixed_compose(tmp_path,approved=True)
+    try:
+        result=execute(runner)
+        assert result.status=="blocked_mutation"
+        assert result.step_id=="resolve_alert"
+        assert result.history[-1]["result"]=="NO_MUTATION_IN_SHADOW"
+        assert len(factory.calls)==len(orchestrator.calls)==4
+        assert orchestrator.provider.mutations==[]
+        assert execute(runner)==result
+        assert len(orchestrator.calls)==4
+    finally:
+        runner.state.close()
+        promotion.close()
+
+
+def test_mixed_document_still_denied_in_original_readonly_mode(tmp_path):
+    with pytest.raises(JsonShadowBoundaryError,match="PREPROD_PILOT_READ_SCOPE_CHANGED"):
+        mixed_compose(tmp_path,planning=False)
+
+
+@pytest.mark.parametrize("change",["extra_write","missing_read"])
+def test_mixed_planner_rejects_changed_independent_read_scope(tmp_path,change):
+    from tests.test_json_governed_shadow_integration import READS
+    reads=(READS|{"endpoint.alert.resolve"} if change=="extra_write"
+           else READS-{"endpoint.device.read"})
+    with pytest.raises(JsonShadowBoundaryError,match="PREPROD_PILOT_READ_SCOPE_CHANGED"):
+        mixed_compose(tmp_path,reads=frozenset(reads))
+
+
+@pytest.mark.parametrize("field",["client_id","capability_name","arguments"])
+def test_bound_read_request_cannot_lose_scope_before_provider(tmp_path,field):
+    runner,factory,orchestrator,promotion=mixed_compose(tmp_path,changed_request=field)
+    try:
+        result=execute(runner)
+        assert result.status=="failed_closed"
+        assert len(factory.calls)==1 and orchestrator.calls==[]
+    finally:
+        runner.state.close()
+
+
+def test_registered_runtime_uses_active_versions_and_exact_scope_without_rebuild(tmp_path):
+    from dataclasses import replace
+    from jason_runtime.json_registered_shadow import (
+        RegisteredJsonShadowRuntime, ReviewedShadowSelection,
+    )
+    from autonomous_remediation.json_shadow_facts import reduce_daily_drmm_alert
+    from jason_runtime.json_playbook_readonly_preprod import PILOT_READS
+    raw = json.loads(CANDIDATE.read_text())
+    db = tmp_path / "registry.sqlite3"
+    registry = SQLitePlaybookRegistry(db)
+    first = registry.stage(raw, actor="synthetic-only")
+    factory = ExactFactory()
+    provider = FakeCentralOrchestrator("healthy")
+    runtime = RegisteredJsonShadowRuntime(
+        registry_path=db, state_path=tmp_path/"runs.sqlite3",
+        request_factory=factory, orchestrator=provider, clock=lambda: NOW)
+    selection = ReviewedShadowSelection(
+        PILOT_ID, first.document.version, first.document.fingerprint,
+        "company-1", "alert-1", PILOT_READS)
+    def run(sel=selection, run_id="first", enabled=True, verify=lambda *_: True):
+        return runtime.run(enabled=enabled, selection=sel, run_id=run_id,
+            normalize=lambda cap,res,facts:reduce_daily_drmm_alert(cap,res,facts,at=NOW),
+            verify_selector=verify)
+    try:
+        assert run(enabled=False) is None
+        assert run() is None
+        assert factory.calls == provider.calls == []
+        registry.activate(PILOT_ID, selection.version, actor="synthetic-owner",
+                          expected_fingerprint=selection.fingerprint)
+        initial=run()
+        assert initial.status=="completed_readonly" and initial.step_id=="healthy_observed"
+        before=len(provider.calls)
+        assert run()==initial and len(provider.calls)==before
+        raw["playbook"]["version"]="0.1.1-registered-test"
+        raw["playbook"]["name"]+=" (test successor)"
+        second=registry.stage(raw,actor="synthetic-only")
+        registry.activate(PILOT_ID,second.document.version,actor="synthetic-owner",
+                          expected_fingerprint=second.document.fingerprint)
+        with pytest.raises(JsonShadowBoundaryError,match="REVIEW_CHANGED"):
+            run()
+        reviewed=replace(selection,version=second.document.version,
+                         fingerprint=second.document.fingerprint)
+        with pytest.raises(JsonShadowBoundaryError,match="RUN_RESUME_IDENTITY_OR_VERSION_CHANGED"):
+            run(reviewed)
+        assert len(provider.calls)==before
+        updated=run(reviewed,"second")
+        assert updated.fingerprint==second.document.fingerprint
+        assert updated.status=="completed_readonly"
+        count=len(provider.calls)
+        denied=run(reviewed,"selector-denied",verify=lambda *_:False)
+        assert denied.status=="failed_closed" and len(provider.calls)==count
+        registry.retire(PILOT_ID,actor="synthetic-owner")
+        assert run(reviewed,"second") is None
+        assert len(provider.calls)==count
+        registry.activate(PILOT_ID,reviewed.version,actor="synthetic-owner",
+                          expected_fingerprint=reviewed.fingerprint)
+        with pytest.raises(JsonShadowBoundaryError,match="RUN_RESUME_ENTRY_IDENTITY_CHANGED"):
+            run(reviewed,"second")
+        assert len(provider.calls)==count
+        assert provider.provider.mutations==[]
+    finally:
+        registry.close()
+
+
+def test_registered_runtime_rejects_active_version_outside_read_envelope(tmp_path):
+    from jason_runtime.json_registered_shadow import RegisteredJsonShadowRuntime, ReviewedShadowSelection
+    from jason_runtime.json_playbook_readonly_preprod import PILOT_READS
+    raw=json.loads(CANDIDATE.read_text())
+    db=tmp_path/"registry.sqlite3"
+    registry=SQLitePlaybookRegistry(db)
+    doc=registry.stage(raw,actor="synthetic-only").document
+    registry.activate(doc.playbook_id,doc.version,actor="synthetic-owner")
+    factory=ExactFactory()
+    provider=FakeCentralOrchestrator("healthy")
+    runtime=RegisteredJsonShadowRuntime(registry_path=db,state_path=tmp_path/"runs.sqlite3",
+        request_factory=factory,orchestrator=provider,clock=lambda:NOW)
+    try:
+        selection=ReviewedShadowSelection(doc.playbook_id,doc.version,doc.fingerprint,
+            "company-1","alert-1",PILOT_READS-{"endpoint.device.read"})
+        with pytest.raises(JsonShadowBoundaryError,match="READ_SCOPE_CHANGED"):
+            runtime.run(enabled=True,selection=selection,run_id="scope-change",
+                        normalize=lambda *_:{},verify_selector=lambda *_:True)
+        assert factory.calls==provider.calls==[]
+    finally:registry.close()
+
+
+def test_registered_runtime_discards_read_if_active_version_retires_during_call(tmp_path):
+    from jason_runtime.json_registered_shadow import RegisteredJsonShadowRuntime, ReviewedShadowSelection
+    from jason_runtime.json_playbook_readonly_preprod import PILOT_READS
+    raw=json.loads(CANDIDATE.read_text())
+    db=tmp_path/"registry.sqlite3"
+    registry=SQLitePlaybookRegistry(db)
+    doc=registry.stage(raw,actor="synthetic-only").document
+    registry.activate(doc.playbook_id,doc.version,actor="synthetic-owner")
+    factory=ExactFactory()
+    provider=FakeCentralOrchestrator("healthy")
+    original=provider.execute
+    def retiring(request):
+        result=original(request)
+        registry.retire(doc.playbook_id,actor="synthetic-owner")
+        return result
+    provider.execute=retiring
+    runtime=RegisteredJsonShadowRuntime(registry_path=db,state_path=tmp_path/"runs.sqlite3",
+        request_factory=factory,orchestrator=provider,clock=lambda:NOW)
+    try:
+        selection=ReviewedShadowSelection(doc.playbook_id,doc.version,doc.fingerprint,
+            "company-1","alert-1",PILOT_READS)
+        with pytest.raises(JsonShadowBoundaryError,match="RETIRED"):
+            runtime.run(enabled=True,selection=selection,run_id="retired-in-flight",
+                        normalize=lambda *_:pytest.fail("retired result normalized"),
+                        verify_selector=lambda *_:True)
+        assert len(provider.calls)==1 and provider.provider.mutations==[]
+    finally:registry.close()

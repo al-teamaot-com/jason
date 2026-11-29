@@ -310,11 +310,11 @@
       "interruption_recovery_end_to_end_pass": false,
       "isolated_live_provider_shadow_pass": false,
       "json_activation": "shadow",
-      "json_fingerprint": "84755d1fc0bccc58ca34dd27dcb536ebd47d03a6d0aee95a2c8bb40137dccdb6",
+      "json_fingerprint": "d8e812e5d15bc33613d62b6b44d9b91fe478ac5a871faa3e09c202a246467fa9",
       "json_schema_pass": true,
       "json_semantic_known_capabilities_pass": true,
       "json_source_path": "docs/playbooks/json/migration/candidates/jason_activity_log.v1.json",
-      "json_version": "1.0.0-migration.2",
+      "json_version": "1.0.0-migration.3",
       "legacy_registry_version": "1.0.0",
       "legacy_retired": false,
       "legacy_source": "docs/playbooks/Jason-Activity-Log.md",
@@ -334,9 +334,8 @@
       ],
       "synthetic_dry_run_smoke_available": true,
       "unresolved_gaps": [
-        "No live versioned internal persisted activity read adapter attached to the JSON interpreter",
-        "The JSON v1 runtime does not orchestrate multiple consecutive rollover chunks as one durable batch",
-        "No exact owner-promoted provider write/readback acceptance of create/update through this candidate",
+        "No independently approved deployed registry selection and exact legacy exclusion verified in live worker",
+        "No exact owner-promoted provider write/readback acceptance of create/update and rollover through this candidate",
         "No independent continued/changed source-state and reboot recovery acceptance with real Autotask session"
       ]
     },
@@ -391,11 +390,11 @@
       "interruption_recovery_end_to_end_pass": false,
       "isolated_live_provider_shadow_pass": false,
       "json_activation": "shadow",
-      "json_fingerprint": "feeb7e6e0379487f65906a712d1955d1e7da97769ce6a57aaaa17a91f82dd698",
+      "json_fingerprint": "0ab72803eb8ada6790c20fe485e95e4b204283525e94eeeded8040c642f062d5",
       "json_schema_pass": true,
       "json_semantic_known_capabilities_pass": true,
       "json_source_path": "docs/playbooks/json/migration/candidates/offline_ticket_context_augmentation.v1.json",
-      "json_version": "0.1.0-migration.2",
+      "json_version": "0.1.0-migration.3",
       "legacy_registry_version": "0.1.0",
       "legacy_retired": false,
       "legacy_source": "docs/playbooks/Jason-Offline-Ticket-Context-Augmentation.md",
@@ -595,11 +594,11 @@
       "interruption_recovery_end_to_end_pass": false,
       "isolated_live_provider_shadow_pass": false,
       "json_activation": "shadow",
-      "json_fingerprint": "c3b693dd1d5ee17309a8281ef21d3cee5ccad4893e5c0f9f6fa7062a3c6ab318",
+      "json_fingerprint": "7a127da8623aa5bc4131e7527dfdccdb17a21c1f46a53cc22c7c4660402d507c",
       "json_schema_pass": true,
       "json_semantic_known_capabilities_pass": true,
       "json_source_path": "docs/playbooks/json/migration/candidates/vulscan_multi_device_split.v1.json",
-      "json_version": "1.0.0-migration.2",
+      "json_version": "1.0.0-migration.3",
       "legacy_registry_version": "1.0.0",
       "legacy_retired": false,
       "legacy_source": "docs/playbooks/Jason-VulScan-Multi-Device-Split.md",
@@ -621,11 +620,9 @@
       ],
       "synthetic_dry_run_smoke_available": true,
       "unresolved_gaps": [
-        "JSON v1 interpreter lacks persisted foreach-target orchestration and source-version-aware resume; must REUSE existing TicketSplitExecutor, never implement duplicate engine",
-        "No independently verified Owner-promoted real provider child creation/readback for all nodes in isolated preproduction",
-        "Source ticket claim -> child creates -> note -> completion entire transactional/saga boundary not yet wired end-to-end",
-        "Interrupted or uncertain child create reconciliation must confirm exact marker/provider child before any retry",
-        "Full source lineage and source-completion rollback/partial failure tests not yet accepted"
+        "Existing split executor now orchestrates exact bounded source, per-target diagnostics, durable child claims, source lineage and completion; production dispatcher integration and actual provider-backed acceptance remain open",
+        "Independent exact client/site scope, queue/status/billing and service note creator identity require reviewed live evidence before execution",
+        "Exact current approval and isolated provider test target are mandatory; no production activation or retirement authorized"
       ]
     },
     {

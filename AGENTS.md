@@ -9,3 +9,25 @@ A verbal agreement, a committed file, a passing test, a merged PR and a producti
 At any stopping point, report verified completion percentage, a single concrete next action, who owns it and whether approval is required. Continue already-authorized work until a genuine blocker.
 
 When the project owner establishes a new engineering standard, add it to the registry with scope, rationale and enforcement plan in the same authorized development workflow. Do not silently reinterpret prior standards.
+
+## Mandatory Jason Owner identity preflight (JES-009)
+
+For every Jason approval, Owner-only task, and authorization troubleshooting operation, first read `config/jason-owner-authorization-profile.json` and establish the **effective deployed** Owner gate. The regular licensed account `al@teamaot.com` is Jason's Owner; `al_admin@teamaot.com` is Microsoft administration only. Never infer the required account from a tool name containing `admin` or from an authorization denial. Independently verify the signed tenant/object ID and active unscoped Jason binding, not an email string. If the deployed policy is absent, legacy, or inconsistent, investigate Jason's source projection and effective configuration before asking the Owner to take any account action. Do not tell the Owner to switch accounts or reconnect merely because a legacy gate rejects access. Only the applicable exact authenticated Owner decision authorizes a production change.
+
+## Mandatory configuration-first preflight (JES-008)
+
+Keep configurable settings in the existing validated configuration or database, not hardcoded values, new per-workflow services, or image rebuilds for routine changes. Reuse existing policy readers, schedulers, workers and audit interfaces. Document approved bounds, validation, live reload/readback, immutable before/after evidence and rollback. Settings outside the approved safety envelope require the existing exact authorization; configuration cannot grant itself production, identity, provider, or client authority.
+
+## Mandatory Teams approval preflight (JES-010)
+
+Route every human approval through the existing authenticated Teams approval
+service. This includes native host and approval-infrastructure maintenance,
+production release, recovery, configuration, authority, technician and financial
+decisions. Do not treat chat/terminal confirmations or caller approval flags as
+alternate approval evidence, or require repeated decisions for an unchanged
+valid approved objective. Verify the effective deployed approval route; any
+remaining alternative human approval entrypoint is an implementation gap.
+Preserve existing exact-action, independent trust and production safety gates.
+The one-time initial trust setup permitted on November 29, 2026 is not a
+standing approval-channel exception. Fail closed if the Teams route is
+unavailable; do not fabricate or widen authorization.

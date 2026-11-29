@@ -31,8 +31,15 @@ CURRENT_PROCESSED = PRIVATE / "processed"
 CURRENT_CONTRACTS = {
     "coordinated-release": ("release.production.native.promote", "1.0.0"),
     "coordinated-controller": ("release.controller.maintenance.upgrade", "1.0.0"),
+    "approval-infrastructure": ("release.approval.maintenance.refresh", "1.0.0"),
 }
 _ID = re.compile(r"[0-9a-f]{64}\Z")
+
+
+class NativeFirstAttemptNotStarted(PermissionError):
+    """Only the registered native handler's independent proof can raise this."""
+    def __init__(self):
+        super().__init__("OBJECTIVE_NATIVE_FIRST_ATTEMPT_NOT_STARTED")
 
 
 def root_read(path: Path, mode=0o444, maximum=2000000, empty_ok=False, *, uid=0) -> bytes:
@@ -168,7 +175,12 @@ def current_registration(config):
             or config.get("activation_path") != str(CURRENT_REGISTRATION)
             or not re.fullmatch(r"[0-9a-f]{40}", config.get("source_sha", ""))
             or not _ID.fullmatch(config.get("policy_digest", ""))
-            or (("coordinated-controller" in operations) != isinstance(config.get("controller_scope"), dict))):
+            or ("controller_reviewed_offers" in config and config["controller_reviewed_offers"] is not True)
+            or (("coordinated-controller" in operations) !=
+                (isinstance(config.get("controller_scope"), dict)
+                 or config.get("controller_reviewed_offers") is True))
+            or (isinstance(config.get("controller_scope"), dict)
+                and config.get("controller_reviewed_offers") is True)):
         raise PermissionError("OBJECTIVE_CURRENT_REGISTRATION")
     return {"schema_version": "2.0", "ready": True, "source_sha": config["source_sha"],
             "policy_digest": config["policy_digest"],
@@ -184,7 +196,7 @@ def current_policy(config, plan_digest):
     return policy
 
 
-def current_runtime(config, files, authenticator, machines):
+def current_runtime(config, files, authenticator, machines, *, recover_interrupted=True):
     from tools.pmv4_teams_objective_admission import canonical, plan_digest
     from tools.pmv4_teams_objective_store import RootObjectiveStore
     from tools import scoped_backport_coordinated_host as live
@@ -195,20 +207,43 @@ def current_runtime(config, files, authenticator, machines):
     if activation != expected:
         raise PermissionError("OBJECTIVE_CURRENT_ACTIVATION_CHANGED")
     bindings = []
+    store = RootObjectiveStore()
     # Recover an interrupted, already-authorized maintenance before checking a
     # potentially half-written controller/pin. No new effect or vote is issued.
     if "coordinated-controller" in config["operations"]:
-        action = ControllerUpgradeObjective(config["controller_scope"], config["policy_digest"])
-        action.recover_interrupted()
-        bindings.append(NativeOperationBinding(action.profile, action))
+        offered = (store.reviewed_offer("coordinated-controller")
+                   if config.get("controller_reviewed_offers") is True else None)
+        scope = (offered["scope"] if offered is not None else config.get("controller_scope"))
+        if scope is not None:
+            if (offered is not None and
+                    offered["profile"]["policy_digest"] != config["policy_digest"]):
+                # A separately approved policy update cannot reuse an old vote.
+                # Preserve the old review and its receipts; permit fresh review
+                # only when no original card or unresolved claim would be lost.
+                store.require_review_replaceable(offered, at=datetime.now(timezone.utc))
+            else:
+                action = ControllerUpgradeObjective(scope, config["policy_digest"])
+                if offered is not None and action.profile.sha256 != offered["profile_sha256"]:
+                    raise PermissionError("OBJECTIVE_REVIEWED_CONTROLLER_POLICY_CHANGED")
+                if recover_interrupted:
+                    action.recover_interrupted()
+                bindings.append(NativeOperationBinding(action.profile, action))
     live.verify_installed_policy()
     current_policy(config, plan_digest)
+    if "approval-infrastructure" in config["operations"]:
+        offer = store.reviewed_offer("approval-infrastructure")
+        if offer is not None:
+            if offer["profile"]["policy_digest"] != config["policy_digest"]:
+                store.require_review_replaceable(offer,at=datetime.now(timezone.utc))
+            else:
+                action = ApprovalInfrastructureObjective(offer,config)
+                bindings.append(NativeOperationBinding(action.profile,action))
     if "coordinated-release" in config["operations"]:
         offer = live.active_staged_offer()
         if offer is not None:
             action = CoordinatedReleaseObjective(offer["manifest"], offer["profile"], config["policy_digest"])
             bindings.append(NativeOperationBinding(action.profile, action))
-    actions = RegisteredNativeOperations(tuple(bindings))
+    actions = RegisteredNativeOperations(tuple(bindings), allow_empty=True)
     caps = tuple(name for name, version in expected["contracts"])
 
     def current_owner(tenant, oid):
@@ -220,14 +255,14 @@ def current_runtime(config, files, authenticator, machines):
         allowed_components=frozenset(p.component_id for p in actions.profiles),
         current_owner_identity=current_owner)
     native = {"read": lambda path, uid, mode: live.exact_file(path, uid=uid, mode=mode)}
-    return RootObjectiveStore(), actions, ports, native, canonical
+    return store, actions, ports, native, canonical
 
 
-def runtime(config):
+def runtime(config, *, recover_interrupted=True):
     files = verify_code_closure(config)
     authenticator, machines = gateway_verifier(config, files)
     if config.get("schema_version") == "2.0":
-        return current_runtime(config, files, authenticator, machines)
+        return current_runtime(config, files, authenticator, machines, recover_interrupted=recover_interrupted)
     from tools.pmv4_teams_objective_admission import canonical, plan_digest
     from tools.pmv4_teams_objective_store import RootObjectiveStore
     from tools.pmv4_objective_documentation import DocumentationObjectiveActions
@@ -257,6 +292,79 @@ def runtime(config):
     return store, actions, ports, native, canonical
 
 
+ANCHOR_ENTRY = Path("/usr/local/lib/jason/owner-objective/anchor/tools/owner_objective_maintenance_anchor.py")
+
+
+def anchor_call(operation,*args):
+    import subprocess
+    if operation not in ("review","preflight"):
+        raise PermissionError("OBJECTIVE_MAINTENANCE_ANCHOR_OPERATION")
+    result=subprocess.run(["/usr/bin/python3","-I","-B",str(ANCHOR_ENTRY),operation,*args],
+                          cwd="/",capture_output=True,timeout=180)
+    if result.returncode!=0 or len(result.stdout)>196608:
+        raise PermissionError("OBJECTIVE_MAINTENANCE_ANCHOR_DENIED")
+    return json.loads(result.stdout)
+
+
+class ApprovalInfrastructureObjective:
+    """The existing worker only reviews/claims; the fixed launcher executes.
+
+    No file write to the trusted closure and no caller-selected root command
+    is possible through this adapter.
+    """
+    def __init__(self,offer,config):
+        from tools.pmv4_teams_objective_admission import ReviewedNativeProfile
+        from tools.scoped_backport_release import digest
+        self.offer=offer
+        self.profile=ReviewedNativeProfile(**{**offer["profile"],"steps":tuple(offer["profile"]["steps"])})
+        if (self.profile.sha256!=offer["profile_sha256"] or
+                self.profile.component_id!="approval-infrastructure" or
+                self.profile.policy_digest!=config["policy_digest"] or
+                self.profile.steps[0]["arguments"]["scope_sha256"]!=digest(offer["scope"])):
+            raise PermissionError("OBJECTIVE_MAINTENANCE_OFFER_CHANGED")
+
+    def preflight(self,*,step_index,after_attempt):
+        if step_index!=0:
+            return False
+        if after_attempt:
+            # The independent anchor owns recovery. Do not demand the old
+            # bytes after a retained native effect crossed the write boundary.
+            return True
+        return anchor_call("preflight",self.profile.steps[0]["arguments"]["scope_sha256"])=={"ready":True}
+
+    def execute(self,claim,*,reauthorize):
+        from tools.scoped_backport_coordinated import teams_reference
+        args=self.profile.steps[0]["arguments"]
+        ref=teams_reference(reauthorize(),capability=self.profile.steps[0]["capability_name"],arguments=args)
+        if ref["claim_id"]!=claim["claim_id"]:
+            raise PermissionError("OBJECTIVE_MAINTENANCE_CLAIM_CHANGED")
+        handoff=PRIVATE/"maintenance-handoff.json"
+        body={"scope_sha256":args["scope_sha256"],"reference":ref}
+        # Immutable, exact handoff in the existing private Root store. The
+        # stable launcher reads it only after this worker has exited.
+        fd=open_directory_no_links(PRIVATE)
+        try:
+            try:put_at(fd,handoff.name,json.dumps(body,sort_keys=True,separators=(",",":")).encode(),0o400)
+            except FileExistsError:
+                if json.loads(root_read(handoff,0o400))!=body:
+                    raise PermissionError("OBJECTIVE_MAINTENANCE_OTHER_HANDOFF")
+        finally:os.close(fd)
+        raise PermissionError("OBJECTIVE_MAINTENANCE_HANDOFF_PENDING")
+
+    def prove_unattempted(self,claim):
+        # A claim alone is not a native write. A handoff or native intent
+        # belongs exclusively to the stable consumer, including recovery.
+        return anchor_call("preflight",self.profile.steps[0]["arguments"]["scope_sha256"])=={"ready":True}
+
+    def readback(self,claim):
+        path=PRIVATE/claim["approval_id"]/("outcome-"+str(claim["step_index"])+".json")
+        result=json.loads(root_read(path,0o600))
+        if (result.get("status")!="verified" or result.get("claim_id")!=claim["claim_id"]
+                or result.get("scope_sha256")!=self.profile.steps[0]["arguments"]["scope_sha256"]):
+            raise PermissionError("OBJECTIVE_MAINTENANCE_READBACK_PENDING")
+        return result
+
+
 @dataclass(frozen=True)
 class NativeOperationBinding:
     """Internal installed binding. Neither a spool request nor config names a callable.
@@ -271,9 +379,9 @@ class NativeOperationBinding:
 
 
 class RegisteredNativeOperations:
-    def __init__(self, bindings):
+    def __init__(self, bindings, *, allow_empty=False):
         from tools.pmv4_teams_objective_admission import ReviewedNativeProfile
-        if (not isinstance(bindings, tuple) or not 1 <= len(bindings) <= 32
+        if (not isinstance(bindings, tuple) or not (0 if allow_empty else 1) <= len(bindings) <= 32
                 or any(not isinstance(b, NativeOperationBinding)
                     or not isinstance(b.profile, ReviewedNativeProfile)
                     or not all(callable(getattr(b.handler, method, None))
@@ -314,7 +422,7 @@ def process(message: dict, config: dict, context) -> dict:
     if (op != "status" and (activation.get("ready") is not True
             or activation.get("source_sha") != config["source_sha"])):
         raise PermissionError("OBJECTIVE_INSTALLATION_ACCEPTANCE_PENDING")
-    if op in ("readback", "status", "execute", "review", "receipt"):
+    if op in ("readback", "status", "execute", "review", "receipt", "prepare"):
         observation = message.get("observation_id")
         if not isinstance(observation, str) or not re.fullmatch(r"[0-9a-f]{32}", observation):
             raise PermissionError("OBJECTIVE_READBACK_OBSERVATION_ID")
@@ -322,6 +430,38 @@ def process(message: dict, config: dict, context) -> dict:
     if message.get("schema_version") != "1.0":
         raise PermissionError("OBJECTIVE_REQUEST_SCHEMA")
     now = datetime.now(timezone.utc)
+    if op == "prepare" and set(message) == {
+            "schema_version", "operation", "component_id", "candidate_sha", "reviewed_sha", "rollback_sha"} and registered:
+        if message["component_id"] == "approval-infrastructure":
+            if ("approval-infrastructure" not in config["operations"]
+                    or ports["current_owner_identity"](config["tenant_id"],config["owner_oid"])
+                        != config["owner_identity_id"]):
+                raise PermissionError("OBJECTIVE_MAINTENANCE_NOT_REGISTERED")
+            row=anchor_call("review",message["candidate_sha"],message["reviewed_sha"],message["rollback_sha"])
+            from tools.pmv4_teams_objective_admission import ReviewedNativeProfile
+            profile=ReviewedNativeProfile(**{**row["profile"],"steps":tuple(row["profile"]["steps"])})
+            if (profile.sha256!=row["profile_sha256"] or profile.policy_digest!=ports["policy_digest"]
+                    or profile.component_id!="approval-infrastructure"):
+                raise PermissionError("OBJECTIVE_MAINTENANCE_PROFILE")
+            retained=store.retain_reviewed_offer(scope=row["scope"],profile=profile,at=now)
+            return {"profile":retained["profile"],"profile_sha256":retained["profile_sha256"],
+                    "expected_steps":list(profile.expected_steps())}
+        # Staging a typed, independently reviewed offer is non-mutating with
+        # respect to application/authority policy. No request selects code,
+        # file paths, grants, scope bytes or an approval decision.
+        if (message["component_id"] != "coordinated-controller"
+                or config.get("controller_reviewed_offers") is not True
+                or "coordinated-controller" not in config.get("operations", [])
+                or ports["current_owner_identity"](config["tenant_id"], config["owner_oid"]) !=
+                   config["owner_identity_id"]):
+            raise PermissionError("OBJECTIVE_PREPARE_NOT_REGISTERED")
+        from tools.pmv4_objective_controller_upgrade import prepare_reviewed_scope
+        scope, profile = prepare_reviewed_scope(installer_sha=config["source_sha"],
+            candidate_sha=message["candidate_sha"], reviewed_sha=message["reviewed_sha"],
+            rollback_sha=message["rollback_sha"], policy_digest=ports["policy_digest"])
+        row = store.retain_reviewed_offer(scope=scope, profile=profile, at=now)
+        return {"profile": row["profile"], "profile_sha256": row["profile_sha256"],
+                "expected_steps": list(profile.expected_steps())}
     if op == "review" and set(message) == {"schema_version", "operation", "component_id"} and registered:
         matches = [b for b in actions.bindings if b.profile.component_id == message["component_id"]]
         if (len(matches) != 1
@@ -397,6 +537,12 @@ def process(message: dict, config: dict, context) -> dict:
         # Only an already existing native claim can reach this read-only port.
         # Its handler cannot execute or reauthorize a mutation.
         handler = selected(store._enrollment(store._plan(approval_id)))
+        prove = getattr(handler, "prove_unattempted", None)
+        if callable(prove):
+            expired = store.complete_expired_unattempted(approval_id=approval_id,
+                step_index=index,at=now,native_proof=prove)
+            if expired is not None:
+                return expired
         return store.complete_from_native_readback(approval_id=approval_id,
             step_index=index,native_readback=handler.readback)
     if op in ("execute", "readback") and set(message) == {
@@ -414,9 +560,25 @@ def process(message: dict, config: dict, context) -> dict:
                         handler.preflight(step_index=index, after_attempt=after_attempt))
             return (step["arguments"] == actions.manifest["step_arguments"]
                     and actions.preflight(after_restore=after_restore))
+        # A Root claim reserves an exact signed step, but is not itself
+        # evidence of a native mutation. Only a registered handler that can
+        # independently prove absence of its write-ahead intent AND the
+        # original live state may resume a first, unattempted transaction.
+        prove = getattr(handler, "prove_unattempted", None) if registered else None
+        recoverable = after_attempt and callable(prove)
         claim = store.claim(approval_id=approval_id, step_index=index,
             signed_envelope=message["signed_envelope"], at=now, verify_ports=ports,
-            native_preflight=preflight, readback_only=op == "readback")
+            native_preflight=preflight,
+            readback_only=op == "readback" or recoverable)
+        if recoverable and not claim["already_verified"]:
+            unattempted = prove(claim) is True
+            if op == "readback" and unattempted:
+                # Preserve the original claim and signed decision. This is
+                # the existing canonical continuation's first-attempt signal,
+                # not an execution receipt or a new grant.
+                raise NativeFirstAttemptNotStarted()
+            if op == "execute" and not unattempted:
+                raise PermissionError("OBJECTIVE_INDETERMINATE_NATIVE_CLAIM_REQUIRES_READBACK")
         if op == "execute" and not claim["already_verified"]:
             if registered:
                 reauthorized = False
@@ -445,7 +607,7 @@ def process(message: dict, config: dict, context) -> dict:
     raise PermissionError("OBJECTIVE_UNREGISTERED_ROOT_OPERATION")
 
 
-def once():
+def once(*, verify_only=False):
     if os.geteuid() != 0 or sys.flags.isolated != 1 or Path(__file__).resolve() != ENTRY:
         raise PermissionError("OBJECTIVE_ISOLATED_INSTALLED_ROOT_REQUIRED")
     config = json.loads(root_read(CONFIG, 0o600))
@@ -463,6 +625,15 @@ def once():
                 raise PermissionError("OBJECTIVE_CURRENT_NATIVE_CUSTODY")
         current_registration(config)
         sys.path.insert(0, str(NATIVE_INSTALL))
+    if verify_only:
+        if config["schema_version"] != "2.0":
+            raise PermissionError("OBJECTIVE_CURRENT_VERIFICATION_REQUIRED")
+        context = runtime(config, recover_interrupted=False)
+        if context[2]["current_owner_identity"](config["tenant_id"], config["owner_oid"]) != config["owner_identity_id"]:
+            raise PermissionError("OBJECTIVE_CURRENT_OWNER_INACTIVE")
+        print(json.dumps({"status":"native_approval_worker_verified",
+                          "source_sha":config["source_sha"],"policy_digest":config["policy_digest"]}))
+        return
     context = runtime(config)
     if config["schema_version"] == "2.0":
         drain_one(config, context, spool=CURRENT_SPOOL,
@@ -563,11 +734,16 @@ def drain_one(config, context, *, spool=SPOOL, private=PRIVATE,
                                 and 0 <= message["step_index"] < 12):
                             try:
                                 plan = context[0]._plan(message.get("approval_id"))
-                                claimed = (plan / ("claim-" + str(message["step_index"]) + ".json")).exists()
+                                claimed = os.path.lexists(plan / ("claim-" + str(message["step_index"]) + ".json"))
                             except (PermissionError, OSError):
-                                pass
+                                claimed = True
+                        # A claimed operation normally remains indeterminate.
+                        # The typed handler can prove a retained claim never
+                        # crossed the native intent boundary; a generic error
+                        # or caller-supplied reason string cannot do so.
+                        first_attempt = isinstance(exc, NativeFirstAttemptNotStarted)
                         record = {"request_id": identifier, "status": "denied", "reason_code": reason,
-                                  "execution_state": "indeterminate" if claimed else "not_started"}
+                                  "execution_state": "indeterminate" if claimed and not first_attempt else "not_started"}
                     put_at(results, name, context[4](record), 0o444)
                 try:
                     put_at(processed, name, raw, 0o400)
@@ -611,6 +787,8 @@ def put_at(directory_fd, name, raw, mode):
 
 if __name__ == "__main__":
     try:
-        once()
+        if sys.argv[1:] not in ([],["--verify-only"]):
+            raise PermissionError("OBJECTIVE_ROOT_COMMAND")
+        once(verify_only=bool(sys.argv[1:]))
     except Exception as exc:
         raise SystemExit("DENIED:OBJECTIVE_ROOT:" + type(exc).__name__)

@@ -102,3 +102,30 @@ def test_review_selects_only_exact_root_derived_scope():
     result["expected_steps"][0]["arguments"]["scope_sha256"]="e"*64
     with pytest.raises(PermissionError):
         review(boundary,comp,"c"*64)
+
+
+def test_prepare_review_rechecks_root_scope_without_issuing_card():
+    from jason_runtime.native_objective_issuance import prepare_review
+    comp="coordinated-controller"
+    name,version=CONTRACTS[comp]
+    profile=dict(component_id=comp,policy_digest="d"*64,title="Review",impact="Bounded",
+        exclusions="No effects",maximum_lifetime_seconds=900,steps=[dict(capability_name=name,
+        capability_version=version,arguments=dict(component_id=comp,candidate_sha="a"*40,
+        rollback_sha="b"*40,scope_sha256="c"*64,manifest_sha256="c"*64))])
+    digest=hashlib.sha256(json.dumps(profile,sort_keys=True,separators=(",",":")).encode()).hexdigest()
+    result=dict(profile=profile,profile_sha256=digest,expected_steps=[{
+        **profile["steps"][0],"arguments":{**profile["steps"][0]["arguments"],"native_profile_sha256":digest}}])
+    calls=[]
+    def call(op,**kw):
+        calls.append((op,kw))
+        return deepcopy(result)
+    boundary=NativeApprovalBoundary(SimpleNamespace(call=call),lambda:datetime.now(timezone.utc),
+        (CONTRACTS[comp],),SERVICE,"d"*64)
+    app=SimpleNamespace(universal_approval_handler=SimpleNamespace(issuer=SimpleNamespace(native_boundary=boundary)))
+    args=dict(component=comp,candidate="a"*40,reviewed="e"*40,rollback="b"*40)
+    assert prepare_review(app,**args)["status"]=="reviewed_not_approved"
+    assert [x[0] for x in calls]==["prepare","review"]
+    with pytest.raises(PermissionError,match="changed"):
+        prepare_review(app,**{**args,"rollback":"f"*40})
+    with pytest.raises(PermissionError):
+        prepare_review(app,**{**args,"component":"coordinated-release"})

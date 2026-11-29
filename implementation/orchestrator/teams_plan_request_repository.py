@@ -225,7 +225,19 @@ class PlanRequestRepository:
         for identifier,state,progress,material,issued,decision in rows:
             if state in ("completed","denied"):
                 continue
-            reason = json.loads(progress).get("reason_code","") if progress else ""
+            progress_doc = json.loads(progress) if progress else {}
+            reason = progress_doc.get("reason_code","")
+            if state=="blocked" and reason in ("native_expired_verified_not_started","native_verified_rolled_back"):
+                # Only a retained exact terminal step result can release a
+                # scheduling slot. This changes no execution authority.
+                row=db.execute("SELECT result_json FROM universal_plan_step_results "
+                    "WHERE approval_id=? AND execution_id=?",
+                    (identifier,progress_doc.get("current_execution_id"))).fetchone()
+                if row is not None:
+                    result=json.loads(row[0])
+                    if (result.get("execution_id")==progress_doc.get("current_execution_id")
+                            and result.get("status")=="failed" and result.get("stage")=="failed"):
+                        continue
             unstarted = state in (None,"awaiting_approval") or (
                 state=="blocked" and isinstance(reason,str) and reason.startswith("approval_delivery_"))
             if decision is None and unstarted:

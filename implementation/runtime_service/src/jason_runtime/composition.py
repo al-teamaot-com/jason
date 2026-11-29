@@ -627,6 +627,11 @@ class RuntimeSettings:
         "/var/lib/jason/openclaw/windows-time-source-shadow.sqlite3"
     )
     windows_time_source_shadow_cadence_minutes: int = 15
+    # Root-governed, optional registry selection. Default preserves the
+    # current worker and does not mount or activate another scheduler.
+    registered_json_shadow_policy: Path | None = None
+    registered_json_shadow_registry: Path = Path("/var/lib/jason/openclaw/json-playbooks.sqlite3")
+    registered_json_shadow_state_db: Path = Path("/var/lib/jason/openclaw/registered-json-shadow.sqlite3")
     autonomy_review_enabled: bool = False
     # The HTTP process must accept authenticated approval responses even
     # when scheduled review generation runs only in the maintenance child.
@@ -1122,6 +1127,15 @@ class RuntimeSettings:
             windows_time_source_shadow_cadence_minutes=int(
                 os.getenv("JASON_WINDOWS_TIME_SOURCE_SHADOW_CADENCE_MINUTES", "15")
             ),
+            registered_json_shadow_policy=(
+                Path(os.environ["JASON_REGISTERED_JSON_SHADOW_POLICY"])
+                if os.environ.get("JASON_REGISTERED_JSON_SHADOW_POLICY") else None
+            ),
+            registered_json_shadow_registry=Path(os.getenv(
+                "JASON_JSON_PLAYBOOK_DB", "/var/lib/jason/openclaw/json-playbooks.sqlite3")),
+            registered_json_shadow_state_db=Path(os.getenv(
+                "JASON_REGISTERED_JSON_SHADOW_STATE_DB",
+                "/var/lib/jason/openclaw/registered-json-shadow.sqlite3")),
             autonomy_review_enabled=os.getenv(
                 "JASON_PLAYBOOK_AUTONOMY_REVIEW_ENABLED", "false"
             ).strip().casefold() in {"1", "true", "yes", "on"},
@@ -2638,6 +2652,8 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
             targeted_wake_retry_seconds=settings.autonomy_targeted_wake_retry_seconds,
             audit=reflection_audit,
             completion_notifier=worker_completion_notifier,
+            registered_policy_path=settings.registered_json_shadow_policy,
+            registered_registry_path=settings.registered_json_shadow_registry,
         )
         ticket_attention_relay.bind(worker_maintenance)
         return TicketWorkerComponentRuntime(maintenance=worker_maintenance)
@@ -3300,6 +3316,8 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
         targeted_wake_retry_seconds=settings.autonomy_targeted_wake_retry_seconds,
         audit=reflection_audit,
         completion_notifier=autonomous_completion_notifier,
+        registered_policy_path=settings.registered_json_shadow_policy,
+        registered_registry_path=settings.registered_json_shadow_registry,
     )
     drmm_recent_alert_reconciliation_maintenance = build_daily_drmm_alert_reconciliation_maintenance(
         enabled=settings.drmm_recent_alert_reconciliation_enabled,
@@ -3325,6 +3343,9 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
         promotion_db=settings.autonomy_promotion_db,
         cadence_minutes=settings.windows_time_source_shadow_cadence_minutes,
         audit=reflection_audit,
+        registered_policy_path=settings.registered_json_shadow_policy,
+        registered_registry_path=settings.registered_json_shadow_registry,
+        registered_state_db=settings.registered_json_shadow_state_db,
     )
     universal_plan_maintenance = (
         getattr(universal_approval_handler, "plan_runner", None)
@@ -3343,12 +3364,14 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
     # The ticket worker only persists Teams intents. Auxiliary is a separate
     # supervised runtime process; slow Teams providers must never delay ticket
     # discovery, admission, readback verification or scan heartbeats.
+    from .json_registered_shadow import reviewed_ticket_hold_loader
     ticket_owner_notification_maintenance = (
         TicketOwnerNotificationMaintenance(
             store=SQLiteOperationalWorkStore(settings.autonomy_worker_db),
             notifier=autonomous_completion_notifier,
             audit=reflection_audit,
             interval_seconds=15,
+            legacy_ticket_holds=reviewed_ticket_hold_loader(settings.registered_json_shadow_policy),
         )
         # Auxiliary settings disable ticket admission, not owner-notification delivery.
         if maintenance_profile != "ticket_worker"
