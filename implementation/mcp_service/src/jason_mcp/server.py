@@ -1282,6 +1282,55 @@ def _internal_note_arguments(
     }
 
 
+def _request_shared_teams_approval(
+    app, *, capability_name, principal, organization, client_id,
+    execution_id, correlation_id, arguments, risk, policy_ids,
+):
+    """Hand exact server-reviewed intent to the existing approval issuer.
+
+    This path does not create a formal approval, run a provider, or accept
+    any caller decision. Missing routes and unknown delivery fail closed.
+    """
+    from types import SimpleNamespace
+    handler = app.universal_approval_handler
+    try:
+        tenant_id, object_id = _authenticated_microsoft_transport_identity()
+        identity = SimpleNamespace(
+            microsoft_tenant_id=tenant_id, microsoft_object_id=object_id,
+            authentication_assurance="entra-oauth-bearer")
+        pending = OrchestrationRequest(
+            execution_id=execution_id, correlation_id=correlation_id,
+            principal_id=principal, organization_id=organization,
+            client_id=client_id, capability_name=capability_name,
+            capability_version=None, requested_mode="deterministic",
+            orchestration_mode=OrchestrationMode.EXECUTE,
+            authority_allowed=False, approval_present=False, risk=risk,
+            data_handling=DataHandlingPolicy(
+                classification="internal", hosted_processing_allowed=False,
+                retention_allowed=False),
+            budget=ExecutionBudget(
+                maximum_estimated_cost=Decimal("1.00"), maximum_attempts=1),
+            arguments=arguments, requester_kind="human",
+            permission_mode="execute", policy_ids=policy_ids,
+        )
+        result = handler.request_approval(request=pending, identity=identity)
+        if not result.get("delivered") or not result.get("approval_id"):
+            raise RuntimeError("canonical approval delivery not verified")
+    except (PermissionError, ValueError, LookupError, RuntimeError, OSError) as exc:
+        return {
+            "status": "blocked", "capability": capability_name,
+            "error_code": "SHARED_TEAMS_APPROVAL_NOT_AVAILABLE",
+            "reason_codes": [type(exc).__name__],
+            "correlation_id": correlation_id, "executed": False,
+        }
+    return {
+        "status": "awaiting_approval", "capability": capability_name,
+        "approval_id": result["approval_id"], "channel": "microsoft_teams",
+        "correlation_id": correlation_id, "executed": False,
+        "instruction": "Review the existing approval card in Teams. Do not resubmit the action.",
+    }
+
+
 def _governed_internal_note_create(
     *,
     ticket_id: int,
@@ -1365,6 +1414,13 @@ def _governed_internal_note_create(
     idempotency_key = f"idem_mcp_write_{uuid4().hex}"
 
     if decision.outcome is AuthorityOutcome.APPROVAL_REQUIRED:
+        if getattr(app, "universal_approval_handler", None) is not None:
+            return _request_shared_teams_approval(
+                app, capability_name=SERVICE_TICKET_NOTE_CREATE,
+                principal=principal, organization=organization, client_id=client_id,
+                execution_id=execution_id, correlation_id=correlation_id,
+                arguments=arguments, risk="high",
+                policy_ids=("mcp-autotask-internal-note-v1",))
         imperative_approval = (
             str(
                 capability.metadata.get(
@@ -3986,7 +4042,10 @@ def _governed_execute(
                     "DATTO_COMPONENT_STANDING_APPROVAL_STALE"
                 )
 
+    shared_approval = getattr(app, "universal_approval_handler", None) is not None
     remediation_policy_id: str | None = None
+    remediation_impact: str | None = None
+    pending_disruption_decision = False
     if applies_to_remediation(capability_name):
         # The current Datto PowerShell classifier is a bounded passive read;
         # it retains its existing standing authorization path. All actual
@@ -4010,7 +4069,7 @@ def _governed_execute(
                     arguments=canonical_arguments,
                     review=remediation_review,
                     component_name=component,
-                    explicit_technician_approval=explicit_approval,
+                    explicit_technician_approval=explicit_approval and not shared_approval,
                 )
             except (TypeError, ValueError) as exc:
                 return {
@@ -4018,7 +4077,14 @@ def _governed_execute(
                     "error_code": "REMEDIATION_ASSESSMENT_INVALID",
                     "reason_codes": [type(exc).__name__],
                 }
-            if not judgment.may_proceed_to_authority:
+            remediation_impact = judgment.impact.value
+            # Only defer the missing human decision, never a failed assessment.
+            # Below, this proposal MUST enter the signed Teams approval path.
+            pending_disruption_decision = (
+                shared_approval and
+                judgment.reasons == ("EXPLICIT_DISRUPTION_APPROVAL_REQUIRED",)
+            )
+            if not judgment.may_proceed_to_authority and not pending_disruption_decision:
                 return {
                     "status": "rejected", "capability": capability_name,
                     "error_code": "REMEDIATION_ACTION_NOT_JUSTIFIED",
@@ -4050,7 +4116,51 @@ def _governed_execute(
     approval_id: str | None = None
     idempotency_key = f"idem_mcp_action_{uuid4().hex}"
 
+    standing_policy = (
+        capability_name == "automation.component.execute"
+        and datto_approval_mode == "standing_safe"
+    ) or (
+        capability_name == "service.ticket.update"
+        and canonical_arguments.get("jason_policy_class")
+        in {"ticket_work_start", "ticket_work_handoff"}
+    )
+    if pending_disruption_decision and (
+            decision.outcome is not AuthorityOutcome.APPROVAL_REQUIRED or standing_policy):
+        return {
+            "status": "denied", "capability": capability_name,
+            "reason_codes": ["EXACT_SIGNED_DISRUPTION_APPROVAL_REQUIRED"],
+            "correlation_id": correlation_id,
+        }
+
     if decision.outcome is AuthorityOutcome.APPROVAL_REQUIRED:
+        if shared_approval and not standing_policy:
+            # Do not skip a required workflow-specific closeout merely to
+            # migrate approval intake. Its continuation adapter must be reviewed.
+            if (capability_name == "service.ticket.update"
+                    and canonical_arguments.get("jason_policy_class") == "ticket_work_complete"):
+                return {
+                    "status": "blocked", "capability": capability_name,
+                    "error_code": "SHARED_APPROVAL_CLOSEOUT_REQUIRED",
+                    "correlation_id": correlation_id, "executed": False,
+                }
+            if (capability_name == "automation.component.execute"
+                    and datto_approval_mode != DATTO_APPROVAL_MODE_PER_RUN):
+                return {
+                    "status": "denied", "capability": capability_name,
+                    "reason_codes": ["DATTO_COMPONENT_APPROVAL_MODE_INVALID"],
+                    "correlation_id": correlation_id,
+                }
+            policies = ("mcp-governed-execution-v1",)
+            if remediation_policy_id:
+                policies += (remediation_policy_id,)
+            if remediation_impact:
+                policies += ("reviewed-remediation-impact:" + remediation_impact,)
+            return _request_shared_teams_approval(
+                app, capability_name=capability_name,
+                principal=principal, organization=organization, client_id=client_id,
+                execution_id=execution_id, correlation_id=correlation_id,
+                arguments=canonical_arguments, risk=capability.risk_level.value,
+                policy_ids=policies)
         approval_decided_by = principal
 
         if capability_name in GROUP_ADMIN_CAPABILITIES:

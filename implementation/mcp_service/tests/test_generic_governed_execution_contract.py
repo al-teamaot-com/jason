@@ -564,14 +564,12 @@ def _set_datto_action_scope(monkeypatch):
             "Get-DNS Settings AOT Ver 06042025-1",
         ),
     )
-    monkeypatch.setattr(
-        server,
-        "_resolve_live_datto_component_uid",
-        lambda uid: (
-            str(uid),
-            "Get-DNS Settings AOT Ver 06042025-1",
-        ),
-    )
+    def resolve_uid(uid):
+        if uid != "component-456":
+            raise ValueError("DATTO_COMPONENT_IDENTITY_MISMATCH")
+        return uid, "Get-DNS Settings AOT Ver 06042025-1"
+
+    monkeypatch.setattr(server, "_resolve_live_datto_component_uid", resolve_uid)
     monkeypatch.delenv(
         "JASON_DATTO_COMPONENT_EXECUTION_COMPONENTS_JSON",
         raising=False,
