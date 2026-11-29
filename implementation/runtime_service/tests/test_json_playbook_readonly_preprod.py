@@ -28,7 +28,7 @@ class ExactFactory:
 
     def build_observe(self, **kwargs):
         self.calls.append(dict(kwargs))
-        return SimpleNamespace(**kwargs)
+        return SimpleNamespace(**kwargs, execution_id="fixture-execution", correlation_id="fixture-correlation")
 
 
 class FakeCentralOrchestrator:
@@ -47,7 +47,7 @@ class FakeCentralOrchestrator:
             capability_name=request.capability_name,
             provider_id="synthetic-only",
             reason_codes=(), error_code=None,
-            correlation_id="fixture-correlation",
+            correlation_id=request.correlation_id, execution_id=request.execution_id,
             output=output["evidence"],
         )
 

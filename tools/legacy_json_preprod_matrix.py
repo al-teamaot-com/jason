@@ -29,7 +29,7 @@ CASE_TESTS = {
     "drmm_recent_alert_reconciliation": ("tests/test_legacy_json_behavioral_parity.py", "tests/test_json_readonly_shadow_pilot_acceptance.py"),
     "gpt_insights_tech_assist": ("implementation/runtime_service/tests/test_json_gpt_insights_projection.py",),
     "idle_log_off": ("implementation/runtime_service/tests/test_json_idle_logoff_classifier.py",),
-    "jason_activity_log": ("implementation/runtime_service/tests/test_json_activity_projection.py",),
+    "jason_activity_log": ("implementation/runtime_service/tests/test_json_activity_projection.py", "implementation/runtime_service/tests/test_json_activity_worker.py"),
     "low_disk_space": ("implementation/runtime_service/tests/test_json_low_disk_classification.py",),
     "offline_ticket_context_augmentation": ("implementation/runtime_service/tests/test_json_offline_context_preprod.py", "implementation/runtime_service/tests/test_json_offline_context_shadow.py"),
     "post_error_investigation": ("implementation/runtime_service/tests/test_json_hardware_triage.py",),
@@ -52,6 +52,7 @@ SHARED_RECOVERY = (
     "tests/test_json_playbook_isolated_trace.py",
     "implementation/runtime_service/tests/test_json_governed_mutation_bridge.py",
     "implementation/runtime_service/tests/test_autonomy_indeterminate_recovery.py",
+    "implementation/runtime_service/tests/test_json_preprod_ticket_hold.py",
 )
 BOUNDARY_TESTS = ("tests/test_legacy_json_preprod_boundary.py",)
 

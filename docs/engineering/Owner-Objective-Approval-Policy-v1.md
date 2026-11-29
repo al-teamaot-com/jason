@@ -179,3 +179,114 @@ A Root claim reserves an exact signed step; it does not establish that a native 
 After expiry, the independently verified historical claim can close as verified_not_started, never success. Its immutable Root receipt prevents reopening even after clock rollback. The canonical consumed execution is reconciled to terminal failure with the original receipt. The scheduling slot is released only after the matching failure result exists. Unknown effects remain indeterminate. No expired decision is extended or reused.
 
 The reviewed closure refresh preserves existing contracts, policy, grants, active containers and approval records. It temporarily pauses only the existing executor path, verifies exact reviewed code and registration pins, and retains a verified-ready receipt before restoring the path. Interrupted before-ready updates restore exact before-images. After-ready recovery restores the verified listener without reversing code underneath authorized work. This does not grant a standing non-Teams approval channel; activation requires separately authorized exact trust maintenance because the currently installed controller-only maintenance contract does not cover this closure.
+
+### Approval-infrastructure maintenance: stop the circular trust dependency
+
+The November 29 closure-refresh attempt reached authenticated confirmation but
+failed before an installation intent because a concurrent protected-main merge
+changed the protected runtime composition source. No previous approval can be
+replayed, and no new shell/device-code approval is an alternative to Teams.
+Review of immutable source history reuses the JES-005 protected-scope verifier;
+later disjoint changes need not replace the reviewed revision, but every touched
+candidate or protected control path (including merge-only/reverted changes)
+blocks stale review. The exact approval, scope, authority, CI and live-state
+requirements remain unchanged.
+
+The live registration of only production promotion and two-file coordinated
+controller upgrade does not authorize modification of the approval closure,
+retention or other authority controls. Neither contract can be repurposed to
+approve that missing authority. Preserve the existing signed Teams decision,
+canonical registry, plan ledger, bot, scheduler and typed native transaction.
+The next architecture must establish a stable, independently trusted maintenance
+boundary outside the mutable approval worker, with an explicitly reviewed
+scope and existing canonical signed Teams decision. The stable boundary must
+verify the exact before/after artifacts, active Owner binding, policy, grants,
+expiry and one-use claim, and own durable rollback/readback while the replaceable
+worker is quiescent. No generic root shell or self-authorizing permission
+expansion is acceptable. A failed or unavailable authority must remain blocked;
+do not issue an unrelated card or fabricate consent. A real Teams-approved
+upgrade of that boundary's dependent approval worker and subsequent approval
+must be independently demonstrated before closing this workstream. This is
+an unresolved enrollment/activation boundary, not production acceptance.
+
+The prepared signed refresh transaction uses the existing RootObjectiveStore,
+ReviewedNativeProfile and original Teams claim. It reauthenticates the exact
+current decision under the native transaction lock, retains an immutable
+intent bound to the original claim, preserves the original approval records,
+and accepts completion only from independent native file, listener, authority
+and health readback. The same canonical receipt can be reconciled after a
+transport interruption and expiry without executing the change again. Only
+the exact independently verified maintenance plan's own lifecycle is removed
+from the pre-card host observation; its retained evidence is checked
+separately. All other protected plan evidence remains in the scope.
+The source contract is deliberately dormant until a separately authorized
+stable maintenance consumer and canonical registration exist. The current
+two native contracts cannot be used to activate this third contract. A draft
+PR, a disposable signature fixture and a successful unit test are not live
+authority or an operational Teams approval.
+
+### Independently enrolled approval-infrastructure maintenance
+
+The Owner authorized a one-time, exact initial trust enrollment on November 29, 2026. It is not authorization of any production deployment. The existing Root installer verifies the protected reviewed tree, required CI, current host state, authenticated Entra Owner, and exact scope digest. Phase one installs a fixed independently pinned launcher and repairs the existing native worker. It preserves all current grants, signed decisions, and application containers. The launcher uses the existing systemd executor and queue, with no general command port or separate approval store.
+
+Phase two is part of that same retained enrollment: only after the separately authorized, signed Teams Runtime compatibility release is independently verified and all other consumed plans are terminal may the installer activate the two exact maintenance grants, route metadata, and registration, reloading only the same Runtime container. It verifies consumer and Root readback and restores exact before-images/revokes only newly enrolled grants on failure. The enrollment is one-use; subsequent closure refreshes require the existing original signed Teams decision. The fixed launcher waits for its child worker to exit, then verifies the retained signed claim and exact protected source, applies only the reviewed closure, and independently reads back the result. A rollback is a terminal failure, never a success or renewed authority. The fixed anchor itself is not changed by the ordinary closure refresh. Additional operation contracts remain separately governed and must not be inferred from this enrollment.
+
+The first independent enrollment attempt was authenticated but failed its
+post-install verification and restored all 28 original file states. The
+independent launcher needs to open the same Root objective store through its
+separately pinned copy; the store now verifies the complete anchor closure
+before admitting that exact path. No other source path is trusted. A subsequent
+initial enrollment review may reference the immutable, independently verified
+phase-one rollback lineage only while all original bytes are restored and no
+new grants or ready markers exist. It requires a fresh authenticated exact
+decision and fresh grant IDs, not reuse of the failed decision. The interactive
+prompt binds the entire reviewed scope internally and accepts APPROVE or DENY;
+the digest is not a password. The independent launcher and mutable worker must
+both pass actual installed-path verification in an isolated filesystem before
+a revised production enrollment is presented for authentication.
+
+
+### Initial enrollment dependency metadata correction
+
+A successful phase-one enrollment cannot substitute a different Runtime image
+for the digest its Owner approved. The November 29 preparation incident exposed
+a candidate whose custom revision label was current while the two canonical
+revision labels still identified its baseline. The installed native release
+controller rejected that artifact before deployment. Correcting those labels
+changes its image digest and therefore its release manifest and enrollment scope.
+
+The existing bootstrap now has a bounded initial Runtime rebind port. It applies
+only before any activation starts, before the dependent release has a Root-owned
+offer, eligibility, signed decision or native transaction, and while all original
+phase-one files, activation before-images, grants, identities, protected peers and
+production baseline remain verified. The corrected image must retain the exact
+filesystem layers, platform and complete image configuration except for the two
+canonical revision labels. Candidate and rollback source revisions, original
+container and image, installed anchor, activation files and grant IDs are fixed.
+
+Inspection performs the installed release controller's full preflight without
+staging an offer. The helper must itself be an exact protected, reviewed source
+with successful independent acceptance. Applying requires a fresh independently
+authenticated Owner decision for the changed exact residual scope. This is
+completion of the unfinished initial trust setup, not an additional ongoing
+approval channel. Existing enrollment consent is never reinterpreted to cover a
+different artifact. The Runtime deployment still needs its own genuine signed
+Teams decision, and later maintenance remains Teams-only.
+
+The rebind writes only immutable records in the existing enrollment ledger. It
+never replaces installed code, grants authority, changes policy, restarts a unit
+or deploys an application. It preserves the original intent and records an honest
+superseded result. The replacement enrollment preserves the original installed
+source and all file/grant images, and binds the original scope and reviewed
+rebind implementation in its evidence. Actual phase-one readback must pass before
+recording replacement ready markers. Those markers and the old superseded result
+are durable before the replacement executable intent is published.
+
+An interrupted publication recovers only from that exact immutable authenticated
+decision. It rejects changed state and foreign records; it cannot produce a new
+decision, fork the initial enrollment, roll back the ready anchor or repeat the
+correction. Once the executable replacement intent is published, recovery only
+finishes its audit record and never undoes separately authorized later activation.
+The original sealed enrollment runner reconstructs that standard replacement
+plan and completes phase two after its exact Teams-approved release and canonical
+terminal receipts are independently verified.

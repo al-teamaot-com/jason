@@ -360,7 +360,8 @@ def test_client_binding_lost_by_request_factory_never_reaches_provider(tmp_path)
 
 # Same persisted claim, same Central Orchestrator action port, two existing
 # source note projection families. All provider responses below are synthetic.
-def note_case(tmp_path, family="activity", update=False, approved=True):
+def note_case(tmp_path, family="activity", update=False, approved=True, *,
+              legacy_ticket_read=False):
     from hashlib import sha256
     from jason_runtime.json_activity_projection import plan_activity_projection
     from jason_runtime.json_gpt_insights_projection import plan_gpt_insights
@@ -396,17 +397,25 @@ def note_case(tmp_path, family="activity", update=False, approved=True):
             self.truncated = False
         def execute(self, capability, arguments):
             self.calls.append((capability,dict(arguments)))
-            assert arguments in ({"ticket_id": 321}, {"ticket_id": "321"})
-            if capability == "service.ticket.read":
+            if capability == "service.ticket.search":
+                assert arguments == {"resource_id": 321, "page_size": 2}
+                items = [dict(self.ticket)]
+            elif capability == "service.ticket.read":
+                assert arguments in ({"ticket_id": 321}, {"ticket_id": "321"})
                 items = [dict(self.ticket)]
             elif capability == "service.ticket.notes.search":
+                assert arguments in ({"ticket_id": 321}, {"ticket_id": "321"})
                 items = [dict(x) for x in self.notes]
             else:
                 raise AssertionError("unexpected read")
-            page = {"count":len(items),"requestCount":500}
+            page = {"count":len(items),"requestCount":2 if capability=="service.ticket.search" else 500}
             if self.truncated and capability=="service.ticket.notes.search":
                 page["nextPageUrl"]="https://synthetic.invalid/next"
-            return {"status":"succeeded","evidence":{"data":{"items":items,"pageDetails":page}}}
+            data = {"items":items,"pageDetails":page}
+            if capability=="service.ticket.search":
+                data["jasonPagination"]={"pagesFetched":1,"itemCount":1,
+                    "requestedMaxRecords":2,"requestedLimitSatisfied":False}
+            return {"status":"succeeded","evidence":{"data":data}}
     reads = ReadPort()
     response = reads.execute("service.ticket.notes.search", {"ticket_id":321})
     if family == "activity":
@@ -423,6 +432,9 @@ def note_case(tmp_path, family="activity", update=False, approved=True):
             device_identity_verified=False,evidence=evidence,notes_response=response,
             prior_fingerprint="old" if update else None,jason_creator_id=950)
     path = ROOT/"docs/playbooks/json/migration/candidates"/(identifier+".v1.json")
+    if legacy_ticket_read:
+        assert family == "activity"
+        path = Path(__file__).parent/"fixtures/jason_activity_log_migration_2.json"
     document=validate(json.loads(path.read_text()))
     promotion=SQLitePlaybookAutonomyApprovalStore(tmp_path/"note-promotions.sqlite3")
     if approved:
@@ -889,3 +901,111 @@ def test_activity_upgrade_accepts_only_independently_existing_historical_prefix(
         assert sum(r["company_id"] is None for r in
             c.work_store.activity_projection_source(321,company_id=777))==len(original)
     finally:close_activity_batch(c)
+
+
+def rebind_note_intent(plan, binding):
+    """Construct altered persisted material to test independent contract checks."""
+    from jason_runtime.json_governed_mutation_bridge import _digest
+    changed = replace(plan, evidence_binding=binding)
+    material = {
+        "run_id": changed.run_id, "client_id": changed.client_id,
+        "target_id": changed.target_id, "source_fingerprint": changed.document_fingerprint,
+        "step_id": changed.step_id, "capability": changed.capability,
+        "arguments": dict(changed.arguments),
+        "approval_classification": changed.approval_classification,
+        "required_readback_fields": sorted(changed.expected_verified_fields),
+        "evidence_binding": dict(binding),
+    }
+    return replace(changed, intent_fingerprint=_digest(material))
+
+
+def test_activity_successor_persists_exact_search_selector_through_restart(tmp_path):
+    c = note_case(tmp_path)
+    try:
+        p = c.build()
+        assert c.document.version == "1.0.0-migration.3"
+        selector = {"step_id":"read_ticket", "capability":"service.ticket.search",
+                    "arguments":{"resource_id":321,"page_size":2}}
+        assert p.evidence_binding["ticket_read"] == selector
+        c.provider.lose_response = True
+        assert note_execute(c, p)["state"] == "indeterminate"
+        c.checkpoint.close()
+        c.checkpoint = SQLiteJsonMutationCheckpoint(tmp_path/"note-claims.sqlite3")
+        restored = c.checkpoint.pending_managed_note(
+            document=c.document, client_id="777", target_id="321")
+        assert restored == p and restored.evidence_binding["ticket_read"] == selector
+        assert note_reconcile(c, restored)
+        assert all(cap != "service.ticket.read" for cap, _ in c.reads.calls)
+        assert len([1 for cap, args in c.reads.calls if cap == "service.ticket.search"
+                    and args == selector["arguments"]]) == 2
+        assert len(c.provider.calls) == 1
+    finally:
+        note_close(c)
+
+
+def test_historical_activity_document_and_unbound_receipt_keep_original_read(tmp_path):
+    c = note_case(tmp_path, legacy_ticket_read=True)
+    try:
+        assert c.document.fingerprint == "84755d1fc0bccc58ca34dd27dcb536ebd47d03a6d0aee95a2c8bb40137dccdb6"
+        p = c.build()
+        historical = {k:v for k,v in p.evidence_binding.items() if k != "ticket_read"}
+        p = rebind_note_intent(p, historical)
+        c.provider.lose_response = True
+        assert note_execute(c, p)["state"] == "indeterminate"
+        c.checkpoint.close()
+        c.checkpoint = SQLiteJsonMutationCheckpoint(tmp_path/"note-claims.sqlite3")
+        restored = c.checkpoint.pending_managed_note(
+            document=c.document, client_id="777", target_id="321")
+        assert restored == p and "ticket_read" not in restored.evidence_binding
+        assert note_reconcile(c, restored)
+        assert any(cap == "service.ticket.read" for cap, _ in c.reads.calls)
+        assert all(cap != "service.ticket.search" for cap, _ in c.reads.calls)
+        assert len(c.provider.calls) == 1
+    finally:
+        note_close(c)
+
+
+@pytest.mark.parametrize("change", ["missing", "capability", "target", "page_size"])
+def test_note_selector_tampering_denies_before_dispatch_and_recovery_reads(tmp_path, change):
+    c = note_case(tmp_path)
+    try:
+        p = c.build()
+        binding = json.loads(json.dumps(p.evidence_binding))
+        if change == "missing": del binding["ticket_read"]
+        elif change == "capability": binding["ticket_read"]["capability"] = "service.ticket.read"
+        elif change == "target": binding["ticket_read"]["arguments"]["resource_id"] = 999
+        else: binding["ticket_read"]["arguments"]["page_size"] = 100
+        changed = rebind_note_intent(p, binding)
+        before = list(c.reads.calls)
+        with pytest.raises(JsonGovernedMutationBoundaryError, match="TICKET_SELECTOR_BINDING_CHANGED"):
+            note_execute(c, changed)
+        with pytest.raises(JsonGovernedMutationBoundaryError, match="TICKET_SELECTOR_BINDING_CHANGED"):
+            note_reconcile(c, changed)
+        assert c.reads.calls == before and c.provider.calls == []
+        assert c.checkpoint.read(p) is None
+    finally:
+        note_close(c)
+
+
+@pytest.mark.parametrize("failure", ["missing", "duplicate", "foreign", "pagination", "truncated"])
+def test_activity_ticket_search_requires_exact_complete_provider_evidence(tmp_path, failure):
+    c = note_case(tmp_path)
+    try:
+        p = c.build()
+        original = c.reads.execute
+        def changed(cap, args):
+            response = original(cap, args)
+            if cap == "service.ticket.search":
+                data = response["evidence"]["data"]
+                if failure == "missing": data["items"] = []
+                elif failure == "duplicate": data["items"].append(dict(data["items"][0]))
+                elif failure == "foreign": data["items"][0]["companyID"] = 888
+                elif failure == "pagination": del data["jasonPagination"]
+                else: data["pageDetails"]["nextPageUrl"] = "https://synthetic.invalid/next"
+            return response
+        c.reads.execute = changed
+        with pytest.raises(JsonGovernedMutationBoundaryError):
+            note_execute(c, p)
+        assert c.provider.calls == [] and c.checkpoint.read(p) is None
+    finally:
+        note_close(c)

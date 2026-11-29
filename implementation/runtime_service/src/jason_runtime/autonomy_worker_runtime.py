@@ -669,17 +669,22 @@ class SQLiteOperationalWorkStore:
         ).fetchall()
         return tuple(self._row(row) for row in rows)
 
-    def list_notification_blocked(self, *, limit: int = 8) -> tuple[OperationalWork, ...]:
+    def list_notification_blocked(
+        self, *, limit: int = 8, excluded_ticket_ids: frozenset[int] = frozenset(),
+    ) -> tuple[OperationalWork, ...]:
         # Reconcile verified Autotask completions stranded by prior Teams
         # failures or waiting for a verification that PSA already completed.
         # No endpoint or PSA mutations are permitted in this recovery.
+        excluded = tuple(sorted(excluded_ticket_ids))
+        exclusion = (" AND ticket_id NOT IN (" + ",".join("?" for _ in excluded) + ")"
+                     if excluded else "")
         rows = self._connection.execute(
             "SELECT * FROM autonomy_operational_work WHERE "
-            "(phase='blocked' AND last_reason LIKE "
+            "((phase='blocked' AND last_reason LIKE "
             "'%autonomous completion Teams notification failed%') "
-            "OR phase LIKE 'waiting_recheck:%' "
-            "ORDER BY updated_at,ticket_id LIMIT ?",
-            (min(8, max(1, int(limit))),),
+            "OR phase LIKE 'waiting_recheck:%') "
+            + exclusion + " ORDER BY updated_at,ticket_id LIMIT ?",
+            (*excluded, min(8, max(1, int(limit)))),
         ).fetchall()
         return tuple(self._row(row) for row in rows)
 
@@ -709,13 +714,17 @@ class SQLiteOperationalWorkStore:
 
     def due_teams_notifications(
         self, *, now: datetime, limit: int = 4,
+        excluded_ticket_ids: frozenset[int] = frozenset(),
     ) -> tuple[Mapping[str, Any], ...]:
+        excluded = tuple(sorted(excluded_ticket_ids))
+        exclusion = ("AND ticket_id NOT IN (" + ",".join("?" for _ in excluded) + ") "
+                     if excluded else "")
         rows = self._connection.execute(
             "SELECT * FROM autonomy_teams_notification_outbox "
-            "WHERE state='pending' AND next_due_at<=? "
+            "WHERE state='pending' AND next_due_at<=? " + exclusion +
             "ORDER BY CASE WHEN event_type IN (\'work_started\',\'work_completed\',\'patch_completed\') THEN 0 ELSE 1 END, "
             "next_due_at,recorded_at LIMIT ?",
-            (now.isoformat(), min(4, max(1, int(limit)))),
+            (now.isoformat(), *excluded, min(4, max(1, int(limit)))),
         ).fetchall()
         return tuple(dict(r) for r in rows)
 
@@ -1551,6 +1560,8 @@ class OperationalAutonomyMaintenance:
         client_questions=None,
         contact_reads=None,
         vulscan_notification_reads=None,
+        legacy_ticket_holds=None,
+        registered_activity=None,
     ) -> None:
         if not 1 <= int(max_active_work_items) <= 20:
             raise ValueError("max_active_work_items must be between 1 and 20")
@@ -1585,6 +1596,8 @@ class OperationalAutonomyMaintenance:
         self.client_questions = client_questions
         self.contact_reads = contact_reads
         self.vulscan_notification_reads = vulscan_notification_reads
+        self.legacy_ticket_holds = legacy_ticket_holds
+        self.registered_activity = registered_activity
         self._next_due = 0.0
         self._resource_automation_cache: dict[int, bool] = {}
         self._ticket_status_cache: dict[int, str] = {}
@@ -1621,14 +1634,20 @@ class OperationalAutonomyMaintenance:
             store=self.store,
             notifier=self.completion_notifier,
             audit=self._audit_diagnostic if self.audit is not None else None,
+            excluded_ticket_ids=(frozenset(self.legacy_ticket_holds())
+                                 if self.legacy_ticket_holds is not None else frozenset()),
         )
 
-    def _reconcile_completed_notification_blocks(self) -> None:
+    def _reconcile_completed_notification_blocks(
+        self, held_ticket_ids: frozenset[int] = frozenset(),
+    ) -> None:
         """Recover PSA-complete work stranded by Teams or stale recheck state."""
         selector = getattr(self.store, "list_notification_blocked", None)
         if not callable(selector):
             return
-        for work in selector(limit=4):
+        rows = (selector(limit=4, excluded_ticket_ids=held_ticket_ids)
+                if held_ticket_ids else selector(limit=4))
+        for work in rows:
             try:
                 data = self._read_data("service.ticket.search", {
                     "resource_id": work.ticket_id, "page_size": 2,
@@ -1821,10 +1840,11 @@ class OperationalAutonomyMaintenance:
     def _reconcile_orphaned_waiting_device_rows(
         self,
         candidates_by_id: Mapping[int, Any],
+        held_ticket_ids: frozenset[int] = frozenset(),
     ) -> None:
         """Stop stale waiting rows without overriding authoritative PSA changes."""
         for work in self.store.list_waiting_device_access():
-            if work.ticket_id in candidates_by_id:
+            if work.ticket_id in candidates_by_id or work.ticket_id in held_ticket_ids:
                 continue
             try:
                 data = self._read_data(
@@ -2468,6 +2488,18 @@ class OperationalAutonomyMaintenance:
             resume_phase="queue_reassessment",
         )
 
+    def _current_ticket_holds(self):
+        holds = self.legacy_ticket_holds() if self.legacy_ticket_holds is not None else {}
+        if self.registered_activity is not None:
+            activity_holds = self.registered_activity.ticket_holds()
+            if len(activity_holds) > self.max_candidate_evaluations_per_scan:
+                raise OperationalAutonomyError("JSON_ACTIVITY_REVIEWED_TARGET_LIMIT")
+            for ticket_id, company_id in activity_holds.items():
+                if ticket_id in holds and holds[ticket_id] != company_id:
+                    raise OperationalAutonomyError("JSON_ACTIVITY_HOLD_CLIENT_CONFLICT")
+            holds = {**holds, **activity_holds}
+        return holds
+
     def tick(self) -> None:
         now = self.monotonic()
         if now < self._next_due:
@@ -2475,7 +2507,11 @@ class OperationalAutonomyMaintenance:
         self._next_due = now + self.interval_seconds
         self.store.mark_scan_started(started_at=datetime.now(timezone.utc).isoformat())
         try:
+            holds = self._current_ticket_holds()
             candidates = tuple(self.queue_source.reconcile_candidates())
+            # Keep holds observed on either side of the provider queue read.
+            # A concurrent reviewed removal takes effect on a later full scan.
+            holds = {**holds, **self._current_ticket_holds()}
         except Exception:
             # Provider/read failures are never authority to mutate or redispatch.
             # A later cadence retry will reconcile again.
@@ -2483,9 +2519,17 @@ class OperationalAutonomyMaintenance:
                 finished_at=datetime.now(timezone.utc).isoformat()
             )
             return
+        held_ids = frozenset(holds)
+        held_candidates = tuple(item for item in candidates if int(item.resource_id) in held_ids)
+        candidates = tuple(item for item in candidates if int(item.resource_id) not in held_ids)
+        if held_ids:
+            self._audit_diagnostic("autonomy.json_preprod_ticket_holds_observed", {
+                "holds": [{"ticket_id": ident, "company_id": holds[ident]}
+                          for ident in sorted(held_ids)],
+            })
         by_id = {int(item.resource_id): item for item in candidates}
-        self._reconcile_orphaned_waiting_device_rows(by_id)
-        self._reconcile_completed_notification_blocks()
+        self._reconcile_orphaned_waiting_device_rows(by_id, held_ids)
+        self._reconcile_completed_notification_blocks(held_ids)
         if self.client_questions is not None and self._scope_is_promoted(CLIENT_QUESTION_SCOPE):
             # Only a fresh client-created ticket with a truly missing
             # description may trigger this initial question automatically.
@@ -2499,8 +2543,10 @@ class OperationalAutonomyMaintenance:
                     )
             # Read-only recovery of delivered questions and contact-authored
             # replies, followed by a bounded existing-playbook state advance.
+            question_scope = {"excluded_ticket_ids": held_ids} if held_ids else {}
             self.client_questions.reconcile(
                 on_verified_reply=lambda row: self._resume_client_question_work(row, by_id),
+                **question_scope,
             )
 
         # GPT Insights is a technician-assist augmentation for every eligible
@@ -2537,7 +2583,16 @@ class OperationalAutonomyMaintenance:
         unsupported_triage_candidates: list[tuple[Any, str]] = []
         classifications: dict[
             int, tuple[str, str, str | None, bool]
-        ] = {}
+        ] = {
+            int(item.resource_id): (
+                "not_actionable",
+                ("isolated_json_test_target_held"
+                 if str(item.context.get("companyID")) == str(holds[int(item.resource_id)])
+                 else "isolated_json_test_target_company_conflict"),
+                item.source_version, False,
+            )
+            for item in held_candidates
+        }
         backupiq_queue_blocked: set[int] = set()
 
         # BackupIQ ownership is a queue-routing invariant, not an active-work
@@ -2572,7 +2627,7 @@ class OperationalAutonomyMaintenance:
                         False,
                     )
 
-        active = list(self.store.list_open())
+        active = [work for work in self.store.list_open() if work.ticket_id not in held_ids]
         processed: set[int] = set()
         for work in active[: self.max_active_work_items]:
             candidate = by_id.get(work.ticket_id)
@@ -3169,6 +3224,26 @@ class OperationalAutonomyMaintenance:
         # local activity ledger is authoritative; unchanged consecutive state is
         # suppressed and Autotask notes are updated only through the Jason-owned
         # managed-note boundary.
+        # Reviewed JSON tickets were excluded from every legacy lane above.
+        # Service their persisted activity explicitly, even when not returned
+        # by queue discovery, on this same worker cadence.
+        if self.registered_activity is not None:
+            for ticket_id in sorted(held_ids):
+                try:
+                    result = self.registered_activity.sync(
+                        work_store=self.store, ticket_id=ticket_id)
+                    if result is not None:
+                        self._audit_diagnostic("jason_activity.json.sync", {
+                            "ticket_id": ticket_id,
+                            "status": result if isinstance(result, str) else result.status,
+                            "verified_writes": getattr(result, "verified_writes", 0),
+                            "recovered_writes": getattr(result, "recovered_writes", 0),
+                            "source_fingerprint": getattr(result, "source_fingerprint", None),
+                        })
+                except Exception as exc:
+                    self._audit_diagnostic("jason_activity.json.sync.failed", {
+                        "ticket_id": ticket_id, "error_type": type(exc).__name__,
+                    })
         if self._scope_is_promoted(JASON_ACTIVITY_SCOPE):
             for item in candidates:
                 work = self.store.get(int(item.resource_id))
@@ -3230,9 +3305,9 @@ class OperationalAutonomyMaintenance:
             cycle_id=cycle_id,
             scanned_at=scanned_at,
             pages_traversed=int(getattr(trace, "pages_traversed", 0)),
-            provider_items=int(getattr(trace, "provider_items", len(candidates))),
+            provider_items=int(getattr(trace, "provider_items", len(candidates) + len(held_candidates))),
             duplicate_items=int(getattr(trace, "duplicate_items", 0)),
-            evaluated=len(candidates),
+            evaluated=len(candidates) + len(held_candidates),
             eligible=eligible_count,
             unsupported=unsupported,
             governance_blocked=governance_blocked,

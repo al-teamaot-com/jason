@@ -30,7 +30,7 @@ class ExactObserveFactory:
         self.calls.append(dict(kwargs))
         assert kwargs["client_id"] == "riggins-company"
         assert kwargs["policy_id"] == "json-migration-readonly-preprod-v1"
-        return SimpleNamespace(**kwargs)
+        return SimpleNamespace(**kwargs, execution_id="fixture-execution", correlation_id="fixture-correlation")
 
 
 class SyntheticOrchestrator:
@@ -45,7 +45,7 @@ class SyntheticOrchestrator:
             capability_name=request.capability_name,
             provider_id="source-only-synthetic",
             reason_codes=(), error_code=None,
-            correlation_id="synthetic-not-production",
+            correlation_id=request.correlation_id, execution_id=request.execution_id,
             output=output["evidence"],
         )
 
@@ -331,7 +331,7 @@ def test_configured_existing_worker_reloads_and_denies_disabled_scope_without_fa
             pass
         def build_observe(self, **kwargs):
             calls.append(dict(kwargs))
-            return SimpleNamespace(**kwargs)
+            return SimpleNamespace(**kwargs, execution_id="fixture-execution", correlation_id="fixture-correlation")
     monkeypatch.setattr(composition, "AutonomousRequestFactory", Factory)
     provider = Reads([time_alert()], online=True)
     service = composition.build_windows_time_source_shadow_maintenance(

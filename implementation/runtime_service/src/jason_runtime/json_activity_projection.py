@@ -147,7 +147,7 @@ def execute_activity_projection_batch(
     from autonomous_remediation.playbook_runtime import JsonPlaybookInterpreter
     from .autonomy_worker_runtime import SQLiteOperationalWorkStore
     from .json_governed_mutation_bridge import (
-        _note_records, _note_lifecycle, _digest,
+        _note_records, _note_lifecycle, _note_ticket_selector, _note_read_ticket, _digest,
         build_projected_managed_note_plan, dispatch_projected_managed_note_once,
         reconcile_projected_managed_note,
     )
@@ -167,12 +167,10 @@ def execute_activity_projection_batch(
     target_id = str(ticket_id)
     engine = JsonPlaybookInterpreter(document)
     facts = {"client_id": client_id, "target_id": target_id, "ticket_id": ticket_id}
-    first = engine.instruction(facts=facts)
-    if (first.step_type != "diagnostic" or first.capability != "service.ticket.read"
-            or first.arguments != {"ticket_id": target_id} or first.approval_required):
-        raise JsonActivityProjectionBoundaryError("ACTIVITY_BATCH_TICKET_SELECTOR_CHANGED")
+    ticket_selector = _note_ticket_selector(document, client_id=client_id,
+                                           target_id=target_id)
     notes = engine.instruction(
-        step_id=engine.next_step(first.step_id),
+        step_id=engine.next_step(ticket_selector["step_id"]),
         facts={**facts, "exact_company_ticket_and_activity_proven": True})
     if (notes.step_type != "diagnostic" or notes.capability != "service.ticket.notes.search"
             or notes.arguments != {"ticket_id": target_id} or notes.approval_required):
@@ -214,11 +212,8 @@ def execute_activity_projection_batch(
     def current_projection():
         if not ensure_source_current():
             return None, None
-        ticket_items = _note_records(read_port.execute(first.capability, first.arguments))
-        if (len(ticket_items) != 1 or str(ticket_items[0].get("id")) != target_id
-                or str(ticket_items[0].get("companyID")) != client_id):
-            raise JsonActivityProjectionBoundaryError("ACTIVITY_BATCH_PROVIDER_TICKET_SCOPE_CHANGED")
-        ticket = ticket_items[0]
+        ticket = _note_read_ticket(read_port, selector=ticket_selector,
+                                   client_id=client_id, target_id=target_id)
         _note_lifecycle(ticket)
         if str(ticket.get("ticketNumber")) != work.ticket_number:
             raise JsonActivityProjectionBoundaryError("ACTIVITY_BATCH_TICKET_NUMBER_CHANGED")

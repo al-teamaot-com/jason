@@ -65,6 +65,7 @@ jobs:
               tools/tests/test_owner_objective_source_verifier.py \
               tools/tests/test_owner_objective_install_scope.py \
               tools/tests/test_owner_objective_current_install.py \
+              tools/tests/test_owner_objective_enrollment_rebind.py \
               tools/tests/test_owner_objective_manual_revalidation.py \
               tools/tests/test_owner_objective_ci.py \
               tools/tests/test_owner_objective_install.py \
