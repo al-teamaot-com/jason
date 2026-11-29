@@ -138,7 +138,7 @@ class RootObjectiveStore:
                        prior["profile_sha256"] for step in steps):
                 continue
             status = self.status(approval_id=path.name)
-            if status["state"] in ("verified_complete", "verified_not_started"):
+            if status["state"] in ("verified_complete", "verified_not_started", "verified_rolled_back"):
                 continue
             # A retained claim without independent completion is never
             # made obsolete merely by expiry or replacement of an offer.
@@ -329,7 +329,7 @@ class RootObjectiveStore:
             enrollment = self._enrollment(path)
             steps = enrollment["material"]["requests"]
             need(type(step_index) is int and 0 <= step_index < len(steps), "STEP_INDEX")
-            need(not any(path.glob("not-started-*.json")), "NATIVE_PLAN_TERMINAL_NO_EFFECT")
+            need(not any(path.glob("not-started-*.json")) and not any(path.glob("rolled-back-*.json")), "NATIVE_PLAN_TERMINAL_NO_EFFECT")
             # No claim or verified-decision record is written if native gates fail.
             need(callable(native_preflight) and native_preflight(enrollment, steps[step_index]) is True,
                  "NATIVE_PREFLIGHT")
@@ -399,9 +399,12 @@ class RootObjectiveStore:
             need(machine in allowed_machine_identities, "HISTORICAL_GATEWAY_NOT_REGISTERED")
             target = path / ("outcome-" + str(step_index) + ".json")
             no_effect = path / ("not-started-" + str(step_index) + ".json")
-            need(not (os.path.lexists(target) and os.path.lexists(no_effect)),
+            rolled_back = path / ("rolled-back-" + str(step_index) + ".json")
+            need(sum(os.path.lexists(p) for p in (target,no_effect,rolled_back)) <= 1,
                  "NATIVE_CONFLICTING_TERMINAL_RECEIPTS")
-            if os.path.lexists(no_effect):
+            if os.path.lexists(rolled_back):
+                outcome = self._validate_rolled_back(claim,self._read(rolled_back),decision)
+            elif os.path.lexists(no_effect):
                 outcome = self._validate_not_started(claim, self._read(no_effect),
                     self._enrollment(path))
             else:
@@ -419,6 +422,48 @@ class RootObjectiveStore:
         need(outcome == expected and timestamp(outcome["verified_at"]) >= timestamp(scope["expires_at"]),
              "NATIVE_NO_EFFECT_RECEIPT")
         return outcome
+
+    @staticmethod
+    def _validate_rolled_back(claim, outcome, decision):
+        args = claim["step_material"]["arguments"]
+        expected = dict(status="verified_rolled_back",
+            **{k: claim[k] for k in ("approval_id","plan_fingerprint","step_index","claim_id")},
+            **{k: args[k] for k in ("candidate_sha","scope_sha256","manifest_sha256")},
+            native_result_sha256=outcome.get("native_result_sha256"),
+            verified_at=outcome.get("verified_at"))
+        need(outcome == expected and isinstance(expected["native_result_sha256"],str)
+             and re.fullmatch(r"[0-9a-f]{64}",expected["native_result_sha256"])
+             and timestamp(outcome["verified_at"]) >= timestamp(decision["verified_at"]),
+             "NATIVE_ROLLBACK_RECEIPT")
+        return outcome
+
+    def complete_verified_rollback(self, *, approval_id, step_index, at, native_proof):
+        """Retain exact independently verified rollback, not a successful action.
+
+        Only the installed typed consumer calls this after authenticating the
+        historical signed claim and restoring its complete before-image.
+        """
+        path = self._plan(approval_id)
+        with self._locked(path):
+            claim = self._read(path / ("claim-" + str(step_index) + ".json"))
+            need(claim["approval_id"] == approval_id and claim["step_index"] == step_index,
+                 "NATIVE_ROLLBACK_CLAIM")
+            target = path / ("rolled-back-" + str(step_index) + ".json")
+            need(not any(os.path.lexists(path / (prefix+str(step_index)+".json"))
+                         for prefix in ("outcome-","not-started-")),
+                 "NATIVE_CONFLICTING_TERMINAL_RECEIPTS")
+            decision = self._read(path/"verified-decision.json")
+            if os.path.lexists(target):
+                return self._validate_rolled_back(claim,self._read(target),decision)
+            digest = native_proof(claim)
+            args = claim["step_material"]["arguments"]
+            record = dict(status="verified_rolled_back",
+                **{k:claim[k] for k in ("approval_id","plan_fingerprint","step_index","claim_id")},
+                **{k:args[k] for k in ("candidate_sha","scope_sha256","manifest_sha256")},
+                native_result_sha256=digest,verified_at=at.isoformat())
+            self._validate_rolled_back(claim,record,decision)
+            _atomic_json(target,record)
+            return record
 
     def complete_expired_unattempted(self, *, approval_id, step_index, at, native_proof):
         """Close an expired claim as NOT EXECUTED, never as success.
@@ -438,6 +483,8 @@ class RootObjectiveStore:
                  "NATIVE_NO_EFFECT_CLAIM")
             target = path / ("not-started-" + str(step_index) + ".json")
             success = path / ("outcome-" + str(step_index) + ".json")
+            need(not os.path.lexists(path / ("rolled-back-"+str(step_index)+".json")),
+                 "NATIVE_CONFLICTING_TERMINAL_RECEIPTS")
             if os.path.lexists(success):
                 need(not os.path.lexists(target), "NATIVE_CONFLICTING_TERMINAL_RECEIPTS")
                 return None
@@ -463,7 +510,8 @@ class RootObjectiveStore:
         path = self._plan(approval_id)
         with self._locked(path):
             claim = self._read(path / ("claim-" + str(step_index) + ".json"))
-            need(not os.path.lexists(path / ("not-started-" + str(step_index) + ".json")),
+            need(not any(os.path.lexists(path / (prefix+str(step_index)+".json"))
+                         for prefix in ("not-started-","rolled-back-")),
                  "NATIVE_PLAN_TERMINAL_NO_EFFECT")
             outcome = dict(native_readback(claim))
             need(claim["approval_id"] == approval_id and claim["step_index"] == step_index,
@@ -492,6 +540,12 @@ class RootObjectiveStore:
             count = len(enrollment["material"]["requests"])
             no_effect = path / ("not-started-" + str(completed) + ".json")
             terminal_no_effect = os.path.lexists(no_effect)
+            rollback=path / ("rolled-back-"+str(completed)+".json")
+            terminal_rollback=os.path.lexists(rollback)
+            need(not (terminal_no_effect and terminal_rollback),"NATIVE_CONFLICTING_TERMINAL_RECEIPTS")
+            if terminal_rollback:
+                self._validate_rolled_back(self._read(path / ("claim-"+str(completed)+".json")),
+                    self._read(rollback),self._read(path/"verified-decision.json"))
             if terminal_no_effect:
                 self._validate_not_started(self._read(path / ("claim-" + str(completed) + ".json")),
                     self._read(no_effect), enrollment)
@@ -501,6 +555,7 @@ class RootObjectiveStore:
                 state=("revoked" if (path / "revoked.json").exists() else
                        "verified_complete" if completed == count else
                        "verified_not_started" if terminal_no_effect else
+                       "verified_rolled_back" if terminal_rollback else
                        "indeterminate" if indeterminate else "awaiting_step"))
 
     def revoke_from_root(self, *, approval_id: str, verified_revocation_sha256: str) -> None:

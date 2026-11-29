@@ -826,3 +826,144 @@ def test_refresh_readback_loss_reconciles_original_decision_after_expiry(signed_
     assert receipt["claim_id"]==claim["claim_id"]
     assert decision.store.status(approval_id=decision.approval_id)["state"]=="verified_complete"
     assert decision.complete(plan,native_readback=lambda _:pytest.fail("repeat effect"))==receipt
+
+
+def enrollment_fixture():
+    args=refresh_fixture()
+    args["evidence"]["native"]["peers"]={"jason-runtime":{"id":"a"*64,"image":"sha256:"+"b"*64}}
+    refresh=p.build_refresh_plan(**args)
+    prior=p.build_successor_plan(**successor_fixture())
+    unit=next(f.after for f in prior.files if f.path==p.EXECUTOR_UNIT)
+    policy=next(f.after for f in prior.files if f.path==p.APPROVAL_POLICY)
+    repo=Path(__file__).resolve().parents[2]
+    anchor={name:(repo/name).read_bytes() for name in p.ANCHOR_FILES}
+    for name in set(anchor)&set(p.TRUSTED_FILES):
+        anchor[name]=next(f.after for f in refresh.files if f.path==p.TRUSTED/name)
+    release=dict(release_id="release-"+"d"*16,candidate_sha="d"*40,rollback_sha="c"*40,
+        scope_sha256="e"*64,manifest_sha256="f"*64,candidate_image="sha256:"+"c"*64,
+        original_image="sha256:"+"b"*64,original_container_id="a"*64,review_source_sha="e"*40)
+    return dict(refresh=refresh,anchor_source=anchor,unit_before=unit,policy_before=policy,runtime_release=release)
+
+
+def test_enrollment_is_exact_two_phases_and_does_not_authorize_release():
+    args=enrollment_fixture()
+    plan=p.build_enrollment_plan(**args)
+    after={f.path:f.after for f in plan.files}
+    cfg=json.loads(after[p.CONFIG])
+    assert cfg["operations"]==list(p.SUCCESSOR_OPERATIONS)
+    assert p.APPROVAL_POLICY not in after
+    assert plan.files[-1].path==p.REGISTRATION
+    assert p.ANCHOR_CONFIG in after
+    assert json.loads(after[p.ANCHOR_CONFIG])["files_sha256"]=={
+        n:p.hash_bytes(args["anchor_source"][n]) for n in p.ANCHOR_FILES}
+    unit=after[p.EXECUTOR_UNIT]
+    assert unit.count(b"ExecStart=")==1 and str(p.ANCHOR/p.ANCHOR_ENTRY).encode() in unit
+    assert b"ProtectSystem=strict" in unit and b"NoNewPrivileges=yes" in unit
+    assert b"Restart=on-failure" in unit and str(p.TRUSTED).encode() in unit
+    assert {f.path for f in plan.activation_files}=={p.CONFIG,p.REGISTRATION,p.APPROVAL_POLICY}
+    active={f.path:f.after for f in plan.activation_files}
+    assert json.loads(active[p.CONFIG])["operations"]==list(p.MAINTENANCE_OPERATIONS)
+    assert json.loads(active[p.REGISTRATION])["contracts"]==p.registration_for(json.loads(active[p.CONFIG]))["contracts"]
+    assert len(plan.new_grants)==2 and all(g["capability"]=="release.approval.maintenance.refresh" for g in plan.new_grants)
+    assert all(g["approval_required"]==(g["subject_id"]==p.SERVICE) for g in plan.new_grants)
+    assert plan.scope()["production_container_replacement_allowed"] is False
+    assert plan.scope()["subsequent_human_decisions"]=="signed-teams-only"
+    before=json.loads(args["policy_before"]);updated=json.loads(active[p.APPROVAL_POLICY])
+    updated["policy_version"]=before["policy_version"]
+    updated["organizations"]["aot"]["routes"][-1]["registry_metadata"]["operation"].remove("refresh")
+    assert updated==before
+
+
+@pytest.mark.parametrize("fault",["foreign_anchor","wrong_image","wrong_id","changed_policy","split_source","bad_unit"])
+def test_enrollment_rejects_changed_exact_scope(fault):
+    args=enrollment_fixture()
+    if fault=="foreign_anchor":args["anchor_source"]["tools/shell.py"]=b"foreign"
+    elif fault=="wrong_image":args["runtime_release"]["original_image"]="sha256:"+"0"*64
+    elif fault=="wrong_id":args["runtime_release"]["original_container_id"]="0"*64
+    elif fault=="changed_policy":args["policy_before"]+=b" "
+    elif fault=="split_source":args["anchor_source"]["tools/owner_objective_root_worker.py"]=b"foreign"
+    else:args["unit_before"]+=b"Restart=always\n"
+    with pytest.raises(PermissionError):
+        p.build_enrollment_plan(**args)
+
+
+class EnrollmentPort(Host):
+    def __init__(self,plan,fault=None):
+        super().__init__(plan,fault)
+        self.markers={}
+    def record_enrollment_intent(self,plan,actor):
+        self.record_intent(plan,actor)
+    def pause_refresh(self):
+        self.listeners=False;self.event("pause")
+    def resume_refresh(self):
+        assert self.markers["phase1-ready"]=="maintenance_anchor_ready_verified"
+        self.event("resume");self.listeners=True
+    def apply_file(self,file):
+        assert not self.listeners and self.files.get(file.path)==file.before
+        self.files[file.path]=file.after;self.event("file")
+    def verify_enrollment_phase1(self,plan):
+        assert self.files=={f.path:f.after for f in plan.files}
+        assert not self.listeners and not self.grants
+        self.event("verify")
+    def enrollment_marker(self,plan,name,status):
+        return self.markers.get(name)==status
+    def record_enrollment_marker(self,plan,name,status):
+        self.event(name);self.markers[name]=status
+    def rollback_enrollment_phase1(self,plan):
+        assert "phase1-ready" not in self.markers
+        self.files=deepcopy(self.before);self.dirs.clear();self.listeners=True
+        self.log.append("rollback")
+
+
+def test_enrollment_phase1_faults_preserve_verified_ready_and_exact_rollback():
+    plan=p.build_enrollment_plan(**enrollment_fixture())
+    good=EnrollmentPort(plan)
+    p.transact_enrollment_phase1(plan,p.OWNER_OID,host=good)
+    assert good.listeners and good.markers["phase1-result"]=="maintenance_anchor_installed_waiting_for_teams_runtime"
+    for n in range(1,good.effects+1):
+        host=EnrollmentPort(plan,n)
+        with pytest.raises(RuntimeError,match="fault:"):
+            p.transact_enrollment_phase1(plan,p.OWNER_OID,host=host)
+        if "phase1-ready" in host.markers:
+            assert host.outcome is None and host.files=={f.path:f.after for f in plan.files}
+        else:
+            assert host.outcome=="maintenance_enrollment_rollback_verified"
+            assert host.files==host.before and host.listeners and not host.dirs
+    host=EnrollmentPort(plan)
+    with pytest.raises(PermissionError,match="ENROLLMENT_OWNER"):
+        p.transact_enrollment_phase1(plan,"foreign",host=host)
+    assert not host.intent
+
+
+def test_enrollment_phase2_rejects_unverified_runtime_before_any_effect(monkeypatch):
+    from tools import owner_objective_current_install as install
+    plan=p.build_enrollment_plan(**enrollment_fixture())
+    host=install.EnrollmentHost(p,plan.source_sha,plan.reviewed_sha)
+    monkeypatch.setattr(host,"enrollment_marker",lambda *a:True)
+    files={f.path:f.after for f in plan.files}
+    monkeypatch.setattr(install,"read",lambda path,*a,**k:files[path])
+    monkeypatch.setattr(install.os.path,"lexists",lambda path:False)
+    monkeypatch.setattr(host,"phase2_gate",lambda *_:(_ for _ in ()).throw(PermissionError("NOT_VERIFIED")))
+    monkeypatch.setattr(host,"pause_refresh",lambda:pytest.fail("paused before Teams readback"))
+    monkeypatch.setattr(install,"grant_operation",lambda *a:pytest.fail("grant before Teams readback"))
+    monkeypatch.setattr(install,"write_root",lambda *a:pytest.fail("wrote before Teams readback"))
+    with pytest.raises(PermissionError,match="NOT_VERIFIED"):host.activate(plan)
+
+
+def test_enrollment_phase2_gate_rejects_unresolved_or_changed_peers(monkeypatch):
+    from tools import owner_objective_current_install as install
+    plan=p.build_enrollment_plan(**enrollment_fixture())
+    host=install.EnrollmentHost(p,plan.source_sha,plan.reviewed_sha)
+    proof={"approval_id":"exact-teams","container_id":"b"*64}
+    plan.refresh.evidence["native"]["peers"]["jason-mcp"]={"id":"c"*64}
+    observed={"peers":{"jason-runtime":{"id":"b"*64},"jason-mcp":{"id":"c"*64}},
+              "retained_plans":{"exact-teams":{"status":"verified_complete"}}}
+    monkeypatch.setattr(install,"run",lambda *a,**k:p.canonical(proof))
+    monkeypatch.setattr(host,"native_observation",lambda:observed)
+    monkeypatch.setattr(host,"gates",lambda:True)
+    calls=[]
+    monkeypatch.setattr(host,"canonical_terminal",lambda approval_id,records:calls.append((approval_id,records)))
+    assert host.phase2_gate(plan)==proof
+    assert calls==[("exact-teams",observed["retained_plans"])]
+    observed["peers"]["jason-mcp"]["id"]="d"*64
+    with pytest.raises(PermissionError,match="PROTECTED_PEER_CHANGED"):host.phase2_gate(plan)

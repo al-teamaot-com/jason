@@ -227,7 +227,7 @@ class PlanRequestRepository:
                 continue
             progress_doc = json.loads(progress) if progress else {}
             reason = progress_doc.get("reason_code","")
-            if state=="blocked" and reason=="native_expired_verified_not_started":
+            if state=="blocked" and reason in ("native_expired_verified_not_started","native_verified_rolled_back"):
                 # Only a retained exact terminal step result can release a
                 # scheduling slot. This changes no execution authority.
                 row=db.execute("SELECT result_json FROM universal_plan_step_results "

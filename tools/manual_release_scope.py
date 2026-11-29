@@ -87,7 +87,7 @@ def verify_pinned_candidate_against_main(repo, baseline, candidate, current_main
         return
     # Read policy from the exact immutable revision, not a developer checkout.
     try:
-        policy = json.loads(command(
+        policy = json.loads(read(
             ["git", "show", candidate + ":config/release-manager-policy.json"], repo))
         patterns = policy["protected_core_globs"]
         if not isinstance(patterns, list) or not patterns or not all(
