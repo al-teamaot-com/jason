@@ -71,17 +71,30 @@ class UniversalPlanIssuer:
     def submit_plan(self, *, requests: tuple[OrchestrationRequest,...], identity,
                     title: str, summary: str, production: bool,
                     ttl_seconds: int = 1800) -> dict:
-        """Issue a plan for the independently authenticated Teams requester."""
+        """Issue a Teams approval for a request from a trusted human ingress.
+
+        Request authentication is distinct from decision authentication. The
+        Teams gateway and the MCP Entra verifier may supply requester evidence
+        in-process. Neither this method nor a bearer-authenticated request can
+        accept a decision, create a grant or resume execution. The original
+        signed Teams card response remains mandatory in the callback handler.
+        """
         if not 1 <= len(requests) <= 32:
             raise ValueError('approval plan requires one to 32 explicit steps')
         first = requests[0]
-        if identity.authentication_assurance!='botframework-authenticated':
-            raise PermissionError('authenticated Teams requester required')
-        binding=self.bindings.find(microsoft_tenant_id=identity.microsoft_tenant_id,
-                                   microsoft_object_id=identity.microsoft_object_id)
+        assurance = getattr(identity, 'authentication_assurance', None)
+        if assurance not in {'botframework-authenticated', 'entra-oauth-bearer'}:
+            raise PermissionError('authenticated Microsoft requester required')
+        tenant_id = getattr(identity, 'microsoft_tenant_id', None)
+        object_id = getattr(identity, 'microsoft_object_id', None)
+        if (type(tenant_id) is not str or not tenant_id.strip()
+                or type(object_id) is not str or not object_id.strip()):
+            raise PermissionError('authenticated Microsoft requester binding required')
+        binding=self.bindings.find(microsoft_tenant_id=tenant_id,
+                                   microsoft_object_id=object_id)
         if binding is None or binding.status!='active' or binding.jason_identity_id!=first.principal_id:
-            raise PermissionError('requester does not match active Teams identity binding')
-        if self.policy.is_registry_policy():
+            raise PermissionError('requester does not match active Microsoft identity binding')
+        if self.policy.is_registry_policy() or assurance == 'entra-oauth-bearer':
             record = self.authority.identities.get(first.principal_id)
             if (record is None or record.status != 'active' or record.identity_type != 'human'
                     or record.organization_id != first.organization_id
@@ -89,8 +102,8 @@ class UniversalPlanIssuer:
                 raise PermissionError('requester identity or client binding does not cover the reviewed plan')
         return self._submit_plan(
             requests=requests, title=title, summary=summary, production=production,
-            ttl_seconds=ttl_seconds, tenant_id=identity.microsoft_tenant_id,
-            authentication_assurance=identity.authentication_assurance)
+            ttl_seconds=ttl_seconds, tenant_id=tenant_id,
+            authentication_assurance=assurance)
 
     def submit_service_plan(self, *, requests: tuple[OrchestrationRequest,...],
                             principal, title: str, summary: str, production: bool,

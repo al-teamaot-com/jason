@@ -325,3 +325,77 @@ def test_source_seed_does_not_create_a_new_database_or_activate_without_existing
     assert initialize_registry_policy(env,tmp_path,persistent_policy=policy,database_path=db)=='existing_database_unavailable'
     assert not db.exists() and not policy.exists()
     assert settings_defaults(env,tmp_path,persistent_policy=policy)==('off',str(policy))
+
+
+def entra_origin():
+    from types import SimpleNamespace
+    return SimpleNamespace(authentication_assurance='entra-oauth-bearer',
+                           microsoft_tenant_id='tenant', microsoft_object_id='object-requester-a')
+
+
+def issue_from_origin(issuer, request, origin):
+    return issuer.submit_plan(
+        requests=(request,), identity=origin,
+        title='Review registered action', summary='Exact requested operation',
+        production=True, ttl_seconds=1800)
+
+
+def test_entra_origin_requests_teams_decision_and_continues_exact_action_once(tmp_path):
+    env, delivery, issuer, request, _ = setup_registry(tmp_path)
+    request = replace(request, principal_id='requester-a', requester_kind='human')
+    result = issue_from_origin(issuer, request, entra_origin())
+    assert result['status'] == 'awaiting_approval' and result['delivered']
+    pending = delivery.requests[0]
+    assert pending.requested_by == 'requester-a'
+    assert pending.metadata['requester_authentication_assurance'] == 'entra-oauth-bearer'
+    assert pending.authorized_approver_ids == ('approver-a', 'approver-b')
+    assert not env.provider.calls
+    assert env.approvals.get(pending.approval_id) is None
+    assert env.handler.requests.progress(pending.approval_id)['state'] == 'awaiting_approval'
+    plan = env.handler.proposals.require(pending.approval_id)
+    with pytest.raises(PermissionError):
+        click(env, signed(env, plan), signed_envelope=None)
+    assert not env.provider.calls
+    assert click(env, signed(env, plan))['plan_status'] == 'queued'
+    assert env.handler.plan_runner.tick()
+    assert env.handler.requests.progress(plan.approval_id)['state'] == 'completed'
+    assert len(env.provider.calls) == 1
+    assert env.provider.calls[0].arguments == request.arguments
+    assert env.provider.calls[0].principal_id == request.principal_id
+    assert not env.handler.plan_runner.tick()
+    assert len(env.provider.calls) == 1
+
+
+@pytest.mark.parametrize('fault', ['unknown_assurance', 'wrong_tenant', 'wrong_subject',
+    'inactive_subject', 'foreign_client', 'foreign_org', 'service_requester'])
+def test_untrusted_or_mismatched_origin_cannot_issue_approval(tmp_path, fault):
+    env, delivery, issuer, request, _ = setup_registry(tmp_path)
+    request = replace(request, principal_id='requester-a', requester_kind='human')
+    origin = entra_origin()
+    if fault == 'unknown_assurance':
+        origin.authentication_assurance = 'caller-asserted'
+    elif fault == 'wrong_tenant':
+        origin.microsoft_tenant_id = 'foreign'
+    elif fault == 'wrong_subject':
+        origin.microsoft_object_id = 'object-approver-a'
+    elif fault == 'inactive_subject':
+        env.identities.put(IdentityRecord('requester-a', 'human', 'org', status='disabled'))
+    elif fault == 'foreign_client':
+        request = replace(request, client_id='foreign')
+    elif fault == 'foreign_org':
+        request = replace(request, organization_id='foreign')
+    elif fault == 'service_requester':
+        request = replace(request, requester_kind='service')
+    with pytest.raises(PermissionError):
+        issue_from_origin(issuer, request, origin)
+    assert not delivery.requests and not env.provider.calls
+
+
+def test_entra_origin_signed_teams_denial_never_executes(tmp_path):
+    env, delivery, issuer, request, _ = setup_registry(tmp_path)
+    request = replace(request, principal_id='requester-a', requester_kind='human')
+    result = issue_from_origin(issuer, request, entra_origin())
+    plan = env.handler.proposals.require(result['approval_id'])
+    assert click(env, signed(env, plan, decision='deny'))['approval_status'] == 'denied'
+    env.handler.plan_runner.tick()
+    assert not env.provider.calls
