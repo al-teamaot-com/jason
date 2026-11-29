@@ -341,3 +341,17 @@ This is synthetic source acceptance only: no live note write, new
 promotion, production dispatcher connection, multi-note rollover
 execution, active JSON version, or legacy retirement. Full behavior
 parity and isolated service-identity provider acceptance remain 0/19.
+
+## Declared verifier and terminal checkpoint binding (2026-11-29)
+
+Three existing modifying compositions now persist the exact JSON
+verification/terminal transition after authoritative readback: unsupported
+Human Review handoff, GPT Insights single internal note and Jason Activity
+single internal note. Handoff readback reuses the declared exact ticket
+search (already present in the existing autonomous service's Observe
+authority) rather than requesting a different capability. No new provider
+account, privilege, secret or approval mechanism. The current real Autotask
+requester read of controlled closed ticket 8870 verified the search response
+shape: one record, requested maximum two, complete page, exact company 1158.
+This does not constitute a live action or service-principal acceptance.
+90 focused projection, checkpoint, source-graph and recovery tests pass.
