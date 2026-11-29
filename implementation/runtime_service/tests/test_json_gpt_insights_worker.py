@@ -646,3 +646,34 @@ def test_actual_composition_installs_gpt_binding_using_existing_governed_factory
         worker.ticket_splitter.store.close()
         worker.store.close()
         worker.promotion_store.close()
+
+
+def test_zero_action_budget_does_not_claim_gpt_intent_or_poison_later_tick(gpt_case):
+    c = gpt_case()
+    item = replace(candidate(), resource_id="321", source_queue="Help Desk I",
+        context={**deepcopy(c.ticket), "_jason_source_status_label":"New",
+                 "_jason_source_label":"Phone"})
+    outcome = c.dispatcher.sync(work_store=c.work_store, ticket_id=321,
+                                candidate=item, max_actions=0)
+    assert outcome["status"] == "waiting_action_budget"
+    assert outcome["action_attempts"] == 0
+    assert checkpoint_rows(c) == [] and c.writes == [] and c.notes == []
+    assert c.work_store.augmentation_state(321, AUGMENTATION_ID) is None
+    c.tick()
+    assert result(c)["status"] == "verified" and len(c.writes) == 1
+    assert_no_legacy(c)
+
+
+def test_zero_action_budget_still_recovers_committed_gpt_receipt_without_replay(gpt_case):
+    c = gpt_case()
+    c.lose_response = True
+    c.tick()
+    assert result(c)["status"] == "indeterminate" and len(c.writes) == 1
+    c.restart()
+    outcome = c.dispatcher.sync(work_store=c.work_store, ticket_id=321,
+                                candidate=None, max_actions=0)
+    assert outcome["status"] == "not_in_current_queue"
+    assert outcome["bindings"][0]["recovered_writes"] == 1
+    assert outcome["action_attempts"] == 0 and len(c.writes) == 1
+    assert checkpoint_rows(c)[0]["state"] == "verified"
+    assert_no_legacy(c)
