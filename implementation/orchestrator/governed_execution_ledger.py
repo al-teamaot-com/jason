@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
+import re
 from pathlib import Path
 import sqlite3
 from typing import Any, Mapping, Callable
@@ -328,7 +329,7 @@ class SQLiteGovernedExecutionLedger:
             c.commit()
 
     def reconcile_consumed_no_effect(self, request, *, output, parent_approval_id, plan_fingerprint):
-        """Retain an independently verified expired native no-effect result.
+        """Retain an independently verified expired no-effect or rollback result.
 
         The typed native receipt reader has already checked the original
         signed claim, exact reviewed plan and absence of the native intent.
@@ -336,7 +337,8 @@ class SQLiteGovernedExecutionLedger:
         execution. Reconciliation remains idempotent across process loss.
         """
         args = request.arguments
-        if (not request.approval_id or output.get("status") != "verified_not_started"
+        rollback=output.get("status")=="verified_rolled_back"
+        if (not request.approval_id or output.get("status") not in ("verified_not_started","verified_rolled_back")
                 or output.get("approval_id") != parent_approval_id
                 or output.get("plan_fingerprint") != plan_fingerprint
                 or any(output.get(k) != args.get(k) or not args.get(k)
@@ -345,7 +347,7 @@ class SQLiteGovernedExecutionLedger:
         fp = intent_fingerprint(principal_id=request.principal_id,
             organization_id=request.organization_id,client_id=request.client_id,
             capability_name=request.capability_name,arguments=args)
-        reason = "native_expired_verified_not_started"
+        reason = "native_verified_rolled_back" if rollback else "native_expired_verified_not_started"
         with self._connect() as c:
             c.execute("BEGIN IMMEDIATE")
             row = c.execute("SELECT * FROM governed_action_approvals WHERE approval_id=?",
@@ -358,17 +360,22 @@ class SQLiteGovernedExecutionLedger:
                     or not row["execution_plan_fingerprint"] or not row["execution_plan_json"]):
                 raise PermissionError("native no-effect execution binding changed")
             try:
-                expiry=datetime.fromisoformat(output["scope_expires_at"])
                 verified=datetime.fromisoformat(output["verified_at"])
-                if not (verified >= expiry >= datetime.fromisoformat(row["expires_at"])):
-                    raise ValueError("unexpired")
+                if rollback:
+                    if (not re.fullmatch(r"[0-9a-f]{64}",output["native_result_sha256"])
+                            or verified < datetime.fromisoformat(row["consumed_at"])):
+                        raise ValueError("rollback evidence")
+                else:
+                    expiry=datetime.fromisoformat(output["scope_expires_at"])
+                    if not (verified >= expiry >= datetime.fromisoformat(row["expires_at"])):
+                        raise ValueError("unexpired")
             except (ValueError,TypeError,KeyError) as exc:
                 raise PermissionError("native no-effect receipt expiry is not verified") from exc
             plan=json.loads(row["execution_plan_json"])
             result=OrchestrationResult(execution_id=request.execution_id,
                 correlation_id=str(row["correlation_id"]),capability_name=request.capability_name,
                 status=OrchestrationStatus.FAILED,stage=ExecutionStage.FAILED,
-                reason_codes=(reason,),resolution=None,output=dict(output),attempts=0,
+                reason_codes=(reason,),resolution=None,output=dict(output),attempts=1 if rollback else 0,
                 provider_id=plan.get("selected_provider_id"),error_code=reason)
             payload=self._result_to_json(result)
             if row["state"]=="failed":
