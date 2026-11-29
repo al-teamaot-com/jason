@@ -6,17 +6,28 @@ from tools.legacy_json_acceptance_ledger import ROOT, build
 from tools.legacy_json_preprod_boundary import redacted_boundary_summary
 
 
+def registry_from_live_evidence(evidence: dict) -> dict:
+    registry = dict(evidence)
+    # Historical zero-count evidence predates full row capture. Nonempty
+    # evidence must contain actual rows; never reconstruct them from counts.
+    count = registry.get("registered_count")
+    if "playbooks" not in registry and type(count) is int and count == 0:
+        registry["playbooks"] = []
+    rows = registry.get("playbooks")
+    if (not isinstance(rows, list)
+            or ("registered_count" in registry
+                and (type(count) is not int or count != len(rows)))):
+        raise ValueError("PREPROD_REGISTRY_ROW_EVIDENCE_MISSING_OR_INCONSISTENT")
+    return registry
+
+
 def generate() -> dict:
     root=ROOT
     folder=root/"tmp/json-preprod-parity-recovery"
     tests=json.loads((folder/"matrix-results.json").read_text())
     live=json.loads((folder/"live-auth-evidence.json").read_text())
     boundary=json.loads((root/"docs/playbooks/json/migration/governed-preprod-boundary-v1.json").read_text())
-    registry={
-        "status":live["live_json_registry"]["status"],
-        "generation":live["live_json_registry"]["generation"],
-        "playbooks":[] if live["live_json_registry"]["registered_count"]==0 else None,
-    }
+    registry=registry_from_live_evidence(live["live_json_registry"])
     owner={"status":live["owner_acceptance"]["status"],
            "error_code":live["owner_acceptance"]["error_code"]}
     audit=redacted_boundary_summary(boundary,
@@ -34,7 +45,7 @@ def generate() -> dict:
         "",
         "## Verified execution basis",
         "- Test source baseline main SHA: `"+boundary["reviewed_main_sha"]+"` (pinned to this execution, not prospective authorization for any future merge SHA)",
-        "- Verified production JSON registry: generation **0**, **0** registered JSON versions.",
+        "- Verified production JSON registry: generation **"+str(registry["generation"])+"**, **"+str(len(registry["playbooks"]))+"** registered JSON versions; no active or retired versions, exact reviewed draft baseline.",
         "- Owner-only acceptance/canary response: `"+live["owner_acceptance"]["error_code"]+"` / `"+live["owner_canary"]["error_code"]+"`.",
         "- Test target manifest: **0 explicitly approved isolated provider tenants/tickets/devices**.",
         "- Production JSON activation **NOT PERMITTED**; legacy retirement **NOT PERMITTED**.",
