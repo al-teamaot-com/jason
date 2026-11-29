@@ -96,14 +96,29 @@ class ReviewedShadowPolicyFile:
                         or before.st_mtime_ns != after.st_mtime_ns
                         or before.st_ctime_ns != after.st_ctime_ns):
                     raise JsonShadowBoundaryError("REGISTERED_SHADOW_POLICY_CHANGED")
-            data = json.loads(raw, object_pairs_hook=self._strict_object)
         except (OSError, ValueError, UnicodeError) as exc:
+            raise JsonShadowBoundaryError("REGISTERED_SHADOW_POLICY_UNAVAILABLE") from exc
+        return self.parse_bytes(raw)
+
+    @classmethod
+    def parse_bytes(cls, raw: bytes) -> tuple[ReviewedShadowEntry, ...]:
+        """Validate proposed bytes without publishing a file or creating authority.
+
+        File consumers still enter through entries(), retaining every existing
+        Root-custody check. The separately governed fixed publisher can reuse
+        these exact semantics for an immutable candidate before publication.
+        """
+        if not isinstance(raw, bytes) or not 0 < len(raw) <= cls.MAX_BYTES:
+            raise JsonShadowBoundaryError("REGISTERED_SHADOW_POLICY_UNAVAILABLE")
+        try:
+            data = json.loads(raw, object_pairs_hook=cls._strict_object)
+        except (ValueError, UnicodeError) as exc:
             raise JsonShadowBoundaryError("REGISTERED_SHADOW_POLICY_UNAVAILABLE") from exc
         if (not isinstance(data, dict)
                 or set(data) != {"schema_version", "organization_id", "entries"}
                 or data["schema_version"] != "1.0" or data["organization_id"] != "aot"
                 or not isinstance(data["entries"], list)
-                or len(data["entries"]) > self.MAX_ENTRIES):
+                or len(data["entries"]) > cls.MAX_ENTRIES):
             raise JsonShadowBoundaryError("REGISTERED_SHADOW_POLICY_SCHEMA_INVALID")
         entries = []
         seen = set()
@@ -143,8 +158,13 @@ class ReviewedShadowPolicyFile:
         policy publication. Autotask ticket IDs are globally unique; a changed
         company is a conflict, not permission to resume processing.
         """
+        return self.ticket_holds(self.entries())
+
+    @staticmethod
+    def ticket_holds(entries: tuple[ReviewedShadowEntry, ...]) -> dict[int, int]:
+        """Validate exact held ticket/company pairs from already parsed entries."""
         holds: dict[int, int] = {}
-        for row in self.entries():
+        for row in entries:
             context = dict(row.selector_context)
             if "legacy_ticket_hold" not in context:
                 continue

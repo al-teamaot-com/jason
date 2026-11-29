@@ -46,6 +46,8 @@ class RuntimeHttpApplication:
     # Not exposed as an unauthenticated HTTP route; inactive by default.
     authority_grant_workflow: Any | None = None
     authority_grant_enrollment_readback: Any | None = None
+    json_playbook_admin_workflow: Any | None = None
+    json_playbook_admin_enrollment_readback: Any | None = None
     constant_contact_import_workflow: Any | None = None
     # Separate bounded GET-only reconciler. Never invoked by HTTP or the
     # production ticket worker; a governed standalone supervisor owns cadence.
@@ -85,6 +87,8 @@ class RuntimeHttpApplication:
                 result["ticket_worker"] = dict(worker)
             if self.authority_grant_enrollment_readback is not None:
                 result["authority_grant_enrollment"] = dict(self.authority_grant_enrollment_readback())
+            if self.json_playbook_admin_enrollment_readback is not None:
+                result["json_playbook_admin_enrollment"] = dict(self.json_playbook_admin_enrollment_readback())
             return HttpResponse(200 if status == "ok" else 503, result)
 
         if request_path != self.conversation_path:

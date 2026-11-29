@@ -12,7 +12,7 @@ from .registry_approval_policy import contract_token, resolve_route
 
 
 def build_enrollment_readback(*, policy, workflow, capabilities, handler,
-                              policy_loader=load_installed_policy):
+                              policy_loader=load_installed_policy, actions=ACTIONS):
     loaded_policy = policy.digest if policy is not None else None
     enabled = policy is not None and policy.enabled
     issuer = handler.issuer if handler is not None else None
@@ -22,7 +22,7 @@ def build_enrollment_readback(*, policy, workflow, capabilities, handler,
 
     def contracts():
         result = []
-        for name in ACTIONS:
+        for name in actions:
             cap = capabilities.get_current(capability_name=name, allow_pilot=False)
             result.append({"name": name, "version": cap.version,
                            "contract_token": contract_token(cap)})
@@ -60,7 +60,7 @@ def build_enrollment_readback(*, policy, workflow, capabilities, handler,
             requester = organization.get("service_requesters", {}).get(workflow.principal.principal_id)
             if not isinstance(requester, dict) or None not in requester.get("client_ids", []):
                 return result
-            for name in ACTIONS:
+            for name in actions:
                 _, route = resolve_route(organization, capabilities, name, "execute")
                 if route["id"] not in requester.get("route_ids", []):
                     return result

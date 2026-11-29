@@ -449,6 +449,88 @@ from .quickbooks_reads import (
 )
 
 
+def _effective_registered_json_shadow_policy() -> Path | None:
+    """Preserve explicit configuration, otherwise select the existing fixed Root file."""
+    from .json_playbook_admin import SELECTION_POLICY_PATH
+    key = "JASON_REGISTERED_JSON_SHADOW_POLICY"
+    if key in os.environ:
+        return Path(os.environ[key]) if os.environ[key] else None
+    return SELECTION_POLICY_PATH if os.path.lexists(SELECTION_POLICY_PATH) else None
+
+
+def _bind_local_action_recovery(runner, action_invokers):
+    """One read-only recovery map admits mixed local plans without replacing other ports."""
+    if not action_invokers:
+        return
+    bound = dict(action_invokers)
+    previous_selector = runner.readonly_recovery_selector
+    previous_receipt = runner.historical_readonly_receipt
+    previous_readback = runner.indeterminate_readback
+
+    def selected(steps):
+        if steps and all(step.capability_name in bound for step in steps):
+            return True
+        return bool(previous_selector is not None and previous_selector(steps))
+
+    def historical(request):
+        invoker = bound.get(request.capability_name)
+        if invoker is not None:
+            return invoker.historical_receipt(request)
+        return previous_receipt(request) if previous_receipt is not None else None
+
+    def readback(request):
+        invoker = bound.get(request.capability_name)
+        if invoker is not None:
+            return invoker.readback(request)
+        if previous_readback is None:
+            raise PermissionError("no independent readback for this approved plan")
+        return previous_readback(request)
+
+    runner.readonly_recovery_selector = selected
+    runner.historical_readonly_receipt = historical
+    runner.indeterminate_readback = readback
+
+
+def _compose_json_playbook_admin(*, settings, handler, authority, capabilities,
+                                 providers, execution_ledger, invokers, now):
+    from . import json_playbook_admin as admin
+    from .json_playbook_admin_readback import build_json_admin_readback
+    policy = admin.load_installed_policy()
+    workflow = None
+    action_invokers = {}
+    selection_path = settings.registered_json_shadow_policy
+
+    def selections():
+        if selection_path != admin.SELECTION_POLICY_PATH:
+            raise PermissionError("this consumer has not loaded the fixed Root JSON selection")
+        return admin.installed_selections()
+
+    if policy is not None and policy.enabled:
+        if selection_path is not None and selection_path != admin.SELECTION_POLICY_PATH:
+            raise PermissionError("JSON administration and worker selection paths conflict")
+        if (handler is None or handler.issuer is None
+                or settings.universal_approval_mode != "enforced"):
+            raise PermissionError("JSON administration requires the existing enforced Teams service")
+        from kernel.owner_authorization_policy import read_policy as read_owner_policy
+        if not read_owner_policy().enabled:
+            raise PermissionError("canonical Owner policy is not enabled")
+        from autonomous_remediation.autonomous_principal import AutonomousPrincipal
+        from .json_playbook_admin_stores import JsonAdminRegistry, JsonAdminPromotions
+        admin.register_actions(capabilities=capabilities, providers=providers, now=now, policy=policy)
+        registry = JsonAdminRegistry(settings.registered_json_shadow_registry)
+        promotions = JsonAdminPromotions(settings.autonomy_promotion_db)
+        invoker = admin.JsonPlaybookAdminInvoker(lambda: handler, authority, registry,
+            promotions, execution_ledger, capabilities, policy_loader=admin.load_installed_policy,
+            owner_loader=read_owner_policy, selection_loader=selections)
+        invokers.register(admin.CAPABILITY, invoker)
+        action_invokers[admin.CAPABILITY] = invoker
+        workflow = admin.JsonPlaybookAdminWorkflow(handler.issuer, invoker, AutonomousPrincipal())
+    readback = build_json_admin_readback(policy=policy, workflow=workflow,
+        capabilities=capabilities, handler=handler, selection_path=selection_path,
+        selection_loader=selections, policy_loader=admin.load_installed_policy)
+    return workflow, readback, action_invokers
+
+
 @dataclass(frozen=True, slots=True)
 class RuntimeSettings:
     authority_db: Path
@@ -1127,10 +1209,7 @@ class RuntimeSettings:
             windows_time_source_shadow_cadence_minutes=int(
                 os.getenv("JASON_WINDOWS_TIME_SOURCE_SHADOW_CADENCE_MINUTES", "15")
             ),
-            registered_json_shadow_policy=(
-                Path(os.environ["JASON_REGISTERED_JSON_SHADOW_POLICY"])
-                if os.environ.get("JASON_REGISTERED_JSON_SHADOW_POLICY") else None
-            ),
+            registered_json_shadow_policy=_effective_registered_json_shadow_policy(),
             registered_json_shadow_registry=Path(os.getenv(
                 "JASON_JSON_PLAYBOOK_DB", "/var/lib/jason/openclaw/json-playbooks.sqlite3")),
             registered_json_shadow_state_db=Path(os.getenv(
@@ -2755,6 +2834,7 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
         if native_approval_boundary is not None:
             universal_approval_handler.plan_runner.native_handoff_recovery = (
                 universal_approval_handler.recover_native_handoffs)
+    local_action_invokers = {}
     authority_grant_workflow = None
     from .authority_grant_actions import (
         load_installed_policy, register_actions, AuthorityGrantInvoker, AuthorityGrantWorkflow, ACTIONS,
@@ -2773,17 +2853,7 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
             identity_authority, capabilities, governed_execution_ledger)
         for name in ACTIONS:
             invokers.register(name, grant_invoker)
-        universal_approval_handler.plan_runner.readonly_recovery_selector = (
-            lambda steps: bool(steps) and all(step.capability_name in ACTIONS for step in steps))
-        universal_approval_handler.plan_runner.historical_readonly_receipt = grant_invoker.historical_receipt
-        previous_grant_readback = universal_approval_handler.plan_runner.indeterminate_readback
-        def authority_grant_readback(request):
-            if request.capability_name in ACTIONS:
-                return grant_invoker.readback(request)
-            if previous_grant_readback is None:
-                raise PermissionError("no independent readback for this approved plan")
-            return previous_grant_readback(request)
-        universal_approval_handler.plan_runner.indeterminate_readback = authority_grant_readback
+        local_action_invokers.update({name: grant_invoker for name in ACTIONS})
         from autonomous_remediation.autonomous_principal import AutonomousPrincipal
         authority_grant_workflow = AuthorityGrantWorkflow(universal_approval_handler.issuer,
             grant_invoker, AutonomousPrincipal())
@@ -2791,6 +2861,13 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
     authority_grant_enrollment_readback = build_enrollment_readback(
         policy=authority_action_policy, workflow=authority_grant_workflow,
         capabilities=capabilities, handler=universal_approval_handler)
+    json_playbook_admin_workflow, json_playbook_admin_readback, json_action_invokers = (
+        _compose_json_playbook_admin(settings=settings, handler=universal_approval_handler,
+            authority=identity_authority, capabilities=capabilities, providers=providers,
+            execution_ledger=governed_execution_ledger, invokers=invokers, now=now))
+    local_action_invokers.update(json_action_invokers)
+    if universal_approval_handler is not None:
+        _bind_local_action_recovery(universal_approval_handler.plan_runner, local_action_invokers)
     constant_contact_import_workflow = None
     if constant_contact_import_invoker is not None:
         from .constant_contact_import_workflow import ConstantContactImportWorkflow
@@ -3470,6 +3547,8 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
         universal_approval_handler=universal_approval_handler,
         authority_grant_workflow=authority_grant_workflow,
         authority_grant_enrollment_readback=authority_grant_enrollment_readback,
+        json_playbook_admin_workflow=json_playbook_admin_workflow,
+        json_playbook_admin_enrollment_readback=json_playbook_admin_readback,
         constant_contact_import_workflow=constant_contact_import_workflow,
         constant_contact_reconciliation_worker=constant_contact_reconciliation_worker,
         identity_authority=identity_authority,

@@ -6703,61 +6703,70 @@ def list_json_playbooks() -> dict[str, Any]:
             registry.close()
 
 
+def _request_json_playbook_admin(arguments: dict[str, Any]) -> dict[str, Any]:
+    """Authenticated request ingress only; the existing signed Teams plan owns all effects."""
+    try:
+        _, organization = _authority_admin_owner()
+        if not isinstance(arguments, dict):
+            raise ValueError("JSON_ADMIN_ARGUMENT_OBJECT_REQUIRED")
+        operation = arguments.get("operation")
+        fields = {
+            "activate": ({"playbook_id", "version"}, {"expected_fingerprint"}),
+            "retire": ({"playbook_id"}, set()),
+            "promote": ({"playbook_id", "version"}, {"duration_seconds"}),
+            "revoke_promotion": ({"approval_id"}, {"reason"}),
+            "promote_and_activate": ({"playbook_id", "version"},
+                                     {"duration_seconds", "expected_fingerprint"}),
+        }
+        if not isinstance(operation, str) or operation not in fields:
+            raise ValueError("JSON_ADMIN_OPERATION_INVALID")
+        required, optional = fields[operation]
+        supplied = set(arguments) - {"operation"}
+        if not required <= supplied or supplied - required - optional:
+            raise ValueError("JSON_ADMIN_EXACT_INPUT_FIELDS_REQUIRED")
+        material = {key: value for key, value in arguments.items() if key != "operation"}
+        for name in required | ({"reason"} if "reason" in material else set()):
+            value = material[name]
+            if (type(value) is not str or not 0 < len(value) <= 256 or value != value.strip()
+                    or any(ord(char) < 32 for char in value)
+                    or any(char in value for char in ("*", "?", "[", "]"))):
+                raise ValueError("JSON_ADMIN_EXACT_TEXT_REQUIRED")
+        if "duration_seconds" in material:
+            value = material["duration_seconds"]
+            if type(value) is not int or not 60 <= value <= 86400:
+                raise ValueError("JSON_ADMIN_FINITE_DURATION_REQUIRED")
+        if "expected_fingerprint" in material:
+            value = material["expected_fingerprint"]
+            if value is None or value == "":
+                material["expected_fingerprint"] = None
+            elif (type(value) is not str or len(value) != 64
+                    or any(char not in "0123456789abcdef" for char in value)):
+                raise ValueError("JSON_ADMIN_EXACT_FINGERPRINT_REQUIRED")
+        workflow = getattr(_runtime(), "json_playbook_admin_workflow", None)
+        if workflow is None:
+            raise PermissionError("JSON_ADMIN_TEAMS_ENROLLMENT_NOT_INSTALLED")
+        if organization != workflow.principal.organization_id:
+            raise PermissionError("JSON_ADMIN_OWNER_ORGANIZATION_MISMATCH")
+        return dict(getattr(workflow, operation)(**material))
+    except (PermissionError, ValueError, RuntimeError, KeyError, OSError) as exc:
+        return {"status": "rejected", "error_code": str(exc)}
+
+
 @mcp.tool()
 def activate_json_playbook(
     playbook_id: str,
     version: str,
     expected_fingerprint: str = "",
 ) -> dict[str, Any]:
-    """Owner-only: activate one exact staged JSON version without rebuilding Jason."""
-    registry = None
-    try:
-        principal, organization = _authority_admin_owner()
-        if organization != "aot":
-            raise PermissionError("PLAYBOOK_ACTIVATE_ORGANIZATION_MISMATCH")
-        registry = open_json_playbook_registry()
-        stored = registry.activate(
-            playbook_id,
-            version,
-            actor=principal,
-            expected_fingerprint=(str(expected_fingerprint).strip() or None),
-        )
-        return {
-            "status": "succeeded",
-            **registry.summary(stored),
-            "registry_generation": registry.generation(),
-            "authority_effect": "none; execution authority remains separately governed",
-            "reload_required": False,
-        }
-    except (PermissionError, ValueError, RuntimeError, KeyError) as exc:
-        return {"status": "rejected", "error_code": str(exc)}
-    finally:
-        if registry is not None:
-            registry.close()
+    """Request signed Owner review of one exact staged JSON version."""
+    return _request_json_playbook_admin({"operation": "activate", "playbook_id": playbook_id,
+        "version": version, "expected_fingerprint": expected_fingerprint})
 
 
 @mcp.tool()
 def retire_json_playbook(playbook_id: str) -> dict[str, Any]:
-    """Owner-only: retire the active JSON playbook version without a service reload."""
-    registry = None
-    try:
-        principal, organization = _authority_admin_owner()
-        if organization != "aot":
-            raise PermissionError("PLAYBOOK_RETIRE_ORGANIZATION_MISMATCH")
-        registry = open_json_playbook_registry()
-        changed = registry.retire(playbook_id, actor=principal)
-        return {
-            "status": "succeeded",
-            "playbook_id": str(playbook_id).strip(),
-            "retired": changed,
-            "registry_generation": registry.generation(),
-            "reload_required": False,
-        }
-    except (PermissionError, ValueError, RuntimeError) as exc:
-        return {"status": "rejected", "error_code": str(exc)}
-    finally:
-        if registry is not None:
-            registry.close()
+    """Request signed Owner review to retire the exact current JSON version."""
+    return _request_json_playbook_admin({"operation": "retire", "playbook_id": playbook_id})
 
 
 def _production_commitment_snapshot() -> dict[str, object]:
@@ -8755,6 +8764,8 @@ def execute_governed_capability(
 ) -> dict[str, Any]:
     """Execute one active governed Jason capability.
 
+    playbook.json.manage requests an exact signed Owner plan through this same
+    surface; it never directly dispatches a registry or promotion change.
     Reads continue through Jason's governed read path. Mutating actions must be
     ACTIVE in the live capability registry and explicitly MCP-action-enabled.
     Microsoft Entra authenticates the caller; Jason authority, approval policy,
@@ -8781,6 +8792,10 @@ def execute_governed_capability(
             "status": "rejected",
             "error_code": "capability_required",
         }
+
+    from jason_runtime.json_playbook_admin import CAPABILITY as JSON_ADMIN_CAPABILITY
+    if capability_name == JSON_ADMIN_CAPABILITY:
+        return _request_json_playbook_admin(arguments)
 
     execution_arguments = dict(arguments or {})
 
@@ -9090,6 +9105,7 @@ async def healthz(_request):
     actions = _active_action_capabilities()
     runtime = _runtime()
     enrollment_readback = getattr(runtime, "authority_grant_enrollment_readback", None)
+    json_admin_readback = getattr(runtime, "json_playbook_admin_enrollment_readback", None)
 
     return JSONResponse(
         {
@@ -9105,6 +9121,8 @@ async def healthz(_request):
             "mcp_path": "/mcp",
             **({"authority_grant_enrollment": dict(enrollment_readback())}
                if enrollment_readback is not None else {}),
+            **({"json_playbook_admin_enrollment": dict(json_admin_readback())}
+               if json_admin_readback is not None else {}),
         }
     )
 

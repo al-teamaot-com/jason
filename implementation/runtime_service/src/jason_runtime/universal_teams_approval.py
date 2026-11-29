@@ -553,7 +553,8 @@ def build_universal_teams_approval_runtime(*, mode: str, database_path, policy_p
     if mode != 'enforced':
         raise ValueError('universal approval mode must be off or enforced')
     from pathlib import Path
-    from connectors.src.jason_connectors.approval_requests import ApprovalRequestService, SQLiteApprovalRequestRepository
+    from connectors.src.jason_connectors.approval_requests import ApprovalRequestService
+    from .universal_approval_repository import OperationBoundApprovalRequestRepository
     from orchestrator.approval_audit import ApprovalAuditRecorder
     from orchestrator.approval_audit_sqlite import SQLiteApprovalAuditSink
     from orchestrator.approval_continuation import ApprovalExecutionContinuation
@@ -572,7 +573,7 @@ def build_universal_teams_approval_runtime(*, mode: str, database_path, policy_p
     requests = PlanRequestRepository(path, current_policy_digest=policy.digest)
     proposals = PlanProposalRepository(path)
     ledger = PlanGrantLedger(path)
-    pending = SQLiteApprovalRequestRepository(path)
+    pending = OperationBoundApprovalRequestRepository(path)
     checker = ConfiguredPlanApprovalAuthority(policy, JKD001ApprovalAuthorityChecker(identities, grants, clock))
     approval_service = ApprovalRequestService(pending, checker)
     verifier = SignedTeamsApprovalEvidenceVerifier(

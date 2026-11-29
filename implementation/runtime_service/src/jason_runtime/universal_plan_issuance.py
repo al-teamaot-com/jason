@@ -259,11 +259,23 @@ class UniversalPlanIssuer:
         facts=[('Plan fingerprint',fingerprint),('Steps',str(len(pinned))),
                ('Highest risk',max(pinned,key=lambda r:_RISK[r.risk]).risk),
                ('Production','Yes' if production else 'No')]
+        detail_fact_count = 0
+        detail_bytes = 0
         for index,request in enumerate(pinned,1):
             detail=json.dumps(request.arguments,sort_keys=True,separators=(',',':'),ensure_ascii=False)
-            if len(detail)>600:
-                raise ValueError('reviewed step parameters exceed card review bound; attach an approved immutable evidence artifact')
-            facts.append((f'Step {index}',request.capability_name+'@'+request.capability_version+' '+detail))
+            # Preserve every exact parameter. A rich single step may use several
+            # bounded facts within the existing 32 x 600 overall review budget.
+            # This changes presentation only: original request/plan signatures,
+            # retention checks, eligibility and one-use card proof are unchanged.
+            chunks = [detail[offset:offset + 600] for offset in range(0, len(detail), 600)]
+            detail_fact_count += len(chunks)
+            detail_bytes += len(detail.encode('utf-8'))
+            if detail_fact_count > 32 or detail_bytes > 32 * 600:
+                raise ValueError('reviewed step parameters exceed total card review bound; attach an approved immutable evidence artifact')
+            for part,chunk in enumerate(chunks,1):
+                label = f'Step {index}' if len(chunks) == 1 else f'Step {index} part {part}/{len(chunks)}'
+                prefix = request.capability_name+'@'+request.capability_version+' ' if part == 1 else ''
+                facts.append((label,prefix+chunk))
         # Match the reviewed protected-release V2 lane: every universal plan
         # approval binds its Teams click to an unguessable, one-use issued card.
         # Callback verification is independently enforced before any grant.
