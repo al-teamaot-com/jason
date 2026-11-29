@@ -613,6 +613,13 @@ enabled_flag=lambda key:os.environ.get(key,'false').strip().casefold() in ('1','
 raw=sys.stdin.buffer.read(131073);assert 0<len(raw)<=131072
 entries=ReviewedShadowPolicyFile.parse_bytes(raw)
 holds=ReviewedShadowPolicyFile.ticket_holds(entries)
+# This exact transaction reloads Runtime/MCP only. A disabled ticket selection
+# still promises a legacy hold, and removing a prior hold also affects the real
+# dispatcher. The host probes BOTH old and proposed policy, so an external
+# Ticket Core can never be represented by Runtime's flag or HTTP readback.
+hosting=os.environ.get('JASON_TICKET_WORKER_HOSTING','embedded').strip().casefold()
+if is_worker_consumer and holds and hosting!='embedded':
+ raise PermissionError('JSON_POLICY_TICKET_CONSUMER_OUTSIDE_RELOAD_SCOPE')
 class ParsedPolicy:
  def entries(self):return entries
  def legacy_ticket_holds(self):return holds
