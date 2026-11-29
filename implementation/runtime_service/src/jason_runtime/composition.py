@@ -2755,6 +2755,38 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
         if native_approval_boundary is not None:
             universal_approval_handler.plan_runner.native_handoff_recovery = (
                 universal_approval_handler.recover_native_handoffs)
+    authority_grant_workflow = None
+    from .authority_grant_actions import (
+        load_installed_policy, register_actions, AuthorityGrantInvoker, AuthorityGrantWorkflow, ACTIONS,
+    )
+    authority_action_policy = load_installed_policy()
+    if authority_action_policy is not None and authority_action_policy.enabled:
+        if (universal_approval_handler is None or universal_approval_handler.issuer is None
+                or settings.universal_approval_mode != "enforced"):
+            raise PermissionError("authority enrollment requires the existing enforced Teams service")
+        from kernel.owner_authorization_policy import read_policy as read_owner_policy
+        owner_policy = read_owner_policy()
+        if not owner_policy.enabled:
+            raise PermissionError("canonical Owner policy is not enabled")
+        register_actions(capabilities=capabilities, providers=providers, now=now, policy=authority_action_policy)
+        grant_invoker = AuthorityGrantInvoker(lambda: universal_approval_handler,
+            identity_authority, capabilities, governed_execution_ledger)
+        for name in ACTIONS:
+            invokers.register(name, grant_invoker)
+        universal_approval_handler.plan_runner.readonly_recovery_selector = (
+            lambda steps: bool(steps) and all(step.capability_name in ACTIONS for step in steps))
+        universal_approval_handler.plan_runner.historical_readonly_receipt = grant_invoker.historical_receipt
+        previous_grant_readback = universal_approval_handler.plan_runner.indeterminate_readback
+        def authority_grant_readback(request):
+            if request.capability_name in ACTIONS:
+                return grant_invoker.readback(request)
+            if previous_grant_readback is None:
+                raise PermissionError("no independent readback for this approved plan")
+            return previous_grant_readback(request)
+        universal_approval_handler.plan_runner.indeterminate_readback = authority_grant_readback
+        from autonomous_remediation.autonomous_principal import AutonomousPrincipal
+        authority_grant_workflow = AuthorityGrantWorkflow(universal_approval_handler.issuer,
+            grant_invoker, AutonomousPrincipal())
     constant_contact_import_workflow = None
     if constant_contact_import_invoker is not None:
         from .constant_contact_import_workflow import ConstantContactImportWorkflow
@@ -3432,6 +3464,7 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
         conversation_reasoning_client=hosted_conversation_client or ollama_client,
         governed_orchestrator=orchestrator,
         universal_approval_handler=universal_approval_handler,
+        authority_grant_workflow=authority_grant_workflow,
         constant_contact_import_workflow=constant_contact_import_workflow,
         constant_contact_reconciliation_worker=constant_contact_reconciliation_worker,
         identity_authority=identity_authority,

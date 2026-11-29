@@ -44,6 +44,7 @@ class RuntimeHttpApplication:
     universal_approval_handler: Any | None = None
     # A source-only, trusted in-process preview/approval/readback service.
     # Not exposed as an unauthenticated HTTP route; inactive by default.
+    authority_grant_workflow: Any | None = None
     constant_contact_import_workflow: Any | None = None
     # Separate bounded GET-only reconciler. Never invoked by HTTP or the
     # production ticket worker; a governed standalone supervisor owns cadence.

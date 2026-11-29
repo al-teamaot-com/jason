@@ -102,7 +102,7 @@ def test_new_profile_never_changes_microsoft_admin_identity(monkeypatch):
         server._licensed_jason_owner()
 
 
-def test_jason_owner_can_record_one_exact_approval_required_grant(monkeypatch):
+def test_licensed_owner_can_request_signed_teams_grant_but_microsoft_admin_cannot(monkeypatch):
     from kernel.identity_authority import (
         IdentityRecord, InMemoryIdentityRepository,
         InMemoryAuthorityGrantRepository,
@@ -124,22 +124,22 @@ def test_jason_owner_can_record_one_exact_approval_required_grant(monkeypatch):
             ),
         )),
     )
+    requested = []
+    runtime.authority_grant_workflow = SimpleNamespace(create=lambda **kwargs: (
+        requested.append(kwargs) or {"status": "awaiting_approval", "approval_id": "planapproval-test"}))
     authenticated(monkeypatch, runtime=runtime)
     action = dict(
         subject_id="test-recipient", capability="service.ticket.note.create",
         permission="execute", approval_required=True, client_id="1158",
     )
     result = server.grant_exact_authority(**action)
-    assert result["status"] == "succeeded"
-    assert result["approval_required"] is True
-    assert result["client_id"] == "1158"
-    assert len(events) == 2
-    assert server.grant_exact_authority(**action)["idempotent"] is True
-    assert len(events) == 2
+    assert result["status"] == "awaiting_approval"
+    assert requested == [{**action, "duration_seconds": None, "additional_grants": None}]
+    assert not events and not grants.list_for_subject("test-recipient")
     # Entra administrative sign-in is not a Jason Owner authorization source.
     authenticated(monkeypatch, principal=M365_ADMIN_PRINCIPAL, oid=M365_ADMIN_OID, runtime=runtime)
     denied = server.grant_exact_authority(**{**action, "client_id": "1160"})
     assert denied["status"] == "rejected"
     assert denied["error_code"] == "JASON_LICENSED_OWNER_REQUIRED"
-    assert len(grants.list_for_subject("test-recipient")) == 1
-    assert len(events) == 2
+    assert not grants.list_for_subject("test-recipient")
+    assert not events and len(requested) == 1

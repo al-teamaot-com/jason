@@ -49,75 +49,48 @@ def owner(monkeypatch):
     return runtime
 
 
-def test_owner_can_add_exact_execute_grant_with_required_approval(owner):
-    result=server.grant_exact_authority(
-        subject_id="person-al",capability="service.ticket.attachment.create",
-        permission="execute",approval_required=True,
-    )
-    assert result["status"] == "succeeded"
-    assert result["idempotent"] is False
-    grant=owner.identity_authority.grants.get(result["grant_id"])
-    assert grant is not None
-    assert grant.permission is PermissionMode.EXECUTE
-    assert grant.approval_required is True
-    assert grant.client_id is None
-    assert [e["event_type"] for e in owner.identity_authority.audit.events] == [
-        "authority.grant.create.requested","authority.grant.created"
-    ]
+def test_owner_cannot_directly_grant_without_signed_teams_enrollment(owner):
+    result = server.grant_exact_authority(subject_id="person-al", capability="service.ticket.attachment.create",
+        permission="execute", approval_required=True)
+    assert result == {"status": "rejected", "error_code": "AUTHORITY_TEAMS_ENROLLMENT_NOT_INSTALLED"}
+    assert not owner.identity_authority.grants.list_for_subject("person-al")
+    assert not owner.identity_authority.audit.events
 
 
-def test_exact_replay_is_idempotent_and_does_not_duplicate_audit(owner):
-    first=server.grant_exact_authority(
-        subject_id="person-al",capability="service.ticket.attachment.create",
-        permission="execute",approval_required=True,
-    )
-    count=len(owner.identity_authority.audit.events)
-    second=server.grant_exact_authority(
-        subject_id="person-al",capability="service.ticket.attachment.create",
-        permission="execute",approval_required=True,
-    )
-    assert second["status"] == "succeeded" and second["idempotent"] is True
-    assert second["grant_id"] == first["grant_id"]
-    assert len(owner.identity_authority.audit.events) == count
+def test_repeating_unenrolled_request_never_creates_grants_or_audits(owner):
+    for _ in range(2):
+        result = server.grant_exact_authority(subject_id="person-al", capability="service.ticket.attachment.create",
+            permission="execute", approval_required=True)
+        assert result["error_code"] == "AUTHORITY_TEAMS_ENROLLMENT_NOT_INSTALLED"
+    assert not owner.identity_authority.grants.list_for_subject("person-al")
+    assert not owner.identity_authority.audit.events
 
 
 @pytest.mark.parametrize("capability",["service.*","service.ticket.?","[service.ticket.update]"])
-def test_wildcard_capabilities_are_rejected(owner,capability):
-    result=server.grant_exact_authority(
-        subject_id="person-al",capability=capability,permission="execute",approval_required=True
-    )
-    assert result == {"status":"rejected","error_code":"AUTHORITY_GRANT_EXACT_CAPABILITY_REQUIRED"}
+def test_wildcard_capabilities_are_rejected(owner, capability):
+    # Shared helper remains in use by the other legacy paths under migration.
+    with pytest.raises(ValueError, match="AUTHORITY_GRANT_EXACT_CAPABILITY_REQUIRED"):
+        server._exact_authority_capability(owner, capability)
 
 
 def test_non_active_or_unknown_capability_is_rejected(owner):
-    result=server.grant_exact_authority(
-        subject_id="person-al",capability="service.ticket.missing",permission="execute",approval_required=True
-    )
-    assert result["error_code"] == "AUTHORITY_GRANT_ACTIVE_CAPABILITY_REQUIRED"
+    with pytest.raises(ValueError, match="AUTHORITY_GRANT_ACTIVE_CAPABILITY_REQUIRED"):
+        server._exact_authority_capability(owner, "service.ticket.missing")
 
 
 def test_execute_without_approval_is_rejected(owner):
-    result=server.grant_exact_authority(
-        subject_id="person-al",capability="service.ticket.attachment.create",
-        permission="execute",approval_required=False,
-    )
-    assert result["error_code"] == "AUTHORITY_GRANT_EXECUTE_REQUIRES_APPROVAL"
+    with pytest.raises(PermissionError, match="AUTHORITY_GRANT_EXECUTE_REQUIRES_APPROVAL"):
+        server._authority_permission("execute", False)
 
 
 def test_administer_grant_is_rejected(owner):
-    result=server.grant_exact_authority(
-        subject_id="person-al",capability="service.ticket.attachment.create",
-        permission="administer",approval_required=True,
-    )
-    assert result["error_code"] == "AUTHORITY_GRANT_ADMINISTER_NOT_ALLOWED"
+    with pytest.raises(PermissionError, match="AUTHORITY_GRANT_ADMINISTER_NOT_ALLOWED"):
+        server._authority_permission("administer", True)
 
 
 def test_cross_org_subject_is_rejected(owner):
-    result=server.grant_exact_authority(
-        subject_id="person-other",capability="service.ticket.attachment.create",
-        permission="execute",approval_required=True,
-    )
-    assert result["error_code"] == "AUTHORITY_GRANT_SUBJECT_ORGANIZATION_MISMATCH"
+    with pytest.raises(PermissionError, match="AUTHORITY_GRANT_SUBJECT_ORGANIZATION_MISMATCH"):
+        server._authority_grant_subject(owner, "person-other", "aot")
 
 
 def test_non_owner_is_rejected(monkeypatch):
@@ -132,27 +105,22 @@ def test_non_owner_is_rejected(monkeypatch):
     assert result["error_code"] == "AUTHORITY_GRANT_ADMIN_OWNER_REQUIRED"
 
 
-def test_revoke_exact_grant_changes_status_and_audits(owner):
-    created=server.grant_exact_authority(
-        subject_id="person-al",capability="service.ticket.attachment.create",
-        permission="execute",approval_required=True,
-    )
-    result=server.revoke_exact_authority_grant(created["grant_id"])
-    assert result["status"] == "succeeded"
-    assert result["status_after"] == "revoked"
-    assert owner.identity_authority.grants.get(created["grant_id"]).status == "revoked"
-    events=[e["event_type"] for e in owner.identity_authority.audit.events]
-    assert events[-2:] == ["authority.grant.revoke.requested","authority.grant.revoked"]
+def test_revoke_without_signed_enrollment_preserves_existing_grant(owner):
+    grant = AuthorityGrant("existing", "person-al", "service.ticket.attachment.create", "aot", None,
+        PermissionMode.EXECUTE, approval_required=True)
+    owner.identity_authority.grants.put(grant)
+    result = server.revoke_exact_authority_grant(grant.grant_id)
+    assert result["error_code"] == "AUTHORITY_TEAMS_ENROLLMENT_NOT_INSTALLED"
+    assert owner.identity_authority.grants.get(grant.grant_id) == grant
+    assert not owner.identity_authority.audit.events
 
 
 def test_list_exact_grants_defaults_to_owner_subject(owner):
-    server.grant_exact_authority(
-        subject_id="person-al",capability="service.ticket.attachment.create",
-        permission="execute",approval_required=True,
-    )
-    result=server.list_exact_authority_grants()
-    assert result["status"] == "succeeded"
-    assert result["subject_id"] == "person-al"
+    # Read-only listing needs an existing fixture, not a human-decision bypass.
+    owner.identity_authority.grants.put(AuthorityGrant("existing", "person-al", "service.ticket.attachment.create",
+        "aot", None, PermissionMode.EXECUTE, approval_required=True))
+    result = server.list_exact_authority_grants()
+    assert result["status"] == "succeeded" and result["subject_id"] == "person-al"
     assert len(result["grants"]) == 1
     assert result["grants"][0]["capability"] == "service.ticket.attachment.create"
 
@@ -226,35 +194,13 @@ def v4_admin_fixture(monkeypatch, tmp_path, *, tenant=ADMIN_TENANT,
     return runtime,p
 
 
-def test_v4_authenticated_admin_can_add_one_approved_client_scoped_grant(monkeypatch, tmp_path):
-    runtime,_=v4_admin_fixture(monkeypatch,tmp_path)
-    # Recipient and action remain the normal identity, never elevated to
-    # unrestricted Owner or admin account.
-    action=server.grant_exact_authority(
-        subject_id=NORMAL_PRINCIPAL,
-        capability="service.ticket.client.notification.create",
-        permission="execute",approval_required=True,client_id="1158",
-    )
-    assert action["status"]=="succeeded"
-    assert action["client_id"]=="1158"
-    assert action["subject_id"]==NORMAL_PRINCIPAL
-    assert action["approval_required"] is True
-    grant=runtime.identity_authority.grants.get(action["grant_id"])
-    assert grant.permission is PermissionMode.EXECUTE
-    assert grant.subject_id==NORMAL_PRINCIPAL
-    assert grant.client_id=="1158"
-    assert grant.approval_required is True
-    reread=server.list_exact_authority_grants(subject_id=NORMAL_PRINCIPAL)
-    assert reread["status"]=="succeeded"
-    assert len(reread["grants"])==1
-    assert reread["grants"][0]["grant_id"]==action["grant_id"]
-    retry=server.grant_exact_authority(
-        subject_id=NORMAL_PRINCIPAL,
-        capability="service.ticket.client.notification.create",
-        permission="execute",approval_required=True,client_id="1158",
-    )
-    assert retry["status"]=="succeeded" and retry["idempotent"] is True
-    assert len(runtime.identity_authority.audit.events)==2
+def test_v4_authenticated_admin_cannot_bypass_missing_signed_teams_enrollment(monkeypatch, tmp_path):
+    runtime, _ = v4_admin_fixture(monkeypatch, tmp_path)
+    action = server.grant_exact_authority(subject_id=NORMAL_PRINCIPAL,
+        capability="service.ticket.client.notification.create", permission="execute", approval_required=True, client_id="1158")
+    assert action["error_code"] == "AUTHORITY_TEAMS_ENROLLMENT_NOT_INSTALLED"
+    assert not runtime.identity_authority.grants.list_for_subject(NORMAL_PRINCIPAL)
+    assert not runtime.identity_authority.audit.events
 
 
 @pytest.mark.parametrize("tenant,oid,principal,client",[
@@ -327,9 +273,8 @@ def test_v41_release_recipient_never_inherits_privileged_grant_authority(monkeyp
         capability="service.ticket.client.notification.create",
         permission="execute", approval_required=True, client_id="1158",
     )
-    assert result["status"] == "succeeded"
-    assert result["subject_id"] == NORMAL_PRINCIPAL
-    assert runtime.identity_authority.grants.get(result["grant_id"]).approval_required is True
+    assert result["error_code"] == "AUTHORITY_TEAMS_ENROLLMENT_NOT_INSTALLED"
+    assert not runtime.identity_authority.grants.list_for_subject(NORMAL_PRINCIPAL)
     # The same approved Teams recipient (normal Entra account) must NOT administer.
     monkeypatch.setattr(
         server, "_authenticated_write_identity",
@@ -346,7 +291,7 @@ def test_v41_release_recipient_never_inherits_privileged_grant_authority(monkeyp
     )
     assert result == {"status": "rejected", "error_code": "AUTHORITY_GRANT_ADMIN_OWNER_REQUIRED"}
     grants = runtime.identity_authority.grants.list_for_subject(NORMAL_PRINCIPAL)
-    assert len(grants) == 1
+    assert len(grants) == 0
 
 
 @pytest.mark.parametrize("tenant,oid,principal,client", [

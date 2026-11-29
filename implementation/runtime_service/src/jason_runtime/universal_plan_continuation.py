@@ -13,7 +13,7 @@ import hashlib
 import logging
 import json
 import sqlite3
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 from orchestrator.approval_audit import ApprovalAuditEventType, ApprovalAuditRecorder
 from orchestrator.approval_plan_scope import ProposedPlanStep
@@ -22,6 +22,21 @@ from orchestrator.teams_plan_grant_bridge import record_verified_teams_plan_gran
 
 logger = logging.getLogger(__name__)
 _RISK = {'low':0,'medium':1,'high':2,'critical':3}
+
+
+@dataclass(frozen=True, slots=True)
+class HistoricalReadOnlyReceipt:
+    """A typed action verifier's proof for an original consumed plan step.
+
+    The verifier must independently establish the original signed decision,
+    exact operation audit and result. This object cannot authorize execution.
+    """
+    parent_approval_id: str
+    child_approval_id: str
+    execution_id: str
+    plan_fingerprint: str
+    execution_plan_fingerprint: str
+    output: Mapping[str, Any]
 
 
 @dataclass
@@ -38,6 +53,8 @@ class UniversalPlanContinuationMaintenance:
     native_handoff_recovery: Callable | None = None
     native_plan_selector: Callable | None = None
     historical_native_receipt: Callable | None = None
+    readonly_recovery_selector: Callable | None = None
+    historical_readonly_receipt: Callable | None = None
     _next_due: datetime | None = field(default=None,init=False)
 
     def tick(self) -> bool:
@@ -50,17 +67,22 @@ class UniversalPlanContinuationMaintenance:
         for approval_id in self.requests.candidate_ids(limit=32):
             self.process(approval_id)
             return True  # One bounded plan per maintenance iteration.
-        if self.native_plan_selector is not None and self.historical_native_receipt is not None:
-            # Only current typed native plans receive automatic independent
-            # readback retries. Ordinary indeterminate provider steps stay held.
+        native_reader = self.native_plan_selector is not None and self.historical_native_receipt is not None
+        readonly_reader = self.readonly_recovery_selector is not None and self.historical_readonly_receipt is not None
+        if native_reader or readonly_reader:
+            # Only explicitly registered typed receipt readers may revisit an
+            # uncertain step. No ordinary provider retry is enabled here.
             for approval_id in self.requests.candidate_ids(limit=32,include_indeterminate=True):
                 progress=self.requests.progress(approval_id)
                 if (not progress or progress["state"]!="indeterminate"
                         or now<datetime.fromisoformat(progress["updated_at"])+timedelta(seconds=15)):
                     continue
-                try: native=self.native_plan_selector(self.requests.steps(approval_id))
+                try:
+                    steps=self.requests.steps(approval_id)
+                    recoverable=(native_reader and self.native_plan_selector(steps) is True
+                                 or readonly_reader and self.readonly_recovery_selector(steps) is True)
                 except (PermissionError,LookupError,ValueError): continue
-                if native:
+                if recoverable:
                     self.process(approval_id)
                     return True
         return False
@@ -219,6 +241,62 @@ class UniversalPlanContinuationMaintenance:
                     return
                 completed=0
                 stage="decision_validation"
+            if (self.readonly_recovery_selector is not None and self.historical_readonly_receipt is not None
+                    and self.readonly_recovery_selector(steps) is True):
+                # This port may settle an original effect after expiry, but
+                # cannot reserve, execute, renew or manufacture a decision.
+                stage="historical_readback"
+                for original in steps:
+                    current_execution_id=original.execution_id
+                    prior=self.requests.step_result(approval_id,current_execution_id)
+                    if prior is not None:
+                        if prior["status"] != "succeeded":
+                            break
+                        completed+=1
+                        continue
+                    child_id="planstep-"+hashlib.sha256(
+                        (approval_id+"|"+original.execution_id+"|"+proposal.plan_fingerprint).encode()).hexdigest()
+                    evidence=self.execution_ledger.evidence(child_id)
+                    if not evidence or evidence.get("state") not in ("consumed","succeeded"):
+                        break
+                    if (evidence.get("parent_approval_id") != approval_id
+                            or evidence.get("approved_plan_fingerprint") != proposal.plan_fingerprint
+                            or evidence.get("request_id") != original.execution_id
+                            or evidence.get("execution_id") != original.execution_id
+                            or not evidence.get("execution_plan_fingerprint")
+                            or not evidence.get("idempotency_key")):
+                        raise PermissionError("historical read-only claim does not bind this exact plan step")
+                    historical=replace(original,approval_id=child_id,idempotency_key=evidence["idempotency_key"])
+                    if evidence["state"] == "consumed":
+                        receipt=self.historical_readonly_receipt(historical)
+                        if receipt is None:
+                            self._progress(approval_id,"indeterminate",completed=completed,
+                                execution_id=current_execution_id,reason="historical_verified_receipt_pending")
+                            return
+                        if (type(receipt) is not HistoricalReadOnlyReceipt
+                                or receipt.parent_approval_id != approval_id
+                                or receipt.child_approval_id != child_id
+                                or receipt.execution_id != original.execution_id
+                                or receipt.plan_fingerprint != proposal.plan_fingerprint
+                                or receipt.execution_plan_fingerprint != evidence["execution_plan_fingerprint"]
+                                or not isinstance(receipt.output,Mapping)
+                                or receipt.output.get("status") != "verified"
+                                or receipt.output.get("approval_id") != approval_id
+                                or receipt.output.get("execution_id") != original.execution_id):
+                            raise PermissionError("historical read-only receipt changed its exact execution binding")
+                        output=dict(receipt.output)
+                        self.execution_ledger.reconcile_consumed_success(historical,output=output)
+                    result=self.execution_ledger.completed_plan_result(historical,
+                        parent_approval_id=approval_id,plan_fingerprint=proposal.plan_fingerprint)
+                    if evidence["state"] == "consumed" and dict(result.output) != output:
+                        raise PermissionError("historical read-only receipt disagrees with canonical completion")
+                    self.requests.record_step_result(approval_id,result,now=self.clock())
+                    completed+=1
+                if completed==len(steps):
+                    self._progress(approval_id,"completed",completed=completed)
+                    return
+                completed=0
+                stage="decision_validation"
             self._require_policy(proposal,accepted,steps)
             self._require_or_recover_grant(proposal,accepted,steps[0])
             for original in steps:
@@ -301,6 +379,6 @@ class UniversalPlanContinuationMaintenance:
         except Exception as exc:
             # Never restart a claimed provider step blindly after a crash or an
             # uncertain outcome. Keep its existing claim and report indeterminate.
-            state='indeterminate' if stage in ('step_execution', 'native_readback') else 'blocked'
+            state='indeterminate' if stage in ('step_execution', 'native_readback', 'historical_readback') else 'blocked'
             self._progress(approval_id,state,completed=completed,execution_id=current_execution_id,
                            reason=stage+'_'+type(exc).__name__)
