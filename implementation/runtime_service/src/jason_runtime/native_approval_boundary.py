@@ -105,7 +105,10 @@ CONTRACTS = {
 # Source support is not admission. Only the installed Root-custodied registration
 # may replace the existing maintenance contract with this separately reviewed one.
 MAINTENANCE_V2 = ("release.approval.maintenance.refresh", "2.0.0")
-SUPPORTED_CONTRACTS = frozenset((*CONTRACTS.values(), MAINTENANCE_V2))
+PRODUCTION_V2 = ("release.production.native.promote", "2.0.0")
+TICKET_CORE_PRODUCTION_RELEASE = (
+    "RELEASE-EXACT-TICKET-CORE-POLICY-CONSUMER", "ticket-core-policy-consumer-release-v1")
+SUPPORTED_CONTRACTS = frozenset((*CONTRACTS.values(), MAINTENANCE_V2, PRODUCTION_V2))
 JSON_SELECTION_PUBLICATION = (
     "PUBLISH-EXACT-REGISTERED-JSON-SELECTION", "registered-json-selection-v1")
 MAINTENANCE_ANCHOR_SUCCESSOR = (
@@ -138,6 +141,20 @@ def admitted_component_contract(boundary, component):
 
 
 def validate_reviewed_contract_arguments(contract, arguments):
+    if contract == PRODUCTION_V2:
+        fields = {"component_id", "candidate_sha", "rollback_sha", "scope_sha256", "manifest_sha256",
+                  "action_id", "scope_schema_id"}
+        if (not isinstance(arguments, dict) or set(arguments) != fields
+                or arguments.get("component_id") != "coordinated-release"
+                or (arguments.get("action_id"), arguments.get("scope_schema_id")) != TICKET_CORE_PRODUCTION_RELEASE
+                or any(not isinstance(arguments.get(key), str) or re.fullmatch(r"[0-9a-f]{40}", arguments[key]) is None
+                       for key in ("candidate_sha", "rollback_sha"))
+                or arguments["candidate_sha"] == arguments["rollback_sha"]
+                or any(not isinstance(arguments.get(key), str) or re.fullmatch(r"[0-9a-f]{64}", arguments[key]) is None
+                       for key in ("scope_sha256", "manifest_sha256"))
+                or arguments["manifest_sha256"] != arguments["scope_sha256"]):
+            raise PermissionError("exact independently admitted Ticket Core production scope required")
+        return
     if contract != MAINTENANCE_V2:
         if any(key in arguments for key in ("action_id", "scope_schema_id",
                                             "selection_policy", "selection_policy_sha256")):

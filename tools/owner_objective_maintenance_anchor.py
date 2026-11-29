@@ -42,12 +42,22 @@ MAINTENANCE_ACTION_SCOPES = (
      "title": "Publish an exact registered JSON worker selection"},
     {"action_id": "ENROLL-EXACT-JSON-PLAYBOOK-ADMINISTRATION", "scope_schema_id": "json-playbook-admin-enrollment-v1",
      "title": "Enroll exact JSON playbook administration"},
+    {"action_id": "RELEASE-EXACT-TICKET-CORE-POLICY-CONSUMER", "scope_schema_id": "ticket-core-policy-consumer-release-v1",
+     "title": "Release the exact Ticket Core policy consumer",
+     "component_id": "coordinated-release", "capability_name": "release.production.native.promote",
+     "capability_version": "2.0.0"},
 )
 ANCHOR_EXTENSION_FILES = (
     "tools/owner_objective_authority_enrollment.py",
     "implementation/kernel/owner_authorization_policy.py",
     "tools/owner_objective_anchor_successor.py",
     "tools/owner_objective_json_policy.py",
+    "tools/owner_objective_ticket_core_release.py",
+    "tools/deploy_live_container.py",
+    "tools/pmv4_host_release_guard.py",
+    "tools/pmv4_mcp_projection.py",
+    "tools/pmv4_ticket_core_exact_projection.py",
+    "tools/pmv4_e_ticket_owner_readback.py",
 )
 
 
@@ -296,6 +306,13 @@ def handle_handoff(p,pins):
     body=json.loads(pinned_bytes(p.ANCHOR_HANDOFF,0o400))
     need(set(body)=={"scope_sha256","reference"} and re.fullmatch("[0-9a-f]{64}",body["scope_sha256"]),"HANDOFF")
     ref=body["reference"]
+    if pins.get("schema_version") == "3.0":
+        from tools.pmv4_teams_objective_store import RootObjectiveStore
+        production = RootObjectiveStore().reviewed_offer("coordinated-release")
+        if (production is not None and production["scope"].get("action") == "RELEASE-EXACT-TICKET-CORE-POLICY-CONSUMER"
+                and p.hash_bytes(p.canonical(production["scope"])) == body["scope_sha256"]):
+            from tools.owner_objective_ticket_core_release import dispatch_release_handoff
+            return dispatch_release_handoff(pins, body)
     if pins.get("schema_version") in ("2.0","3.0"):
         # Only the independently pinned v2 closure can import the expanded
         # action. It consumes the SAME immutable handoff and original store.
@@ -477,6 +494,23 @@ def main():
     pins,p=verify_anchor()
     args=sys.argv[1:]
     if pins.get("schema_version")=="3.0":route_bootstrap(p,args)
+    if args == ["production-admission"]:
+        from tools.owner_objective_ticket_core_release import admission
+        print(json.dumps(admission(pins), sort_keys=True)); return
+    if len(args) == 4 and args[0] == "review-production":
+        need(not RECOVERY_ONLY, "SELECTED_GENERATION_REQUIRED")
+        from tools.owner_objective_ticket_core_release import admission, review_release
+        admission(pins)
+        print(json.dumps(review_release(*args[1:]), sort_keys=True)); return
+    if len(args) == 2 and args[0] == "production-preflight":
+        from tools.owner_objective_ticket_core_release import admission, exact_before_scope
+        admission(pins)
+        cfg, store, _ = context(p, pins)
+        offer = store.reviewed_offer("coordinated-release")
+        ready = (cfg.get("production_release_contract_version") == "2.0.0" and offer is not None
+                 and p.hash_bytes(p.canonical(offer["scope"])) == args[1]
+                 and exact_before_scope(offer["scope"]))
+        print(json.dumps({"ready": bool(ready)})); return
     if args==["maintenance-catalogue"]:
         print(json.dumps(maintenance_catalogue(pins),sort_keys=True));return
     if len(args)==6 and args[0]=="review-action":

@@ -72,6 +72,9 @@ jobs:
               tools/tests/test_owner_objective_json_prepare.py \
               tools/tests/test_owner_objective_json_binding_probe.py \
               tools/tests/test_owner_objective_json_ticket_hosting.py \
+              tools/tests/test_owner_objective_ticket_core_release.py \
+              tools/tests/test_ticket_core_release_host.py \
+              tools/tests/test_ticket_core_deploy_projection.py \
               tools/tests/test_owner_objective_enrollment_rebind.py \
               tools/tests/test_owner_objective_manual_revalidation.py \
               tools/tests/test_owner_objective_ci.py \
