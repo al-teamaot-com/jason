@@ -1937,6 +1937,62 @@ def open_circuit_breaker(
     save_control_state(state_root, state)
 
 
+COORDINATED_READBACK = Path("/etc/jason-owner-release/coordinated-readback/component.json")
+COORDINATED_DRAFT_READBACK = Path("/etc/jason-owner-release/coordinated-component-readback.json")
+COORDINATED_HEALTH_READER = Path("/usr/local/lib/jason/scoped-backport/tools/scoped_backport_component_readback.py")
+
+
+def _trusted_coordinated_health_reader() -> Path:
+    helper = COORDINATED_HEALTH_READER
+    for path in (helper, *helper.parents):
+        meta = path.lstat()
+        expected = stat.S_ISREG(meta.st_mode) if path == helper else stat.S_ISDIR(meta.st_mode)
+        if (not expected or meta.st_uid != 0 or meta.st_mode & 0o022
+                or path.is_symlink() or (path == helper and meta.st_nlink != 1)):
+            raise ReleaseManagerError("coordinated read-only health helper is untrusted")
+    return helper
+
+
+def _coordinated_breaker_manifest(state_root: Path, baseline: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Read-only component-aware preflight for breaker recovery alone.
+
+    Legacy release admission continues to require common revisions. The
+    installed root-owned component reader independently checks current
+    component images and their original host anchor. The caller still needs
+    the ordinary bounded recovery permit and the native root transition;
+    this observation is neither an approval nor a breaker closure.
+    """
+    if state_root.resolve() != DEFAULT_STATE.resolve():
+        return None
+    if os.path.lexists(COORDINATED_DRAFT_READBACK):
+        raise ReleaseManagerError("unsupported coordinated readback path")
+    if not os.path.lexists(COORDINATED_READBACK):
+        return None
+    revision = exact_sha(str(baseline.get("revision") or ""), "last_known_good")
+    if (os.geteuid() != 1000 or baseline.get("complete") is not True
+            or any(baseline.get(key) != revision for key in
+                   ("host_revision", "runtime_revision", "mcp_revision"))):
+        raise ReleaseManagerError("coordinated revalidation requires the existing legacy host anchor and observer")
+    helper = _trusted_coordinated_health_reader()
+    result = subprocess.run(
+        ["/usr/bin/python3", "-I", "-B", str(helper), "--capture-native-health"],
+        capture_output=True, text=True, timeout=90, check=False,
+    )
+    if result.returncode != 0 or not 0 < len(result.stdout) <= 65536:
+        raise ReleaseManagerError("coordinated read-only health was not verified")
+    observed = json.loads(result.stdout)
+    fields = ("revision", "host_revision", "host_release", "release_manager_source_revision",
+              "desired_state_policy_digest", "mobile_release_approval_policy_digest",
+              "mobile_release_approval_mode", "scheduled_control_units")
+    if (not isinstance(observed, dict) or observed.get("schema_version") != "1.0"
+            or observed.get("complete") is not True
+            or not re.fullmatch(r"[0-9a-f]{64}", str(observed.get("coordinated_readback_sha256") or ""))
+            or any(baseline.get(key) is None or observed.get(key) != baseline[key]
+                   for key in fields)):
+        raise ReleaseManagerError("coordinated read-only health does not match the protected host fingerprint")
+    return observed
+
+
 def revalidate_circuit_breaker(state_root: Path) -> dict[str, Any]:
     state = load_control_state(state_root)
     breaker = dict(state.get("circuit_breaker") or {})
@@ -1948,7 +2004,16 @@ def revalidate_circuit_breaker(state_root: Path) -> dict[str, Any]:
     if not SHA.fullmatch(revision):
         raise ReleaseManagerError("production circuit breaker is open and no valid last-known-good manifest exists")
     try:
-        verified = capture_production_manifest(revision)
+        coordinated = _coordinated_breaker_manifest(state_root, manifest)
+        verified = coordinated if coordinated is not None else capture_production_manifest(revision)
+        if coordinated is not None:
+            # Coordinated mode can never fall through to a local state write.
+            path = control_state_path(state_root)
+            info = path.lstat()
+            if (path.is_symlink() or not stat.S_ISREG(info.st_mode)
+                    or info.st_uid != 0 or info.st_nlink != 1
+                    or stat.S_IMODE(info.st_mode) != 0o600 or os.geteuid() != 1000):
+                raise ReleaseManagerError("coordinated breaker requires protected root transition")
     except Exception as exc:
         raise ReleaseManagerError(
             "production circuit breaker is open; authoritative health revalidation failed: " + str(exc)
@@ -1963,6 +2028,8 @@ def revalidate_circuit_breaker(state_root: Path) -> dict[str, Any]:
                 return snapshot
             time.sleep(0.5)
         raise ReleaseManagerError("root-governed breaker transition succeeded but readback did not converge")
+    if coordinated is not None:
+        raise ReleaseManagerError("coordinated breaker root transition unavailable")
     state["circuit_breaker"] = {
         "state": "closed",
         "reason": "authoritative_health_revalidated",
