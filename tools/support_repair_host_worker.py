@@ -49,6 +49,14 @@ class WorkerError(RuntimeError):
     pass
 
 
+class PatchTestFailure(WorkerError):
+    """A reproducible assertion failure, not an environment or authority error."""
+
+    def __init__(self, nodes: list[str]):
+        self.nodes = tuple(nodes)
+        super().__init__('regression test assertion failed: ' + ', '.join(self.nodes))
+
+
 def now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -1271,9 +1279,162 @@ def validate_patch(worktree: Path, test_paths: list[str], gate, policy: Mapping[
     test_env['PYTHONPATH'] = os.pathsep.join(
         [own_tools, previous_path] if previous_path else [own_tools]
     )
-    run([python_cmd, '-m', 'pytest', '-q', *selected],
-        cwd=worktree, env=test_env)
+    completed = subprocess.run(
+        [python_cmd, '-m', 'pytest', '-q', *selected],
+        cwd=worktree, env=test_env, capture_output=True, text=True, check=False,
+    )
+    if completed.returncode:
+        # Send only validated test identifiers, never arbitrary test output or
+        # potentially sensitive fixture values, into a reasoning request.
+        failures = [line for line in completed.stdout.splitlines()
+                    if line.startswith('FAILED ')]
+        nodes = []
+        for failure in failures:
+            match = re.fullmatch(
+                r'FAILED ([A-Za-z0-9_./-]+::[A-Za-z0-9_:.]+)(?:\[[^\]]*\])? - '
+                r'(?:AssertionError(?::.*)?|assert .+|Failed: DID NOT RAISE.*)',
+                failure,
+            )
+            if match and match.group(1).split('::', 1)[0] in selected:
+                nodes.append(match.group(1))
+        if (completed.returncode == 1 and failures and len(nodes) == len(failures)
+                and not any(line.startswith('ERROR ') for line in completed.stdout.splitlines())):
+            raise PatchTestFailure(sorted(set(nodes))[:12])
+        raise WorkerError(f'regression test execution failed (exit {completed.returncode}); '
+                          'not a verified assertion-only failure')
     return selected
+
+
+def validation_candidate(worktree: Path, gate, policy: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Identify an owned, bounded tracked patch without changing its bytes."""
+    if (run(['git', 'rev-parse', '--show-toplevel'], cwd=worktree) != str(worktree.resolve())
+            or run(['git', 'diff', '--cached', '--name-only'], cwd=worktree)
+            or run(['git', 'ls-files', '--others', '--exclude-standard'], cwd=worktree)):
+        return None
+    paths = sorted(changed_files(worktree))
+    if not paths or len(paths) > int(policy.get('max_changed_files', 25)):
+        return None
+    for path in paths:
+        target = worktree / path
+        if (gate.path_denial_reason(path, dict(policy)) or target.is_symlink()
+                or not target.is_file() or worktree.resolve() not in target.resolve().parents):
+            return None
+    stats = run(['git', 'diff', '--numstat', 'HEAD'], cwd=worktree).splitlines()
+    counts = [line.split('\t', 2) for line in stats]
+    if (len(counts) != len(paths)
+            or any(len(row) != 3 or not row[0].isdigit() or not row[1].isdigit()
+                   for row in counts)
+            or sum(int(row[0]) + int(row[1]) for row in counts)
+                   > int(policy.get('max_changed_lines', 800))):
+        return None
+    patch = run(['git', 'diff', '--binary', '--no-ext-diff', 'HEAD'], cwd=worktree)
+    if not patch or len(patch.encode()) > 50000:
+        return None
+    head = run(['git', 'rev-parse', 'HEAD'], cwd=worktree)
+    branch = run(['git', 'branch', '--show-current'], cwd=worktree)
+    if not re.fullmatch(r'[0-9a-f]{40}', head) or not branch:
+        return None
+    return {
+        'head': head, 'branch': branch, 'paths': paths,
+        'patch_sha256': hashlib.sha256(patch.encode()).hexdigest(),
+        'test_paths': [path for path in paths if gate.is_test_path(path, dict(policy))],
+    }
+
+
+def apply_and_validate_candidate(
+    worktree: Path, spool: Path, item: Mapping[str, str], record: dict[str, Any],
+    edits: list[Mapping[str, Any]], test_paths: list[str], gate, policy: Mapping[str, Any],
+    *, phase: str,
+) -> list[str] | None:
+    """Reuse the existing repair queue for a bounded assertion-only correction.
+
+    Never reset a worktree, re-run a denied operation, weaken the regression
+    tests, or retry an unowned or externally modified patch.
+    """
+    retry = record.get('validation_retry_candidate')
+    clean = not run(['git', 'status', '--porcelain', '--untracked-files=all'], cwd=worktree)
+    if retry is not None:
+        if (not isinstance(retry, dict)
+                or retry != validation_candidate(worktree, gate, policy)
+                or retry['branch'] != record.get('branch')):
+            raise WorkerError('validation retry candidate changed; preserve worktree for review')
+        pinned_tests = set(retry['test_paths'])
+        if any(str(edit.get('path') or '').strip() in pinned_tests for edit in edits):
+            raise WorkerError('validation retry cannot modify pinned regression tests')
+        test_paths = sorted(set(test_paths) | pinned_tests)
+    try:
+        apply_edits(worktree, edits, gate, policy)
+    except WorkerError as exc:
+        if (retry is None and phase == 'implementing'
+                and queue_bounded_anchor_correction(
+                    spool, worktree, item, record, edits, test_paths, exc, gate, policy)):
+            return None
+        raise
+    candidate = validation_candidate(worktree, gate, policy) if clean or retry is not None else None
+    if retry is not None and candidate is None:
+        raise WorkerError('validation retry exceeded owned candidate boundary')
+    try:
+        tests = validate_patch(worktree, test_paths, gate, policy)
+    except PatchTestFailure as failure:
+        attempts = int(record.get('proposal_retries') or 0)
+        # Share the existing proposal retry budget, not a second retry loop.
+        limit = min(2, max(0, int(policy.get('max_validation_retries', 2))))
+        if (candidate is None or not candidate['test_paths']
+                or candidate['branch'] != record.get('branch') or attempts >= limit
+                or candidate != validation_candidate(worktree, gate, policy)):
+            raise
+        prior_rid = str(record.get('reasoning_request_id') or '')
+        if not re.fullmatch(r'[0-9a-f]{64}', prior_rid):
+            raise
+        excerpts = source_excerpts_for_paths(
+            worktree, candidate['paths'], gate, policy,
+            terms=[node.split('::')[-1] for node in failure.nodes],
+            limit=8, content_limit=14000,
+        )
+        if not excerpts:
+            raise
+        evidence = {
+            'support_item': item['id'], 'reasoning_request_id': prior_rid,
+            'candidate': candidate, 'failed_tests': list(failure.nodes),
+            'preserved_patch': run(['git', 'diff', '--binary', '--no-ext-diff', 'HEAD'], cwd=worktree),
+        }
+        if hashlib.sha256(evidence['preserved_patch'].encode()).hexdigest() != candidate['patch_sha256']:
+            raise WorkerError('validation candidate changed while recording evidence')
+        evidence_path = spool / 'recovery-evidence' / (prior_rid + '-validation.json')
+        if evidence_path.exists():
+            if json.loads(evidence_path.read_text()) != evidence:
+                raise WorkerError('validation recovery evidence conflicts with original patch')
+        else:
+            atomic_json(evidence_path, evidence)
+        rid = queue_reasoning(
+            spool, kind='edit_plan', item=item,
+            context={
+                'validation_feedback': (
+                    'The candidate failed a regression assertion. Correct the existing source '
+                    'using the supplied current excerpts and failed test identifiers. '
+                    'Do not modify the already changed regression test files, weaken assertions, '
+                    'change authority, or perform deployment. Keep the original acceptance scope.'),
+                'failed_tests': list(failure.nodes),
+                'pinned_regression_tests': candidate['test_paths'],
+                'final_evidence_turn': True,
+                'source_excerpts': excerpts,
+                'prior_candidate_sha256': candidate['patch_sha256'],
+                'retry_number': attempts + 1,
+            },
+        )
+        if rid == prior_rid:
+            raise WorkerError('validation recovery repeated the prior request')
+        record.update({
+            'phase': phase, 'reasoning_request_id': rid,
+            'proposal_retries': attempts + 1, 'validation_retry_candidate': candidate,
+            'reason': str(failure) + '; bounded correction queued',
+            'updated_at': now(),
+        })
+        return None
+    if candidate is not None and candidate != validation_candidate(worktree, gate, policy):
+        raise WorkerError('validation changed candidate bytes; do not publish')
+    record.pop('validation_retry_candidate', None)
+    return tests
 
 
 def pr_body(item: Mapping[str, str], regression_test: str) -> str:
@@ -3560,8 +3721,12 @@ def main() -> int:
                     if result.get('blocked_reason'):
                         record.update({'phase': 'blocked', 'reason': str(result['blocked_reason']), 'updated_at': now()})
                         continue
-                    apply_edits(worktree, list(result.get('edits') or []), gate, policy)
-                    validate_patch(worktree, list(result.get('test_paths') or []), gate, policy)
+                    tests = apply_and_validate_candidate(
+                        worktree, spool, item, record, list(result.get('edits') or []),
+                        list(result.get('test_paths') or []), gate, policy, phase='ci_repairing',
+                    )
+                    if tests is None:
+                        continue
                     commit_existing(worktree, item_id)
                     record.update({
                         'phase': 'pr_validating',
@@ -3749,7 +3914,7 @@ def main() -> int:
                 edits = list(result.get('edits') or [])
                 test_paths = list(result.get('test_paths') or [])
                 changed_tests = proposed_test_edits(edits, test_paths, gate, policy)
-                if not changed_tests:
+                if not changed_tests and record.get('validation_retry_candidate') is None:
                     retries = int(record.get('proposal_retries', 0))
                     if retries >= 2:
                         record.update({
@@ -3787,16 +3952,12 @@ def main() -> int:
                         'updated_at': now(),
                     })
                     continue
-                try:
-                    apply_edits(worktree, edits, gate, policy)
-                except WorkerError as exc:
-                    if queue_bounded_anchor_correction(
-                        spool, worktree, item, record, edits, test_paths,
-                        exc, gate, policy,
-                    ):
-                        continue
-                    raise
-                tests = validate_patch(worktree, test_paths, gate, policy)
+                tests = apply_and_validate_candidate(
+                    worktree, spool, item, record, edits, test_paths, gate, policy,
+                    phase='implementing',
+                )
+                if tests is None:
+                    continue
                 number = commit_and_pr(repo, worktree, item, tests[0])
                 record.update({
                     'phase': 'pr_validating',

@@ -1,0 +1,5 @@
+{
+  "enabled": false,
+  "backend": "codex_subscription",
+  "retry_seconds": 900
+}

@@ -24,6 +24,10 @@ _BILLING_ERRORS = {
 logger = logging.getLogger(__name__)
 
 
+class ReasoningDeferred(RuntimeError):
+    """Configured reasoning is unavailable; leave queued work pending."""
+
+
 def _billing_blocker(exc: BaseException) -> str | None:
     if not isinstance(exc, ConnectorTransportError):
         return None
@@ -295,7 +299,12 @@ class SupportRepairReasoningMaintenance:
             ModelRuntimeAdapter, ollama_extended_generation_schema,
             validate_extended_local_result,
         )
+        from .configured_reasoning import ConfiguredReasoningClient
         adapter = self.structured_client
+        if isinstance(adapter, ConfiguredReasoningClient):
+            if adapter.completed_backend != "local":
+                return None
+            adapter = adapter.completed_client
         if (self.local_prompt_max_bytes is None
                 or self.fallback_structured_client is not None
                 or not isinstance(adapter, ModelRuntimeAdapter)
@@ -401,7 +410,7 @@ class SupportRepairReasoningMaintenance:
                     'for final edits or a genuine block return an empty evidence_requests array. '
                     'Do not invent unseen code, and do not weaken governance.'
                 )
-            if is_development and context.get('final_evidence_turn') is True:
+            if context.get('final_evidence_turn') is True:
                 system += (
                     ' This is the LAST authorized source-evidence turn. '
                     'The independent host has exhausted its bounded read-only evidence budget: '
@@ -411,6 +420,15 @@ class SupportRepairReasoningMaintenance:
                     'if the source is still insufficient, return no edits and set '
                     'blocked_reason to the precise missing source and why it is needed. '
                     'Do not guess unseen text, fabricate success, or ask for more tools.'
+                )
+            if context.get('pinned_regression_tests'):
+                system += (
+                    ' This is a bounded validation correction for a preserved candidate. '
+                    'Existing changed regression tests are pinned and must not be edited. '
+                    'A source-only correction is sufficient; the host reruns the pinned tests. '
+                    'Use only the supplied current candidate excerpts. '
+                    'Return no evidence_requests because the candidate is already modified. '
+                    'If the correction cannot be made from this evidence, return a specific blocker.'
                 )
             schema = _edit_schema()
             if self.local_prompt_max_bytes is not None:
@@ -578,9 +596,18 @@ class SupportRepairReasoningMaintenance:
                     'result': result,
                     'completed_at': _now(),
                 }
+                from .configured_reasoning import ConfiguredReasoningClient
+                if isinstance(self.structured_client, ConfiguredReasoningClient):
+                    route_evidence = self.structured_client.completion_evidence()
+                    if route_evidence is not None:
+                        payload['reasoning_route'] = route_evidence
                 local_route = self.local_route_evidence()
                 if local_route is not None:
                     payload['non_metered_reasoning'] = local_route
+            except ReasoningDeferred:
+                # No failure receipt: the existing request remains eligible on
+                # a later tick. Never spend through another provider implicitly.
+                break
             except Exception as exc:
                 payload = {
                     'status': 'failed',
