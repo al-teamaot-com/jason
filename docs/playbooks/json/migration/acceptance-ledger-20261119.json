@@ -388,11 +388,11 @@
       "interruption_recovery_end_to_end_pass": false,
       "isolated_live_provider_shadow_pass": false,
       "json_activation": "shadow",
-      "json_fingerprint": "0ab72803eb8ada6790c20fe485e95e4b204283525e94eeeded8040c642f062d5",
+      "json_fingerprint": "7882908a375158f7111795aaf5cb45d7402bae0ef8eb1d7f1c108fc5844ab1dc",
       "json_schema_pass": true,
       "json_semantic_known_capabilities_pass": true,
       "json_source_path": "docs/playbooks/json/migration/candidates/offline_ticket_context_augmentation.v1.json",
-      "json_version": "0.1.0-migration.3",
+      "json_version": "0.1.0-migration.4",
       "legacy_registry_version": "0.1.0",
       "legacy_retired": false,
       "legacy_source": "docs/playbooks/Jason-Offline-Ticket-Context-Augmentation.md",
@@ -402,17 +402,17 @@
       "narrow_same_fixture_legacy_intent_parity": true,
       "no_legacy_registry_mutation_authority_expansion": true,
       "production_json_activated": false,
-      "source_declared_write_capabilities": [],
+      "source_declared_write_capabilities": [
+        "service.ticket.note.create"
+      ],
       "source_legacy_allowed_write_capabilities": [
         "service.ticket.note.create"
       ],
       "synthetic_dry_run_smoke_available": true,
       "unresolved_gaps": [
-        "10-minute source-version conditional recheck and durable augmentation state",
-        "same-site role refresh, active fixed-server read-only Get-NetIPConfiguration witness and complete evidence correlation",
-        "per-company exact DEB asset selection identity and all uncertainty branches",
-        "approved internal note creation, deterministic technical note renderer and no-duplicate provider note readback",
-        "full worker source-to-JSON isolation and live preproduction provider acceptance"
+        "Fresh provider-connected acceptance of exact CI/device/DEB/site peer and active server witness evidence",
+        "Owner-reviewed selection, exact immutable activation, finite promotion and client-scoped grants not deployed for this version",
+        "Live ten-minute/material-change lifecycle, note readback/recovery and source isolation remain unaccepted"
       ]
     },
     {

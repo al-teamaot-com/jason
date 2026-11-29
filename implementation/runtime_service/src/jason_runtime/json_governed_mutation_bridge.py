@@ -319,6 +319,49 @@ class SQLiteJsonMutationCheckpoint:
             latest = receipt
         return latest
 
+    def latest_append_note_receipt(self, *, document: PlaybookDocument,
+                                   client_id: str, target_id: str) -> Mapping[str, Any] | None:
+        """Verified historical append evidence for cache repair; never authority."""
+        from .json_internal_note_projection import validate_append_state
+        _note_need(document.payload.get("expected_state", {}).get("note_mode") == "append_history",
+                   "NOTE_APPEND_DOCUMENT_REQUIRED")
+        row = self.db.execute(
+            "SELECT * FROM json_mutation_checkpoints WHERE client_id=? AND target_id=?"
+            " AND playbook_id=? AND state='verified'"
+            " AND verified_note_receipt_json IS NOT NULL ORDER BY rowid DESC LIMIT 1",
+            (client_id, target_id, document.playbook_id),
+        ).fetchone()
+        if row is None:
+            return None
+        try:
+            receipt = json.loads(row["verified_note_receipt_json"])
+            if (not isinstance(receipt, dict) or set(receipt) != {
+                    "ticket_id", "client_id", "note_id", "creator_resource_id", "title",
+                    "body_sha256", "ticket_lifecycle_sha256", "append_state"}
+                    or receipt["ticket_id"] != target_id or receipt["client_id"] != client_id
+                    or type(receipt["note_id"]) is not int or receipt["note_id"] < 1
+                    or type(receipt["creator_resource_id"]) is not int
+                    or receipt["creator_resource_id"] < 1
+                    or receipt["title"] != document.payload["expected_state"].get("append_note_title")
+                    or not all(isinstance(receipt[k], str) and re.fullmatch(
+                        r"[0-9a-f]{64}", receipt[k]) for k in
+                        ("body_sha256", "ticket_lifecycle_sha256"))):
+                raise ValueError("invalid append receipt")
+            validate_append_state(receipt["append_state"])
+            if (row["verification_step_id"] != "verify_note"
+                    or row["terminal_step_id"] != "verified_complete"
+                    or _digest({
+                        "intent_fingerprint": row["intent_fingerprint"],
+                        "verification_step_id": row["verification_step_id"],
+                        "verified_fact": "exact_appended_note_creator_body_and_baseline_readback",
+                        "terminal_step_id": row["terminal_step_id"],
+                        "observed": receipt,
+                    }) != row["evidence_sha256"]):
+                raise ValueError("changed append receipt")
+        except (ValueError, TypeError, KeyError) as exc:
+            raise JsonGovernedMutationBoundaryError("NOTE_APPEND_RECEIPT_UNTRUSTED") from exc
+        return receipt
+
     def pending_managed_note(self, *, document: PlaybookDocument,
                              client_id: str, target_id: str) -> JsonMutationPlan | None:
         """Recover the original exact pending intent; never mint a retry."""
@@ -493,6 +536,11 @@ def _verification_contract(plan: JsonMutationPlan, document: PlaybookDocument):
             "service.ticket.notes.search", {"ticket_id": plan.target_id},
             "exact_creator_visibility_note_body_and_sha_readback", "verified_complete"),
     }
+    if (plan.playbook_id not in profiles and
+            document.payload.get("expected_state", {}).get("note_mode") == "append_history"):
+        profiles[plan.playbook_id] = (
+            "service.ticket.notes.search", {"ticket_id": plan.target_id},
+            "exact_appended_note_creator_body_and_baseline_readback", "verified_complete")
     if plan.playbook_id not in profiles:
         raise JsonGovernedMutationBoundaryError("MUTATION_VERIFICATION_PROFILE_UNSUPPORTED")
     capability, arguments, fact_name, terminal = profiles[plan.playbook_id]
@@ -922,6 +970,11 @@ def _note_payload(document: PlaybookDocument, arguments: Mapping[str, Any],
         _note_need(payload["title"] == base or re.fullmatch(
             re.escape(base) + r" (?:[2-9]|[1-9][0-9]+)", payload["title"]) is not None,
             "NOTE_REVIEWED_TITLE_CHANGED")
+    elif expected.get("note_mode") == "append_history":
+        _note_need(capability == "service.ticket.note.create"
+                   and payload["title"] == expected.get("append_note_title")
+                   and expected.get("internal_note_type") == 3 and expected.get("publish") == 2,
+                   "NOTE_REVIEWED_APPEND_CONTRACT_CHANGED")
     else:
         raise JsonGovernedMutationBoundaryError("NOTE_PROJECTION_SOURCE_UNSUPPORTED")
     return payload
@@ -930,6 +983,12 @@ def _note_payload(document: PlaybookDocument, arguments: Mapping[str, Any],
 def _note_projection_contract(document: PlaybookDocument, projection: Any):
     from .json_activity_projection import ActivityProjectionIntent
     from .json_gpt_insights_projection import GptInsightProjection
+    from .json_internal_note_projection import AppendInternalNoteProjection
+    if (type(projection) is AppendInternalNoteProjection and
+            document.payload["expected_state"].get("note_mode") == "append_history"):
+        return (None, projection.revised_sha256, "append_gate",
+                "verified_append_disposition", "verified_exact_note_mutation_arguments",
+                "exact_promoted_internal_note_append", "append_update_forbidden")
     if (document.playbook_id == "gpt_insights_tech_assist"
         and type(projection) is GptInsightProjection):
         return (projection.previous_sha256, projection.revised_sha256, "classify",
@@ -998,6 +1057,10 @@ def build_projected_managed_note_plan(
         "ticket_read": _note_ticket_selector(document, client_id=client_id,
                                              target_id=target_id),
     }
+    if document.payload["expected_state"].get("note_mode") == "append_history":
+        from .json_internal_note_projection import validate_append_baseline, validate_append_state
+        binding["append_baseline"] = list(validate_append_baseline(projection.baseline))
+        binding["append_state"] = validate_append_state(projection.state_binding)
     facts = {
         "client_id": client_id, "target_id": target_id,
         disposition_fact: disposition, args_fact: dict(projection.arguments),
@@ -1044,10 +1107,17 @@ def _assert_projected_note_intent(plan: JsonMutationPlan, document: PlaybookDocu
         "kind", "creator_resource_id", "prior_sha256", "revised_sha256",
         "ticket_snapshot_sha256", "ticket_lifecycle_sha256",
     }
-    _note_need(isinstance(binding, Mapping) and set(binding) in (
+    append_mode = document.payload["expected_state"].get("note_mode") == "append_history"
+    allowed_keys = (binding_keys | {"ticket_read", "append_baseline", "append_state"},) if append_mode else (
         binding_keys, binding_keys | {"ticket_read"})
+    _note_need(isinstance(binding, Mapping) and set(binding) in allowed_keys
         and binding["kind"] == "managed_internal_note_v1",
         "NOTE_EVIDENCE_BINDING_REQUIRED")
+    if append_mode:
+        from .json_internal_note_projection import validate_append_baseline, validate_append_state
+        validate_append_baseline(binding["append_baseline"])
+        validate_append_state(binding["append_state"])
+        _note_need(plan.capability == "service.ticket.note.create", "NOTE_APPEND_UPDATE_FORBIDDEN")
     selector = _note_ticket_selector(document, client_id=plan.client_id,
                                     target_id=plan.target_id)
     # Historical persisted plans predate the selector field and used only the
@@ -1094,11 +1164,26 @@ def _note_check_owned(note: Mapping[str, Any], plan: JsonMutationPlan) -> int:
     return note_id
 
 
+def _note_append_records(reads: Any, *, plan: JsonMutationPlan, verification=None):
+    from .json_internal_note_projection import append_note_baseline
+    arguments = (verification.arguments if verification is not None
+                 else {"ticket_id": plan.target_id})
+    notes = _note_records(reads.execute("service.ticket.notes.search", arguments))
+    baseline = append_note_baseline(notes, ticket_id=int(plan.target_id),
+                                    title=plan.arguments["payload"]["title"])
+    return notes, baseline
+
+
 def _note_preflight(reads: Any, plan: JsonMutationPlan,
                     document: PlaybookDocument) -> None:
     current = _note_current_ticket(reads, plan=plan, document=document)
     _note_need(_digest(current) == plan.evidence_binding["ticket_snapshot_sha256"],
                "NOTE_TICKET_SNAPSHOT_CHANGED")
+    if "append_baseline" in plan.evidence_binding:
+        _, current_baseline = _note_append_records(reads, plan=plan)
+        _note_need(_canonical(list(current_baseline)) == _canonical(plan.evidence_binding["append_baseline"]),
+                   "NOTE_APPEND_BASELINE_CHANGED")
+        return
     prior = _note_current_title(reads, plan=plan)
     if plan.capability == "service.ticket.note.create":
         _note_need(prior is None, "NOTE_CREATE_TITLE_ALREADY_EXISTS")
@@ -1119,7 +1204,18 @@ def _note_after(reads: Any, plan: JsonMutationPlan,
     _note_need(_digest(_note_lifecycle(current)) == plan.evidence_binding["ticket_lifecycle_sha256"],
                "NOTE_TICKET_LIFECYCLE_CHANGED")
     verification, _, _ = _verification_contract(plan, document)
-    note = _note_current_title(reads, plan=plan, verification=verification)
+    if "append_baseline" in plan.evidence_binding:
+        notes, current_baseline = _note_append_records(reads, plan=plan, verification=verification)
+        before = {row["note_id"]: row["record_sha256"] for row in plan.evidence_binding["append_baseline"]}
+        after = {row["note_id"]: row["record_sha256"] for row in current_baseline}
+        _note_need(all(after.get(ident) == digest for ident, digest in before.items()),
+                   "NOTE_APPEND_BASELINE_CHANGED")
+        added = set(after) - set(before)
+        _note_need(len(added) == 1, "NOTE_APPEND_NEW_ID_NOT_UNIQUE")
+        note_id = next(iter(added))
+        note = next(note for note in notes if str(note["id"]) == str(note_id))
+    else:
+        note = _note_current_title(reads, plan=plan, verification=verification)
     _note_need(note is not None, "NOTE_READBACK_MISSING")
     note_id = _note_check_owned(note, plan)
     _note_need(note["description"] == plan.arguments["payload"]["description"]
@@ -1129,7 +1225,9 @@ def _note_after(reads: Any, plan: JsonMutationPlan,
             "title": plan.arguments["payload"]["title"],
             "creator_resource_id": plan.evidence_binding["creator_resource_id"],
             "body_sha256": plan.evidence_binding["revised_sha256"],
-            "ticket_lifecycle_sha256": plan.evidence_binding["ticket_lifecycle_sha256"]}
+            "ticket_lifecycle_sha256": plan.evidence_binding["ticket_lifecycle_sha256"],
+            **({"append_state": dict(plan.evidence_binding["append_state"])}
+               if "append_baseline" in plan.evidence_binding else {})}
 
 
 def _note_connector_receipt(response: Mapping[str, Any], plan: JsonMutationPlan,
