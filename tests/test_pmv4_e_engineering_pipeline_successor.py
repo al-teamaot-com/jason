@@ -1239,3 +1239,154 @@ def test_post_retirement_reader_rebind_rejects_unrelated_change(post_retirement_
         before[m.POST_RETIREMENT_POLICY]=m.image(m.canon(policy),0,0o600)
     with pytest.raises(PermissionError):
         a.post_retirement_reader_images(before,after)
+
+
+def worker_replacement_inputs(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+    from tools import pmv4_e_engineering_manager_guard as g
+
+    monkeypatch.setattr(m, "LIB", tmp_path / "workers")
+    m.LIB.mkdir(mode=0o700)
+    old = {name: ("VALUE = 1  # " + name + "\n").encode()
+           for name in sorted(g.WORKER_REPLACEMENT_ARTIFACTS)}
+    source = {"tools/" + name: raw.replace(b"= 1", b"= 2") for name, raw in old.items()}
+    r = {
+        "schema_version": "1.1", "action": g.PIPELINE_ACTION, "status": "accepted",
+        "candidate_sha": "a"*40, "rollback_sha": g.LKG,
+        "predecessor_candidate_sha": g.POST_RETIREMENT_MANAGER_PREDECESSOR,
+        "predecessor_receipt_sha256": "b"*64, "scope_sha256": "c"*64,
+        "approval_sha256": "d"*64, "stage_e_sha256": g.STAGE_E_SHA256,
+        "parallel_result_sha256": g.PARALLEL_RESULT, "effective_policy_sha256": "e"*64,
+        "guard_sha256": "f"*64, "unit_sha256": {n: "1"*64 for n in g.UNITS},
+        "artifact_sha256": {n: pin or "2"*64 for n, pin in g.ARTIFACTS.items()},
+        "pipeline_artifact_sha256": {n: "3"*64 for n in g.CLOSED_LOOP_PIPELINE_ARTIFACTS},
+        "engineering_source_sha": g.PIPELINE_SOURCE_SHA,
+        "accepted_at": datetime.now(timezone.utc).isoformat(),
+    }
+    r["artifact_sha256"]["owner_approved_development_worker.py"] = g.POST_RETIREMENT_OWNER_WORKER_SHA256
+    r["pipeline_artifact_sha256"].update({n: m.digest(raw) for n, raw in old.items()})
+    receipt_raw = m.canon(r)
+    observed = {m.RECEIPT: m.image(receipt_raw, 0, 0o444)}
+    for name, raw in old.items():
+        path = m.LIB / name
+        path.write_bytes(raw)
+        path.chmod(0o700)
+        observed[path] = m.image(raw, 1000, 0o700)
+    profile = {
+        "schema_version": "1.0", "mode": "plan_only", "source_sha": "4"*40,
+        "predecessor_candidate_sha": r["candidate_sha"],
+        "predecessor_receipt_sha256": m.digest(receipt_raw), "required_scheduled_cycles": 2,
+        "workers": {n: {"before_sha256": m.digest(raw),
+                        "after_sha256": m.digest(source["tools/" + n])}
+                    for n, raw in old.items()},
+    }
+    return dict(profile=profile, observed=observed, source_sha=profile["source_sha"], source_files=source)
+
+
+def test_worker_replacement_plan_preserves_existing_receipt_and_has_no_apply_authority(tmp_path, monkeypatch):
+    from copy import deepcopy
+    inputs = worker_replacement_inputs(tmp_path, monkeypatch)
+    unchanged = deepcopy(inputs)
+    result = m.build_worker_replacement_plan(**inputs)
+    assert inputs == unchanged
+    assert result["status"] == "source_only_not_production_eligible"
+    assert result["production_authority"] is False
+    assert result["native_admission_required"] is True
+    assert result["manager_receipt_update_required"] is True
+    assert result["engineering_source_sha"] == json.loads(inputs["observed"][m.RECEIPT][0])["engineering_source_sha"]
+    assert m.decode(result["preserved_images"], {m.RECEIPT})[m.RECEIPT] == inputs["observed"][m.RECEIPT]
+    assert set(result["before_images"]) == set(result["after_images"]) == set(result["changes"])
+    for path, before in inputs["observed"].items():
+        if path != m.RECEIPT:
+            assert path.read_bytes() == before[0]
+    material = {k: v for k, v in result.items() if k != "scope_sha256"}
+    assert m.digest(m.canon(material)) == result["scope_sha256"]
+    native = object.__new__(m.PipelineSuccessor)
+    native.n = {"owner": Mock()}
+    with pytest.raises(PermissionError):
+        native.apply(result, result["scope_sha256"])
+    native.n["owner"].assert_not_called()
+
+
+@pytest.mark.parametrize("key,value", [
+    ("predecessor_candidate_sha", "9"*40),
+    ("predecessor_receipt_sha256", "9"*64),
+    ("source_sha", "not-a-revision"),
+    ("mode", "apply"),
+    ("production_authority", True),
+    ("required_scheduled_cycles", 1),
+    ("required_scheduled_cycles", True),
+])
+def test_worker_replacement_profile_denies_changed_identity_and_authority(tmp_path, monkeypatch, key, value):
+    inputs = worker_replacement_inputs(tmp_path, monkeypatch)
+    inputs["profile"][key] = value
+    with pytest.raises(PermissionError):
+        m.build_worker_replacement_plan(**inputs)
+
+
+@pytest.mark.parametrize("fault", [
+    "extra_target", "missing_target", "extra_source", "source_revision",
+    "source_bytes", "installed_bytes", "installed_mode", "receipt_bytes", "syntax",
+])
+def test_worker_replacement_plan_denies_incomplete_or_drifted_material(tmp_path, monkeypatch, fault):
+    inputs = worker_replacement_inputs(tmp_path, monkeypatch)
+    name = "support_repair_host_worker.py"
+    path = m.LIB / name
+    if fault == "extra_target":
+        inputs["profile"]["workers"]["release_manager_host_runner.py"] = dict(
+            inputs["profile"]["workers"][name])
+    elif fault == "missing_target":
+        del inputs["observed"][path]
+    elif fault == "extra_source":
+        inputs["source_files"]["tools/foreign.py"] = b"VALUE = 2\n"
+    elif fault == "source_revision":
+        inputs["source_sha"] = "5"*40
+    elif fault == "source_bytes":
+        inputs["source_files"]["tools/" + name] += b"# drift\n"
+    elif fault == "installed_bytes":
+        inputs["observed"][path] = m.image(b"VALUE = 99\n", 1000, 0o700)
+    elif fault == "installed_mode":
+        inputs["observed"][path] = m.image(inputs["observed"][path][0], 1000, 0o777)
+    elif fault == "receipt_bytes":
+        raw = inputs["observed"][m.RECEIPT][0] + b"\n"
+        inputs["observed"][m.RECEIPT] = m.image(raw, 0, 0o444)
+    elif fault == "syntax":
+        raw = b"def broken(\n"
+        inputs["source_files"]["tools/" + name] = raw
+        inputs["profile"]["workers"][name]["after_sha256"] = m.digest(raw)
+    with pytest.raises(PermissionError):
+        m.build_worker_replacement_plan(**inputs)
+
+
+def test_worker_replacement_selection_is_configuration_only(tmp_path, monkeypatch):
+    inputs = worker_replacement_inputs(tmp_path, monkeypatch)
+    removed = "engineering_supervisor.py"
+    del inputs["profile"]["workers"][removed]
+    del inputs["observed"][m.LIB / removed]
+    del inputs["source_files"]["tools/" + removed]
+    result = m.build_worker_replacement_plan(**inputs)
+    assert list(result["changes"]) == [str(m.LIB / "support_repair_host_worker.py")]
+
+
+def test_worker_replacement_retained_plan_restores_partial_fixture_write(tmp_path, monkeypatch):
+    inputs = worker_replacement_inputs(tmp_path, monkeypatch)
+    # Persist and reload the actual planned images as a different process would.
+    plan_file = tmp_path / "plan.json"
+    plan_file.write_bytes(m.canon(m.build_worker_replacement_plan(**inputs)))
+    retained = json.loads(plan_file.read_bytes())
+    paths = {Path(p) for p in retained["changes"]}
+    before = m.decode(retained["before_images"], paths)
+    after = m.decode(retained["after_images"], paths)
+    assert m.digest(m.canon(retained["before_images"])) == retained["rollback"]["before_images_sha256"]
+    first = sorted(paths)[0]
+    first.write_bytes(after[first][0])
+    assert first.read_bytes() != before[first][0]
+    # Fixture filesystem only: consume the saved rollback bytes after interruption.
+    attempted = {first}
+    for name in retained["rollback"]["restore_order"]:
+        path = Path(name)
+        if path in attempted:
+            path.write_bytes(before[path][0])
+            path.chmod(before[path][3])
+    assert {p: p.read_bytes() for p in paths} == {p: image[0] for p, image in before.items()}
+    assert retained["preserved_images"] == m.encode({m.RECEIPT: inputs["observed"][m.RECEIPT]})

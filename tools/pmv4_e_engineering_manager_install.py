@@ -169,6 +169,71 @@ def decode(values, allowed):
             for k, v in values.items()}
 
 
+def build_worker_replacement_plan(*, profile, observed, source_sha, source_files):
+    """Prepare exact worker/rollback bytes without admitting or applying them.
+
+    Inputs are read-only snapshots. This deliberately has no CLI dispatch,
+    signing, receipt publication or production-write port. Existing native
+    admission must independently review source, custody, CI and authority.
+    """
+    from tools import pmv4_e_engineering_manager_guard as guard
+
+    receipt_image = observed.get(RECEIPT) if isinstance(observed, dict) else None
+    need(isinstance(receipt_image, tuple) and len(receipt_image) == 4
+         and all(type(value) is int for value in receipt_image[1:])
+         and receipt_image[1:] == (0, 0, 0o444), "WORKER_PLAN_RECEIPT_CUSTODY")
+    receipt = guard.validate_worker_replacement_profile(profile, receipt_image[0])
+    names = sorted(profile["workers"])
+    targets = {LIB / name for name in names}
+    need(set(observed) == targets | {RECEIPT}, "WORKER_PLAN_OBSERVED_TARGETS")
+    need(source_sha == profile["source_sha"] and isinstance(source_files, dict)
+         and set(source_files) == {"tools/" + name for name in names},
+         "WORKER_PLAN_SOURCE_SET")
+    before, after = {}, {}
+    for name in names:
+        path = LIB / name
+        prior, proposed = observed[path], source_files["tools/" + name]
+        need(isinstance(prior, tuple) and len(prior) == 4
+             and all(type(value) is int for value in prior[1:])
+             and prior[1:] == (1000, 1000, 0o700)
+             and isinstance(prior[0], bytes) and 0 < len(prior[0]) <= 2_000_000
+             and isinstance(proposed, bytes) and 0 < len(proposed) <= 2_000_000,
+             "WORKER_PLAN_ARTIFACT_CUSTODY")
+        pins = profile["workers"][name]
+        need(digest(prior[0]) == pins["before_sha256"]
+             and digest(proposed) == pins["after_sha256"], "WORKER_PLAN_SOURCE_DRIFT")
+        try:
+            compile(proposed, "tools/" + name, "exec", dont_inherit=True)
+        except (SyntaxError, ValueError) as exc:
+            raise PermissionError("ENGINEERING_MANAGER_INSTALL_WORKER_PLAN_SOURCE_SYNTAX") from exc
+        before[path], after[path] = prior, image(proposed, prior[1], prior[3])
+    row = {
+        "schema_version": "1.0",
+        "action": "PLAN-EXACT-ENGINEERING-WORKER-REPLACEMENT",
+        "status": "source_only_not_production_eligible",
+        "source_sha": source_sha,
+        "profile_sha256": digest(canon(profile)),
+        "predecessor_candidate_sha": receipt["candidate_sha"],
+        "predecessor_receipt_sha256": digest(receipt_image[0]),
+        "engineering_source_sha": receipt["engineering_source_sha"],
+        "changes": {str(path): {"before": describe(before[path]), "after": describe(after[path])}
+                    for path in sorted(targets)},
+        "before_images": encode(before),
+        "after_images": encode(after),
+        "preserved_images": encode({RECEIPT: receipt_image}),
+        "rollback": {"restore_order": [str(path) for path in reversed(sorted(targets))],
+                     "before_images_sha256": digest(canon(encode(before)))},
+        "required_scheduled_cycles": profile["required_scheduled_cycles"],
+        "native_admission_required": True,
+        "manager_receipt_update_required": True,
+        "production_authority": False,
+        "provider_writes": False,
+        "runtime_or_mcp_restart_allowed": False,
+        "queue_cutover": False,
+    }
+    return {**row, "scope_sha256": digest(canon(row))}
+
+
 def parent_fd(path):
     parent = path.parent
     need(parent.resolve(strict=True) == parent, "PARENT_ALIAS")
