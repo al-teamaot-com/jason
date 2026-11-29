@@ -623,6 +623,17 @@ def test_fixed_writer_inherits_serialization_and_dies_with_original_parent(tmp_p
     root.mkdir()
     lock_path = root / "maintenance.lock"
     lock_path.touch(mode=0o600)
+    if os.geteuid() == 0:
+        # The real writer becomes UID/GID1000. Expose only this disposable test
+        # directory, preserving the production writer's credential parameters.
+        import tempfile
+        boundary = Path(tempfile.gettempdir()).resolve()
+        ancestor = root.parent.resolve()
+        assert boundary in ancestor.parents or ancestor == boundary
+        while ancestor != boundary:
+            ancestor.chmod(ancestor.stat().st_mode | 0o111)
+            ancestor = ancestor.parent
+        os.chown(root, 1000, 1000)
     launcher = r'''
 import fcntl,json,os,subprocess,sys
 from pathlib import Path
@@ -634,7 +645,7 @@ import json,os,sys,time
 from pathlib import Path
 root=Path(sys.argv[1])
 json.load(sys.stdin)
-(root/'ready.json').write_text(json.dumps({'pid':os.getpid(),'ppid':os.getppid()}))
+(root/'ready.json').write_text(json.dumps({'pid':os.getpid(),'ppid':os.getppid(), 'uid':os.getuid(),'euid':os.geteuid(),'gid':os.getgid(),'egid':os.getegid(),'groups':os.getgroups()}))
 while not (root/'permit').exists():
     time.sleep(.01)
 (root/'late-effect').write_text('must not happen')
@@ -647,10 +658,11 @@ real_popen=subprocess.Popen
 def private_popen(args,**kwargs):
     assert kwargs['user']==kwargs['group']==1000 and kwargs['extra_groups']==()
     assert kwargs['pass_fds']==(host.lock_fd,)
-    # Only the UID switch is removed for this private, unprivileged test. The
-    # real executable, parent-death hook, inherited fd and sql lifecycle remain.
-    for key in ('user','group','extra_groups'):
-        kwargs.pop(key)
+    # UID0 CI exercises the unmodified production 0-to-1000 transition. An
+    # unprivileged local run uses its own identity for this private kernel test.
+    if os.geteuid() != 0:
+        for key in ('user','group','extra_groups'):
+            kwargs.pop(key)
     child=real_popen(args,**kwargs)
     os.close(host.lock_fd)
     host.lock_fd=None
@@ -672,6 +684,11 @@ host.sql('scoped_admission_state',{'fixture':True})
         ready = json.loads((root / "ready.json").read_text())
         child_pid = ready["pid"]
         assert ready["ppid"] == process.pid
+        expected_uid, expected_gid = (1000, 1000) if os.geteuid() == 0 else (os.getuid(), os.getgid())
+        assert ready["uid"] == ready["euid"] == expected_uid
+        assert ready["gid"] == ready["egid"] == expected_gid
+        if os.geteuid() == 0:
+            assert ready["groups"] == []
         # Parent has already closed its fd: only the real child owns the lock.
         with pytest.raises(BlockingIOError):
             fcntl.flock(verifier, fcntl.LOCK_EX | fcntl.LOCK_NB)
