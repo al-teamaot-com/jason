@@ -120,6 +120,7 @@ class GovernedJsonShadowIntegration:
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
         promotion_store: Any | None = None,
         promotion_fact_name: str | None = None,
+        checkpoint_binding: str | None = None,
     ) -> None:
         if document.autonomy_activation != "shadow":
             raise JsonShadowBoundaryError("SHADOW_ACTIVATION_REQUIRED")
@@ -134,6 +135,12 @@ class GovernedJsonShadowIntegration:
         self.read_capabilities = read_capabilities
         self.normalize = normalize
         self.clock = clock
+        if checkpoint_binding is not None and (
+            not isinstance(checkpoint_binding, str)
+            or re.fullmatch(r"[0-9a-f]{64}", checkpoint_binding) is None
+        ):
+            raise JsonShadowBoundaryError("CHECKPOINT_BINDING_INVALID")
+        self.checkpoint_binding = checkpoint_binding
         if (promotion_store is None) != (promotion_fact_name is None):
             raise JsonShadowBoundaryError("EXACT_PROMOTION_ADAPTER_INCOMPLETE")
         if promotion_fact_name is not None and (
@@ -197,6 +204,11 @@ class GovernedJsonShadowIntegration:
         if str(port_client_id or "") != client_id:
             raise JsonShadowBoundaryError("GOVERNED_READ_PORT_CLIENT_SCOPE_UNVERIFIED")
         entry_identity = self._entry_identity_facts(target_id)
+        # Registered runs bind the existing checkpoint to the authenticated
+        # registry lifecycle. A retired/reactivated version cannot inherit a
+        # previous activation's terminal result, even with identical JSON.
+        if self.checkpoint_binding is not None:
+            entry_identity["_registry_activation_binding"] = self.checkpoint_binding
         row = self.state.get(run_id)
         if row is None:
             if not isinstance(trusted_seed, Mapping):
@@ -228,7 +240,8 @@ class GovernedJsonShadowIntegration:
                 raise JsonShadowBoundaryError("RUN_RESUME_IDENTITY_OR_VERSION_CHANGED")
             record = dict(row)
             facts = json.loads(row["facts_json"])
-            if any(facts.get(k) != v for k, v in entry_identity.items()):
+            if (facts.get("_registry_activation_binding") != self.checkpoint_binding
+                    or any(facts.get(k) != v for k, v in entry_identity.items())):
                 raise JsonShadowBoundaryError("RUN_RESUME_ENTRY_IDENTITY_CHANGED")
             history = json.loads(row["history_json"])
             if row["status"] in {

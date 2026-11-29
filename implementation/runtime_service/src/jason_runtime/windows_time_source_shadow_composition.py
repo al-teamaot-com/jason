@@ -27,6 +27,7 @@ def build_windows_time_source_shadow_maintenance(
     promotion_db: Path,
     cadence_minutes: int = 15,
     audit=None,
+    registered_classifier=None,
 ):
     if not enabled:
         return None
@@ -50,4 +51,5 @@ def build_windows_time_source_shadow_maintenance(
         state=SQLiteWindowsTimeSourceShadowState(state_db),
         cadence=timedelta(minutes=int(cadence_minutes)),
         audit=audit,
+        registered_classifier=registered_classifier,
     )

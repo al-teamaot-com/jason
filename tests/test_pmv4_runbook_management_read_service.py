@@ -117,3 +117,24 @@ def test_install_service_keeps_original_mcp_identity_and_no_provider_network():
     assert "RuntimeDirectoryMode=0700" in unit
     assert "jason-runtime" not in unit
     assert "jason-mcp-pilot" not in unit
+
+
+@pytest.mark.parametrize("change", ["unaudited_activation", "changed_actor",
+                                    "changed_timestamp", "unaudited_retirement"])
+def test_active_selection_must_match_lifecycle_receipt(registry,change):
+    if change == "unaudited_activation":
+        store=SQLitePlaybookRegistry(registry)
+        store.stage(sample(),actor="synthetic-technician")
+        store.close()
+        sql="UPDATE json_playbooks SET state='active',activated_by='synthetic-owner',activated_at='fake'"
+    else:
+        lifecycle(registry,"activate")
+        sql={
+            "changed_actor":"UPDATE json_playbooks SET activated_by='different'",
+            "changed_timestamp":"UPDATE json_playbooks SET activated_at='fake'",
+            "unaudited_retirement":"UPDATE json_playbooks SET state='retired'",
+        }[change]
+    with sqlite3.connect(str(registry)) as con:
+        con.execute(sql)
+    with pytest.raises(RuntimeError,match="ACTIVE_AUDIT_MISMATCH"):
+        snapshot(registry)

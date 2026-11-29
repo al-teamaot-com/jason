@@ -31,6 +31,54 @@ PILOT_READS = frozenset({
 })
 
 
+def _validate_shadow_document(
+    doc, *, allowed_read_capabilities, allow_mutation_planning=False,
+    promotion_store=None, promotion_fact_name=None,
+):
+    """Shared source-independent safety envelope for shadow composition."""
+    if (not isinstance(allowed_read_capabilities, frozenset)
+            or not allowed_read_capabilities
+            or not all(isinstance(x, str) and x.strip()
+                       for x in allowed_read_capabilities)):
+        raise JsonShadowBoundaryError("PREPROD_EXACT_SOURCE_BINDING_REQUIRED")
+    if doc.autonomy_activation != "shadow" or (
+        doc.payload.get("scope", {}).get("direct_provider_access") is not False
+    ):
+        raise JsonShadowBoundaryError("PREPROD_PILOT_BOUNDARY_CHANGED")
+    read_types = {"diagnostic", "verification"}
+    write_types = {"remediation", "document"}
+    permitted_types = read_types | write_types | {
+        "decision", "complete", "human_review", "escalate", "wait",
+    }
+    if any(step.get("type") not in permitted_types for step in doc.payload["steps"]):
+        raise JsonShadowBoundaryError("PREPROD_PILOT_STEP_TYPE_INVALID")
+    reads_in_doc = frozenset(
+        step["capability"] for step in doc.payload["steps"]
+        if step.get("type") in read_types and step.get("capability")
+    )
+    writes_in_doc = frozenset(
+        step["capability"] for step in doc.payload["steps"]
+        if step.get("type") in write_types and step.get("capability")
+    )
+    if type(allow_mutation_planning) is not bool:
+        raise JsonShadowBoundaryError("PREPROD_PLANNING_MODE_INVALID")
+    if allow_mutation_planning:
+        # A mixed candidate may only be observed/planned, never executed.
+        # The caller supplies the reviewed allowlist independently; a
+        # capability declared in JSON cannot expand this read boundary.
+        if (reads_in_doc != allowed_read_capabilities or
+            reads_in_doc & writes_in_doc or
+            set(doc.capabilities) != reads_in_doc | writes_in_doc):
+            raise JsonShadowBoundaryError("PREPROD_PILOT_READ_SCOPE_CHANGED")
+    else:
+        if set(doc.capabilities) != allowed_read_capabilities:
+            raise JsonShadowBoundaryError("PREPROD_PILOT_READ_SCOPE_CHANGED")
+        if any(step.get("type") in write_types for step in doc.payload["steps"]):
+            raise JsonShadowBoundaryError("PREPROD_PILOT_MUTATION_STEP_FORBIDDEN")
+        if promotion_store is not None or promotion_fact_name is not None:
+            raise JsonShadowBoundaryError("PREPROD_PLANNING_MODE_REQUIRED")
+
+
 def build_json_readonly_preprod_candidate(
     *,
     enabled: bool,
@@ -85,42 +133,11 @@ def build_json_readonly_preprod_candidate(
         doc = stored.document
         if doc.fingerprint != expected_fingerprint:
             raise JsonShadowBoundaryError("PREPROD_PILOT_FINGERPRINT_CHANGED")
-        if doc.autonomy_activation != "shadow" or (
-            doc.payload.get("scope", {}).get("direct_provider_access") is not False
-        ):
-            raise JsonShadowBoundaryError("PREPROD_PILOT_BOUNDARY_CHANGED")
-        read_types = {"diagnostic", "verification"}
-        write_types = {"remediation", "document"}
-        permitted_types = read_types | write_types | {
-            "decision", "complete", "human_review", "escalate", "wait",
-        }
-        if any(step.get("type") not in permitted_types for step in doc.payload["steps"]):
-            raise JsonShadowBoundaryError("PREPROD_PILOT_STEP_TYPE_INVALID")
-        reads_in_doc = frozenset(
-            step["capability"] for step in doc.payload["steps"]
-            if step.get("type") in read_types and step.get("capability")
+        _validate_shadow_document(
+            doc, allowed_read_capabilities=allowed_read_capabilities,
+            allow_mutation_planning=allow_mutation_planning,
+            promotion_store=promotion_store, promotion_fact_name=promotion_fact_name,
         )
-        writes_in_doc = frozenset(
-            step["capability"] for step in doc.payload["steps"]
-            if step.get("type") in write_types and step.get("capability")
-        )
-        if type(allow_mutation_planning) is not bool:
-            raise JsonShadowBoundaryError("PREPROD_PLANNING_MODE_INVALID")
-        if allow_mutation_planning:
-            # A mixed candidate may only be observed/planned, never executed.
-            # The caller supplies the reviewed allowlist independently; a
-            # capability declared in JSON cannot expand this read boundary.
-            if (reads_in_doc != allowed_read_capabilities or
-                reads_in_doc & writes_in_doc or
-                set(doc.capabilities) != reads_in_doc | writes_in_doc):
-                raise JsonShadowBoundaryError("PREPROD_PILOT_READ_SCOPE_CHANGED")
-        else:
-            if set(doc.capabilities) != allowed_read_capabilities:
-                raise JsonShadowBoundaryError("PREPROD_PILOT_READ_SCOPE_CHANGED")
-            if any(step.get("type") in write_types for step in doc.payload["steps"]):
-                raise JsonShadowBoundaryError("PREPROD_PILOT_MUTATION_STEP_FORBIDDEN")
-            if promotion_store is not None or promotion_fact_name is not None:
-                raise JsonShadowBoundaryError("PREPROD_PLANNING_MODE_REQUIRED")
         if registry.active_snapshot()[1]:
             raise JsonShadowBoundaryError("PREPROD_REGISTRY_ACTIVE_VERSION_FORBIDDEN")
     finally:
