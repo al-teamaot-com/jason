@@ -9,6 +9,8 @@ on:
       - 'implementation/orchestrator/**'
       - 'implementation/runtime_service/src/jason_runtime/**'
       - 'implementation/runtime_service/tests/test_*objective*'
+      - 'implementation/runtime_service/tests/test_native_*.py'
+      - 'implementation/runtime_service/tests/test_ticket_worker_policy_readback.py'
       - 'implementation/runtime_service/tests/test_universal*'
       - 'infrastructure/jason-teams-gateway/**'
       - 'infrastructure/jason-owner-objective/**'
@@ -40,7 +42,7 @@ jobs:
         env:
           PYTHONPATH: .:tools:implementation:implementation/runtime_service/src:implementation/connectors/openclaw/src:implementation/cap-007/src
         run: |
-          python -B -m pytest -q implementation/runtime_service/tests/test_universal*.py implementation/runtime_service/tests/test_owner_objective*.py implementation/runtime_service/tests/test_native_objective_executor.py implementation/runtime_service/tests/test_shared_native_approval_boundary.py implementation/runtime_service/tests/test_current_native_registration.py implementation/runtime_service/tests/test_authority_grant*.py
+          python -B -m pytest -q implementation/runtime_service/tests/test_universal*.py implementation/runtime_service/tests/test_owner_objective*.py implementation/runtime_service/tests/test_native_objective_executor.py implementation/runtime_service/tests/test_shared_native_approval_boundary.py implementation/runtime_service/tests/test_current_native_registration.py implementation/runtime_service/tests/test_authority_grant*.py implementation/runtime_service/tests/test_native_ticket_core_release.py implementation/runtime_service/tests/test_native_production_profiles.py implementation/runtime_service/tests/test_ticket_worker_policy_readback.py
           node --test infrastructure/jason-teams-gateway/test/objective-approval-route.test.mjs
       - name: Disposable UID0 native receipts and path defenses
         shell: bash
@@ -73,6 +75,7 @@ jobs:
               tools/tests/test_owner_objective_json_binding_probe.py \
               tools/tests/test_owner_objective_json_ticket_hosting.py \
               tools/tests/test_owner_objective_ticket_core_release.py \
+              tools/tests/test_owner_objective_production_prepare.py \
               tools/tests/test_ticket_core_release_host.py \
               tools/tests/test_ticket_core_deploy_projection.py \
               tools/tests/test_owner_objective_enrollment_rebind.py \

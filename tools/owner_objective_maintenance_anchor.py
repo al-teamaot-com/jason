@@ -46,6 +46,14 @@ MAINTENANCE_ACTION_SCOPES = (
      "title": "Release the exact Ticket Core policy consumer",
      "component_id": "coordinated-release", "capability_name": "release.production.native.promote",
      "capability_version": "2.0.0"},
+    {"action_id": "ALIGN-EXACT-JSON-REGISTRY-CONSUMERS", "scope_schema_id": "json-registry-consumer-alignment-v1",
+     "title": "Align the preserved JSON registry across its consumers",
+     "component_id": "coordinated-release", "capability_name": "release.production.native.promote",
+     "capability_version": "2.0.0"},
+    {"action_id": "PUBLISH-EXACT-EXTERNAL-TICKET-JSON-SELECTION", "scope_schema_id": "external-ticket-json-selection-v1",
+     "title": "Publish an exact external ticket JSON selection",
+     "component_id": "coordinated-release", "capability_name": "release.production.native.promote",
+     "capability_version": "2.0.0"},
 )
 ANCHOR_EXTENSION_FILES = (
     "tools/owner_objective_authority_enrollment.py",
@@ -53,6 +61,9 @@ ANCHOR_EXTENSION_FILES = (
     "tools/owner_objective_anchor_successor.py",
     "tools/owner_objective_json_policy.py",
     "tools/owner_objective_ticket_core_release.py",
+    "tools/owner_objective_journal_admission.py",
+    "tools/owner_objective_json_registry_alignment.py",
+    "tools/owner_objective_external_json_policy.py",
     "tools/deploy_live_container.py",
     "tools/pmv4_host_release_guard.py",
     "tools/pmv4_mcp_projection.py",
@@ -309,10 +320,12 @@ def handle_handoff(p,pins):
     if pins.get("schema_version") == "3.0":
         from tools.pmv4_teams_objective_store import RootObjectiveStore
         production = RootObjectiveStore().reviewed_offer("coordinated-release")
-        if (production is not None and production["scope"].get("action") == "RELEASE-EXACT-TICKET-CORE-POLICY-CONSUMER"
+        if (production is not None
                 and p.hash_bytes(p.canonical(production["scope"])) == body["scope_sha256"]):
-            from tools.owner_objective_ticket_core_release import dispatch_release_handoff
-            return dispatch_release_handoff(pins, body)
+            scope = production["scope"]
+            domain, _, dispatch = production_handler(scope.get("action"), scope.get("scope_schema_id"))
+            domain.admission(pins)
+            return dispatch(pins, body)
     if pins.get("schema_version") in ("2.0","3.0"):
         # Only the independently pinned v2 closure can import the expanded
         # action. It consumes the SAME immutable handoff and original store.
@@ -490,26 +503,54 @@ def forward_after_handoff(p,pins,outcome):
         exec_verified_generation(active)
 
 
+
+def production_handler(action, schema):
+    """Fixed, independently pinned production implementations; no caller module path."""
+    if (action, schema) == ("RELEASE-EXACT-TICKET-CORE-POLICY-CONSUMER",
+                            "ticket-core-policy-consumer-release-v1"):
+        from tools import owner_objective_ticket_core_release as domain
+        return domain, domain.review_release, domain.dispatch_release_handoff
+    if (action, schema) == ("ALIGN-EXACT-JSON-REGISTRY-CONSUMERS",
+                            "json-registry-consumer-alignment-v1"):
+        from tools import owner_objective_json_registry_alignment as domain
+        return domain, domain.review_alignment, domain.dispatch_alignment_handoff
+    if (action, schema) == ("PUBLISH-EXACT-EXTERNAL-TICKET-JSON-SELECTION",
+                            "external-ticket-json-selection-v1"):
+        from tools import owner_objective_external_json_policy as domain
+        return domain, domain.review_publication, domain.dispatch_publication_handoff
+    raise PermissionError("OBJECTIVE_EXACT_PRODUCTION_ACTION_REQUIRED")
+
 def main():
     pins,p=verify_anchor()
     args=sys.argv[1:]
     if pins.get("schema_version")=="3.0":route_bootstrap(p,args)
-    if args == ["production-admission"]:
-        from tools.owner_objective_ticket_core_release import admission
-        print(json.dumps(admission(pins), sort_keys=True)); return
-    if len(args) == 4 and args[0] == "review-production":
+    if len(args) in (1, 3) and args[0] == "production-admission":
+        pair = args[1:] if len(args) == 3 else (
+            "RELEASE-EXACT-TICKET-CORE-POLICY-CONSUMER", "ticket-core-policy-consumer-release-v1")
+        domain, _, _ = production_handler(*pair)
+        print(json.dumps(domain.admission(pins), sort_keys=True)); return
+    if len(args) in (4, 6) and args[0] == "review-production":
         need(not RECOVERY_ONLY, "SELECTED_GENERATION_REQUIRED")
-        from tools.owner_objective_ticket_core_release import admission, review_release
-        admission(pins)
-        print(json.dumps(review_release(*args[1:]), sort_keys=True)); return
+        pair = args[1:3] if len(args) == 6 else (
+            "RELEASE-EXACT-TICKET-CORE-POLICY-CONSUMER", "ticket-core-policy-consumer-release-v1")
+        domain, review, _ = production_handler(*pair)
+        domain.admission(pins)
+        extra = {}
+        if tuple(pair) == ("PUBLISH-EXACT-EXTERNAL-TICKET-JSON-SELECTION", "external-ticket-json-selection-v1"):
+            from tools.owner_objective_authority_enrollment import document
+            extra["selection_policy"] = document(sys.stdin.buffer.read(131073), 131072)
+        revisions = args[3:] if len(args) == 6 else args[1:]
+        print(json.dumps(review(*revisions, **extra), sort_keys=True)); return
     if len(args) == 2 and args[0] == "production-preflight":
-        from tools.owner_objective_ticket_core_release import admission, exact_before_scope
-        admission(pins)
         cfg, store, _ = context(p, pins)
         offer = store.reviewed_offer("coordinated-release")
-        ready = (cfg.get("production_release_contract_version") == "2.0.0" and offer is not None
-                 and p.hash_bytes(p.canonical(offer["scope"])) == args[1]
-                 and exact_before_scope(offer["scope"]))
+        ready = False
+        if (cfg.get("production_release_contract_version") == "2.0.0" and offer is not None
+                and p.hash_bytes(p.canonical(offer["scope"])) == args[1]):
+            scope = offer["scope"]
+            domain, _, _ = production_handler(scope.get("action"), scope.get("scope_schema_id"))
+            domain.admission(pins)
+            ready = domain.exact_before_scope(scope)
         print(json.dumps({"ready": bool(ready)})); return
     if args==["maintenance-catalogue"]:
         print(json.dumps(maintenance_catalogue(pins),sort_keys=True));return

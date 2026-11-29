@@ -331,8 +331,14 @@ def anchor_call(operation,*args,selection_policy=None):
         raise PermissionError("OBJECTIVE_MAINTENANCE_ANCHOR_OPERATION")
     payload=None
     if selection_policy is not None:
-        if (operation!="review-action" or tuple(args[:2])!=("PUBLISH-EXACT-REGISTERED-JSON-SELECTION","registered-json-selection-v1")
-                or not isinstance(selection_policy,dict)):
+        allowed = (
+            operation == "review-action" and tuple(args[:2]) ==
+                ("PUBLISH-EXACT-REGISTERED-JSON-SELECTION", "registered-json-selection-v1")
+        ) or (
+            operation == "review-production" and tuple(args[:2]) ==
+                ("PUBLISH-EXACT-EXTERNAL-TICKET-JSON-SELECTION", "external-ticket-json-selection-v1")
+        )
+        if not allowed or not isinstance(selection_policy,dict):
             raise PermissionError("OBJECTIVE_TYPED_SELECTION_PAYLOAD")
         payload=json.dumps(selection_policy,sort_keys=True,separators=(",",":"),ensure_ascii=False,allow_nan=False).encode()
         if not 0<len(payload)<=131072:raise PermissionError("OBJECTIVE_SELECTION_PAYLOAD_BOUND")
@@ -449,33 +455,56 @@ class ApprovalInfrastructureObjective:
         return result
 
 
+PRODUCTION_ACTION_SCOPES = {
+    "RELEASE-EXACT-TICKET-CORE-POLICY-CONSUMER": "ticket-core-policy-consumer-release-v1",
+    "ALIGN-EXACT-JSON-REGISTRY-CONSUMERS": "json-registry-consumer-alignment-v1",
+    "PUBLISH-EXACT-EXTERNAL-TICKET-JSON-SELECTION": "external-ticket-json-selection-v1",
+}
+PRODUCTION_PUBLICATION = (
+    "PUBLISH-EXACT-EXTERNAL-TICKET-JSON-SELECTION", "external-ticket-json-selection-v1")
+
+
 class TicketCoreProductionObjective(ApprovalInfrastructureObjective):
-    """Reuse only the original-claim handoff ports; this is production@2."""
+    """Original-claim handoff for one exactly admitted production profile."""
+
     def __init__(self, offer, config):
         from tools.pmv4_teams_objective_admission import ReviewedNativeProfile
         from tools.scoped_backport_release import digest
         self.offer = offer
         self.profile = ReviewedNativeProfile(**{**offer["profile"], "steps": tuple(offer["profile"]["steps"])})
-        expected = {"action_id": "RELEASE-EXACT-TICKET-CORE-POLICY-CONSUMER",
-                    "scope_schema_id": "ticket-core-policy-consumer-release-v1",
-                    "capability_name": "release.production.native.promote", "capability_version": "2.0.0"}
-        if (config.get("production_release_contract_version") != "2.0.0"
-                or anchor_call("production-admission") != expected
+        pair = (offer["scope"].get("action"), offer["scope"].get("scope_schema_id"))
+        if (not isinstance(pair[0], str) or PRODUCTION_ACTION_SCOPES.get(pair[0]) != pair[1]
+                or config.get("production_release_contract_version") != "2.0.0"
                 or self.profile.component_id != "coordinated-release"
                 or self.profile.policy_digest != config["policy_digest"]
                 or self.profile.sha256 != offer["profile_sha256"] or len(self.profile.steps) != 1):
             raise PermissionError("OBJECTIVE_EXACT_PRODUCTION_V2_OFFER")
+        expected = {"action_id": pair[0], "scope_schema_id": pair[1],
+                    "capability_name": "release.production.native.promote", "capability_version": "2.0.0"}
+        admission_args = () if pair[0] == "RELEASE-EXACT-TICKET-CORE-POLICY-CONSUMER" else pair
+        if anchor_call("production-admission", *admission_args) != expected:
+            raise PermissionError("OBJECTIVE_INDEPENDENT_PRODUCTION_ACTION_REQUIRED")
         step = self.profile.steps[0]
         args = step["arguments"]
+        fields = {"component_id", "candidate_sha", "rollback_sha", "scope_sha256",
+                  "manifest_sha256", "action_id", "scope_schema_id"}
+        if pair == PRODUCTION_PUBLICATION:
+            fields.add("selection_policy_sha256")
         if (step["capability_name"] != expected["capability_name"]
                 or step["capability_version"] != expected["capability_version"]
-                or set(args) != {"component_id", "candidate_sha", "rollback_sha", "scope_sha256",
-                                 "manifest_sha256", "action_id", "scope_schema_id"}
+                or not isinstance(args, dict) or set(args) != fields
+                or not all(isinstance(value, str) for value in args.values())
                 or args["component_id"] != "coordinated-release"
-                or args["action_id"] != expected["action_id"] or args["scope_schema_id"] != expected["scope_schema_id"]
-                or args["action_id"] != offer["scope"].get("action")
-                or args["scope_schema_id"] != offer["scope"].get("scope_schema_id")
-                or args["scope_sha256"] != digest(offer["scope"]) or args["manifest_sha256"] != args["scope_sha256"]):
+                or (args["action_id"], args["scope_schema_id"]) != pair
+                or any(re.fullmatch(r"[0-9a-f]{40}", args[key]) is None
+                       for key in ("candidate_sha", "rollback_sha"))
+                or (pair[0] == "RELEASE-EXACT-TICKET-CORE-POLICY-CONSUMER"
+                    and args["candidate_sha"] == args["rollback_sha"])
+                or args["scope_sha256"] != digest(offer["scope"])
+                or args["manifest_sha256"] != args["scope_sha256"]
+                or (pair == PRODUCTION_PUBLICATION and
+                    (re.fullmatch(r"[0-9a-f]{64}", args["selection_policy_sha256"]) is None
+                     or args["selection_policy_sha256"] != offer["scope"].get("selection_policy_sha256")))):
             raise PermissionError("OBJECTIVE_EXACT_PRODUCTION_ACTION")
 
     def preflight(self, *, step_index, after_attempt):
@@ -555,7 +584,10 @@ def process(message: dict, config: dict, context) -> dict:
     prepare_selectors={"action_id","scope_schema_id"}
     if op == "prepare" and set(message) in (prepare_fields,prepare_fields|prepare_selectors,
             prepare_fields|prepare_selectors|{"selection_policy"}) and registered:
-        if "selection_policy" in message and message["component_id"]!="approval-infrastructure":
+        if "selection_policy" in message and not (
+                message["component_id"] == "approval-infrastructure"
+                or (message["component_id"] == "coordinated-release" and
+                    (message.get("action_id"), message.get("scope_schema_id")) == PRODUCTION_PUBLICATION)):
             raise PermissionError("OBJECTIVE_PREPARE_SELECTION_COMPONENT")
         if message["component_id"] == "approval-infrastructure":
             if ("approval-infrastructure" not in config["operations"]
@@ -596,18 +628,32 @@ def process(message: dict, config: dict, context) -> dict:
             return {"profile":retained["profile"],"profile_sha256":retained["profile_sha256"],
                     "expected_steps":list(profile.expected_steps())}
         if message["component_id"] == "coordinated-release":
-            expected_pair = ("RELEASE-EXACT-TICKET-CORE-POLICY-CONSUMER", "ticket-core-policy-consumer-release-v1")
-            if (set(message) != prepare_fields | prepare_selectors
+            pair = (message.get("action_id"), message.get("scope_schema_id"))
+            publication = pair == PRODUCTION_PUBLICATION
+            expected_fields = prepare_fields | prepare_selectors | ({"selection_policy"} if publication else set())
+            if (set(message) != expected_fields
                     or config.get("production_release_contract_version") != "2.0.0"
                     or "coordinated-release" not in config.get("operations", [])
-                    or (message.get("action_id"), message.get("scope_schema_id")) != expected_pair
+                    or not isinstance(pair[0], str) or PRODUCTION_ACTION_SCOPES.get(pair[0]) != pair[1]
+                    or (publication and not isinstance(message.get("selection_policy"), dict))
                     or ports["current_owner_identity"](config["tenant_id"], config["owner_oid"]) != config["owner_identity_id"]):
                 raise PermissionError("OBJECTIVE_EXPLICIT_PRODUCTION_V2_REVIEW_REQUIRED")
-            row = anchor_call("review-production", message["candidate_sha"], message["reviewed_sha"], message["rollback_sha"])
+            selectors = () if pair[0] == "RELEASE-EXACT-TICKET-CORE-POLICY-CONSUMER" else pair
+            extra = {"selection_policy": message["selection_policy"]} if publication else {}
+            row = anchor_call("review-production", *selectors,
+                message["candidate_sha"], message["reviewed_sha"], message["rollback_sha"], **extra)
             action = TicketCoreProductionObjective(row, config)
             args = action.profile.steps[0]["arguments"]
-            if args["candidate_sha"] != message["candidate_sha"] or args["rollback_sha"] != message["rollback_sha"]:
+            if (args["candidate_sha"] != message["candidate_sha"]
+                    or args["rollback_sha"] != message["rollback_sha"]
+                    or (args["action_id"], args["scope_schema_id"]) != pair):
                 raise PermissionError("OBJECTIVE_PRODUCTION_ARTIFACT_CHANGED")
+            if publication:
+                from hashlib import sha256
+                raw = json.dumps(message["selection_policy"], sort_keys=True, separators=(",", ":"),
+                                 ensure_ascii=False, allow_nan=False).encode()
+                if args["selection_policy_sha256"] != sha256(raw).hexdigest():
+                    raise PermissionError("OBJECTIVE_PRODUCTION_SELECTION_CHANGED")
             retained = store.retain_reviewed_offer(scope=row["scope"], profile=action.profile, at=now)
             return {"profile": retained["profile"], "profile_sha256": retained["profile_sha256"],
                     "expected_steps": list(action.profile.expected_steps())}
