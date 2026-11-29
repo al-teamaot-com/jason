@@ -890,10 +890,8 @@ class RegistryAlignmentHost(ticket.TicketCoreReleaseHost):
         need(self.guard.host_mutation_quiescent(), "PROTECTED_RELEASE_BREAKER")
         consumers = {}
         for name in CONSUMERS:
-            row = self._container(name)
+            row = self._consumer_ready(name, self._container(name))
             env = ticket.environment(row)
-            need(row["State"]["Running"] and row["State"].get("Health", {}).get("Status") == "healthy",
-                 "HEALTHY_EXISTING_CONSUMERS")
             if name == ticket.CONTAINER:
                 ticket.exact_baseline(row)
             _mounts_path(row, DESTINATION)
@@ -1260,13 +1258,26 @@ class RegistryAlignmentHost(ticket.TicketCoreReleaseHost):
             registry_setting=expected, registry_file=identity, exclusive_owner=owner,
             proves_configuration_and_storage_only=True)
 
+    def _consumer_ready(self, name, row):
+        need(name in CONSUMERS, "FIXED_HEALTH_TARGET")
+        if name == "jason-mcp-pilot":
+            return a.mcp_readiness(row, docker=self._docker,
+                                  read_container=lambda: self._container("jason-mcp-pilot"))
+        need(row["State"]["Running"] is True
+             and row["State"].get("Health", {}).get("Status") == "healthy", "EXISTING_CONSUMER_HEALTH")
+        return row
+
     def _healthy(self, name):
         from tools import deploy_live_container as clone
+        need(name in CONSUMERS, "FIXED_HEALTH_TARGET")
+        if name == "jason-mcp-pilot":
+            row = self._container(name)
+            a.mcp_process_identity(row)
+            clone._health(row["Id"], "http://127.0.0.1:" + str(a._HEALTH_PORTS[name]) + "/healthz",
+                          60, 2.0, "python")
+            return self._consumer_ready(name, row)
         clone._health(name, "docker-health://configured", 60, 2.0, "docker")
-        row = self._container(name)
-        need(row["State"]["Running"] and row["State"].get("Health", {}).get("Status") == "healthy",
-             "EXISTING_CONSUMER_HEALTH")
-        return row
+        return self._consumer_ready(name, self._container(name))
 
     def verify_aligned(self, plan, reference):
         self._retained(plan, reference)

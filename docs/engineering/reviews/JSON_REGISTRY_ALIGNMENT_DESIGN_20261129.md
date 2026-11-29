@@ -197,3 +197,35 @@ the source/test hashes before and after the credential-boundary run. Commands,
 logs, JUnit and source hashes are retained at
 /srv/jason/archive/engineering-artifacts/json-registry-uid-correction-20261129.1k8iy9vk.
 These are source/private-fixture results, not production acceptance.
+
+### MCP readiness without a Docker healthcheck
+
+The actual MCP container is running without a configured Docker HEALTHCHECK or
+State.Health. Its existing fixed loopback HTTP route returns the application
+readiness response. Registry review and resumed-consumer verification use the
+shared fixed MCP readiness helper from owner_objective_authority_enrollment:
+HTTP200 on port8000 /healthz, a bounded JSON response with the expected service,
+MCP path, mode and consistent capability fields, and unchanged exact container
+ID/image/configuration/PID/start time around the probe. The probe executes inside
+the exact inspected container ID. Restart polling reuses the existing deployment
+helper and then requires the complete shared response/identity proof.
+
+Runtime and Ticket Core continue to require their configured Docker healthchecks.
+No container healthcheck, environment, image, mount, approved effect or admission
+is added or changed by this compatibility correction. This proves the existing
+MCP application is ready; registry settings and canonical data/process identity
+remain separately verified by the existing storage proof.
+
+With shared helper commit7b5a6f5c integrated, the coherent registry/SQLite gate
+passed **68 tests, zero failures or skips**, in 28.90 seconds. Its three actual-UID
+cases were deliberately deselected because they were separately verified for the
+preceding credential correction; the final aggregate UID0 gate remains distinct.
+The new tests cover both real MCP response modes without Docker health,
+malformed/duplicate/oversized/unready responses, current container/image/process/
+configuration drift, fixed HTTP status/body bounds and preservation of Runtime
+and Ticket Core Docker-health requirements. Independent review accepted the
+shared-helper wiring. Final command/source hashes, log and JUnit are retained at
+/srv/jason/archive/engineering-artifacts/json-registry-mcp-health-20261129.rsrkml9x
+(coherent-health-command.json, coherent-health.log and coherent-health.xml).
+The earlier focused run used the local precursor helper and is not the final
+shared-helper gate. Production configuration and source admission remain unchanged.

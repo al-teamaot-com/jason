@@ -597,3 +597,125 @@ def test_pure_installed_settings_contract_uses_the_fixed_registry_variable(tmp_p
         "registry_setting":"JASON_JSON_PLAYBOOK_DB",
         "parsed_fixed_destination":"/var/lib/jason/governed-ticket-shared/json-playbooks.sqlite3",
         "application_composed":False}
+
+
+def _mcp_health_fixture(c, monkeypatch, *, raw=None):
+    row = c.containers["jason-mcp-pilot"]
+    row["State"].pop("Health", None)
+    row["Config"].pop("Healthcheck", None)
+    value = dict(status="ok", service="jason-mcp", mode="read-only",
+                 write_tools_enabled=False, write_capabilities=[], mcp_path="/mcp")
+    calls = []
+    def docker(*args, **kwargs):
+        assert args == ("exec", "--user", "1000:1000", row["Id"], "python3", "-I", "-B", "-c",
+                        m.a.MCP_HEALTH_PROGRAM)
+        assert kwargs == {"timeout": 15}
+        calls.append(args)
+        return json.dumps(value).encode() if raw is None else raw
+    monkeypatch.setattr(c.host, "_docker", docker)
+    return row, value, calls
+
+
+@pytest.mark.parametrize("actions", [[], ["private.existing.action"]])
+def test_realistic_mcp_without_docker_health_uses_fixed_bound_readiness(host_case, monkeypatch, actions):
+    c = host_case
+    row, value, calls = _mcp_health_fixture(c, monkeypatch)
+    value.update(write_capabilities=actions, write_tools_enabled=bool(actions),
+                 mode="governed-read-plus-actions" if actions else "read-only")
+    original = deepcopy(row)
+    assert m.RegistryAlignmentHost._consumer_ready(c.host, "jason-mcp-pilot", deepcopy(row)) == original
+    polling = []
+    monkeypatch.setattr(clone, "_health", lambda *args: polling.append(args))
+    assert m.RegistryAlignmentHost._healthy(c.host, "jason-mcp-pilot") == original
+    assert polling == [(row["Id"], "http://127.0.0.1:8000/healthz", 60, 2.0, "python")]
+    assert len(calls) == 2 and row == original
+    assert "Health" not in row["State"] and "Healthcheck" not in row["Config"]
+
+
+@pytest.mark.parametrize("delta", [
+    {"status": "error"}, {"service": "another-service"}, {"mcp_path": "/other"},
+    {"mode": "governed-read-plus-actions"}, {"write_tools_enabled": 1},
+    {"write_capabilities": ["exact.action", "exact.action"], "write_tools_enabled": True,
+     "mode": "governed-read-plus-actions"},
+    {"write_capabilities": [None]}, {"write_capabilities": "exact.action"},
+])
+def test_mcp_readiness_rejects_unready_or_inconsistent_response(host_case, monkeypatch, delta):
+    row, value, _ = _mcp_health_fixture(host_case, monkeypatch)
+    value.update(delta)
+    with pytest.raises(PermissionError, match="MCP_READINESS_RESPONSE"):
+        m.RegistryAlignmentHost._consumer_ready(host_case.host, "jason-mcp-pilot", deepcopy(row))
+
+
+@pytest.mark.parametrize("raw", [
+    b"not JSON", b'{"status":"ok","status":"error"}', b"[]", b" " * 65537,
+])
+def test_mcp_readiness_rejects_malformed_duplicate_or_oversized_payload(host_case, monkeypatch, raw):
+    row, _, _ = _mcp_health_fixture(host_case, monkeypatch, raw=raw)
+    with pytest.raises(PermissionError):
+        m.RegistryAlignmentHost._consumer_ready(host_case.host, "jason-mcp-pilot", deepcopy(row))
+
+
+@pytest.mark.parametrize("field", ["container", "image", "pid", "started_at", "configuration"])
+def test_mcp_readiness_rejects_current_container_or_process_drift(host_case, monkeypatch, field):
+    c = host_case
+    row, _, _ = _mcp_health_fixture(c, monkeypatch)
+    original = deepcopy(row)
+    docker = c.host._docker
+    def drift(*args, **kwargs):
+        result = docker(*args, **kwargs)
+        if field == "container":
+            row["Id"] = "f" * 64
+        elif field == "image":
+            row["Image"] = "sha256:" + "f" * 64
+        elif field == "pid":
+            row["State"]["Pid"] += 1
+        elif field == "started_at":
+            row["State"]["StartedAt"] = "2026-11-29T10:03:00+00:00"
+        else:
+            row["Config"]["Env"].append("UNREVIEWED_CHANGE=1")
+        return result
+    monkeypatch.setattr(c.host, "_docker", drift)
+    with pytest.raises(PermissionError, match="MCP_PROCESS_CHANGED"):
+        m.RegistryAlignmentHost._consumer_ready(c.host, "jason-mcp-pilot", original)
+
+
+@pytest.mark.parametrize("name", ["jason-runtime", "jason-pmv4-ticket-core"])
+def test_runtime_and_ticket_core_still_require_docker_health(host_case, monkeypatch, name):
+    row = deepcopy(host_case.containers[name])
+    row["State"].pop("Health")
+    monkeypatch.setattr(host_case.host, "_docker", lambda *a, **k: pytest.fail("MCP health port used for another consumer"))
+    with pytest.raises(PermissionError, match="EXISTING_CONSUMER_HEALTH"):
+        m.RegistryAlignmentHost._consumer_ready(host_case.host, name, row)
+
+
+@pytest.mark.parametrize("status,body,allowed", [
+    (200, b'{"status":"ok"}', True), (503, b'{"status":"error"}', False),
+    (200, b"", False), (200, b"x" * 65537, False),
+])
+def test_mcp_fixed_http_probe_checks_status_and_bounded_body(monkeypatch, status, body, allowed):
+    import io
+    import sys
+    import urllib.request
+    output = io.BytesIO()
+    calls = []
+    class Response:
+        def __enter__(self): return self
+        def __exit__(self, *args): return False
+        def read(self, size):
+            assert size == 65537
+            return body
+    Response.status = status
+    def opened(url, *, timeout):
+        assert url == "http://127.0.0.1:8000/healthz" and timeout == 5
+        calls.append(url)
+        return Response()
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "stdout", SimpleNamespace(buffer=output))
+        patch.setattr(urllib.request, "urlopen", opened)
+        if allowed:
+            exec(m.a.MCP_HEALTH_PROGRAM, {})
+        else:
+            with pytest.raises(AssertionError):
+                exec(m.a.MCP_HEALTH_PROGRAM, {})
+    assert calls == ["http://127.0.0.1:8000/healthz"]
+    assert output.getvalue() == (body if allowed else b"")
