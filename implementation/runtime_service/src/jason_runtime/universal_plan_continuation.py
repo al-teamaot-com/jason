@@ -187,17 +187,17 @@ class UniversalPlanContinuationMaintenance:
                     evidence=self.execution_ledger.evidence(child_id)
                     if not evidence or (evidence.get("state") not in ("consumed","succeeded")
                             and not (evidence.get("state")=="failed" and
-                                     evidence.get("failure_reason")=="native_expired_verified_not_started")):
+                                     evidence.get("failure_reason") in ("native_expired_verified_not_started","native_verified_rolled_back"))):
                         break
                     historical=replace(original,approval_id=child_id,idempotency_key=evidence["idempotency_key"])
                     output=self.historical_native_receipt(historical)
-                    if output is not None and output.get("status")=="verified_not_started":
+                    if output is not None and output.get("status") in ("verified_not_started","verified_rolled_back"):
                         result=self.execution_ledger.reconcile_consumed_no_effect(historical,output=output,
                             parent_approval_id=approval_id,plan_fingerprint=proposal.plan_fingerprint)
                         if prior is None:
                             self.requests.record_step_result(approval_id,result,now=self.clock())
                         self._progress(approval_id,"blocked",completed=completed,
-                            execution_id=current_execution_id,reason="native_expired_verified_not_started")
+                            execution_id=current_execution_id,reason=("native_verified_rolled_back" if output["status"]=="verified_rolled_back" else "native_expired_verified_not_started"))
                         return
                     if prior is not None:
                         break

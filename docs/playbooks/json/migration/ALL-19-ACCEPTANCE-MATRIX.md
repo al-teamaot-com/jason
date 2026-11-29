@@ -250,13 +250,26 @@ The following are **unresolved** and must not be counted as passing acceptance:
 ### vulscan_multi_device_split
 Source: `docs/playbooks/Jason-VulScan-Multi-Device-Split.md`
 Candidate: `docs/playbooks/json/migration/candidates/vulscan_multi_device_split.v1.json`
-Immutable candidate fingerprint: `c3b693dd1d5ee17309a8281ef21d3cee5ccad4893e5c0f9f6fa7062a3c6ab318`
-The following are **unresolved** and must not be counted as passing acceptance:
-- JSON v1 interpreter lacks persisted foreach-target orchestration and source-version-aware resume; must REUSE existing TicketSplitExecutor, never implement duplicate engine
-- No independently verified Owner-promoted real provider child creation/readback for all nodes in isolated preproduction
-- Source ticket claim -> child creates -> note -> completion entire transactional/saga boundary not yet wired end-to-end
-- Interrupted or uncertain child create reconciliation must confirm exact marker/provider child before any retry
-- Full source lineage and source-completion rollback/partial failure tests not yet accepted
+Immutable candidate fingerprint: `7a127da8623aa5bc4131e7527dfdccdb17a21c1f46a53cc22c7c4660402d507c`
+The successor `1.0.0-migration.3` declares the actual governed source, CI,
+endpoint, existing-child and verification reads and exact source claim.
+The existing TicketSplitExecutor/SQLiteTicketSplitStore now own one immutable
+source plan and durable pre-dispatch claims for all five modifying steps.
+Independent same-client, exact CI/marker/payload child readback, internal-note
+creator/visibility/body verification and source completion are required.
+No uncertain effect may be re-dispatched. A generated child cannot be
+recursively split. Existing synthetic provider fixtures prove the complete
+two-node workflow and recovery after every individual committed or unproven
+effect, without duplicate writes.
+
+The following remain **unresolved**:
+- Actual production dispatcher integration and exact independently reviewed
+  client/site/picklist/creator selection; prove exclusion of legacy dispatch
+  and child processing until source split completion.
+- Real isolated provider-connected acceptance for all modifying steps and
+  restart/partial failure paths, using existing service identities and
+  exact signed Owner approval.
+- Production activation, full operational parity and legacy retirement.
 
 ### windows_time_source
 Source: `docs/playbooks/Jason-Windows-Time-Source-Self-Heal.md`
@@ -434,3 +447,37 @@ reopens. The actual worker constructor was exercised with synthetic governed
 provider evidence; activation, exact test-client authority and real provider
 acceptance remain unverified. No production configuration or provider
 mutation performed.
+
+## Exact legacy ticket exclusion for isolated provider acceptance (2026-11-29)
+
+Use the existing independently reviewed, Root-custodied JSON selection policy
+to exclude an exact ticket from the legacy worker before provider acceptance.
+The entry's selector_context must contain target_type=ticket and
+legacy_ticket_hold=true (both strings). The target and client IDs must be
+canonical positive numeric IDs. Disabled entries still hold; conflicting
+client declarations and invalid policies fail closed. A same-ticket company
+mismatch does not permit legacy dispatch. Removing the reviewed hold is the
+explicit release operation; disabling JSON is not a release.
+
+The existing ticket worker, targeted wake, client-question reconciliation and
+owner-notification drain honor the same hold. Held records and pending work
+are preserved, and held wakes/outbox rows are excluded before bounded selection.
+Unrelated eligible tickets retain their existing processing path. No scheduler,
+registry, approval engine, provider connection or authority is added.
+
+Before a real provider acceptance run, independently verify the exact target
+and client, publish the reviewed policy through its authorized process, verify
+the running worker has observed the hold, and read back quiescence of any
+previously admitted work, provider jobs and pending wakes, questions and
+notifications. A hold cannot cancel an already dispatched action or establish
+that independent alert-sweep or other provider processing lanes are quiescent.
+Verify those separately for the chosen test target. The hold is not an
+authority grant, and its source tests do not prove live deployment, provider
+acceptance, full legacy behavior parity or legacy retirement.
+
+Verification: 25 dedicated ticket-hold tests passed, including the actual
+existing worker composition and a hold published during discovery. The broader
+runtime regression suite passed 246 tests. The complete isolated matrix passed
+731 tests (239 shared recovery, 35 governance boundary), with zero failures,
+errors or skips and 19/19 source and immutable draft reopens. Matrix receipt
+SHA-256: 2c5eafc70d0fadc3b2ed05b07d02ed52cd4063de1f0f9714f31368691a3ace47.

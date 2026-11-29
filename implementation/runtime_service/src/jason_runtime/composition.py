@@ -2653,6 +2653,7 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
             targeted_wake_retry_seconds=settings.autonomy_targeted_wake_retry_seconds,
             audit=reflection_audit,
             completion_notifier=worker_completion_notifier,
+            registered_policy_path=settings.registered_json_shadow_policy,
         )
         ticket_attention_relay.bind(worker_maintenance)
         return TicketWorkerComponentRuntime(maintenance=worker_maintenance)
@@ -3319,6 +3320,7 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
         targeted_wake_retry_seconds=settings.autonomy_targeted_wake_retry_seconds,
         audit=reflection_audit,
         completion_notifier=autonomous_completion_notifier,
+        registered_policy_path=settings.registered_json_shadow_policy,
     )
     drmm_recent_alert_reconciliation_maintenance = build_daily_drmm_alert_reconciliation_maintenance(
         enabled=settings.drmm_recent_alert_reconciliation_enabled,
@@ -3365,12 +3367,14 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
     # The ticket worker only persists Teams intents. Auxiliary is a separate
     # supervised runtime process; slow Teams providers must never delay ticket
     # discovery, admission, readback verification or scan heartbeats.
+    from .json_registered_shadow import reviewed_ticket_hold_loader
     ticket_owner_notification_maintenance = (
         TicketOwnerNotificationMaintenance(
             store=SQLiteOperationalWorkStore(settings.autonomy_worker_db),
             notifier=autonomous_completion_notifier,
             audit=reflection_audit,
             interval_seconds=15,
+            legacy_ticket_holds=reviewed_ticket_hold_loader(settings.registered_json_shadow_policy),
         )
         # Auxiliary settings disable ticket admission, not owner-notification delivery.
         if maintenance_profile != "ticket_worker"

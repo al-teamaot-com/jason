@@ -31,6 +31,7 @@ CURRENT_PROCESSED = PRIVATE / "processed"
 CURRENT_CONTRACTS = {
     "coordinated-release": ("release.production.native.promote", "1.0.0"),
     "coordinated-controller": ("release.controller.maintenance.upgrade", "1.0.0"),
+    "approval-infrastructure": ("release.approval.maintenance.refresh", "1.0.0"),
 }
 _ID = re.compile(r"[0-9a-f]{64}\Z")
 
@@ -229,6 +230,14 @@ def current_runtime(config, files, authenticator, machines, *, recover_interrupt
                 bindings.append(NativeOperationBinding(action.profile, action))
     live.verify_installed_policy()
     current_policy(config, plan_digest)
+    if "approval-infrastructure" in config["operations"]:
+        offer = store.reviewed_offer("approval-infrastructure")
+        if offer is not None:
+            if offer["profile"]["policy_digest"] != config["policy_digest"]:
+                store.require_review_replaceable(offer,at=datetime.now(timezone.utc))
+            else:
+                action = ApprovalInfrastructureObjective(offer,config)
+                bindings.append(NativeOperationBinding(action.profile,action))
     if "coordinated-release" in config["operations"]:
         offer = live.active_staged_offer()
         if offer is not None:
@@ -281,6 +290,79 @@ def runtime(config, *, recover_interrupted=True):
         policy_digest=policy_digest, allowed_components=frozenset({"documentation-publisher"}),
         current_owner_identity=lambda tenant, oid: active_owner(config, tenant, oid))
     return store, actions, ports, native, canonical
+
+
+ANCHOR_ENTRY = Path("/usr/local/lib/jason/owner-objective/anchor/tools/owner_objective_maintenance_anchor.py")
+
+
+def anchor_call(operation,*args):
+    import subprocess
+    if operation not in ("review","preflight"):
+        raise PermissionError("OBJECTIVE_MAINTENANCE_ANCHOR_OPERATION")
+    result=subprocess.run(["/usr/bin/python3","-I","-B",str(ANCHOR_ENTRY),operation,*args],
+                          cwd="/",capture_output=True,timeout=180)
+    if result.returncode!=0 or len(result.stdout)>196608:
+        raise PermissionError("OBJECTIVE_MAINTENANCE_ANCHOR_DENIED")
+    return json.loads(result.stdout)
+
+
+class ApprovalInfrastructureObjective:
+    """The existing worker only reviews/claims; the fixed launcher executes.
+
+    No file write to the trusted closure and no caller-selected root command
+    is possible through this adapter.
+    """
+    def __init__(self,offer,config):
+        from tools.pmv4_teams_objective_admission import ReviewedNativeProfile
+        from tools.scoped_backport_release import digest
+        self.offer=offer
+        self.profile=ReviewedNativeProfile(**{**offer["profile"],"steps":tuple(offer["profile"]["steps"])})
+        if (self.profile.sha256!=offer["profile_sha256"] or
+                self.profile.component_id!="approval-infrastructure" or
+                self.profile.policy_digest!=config["policy_digest"] or
+                self.profile.steps[0]["arguments"]["scope_sha256"]!=digest(offer["scope"])):
+            raise PermissionError("OBJECTIVE_MAINTENANCE_OFFER_CHANGED")
+
+    def preflight(self,*,step_index,after_attempt):
+        if step_index!=0:
+            return False
+        if after_attempt:
+            # The independent anchor owns recovery. Do not demand the old
+            # bytes after a retained native effect crossed the write boundary.
+            return True
+        return anchor_call("preflight",self.profile.steps[0]["arguments"]["scope_sha256"])=={"ready":True}
+
+    def execute(self,claim,*,reauthorize):
+        from tools.scoped_backport_coordinated import teams_reference
+        args=self.profile.steps[0]["arguments"]
+        ref=teams_reference(reauthorize(),capability=self.profile.steps[0]["capability_name"],arguments=args)
+        if ref["claim_id"]!=claim["claim_id"]:
+            raise PermissionError("OBJECTIVE_MAINTENANCE_CLAIM_CHANGED")
+        handoff=PRIVATE/"maintenance-handoff.json"
+        body={"scope_sha256":args["scope_sha256"],"reference":ref}
+        # Immutable, exact handoff in the existing private Root store. The
+        # stable launcher reads it only after this worker has exited.
+        fd=open_directory_no_links(PRIVATE)
+        try:
+            try:put_at(fd,handoff.name,json.dumps(body,sort_keys=True,separators=(",",":")).encode(),0o400)
+            except FileExistsError:
+                if json.loads(root_read(handoff,0o400))!=body:
+                    raise PermissionError("OBJECTIVE_MAINTENANCE_OTHER_HANDOFF")
+        finally:os.close(fd)
+        raise PermissionError("OBJECTIVE_MAINTENANCE_HANDOFF_PENDING")
+
+    def prove_unattempted(self,claim):
+        # A claim alone is not a native write. A handoff or native intent
+        # belongs exclusively to the stable consumer, including recovery.
+        return anchor_call("preflight",self.profile.steps[0]["arguments"]["scope_sha256"])=={"ready":True}
+
+    def readback(self,claim):
+        path=PRIVATE/claim["approval_id"]/("outcome-"+str(claim["step_index"])+".json")
+        result=json.loads(root_read(path,0o600))
+        if (result.get("status")!="verified" or result.get("claim_id")!=claim["claim_id"]
+                or result.get("scope_sha256")!=self.profile.steps[0]["arguments"]["scope_sha256"]):
+            raise PermissionError("OBJECTIVE_MAINTENANCE_READBACK_PENDING")
+        return result
 
 
 @dataclass(frozen=True)
@@ -350,6 +432,20 @@ def process(message: dict, config: dict, context) -> dict:
     now = datetime.now(timezone.utc)
     if op == "prepare" and set(message) == {
             "schema_version", "operation", "component_id", "candidate_sha", "reviewed_sha", "rollback_sha"} and registered:
+        if message["component_id"] == "approval-infrastructure":
+            if ("approval-infrastructure" not in config["operations"]
+                    or ports["current_owner_identity"](config["tenant_id"],config["owner_oid"])
+                        != config["owner_identity_id"]):
+                raise PermissionError("OBJECTIVE_MAINTENANCE_NOT_REGISTERED")
+            row=anchor_call("review",message["candidate_sha"],message["reviewed_sha"],message["rollback_sha"])
+            from tools.pmv4_teams_objective_admission import ReviewedNativeProfile
+            profile=ReviewedNativeProfile(**{**row["profile"],"steps":tuple(row["profile"]["steps"])})
+            if (profile.sha256!=row["profile_sha256"] or profile.policy_digest!=ports["policy_digest"]
+                    or profile.component_id!="approval-infrastructure"):
+                raise PermissionError("OBJECTIVE_MAINTENANCE_PROFILE")
+            retained=store.retain_reviewed_offer(scope=row["scope"],profile=profile,at=now)
+            return {"profile":retained["profile"],"profile_sha256":retained["profile_sha256"],
+                    "expected_steps":list(profile.expected_steps())}
         # Staging a typed, independently reviewed offer is non-mutating with
         # respect to application/authority policy. No request selects code,
         # file paths, grants, scope bytes or an approval decision.

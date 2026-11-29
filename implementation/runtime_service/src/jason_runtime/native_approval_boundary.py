@@ -100,6 +100,7 @@ SPOOL = Path("/var/lib/jason/authority/owner-objective-inbox")
 CONTRACTS = {
     "coordinated-release": ("release.production.native.promote", "1.0.0"),
     "coordinated-controller": ("release.controller.maintenance.upgrade", "1.0.0"),
+    "approval-infrastructure": ("release.approval.maintenance.refresh", "1.0.0"),
 }
 
 

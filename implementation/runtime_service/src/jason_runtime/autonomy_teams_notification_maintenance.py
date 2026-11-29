@@ -23,6 +23,7 @@ def drain_owner_notification_outbox(
     notifier: Any,
     audit: Callable[[str, Mapping[str, Any]], None] | None = None,
     now: datetime | None = None,
+    excluded_ticket_ids: frozenset[int] = frozenset(),
 ) -> int:
     if notifier is None:
         return 0
@@ -38,7 +39,8 @@ def drain_owner_notification_outbox(
                 pass  # Structured outbox remains authoritative, not audit transport.
 
     try:
-        due = store.due_teams_notifications(now=current, limit=4)
+        scope = {"excluded_ticket_ids": excluded_ticket_ids} if excluded_ticket_ids else {}
+        due = store.due_teams_notifications(now=current, limit=4, **scope)
     except Exception as exc:
         record("ticket_teams_outbox_read_failed", {"error_type": type(exc).__name__})
         return 0
@@ -130,6 +132,7 @@ class TicketOwnerNotificationMaintenance:
     def __init__(
         self, *, store: SQLiteOperationalWorkStore, notifier: Any, audit: Any = None,
         interval_seconds: int = 15, monotonic: Callable[[], float] = time.monotonic,
+        legacy_ticket_holds=None,
     ) -> None:
         if interval_seconds < 5:
             raise ValueError("owner notification interval is too short")
@@ -138,6 +141,7 @@ class TicketOwnerNotificationMaintenance:
         self.audit = audit
         self.interval_seconds = interval_seconds
         self.monotonic = monotonic
+        self.legacy_ticket_holds = legacy_ticket_holds
         self._next_due = 0.0
 
     def _record(self, event_type: str, payload: Mapping[str, Any]) -> None:
@@ -163,4 +167,6 @@ class TicketOwnerNotificationMaintenance:
             store=self.store,
             notifier=self.notifier,
             audit=self._record,
+            excluded_ticket_ids=(frozenset(self.legacy_ticket_holds())
+                                 if self.legacy_ticket_holds is not None else frozenset()),
         )

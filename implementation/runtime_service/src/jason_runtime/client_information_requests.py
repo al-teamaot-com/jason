@@ -529,10 +529,13 @@ class ClientQuestionWorkflow:
         return "delivery_pending"
 
     def reconcile(self, *, on_verified_reply: Callable[[ClientQuestionRecord], bool]
-                  | None = None) -> tuple[tuple[int, str, str], ...]:
+                  | None = None, excluded_ticket_ids: frozenset[int] = frozenset()
+                  ) -> tuple[tuple[int, str, str], ...]:
         """Read-only reconciliation; callback is an existing governed resume gate."""
         outcomes = []
         for row in self.ledger.waiting():
+            if row.ticket_id in excluded_ticket_ids:
+                continue
             try:
                 ticket = self._ticket(row.ticket_id)
                 self._assert_ticket_identity(ticket, row)

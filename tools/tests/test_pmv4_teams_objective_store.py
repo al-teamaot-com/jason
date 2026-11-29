@@ -270,3 +270,39 @@ def test_offer_change_never_invalidates_live_card_or_unresolved_claim(case,state
             assert store.reviewed_offer(profile.component_id)["scope"]==scope
         else:
             assert store.retain_reviewed_offer(scope=new_scope,profile=new_profile,at=at)["scope"]==new_scope
+
+
+def test_verified_native_rollback_is_terminal_failure_and_cannot_be_replayed(store_case):
+    store, staged, _, _ = store_case
+    first=claim(store_case,0)
+    with pytest.raises(TeamsObjectiveDenied,match="ROLLBACK_RECEIPT"):
+        store.complete_verified_rollback(approval_id=staged["approval_id"],step_index=0,
+            at=NOW,native_proof=lambda _:None)
+    out=store.complete_verified_rollback(approval_id=staged["approval_id"],step_index=0,
+        at=NOW+timedelta(seconds=1),native_proof=lambda c:"a"*64 if c["claim_id"]==first["claim_id"] else None)
+    assert out["status"]=="verified_rolled_back"
+    assert store.status(approval_id=staged["approval_id"])["state"]=="verified_rolled_back"
+    assert store.complete_verified_rollback(approval_id=staged["approval_id"],step_index=0,
+        at=NOW+timedelta(seconds=2),native_proof=lambda _:pytest.fail("replayed"))==out
+    with pytest.raises(TeamsObjectiveDenied,match="TERMINAL"):
+        claim(store_case,0)
+    with pytest.raises(TeamsObjectiveDenied,match="TERMINAL"):
+        finish(store_case,0)
+
+
+def test_independent_store_requires_its_full_anchor_verification(monkeypatch):
+    from tools import pmv4_teams_objective_store as module
+    from tools import owner_objective_maintenance_anchor as anchor
+    monkeypatch.setattr(module.os,"geteuid",lambda:0)
+    monkeypatch.setattr(module,"__file__",str(module.ANCHOR_ENTRY))
+    calls=[]
+    monkeypatch.setattr(anchor,"verify_anchor",lambda:calls.append("verified"))
+    module.require_installed_store(module.ROOT)
+    assert calls==["verified"]
+    def denied():raise PermissionError("unverified anchor")
+    monkeypatch.setattr(anchor,"verify_anchor",denied)
+    with pytest.raises(PermissionError,match="unverified anchor"):
+        module.require_installed_store(module.ROOT)
+    monkeypatch.setattr(module,"__file__","/tmp/foreign/pmv4_teams_objective_store.py")
+    with pytest.raises(PermissionError,match="INSTALLED_ROOT_STORE_REQUIRED"):
+        module.require_installed_store(module.ROOT)

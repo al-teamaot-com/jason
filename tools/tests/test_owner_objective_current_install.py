@@ -7,6 +7,9 @@ import hashlib
 import json
 
 import pytest
+from datetime import timedelta
+from test_pmv4_teams_objective_admission import case, NOW
+from tools.pmv4_teams_objective_store import RootObjectiveStore
 
 from tools import owner_objective_current_install_plan as p
 
@@ -655,6 +658,21 @@ class RefreshPort(Host):
     def __init__(self,plan,fault=None):
         super().__init__(plan,fault)
         self.grants=list(plan.grants)
+    def inspect_for_teams(self,plan,reference):
+        assert self.locked and reference["claim_id"]
+        return self.inspect()
+    def record_teams_refresh_intent(self,plan,reference):
+        assert self.locked and not self.intent and plan==self.plan
+        assert reference["step_index"]==0 and reference["claim_id"]
+        self.reference=reference
+        self.intent=True;self.log.append("intent")
+    def readback_teams_refresh(self,plan,reference):
+        assert self.locked and self.reference==reference
+        assert self.listeners and self.ready and self.outcome=="refresh_verified"
+        assert self.files=={f.path:f.after for f in plan.files}
+        return dict(status="verified",
+            **{k:reference[k] for k in ("approval_id","plan_fingerprint","step_index","claim_id")},
+            candidate_sha=plan.source_sha,scope_sha256=plan.digest,manifest_sha256=plan.digest)
     def pause_refresh(self):
         self.listeners=False;self.event("pause")
     def apply_file(self,file):
@@ -676,24 +694,289 @@ class RefreshPort(Host):
         self.log.append("rollback")
 
 
-def test_closure_refresh_rolls_back_before_ready_and_never_after_ready():
-    plan=p.build_refresh_plan(**refresh_fixture())
+@pytest.fixture
+def signed_refresh_factory(case,tmp_path):
+    def make():
+        plan=p.build_refresh_plan(**refresh_fixture())
+        profile=p.refresh_profile(plan)
+        enrolled,envelope,sign,verify=case
+        material=deepcopy(enrolled["material"])
+        material["requests"]=[{**material["requests"][0],**profile.expected_steps()[0],
+                               "principal_id":p.SERVICE}]
+        material["scope"].update(policy_digest=profile.policy_digest,
+            allowed_capabilities=[profile.steps[0]["capability_name"]],
+            expires_at=(NOW+timedelta(minutes=10)).isoformat())
+        ports={**verify.ports,"policy_digest":profile.policy_digest,
+               "allowed_components":frozenset({profile.component_id}),
+               "registered_profiles":(profile,)}
+        registry={k:ports[k] for k in ("policy_digest","allowed_components","registered_profiles")}
+        path=tmp_path/("root-"+str(len(list(tmp_path.iterdir()))));path.mkdir(mode=0o700)
+        store=RootObjectiveStore(root=path,production=False)
+        aid=enrolled["approval_id"]
+        staged=store.stage(approval_id=aid,material=material,at=NOW-timedelta(seconds=10),
+            allowed_requesters=frozenset({p.SERVICE}),native_preflight=lambda _:True,**registry)
+        store.record_delivery(approval_id=aid,provider_message_id=enrolled["provider_message_id"],**registry)
+        envelope["interaction"]["selections"]["card_challenge"]=staged["card_instance_challenge"]
+        sign()
+        args=dict(approval_id=aid,step_index=0,signed_envelope=envelope,
+                  at=NOW,verify_ports=ports,native_preflight=lambda *a:True)
+        claim=store.claim(**args)
+        clock=[NOW]
+        decision=p.SignedRefreshDecision(store=store,approval_id=aid,signed_envelope=envelope,
+            verify_ports=ports,clock=lambda:clock[0])
+        return plan,decision,claim,clock,ports
+    return make
+
+
+@pytest.fixture
+def signed_refresh(signed_refresh_factory):
+    return signed_refresh_factory()
+
+
+def test_closure_refresh_rolls_back_before_ready_and_never_after_ready(signed_refresh_factory):
+    plan,decision,claim,_,_=signed_refresh_factory()
     good=RefreshPort(plan)
-    p.transact_refresh(plan,p.OWNER_OID,host=good)
+    result=p.transact_refresh(plan,host=good,decision=decision)
+    assert result["status"]=="verified"
     assert good.outcome=="refresh_verified" and good.ready and good.listeners
+    assert good.reference["claim_id"]==claim["claim_id"]
+    assert decision.store.status(approval_id=decision.approval_id)["state"]=="verified_complete"
+    with pytest.raises(PermissionError,match="REFRESH_CLAIM_ALREADY_RESOLVED"):
+        p.transact_refresh(plan,host=good,decision=decision)
     for n in range(1,good.effects+1):
+        plan,decision,claim,_,_=signed_refresh_factory()
         host=RefreshPort(plan,n)
         with pytest.raises(RuntimeError,match="fault:"):
-            p.transact_refresh(plan,p.OWNER_OID,host=host)
+            p.transact_refresh(plan,host=host,decision=decision)
         if host.ready:
             assert host.outcome is None and host.files=={f.path:f.after for f in plan.files}
         else:
             assert host.outcome=="refresh_rollback_verified" and host.files==host.before
             assert host.listeners
         assert host.grants==list(plan.grants)
+    plan,decision,claim,_,_=signed_refresh_factory()
     host=RefreshPort(plan)
-    with pytest.raises(PermissionError,match="REFRESH_OWNER"):
-        p.transact_refresh(plan,"foreign",host=host)
+    with pytest.raises(PermissionError,match="REFRESH_SIGNED_TEAMS_REQUIRED"):
+        p.transact_refresh(plan,host=host,decision=p.OWNER_OID)
     with pytest.raises(PermissionError,match="REFRESH_LIVE_SCOPE_CHANGED"):
-        p.transact_refresh(replace(plan,reviewed_sha="0"*40),p.OWNER_OID,host=host)
+        p.transact_refresh(plan,host=RefreshPort(replace(plan,reviewed_sha="0"*40)),decision=decision)
     assert not host.intent and not host.log
+
+
+@pytest.mark.parametrize("fault",["unregistered","wrong_policy","owner_revoked","expired",
+                                   "changed_envelope","wrong_claim","revoked_plan","changed_plan"])
+def test_refresh_requires_exact_current_signed_teams_claim(signed_refresh,fault):
+    plan,decision,claim,clock,ports=signed_refresh
+    host=RefreshPort(plan)
+    if fault=="unregistered":ports["registered_profiles"]=()
+    elif fault=="wrong_policy":ports["policy_digest"]="0"*64
+    elif fault=="owner_revoked":ports["current_owner_identity"]=lambda *a:None
+    elif fault=="expired":clock[0]+=timedelta(days=1)
+    elif fault=="changed_envelope":
+        decision.signed_envelope=deepcopy(decision.signed_envelope)
+        decision.signed_envelope["interaction"]["decision"]="deny"
+    elif fault=="wrong_claim":decision.approval_id="planapproval-"+"b"*32
+    elif fault=="revoked_plan":
+        decision.store.revoke_from_root(approval_id=decision.approval_id,verified_revocation_sha256="0"*64)
+    else:plan=replace(plan,reviewed_sha="0"*40)
+    with pytest.raises((PermissionError,FileNotFoundError)):
+        p.transact_refresh(plan,host=host,decision=decision)
+    assert not host.intent and not host.log and host.files==host.before
+
+
+def test_refresh_review_does_not_allow_an_alternative_human_approval(monkeypatch,capsys):
+    import sys
+    from types import SimpleNamespace
+    from tools import owner_objective_current_install as installer
+    candidate="a"*40
+    plan=SimpleNamespace(digest="b"*64,scope=lambda:{"action":"reviewed"})
+    modes=[]
+    def verified(*args,**kwargs):
+        modes.append(kwargs)
+        return object()
+    monkeypatch.setattr(installer,"verify_bundle",verified)
+    monkeypatch.setattr(installer,"RefreshHost",lambda *args:SimpleNamespace(inspect=lambda:plan))
+    monkeypatch.setattr(sys,"argv",["installer","--candidate",candidate,"--reviewed",candidate,"--inspect-refresh"])
+    installer.main()
+    assert json.loads(capsys.readouterr().out)["status"]=="reviewed_exact_refresh_not_applied"
+    monkeypatch.setattr(sys,"argv",["installer","--candidate",candidate,"--reviewed",candidate,
+                                   "--apply-refresh","--scope",plan.digest])
+    with pytest.raises(PermissionError,match="SIGNED_TEAMS_MAINTENANCE_REQUIRED"):
+        installer.main()
+    assert all(x["refresh_review"] is True for x in modes)
+
+
+def test_refresh_readback_loss_reconciles_original_decision_after_expiry(signed_refresh):
+    plan,decision,claim,clock,_=signed_refresh
+    host=RefreshPort(plan)
+    actual=host.readback_teams_refresh
+    def lost(*args):
+        raise TimeoutError("readback transport lost")
+    host.readback_teams_refresh=lost
+    with pytest.raises(TimeoutError,match="readback transport lost"):
+        p.transact_refresh(plan,host=host,decision=decision)
+    assert host.outcome=="refresh_verified"
+    assert decision.store.status(approval_id=decision.approval_id)["state"]=="indeterminate"
+    clock[0]+=timedelta(days=1)
+    with pytest.raises(PermissionError,match="REFRESH_NATIVE_READBACK_REQUIRED"):
+        decision.complete(plan,native_readback=lambda _:{"status":"verified"})
+    host.readback_teams_refresh=actual
+    with host.lock():
+        receipt=decision.complete(plan,native_readback=lambda ref:host.readback_teams_refresh(plan,ref))
+    assert receipt["claim_id"]==claim["claim_id"]
+    assert decision.store.status(approval_id=decision.approval_id)["state"]=="verified_complete"
+    assert decision.complete(plan,native_readback=lambda _:pytest.fail("repeat effect"))==receipt
+
+
+def enrollment_fixture():
+    args=refresh_fixture()
+    args["evidence"]["native"]["peers"]={"jason-runtime":{"id":"a"*64,"image":"sha256:"+"b"*64}}
+    refresh=p.build_refresh_plan(**args)
+    prior=p.build_successor_plan(**successor_fixture())
+    unit=next(f.after for f in prior.files if f.path==p.EXECUTOR_UNIT)
+    policy=next(f.after for f in prior.files if f.path==p.APPROVAL_POLICY)
+    repo=Path(__file__).resolve().parents[2]
+    anchor={name:(repo/name).read_bytes() for name in p.ANCHOR_FILES}
+    for name in set(anchor)&set(p.TRUSTED_FILES):
+        anchor[name]=next(f.after for f in refresh.files if f.path==p.TRUSTED/name)
+    release=dict(release_id="release-"+"d"*16,candidate_sha="d"*40,rollback_sha="c"*40,
+        scope_sha256="e"*64,manifest_sha256="f"*64,candidate_image="sha256:"+"c"*64,
+        original_image="sha256:"+"b"*64,original_container_id="a"*64,review_source_sha="e"*40)
+    return dict(refresh=refresh,anchor_source=anchor,unit_before=unit,policy_before=policy,runtime_release=release)
+
+
+def test_enrollment_is_exact_two_phases_and_does_not_authorize_release():
+    args=enrollment_fixture()
+    plan=p.build_enrollment_plan(**args)
+    after={f.path:f.after for f in plan.files}
+    cfg=json.loads(after[p.CONFIG])
+    assert cfg["operations"]==list(p.SUCCESSOR_OPERATIONS)
+    assert p.APPROVAL_POLICY not in after
+    assert plan.files[-1].path==p.REGISTRATION
+    assert p.ANCHOR_CONFIG in after
+    assert json.loads(after[p.ANCHOR_CONFIG])["files_sha256"]=={
+        n:p.hash_bytes(args["anchor_source"][n]) for n in p.ANCHOR_FILES}
+    unit=after[p.EXECUTOR_UNIT]
+    assert unit.count(b"ExecStart=")==1 and str(p.ANCHOR/p.ANCHOR_ENTRY).encode() in unit
+    assert b"ProtectSystem=strict" in unit and b"NoNewPrivileges=yes" in unit
+    assert b"Restart=on-failure" in unit and str(p.TRUSTED).encode() in unit
+    assert {f.path for f in plan.activation_files}=={p.CONFIG,p.REGISTRATION,p.APPROVAL_POLICY}
+    active={f.path:f.after for f in plan.activation_files}
+    assert json.loads(active[p.CONFIG])["operations"]==list(p.MAINTENANCE_OPERATIONS)
+    assert json.loads(active[p.REGISTRATION])["contracts"]==p.registration_for(json.loads(active[p.CONFIG]))["contracts"]
+    assert len(plan.new_grants)==2 and all(g["capability"]=="release.approval.maintenance.refresh" for g in plan.new_grants)
+    assert all(g["approval_required"]==(g["subject_id"]==p.SERVICE) for g in plan.new_grants)
+    assert plan.scope()["production_container_replacement_allowed"] is False
+    assert plan.scope()["subsequent_human_decisions"]=="signed-teams-only"
+    before=json.loads(args["policy_before"]);updated=json.loads(active[p.APPROVAL_POLICY])
+    updated["policy_version"]=before["policy_version"]
+    updated["organizations"]["aot"]["routes"][-1]["registry_metadata"]["operation"].remove("refresh")
+    assert updated==before
+
+
+@pytest.mark.parametrize("fault",["foreign_anchor","wrong_image","wrong_id","changed_policy","split_source","bad_unit"])
+def test_enrollment_rejects_changed_exact_scope(fault):
+    args=enrollment_fixture()
+    if fault=="foreign_anchor":args["anchor_source"]["tools/shell.py"]=b"foreign"
+    elif fault=="wrong_image":args["runtime_release"]["original_image"]="sha256:"+"0"*64
+    elif fault=="wrong_id":args["runtime_release"]["original_container_id"]="0"*64
+    elif fault=="changed_policy":args["policy_before"]+=b" "
+    elif fault=="split_source":args["anchor_source"]["tools/owner_objective_root_worker.py"]=b"foreign"
+    else:args["unit_before"]+=b"Restart=always\n"
+    with pytest.raises(PermissionError):
+        p.build_enrollment_plan(**args)
+
+
+class EnrollmentPort(Host):
+    def __init__(self,plan,fault=None):
+        super().__init__(plan,fault)
+        self.markers={}
+    def record_enrollment_intent(self,plan,actor):
+        self.record_intent(plan,actor)
+    def pause_refresh(self):
+        self.listeners=False;self.event("pause")
+    def resume_refresh(self):
+        assert self.markers["phase1-ready"]=="maintenance_anchor_ready_verified"
+        self.event("resume");self.listeners=True
+    def apply_file(self,file):
+        assert not self.listeners and self.files.get(file.path)==file.before
+        self.files[file.path]=file.after;self.event("file")
+    def verify_enrollment_phase1(self,plan):
+        assert self.files=={f.path:f.after for f in plan.files}
+        assert not self.listeners and not self.grants
+        self.event("verify")
+    def enrollment_marker(self,plan,name,status):
+        return self.markers.get(name)==status
+    def record_enrollment_marker(self,plan,name,status):
+        self.event(name);self.markers[name]=status
+    def rollback_enrollment_phase1(self,plan):
+        assert "phase1-ready" not in self.markers
+        self.files=deepcopy(self.before);self.dirs.clear();self.listeners=True
+        self.log.append("rollback")
+
+
+def test_enrollment_phase1_faults_preserve_verified_ready_and_exact_rollback():
+    plan=p.build_enrollment_plan(**enrollment_fixture())
+    good=EnrollmentPort(plan)
+    p.transact_enrollment_phase1(plan,p.OWNER_OID,host=good)
+    assert good.listeners and good.markers["phase1-result"]=="maintenance_anchor_installed_waiting_for_teams_runtime"
+    for n in range(1,good.effects+1):
+        host=EnrollmentPort(plan,n)
+        with pytest.raises(RuntimeError,match="fault:"):
+            p.transact_enrollment_phase1(plan,p.OWNER_OID,host=host)
+        if "phase1-ready" in host.markers:
+            assert host.outcome is None and host.files=={f.path:f.after for f in plan.files}
+        else:
+            assert host.outcome=="maintenance_enrollment_rollback_verified"
+            assert host.files==host.before and host.listeners and not host.dirs
+    host=EnrollmentPort(plan)
+    with pytest.raises(PermissionError,match="ENROLLMENT_OWNER"):
+        p.transact_enrollment_phase1(plan,"foreign",host=host)
+    assert not host.intent
+
+
+def test_enrollment_phase2_rejects_unverified_runtime_before_any_effect(monkeypatch):
+    from tools import owner_objective_current_install as install
+    plan=p.build_enrollment_plan(**enrollment_fixture())
+    host=install.EnrollmentHost(p,plan.source_sha,plan.reviewed_sha)
+    monkeypatch.setattr(host,"enrollment_marker",lambda *a:True)
+    files={f.path:f.after for f in plan.files}
+    monkeypatch.setattr(install,"read",lambda path,*a,**k:files[path])
+    monkeypatch.setattr(install.os.path,"lexists",lambda path:False)
+    monkeypatch.setattr(host,"phase2_gate",lambda *_:(_ for _ in ()).throw(PermissionError("NOT_VERIFIED")))
+    monkeypatch.setattr(host,"pause_refresh",lambda:pytest.fail("paused before Teams readback"))
+    monkeypatch.setattr(install,"grant_operation",lambda *a:pytest.fail("grant before Teams readback"))
+    monkeypatch.setattr(install,"write_root",lambda *a:pytest.fail("wrote before Teams readback"))
+    with pytest.raises(PermissionError,match="NOT_VERIFIED"):host.activate(plan)
+
+
+def test_enrollment_phase2_gate_rejects_unresolved_or_changed_peers(monkeypatch):
+    from tools import owner_objective_current_install as install
+    plan=p.build_enrollment_plan(**enrollment_fixture())
+    host=install.EnrollmentHost(p,plan.source_sha,plan.reviewed_sha)
+    proof={"approval_id":"exact-teams","container_id":"b"*64}
+    plan.refresh.evidence["native"]["peers"]["jason-mcp"]={"id":"c"*64}
+    observed={"peers":{"jason-runtime":{"id":"b"*64},"jason-mcp":{"id":"c"*64}},
+              "retained_plans":{"exact-teams":{"status":"verified_complete"}}}
+    monkeypatch.setattr(install,"run",lambda *a,**k:p.canonical(proof))
+    monkeypatch.setattr(host,"native_observation",lambda:observed)
+    monkeypatch.setattr(host,"gates",lambda:True)
+    calls=[]
+    monkeypatch.setattr(host,"canonical_terminal",lambda approval_id,records:calls.append((approval_id,records)))
+    assert host.phase2_gate(plan)==proof
+    assert calls==[("exact-teams",observed["retained_plans"])]
+    observed["peers"]["jason-mcp"]["id"]="d"*64
+    with pytest.raises(PermissionError,match="PROTECTED_PEER_CHANGED"):host.phase2_gate(plan)
+
+
+def test_maintenance_retry_requires_new_scope_and_grant_ids():
+    args=enrollment_fixture()
+    first=p.build_enrollment_plan(**args)
+    refresh=args["refresh"]
+    args["refresh"]=replace(refresh,evidence={**refresh.evidence,
+        "prior_maintenance_rollback_scope":first.digest})
+    second=p.build_enrollment_plan(**args)
+    assert second.digest!=first.digest
+    assert {g["grant_id"] for g in first.new_grants}.isdisjoint(
+        g["grant_id"] for g in second.new_grants)
+    assert second.scope()["refresh_scope"]["observed"]["prior_maintenance_rollback_scope"]==first.digest

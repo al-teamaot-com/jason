@@ -12,6 +12,7 @@ TENANT = "f7054323-d52b-4863-8c2f-1898f0b6077c"
 CAPABILITIES = {
     "coordinated-release": "release.production.native.promote",
     "coordinated-controller": "release.controller.maintenance.upgrade",
+    "approval-infrastructure": "release.approval.maintenance.refresh",
 }
 ROUTE = "native-owner-objectives"
 UNITS = ("jason-owner-objective-executor.service", "jason-owner-objective-executor.path")

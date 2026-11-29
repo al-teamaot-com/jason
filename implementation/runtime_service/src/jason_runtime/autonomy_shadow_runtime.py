@@ -52,7 +52,21 @@ class GovernedAutonomyReadPort:
             or getattr(request, "arguments", None) != arguments
         ):
             raise PermissionError("AUTONOMY_READ_REQUEST_SCOPE_CHANGED")
+        if self.client_id is not None and any(
+            not isinstance(getattr(request, field, None), str)
+            or not getattr(request, field).strip()
+            for field in ("execution_id", "correlation_id")
+        ):
+            raise PermissionError("AUTONOMY_READ_REQUEST_IDENTITY_MISSING")
         result = self.orchestrator.execute(request)
+        # An otherwise successful response must belong to this exact
+        # client-bound request. Do not normalize evidence from a different
+        # execution, correlation, or capability into the JSON checkpoint.
+        if self.client_id is not None and any(
+            getattr(result, field, None) != getattr(request, field)
+            for field in ("execution_id", "correlation_id", "capability_name")
+        ):
+            raise PermissionError("AUTONOMY_READ_RESULT_IDENTITY_CHANGED")
         return {
             "status": result.status.value,
             "stage": result.stage.value,

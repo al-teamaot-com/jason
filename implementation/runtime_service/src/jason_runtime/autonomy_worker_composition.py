@@ -63,12 +63,15 @@ def build_autonomy_worker_maintenance(
     targeted_wake_retry_seconds: int = 300,
     audit=None,
     completion_notifier=None,
+    registered_policy_path: Path | None = None,
 ):
     """Build the production worker or return None without side effects."""
 
     if not enabled:
         return None
 
+    from .json_registered_shadow import reviewed_ticket_hold_loader
+    legacy_ticket_holds = reviewed_ticket_hold_loader(registered_policy_path)
     promotion_store = SQLitePlaybookAutonomyApprovalStore(promotion_db)
     request_factory = AutonomousRequestFactory(
         principal=AutonomousPrincipal(),
@@ -148,6 +151,7 @@ def build_autonomy_worker_maintenance(
         audit=audit,
         completion_notifier=completion_notifier,
         ticket_splitter=ticket_splitter,
+        legacy_ticket_holds=legacy_ticket_holds,
     )
     # No new send authority is created by constructing the worker. A separate
     # exact activation profile plus durable owner-promoted playbook scope are
@@ -177,5 +181,6 @@ def build_autonomy_worker_maintenance(
         reads=targeted_reads,
         queue_attention=worker,
         retry_seconds=targeted_wake_retry_seconds,
+        legacy_ticket_holds=legacy_ticket_holds,
     )
     return CompositeAutonomyMaintenance(targeted, worker)
