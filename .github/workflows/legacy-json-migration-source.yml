@@ -30,6 +30,10 @@ on:
       - "implementation/runtime_service/src/jason_runtime/json_shutdown_classification.py"
       - "implementation/runtime_service/tests/test_json_shutdown_classification.py"
       - "implementation/runtime_service/src/jason_runtime/json_client_question_plan.py"
+      - "implementation/runtime_service/src/jason_runtime/client_information_requests.py"
+      - "implementation/runtime_service/src/jason_runtime/client_question_binding.py"
+      - "implementation/runtime_service/tests/test_client_question_json_binding.py"
+      - "implementation/runtime_service/tests/test_client_information_requests_engine.py"
       - "implementation/runtime_service/tests/test_json_client_question_plan.py"
       - "implementation/runtime_service/src/jason_runtime/json_low_disk_classification.py"
       - "implementation/runtime_service/tests/test_json_low_disk_classification.py"
@@ -118,6 +122,8 @@ jobs:
             implementation/runtime_service/tests/test_json_registered_ticket_worker.py \
             implementation/runtime_service/tests/test_json_shutdown_classification.py \
             implementation/runtime_service/tests/test_json_client_question_plan.py \
+            implementation/runtime_service/tests/test_client_question_json_binding.py \
+            implementation/runtime_service/tests/test_client_information_requests_engine.py \
             implementation/runtime_service/tests/test_json_low_disk_classification.py \
             implementation/runtime_service/tests/test_json_hardware_triage.py \
             implementation/runtime_service/tests/test_json_vulscan_split_plan.py \

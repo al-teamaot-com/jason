@@ -22,7 +22,7 @@ from tools.legacy_json_acceptance_ledger import ROOT, build
 # inventing source-specific behavioral assertions where none exist.
 CASE_TESTS = {
     "backupiq_endpoint_backup": ("implementation/runtime_service/tests/test_json_backupiq_classifier.py",),
-    "client_information_request": ("implementation/runtime_service/tests/test_json_client_question_plan.py",),
+    "client_information_request": ("implementation/runtime_service/tests/test_json_client_question_plan.py", "implementation/runtime_service/tests/test_client_question_json_binding.py"),
     "datto_edr_av": ("implementation/runtime_service/tests/test_json_edr_av_planner.py",),
     "disk_bad_block_event_7": ("implementation/runtime_service/tests/test_json_hardware_triage.py",),
     "dns_agent_diagnostic": ("implementation/runtime_service/tests/test_json_dns_agent_classifier.py",),
