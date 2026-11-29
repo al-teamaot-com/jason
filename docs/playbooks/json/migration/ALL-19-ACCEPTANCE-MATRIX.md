@@ -17,7 +17,7 @@ Show independently what is accepted, what is source-tested, and what remains unp
 | idle_log_off | `1.1.0-migration.2` | Schema, interpreter and exact legacy authority PASS | NOT ACCEPTED | NOT VERIFIED |
 | jason_activity_log | `1.0.0-migration.2` | Schema, interpreter and exact legacy authority PASS | NOT ACCEPTED | NOT VERIFIED |
 | low_disk_space | `1.1.0-migration.2` | Schema, interpreter and exact legacy authority PASS | NOT ACCEPTED | NOT VERIFIED |
-| offline_ticket_context_augmentation | `0.1.0-migration.2` | Schema, interpreter and exact legacy authority PASS | NOT ACCEPTED | NOT VERIFIED |
+| offline_ticket_context_augmentation | `0.1.0-migration.3` | Schema, interpreter and exact legacy authority PASS | NOT ACCEPTED | NOT VERIFIED |
 | post_error_investigation | `1.0.0-migration.2` | Schema, interpreter and exact legacy authority PASS | NOT ACCEPTED | NOT VERIFIED |
 | security_log_self_heal | `1.0.0-migration.2` | Schema, interpreter and exact legacy authority PASS | NOT ACCEPTED | NOT VERIFIED |
 | unexpected_shutdown | `1.1.0-migration.2` | Schema, interpreter and exact legacy authority PASS | NOT ACCEPTED | NOT VERIFIED |
@@ -176,7 +176,7 @@ The following are **unresolved** and must not be counted as passing acceptance:
 ### offline_ticket_context_augmentation
 Source: `docs/playbooks/Jason-Offline-Ticket-Context-Augmentation.md`
 Candidate: `docs/playbooks/json/migration/candidates/offline_ticket_context_augmentation.v1.json`
-Immutable candidate fingerprint: `feeb7e6e0379487f65906a712d1955d1e7da97769ce6a57aaaa17a91f82dd698`
+Immutable candidate fingerprint: `0ab72803eb8ada6790c20fe485e95e4b204283525e94eeeded8040c642f062d5`
 The following are **unresolved** and must not be counted as passing acceptance:
 - 10-minute source-version conditional recheck and durable augmentation state
 - same-site role refresh, active fixed-server read-only Get-NetIPConfiguration witness and complete evidence correlation
@@ -355,3 +355,21 @@ requester read of controlled closed ticket 8870 verified the search response
 shape: one record, requested maximum two, complete page, exact company 1158.
 This does not constitute a live action or service-principal acceptance.
 90 focused projection, checkpoint, source-graph and recovery tests pass.
+
+## Existing authorized ticket-search contract (2026-11-29)
+
+The offline-context successor `0.1.0-migration.3` declares the existing
+legacy worker's exact Autotask ticket search (resource_id from the immutable
+ticket identity, page_size=2). The existing worker has active organization-
+scoped Observe grants for all five read capabilities, but the actual
+IdentityAuthorityService requires an exact client_id match. Independently
+read live authority state confirms zero matching XYZ (1158) client-bound
+grants. The new candidate does not confer authority or weaken client binding;
+client-scoped autonomous acceptance remains held to the existing approval
+process. The shared evidence guard requires a unique same-company record
+and complete consistent provider pagination; missing, ambiguous, foreign or
+truncated evidence denies. The former immutable `0.1.0-migration.2` draft and
+its historical read receipt are preserved. No hidden capability substitution,
+new grant, provider credential or write authority. The successor has no
+provider mutations and remains shadow-only; live autonomous acceptance and
+full parity are still separate gates.
