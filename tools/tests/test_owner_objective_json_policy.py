@@ -492,12 +492,15 @@ def integrated_host(case, tmp_path, monkeypatch, request):
             native_boundary=SimpleNamespace(policy_digest=digest))
         handler = SimpleNamespace(issuer=issuer)
         workflow = None if policy is None else SimpleNamespace(issuer=issuer,
-            invoker=SimpleNamespace(handler=lambda: handler, capabilities=caps),
+            invoker=SimpleNamespace(handler=lambda: handler, capabilities=caps,
+                registry=SimpleNamespace(path=tmp_path / "private-registry.sqlite3"),
+                autonomy_store=SimpleNamespace(path=tmp_path / "private-promotions.sqlite3")),
             principal=SimpleNamespace(organization_id="aot", principal_id=p.SERVICE))
         selected = next((value.split("=", 1)[1] for value in environment if value.startswith(j.SELECTION_ENV + "=")), None)
         selected_path = (j.SELECTION_POLICY if j.SELECTION_POLICY.exists() else None) if selected is None else (Path(selected) if selected else None)
         return build_json_admin_readback(policy=policy, workflow=workflow, capabilities=caps, handler=handler,
-            selection_path=selected_path,
+            registry_path=tmp_path / "private-registry.sqlite3",
+            promotion_db=tmp_path / "private-promotions.sqlite3", selection_path=selected_path,
             selection_loader=lambda: ReviewedShadowPolicyFile(j.SELECTION_POLICY, trusted_uid=os.geteuid()).entries(),
             policy_loader=policy_loader)
     containers = {}

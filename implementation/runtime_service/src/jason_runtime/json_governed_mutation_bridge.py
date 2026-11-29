@@ -50,6 +50,20 @@ class JsonMutationPlan:
     evidence_binding: Mapping[str, Any] | None = None
 
 
+_COMPLETION_SCOPE_KEYS = (
+    "run_id", "step_id", "client_id", "target_id", "playbook_id", "playbook_version",
+    "document_fingerprint", "intent_fingerprint", "capability",
+)
+
+
+def verified_completion_scope_sha256(row: Mapping[str, Any]) -> str:
+    """Bind the exact original claim and verifier receipt without retaining note text."""
+    material = {key: row[key] for key in (*_COMPLETION_SCOPE_KEYS, "state",
+        "evidence_sha256", "verification_step_id", "terminal_step_id")}
+    return sha256(json.dumps({"schema": "json_mutation_completion_scope_v1", **material},
+        sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+
+
 class SQLiteJsonMutationCheckpoint:
     """One-shot mutation claim receipts, not a playbook/approval registry."""
 
@@ -73,6 +87,7 @@ class SQLiteJsonMutationCheckpoint:
             verification_step_id TEXT, terminal_step_id TEXT,
             pending_note_intent_json TEXT, verified_note_receipt_json TEXT,
             pending_handoff_intent_json TEXT,
+            verified_scope_sha256 TEXT,
             PRIMARY KEY(run_id,step_id)
         );
         """)
@@ -84,7 +99,7 @@ class SQLiteJsonMutationCheckpoint:
             columns = {r[1] for r in self.db.execute(
                 "PRAGMA table_info(json_mutation_checkpoints)")}
             for name in ("verification_step_id", "terminal_step_id", "pending_note_intent_json",
-                         "verified_note_receipt_json", "pending_handoff_intent_json"):
+                         "verified_note_receipt_json", "pending_handoff_intent_json", "verified_scope_sha256"):
                 if name not in columns:
                     self.db.execute(
                         "ALTER TABLE json_mutation_checkpoints ADD COLUMN " + name + " TEXT")
@@ -179,6 +194,11 @@ class SQLiteJsonMutationCheckpoint:
             "terminal_step_id": terminal,
             "observed": evidence,
         }).encode()).hexdigest()
+        scope_digest = verified_completion_scope_sha256({
+            **{key: getattr(plan, key) for key in _COMPLETION_SCOPE_KEYS},
+            "state": "verified", "evidence_sha256": digest,
+            "verification_step_id": verification.step_id, "terminal_step_id": terminal,
+        })
         note_receipt = None
         if (isinstance(plan.evidence_binding, Mapping)
                 and plan.evidence_binding.get("kind") == "managed_internal_note_v1"):
@@ -190,11 +210,11 @@ class SQLiteJsonMutationCheckpoint:
                 "UPDATE json_mutation_checkpoints SET state='verified',"
                 "evidence_sha256=?, verification_step_id=?, terminal_step_id=?,"
                 " pending_note_intent_json=NULL, pending_handoff_intent_json=NULL,"
-                " verified_note_receipt_json=?"
+                " verified_note_receipt_json=?, verified_scope_sha256=?"
                 " WHERE run_id=? AND step_id=? AND client_id=? AND target_id=?"
                 " AND playbook_id=? AND playbook_version=? AND document_fingerprint=?"
                 " AND intent_fingerprint=? AND capability=? AND state='indeterminate'",
-                (digest, verification.step_id, terminal, note_receipt, plan.run_id, plan.step_id,
+                (digest, verification.step_id, terminal, note_receipt, scope_digest, plan.run_id, plan.step_id,
                  plan.client_id, plan.target_id, plan.playbook_id, plan.playbook_version,
                  plan.document_fingerprint, plan.intent_fingerprint, plan.capability),
             )
@@ -227,7 +247,9 @@ class SQLiteJsonMutationCheckpoint:
         if row["state"] == "verified" and (
                 re.fullmatch(r"[0-9a-f]{64}", str(row["evidence_sha256"] or "")) is None
                 or row["verification_step_id"] != verification.step_id
-                or row["terminal_step_id"] != terminal):
+                or row["terminal_step_id"] != terminal
+                or (row.get("verified_scope_sha256") is not None
+                    and row["verified_scope_sha256"] != verified_completion_scope_sha256(row))):
             raise JsonGovernedMutationBoundaryError("MUTATION_TERMINAL_RECEIPT_UNVERIFIED")
         return row
 

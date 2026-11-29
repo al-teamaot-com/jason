@@ -43,7 +43,7 @@ EVIDENCE_FIELDS={"predecessor_scope","consumers","protected_files","native","gat
 HEALTH_FIELDS={"schema_version","status","loaded_policy_sha256","current_policy_sha256",
     "loaded_approval_policy_sha256","current_approval_policy_sha256","native_policy_sha256","contracts",
     "workflow_ready","process_id","effective_selection_path","required_selection_path","selection_status",
-    "selection_bindings_sha256"}
+    "selection_bindings_sha256","registry_path","promotion_db"}
 
 
 def need(value,code):
@@ -318,15 +318,29 @@ def _selection_diff(plan):
     lines=[]
     show=lambda value:policy_bytes(value).decode()
     def transition(left,right):return show(left) if left==right else show(left)+" -> "+show(right)
+    def context_transition(left,right):
+        if not isinstance(left,dict) or not isinstance(right,dict) or left==right:
+            return transition(left,right)
+        # Keep every named field, rendering only its changed value twice.
+        # Context values are strings under the shared selection parser.
+        fields=[]
+        for name in sorted(set(left)|set(right)):
+            before="ABSENT" if name not in left else show(left[name])
+            after="ABSENT" if name not in right else show(right[name])
+            fields.append(show(name)+":"+(before if before==after else before+" -> "+after))
+        return "{"+",".join(fields)+"}"
     for key in sorted(set(old)|set(new)):
         left,right=old.get(key),new.get(key)
         if left==right:continue
+        verb="ADD" if left is None else "REMOVE" if right is None else "CHANGE"
         values=[]
         for name in ("version","fingerprint","enabled","allowed_read_capabilities","selector_context"):
             x=None if left is None else left[name];y=None if right is None else right[name]
             label={"allowed_read_capabilities":"reads","selector_context":"context"}.get(name,name)
-            values.append(label+"="+transition(x,y))
-        lines.append("playbook="+key[0]+" client="+key[1]+" target="+key[2]+": "+"; ".join(values))
+            rendered=(show(y) if left is None else show(x) if right is None else
+                      context_transition(x,y) if name=="selector_context" else transition(x,y))
+            values.append(label+"="+rendered)
+        lines.append(verb+" playbook="+key[0]+" client="+key[1]+" target="+key[2]+": "+"; ".join(values))
     need(bool(lines),"SEMANTIC_SELECTION_CHANGE_REQUIRED")
     return ". ".join(lines)
 
