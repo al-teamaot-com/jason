@@ -277,3 +277,52 @@ All 19 canonical source documents are staged only as **drafts** in the same exis
 Before activation: independently verify source-specific trusted client/provider fact adapters and a real isolated preproduction target, approved exact user/Owner authority, durable per-step retry/recovery/no-replay, exact action/readback, audit and rollback, and no duplicate legacy execution paths. Protected PMv4 Ticket Core and Stage E remain untouched.
 
 **Totals: 19 detailed candidates, 0 structural drafts, 0/19 full parity accepted, 0 production activations, 0 legacy retirements.**
+
+## Client-bound governed action composition (source review, 2026-11-29)
+
+The existing governed action gateway now accepts an optional exact client
+binding. The isolated JSON mutation bridge requires that binding before
+claiming or dispatching an intent. The existing authority request factory
+carries the same client through the ordinary Central Orchestrator
+permission and approval reservation path; a changed or missing client in
+the constructed request denies before provider dispatch. Indeterminate
+ticket-update recovery independently verifies the read request and returned
+ticket company against that client before recording success. The legacy
+organization-wide composition retains its existing behavior. These changes
+do not add a grant, authorize an isolated target, or activate a JSON
+playbook.
+
+Isolated source evidence: 180 focused/shared runtime tests passed; the
+all-19 matrix passed 578 tests, with 128 shared recovery and 35 governance
+boundary tests, zero failures/errors/skips and 19/19 draft-reopen checks.
+The source-only matrix performed zero live provider calls and does not
+alter the recorded full-parity or live-acceptance counts. Full execution
+and real isolated provider verification remain required.
+
+## Shared governed diagnostic planning (2026-11-29)
+
+The existing isolated JSON composition now has an explicit planning-only
+mode for documents with remediation steps. Its reviewed read-capability
+allowlist must exactly equal the declared diagnostic/verification set,
+remain disjoint from modifying/document steps, and use a fingerprinted
+immutable draft with no active version. Every read goes through the
+existing client-bound request factory and Central Orchestrator. Dropped
+client, capability or argument selectors deny before dispatch. Initial
+ticket-search and endpoint-read selectors can now be derived from the
+exact run target, without caller-supplied health or approval facts, and
+may not change during observation or recovery.
+
+All 19 canonical candidates are exercised through the same constructor
+with their actual immutable source and independently catalogued read
+scope: an exact first governed request is formed, a simulated denial
+fails closed, and restarting the run does not replay that request. A
+positive simulated DRMM reconciliation reaches the exact proposed action
+under a synthetic version-bound promotion and then stops, with no
+provider mutation. The prior strict read-only mode remains the default.
+No provider-specific normalizer, action, authorization or full-parity
+acceptance is inferred from these entry tests.
+
+The existing fresh-evidence matrix repair from PR #2749 is integrated
+with this source review so all required modules and the new mixed-plan
+composition tests are run and receipt-bound together. No separate
+execution service or additional source acceptance matrix is introduced.

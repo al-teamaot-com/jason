@@ -78,6 +78,7 @@ class SyntheticActionRequestFactory:
         return SimpleNamespace(
             approval_id="synthetic-exact", correlation_id="synthetic",
             capability_name=kwargs["capability_name"],
+            client_id=kwargs["client_id"],
             arguments=kwargs["arguments"],
             standing_policy=kwargs["standing_policy"],
         )
@@ -94,6 +95,7 @@ class SyntheticAutotask:
     def execute(self, request):
         self.calls.append(request)
         assert request.capability_name == "service.ticket.update"
+        assert request.client_id == CLIENT
         assert request.arguments == {
             "payload": {"id": 143305, "queueID": "Help Desk I",
                         "status": "Human Review"}
@@ -146,7 +148,7 @@ def build(tmp_path, *, approved=True, version="1.0.0-migration.1",
     factory = SyntheticActionRequestFactory()
     gateway = GovernedAutonomyActionPort(
         request_factory=factory, orchestrator=orchestrator,
-        promotion_store=promotions)
+        promotion_store=promotions, client_id=CLIENT)
     checkpoint = SQLiteJsonMutationCheckpoint(tmp_path / "claim.sqlite3")
     return document, plan, promotions, reads, orchestrator, factory, gateway, checkpoint
 
@@ -318,5 +320,37 @@ def test_mutated_plan_cannot_dispatch_or_reconcile(tmp_path, tamper):
         with pytest.raises(JsonGovernedMutationBoundaryError):
             reconcile_indeterminate_json_mutation(
                 plan=changed, document=p[0], checkpoint=p[-1], read_port=p[3])
+    finally:
+        close(p)
+
+
+@pytest.mark.parametrize("scope", [None, "different-client"])
+def test_unbound_or_foreign_action_port_is_denied_before_claim(tmp_path, scope):
+    p = build(tmp_path)
+    try:
+        p[-2].client_id = scope
+        with pytest.raises(JsonGovernedMutationBoundaryError,
+                           match="MUTATION_ACTION_PORT_CLIENT_UNBOUND"):
+            execute(p)
+        assert p[-1].read(p[1]) is None
+        assert p[4].calls == [] and p[5].calls == []
+    finally:
+        close(p)
+
+
+def test_client_binding_lost_by_request_factory_never_reaches_provider(tmp_path):
+    p = build(tmp_path)
+    original = p[5].build
+    def wrong_client(**kwargs):
+        request = original(**kwargs)
+        request.client_id = None
+        return request
+    p[5].build = wrong_client
+    try:
+        result = execute(p)
+        assert result["state"] == "indeterminate"
+        assert p[5].calls[0]["client_id"] == CLIENT
+        assert p[4].calls == []
+        assert execute(p)["provider_call_attempted"] is False
     finally:
         close(p)

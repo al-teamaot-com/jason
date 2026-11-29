@@ -182,3 +182,98 @@ def test_same_run_cross_company_or_modified_source_blocked(tmp_path):
     finally:
         runner.state.close()
     assert not orchestrator.provider.mutations
+
+
+def mixed_compose(tmp_path, *, reads=None, planning=True, approved=False,
+                  changed_request=None):
+    from datetime import timedelta
+    from autonomous_remediation.playbook_autonomy_approval import (
+        PlaybookAutonomyApproval, SQLitePlaybookAutonomyApprovalStore,
+    )
+    from autonomous_remediation.json_shadow_facts import reduce_daily_drmm_alert
+    from jason_runtime.json_playbook_readonly_preprod import build_json_readonly_preprod_candidate
+    from tests.test_json_governed_shadow_integration import READS
+    raw=json.loads((ROOT / "docs/playbooks/json/migration/candidates/drmm_recent_alert_reconciliation.v1.json").read_text())
+    registry=SQLitePlaybookRegistry(tmp_path/"isolated-json-playbooks.sqlite3")
+    try:
+        staged=registry.stage(raw,actor="synthetic-only")
+    finally:
+        registry.close()
+    factory=ExactFactory()
+    if changed_request is not None:
+        original=factory.build_observe
+        def changed(**kwargs):
+            request=original(**kwargs)
+            setattr(request,changed_request,None)
+            return request
+        factory.build_observe=changed
+    orchestrator=FakeCentralOrchestrator("healthy")
+    promotion=None
+    if approved:
+        promotion=SQLitePlaybookAutonomyApprovalStore(tmp_path/"synthetic-promotions.sqlite3")
+        promotion.put(PlaybookAutonomyApproval(
+            approval_id="synthetic-only-never-production",
+            playbook_id=staged.document.playbook_id,
+            playbook_version=staged.document.version,
+            policy_id=f"playbook-autonomy:{staged.document.playbook_id}",
+            allowed_capabilities=tuple(sorted(
+                s["capability"] for s in raw["steps"] if s["type"]=="remediation")),
+            approved_by="synthetic-test", approved_at=NOW-timedelta(hours=1),
+            expires_at=NOW+timedelta(hours=1),
+        ))
+    try:
+        runner=build_json_readonly_preprod_candidate(
+            enabled=True,isolated_root=tmp_path,client_id="company-1",
+            request_factory=factory,orchestrator=orchestrator,clock=lambda:NOW,
+            playbook_id=staged.document.playbook_id,
+            version=staged.document.version,expected_fingerprint=staged.document.fingerprint,
+            allowed_read_capabilities=READS if reads is None else reads,
+            normalize=lambda cap,res,facts: reduce_daily_drmm_alert(cap,res,facts,at=NOW),
+            allow_mutation_planning=planning,promotion_store=promotion,
+            promotion_fact_name="exact_reconciliation_owner_promotion_verified" if promotion else None,
+        )
+    except Exception:
+        if promotion: promotion.close()
+        raise
+    return runner,factory,orchestrator,promotion
+
+
+def test_mixed_candidate_with_exact_promotion_stops_at_mutation(tmp_path):
+    runner,factory,orchestrator,promotion=mixed_compose(tmp_path,approved=True)
+    try:
+        result=execute(runner)
+        assert result.status=="blocked_mutation"
+        assert result.step_id=="resolve_alert"
+        assert result.history[-1]["result"]=="NO_MUTATION_IN_SHADOW"
+        assert len(factory.calls)==len(orchestrator.calls)==4
+        assert orchestrator.provider.mutations==[]
+        assert execute(runner)==result
+        assert len(orchestrator.calls)==4
+    finally:
+        runner.state.close()
+        promotion.close()
+
+
+def test_mixed_document_still_denied_in_original_readonly_mode(tmp_path):
+    with pytest.raises(JsonShadowBoundaryError,match="PREPROD_PILOT_READ_SCOPE_CHANGED"):
+        mixed_compose(tmp_path,planning=False)
+
+
+@pytest.mark.parametrize("change",["extra_write","missing_read"])
+def test_mixed_planner_rejects_changed_independent_read_scope(tmp_path,change):
+    from tests.test_json_governed_shadow_integration import READS
+    reads=(READS|{"endpoint.alert.resolve"} if change=="extra_write"
+           else READS-{"endpoint.device.read"})
+    with pytest.raises(JsonShadowBoundaryError,match="PREPROD_PILOT_READ_SCOPE_CHANGED"):
+        mixed_compose(tmp_path,reads=frozenset(reads))
+
+
+@pytest.mark.parametrize("field",["client_id","capability_name","arguments"])
+def test_bound_read_request_cannot_lose_scope_before_provider(tmp_path,field):
+    runner,factory,orchestrator,promotion=mixed_compose(tmp_path,changed_request=field)
+    try:
+        result=execute(runner)
+        assert result.status=="failed_closed"
+        assert len(factory.calls)==1 and orchestrator.calls==[]
+    finally:
+        runner.state.close()
