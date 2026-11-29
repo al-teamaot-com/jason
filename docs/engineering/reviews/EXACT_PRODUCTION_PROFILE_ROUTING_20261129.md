@@ -27,3 +27,7 @@ The focused combined run passed 154 tests, with no failures or skips. It exercis
 Evidence: /srv/jason/archive/engineering-artifacts/json-governed-admin-20261129.cb59qxfn/production-routing-i3pl41ok/final-command.json, final.log and final.xml. Earlier command attempts retain harness errors from an incorrect temporary directory and missing import path; both were corrected without weakening the disposable-store guard. The later same-source serializer failure identified the required shared admission exception.
 
 The release workflow now includes the new transport/Root tests and actual worker-readback tests. Integrated source-closure and domain verification is still required after all implementations exist. No live publication, grant, policy write, registry move, container replacement or operational acceptance occurred.
+
+## Actual command-line entry point
+
+An additional review found that the real issuer CLI still exposed only maintenance action choices, despite accepting production profiles through its Python function. The CLI now admits the same three exact production action/schema pairs, accepts bounded private policy input only for external publication, and rejects crossed components or schemas before constructing the application. The real argparse/stdin/prepare/review path and prior production selectors passed **57 focused tests**, with no failures or skips. Evidence: cli-final-command.json, cli-final.log and cli-final.xml in the same archive. These counts overlap the earlier focused suite and must not be added.

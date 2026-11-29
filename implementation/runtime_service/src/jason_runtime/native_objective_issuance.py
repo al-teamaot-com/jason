@@ -200,8 +200,9 @@ def main():
     parser.add_argument("--candidate-sha")
     parser.add_argument("--reviewed-sha")
     parser.add_argument("--rollback-sha")
-    parser.add_argument("--action-id", choices=tuple(MAINTENANCE_V2_SCOPES))
-    parser.add_argument("--scope-schema-id", choices=tuple(MAINTENANCE_V2_SCOPES.values()))
+    named_scopes = {**MAINTENANCE_V2_SCOPES, **PRODUCTION_V2_SCOPES}
+    parser.add_argument("--action-id", choices=tuple(named_scopes))
+    parser.add_argument("--scope-schema-id", choices=tuple(named_scopes.values()))
     parser.add_argument("--selection-policy-stdin", action="store_true",
         help="Read the bounded typed selection policy only for exact publication review.")
     args = parser.parse_args()
@@ -210,7 +211,13 @@ def main():
                 not all((args.candidate_sha, args.reviewed_sha, args.rollback_sha))
                 or bool(args.action_id) != bool(args.scope_schema_id)):
             parser.error("review requires candidate, reviewed and rollback SHA only")
-        publication = (args.action_id, args.scope_schema_id) == JSON_SELECTION_PUBLICATION
+        if args.action_id is not None:
+            component_scopes = (MAINTENANCE_V2_SCOPES if args.component == "approval-infrastructure"
+                                else PRODUCTION_V2_SCOPES if args.component == "coordinated-release" else {})
+            if component_scopes.get(args.action_id) != args.scope_schema_id:
+                parser.error("review action and schema must belong to the exact component")
+        publication = (args.action_id, args.scope_schema_id) in (
+            JSON_SELECTION_PUBLICATION, EXTERNAL_JSON_SELECTION_PUBLICATION)
         if args.selection_policy_stdin != publication:
             parser.error("exact selection publication review requires --selection-policy-stdin only for its typed action")
     elif (not args.scope_sha256 or not args.request_id or
