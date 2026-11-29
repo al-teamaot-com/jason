@@ -310,11 +310,11 @@
       "interruption_recovery_end_to_end_pass": false,
       "isolated_live_provider_shadow_pass": false,
       "json_activation": "shadow",
-      "json_fingerprint": "84755d1fc0bccc58ca34dd27dcb536ebd47d03a6d0aee95a2c8bb40137dccdb6",
+      "json_fingerprint": "d8e812e5d15bc33613d62b6b44d9b91fe478ac5a871faa3e09c202a246467fa9",
       "json_schema_pass": true,
       "json_semantic_known_capabilities_pass": true,
       "json_source_path": "docs/playbooks/json/migration/candidates/jason_activity_log.v1.json",
-      "json_version": "1.0.0-migration.2",
+      "json_version": "1.0.0-migration.3",
       "legacy_registry_version": "1.0.0",
       "legacy_retired": false,
       "legacy_source": "docs/playbooks/Jason-Activity-Log.md",
@@ -334,9 +334,8 @@
       ],
       "synthetic_dry_run_smoke_available": true,
       "unresolved_gaps": [
-        "No live versioned internal persisted activity read adapter attached to the JSON interpreter",
-        "The JSON v1 runtime does not orchestrate multiple consecutive rollover chunks as one durable batch",
-        "No exact owner-promoted provider write/readback acceptance of create/update through this candidate",
+        "No independently approved deployed registry selection and exact legacy exclusion verified in live worker",
+        "No exact owner-promoted provider write/readback acceptance of create/update and rollover through this candidate",
         "No independent continued/changed source-state and reboot recovery acceptance with real Autotask session"
       ]
     },
