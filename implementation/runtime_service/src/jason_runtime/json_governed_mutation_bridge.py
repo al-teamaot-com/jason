@@ -209,6 +209,28 @@ class SQLiteJsonMutationCheckpoint:
         ).fetchone()
         return dict(record) if record is not None else None
 
+    def existing_claim(self, plan: JsonMutationPlan, *, document: PlaybookDocument):
+        """Validate a retained claim or terminal receipt without inserting state."""
+        if (isinstance(plan.evidence_binding, Mapping)
+                and plan.evidence_binding.get("kind") == "managed_internal_note_v1"):
+            _assert_projected_note_intent(plan, document)
+        else:
+            _assert_exact_mutation_intent(plan, document)
+        verification, _, terminal = _verification_contract(plan, document)
+        row = self.read(plan)
+        if (row is None or row["state"] not in {"indeterminate", "verified"}
+                or any(row[key] != getattr(plan, key) for key in (
+                    "run_id", "step_id", "client_id", "target_id", "playbook_id",
+                    "playbook_version", "document_fingerprint", "intent_fingerprint",
+                    "capability"))):
+            raise JsonGovernedMutationBoundaryError("MUTATION_EXISTING_CLAIM_UNVERIFIED")
+        if row["state"] == "verified" and (
+                re.fullmatch(r"[0-9a-f]{64}", str(row["evidence_sha256"] or "")) is None
+                or row["verification_step_id"] != verification.step_id
+                or row["terminal_step_id"] != terminal):
+            raise JsonGovernedMutationBoundaryError("MUTATION_TERMINAL_RECEIPT_UNVERIFIED")
+        return row
+
     def latest_activity_note_receipts(self, *, client_id: str,
                                      target_id: str) -> Mapping[str, Mapping[str, Any]]:
         """Previously verified note identity/hashes from the existing ledger."""
@@ -1171,9 +1193,8 @@ def reconcile_projected_managed_note(
     row = checkpoint.read(plan)
     if not row or row["state"] != "indeterminate":
         return False
-    state, first = checkpoint.claim(plan)
-    assert not first
-    if state != "indeterminate":
+    existing = checkpoint.existing_claim(plan, document=document)
+    if existing["state"] != "indeterminate":
         return False
     try:
         observed = _note_after(read_port, plan, document)

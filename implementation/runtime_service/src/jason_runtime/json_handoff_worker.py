@@ -76,11 +76,13 @@ def _execute(context):
     expected = _plan(context)
     previous = context.checkpoint.read(expected)
     if previous is not None:
-        state, first = context.checkpoint.claim(expected)
-        if first or state != "verified" or not previous.get("evidence_sha256"):
+        receipt = context.checkpoint.existing_claim(expected, document=document)
+        if receipt["state"] != "verified":
             raise JsonShadowBoundaryError("JSON_HANDOFF_COMPLETION_RECEIPT_INVALID")
         return {"status": "verified", "provider_call_attempted": False, "recovered": True}
 
+    if not context.can_start_action():
+        return {"status": "waiting_action_budget", "provider_call_attempted": False}
     candidate = context.candidate
     if candidate is None:
         return {"status": "not_in_current_queue", "provider_call_attempted": False}
@@ -166,9 +168,26 @@ def _execute(context):
                 or instruction.arguments != expected.arguments or set(observed) != READS):
             raise JsonShadowBoundaryError("JSON_HANDOFF_APPROVED_GRAPH_CHANGED")
         context.facts.update(facts)
+
+        class SnapshotReads:
+            client_id = selection.client_id
+
+            def execute(self, capability, arguments):
+                result = context.reads.execute(capability, arguments)
+                if capability == "service.ticket.search":
+                    current = exact_ticket_search_record(
+                        result, ticket_id=ticket_id, client_id=selection.client_id)
+                    fields = {"id", "companyID", "assignedResourceID", "ticketNumber",
+                              "title", "description", "configurationItemID", "source"}
+                    if context.checkpoint.read(expected) is None:
+                        fields.update({"queueID", "status"})
+                    if any(name not in current or current[name] != snapshot[name] for name in fields):
+                        raise JsonShadowBoundaryError("JSON_HANDOFF_PREFLIGHT_SNAPSHOT_CHANGED")
+                return result
+
         result = dispatch_json_mutation_once(
             plan=expected, document=document, checkpoint=context.checkpoint,
-            actions=context.actions, read_port=context.reads,
+            actions=context.actions, read_port=SnapshotReads(),
             source_snapshot=snapshot, expected_note_body=body,
             source_status_label=status_label, review_reason=triage["state"],
             owned_by_jason=candidate.owned_by_jason)

@@ -3254,6 +3254,7 @@ class OperationalAutonomyMaintenance:
         # Reviewed JSON tickets were excluded from every legacy lane above.
         # Service their persisted activity explicitly, even when not returned
         # by queue discovery, on this same worker cadence.
+        registered_action_attempts = 0
         for family, adapter in (("jason_activity", self.registered_activity),
                                 ("vulscan_split", self.registered_vulscan_split),
                                 ("registered_ticket", self.registered_ticket_dispatcher)):
@@ -3261,9 +3262,13 @@ class OperationalAutonomyMaintenance:
                 continue
             for ticket_id in sorted(held_ids):
                 try:
-                    kwargs = {"candidate": registered_candidates.get(ticket_id)} if (
-                        adapter is self.registered_ticket_dispatcher) else {}
+                    kwargs = {
+                        "candidate": registered_candidates.get(ticket_id),
+                        "max_actions": max(0, self.max_active_work_items - registered_action_attempts),
+                    } if adapter is self.registered_ticket_dispatcher else {}
                     result = adapter.sync(work_store=self.store, ticket_id=ticket_id, **kwargs)
+                    if adapter is self.registered_ticket_dispatcher and isinstance(result, Mapping):
+                        registered_action_attempts += result.get("action_attempts", 0)
                     if result is not None:
                         status = (result if isinstance(result, str) else
                                   result.get("status") if isinstance(result, Mapping) else result.status)
