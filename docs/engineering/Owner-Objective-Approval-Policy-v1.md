@@ -156,3 +156,11 @@ or grant production authority; those remain subject to deployment and live
 acceptance under JES-010. The immutable plan preserves the original requester
 authentication assurance during continuation; a separately signed Teams
 response proves the approver, not a new authentication of the requester.
+
+### Successive reviewed native maintenance offers
+
+The shared root worker can retain an exact, independently reviewed typed maintenance offer separately from its installed trust anchor. A review request supplies only the registered component and immutable candidate, reviewed and rollback revisions. Root derives the actual scope, validates protected source, CI, live baseline and the installed helper bytes, and retains an immutable profile. Review does not issue a card, grant authority, or execute. Issuance and execution continue to use the existing canonical Teams plan service and signed decision, including exact-profile binding and reauthorization inside the existing native transaction.
+
+A new offer cannot replace an active card or an unresolved native claim. Expiry is not evidence of a resolved claim. Historical readback and restoration of exact before-images must not depend on fresh remote CI or a newer main revision; they remain limited to an existing Root-verified intent and installed trusted bytes. This is source support, not live activation. The successor activation must independently verify the existing registry, grants, trusted file pins, executor sandbox, policy digests and active-plan quiescence, retain exact rollback images, and synchronize all long-lived approval consumers. No shell execution capability, additional standing authority, or alternative human approval channel is authorized.
+
+The live registration must explicitly admit the typed controller maintenance contract before the first real maintenance card can be issued. The initial release-only enrollment cannot be reused as authority for this change.
