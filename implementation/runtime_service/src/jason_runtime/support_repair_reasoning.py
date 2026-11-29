@@ -24,6 +24,10 @@ _BILLING_ERRORS = {
 logger = logging.getLogger(__name__)
 
 
+class ReasoningDeferred(RuntimeError):
+    """Configured reasoning is unavailable; leave queued work pending."""
+
+
 def _billing_blocker(exc: BaseException) -> str | None:
     if not isinstance(exc, ConnectorTransportError):
         return None
@@ -581,6 +585,10 @@ class SupportRepairReasoningMaintenance:
                 local_route = self.local_route_evidence()
                 if local_route is not None:
                     payload['non_metered_reasoning'] = local_route
+            except ReasoningDeferred:
+                # No failure receipt: the existing request remains eligible on
+                # a later tick. Never spend through another provider implicitly.
+                break
             except Exception as exc:
                 payload = {
                     'status': 'failed',
