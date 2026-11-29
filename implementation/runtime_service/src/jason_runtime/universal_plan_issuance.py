@@ -19,6 +19,7 @@ from kernel.capabilities import CapabilityLifecycle
 from kernel.identity_authority import AuthorityOutcome, AuthorityRequest, PermissionMode
 from orchestrator.approval_delivery import ApprovalDeliveryReceipt, ApprovalRequestDeliveryCoordinator
 from orchestrator.approval_plan_scope import ApprovedPlanScope
+from orchestrator.approvals import REQUESTER_ORIGIN_PREFIX
 from orchestrator.contracts import OrchestrationRequest
 from orchestrator.teams_plan_grant_bridge import ServerOwnedPlanProposal
 from orchestrator.teams_plan_request_repository import plan_fingerprint, request_material
@@ -199,12 +200,17 @@ class UniversalPlanIssuer:
                 raise PermissionError('requester lacks authority for reviewed plan step')
             # Explicit versioned retention policy allows the minimum reviewed material;
             # request_material rejects embedded credentials rather than retaining them.
+            if any(p.startswith(REQUESTER_ORIGIN_PREFIX) for p in request.policy_ids):
+                raise PermissionError('request cannot supply its own approval requester origin')
+            policy_ids = (*request.policy_ids, binding_token) if binding_token else request.policy_ids
+            if authentication_assurance == 'entra-oauth-bearer':
+                policy_ids += (REQUESTER_ORIGIN_PREFIX + authentication_assurance,)
             normalized=replace(request,capability_version=cap.version,risk=risk,
                 authority_allowed=False,approval_present=False,authority_context_id=None,approval_id=None,
                 allow_pilot_capability=cap.lifecycle_status is CapabilityLifecycle.PILOT,
                 allow_pilot_provider=cap.lifecycle_status is CapabilityLifecycle.PILOT,
                 data_handling=replace(request.data_handling,retention_allowed=True),
-                policy_ids=(*request.policy_ids, binding_token) if binding_token else request.policy_ids,
+                policy_ids=policy_ids,
                 idempotency_key=(request.idempotency_key or ('plan-'+request.execution_id)
                                  if cap.idempotency_key_required else request.idempotency_key))
             request_material(normalized)

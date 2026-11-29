@@ -153,4 +153,6 @@ or decision. The same original signed card decision, current approver checks,
 immutable plan and continuation ledger govern execution. This source change
 does not activate additional approval routes, remove legacy decision paths,
 or grant production authority; those remain subject to deployment and live
-acceptance under JES-010.
+acceptance under JES-010. The immutable plan preserves the original requester
+authentication assurance during continuation; a separately signed Teams
+response proves the approver, not a new authentication of the requester.

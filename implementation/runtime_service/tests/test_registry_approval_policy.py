@@ -362,6 +362,8 @@ def test_entra_origin_requests_teams_decision_and_continues_exact_action_once(tm
     assert len(env.provider.calls) == 1
     assert env.provider.calls[0].arguments == request.arguments
     assert env.provider.calls[0].principal_id == request.principal_id
+    context = issuer.authority.contexts.get_context(env.provider.calls[0].authority_context_id)
+    assert context.authentication_assurance == 'entra-oauth-bearer'
     assert not env.handler.plan_runner.tick()
     assert len(env.provider.calls) == 1
 
@@ -399,3 +401,12 @@ def test_entra_origin_signed_teams_denial_never_executes(tmp_path):
     assert click(env, signed(env, plan, decision='deny'))['approval_status'] == 'denied'
     env.handler.plan_runner.tick()
     assert not env.provider.calls
+
+
+def test_request_cannot_supply_its_own_approval_origin(tmp_path):
+    env, delivery, issuer, request, _ = setup_registry(tmp_path)
+    request = replace(request, principal_id='requester-a', requester_kind='human',
+                      policy_ids=('approval-requester-origin:entra-oauth-bearer',))
+    with pytest.raises(PermissionError, match='own approval requester origin'):
+        issue_from_origin(issuer, request, identity())
+    assert not delivery.requests and not env.provider.calls
