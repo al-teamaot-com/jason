@@ -140,3 +140,19 @@ Integration coordination: #2734. Reviewed its exact head
 foundation and invoker registrations. The reviewed two-head merge tree
 `e00b98bb358c06715130bbeb9e126ce8049805d4` was conflict-free. Recheck if either
 head changes before merge; neither source change grants production authority.
+
+## Authenticated request origin and Teams-only decisions
+
+The canonical universal plan issuer accepts requests from the existing trusted
+Teams gateway and authenticated MCP Entra boundary. Requester authentication
+does not constitute a human approval. The issuer independently checks the
+active Microsoft/Jason binding, human identity, organization, client scope,
+current authority and configured approval route before delivery. A request
+originating outside Teams must never manufacture a Teams transport identity
+or decision. The same original signed card decision, current approver checks,
+immutable plan and continuation ledger govern execution. This source change
+does not activate additional approval routes, remove legacy decision paths,
+or grant production authority; those remain subject to deployment and live
+acceptance under JES-010. The immutable plan preserves the original requester
+authentication assurance during continuation; a separately signed Teams
+response proves the approver, not a new authentication of the requester.
