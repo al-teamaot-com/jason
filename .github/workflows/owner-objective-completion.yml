@@ -40,7 +40,7 @@ jobs:
         env:
           PYTHONPATH: .:tools:implementation:implementation/runtime_service/src:implementation/connectors/openclaw/src:implementation/cap-007/src
         run: |
-          python -B -m pytest -q implementation/runtime_service/tests/test_universal*.py implementation/runtime_service/tests/test_owner_objective*.py implementation/runtime_service/tests/test_native_objective_executor.py implementation/runtime_service/tests/test_shared_native_approval_boundary.py implementation/runtime_service/tests/test_current_native_registration.py
+          python -B -m pytest -q implementation/runtime_service/tests/test_universal*.py implementation/runtime_service/tests/test_owner_objective*.py implementation/runtime_service/tests/test_native_objective_executor.py implementation/runtime_service/tests/test_shared_native_approval_boundary.py implementation/runtime_service/tests/test_current_native_registration.py implementation/runtime_service/tests/test_authority_grant*.py
           node --test infrastructure/jason-teams-gateway/test/objective-approval-route.test.mjs
       - name: Disposable UID0 native receipts and path defenses
         shell: bash
@@ -65,6 +65,7 @@ jobs:
               tools/tests/test_owner_objective_source_verifier.py \
               tools/tests/test_owner_objective_install_scope.py \
               tools/tests/test_owner_objective_current_install.py \
+              tools/tests/test_owner_objective_authority_enrollment.py \
               tools/tests/test_owner_objective_enrollment_rebind.py \
               tools/tests/test_owner_objective_manual_revalidation.py \
               tools/tests/test_owner_objective_ci.py \
