@@ -81,7 +81,7 @@ class DisposableRoot:
         return {"approval_id":approval_id,"delivery_recorded":True}
 
 
-def native_env(tmp_path):
+def native_env(tmp_path, *, exact_hashes=False):
     env = setup(tmp_path)
     env.identities.put(IdentityRecord("worker","service","org"))
     for subject in ("worker","approver-a"):
@@ -93,6 +93,9 @@ def native_env(tmp_path):
         ExecutionBudget(Decimal("0"),maximum_attempts=1),
         arguments={"native_profile_sha256":PROFILE,"component_id":"controlled-native-fixture"},
         requester_kind="service",permission_mode="execute")
+    if exact_hashes:
+        request=replace(request,arguments={**request.arguments,"candidate_sha":"b"*40,
+            "scope_sha256":"c"*64,"manifest_sha256":"d"*64,"rollback_sha":"e"*40})
     doc=json.loads(env.policy.read_text());org=doc["organizations"]["org"]
     org["role_members"]["owner"]=["approver-a"]
     org["capability_roles"][NATIVE]=["owner"]
@@ -273,4 +276,57 @@ def test_indeterminate_native_after_expiry_recovers_only_existing_receipt(tmp_pa
     assert receipts==[child]
     assert runner.requests.progress(parent)["state"]==("completed" if verified else "indeterminate")
     assert ledger.evidence(child)["state"]==("succeeded" if verified else "consumed")
+    assert not env.provider.calls and len(root.delivered)==1 and root.admit_attempts==1
+
+
+@pytest.mark.parametrize("crash",["none","after_ledger","after_step"])
+def test_expired_preintent_receipt_closes_consumed_step_without_replay(tmp_path,monkeypatch,crash):
+    from orchestrator.execution_plan import ExecutionPlan
+    env,root,ordinary,request,issuer,registry=native_env(tmp_path,exact_hashes=True)
+    parent=issue(issuer,request)["approval_id"]
+    proposal=env.handler.proposals.require(parent)
+    assert click(env,signed(env,proposal))["plan_status"]=="queued"
+    runner=env.handler.plan_runner
+    ledger=runner.execution_ledger
+    original=runner.requests.steps(parent)[0]
+    child="planstep-"+sha256((parent+"|"+original.execution_id+"|"+proposal.plan_fingerprint).encode()).hexdigest()
+    accepted=env.handler.service.teams_flow.approval_service.repository.accepted_decision(parent)
+    reservation=ledger.reserve_approved_plan_step(approval_id=child,parent_approval_id=parent,
+        plan_fingerprint=proposal.plan_fingerprint,request=original,
+        expires_at=min(accepted.expires_at,proposal.scope.expires_at))
+    claimed=replace(original,approval_id=child,idempotency_key=reservation.idempotency_key)
+    plan=ExecutionPlan(principal_id=original.principal_id,organization_id=original.organization_id,
+        client_id=original.client_id,canonical_capability=original.capability_name,
+        selected_provider_id="jason_owner_objective_root",provider_capability=original.capability_name,
+        action_method="LOCAL_ROOT_QUEUE",resource_type="native_objective",
+        resource_identifier=original.arguments["component_id"],normalized_path="/owner-objectives/"+parent+"/steps/0",
+        normalized_payload=dict(original.arguments))
+    ledger.authorize_execution_plan(claimed,plan)
+    later=proposal.scope.expires_at+timedelta(seconds=30)
+    runner.clock=lambda:later
+    runner.requests.record_progress(parent,state="indeterminate",now=NOW,
+        current_execution_id=original.execution_id,reason_code="native_readback_required")
+    runner.native_plan_selector=lambda steps:requires_native_enrollment(steps,registry)
+    receipt=dict(status="verified_not_started",approval_id=parent,plan_fingerprint=proposal.plan_fingerprint,
+        step_index=0,claim_id="f"*64,scope_expires_at=proposal.scope.expires_at.isoformat(),
+        verified_at=later.isoformat(),**{k:original.arguments[k] for k in
+            ("candidate_sha","scope_sha256","manifest_sha256")})
+    runner.historical_native_receipt=lambda actual: receipt if actual==claimed else pytest.fail("changed claim")
+    # Unknown or changed no-effect evidence must not touch the retained ledger.
+    for key,value in (("scope_sha256","0"*64),("verified_at",NOW.isoformat()),("plan_fingerprint","0"*64)):
+        with pytest.raises(PermissionError):
+            ledger.reconcile_consumed_no_effect(claimed,output={**receipt,key:value},
+                parent_approval_id=parent,plan_fingerprint=proposal.plan_fingerprint)
+    assert ledger.evidence(child)["state"]=="consumed"
+    if crash in ("after_ledger","after_step"):
+        result=ledger.reconcile_consumed_no_effect(claimed,output=receipt,
+            parent_approval_id=parent,plan_fingerprint=proposal.plan_fingerprint)
+        if crash=="after_step":
+            runner.requests.record_step_result(parent,result,now=later)
+    assert runner.tick()
+    assert runner.requests.progress(parent)["reason_code"]=="native_expired_verified_not_started"
+    assert runner.requests.progress(parent)["state"]=="blocked"
+    assert runner.requests.step_result(parent,original.execution_id)["status"]=="failed"
+    evidence=ledger.evidence(child)
+    assert evidence["state"]=="failed" and json.loads(evidence["result_json"])["output"]==receipt
     assert not env.provider.calls and len(root.delivered)==1 and root.admit_attempts==1
