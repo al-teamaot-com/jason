@@ -142,6 +142,17 @@ def test_exact_existing_deployer_receives_only_the_reviewed_delta(host_case, mon
     assert "--preserve-exact-process" in args
     assert args.count("--add-readonly-bind") == 1 and str(t.PUBLIC)+":"+str(t.PUBLIC) in args
     assert args.count("--set-env") == 2
+    # Exercise the real consumer parser: a plausible but unused environment
+    # key must not pass an otherwise exact container/configuration projection.
+    from jason_runtime.composition import RuntimeSettings
+    for index, value in enumerate(args):
+        if value == "--set-env":
+            key, setting = args[index + 1].split("=", 1)
+            monkeypatch.setenv(key, setting)
+    monkeypatch.setenv("JASON_OLLAMA_MODEL", "qwen3:1.7b")
+    loaded = RuntimeSettings.from_env()
+    assert str(loaded.registered_json_shadow_registry) == c.plan.evidence["registry_path"]
+    assert str(loaded.registered_json_shadow_policy) == str(t.POLICY)
 
 
 def test_loaded_proof_is_bound_to_the_kernel_lock_owner_process(monkeypatch):

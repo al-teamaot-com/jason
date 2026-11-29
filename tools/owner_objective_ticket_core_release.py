@@ -33,7 +33,7 @@ WORK_DB = Path("/var/lib/jason/ticket-core/autonomy-operational-work.sqlite3")
 PROMOTION_DB = Path("/var/lib/jason/ticket-core/playbook-autonomy.sqlite3")
 PUBLIC = Path("/etc/jason-owner-release/coordinated-readback")
 POLICY = PUBLIC / "registered-json-selection-policy.json"
-REGISTRY_ENV = "JASON_REGISTERED_JSON_SHADOW_REGISTRY"
+REGISTRY_ENV = "JASON_JSON_PLAYBOOK_DB"
 POLICY_ENV = "JASON_REGISTERED_JSON_SHADOW_POLICY"
 PEERS = ("jason-runtime", "jason-mcp-pilot", "jason-teams-gateway",
          "jason-pmv4-shadow-gateway", "openbao")
