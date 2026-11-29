@@ -109,3 +109,25 @@ terminal identifiers are not filled with invented evidence. Changed
 verification selectors, gates or fallback branches deny before dispatch.
 This extends the existing isolated source composition; it is not a
 production activation, provider grant, or claim of live parity.
+
+## Activity rollover and historical provenance (2026-11-29)
+
+The isolated batch composition now reads the existing operational work store,
+uses the existing JSON diagnostic selectors, and projects each exact Activity
+chunk through the existing governed managed-note action and readback checkpoint.
+It rechecks the persisted source and provider snapshot between bounded actions.
+A pending exact note intent survives restart and must be reconciled without
+re-dispatch before any new intent for the same playbook, client and ticket.
+Verified note receipts retain identity and hashes, not the pending note body.
+
+New activity rows record the actual company at capture. Older unscoped rows
+remain unknown; only an independently verified, unchanged historical prefix
+already in the same ticket's Jason-owned internal notes may be retained.
+Known foreign history, an unknown row after scoped rows, altered verified notes,
+unaccounted rollover chunks and divergent source snapshots deny. No historical
+company assignments are inferred.
+
+Focused regression: 233 passing tests. Full isolated matrix: 667 passing tests,
+including 207 shared recovery tests, 35 governance boundary tests and 19/19
+canonical source and draft-reopen checks. These are source/synthetic checks,
+not live Autotask acceptance or production dispatcher selection.

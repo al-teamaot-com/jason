@@ -560,6 +560,7 @@ class SQLiteOperationalWorkStore:
     CREATE TABLE IF NOT EXISTS autonomy_ticket_activity (
         activity_id INTEGER PRIMARY KEY AUTOINCREMENT,
         ticket_id INTEGER NOT NULL,
+        company_id INTEGER,
         ticket_number TEXT NOT NULL,
         title TEXT NOT NULL,
         playbook_id TEXT NOT NULL,
@@ -612,15 +613,27 @@ class SQLiteOperationalWorkStore:
                 "ALTER TABLE autonomy_ticket_scan_cycle "
                 "ADD COLUMN duplicate_items INTEGER NOT NULL DEFAULT 0"
             )
+        # Bind new activity records to their actual client at capture time.
+        # Never attribute an old unscoped activity row to today's ticket
+        # company: a provider ticket may have changed company historically.
+        with self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            activity_columns = {
+                str(row["name"]) for row in self._connection.execute(
+                    "PRAGMA table_info(autonomy_ticket_activity)")
+            }
+            if "company_id" not in activity_columns:
+                self._connection.execute(
+                    "ALTER TABLE autonomy_ticket_activity ADD COLUMN company_id INTEGER")
         # Preserve the latest known timestamp for pre-ledger work so historical
         # reporting has a bounded migration baseline without inventing events.
         self._connection.execute(
             """
             INSERT INTO autonomy_ticket_activity(
-                ticket_id,ticket_number,title,playbook_id,source_queue,phase,reason,occurred_at
+                ticket_id,company_id,ticket_number,title,playbook_id,source_queue,phase,reason,occurred_at
             )
             SELECT
-                work.ticket_id,work.ticket_number,work.title,work.playbook_id,
+                work.ticket_id,work.company_id,work.ticket_number,work.title,work.playbook_id,
                 work.source_queue,work.phase,work.last_reason,work.updated_at
             FROM autonomy_operational_work AS work
             WHERE work.updated_at <> ''
@@ -779,11 +792,12 @@ class SQLiteOperationalWorkStore:
             self._connection.execute(
                 """
                 INSERT INTO autonomy_ticket_activity(
-                    ticket_id,ticket_number,title,playbook_id,source_queue,phase,reason,occurred_at
-                ) VALUES (?,?,?,?,?,?,?,?)
+                    ticket_id,company_id,ticket_number,title,playbook_id,source_queue,phase,reason,occurred_at
+                ) VALUES (?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     work.ticket_id,
+                    work.company_id,
                     work.ticket_number,
                     work.title,
                     work.playbook_id,
@@ -991,6 +1005,37 @@ class SQLiteOperationalWorkStore:
             "ORDER BY activity_id",
             (int(ticket_id),),
         ).fetchall()
+        return tuple(dict(row) for row in rows)
+
+    def activity_projection_source(self, ticket_id: int, *, company_id: int,
+                                   maximum: int = 10000) -> tuple[Mapping[str, Any], ...]:
+        """Same-ticket history with explicit, never inferred, company provenance.
+
+        Old unscoped rows may only form a historical prefix. The projection
+        consumer must independently prove that this entire prefix already
+        exists in the same ticket's Jason-owned internal notes before writing
+        any new activity. Known foreign rows or interleaved unknowns deny.
+        """
+        if (type(ticket_id) is not int or ticket_id < 1
+                or type(company_id) is not int or company_id < 0
+                or type(maximum) is not int or not 1 <= maximum <= 10000):
+            raise OperationalAutonomyError("ACTIVITY_EXACT_SOURCE_SCOPE_REQUIRED")
+        rows = self._connection.execute(
+            "SELECT activity_id,company_id,phase,reason,occurred_at "
+            "FROM autonomy_ticket_activity WHERE ticket_id=? ORDER BY activity_id LIMIT ?",
+            (ticket_id, maximum + 1),
+        ).fetchall()
+        if len(rows) > maximum:
+            raise OperationalAutonomyError("ACTIVITY_SOURCE_LIMIT")
+        seen_scoped = False
+        for row in rows:
+            if row["company_id"] is None:
+                if seen_scoped:
+                    raise OperationalAutonomyError("ACTIVITY_HISTORICAL_CLIENT_SCOPE_UNVERIFIED")
+            elif row["company_id"] != company_id:
+                raise OperationalAutonomyError("ACTIVITY_HISTORICAL_CLIENT_SCOPE_UNVERIFIED")
+            else:
+                seen_scoped = True
         return tuple(dict(row) for row in rows)
 
     def last_note_fingerprint(

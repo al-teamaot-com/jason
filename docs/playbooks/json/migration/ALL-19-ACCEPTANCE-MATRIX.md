@@ -157,8 +157,7 @@ Source: `docs/playbooks/Jason-Activity-Log.md`
 Candidate: `docs/playbooks/json/migration/candidates/jason_activity_log.v1.json`
 Immutable candidate fingerprint: `84755d1fc0bccc58ca34dd27dcb536ebd47d03a6d0aee95a2c8bb40137dccdb6`
 The following are **unresolved** and must not be counted as passing acceptance:
-- No live versioned internal persisted activity read adapter attached to the JSON interpreter
-- The JSON v1 runtime does not orchestrate multiple consecutive rollover chunks as one durable batch
+- Isolated source composition now consumes the existing persisted work history and executes bounded rollover chunks through the declared interpreter steps and durable managed-note checkpoint; production dispatcher wiring and provider-connected acceptance remain open
 - No exact owner-promoted provider write/readback acceptance of create/update through this candidate
 - No independent continued/changed source-state and reboot recovery acceptance with real Autotask session
 

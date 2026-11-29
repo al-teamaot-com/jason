@@ -396,8 +396,7 @@ def note_case(tmp_path, family="activity", update=False, approved=True):
             self.truncated = False
         def execute(self, capability, arguments):
             self.calls.append((capability,dict(arguments)))
-            assert arguments == {"ticket_id": 321} or (
-                capability == "service.ticket.notes.search" and arguments == {"ticket_id": "321"})
+            assert arguments in ({"ticket_id": 321}, {"ticket_id": "321"})
             if capability == "service.ticket.read":
                 items = [dict(self.ticket)]
             elif capability == "service.ticket.notes.search":
@@ -664,3 +663,229 @@ def test_verified_terminal_is_persisted_with_exact_claim_on_restart(tmp_path):
             assert len(p[4].calls)==1
         finally:reopened.close()
     finally:p[2].close()
+
+
+def activity_batch_case(tmp_path, rows=9):
+    from hashlib import sha256
+    from jason_runtime.autonomy_worker_runtime import SQLiteOperationalWorkStore, OperationalWork
+    from jason_runtime.json_activity_projection import execute_activity_projection_batch
+    c = note_case(tmp_path, "activity", approved=False)
+    c.promotion.put(PlaybookAutonomyApproval(
+        approval_id="synthetic-batch-only", playbook_id=c.document.playbook_id,
+        playbook_version=c.document.version,
+        policy_id="playbook-autonomy:jason_activity_log",
+        allowed_capabilities=("service.ticket.note.create", "service.ticket.note.update"),
+        approved_by="synthetic-owner", approved_at=NOW-timedelta(minutes=1),
+        expires_at=NOW+timedelta(hours=1)))
+    c.work_store = SQLiteOperationalWorkStore(tmp_path/"existing-work.sqlite3")
+    c.work = OperationalWork(ticket_id=321, ticket_number="T-SYNTHETIC",
+        title=c.reads.ticket["title"], playbook_id="datto_edr_av", source_queue="Jason",
+        company_id=777, configuration_item_id=1, device_uid="fixture-uid",
+        hostname="fixture-host", phase="claim")
+    def append(index, chars=2100):
+        c.work = replace(c.work, phase="diagnose", last_reason=f"{index}: " + "x"*chars,
+                         updated_at=(NOW+timedelta(seconds=index)).isoformat())
+        c.work_store.put(c.work)
+    for i in range(rows):
+        append(i)
+    c.append = append
+    def provider_execute(request):
+        c.provider.calls.append(request)
+        assert request.client_id == "777"
+        cap = request.capability_name
+        payload = dict(request.arguments["payload"])
+        assert cap in {"service.ticket.note.create", "service.ticket.note.update"}
+        assert payload["ticketID"] == 321 and payload["noteType"] == 3 and payload["publish"] == 2
+        old = next((x for x in c.reads.notes if x["title"] == payload["title"]), None)
+        if cap.endswith(".create"):
+            assert old is None
+            note_id = max([40] + [x["id"] for x in c.reads.notes]) + 1
+            receipt = {"readbackVerified": True, "ticketNoteId": note_id,
+                       "creatorResourceId": 950, "impersonatorRecorded": False}
+        else:
+            assert old is not None and payload["id"] == old["id"]
+            assert payload["description"].startswith(old["description"])
+            note_id = old["id"]
+            receipt = {"readbackVerified": True, "ticketNoteId": note_id,
+                       "ticketId":321, "ownerResourceId":950,
+                       "priorSha256":sha256(old["description"].encode()).hexdigest(),
+                       "revisedSha256":sha256(payload["description"].encode()).hexdigest()}
+        if c.provider.commit:
+            c.reads.notes = [x for x in c.reads.notes if x["id"] != note_id] + [
+                {**payload, "id":note_id, "creatorResourceID":950}]
+            c.reads.ticket["lastActivityDate"] = f"write-{len(c.provider.calls)}"
+        if c.provider.lose_response:
+            raise TimeoutError("synthetic provider response lost")
+        return SimpleNamespace(status=SimpleNamespace(value="succeeded"), error_code=None,
+            reason_codes=(), output={"data":{"jasonVerification":receipt}})
+    c.provider.execute = provider_execute
+    def execute(**kw):
+        return execute_activity_projection_batch(document=c.document, client_id="777",
+            ticket_id=321, work_store=c.work_store, read_port=c.reads, actions=c.actions,
+            checkpoint=c.checkpoint, jason_creator_resource_id=950, **kw)
+    c.execute_batch = execute
+    return c
+
+
+def close_activity_batch(c):
+    c.work_store._connection.close()
+    note_close(c)
+
+
+def test_activity_rollover_from_actual_persisted_worker_rows_restarts_and_appends(tmp_path):
+    from jason_runtime.managed_ticket_notes import render_activity_chunks
+    c = activity_batch_case(tmp_path)
+    try:
+        expected = dict(render_activity_chunks(c.work_store.ticket_activity(321)))
+        assert len(expected) == 3
+        first = c.execute_batch(max_actions=1)
+        assert first.status == "more_chunks_due" and first.verified_writes == 1
+        c.checkpoint.close()
+        c.checkpoint=SQLiteJsonMutationCheckpoint(tmp_path/"note-claims.sqlite3")
+        second = c.execute_batch()
+        assert second.status == "verified" and second.verified_writes == 2
+        assert {n["title"]:n["description"] for n in c.reads.notes} == expected
+        assert len(c.provider.calls) == 3
+        assert c.execute_batch().verified_writes == 0
+        assert len(c.provider.calls) == 3
+        c.append(20,chars=20)
+        after = c.execute_batch()
+        assert after.status == "verified" and after.verified_writes == 1
+        assert c.provider.calls[-1].capability_name == "service.ticket.note.update"
+        assert {n["title"]:n["description"] for n in c.reads.notes} == dict(
+            render_activity_chunks(c.work_store.ticket_activity(321)))
+        assert len(c.checkpoint.latest_activity_note_receipts(
+            client_id="777",target_id="321")) == 3
+        assert c.checkpoint.db.execute("SELECT count(*) FROM json_mutation_checkpoints "
+            "WHERE pending_note_intent_json IS NOT NULL").fetchone()[0] == 0
+    finally: close_activity_batch(c)
+
+
+@pytest.mark.parametrize("committed", [True, False])
+def test_activity_batch_recovers_pending_exact_intent_before_new_source(tmp_path, committed):
+    c=activity_batch_case(tmp_path)
+    try:
+        c.provider.commit=committed
+        c.provider.lose_response=True
+        result=c.execute_batch()
+        assert result.status=="indeterminate" and len(c.provider.calls)==1
+        pending=c.checkpoint.pending_managed_note(document=c.document,client_id="777",target_id="321")
+        assert pending is not None
+        # Appended activity must not let the next run bypass the uncertain write.
+        c.append(20,chars=20)
+        c.checkpoint.close()
+        c.checkpoint=SQLiteJsonMutationCheckpoint(tmp_path/"note-claims.sqlite3")
+        assert c.checkpoint.pending_managed_note(
+            document=c.document,client_id="777",target_id="321")==pending
+        c.provider.commit=True
+        c.provider.lose_response=False
+        resumed=c.execute_batch()
+        assert resumed.status==("verified" if committed else "indeterminate")
+        assert resumed.recovered_writes==int(committed)
+        assert len(c.provider.calls)==(3 if committed else 1)
+    finally:close_activity_batch(c)
+
+
+def test_activity_batch_denies_foreign_work_and_verified_note_drift(tmp_path):
+    c=activity_batch_case(tmp_path,rows=4)
+    try:
+        c.work_store.put(replace(c.work,company_id=999))
+        with pytest.raises(RuntimeError,match="LOCAL_WORK_SCOPE_CHANGED"):
+            c.execute_batch()
+        assert c.provider.calls==[]
+        c.work_store.put(c.work)
+        with pytest.raises(RuntimeError,match="HISTORICAL_CLIENT_SCOPE_UNVERIFIED"):
+            c.execute_batch()
+        assert c.provider.calls==[]
+    finally:close_activity_batch(c)
+
+
+def test_activity_batch_does_not_overwrite_verified_note_drift(tmp_path):
+    c=activity_batch_case(tmp_path,rows=4)
+    try:
+        assert c.execute_batch().status=="verified"
+        before=len(c.provider.calls)
+        c.reads.notes[0]["description"]=c.reads.notes[0]["description"][:30]
+        c.append(20,chars=20)
+        with pytest.raises(RuntimeError,match="VERIFIED_NOTE_CHANGED"):
+            c.execute_batch()
+        assert len(c.provider.calls)==before
+    finally:close_activity_batch(c)
+
+
+def test_activity_batch_changed_source_during_initial_read_never_writes(tmp_path):
+    c=activity_batch_case(tmp_path,rows=4)
+    try:
+        original=c.reads.execute
+        changed=False
+        def execute(cap,args):
+            nonlocal changed
+            response=original(cap,args)
+            if not changed:
+                changed=True
+                c.append(20,chars=20)
+            return response
+        c.reads.execute=execute
+        assert c.execute_batch().status=="source_changed"
+        assert c.provider.calls==[]
+    finally:close_activity_batch(c)
+
+
+def test_unresolved_note_claim_cannot_be_bypassed_by_new_run_id(tmp_path):
+    c=note_case(tmp_path,"activity")
+    try:
+        p=c.build()
+        assert c.checkpoint.claim(p)==("indeterminate",True)
+        alternative=replace(p,run_id="different-source-material")
+        with pytest.raises(JsonGovernedMutationBoundaryError,match="PRIOR_TARGET_ACTION_UNRESOLVED"):
+            c.checkpoint.claim(alternative)
+        assert c.provider.calls==[]
+    finally:note_close(c)
+
+
+def test_activity_history_upgrade_preserves_unknown_historical_company_without_guess(tmp_path):
+    import sqlite3
+    from jason_runtime.autonomy_worker_runtime import SQLiteOperationalWorkStore
+    c=activity_batch_case(tmp_path,rows=3)
+    try:
+        path=c.work_store.path
+        original=c.work_store.ticket_activity(321)
+        c.work_store.close()
+        with sqlite3.connect(path) as db:
+            db.execute("ALTER TABLE autonomy_ticket_activity DROP COLUMN company_id")
+        c.work_store=SQLiteOperationalWorkStore(path)
+        assert c.work_store.ticket_activity(321)==original
+        with pytest.raises(RuntimeError,match="HISTORICAL_CLIENT_SCOPE_UNVERIFIED"):
+            c.execute_batch()
+        assert c.provider.calls==[]
+    finally:close_activity_batch(c)
+
+
+def test_activity_upgrade_accepts_only_independently_existing_historical_prefix(tmp_path):
+    import sqlite3
+    from jason_runtime.autonomy_worker_runtime import SQLiteOperationalWorkStore
+    from jason_runtime.managed_ticket_notes import render_activity_chunks
+    c=activity_batch_case(tmp_path,rows=4)
+    try:
+        path=c.work_store.path
+        original=c.work_store.ticket_activity(321)
+        chunks=render_activity_chunks(original)
+        c.work_store.close()
+        with sqlite3.connect(path) as db:
+            db.execute("ALTER TABLE autonomy_ticket_activity DROP COLUMN company_id")
+        c.work_store=SQLiteOperationalWorkStore(path)
+        for i,(title,body) in enumerate(chunks,41):
+            c.reads.notes.append({"id":i,"ticketID":321,"title":title,
+                "description":body,"creatorResourceID":950,"noteType":3,"publish":2})
+        assert c.execute_batch().status=="verified"
+        assert c.provider.calls==[]
+        c.append(20,chars=20)
+        assert c.execute_batch().status=="verified"
+        assert len(c.provider.calls)==1
+        assert c.provider.calls[0].capability_name=="service.ticket.note.update"
+        assert {n["title"]:n["description"] for n in c.reads.notes}==dict(
+            render_activity_chunks(c.work_store.ticket_activity(321)))
+        # No retroactive client assignment was performed.
+        assert sum(r["company_id"] is None for r in
+            c.work_store.activity_projection_source(321,company_id=777))==len(original)
+    finally:close_activity_batch(c)
