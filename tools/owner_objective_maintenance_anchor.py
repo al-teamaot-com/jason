@@ -62,6 +62,7 @@ ANCHOR_EXTENSION_FILES = (
     "tools/owner_objective_json_policy.py",
     "tools/owner_objective_ticket_core_release.py",
     "tools/owner_objective_journal_admission.py",
+    "tools/audit_journal_container_release.py",
     "implementation/orchestrator/journal_sql.py",
     "implementation/orchestrator/segmented_journal.py",
     "implementation/orchestrator/journal_outcomes.py",
