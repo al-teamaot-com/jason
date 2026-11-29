@@ -108,8 +108,10 @@ The practical sequence is:
 1. Put compatible reviewed Runtime/MCP images in place through the existing
    coordinated release path if their current images lack the pure registry
    settings contract.
-2. Independently admit the exact reviewed production action source through the
-   existing governed boundary mechanism.
+2. Separately prepare, review and approve the initial schema-3 independent
+   boundary admission for these exact production profiles. This source snapshot
+   does not yet include that first-admission installer. Ordinary refresh, the
+   schema-3 successor, or a consumed enrollment receipt cannot supply it.
 3. Review and approve this exact registry alignment.
 4. Separately review and approve the Ticket Core image/read-only-policy-mount
    release, which proves actual policy loading and normal worker scan behavior.
