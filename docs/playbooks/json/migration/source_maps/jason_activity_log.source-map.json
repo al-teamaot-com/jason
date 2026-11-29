@@ -5,6 +5,7 @@
     "implementation/runtime_service/src/jason_runtime/autonomy_worker_runtime.py",
     "implementation/runtime_service/src/jason_runtime/json_activity_projection.py",
     "implementation/runtime_service/src/jason_runtime/json_activity_worker.py",
+    "implementation/runtime_service/src/jason_runtime/json_external_selection_validation.py",
     "implementation/runtime_service/src/jason_runtime/json_governed_mutation_bridge.py"
   ],
   "json_source_conversion_accepted": false,

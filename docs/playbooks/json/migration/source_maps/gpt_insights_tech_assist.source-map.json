@@ -3,6 +3,7 @@
   "implementation_mentions_unreviewed": [
     "implementation/runtime_service/src/jason_runtime/autonomy_worker_runtime.py",
     "implementation/runtime_service/src/jason_runtime/gpt_insights.py",
+    "implementation/runtime_service/src/jason_runtime/json_external_selection_validation.py",
     "implementation/runtime_service/src/jason_runtime/json_governed_mutation_bridge.py",
     "implementation/runtime_service/src/jason_runtime/json_gpt_insights_worker.py"
   ],

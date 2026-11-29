@@ -3,6 +3,7 @@
   "implementation_mentions_unreviewed": [
     "implementation/runtime_service/src/jason_runtime/autonomy_worker_composition.py",
     "implementation/runtime_service/src/jason_runtime/autonomy_worker_runtime.py",
+    "implementation/runtime_service/src/jason_runtime/json_external_selection_validation.py",
     "implementation/runtime_service/src/jason_runtime/json_registered_shadow.py",
     "implementation/runtime_service/src/jason_runtime/json_vulscan_split_plan.py",
     "implementation/runtime_service/src/jason_runtime/json_vulscan_worker.py"
