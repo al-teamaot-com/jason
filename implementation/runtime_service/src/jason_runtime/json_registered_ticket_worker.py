@@ -320,4 +320,5 @@ def default_registered_ticket_bindings():
     """The same finite installed bindings serve composition and Root review."""
     from .json_handoff_worker import unsupported_handoff_binding
     from .json_gpt_insights_worker import gpt_insights_binding
-    return (unsupported_handoff_binding(), gpt_insights_binding())
+    from .json_offline_context_worker import offline_context_binding
+    return (unsupported_handoff_binding(), gpt_insights_binding(), offline_context_binding())

@@ -13,11 +13,11 @@ Show independently what is accepted, what is source-tested, and what remains unp
 | disk_bad_block_event_7 | `1.0.0-migration.2` | Schema, interpreter and exact legacy authority PASS | NOT ACCEPTED | NOT VERIFIED |
 | dns_agent_diagnostic | `1.0.0-migration.2` | Schema, interpreter and exact legacy authority PASS | NOT ACCEPTED | NOT VERIFIED |
 | drmm_recent_alert_reconciliation | `1.0.0-migration.1` | Schema, interpreter and exact legacy authority PASS | NOT ACCEPTED | NOT VERIFIED |
-| gpt_insights_tech_assist | `0.2.1-migration.2` | Schema, interpreter and exact legacy authority PASS | NOT ACCEPTED | NOT VERIFIED |
+| gpt_insights_tech_assist | `0.2.1-migration.3` | Schema, interpreter and exact legacy authority PASS | NOT ACCEPTED | NOT VERIFIED |
 | idle_log_off | `1.1.0-migration.2` | Schema, interpreter and exact legacy authority PASS | NOT ACCEPTED | NOT VERIFIED |
 | jason_activity_log | `1.0.0-migration.3` | Schema, interpreter and exact legacy authority PASS | NOT ACCEPTED | NOT VERIFIED |
 | low_disk_space | `1.1.0-migration.2` | Schema, interpreter and exact legacy authority PASS | NOT ACCEPTED | NOT VERIFIED |
-| offline_ticket_context_augmentation | `0.1.0-migration.3` | Schema, interpreter and exact legacy authority PASS | NOT ACCEPTED | NOT VERIFIED |
+| offline_ticket_context_augmentation | `0.1.0-migration.4` | Schema, interpreter and exact legacy authority PASS | NOT ACCEPTED | NOT VERIFIED |
 | post_error_investigation | `1.0.0-migration.2` | Schema, interpreter and exact legacy authority PASS | NOT ACCEPTED | NOT VERIFIED |
 | security_log_self_heal | `1.0.0-migration.2` | Schema, interpreter and exact legacy authority PASS | NOT ACCEPTED | NOT VERIFIED |
 | unexpected_shutdown | `1.1.0-migration.2` | Schema, interpreter and exact legacy authority PASS | NOT ACCEPTED | NOT VERIFIED |
@@ -133,13 +133,14 @@ The following are **unresolved** and must not be counted as passing acceptance:
 ### gpt_insights_tech_assist
 Source: `docs/playbooks/Jason-GPT-Insights-Tech-Assist.md`
 Candidate: `docs/playbooks/json/migration/candidates/gpt_insights_tech_assist.v1.json`
-Immutable candidate fingerprint: `2f7f8c15d3e233284270e55a38a838cf7a09ff11ddc1c08ef81a2915e280fe51`
+Immutable candidate fingerprint: `719adbf00155de21e63faff2caa2a0d41399ab2f5cc25b734fa3833b25b355cc`
+Source evidence: `REGISTERED-GPT-INSIGHTS-SOURCE-20261129.md` and
+`implementation/runtime_service/tests/test_json_gpt_insights_worker.py`.
+The normal registered worker now binds source-label/Recurring eligibility, exact same-company CI/device reads, optional static network evidence, bounded related-ticket uncertainty, existing augmentation state and exact managed-note create/current/update/recovery. The source tests use the real request factory and actual worker/composition with synthetic provider transport.
 The following are **unresolved** and must not be counted as passing acceptance:
-- Exact same-company CI and endpoint optional governed read composition and network-specific PowerShell evidence collection
-- Full bounded same-company related-ticket correlation and source Recurring exclusion integration
-- Persisted augmentation state and no-duplicate source-version wake/recheck composition
-- Per-provider exact owner-promoted internal note update, creator guard and authoritative post-write readback
-- Full shadow end-to-end acceptance against live client-scoped provider connection
+- Exact reviewed executing-worker deployment and effective loaded selection/legacy hold, including the separately hosted Ticket Core
+- Exact current JSON version, activation, finite Owner promotion and client-scoped provider grants
+- Fresh provider-connected acceptance of creator-bound internal-note create/update, authoritative readback, cadence and restart/no-duplicate behavior
 
 ### idle_log_off
 Source: `docs/playbooks/Jason-Windows-Idle-Log-Off-Compliance-Repair.md`
@@ -175,13 +176,15 @@ The following are **unresolved** and must not be counted as passing acceptance:
 ### offline_ticket_context_augmentation
 Source: `docs/playbooks/Jason-Offline-Ticket-Context-Augmentation.md`
 Candidate: `docs/playbooks/json/migration/candidates/offline_ticket_context_augmentation.v1.json`
-Immutable candidate fingerprint: `0ab72803eb8ada6790c20fe485e95e4b204283525e94eeeded8040c642f062d5`
+Immutable candidate fingerprint: `7882908a375158f7111795aaf5cb45d7402bae0ef8eb1d7f1c108fc5844ab1dc`
+Source evidence: `REGISTERED-OFFLINE-CONTEXT-SOURCE-20261129.md` and
+`implementation/runtime_service/tests/test_json_offline_context_worker.py`.
+The normal registered ticket worker now implements the existing ten-minute/source-version lifecycle, exact same-company CI and endpoint correlation, optional DEB evidence, bounded same-site refresh and one fixed-server read-only witness. Existing classification and technical-note rendering are shared with the legacy worker. The append-only internal-note intent binds a complete baseline, creator, visibility, body and independent exact-new-ID readback; uncertain intents recover without replay. These are source and synthetic-provider results, not operational acceptance.
 The following are **unresolved** and must not be counted as passing acceptance:
-- 10-minute source-version conditional recheck and durable augmentation state
-- same-site role refresh, active fixed-server read-only Get-NetIPConfiguration witness and complete evidence correlation
-- per-company exact DEB asset selection identity and all uncertainty branches
-- approved internal note creation, deterministic technical note renderer and no-duplicate provider note readback
-- full worker source-to-JSON isolation and live preproduction provider acceptance
+- Exact reviewed executing-worker deployment and effective loaded selection/legacy hold, including the separately hosted Ticket Core
+- Exact current JSON version, activation, finite Owner promotion and client-scoped read/write grants for a controlled target
+- Fresh provider-connected acceptance of all required evidence and exact internal-note append/readback on that target
+- Independent live cadence/material-change, legacy isolation and restart/no-duplicate acceptance; no acceptance bit is enabled by the source tests
 
 ### post_error_investigation
 Source: `docs/playbooks/Jason-Windows-POST-Error-Investigation.md`
