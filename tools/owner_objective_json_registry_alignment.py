@@ -43,11 +43,35 @@ PEERS = ("jason-teams-gateway", "jason-pmv4-shadow-gateway", "openbao")
 DATA_UID = 1000
 MAX_DATABASE_BYTES = 256 * 1024 * 1024
 FAMILY = ("", "-wal", "-shm", "-journal")
+# One reviewed legacy settings contract, verified against the installed bytes.
+# This pin constrains compatibility; it grants no execution or consumer readiness.
+LEGACY_TICKET_SOURCE = "13917410bb0ea1d5d37a314b3a3f131d416bf154"
+LEGACY_TICKET_MODULE = "implementation/runtime_service/src/jason_runtime/composition.py"
+LEGACY_TICKET_MODULE_SHA256 = "12f837359df38d17788dea195efbb1790a6727abd40e8e4d22a6c240cbf2d5ff"
+LEGACY_TICKET_MODE = "legacy-ticket-core-registry-nonconsumer"
 
 
 def need(value, code):
     if not value:
         raise PermissionError("JSON_REGISTRY_ALIGNMENT_" + code)
+
+
+def _legacy_ticket_contract():
+    return dict(registry_setting=REGISTRY_ENV, configured_fixed_destination=str(DESTINATION),
+        parsed_fixed_destination=None, consumer_mode=LEGACY_TICKET_MODE,
+        source_revision=LEGACY_TICKET_SOURCE, module_path="/app/" + LEGACY_TICKET_MODULE,
+        module_sha256=LEGACY_TICKET_MODULE_SHA256, has_registry_field=False,
+        references_registry_setting=False, application_composed=False,
+        establishes_registry_consumption=False)
+
+
+def _configuration_contract_valid(name, row):
+    normal = dict(registry_setting=REGISTRY_ENV, parsed_fixed_destination=str(DESTINATION),
+                  application_composed=False)
+    contract = row["configuration_contract"]
+    if name == ticket.CONTAINER and row["source_revision"] == LEGACY_TICKET_SOURCE:
+        return contract == _legacy_ticket_contract()
+    return contract == normal
 
 
 def _hash(value):
@@ -452,6 +476,8 @@ class RegistryAlignmentPlan:
             source_registry=str(SOURCE), destination_registry=str(DESTINATION),
             observed=self.evidence, journal_effect=scope_effect(self.evidence["journal_admission"]),
             affected_consumers=list(CONSUMERS),
+            registry_nonconsumers=[name for name, row in self.evidence["consumers"].items()
+                if row["configuration_contract"].get("consumer_mode") == LEGACY_TICKET_MODE],
             environment_delta={REGISTRY_ENV: str(DESTINATION)},
             unchanged_images=True, unchanged_work_database=str(ticket.WORK_DB),
             unchanged_promotion_database=str(ticket.PROMOTION_DB),
@@ -507,8 +533,7 @@ def build_plan(*, source_sha, reviewed_sha, rollback_sha, owner_policy, native_c
             and all(_hex(row[key]) for key in ("before_config_sha256", "after_config_sha256", "labels_sha256"))
             and row["before_config_sha256"] != row["after_config_sha256"]
             and row["original_registry_setting"] in (None, str(SOURCE))
-            and row["configuration_contract"] == {"registry_setting": REGISTRY_ENV,
-                "parsed_fixed_destination": str(DESTINATION), "application_composed": False},
+            and _configuration_contract_valid(name, row),
             "UNCHANGED_IMAGE_EXACT_CONFIG_DELTA")
     need(set(evidence["canonical_files"]) == {str(ticket.WORK_DB), str(ticket.PROMOTION_DB)},
          "UNCHANGED_WORK_PROMOTION_STORES")
@@ -548,13 +573,17 @@ def profile(plan):
     validate_plan(plan)
     logical = plan.evidence["source_registry"]["logical"]
     count = logical["tables"]["json_playbooks"]["row_count"]
+    legacy = plan.scope()["registry_nonconsumers"]
+    compatibility = ("Ticket Core " + LEGACY_TICKET_SOURCE
+        + " stays a registry nonconsumer until its separate reviewed image release. "
+        if legacy else "Verify the Ticket Core settings parser. ")
     impact = ("Preserve all " + str(count) + " versions, " + str(len(logical["tables"]))
-        + " tables, schema and audits: " + str(SOURCE) + " to " + str(DESTINATION)
-        + ". UID1000 SQLite backup; immutable before/latest snapshots. Pause governed admission, drain original outcomes "
-        "and fence the current Ticket Core scan; stop Runtime/MCP/Ticket Core. Clone unchanged images with only "
-        "JASON_JSON_PLAYBOOK_DB and audit labels changed. Resume admission; prove actual process settings, mounts, inode and data. "
-        "Rollback carries every later canonical write to the original inode before restoring originals and removing the owned "
-        "destination. The global freeze stays active.")
+        + " tables, schema/audits: " + str(SOURCE) + " to " + str(DESTINATION)
+        + ". UID1000 SQLite backup; immutable before/latest snapshots. Pause/drain admission; fence Ticket Core; "
+        "stop all three consumers. Clone same images; change only JASON_JSON_PLAYBOOK_DB and audit labels. "
+        "Resume admission; verify actual env/mount/inode/data and Runtime/MCP parsers. " + compatibility
+        + "Rollback carries every later canonical write to the original inode before restoring originals and removing "
+        "the owned destination. Global freeze stays active.")
     return ReviewedNativeProfile(COMPONENT, a.document(plan.native_config)["policy_digest"],
         "Preserve and align the shared JSON playbook registry", impact,
         "No empty replacement registry, provider effect, new grant, policy publication, image upgrade, broad mount, "
@@ -667,6 +696,28 @@ print(json.dumps({'registry_setting':'JASON_JSON_PLAYBOOK_DB',
 """
 
 
+# Standard-library source observation only: never import the old composition,
+# instantiate settings, open a registry, or infer consumption from an env value.
+_LEGACY_TICKET_SETTINGS_PROGRAM = """import ast,hashlib,json,os,sys
+from pathlib import Path
+assert sys.argv[1]=='jason-pmv4-ticket-core'
+path=Path('/app/implementation/runtime_service/src/jason_runtime/composition.py')
+assert path.resolve(strict=True)==path and path.is_file() and not path.is_symlink()
+raw=path.read_bytes();assert 0<len(raw)<=2000000
+nodes=[node for node in ast.parse(raw).body if isinstance(node,ast.ClassDef) and node.name=='RuntimeSettings']
+assert len(nodes)==1
+fields=[node.target.id for node in nodes[0].body if isinstance(node,ast.AnnAssign) and isinstance(node.target,ast.Name)]
+print(json.dumps({'registry_setting':'JASON_JSON_PLAYBOOK_DB',
+ 'configured_fixed_destination':os.environ['JASON_JSON_PLAYBOOK_DB'],
+ 'parsed_fixed_destination':None,'consumer_mode':'legacy-ticket-core-registry-nonconsumer',
+ 'source_revision':os.environ['JASON_SOURCE_REVISION'],'module_path':str(path),
+ 'module_sha256':hashlib.sha256(raw).hexdigest(),
+ 'has_registry_field':'registered_json_shadow_registry' in fields,
+ 'references_registry_setting':b'JASON_JSON_PLAYBOOK_DB' in raw,
+ 'application_composed':False,'establishes_registry_consumption':False},sort_keys=True))
+"""
+
+
 def _closed_snapshot(path):
     value = database_evidence(path)
     need(all(value["family"][suffix] is None for suffix in FAMILY[1:]), "CLOSED_SNAPSHOT_REQUIRED")
@@ -770,6 +821,18 @@ def _source_revision(row):
     return revision
 
 
+def _consumer_process_identity(name, row):
+    state = row.get("State", {}) if isinstance(row, dict) else {}
+    need(name in CONSUMERS and isinstance(row, dict) and row.get("Name") == "/" + name
+         and _hex(row.get("Id")) and re.fullmatch(r"sha256:[0-9a-f]{64}", row.get("Image", ""))
+         and state.get("Running") is True and type(state.get("Pid")) is int and state["Pid"] > 1
+         and isinstance(state.get("StartedAt"), str) and state["StartedAt"],
+         "ACTUAL_SETTINGS_PROCESS_REQUIRED")
+    return dict(container_id=row["Id"], image_id=row["Image"],
+        config_sha256=ticket.config_fingerprint(row), source_revision=_source_revision(row),
+        pid=state["Pid"], started_at=state["StartedAt"])
+
+
 def _after_labels(original, revision, digest):
     return dict(original, **{"org.opencontainers.image.revision": revision,
         "com.teamaot.jason.source_revision": revision,
@@ -871,11 +934,28 @@ class RegistryAlignmentHost(ticket.TicketCoreReleaseHost):
         need(child.returncode == 0 and len(out) <= 2_000_000, "FIXED_DATA_OWNER_OPERATION")
         return json.loads(out)
 
-    def _configuration_contract(self, name):
+    def _configuration_contract(self, name, *, row=None):
+        row = self._container(name) if row is None else row
+        before = _consumer_process_identity(name, row)
+        legacy = name == ticket.CONTAINER and before["source_revision"] == LEGACY_TICKET_SOURCE
+        if legacy:
+            # The candidate has already passed the existing protected-source
+            # admission. The recognized legacy source must be its ancestor, and
+            # the observed installed module must match those exact source bytes.
+            install.git("merge-base", "--is-ancestor", LEGACY_TICKET_SOURCE, self.candidate)
+            source = install.git("show", LEGACY_TICKET_SOURCE + ":" + LEGACY_TICKET_MODULE)
+            need(sha256(source).hexdigest() == LEGACY_TICKET_MODULE_SHA256,
+                 "EXACT_REVIEWED_LEGACY_SETTINGS_SOURCE")
+        program = _LEGACY_TICKET_SETTINGS_PROGRAM if legacy else _SETTINGS_PROGRAM
         raw = self._docker("exec", "--user", "1000:1000", "-e", REGISTRY_ENV + "=" + str(DESTINATION),
-            name, "python", "-B", "-c", _SETTINGS_PROGRAM, name, timeout=20)
+            before["container_id"], "python", "-B", "-c", program, name, timeout=20)
         need(len(raw) < 4096, "PURE_SETTINGS_PROBE_BOUND")
-        return json.loads(raw)
+        contract = json.loads(raw)
+        need(_configuration_contract_valid(name, dict(source_revision=before["source_revision"],
+            configuration_contract=contract)), "EXACT_SETTINGS_CONTRACT")
+        need(_consumer_process_identity(name, self._container(name)) == before,
+             "CONSUMER_CHANGED_DURING_SETTINGS_PROOF")
+        return contract
 
     def _owner(self):
         from tools import pmv4_e_ticket_owner_readback as owner_lock
@@ -909,7 +989,7 @@ class RegistryAlignmentHost(ticket.TicketCoreReleaseHost):
                 after_config_sha256=ticket.config_fingerprint(row, env_delta={REGISTRY_ENV: str(DESTINATION)}),
                 labels_sha256=_hash(row["Config"].get("Labels") or {}),
                 original_registry_setting=env.get(REGISTRY_ENV),
-                configuration_contract=self._configuration_contract(name))
+                configuration_contract=self._configuration_contract(name, row=row))
         owner = self._owner()
         need(owner["container_id"] == consumers[ticket.CONTAINER]["container_id"], "EXACT_CURRENT_TICKET_OWNER")
         evidence = dict(source_registry=self._data("source-evidence"),
@@ -1247,6 +1327,9 @@ class RegistryAlignmentHost(ticket.TicketCoreReleaseHost):
                  (canonical.st_dev, canonical.st_ino, canonical.st_uid, canonical.st_gid),
                  "ACTUAL_PROCESS_CANONICAL_REGISTRY_INODE")
             identity = _identity(canonical)
+        contract = self._configuration_contract(name, row=row)
+        need(contract == self.plan.evidence["consumers"][name]["configuration_contract"],
+             "RETAINED_SETTINGS_CONTRACT_CHANGED")
         after = (proc / "stat").read_text()
         need(after[after.rfind(")") + 2:].split()[19] == str(start_ticks), "CONSUMER_PROCESS_RESTARTED")
         if owner is not None:
@@ -1256,6 +1339,7 @@ class RegistryAlignmentHost(ticket.TicketCoreReleaseHost):
         return dict(container_id=row["Id"], image_id=row["Image"], process_id=pid, start_ticks=start_ticks,
             boot_id=Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
             registry_setting=expected, registry_file=identity, exclusive_owner=owner,
+            configuration_contract=contract, establishes_registry_consumption=False,
             proves_configuration_and_storage_only=True)
 
     def _consumer_ready(self, name, row):
@@ -1512,6 +1596,10 @@ class RegistryAlignmentHost(ticket.TicketCoreReleaseHost):
             saved = plan.evidence["consumers"][name]
             need(value["image_id"] == saved["image_id"] and value["proves_configuration_and_storage_only"] is True,
                  "UNCHANGED_IMAGE_RECEIPT")
+            if saved["configuration_contract"].get("consumer_mode") == LEGACY_TICKET_MODE:
+                need(value.get("configuration_contract") == saved["configuration_contract"]
+                     and value.get("establishes_registry_consumption") is False,
+                     "RETAINED_LEGACY_NONCONSUMER_RECEIPT")
             if status == "json_registry_alignment_verified":
                 need(_hex(value["container_id"]) and value["container_id"] != saved["container_id"]
                      and value["registry_setting"] == str(DESTINATION)

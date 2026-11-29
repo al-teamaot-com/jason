@@ -74,10 +74,34 @@ approved images, exact projected configuration, normal existing health, the actu
 process's registry environment, the mounted canonical inode, complete read-only
 database integrity and the existing kernel-verified Ticket Core lock owner.
 
-This action does not require the new Ticket Core policy-readback module, because
-that module arrives in the separately reviewed Ticket Core image release. It
-does not claim that Ticket Core has loaded a JSON selection policy or that any
-playbook is operationally accepted.
+Runtime and MCP must pass their real settings parser for the fixed destination.
+The exact legacy Ticket Core source
+13917410bb0ea1d5d37a314b3a3f131d416bf154 has no registered_json_shadow_registry
+field or JASON_JSON_PLAYBOOK_DB parser. Reordering the existing releases does not
+resolve this: the Ticket Core image-release profile already requires registry
+alignment. Alignment therefore recognizes one explicit storage/configuration-only
+legacy contract, restricted to that exact Ticket Core source revision and installed
+composition.py SHA256
+12f837359df38d17788dea195efbb1790a6727abd40e8e4d22a6c240cbf2d5ff.
+
+The read-only probe uses standard-library file/AST inspection, not a fresh
+application or settings instance. Root verifies those installed bytes against the
+exact source blob and proves that source is an ancestor of the already admitted
+review candidate. The probe targets the exact container ID and compares its
+image, complete configuration, source, PID and start identity before and after.
+The signed scope and complete Owner summary name Ticket Core as a registry
+nonconsumer until its separate reviewed image release. Every other missing-parser
+source, including Runtime/MCP, remains denied. A legacy revision cannot instead
+be presented as a parsing consumer.
+
+After cloning the same image, the actual lock-owning child must still prove its
+exact registry environment, canonical mounted inode and unchanged source contract.
+The durable result retains explicit nonconsumption, and rollback restores the
+same original limitation without implying that the old process loaded a registry.
+Neither a current nor historical result can discard that limitation or turn it
+into readiness. Actual JSON registry/policy consumption and normal worker scan
+readback remain mandatory in the separately reviewed Ticket Core image release.
+No playbook becomes operationally accepted through this compatibility path.
 
 The practical sequence is:
 
@@ -137,6 +161,13 @@ the shared real journal adapter over a private journal. It includes exact
 same-image projections, consumer drift, partial group stops, publication/restore/
 cleanup response loss, approval expiry, later-write preservation, actual private
 process environment/inode evidence and arbitrary data-port argument denial.
+
+tools/tests/test_json_registry_legacy_ticket_core.py also reads the real immutable
+legacy composition blob from repository history and exercises the exact source
+pin, absence of the parser, process/source drift, misapplied legacy contracts,
+signed queue execution, canonical-data preservation, rollback, historical receipt
+integrity and recovery without redispatch after expiry. This requires complete Git
+history in the source gate; it does not fetch or compose a live application.
 
 Final executed commands, source hashes, XML and logs are retained separately in
 the engineering evidence archive. Passing source tests do not establish live
@@ -229,3 +260,28 @@ shared-helper wiring. Final command/source hashes, log and JUnit are retained at
 (coherent-health-command.json, coherent-health.log and coherent-health.xml).
 The earlier focused run used the local precursor helper and is not the final
 shared-helper gate. Production configuration and source admission remain unchanged.
+
+
+### Exact legacy Ticket Core compatibility verification
+
+The affected source gate for the exact old-source compatibility correction passed
+97 tests, with zero failures/errors and three existing UID0-only credential tests
+reserved for the separate privileged gate. The new compatibility module contributes
+29 passing cases. Its full production-path Owner impact is 721 of the existing
+800-character limit with 24 versions and three registry tables; no scope values
+are truncated.
+
+The unchanged fixed standard-library probe also ran in a disposable container
+from the exact old image a949be281262b94da02c7438f7a2cd97521d83749a8e27f0c01768b3d0353185,
+with network disabled, a read-only root filesystem, UID1000, no capabilities and no
+production mounts. It reproduced the exact legacy composition hash above and
+reported a null parsed registry destination and explicit nonconsumption. No
+application was composed and no production container was changed. Local ancestry
+checks bind the legacy source to both independently verified public main
+ad0996735cb8d2ae609bde3eb5b76e162edbbc64 and the frozen source baseline
+214159d247c1fbcead2ea5a5996a724e414325ab.
+
+Commands, exact source hashes, XML, logs, the real-image proof and complete
+Owner presentation are retained in
+/srv/jason/archive/engineering-artifacts/json-registry-legacy-tc-20261129.zteqkc5u.
+The evidence describes source compatibility and isolated verification only.
