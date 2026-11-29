@@ -491,3 +491,43 @@ def test_newer_protected_control_change_blocks_pinned_release(repo):
     git(root, "push", "origin", "main")
     with pytest.raises(m.ScopeBlocked, match="pinned scope or controls"):
         m.source_scope(root, base, candidate)
+
+
+def test_root_review_port_preserves_all_original_controls_and_extra_closure(repo):
+    root,base,candidate,_=repo
+    seen=[]
+    def read(argv,cwd=None):
+        assert cwd==root and argv[0]=="git"
+        seen.append(argv)
+        return git(root,*argv[1:])
+    extra=("tools/native_approval_anchor.py",)
+    (root/"independent.txt").write_text("independent\n")
+    git(root,"add",".")
+    git(root,"commit","-m","Independent work")
+    tip=git(root,"rev-parse","HEAD")
+    m.verify_pinned_candidate_against_main(root,base,candidate,tip,
+        read_command=read,additional_protected_paths=extra)
+    assert any(a[1]=="log" for a in seen)
+    (root/"tools/native_approval_anchor.py").write_text("changed dependency\n")
+    git(root,"add",".")
+    git(root,"commit","-m","Change protected dependency")
+    git(root,"rm","tools/native_approval_anchor.py")
+    git(root,"commit","-m","Revert dependency")
+    with pytest.raises(m.ScopeBlocked,match="native_approval_anchor"):
+        m.verify_pinned_candidate_against_main(root,base,candidate,
+            git(root,"rev-parse","HEAD"),read_command=read,additional_protected_paths=extra)
+
+
+def test_protected_change_introduced_only_in_merge_is_not_hidden(repo):
+    root,base,candidate,_=repo
+    git(root,"checkout","-b","feature/unrelated")
+    (root/"unrelated.txt").write_text("unrelated work\n")
+    git(root,"add",".")
+    git(root,"commit","-m","Unrelated feature")
+    git(root,"checkout","main")
+    git(root,"merge","--no-ff","--no-commit","feature/unrelated")
+    (root/"tools/release_manager_guard.py").write_text("merge-only control change\n")
+    git(root,"add",".")
+    git(root,"commit","-m","Merge with protected control delta")
+    with pytest.raises(m.ScopeBlocked,match="release_manager_guard"):
+        m.verify_pinned_candidate_against_main(root,base,candidate,git(root,"rev-parse","HEAD"))

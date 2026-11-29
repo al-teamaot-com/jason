@@ -697,3 +697,25 @@ def test_closure_refresh_rolls_back_before_ready_and_never_after_ready():
     with pytest.raises(PermissionError,match="REFRESH_LIVE_SCOPE_CHANGED"):
         p.transact_refresh(replace(plan,reviewed_sha="0"*40),p.OWNER_OID,host=host)
     assert not host.intent and not host.log
+
+
+def test_refresh_review_does_not_allow_an_alternative_human_approval(monkeypatch,capsys):
+    import sys
+    from types import SimpleNamespace
+    from tools import owner_objective_current_install as installer
+    candidate="a"*40
+    plan=SimpleNamespace(digest="b"*64,scope=lambda:{"action":"reviewed"})
+    modes=[]
+    def verified(*args,**kwargs):
+        modes.append(kwargs)
+        return object()
+    monkeypatch.setattr(installer,"verify_bundle",verified)
+    monkeypatch.setattr(installer,"RefreshHost",lambda *args:SimpleNamespace(inspect=lambda:plan))
+    monkeypatch.setattr(sys,"argv",["installer","--candidate",candidate,"--reviewed",candidate,"--inspect-refresh"])
+    installer.main()
+    assert json.loads(capsys.readouterr().out)["status"]=="reviewed_exact_refresh_not_applied"
+    monkeypatch.setattr(sys,"argv",["installer","--candidate",candidate,"--reviewed",candidate,
+                                   "--apply-refresh","--scope",plan.digest])
+    with pytest.raises(PermissionError,match="SIGNED_TEAMS_MAINTENANCE_REQUIRED"):
+        installer.main()
+    assert all(x["refresh_review"] is True for x in modes)

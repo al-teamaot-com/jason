@@ -35,6 +35,7 @@ BOOTSTRAP_FILES = (
     "tools/owner_objective_current_install_plan.py",
     "tools/owner_objective_current_scope.py",
     "tools/owner_objective_ci.py",
+    "tools/manual_release_scope.py",
     "tools/pmv4_e_ci_refresh.py",
     "tools/scoped_backport_four_unit_drift_reconcile.py",
     "tools/release_breaker_recovery_manager.py",
@@ -176,7 +177,41 @@ def write_root(path, before, after, mode):
         if os.path.lexists(tmp):os.unlink(tmp)
 
 
-def verify_bundle(candidate, reviewed, *, recovery_scope=None):
+def verify_refresh_review(candidate, plan):
+    """Use the canonical protected-history policy for the exact root closure.
+
+    A subsequent protected-control or candidate-file change is a real review
+    conflict, not authorization to ignore newer Main. Unrelated merges alone
+    do not substitute a new candidate or invalidate an unchanged decision.
+    This function does not authenticate a human or authorize an installation.
+    """
+    from tools.manual_release_scope import verify_pinned_candidate_against_main
+    root_dir(REPO)
+    need(git("remote","get-url","origin").strip()==b"https://github.com/al-teamaot-com/jason.git","ORIGIN")
+    remote=git("ls-remote","origin","refs/heads/main").decode().split()
+    need(len(remote)==2 and remote[1]=="refs/heads/main"
+         and re.fullmatch(r"[0-9a-f]{40}",remote[0]),"REFRESH_PROTECTED_MAIN")
+    old=json.loads(read(plan.CONFIG,0,0o600))["source_sha"]
+    need(re.fullmatch(r"[0-9a-f]{40}",old) is not None,"REFRESH_INSTALLED_SOURCE")
+    if remote[0]!=candidate:
+        # Refresh only the existing trusted object cache, not any ref or
+        # deployed source. The existing sanitized Root Git port is mandatory.
+        git("fetch","--no-tags","--no-write-fetch-head","origin",remote[0])
+    def root_read_git(argv, cwd=None):
+        need(cwd==REPO and argv[0]=="git","REFRESH_GIT_PORT")
+        raw=git(*argv[1:])
+        need(len(raw)<=6_000_000,"REFRESH_GIT_EVIDENCE_BOUND")
+        return raw.decode()
+    extra=tuple(sorted(set(BOOTSTRAP_FILES)|set(plan.SOURCE_FILES)|{
+        "AGENTS.md","docs/engineering/JASON_ENGINEERING_STANDARDS.md",
+        "docs/engineering/Owner-Objective-Approval-Policy-v1.md"}))
+    verify_pinned_candidate_against_main(REPO,old,candidate,current_main=remote[0],
+        read_command=root_read_git,additional_protected_paths=extra)
+    need(git("ls-remote","origin","refs/heads/main").decode().split()==remote,
+         "REFRESH_PROTECTED_MAIN_MOVED_DURING_REVIEW")
+
+
+def verify_bundle(candidate, reviewed, *, recovery_scope=None, refresh_review=False):
     need(os.geteuid()==0 and sys.flags.isolated and sys.dont_write_bytecode,
          "ISOLATED_ROOT_REQUIRED")
     root_dir(BUNDLE);root_dir(REPO)
@@ -202,9 +237,13 @@ def verify_bundle(candidate, reviewed, *, recovery_scope=None):
         sys.path.insert(0,str(BUNDLE))
         from tools import owner_objective_current_install_plan as plan
         return plan
-    remote=git("ls-remote","origin","refs/heads/main").decode().split()
-    need(remote==[candidate,"refs/heads/main"],"PROTECTED_MAIN_MOVED")
     sys.path.insert(0,str(BUNDLE))
+    from tools import owner_objective_current_install_plan as plan
+    if refresh_review:
+        verify_refresh_review(candidate,plan)
+    else:
+        remote=git("ls-remote","origin","refs/heads/main").decode().split()
+        need(remote==[candidate,"refs/heads/main"],"PROTECTED_MAIN_MOVED")
     from tools import pmv4_e_ci_refresh as ci
     from tools.owner_objective_ci import require_acceptance
     ns=ci.load_pinned_attestor(ci.SOURCE,production=True)
@@ -213,7 +252,8 @@ def verify_bundle(candidate, reviewed, *, recovery_scope=None):
     need(evidence["required_ci_passed"] is True and evidence["protected_main_ancestor"] is True,
          "PROTECTED_CI")
     require_acceptance(ns["gh_api"],candidate)
-    from tools import owner_objective_current_install_plan as plan
+    if refresh_review:
+        verify_refresh_review(candidate,plan)
     return plan
 
 
@@ -983,8 +1023,7 @@ class RefreshHost(Host):
 
     def inspect(self):
         p=self.p
-        need(git("ls-remote","origin","refs/heads/main").decode().split()==
-             [self.candidate,"refs/heads/main"],"PROTECTED_MAIN_MOVED")
+        verify_refresh_review(self.candidate,p)
         need(state(p.UNITS[1])=="active","REFRESH_PATH")
         observed={path:read(path,uid,mode) for path,(uid,mode) in p.REFRESH_TARGETS.items()}
         config=json.loads(observed[p.CONFIG])
@@ -1130,7 +1169,8 @@ def main():
     args=ap.parse_args()
     recovering=args.recover or args.recover_successor or args.recover_refresh
     need(not recovering or args.scope is not None,"RECOVERY_SCOPE")
-    p=verify_bundle(args.candidate,args.reviewed,recovery_scope=args.scope if recovering else None)
+    p=verify_bundle(args.candidate,args.reviewed,recovery_scope=args.scope if recovering else None,
+                    refresh_review=args.inspect_refresh or args.apply_refresh)
     if args.inspect_refresh or args.apply_refresh or args.recover_refresh:
         host=RefreshHost(p,args.candidate,args.reviewed)
         if args.recover_refresh:
@@ -1143,16 +1183,11 @@ def main():
         print(json.dumps(dict(status="reviewed_exact_refresh_not_applied",
                               scope_sha256=plan.digest,scope=plan.scope()),sort_keys=True),flush=True)
         if args.inspect_refresh:return
-        need(args.scope==plan.digest and sys.stdin.isatty() and sys.stdout.isatty(),
-             "EXACT_INTERACTIVE_SCOPE")
-        from tools.scoped_backport_four_unit_drift_reconcile import owner_sign_in
-        actor=owner_sign_in()
-        need(input("Type "+p.REFRESH_ACTION+" "+plan.digest+" to approve only this closure refresh: ").strip()
-             ==p.REFRESH_ACTION+" "+plan.digest,"OWNER_DECISION")
-        verify_bundle(args.candidate,args.reviewed)
-        p.transact_refresh(plan,actor,host=host)
-        print(json.dumps(dict(status="refresh_verified",scope_sha256=plan.digest)),flush=True)
-        return
+        # JES-010: the reviewed transaction is retained for the shared signed
+        # Teams maintenance authority, not a new interactive authorization.
+        # The current installed release/controller contracts do not cover
+        # refreshing their own approval closure. Do not infer a grant.
+        raise PermissionError("NATIVE_OBJECTIVE_INSTALL_SIGNED_TEAMS_MAINTENANCE_REQUIRED")
     if args.inspect_successor or args.apply_successor or args.recover_successor:
         host=SuccessorHost(p,args.candidate,args.reviewed)
         if args.recover_successor:

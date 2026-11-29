@@ -179,3 +179,32 @@ A Root claim reserves an exact signed step; it does not establish that a native 
 After expiry, the independently verified historical claim can close as verified_not_started, never success. Its immutable Root receipt prevents reopening even after clock rollback. The canonical consumed execution is reconciled to terminal failure with the original receipt. The scheduling slot is released only after the matching failure result exists. Unknown effects remain indeterminate. No expired decision is extended or reused.
 
 The reviewed closure refresh preserves existing contracts, policy, grants, active containers and approval records. It temporarily pauses only the existing executor path, verifies exact reviewed code and registration pins, and retains a verified-ready receipt before restoring the path. Interrupted before-ready updates restore exact before-images. After-ready recovery restores the verified listener without reversing code underneath authorized work. This does not grant a standing non-Teams approval channel; activation requires separately authorized exact trust maintenance because the currently installed controller-only maintenance contract does not cover this closure.
+
+### Approval-infrastructure maintenance: stop the circular trust dependency
+
+The November 29 closure-refresh attempt reached authenticated confirmation but
+failed before an installation intent because a concurrent protected-main merge
+changed the protected runtime composition source. No previous approval can be
+replayed, and no new shell/device-code approval is an alternative to Teams.
+Review of immutable source history reuses the JES-005 protected-scope verifier;
+later disjoint changes need not replace the reviewed revision, but every touched
+candidate or protected control path (including merge-only/reverted changes)
+blocks stale review. The exact approval, scope, authority, CI and live-state
+requirements remain unchanged.
+
+The live registration of only production promotion and two-file coordinated
+controller upgrade does not authorize modification of the approval closure,
+retention or other authority controls. Neither contract can be repurposed to
+approve that missing authority. Preserve the existing signed Teams decision,
+canonical registry, plan ledger, bot, scheduler and typed native transaction.
+The next architecture must establish a stable, independently trusted maintenance
+boundary outside the mutable approval worker, with an explicitly reviewed
+scope and existing canonical signed Teams decision. The stable boundary must
+verify the exact before/after artifacts, active Owner binding, policy, grants,
+expiry and one-use claim, and own durable rollback/readback while the replaceable
+worker is quiescent. No generic root shell or self-authorizing permission
+expansion is acceptable. A failed or unavailable authority must remain blocked;
+do not issue an unrelated card or fabricate consent. A real Teams-approved
+upgrade of that boundary's dependent approval worker and subsequent approval
+must be independently demonstrated before closing this workstream. This is
+an unresolved enrollment/activation boundary, not production acceptance.

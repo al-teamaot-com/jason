@@ -61,20 +61,28 @@ def repository_from_origin(repo):
     return path
 
 
-def verify_pinned_candidate_against_main(repo, baseline, candidate, current_main=None):
+def verify_pinned_candidate_against_main(repo, baseline, candidate, current_main=None, *,
+                                         read_command=None, additional_protected_paths=()):
     """Reconcile PR #2156 with JES-005; read-only proof, never release authority."""
+    # Root-owned callers reuse this policy with their existing sanitized Git
+    # transport. Additional exact dependency paths only tighten admission.
+    read = command if read_command is None else read_command
+    if not isinstance(additional_protected_paths, (tuple,list,set,frozenset)) or not all(
+            isinstance(p,str) and p and not p.startswith("/") and ".." not in p.split("/")
+            for p in additional_protected_paths):
+        raise ScopeBlocked("invalid additional protected source closure")
     if not SHA.fullmatch(baseline) or not SHA.fullmatch(candidate):
         raise ScopeBlocked("exact SHA required")
     if current_main is None:
-        remote = command(["git", "ls-remote", "origin", "refs/heads/main"], repo).split()
+        remote = read(["git", "ls-remote", "origin", "refs/heads/main"], repo).split()
         if (len(remote) != 2 or remote[1] != "refs/heads/main"
                 or not SHA.fullmatch(remote[0])):
             raise ScopeBlocked("current protected main is not verifiable")
         current_main = remote[0]
     if not SHA.fullmatch(current_main):
         raise ScopeBlocked("current protected main revision is invalid")
-    command(["git", "merge-base", "--is-ancestor", candidate, current_main], repo)
-    command(["git", "merge-base", "--is-ancestor", baseline, candidate], repo)
+    read(["git", "merge-base", "--is-ancestor", candidate, current_main], repo)
+    read(["git", "merge-base", "--is-ancestor", baseline, candidate], repo)
     if current_main == candidate:
         return
     # Read policy from the exact immutable revision, not a developer checkout.
@@ -87,15 +95,15 @@ def verify_pinned_candidate_against_main(repo, baseline, candidate, current_main
             raise ValueError("invalid protected patterns")
     except (ValueError, KeyError, TypeError) as exc:
         raise ScopeBlocked("exact candidate release policy is invalid") from exc
-    candidate_paths = set(command(["git", "diff", "--no-renames", "--name-only",
+    candidate_paths = set(read(["git", "diff", "--no-renames", "--name-only",
                                    baseline, candidate], repo).splitlines())
     # Inspect all newer touched paths, including edits subsequently reverted.
-    newer_paths = set(command(["git", "log", "--format=", "--name-only",
-                               "--no-renames", candidate + ".." + current_main],
-                              repo).splitlines())
+    newer_paths = set(read(["git", "log", "--format=", "--name-only",
+                               "--no-renames", "--full-history", "--diff-merges=first-parent",
+                               candidate + ".." + current_main], repo).splitlines())
     control_paths = {"tools/manual_release_scope.py",
                      "config/release-manager-policy.json",
-                     "config/production-desired-state.json"}
+                     "config/production-desired-state.json"} | set(additional_protected_paths)
     conflicts = sorted(path for path in newer_paths if path in candidate_paths
                        or path in control_paths
                        or any(fnmatch.fnmatch(path, pat) for pat in patterns))
