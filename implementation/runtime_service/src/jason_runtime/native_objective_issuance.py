@@ -13,10 +13,75 @@ from hashlib import sha256
 import json
 import re
 
-from .native_approval_boundary import CONTRACTS
+from kernel.capabilities import CapabilityLifecycle
+
+from .native_approval_boundary import CONTRACTS, read_registration
 
 PREFIX = "planapproval-objective-"
 TTL = 600
+
+
+def requires_native_release_approval(app):
+    """Select the installed release contract without weakening a broken boundary.
+
+    An ordinary shared approval handler does not enroll native releases. Read the
+    existing trusted registration afresh, including when composition disabled a
+    drifted native boundary, before allowing the existing Owner proof route.
+    """
+    registration = read_registration()
+    contract = CONTRACTS["coordinated-release"]
+    handler = getattr(app, "universal_approval_handler", None)
+    issuer = getattr(handler, "issuer", None)
+    issuer_handler = getattr(issuer, "handler", None)
+    boundary = getattr(issuer, "native_boundary", None)
+    boundaries = tuple(getattr(value, "native_boundary", None)
+                       for value in (handler, issuer, issuer_handler))
+    capabilities = getattr(app, "capabilities", None)
+    registries = (capabilities, getattr(issuer, "capabilities", None))
+    try:
+        records = tuple(cap for registry in registries if registry is not None
+                        for cap in registry.list_all())
+        native = tuple(cap for cap in records
+                       if cap.metadata.get("native_objective") == "true")
+        release_evidence = any(cap.capability_name == contract[0] for cap in records)
+        if registration is None:
+            if any(value is not None for value in boundaries) or native or release_evidence:
+                raise PermissionError("native approval evidence has no trusted registration")
+            return False
+        registered = tuple(tuple(item) for item in registration["contracts"])
+        if any((cap.capability_name, cap.version) not in registered for cap in native):
+            raise PermissionError("native capability differs from trusted registration")
+        if any(value is not None for value in boundaries):
+            if (boundary is None or any(value is not boundary for value in boundaries)
+                    or boundary.contracts != registered
+                    or boundary.requester_identity_id != registration["requester_identity_id"]
+                    or boundary.policy_digest != registration["policy_digest"]):
+                raise PermissionError("native approval composition differs from trusted registration")
+        if contract not in registered:
+            if release_evidence:
+                raise PermissionError("native release capability has no trusted registration")
+            return False
+        if (boundary is None or capabilities is None
+                or getattr(issuer, "capabilities", None) is not capabilities):
+            raise PermissionError("registered native release approval composition unavailable")
+        capability = capabilities.get_current(capability_name=contract[0], allow_pilot=True)
+        if ((capability.capability_name, capability.version) != contract
+                or capability.lifecycle_status is not CapabilityLifecycle.ACTIVE
+                or capability.metadata.get("native_objective") != "true"):
+            raise PermissionError("registered native release capability is not active and exact")
+        policies = tuple(getattr(value, "policy", None)
+                         for value in (handler, issuer, issuer_handler))
+        checked = set()
+        for policy in policies:
+            if policy is None:
+                raise PermissionError("registered native release approval policy unavailable")
+            if id(policy) not in checked:
+                if policy.digest() != registration["policy_digest"]:
+                    raise PermissionError("registered native release approval policy changed")
+                checked.add(id(policy))
+    except (AttributeError, LookupError, TypeError) as exc:
+        raise PermissionError("registered native release approval composition invalid") from exc
+    return True
 
 
 def review(boundary, component, scope):

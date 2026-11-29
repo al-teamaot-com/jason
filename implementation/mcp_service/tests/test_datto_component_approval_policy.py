@@ -493,7 +493,8 @@ def test_jason_root_probe_positive_approval_is_exact_per_run(monkeypatch, tmp_pa
 def install_shared_approval(monkeypatch, *, delivery=True):
     app = server._runtime()
     requests = []
-    def issue(*, request, identity):
+    def issue(*, request, identity, reuse_intent=False, request_key=None):
+        assert reuse_intent is True
         requests.append((request, identity))
         if not delivery:
             raise PermissionError("no reviewed route")
@@ -584,3 +585,39 @@ def test_enforced_mode_with_missing_handler_never_falls_back_to_chat_approval(mo
     assert result["status"]=="blocked"
     assert result["error_code"]=="SHARED_TEAMS_APPROVAL_NOT_AVAILABLE"
     assert not result["executed"] and not approvals and not calls
+
+
+def test_shared_request_key_is_provenance_and_removed_from_provider_arguments(monkeypatch):
+    set_scope(monkeypatch)
+    approvals,calls=install_runtime(monkeypatch)
+    app=server._runtime()
+    captured=[]
+    def issue(**kw):
+        captured.append(kw)
+        return {"delivered":True,"approval_id":"planapproval-test"}
+    app.universal_approval_handler=SimpleNamespace(request_approval=issue)
+    monkeypatch.setattr(server,"_runtime",lambda:app)
+    monkeypatch.setattr(server,"_authenticated_microsoft_transport_identity",lambda:("tenant","object"))
+    result=server._governed_execute(capability_name="automation.component.execute",arguments={
+        "device_uid":"other-managed-device","component_uid":"component-reboot",
+        "jason_request_key":"agent-generated-operation-2",
+        "jason_remediation_review":remediation_review("other-managed-device",reboot=True)})
+    assert result["status"]=="awaiting_approval" and not approvals and not calls
+    assert captured[0]["request_key"]=="agent-generated-operation-2" and captured[0]["reuse_intent"] is True
+    assert "jason_request_key" not in captured[0]["request"].arguments
+
+
+def test_shared_helper_reports_retained_unknown_plan_id(monkeypatch):
+    set_scope(monkeypatch)
+    approvals,calls=install_runtime(monkeypatch)
+    app=server._runtime()
+    app.universal_approval_handler=SimpleNamespace(request_approval=lambda **kw:{
+        "approval_id":"planapproval-retained","status":"indeterminate","retained":True,
+        "reason_code":"step_execution_OSError"})
+    monkeypatch.setattr(server,"_runtime",lambda:app)
+    monkeypatch.setattr(server,"_authenticated_microsoft_transport_identity",lambda:("tenant","object"))
+    result=server._governed_execute(capability_name="automation.component.execute",arguments={
+        "device_uid":"other-managed-device","component_uid":"component-reboot",
+        "jason_remediation_review":remediation_review("other-managed-device",reboot=True)})
+    assert result["status"]=="indeterminate" and result["approval_id"]=="planapproval-retained"
+    assert result["retained"] is True and not approvals and not calls

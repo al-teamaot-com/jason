@@ -153,7 +153,55 @@ Proceed with work that has already been authorized; do not demand redundant appr
   production verification. The standard cannot guarantee compliance merely
   by existing in source; deployment and live verification are required.
 
-## JES-010 — Every human approval uses the shared Teams process
+## JES-010 — Authenticated human approval and deployed proof contracts
+
+### Current successor — November 29, 2026
+
+- **Authority and precedence:** The Owner's latest Project Jason instructions
+  permit approval through an authenticated Owner session in ChatGPT when Jason
+  independently verifies Owner identity, records auditable exact-action approval
+  evidence, and preserves existing safety and production controls. Teams is not
+  required by that policy. This supersedes the universal channel-only requirement
+  retained below; it does not erase its historical decisions or execution evidence.
+- **Scope:** Apply this successor to new work admission and approval-route
+  assessment. It is policy direction, not an approval of a particular release,
+  configuration change, authority grant or production mutation. An unchanged,
+  valid bounded approval remains usable without a duplicate human decision.
+- **Evidence:** Establish the actual signed tenant/object identity and active
+  Jason Owner binding, the exact reviewed action and artifacts, applicable scope,
+  risk and approval classes, auditable decision provenance, expiry, revocation and
+  one-use execution evidence. ChatGPT sign-in alone, ordinary chat text, caller
+  confirmation flags, terminal prompts and test votes do not supply this evidence.
+  Preserve the existing independent financial, core, disruption, freeze, health,
+  rollback and production controls.
+- **Deployed contract:** Verify what the actual operation's deployed verifier
+  accepts. The enrolled native release and approval-infrastructure maintenance
+  paths currently require their original signed Teams decision. Permission to
+  support authenticated ChatGPT approval does not make those verifiers accept a
+  different proof. Changing a verifier or its trusted policy requires its existing
+  reviewed and authorized deployment process; never relabel an unsupported
+  request, manufacture a Teams identity or reinterpret an old decision.
+- **Shared mechanism and task scope:** Reuse the canonical approval service,
+  registry, audit, scheduler and typed executors. Evaluate existing routes by
+  verified identity, exact-action evidence and operational controls. A route is
+  not defective solely because the Owner decision originates in ChatGPT. A
+  wholesale Teams migration is not a prerequisite imposed by this successor;
+  required changes follow the assigned objective and demonstrated control gaps.
+  Where no deployed route can establish the required proof, fail closed and name
+  that specific gap. The initial trust exception grants no standing authority.
+- **Verification and enforcement:** AGENTS records this mandatory preflight; the
+  existing engineering standards gate checks that the approval preflight remains
+  present. Before claiming a route operational, verify
+  its deployed identity and exact-action evidence, authentic approve/deny,
+  continuation and independent outcome, wrong identity/scope, expiry, replay and
+  interruption. This documentation change alone activates no route or capability.
+
+### Earlier direction — retained history
+
+The following November 29 direction governed the original Teams-only work. Its
+universal channel restriction is superseded by the current successor above.
+Existing exact decisions, installed proof contracts and safety requirements retain
+their original effect until changed through an authorized process.
 
 - **Owner direction, November 29, 2026:** Every Jason human approval, not
   merely ordinary ticket or release approvals, must use the existing

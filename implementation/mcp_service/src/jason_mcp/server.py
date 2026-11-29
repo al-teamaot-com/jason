@@ -1283,11 +1283,10 @@ def _internal_note_arguments(
 
 
 def _shared_teams_required(app=None):
-    """Use the existing enforced-mode setting, not handler availability.
+    """Select the configured shared provider-request approval route.
 
-    Missing or failed composition must never reactivate an authenticated-chat
-    decision path. The existing off mode is retained for governed rollback
-    and unmigrated deployments; it is not JES-010 acceptance.
+    Handler failure cannot silently change that route. Independently verified
+    exact Owner decisions retain their own existing authorization contracts.
     """
     from jason_runtime.universal_approval_pilot import settings_defaults
     mode, _ = settings_defaults(os.environ)
@@ -1296,17 +1295,9 @@ def _shared_teams_required(app=None):
     return mode == "enforced" or getattr(app, "universal_approval_handler", None) is not None
 
 
-def _reject_legacy_human_decision():
-    # Called only by legacy human-decision ingress, before any mutation.
-    # Registration and typed execution migration are separate; do not
-    # manufacture a plan for an unregistered authority operation.
-    if _shared_teams_required():
-        raise PermissionError("SIGNED_TEAMS_DECISION_REQUIRED")
-
-
 def _request_shared_teams_approval(
     app, *, capability_name, principal, organization, client_id,
-    execution_id, correlation_id, arguments, risk, policy_ids,
+    execution_id, correlation_id, arguments, risk, policy_ids, request_key=None,
 ):
     """Hand exact server-reviewed intent to the existing approval issuer.
 
@@ -1337,21 +1328,35 @@ def _request_shared_teams_approval(
             arguments=arguments, requester_kind="human",
             permission_mode="execute", policy_ids=policy_ids,
         )
-        result = handler.request_approval(request=pending, identity=identity)
-        if not result.get("delivered") or not result.get("approval_id"):
+        result = handler.request_approval(request=pending, identity=identity,
+                                          reuse_intent=True, request_key=request_key)
+        if (not result.get("approval_id") or
+                (not result.get("delivered") and result.get("retained") is not True)):
             raise RuntimeError("canonical approval delivery not verified")
     except (PermissionError, ValueError, LookupError, RuntimeError, OSError) as exc:
+        reason = str(exc)
+        reason_code = reason if re.fullmatch(r"REQUEST_[A-Z0-9_]{1,96}", reason) else type(exc).__name__
         return {
             "status": "blocked", "capability": capability_name,
             "error_code": "SHARED_TEAMS_APPROVAL_NOT_AVAILABLE",
-            "reason_codes": [type(exc).__name__],
+            "reason_codes": [reason_code],
             "correlation_id": correlation_id, "executed": False,
         }
+    state = result.get("status", "awaiting_approval")
+    instruction = "Review the existing approval card in Teams. Do not resubmit the action."
+    if state == "completed":
+        instruction = "The retained plan completed. This request did not repeat the action."
+    elif state in {"denied", "expired", "cancelled", "changes_requested"}:
+        instruction = "This exact request is closed. A deliberately new operation needs a fresh request key and a new approval."
+    elif state in {"blocked", "indeterminate"}:
+        instruction = "The existing request is retained. Reconcile its recorded outcome before a new operation."
     return {
-        "status": "awaiting_approval", "capability": capability_name,
+        "status": state, "capability": capability_name,
         "approval_id": result["approval_id"], "channel": "microsoft_teams",
-        "correlation_id": correlation_id, "executed": False,
-        "instruction": "Review the existing approval card in Teams. Do not resubmit the action.",
+        "correlation_id": correlation_id, "executed": False, "request_only": True,
+        "retained": result.get("retained") is True,
+        "reason_codes": [result["reason_code"]] if result.get("reason_code") else [],
+        "instruction": instruction,
     }
 
 
@@ -3182,9 +3187,11 @@ def _ticket_work_complete_arguments(raw: Mapping[str, Any]) -> dict[str, Any]:
             "id": ticket_id,
             "status": "Complete",
         },
+        "expected_before": {"id": ticket_id, "companyID": company_id},
         "jason_policy_class": "ticket_work_complete",
+        "jason_work_claim_sha256": claim.fingerprint,
         "jason_resolution_package": {
-            "case_id": f"autotask-ticket-{ticket_id}-resolution-v1",
+            "case_id": f"autotask-ticket-{ticket_id}-resolution-{claim.fingerprint}",
             "ticket_id": str(ticket_id),
             "company_id": str(company_id),
             "signature": {
@@ -3215,68 +3222,11 @@ def _ingest_completed_ticket_resolution(
     organization: str,
     correlation_id: str,
 ) -> str:
-    signature_raw = package.get("signature")
-    steps_raw = package.get("steps")
-    if not isinstance(signature_raw, Mapping) or not isinstance(steps_raw, list):
-        raise ResolutionIngestionError(
-            "invalid canonical resolution ingestion package"
-        )
-    now = datetime.now(timezone.utc)
-    steps = tuple(
-        ResolutionStep(
-            step_id=str(item["step_id"]),
-            ordinal=int(item["ordinal"]),
-            kind=ResolutionStepKind(str(item["kind"])),
-            action_key=str(item["action_key"]),
-            action_summary=str(item["action_summary"]),
-            outcome=ResolutionOutcome(str(item["outcome"])),
-            evidence_summary=str(item["evidence_summary"]),
-            read_only=bool(item["read_only"]),
-            approval_required=bool(item["approval_required"]),
-            disruptive=bool(item["disruptive"]),
-        )
-        for item in steps_raw
-    )
-    company_id = str(package["company_id"])
-    candidate = ConfirmedResolutionIngestion(
-        case_id=str(package["case_id"]),
-        organization_id=organization,
-        client_id=company_id,
-        ticket_id=str(package["ticket_id"]),
-        ticket_company_id=company_id,
-        current_company_id=company_id,
-        signature=ResolutionSignature(
-            category=str(signature_raw["category"]),
-            product=str(signature_raw["product"]),
-            device_role=str(signature_raw["device_role"]),
-            platform=str(signature_raw["platform"]),
-            product_version=str(signature_raw.get("product_version") or ""),
-            symptoms=tuple(signature_raw.get("symptoms") or ()),
-            attributes=dict(signature_raw.get("attributes") or {}),
-        ),
-        source_references=(
-            ResolutionSourceReference(
-                source_type="autotask_ticket",
-                source_id=str(package["ticket_id"]),
-                correlation_id=correlation_id,
-            ),
-        ),
-        steps=steps,
-        root_cause=str(package["root_cause"]),
-        final_resolution=str(package["final_resolution"]),
-        outcome=ResolutionOutcome(str(package["outcome"])),
-        technician_confirmed=bool(package["technician_confirmed"]),
-        terminal_verification_confirmed=bool(
-            package["terminal_verification_confirmed"]
-        ),
-        recorded_at=now,
-        resolved_at=now,
-        owner=principal,
-    )
-    case = _resolution_memory_ingestion_service().ingest_confirmed_resolution(
-        candidate
-    )
-    return case.case_id
+    from jason_runtime.ticket_work_closeout import resolution_candidate
+
+    candidate = resolution_candidate(package=package, principal=principal,
+        organization=organization, correlation_id=correlation_id, now=datetime.now(timezone.utc))
+    return _resolution_memory_ingestion_service().ingest_confirmed_resolution(candidate).case_id
 
 
 
@@ -3345,6 +3295,7 @@ def _ticket_work_handoff_arguments(raw: Mapping[str, Any]) -> dict[str, Any]:
     return {
         "payload": payload,
         "jason_policy_class": "ticket_work_handoff",
+        "jason_work_claim_sha256": claim.fingerprint,
         "jason_handoff_reason_class": reason_class,
         "jason_blocker_fingerprint": blocker_fingerprint,
     }
@@ -3936,6 +3887,132 @@ def _canonicalize_governed_action_arguments(
     }
 
 
+def _close_direct_ticket_work(*, request, result, transition_intent):
+    capability_name, canonical_arguments = request.capability_name, request.arguments
+    principal, organization = request.principal_id, request.organization_id
+    correlation_id = request.correlation_id
+    resolution_memory_result: dict[str, Any] | None = None
+
+    if (
+        capability_name == "service.ticket.update"
+        and result.status.value == "succeeded"
+    ):
+        policy_class = str(
+            canonical_arguments.get("jason_policy_class") or ""
+        ).strip()
+        if policy_class == "ticket_work_start":
+            ticket_id = int(canonical_arguments["payload"]["id"])
+            _ticket_work_claim_store().stage(
+                {
+                    "id": ticket_id,
+                    "queueID": canonical_arguments["jason_original_queue_id"],
+                    "status": canonical_arguments["jason_original_status_id"],
+                },
+                blocker_fingerprint=str(
+                    canonical_arguments.get("jason_blocker_fingerprint", "")
+                ),
+            )
+            _ticket_work_claim_store().mark_claimed(ticket_id, transition_intent_sha256=transition_intent)
+        elif policy_class == "ticket_work_handoff":
+            ticket_id = int(canonical_arguments["payload"]["id"])
+            _ticket_work_claim_store().mark_returned(
+                ticket_id,
+                transition_intent_sha256=transition_intent,
+                reason_class=str(canonical_arguments["jason_handoff_reason_class"]),
+                blocker_fingerprint=str(canonical_arguments["jason_blocker_fingerprint"]),
+            )
+        elif policy_class == "ticket_work_complete":
+            ticket_id = int(canonical_arguments["payload"]["id"])
+            package = canonical_arguments.get("jason_resolution_package")
+            if not isinstance(package, Mapping):
+                resolution_memory_result = {
+                    "status": "failed",
+                    "error_code": "resolution_package_missing",
+                }
+            else:
+                try:
+                    from jason_runtime.ticket_work_closeout import require_ticket_company_proof
+                    require_ticket_company_proof(request, result)
+                    case_id = _ingest_completed_ticket_resolution(
+                        package=package,
+                        principal=principal,
+                        organization=organization,
+                        correlation_id=result.correlation_id or correlation_id,
+                    )
+                    _ticket_work_claim_store().mark_completed(
+                        ticket_id,
+                        resolution_case_id=case_id,
+                        transition_intent_sha256=transition_intent,
+                    )
+                    resolution_memory_result = {
+                        "status": "succeeded",
+                        "case_id": case_id,
+                        "grants_authority": False,
+                    }
+                except (ResolutionIngestionError, PermissionError, ValueError, OSError) as error:
+                    resolution_memory_result = {
+                        "status": "failed",
+                        "error_code": type(error).__name__,
+                    }
+
+    return resolution_memory_result
+
+
+def _governed_action_response(result, resolution_memory_result, capability_name):
+    response = {
+        "status": result.status.value,
+        "stage": result.stage.value,
+        "capability": result.capability_name,
+        "provider": result.provider_id,
+        "reason_codes": list(result.reason_codes),
+        "error_code": result.error_code,
+        "correlation_id": result.correlation_id,
+        "provider_attempts": result.attempts,
+    }
+
+    if isinstance(result.output, Mapping):
+        response["result"] = _project_action_result(
+            capability_name,
+            result.output,
+        )
+
+    if resolution_memory_result is not None:
+        response["resolution_memory"] = resolution_memory_result
+
+    return response
+
+
+def _recover_held_ticket_work(*, capability_name, arguments, principal, organization, client_id, risk):
+    """Finish exact prior local effects before intake can replace expired evidence."""
+    if (capability_name != "service.ticket.update" or arguments.get("jason_policy_class")
+            not in ("ticket_work_start", "ticket_work_handoff", "ticket_work_complete")):
+        return None
+    claims = _ticket_work_claim_store()
+    claim = claims.get(int(arguments["payload"]["id"]))
+    if claim is None or not claim.transition_intent_sha256:
+        return None
+    request = OrchestrationRequest(
+        execution_id="readback_" + uuid4().hex, correlation_id="readback_" + uuid4().hex,
+        principal_id=principal, organization_id=organization, client_id=client_id,
+        capability_name=capability_name, capability_version=None, requested_mode="deterministic",
+        orchestration_mode=OrchestrationMode.EXECUTE, authority_allowed=False, approval_present=False,
+        risk=risk, data_handling=DataHandlingPolicy("internal", False, retention_allowed=False),
+        budget=ExecutionBudget(Decimal("0")), arguments=arguments, permission_mode="execute",
+        approval_id=claim.transition_approval_id or None)
+    from jason_runtime.ticket_work_closeout import direct_ticket_work_guard
+    try:
+        with direct_ticket_work_guard(claims=claims, request=request,
+                execution_ledger=_governed_execution_ledger()) as (intent, result):
+            if result is None:
+                raise PermissionError("AUTOTASK_TICKET_WORK_TRANSITION_OUTCOME_UNKNOWN")
+            resolution = _close_direct_ticket_work(request=request, result=result, transition_intent=intent)
+            return {**_governed_action_response(result, resolution, capability_name),
+                    "executed": False, "historical_execution_id": result.execution_id}
+    except (PermissionError, ValueError, OSError) as exc:
+        return {"status": "blocked", "capability": capability_name,
+                "error_code": str(exc), "executed": False}
+
+
 def _governed_execute(
     *,
     capability_name: str,
@@ -3944,6 +4021,12 @@ def _governed_execute(
 ) -> dict[str, Any]:
     """Execute one explicitly MCP-enabled mutation through Jason governance."""
 
+    supplied = dict(arguments)
+    request_key = supplied.pop("jason_request_key", None)
+    if (request_key is not None and (not isinstance(request_key, str) or
+            re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", request_key) is None)):
+        return {"status": "rejected", "capability": capability_name,
+                "error_code": "REQUEST_KEY_INVALID", "executed": False}
     app = _runtime()
 
     (
@@ -3993,7 +4076,6 @@ def _governed_execute(
     # Justification is control-plane material, never a provider argument. The
     # assessment supplies Jason's affirmative benefit judgment and comparison
     # to narrower fixes; it is NOT approval or source evidence verification.
-    supplied = dict(arguments)
     remediation_review = supplied.pop("jason_remediation_review", None)
     try:
         canonical_arguments = (
@@ -4140,6 +4222,13 @@ def _governed_execute(
     approval_id: str | None = None
     idempotency_key = f"idem_mcp_action_{uuid4().hex}"
 
+    if decision.outcome in (AuthorityOutcome.ALLOWED, AuthorityOutcome.APPROVAL_REQUIRED):
+        recovered = _recover_held_ticket_work(capability_name=capability_name,
+            arguments=canonical_arguments, principal=principal, organization=organization,
+            client_id=client_id, risk=capability.risk_level.value)
+        if recovered is not None:
+            return recovered
+
     standing_policy = (
         capability_name == "automation.component.execute"
         and datto_approval_mode == "standing_safe"
@@ -4158,10 +4247,12 @@ def _governed_execute(
 
     if decision.outcome is AuthorityOutcome.APPROVAL_REQUIRED:
         if shared_approval and not standing_policy:
-            # Do not skip a required workflow-specific closeout merely to
-            # migrate approval intake. Its continuation adapter must be reviewed.
+            # A provider result alone cannot complete ticket work. The canonical
+            # runner must own the durable resolution and exact claim closeout.
             if (capability_name == "service.ticket.update"
-                    and canonical_arguments.get("jason_policy_class") == "ticket_work_complete"):
+                    and canonical_arguments.get("jason_policy_class") == "ticket_work_complete"
+                    and getattr(getattr(getattr(app, "universal_approval_handler", None),
+                        "plan_runner", None), "ticket_closeout", None) is None):
                 return {
                     "status": "blocked", "capability": capability_name,
                     "error_code": "SHARED_APPROVAL_CLOSEOUT_REQUIRED",
@@ -4184,7 +4275,7 @@ def _governed_execute(
                 principal=principal, organization=organization, client_id=client_id,
                 execution_id=execution_id, correlation_id=correlation_id,
                 arguments=canonical_arguments, risk=capability.risk_level.value,
-                policy_ids=policies)
+                policy_ids=policies, request_key=request_key)
         approval_decided_by = principal
 
         if capability_name in GROUP_ADMIN_CAPABILITIES:
@@ -4404,88 +4495,28 @@ def _governed_execute(
         approval_id=approval_id,
     )
 
-    result = app.governed_orchestrator.execute(request)
-    resolution_memory_result: dict[str, Any] | None = None
+    from contextlib import ExitStack
+    from jason_runtime.ticket_work_closeout import direct_ticket_work_guard, is_ticket_work_mutation
+    with ExitStack() as ticket_dispatch:
+        transition_intent, replay = "", None
+        ticket_work = is_ticket_work_mutation(request)
+        if ticket_work:
+            try:
+                transition_intent, replay = ticket_dispatch.enter_context(direct_ticket_work_guard(
+                    claims=_ticket_work_claim_store(), request=request,
+                    execution_ledger=_governed_execution_ledger() if request.approval_id else None))
+            except (PermissionError, ValueError, OSError) as exc:
+                return {"status": "blocked", "capability": capability_name,
+                        "error_code": str(exc), "correlation_id": correlation_id, "executed": False}
+        result = replay or app.governed_orchestrator.execute(request)
+        resolution_memory_result = _close_direct_ticket_work(
+            request=request, result=result, transition_intent=transition_intent)
+        if (ticket_work and result.status.value in ("denied", "blocked")
+                and getattr(result, "attempts", None) == 0):
+            _ticket_work_claim_store().release_unstarted_transition(
+                int(canonical_arguments["payload"]["id"]), intent_sha256=transition_intent)
 
-    if (
-        capability_name == "service.ticket.update"
-        and result.status.value == "succeeded"
-    ):
-        policy_class = str(
-            canonical_arguments.get("jason_policy_class") or ""
-        ).strip()
-        if policy_class == "ticket_work_start":
-            ticket_id = int(canonical_arguments["payload"]["id"])
-            _ticket_work_claim_store().stage(
-                {
-                    "id": ticket_id,
-                    "queueID": canonical_arguments["jason_original_queue_id"],
-                    "status": canonical_arguments["jason_original_status_id"],
-                },
-                blocker_fingerprint=str(
-                    canonical_arguments.get("jason_blocker_fingerprint", "")
-                ),
-            )
-            _ticket_work_claim_store().mark_claimed(ticket_id)
-        elif policy_class == "ticket_work_handoff":
-            ticket_id = int(canonical_arguments["payload"]["id"])
-            _ticket_work_claim_store().mark_returned(
-                ticket_id,
-                reason_class=str(canonical_arguments["jason_handoff_reason_class"]),
-                blocker_fingerprint=str(canonical_arguments["jason_blocker_fingerprint"]),
-            )
-        elif policy_class == "ticket_work_complete":
-            ticket_id = int(canonical_arguments["payload"]["id"])
-            package = canonical_arguments.get("jason_resolution_package")
-            if not isinstance(package, Mapping):
-                resolution_memory_result = {
-                    "status": "failed",
-                    "error_code": "resolution_package_missing",
-                }
-            else:
-                try:
-                    case_id = _ingest_completed_ticket_resolution(
-                        package=package,
-                        principal=principal,
-                        organization=organization,
-                        correlation_id=result.correlation_id or correlation_id,
-                    )
-                    _ticket_work_claim_store().mark_completed(
-                        ticket_id,
-                        resolution_case_id=case_id,
-                    )
-                    resolution_memory_result = {
-                        "status": "succeeded",
-                        "case_id": case_id,
-                        "grants_authority": False,
-                    }
-                except (ResolutionIngestionError, ValueError, OSError) as error:
-                    resolution_memory_result = {
-                        "status": "failed",
-                        "error_code": type(error).__name__,
-                    }
-
-    response = {
-        "status": result.status.value,
-        "stage": result.stage.value,
-        "capability": result.capability_name,
-        "provider": result.provider_id,
-        "reason_codes": list(result.reason_codes),
-        "error_code": result.error_code,
-        "correlation_id": result.correlation_id,
-        "provider_attempts": result.attempts,
-    }
-
-    if isinstance(result.output, Mapping):
-        response["result"] = _project_action_result(
-            capability_name,
-            result.output,
-        )
-
-    if resolution_memory_result is not None:
-        response["resolution_memory"] = resolution_memory_result
-
-    return response
+    return _governed_action_response(result, resolution_memory_result, capability_name)
 
 
 def create_autotask_internal_note(
@@ -4809,11 +4840,6 @@ def provider_health_canary_status() -> dict[str, Any]:
 def approve_provider_health_canaries() -> dict[str, Any]:
     """Owner-only: grant exact observe-only authority for synthetic provider canaries."""
     try:
-        _reject_legacy_human_decision()
-    except (PermissionError, ValueError) as exc:
-        return {"status": "rejected", "error_code": str(exc), "executed": False}
-
-    try:
         admin, organization = _authority_admin_owner()
         if organization != "aot":
             raise PermissionError("PROVIDER_CANARY_ORGANIZATION_MISMATCH")
@@ -4898,11 +4924,6 @@ def approve_provider_health_canaries() -> dict[str, Any]:
 def revoke_provider_health_canaries() -> dict[str, Any]:
     """Owner-only: revoke only the exact provider-canary observe grants."""
     try:
-        _reject_legacy_human_decision()
-    except (PermissionError, ValueError) as exc:
-        return {"status": "rejected", "error_code": str(exc), "executed": False}
-
-    try:
         admin, organization = _authority_admin_owner()
         app = _runtime()
         expected = set(
@@ -4976,11 +4997,6 @@ def grant_exact_authority(
 ) -> dict[str, Any]:
     """Owner-only: add one exact authority grant; execute grants always require approval."""
     try:
-        _reject_legacy_human_decision()
-    except (PermissionError, ValueError) as exc:
-        return {"status": "rejected", "error_code": str(exc), "executed": False}
-
-    try:
         app = _runtime()
         admin, organization, catalog_only = _authority_admin_or_catalog_self(app)
         # Narrow fallback validates raw request before resolving another subject
@@ -5040,11 +5056,6 @@ def grant_exact_authority(
 @mcp.tool()
 def revoke_exact_authority_grant(grant_id: str) -> dict[str, Any]:
     """Owner-only: revoke one exact Jason authority grant by grant ID."""
-    try:
-        _reject_legacy_human_decision()
-    except (PermissionError, ValueError) as exc:
-        return {"status": "rejected", "error_code": str(exc), "executed": False}
-
     try:
         app = _runtime()
         admin, organization, catalog_only = _authority_admin_or_catalog_self(app)
@@ -5215,11 +5226,6 @@ def autonomous_ticket_worker_status() -> dict[str, Any]:
 def approve_autonomous_ticket_worker() -> dict[str, Any]:
     """Owner-only: enable exact standing authority for the production ticket worker."""
     try:
-        _reject_legacy_human_decision()
-    except (PermissionError, ValueError) as exc:
-        return {"status": "rejected", "error_code": str(exc), "executed": False}
-
-    try:
         admin, organization = _authority_admin_owner()
         if organization != "aot":
             raise PermissionError("AUTONOMOUS_TICKET_WORKER_ORGANIZATION_MISMATCH")
@@ -5292,11 +5298,6 @@ def revoke_autonomous_ticket_worker(
     reason: str = "owner_disabled",
 ) -> dict[str, Any]:
     """Owner-only: revoke standing ticket-worker execution authority."""
-    try:
-        _reject_legacy_human_decision()
-    except (PermissionError, ValueError) as exc:
-        return {"status": "rejected", "error_code": str(exc), "executed": False}
-
     try:
         admin, organization = _authority_admin_owner()
         app = _runtime()
@@ -5445,11 +5446,6 @@ def autonomy_execution_acceptance_status() -> dict[str, Any]:
 def approve_autonomy_execution_acceptance() -> dict[str, Any]:
     """Owner-only: approve the exact 30-minute first autonomous-write acceptance policy."""
     try:
-        _reject_legacy_human_decision()
-    except (PermissionError, ValueError) as exc:
-        return {"status": "rejected", "error_code": str(exc), "executed": False}
-
-    try:
         principal, organization = _authority_admin_owner()
         if organization != "aot":
             raise PermissionError("AUTONOMY_ACCEPTANCE_ORGANIZATION_MISMATCH")
@@ -5504,11 +5500,6 @@ def revoke_autonomy_execution_acceptance(
     reason: str = "acceptance_complete",
 ) -> dict[str, Any]:
     """Owner-only: revoke the exact first autonomous-write acceptance promotion."""
-    try:
-        _reject_legacy_human_decision()
-    except (PermissionError, ValueError) as exc:
-        return {"status": "rejected", "error_code": str(exc), "executed": False}
-
     try:
         principal, _ = _authority_admin_owner()
         current = _active_autonomy_acceptance_promotion()
@@ -5667,15 +5658,16 @@ def approve_release_candidate(
 ) -> dict[str, Any]:
     """Owner-only: approve one exact production-eligible Jason release candidate.
 
-    In shared mode, request the existing reviewed native release through
-    Teams; this call never records the human decision. Retained legacy
-    deployment mode still uses its separately governed exact release record.
+    Installed coordinated-release approval uses its existing native Teams
+    proof contract. Otherwise the independently authenticated Owner route
+    retains its exact signed release record and separately provisioned signer.
     No production mutation occurs at request time.
     """
 
     try:
         principal, organization = _release_approval_owner()
-        if _shared_teams_required():
+        from jason_runtime.native_objective_issuance import requires_native_release_approval
+        if requires_native_release_approval(_runtime()):
             # The caller is authenticated only to select a reviewed release.
             # The canonical issuer uses its own configured service identity;
             # the human decision can come only from the original Teams card.
@@ -5742,11 +5734,6 @@ def approve_catalog_scoped_runtime_mcp_release(
     Host root independently rechecks public-key signature and full manifest.
     """
     try:
-        _reject_legacy_human_decision()
-    except (PermissionError, ValueError) as exc:
-        return {"status": "rejected", "error_code": str(exc), "executed": False}
-
-    try:
         principal, organization = _release_approval_owner()
         token = get_access_token()
         if token is None:
@@ -5791,11 +5778,6 @@ def approve_audit_journal_adoption(
     installed Root source, freeze, and the live migration scope before cutover.
     Disabled unless a separately governed installed Root consumer is enabled.
     """
-    try:
-        _reject_legacy_human_decision()
-    except (PermissionError, ValueError) as exc:
-        return {"status": "rejected", "error_code": str(exc), "executed": False}
-
     try:
         if os.getenv("JASON_AUDIT_JOURNAL_OWNER_ISSUER_ENABLED") != "true":
             raise PermissionError("AUDIT_JOURNAL_OWNER_ISSUER_NOT_ACTIVATED")
@@ -5842,11 +5824,6 @@ def approve_independent_component_release(
     must independently validate and consume the time-limited signed receipt.
     Disabled until a matching governed component offer and signer are present.
     """
-    try:
-        _reject_legacy_human_decision()
-    except (PermissionError, ValueError) as exc:
-        return {"status": "rejected", "error_code": str(exc), "executed": False}
-
     try:
         principal, organization = _release_approval_owner()
         signer_path = os.getenv("JASON_OWNER_RELEASE_ED25519_KEY_PATH", "").strip()
@@ -5901,11 +5878,6 @@ def authorize_pmv4_shadow_release(
     Disabled until the separately governed host trust installation.
     """
     try:
-        _reject_legacy_human_decision()
-    except (PermissionError, ValueError) as exc:
-        return {"status": "rejected", "error_code": str(exc), "executed": False}
-
-    try:
         if os.environ.get("JASON_PMV4_OWNER_ISSUER_ENABLED") != "true":
             raise PermissionError("PMV4_OWNER_ISSUER_NOT_INSTALLED")
         principal, organization = _release_approval_owner()
@@ -5948,11 +5920,6 @@ def authorize_pmv4_stage_a0_install(
     standing release authority. This tool is disabled until its separately
     governed, exact-release source profile is enabled.
     """
-    try:
-        _reject_legacy_human_decision()
-    except (PermissionError, ValueError) as exc:
-        return {"status": "rejected", "error_code": str(exc), "executed": False}
-
     try:
         if os.environ.get("JASON_PMV4_STAGE_A0_ISSUER_ENABLED") != "true":
             raise PermissionError("PMV4_STAGE_A0_OWNER_ISSUER_NOT_INSTALLED")
@@ -6009,11 +5976,6 @@ def authorize_pmv4_stage_e_cutover(
     request to perform the six-unit cutover after its own production gates.
     No standing authority is granted. Disabled by default.
     """
-    try:
-        _reject_legacy_human_decision()
-    except (PermissionError, ValueError) as exc:
-        return {"status": "rejected", "error_code": str(exc), "executed": False}
-
     try:
         if os.environ.get("JASON_PMV4_STAGE_E_ISSUER_ENABLED") != "true":
             raise PermissionError("PMV4_STAGE_E_OWNER_ISSUER_NOT_INSTALLED")
@@ -6145,11 +6107,6 @@ def approve_datto_component_for_unsupervised_use(
     """
 
     try:
-        _reject_legacy_human_decision()
-    except (PermissionError, ValueError) as exc:
-        return {"status": "rejected", "error_code": str(exc), "executed": False}
-
-    try:
         principal, _ = _component_approval_owner()
         live = _resolve_live_datto_component_record(component_name)
         blocked = _component_unsupervised_block_reason(live)
@@ -6206,11 +6163,6 @@ def revoke_datto_component_unsupervised_approval(
     reason: str = "",
 ) -> dict[str, Any]:
     """Owner-only: revoke standing approval and return the component to per-run."""
-
-    try:
-        _reject_legacy_human_decision()
-    except (PermissionError, ValueError) as exc:
-        return {"status": "rejected", "error_code": str(exc), "executed": False}
 
     try:
         principal, _ = _component_approval_owner()
@@ -6293,11 +6245,6 @@ def bulk_approve_datto_components_for_unsupervised_use(
     """Owner-only bulk standing approval for selected live Datto components."""
 
     try:
-        _reject_legacy_human_decision()
-    except (PermissionError, ValueError) as exc:
-        return {"status": "rejected", "error_code": str(exc), "executed": False}
-
-    try:
         principal, _ = _component_approval_owner()
         names = _component_bulk_names(component_names)
     except (PermissionError, ValueError) as exc:
@@ -6360,11 +6307,6 @@ def bulk_revoke_datto_component_unsupervised_approvals(
     reason: str = "",
 ) -> dict[str, Any]:
     """Owner-only bulk revoke of standing Datto component approvals."""
-
-    try:
-        _reject_legacy_human_decision()
-    except (PermissionError, ValueError) as exc:
-        return {"status": "rejected", "error_code": str(exc), "executed": False}
 
     try:
         principal, _ = _component_approval_owner()
@@ -8682,17 +8624,14 @@ def workflow_approval(approval_id: str, decision: str = "review",
                       reviewed_scope_sha256: str = "") -> dict[str, Any]:
     """Review or decide an existing configured purchase or Owner acceptance test in Jason.
 
-    Review first and show the actual purchase facts to the human. When shared
-    Teams approval mode is enforced, this interface is review-only; approve
-    and deny must use the original Teams card. The separately governed legacy
-    mode retains exact reviewed-scope decisions with validated Entra identity.
+    Review first and show the actual purchase facts to the human. Decisions
+    require independently validated Entra Owner identity and the exact reviewed
+    scope, with the existing audit, expiry and replay checks in every mode.
     Identity never comes from input text.
     An Owner acceptance test records a decision without any execution. No
     release or role grant is authorized by this tool.
     """
     try:
-        if decision != "review":
-            _reject_legacy_human_decision()
         principal, organization, assurance, client_id = _authenticated_identity()
         token = get_access_token()
         claims = (token.claims or {}) if token is not None else {}
@@ -8737,7 +8676,7 @@ def workflow_approval(approval_id: str, decision: str = "review",
             return {"status": request.status.value, "approval_id": approval_id,
                     "reviewed_scope_sha256": submission["digest"],
                     "expires_at": request.expires_at.isoformat(),
-                    "can_decide": (not _shared_teams_required() and principal in request.authorized_approver_ids
+                    "can_decide": (principal in request.authorized_approver_ids
                         and principal != request.requested_by
                         and request.status.value == "pending" and now < request.expires_at),
                     "review": card}
@@ -9077,6 +9016,13 @@ def execute_governed_capability(
     Jason's evidence references, expected improvement, verification and review
     of less disruptive alternatives. The server classifies impact itself.
     Missing or negative justification is not overridden by technician approval.
+    Shared approval retries retain one exact request. For a deliberately new
+    identical operation, Jason may supply an opaque `arguments.jason_request_key`
+    (1–128 letters, digits, dots, underscores, colons or hyphens). Reuse that key
+    on retry; users need not enter it. It is request provenance, never approval,
+    and is removed before provider arguments. A fresh key requires proved
+    terminal completion, denial, or expired no-effect evidence for the prior
+    operation, followed by the normal new approval and execution gates.
     """
 
     capability_name = str(capability).strip()

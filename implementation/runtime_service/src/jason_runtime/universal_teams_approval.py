@@ -186,7 +186,7 @@ class UniversalTeamsApprovalInteractionFlow:
             return True
         return False
 
-    def request_approval(self, *, request, identity):
+    def request_approval(self, *, request, identity, reuse_intent=False, request_key=None):
         if self.issuer is None:
             raise RuntimeError('universal approval issuance is not composed')
         title = request.capability_name
@@ -206,7 +206,8 @@ class UniversalTeamsApprovalInteractionFlow:
                 summary += ' This action may disrupt the affected device or user session.'
         return self.issuer.submit_plan(requests=(request,),identity=identity,
             title=('Approval required: '+title)[:180], summary=summary,
-            production=request.permission_mode not in {'observe','recommend'},ttl_seconds=1800)
+            production=request.permission_mode not in {'observe','recommend'},ttl_seconds=1800,
+            **({'reuse_intent':True,'request_key':request_key} if reuse_intent else {}))
 
     def handle(self, *, approval_id: str, decision: str,
             microsoft_tenant_id: str, microsoft_object_id: str,

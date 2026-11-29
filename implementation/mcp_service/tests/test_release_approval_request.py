@@ -306,6 +306,7 @@ def test_shared_release_requests_existing_teams_review_instead_of_signing(monkey
         assert actual is app
         calls.append(kwargs)
         return {"status":"awaiting_approval","approval_id":"planapproval-controlled"}
+    monkeypatch.setattr(native_objective_issuance, "requires_native_release_approval", lambda actual: actual is app)
     monkeypatch.setattr(native_objective_issuance,"request_reviewed",request)
     result=server.approve_release_candidate(RID,SHA,"Approve this release")
     assert calls==[{"component":"coordinated-release","candidate":SHA}]
@@ -313,3 +314,46 @@ def test_shared_release_requests_existing_teams_review_instead_of_signing(monkey
     assert result["channel"]=="microsoft_teams" and "approved_by" not in result
     result=server.approve_release_candidate(RID,PREV)
     assert result["status"]=="rejected" and len(calls)==1
+
+
+def test_enforced_ordinary_handler_preserves_existing_signed_owner_release(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from jason_mcp import server
+    from jason_runtime import native_objective_issuance
+    from kernel import signed_owner_release
+
+    _record(tmp_path)
+    monkeypatch.setenv("JASON_UNIVERSAL_APPROVAL_MODE", "enforced")
+    monkeypatch.setenv("JASON_RELEASE_MANAGER_STATE_ROOT", str(tmp_path))
+    monkeypatch.setenv("JASON_OWNER_RELEASE_ED25519_KEY_PATH", str(tmp_path / "fixture-key"))
+    monkeypatch.setattr(server, "_release_approval_owner", lambda: (PRINCIPAL, "aot"))
+    monkeypatch.setattr(server, "_runtime", lambda: SimpleNamespace(
+        universal_approval_handler=SimpleNamespace(issuer=SimpleNamespace())))
+    monkeypatch.setattr(server, "get_access_token", lambda: SimpleNamespace(claims=CLAIMS))
+    monkeypatch.setattr(native_objective_issuance, "read_registration", lambda: None)
+    monkeypatch.setattr(native_objective_issuance, "request_reviewed",
+        lambda *args, **kwargs: pytest.fail("unregistered native release route selected"))
+    monkeypatch.setattr(signed_owner_release, "read_service_owner_signing_key", lambda _: KEY)
+    result = server.approve_release_candidate(RID, SHA)
+    assert result["status"] == "succeeded"
+    assert result["approved_by"] == PRINCIPAL
+    receipt = json.loads((tmp_path / "owner-approval-requests" / (RID + ".json")).read_text())
+    assert receipt["signed_owner_proof"]["payload"]["candidate_sha"] == SHA
+    assert result["promotion"] == "separate_release_manager_transaction"
+
+
+def test_broken_registered_release_contract_never_falls_back_to_owner_signing(monkeypatch):
+    from types import SimpleNamespace
+    from jason_mcp import server
+    from jason_runtime import native_objective_issuance
+
+    monkeypatch.setattr(server, "_release_approval_owner", lambda: (PRINCIPAL, "aot"))
+    monkeypatch.setattr(server, "_runtime", lambda: SimpleNamespace())
+    def unavailable(_):
+        raise PermissionError("registered native release approval composition unavailable")
+    monkeypatch.setattr(native_objective_issuance, "requires_native_release_approval", unavailable)
+    monkeypatch.setattr(server, "queue_release_approval_request",
+        lambda **kwargs: pytest.fail("broken native route fell back to Owner signer"))
+    result = server.approve_release_candidate(RID, SHA)
+    assert result["status"] == "rejected"
+    assert result["error_code"] == "registered native release approval composition unavailable"

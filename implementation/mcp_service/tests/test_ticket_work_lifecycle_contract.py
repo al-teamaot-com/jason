@@ -106,11 +106,9 @@ def test_start_captures_original_queue_and_status(monkeypatch):
 
 
 def test_human_review_handoff_routes_to_helpdesk_i_in_progress(monkeypatch):
-    claim = SimpleNamespace(
-        state="claimed",
-        original_queue_id=8,
-        original_status_id=1,
-    )
+    from jason_mcp.ticket_work_claim_store import TicketWorkClaim
+    claim = TicketWorkClaim(123, 8, 1, "claimed", "2026-11-29T00:00:00Z",
+                            claimed_at="2026-11-29T00:01:00Z")
     monkeypatch.setattr(
         server,
         "_ticket_work_claim_store",
@@ -136,11 +134,9 @@ def test_human_review_handoff_routes_to_helpdesk_i_in_progress(monkeypatch):
 
 
 def test_legacy_human_intervention_alias_routes_to_human_review(monkeypatch):
-    claim = SimpleNamespace(
-        state="claimed",
-        original_queue_id=8,
-        original_status_id=1,
-    )
+    from jason_mcp.ticket_work_claim_store import TicketWorkClaim
+    claim = TicketWorkClaim(123, 8, 1, "claimed", "2026-11-29T00:00:00Z",
+                            claimed_at="2026-11-29T00:01:00Z")
     monkeypatch.setattr(
         server,
         "_ticket_work_claim_store",
@@ -162,11 +158,9 @@ def test_legacy_human_intervention_alias_routes_to_human_review(monkeypatch):
 
 
 def test_non_human_review_handoff_restores_only_trusted_preclaim_state(monkeypatch):
-    claim = SimpleNamespace(
-        state="claimed",
-        original_queue_id=8,
-        original_status_id=1,
-    )
+    from jason_mcp.ticket_work_claim_store import TicketWorkClaim
+    claim = TicketWorkClaim(123, 8, 1, "claimed", "2026-11-29T00:00:00Z",
+                            claimed_at="2026-11-29T00:01:00Z")
     monkeypatch.setattr(
         server,
         "_ticket_work_claim_store",
@@ -623,7 +617,9 @@ def _verified_resolution_package():
 
 
 def test_complete_work_builds_verified_resolution_ingestion_package(monkeypatch):
-    claim = SimpleNamespace(state="claimed")
+    from jason_mcp.ticket_work_claim_store import TicketWorkClaim
+    claim = TicketWorkClaim(123, 8, 1, "claimed", "2026-11-29T00:00:00Z",
+                            claimed_at="2026-11-29T00:01:00Z")
     monkeypatch.setattr(
         server,
         "_ticket_work_claim_store",
@@ -646,8 +642,9 @@ def test_complete_work_builds_verified_resolution_ingestion_package(monkeypatch)
 
     assert result["payload"] == {"id": 123, "status": "Complete"}
     assert result["jason_policy_class"] == "ticket_work_complete"
+    assert result["jason_work_claim_sha256"] == claim.fingerprint
     package = result["jason_resolution_package"]
-    assert package["case_id"] == "autotask-ticket-123-resolution-v1"
+    assert package["case_id"] == "autotask-ticket-123-resolution-" + claim.fingerprint
     assert package["company_id"] == "99"
     assert len(package["steps"]) == 3
     assert package["steps"][1]["approval_required"] is True
