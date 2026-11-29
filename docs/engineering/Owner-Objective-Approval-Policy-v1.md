@@ -244,3 +244,49 @@ prompt binds the entire reviewed scope internally and accepts APPROVE or DENY;
 the digest is not a password. The independent launcher and mutable worker must
 both pass actual installed-path verification in an isolated filesystem before
 a revised production enrollment is presented for authentication.
+
+
+### Initial enrollment dependency metadata correction
+
+A successful phase-one enrollment cannot substitute a different Runtime image
+for the digest its Owner approved. The November 29 preparation incident exposed
+a candidate whose custom revision label was current while the two canonical
+revision labels still identified its baseline. The installed native release
+controller rejected that artifact before deployment. Correcting those labels
+changes its image digest and therefore its release manifest and enrollment scope.
+
+The existing bootstrap now has a bounded initial Runtime rebind port. It applies
+only before any activation starts, before the dependent release has a Root-owned
+offer, eligibility, signed decision or native transaction, and while all original
+phase-one files, activation before-images, grants, identities, protected peers and
+production baseline remain verified. The corrected image must retain the exact
+filesystem layers, platform and complete image configuration except for the two
+canonical revision labels. Candidate and rollback source revisions, original
+container and image, installed anchor, activation files and grant IDs are fixed.
+
+Inspection performs the installed release controller's full preflight without
+staging an offer. The helper must itself be an exact protected, reviewed source
+with successful independent acceptance. Applying requires a fresh independently
+authenticated Owner decision for the changed exact residual scope. This is
+completion of the unfinished initial trust setup, not an additional ongoing
+approval channel. Existing enrollment consent is never reinterpreted to cover a
+different artifact. The Runtime deployment still needs its own genuine signed
+Teams decision, and later maintenance remains Teams-only.
+
+The rebind writes only immutable records in the existing enrollment ledger. It
+never replaces installed code, grants authority, changes policy, restarts a unit
+or deploys an application. It preserves the original intent and records an honest
+superseded result. The replacement enrollment preserves the original installed
+source and all file/grant images, and binds the original scope and reviewed
+rebind implementation in its evidence. Actual phase-one readback must pass before
+recording replacement ready markers. Those markers and the old superseded result
+are durable before the replacement executable intent is published.
+
+An interrupted publication recovers only from that exact immutable authenticated
+decision. It rejects changed state and foreign records; it cannot produce a new
+decision, fork the initial enrollment, roll back the ready anchor or repeat the
+correction. Once the executable replacement intent is published, recovery only
+finishes its audit record and never undoes separately authorized later activation.
+The original sealed enrollment runner reconstructs that standard replacement
+plan and completes phase two after its exact Teams-approved release and canonical
+terminal receipts are independently verified.
