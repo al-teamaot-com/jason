@@ -240,6 +240,48 @@ class SQLiteJsonMutationCheckpoint:
             raise JsonGovernedMutationBoundaryError("ACTIVITY_NOTE_RECEIPT_ID_AMBIGUOUS")
         return latest
 
+
+    def latest_gpt_note_receipt(self, *, client_id: str,
+                                target_id: str) -> Mapping[str, Any] | None:
+        """Latest independently verified GPT note identity/body, never authority."""
+        rows = self.db.execute(
+            "SELECT * FROM json_mutation_checkpoints WHERE client_id=? AND target_id=?"
+            " AND playbook_id='gpt_insights_tech_assist' AND state='verified'"
+            " AND verified_note_receipt_json IS NOT NULL ORDER BY rowid LIMIT 10001",
+            (client_id, target_id),
+        ).fetchall()
+        if len(rows) > 10000:
+            raise JsonGovernedMutationBoundaryError("GPT_NOTE_RECEIPT_LIMIT")
+        latest = None
+        for row in rows:
+            try:
+                receipt = json.loads(row["verified_note_receipt_json"])
+                if (not isinstance(receipt, dict) or set(receipt) != {
+                        "ticket_id", "client_id", "note_id", "creator_resource_id",
+                        "body_sha256", "ticket_lifecycle_sha256", "title"}
+                        or receipt["ticket_id"] != target_id or receipt["client_id"] != client_id
+                        or type(receipt["note_id"]) is not int or receipt["note_id"] < 1
+                        or type(receipt["creator_resource_id"]) is not int
+                        or receipt["creator_resource_id"] < 1 or receipt["title"] != "GPT Insights"
+                        or not all(isinstance(receipt[k], str) and re.fullmatch(
+                            r"[0-9a-f]{64}", receipt[k]) for k in
+                            ("body_sha256", "ticket_lifecycle_sha256"))):
+                    raise ValueError("invalid GPT receipt")
+                if (row["verification_step_id"] != "verify_note"
+                        or row["terminal_step_id"] != "verified"
+                        or _digest({
+                            "intent_fingerprint": row["intent_fingerprint"],
+                            "verification_step_id": row["verification_step_id"],
+                            "verified_fact": "exact_note_creator_body_and_fingerprint_readback",
+                            "terminal_step_id": row["terminal_step_id"],
+                            "observed": receipt,
+                        }) != row["evidence_sha256"]):
+                    raise ValueError("changed GPT receipt")
+            except (ValueError, TypeError, KeyError) as exc:
+                raise JsonGovernedMutationBoundaryError("GPT_NOTE_RECEIPT_UNTRUSTED") from exc
+            latest = receipt
+        return latest
+
     def pending_managed_note(self, *, document: PlaybookDocument,
                              client_id: str, target_id: str) -> JsonMutationPlan | None:
         """Recover the original exact pending intent; never mint a retry."""

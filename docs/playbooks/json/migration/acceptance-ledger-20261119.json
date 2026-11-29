@@ -226,11 +226,11 @@
       "interruption_recovery_end_to_end_pass": false,
       "isolated_live_provider_shadow_pass": false,
       "json_activation": "shadow",
-      "json_fingerprint": "2f7f8c15d3e233284270e55a38a838cf7a09ff11ddc1c08ef81a2915e280fe51",
+      "json_fingerprint": "719adbf00155de21e63faff2caa2a0d41399ab2f5cc25b734fa3833b25b355cc",
       "json_schema_pass": true,
       "json_semantic_known_capabilities_pass": true,
       "json_source_path": "docs/playbooks/json/migration/candidates/gpt_insights_tech_assist.v1.json",
-      "json_version": "0.2.1-migration.2",
+      "json_version": "0.2.1-migration.3",
       "legacy_registry_version": "0.2.1",
       "legacy_retired": false,
       "legacy_source": "docs/playbooks/Jason-GPT-Insights-Tech-Assist.md",
@@ -250,11 +250,9 @@
       ],
       "synthetic_dry_run_smoke_available": true,
       "unresolved_gaps": [
-        "Exact same-company CI and endpoint optional governed read composition and network-specific PowerShell evidence collection",
-        "Full bounded same-company related-ticket correlation and source Recurring exclusion integration",
-        "Persisted augmentation state and no-duplicate source-version wake/recheck composition",
-        "Per-provider exact owner-promoted internal note update, creator guard and authoritative post-write readback",
-        "Full shadow end-to-end acceptance against live client-scoped provider connection"
+        "Fresh live provider-connected acceptance of the same-company CI/device/network/related-ticket evidence and existing worker cadence",
+        "Owner-reviewed selection, immutable activation, exact-version promotion and client-scoped grants not deployed for this version",
+        "Operational create/current/update, restart/recovery and source-exclusion verification remains unaccepted"
       ]
     },
     {
