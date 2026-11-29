@@ -24,7 +24,7 @@ from typing import Any, Mapping
 from autonomous_remediation.playbook_document import PlaybookDocument
 from autonomous_remediation.playbook_runtime import JsonPlaybookInterpreter
 from autonomous_remediation.playbook_ticket_evidence import (
-    handoff_identity_facts, UntrustedTicketEvidence,
+    handoff_identity_facts, exact_ticket_search_record, UntrustedTicketEvidence,
 )
 from .autonomy_worker_runtime import GovernedAutonomyActionPort, PlaybookScope
 
@@ -721,15 +721,50 @@ def _note_records(response: Mapping[str, Any]) -> list[Mapping[str, Any]]:
     return items
 
 
-def _note_current_ticket(reads: Any, *, plan: JsonMutationPlan) -> Mapping[str, Any]:
-    _note_need(getattr(reads, "client_id", None) == plan.client_id,
+def _note_ticket_selector(document: PlaybookDocument, *, client_id: str,
+                          target_id: str) -> Mapping[str, Any]:
+    """Resolve the exact reviewed ticket read, including recovery selectors."""
+    ticket_id = _positive_id(target_id)
+    first = JsonPlaybookInterpreter(document).instruction(facts={
+        "client_id": client_id, "target_id": target_id, "ticket_id": ticket_id})
+    allowed = {
+        "service.ticket.read": {"ticket_id": target_id},
+        "service.ticket.search": {"resource_id": ticket_id, "page_size": 2},
+    }
+    _note_need(first.step_id == "read_ticket" and first.step_type == "diagnostic"
+               and not first.approval_required and first.capability in document.capabilities
+               and first.capability in allowed
+               and _canonical(dict(first.arguments)) == _canonical(allowed[first.capability]),
+               "NOTE_REVIEWED_TICKET_SELECTOR_CHANGED")
+    return {"step_id": first.step_id, "capability": first.capability,
+            "arguments": dict(first.arguments)}
+
+
+def _note_read_ticket(reads: Any, *, selector: Mapping[str, Any],
+                      client_id: str, target_id: str) -> Mapping[str, Any]:
+    _note_need(getattr(reads, "client_id", None) == client_id,
                "NOTE_READ_PORT_CLIENT_UNBOUND")
-    ticket_id = _positive_id(plan.target_id)
-    items = _note_records(reads.execute("service.ticket.read", {"ticket_id": ticket_id}))
-    _note_need(len(items) == 1 and str(items[0].get("id")) == plan.target_id
-               and str(items[0].get("companyID")) == plan.client_id,
+    response = reads.execute(selector["capability"], selector["arguments"])
+    if selector["capability"] == "service.ticket.search":
+        _note_need(isinstance(response, Mapping), "NOTE_GOVERNED_READ_INCOMPLETE")
+        try:
+            return exact_ticket_search_record(response, ticket_id=target_id,
+                                              client_id=client_id)
+        except UntrustedTicketEvidence as exc:
+            raise JsonGovernedMutationBoundaryError("NOTE_" + str(exc)) from exc
+    items = _note_records(response)
+    _note_need(len(items) == 1 and str(items[0].get("id")) == target_id
+               and str(items[0].get("companyID")) == client_id,
                "NOTE_CURRENT_TICKET_SCOPE_CHANGED")
     return items[0]
+
+
+def _note_current_ticket(reads: Any, *, plan: JsonMutationPlan,
+                         document: PlaybookDocument) -> Mapping[str, Any]:
+    selector = _note_ticket_selector(document, client_id=plan.client_id,
+                                    target_id=plan.target_id)
+    return _note_read_ticket(reads, selector=selector, client_id=plan.client_id,
+                             target_id=plan.target_id)
 
 
 def _note_current_title(reads: Any, *, plan: JsonMutationPlan,
@@ -849,6 +884,8 @@ def build_projected_managed_note_plan(
         "prior_sha256": prior, "revised_sha256": revised,
         "ticket_snapshot_sha256": _digest(source_snapshot),
         "ticket_lifecycle_sha256": _digest(_note_lifecycle(source_snapshot)),
+        "ticket_read": _note_ticket_selector(document, client_id=client_id,
+                                             target_id=target_id),
     }
     facts = {
         "client_id": client_id, "target_id": target_id,
@@ -892,11 +929,24 @@ def _assert_projected_note_intent(plan: JsonMutationPlan, document: PlaybookDocu
     _note_need(step.get("arguments") == {"$fact": expected_arg},
                "NOTE_REVIEWED_STEP_ARGUMENTS_CHANGED")
     binding = plan.evidence_binding
-    _note_need(isinstance(binding, Mapping) and set(binding) == {
+    binding_keys = {
         "kind", "creator_resource_id", "prior_sha256", "revised_sha256",
         "ticket_snapshot_sha256", "ticket_lifecycle_sha256",
-    } and binding["kind"] == "managed_internal_note_v1",
+    }
+    _note_need(isinstance(binding, Mapping) and set(binding) in (
+        binding_keys, binding_keys | {"ticket_read"})
+        and binding["kind"] == "managed_internal_note_v1",
         "NOTE_EVIDENCE_BINDING_REQUIRED")
+    selector = _note_ticket_selector(document, client_id=plan.client_id,
+                                    target_id=plan.target_id)
+    # Historical persisted plans predate the selector field and used only the
+    # original exact ticket-read document. Never infer a successor search for
+    # those plans or allow a search document to omit its durable selector.
+    _note_need(("ticket_read" in binding
+                and _canonical(binding["ticket_read"]) == _canonical(selector))
+               or ("ticket_read" not in binding
+                   and selector["capability"] == "service.ticket.read"),
+               "NOTE_TICKET_SELECTOR_BINDING_CHANGED")
     _positive_id(binding["creator_resource_id"])
     _note_need(all(isinstance(binding[k], str) and re.fullmatch(r"[0-9a-f]{64}", binding[k])
                    for k in ("revised_sha256", "ticket_snapshot_sha256", "ticket_lifecycle_sha256"))
@@ -933,8 +983,9 @@ def _note_check_owned(note: Mapping[str, Any], plan: JsonMutationPlan) -> int:
     return note_id
 
 
-def _note_preflight(reads: Any, plan: JsonMutationPlan) -> None:
-    current = _note_current_ticket(reads, plan=plan)
+def _note_preflight(reads: Any, plan: JsonMutationPlan,
+                    document: PlaybookDocument) -> None:
+    current = _note_current_ticket(reads, plan=plan, document=document)
     _note_need(_digest(current) == plan.evidence_binding["ticket_snapshot_sha256"],
                "NOTE_TICKET_SNAPSHOT_CHANGED")
     prior = _note_current_title(reads, plan=plan)
@@ -953,7 +1004,7 @@ def _note_preflight(reads: Any, plan: JsonMutationPlan) -> None:
 
 def _note_after(reads: Any, plan: JsonMutationPlan,
                 document: PlaybookDocument) -> Mapping[str, Any]:
-    current = _note_current_ticket(reads, plan=plan)
+    current = _note_current_ticket(reads, plan=plan, document=document)
     _note_need(_digest(_note_lifecycle(current)) == plan.evidence_binding["ticket_lifecycle_sha256"],
                "NOTE_TICKET_LIFECYCLE_CHANGED")
     verification, _, _ = _verification_contract(plan, document)
@@ -1006,7 +1057,7 @@ def dispatch_projected_managed_note_once(
         return {"state": state, "provider_call_attempted": False}
     scope = _note_scope(plan, plan.capability)
     actions._standing_policy(scope, plan.capability)
-    _note_preflight(read_port, plan)
+    _note_preflight(read_port, plan, document)
     state, first = checkpoint.claim(plan)
     if not first:
         return {"state": state, "provider_call_attempted": False}

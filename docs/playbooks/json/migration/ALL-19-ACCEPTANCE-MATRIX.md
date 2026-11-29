@@ -15,7 +15,7 @@ Show independently what is accepted, what is source-tested, and what remains unp
 | drmm_recent_alert_reconciliation | `1.0.0-migration.1` | Schema, interpreter and exact legacy authority PASS | NOT ACCEPTED | NOT VERIFIED |
 | gpt_insights_tech_assist | `0.2.1-migration.2` | Schema, interpreter and exact legacy authority PASS | NOT ACCEPTED | NOT VERIFIED |
 | idle_log_off | `1.1.0-migration.2` | Schema, interpreter and exact legacy authority PASS | NOT ACCEPTED | NOT VERIFIED |
-| jason_activity_log | `1.0.0-migration.2` | Schema, interpreter and exact legacy authority PASS | NOT ACCEPTED | NOT VERIFIED |
+| jason_activity_log | `1.0.0-migration.3` | Schema, interpreter and exact legacy authority PASS | NOT ACCEPTED | NOT VERIFIED |
 | low_disk_space | `1.1.0-migration.2` | Schema, interpreter and exact legacy authority PASS | NOT ACCEPTED | NOT VERIFIED |
 | offline_ticket_context_augmentation | `0.1.0-migration.3` | Schema, interpreter and exact legacy authority PASS | NOT ACCEPTED | NOT VERIFIED |
 | post_error_investigation | `1.0.0-migration.2` | Schema, interpreter and exact legacy authority PASS | NOT ACCEPTED | NOT VERIFIED |
@@ -155,9 +155,9 @@ The following are **unresolved** and must not be counted as passing acceptance:
 ### jason_activity_log
 Source: `docs/playbooks/Jason-Activity-Log.md`
 Candidate: `docs/playbooks/json/migration/candidates/jason_activity_log.v1.json`
-Immutable candidate fingerprint: `84755d1fc0bccc58ca34dd27dcb536ebd47d03a6d0aee95a2c8bb40137dccdb6`
+Immutable candidate fingerprint: `d8e812e5d15bc33613d62b6b44d9b91fe478ac5a871faa3e09c202a246467fa9`
 The following are **unresolved** and must not be counted as passing acceptance:
-- Isolated source composition now consumes the existing persisted work history and executes bounded rollover chunks through the declared interpreter steps and durable managed-note checkpoint; production dispatcher wiring and provider-connected acceptance remain open
+- Source composition now connects the existing persisted Activity batch to the normal ticket worker, including held targets absent from queue discovery; exact document-bound ticket search and original-version recovery are implemented. Effective deployment and provider-connected acceptance remain open
 - No exact owner-promoted provider write/readback acceptance of create/update through this candidate
 - No independent continued/changed source-state and reboot recovery acceptance with real Autotask session
 
@@ -481,3 +481,30 @@ runtime regression suite passed 246 tests. The complete isolated matrix passed
 731 tests (239 shared recovery, 35 governance boundary), with zero failures,
 errors or skips and 19/19 source and immutable draft reopens. Matrix receipt
 SHA-256: 2c5eafc70d0fadc3b2ed05b07d02ed52cd4063de1f0f9714f31368691a3ace47.
+
+
+## November 29 Activity worker integration evidence
+
+The Activity successor `1.0.0-migration.3` now reaches the existing worker
+cadence, including reviewed held targets absent from queue discovery. It uses
+the existing exact ticket-search completeness contract and binds that original
+selector in durable mutation/recovery evidence. The previous immutable
+`migration.2` definition remains available for its original pending receipts.
+
+The source validation run recorded **761 passed, zero failures/errors/skips**;
+all 19 candidate source checks and all 19 interrupted draft reopen checks passed.
+Shared recovery contributed 250 passing tests and the governance boundary 35.
+The 19 new worker integration tests use the real autonomous request factory,
+identity authority service, governed ports, private ledgers and actual worker
+tick with a synthetic provider. The existing worker regression suite also passed.
+
+Evidence directory:
+`/srv/jason/archive/engineering-artifacts/json-activity-worker-20261129.x8b4ij6c`
+
+Matrix receipt SHA-256:
+`3024a70425b623afbb6d0743e6828561294d8257e883a73b3c4b4546f5a0d616`
+
+The test result does not establish live provider acceptance, deployment,
+activation, current client grants, exact Owner promotion or legacy retirement.
+No live approval, grant, registry activation or production execution was
+performed by these source tests.
