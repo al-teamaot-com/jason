@@ -226,10 +226,13 @@ def build_selection_plan(*,source_sha,reviewed_sha,observed,selection_policy,own
     before=observed[SELECTION_POLICY]
     need(before!=raw,"SELECTION_CHANGE_REQUIRED")
     if before is None:
-        need(evidence["selection_before"] is None and after["bindings"] and all(
+        need(evidence["selection_before"] is None and all(
             row["enabled"] is False and (row["selector_context"].get("target_type")!="ticket"
                 or row["selector_context"].get("legacy_ticket_hold")=="true") for row in after["bindings"]),
             "INITIAL_SELECTION_DISABLED_AND_HELD")
+        if not after["bindings"]:
+            need(selection_policy=={"schema_version":"1.0","organization_id":"aot","entries":[]}
+                 and after["ticket_holds"]=={} and after["versions"]==[], "EXACT_INITIAL_EMPTY_FOUNDATION")
         need(all(row["status"]=="inactive" and row["selection_bindings_sha256"] is None and (
             (row["selection_status"]=="not_loaded" and row["effective_selection_path"] is None)
             or (row["selection_status"]=="unavailable" and row["effective_selection_path"]==str(SELECTION_POLICY)))
@@ -341,6 +344,8 @@ def _selection_diff(plan):
                       context_transition(x,y) if name=="selector_context" else transition(x,y))
             values.append(label+"="+rendered)
         lines.append(verb+" playbook="+key[0]+" client="+key[1]+" target="+key[2]+": "+"; ".join(values))
+    if before is None and not new:
+        return "CREATE policy: absent -> empty; selected entries=0; legacy ticket holds=0."
     need(bool(lines),"SEMANTIC_SELECTION_CHANGE_REQUIRED")
     return ". ".join(lines)
 
