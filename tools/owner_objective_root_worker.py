@@ -306,15 +306,45 @@ def runtime(config, *, recover_interrupted=True):
 ANCHOR_ENTRY = Path("/usr/local/lib/jason/owner-objective/anchor/tools/owner_objective_maintenance_anchor.py")
 
 
-def anchor_call(operation,*args):
+def anchor_call(operation,*args,selection_policy=None):
     import subprocess
-    if operation not in ("review","review-authority","preflight","authority-admission"):
+    if operation not in ("review","review-authority","review-action","preflight","authority-admission","maintenance-catalogue"):
         raise PermissionError("OBJECTIVE_MAINTENANCE_ANCHOR_OPERATION")
+    payload=None
+    if selection_policy is not None:
+        if (operation!="review-action" or tuple(args[:2])!=("PUBLISH-EXACT-REGISTERED-JSON-SELECTION","registered-json-selection-v1")
+                or not isinstance(selection_policy,dict)):
+            raise PermissionError("OBJECTIVE_TYPED_SELECTION_PAYLOAD")
+        payload=json.dumps(selection_policy,sort_keys=True,separators=(",",":"),ensure_ascii=False,allow_nan=False).encode()
+        if not 0<len(payload)<=131072:raise PermissionError("OBJECTIVE_SELECTION_PAYLOAD_BOUND")
     result=subprocess.run(["/usr/bin/python3","-I","-B",str(ANCHOR_ENTRY),operation,*args],
-                          cwd="/",capture_output=True,timeout=180)
+                          cwd="/",capture_output=True,timeout=180,input=payload)
     if result.returncode!=0 or len(result.stdout)>196608:
         raise PermissionError("OBJECTIVE_MAINTENANCE_ANCHOR_DENIED")
     return json.loads(result.stdout)
+
+
+def admitted_maintenance_pairs():
+    """The independently verified Root closure owns this catalogue, not callers."""
+    value=anchor_call("maintenance-catalogue")
+    if (not isinstance(value,dict) or set(value)!={"schema_version","capability_name","capability_version","anchor_source_sha","actions"}
+            or value["schema_version"]!="1.0" or value["capability_name"]!="release.approval.maintenance.refresh"
+            or value["capability_version"]!="2.0.0" or not re.fullmatch(r"[0-9a-f]{40}",value["anchor_source_sha"])
+            or not isinstance(value["actions"],list) or not 2<=len(value["actions"])<=12):
+        raise PermissionError("OBJECTIVE_MAINTENANCE_CATALOGUE")
+    pairs=set()
+    for row in value["actions"]:
+        if (not isinstance(row,dict) or set(row)!={"action_id","scope_schema_id","title"}
+                or not isinstance(row["action_id"],str) or not re.fullmatch(r"[A-Z][A-Z0-9-]{2,95}",row["action_id"])
+                or not isinstance(row["scope_schema_id"],str) or not re.fullmatch(r"[a-z][a-z0-9-]{2,95}",row["scope_schema_id"])
+                or not isinstance(row["title"],str) or not 1<=len(row["title"])<=64):
+            raise PermissionError("OBJECTIVE_MAINTENANCE_CATALOGUE_ACTION")
+        pairs.add((row["action_id"],row["scope_schema_id"]))
+    if len(pairs)!=len(value["actions"]) or not {
+            ("REFRESH-EXACT-NATIVE-APPROVAL-CLOSURE","native-approval-closure-v2"),
+            ("ENROLL-EXACT-FINITE-CLIENT-AUTHORITY","authority-enrollment-v1")}<=pairs:
+        raise PermissionError("OBJECTIVE_MAINTENANCE_CATALOGUE_CONTRACTS")
+    return frozenset(pairs)
 
 
 class ApprovalInfrastructureObjective:
@@ -342,12 +372,20 @@ class ApprovalInfrastructureObjective:
             if offer["scope"].get("action")!="REFRESH-EXACT-NATIVE-APPROVAL-CLOSURE" or any(
                     key in args for key in ("action_id","scope_schema_id")):
                 raise PermissionError("OBJECTIVE_V1_CLOSURE_ONLY")
-        elif (args.get("action_id"),args.get("scope_schema_id")) not in (
-                ("REFRESH-EXACT-NATIVE-APPROVAL-CLOSURE","native-approval-closure-v2"),
-                ("ENROLL-EXACT-FINITE-CLIENT-AUTHORITY","authority-enrollment-v1")) or (
+        elif (args.get("action_id"),args.get("scope_schema_id")) not in admitted_maintenance_pairs() or (
                 args["action_id"]!=offer["scope"].get("action") or
                 args["scope_schema_id"]!=offer["scope"].get("scope_schema_id")):
             raise PermissionError("OBJECTIVE_V2_EXACT_TYPED_ACTION")
+        publication=(args.get("action_id"),args.get("scope_schema_id"))==(
+            "PUBLISH-EXACT-REGISTERED-JSON-SELECTION","registered-json-selection-v1")
+        if publication:
+            raw=json.dumps(offer["scope"].get("selection_policy"),sort_keys=True,separators=(",",":"),ensure_ascii=False,allow_nan=False).encode()
+            from hashlib import sha256
+            if (not isinstance(offer["scope"].get("selection_policy"),dict) or len(raw)>131072
+                    or args.get("selection_policy_sha256")!=sha256(raw).hexdigest()):
+                raise PermissionError("OBJECTIVE_PUBLICATION_EXACT_POLICY")
+        elif "selection_policy_sha256" in args or "selection_policy" in offer["scope"]:
+            raise PermissionError("OBJECTIVE_SELECTION_BINDING_ONLY_PUBLICATION")
 
     def preflight(self,*,step_index,after_attempt):
         if step_index!=0:
@@ -459,7 +497,10 @@ def process(message: dict, config: dict, context) -> dict:
     now = datetime.now(timezone.utc)
     prepare_fields={"schema_version", "operation", "component_id", "candidate_sha", "reviewed_sha", "rollback_sha"}
     prepare_selectors={"action_id","scope_schema_id"}
-    if op == "prepare" and set(message) in (prepare_fields,prepare_fields|prepare_selectors) and registered:
+    if op == "prepare" and set(message) in (prepare_fields,prepare_fields|prepare_selectors,
+            prepare_fields|prepare_selectors|{"selection_policy"}) and registered:
+        if "selection_policy" in message and message["component_id"]!="approval-infrastructure":
+            raise PermissionError("OBJECTIVE_PREPARE_SELECTION_COMPONENT")
         if message["component_id"] == "approval-infrastructure":
             if ("approval-infrastructure" not in config["operations"]
                     or ports["current_owner_identity"](config["tenant_id"],config["owner_oid"])
@@ -467,14 +508,18 @@ def process(message: dict, config: dict, context) -> dict:
                 raise PermissionError("OBJECTIVE_MAINTENANCE_NOT_REGISTERED")
             version=config.get("maintenance_contract_version","1.0.0")
             pair=(message.get("action_id"),message.get("scope_schema_id"))
+            publication=pair==("PUBLISH-EXACT-REGISTERED-JSON-SELECTION","registered-json-selection-v1")
+            if (publication and (version!="2.0.0" or not isinstance(message.get("selection_policy"),dict))) or (
+                    not publication and "selection_policy" in message):
+                raise PermissionError("OBJECTIVE_PREPARE_EXACT_SELECTION_PAYLOAD")
             operation="review"
             if set(message)&prepare_selectors:
-                if version!="2.0.0" or pair not in (
-                        ("REFRESH-EXACT-NATIVE-APPROVAL-CLOSURE","native-approval-closure-v2"),
-                        ("ENROLL-EXACT-FINITE-CLIENT-AUTHORITY","authority-enrollment-v1")):
+                if version!="2.0.0" or pair not in admitted_maintenance_pairs():
                     raise PermissionError("OBJECTIVE_PREPARE_EXPLICIT_V2_ACTION_REQUIRED")
-                if pair[0]=="ENROLL-EXACT-FINITE-CLIENT-AUTHORITY":operation="review-authority"
-            row=anchor_call(operation,message["candidate_sha"],message["reviewed_sha"],message["rollback_sha"])
+                operation="review-action"
+            selector=pair if operation=="review-action" else ()
+            extra={"selection_policy":message["selection_policy"]} if publication else {}
+            row=anchor_call(operation,*selector,message["candidate_sha"],message["reviewed_sha"],message["rollback_sha"],**extra)
             from tools.pmv4_teams_objective_admission import ReviewedNativeProfile
             profile=ReviewedNativeProfile(**{**row["profile"],"steps":tuple(row["profile"]["steps"])})
             if (profile.sha256!=row["profile_sha256"] or profile.policy_digest!=ports["policy_digest"]
@@ -486,6 +531,11 @@ def process(message: dict, config: dict, context) -> dict:
             actual_args=profile.steps[0]["arguments"]
             if (actual_args.get("action_id"),actual_args.get("scope_schema_id"))!=expected_pair:
                 raise PermissionError("OBJECTIVE_PREPARE_SELECTED_ACTION_CHANGED")
+            if publication:
+                from hashlib import sha256
+                raw=json.dumps(message["selection_policy"],sort_keys=True,separators=(",",":"),ensure_ascii=False,allow_nan=False).encode()
+                if actual_args.get("selection_policy_sha256")!=sha256(raw).hexdigest():
+                    raise PermissionError("OBJECTIVE_PREPARE_SELECTION_CHANGED")
             retained=store.retain_reviewed_offer(scope=row["scope"],profile=profile,at=now)
             return {"profile":retained["profile"],"profile_sha256":retained["profile_sha256"],
                     "expected_steps":list(profile.expected_steps())}
