@@ -16,6 +16,7 @@ import sys
 
 from .native_approval_boundary import (
     CONTRACTS, MAINTENANCE_V2, MAINTENANCE_V2_SCOPES, JSON_SELECTION_PUBLICATION,
+    PRODUCTION_V2, PRODUCTION_V2_SCOPES, EXTERNAL_JSON_SELECTION_PUBLICATION,
     admitted_component_contract, validate_reviewed_contract_arguments,
 )
 
@@ -92,18 +93,26 @@ def prepare_review(app, *, component, candidate, reviewed, rollback, action_id=N
     contract = admitted_component_contract(boundary, component)
     selectors = {}
     if action_id is not None or scope_schema_id is not None:
-        if (contract != MAINTENANCE_V2 or not isinstance(action_id, str)
-                or not isinstance(scope_schema_id, str)
-                or MAINTENANCE_V2_SCOPES.get(action_id) != scope_schema_id):
-            raise PermissionError("independently admitted exact maintenance review selector required")
+        allowed = ((contract == MAINTENANCE_V2 and isinstance(action_id, str)
+                    and MAINTENANCE_V2_SCOPES.get(action_id) == scope_schema_id)
+                   or (contract == PRODUCTION_V2 and isinstance(action_id, str)
+                       and PRODUCTION_V2_SCOPES.get(action_id) == scope_schema_id))
+        if not allowed or not isinstance(action_id, str) or not isinstance(scope_schema_id, str):
+            raise PermissionError("independently admitted exact native review selector required")
         selectors = {"action_id": action_id, "scope_schema_id": scope_schema_id}
     elif contract == MAINTENANCE_V2:
         # The legacy selector means closure refresh; omission cannot enroll authority.
         action_id = "REFRESH-EXACT-NATIVE-APPROVAL-CLOSURE"
         scope_schema_id = MAINTENANCE_V2_SCOPES[action_id]
+    elif contract == PRODUCTION_V2:
+        raise PermissionError("production review requires an exact explicit admitted selector")
     selection_digest = None
-    if (action_id, scope_schema_id) == JSON_SELECTION_PUBLICATION:
-        if contract != MAINTENANCE_V2 or not selectors or selection_policy is None:
+    publication_contract = {
+        JSON_SELECTION_PUBLICATION: MAINTENANCE_V2,
+        EXTERNAL_JSON_SELECTION_PUBLICATION: PRODUCTION_V2,
+    }.get((action_id, scope_schema_id))
+    if publication_contract is not None:
+        if contract != publication_contract or not selectors or selection_policy is None:
             raise PermissionError("publication requires an explicit admitted selector and exact selection policy")
         selected, selection_digest = _selection_policy_material(selection_policy)
         selectors["selection_policy"] = selected
@@ -118,7 +127,7 @@ def prepare_review(app, *, component, candidate, reviewed, rollback, action_id=N
             or result["expected_steps"] != expected
             or any(s["arguments"]["candidate_sha"] != candidate
                    or s["arguments"]["rollback_sha"] != rollback for s in expected)
-            or (contract == MAINTENANCE_V2 and any(
+            or (contract in (MAINTENANCE_V2, PRODUCTION_V2) and any(
                 s["arguments"]["action_id"] != action_id
                 or s["arguments"]["scope_schema_id"] != scope_schema_id for s in expected))
             or (selection_digest is not None and any(
@@ -191,8 +200,9 @@ def main():
     parser.add_argument("--candidate-sha")
     parser.add_argument("--reviewed-sha")
     parser.add_argument("--rollback-sha")
-    parser.add_argument("--action-id", choices=tuple(MAINTENANCE_V2_SCOPES))
-    parser.add_argument("--scope-schema-id", choices=tuple(MAINTENANCE_V2_SCOPES.values()))
+    named_scopes = {**MAINTENANCE_V2_SCOPES, **PRODUCTION_V2_SCOPES}
+    parser.add_argument("--action-id", choices=tuple(named_scopes))
+    parser.add_argument("--scope-schema-id", choices=tuple(named_scopes.values()))
     parser.add_argument("--selection-policy-stdin", action="store_true",
         help="Read the bounded typed selection policy only for exact publication review.")
     args = parser.parse_args()
@@ -201,7 +211,13 @@ def main():
                 not all((args.candidate_sha, args.reviewed_sha, args.rollback_sha))
                 or bool(args.action_id) != bool(args.scope_schema_id)):
             parser.error("review requires candidate, reviewed and rollback SHA only")
-        publication = (args.action_id, args.scope_schema_id) == JSON_SELECTION_PUBLICATION
+        if args.action_id is not None:
+            component_scopes = (MAINTENANCE_V2_SCOPES if args.component == "approval-infrastructure"
+                                else PRODUCTION_V2_SCOPES if args.component == "coordinated-release" else {})
+            if component_scopes.get(args.action_id) != args.scope_schema_id:
+                parser.error("review action and schema must belong to the exact component")
+        publication = (args.action_id, args.scope_schema_id) in (
+            JSON_SELECTION_PUBLICATION, EXTERNAL_JSON_SELECTION_PUBLICATION)
         if args.selection_policy_stdin != publication:
             parser.error("exact selection publication review requires --selection-policy-stdin only for its typed action")
     elif (not args.scope_sha256 or not args.request_id or

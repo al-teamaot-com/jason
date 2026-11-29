@@ -365,6 +365,15 @@ def _health(name: str, url: str, attempts: int, interval: float,
             ".catch(() => process.exit(1));"
         )
         probe = ["node", "-e", script]
+    elif runtime == "docker":
+        if url != "docker-health://configured":
+            raise ValueError("configured Docker health requires the exact selector")
+        for attempt in range(1, attempts + 1):
+            state = _inspect(name).get("State") or {}
+            if state.get("Running") is True and state.get("Health", {}).get("Status") == "healthy":
+                return
+            time.sleep(interval)
+        raise RuntimeError("replacement did not pass its configured Docker healthcheck")
     else:
         raise ValueError("unsupported health runtime")
     for attempt in range(1, attempts + 1):
@@ -394,6 +403,8 @@ def _build_create_command(
     pmv4_owner_projection: bool = False,
     omit_pmv4_owner_projection: bool = False,
     enforce_no_paid_ai: bool = False,
+    preserve_exact_process: bool = False,
+    release_scope_sha256: str | None = None,
 ):
     if pmv4_owner_projection and omit_pmv4_owner_projection:
         raise ValueError("PMV4_OWNER_PROJECTION_MODE_CONFLICT")
@@ -558,6 +569,10 @@ def _build_create_command(
         args += ["--network", primary_network]
 
     labels = dict(config.get("Labels") or {})
+    if release_scope_sha256 is not None:
+        if not re.fullmatch(r"[0-9a-f]{64}", release_scope_sha256):
+            raise ValueError("exact release scope digest required")
+        labels["com.teamaot.jason.release-scope"] = release_scope_sha256
     labels["org.opencontainers.image.revision"] = source_revision
     labels["com.teamaot.jason.source_revision"] = source_revision
     labels["com.teamaot.jason.deployment-purpose"] = "production"
@@ -586,7 +601,34 @@ def _build_create_command(
         for key, value in sorted((log_config.get("Config") or {}).items()):
             args += ["--log-opt", f"{key}={value}"]
 
+    if preserve_exact_process:
+        entrypoint = config.get("Entrypoint") or []
+        command = config.get("Cmd") or []
+        if (not isinstance(entrypoint, list) or len(entrypoint) > 1 or not isinstance(command, list)
+                or not all(isinstance(value, str) and value for value in (*entrypoint, *command))
+                or not (entrypoint or command)):
+            raise ValueError("exact process vector required")
+        # Docker supports one --entrypoint token. Reject multi-token metadata
+        # so this opt-in path preserves both Config and the exec vector.
+        args += ["--entrypoint", entrypoint[0] if entrypoint else ""]
+        for key, option in (("Memory", "--memory"), ("PidsLimit", "--pids-limit")):
+            value = host.get(key)
+            if value:
+                if type(value) is not int or value < -1:
+                    raise ValueError("invalid process resource limit")
+                args += [option, str(value)]
+        if host.get("NanoCpus"):
+            from decimal import Decimal
+            value = host["NanoCpus"]
+            if type(value) is not int or value <= 0:
+                raise ValueError("invalid process CPU limit")
+            args += ["--cpus", str(Decimal(value) / Decimal(1_000_000_000))]
+        for key, option in (("PidMode", "--pid"), ("IpcMode", "--ipc")):
+            if host.get(key):
+                args += [option, host[key]]
     args.append(image)
+    if preserve_exact_process:
+        args += list(entrypoint[1:]) + list(command)
     secondary_networks = [
         network
         for network in sorted((src["NetworkSettings"].get("Networks") or {}))
@@ -595,17 +637,19 @@ def _build_create_command(
     return args, env_map, secondary_networks, src
 
 
-def main() -> int:
+def main(argv=None) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--live", required=True)
     parser.add_argument("--image", required=True)
     parser.add_argument("--rollback", required=True)
     parser.add_argument("--source-revision", required=True)
     parser.add_argument("--health-url", required=True)
-    parser.add_argument("--health-runtime", choices=("python", "node"), default="python")
+    parser.add_argument("--health-runtime", choices=("python", "node", "docker"), default="python")
     parser.add_argument("--health-attempts", type=int, default=30)
     parser.add_argument("--health-interval", type=float, default=2.0)
     parser.add_argument("--preflight", action="store_true")
+    parser.add_argument("--preserve-exact-process", action="store_true",
+                        help="Preserve the existing process vector and CPU/memory/PID limits")
     parser.add_argument("--harden", action="store_true")
     parser.add_argument("--enforce-no-paid-ai", action="store_true",
                         help="Preserve the Owner no-paid-AI policy on this fixed runtime target")
@@ -645,7 +689,8 @@ def main() -> int:
         "--rollback-image-tag",
         help="Image tag to retarget to the actual pre-deployment live image after successful verification.",
     )
-    args = parser.parse_args()
+    parser.add_argument("--release-scope-sha256")
+    args = parser.parse_args(argv)
     SIGNER_DESTINATION = "/run/jason-secrets/owner-release/private_key"
     if args.omit_pmv4_owner_projection_on_rollback and (
         args.live != "jason-mcp-pilot"
@@ -706,6 +751,8 @@ def main() -> int:
         pmv4_owner_projection=args.pmv4_owner_projection,
         omit_pmv4_owner_projection=args.omit_pmv4_owner_projection_on_rollback,
         enforce_no_paid_ai=args.enforce_no_paid_ai,
+        preserve_exact_process=args.preserve_exact_process,
+        release_scope_sha256=args.release_scope_sha256,
     )
     if args.enforce_no_paid_ai:
         # The existing failure handler restarts the original container.
@@ -801,12 +848,19 @@ def main() -> int:
         if aliases_mutated:
             _restore_image_aliases(alias_snapshot)
             print("IMAGE_ALIAS_ROLLBACK=ATTEMPTED")
-        subprocess.run(
-            ["docker", "rm", "-f", args.live],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
+        if old_renamed:
+            replacement = _inspect(args.live) if _container_exists(args.live) else None
+            if replacement is not None:
+                if (replacement["Id"] == source["Id"] or replacement["Image"] != candidate_id
+                        or (replacement["Config"].get("Labels") or {}).get(
+                            "com.teamaot.jason.source_revision") != args.source_revision):
+                    raise RuntimeError("unrelated container blocks exact rollback") from error
+                subprocess.run(
+                    ["docker", "rm", "-f", replacement["Id"]],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
         if old_renamed:
             subprocess.run(
                 ["docker", "rename", args.rollback, args.live],
@@ -821,6 +875,11 @@ def main() -> int:
                 check=False,
             )
             print("ROLLBACK=ATTEMPTED")
+        elif _container_exists(args.live) and _inspect(args.live)["Id"] == source["Id"]:
+            # stop may have succeeded before rename failed. Preserve and resume
+            # that exact original; it is never replacement-cleanup material.
+            subprocess.run(["docker", "start", source["Id"]], stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, check=False)
         raise
 
 
