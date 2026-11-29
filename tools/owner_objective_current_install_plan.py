@@ -391,3 +391,94 @@ def transact_successor(plan, actor, *, host):
             host.record_result(plan,"successor_rollback_verified")
             raise
         host.record_result(plan,"successor_activation_verified")
+
+
+REFRESH_ACTION = "REFRESH-EXACT-NATIVE-APPROVAL-CLOSURE"
+REFRESH_TARGETS = {**{TRUSTED/name:(0,0o444) for name in TRUSTED_FILES},
+                   CONFIG:(0,0o600), REGISTRATION:(0,0o444)}
+
+
+@dataclass(frozen=True)
+class RefreshPlan:
+    source_sha: str
+    reviewed_sha: str
+    files: tuple[FileChange,...]
+    grants: tuple[dict,...]
+    evidence: dict
+
+    def scope(self):
+        return dict(action=REFRESH_ACTION,source_sha=self.source_sha,reviewed_sha=self.reviewed_sha,
+            files=[f.scope() for f in self.files],grants_preserved=list(self.grants),observed=self.evidence,
+            canonical_database=str(APPROVAL_DB),activation_ledger=str(LEDGER),
+            temporarily_paused_listeners=[UNITS[1]],
+            production_container_replacement_allowed=False,provider_mutations_allowed=False,
+            standing_authority=False,rollback="restore-exact-trusted-closure-and-original-registration")
+
+    @property
+    def digest(self):
+        return hash_bytes(canonical(self.scope()))
+
+
+def build_refresh_plan(*,source_sha,reviewed_sha,observed,source,grants,evidence):
+    need(all(isinstance(x,str) and re.fullmatch("[0-9a-f]{40}",x)
+             for x in (source_sha,reviewed_sha)),"REFRESH_SOURCE")
+    need(set(observed)==set(REFRESH_TARGETS) and set(source)==set(TRUSTED_FILES)
+         and all(isinstance(b,bytes) and 0<len(b)<=1_000_000
+                 for b in (*observed.values(),*source.values())),"REFRESH_EXACT_FILES")
+    before=json.loads(observed[CONFIG])
+    need(before["schema_version"]=="2.0" and before["enabled"] is True
+         and before["operations"]==list(SUCCESSOR_OPERATIONS)
+         and before.get("controller_reviewed_offers") is True
+         and before["source_sha"]!=source_sha
+         and before["policy_path"]==str(APPROVAL_POLICY)
+         and before["authority_db"]==str(AUTHORITY) and before["bindings_db"]==str(BINDINGS)
+         and before["activation_path"]==str(REGISTRATION)
+         and before["requester_identity_id"]==SERVICE and before["owner_identity_id"]==OWNER
+         and before["owner_oid"]==OWNER_OID and before["tenant_id"]==TENANT,
+         "REFRESH_EXISTING_REGISTRATION")
+    need(json.loads(observed[REGISTRATION])==registration_for(before)
+         and before["files_sha256"]=={name:hash_bytes(observed[TRUSTED/name]) for name in TRUSTED_FILES}
+         and before["required_grants_sha256"]=={g["grant_id"]:hash_bytes(canonical(g)) for g in grants}
+         and len(grants)==4 and evidence.get("policy_digest")==before["policy_digest"]
+         and re.fullmatch("[0-9a-f]{64}",evidence.get("predecessor_scope","")) is not None,
+         "REFRESH_EXISTING_PINS")
+    need({(g["subject_id"],g["capability"]) for g in grants}==
+         {(subject,cap) for subject in (OWNER,SERVICE) for cap in
+          ("release.controller.maintenance.upgrade","release.production.native.promote")}
+         and all(g==dict(g,organization_id="aot",client_id=None,permission="execute",
+                        approval_required=g["subject_id"]==SERVICE,effective_from=None,effective_until=None,
+                        status="active") for g in grants),"REFRESH_GRANTS_PRESERVED")
+    updated=dict(before,source_sha=source_sha,
+                 files_sha256={name:hash_bytes(source[name]) for name in TRUSTED_FILES})
+    after={**{TRUSTED/name:raw for name,raw in source.items()},
+           CONFIG:canonical(updated),REGISTRATION:canonical(registration_for(updated))}
+    need(any(after[TRUSTED/n]!=observed[TRUSTED/n] for n in TRUSTED_FILES),"REFRESH_NO_CHANGE")
+    files=tuple(FileChange(path,*REFRESH_TARGETS[path],observed[path],after[path])
+                for path in sorted(after) if path!=REGISTRATION)
+    files+=(FileChange(REGISTRATION,*REFRESH_TARGETS[REGISTRATION],observed[REGISTRATION],after[REGISTRATION]),)
+    return RefreshPlan(source_sha,reviewed_sha,files,tuple(grants),evidence)
+
+
+def transact_refresh(plan,actor,*,host):
+    need(actor==OWNER_OID,"REFRESH_OWNER")
+    with host.lock():
+        need(host.inspect()==plan,"REFRESH_LIVE_SCOPE_CHANGED")
+        host.record_intent(plan,actor)
+        try:
+            host.pause_refresh()
+            for file in plan.files:
+                if file.before!=file.after:host.apply_file(file)
+            host.verify_refresh(plan,after=True)
+            host.record_refresh_ready(plan)
+        except BaseException:
+            # Atomic publication may have succeeded before the response was lost.
+            # Never reverse a retained verified-ready commit.
+            if not host.refresh_ready_retained(plan):
+                host.rollback_refresh(plan)
+                host.record_result(plan,"refresh_rollback_verified")
+            raise
+        # The verified immutable ready receipt precedes re-enabling the path.
+        # After publication, an already authorized effect could proceed; an
+        # interrupted listener restore resumes, never rolls back verified code.
+        host.resume_refresh()
+        host.record_result(plan,"refresh_verified")
