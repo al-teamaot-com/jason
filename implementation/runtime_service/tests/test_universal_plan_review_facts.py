@@ -81,13 +81,16 @@ def test_real_json_pair_card_preserves_every_bound_material_and_version_wide_mea
     assert not env.executor.calls and not env.promotions.list_all()
 
 
-def test_real_selection_profile_survives_shared_native_card_and_both_renderers(tmp_path):
+def test_real_selection_profile_survives_shared_native_card_and_both_renderers(tmp_path, monkeypatch):
     """Original exact selection impact reaches the real issued native card."""
     from dataclasses import replace
     from hashlib import sha256
     from autonomous_remediation.autonomous_principal import AutonomousPrincipal
     from test_shared_native_approval_boundary import native_env
     from tools.owner_objective_json_policy import build_selection_plan, profile
+    from pathlib import Path
+    # Runtime-only collection does not add the shared tool fixtures directory.
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools/tests"))
     from tools.tests.test_owner_objective_json_policy import selection_args
 
     selection_plan = build_selection_plan(**selection_args())
