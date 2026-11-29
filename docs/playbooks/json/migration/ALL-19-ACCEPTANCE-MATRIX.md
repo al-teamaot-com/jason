@@ -37,13 +37,31 @@ Track the entire migration outcome using current candidate identities and explic
 | unsupported_readonly_triage_note | 1.0.0-migration.1 | No normal JSON worker binding | NOT ACCEPTED |
 | unsupported_triage_human_review | 1.0.0-migration.2 | Normal worker: handoff using persisted triage/note | NOT ACCEPTED |
 
-## Last verified live registry observation
+## Verified live registry and consumer observation
 
-The last successful governed registry read returned generation **24**, **24 immutable drafts**, and **zero active versions** after the Activity .3 staging checkpoint on November 29, 2026 at 11:54 a.m. Eastern. That is a historical observation; it is not a fresh read and does not prove that later local candidate revisions are staged.
+On November 29, 2026 at **6:25 p.m. Eastern**, a read-only host inspection of the existing canonical registry verified **generation 24**, **24 immutable drafts**, **24 lifecycle events**, and **zero active versions**. The complete SQLite file family was unchanged before and after the read, including committed WAL handling. This was a local state observation; it did not authenticate a Jason Owner session or create operational acceptance.
 
-Recorded draft baseline SHA-256: a836a0e31d1f034b1df892bc72d2f6c0795f0ccbf9c1ac861b1310df6bf156ec. The retained staging/readback receipt is under /srv/jason/archive/engineering-artifacts/json-activity-worker-20261129.x8b4ij6c. The connector subsequently required reauthentication; interrupted later read attempts supplied no replacement result.
+The three running consumers retain their previously observed container IDs and images. Runtime uses source 665d376d1927fa542ae76b6592deb40adca3ef44; MCP uses fb2e5a7c4701ca3856e9682fa37e29775145a7ba; Ticket Core uses 13917410bb0ea1d5d37a314b3a3f131d416bf154. Their explicit JSON registry and selection settings remain absent. Ticket Core still lacks the fixed read-only policy mount. MCP exposes no Docker health status; its existing fixed loopback health route must supply its service-readiness proof.
 
-A fresh governed registry read and exact baseline reconciliation remain required before acceptance. New local versions must not inherit the approval or staging state of earlier fingerprints.
+Observation: /srv/jason/archive/engineering-artifacts/json-governed-admin-20261129.cb59qxfn/live-readonly-observation-latest.json. SHA-256: d1148a23cd6b8f37ef801cae12f9fd1dec420f71d3777f01999f11cfbe605488.
+
+The last successful authenticated governed registry read followed Activity .3 staging at 11:54 a.m. Eastern. Its draft baseline SHA-256 is a836a0e31d1f034b1df892bc72d2f6c0795f0ccbf9c1ac861b1310df6bf156ec, with the original receipt under /srv/jason/archive/engineering-artifacts/json-activity-worker-20261129.x8b4ij6c. The connector subsequently required reauthentication; later stalled calls supplied no replacement authenticated result.
+
+A fresh governed registry reconciliation remains required before acceptance. New local versions must not inherit the approval or staging state of earlier fingerprints.
+
+## Implemented shared release source
+
+The source now defines three exact production profiles within the existing native approval, retained-claim, release-lock, handoff and terminal-receipt machinery. Their source implementation does not admit or execute them in production.
+
+| Profile | Implemented source behavior | Operational status |
+| --- | --- | --- |
+| Registry alignment | Preserve the complete registry through SQLite backup; align the three consumers using unchanged images; restore the latest committed state into the original inode on rollback | Not admitted or executed |
+| Ticket Core policy-consumer release | Preserve original process configuration, work and promotion stores; add the fixed policy consumer; verify the actual exclusive worker child and loaded policy | Not admitted or executed |
+| External ticket selection publication | Publish exact disabled-first ticket holds; require exact activation and finite unambiguous authority for enablement; reload the same consumers and verify their actual loaded selections and holds | Not admitted or executed |
+
+All three use the adopted segmented journal, an exact owned admission pause, original-outcome drain and the actual Ticket Core local-completion fence. Recovery binds the original signed claim, exact process starts, immutable before-images and current canonical state. A delayed old writer cannot remove a later admission pause. Data-owner children retain serialization and terminate with their Root caller. Policy hold removal remains denied when an original completion cannot be proved, including historical client-question rows without exact delivery and continuation proof.
+
+Source reviews and test records are in the engineering reviews for TICKET_CORE_RETAINED_DRAIN_20261129, JSON_REGISTRY_ALIGNMENT_DESIGN_20261129, EXTERNAL_TICKET_JSON_SELECTION_PUBLICATION_20261129, and EXACT_PRODUCTION_PROFILE_ROUTING_20261129. Protected repository checks, independent native admission, exact production approvals and real provider acceptance remain outstanding.
 
 ## Current acceptance prerequisites
 
