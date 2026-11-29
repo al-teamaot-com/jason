@@ -309,6 +309,8 @@ def reference_fields(reference):
 class SignedAuthorityEnrollmentDecision:
     """Original signed Teams claim, independently reverified; no actor/boolean approval."""
     _profile = staticmethod(profile)
+    _contract = CONTRACT
+    _admission = staticmethod(admission)
     def __init__(self, *, store, approval_id, signed_envelope, verify_ports, clock):
         from tools.pmv4_teams_objective_store import RootObjectiveStore
         need(isinstance(store, RootObjectiveStore), "CANONICAL_STORE")
@@ -324,11 +326,11 @@ class SignedAuthorityEnrollmentDecision:
             allowed_machine_identities=self.verify_ports["allowed_machine_identities"])
         step = expected.expected_steps()[0]
         need({k: claim["step_material"].get(k) for k in step} == step, "SIGNED_EXACT_V2_SCOPE")
-        reference = teams_reference(claim, capability=CONTRACT[0], version=CONTRACT[1], arguments=expected.steps[0]["arguments"])
+        reference = teams_reference(claim, capability=self._contract[0], version=self._contract[1], arguments=expected.steps[0]["arguments"])
         return reference_fields(reference), outcome
 
     def authorize(self, plan, *, boundary_pins, native_preflight):
-        admission(boundary_pins)
+        self._admission(boundary_pins)
         expected, ports = self._profile(plan), self.verify_ports
         owner = owner_from(plan.owner_policy)
         need(expected in ports.get("registered_profiles", ())
@@ -345,7 +347,7 @@ class SignedAuthorityEnrollmentDecision:
             signed_envelope=self.signed_envelope, at=self.clock(), verify_ports=ports,
             native_preflight=preflight, readback_only=True)
         from tools.scoped_backport_coordinated import teams_reference
-        need(claim["already_verified"] is False and teams_reference(claim, capability=CONTRACT[0], version=CONTRACT[1],
+        need(claim["already_verified"] is False and teams_reference(claim, capability=self._contract[0], version=self._contract[1],
              arguments=expected.steps[0]["arguments"]) == reference, "ORIGINAL_UNRESOLVED_CLAIM")
         return reference
 
@@ -359,7 +361,7 @@ class SignedAuthorityEnrollmentDecision:
         need(actual == receipt, "INDEPENDENT_LOADED_READBACK_REQUIRED")
         def exact(claim):
             from tools.scoped_backport_coordinated import teams_reference
-            need(teams_reference(claim, capability=CONTRACT[0], version=CONTRACT[1], arguments=self._profile(plan).steps[0]["arguments"])
+            need(teams_reference(claim, capability=self._contract[0], version=self._contract[1], arguments=self._profile(plan).steps[0]["arguments"])
                  == reference, "READBACK_CLAIM_CHANGED")
             return actual
         return self.store.complete_from_native_readback(approval_id=self.approval_id, step_index=0,

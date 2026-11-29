@@ -66,11 +66,19 @@ def source_declarations(entry_bytes):
     need(isinstance(actions, tuple) and 3 <= len(actions) <= 12, "ACTION_CATALOGUE")
     pairs = set()
     for row in actions:
-        need(isinstance(row, dict) and set(row) == {"action_id", "scope_schema_id", "title"}
+        need(isinstance(row, dict) and set(row) in (
+                 {"action_id", "scope_schema_id", "title"},
+                 {"action_id", "scope_schema_id", "title", "component_id", "capability_name", "capability_version"})
              and re.fullmatch(r"[A-Z][A-Z0-9-]{2,95}", row["action_id"])
              and re.fullmatch(r"[a-z][a-z0-9-]{2,95}", row["scope_schema_id"])
              and isinstance(row["title"], str) and row["title"].strip() == row["title"]
              and 1 <= len(row["title"]) <= 64, "ACTION_DECLARATION")
+        if "component_id" in row:
+            need(isinstance(row["component_id"], str) and re.fullmatch(r"[a-z][a-z0-9-]{0,79}", row["component_id"])
+                 and isinstance(row["capability_name"], str)
+                 and re.fullmatch(r"[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*){1,10}", row["capability_name"])
+                 and isinstance(row["capability_version"], str)
+                 and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", row["capability_version"]), "ACTION_CONTRACT")
         pair = row["action_id"], row["scope_schema_id"]
         need(pair not in pairs, "DUPLICATE_ACTION")
         pairs.add(pair)
@@ -223,7 +231,9 @@ def profile(plan):
     validate_plan(plan)
     cfg=json.loads(plan.native_config);before=json.loads(plan.before_pins);after=json.loads(plan.after_pins)
     prior={(row["action_id"],row["scope_schema_id"]) for row in before["admitted_actions"]}
-    added=[row["title"] for row in after["admitted_actions"] if (row["action_id"],row["scope_schema_id"]) not in prior]
+    added=[row["title"] + (" (" + row["component_id"] + "; " + row["capability_name"] + "@" + row["capability_version"] + ")"
+           if "component_id" in row else "") for row in after["admitted_actions"]
+           if (row["action_id"],row["scope_schema_id"]) not in prior]
     summary=", ".join(added) if added else "no additional administrative action types"
     return ReviewedNativeProfile("approval-infrastructure",cfg["policy_digest"],
         "Update the independently verified maintenance implementation",
@@ -269,7 +279,7 @@ def restore_intent(row):
     return plan,row["teams_claim"]
 
 
-def admitted_action(pins, action_id, scope_schema_id):
+def admitted_action(pins, action_id, scope_schema_id, *, contract=CONTRACT, component_id="approval-infrastructure"):
     """Exact structural admission after the independent launcher verifies bytes."""
     need(isinstance(pins,dict) and set(pins)=={"schema_version","source_sha","files_sha256",
         "admitted_actions","generation_id","bootstrap_sha256"} and pins["schema_version"]=="3.0"
@@ -279,14 +289,20 @@ def admitted_action(pins, action_id, scope_schema_id):
     matches=[row for row in pins["admitted_actions"] if (row.get("action_id"),row.get("scope_schema_id"))
              ==(action_id,scope_schema_id)]
     need(len(matches)==1,"ACTION_NOT_INDEPENDENTLY_ADMITTED")
+    row = matches[0]
+    actual = (row.get("capability_name", CONTRACT[0]), row.get("capability_version", CONTRACT[1]))
+    need(actual == contract and row.get("component_id", "approval-infrastructure") == component_id,
+         "ACTION_EXACT_COMPONENT_CONTRACT")
     return dict(action_id=action_id,scope_schema_id=scope_schema_id,
-                capability_name=CONTRACT[0],capability_version=CONTRACT[1])
+                capability_name=actual[0],capability_version=actual[1])
 
 
 def catalogue(pins):
     admitted_action(pins,ACTION,SCHEMA)
     return dict(schema_version="1.0",capability_name=CONTRACT[0],capability_version=CONTRACT[1],
-                anchor_source_sha=pins["source_sha"],actions=pins["admitted_actions"])
+                anchor_source_sha=pins["source_sha"],actions=[row for row in pins["admitted_actions"]
+                    if row.get("component_id", "approval-infrastructure") == "approval-infrastructure"
+                    and (row.get("capability_name", CONTRACT[0]), row.get("capability_version", CONTRACT[1])) == CONTRACT])
 
 
 def verified_bundle(root,pins,read_bytes):

@@ -287,11 +287,16 @@ def registration_for(config):
     need(version in ("1.0.0", "2.0.0") and
          (version == "1.0.0" or MAINTENANCE_COMPONENT in config["operations"]),
          "MAINTENANCE_CONTRACT_VERSION")
+    production_version = config.get("production_release_contract_version", "1.0.0")
+    need(production_version in ("1.0.0", "2.0.0") and
+         (production_version == "1.0.0" or "coordinated-release" in config["operations"]),
+         "PRODUCTION_CONTRACT_VERSION")
     # Version 2 is a separately admitted independent boundary, not a setting
     # this installer/ordinary refresh is allowed to turn on.
     return dict(schema_version="2.0", ready=True, source_sha=config["source_sha"],
                 policy_digest=config["policy_digest"], requester_identity_id=SERVICE,
-                contracts=[[CAPABILITIES[op], version if op == MAINTENANCE_COMPONENT else "1.0.0"]
+                contracts=[[CAPABILITIES[op], version if op == MAINTENANCE_COMPONENT else
+                            production_version if op == "coordinated-release" else "1.0.0"]
                            for op in sorted(config["operations"])])
 
 

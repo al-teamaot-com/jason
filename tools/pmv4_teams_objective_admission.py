@@ -136,7 +136,12 @@ class ReviewedNativeProfile:
                      and (args.get("action_id"),args.get("scope_schema_id")) in (
                          ("ENROLL-EXACT-FINITE-CLIENT-AUTHORITY","authority-enrollment-v1"),
                          ("ENROLL-EXACT-JSON-PLAYBOOK-ADMINISTRATION","json-playbook-admin-enrollment-v1"),
-                         ("PUBLISH-EXACT-REGISTERED-JSON-SELECTION","registered-json-selection-v1"))))
+                         ("PUBLISH-EXACT-REGISTERED-JSON-SELECTION","registered-json-selection-v1"))) or (
+                     name == "release.production.native.promote" and version == "2.0.0"
+                     and self.component_id == "coordinated-release"
+                     and (args.get("action_id"), args.get("scope_schema_id")) in (
+                         ("ALIGN-EXACT-JSON-REGISTRY-CONSUMERS", "json-registry-consumer-alignment-v1"),
+                         ("PUBLISH-EXACT-EXTERNAL-TICKET-JSON-SELECTION", "external-ticket-json-selection-v1"))))
                  and all(type(args[k]) is str and _HEX.fullmatch(args[k])
                          for k in ("scope_sha256", "manifest_sha256")),
                  "NATIVE_PROFILE_ARTIFACTS")
