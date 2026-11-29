@@ -604,3 +604,96 @@ def test_successor_recovery_reconstructs_only_exact_retained_scope(tmp_path,monk
     (ledger/(plan.digest+".result.json")).touch()
     with pytest.raises(PermissionError,match="RECOVERY_SCOPE"):
         host.retained_successor(plan.digest)
+
+
+def refresh_fixture():
+    prior=p.build_successor_plan(**successor_fixture())
+    observed={f.path:f.after for f in prior.files if f.path in p.REFRESH_TARGETS}
+    source={name:observed[p.TRUSTED/name] for name in p.TRUSTED_FILES}
+    source["tools/pmv4_teams_objective_store.py"]+=b"\n# reviewed retained-claim repair\n"
+    cfg=json.loads(observed[p.CONFIG])
+    return dict(source_sha="e"*40,reviewed_sha="f"*40,observed=observed,source=source,
+        grants=prior.prior_grants+prior.grants,evidence=dict(predecessor_scope=prior.digest,
+            policy_digest=cfg["policy_digest"],native={"native_intent_present":False,"peers":{"runtime":"exact"}},
+            unchanged_files={},gates={"breaker_state":"closed"}))
+
+
+def test_closure_refresh_changes_only_existing_pins_and_reviewed_code():
+    args=refresh_fixture()
+    plan=p.build_refresh_plan(**args)
+    changed={f.path for f in plan.files if f.before!=f.after}
+    assert changed=={p.CONFIG,p.REGISTRATION,p.TRUSTED/"tools/pmv4_teams_objective_store.py"}
+    files={f.path:f for f in plan.files}
+    before=json.loads(files[p.CONFIG].before)
+    after=json.loads(files[p.CONFIG].after)
+    assert {k:v for k,v in before.items() if k not in ("source_sha","files_sha256")}=={
+        k:v for k,v in after.items() if k not in ("source_sha","files_sha256")}
+    assert plan.grants==args["grants"]
+    assert p.APPROVAL_DB not in files and p.APPROVAL_POLICY not in files
+    assert p.EXECUTOR_UNIT not in files and p.NATIVE_POLICY not in files
+    assert plan.files[-1].path==p.REGISTRATION
+    assert plan.scope()["temporarily_paused_listeners"]==[p.UNITS[1]]
+    assert not plan.scope()["production_container_replacement_allowed"]
+    assert not plan.scope()["provider_mutations_allowed"] and not plan.scope()["standing_authority"]
+
+
+@pytest.mark.parametrize("fault",["wrong_pin","foreign_file","wrong_grant","policy_drift","wrong_registration","no_delta"])
+def test_closure_refresh_rejects_unreviewed_baseline(fault):
+    args=refresh_fixture();obs=args["observed"]
+    if fault=="wrong_pin":obs[p.TRUSTED/p.TRUSTED_FILES[0]]=b"foreign"
+    elif fault=="foreign_file":args["source"]["tools/arbitrary.py"]=b"foreign"
+    elif fault=="wrong_grant":args["grants"]=tuple(dict(g,approval_required=False) for g in args["grants"])
+    elif fault=="policy_drift":args["evidence"]["policy_digest"]="0"*64
+    elif fault=="wrong_registration":
+        reg=json.loads(obs[p.REGISTRATION]);reg["contracts"]=[]
+        obs[p.REGISTRATION]=p.canonical(reg)
+    else:args["source"]={n:obs[p.TRUSTED/n] for n in p.TRUSTED_FILES}
+    with pytest.raises(PermissionError):p.build_refresh_plan(**args)
+
+
+class RefreshPort(Host):
+    def __init__(self,plan,fault=None):
+        super().__init__(plan,fault)
+        self.grants=list(plan.grants)
+    def pause_refresh(self):
+        self.listeners=False;self.event("pause")
+    def apply_file(self,file):
+        assert not self.listeners and self.files[file.path]==file.before
+        self.files[file.path]=file.after;self.event("file")
+    def verify_refresh(self,plan,*,after):
+        assert self.files=={f.path:f.after if after else f.before for f in plan.files}
+        assert not self.listeners and self.grants==list(plan.grants)
+        self.event("verify")
+    def record_refresh_ready(self,plan):
+        self.event("ready");self.ready=True
+    def refresh_ready_retained(self,plan):return self.ready
+    def resume_refresh(self):
+        assert self.ready
+        self.event("resume");self.listeners=True
+    def rollback_refresh(self,plan):
+        assert not self.ready
+        self.files=deepcopy(self.before);self.listeners=True
+        self.log.append("rollback")
+
+
+def test_closure_refresh_rolls_back_before_ready_and_never_after_ready():
+    plan=p.build_refresh_plan(**refresh_fixture())
+    good=RefreshPort(plan)
+    p.transact_refresh(plan,p.OWNER_OID,host=good)
+    assert good.outcome=="refresh_verified" and good.ready and good.listeners
+    for n in range(1,good.effects+1):
+        host=RefreshPort(plan,n)
+        with pytest.raises(RuntimeError,match="fault:"):
+            p.transact_refresh(plan,p.OWNER_OID,host=host)
+        if host.ready:
+            assert host.outcome is None and host.files=={f.path:f.after for f in plan.files}
+        else:
+            assert host.outcome=="refresh_rollback_verified" and host.files==host.before
+            assert host.listeners
+        assert host.grants==list(plan.grants)
+    host=RefreshPort(plan)
+    with pytest.raises(PermissionError,match="REFRESH_OWNER"):
+        p.transact_refresh(plan,"foreign",host=host)
+    with pytest.raises(PermissionError,match="REFRESH_LIVE_SCOPE_CHANGED"):
+        p.transact_refresh(replace(plan,reviewed_sha="0"*40),p.OWNER_OID,host=host)
+    assert not host.intent and not host.log

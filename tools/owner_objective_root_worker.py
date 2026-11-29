@@ -35,6 +35,12 @@ CURRENT_CONTRACTS = {
 _ID = re.compile(r"[0-9a-f]{64}\Z")
 
 
+class NativeFirstAttemptNotStarted(PermissionError):
+    """Only the registered native handler's independent proof can raise this."""
+    def __init__(self):
+        super().__init__("OBJECTIVE_NATIVE_FIRST_ATTEMPT_NOT_STARTED")
+
+
 def root_read(path: Path, mode=0o444, maximum=2000000, empty_ok=False, *, uid=0) -> bytes:
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as stream:
@@ -189,7 +195,7 @@ def current_policy(config, plan_digest):
     return policy
 
 
-def current_runtime(config, files, authenticator, machines):
+def current_runtime(config, files, authenticator, machines, *, recover_interrupted=True):
     from tools.pmv4_teams_objective_admission import canonical, plan_digest
     from tools.pmv4_teams_objective_store import RootObjectiveStore
     from tools import scoped_backport_coordinated_host as live
@@ -218,7 +224,8 @@ def current_runtime(config, files, authenticator, machines):
                 action = ControllerUpgradeObjective(scope, config["policy_digest"])
                 if offered is not None and action.profile.sha256 != offered["profile_sha256"]:
                     raise PermissionError("OBJECTIVE_REVIEWED_CONTROLLER_POLICY_CHANGED")
-                action.recover_interrupted()
+                if recover_interrupted:
+                    action.recover_interrupted()
                 bindings.append(NativeOperationBinding(action.profile, action))
     live.verify_installed_policy()
     current_policy(config, plan_digest)
@@ -242,11 +249,11 @@ def current_runtime(config, files, authenticator, machines):
     return store, actions, ports, native, canonical
 
 
-def runtime(config):
+def runtime(config, *, recover_interrupted=True):
     files = verify_code_closure(config)
     authenticator, machines = gateway_verifier(config, files)
     if config.get("schema_version") == "2.0":
-        return current_runtime(config, files, authenticator, machines)
+        return current_runtime(config, files, authenticator, machines, recover_interrupted=recover_interrupted)
     from tools.pmv4_teams_objective_admission import canonical, plan_digest
     from tools.pmv4_teams_objective_store import RootObjectiveStore
     from tools.pmv4_objective_documentation import DocumentationObjectiveActions
@@ -434,6 +441,12 @@ def process(message: dict, config: dict, context) -> dict:
         # Only an already existing native claim can reach this read-only port.
         # Its handler cannot execute or reauthorize a mutation.
         handler = selected(store._enrollment(store._plan(approval_id)))
+        prove = getattr(handler, "prove_unattempted", None)
+        if callable(prove):
+            expired = store.complete_expired_unattempted(approval_id=approval_id,
+                step_index=index,at=now,native_proof=prove)
+            if expired is not None:
+                return expired
         return store.complete_from_native_readback(approval_id=approval_id,
             step_index=index,native_readback=handler.readback)
     if op in ("execute", "readback") and set(message) == {
@@ -451,9 +464,25 @@ def process(message: dict, config: dict, context) -> dict:
                         handler.preflight(step_index=index, after_attempt=after_attempt))
             return (step["arguments"] == actions.manifest["step_arguments"]
                     and actions.preflight(after_restore=after_restore))
+        # A Root claim reserves an exact signed step, but is not itself
+        # evidence of a native mutation. Only a registered handler that can
+        # independently prove absence of its write-ahead intent AND the
+        # original live state may resume a first, unattempted transaction.
+        prove = getattr(handler, "prove_unattempted", None) if registered else None
+        recoverable = after_attempt and callable(prove)
         claim = store.claim(approval_id=approval_id, step_index=index,
             signed_envelope=message["signed_envelope"], at=now, verify_ports=ports,
-            native_preflight=preflight, readback_only=op == "readback")
+            native_preflight=preflight,
+            readback_only=op == "readback" or recoverable)
+        if recoverable and not claim["already_verified"]:
+            unattempted = prove(claim) is True
+            if op == "readback" and unattempted:
+                # Preserve the original claim and signed decision. This is
+                # the existing canonical continuation's first-attempt signal,
+                # not an execution receipt or a new grant.
+                raise NativeFirstAttemptNotStarted()
+            if op == "execute" and not unattempted:
+                raise PermissionError("OBJECTIVE_INDETERMINATE_NATIVE_CLAIM_REQUIRES_READBACK")
         if op == "execute" and not claim["already_verified"]:
             if registered:
                 reauthorized = False
@@ -482,7 +511,7 @@ def process(message: dict, config: dict, context) -> dict:
     raise PermissionError("OBJECTIVE_UNREGISTERED_ROOT_OPERATION")
 
 
-def once():
+def once(*, verify_only=False):
     if os.geteuid() != 0 or sys.flags.isolated != 1 or Path(__file__).resolve() != ENTRY:
         raise PermissionError("OBJECTIVE_ISOLATED_INSTALLED_ROOT_REQUIRED")
     config = json.loads(root_read(CONFIG, 0o600))
@@ -500,6 +529,15 @@ def once():
                 raise PermissionError("OBJECTIVE_CURRENT_NATIVE_CUSTODY")
         current_registration(config)
         sys.path.insert(0, str(NATIVE_INSTALL))
+    if verify_only:
+        if config["schema_version"] != "2.0":
+            raise PermissionError("OBJECTIVE_CURRENT_VERIFICATION_REQUIRED")
+        context = runtime(config, recover_interrupted=False)
+        if context[2]["current_owner_identity"](config["tenant_id"], config["owner_oid"]) != config["owner_identity_id"]:
+            raise PermissionError("OBJECTIVE_CURRENT_OWNER_INACTIVE")
+        print(json.dumps({"status":"native_approval_worker_verified",
+                          "source_sha":config["source_sha"],"policy_digest":config["policy_digest"]}))
+        return
     context = runtime(config)
     if config["schema_version"] == "2.0":
         drain_one(config, context, spool=CURRENT_SPOOL,
@@ -600,11 +638,16 @@ def drain_one(config, context, *, spool=SPOOL, private=PRIVATE,
                                 and 0 <= message["step_index"] < 12):
                             try:
                                 plan = context[0]._plan(message.get("approval_id"))
-                                claimed = (plan / ("claim-" + str(message["step_index"]) + ".json")).exists()
+                                claimed = os.path.lexists(plan / ("claim-" + str(message["step_index"]) + ".json"))
                             except (PermissionError, OSError):
-                                pass
+                                claimed = True
+                        # A claimed operation normally remains indeterminate.
+                        # The typed handler can prove a retained claim never
+                        # crossed the native intent boundary; a generic error
+                        # or caller-supplied reason string cannot do so.
+                        first_attempt = isinstance(exc, NativeFirstAttemptNotStarted)
                         record = {"request_id": identifier, "status": "denied", "reason_code": reason,
-                                  "execution_state": "indeterminate" if claimed else "not_started"}
+                                  "execution_state": "indeterminate" if claimed and not first_attempt else "not_started"}
                     put_at(results, name, context[4](record), 0o444)
                 try:
                     put_at(processed, name, raw, 0o400)
@@ -648,6 +691,8 @@ def put_at(directory_fd, name, raw, mode):
 
 if __name__ == "__main__":
     try:
-        once()
+        if sys.argv[1:] not in ([],["--verify-only"]):
+            raise PermissionError("OBJECTIVE_ROOT_COMMAND")
+        once(verify_only=bool(sys.argv[1:]))
     except Exception as exc:
         raise SystemExit("DENIED:OBJECTIVE_ROOT:" + type(exc).__name__)

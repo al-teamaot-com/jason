@@ -178,3 +178,88 @@ def test_prepare_is_review_only_and_rejects_unregistered_authority(tmp_path, mon
         assert calls==[dict(installer_sha="a"*40,candidate_sha="b"*40,reviewed_sha="e"*40,
                             rollback_sha="c"*40,policy_digest="d"*64)]
         assert not list(Path(temp).glob("planapproval-*"))
+
+
+def test_existing_native_claim_can_start_only_after_independent_no_intent_proof(registered_worker):
+    call,stage,handler,_,envelope,_,_,_=registered_worker
+    stage()
+    call("admit",signed_envelope=envelope)
+    def fail_before_intent():
+        raise PermissionError("transient native admission")
+    handler.before_authorize=fail_before_intent
+    handler.prove_unattempted=lambda claim:claim["claim_id"] not in handler.receipts
+    with pytest.raises(PermissionError,match="transient"):
+        call("execute",step_index=0,signed_envelope=envelope)
+    assert call("status")["state"]=="indeterminate"
+    assert not handler.effects
+    with pytest.raises(worker.NativeFirstAttemptNotStarted):
+        call("readback",step_index=0,signed_envelope=envelope)
+    handler.before_authorize=lambda:None
+    assert call("execute",step_index=0,signed_envelope=envelope)["status"]=="verified"
+    assert len(handler.effects)==1
+    assert call("execute",step_index=0,signed_envelope=envelope)["status"]=="verified"
+    assert len(handler.effects)==1
+
+
+@pytest.mark.parametrize("condition",["expired","revoked","changed_decision","native_intent"])
+def test_recovery_never_reuses_expired_or_changed_authority_or_started_intent(registered_worker,condition):
+    call,stage,handler,_,envelope,clock,ports,_=registered_worker
+    stage()
+    call("admit",signed_envelope=envelope)
+    def stop():
+        raise PermissionError("transient native admission")
+    handler.before_authorize=stop
+    handler.prove_unattempted=lambda claim:condition!="native_intent"
+    with pytest.raises(PermissionError,match="transient"):
+        call("execute",step_index=0,signed_envelope=envelope)
+    assert not handler.effects
+    handler.before_authorize=lambda:None
+    if condition=="expired":
+        clock[0]+=timedelta(days=1)
+    elif condition=="revoked":
+        ports["current_owner_identity"]=lambda *a:None
+    elif condition=="changed_decision":
+        envelope=deepcopy(envelope)
+        envelope["interaction"]["selections"]["card_challenge"]="0"*48
+    with pytest.raises(PermissionError):
+        call("execute",step_index=0,signed_envelope=envelope)
+    assert not handler.effects
+    if condition!="native_intent":
+        with pytest.raises(PermissionError) as exc:
+            call("readback",step_index=0,signed_envelope=envelope)
+        assert not isinstance(exc.value,worker.NativeFirstAttemptNotStarted)
+    else:
+        with pytest.raises(KeyError):
+            call("readback",step_index=0,signed_envelope=envelope)
+    assert not handler.effects
+
+
+def test_independent_no_intent_proof_is_not_current_authority(registered_worker):
+    call,stage,handler,_,envelope,_,ports,_=registered_worker
+    stage()
+    call("admit",signed_envelope=envelope)
+    handler.before_authorize=lambda:(_ for _ in ()).throw(PermissionError("transient"))
+    with pytest.raises(PermissionError,match="transient"):
+        call("execute",step_index=0,signed_envelope=envelope)
+    handler.prove_unattempted=lambda _:True
+    handler.before_authorize=lambda:ports.update(current_owner_identity=lambda *a:None)
+    with pytest.raises(PermissionError,match="CURRENT_OWNER_INACTIVE"):
+        call("execute",step_index=0,signed_envelope=envelope)
+    assert not handler.effects
+
+
+def test_receipt_closes_expired_preintent_without_execution(registered_worker):
+    call,stage,handler,_,envelope,clock,_,_=registered_worker
+    stage()
+    call("admit",signed_envelope=envelope)
+    handler.before_authorize=lambda:(_ for _ in ()).throw(PermissionError("transient"))
+    with pytest.raises(PermissionError,match="transient"):
+        call("execute",step_index=0,signed_envelope=envelope)
+    handler.prove_unattempted=lambda _:True
+    clock[0]+=timedelta(days=1)
+    # 'receipt' remains read-only with respect to all native effects.
+    receipt=call("receipt",observation_id="1"*32,step_index=0,signed_envelope=envelope)
+    assert receipt["status"]=="verified_not_started"
+    assert call("status")["state"]=="verified_not_started"
+    assert not handler.effects
+    assert call("receipt",observation_id="2"*32,step_index=0,signed_envelope=envelope)==receipt

@@ -138,7 +138,7 @@ class RootObjectiveStore:
                        prior["profile_sha256"] for step in steps):
                 continue
             status = self.status(approval_id=path.name)
-            if status["state"] == "verified_complete":
+            if status["state"] in ("verified_complete", "verified_not_started"):
                 continue
             # A retained claim without independent completion is never
             # made obsolete merely by expiry or replacement of an offer.
@@ -329,6 +329,7 @@ class RootObjectiveStore:
             enrollment = self._enrollment(path)
             steps = enrollment["material"]["requests"]
             need(type(step_index) is int and 0 <= step_index < len(steps), "STEP_INDEX")
+            need(not any(path.glob("not-started-*.json")), "NATIVE_PLAN_TERMINAL_NO_EFFECT")
             # No claim or verified-decision record is written if native gates fail.
             need(callable(native_preflight) and native_preflight(enrollment, steps[step_index]) is True,
                  "NATIVE_PREFLIGHT")
@@ -397,8 +398,62 @@ class RootObjectiveStore:
             except Exception as exc: raise TeamsObjectiveDenied("HISTORICAL_GATEWAY_SIGNATURE") from exc
             need(machine in allowed_machine_identities, "HISTORICAL_GATEWAY_NOT_REGISTERED")
             target = path / ("outcome-" + str(step_index) + ".json")
-            outcome = self._validate_outcome(claim,self._read(target)) if target.exists() else None
+            no_effect = path / ("not-started-" + str(step_index) + ".json")
+            need(not (os.path.lexists(target) and os.path.lexists(no_effect)),
+                 "NATIVE_CONFLICTING_TERMINAL_RECEIPTS")
+            if os.path.lexists(no_effect):
+                outcome = self._validate_not_started(claim, self._read(no_effect),
+                    self._enrollment(path))
+            else:
+                outcome = self._validate_outcome(claim,self._read(target)) if os.path.lexists(target) else None
             return claim, outcome
+
+    @staticmethod
+    def _validate_not_started(claim, outcome, enrollment):
+        scope = enrollment["material"]["scope"]
+        args = claim["step_material"]["arguments"]
+        expected = dict(status="verified_not_started",
+            **{k: claim[k] for k in ("approval_id","plan_fingerprint","step_index","claim_id")},
+            **{k: args[k] for k in ("candidate_sha","scope_sha256","manifest_sha256")},
+            scope_expires_at=scope["expires_at"], verified_at=outcome.get("verified_at"))
+        need(outcome == expected and timestamp(outcome["verified_at"]) >= timestamp(scope["expires_at"]),
+             "NATIVE_NO_EFFECT_RECEIPT")
+        return outcome
+
+    def complete_expired_unattempted(self, *, approval_id, step_index, at, native_proof):
+        """Close an expired claim as NOT EXECUTED, never as success.
+
+        This port is reached only after historical original Teams signature
+        verification. The native proof owns the host locks and checks the
+        exact write-ahead boundary and original live state. The expired
+        decision cannot authorize an effect, including after clock rollback.
+        """
+        path = self._plan(approval_id)
+        with self._locked(path):
+            enrollment = self._enrollment(path)
+            if at < timestamp(enrollment["material"]["scope"]["expires_at"]):
+                return None
+            claim = self._read(path / ("claim-" + str(step_index) + ".json"))
+            need(claim["approval_id"] == approval_id and claim["step_index"] == step_index,
+                 "NATIVE_NO_EFFECT_CLAIM")
+            target = path / ("not-started-" + str(step_index) + ".json")
+            success = path / ("outcome-" + str(step_index) + ".json")
+            if os.path.lexists(success):
+                need(not os.path.lexists(target), "NATIVE_CONFLICTING_TERMINAL_RECEIPTS")
+                return None
+            if os.path.lexists(target):
+                return self._validate_not_started(claim,self._read(target),enrollment)
+            if native_proof(claim) is not True:
+                return None
+            args = claim["step_material"]["arguments"]
+            record = dict(status="verified_not_started",
+                **{k:claim[k] for k in ("approval_id","plan_fingerprint","step_index","claim_id")},
+                **{k:args[k] for k in ("candidate_sha","scope_sha256","manifest_sha256")},
+                scope_expires_at=enrollment["material"]["scope"]["expires_at"],
+                verified_at=at.isoformat())
+            self._validate_not_started(claim,record,enrollment)
+            _atomic_json(target,record)
+            return record
 
     def complete_from_native_readback(
         self, *, approval_id: str, step_index: int,
@@ -408,6 +463,8 @@ class RootObjectiveStore:
         path = self._plan(approval_id)
         with self._locked(path):
             claim = self._read(path / ("claim-" + str(step_index) + ".json"))
+            need(not os.path.lexists(path / ("not-started-" + str(step_index) + ".json")),
+                 "NATIVE_PLAN_TERMINAL_NO_EFFECT")
             outcome = dict(native_readback(claim))
             need(claim["approval_id"] == approval_id and claim["step_index"] == step_index,
                  "NATIVE_OUTCOME_CLAIM_SCOPE")
@@ -433,11 +490,17 @@ class RootObjectiveStore:
                      "NATIVE_STATUS_CHANGED")
                 completed += 1
             count = len(enrollment["material"]["requests"])
+            no_effect = path / ("not-started-" + str(completed) + ".json")
+            terminal_no_effect = os.path.lexists(no_effect)
+            if terminal_no_effect:
+                self._validate_not_started(self._read(path / ("claim-" + str(completed) + ".json")),
+                    self._read(no_effect), enrollment)
             indeterminate = (path / ("claim-" + str(completed) + ".json")).exists()
             return dict(approval_id=approval_id, plan_fingerprint=enrollment["plan_fingerprint"],
                 completed_steps=completed, total_steps=count,
                 state=("revoked" if (path / "revoked.json").exists() else
                        "verified_complete" if completed == count else
+                       "verified_not_started" if terminal_no_effect else
                        "indeterminate" if indeterminate else "awaiting_step"))
 
     def revoke_from_root(self, *, approval_id: str, verified_revocation_sha256: str) -> None:

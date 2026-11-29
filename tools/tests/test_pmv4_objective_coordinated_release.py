@@ -150,3 +150,84 @@ def test_historical_receipt_is_read_only_and_bound_to_original_claim(release_cas
     with pytest.raises(TeamsObjectiveDenied):
         store.historical_native_claim(**{**read,"signed_envelope":bad})
     assert h.events.count("teams_consume")==1
+
+
+@pytest.mark.parametrize("fault",["absent","journal","symlink","missing_parent","changed_live","foreign_claim","other_authority"])
+def test_no_intent_proof_requires_trusted_absence_and_original_live_scope(release_case,monkeypatch,tmp_path,fault):
+    import json
+    store,m,p,adapter,claim,args=release_case
+    host=TeamsHost(store,m,claim)
+    tx=tmp_path/"transactions"; tx.mkdir()
+    journal=tx/(m["release_id"]+".json")
+    auth=tmp_path/"auth";(auth/"owner-approvals").mkdir(parents=True)
+    if fault=="journal":
+        journal.write_text("{}")
+    if fault=="symlink":
+        journal.symlink_to(tx/"missing")
+    if fault=="missing_parent":
+        tx.rmdir()
+    if fault=="other_authority":
+        (auth/"owner-approvals"/journal.name).touch()
+    monkeypatch.setattr(binding.dispatcher,"AUTH",auth)
+    monkeypatch.setattr(adapter,"_offer",lambda **kw:(host,m,p))
+    monkeypatch.setattr(host,"_journal_path",lambda _:journal,raising=False)
+    def custody(path):
+        assert host.locked
+        if not path.is_dir():
+            raise PermissionError("untrusted journal custody")
+    monkeypatch.setattr(binding.live,"trusted_directory",custody)
+    monkeypatch.setattr(binding.live,"root_directory",custody)
+    def observe():
+        assert host.locked
+        return {"release_id":"previous-release"}
+    monkeypatch.setattr(binding.live.readback,"verify_live",observe)
+    monkeypatch.setattr(binding.live,"required_container",lambda name:{"name":name})
+    monkeypatch.setattr(binding.live,"exact_original",lambda row,target:
+        fault!="changed_live" and row["name"]==target["name"])
+    monkeypatch.setattr(binding.live,"inspect_container",lambda name:None)
+    monkeypatch.setattr(host,"_rollback_name",lambda name,m:name+"-retained",raising=False)
+    if fault=="foreign_claim":
+        claim={**claim,"claim_id":"f"*64}
+    if fault in ("journal","symlink"):
+        assert adapter.prove_unattempted(claim) is False
+    elif fault=="absent":
+        assert adapter.prove_unattempted(claim) is True
+    else:
+        with pytest.raises(PermissionError):
+            adapter.prove_unattempted(claim)
+    assert not host.consumed and not host.outcomes
+    assert host.live=={t["name"]:t["rollback_image"] for t in m["targets"]}
+
+
+def test_expired_unattempted_claim_retains_failure_and_never_reopens(release_case,monkeypatch):
+    store,m,p,adapter,claim,args=release_case
+    aid=claim["approval_id"]
+    scope=store._enrollment(store._plan(aid))["material"]["scope"]
+    from datetime import datetime
+    expired=datetime.fromisoformat(scope["expires_at"])+timedelta(seconds=1)
+    proof=[]
+    def no_effect(c):
+        proof.append(c)
+        return True
+    kwargs=dict(approval_id=aid,step_index=0,native_proof=no_effect)
+    assert store.complete_expired_unattempted(at=NOW,**kwargs) is None
+    assert proof==[]
+    assert store.complete_expired_unattempted(at=expired,**{**kwargs,"native_proof":lambda _:False}) is None
+    assert store.status(approval_id=aid)["state"]=="indeterminate"
+    record=store.complete_expired_unattempted(at=expired,**kwargs)
+    assert record["status"]=="verified_not_started"
+    assert record["claim_id"]==claim["claim_id"] and record["scope_sha256"]==m["scope_sha256"]
+    assert store.complete_expired_unattempted(at=expired+timedelta(minutes=1),**kwargs)==record
+    assert len(proof)==1
+    assert store.status(approval_id=aid)["state"]=="verified_not_started"
+    ports=args["verify_ports"]
+    retained,outcome=store.historical_native_claim(approval_id=aid,step_index=0,
+        signed_envelope=args["signed_envelope"],authenticator=ports["authenticator"],
+        allowed_machine_identities=ports["allowed_machine_identities"])
+    assert retained["claim_id"]==claim["claim_id"] and outcome==record
+    # Even an unexpected wall-clock rollback cannot reopen a terminal claim.
+    with pytest.raises(TeamsObjectiveDenied,match="TERMINAL_NO_EFFECT"):
+        store.claim(**args,readback_only=True)
+    with pytest.raises(TeamsObjectiveDenied,match="TERMINAL_NO_EFFECT"):
+        store.complete_from_native_readback(approval_id=aid,step_index=0,
+                                             native_readback=lambda c:pytest.fail("readback executed"))
