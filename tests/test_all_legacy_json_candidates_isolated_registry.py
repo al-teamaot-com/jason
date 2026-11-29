@@ -153,7 +153,7 @@ def test_every_canonical_candidate_enters_existing_governed_read_composition(
             self.calls = []
         def build_observe(self, **kwargs):
             self.calls.append(kwargs)
-            return SimpleNamespace(**kwargs)
+            return SimpleNamespace(**kwargs, execution_id="fixture-execution", correlation_id="fixture-correlation")
     class ProviderDenied:
         def __init__(self):
             self.calls = []
@@ -168,7 +168,7 @@ def test_every_canonical_candidate_enters_existing_governed_read_composition(
                 capability_name=request.capability_name,
                 provider_id="synthetic-never-production",
                 reason_codes=("synthetic_denial",), error_code="TEST_DENIAL",
-                correlation_id="synthetic-only", output={},
+                correlation_id=request.correlation_id, execution_id=request.execution_id, output={},
             )
     normalizer_calls = []
     def no_normalize(*args):
