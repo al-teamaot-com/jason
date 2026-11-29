@@ -421,6 +421,15 @@ class SupportRepairReasoningMaintenance:
                     'blocked_reason to the precise missing source and why it is needed. '
                     'Do not guess unseen text, fabricate success, or ask for more tools.'
                 )
+            if context.get('pinned_regression_tests'):
+                system += (
+                    ' This is a bounded validation correction for a preserved candidate. '
+                    'Existing changed regression tests are pinned and must not be edited. '
+                    'A source-only correction is sufficient; the host reruns the pinned tests. '
+                    'Use only the supplied current candidate excerpts. '
+                    'Return no evidence_requests because the candidate is already modified. '
+                    'If the correction cannot be made from this evidence, return a specific blocker.'
+                )
             schema = _edit_schema()
             if self.local_prompt_max_bytes is not None:
                 schema = _local_edit_schema()

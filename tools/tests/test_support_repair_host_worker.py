@@ -3014,3 +3014,99 @@ def test_exact_observed_failure_identifiers_prioritize_real_source_and_test(tmp_
     assert found[:2]==paths[1:3]
     assert paths[3] not in found
     assert code in rows[0]["content"]
+
+
+
+def _validation_retry_fixture(tmp_path):
+    repo = tmp_path / 'repo'
+    source = repo / 'tools' / 'fixture.py'
+    test = repo / 'tools' / 'tests' / 'test_fixture.py'
+    test.parent.mkdir(parents=True)
+    source.write_text('VALUE = 0\n')
+    test.write_text('from fixture import VALUE\n\ndef test_value():\n    assert VALUE == 0\n')
+    subprocess.run(['git', 'init', '-q', '-b', 'repair/support-ops-999', str(repo)], check=True)
+    subprocess.run(['git', 'config', 'user.name', 'Test'], cwd=repo, check=True)
+    subprocess.run(['git', 'config', 'user.email', 'test@example.invalid'], cwd=repo, check=True)
+    subprocess.run(['git', 'add', '.'], cwd=repo, check=True)
+    subprocess.run(['git', 'commit', '-qm', 'baseline'], cwd=repo, check=True)
+    # Pytest and py_compile produce ignored caches in a real worktree.
+    exclude = repo / '.git' / 'info' / 'exclude'
+    exclude.write_text('__pycache__/\n.pytest_cache/\n')
+    spool = tmp_path / 'spool'
+    item = {'id': 'SUPPORT-OPS-999', 'title': 'Fixture correction',
+            'evidence': 'VALUE should be 2', 'acceptance': 'VALUE equals 2'}
+    record = {'branch': 'repair/support-ops-999', 'phase': 'implementing',
+              'reasoning_request_id': 'a' * 64, 'proposal_retries': 0}
+    edits = [
+        {'path': 'tools/fixture.py', 'old_text': 'VALUE = 0', 'new_text': 'VALUE = 1'},
+        {'path': 'tools/tests/test_fixture.py', 'old_text': 'assert VALUE == 0',
+         'new_text': 'assert VALUE == 2'},
+    ]
+    return repo, spool, item, record, edits
+
+
+def test_validation_failure_queues_correction_and_reuses_preserved_tests(tmp_path):
+    repo, spool, item, record, edits = _validation_retry_fixture(tmp_path)
+    test = 'tools/tests/test_fixture.py'
+    assert worker.apply_and_validate_candidate(
+        repo, spool, item, record, edits, [test], Gate(), {}, phase='implementing',
+    ) is None
+    assert record['proposal_retries'] == 1
+    assert record['phase'] == 'implementing'
+    rid = record['reasoning_request_id']
+    assert rid != 'a' * 64
+    request = json.loads((spool / 'reasoning' / 'requests' / (rid + '.json')).read_text())
+    assert request['context']['failed_tests'] == [test + '::test_value']
+    assert request['context']['pinned_regression_tests'] == [test]
+    evidence = json.loads((spool / 'recovery-evidence' / ('a' * 64 + '-validation.json')).read_text())
+    assert evidence['candidate'] == record['validation_retry_candidate']
+    assert 'VALUE = 1' in evidence['preserved_patch']
+    assert 'assert VALUE == 2' in (repo / test).read_text()
+    # A later worker cycle can consume the correction without a human reset.
+    persisted = json.loads(json.dumps(record))
+    correction = [{'path': 'tools/fixture.py', 'old_text': 'VALUE = 1',
+                   'new_text': 'VALUE = 2'}]
+    assert worker.apply_and_validate_candidate(
+        repo, spool, item, persisted, correction, [], Gate(), {}, phase='implementing',
+    ) == [test]
+    assert 'validation_retry_candidate' not in persisted
+    assert persisted['proposal_retries'] == 1
+    assert 'assert VALUE == 2' in (repo / test).read_text()
+
+
+def test_validation_retry_refuses_external_edits_and_test_weakening(tmp_path):
+    repo, spool, item, record, edits = _validation_retry_fixture(tmp_path)
+    test = 'tools/tests/test_fixture.py'
+    assert worker.apply_and_validate_candidate(
+        repo, spool, item, record, edits, [test], Gate(), {}, phase='ci_repairing',
+    ) is None
+    assert record['phase'] == 'ci_repairing'
+    weakening = [{'path': test, 'old_text': 'assert VALUE == 2',
+                  'new_text': 'assert VALUE == 1'}]
+    with pytest.raises(worker.WorkerError, match='pinned regression tests'):
+        worker.apply_and_validate_candidate(
+            repo, spool, item, record, weakening, [], Gate(), {}, phase='ci_repairing',
+        )
+    source = repo / 'tools' / 'fixture.py'
+    source.write_text('VALUE = 3\n')
+    with pytest.raises(worker.WorkerError, match='candidate changed'):
+        worker.apply_and_validate_candidate(
+            repo, spool, item, record, edits, [test], Gate(), {}, phase='ci_repairing',
+        )
+    assert source.read_text() == 'VALUE = 3\n'
+    assert 'assert VALUE == 2' in (repo / test).read_text()
+
+
+def test_validation_retry_limit_and_nonassertion_failure_stop(tmp_path):
+    repo, spool, item, record, edits = _validation_retry_fixture(tmp_path)
+    test = 'tools/tests/test_fixture.py'
+    with pytest.raises(worker.PatchTestFailure):
+        worker.apply_and_validate_candidate(
+            repo, spool, item, record, edits, [test], Gate(),
+            {'max_validation_retries': 0}, phase='implementing',
+        )
+    assert not (spool / 'reasoning').exists()
+    assert 'VALUE = 1' in (repo / 'tools' / 'fixture.py').read_text()
+    (repo / test).write_text('import missing_fixture_dependency_12345\n')
+    with pytest.raises(worker.WorkerError, match='not a verified assertion-only failure'):
+        worker.validate_patch(repo, [test], Gate(), {})

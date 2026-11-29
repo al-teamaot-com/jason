@@ -221,3 +221,150 @@ def test_composition_provisions_subscription_route_without_paid_fallback(tmp_pat
     assert route.completed_backend == "codex_subscription"
     local.complete.assert_not_called()
     factory.assert_called_once()
+
+
+
+@pytest.mark.parametrize("live_recovery", [False, pytest.param(
+    True, marks=pytest.mark.skipif(
+        __import__("os").environ.get("JASON_JAR_LIVE_RECOVERY_TEST") != "1",
+        reason="explicit subscription-backed fixture test only"),
+)])
+def test_existing_worker_autonomously_recovers_validation_and_provider_pause(tmp_path, monkeypatch, live_recovery):
+    """Exercise actual admission, durable spool, retry, tests, and PR boundary.
+
+    The model responses and GitHub endpoint are controlled fixtures; no live
+    provider requests, real support tickets, or production writes occur.
+    """
+    import importlib.util
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    project = Path(__file__).resolve().parents[3]
+    tools = project / "tools"
+    monkeypatch.syspath_prepend(str(tools))
+    spec = importlib.util.spec_from_file_location("jar_worker_fixture", tools / "support_repair_host_worker.py")
+    host = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(host)
+    gate = host.load_gate(project)
+    repo = tmp_path / "repo"
+    source = repo / "tools" / "fixture.py"
+    test = repo / "tools" / "tests" / "test_fixture.py"
+    test.parent.mkdir(parents=True)
+    source.write_text("VALUE = 0\n")
+    test.write_text("from fixture import VALUE\n\ndef test_value():\n    assert VALUE == 0\n")
+    (repo / "SUPPORT.md").write_text(
+        "| SUPPORT-OPS-999 | P1 | Open | Fixture | VALUE should be 2 | VALUE equals 2 |\n")
+    policy = repo / "config" / "autonomous-repair-release-policy.json"
+    policy.parent.mkdir()
+    policy.write_text((project / "config" / policy.name).read_text())
+    (repo / ".gitignore").write_text("__pycache__/\n.pytest_cache/\n")
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=repo, text=True).strip()
+    git("init", "-q", "-b", "repair/support-ops-999")
+    git("config", "user.name", "Fixture")
+    git("config", "user.email", "test@example.invalid")
+    git("add", ".")
+    git("commit", "-qm", "baseline")
+    git("update-ref", "refs/remotes/origin/main", git("rev-parse", "HEAD"))
+
+    spool = tmp_path / "spool"
+    monkeypatch.setattr(sys, "argv", ["worker", "--repo", str(repo), "--spool", str(spool), "--max-active", "1"])
+    actual_run = host.run
+    def fixture_run(args, **kwargs):
+        if args[:2] == ["git", "fetch"]:
+            return ""
+        assert args[0] != "gh", "unexpected live GitHub operation"
+        return actual_run(args, **kwargs)
+    monkeypatch.setattr(host, "run", fixture_run)
+    monkeypatch.setattr(host, "load_self_heal_incidents", lambda: [])
+    monkeypatch.setattr(host, "open_support_issue_records", lambda _: {
+        "SUPPORT-OPS-999": {"title": "P1 SUPPORT-OPS-999: Fixture", "priority": "unknown",
+                            "issue_numbers": [999], "issue_count": 1}})
+    monkeypatch.setattr(host, "open_prs", lambda _: [])
+    monkeypatch.setattr(host, "load_gate", lambda _: gate)
+    monkeypatch.setattr(host, "ensure_worktree", lambda *args: repo)
+    published = []
+    def fixture_publish(_repo, worktree, item, test_path):
+        assert worktree == repo and item["id"] == "SUPPORT-OPS-999"
+        assert test_path == "tools/tests/test_fixture.py"
+        assert source.read_text() == "VALUE = 2\n"
+        assert "assert VALUE == 2" in test.read_text()
+        git("add", "--", "tools/fixture.py", test_path)
+        git("commit", "-qm", "verified fixture repair")
+        published.append(git("rev-parse", "HEAD"))
+        return 123
+    monkeypatch.setattr(host, "commit_and_pr", fixture_publish)
+
+    test_path = "tools/tests/test_fixture.py"
+    def edit_result(edits, tests):
+        return {"summary": "fixture correction", "edits": edits, "test_paths": tests,
+                "blocked_reason": None, "evidence_requests": []}
+    model = Mock()
+    model.complete.side_effect = [
+        {"diagnosis": "VALUE is incorrect", "search_terms": ["fixture", "VALUE"], "blocked_reason": None},
+        edit_result([
+            {"path": "tools/fixture.py", "old_text": "VALUE = 0", "new_text": "VALUE = 1"},
+            {"path": test_path, "old_text": "assert VALUE == 0", "new_text": "assert VALUE == 2"},
+        ], [test_path]),
+        ReasoningDeferred("fixture quota exhaustion"),
+        edit_result([{"path": "tools/fixture.py", "old_text": "VALUE = 1", "new_text": "VALUE = 2"}], []),
+    ]
+    paid_api = Mock()
+    settings = tmp_path / "settings.json"
+    config(settings)
+    live_client = None
+    live_calls = []
+    if live_recovery:
+        import os
+        from jason_runtime.configured_reasoning import compose_engineering_reasoner
+        env = dict(os.environ)
+        env["JASON_ENGINEERING_REASONING_CONFIG"] = str(settings)
+        live_route = compose_engineering_reasoner(Mock(), spool=spool, environment=env)
+        live_client = live_route.clients.get("codex_subscription")
+        assert live_client is not None, "explicit live subscription provisioning required"
+        actual_complete = live_client.complete
+        def complete_once(**request):
+            assert not live_calls, "one live inference request maximum"
+            live_calls.append(True)
+            return actual_complete(**request)
+        live_client.complete = complete_once
+    clock = [1000]
+    phases = []
+    # One start, repeated normal cycles, no interventions or manual stage changes.
+    for cycle in range(12):
+        assert host.main() == 0
+        state = host.load_state(spool / "state.json")["items"]["SUPPORT-OPS-999"]
+        phases.append(state["phase"])
+        if state["phase"] == "pr_validating":
+            break
+        assert state["phase"] in {"diagnosing", "implementing"}, state
+        # Reconstruct each cycle to prove durable state and pause across restart.
+        backend = live_client if live_recovery and model.complete.call_count == 3 else model
+        route = ConfiguredReasoningClient(settings, spool / "pause",
+                                          {"codex_subscription": backend, "openai_api": paid_api},
+                                          now=lambda: clock[0])
+        maint = SupportRepairReasoningMaintenance(
+            structured_client=route, spool=spool, interval_seconds=1,
+            now=lambda: datetime.fromtimestamp(clock[0], tz=timezone.utc))
+        processed = maint.tick()
+        if live_recovery and live_calls and not processed:
+            pytest.fail("live subscription correction deferred; no repeat attempt")
+        clock[0] += 30
+    assert phases[-1] == "pr_validating"
+    assert phases[:3] == ["diagnosing", "implementing", "implementing"]
+    assert len(published) == 1 and state["pr_number"] == 123
+    assert state["proposal_retries"] == 1
+    assert model.complete.call_count == (3 if live_recovery else 4)
+    paid_api.complete.assert_not_called()
+    assert "Existing changed regression tests are pinned" in model.complete.call_args.kwargs["system"]
+    if live_recovery:
+        assert len(live_calls) == 1
+        receipts = [json.loads(p.read_text()) for p in (spool / "reasoning" / "responses").glob("*.json")]
+        live_receipts = [r["reasoning_route"] for r in receipts if r.get("reasoning_route", {}).get("usage")]
+        assert len(live_receipts) == 1, "exactly one live correction receipt required"
+        assert live_receipts[0]["backend"] == "codex_subscription"
+        print("LIVE_JAR_RECOVERY=" + json.dumps(live_receipts[0], sort_keys=True))
+    assert len(list((spool / "reasoning" / "requests").glob("*.json"))) == 3
+    assert len(list((spool / "reasoning" / "responses").glob("*.json"))) == 3
+    assert git("status", "--porcelain") == ""
