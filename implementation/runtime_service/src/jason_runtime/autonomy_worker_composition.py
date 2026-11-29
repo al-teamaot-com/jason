@@ -143,6 +143,7 @@ def build_autonomy_worker_maintenance(
     work_store = SQLiteOperationalWorkStore(work_db)
     registered_activity = None
     registered_vulscan_split = None
+    registered_ticket_dispatcher = None
     if registered_policy_path is not None:
         from .json_activity_worker import RegisteredJsonActivityProjection
         from .json_registered_shadow import ReviewedShadowPolicyFile
@@ -156,6 +157,15 @@ def build_autonomy_worker_maintenance(
             registry_path=registered_registry_path, request_factory=request_factory,
             orchestrator=orchestrator, promotion_store=promotion_store,
             split_store=ticket_splitter.store)
+        from .json_registered_ticket_worker import (
+            RegisteredJsonTicketDispatcher, default_registered_ticket_bindings,
+        )
+        registered_ticket_dispatcher = RegisteredJsonTicketDispatcher(
+            policy=ReviewedShadowPolicyFile(registered_policy_path),
+            registry_path=registered_registry_path, request_factory=request_factory,
+            orchestrator=orchestrator, promotion_store=promotion_store,
+            bindings=default_registered_ticket_bindings(),
+            delegated_playbook_ids=frozenset({"jason_activity_log", "vulscan_multi_device_split"}))
     worker = OperationalAutonomyMaintenance(
         queue_source=queue_source,
         reads=reads,
@@ -173,6 +183,7 @@ def build_autonomy_worker_maintenance(
         legacy_ticket_holds=legacy_ticket_holds,
         registered_activity=registered_activity,
         registered_vulscan_split=registered_vulscan_split,
+        registered_ticket_dispatcher=registered_ticket_dispatcher,
     )
     # No new send authority is created by constructing the worker. A separate
     # exact activation profile plus durable owner-promoted playbook scope are

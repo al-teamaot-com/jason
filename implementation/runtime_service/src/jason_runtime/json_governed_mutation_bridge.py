@@ -72,6 +72,7 @@ class SQLiteJsonMutationCheckpoint:
             evidence_sha256 TEXT,
             verification_step_id TEXT, terminal_step_id TEXT,
             pending_note_intent_json TEXT, verified_note_receipt_json TEXT,
+            pending_handoff_intent_json TEXT,
             PRIMARY KEY(run_id,step_id)
         );
         """)
@@ -83,7 +84,7 @@ class SQLiteJsonMutationCheckpoint:
             columns = {r[1] for r in self.db.execute(
                 "PRAGMA table_info(json_mutation_checkpoints)")}
             for name in ("verification_step_id", "terminal_step_id", "pending_note_intent_json",
-                         "verified_note_receipt_json"):
+                         "verified_note_receipt_json", "pending_handoff_intent_json"):
                 if name not in columns:
                     self.db.execute(
                         "ALTER TABLE json_mutation_checkpoints ADD COLUMN " + name + " TEXT")
@@ -135,16 +136,29 @@ class SQLiteJsonMutationCheckpoint:
                         "evidence_binding")},
                     "expected_verified_fields": sorted(plan.expected_verified_fields),
                 })
+            handoff_material = None
+            if plan.playbook_id == "unsupported_triage_human_review":
+                # Persist the same bounded original intent atomically with the
+                # existing claim. Recovery never rebuilds it from changed facts.
+                handoff_material = _canonical({
+                    **{key: getattr(plan, key) for key in (
+                        "run_id", "client_id", "target_id", "document_fingerprint",
+                        "playbook_id", "playbook_version", "step_id", "capability",
+                        "arguments", "intent_fingerprint", "approval_classification",
+                        "evidence_binding")},
+                    "expected_verified_fields": sorted(plan.expected_verified_fields),
+                })
             self.db.execute(
                 "INSERT INTO json_mutation_checkpoints("
                 "run_id,step_id,client_id,target_id,playbook_id,"
                 "playbook_version,document_fingerprint,intent_fingerprint,"
-                "capability,state,pending_note_intent_json) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                "capability,state,pending_note_intent_json,pending_handoff_intent_json) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     plan.run_id, plan.step_id, plan.client_id, plan.target_id,
                     plan.playbook_id, plan.playbook_version,
                     plan.document_fingerprint, plan.intent_fingerprint,
-                    plan.capability, "indeterminate", note_material,
+                    plan.capability, "indeterminate", note_material, handoff_material,
                 ),
             )
             return "indeterminate", True
@@ -175,7 +189,8 @@ class SQLiteJsonMutationCheckpoint:
             updated = self.db.execute(
                 "UPDATE json_mutation_checkpoints SET state='verified',"
                 "evidence_sha256=?, verification_step_id=?, terminal_step_id=?,"
-                " pending_note_intent_json=NULL, verified_note_receipt_json=?"
+                " pending_note_intent_json=NULL, pending_handoff_intent_json=NULL,"
+                " verified_note_receipt_json=?"
                 " WHERE run_id=? AND step_id=? AND client_id=? AND target_id=?"
                 " AND playbook_id=? AND playbook_version=? AND document_fingerprint=?"
                 " AND intent_fingerprint=? AND capability=? AND state='indeterminate'",
@@ -268,6 +283,38 @@ class SQLiteJsonMutationCheckpoint:
                 "playbook_version", "document_fingerprint", "intent_fingerprint",
                 "capability")) or plan.client_id != client_id or plan.target_id != target_id:
             raise JsonGovernedMutationBoundaryError("NOTE_PENDING_INTENT_SCOPE_CHANGED")
+        return plan
+
+    def pending_handoff(self, *, document: PlaybookDocument,
+                        client_id: str, target_id: str) -> JsonMutationPlan | None:
+        """Read the original claim for bounded handoff recovery, never dispatch."""
+        rows = self.db.execute(
+            "SELECT * FROM json_mutation_checkpoints WHERE client_id=? AND target_id=?"
+            " AND playbook_id=? AND state='indeterminate'",
+            (client_id, target_id, document.playbook_id),
+        ).fetchall()
+        if not rows:
+            return None
+        if len(rows) != 1 or document.playbook_id != "unsupported_triage_human_review":
+            raise JsonGovernedMutationBoundaryError("HANDOFF_PENDING_TARGET_AMBIGUOUS")
+        row = rows[0]
+        try:
+            raw = row["pending_handoff_intent_json"]
+            if not isinstance(raw, str) or not 0 < len(raw) <= 32768:
+                raise ValueError("exact original handoff intent unavailable")
+            data = json.loads(raw)
+            data["expected_verified_fields"] = frozenset(data["expected_verified_fields"])
+            plan = JsonMutationPlan(**data)
+        except (ValueError, TypeError, KeyError) as exc:
+            raise JsonGovernedMutationBoundaryError("HANDOFF_PENDING_INTENT_UNAVAILABLE") from exc
+        _assert_exact_mutation_intent(plan, document)
+        _verification_contract(plan, document)
+        if (plan.client_id != client_id or plan.target_id != target_id
+                or any(row[key] != getattr(plan, key) for key in (
+                    "run_id", "step_id", "client_id", "target_id", "playbook_id",
+                    "playbook_version", "document_fingerprint", "intent_fingerprint",
+                    "capability"))):
+            raise JsonGovernedMutationBoundaryError("HANDOFF_PENDING_INTENT_SCOPE_CHANGED")
         return plan
 
     def close(self) -> None:
