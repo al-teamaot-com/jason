@@ -11,10 +11,15 @@ import json
 import os
 import re
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
+
+from .client_question_binding import (
+    ClientQuestionJsonBinding, aware_timestamp, digest as binding_digest,
+    recipient_digest,
+)
 
 CATALOG_PATH = (
     Path(__file__).resolve().parents[4]
@@ -85,6 +90,11 @@ class ClientQuestionCatalog:
 
 def client_question_profile_enabled() -> bool:
     return os.getenv(CLIENT_QUESTION_PROFILE_ENV, "").strip() == CLIENT_QUESTION_APPROVED_PROFILE
+
+
+def client_question_catalog_digest(catalog: ClientQuestionCatalog) -> str:
+    return binding_digest(dict(questions=[asdict(question) for question in catalog.questions],
+                               footer=catalog.footer))
 
 
 def load_round1_catalog(path: Path | None = None) -> ClientQuestionCatalog:
@@ -209,6 +219,15 @@ class ClientQuestionRecord:
     outbound_note_id: int
     reply_note_id: int
     resumed_at: str
+    json_binding_json: str = ""
+    recipient_sha256: str = ""
+    catalog_sha256: str = ""
+    body_sha256: str = ""
+    created_at: str = ""
+
+    @property
+    def json_binding(self) -> ClientQuestionJsonBinding | None:
+        return None if not self.json_binding_json else ClientQuestionJsonBinding.decode(self.json_binding_json)
 
 
 class SQLiteClientQuestionLedger:
@@ -229,6 +248,11 @@ class SQLiteClientQuestionLedger:
         outbound_note_id INTEGER NOT NULL DEFAULT 0,
         reply_note_id INTEGER NOT NULL DEFAULT 0,
         resumed_at TEXT NOT NULL DEFAULT '',
+        json_binding_json TEXT NOT NULL DEFAULT '',
+        recipient_sha256 TEXT NOT NULL DEFAULT '',
+        catalog_sha256 TEXT NOT NULL DEFAULT '',
+        body_sha256 TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL DEFAULT '',
         updated_at TEXT NOT NULL,
         PRIMARY KEY (ticket_id, question_id, evidence_hash)
     );
@@ -236,30 +260,83 @@ class SQLiteClientQuestionLedger:
     ON client_question_requests(state, ticket_id);
     """
 
-    def __init__(self, path: Path | str) -> None:
+    def __init__(self, path: Path | str, *, clock=lambda: datetime.now(timezone.utc)) -> None:
         self.path = Path(path)
+        self.clock = clock
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(str(self.path), isolation_level=None, timeout=10)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=FULL")
         self.db.executescript(self._SCHEMA)
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            columns = {row[1] for row in self.db.execute("PRAGMA table_info(client_question_requests)")}
+            for name in ("json_binding_json", "recipient_sha256", "catalog_sha256", "body_sha256", "created_at"):
+                if name not in columns:
+                    self.db.execute("ALTER TABLE client_question_requests ADD COLUMN " + name
+                                    + " TEXT NOT NULL DEFAULT ''")
+            # Legacy rows remain explicitly unbound. Migration cannot invent
+            # an activation, recipient proof, original send time or JSON origin.
         os.chmod(self.path, 0o600)
+
+    def close(self) -> None:
+        self.db.close()
+
+    def _timestamp(self) -> str:
+        value = self.clock()
+        if not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None:
+            raise ClientQuestionError("CLIENT_QUESTION_AWARE_CLOCK_REQUIRED")
+        return value.astimezone(timezone.utc).isoformat()
 
     @staticmethod
     def _as_record(row: sqlite3.Row) -> ClientQuestionRecord:
-        return ClientQuestionRecord(**{
+        record = ClientQuestionRecord(**{
             key: row[key] for key in ClientQuestionRecord.__dataclass_fields__
         })
+        binding = record.json_binding
+        if binding is not None:
+            if (binding.ticket_id != record.ticket_id or binding.client_id != record.company_id
+                    or binding.catalog_sha256 != record.catalog_sha256
+                    or not SHA256_PATTERN.fullmatch(record.body_sha256)
+                    or record.recipient_sha256 != recipient_digest(ticket_id=record.ticket_id,
+                        company_id=record.company_id, contact_id=record.contact_id,
+                        contact_email=record.contact_email)):
+                raise ClientQuestionError("CLIENT_QUESTION_RETAINED_BINDING_CHANGED")
+            aware_timestamp(record.created_at)
+        return record
 
     def reserve(self, *, ticket_id: int, ticket_number: str, company_id: int,
                 contact_id: int, contact_email: str, question_id: str,
                 evidence_hash: str, baseline_notification_id: int,
-                resume_phase: str = "") -> bool:
+                resume_phase: str = "", json_binding: ClientQuestionJsonBinding | None = None,
+                catalog_sha256: str = "", body_sha256: str = "") -> bool:
         if not SHA256_PATTERN.fullmatch(evidence_hash):
             raise ClientQuestionError("CLIENT_QUESTION_EVIDENCE_HASH_INVALID")
+        if json_binding is not None and (
+                type(json_binding) is not ClientQuestionJsonBinding
+                or json_binding.ticket_id != ticket_id or json_binding.client_id != company_id
+                or json_binding.catalog_sha256 != catalog_sha256
+                or not SHA256_PATTERN.fullmatch(body_sha256)
+                or resume_phase != (json_binding.origin_resume_step or "")):
+            raise ClientQuestionError("CLIENT_QUESTION_RESERVATION_BINDING_CHANGED")
+        recipient = recipient_digest(ticket_id=ticket_id, company_id=company_id,
+            contact_id=contact_id, contact_email=contact_email)
+        timestamp = self._timestamp()
         try:
             self.db.execute("BEGIN IMMEDIATE")
+            if json_binding is not None:
+                unresolved = self.db.execute(
+                    "SELECT 1 FROM client_question_requests WHERE ticket_id=? "
+                    "AND state NOT IN ('resumed','cancelled') LIMIT 1", (ticket_id,)).fetchone()
+            else:
+                unresolved = self.db.execute(
+                    "SELECT 1 FROM client_question_requests WHERE ticket_id=? "
+                    "AND json_binding_json!='' AND state NOT IN ('resumed','cancelled') LIMIT 1",
+                    (ticket_id,)).fetchone()
+            if unresolved:
+                self.db.execute("ROLLBACK")
+                return False
             active = self.db.execute(
                 "SELECT 1 FROM client_question_requests WHERE ticket_id=? "
                 "AND question_id=? AND state NOT IN ('resumed','cancelled') LIMIT 1",
@@ -280,10 +357,13 @@ class SQLiteClientQuestionLedger:
                 "INSERT INTO client_question_requests "
                 "(ticket_id,ticket_number,company_id,contact_id,contact_email,"
                 "question_id,evidence_hash,resume_phase,state,baseline_notification_id,"
-                "updated_at) VALUES(?,?,?,?,?,?,?,?,'reserved',?,?)",
+                "json_binding_json,recipient_sha256,catalog_sha256,body_sha256,created_at,"
+                "updated_at) VALUES(?,?,?,?,?,?,?,?,'reserved',?,?,?,?,?,?,?)",
                 (ticket_id, ticket_number, company_id, contact_id,
                  contact_email, question_id, evidence_hash, resume_phase,
-                 baseline_notification_id, datetime.now(timezone.utc).isoformat()),
+                 baseline_notification_id,
+                 "" if json_binding is None else json_binding.encoded(), recipient,
+                 catalog_sha256, body_sha256, timestamp, timestamp),
             )
             self.db.execute("COMMIT")
             return True
@@ -296,31 +376,45 @@ class SQLiteClientQuestionLedger:
                    outbound_note_id: int | None = None,
                    reply_note_id: int | None = None) -> None:
         allowed = {
-            "reserved": {"send_uncertain"},
-            "send_uncertain": {"delivery_pending"},
-            "delivery_pending": {"awaiting_reply"},
-            "awaiting_reply": {"reply_verified"},
+            "reserved": {"send_uncertain", "aging_review_required"},
+            "send_uncertain": {"delivery_pending", "aging_review_required"},
+            "delivery_pending": {"awaiting_reply", "aging_review_required"},
+            "awaiting_reply": {"reply_verified", "aging_review_required"},
             "reply_verified": {"resumed"},
         }
         if state not in allowed.get(record.state, set()):
             raise ClientQuestionError("CLIENT_QUESTION_STATE_TRANSITION_INVALID")
-        changes = {"state": state, "updated_at": datetime.now(timezone.utc).isoformat()}
+        # No JSON origin continuation is currently implemented. In particular,
+        # a legacy boolean callback or direct phase update cannot complete it.
+        if state == "resumed" and record.json_binding is not None:
+            raise ClientQuestionError("CLIENT_QUESTION_JSON_ORIGIN_RESUME_UNAVAILABLE")
+        if state == "aging_review_required" and record.json_binding is None:
+            raise ClientQuestionError("CLIENT_QUESTION_JSON_AGING_POLICY_REQUIRED")
+        if self.find(record.ticket_id, record.question_id, record.evidence_hash) != record:
+            raise ClientQuestionError("CLIENT_QUESTION_CONCURRENT_TRANSITION")
+        timestamp = self._timestamp()
+        changes = {"state": state, "updated_at": timestamp}
         if outbound_note_id is not None:
             changes["outbound_note_id"] = int(outbound_note_id)
         if reply_note_id is not None:
             changes["reply_note_id"] = int(reply_note_id)
         if state == "resumed":
-            changes["resumed_at"] = datetime.now(timezone.utc).isoformat()
+            changes["resumed_at"] = timestamp
         keys = tuple(changes)
+        original_fields = ("ticket_number", "company_id", "contact_id", "contact_email", "resume_phase",
+            "baseline_notification_id", "outbound_note_id", "reply_note_id", "resumed_at",
+            "json_binding_json", "recipient_sha256", "catalog_sha256", "body_sha256", "created_at")
         with self.db:
             cur = self.db.execute(
                 "UPDATE client_question_requests SET "
                 + ",".join(f"{key}=?" for key in keys)
                 + " WHERE ticket_id=? AND question_id=? AND evidence_hash=? "
-                  "AND state=?",
+                  "AND state=? AND " + " AND ".join(name + "=?" for name in original_fields),
+                # All original immutable JSON and recipient evidence is also
+                # compared under the update; a concurrent rebinding is denied.
                 tuple(changes[key] for key in keys)
                 + (record.ticket_id, record.question_id, record.evidence_hash,
-                   record.state),
+                   record.state) + tuple(getattr(record, name) for name in original_fields),
             )
             if cur.rowcount != 1:
                 raise ClientQuestionError("CLIENT_QUESTION_CONCURRENT_TRANSITION")
@@ -335,7 +429,8 @@ class SQLiteClientQuestionLedger:
     def waiting(self) -> tuple[ClientQuestionRecord, ...]:
         rows = self.db.execute(
             "SELECT * FROM client_question_requests WHERE state IN "
-            "('send_uncertain','delivery_pending','awaiting_reply','reply_verified') "
+            "('send_uncertain','delivery_pending','awaiting_reply','reply_verified','aging_review_required') "
+            "OR (state='reserved' AND json_binding_json!='') "
             "ORDER BY updated_at,ticket_id"
         ).fetchall()
         return tuple(self._as_record(row) for row in rows)
@@ -356,22 +451,76 @@ class ClientQuestionWorkflow:
 
     def __init__(self, *, reads: Any, actions: Any, ledger: SQLiteClientQuestionLedger,
                  scope: Any, scope_is_promoted: Callable[[], bool],
-                 catalog: ClientQuestionCatalog | None = None) -> None:
+                 catalog: ClientQuestionCatalog | None = None,
+                 json_binding: ClientQuestionJsonBinding | None = None,
+                 require_current_binding: Callable[[], None] | None = None) -> None:
         self.reads = reads
         self.actions = actions
         self.ledger = ledger
         self.scope = scope
         self.scope_is_promoted = scope_is_promoted
         self.catalog = catalog or load_round1_catalog()
+        if json_binding is not None and (
+                type(json_binding) is not ClientQuestionJsonBinding
+                or not callable(require_current_binding)
+                or getattr(scope, "playbook_id", None) != json_binding.run.playbook_id
+                or getattr(scope, "playbook_version", None) != json_binding.run.version
+                or getattr(scope, "policy_id", None) != "playbook-autonomy:client_information_request"
+                or tuple(getattr(scope, "required_action_capabilities", ()))
+                    != ("service.ticket.client.notification.create",)):
+            raise ClientQuestionError("CLIENT_QUESTION_CURRENT_JSON_SCOPE_REQUIRED")
+        self.json_binding = json_binding
+        self.require_current_binding = require_current_binding
+
+    def _assert_current(self) -> None:
+        if self.json_binding is not None:
+            self.require_current_binding()
+            if self.json_binding.catalog_sha256 != client_question_catalog_digest(self.catalog):
+                raise ClientQuestionError("CLIENT_QUESTION_JSON_CATALOG_CHANGED")
+
+    def _assert_record(self, record: ClientQuestionRecord) -> None:
+        self._assert_current()
+        if record.json_binding != self.json_binding:
+            raise ClientQuestionError("CLIENT_QUESTION_ORIGINAL_JSON_BINDING_CHANGED")
+        if (record.catalog_sha256 and record.catalog_sha256 != client_question_catalog_digest(self.catalog)):
+            raise ClientQuestionError("CLIENT_QUESTION_ORIGINAL_CATALOG_CHANGED")
+        if (record.recipient_sha256 and record.recipient_sha256 != recipient_digest(
+                ticket_id=record.ticket_id, company_id=record.company_id,
+                contact_id=record.contact_id, contact_email=record.contact_email)):
+            raise ClientQuestionError("CLIENT_QUESTION_ORIGINAL_RECIPIENT_CHANGED")
+        if record.body_sha256:
+            body = render_question(self.catalog.by_id(record.question_id), record.ticket_number, catalog=self.catalog)
+            if hashlib.sha256(body.encode("utf-8")).hexdigest() != record.body_sha256:
+                raise ClientQuestionError("CLIENT_QUESTION_ORIGINAL_BODY_CHANGED")
+
+    def _transition(self, record, state, **values):
+        self._assert_record(record)
+        self.ledger.transition(record, state, **values)
+
+    def _pending(self, row: ClientQuestionRecord, status: str) -> tuple[int, str, str]:
+        self._assert_record(row)
+        binding = row.json_binding
+        if binding is not None and row.state in {"reserved", "send_uncertain", "delivery_pending", "awaiting_reply"}:
+            created = aware_timestamp(row.created_at)
+            now = aware_timestamp(self.ledger._timestamp())
+            if now < created:
+                raise ClientQuestionError("CLIENT_QUESTION_CLOCK_BEFORE_RESERVATION")
+            if (now - created).total_seconds() >= binding.aging_review_seconds:
+                self._transition(row, "aging_review_required")
+                return row.ticket_id, row.question_id, "aging_review_required"
+        return row.ticket_id, row.question_id, status
 
     def _assert_authorized(self) -> None:
+        self._assert_current()
         if not client_question_profile_enabled():
             raise ClientQuestionError("CLIENT_QUESTION_PROFILE_DISABLED")
         if self.scope_is_promoted() is not True:
             raise ClientQuestionError("CLIENT_QUESTION_SCOPE_NOT_PROMOTED")
 
     def _read(self, capability: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
+        self._assert_current()
         result = self.reads.execute(capability, arguments)
+        self._assert_current()
         if not isinstance(result, Mapping) or result.get("status") != "succeeded":
             raise ClientQuestionError("CLIENT_QUESTION_GOVERNED_READ_FAILED")
         evidence = result.get("evidence")
@@ -381,10 +530,14 @@ class ClientQuestionWorkflow:
         return dict(data)
 
     def _ticket(self, ticket_id: int) -> dict[str, Any]:
+        if self.json_binding is not None and ticket_id != self.json_binding.ticket_id:
+            raise ClientQuestionError("CLIENT_QUESTION_SELECTED_TICKET_CHANGED")
         data = self._read("service.ticket.read", {"ticket_id": ticket_id})
         item = data.get("item", data.get("record", data))
         if not isinstance(item, Mapping) or int(item.get("id") or 0) != ticket_id:
             raise ClientQuestionError("CLIENT_QUESTION_TICKET_READBACK_MISMATCH")
+        if self.json_binding is not None and str(item.get("companyID")) != str(self.json_binding.client_id):
+            raise ClientQuestionError("CLIENT_QUESTION_SELECTED_CLIENT_CHANGED")
         return dict(item)
 
     def _contact(self, contact_id: int, company_id: int) -> dict[str, Any]:
@@ -450,8 +603,11 @@ class ClientQuestionWorkflow:
         # approved exact-argument path. A caller-supplied boolean is not proof.
         if question.review_class != "routine":
             raise ClientQuestionError("CLIENT_QUESTION_HUMAN_REVIEW_REQUIRED")
-        if resume_phase and not re.fullmatch(r"[a-z][a-z0-9_]{2,79}", resume_phase):
+        if (self.json_binding is None and resume_phase
+                and not re.fullmatch(r"[a-z][a-z0-9_]{2,79}", resume_phase)):
             raise ClientQuestionError("CLIENT_QUESTION_RESUME_PHASE_INVALID")
+        if self.json_binding is not None and resume_phase != (self.json_binding.origin_resume_step or ""):
+            raise ClientQuestionError("CLIENT_QUESTION_ORIGIN_STEP_CHANGED")
         if not SHA256_PATTERN.fullmatch(evidence_hash):
             raise ClientQuestionError("CLIENT_QUESTION_EVIDENCE_HASH_INVALID")
         ticket_id = int(ticket_id)
@@ -489,20 +645,25 @@ class ClientQuestionWorkflow:
                for note in notes):
             return "already_present"
         history_id = self._max_id(self._history(ticket_id=ticket_id, company_id=company_id))
-        # Contact email is verified only by the actual connector. This field is
-        # intentionally empty until a verified delivery receipt is observed.
+        self._assert_authorized()
+        # Retain the exact independently read contact and source catalog. This
+        # is a reservation, not proof that any notification was delivered.
         if not self.ledger.reserve(
             ticket_id=ticket_id, ticket_number=ticket_number,
             company_id=company_id, contact_id=contact_id, contact_email=contact_email,
             question_id=question.question_id, evidence_hash=evidence_hash,
             baseline_notification_id=history_id,
             resume_phase=resume_phase,
+            json_binding=self.json_binding,
+            catalog_sha256=client_question_catalog_digest(self.catalog),
+            body_sha256=hashlib.sha256(expected_body.encode("utf-8")).hexdigest(),
         ):
             return "already_reserved"
         row = self.ledger.find(ticket_id, question.question_id, evidence_hash)
         # Reservation becomes uncertain before the mutation, including on
         # timeout or readback failure. Never automatically issue the send twice.
-        self.ledger.transition(row, "send_uncertain")
+        self._transition(row, "send_uncertain")
+        self._assert_authorized()
         output = self.actions.execute(
             self.scope, "service.ticket.client.notification.create",
             {"workflow_id": CLIENT_QUESTION_WORKFLOW_ID,
@@ -510,6 +671,7 @@ class ClientQuestionWorkflow:
              "ticket_number": ticket_number,
              "payload": {"ticketID": ticket_id}},
         )
+        self._assert_current()
         data = output.get("data") if isinstance(output, Mapping) else None
         verification = data.get("jasonVerification") if isinstance(data, Mapping) else None
         if not (isinstance(verification, Mapping)
@@ -525,18 +687,39 @@ class ClientQuestionWorkflow:
             raise ClientQuestionError("CLIENT_QUESTION_SENT_NOTE_UNVERIFIED")
         outbound_id = int(matches[0]["id"])
         row = self.ledger.find(ticket_id, question.question_id, evidence_hash)
-        self.ledger.transition(row, "delivery_pending", outbound_note_id=outbound_id)
+        self._transition(row, "delivery_pending", outbound_note_id=outbound_id)
         return "delivery_pending"
 
     def reconcile(self, *, on_verified_reply: Callable[[ClientQuestionRecord], bool]
                   | None = None, excluded_ticket_ids: frozenset[int] = frozenset()
                   ) -> tuple[tuple[int, str, str], ...]:
-        """Read-only reconciliation; callback is an existing governed resume gate."""
+        """Reconcile using provider reads only; the ledger records verified facts.
+
+        The legacy callback remains limited to unbound legacy rows. JSON rows
+        never acquire continuation authority from that boolean callback.
+        """
         outcomes = []
         for row in self.ledger.waiting():
             if row.ticket_id in excluded_ticket_ids:
                 continue
+            if self.json_binding is not None and row.ticket_id != self.json_binding.ticket_id:
+                continue
+            if row.json_binding is not None and self.json_binding is None:
+                outcomes.append((row.ticket_id, row.question_id, "json_binding_required"))
+                continue
+            if row.json_binding != self.json_binding:
+                outcomes.append((row.ticket_id, row.question_id, "original_json_binding_changed"))
+                continue
             try:
+                self._assert_record(row)
+                if row.state == "aging_review_required":
+                    outcomes.append((row.ticket_id, row.question_id, "aging_review_required"))
+                    continue
+                if row.state == "reserved":
+                    # A crash before send_uncertain proves no provider attempt,
+                    # but read-only recovery never creates the missing action.
+                    outcomes.append(self._pending(row, "reserved_not_started"))
+                    continue
                 ticket = self._ticket(row.ticket_id)
                 self._assert_ticket_identity(ticket, row)
                 contact = self._contact(row.contact_id, row.company_id)
@@ -552,9 +735,9 @@ class ClientQuestionWorkflow:
                             and str(n.get("id") or "").isdigit()]
                 if row.state == "send_uncertain":
                     if len(outgoing) != 1:
-                        outcomes.append((row.ticket_id, row.question_id, "send_uncertain"))
+                        outcomes.append(self._pending(row, "send_uncertain"))
                         continue
-                    self.ledger.transition(
+                    self._transition(
                         row, "delivery_pending", outbound_note_id=int(outgoing[0]["id"])
                     )
                     row = self.ledger.find(row.ticket_id, row.question_id, row.evidence_hash)
@@ -573,9 +756,9 @@ class ClientQuestionWorkflow:
                             == row.contact_email)
                     ]
                     if not recipient:
-                        outcomes.append((row.ticket_id, row.question_id, "delivery_pending"))
+                        outcomes.append(self._pending(row, "delivery_pending"))
                         continue
-                    self.ledger.transition(row, "awaiting_reply")
+                    self._transition(row, "awaiting_reply")
                     row = self.ledger.find(row.ticket_id, row.question_id, row.evidence_hash)
                 if row.state == "awaiting_reply":
                     replies = [
@@ -586,18 +769,25 @@ class ClientQuestionWorkflow:
                         and str(n.get("description") or "").strip()
                     ]
                     if not replies:
-                        outcomes.append((row.ticket_id, row.question_id, "awaiting_reply"))
+                        outcomes.append(self._pending(row, "awaiting_reply"))
                         continue
-                    self.ledger.transition(
+                    self._transition(
                         row, "reply_verified",
                         reply_note_id=min(int(n["id"]) for n in replies)
                     )
                     row = self.ledger.find(row.ticket_id, row.question_id, row.evidence_hash)
                 if row.state == "reply_verified":
+                    if row.json_binding is not None:
+                        # Restoring a legacy work phase would not resume a
+                        # held JSON ticket. Until an actual originating JSON
+                        # binding exposes its typed continuation, retain the
+                        # exact run/step and verified reply visibly waiting.
+                        outcomes.append((row.ticket_id, row.question_id, "origin_resume_unavailable"))
+                        continue
                     if on_verified_reply is None or on_verified_reply(row) is not True:
                         outcomes.append((row.ticket_id, row.question_id, "resume_pending"))
                         continue
-                    self.ledger.transition(row, "resumed")
+                    self._transition(row, "resumed")
                     outcomes.append((row.ticket_id, row.question_id, "resumed"))
             except Exception:
                 # No guessed recipient, no second send, no unverified resume.
