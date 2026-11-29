@@ -494,6 +494,17 @@ class ExternalJsonSelectionHost(ticket.TicketCoreReleaseHost):
         need(ticket.READBACK_MOUNT in ticket.mounts(row), "FIXED_READONLY_POLICY_MOUNT")
         return row
 
+    def _consumer_ready(self, name):
+        row = self._consumer(name)
+        if name == "jason-mcp-pilot":
+            # MCP's unchanged image has no Docker HEALTHCHECK. Use its existing
+            # fixed loopback route, bound to the same actual container/process.
+            return a.mcp_readiness(row, docker=self._docker,
+                read_container=lambda: self._consumer(name))
+        need(row["State"]["Running"] is True
+             and (row["State"].get("Health") or {}).get("Status") == "healthy", "ACTUAL_CONSUMER_HEALTH")
+        return row
+
     def _health(self, name):
         need(name in CONSUMERS[:2], "ACTUAL_ADMIN_HEALTH")
         return a.document(self._docker("exec", "--user", "1000:1000", name,
@@ -524,9 +535,7 @@ class ExternalJsonSelectionHost(ticket.TicketCoreReleaseHost):
         cfg = install.read(p.CONFIG, 0, 0o600)
         consumers, processes = {}, {}
         for name in CONSUMERS:
-            row = self._consumer(name)
-            need(row["State"]["Running"] is True and row["State"].get("Health", {}).get("Status") == "healthy",
-                 "CURRENT_HEALTHY_CONSUMERS")
+            row = self._consumer_ready(name)
             consumers[name] = self._identity(row)
             processes[name] = dict(pid=row["State"]["Pid"], started_at=row["State"]["StartedAt"])
         proof, owner_lock = self._loaded()
@@ -773,8 +782,7 @@ class ExternalJsonSelectionHost(ticket.TicketCoreReleaseHost):
                 need(install.read(POLICY, 0, 0o444, maximum=131072) == (plan.after if after else plan.before),
                      "CURRENT_POLICY_CHANGED")
                 for name in CONSUMERS:
-                    need(self._consumer(name)["State"].get("Health", {}).get("Status") == "healthy",
-                         "ACTUAL_CONSUMER_HEALTH")
+                    self._consumer_ready(name)
                 if after:
                     current = self._validation(plan.before, plan.after)
                     need(all(current[key] == plan.evidence["validation"][key]

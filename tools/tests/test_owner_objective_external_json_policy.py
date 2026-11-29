@@ -838,3 +838,137 @@ def test_actual_running_same_cycle_replacement_requires_its_own_new_scan(actual_
                 h.arm_and_drain(plan, ref)
             assert h.events == before_events and c.policy.read_bytes() == plan.after
             assert c.native.load(plan.digest)["phase"] == "fencing"
+
+
+@pytest.fixture
+def actual_mcp_readiness(actual_restart, monkeypatch):
+    """Actual domain and shared health validator; only private transport/OS observations."""
+    c = actual_restart
+    h, plan = c.host, c.plan
+    c.probes, c.failure = [], None
+    h.candidate, h.reviewed = plan.source_sha, plan.reviewed_sha
+    h.guard = SimpleNamespace(host_mutation_quiescent=lambda: True)
+    for name, row in h.rows.items():
+        row["Name"] = "/"+name
+        if name == "jason-mcp-pilot":
+            row["State"].pop("Health", None)
+        else:
+            row["State"]["Health"] = {"Status": "healthy"}
+    monkeypatch.setattr(anchor, "context", lambda *args: (None, c.decision.store, None))
+    def source_gate(module, candidate, reviewed):
+        assert module is p and (candidate, reviewed) == (plan.source_sha, plan.reviewed_sha)
+    monkeypatch.setattr(anchor, "verify_review_source", source_gate)
+    def validation(before, after):
+        assert (before, after) == (plan.before, plan.after)
+        return deepcopy(plan.evidence["validation"])
+    h._validation = validation
+    def semantic():
+        after = c.policy.read_bytes() == plan.after
+        return plan.evidence["validation"]["selection_after" if after else "selection_before"], after
+    def admin_health(name):
+        value = deepcopy(plan.evidence["baseline_health"][name])
+        selection, _ = semantic()
+        value["selection_bindings_sha256"] = selection["bindings_sha256"]
+        if name == "jason-mcp-pilot":
+            if c.failure == "policy": value["selection_bindings_sha256"] = "0"*64
+            if c.failure == "registry": value["registry_path"] = "/unapproved/registry.sqlite3"
+            if c.failure == "promotion": value["promotion_db"] = "/unapproved/promotion.sqlite3"
+        return value
+    def loaded():
+        worker = deepcopy(plan.evidence["baseline_worker"])
+        child = worker["child_readback"]
+        selection, after = semantic()
+        holds = sorted([int(key), value] for key, value in selection["ticket_holds"].items())
+        if c.failure == "hold": holds = []
+        child.update(selection_bindings_sha256=selection["bindings_sha256"],
+            selection_count=len(selection["bindings"]), ticket_holds=holds,
+            ticket_holds_sha256=e._hash(holds), held_ticket_count=len(holds))
+        if after:
+            child["process"]["start_ticks"] += 10
+        return child, worker["exclusive_owner"]
+    h._loaded = loaded
+    docker = h._docker
+    def transport(*args, **kwargs):
+        if args[0] != "exec":
+            return docker(*args, **kwargs)
+        if e.a.MCP_HEALTH_PROGRAM in args:
+            assert args[:4] == ("exec", "--user", "1000:1000", h.rows["jason-mcp-pilot"]["Id"])
+            c.probes.append(("mcp-http", args[3]))
+            if c.failure == "http":
+                raise OSError("private MCP loopback health endpoint unavailable")
+            payload = dict(status="ok", service="jason-mcp", mcp_path="/mcp",
+                mode="governed-read-plus-actions", write_tools_enabled=True,
+                write_capabilities=["playbook.json.manage"])
+            if c.failure == "invalid-http": payload["status"] = "down"
+            if c.failure == "process": h.rows["jason-mcp-pilot"]["State"]["Pid"] += 1
+            return p.canonical(payload)
+        assert e.selection._HEALTH_CODE in args and args[3] in e.CONSUMERS[:2]
+        c.probes.append(("admin-readback", args[3]))
+        return p.canonical(admin_health(args[3]))
+    h._docker = transport
+    # Exercise the existing retry/denial path without sleeping for real minutes.
+    elapsed = [0]
+    def wait(seconds): elapsed[0] += 180
+    monkeypatch.setattr(e, "time", SimpleNamespace(monotonic=lambda: elapsed[0], sleep=wait))
+    return c
+
+
+@pytest.mark.parametrize("docker_health", ["absent", "null"])
+def test_actual_inspect_accepts_mcp_without_docker_health_only_with_full_readback(actual_mcp_readiness, docker_health):
+    c = actual_mcp_readiness
+    if docker_health == "null": c.host.rows["jason-mcp-pilot"]["State"]["Health"] = None
+    actual = c.host.inspect(json.loads(c.plan.after))
+    assert actual.evidence["validation"] == c.plan.evidence["validation"]
+    assert actual.evidence["baseline_health"]["jason-mcp-pilot"]["registry_path"] == str(e.REGISTRY)
+    assert ("mcp-http", c.host.rows["jason-mcp-pilot"]["Id"]) in c.probes
+    assert ("admin-readback", "jason-mcp-pilot") in c.probes
+    assert c.host.events == []
+
+
+@pytest.mark.parametrize("docker_health", ["absent", "null"])
+def test_actual_loaded_proof_accepts_mcp_without_docker_health(actual_mcp_readiness, docker_health):
+    c = actual_mcp_readiness
+    if docker_health == "null": c.host.rows["jason-mcp-pilot"]["State"]["Health"] = None
+    with c.host.lock():
+        h, plan, ref = prepare_actual_pause(c)
+        h.resume_consumers(plan, ref)
+        h.restore_admission(plan, ref)
+        proof = h.verify_loaded(plan, ref, after=True)
+        assert proof["worker"]["child_readback"]["ticket_holds"] == [[99, 10]]
+        assert proof["health"]["jason-mcp-pilot"]["selection_bindings_sha256"] == plan.evidence["validation"]["selection_after"]["bindings_sha256"]
+        assert ("mcp-http", h.rows["jason-mcp-pilot"]["Id"]) in c.probes
+        assert ("admin-readback", "jason-mcp-pilot") in c.probes
+
+
+@pytest.mark.parametrize("failure", ["http", "invalid-http", "process", "policy", "registry", "promotion"])
+def test_actual_inspect_denies_missing_mcp_http_or_changed_readback(actual_mcp_readiness, failure):
+    c = actual_mcp_readiness
+    c.failure = failure
+    with pytest.raises((PermissionError, OSError)):
+        c.host.inspect(json.loads(c.plan.after))
+    assert c.host.events == []
+
+
+@pytest.mark.parametrize("failure", ["http", "invalid-http", "process", "policy", "registry", "promotion", "hold"])
+def test_actual_loaded_proof_still_denies_mcp_http_process_and_full_scope_failures(actual_mcp_readiness, failure):
+    c = actual_mcp_readiness
+    with c.host.lock():
+        h, plan, ref = prepare_actual_pause(c)
+        h.resume_consumers(plan, ref)
+        h.restore_admission(plan, ref)
+        c.failure = failure
+        events = list(h.events)
+        with pytest.raises(PermissionError, match="ACTUAL_CONSUMER_READBACK_TIMEOUT"):
+            h.verify_loaded(plan, ref, after=True)
+        assert h.events == events
+        assert not h._path(plan, "result").exists()
+
+
+@pytest.mark.parametrize("name", ["jason-runtime", "jason-pmv4-ticket-core"])
+@pytest.mark.parametrize("health", [None, {"Status": "unhealthy"}])
+def test_actual_inspect_keeps_runtime_and_ticket_core_docker_health_required(actual_mcp_readiness, name, health):
+    c = actual_mcp_readiness
+    c.host.rows[name]["State"]["Health"] = health
+    with pytest.raises(PermissionError, match="ACTUAL_CONSUMER_HEALTH"):
+        c.host.inspect(json.loads(c.plan.after))
+    assert c.host.events == []
