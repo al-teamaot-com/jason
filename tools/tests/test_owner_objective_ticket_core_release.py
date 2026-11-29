@@ -14,6 +14,7 @@ from tools import owner_objective_anchor_successor as successor
 from tools import owner_objective_maintenance_anchor as anchor
 from tools import owner_objective_current_install_plan as p
 from tools.pmv4_teams_objective_store import RootObjectiveStore
+from test_owner_objective_journal_admission import before_material
 
 
 def plan_args():
@@ -30,24 +31,25 @@ def plan_args():
             canonical_files={path: dict(device=7, inode=i + 100, uid=1000, gid=1000)
                 for i, path in enumerate((str(t.WORK_DB), str(t.PROMOTION_DB), registry))},
             protected_peers={name: dict(container_id=str(i+1)*64, image_id="sha256:"+str(i+1)*64,
-                config_sha256="9"*64) for i, name in enumerate(t.PEERS)},
+                config_sha256="9"*64, running=name != "jason-pmv4-shadow-gateway") for i, name in enumerate(t.PEERS)},
             freeze_sha256="a" * 64,
             policy_state=t.policy_state(p.canonical(dict(schema_version="1.0", organization_id="aot", entries=[]))),
             staged_image_offer_sha256="b" * 64, registry_path=registry,
             admin_store_parity={name: dict(registry_path=registry, promotion_db=str(t.PROMOTION_DB))
-                               for name in ("runtime", "mcp")}, owner_lock_inode=500))
+                               for name in ("runtime", "mcp")}, owner_lock_inode=500,
+             journal_admission=before_material()))
 
 
 def pins():
     source = Path(anchor.__file__).read_bytes()
     actions, files = successor.source_declarations(source)
     return dict(schema_version="3.0", source_sha="d" * 40, generation_id="bootstrap",
-        bootstrap_sha256="c" * 64, files_sha256={name: "e" * 64 for name in files},
+        bootstrap_sha256="c" * 64, files_sha256={name: "e" * 64 for name in set(files) | set(t.journal.SOURCE_FILES)},
         admitted_actions=list(actions))
 
 
-def make_signed(case, tmp_path):
-    plan = t.build_plan(**plan_args())
+def make_signed(case, tmp_path, plan_arguments=None):
+    plan = t.build_plan(**(plan_arguments or plan_args()))
     prof = t.profile(plan)
     original, envelope, sign, verifier = case
     material = deepcopy(original["material"])
@@ -153,6 +155,9 @@ def test_exact_production_contract_and_visible_freeze_scope():
     assert prof.component_id == "coordinated-release"
     assert "exception" in prof.impact and "global freeze stays active" in prof.impact
     assert t.CONTAINER in prof.impact and str(t.PUBLIC) in prof.impact
+    assert "Pause ALL new governed requests" in prof.impact and "300s each" in prof.impact
+    assert "Rollback pauses/drains again" in prof.impact and len(prof.impact) <= 800
+    assert plan.scope()["journal_admission_effect"]["exact_before"] == plan.evidence["journal_admission"]
     assert plan.scope()["changes_authority"] is False
     assert plan.scope()["changes_policy_contents"] is False
     assert t.admission(pins())["capability_name"] == "release.production.native.promote"

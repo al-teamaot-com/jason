@@ -9,7 +9,7 @@ import re
 import subprocess
 import sys
 import time
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping, NamedTuple
 from pathlib import PurePosixPath
 from hashlib import sha256
 
@@ -637,7 +637,35 @@ def _build_create_command(
     return args, env_map, secondary_networks, src
 
 
-def main(argv=None) -> int:
+class DeploymentLifecycle(NamedTuple):
+    """Trusted Python host ports; deliberately unavailable as CLI arguments.
+
+    A retained group transaction can own rollback/readiness when all writers
+    must change together. It must verify their actual readiness after restoring
+    admission; this helper reports only a started candidate in that mode.
+    """
+    before_original_stop: Callable[[], None]
+    after_candidate_start: Callable[[], None]
+    before_rollback_stop: Callable[[], None]
+    after_original_restore: Callable[[], None]
+    caller_owns_rollback: bool = False
+    caller_owns_readiness: bool = False
+
+    def validate(self):
+        if not all(callable(getattr(self, key)) for key in (
+            "before_original_stop", "after_candidate_start",
+            "before_rollback_stop", "after_original_restore")):
+            raise TypeError("trusted deployment lifecycle callbacks required")
+        if (type(self.caller_owns_rollback) is not bool or type(self.caller_owns_readiness) is not bool
+                or self.caller_owns_readiness and not self.caller_owns_rollback):
+            raise ValueError("caller readiness requires retained group rollback")
+
+
+def main(argv=None, *, lifecycle=None) -> int:
+    if lifecycle is not None:
+        if type(lifecycle) is not DeploymentLifecycle:
+            raise TypeError("exact trusted deployment lifecycle required")
+        lifecycle.validate()
     parser = argparse.ArgumentParser()
     parser.add_argument("--live", required=True)
     parser.add_argument("--image", required=True)
@@ -723,6 +751,8 @@ def main(argv=None) -> int:
         parser.error("Microsoft group AppRole mounts may be omitted only for an exact disabled rollback")
     promote_tags = list(dict.fromkeys(tag.strip() for tag in args.promote_image_tag if tag.strip()))
     rollback_image_tag = str(args.rollback_image_tag or "").strip() or None
+    if lifecycle is not None and lifecycle.caller_owns_readiness and (promote_tags or rollback_image_tag):
+        parser.error("image aliases require verified readiness in this helper")
     if rollback_image_tag and not promote_tags:
         parser.error("--rollback-image-tag requires at least one --promote-image-tag")
     if rollback_image_tag and rollback_image_tag in promote_tags:
@@ -786,8 +816,14 @@ def main(argv=None) -> int:
         return 0
 
     old_renamed = False
+    stop_attempted = False
     aliases_mutated = False
     try:
+        if lifecycle is not None:
+            lifecycle.before_original_stop()
+            if _inspect(args.live)["Id"] != source["Id"]:
+                raise RuntimeError("original identity changed after trusted drain")
+        stop_attempted = True
         _run(["docker", "stop", args.live], quiet=True)
         _run(["docker", "rename", args.live, args.rollback], quiet=True)
         old_renamed = True
@@ -828,7 +864,10 @@ def main(argv=None) -> int:
                 raise RuntimeError("replacement does not provide hardened /tmp tmpfs")
             print("HARDENING_VERIFICATION=PASS")
 
-        _health(args.live, args.health_url, args.health_attempts, args.health_interval, args.health_runtime)
+        if lifecycle is not None:
+            lifecycle.after_candidate_start()
+        if lifecycle is None or not lifecycle.caller_owns_readiness:
+            _health(args.live, args.health_url, args.health_attempts, args.health_interval, args.health_runtime)
         if promote_tags:
             aliases_mutated = True
             _promote_image_aliases(
@@ -838,13 +877,18 @@ def main(argv=None) -> int:
                 rollback_tag=rollback_image_tag,
             )
             print("IMAGE_ALIAS_PROMOTION=PASS")
-        print("DEPLOYMENT=PASS")
+        print("DEPLOYMENT=STARTED_AWAITING_CALLER_READBACK" if lifecycle is not None
+              and lifecycle.caller_owns_readiness else "DEPLOYMENT=PASS")
         print(f"NEW_CONTAINER_ID={replacement['Id']}")
         print(f"NEW_IMAGE_ID={replacement['Image']}")
         print(f"SOURCE_REVISION={args.source_revision}")
         return 0
     except Exception as error:
         print(f"DEPLOYMENT=FAIL ERROR={type(error).__name__}")
+        if lifecycle is not None and lifecycle.caller_owns_rollback:
+            # The exact retained group owns all writers and its before-images.
+            # Never restart one of them into a half-restored group on our own.
+            raise
         if aliases_mutated:
             _restore_image_aliases(alias_snapshot)
             print("IMAGE_ALIAS_ROLLBACK=ATTEMPTED")
@@ -855,6 +899,10 @@ def main(argv=None) -> int:
                         or (replacement["Config"].get("Labels") or {}).get(
                             "com.teamaot.jason.source_revision") != args.source_revision):
                     raise RuntimeError("unrelated container blocks exact rollback") from error
+                if lifecycle is not None:
+                    lifecycle.before_rollback_stop()
+                    if _inspect(args.live)["Id"] != replacement["Id"]:
+                        raise RuntimeError("candidate identity changed after rollback drain") from error
                 subprocess.run(
                     ["docker", "rm", "-f", replacement["Id"]],
                     stdout=subprocess.DEVNULL,
@@ -875,11 +923,13 @@ def main(argv=None) -> int:
                 check=False,
             )
             print("ROLLBACK=ATTEMPTED")
-        elif _container_exists(args.live) and _inspect(args.live)["Id"] == source["Id"]:
+        elif stop_attempted and _container_exists(args.live) and _inspect(args.live)["Id"] == source["Id"]:
             # stop may have succeeded before rename failed. Preserve and resume
             # that exact original; it is never replacement-cleanup material.
             subprocess.run(["docker", "start", source["Id"]], stdout=subprocess.DEVNULL,
                            stderr=subprocess.DEVNULL, check=False)
+        if lifecycle is not None:
+            lifecycle.after_original_restore()
         raise
 
 
