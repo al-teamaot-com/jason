@@ -410,7 +410,7 @@ class SupportRepairReasoningMaintenance:
                     'for final edits or a genuine block return an empty evidence_requests array. '
                     'Do not invent unseen code, and do not weaken governance.'
                 )
-            if is_development and context.get('final_evidence_turn') is True:
+            if context.get('final_evidence_turn') is True:
                 system += (
                     ' This is the LAST authorized source-evidence turn. '
                     'The independent host has exhausted its bounded read-only evidence budget: '
