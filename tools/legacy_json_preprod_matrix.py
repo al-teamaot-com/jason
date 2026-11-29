@@ -36,7 +36,7 @@ CASE_TESTS = {
     "security_log_self_heal": ("implementation/runtime_service/tests/test_json_security_log_classifier.py",),
     "unexpected_shutdown": ("implementation/runtime_service/tests/test_json_shutdown_classification.py",),
     "unsupported_readonly_triage_note": ("tests/test_legacy_json_behavioral_parity.py",),
-    "unsupported_triage_human_review": ("tests/test_legacy_json_behavioral_parity.py",),
+    "unsupported_triage_human_review": ("tests/test_legacy_json_behavioral_parity.py", "implementation/runtime_service/tests/test_json_registered_ticket_worker.py",),
     "vulscan_missing_patch": ("implementation/runtime_service/tests/test_json_vulscan_patch_classifier.py",),
     "vulscan_multi_device_split": ("implementation/runtime_service/tests/test_json_vulscan_split_plan.py", "implementation/runtime_service/tests/test_ticket_split_runtime.py", "implementation/runtime_service/tests/test_json_vulscan_worker.py"),
     "windows_time_source": ("implementation/runtime_service/tests/test_json_windows_time_source_migration.py", "implementation/runtime_service/tests/test_json_windows_time_preprod.py", "implementation/runtime_service/tests/test_json_windows_time_sweep.py"),

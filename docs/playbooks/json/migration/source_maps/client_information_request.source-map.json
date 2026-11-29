@@ -16,9 +16,6 @@
   "legacy_source": "docs/playbooks/Jason-Client-Information-Requests-Round1.md",
   "live_approval_granted_by_map": false,
   "mapping_is_not_parity_or_authority": true,
-  "json_origin_continuation_implemented": false,
-  "exact_question_delivery_correlation_implemented": false,
-  "normal_json_worker_binding_registered": false,
   "python_symbols": [],
   "registry_allowed_mutations": [
     "service.ticket.client.notification.create"

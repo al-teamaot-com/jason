@@ -1,7 +1,7 @@
 {
   "authority_granted": false,
   "facts_sha256": "9e1847b91146e50d44201be4449538066bf2a29c797cc46a24b9bd9903866a18",
-  "fingerprint": "5c8388351ff72d0cbe8e8bac7950c8b99f27bff310f61ff7ae7c2197ade2c662",
+  "fingerprint": "62acf6f182e33a550ae7a2143d681aff2a664b67782f0417de6f8d83565093b1",
   "instructions": [
     {
       "approval_classification": null,
@@ -16,7 +16,7 @@
       "step_id": "read_ticket",
       "step_type": "diagnostic",
       "terminal": false,
-      "version": "1.0.0-migration.1"
+      "version": "1.0.0-migration.2"
     },
     {
       "approval_classification": null,
@@ -30,7 +30,7 @@
       "step_id": "read_notes",
       "step_type": "diagnostic",
       "terminal": false,
-      "version": "1.0.0-migration.1"
+      "version": "1.0.0-migration.2"
     },
     {
       "approval_classification": "modifying",
@@ -48,7 +48,7 @@
       "step_id": "handoff_update",
       "step_type": "remediation",
       "terminal": false,
-      "version": "1.0.0-migration.1"
+      "version": "1.0.0-migration.2"
     },
     {
       "approval_classification": null,
@@ -63,7 +63,7 @@
       "step_id": "readback",
       "step_type": "verification",
       "terminal": false,
-      "version": "1.0.0-migration.1"
+      "version": "1.0.0-migration.2"
     },
     {
       "approval_classification": null,
@@ -75,7 +75,7 @@
       "step_id": "handoff_complete",
       "step_type": "complete",
       "terminal": true,
-      "version": "1.0.0-migration.1"
+      "version": "1.0.0-migration.2"
     }
   ],
   "mode": "synthetic_shadow_trace",
@@ -84,5 +84,5 @@
   "provider_calls": 0,
   "provider_mutations": 0,
   "terminal_step": "handoff_complete",
-  "version": "1.0.0-migration.1"
+  "version": "1.0.0-migration.2"
 }

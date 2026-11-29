@@ -5,6 +5,8 @@ on:
       - 'tools/*objective*'
       - 'tools/tests/test_*objective*'
       - 'tools/tests/test_registered_native_root_worker.py'
+      - 'tools/tests/test_ticket_core_*.py'
+      - 'tools/tests/test_deploy_retained_lifecycle.py'
       - 'tools/audit_journal_container_release.py'
       - 'tools/deploy_live_container.py'
       - 'tools/pmv4_e_ticket_owner_readback.py'
@@ -81,6 +83,9 @@ jobs:
               tools/tests/test_owner_objective_ticket_core_release.py \
               tools/tests/test_owner_objective_production_prepare.py \
               tools/tests/test_owner_objective_journal_admission.py \
+              tools/tests/test_owner_objective_journal_producers.py \
+              tools/tests/test_deploy_retained_lifecycle.py \
+              tools/tests/test_ticket_core_signed_journal_recovery.py \
               tools/tests/test_owner_objective_json_registry_alignment.py \
               tools/tests/test_owner_objective_external_json_policy.py \
               tools/tests/test_ticket_core_release_host.py \

@@ -666,11 +666,11 @@
       "interruption_recovery_end_to_end_pass": false,
       "isolated_live_provider_shadow_pass": false,
       "json_activation": "shadow",
-      "json_fingerprint": "a1848fe643728391707e1dc35096811cffcc7749d49738835ca0ae4d193430f5",
+      "json_fingerprint": "428c0619c9294c8d5d5f2cbd432497344cac55bb04db4cf9d3adefcd9f832251",
       "json_schema_pass": true,
       "json_semantic_known_capabilities_pass": true,
       "json_source_path": "docs/playbooks/json/migration/candidates/client_information_request.v1.json",
-      "json_version": "1.0.0-migration.2",
+      "json_version": "1.0.0-migration.4",
       "legacy_registry_version": "1.0.0",
       "legacy_retired": false,
       "legacy_source": "docs/playbooks/Jason-Client-Information-Requests-Round1.md",
@@ -688,11 +688,14 @@
       ],
       "synthetic_dry_run_smoke_available": true,
       "unresolved_gaps": [
-        "Exact resumed originating playbook authority from persisted worker state not fully composed with JSON runtime",
-        "Existing SQLiteClientQuestionLedger reservation, uncertain-send reconciliation, reply verifier and 10-day expiration not wired to JSON interpreter",
+        "The actual NotificationHistory contract has no exact TicketNote/message/body correlation or successful-delivery field; templateName and notificationSentTime alone cannot prove this catalog question was delivered, so delivery_correlation_unavailable remains pending even for historical advanced states",
+        "No actual originating JSON diagnostic currently exposes a typed original-run and step continuation; a verified reply remains reply_verified with origin_resume_unavailable, never resumed through a legacy phase callback or by bypassing a legacy hold",
+        "The existing ledger now retains exact JSON version, fingerprint, activation, selection, origin, catalog, body and recipient bindings and performs provider-read-only recovery and bounded aging, but no normal-worker client-information binding is registered",
+        "Except for the existing legacy JQ-001 intake, an actual originating diagnostic must persist and corroborate the exact missing-fact handoff before a JSON worker can request a catalog question; ticket prose is not diagnostic authority",
+        "The actual external Ticket Core worker requires separately reviewed policy consumption, legacy holds and loaded readiness before any ticket-selection publication; Runtime and MCP policy readback alone is insufficient",
         "External notification provider write, independent new same-contact recipient history and note readback not accepted in isolated live preproduction",
         "Server-side immutable catalog body reconstruction and client profile/Owner promotion must be independently verified for source version and exact action",
-        "One send per ticket/question/evidence fingerprint across crashes and duplicates needs full end-to-end acceptance"
+        "One send per exact JSON run, ticket, question and evidence across crashes, original-claim recovery, verified reply and actual originating continuation still needs full end-to-end acceptance"
       ]
     },
     {
@@ -745,11 +748,11 @@
       "interruption_recovery_end_to_end_pass": false,
       "isolated_live_provider_shadow_pass": false,
       "json_activation": "shadow",
-      "json_fingerprint": "5c8388351ff72d0cbe8e8bac7950c8b99f27bff310f61ff7ae7c2197ade2c662",
+      "json_fingerprint": "62acf6f182e33a550ae7a2143d681aff2a664b67782f0417de6f8d83565093b1",
       "json_schema_pass": true,
       "json_semantic_known_capabilities_pass": true,
       "json_source_path": "docs/playbooks/json/migration/candidates/unsupported_triage_human_review.v1.json",
-      "json_version": "1.0.0-migration.1",
+      "json_version": "1.0.0-migration.2",
       "legacy_registry_version": "1.0.0",
       "legacy_retired": false,
       "legacy_source": "docs/playbooks/Jason-Unsupported-Triage-Human-Review-Handoff-Pilot.md",
@@ -767,10 +770,10 @@
       ],
       "synthetic_dry_run_smoke_available": true,
       "unresolved_gaps": [
-        "Current interpreter does not persist or enforce the declared workflow state, retries, queue/status field allowlist or live readback.",
-        "A trusted orchestrator must supply fresh facts after each capability call; synthetic facts alone do not prove provider integration.",
-        "No live acceptance or behavioral parity against production ticket write has been performed.",
-        "Source action arguments now match the legacy worker: payload.id/queueID/status; pre-read uses resource_id and page_size=2. Actual returned jasonVerification.verifiedFields remains an external trusted fact and has not been mapped from adapter output."
+        "The normal registered ticket dispatcher, original one-shot mutation checkpoint and independent queue/status readback are source-tested, but the exact selected candidate has not passed provider-connected operational acceptance.",
+        "The source-matched read-only triage and managed-note prerequisites must exist in the canonical worker store; the separate JSON read-only triage-note playbook still lacks a normal-worker producer binding.",
+        "Exact Owner-reviewed pilot tickets, current client scope, immutable activation, finite promotion and separately deployed actual Ticket Core policy consumption are required before execution.",
+        "Live duplicate/restart recovery, continued source exclusion and end-to-end handoff verification remain unaccepted."
       ]
     }
   ],
