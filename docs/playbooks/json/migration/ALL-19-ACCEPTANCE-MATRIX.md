@@ -27,6 +27,40 @@ Show independently what is accepted, what is source-tested, and what remains unp
 | vulscan_multi_device_split | `1.0.0-migration.2` | Schema, interpreter and exact legacy authority PASS | NOT ACCEPTED | NOT VERIFIED |
 | windows_time_source | `0.1.0-migration.1` | Schema, interpreter and exact legacy authority PASS | NOT ACCEPTED | NOT VERIFIED |
 
+## Staged-registry reconciliation (2026-11-29)
+
+The historical generation-zero boundary described in
+`GOVERNED-PREPROD-PARITY-RECOVERY-20261119.md` was a correct observation
+at that time, not a permanent prerequisite. The live governed registry
+read now returns generation 21, 21 immutable draft versions (19 canonical
+migration fingerprints plus two BackupIQ release-candidate drafts),
+and no active or retired versions.
+
+The preproduction boundary accepts a nonempty registry only when an
+independently reviewed manifest contains an exact
+`production_registry_baseline` object with integer `generation`, integer
+`count`, and `drafts_sha256`. Compute that digest using
+`tools.legacy_json_preprod_boundary.draft_registry_baseline` on the
+fresh governed registry read, not on an inferred count or a fabricated
+record. The digest covers the sorted identifier/version/fingerprint
+triples; every canonical migration version must match the source ledger.
+Every row must remain an unactivated shadow draft, and registry generation
+must equal the draft count. Duplicate versions, missing canonical rows,
+changed fingerprints, activation, retirement, missing readback, or an
+unreviewed generation change fail closed. A subsequent reviewed draft-only
+baseline can be recorded without changing this source code.
+
+The independently observed baseline digest at this checkpoint is
+`b571bb28dfefa5a3e9df67f6436a5ad214e77c749aa92672f6d17d95d15421c2`.
+This observation is not an approval manifest, and the historical
+manifest and report remain unchanged. In-memory reconciliation against
+the observed registry matched all 19 source candidates while preserving
+19/19 live-provider denials (`ADMIN_OWNER_SESSION_NOT_VERIFIED` and
+`EXACT_PLAYBOOK_CASE_NOT_PRESENT`). No execution permission was created,
+no provider was mutated, and no playbook was activated or retired.
+The independent Owner, approved isolated target, exact-action receipt,
+legacy-dispatch isolation and real readback gates remain mandatory.
+
 ## Unresolved per-source gates
 
 ### backupiq_endpoint_backup

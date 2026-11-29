@@ -9,7 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from hashlib import sha256
 import json
-from pathlib import Path
+import re
 from typing import Any, Mapping
 
 from tools.legacy_json_acceptance_ledger import build
@@ -29,6 +29,72 @@ class PreprodBoundaryDecision:
 
 
 _ALLOWED_KINDS = frozenset({"readonly", "modifying"})
+
+
+def draft_registry_baseline(registry: Mapping[str, Any]) -> dict[str, Any]:
+    """Fingerprint an independently read draft-only registry, never authorize it.
+
+    Each new draft increments generation once. A draft-only baseline must
+    account for every increment; an activation or retirement is not a draft.
+    Omit actor/timestamp metadata from the exported baseline digest.
+    """
+    if not isinstance(registry, Mapping) or registry.get("status") != "succeeded":
+        raise PreprodBoundaryDenied("REGISTRY_READ_UNVERIFIED")
+    rows = registry.get("playbooks")
+    generation = registry.get("generation")
+    if not isinstance(rows, list) or type(generation) is not int or generation != len(rows):
+        raise PreprodBoundaryDenied("REGISTRY_GENERATION_NOT_DRAFT_ONLY")
+    records = {}
+    for row in rows:
+        if not isinstance(row, Mapping):
+            raise PreprodBoundaryDenied("REGISTRY_RECORD_INVALID")
+        ident, version, fingerprint = (row.get(k) for k in ("playbook_id", "version", "fingerprint"))
+        if (not isinstance(ident, str) or not ident.strip()
+                or not isinstance(version, str) or not version.strip()
+                or not isinstance(fingerprint, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", fingerprint)
+                or row.get("state") != "draft"
+                or row.get("autonomy_activation") != "shadow"
+                or "activated_by" not in row or row["activated_by"] is not None
+                or "activated_at" not in row or row["activated_at"] is not None):
+            raise PreprodBoundaryDenied("REGISTRY_RECORD_NOT_INACTIVE_SHADOW_DRAFT")
+        key = (ident, version)
+        if key in records:
+            raise PreprodBoundaryDenied("REGISTRY_DUPLICATE_VERSION")
+        records[key] = fingerprint
+    if records:
+        canonical = build()["entries"]
+        if any(records.get((row["id"], row["json_version"])) != row["json_fingerprint"]
+               for row in canonical):
+            raise PreprodBoundaryDenied("CANONICAL_STAGED_DRAFT_MISSING_OR_CHANGED")
+    encoded = json.dumps(
+        [[ident, version, records[(ident, version)]]
+         for ident, version in sorted(records)],
+        separators=(",", ":"), ensure_ascii=True,
+    ).encode("ascii")
+    return {"generation": generation, "count": len(rows),
+            "drafts_sha256": sha256(encoded).hexdigest()}
+
+
+def _registry_baseline_matches(manifest: Mapping[str, Any], registry: Mapping[str, Any]) -> bool:
+    try:
+        observed = draft_registry_baseline(registry)
+    except Exception:
+        # The canonical ledger can fail validation as well as I/O. Never
+        # allow incomplete or unverifiable evidence to open this boundary.
+        return False
+    if "production_registry_baseline" not in manifest:
+        # Preserve historical empty-registry rehearsal manifests. A nonempty
+        # registry always requires an explicitly reviewed exact baseline.
+        return observed["generation"] == 0
+    expected = manifest["production_registry_baseline"]
+    return (
+        isinstance(expected, Mapping)
+        and set(expected) == set(observed)
+        and type(expected["generation"]) is int
+        and type(expected["count"]) is int
+        and dict(expected) == observed
+    )
 
 
 def evaluate_preprod_boundary(
@@ -92,10 +158,7 @@ def evaluate_preprod_boundary(
                     reasons.append("OWNER_APPROVAL_RECEIPT_MISSING")
                 if case.get("approval_exact_action_verified") is not True:
                     reasons.append("EXACT_ACTION_APPROVAL_UNVERIFIED")
-    if (not isinstance(live_registry, Mapping) or
-            live_registry.get("status") != "succeeded" or
-            live_registry.get("generation") != 0 or
-            live_registry.get("playbooks") != []):
+    if not _registry_baseline_matches(manifest, live_registry):
         reasons.append("PRODUCTION_REGISTRY_BASELINE_CHANGED")
     # An authenticated chat assertion cannot replace an independent Jason
     # Owner-authenticated admin session. No token is accepted here.
@@ -130,8 +193,7 @@ def redacted_boundary_summary(manifest: Mapping[str, Any], *, main_sha: str,
         "boundary_version": "json-preprod-v1",
         "live_provider_authorized_playbooks": sum(x.allowed for x in decisions.values()),
         "live_provider_blocked_playbooks": sum(not x.allowed for x in decisions.values()),
-        "all_19_candidates_unactivated": registry_status.get("generation") == 0
-            and registry_status.get("playbooks") == [],
+        "all_19_candidates_unactivated": _registry_baseline_matches(manifest, registry_status),
         "production_activation_allowed": False,
         "legacy_retirement_allowed": False,
         "blocked_reason_codes": sorted(set(code for decision in decisions.values()
