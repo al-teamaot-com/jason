@@ -409,6 +409,11 @@ def integrated_host(case, tmp_path, monkeypatch):
     prof=a.profile(plan);store=decision.store
     store.retain_reviewed_offer(scope=plan.scope(),profile=prof,at=NOW)
     db=database(p.AUTHORITY,plan);db.close()
+    # The concrete host checks the production UID contract even in this private
+    # fixture. Preserve that check when the existing disposable CI runs as Root.
+    if os.geteuid() == 0:
+        assert p.AUTHORITY == tmp_path / "canonical.sqlite"
+        os.chown(p.AUTHORITY, 1000, 1000)
     mapping={f.path:(f.path if f.path==a.POLICY else files/f.path.name) for f in plan.files}
     for f in plan.files:
         if f.before is not None:
