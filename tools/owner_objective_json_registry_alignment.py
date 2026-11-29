@@ -17,6 +17,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import sqlite3
 import stat
 import subprocess
@@ -274,15 +275,41 @@ def capture_snapshot(source, snapshot, *, expected_source):
          "SNAPSHOT_SLOT_OCCUPIED")
     fd = os.open(snapshot, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
     os.close(fd)
-    with _database_reader(source, expected_source["family"]) as read:
-        write = sqlite3.connect(str(snapshot), timeout=5, isolation_level=None)
-        try:
-            write.execute("PRAGMA synchronous=FULL")
-            _copy_database(read, write)
-            need(write.execute("PRAGMA journal_mode=DELETE").fetchone()[0] == "delete",
-                 "CLOSED_SNAPSHOT_JOURNAL")
-        finally:
-            write.close()
+    # SQLite canonicalizes relative filenames before opening them. A data-owner
+    # process inherits this private cwd but cannot traverse its Root-only parents.
+    # Build a closed SQLite backup in private scratch, then copy only that complete
+    # image through relative file descriptors into the retained working directory.
+    with tempfile.TemporaryDirectory(prefix="jason-registry-backup-", dir="/tmp") as temporary:
+        complete = Path(temporary) / "complete.sqlite3"
+        private_fd = os.open(complete, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        os.close(private_fd)
+        with _database_reader(source, expected_source["family"]) as read:
+            write = sqlite3.connect(str(complete), timeout=5, isolation_level=None)
+            try:
+                write.execute("PRAGMA synchronous=FULL")
+                _copy_database(read, write)
+                need(write.execute("PRAGMA journal_mode=DELETE").fetchone()[0] == "delete",
+                     "CLOSED_SNAPSHOT_JOURNAL")
+            finally:
+                write.close()
+        saved = database_evidence(complete)
+        need(saved["logical"] == expected_source["logical"]
+             and all(saved["family"][suffix] is None for suffix in FAMILY[1:]),
+             "COMPLETE_PRIVATE_SQLITE_BACKUP")
+        destination = _file(snapshot)
+        need(destination.st_size == 0, "NEW_WORKING_SNAPSHOT_CHANGED")
+        out = os.open(snapshot, os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(out, "wb") as target, _data_input(complete) as input_stream:
+            need(_identity(os.fstat(target.fileno())) == _identity(destination)
+                 and os.fstat(target.fileno()).st_size == 0, "WORKING_SNAPSHOT_IDENTITY_CHANGED")
+            size = 0
+            for block in iter(lambda: input_stream.read(1024 * 1024), b""):
+                size += len(block)
+                need(size <= MAX_DATABASE_BYTES, "WORKING_SNAPSHOT_COPY_BOUND")
+                target.write(block)
+            target.flush(); os.fsync(target.fileno())
+        need(_identity(_file(snapshot)) == _identity(destination)
+             and _bytes_hash(snapshot) == saved["family"][""]["sha256"], "CLOSED_WORKING_IMAGE_COPY")
     _sync_file(snapshot)
     actual = database_evidence(snapshot)
     need(actual["logical"] == expected_source["logical"]
@@ -344,16 +371,15 @@ def restore_latest_snapshot(snapshot, target, *, expected_target, snapshot_logic
     # only its own interrupted backup journal. No schema/application constructor
     # is run and no replacement inode is introduced.
     write = sqlite3.connect(str(target), timeout=5, isolation_level=None)
-    read = _readonly(snapshot)
     try:
-        actual = logical_contents(write)
-        need(actual in (expected_target["logical"], snapshot_logical),
-             "UNRELATED_ORIGINAL_CONTENTS")
-        if actual != snapshot_logical:
-            write.execute("PRAGMA synchronous=FULL")
-            _copy_database(read, write)
+        with _database_reader(snapshot, source["family"]) as read:
+            actual = logical_contents(write)
+            need(actual in (expected_target["logical"], snapshot_logical),
+                 "UNRELATED_ORIGINAL_CONTENTS")
+            if actual != snapshot_logical:
+                write.execute("PRAGMA synchronous=FULL")
+                _copy_database(read, write)
     finally:
-        read.close()
         write.close()
     _sync_file(target)
     after = database_evidence(target)
@@ -682,7 +708,7 @@ def owner_data_port(request):
         need(value is None, "READONLY_DATA_ARGUMENTS")
         return database_evidence(DESTINATION)
     work = Path.cwd()
-    info = work.lstat()
+    info = Path(".").lstat()
     need(work.name.endswith(".registry") and _hex(work.name[:-9])
          and stat.S_ISDIR(info.st_mode) and info.st_uid == info.st_gid == DATA_UID
          and stat.S_IMODE(info.st_mode) == 0o700, "RETAINED_PRIVATE_WORKING_DIRECTORY")
@@ -696,7 +722,7 @@ def owner_data_port(request):
             member = Path("latest.sqlite3" + suffix)
             if os.path.lexists(member):
                 member.unlink()
-        install.sync(work)
+        install.sync(Path("."))
         return {"private_latest_absent": True}
     if operation in ("capture-before", "capture-latest"):
         source = SOURCE if operation == "capture-before" else DESTINATION
@@ -809,16 +835,41 @@ class RegistryAlignmentHost(ticket.TicketCoreReleaseHost):
         return result
 
     def _data(self, operation, value=None, *, working=False):
-        need(operation in ("source-evidence", "destination-evidence") or self._held, "HELD_DATA_EFFECT")
-        if operation not in ("source-evidence", "destination-evidence"):
+        from tools.owner_objective_journal_admission import _writer_parent_death
+        mutation = operation not in ("source-evidence", "destination-evidence")
+        need(not mutation or self._held, "HELD_DATA_EFFECT")
+        inherited = ()
+        if mutation:
             self._retained(self.plan, self._own_reference)
+            journal = self._barrier_for(self.plan, self._own_reference).host
+            # Recovery cleanup may be the first data operation in this process.
+            # Reacquire only the existing serialization lock; never arm or resume
+            # admission here. The original retained transaction owns those effects.
+            journal.acquire()
+            need(type(journal.lock_fd) is int and journal.lock_fd >= 0, "HELD_JOURNAL_SERIALIZATION")
+            inherited = (journal.lock_fd,)
         closure = str(Path(__file__).resolve().parents[1])
         code = _DATA_PROGRAM.replace("__PINNED_ROOT_CLOSURE__", repr(closure))
-        result = subprocess.run([*install.AL, "/usr/bin/python3", "-I", "-B", "-c", code],
-            input=p.canonical(dict(operation=operation, value=value)), capture_output=True,
-            timeout=90, cwd=self._workdir(self.plan) if working else "/")
-        need(result.returncode == 0 and len(result.stdout) <= 2_000_000, "FIXED_DATA_OWNER_OPERATION")
-        return json.loads(result.stdout)
+        parent_pid = os.getpid()
+        # No runuser wrapper: the actual writer is the fenced direct child.
+        child = subprocess.Popen(["/usr/bin/python3", "-I", "-B", "-c", code],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            user=DATA_UID, group=DATA_UID, extra_groups=(), start_new_session=True,
+            preexec_fn=lambda: _writer_parent_death(parent_pid), pass_fds=inherited,
+            cwd=self._workdir(self.plan) if working else "/",
+            env={"PATH": "/usr/bin:/bin", "HOME": "/home/al", "USER": "al",
+                 "LOGNAME": "al", "LANG": "C.UTF-8"})
+        try:
+            out, err = child.communicate(p.canonical(dict(operation=operation, value=value)), timeout=90)
+        except BaseException:
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            child.wait()
+            raise
+        need(child.returncode == 0 and len(out) <= 2_000_000, "FIXED_DATA_OWNER_OPERATION")
+        return json.loads(out)
 
     def _configuration_contract(self, name):
         raw = self._docker("exec", "--user", "1000:1000", "-e", REGISTRY_ENV + "=" + str(DESTINATION),

@@ -152,3 +152,48 @@ Evidence is retained at
 /srv/jason/archive/engineering-artifacts/json-registry-alignment-20261129.43_qt3h0
 (coherent-final.log, coherent-final.xml and coherent-final-command.json).
 Earlier development-overlay runs are explicitly labeled and are not the final gate.
+
+### Actual data-owner credential boundary
+
+The earlier 43-case gate substituted the data-owner UID for its unprivileged
+fixture and therefore did not prove access beneath the real Root-only ledger
+ancestors. A separate real UID0-to-UID1000 observation reproduced two failures:
+absolute cwd metadata lookup was denied, and SQLite canonicalized a relative
+snapshot name into an inaccessible absolute path.
+
+The correction keeps the original Root-private staging location, mode0700
+ancestors, UID1000 working directory and atomic same-filesystem publication.
+Directory metadata and fsync use the inherited relative cwd. SQLite first creates
+a complete, closed, no-sidecar backup in a private UID1000 temporary directory.
+The existing logical/family proof verifies that image before a bounded relative
+file-descriptor copy into the retained working snapshot. The byte count, inode,
+image hash and complete snapshot proof are checked again; empty or interrupted
+copies cannot become publication authority. Restore reads its retained image
+through the existing guarded reader and continues to preserve the original inode.
+The live source remains on the WAL-aware reader whenever committed WAL exists.
+
+The fixed data port also uses the existing journal writer lifetime boundary:
+a direct UID1000/GID1000 child, no supplementary groups, the existing parent-death
+guard, and the held existing journal serialization descriptor for every mutating
+operation. Recovery reacquires that descriptor under the original claim without
+arming or resuming admission. Timeout or interruption kills the process group
+and joins the writer before control returns. Read-only evidence does not acquire
+mutation authority. No new executor, approval mechanism, directory permission,
+operation, scope or production admission is introduced.
+
+Three real-credential regression cases exercise the unchanged data port against
+private paths: full capture/publication/latest-write restoration below Root-only
+ancestors, death of the actual mutating child with its exact Root parent while it
+owns the inherited lock, and timeout kill/join before recovery may proceed.
+They run in the existing disposable UID0 gate; unprivileged host runs explicitly
+exclude them and cannot stand in for their result.
+
+The corrected coherent gate passed **43 tests, zero failures or skips** (three
+actual-UID cases deliberately deselected) in 24.30 seconds. The separate pinned,
+network-disabled disposable UID0 container then passed **all three actual-UID
+cases, zero failures or skips**, in 8.94 seconds. Together these verify 46 distinct
+cases. The independent reviewer accepted both corrected code paths and checked
+the source/test hashes before and after the credential-boundary run. Commands,
+logs, JUnit and source hashes are retained at
+/srv/jason/archive/engineering-artifacts/json-registry-uid-correction-20261129.1k8iy9vk.
+These are source/private-fixture results, not production acceptance.
