@@ -2787,6 +2787,10 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
         from autonomous_remediation.autonomous_principal import AutonomousPrincipal
         authority_grant_workflow = AuthorityGrantWorkflow(universal_approval_handler.issuer,
             grant_invoker, AutonomousPrincipal())
+    from .authority_grant_readback import build_enrollment_readback
+    authority_grant_enrollment_readback = build_enrollment_readback(
+        policy=authority_action_policy, workflow=authority_grant_workflow,
+        capabilities=capabilities, handler=universal_approval_handler)
     constant_contact_import_workflow = None
     if constant_contact_import_invoker is not None:
         from .constant_contact_import_workflow import ConstantContactImportWorkflow
@@ -3465,6 +3469,7 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
         governed_orchestrator=orchestrator,
         universal_approval_handler=universal_approval_handler,
         authority_grant_workflow=authority_grant_workflow,
+        authority_grant_enrollment_readback=authority_grant_enrollment_readback,
         constant_contact_import_workflow=constant_contact_import_workflow,
         constant_contact_reconciliation_worker=constant_contact_reconciliation_worker,
         identity_authority=identity_authority,

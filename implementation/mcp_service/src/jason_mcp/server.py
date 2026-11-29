@@ -9088,6 +9088,8 @@ async def grafana_component_control_bulk(request: StarletteRequest):
 
 async def healthz(_request):
     actions = _active_action_capabilities()
+    runtime = _runtime()
+    enrollment_readback = getattr(runtime, "authority_grant_enrollment_readback", None)
 
     return JSONResponse(
         {
@@ -9101,6 +9103,8 @@ async def healthz(_request):
             "write_tools_enabled": bool(actions),
             "write_capabilities": actions,
             "mcp_path": "/mcp",
+            **({"authority_grant_enrollment": dict(enrollment_readback())}
+               if enrollment_readback is not None else {}),
         }
     )
 

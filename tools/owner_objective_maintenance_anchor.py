@@ -48,7 +48,11 @@ def verify_anchor():
     need(os.geteuid()==0 and sys.flags.isolated and sys.dont_write_bytecode
          and Path(__file__).resolve()==ENTRY,"INSTALLED_ROOT")
     doc=json.loads(pinned_bytes(PINS,0o400))
-    need(set(doc)=={"schema_version","source_sha","files_sha256"} and doc["schema_version"]=="1.0"
+    legacy = doc.get("schema_version") == "1.0"
+    expected_fields = {"schema_version", "source_sha", "files_sha256"}
+    if not legacy:
+        expected_fields.add("admitted_actions")
+    need(set(doc)==expected_fields and doc["schema_version"] in ("1.0", "2.0")
          and re.fullmatch("[0-9a-f]{40}",doc["source_sha"])
          and 1<=len(doc["files_sha256"])<=32,"PINS")
     for name,digest in doc["files_sha256"].items():
@@ -62,8 +66,25 @@ def verify_anchor():
              ==set(doc["files_sha256"]),"CLOSURE")
     sys.path[:0]=[str(ANCHOR),str(NATIVE)]
     from tools import owner_objective_current_install_plan as p
-    need(set(doc["files_sha256"])==set(p.ANCHOR_FILES),"EXPECTED_CLOSURE")
+    if legacy:
+        need(set(doc["files_sha256"])==set(p.ANCHOR_FILES),"EXPECTED_CLOSURE")
+    else:
+        # The new closure and action admission require a separately reviewed
+        # independent Root installation. Ordinary refresh cannot write PINS or
+        # any anchor file, and a schema-1 record never admits this action.
+        from tools.owner_objective_authority_enrollment import admission
+        admission(doc)
     return doc,p
+
+
+def authority_boundary_pins(*, execution=False):
+    """Fixed Root source of v2 admission, never a worker-supplied allow flag."""
+    pins, p = verify_anchor()
+    from tools.owner_objective_authority_enrollment import admission
+    admission(pins)
+    if execution:
+        need(state_is_own_executor(p), "FIXED_SERVICE")
+    return pins
 
 
 def context(p,pins,*,retained_config=None):
@@ -171,6 +192,15 @@ def handle_handoff(p,pins):
     body=json.loads(pinned_bytes(p.ANCHOR_HANDOFF,0o400))
     need(set(body)=={"scope_sha256","reference"} and re.fullmatch("[0-9a-f]{64}",body["scope_sha256"]),"HANDOFF")
     ref=body["reference"]
+    if pins.get("schema_version") == "2.0":
+        # Only the independently pinned v2 closure can import the expanded
+        # action. It consumes the SAME immutable handoff and original store.
+        from tools.pmv4_teams_objective_store import RootObjectiveStore
+        from tools.owner_objective_authority_enrollment import ACTION, dispatch_authority_handoff
+        offered = RootObjectiveStore().reviewed_offer(p.MAINTENANCE_COMPONENT)
+        if (offered is not None and offered["scope"].get("action") == ACTION
+                and p.hash_bytes(p.canonical(offered["scope"])) == body["scope_sha256"]):
+            return dispatch_authority_handoff(pins, body)
     # If the previous process died between config and registration writes,
     # use the immutable exact before-image solely to recover the retained
     # transaction. Current policy/grants and original signature still bind.
@@ -198,7 +228,8 @@ def handle_handoff(p,pins):
     from tools.pmv4_teams_objective_admission import ReviewedNativeProfile
     profile=ReviewedNativeProfile(**{**offer["profile"],"steps":tuple(offer["profile"]["steps"])})
     args=profile.material()["steps"][0]["arguments"]
-    need(teams_reference(claim,capability=profile.steps[0]["capability_name"],arguments=args)==ref
+    need(teams_reference(claim,capability=profile.steps[0]["capability_name"],
+                         version=profile.steps[0]["capability_version"],arguments=args)==ref
          and profile.sha256==offer["profile_sha256"] and args["scope_sha256"]==body["scope_sha256"],
          "HANDOFF_CLAIM")
     if outcome is None:
@@ -260,14 +291,27 @@ def exclusive(p):
 def main():
     pins,p=verify_anchor()
     args=sys.argv[1:]
+    if args == ["authority-admission"]:
+        from tools.owner_objective_authority_enrollment import admission
+        print(json.dumps(admission(pins), sort_keys=True));return
+    if len(args)==4 and args[0]=="review-authority":
+        from tools.owner_objective_authority_enrollment import admission, review_authority
+        admission(pins)
+        print(json.dumps(review_authority(*args[1:]),sort_keys=True));return
     if len(args)==4 and args[0]=="review":
         print(json.dumps(review(p,pins,*args[1:]),sort_keys=True));return
     if len(args)==2 and args[0]=="preflight":
         cfg,store,_=context(p,pins)
         offer=store.reviewed_offer(p.MAINTENANCE_COMPONENT)
-        ready=(p.MAINTENANCE_COMPONENT in cfg["operations"] and offer is not None
-               and p.hash_bytes(p.canonical(offer["scope"]))==args[1]
-               and exact_before(p,offer["scope"]))
+        ready=False
+        if (p.MAINTENANCE_COMPONENT in cfg["operations"] and offer is not None
+                and p.hash_bytes(p.canonical(offer["scope"]))==args[1]):
+            if offer["scope"].get("action") == "ENROLL-EXACT-FINITE-CLIENT-AUTHORITY":
+                from tools.owner_objective_authority_enrollment import admission, exact_before_scope
+                admission(pins)
+                ready=exact_before_scope(offer["scope"])
+            else:
+                ready=exact_before(p,offer["scope"])
         print(json.dumps({"ready":ready}));return
     if args==["--verify-only"]:
         context(p,pins)

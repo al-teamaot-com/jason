@@ -959,7 +959,7 @@ for directory in sorted(store.root.iterdir()):
             args=claim['step_material']['arguments']
             assert args['component_id']=='approval-infrastructure'
             assert args['scope_sha256']==args['manifest_sha256']==own['scope_sha256']
-            assert l.co.teams_reference(claim,capability=step['capability_name'],
+            assert l.co.teams_reference(claim,capability=step['capability_name'],version=step['capability_version'],
                 arguments={k:v for k,v in args.items() if k!='native_profile_sha256'})==own['reference']
         elif outcome is None:
             assert not started and step['capability_name']==l.co.TEAMS_RELEASE_CAPABILITY
@@ -1021,20 +1021,33 @@ class RefreshHost(Host):
             scope=row["scope"]
             need(row["owner_oid"]==p.OWNER_OID and row["scope_sha256"]==key
                  and p.hash_bytes(p.canonical(scope))==key,"REFRESH_HISTORY")
-            if scope["action"] not in (p.SUCCESSOR_ACTION,p.REFRESH_ACTION,
-                                       p.ENROLLMENT_ACTION):continue
+            authority_action = scope["action"] == "ENROLL-EXACT-FINITE-CLIENT-AUTHORITY"
+            if scope["action"] not in (p.SUCCESSOR_ACTION,p.REFRESH_ACTION,p.ENROLLMENT_ACTION) and not authority_action:continue
+            authority_plan = None
+            if authority_action:
+                from tools.owner_objective_authority_enrollment import restore_intent
+                authority_plan, _ = restore_intent(row)
             result=json.loads(read(p.LEDGER/(key+".result.json"),0,0o400))
             need(result["scope_sha256"]==key,"REFRESH_HISTORY_RESULT")
-            if (scope["source_sha"]==config["source_sha"] and result["status"] in
+            worker_source = scope["source_sha"]
+            if authority_plan is not None:
+                worker_source = json.loads(next(f.after for f in authority_plan.files if f.path==p.CONFIG))["source_sha"]
+            if (worker_source==config["source_sha"] and result["status"] in
                     ("successor_activation_verified","successor_activation_verified_recovered",
                      "refresh_verified","refresh_verified_recovered",
-                     "maintenance_enrollment_verified")):
+                     "maintenance_enrollment_verified","authority_enrollment_verified")):
                 entries={f["path"]:f for f in scope["files"]}
+                if authority_plan is not None:
+                    entries.update({path:{"after_sha256":digest} for path,digest in
+                                    authority_plan.evidence["protected_files"].items()})
                 if scope["action"]==p.ENROLLMENT_ACTION:
                     entries.update({f["path"]:f for f in scope["activation_files"]})
-                need(all(entries[str(t)]["after_sha256"]==p.hash_bytes(raw)
-                         for t,raw in observed.items()),"REFRESH_PREDECESSOR_BYTES")
-                matches.append(key)
+                # A separately verified policy enrollment can preserve the
+                # worker source while superseding its policy pins. Select the
+                # one exact current image, never a mismatching older receipt.
+                if all(entries.get(str(t),{}).get("after_sha256")==p.hash_bytes(raw)
+                       for t,raw in observed.items()):
+                    matches.append(key)
         need(len(matches)==1,"REFRESH_EXACT_PREDECESSOR")
         return matches[0]
 

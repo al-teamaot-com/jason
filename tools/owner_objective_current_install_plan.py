@@ -283,9 +283,16 @@ ANCHOR_FILES = tuple(sorted({
 
 
 def registration_for(config):
+    version = config.get("maintenance_contract_version", "1.0.0")
+    need(version in ("1.0.0", "2.0.0") and
+         (version == "1.0.0" or MAINTENANCE_COMPONENT in config["operations"]),
+         "MAINTENANCE_CONTRACT_VERSION")
+    # Version 2 is a separately admitted independent boundary, not a setting
+    # this installer/ordinary refresh is allowed to turn on.
     return dict(schema_version="2.0", ready=True, source_sha=config["source_sha"],
                 policy_digest=config["policy_digest"], requester_identity_id=SERVICE,
-                contracts=[[CAPABILITIES[op],"1.0.0"] for op in sorted(config["operations"])])
+                contracts=[[CAPABILITIES[op], version if op == MAINTENANCE_COMPONENT else "1.0.0"]
+                           for op in sorted(config["operations"])])
 
 
 def maintenance_policy(raw):
@@ -446,12 +453,17 @@ class RefreshPlan:
     evidence: dict
 
     def scope(self):
-        return dict(action=REFRESH_ACTION,source_sha=self.source_sha,reviewed_sha=self.reviewed_sha,
+        scope = dict(action=REFRESH_ACTION,source_sha=self.source_sha,reviewed_sha=self.reviewed_sha,
             files=[f.scope() for f in self.files],grants_preserved=list(self.grants),observed=self.evidence,
             canonical_database=str(APPROVAL_DB),activation_ledger=str(LEDGER),
             temporarily_paused_listeners=[UNITS[1]],
             production_container_replacement_allowed=False,provider_mutations_allowed=False,
             standing_authority=False,rollback="restore-exact-trusted-closure-and-original-registration")
+        config = json.loads(next(f.before for f in self.files if f.path == CONFIG))
+        if config.get("maintenance_contract_version") == "2.0.0":
+            scope.update(scope_schema_id="native-approval-closure-v2",
+                         capability_name="release.approval.maintenance.refresh", capability_version="2.0.0")
+        return scope
 
     @property
     def digest(self):
@@ -513,6 +525,11 @@ def refresh_profile(plan):
         observed=observed,source=source,grants=plan.grants,evidence=plan.evidence)
     need(rebuilt==plan,"REFRESH_PLAN_EXACT")
     cfg=json.loads(observed[CONFIG])
+    version = cfg.get("maintenance_contract_version", "1.0.0")
+    arguments = dict(component_id="approval-infrastructure",candidate_sha=plan.source_sha,
+                     rollback_sha=cfg["source_sha"],scope_sha256=plan.digest,manifest_sha256=plan.digest)
+    if version == "2.0.0":
+        arguments.update(action_id=REFRESH_ACTION,scope_schema_id="native-approval-closure-v2")
     return ReviewedNativeProfile(
         "approval-infrastructure",cfg["policy_digest"],
         "Repair the existing Jason approval infrastructure",
@@ -521,10 +538,8 @@ def refresh_profile(plan):
         "and preserve every existing decision. Restore exact previous bytes if verification fails.",
         "No provider writes, production container replacements, new grants, standing authority, "
         "new approval channel, or policy expansion.",
-        ({"capability_name":"release.approval.maintenance.refresh","capability_version":"1.0.0",
-          "arguments":{"component_id":"approval-infrastructure","candidate_sha":plan.source_sha,
-                       "rollback_sha":cfg["source_sha"],"scope_sha256":plan.digest,
-                       "manifest_sha256":plan.digest}},),maximum_lifetime_seconds=900)
+        ({"capability_name":"release.approval.maintenance.refresh","capability_version":version,
+          "arguments":arguments},),maximum_lifetime_seconds=900)
 
 
 class SignedRefreshDecision:
@@ -566,7 +581,8 @@ class SignedRefreshDecision:
         need({k:retained["step_material"].get(k) for k in expected}==expected,
              "REFRESH_ORIGINAL_CLAIM_SCOPE")
         args=profile.material()["steps"][0]["arguments"]
-        reference=teams_reference(retained,capability=profile.steps[0]["capability_name"],arguments=args)
+        reference=teams_reference(retained,capability=profile.steps[0]["capability_name"],
+                                  version=profile.steps[0]["capability_version"],arguments=args)
         need(native_preflight(reference) is True,"REFRESH_LIVE_SCOPE_CHANGED")
         def preflight(enrollment,step):
             return (len(enrollment["material"]["requests"])==1
@@ -575,7 +591,8 @@ class SignedRefreshDecision:
             signed_envelope=self.signed_envelope,at=self.clock(),verify_ports=ports,
             native_preflight=preflight,readback_only=True)
         need(claim["already_verified"] is False,"REFRESH_CLAIM_ALREADY_RESOLVED")
-        need(reference==teams_reference(claim,capability=profile.steps[0]["capability_name"],arguments=args),
+        need(reference==teams_reference(claim,capability=profile.steps[0]["capability_name"],
+                                         version=profile.steps[0]["capability_version"],arguments=args),
              "REFRESH_ORIGINAL_CLAIM_CHANGED")
         return reference
 
@@ -597,7 +614,8 @@ class SignedRefreshDecision:
         need({k:retained["step_material"].get(k) for k in expected}==expected,
              "REFRESH_READBACK_ORIGINAL_SCOPE")
         args=profile.material()["steps"][0]["arguments"]
-        reference=teams_reference(retained,capability=profile.steps[0]["capability_name"],arguments=args)
+        reference=teams_reference(retained,capability=profile.steps[0]["capability_name"],
+                                  version=profile.steps[0]["capability_version"],arguments=args)
         receipt=dict(status="verified",
             **{k:reference[k] for k in ("approval_id","plan_fingerprint","step_index","claim_id")},
             **{k:args[k] for k in ("candidate_sha","scope_sha256","manifest_sha256")})
@@ -608,7 +626,7 @@ class SignedRefreshDecision:
         need(actual==receipt,"REFRESH_NATIVE_READBACK_REQUIRED")
         def exact(claim):
             need(teams_reference(claim,capability=profile.steps[0]["capability_name"],
-                                 arguments=args)==reference,"REFRESH_READBACK_CLAIM_CHANGED")
+                                 version=profile.steps[0]["capability_version"],arguments=args)==reference,"REFRESH_READBACK_CLAIM_CHANGED")
             return actual
         return self.store.complete_from_native_readback(approval_id=self.approval_id,
                     step_index=0,native_readback=exact)

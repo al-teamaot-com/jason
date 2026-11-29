@@ -131,7 +131,10 @@ class ReviewedNativeProfile:
                  and args["component_id"] == self.component_id
                  and all(type(args[k]) is str and _SHA.fullmatch(args[k])
                          for k in ("candidate_sha", "rollback_sha"))
-                 and args["candidate_sha"] != args["rollback_sha"]
+                 and (args["candidate_sha"] != args["rollback_sha"] or (
+                     name == "release.approval.maintenance.refresh" and version == "2.0.0"
+                     and args.get("action_id") == "ENROLL-EXACT-FINITE-CLIENT-AUTHORITY"
+                     and args.get("scope_schema_id") == "authority-enrollment-v1"))
                  and all(type(args[k]) is str and _HEX.fullmatch(args[k])
                          for k in ("scope_sha256", "manifest_sha256")),
                  "NATIVE_PROFILE_ARTIFACTS")

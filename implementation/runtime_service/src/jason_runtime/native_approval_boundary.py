@@ -102,6 +102,42 @@ CONTRACTS = {
     "coordinated-controller": ("release.controller.maintenance.upgrade", "1.0.0"),
     "approval-infrastructure": ("release.approval.maintenance.refresh", "1.0.0"),
 }
+# Source support is not admission. Only the installed Root-custodied registration
+# may replace the existing maintenance contract with this separately reviewed one.
+MAINTENANCE_V2 = ("release.approval.maintenance.refresh", "2.0.0")
+SUPPORTED_CONTRACTS = frozenset((*CONTRACTS.values(), MAINTENANCE_V2))
+MAINTENANCE_V2_SCOPES = {
+    "ENROLL-EXACT-FINITE-CLIENT-AUTHORITY": "authority-enrollment-v1",
+    "REFRESH-EXACT-NATIVE-APPROVAL-CLOSURE": "native-approval-closure-v2",
+}
+
+
+def admitted_component_contract(boundary, component):
+    if component not in CONTRACTS:
+        raise PermissionError("exact registered native component required")
+    name = CONTRACTS[component][0]
+    matches = tuple(c for c in boundary.contracts if c[0] == name)
+    if len(matches) != 1 or matches[0] not in SUPPORTED_CONTRACTS:
+        raise PermissionError("one independently admitted native contract required")
+    return matches[0]
+
+
+def validate_reviewed_contract_arguments(contract, arguments):
+    if contract != MAINTENANCE_V2:
+        if "action_id" in arguments or "scope_schema_id" in arguments:
+            raise PermissionError("versioned maintenance scope requires independent v2 admission")
+        return
+    fields = {"component_id", "candidate_sha", "rollback_sha", "scope_sha256",
+              "manifest_sha256", "action_id", "scope_schema_id"}
+    if (not isinstance(arguments, dict) or set(arguments) != fields
+            or not all(isinstance(value, str) for value in arguments.values())
+            or arguments["component_id"] != "approval-infrastructure"
+            or MAINTENANCE_V2_SCOPES.get(arguments["action_id"]) != arguments["scope_schema_id"]
+            or any(not isinstance(arguments[k], str) or re.fullmatch(r"[0-9a-f]{40}", arguments[k]) is None
+                   for k in ("candidate_sha", "rollback_sha"))
+            or any(not isinstance(arguments[k], str) or re.fullmatch(r"[0-9a-f]{64}", arguments[k]) is None
+                   for k in ("scope_sha256", "manifest_sha256"))):
+        raise PermissionError("exact reviewed v2 maintenance action and scope required")
 
 
 def parse_registration(raw):
@@ -113,9 +149,9 @@ def parse_registration(raw):
             or not re.fullmatch(r"[0-9a-f]{40}", data["source_sha"])
             or not re.fullmatch(r"[0-9a-f]{64}", data["policy_digest"])
             or not isinstance(data["contracts"], list) or not data["contracts"]
-            or any(not isinstance(x, list) or tuple(x) not in CONTRACTS.values()
+            or any(not isinstance(x, list) or tuple(x) not in SUPPORTED_CONTRACTS
                    for x in data["contracts"])
-            or len({tuple(x) for x in data["contracts"]}) != len(data["contracts"])):
+            or len({x[0] for x in data["contracts"]}) != len(data["contracts"])):
         raise PermissionError("invalid native objective registration")
     return data
 

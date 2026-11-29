@@ -13,15 +13,18 @@ from hashlib import sha256
 import json
 import re
 
-from .native_approval_boundary import CONTRACTS
+from .native_approval_boundary import (
+    CONTRACTS, MAINTENANCE_V2, MAINTENANCE_V2_SCOPES,
+    admitted_component_contract, validate_reviewed_contract_arguments,
+)
 
 PREFIX = "planapproval-objective-"
 TTL = 600
 
 
 def review(boundary, component, scope):
-    if (component not in CONTRACTS or CONTRACTS[component] not in boundary.contracts
-            or not re.fullmatch(r"[0-9a-f]{64}", scope)):
+    contract = admitted_component_contract(boundary, component)
+    if not isinstance(scope, str) or not re.fullmatch(r"[0-9a-f]{64}", scope):
         raise PermissionError("exact registered native objective scope required")
     result = boundary.client.call("review", component_id=component)
     p = result["profile"]
@@ -34,36 +37,51 @@ def review(boundary, component, scope):
     expected = []
     for step in p["steps"]:
         args = step["arguments"]
-        if ((step["capability_name"], step["capability_version"]) != CONTRACTS[component]
+        if ((step["capability_name"], step["capability_version"]) != contract
                 or args["scope_sha256"] != scope or args["component_id"] != component
                 or "native_profile_sha256" in args):
             raise PermissionError("reviewed native operation or scope changed")
+        validate_reviewed_contract_arguments(contract, args)
         expected.append({**step, "arguments": {**args, "native_profile_sha256": digest}})
     if result["expected_steps"] != expected:
         raise PermissionError("native profile step bindings changed")
     return p, digest, expected
 
 
-def prepare_review(app, *, component, candidate, reviewed, rollback):
+def prepare_review(app, *, component, candidate, reviewed, rollback, action_id=None, scope_schema_id=None):
     """Request Root-owned review only; no card, approval or action is issued."""
     handler = app.universal_approval_handler
     issuer = handler.issuer if handler else None
     boundary = issuer.native_boundary if issuer else None
     if (boundary is None or component not in CONTRACTS
-            or CONTRACTS[component] not in boundary.contracts
             or boundary.requester_identity_id != "jason-autonomy-worker"
             or any(not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{40}", value)
                    for value in (candidate, reviewed, rollback))):
         raise PermissionError("registered exact native review required")
+    contract = admitted_component_contract(boundary, component)
+    selectors = {}
+    if action_id is not None or scope_schema_id is not None:
+        if (contract != MAINTENANCE_V2 or not isinstance(action_id, str)
+                or not isinstance(scope_schema_id, str)
+                or MAINTENANCE_V2_SCOPES.get(action_id) != scope_schema_id):
+            raise PermissionError("independently admitted exact maintenance review selector required")
+        selectors = {"action_id": action_id, "scope_schema_id": scope_schema_id}
+    elif contract == MAINTENANCE_V2:
+        # The legacy selector means closure refresh; omission cannot enroll authority.
+        action_id = "REFRESH-EXACT-NATIVE-APPROVAL-CLOSURE"
+        scope_schema_id = MAINTENANCE_V2_SCOPES[action_id]
     result = boundary.client.call("prepare", component_id=component,
-        candidate_sha=candidate, reviewed_sha=reviewed, rollback_sha=rollback)
+        candidate_sha=candidate, reviewed_sha=reviewed, rollback_sha=rollback, **selectors)
     profile = result["profile"]
     scope = profile["steps"][0]["arguments"]["scope_sha256"]
     actual, digest, expected = review(boundary, component, scope)
     if (actual != profile or result["profile_sha256"] != digest
             or result["expected_steps"] != expected
             or any(s["arguments"]["candidate_sha"] != candidate
-                   or s["arguments"]["rollback_sha"] != rollback for s in expected)):
+                   or s["arguments"]["rollback_sha"] != rollback for s in expected)
+            or (contract == MAINTENANCE_V2 and any(
+                s["arguments"]["action_id"] != action_id
+                or s["arguments"]["scope_schema_id"] != scope_schema_id for s in expected))):
         raise PermissionError("prepared native review changed")
     return {"status": "reviewed_not_approved", "component_id": component,
             "scope_sha256": scope, "profile_sha256": digest, "profile": profile}
@@ -131,10 +149,13 @@ def main():
     parser.add_argument("--candidate-sha")
     parser.add_argument("--reviewed-sha")
     parser.add_argument("--rollback-sha")
+    parser.add_argument("--action-id", choices=tuple(MAINTENANCE_V2_SCOPES))
+    parser.add_argument("--scope-schema-id", choices=tuple(MAINTENANCE_V2_SCOPES.values()))
     args = parser.parse_args()
     if args.prepare_review:
         if (args.scope_sha256 or args.request_id or
-                not all((args.candidate_sha, args.reviewed_sha, args.rollback_sha))):
+                not all((args.candidate_sha, args.reviewed_sha, args.rollback_sha))
+                or bool(args.action_id) != bool(args.scope_schema_id)):
             parser.error("review requires candidate, reviewed and rollback SHA only")
     elif (not args.scope_sha256 or not args.request_id or
             any((args.candidate_sha, args.reviewed_sha, args.rollback_sha))):
@@ -144,7 +165,8 @@ def main():
     app = build_runtime_application(http_runtime_settings(RuntimeSettings.from_env()))
     if args.prepare_review:
         result = prepare_review(app, component=args.component, candidate=args.candidate_sha,
-                                reviewed=args.reviewed_sha, rollback=args.rollback_sha)
+                                reviewed=args.reviewed_sha, rollback=args.rollback_sha,
+                                action_id=args.action_id, scope_schema_id=args.scope_schema_id)
     else:
         result = issue(app, component=args.component, scope=args.scope_sha256,
                        request_id=args.request_id)

@@ -182,10 +182,21 @@ def current_registration(config):
             or (isinstance(config.get("controller_scope"), dict)
                 and config.get("controller_reviewed_offers") is True)):
         raise PermissionError("OBJECTIVE_CURRENT_REGISTRATION")
+    contracts = dict(CURRENT_CONTRACTS)
+    version = config.get("maintenance_contract_version", "1.0.0")
+    if version not in ("1.0.0", "2.0.0"):
+        raise PermissionError("OBJECTIVE_MAINTENANCE_CONTRACT_VERSION")
+    if version == "2.0.0":
+        if "approval-infrastructure" not in operations or anchor_call("authority-admission") != {
+                "action_id": "ENROLL-EXACT-FINITE-CLIENT-AUTHORITY",
+                "scope_schema_id": "authority-enrollment-v1",
+                "capability_name": "release.approval.maintenance.refresh", "capability_version": "2.0.0"}:
+            raise PermissionError("OBJECTIVE_INDEPENDENT_V2_ADMISSION_REQUIRED")
+        contracts["approval-infrastructure"] = ("release.approval.maintenance.refresh", "2.0.0")
     return {"schema_version": "2.0", "ready": True, "source_sha": config["source_sha"],
             "policy_digest": config["policy_digest"],
             "requester_identity_id": config["requester_identity_id"],
-            "contracts": [list(CURRENT_CONTRACTS[name]) for name in sorted(operations)]}
+            "contracts": [list(contracts[name]) for name in sorted(operations)]}
 
 
 def current_policy(config, plan_digest):
@@ -297,7 +308,7 @@ ANCHOR_ENTRY = Path("/usr/local/lib/jason/owner-objective/anchor/tools/owner_obj
 
 def anchor_call(operation,*args):
     import subprocess
-    if operation not in ("review","preflight"):
+    if operation not in ("review","review-authority","preflight","authority-admission"):
         raise PermissionError("OBJECTIVE_MAINTENANCE_ANCHOR_OPERATION")
     result=subprocess.run(["/usr/bin/python3","-I","-B",str(ANCHOR_ENTRY),operation,*args],
                           cwd="/",capture_output=True,timeout=180)
@@ -322,6 +333,21 @@ class ApprovalInfrastructureObjective:
                 self.profile.policy_digest!=config["policy_digest"] or
                 self.profile.steps[0]["arguments"]["scope_sha256"]!=digest(offer["scope"])):
             raise PermissionError("OBJECTIVE_MAINTENANCE_OFFER_CHANGED")
+        version=config.get("maintenance_contract_version","1.0.0")
+        if (len(self.profile.steps)!=1 or self.profile.steps[0]["capability_name"]!=CURRENT_CONTRACTS["approval-infrastructure"][0]
+                or self.profile.steps[0]["capability_version"]!=version):
+            raise PermissionError("OBJECTIVE_MAINTENANCE_EXACT_CONTRACT")
+        args=self.profile.steps[0]["arguments"]
+        if version=="1.0.0":
+            if offer["scope"].get("action")!="REFRESH-EXACT-NATIVE-APPROVAL-CLOSURE" or any(
+                    key in args for key in ("action_id","scope_schema_id")):
+                raise PermissionError("OBJECTIVE_V1_CLOSURE_ONLY")
+        elif (args.get("action_id"),args.get("scope_schema_id")) not in (
+                ("REFRESH-EXACT-NATIVE-APPROVAL-CLOSURE","native-approval-closure-v2"),
+                ("ENROLL-EXACT-FINITE-CLIENT-AUTHORITY","authority-enrollment-v1")) or (
+                args["action_id"]!=offer["scope"].get("action") or
+                args["scope_schema_id"]!=offer["scope"].get("scope_schema_id")):
+            raise PermissionError("OBJECTIVE_V2_EXACT_TYPED_ACTION")
 
     def preflight(self,*,step_index,after_attempt):
         if step_index!=0:
@@ -335,7 +361,8 @@ class ApprovalInfrastructureObjective:
     def execute(self,claim,*,reauthorize):
         from tools.scoped_backport_coordinated import teams_reference
         args=self.profile.steps[0]["arguments"]
-        ref=teams_reference(reauthorize(),capability=self.profile.steps[0]["capability_name"],arguments=args)
+        ref=teams_reference(reauthorize(),capability=self.profile.steps[0]["capability_name"],
+                            version=self.profile.steps[0]["capability_version"],arguments=args)
         if ref["claim_id"]!=claim["claim_id"]:
             raise PermissionError("OBJECTIVE_MAINTENANCE_CLAIM_CHANGED")
         handoff=PRIVATE/"maintenance-handoff.json"
@@ -430,26 +457,42 @@ def process(message: dict, config: dict, context) -> dict:
     if message.get("schema_version") != "1.0":
         raise PermissionError("OBJECTIVE_REQUEST_SCHEMA")
     now = datetime.now(timezone.utc)
-    if op == "prepare" and set(message) == {
-            "schema_version", "operation", "component_id", "candidate_sha", "reviewed_sha", "rollback_sha"} and registered:
+    prepare_fields={"schema_version", "operation", "component_id", "candidate_sha", "reviewed_sha", "rollback_sha"}
+    prepare_selectors={"action_id","scope_schema_id"}
+    if op == "prepare" and set(message) in (prepare_fields,prepare_fields|prepare_selectors) and registered:
         if message["component_id"] == "approval-infrastructure":
             if ("approval-infrastructure" not in config["operations"]
                     or ports["current_owner_identity"](config["tenant_id"],config["owner_oid"])
                         != config["owner_identity_id"]):
                 raise PermissionError("OBJECTIVE_MAINTENANCE_NOT_REGISTERED")
-            row=anchor_call("review",message["candidate_sha"],message["reviewed_sha"],message["rollback_sha"])
+            version=config.get("maintenance_contract_version","1.0.0")
+            pair=(message.get("action_id"),message.get("scope_schema_id"))
+            operation="review"
+            if set(message)&prepare_selectors:
+                if version!="2.0.0" or pair not in (
+                        ("REFRESH-EXACT-NATIVE-APPROVAL-CLOSURE","native-approval-closure-v2"),
+                        ("ENROLL-EXACT-FINITE-CLIENT-AUTHORITY","authority-enrollment-v1")):
+                    raise PermissionError("OBJECTIVE_PREPARE_EXPLICIT_V2_ACTION_REQUIRED")
+                if pair[0]=="ENROLL-EXACT-FINITE-CLIENT-AUTHORITY":operation="review-authority"
+            row=anchor_call(operation,message["candidate_sha"],message["reviewed_sha"],message["rollback_sha"])
             from tools.pmv4_teams_objective_admission import ReviewedNativeProfile
             profile=ReviewedNativeProfile(**{**row["profile"],"steps":tuple(row["profile"]["steps"])})
             if (profile.sha256!=row["profile_sha256"] or profile.policy_digest!=ports["policy_digest"]
                     or profile.component_id!="approval-infrastructure"):
                 raise PermissionError("OBJECTIVE_MAINTENANCE_PROFILE")
+            ApprovalInfrastructureObjective(row,config)
+            expected_pair=pair if set(message)&prepare_selectors else (
+                ("REFRESH-EXACT-NATIVE-APPROVAL-CLOSURE","native-approval-closure-v2") if version=="2.0.0" else (None,None))
+            actual_args=profile.steps[0]["arguments"]
+            if (actual_args.get("action_id"),actual_args.get("scope_schema_id"))!=expected_pair:
+                raise PermissionError("OBJECTIVE_PREPARE_SELECTED_ACTION_CHANGED")
             retained=store.retain_reviewed_offer(scope=row["scope"],profile=profile,at=now)
             return {"profile":retained["profile"],"profile_sha256":retained["profile_sha256"],
                     "expected_steps":list(profile.expected_steps())}
         # Staging a typed, independently reviewed offer is non-mutating with
         # respect to application/authority policy. No request selects code,
         # file paths, grants, scope bytes or an approval decision.
-        if (message["component_id"] != "coordinated-controller"
+        if (set(message)&prepare_selectors or message["component_id"] != "coordinated-controller"
                 or config.get("controller_reviewed_offers") is not True
                 or "coordinated-controller" not in config.get("operations", [])
                 or ports["current_owner_identity"](config["tenant_id"], config["owner_oid"]) !=

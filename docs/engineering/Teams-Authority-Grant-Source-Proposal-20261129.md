@@ -1,6 +1,6 @@
 # Signed Teams authority enrollment — source proposal
 
-Status: source implementation and isolated verification; not enrolled or deployed.
+Status: draft PR #2840; source implementation and isolated verification; not enrolled or deployed.
 
 ## Purpose and boundary
 
@@ -113,12 +113,49 @@ requires `REFRESH_ACTION` and its exact `REFRESH_TARGETS`; it builds the review
 using its own pinned installer. Updating a mutable helper cannot expand it.
 
 Consequently, the existing Runtime compatibility release and ordinary refresh
-cannot activate this route. An executable, narrowly typed enrollment preparation
-and explicit independent-boundary admission are still required. That preparation
-must include fixed policy/route bytes, the exact four action grants, before-images,
-rollback, audit and consumer readback. The old installed anchor must continue to
-reject the new action. Any anchor upgrade needs its own exact reviewed authority;
-this proposal never relabels the expansion as an unchanged refresh.
+cannot activate this route. This draft prepares an explicit
+`release.approval.maintenance.refresh@2.0.0` action behind a separately reviewed
+independent admission. The installed @1 anchor remains unable to admit it. The
+source-supported @2 pair for enrollment is
+`ENROLL-EXACT-FINITE-CLIENT-AUTHORITY` / `authority-enrollment-v1`; closure refresh
+has the distinct pair `REFRESH-EXACT-NATIVE-APPROVAL-CLOSURE` /
+`native-approval-closure-v2`. These are different exact scopes, not aliases.
+
+The Root-custodied registration must explicitly replace maintenance @1 with @2
+only after the independent admission is installed. Runtime rejects simultaneous
+versions of one capability. Merely deploying this source creates neither the
+registration nor the authority. The enrollment transaction preserves that
+already-admitted native contract list and updates only its approval-policy digest.
+
+### Existing caller and actual-process verification
+
+The existing `native_objective_issuance.prepare_review` and its existing CLI are
+the request entry. An admitted @2 caller may supply only `action_id` and
+`scope_schema_id` in addition to the existing component/candidate/reviewed/rollback
+identifiers. These select one fixed Root-built review; they cannot supply policy,
+grant material or file paths. @1 rejects these selectors. Omitting them under @2
+still means closure refresh, and a returned authority-enrollment profile is denied.
+The existing `issue` path takes the exact reviewed scope and stable request ID,
+uses the same shared plan issuer, and retains the original signed Teams decision.
+
+The existing Runtime and MCP `GET /healthz` responses expose
+`authority_grant_enrollment` from the application actually serving requests.
+`jason-runtime` and `jason-mcp-pilot` must both report `status: ready`, the exact
+loaded/current authority policy digest, exact loaded/current shared approval
+policy digest, matching native policy digest, the two current contract tokens,
+`workflow_ready: true` and their process ID. The host independently pins container
+identity, image and current authority-store rows. A temporary Python application,
+a source-only probe, or a newly composed substitute cannot supply this evidence.
+
+Registration is performed at composition. Installing an enabled policy into
+already-running consumers does not load it. The typed host transaction must
+pause both exact consumers, retain before-images, apply/audit the exact four-grant
+and fixed-file delta, enable the policy last, resume the pinned consumers and
+verify both real responses. A stale process, changed policy or missing readback
+is not a successful enrollment. Recovery must reuse the original consumed native
+claim and original signed decision; it cannot reissue a card or extend approval.
+The separately reviewed independent anchor admission is still required before
+this source path can operate. No live @2 admission or enrollment was performed.
 
 ## First Activity acceptance grant request
 
@@ -164,9 +201,20 @@ catalog's exact `service_ticket_note,ticket_note,ticket` string.
 }
 ```
 
-This request grants no provider action by itself. The Activity acceptance still
-needs the reviewed deployed JSON worker, test-target hold, exact approved note
-operations and provider readback. No live grant or acceptance has been claimed.
+This request grants no provider action by itself. Activity acceptance still needs
+the reviewed deployed JSON worker, immutable active JSON version, exact-version
+promotion, Root-custodied selection/hold, exact approved note operations and
+provider readback. No live grant or acceptance has been claimed.
+
+The current source has further governance gaps outside this PR. The MCP
+`activate_json_playbook`/`retire_json_playbook` methods directly mutate the JSON
+registry after the Owner sign-in; they do not yet use a signed Teams plan.
+`autonomy_admin.promote_registered_playbook` writes a nonexpiring promotion from
+the legacy source registry and a supplied Owner identity; it does not bind the
+active immutable JSON row or an original signed decision. `ReviewedShadowPolicyFile`
+checks Root custody of a selection/hold file but does not publish it. Those paths
+need their own exact governed activation preparation. Authority enrollment and
+the four client grants do not establish those prerequisites or acceptance.
 
 ## Verification and integration coordination
 
@@ -185,10 +233,20 @@ The existing draft shared-ingress PR #2820 at
 `d7650b1a3b90e518437a015c02b01e23a73969ba` rejects the two legacy authority
 methods; this proposal replaces only those rejection/direct-write bodies with
 the actual signed workflow. Its other ingress changes remain independently owned.
-The continuation change overlaps a protected path of the separately reviewed
-Runtime compatibility candidate `665d376d1927fa542ae76b6592deb40adca3ef44`.
-Keep this proposal unmerged until that offer is deployed or its exact successor
-is reviewed. Source tests do not authorize changing the existing offer.
+This source unit was rebased onto protected main
+`2dd451deb3633c112c7b6998e378cb1b179cefa0`, including Activity #2838. Runtime
+compatibility candidate `665d376d1927fa542ae76b6592deb40adca3ef44` and its phase2
+maintenance enrollment have since been independently verified by the release
+workstream; their earlier sequencing hold is satisfied. Keep this proposal draft
+until typed enrollment preparation and independent source review are complete.
+New maintenance@2 independent trust admission remains separately authorized.
+
+Other reviewed composition overlaps are #2832 at
+`db6e564f3609c5b4d511003b06ff59ba45eb32c0` (engineering reasoner construction)
+and #2734 at `d607b2a805a2fa64bbafe21a9abbd92330d55cc5` (IT Glue provider setup).
+Their hunks are separate from this change's shared-Teams authority wiring. The
+VulScan worker workstream also changes the separate owner-notification hold
+constructor; its policy hold must be preserved during integration.
 
 ### Recorded source verification
 
@@ -209,3 +267,56 @@ is reviewed. Source tests do not authorize changing the existing offer.
   Primary logs: `affected-tests-final.log`, `shared-regression.log`,
   `gateway-parser.log`, `socket-identity-final.log`. Initial failed environment
   probes remain retained; no live provider evidence is claimed.
+
+### Activation consumer and issuer verification
+
+- Runtime authority/native/HTTP selection: **112 passed** in a private host
+  fixture, including the actual native `issue` function through the real shared
+  plan service and original signed Teams callback for the admitted @2 contract.
+- MCP authority suite: **32 passed** in the isolated dependency container,
+  including the same cached-process health readback and existing tool through
+  the real signed grant/revoke workflow. MCP-dependent integration cases live
+  in this suite so Runtime-only CI does not need the MCP SDK.
+- Logs: `activation-runtime-tests.log`, `activation-mcp-tests.log` in the evidence
+  directory above. A rejected omitted-selector response test initially exposed
+  a missing equality check; the implementation now compares the exact returned
+  action/schema with the explicit or default requested pair, and the case passes.
+
+### Typed host source verification and remaining admission
+
+`tools/owner_objective_authority_enrollment.py` now contains the executable
+fixed host adapter and existing queue dispatcher, as well as the typed plan.
+The adapter uses the existing independent anchor, Root store, native handoff,
+locks and audit. Its fixed UID1000 helper can only apply the retained four-grant
+transaction to the existing authority database while both consumers are paused.
+All four mutations and their original-claim audit commit together. Rollback
+preserves revocation tombstones. A distinct new exact reviewed before-image can
+produce fresh IDs; replay of the original plan cannot revive them.
+
+The host preparation selection completed **174 tests with 2 explicit skips**.
+The skipped cases belong to existing disposable Root CI jobs: the UID0 file
+fixture and a transient-systemd-unit fixture. No privileged host test was run in
+production. `authority-enrollment-host-final.log` retains the exact result.
+A pin-only closure test copies only the independently pinned module and shared
+Owner reader, poisons the normal package import and verifies the fixed relative
+reader is used; its Owner validator is unchanged.
+
+Additional integration evidence is `activation-composition-readback.log`
+(10 passed), `activation-same-source-issuer.log` (2 passed), and
+`catalog-successor-tests.log` (6 passed). These selections overlap earlier cases
+and are not summed as unique coverage. The catalog successor review is recorded
+in `reviews/CATALOG_ADMISSION_SIGNED_OWNER_TEST_SUCCESSOR_20261129.md`; it retains
+the old pin, the exact reviewed successor and the protected-main ancestry gate.
+The `ea7083a` ancestor must be preserved during subsequent integration.
+
+The currently installed old anchor still rejects this typed action. The first
+independent @2 boundary admission is a separate, unperformed trust transition.
+The proposed future `UPGRADE-EXACT-INDEPENDENT-MAINTENANCE-ANCHOR` /
+`maintenance-anchor-successor-v1` action remains denied by this committed unit;
+its immutable-generation handler and independent tests are a separate source
+preparation. This draft does not claim that future trust updates are implemented.
+
+The #2820 overlap also adds `request_reviewed` and its tests in native issuance.
+Its exact candidate and stable-request behavior must be preserved, replacing its
+@1-only contract lookup with this proposal's independently admitted variant
+selection when the branches are reconciled. Neither path may invent approval.

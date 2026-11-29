@@ -314,3 +314,56 @@ def test_v41_privileged_grant_wrong_claims_fail_closed(
     )
     assert result == {"status": "rejected", "error_code": "AUTHORITY_GRANT_ADMIN_OWNER_REQUIRED"}
     assert not runtime.identity_authority.grants.list_for_subject(NORMAL_PRINCIPAL)
+
+
+def test_existing_mcp_health_reports_same_cached_application_enrollment(owner, monkeypatch):
+    import asyncio
+    import json
+    state = {"schema_version": "1.0", "status": "ready", "process_id": 42,
+        "loaded_policy_sha256": "a" * 64, "current_policy_sha256": "a" * 64,
+        "workflow_ready": True, "contracts": [{"name": "authority.grant.create", "version": "1.0.0"}]}
+    owner.authority_grant_enrollment_readback = lambda: dict(state)
+    monkeypatch.setattr(server, "_active_action_capabilities", lambda: [])
+    monkeypatch.setattr(server, "build_runtime_application", lambda *a, **k: pytest.fail("must not recompose"))
+    response = asyncio.run(server.healthz(None))
+    assert json.loads(response.body)["authority_grant_enrollment"] == state
+    state["status"] = "drifted"
+    assert json.loads(asyncio.run(server.healthz(None)).body)["authority_grant_enrollment"]["status"] == "drifted"
+    assert not owner.identity_authority.audit.events
+
+
+def test_existing_mcp_request_uses_same_workflow_without_direct_mutation(tmp_path, monkeypatch):
+    from pathlib import Path
+    from datetime import timedelta
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "runtime_service/tests"))
+    from test_authority_grant_actions import environment, approve, TARGET, NOW
+    env = environment(tmp_path)
+    monkeypatch.setattr(server, "_runtime", lambda: SimpleNamespace(authority_grant_workflow=env.workflow))
+    monkeypatch.setattr(server, "_authority_admin_owner", lambda: ("approver-a", "org"))
+    requested = server.grant_exact_authority(subject_id="target-service", capability=TARGET,
+        permission="observe", approval_required=False, client_id="client-test", duration_seconds=600)
+    assert requested["status"] == "awaiting_approval"
+    assert env.grants.get(requested["grant_id"]) is None
+    approve(env, requested)
+    assert env.grants.get(requested["grant_id"]).effective_until == NOW + timedelta(minutes=10)
+    revocation = server.revoke_exact_authority_grant(requested["grant_id"])
+    assert env.grants.get(requested["grant_id"]).status == "active"
+    approve(env, revocation)
+    assert env.grants.get(requested["grant_id"]).status == "revoked"
+
+
+def test_mcp_has_no_direct_or_catalog_fallback_without_enrollment(tmp_path, monkeypatch):
+    from pathlib import Path
+    from datetime import timedelta
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "runtime_service/tests"))
+    from test_authority_grant_actions import environment, approve, TARGET, NOW
+    env = environment(tmp_path)
+    monkeypatch.setattr(server, "_runtime", lambda: SimpleNamespace(identity_authority=env.authority))
+    monkeypatch.setattr(server, "_authority_admin_owner", lambda: ("approver-a", "org"))
+    result = server.grant_exact_authority(subject_id="target-service", capability=TARGET, client_id="client-test")
+    assert result["error_code"] == "AUTHORITY_TEAMS_ENROLLMENT_NOT_INSTALLED"
+    assert server.revoke_exact_authority_grant("legacy-grant")["error_code"] == "AUTHORITY_TEAMS_ENROLLMENT_NOT_INSTALLED"
+    def reject(): raise PermissionError("AUTHORITY_GRANT_ADMIN_OWNER_REQUIRED")
+    monkeypatch.setattr(server, "_authority_admin_owner", reject)
+    assert server.grant_exact_authority(subject_id="target-service", capability=TARGET)["error_code"] == "AUTHORITY_GRANT_ADMIN_OWNER_REQUIRED"
+    assert not env.grants.list_for_subject("target-service")
