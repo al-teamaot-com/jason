@@ -203,7 +203,7 @@ def execute_gpt_insights(context):
         _need(pending.evidence_binding["creator_resource_id"] == creator,
               "PENDING_CREATOR_CHANGED")
         if not reconcile_projected_managed_note(plan=pending, document=document,
-                checkpoint=context.checkpoint, read_port=context.reads):
+                checkpoint=context.checkpoint, read_port=context.recovery_reads(pending)):
             return {"status": "indeterminate", "provider_call_attempted": False}
         recovered = 1
 
