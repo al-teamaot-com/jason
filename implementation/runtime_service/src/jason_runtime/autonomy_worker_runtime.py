@@ -1563,6 +1563,7 @@ class OperationalAutonomyMaintenance:
         legacy_ticket_holds=None,
         registered_activity=None,
         registered_vulscan_split=None,
+        registered_ticket_dispatcher=None,
     ) -> None:
         if not 1 <= int(max_active_work_items) <= 20:
             raise ValueError("max_active_work_items must be between 1 and 20")
@@ -1600,6 +1601,7 @@ class OperationalAutonomyMaintenance:
         self.legacy_ticket_holds = legacy_ticket_holds
         self.registered_activity = registered_activity
         self.registered_vulscan_split = registered_vulscan_split
+        self.registered_ticket_dispatcher = registered_ticket_dispatcher
         self._next_due = 0.0
         self._resource_automation_cache: dict[int, bool] = {}
         self._ticket_status_cache: dict[int, str] = {}
@@ -2507,6 +2509,15 @@ class OperationalAutonomyMaintenance:
             if any(ident in holds and holds[ident] != client for ident, client in split_holds.items()):
                 raise OperationalAutonomyError("JSON_SPLIT_HOLD_CLIENT_CONFLICT")
             holds = {**holds, **split_holds}
+        if self.registered_ticket_dispatcher is not None:
+            dispatcher = self.registered_ticket_dispatcher
+            if len(dispatcher.selections()) > self.max_candidate_evaluations_per_scan:
+                raise OperationalAutonomyError("REGISTERED_TICKET_REVIEWED_TARGET_LIMIT")
+            selected_holds = dispatcher.ticket_holds()
+            if any(ident in holds and holds[ident] != client
+                   for ident, client in selected_holds.items()):
+                raise OperationalAutonomyError("REGISTERED_TICKET_HOLD_CLIENT_CONFLICT")
+            holds = {**holds, **selected_holds}
         return holds
 
     def tick(self) -> None:
@@ -2536,6 +2547,7 @@ class OperationalAutonomyMaintenance:
             return
         held_ids = frozenset(holds)
         held_candidates = tuple(item for item in candidates if int(item.resource_id) in held_ids)
+        registered_candidates = {int(item.resource_id): item for item in held_candidates}
         candidates = tuple(item for item in candidates if int(item.resource_id) not in held_ids)
         if held_ids:
             self._audit_diagnostic("autonomy.json_preprod_ticket_holds_observed", {
@@ -3243,12 +3255,15 @@ class OperationalAutonomyMaintenance:
         # Service their persisted activity explicitly, even when not returned
         # by queue discovery, on this same worker cadence.
         for family, adapter in (("jason_activity", self.registered_activity),
-                                ("vulscan_split", self.registered_vulscan_split)):
+                                ("vulscan_split", self.registered_vulscan_split),
+                                ("registered_ticket", self.registered_ticket_dispatcher)):
             if adapter is None:
                 continue
             for ticket_id in sorted(held_ids):
                 try:
-                    result = adapter.sync(work_store=self.store, ticket_id=ticket_id)
+                    kwargs = {"candidate": registered_candidates.get(ticket_id)} if (
+                        adapter is self.registered_ticket_dispatcher) else {}
+                    result = adapter.sync(work_store=self.store, ticket_id=ticket_id, **kwargs)
                     if result is not None:
                         status = (result if isinstance(result, str) else
                                   result.get("status") if isinstance(result, Mapping) else result.status)
@@ -3257,6 +3272,8 @@ class OperationalAutonomyMaintenance:
                             "verified_writes": getattr(result, "verified_writes", 0),
                             "recovered_writes": getattr(result, "recovered_writes", 0),
                             "source_fingerprint": getattr(result, "source_fingerprint", None),
+                            **({"bindings": result.get("bindings", [])}
+                               if family == "registered_ticket" and isinstance(result, Mapping) else {}),
                         })
                 except Exception as exc:
                     self._audit_diagnostic(family + ".json.sync.failed", {
