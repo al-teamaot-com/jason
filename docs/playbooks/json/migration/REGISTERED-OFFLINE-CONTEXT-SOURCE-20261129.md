@@ -14,6 +14,8 @@ The JSON graph declares the exact ticket/CI/endpoint reads, optional company-bou
 
 A complete peer inventory is bounded to 1,000 records. Every returned identity is checked against the exact site, with client tags checked when present; the first 20 records are the existing legacy witness sample. Only this sample permits peer refresh, and only an exact online fixed server can receive the one bounded read-only witness command. The real connector normalization uses `site_id` and omits role/online; source tests exercise that shape and the resulting exact reads. Mobile devices never prove site availability. Optional unavailable evidence is represented as uncertainty; foreign or contradictory identities fail closed.
 
+The one active-witness attempt follows the canonical playbook's explicit limit. The historical Python loop can try a second online server after a failed first probe; this JSON successor does not reproduce that extra-attempt behavior. Its failed-first-server case retains lower-confidence evidence and is separately tested. The same-fixture parity results below do not claim equivalence for that historical limit violation.
+
 The existing augmentation store supplies the ten-minute recheck and immediate source-version change path. Required-read failures are remembered and throttled. Material equality avoids a new note. A zero action budget leaves a fresh intent unclaimed and eligible for the next normal tick. A changed classification that later returns to an earlier classification may append a new note while preserving the original history.
 
 ## Generic append-note proof and recovery
