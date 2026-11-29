@@ -236,7 +236,7 @@ def transact(plan, actor, *, host):
 # initial activation receipt or moves an existing approval database.
 SUCCESSOR_ACTION = "EXTEND-EXACT-NATIVE-APPROVAL-REGISTRATION"
 SUCCESSOR_OPERATIONS = ("coordinated-controller", "coordinated-release")
-CONSUMERS = ("jason-runtime", "jason-mcp-pilot")
+CONSUMERS = ("jason-runtime",)
 EXECUTOR_UNIT = Path("/etc/systemd/system") / UNITS[0]
 SUCCESSOR_TARGETS = {
     **{TRUSTED / name: (0, 0o444) for name in TRUSTED_FILES},

@@ -746,7 +746,13 @@ class SuccessorHost(Host):
         p=self.p
         registration=next(f for f in plan.files if f.path==p.REGISTRATION)
         expected=json.loads(registration.after if after else registration.before)
-        code=("import json; from jason_runtime.composition import RuntimeSettings; "
+        # The independently verified Runtime image uses an explicit /app
+        # source layout, not a wheel installed in site-packages. Isolated
+        # Python ignores PYTHONPATH; admit only these fixed image paths.
+        code=("import sys,json; sys.path[:0]=['/app/implementation',"
+              "'/app/implementation/cap-007/src','/app/implementation/connectors/openclaw/src',"
+              "'/app/implementation/runtime_service/src']; "
+              "from jason_runtime.composition import RuntimeSettings; "
               "from jason_runtime.native_approval_boundary import load_installed_native_boundary; "
               "b=load_installed_native_boundary(RuntimeSettings.from_env()); "
               "assert b is not None; print(json.dumps(dict(contracts=list(b.contracts),"
