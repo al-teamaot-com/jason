@@ -713,3 +713,52 @@ def test_complete_work_requires_terminal_verification_step(monkeypatch):
                 "resolution": package,
             },
         )
+
+
+def test_mcp_recovers_expired_held_success_before_new_approval_or_provider(tmp_path, monkeypatch):
+    from datetime import timedelta
+    from pathlib import Path
+
+    # This adapter regression needs the MCP suite's declared SDK dependencies.
+    monkeypatch.syspath_prepend(str(
+        Path(__file__).resolve().parents[2] / "runtime_service" / "tests"))
+    from test_direct_ticket_work_guard import completion_env, direct_request, provider_effect
+    from jason_runtime.ticket_work_closeout import direct_ticket_work_guard
+
+    env = completion_env(tmp_path)
+    request = direct_request(env, "ticket_work_complete")
+    hook = env.handler.plan_runner.ticket_closeout
+    with direct_ticket_work_guard(claims=hook.claims, request=request, execution_ledger=env.execution_ledger):
+        provider_effect(env, request, known_success=True)
+    env.now += timedelta(minutes=6)
+    before = env.execution_ledger.evidence(request.approval_id)
+    authority = env.handler.service.teams_flow.resume_bridge.authority
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("historical closeout attempted a new approval or provider action")
+
+    app = SimpleNamespace(identity_authority=authority, universal_approval_handler=env.handler,
+        capabilities=SimpleNamespace(get_current=lambda **_: SimpleNamespace(
+            metadata={"mcp_action_enabled": "true"}, risk_level=SimpleNamespace(value="low"))),
+        governed_orchestrator=SimpleNamespace(execute=forbidden))
+    monkeypatch.setattr(server, "_runtime", lambda: app)
+    monkeypatch.setattr(server, "_authenticated_write_identity", lambda: (
+        request.principal_id, request.organization_id, "entra-oauth-bearer", request.client_id))
+    monkeypatch.setattr(server, "_canonicalize_governed_action_arguments", lambda *_: request.arguments)
+    monkeypatch.setattr(server, "_ticket_work_claim_store", lambda: hook.claims)
+    monkeypatch.setattr(server, "_governed_execution_ledger", lambda: env.execution_ledger)
+    monkeypatch.setattr(server, "_resolution_memory_ingestion_service", lambda: hook.resolutions)
+    monkeypatch.setattr(type(env.execution_ledger), "reserve_approval", forbidden)
+    monkeypatch.setattr(type(authority.approvals), "put", forbidden)
+    monkeypatch.setattr(server, "_request_shared_teams_approval", forbidden)
+    result = server._governed_execute(capability_name=request.capability_name,
+                                     arguments=request.arguments)
+    assert result["status"] == "succeeded" and result["executed"] is False
+    assert result["historical_execution_id"] == request.execution_id
+    assert result["resolution_memory"]["status"] == "succeeded"
+    claim = hook.claims.get(123)
+    assert claim.state == "completed" and not claim.transition_intent_sha256
+    assert hook.resolutions.store.get_case(case_id=claim.resolution_case_id,
+        organization_id=request.organization_id, client_id=request.client_id).owner == request.principal_id
+    assert env.execution_ledger.evidence(request.approval_id) == before
+    assert len(env.transport.calls) == 1
