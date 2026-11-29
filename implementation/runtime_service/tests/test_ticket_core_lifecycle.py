@@ -152,6 +152,13 @@ def build_app(settings, *, maintenance_profile):
             raise SystemExit(0)
     return SimpleNamespace(maintenance=SimpleNamespace(tick=tick))
 service.build_runtime_application = build_app
+# This fixture deliberately has no operational worker or policy. Exercise the
+# real process/lock lifecycle without inventing a policy-consumption receipt.
+from jason_runtime import ticket_worker_readback
+class NoPolicyReadback:
+    def __init__(self, **kwargs): pass
+    def publish(self, **kwargs): pass
+ticket_worker_readback.TicketWorkerReadbackPublisher = NoPolicyReadback
 service.run_autonomy_maintenance_process(
     SimpleNamespace(autonomy_worker_db=db),
     maintenance_profile="ticket_worker", idle_sleep_seconds=0.05,
@@ -276,6 +283,18 @@ def test_real_ticket_dispatch_child_keeps_exclusive_lock_across_entire_tick(
             maintenance=SimpleNamespace(tick=tick),
         ),
     )
+    # The synthetic tick above has no operational worker or policy. Keep this
+    # lifecycle test independent of readiness; real composition/readback is
+    # exercised by test_ticket_worker_policy_readback.py.
+    from jason_runtime import ticket_worker_readback
+
+    def no_policy_readback(**kwargs):
+        with pytest.raises(TicketWorkerOwnershipError, match="ALREADY_OWNED"):
+            with exclusive_ticket_worker_owner(settings.autonomy_worker_db):
+                pytest.fail("readback initialized outside dispatch ownership")
+        return SimpleNamespace(publish=lambda **kwargs: None)
+
+    monkeypatch.setattr(ticket_worker_readback, "TicketWorkerReadbackPublisher", no_policy_readback)
     with pytest.raises(ExitWorker):
         maintenance.run_autonomy_maintenance_process(
             settings, maintenance_profile="ticket_worker",

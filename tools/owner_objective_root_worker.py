@@ -193,6 +193,16 @@ def current_registration(config):
                 "capability_name": "release.approval.maintenance.refresh", "capability_version": "2.0.0"}:
             raise PermissionError("OBJECTIVE_INDEPENDENT_V2_ADMISSION_REQUIRED")
         contracts["approval-infrastructure"] = ("release.approval.maintenance.refresh", "2.0.0")
+    production_version = config.get("production_release_contract_version", "1.0.0")
+    if production_version not in ("1.0.0", "2.0.0"):
+        raise PermissionError("OBJECTIVE_PRODUCTION_CONTRACT_VERSION")
+    if production_version == "2.0.0":
+        if ("coordinated-release" not in operations or anchor_call("production-admission") != {
+                "action_id": "RELEASE-EXACT-TICKET-CORE-POLICY-CONSUMER",
+                "scope_schema_id": "ticket-core-policy-consumer-release-v1",
+                "capability_name": "release.production.native.promote", "capability_version": "2.0.0"}):
+            raise PermissionError("OBJECTIVE_INDEPENDENT_PRODUCTION_V2_ADMISSION_REQUIRED")
+        contracts["coordinated-release"] = ("release.production.native.promote", "2.0.0")
     return {"schema_version": "2.0", "ready": True, "source_sha": config["source_sha"],
             "policy_digest": config["policy_digest"],
             "requester_identity_id": config["requester_identity_id"],
@@ -250,10 +260,19 @@ def current_runtime(config, files, authenticator, machines, *, recover_interrupt
                 action = ApprovalInfrastructureObjective(offer,config)
                 bindings.append(NativeOperationBinding(action.profile,action))
     if "coordinated-release" in config["operations"]:
-        offer = live.active_staged_offer()
-        if offer is not None:
-            action = CoordinatedReleaseObjective(offer["manifest"], offer["profile"], config["policy_digest"])
-            bindings.append(NativeOperationBinding(action.profile, action))
+        if config.get("production_release_contract_version", "1.0.0") == "2.0.0":
+            offer = store.reviewed_offer("coordinated-release")
+            if offer is not None:
+                if offer["profile"]["policy_digest"] != config["policy_digest"]:
+                    store.require_review_replaceable(offer, at=datetime.now(timezone.utc))
+                else:
+                    action = TicketCoreProductionObjective(offer, config)
+                    bindings.append(NativeOperationBinding(action.profile, action))
+        else:
+            offer = live.active_staged_offer()
+            if offer is not None:
+                action = CoordinatedReleaseObjective(offer["manifest"], offer["profile"], config["policy_digest"])
+                bindings.append(NativeOperationBinding(action.profile, action))
     actions = RegisteredNativeOperations(tuple(bindings), allow_empty=True)
     caps = tuple(name for name, version in expected["contracts"])
 
@@ -308,7 +327,7 @@ ANCHOR_ENTRY = Path("/usr/local/lib/jason/owner-objective/anchor/tools/owner_obj
 
 def anchor_call(operation,*args,selection_policy=None):
     import subprocess
-    if operation not in ("review","review-authority","review-action","preflight","authority-admission","maintenance-catalogue"):
+    if operation not in ("review","review-authority","review-action","preflight","authority-admission","maintenance-catalogue","production-admission","review-production","production-preflight"):
         raise PermissionError("OBJECTIVE_MAINTENANCE_ANCHOR_OPERATION")
     payload=None
     if selection_policy is not None:
@@ -430,6 +449,43 @@ class ApprovalInfrastructureObjective:
         return result
 
 
+class TicketCoreProductionObjective(ApprovalInfrastructureObjective):
+    """Reuse only the original-claim handoff ports; this is production@2."""
+    def __init__(self, offer, config):
+        from tools.pmv4_teams_objective_admission import ReviewedNativeProfile
+        from tools.scoped_backport_release import digest
+        self.offer = offer
+        self.profile = ReviewedNativeProfile(**{**offer["profile"], "steps": tuple(offer["profile"]["steps"])})
+        expected = {"action_id": "RELEASE-EXACT-TICKET-CORE-POLICY-CONSUMER",
+                    "scope_schema_id": "ticket-core-policy-consumer-release-v1",
+                    "capability_name": "release.production.native.promote", "capability_version": "2.0.0"}
+        if (config.get("production_release_contract_version") != "2.0.0"
+                or anchor_call("production-admission") != expected
+                or self.profile.component_id != "coordinated-release"
+                or self.profile.policy_digest != config["policy_digest"]
+                or self.profile.sha256 != offer["profile_sha256"] or len(self.profile.steps) != 1):
+            raise PermissionError("OBJECTIVE_EXACT_PRODUCTION_V2_OFFER")
+        step = self.profile.steps[0]
+        args = step["arguments"]
+        if (step["capability_name"] != expected["capability_name"]
+                or step["capability_version"] != expected["capability_version"]
+                or set(args) != {"component_id", "candidate_sha", "rollback_sha", "scope_sha256",
+                                 "manifest_sha256", "action_id", "scope_schema_id"}
+                or args["component_id"] != "coordinated-release"
+                or args["action_id"] != expected["action_id"] or args["scope_schema_id"] != expected["scope_schema_id"]
+                or args["action_id"] != offer["scope"].get("action")
+                or args["scope_schema_id"] != offer["scope"].get("scope_schema_id")
+                or args["scope_sha256"] != digest(offer["scope"]) or args["manifest_sha256"] != args["scope_sha256"]):
+            raise PermissionError("OBJECTIVE_EXACT_PRODUCTION_ACTION")
+
+    def preflight(self, *, step_index, after_attempt):
+        return step_index == 0 and (after_attempt or anchor_call("production-preflight",
+            self.profile.steps[0]["arguments"]["scope_sha256"]) == {"ready": True})
+
+    def prove_unattempted(self, claim):
+        return anchor_call("production-preflight", self.profile.steps[0]["arguments"]["scope_sha256"]) == {"ready": True}
+
+
 @dataclass(frozen=True)
 class NativeOperationBinding:
     """Internal installed binding. Neither a spool request nor config names a callable.
@@ -539,6 +595,22 @@ def process(message: dict, config: dict, context) -> dict:
             retained=store.retain_reviewed_offer(scope=row["scope"],profile=profile,at=now)
             return {"profile":retained["profile"],"profile_sha256":retained["profile_sha256"],
                     "expected_steps":list(profile.expected_steps())}
+        if message["component_id"] == "coordinated-release":
+            expected_pair = ("RELEASE-EXACT-TICKET-CORE-POLICY-CONSUMER", "ticket-core-policy-consumer-release-v1")
+            if (set(message) != prepare_fields | prepare_selectors
+                    or config.get("production_release_contract_version") != "2.0.0"
+                    or "coordinated-release" not in config.get("operations", [])
+                    or (message.get("action_id"), message.get("scope_schema_id")) != expected_pair
+                    or ports["current_owner_identity"](config["tenant_id"], config["owner_oid"]) != config["owner_identity_id"]):
+                raise PermissionError("OBJECTIVE_EXPLICIT_PRODUCTION_V2_REVIEW_REQUIRED")
+            row = anchor_call("review-production", message["candidate_sha"], message["reviewed_sha"], message["rollback_sha"])
+            action = TicketCoreProductionObjective(row, config)
+            args = action.profile.steps[0]["arguments"]
+            if args["candidate_sha"] != message["candidate_sha"] or args["rollback_sha"] != message["rollback_sha"]:
+                raise PermissionError("OBJECTIVE_PRODUCTION_ARTIFACT_CHANGED")
+            retained = store.retain_reviewed_offer(scope=row["scope"], profile=action.profile, at=now)
+            return {"profile": retained["profile"], "profile_sha256": retained["profile_sha256"],
+                    "expected_steps": list(action.profile.expected_steps())}
         # Staging a typed, independently reviewed offer is non-mutating with
         # respect to application/authority policy. No request selects code,
         # file paths, grants, scope bytes or an approval decision.

@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import os
+import json
+import sqlite3
 from pathlib import Path
 import sys
 
@@ -54,6 +56,19 @@ def main() -> int:
     except ValueError:
         return 2
     result=status(db=db,interval_seconds=interval)
+    if sys.argv[1:] == ["--policy-readback"]:
+        from .ticket_worker_readback import read_loaded_worker
+        try:
+            if result["status"] != "ok":
+                raise ValueError("ticket scan heartbeat is not healthy")
+            evidence = read_loaded_worker(db)
+        except (ValueError, OSError, KeyError, TypeError, sqlite3.Error):
+            print(json.dumps({"status": "unavailable"}))
+            return 1
+        print(json.dumps(evidence, sort_keys=True, separators=(",", ":")))
+        return 0
+    if sys.argv[1:]:
+        return 2
     if result["status"]=="ok":
         print("TICKET_CORE_HEALTH=PASS")
         return 0
