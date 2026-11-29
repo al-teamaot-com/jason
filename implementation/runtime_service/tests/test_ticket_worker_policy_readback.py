@@ -122,3 +122,56 @@ def test_readback_reader_never_constructs_application_or_creates_a_store(tmp_pat
     with pytest.raises(__import__("sqlite3").OperationalError):
         read_loaded_worker(path)
     assert not path.exists()
+
+
+@pytest.mark.parametrize("failure", ["outer_tick", "contained_service", "recorded_scan"])
+def test_latest_failure_invalidates_ready_receipt_inside_publish_throttle(loaded_worker, monkeypatch, failure):
+    c = loaded_worker
+    c.maintenance.tick()
+    c.publisher.monotonic = lambda: 10.0
+    c.publisher.publish(force=True)
+    assert read(c)["status"] == "ready"
+    assert c.publisher.next_publish == 15.0
+    original_tick = c.worker.tick
+    if failure == "contained_service":
+        def fail():
+            raise RuntimeError("synthetic contained worker failure")
+        monkeypatch.setattr(c.worker, "tick", fail)
+        c.maintenance.tick()  # The existing composite contains the exception.
+        assert c.maintenance.last_tick_failed is True
+    elif failure == "recorded_scan":
+        c.work.mark_scan_failed(finished_at=datetime.now(timezone.utc).isoformat())
+    c.publisher.publish(tick_failed=failure == "outer_tick")
+    row = c.work._connection.execute(f"SELECT payload FROM {TABLE} WHERE singleton_id=1").fetchone()
+    material = json.loads(row[0])
+    assert material["status"] == "degraded"
+    assert material["reason"] == "maintenance_tick_failed"
+    with pytest.raises(ValueError, match="not ready"):
+        read(c)
+    monkeypatch.setattr(c.worker, "tick", original_tick)
+    c.worker._next_due = float("inf")
+    c.maintenance.tick()  # Not due: this no-op cannot repair the latest failure.
+    c.publisher.monotonic = lambda: 20.0
+    c.publisher.publish(force=True)
+    with pytest.raises(ValueError, match="not ready"):
+        read(c)
+    c.worker._next_due = 0.0
+    c.maintenance.tick()
+    c.publisher.publish(force=True)
+    assert read(c)["status"] == "ready"
+    assert c.requests == []
+
+
+def test_reader_rejects_new_scan_failure_even_before_publisher_runs(loaded_worker):
+    c = loaded_worker
+    c.maintenance.tick()
+    c.publisher.publish(force=True)
+    assert read(c)["status"] == "ready"
+    c.work.mark_scan_failed(finished_at=datetime.now(timezone.utc).isoformat())
+    with pytest.raises(ValueError, match="latest scan is not ready"):
+        read(c)
+    c.worker._next_due = 0.0
+    c.maintenance.tick()
+    c.publisher.publish(force=True)
+    assert read(c)["status"] == "ready"
+    assert c.requests == []

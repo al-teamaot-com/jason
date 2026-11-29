@@ -1,6 +1,6 @@
 # Governed Ticket Core policy-consumer release
 
-Status: source preparation; no live image, container, policy, database, grant, registration, independent trust or production-freeze change is authorized by this document. This unit does not establish acceptance of any provider playbook.
+Status: source preparation under review hold. The existing host lock/breaker does not drain in-flight provider work; the production handler must not be admitted until the typed existing-journal barrier/drain adapter described in `TICKET_CORE_REGISTRY_AND_PUBLICATION_DESIGN_20261129.md` is implemented and verified. No live image, container, policy, database, grant, registration, independent trust or production-freeze change is authorized by this document. This unit does not establish acceptance of any provider playbook.
 
 ## Problem and exact scope
 
@@ -33,7 +33,7 @@ The exact original container is retained. Failure rolls back to that same contai
 
 `TicketWorkerReadbackPublisher` is constructed from the existing composed maintenance object inside the process holding `exclusive_ticket_worker_owner`. It uses the same operational worker, registry, promotion store, configured selection adapters and actual legacy-hold loader. It writes a small readback row into the existing operational work database on the existing cadence; it creates no service, endpoint, scheduler or separate state authority.
 
-The proof includes the PID, process start ticks, boot identity, current selection path, digest of normalized exact selection bindings, effective holds, actual binding IDs, registry/promotion paths and fresh scan state. A recent scan from the prior process cannot validate a newly started child. An absent policy is reported as not loaded, and policy/store/hold drift is degraded.
+The proof includes the PID, process start ticks, boot identity, current selection path, digest of normalized exact selection bindings, effective holds, actual binding IDs, registry/promotion paths and fresh scan state. A recent scan from the prior process cannot validate a newly started child. An absent policy is reported as not loaded, and policy/store/hold drift is degraded. A failed heartbeat or a service exception contained by the existing Composite invalidates readiness immediately, including within the publication throttle. No-op cadence ticks cannot clear that failure; a later successful full scan is required.
 
 The existing `python -m jason_runtime.ticket_worker_health --policy-readback` command reads that row in SQLite read-only mode and verifies freshness and process identity. It does not compose a replacement application or create a database. The Root host independently checks the kernel lock owner and container identity, maps the reported child PID to the host PID, and compares process start/boot identity before and after readback. Docker running/healthy state by itself is insufficient.
 

@@ -64,12 +64,15 @@ class TicketWorkerReadbackPublisher:
         if len(workers) != 1:
             raise ValueError("exactly one actual operational worker is required")
         self.worker = workers[0]
+        self.maintenance = maintenance
         self.settings = settings
         self.clock = clock
         self.monotonic = monotonic
         self.identity = process_identity()
         self.started_at = self.clock().isoformat()
         self.next_publish = 0.0
+        self.failure_latched = False
+        self.failed_completion = None
         self.db = Path(settings.autonomy_worker_db)
         if (Path(self.worker.store.path) != self.db
                 or Path(self.worker.promotion_store.path) != Path(settings.autonomy_promotion_db)):
@@ -149,7 +152,26 @@ class TicketWorkerReadbackPublisher:
 
     def publish(self, *, force=False, tick_failed=False):
         current = self.monotonic()
-        if not force and current < self.next_publish:
+        # The composite deliberately contains service exceptions; the worker
+        # also records some provider failures without raising. Neither may
+        # preserve a ready receipt through the successful-publication throttle.
+        with closing(sqlite3.connect("file:" + str(self.db) + "?mode=ro", uri=True)) as db:
+            scan = db.execute("SELECT state,last_completed_at FROM autonomy_ticket_worker_heartbeat "
+                              "WHERE singleton_id=1").fetchone()
+        current_failure = bool(tick_failed or self.maintenance.last_tick_failed
+                               or (scan is not None and scan[0] == "failed"))
+        if current_failure:
+            self.failure_latched = True
+            self.failed_completion = scan[1] if scan is not None else None
+        elif self.failure_latched and scan is not None and scan[0] in ("completed", "idle") and scan[1]:
+            # An intervening no-op cadence tick does not repair a failed scan.
+            completed = datetime.fromisoformat(scan[1])
+            previous = datetime.fromisoformat(self.failed_completion) if self.failed_completion else None
+            if completed.tzinfo is not None and (previous is None or
+                    previous.tzinfo is not None and completed > previous):
+                self.failure_latched = False
+        tick_failed = self.failure_latched
+        if not force and not tick_failed and current < self.next_publish:
             return
         if process_identity() != self.identity:
             raise ValueError("worker identity changed")
@@ -176,7 +198,7 @@ def read_loaded_worker(db, *, now=None, maximum_age_seconds=30, identity_reader=
     with closing(sqlite3.connect("file:" + str(Path(db)) + "?mode=ro", uri=True)) as connection:
         connection.execute("PRAGMA query_only=ON")
         row = connection.execute(f"SELECT payload FROM {TABLE} WHERE singleton_id=1").fetchone()
-        scan = connection.execute("SELECT last_completed_at FROM autonomy_ticket_worker_heartbeat "
+        scan = connection.execute("SELECT last_completed_at,state FROM autonomy_ticket_worker_heartbeat "
                                   "WHERE singleton_id=1").fetchone()
     if row is None or len(row[0].encode()) > 65536:
         raise ValueError("actual ticket worker readback is missing or oversized")
@@ -185,6 +207,8 @@ def read_loaded_worker(db, *, now=None, maximum_age_seconds=30, identity_reader=
             or value.get("proof_kind") != "executing_ticket_worker_policy_consumption"
             or value.get("status") != "ready"):
         raise ValueError("actual ticket worker readback is not ready")
+    if scan is None or scan[1] not in ("completed", "idle", "running"):
+        raise ValueError("actual ticket worker latest scan is not ready")
     started = datetime.fromisoformat(value["instance_started_at"])
     completed = datetime.fromisoformat(scan[0]) if scan and scan[0] else None
     if (started.tzinfo is None or completed is None or completed.tzinfo is None
