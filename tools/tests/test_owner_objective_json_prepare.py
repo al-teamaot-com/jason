@@ -104,11 +104,20 @@ def test_prepared_owner_profile_names_complete_exact_selection_change(prepared):
     f = prepared
     impact = f.call()["profile"]["impact"]
     selected = f.message["selection_policy"]["entries"][0]
-    for text in ("client=" + selected["client_id"], "target=" + selected["target_id"],
-            selected["playbook_id"], selected["version"], selected["fingerprint"],
-            "enabled=null -> false", '"legacy_ticket_hold":"true"',
-            '"creator_resource_id":"123"', "reload the same Runtime/MCP containers"):
-        assert text in impact
+    scope = f.store.reviewed_offer(j.COMPONENT)["scope"]
+    assert scope["selection_before"] is None
+    assert scope["selection_policy"] == f.message["selection_policy"]
+    assert scope["selection_after"]["bindings"] == [{**selected,
+        "allowed_read_capabilities": sorted(selected["allowed_read_capabilities"])}]
+    assert impact.startswith("Publish selection; reload the same Runtime/MCP containers. "
+        + "ADD playbook=" + selected["playbook_id"]
+        + " client=" + selected["client_id"] + " target=" + selected["target_id"] + ": ")
+    for label, value in (("version", selected["version"]), ("fingerprint", selected["fingerprint"]),
+            ("enabled", False), ("reads", sorted(selected["allowed_read_capabilities"])),
+            ("context", selected["selector_context"])):
+        assert label + "=" + json.dumps(value, sort_keys=True, separators=(",", ":")) in impact
+    assert '"legacy_ticket_hold":"true"' in impact
+    assert '"creator_resource_id":"123"' in impact
     assert len(impact) <= 800
 
 
