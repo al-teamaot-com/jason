@@ -346,6 +346,8 @@ def dispatch_json_mutation_once(
         plan.playbook_version != document.version):
         raise JsonGovernedMutationBoundaryError("MUTATION_SOURCE_VERSION_CHANGED")
     _assert_exact_mutation_intent(plan, document)
+    if getattr(actions, "client_id", None) != plan.client_id:
+        raise JsonGovernedMutationBoundaryError("MUTATION_ACTION_PORT_CLIENT_UNBOUND")
     existing = checkpoint.read(plan)
     if existing is not None:
         state, new_claim = checkpoint.claim(plan)

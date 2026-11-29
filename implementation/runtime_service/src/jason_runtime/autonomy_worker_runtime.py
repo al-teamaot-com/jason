@@ -1289,7 +1289,16 @@ class GovernedAutonomyActionPort:
         request_factory: AutonomousRequestFactory,
         orchestrator,
         promotion_store: SQLitePlaybookAutonomyApprovalStore,
+        client_id: str | None = None,
     ) -> None:
+        # Existing organization-wide legacy composition is unchanged. The
+        # isolated JSON composition must explicitly bind a verified client.
+        if client_id is not None and (
+            not isinstance(client_id, str) or not client_id.strip()
+            or client_id != client_id.strip()
+        ):
+            raise ValueError("AUTONOMY_ACTION_CLIENT_SCOPE_INVALID")
+        self.client_id = client_id
         self.request_factory = request_factory
         self.orchestrator = orchestrator
         self.promotion_store = promotion_store
@@ -1387,6 +1396,10 @@ class GovernedAutonomyActionPort:
             correlation_id=f"{request.correlation_id}-reconcile",
             policy_id="autonomous-indeterminate-mutation-reconciliation-v1",
         )
+        if self.client_id is not None and (
+            getattr(read_request, "client_id", None) != self.client_id
+        ):
+            return None
         read_result = self.orchestrator.execute(read_request)
         if getattr(getattr(read_result, "status", None), "value", "") != "succeeded":
             return None
@@ -1395,6 +1408,11 @@ class GovernedAutonomyActionPort:
             ticket_id=ticket_id,
         )
         if observed is None:
+            return None
+        if self.client_id is not None and (
+            getattr(request, "client_id", None) != self.client_id
+            or str(observed.get("companyID")) != self.client_id
+        ):
             return None
         for key in verified_fields:
             expected_value = expected.get(key)
@@ -1433,9 +1451,13 @@ class GovernedAutonomyActionPort:
         request = self.request_factory.build(
             capability_name=capability,
             arguments=dict(arguments),
-            client_id=None,
+            client_id=self.client_id,
             standing_policy=self._standing_policy(scope, capability),
         )
+        if self.client_id is not None and (
+            getattr(request, "client_id", None) != self.client_id
+        ):
+            raise OperationalAutonomyError("AUTONOMY_ACTION_REQUEST_CLIENT_SCOPE_CHANGED")
         result = self.orchestrator.execute(request)
         status = getattr(getattr(result, "status", None), "value", "")
         if status != "succeeded":
