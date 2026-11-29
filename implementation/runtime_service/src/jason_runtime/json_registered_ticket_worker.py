@@ -55,6 +55,7 @@ class RegisteredTicketContext:
     reads: Any = None
     actions: Any = None
     recovery_reads: Any = None
+    can_start_action: Any = None
 
 
 def _positive_id(value):
@@ -127,11 +128,14 @@ class RegisteredJsonTicketDispatcher:
         # Disabled and unknown bindings remain excluded from legacy execution.
         return self.policy.legacy_ticket_holds()
 
-    def sync(self, *, work_store, ticket_id, candidate=None):
+    def sync(self, *, work_store, ticket_id, candidate=None, max_actions=1):
         if (not isinstance(work_store, SQLiteOperationalWorkStore)
                 or not work_store.path.is_absolute() or work_store.path.is_symlink()
                 or work_store.path.resolve() == self.registry_path.resolve()):
             raise JsonShadowBoundaryError("REGISTERED_TICKET_WORK_STORE_REQUIRED")
+        if type(max_actions) is not int or max_actions < 0:
+            raise JsonShadowBoundaryError("REGISTERED_TICKET_ACTION_BUDGET_INVALID")
+        budget = {"remaining": max_actions, "attempts": 0}
         selected = [entry for entry in self.selections()
                     if entry.selection.target_id == str(ticket_id)]
         if not selected:
@@ -145,16 +149,19 @@ class RegisteredJsonTicketDispatcher:
                 result = {"status": "disabled"}
             else:
                 try:
-                    result = self._execute(entry, binding, work_store, candidate)
+                    result = self._execute(entry, binding, work_store, candidate, budget)
                 except Exception as exc:
                     # A failed binding cannot enable another legacy path or
                     # publish raw provider exception material into the audit.
-                    result = {"status": "failed_closed", "error_type": type(exc).__name__}
+                    result = {"status": (
+                        "waiting_action_budget" if isinstance(exc, JsonShadowBoundaryError)
+                        and str(exc) == "REGISTERED_TICKET_ACTION_BUDGET_EXHAUSTED"
+                        else "failed_closed"), "error_type": type(exc).__name__}
             results.append({"playbook_id": entry.selection.playbook_id, **result})
         return {"status": results[0]["status"] if len(results) == 1 else "bindings_checked",
-                "bindings": results}
+                "bindings": results, "action_attempts": budget["attempts"]}
 
-    def _execute(self, entry, binding, work_store, candidate):
+    def _execute(self, entry, binding, work_store, candidate, budget):
         binding.validate_context(entry)
         selection = entry.selection
         if selection.allowed_read_capabilities != binding.read_capabilities:
@@ -239,12 +246,7 @@ class RegisteredJsonTicketDispatcher:
                     else:
                         require_current()
                         original = self.recovery_plan
-                        row = checkpoint.read(original)
-                        if row is None or row["state"] not in {"indeterminate", "verified"}:
-                            raise JsonShadowBoundaryError("REGISTERED_TICKET_RECOVERY_CLAIM_MISSING")
-                        state, first = checkpoint.claim(original)
-                        if first or state != row["state"]:
-                            raise JsonShadowBoundaryError("REGISTERED_TICKET_RECOVERY_CLAIM_CHANGED")
+                        checkpoint.existing_claim(original, document=document)
 
                 def execute(self, capability, arguments):
                     self._check()
@@ -263,6 +265,8 @@ class RegisteredJsonTicketDispatcher:
 
                 def _standing_policy(self, requested_scope, capability):
                     require_authority()
+                    if budget["remaining"] <= 0:
+                        raise JsonShadowBoundaryError("REGISTERED_TICKET_ACTION_BUDGET_EXHAUSTED")
                     if (capability not in binding.action_capabilities
                             or requested_scope != scope(capability)):
                         raise JsonShadowBoundaryError("REGISTERED_TICKET_ACTION_SCOPE_CHANGED")
@@ -270,6 +274,8 @@ class RegisteredJsonTicketDispatcher:
 
                 def execute(self, requested_scope, capability, arguments):
                     self._standing_policy(requested_scope, capability)
+                    budget["remaining"] -= 1
+                    budget["attempts"] += 1
                     result = raw_actions.execute(requested_scope, capability, arguments)
                     require_authority()
                     return result
@@ -300,6 +306,7 @@ class RegisteredJsonTicketDispatcher:
             object.__setattr__(context, "reads", GuardedReads())
             object.__setattr__(context, "actions", GuardedActions())
             object.__setattr__(context, "recovery_reads", recovery_reads)
+            object.__setattr__(context, "can_start_action", lambda: budget["remaining"] > 0)
             result = binding.execute(context)
             require_current()
             if not isinstance(result, Mapping) or not isinstance(result.get("status"), str):
