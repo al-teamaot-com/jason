@@ -1562,6 +1562,7 @@ class OperationalAutonomyMaintenance:
         vulscan_notification_reads=None,
         legacy_ticket_holds=None,
         registered_activity=None,
+        registered_vulscan_split=None,
     ) -> None:
         if not 1 <= int(max_active_work_items) <= 20:
             raise ValueError("max_active_work_items must be between 1 and 20")
@@ -1598,6 +1599,7 @@ class OperationalAutonomyMaintenance:
         self.vulscan_notification_reads = vulscan_notification_reads
         self.legacy_ticket_holds = legacy_ticket_holds
         self.registered_activity = registered_activity
+        self.registered_vulscan_split = registered_vulscan_split
         self._next_due = 0.0
         self._resource_automation_cache: dict[int, bool] = {}
         self._ticket_status_cache: dict[int, str] = {}
@@ -2498,6 +2500,13 @@ class OperationalAutonomyMaintenance:
                 if ticket_id in holds and holds[ticket_id] != company_id:
                     raise OperationalAutonomyError("JSON_ACTIVITY_HOLD_CLIENT_CONFLICT")
             holds = {**holds, **activity_holds}
+        if self.registered_vulscan_split is not None:
+            if len(self.registered_vulscan_split.selections()) > self.max_admission_attempts_per_scan:
+                raise OperationalAutonomyError("JSON_SPLIT_REVIEWED_TARGET_LIMIT")
+            split_holds = self.registered_vulscan_split.ticket_holds()
+            if any(ident in holds and holds[ident] != client for ident, client in split_holds.items()):
+                raise OperationalAutonomyError("JSON_SPLIT_HOLD_CLIENT_CONFLICT")
+            holds = {**holds, **split_holds}
         return holds
 
     def tick(self) -> None:
@@ -2512,6 +2521,12 @@ class OperationalAutonomyMaintenance:
             # Keep holds observed on either side of the provider queue read.
             # A concurrent reviewed removal takes effect on a later full scan.
             holds = {**holds, **self._current_ticket_holds()}
+            if self.registered_vulscan_split is not None:
+                child_holds = self.registered_vulscan_split.discovered_child_holds(candidates)
+                if any(ident in holds and holds[ident] != client
+                       for ident, client in child_holds.items()):
+                    raise OperationalAutonomyError("JSON_SPLIT_CHILD_HOLD_CLIENT_CONFLICT")
+                holds = {**holds, **child_holds}
         except Exception:
             # Provider/read failures are never authority to mutate or redispatch.
             # A later cadence retry will reconcile again.
@@ -3227,21 +3242,24 @@ class OperationalAutonomyMaintenance:
         # Reviewed JSON tickets were excluded from every legacy lane above.
         # Service their persisted activity explicitly, even when not returned
         # by queue discovery, on this same worker cadence.
-        if self.registered_activity is not None:
+        for family, adapter in (("jason_activity", self.registered_activity),
+                                ("vulscan_split", self.registered_vulscan_split)):
+            if adapter is None:
+                continue
             for ticket_id in sorted(held_ids):
                 try:
-                    result = self.registered_activity.sync(
-                        work_store=self.store, ticket_id=ticket_id)
+                    result = adapter.sync(work_store=self.store, ticket_id=ticket_id)
                     if result is not None:
-                        self._audit_diagnostic("jason_activity.json.sync", {
-                            "ticket_id": ticket_id,
-                            "status": result if isinstance(result, str) else result.status,
+                        status = (result if isinstance(result, str) else
+                                  result.get("status") if isinstance(result, Mapping) else result.status)
+                        self._audit_diagnostic(family + ".json.sync", {
+                            "ticket_id": ticket_id, "status": status,
                             "verified_writes": getattr(result, "verified_writes", 0),
                             "recovered_writes": getattr(result, "recovered_writes", 0),
                             "source_fingerprint": getattr(result, "source_fingerprint", None),
                         })
                 except Exception as exc:
-                    self._audit_diagnostic("jason_activity.json.sync.failed", {
+                    self._audit_diagnostic(family + ".json.sync.failed", {
                         "ticket_id": ticket_id, "error_type": type(exc).__name__,
                     })
         if self._scope_is_promoted(JASON_ACTIVITY_SCOPE):

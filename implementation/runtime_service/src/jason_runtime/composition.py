@@ -3365,13 +3365,21 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
     # supervised runtime process; slow Teams providers must never delay ticket
     # discovery, admission, readback verification or scan heartbeats.
     from .json_registered_shadow import reviewed_ticket_hold_loader
+    from autonomous_remediation.autonomous_principal import AutonomousPrincipal, AutonomousRequestFactory
+    ticket_hold_read_factory = AutonomousRequestFactory(
+        principal=AutonomousPrincipal(), authority=identity_authority, capabilities=capabilities,
+        approvals=approval_repository, execution_ledger=governed_execution_ledger, promotion_store=None)
     ticket_owner_notification_maintenance = (
         TicketOwnerNotificationMaintenance(
             store=SQLiteOperationalWorkStore(settings.autonomy_worker_db),
             notifier=autonomous_completion_notifier,
             audit=reflection_audit,
             interval_seconds=15,
-            legacy_ticket_holds=reviewed_ticket_hold_loader(settings.registered_json_shadow_policy),
+            legacy_ticket_holds=reviewed_ticket_hold_loader(
+                settings.registered_json_shadow_policy,
+                split_store_path=settings.autonomy_worker_db.with_name("ticket-split.sqlite3"),
+                registry_path=settings.registered_json_shadow_registry,
+                request_factory=ticket_hold_read_factory, orchestrator=orchestrator),
         )
         # Auxiliary settings disable ticket admission, not owner-notification delivery.
         if maintenance_profile != "ticket_worker"

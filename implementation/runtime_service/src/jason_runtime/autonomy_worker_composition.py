@@ -72,7 +72,6 @@ def build_autonomy_worker_maintenance(
         return None
 
     from .json_registered_shadow import reviewed_ticket_hold_loader
-    legacy_ticket_holds = reviewed_ticket_hold_loader(registered_policy_path)
     promotion_store = SQLitePlaybookAutonomyApprovalStore(promotion_db)
     request_factory = AutonomousRequestFactory(
         principal=AutonomousPrincipal(),
@@ -82,6 +81,9 @@ def build_autonomy_worker_maintenance(
         execution_ledger=execution_ledger,
         promotion_store=promotion_store,
     )
+    legacy_ticket_holds = reviewed_ticket_hold_loader(
+        registered_policy_path, split_store_path=work_db.with_name("ticket-split.sqlite3"),
+        registry_path=registered_registry_path, request_factory=request_factory, orchestrator=orchestrator)
     reads = GovernedAutonomyReadPort(
         request_factory=request_factory,
         orchestrator=orchestrator,
@@ -140,6 +142,7 @@ def build_autonomy_worker_maintenance(
     )
     work_store = SQLiteOperationalWorkStore(work_db)
     registered_activity = None
+    registered_vulscan_split = None
     if registered_policy_path is not None:
         from .json_activity_worker import RegisteredJsonActivityProjection
         from .json_registered_shadow import ReviewedShadowPolicyFile
@@ -147,6 +150,12 @@ def build_autonomy_worker_maintenance(
             policy=ReviewedShadowPolicyFile(registered_policy_path),
             registry_path=registered_registry_path, request_factory=request_factory,
             orchestrator=orchestrator, promotion_store=promotion_store)
+        from .json_vulscan_worker import RegisteredJsonVulscanSplit
+        registered_vulscan_split = RegisteredJsonVulscanSplit(
+            policy=ReviewedShadowPolicyFile(registered_policy_path),
+            registry_path=registered_registry_path, request_factory=request_factory,
+            orchestrator=orchestrator, promotion_store=promotion_store,
+            split_store=ticket_splitter.store)
     worker = OperationalAutonomyMaintenance(
         queue_source=queue_source,
         reads=reads,
@@ -163,6 +172,7 @@ def build_autonomy_worker_maintenance(
         ticket_splitter=ticket_splitter,
         legacy_ticket_holds=legacy_ticket_holds,
         registered_activity=registered_activity,
+        registered_vulscan_split=registered_vulscan_split,
     )
     # No new send authority is created by constructing the worker. A separate
     # exact activation profile plus durable owner-promoted playbook scope are

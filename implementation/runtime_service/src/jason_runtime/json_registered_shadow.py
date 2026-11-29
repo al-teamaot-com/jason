@@ -167,13 +167,35 @@ class ReviewedShadowPolicyFile:
                      and row.selection.target_id == target_id), None)
 
 
-def reviewed_ticket_hold_loader(policy_path: Path | None):
-    """Reuse the existing Root-custodied selection policy in every ticket lane."""
+def reviewed_ticket_hold_loader(policy_path: Path | None, *, split_store_path=None,
+                                registry_path=None, request_factory=None, orchestrator=None):
+    """The same exact holds protect worker, wakes, questions and notification drains."""
     if policy_path is None:
         return None
     policy = ReviewedShadowPolicyFile(policy_path)
     policy.legacy_ticket_holds()
-    return policy.legacy_ticket_holds
+
+    def load():
+        holds = policy.legacy_ticket_holds()
+        if not any(row.selection.playbook_id == "vulscan_multi_device_split" for row in policy.entries()):
+            return holds
+        if any(value is None for value in (split_store_path, registry_path, request_factory, orchestrator)):
+            raise JsonShadowBoundaryError("REGISTERED_SPLIT_HOLD_COMPOSITION_REQUIRED")
+        from .json_vulscan_worker import RegisteredJsonVulscanSplit
+        from .ticket_split_runtime import SQLiteTicketSplitStore
+        store = SQLiteTicketSplitStore(Path(split_store_path), read_only=True)
+        try:
+            adapter = RegisteredJsonVulscanSplit(
+                policy=policy, registry_path=registry_path, request_factory=request_factory,
+                orchestrator=orchestrator, promotion_store=None, split_store=store)
+            children = adapter.resolve_ticket_holds()
+            if any(ident in holds and holds[ident] != client for ident, client in children.items()):
+                raise JsonShadowBoundaryError("REGISTERED_SPLIT_HOLD_CLIENT_CONFLICT")
+            return {**holds, **children}
+        finally:
+            store.close()
+
+    return load
 
 
 def read_active_reviewed_document(registry_path: Path, selection: ReviewedShadowSelection):
@@ -196,6 +218,28 @@ def read_active_reviewed_document(registry_path: Path, selection: ReviewedShadow
         return row
     finally:
         store.close()
+
+
+class RegisteredJsonSelectionGuard:
+    """Revalidate an exact policy selection and activation at every port boundary."""
+
+    def __init__(self, *, policy, registry_path, entry, active_row):
+        self.policy = policy
+        self.registry_path = registry_path
+        self.entry = entry
+        self.activation_identity = (active_row.activated_by, active_row.activated_at)
+
+    def require_current(self):
+        selection = self.entry.selection
+        self.policy.legacy_ticket_holds()
+        current = self.policy.select(selection.playbook_id, selection.target_id)
+        if current != self.entry or not current.enabled:
+            raise JsonShadowBoundaryError("REGISTERED_JSON_POLICY_CHANGED")
+        active = read_active_reviewed_document(self.registry_path, selection)
+        if (active is None or
+                (active.activated_by, active.activated_at) != self.activation_identity):
+            raise JsonShadowBoundaryError("REGISTERED_JSON_ACTIVATION_CHANGED")
+        return active.document
 
 
 def _read_active(registry_path: Path, selection: ReviewedShadowSelection):

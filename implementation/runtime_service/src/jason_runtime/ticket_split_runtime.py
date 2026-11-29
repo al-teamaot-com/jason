@@ -5,6 +5,7 @@ import json
 import os
 import re
 import sqlite3
+import stat
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Mapping
@@ -94,7 +95,8 @@ class SQLiteTicketSplitStore:
     );
     CREATE TABLE IF NOT EXISTS ticket_split_source_plans (
         source_ticket_id INTEGER PRIMARY KEY,
-        plan_sha256 TEXT NOT NULL
+        plan_sha256 TEXT NOT NULL,
+        plan_json TEXT
     );
     CREATE TABLE IF NOT EXISTS ticket_split_intents (
         source_ticket_id INTEGER NOT NULL,
@@ -106,35 +108,74 @@ class SQLiteTicketSplitStore:
     );
     """
 
-    def __init__(self, path: str | Path) -> None:
+    def __init__(self, path: str | Path, *, read_only: bool = False) -> None:
         self.path = Path(path)
+        if read_only:
+            # Match the existing registry's read-only custody requirements:
+            # these receipts may release held children into another worker lane.
+            if (not self.path.is_absolute() or self.path.is_symlink()
+                    or self.path.parent.is_symlink() or not self.path.is_file()
+                    or "?" in str(self.path) or "#" in str(self.path)):
+                raise TicketSplitError("ticket split read-only path is untrusted")
+            info = self.path.lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                    or info.st_uid != os.geteuid() or info.st_mode & 0o022):
+                raise TicketSplitError("ticket split read-only path is untrusted")
+            self._connection = sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True,
+                                               timeout=10.0, isolation_level=None)
+            self._connection.row_factory = sqlite3.Row
+            self._connection.execute("PRAGMA query_only=ON")
+            return
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._connection = sqlite3.connect(str(self.path), timeout=10.0, isolation_level=None)
         self._connection.row_factory = sqlite3.Row
         self._connection.execute("PRAGMA journal_mode=WAL")
         self._connection.execute("PRAGMA synchronous=FULL")
         self._connection.executescript(self._SCHEMA)
+        columns = {row[1] for row in self._connection.execute("PRAGMA table_info(ticket_split_source_plans)")}
+        if "plan_json" not in columns:
+            self._connection.execute("ALTER TABLE ticket_split_source_plans ADD COLUMN plan_json TEXT")
         os.chmod(self.path, 0o600)
 
-    def bind_plan(self, source_ticket_id: int, plan_sha256: str) -> None:
+    def bind_plan(self, source_ticket_id: int, plan_sha256: str, *, plan_material=None) -> None:
         """Persist the exact source plan before any child effect."""
+        encoded = None
+        if plan_material is not None:
+            encoded = json.dumps(plan_material, sort_keys=True, separators=(",", ":"), allow_nan=False)
+            if hashlib.sha256(encoded.encode()).hexdigest() != plan_sha256:
+                raise TicketSplitError("ticket split material does not match its source-plan hash")
         self._connection.execute("BEGIN IMMEDIATE")
         try:
             row = self._connection.execute(
-                "SELECT plan_sha256 FROM ticket_split_source_plans WHERE source_ticket_id=?",
+                "SELECT plan_sha256,plan_json FROM ticket_split_source_plans WHERE source_ticket_id=?",
                 (source_ticket_id,),
             ).fetchone()
             if row is None:
                 self._connection.execute(
-                    "INSERT INTO ticket_split_source_plans VALUES(?,?)",
-                    (source_ticket_id, plan_sha256),
+                    "INSERT INTO ticket_split_source_plans(source_ticket_id,plan_sha256,plan_json) VALUES(?,?,?)",
+                    (source_ticket_id, plan_sha256, encoded),
                 )
             elif row["plan_sha256"] != plan_sha256:
                 raise TicketSplitError("ticket split source plan changed; reconcile before execution")
+            elif encoded is not None:
+                if row["plan_json"] not in (None, encoded):
+                    raise TicketSplitError("ticket split retained source-plan material changed")
+                self._connection.execute("UPDATE ticket_split_source_plans SET plan_json=? WHERE source_ticket_id=?",
+                                         (encoded, source_ticket_id))
             self._connection.commit()
         except BaseException:
             self._connection.rollback()
             raise
+
+    def source_plan(self, source_ticket_id: int):
+        row = self._connection.execute(
+            "SELECT plan_sha256,plan_json FROM ticket_split_source_plans WHERE source_ticket_id=?",
+            (source_ticket_id,)).fetchone()
+        if row is None or row["plan_json"] is None:
+            return None
+        if hashlib.sha256(row["plan_json"].encode()).hexdigest() != row["plan_sha256"]:
+            raise TicketSplitError("ticket split retained source-plan hash changed")
+        return json.loads(row["plan_json"])
 
     def has_plan(self, source_ticket_id: int) -> bool:
         return self._connection.execute(
@@ -348,18 +389,22 @@ class TicketSplitExecutor:
                 payload[field]=value
         return payload
 
-    def bind(self, *, scope, request: TicketSplitRequest, definition_binding: str | None = None):
+    def bind(self, *, scope, request: TicketSplitRequest, definition_binding: str | None = None,
+             selection_binding: str | None = None):
         """Use one source-plan identity for legacy and registered execution.
 
         A reviewed JSON binding is additional to, never a substitute for, the
         actual action port's promotion and authority checks.
         """
-        self.store.bind_plan(request.source_ticket_id,self.digest({
+        material = {
             "request":asdict(request),
             "scope":[getattr(scope,key,None) for key in (
                 "playbook_id","playbook_version","policy_id","required_action_capabilities")],
             "definition_binding":definition_binding,
-        }))
+        }
+        if selection_binding is not None:
+            material["selection_binding"] = selection_binding
+        self.store.bind_plan(request.source_ticket_id,self.digest(material),plan_material=material)
 
     def execute_verified_operation(self, *, scope, source_ticket_id: int,
                                    key: str, capability: str, arguments: Mapping[str, Any],
@@ -395,7 +440,8 @@ class TicketSplitExecutor:
         return observed
 
     def execute(self, *, scope, request: TicketSplitRequest,
-                definition_binding: str | None = None, observe_child=None,
+                definition_binding: str | None = None, selection_binding: str | None = None,
+                observe_child=None,
                 before_create=None, after_create=None) -> TicketSplitResult:
         """One bounded fanout with durable, never replayed uncertain intents.
 
@@ -408,7 +454,8 @@ class TicketSplitExecutor:
                 not callable(observe_child) or not callable(before_create)
                 or not callable(after_create)):
             raise TicketSplitError("registered split requires exact child verification")
-        self.bind(scope=scope,request=request,definition_binding=definition_binding)
+        self.bind(scope=scope,request=request,definition_binding=definition_binding,
+                  selection_binding=selection_binding)
         expected={target.target_key.casefold() for target in request.targets}
         if any(row.target_key not in expected for row in
                self.store.list_for_source(request.source_ticket_id)):

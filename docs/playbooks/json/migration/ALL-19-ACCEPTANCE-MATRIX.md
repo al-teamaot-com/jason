@@ -24,7 +24,7 @@ Show independently what is accepted, what is source-tested, and what remains unp
 | unsupported_readonly_triage_note | `1.0.0-migration.1` | Schema, interpreter and exact legacy authority PASS | NOT ACCEPTED | NOT VERIFIED |
 | unsupported_triage_human_review | `1.0.0-migration.1` | Schema, interpreter and exact legacy authority PASS | NOT ACCEPTED | NOT VERIFIED |
 | vulscan_missing_patch | `1.1.0-migration.2` | Schema, interpreter and exact legacy authority PASS | NOT ACCEPTED | NOT VERIFIED |
-| vulscan_multi_device_split | `1.0.0-migration.2` | Schema, interpreter and exact legacy authority PASS | NOT ACCEPTED | NOT VERIFIED |
+| vulscan_multi_device_split | `1.0.0-migration.3` | Schema, interpreter and exact legacy authority PASS | NOT ACCEPTED | NOT VERIFIED |
 | windows_time_source | `0.1.0-migration.1` | Schema, interpreter and exact legacy authority PASS | NOT ACCEPTED | NOT VERIFIED |
 
 ## Staged-registry reconciliation (2026-11-29)
@@ -263,9 +263,9 @@ two-node workflow and recovery after every individual committed or unproven
 effect, without duplicate writes.
 
 The following remain **unresolved**:
-- Actual production dispatcher integration and exact independently reviewed
-  client/site/picklist/creator selection; prove exclusion of legacy dispatch
-  and child processing until source split completion.
+- The normal-worker source composition is implemented below. Independently
+  reviewed deployment, actual client/site/picklist/creator selection, live
+  legacy exclusion and child isolation remain unverified.
 - Real isolated provider-connected acceptance for all modifying steps and
   restart/partial failure paths, using existing service identities and
   exact signed Owner approval.
@@ -508,3 +508,65 @@ The test result does not establish live provider acceptance, deployment,
 activation, current client grants, exact Owner promotion or legacy retirement.
 No live approval, grant, registry activation or production execution was
 performed by these source tests.
+
+## Registered VulScan split worker composition (source only, 2026-11-29)
+
+The existing ticket worker can now select the immutable VulScan JSON candidate
+through the same reviewed registry selection policy used by Activity. It invokes
+the existing JSON splitter and TicketSplitExecutor on its existing cadence and
+retains the existing ticket-split database. The shared selection guard checks the
+exact policy entry and registry activation before and after governed reads and
+actions. Exact JSON-version promotion and current client-bound authority remain
+independent requirements. Default absence of configuration preserves legacy work.
+
+Each reviewed split entry must declare the existing four diagnostic read
+capabilities and these string-valued selector fields: target_type=ticket,
+legacy_ticket_hold=true, source_ticket_number, site_uids, source_queue_ids,
+allowed_assignees, jason_queue_id, new_status_id, in_progress_status_id,
+complete_status_id, remote_support_billing_id, and jason_creator_id. The three
+plural fields contain bounded JSON arrays. All identities and picklist values
+require independent current evidence; these fields confer no authority.
+
+The existing source-plan table now retains its canonical plan material and hash,
+including the exact selection and activation binding. A prior completion receipt
+cannot release children after a changed client, source, reviewed definition or
+activation. Uncertain actions retain their original claims and cannot be
+dispatched again.
+
+One shared hold loader protects normal work, targeted wakes, client-question
+reconciliation and the auxiliary owner-notification drain. Known children remain
+held until the matching source-completion receipt is verified. For a child whose
+create response was lost, the loader reuses the same declared child search and
+exact same-client, CI, payload, lineage and complete-page verifier as the split
+flow. Only an already-claimed child may be resolved; the sequential executor can
+have at most one unknown child per source. Failed read authority, ambiguous
+evidence, drift and historical hash-only plans fail closed. Auxiliary resolution
+uses read-only access to the existing split store and cannot dispatch or amend it.
+
+The local work phase/job check is only a local admission safeguard. Independent
+live quiescence of already-dispatched provider jobs, approvals, other provider
+lanes and pending communication remains mandatory before controlled activation.
+The new integration tests use private stores, real authority/request factories
+and governed ports with a synthetic provider. They exercise the actual worker,
+restart and the wake/question/outbox exclusion paths. They provide no live
+provider acceptance, production activation or legacy retirement. Full operational
+acceptance remains 0/19.
+
+
+Focused source verification passed **281 tests, zero failures/errors/skips** in
+41.220 seconds, including 32 new VulScan worker and cross-lane integration cases,
+existing Activity/split/recovery/worker tests, and migration source-map, ledger
+and matrix regressions. The test environment used only private stores and a
+synthetic provider; no full application build or production default store was used.
+Evidence directory:
+`/srv/jason/archive/engineering-artifacts/json-vulscan-worker-20261129.llb2yn6q`
+JUnit receipt SHA-256:
+`62b77ac94d399951010a879abd26c86f2fb17837c3887f5f9c4145a261965a1b`
+
+The final review added denial for a claimed child absent from current provider
+reads, since its create can still be in flight, and matched the registry's
+read-only store custody checks. The changed worker/store rerun passed **50 tests,
+zero failures/errors/skips** in 15.872 seconds, including the zero-match hold,
+untrusted files, current WAL readback and historical schema preservation.
+Final review receipt SHA-256 (`final-review.xml` in the same evidence directory):
+`387534317ddc93660b983497dd5af24c998d1bbda5502fe9b623a73b72360daa`
