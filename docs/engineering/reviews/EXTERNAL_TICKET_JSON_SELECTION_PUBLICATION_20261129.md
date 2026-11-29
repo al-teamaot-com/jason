@@ -81,3 +81,10 @@ Evidence is retained at `/srv/jason/archive/engineering-artifacts/json-external-
 The MCP readiness follow-up passed all 21 targeted cases and the complete 79-case external domain suite, with no failures, errors or skips. It includes actual-domain cases for absent/null Docker health, failed or invalid HTTP response, process drift, changed policy/store proof, missing holds and retained Runtime/Ticket Core Docker checks. It reuses shared helper commit `7b5a6f5cbe9d316fb19dc3f322870c9cbc3abe14`; that helper's separate prerequisite gate passed 152 cases. Follow-up command, XML and logs are retained in the `mcp-readiness` subdirectory of the same evidence directory.
 
 No production source, policy, authority or registry was changed by these tests. Registry alignment, exact successor admission, reviewed releases, exact publication/enable decisions, real authority, live provider evidence and operational acceptance remain separately governed gates. This source change does not increase the accepted-playbook count.
+
+
+## Existing fixed policy default
+
+Runtime and MCP deliberately use the fixed Root selection file after restart when their policy environment setting is absent. The maintenance foundation publishes that file and preserves both containers' environment. Registry alignment changes only the registry setting; the separate Ticket Core release supplies its explicit policy setting.
+
+External publication now preserves this intended chain: Runtime/MCP may retain an absent policy setting, while their actual process health must still report the fixed effective path, ready selection, exact digest, canonical registry and promotion store. An explicit empty value or any alternate path remains denied. Ticket Core must retain its explicit fixed policy setting and independent dispatch-child readback. The same-container configuration digest still binds the original environment throughout publication and recovery.

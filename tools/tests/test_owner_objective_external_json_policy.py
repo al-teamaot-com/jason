@@ -972,3 +972,115 @@ def test_actual_inspect_keeps_runtime_and_ticket_core_docker_health_required(act
     with pytest.raises(PermissionError, match="ACTUAL_CONSUMER_HEALTH"):
         c.host.inspect(json.loads(c.plan.after))
     assert c.host.events == []
+
+
+
+def aligned_consumer_row(name, *, policy_value):
+    """Private Docker metadata with the real fixed store and mount contract."""
+    env = {
+        e.ticket.REGISTRY_ENV: str(e.REGISTRY),
+        "JASON_AUTONOMY_PROMOTION_DB": str(e.ticket.PROMOTION_DB),
+        "JASON_AUTONOMY_WORKER_DB": str(e.ticket.WORK_DB),
+        "JASON_TICKET_WORKER_HOSTING": "external",
+    }
+    if policy_value is not None:
+        env[e.ticket.POLICY_ENV] = policy_value
+    mounts = [("bind", str(path), str(path), True) for path in
+        sorted({e.REGISTRY.parent, e.ticket.WORK_DB.parent, e.ticket.PROMOTION_DB.parent})]
+    mounts.append(e.ticket.READBACK_MOUNT)
+    return dict(Name="/"+name, Id="1"*64, Image="sha256:"+"2"*64,
+        Config=dict(Env=[key+"="+value for key, value in env.items()],
+            Labels={"com.teamaot.jason.source_revision": "1"*40}),
+        HostConfig={}, Mounts=[dict(Type=t, Source=s, Destination=d, RW=rw) for t,s,d,rw in mounts],
+        State=dict(Running=True, Pid=201, StartedAt=NOW.isoformat(), Health={"Status":"healthy"}))
+
+
+@pytest.mark.parametrize("name", e.CONSUMERS[:2])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_admin_consumer_preserves_absent_or_explicit_fixed_policy_setting(name, explicit):
+    row = aligned_consumer_row(name, policy_value=str(e.POLICY) if explicit else None)
+    host = object.__new__(e.ExternalJsonSelectionHost)
+    def container(requested):
+        assert requested == name
+        return deepcopy(row)
+    host._container = container
+    before = deepcopy(row)
+    assert host._consumer(name) == before
+    assert row == before
+    assert (e.ticket.POLICY_ENV in e.ticket.environment(row)) is explicit
+
+
+@pytest.mark.parametrize("name", e.CONSUMERS)
+@pytest.mark.parametrize("value", ["", "/unapproved/selection.json"])
+def test_no_consumer_can_substitute_an_explicit_empty_or_foreign_policy(name, value):
+    host = object.__new__(e.ExternalJsonSelectionHost)
+    host._container = lambda requested: aligned_consumer_row(requested, policy_value=value)
+    with pytest.raises(PermissionError, match="ALIGNED_ACTUAL_CONSUMERS"):
+        host._consumer(name)
+
+
+def test_ticket_core_cannot_inherit_the_admin_absent_setting_exception():
+    host = object.__new__(e.ExternalJsonSelectionHost)
+    host._container = lambda name: aligned_consumer_row(name, policy_value=None)
+    with pytest.raises(PermissionError, match="ALIGNED_ACTUAL_CONSUMERS"):
+        host._consumer(e.ticket.CONTAINER)
+
+
+@pytest.fixture
+def actual_admin_fixed_defaults(actual_mcp_readiness):
+    c = actual_mcp_readiness
+    h = c.host
+    old_consumer = h._consumer
+    for name in e.CONSUMERS[:2]:
+        metadata = aligned_consumer_row(name, policy_value=None)
+        h.rows[name]["Config"]["Env"] = metadata["Config"]["Env"]
+        h.rows[name]["Mounts"] = metadata["Mounts"]
+    h._container = lambda name: deepcopy(h.rows[name])
+    def consumer(name):
+        if name in e.CONSUMERS[:2]:
+            return e.ExternalJsonSelectionHost._consumer(h, name)
+        return old_consumer(name)
+    h._consumer = consumer
+    return c
+
+
+def test_actual_inspect_accepts_admin_defaults_only_with_fixed_loaded_policy(actual_admin_fixed_defaults):
+    c = actual_admin_fixed_defaults
+    before = deepcopy(c.host.rows)
+    plan = c.host.inspect(json.loads(c.plan.after))
+    for name in e.CONSUMERS[:2]:
+        assert e.ticket.POLICY_ENV not in e.ticket.environment(c.host.rows[name])
+        health = plan.evidence["baseline_health"][name]
+        assert health["selection_status"] == "ready"
+        assert health["effective_selection_path"] == health["required_selection_path"] == str(e.POLICY)
+        assert ("admin-readback", name) in c.probes
+    c.host._same_consumers(plan, running=True)
+    assert c.host.rows == before and c.host.events == []
+
+
+@pytest.mark.parametrize("name", e.CONSUMERS[:2])
+@pytest.mark.parametrize("path", [None, "/unapproved/selection.json"])
+def test_absent_admin_setting_never_substitutes_for_actual_fixed_path_readback(
+        actual_admin_fixed_defaults, name, path):
+    c = actual_admin_fixed_defaults
+    original = c.host._health
+    def health(consumer):
+        value = original(consumer)
+        if consumer == name:
+            value["effective_selection_path"] = path
+        return value
+    c.host._health = health
+    with pytest.raises(PermissionError, match="ACTUAL_ADMIN_POLICY_AND_STORES"):
+        c.host.inspect(json.loads(c.plan.after))
+    assert c.host.events == []
+
+
+@pytest.mark.parametrize("key", [e.ticket.REGISTRY_ENV,
+    "JASON_AUTONOMY_PROMOTION_DB", "JASON_AUTONOMY_WORKER_DB"])
+def test_admin_policy_default_does_not_relax_other_fixed_store_settings(key):
+    row = aligned_consumer_row("jason-runtime", policy_value=None)
+    row["Config"]["Env"] = [value for value in row["Config"]["Env"] if not value.startswith(key+"=")]
+    host = object.__new__(e.ExternalJsonSelectionHost)
+    host._container = lambda name: deepcopy(row)
+    with pytest.raises(PermissionError, match="ALIGNED_ACTUAL_CONSUMERS"):
+        host._consumer("jason-runtime")
