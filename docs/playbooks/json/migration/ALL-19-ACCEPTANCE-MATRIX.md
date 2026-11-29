@@ -326,3 +326,18 @@ The existing fresh-evidence matrix repair from PR #2749 is integrated
 with this source review so all required modules and the new mixed-plan
 composition tests are run and receipt-bound together. No separate
 execution service or additional source acceptance matrix is introduced.
+
+## Shared internal-note execution composition (2026-11-29)
+
+The existing GPT Insights and Jason Activity projection functions now
+compose an exact one-note JSON intent through the existing client-bound
+governed action gateway and shared durable mutation checkpoint. Source
+tests cover both create and update for both families, exact promotion
+denial, stale/cross-client/foreign note evidence, append-only Activity
+updates, connector proof and independent provider readback, and
+indeterminate outcome reconciliation without another dispatch.
+
+This is synthetic source acceptance only: no live note write, new
+promotion, production dispatcher connection, multi-note rollover
+execution, active JSON version, or legacy retirement. Full behavior
+parity and isolated service-identity provider acceptance remain 0/19.

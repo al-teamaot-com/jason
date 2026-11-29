@@ -17,6 +17,7 @@ from hashlib import sha256
 import json
 from pathlib import Path
 import os
+import re
 import sqlite3
 from typing import Any, Mapping
 
@@ -46,6 +47,7 @@ class JsonMutationPlan:
     intent_fingerprint: str
     approval_classification: str
     expected_verified_fields: frozenset[str]
+    evidence_binding: Mapping[str, Any] | None = None
 
 
 class SQLiteJsonMutationCheckpoint:
@@ -145,6 +147,7 @@ def build_json_mutation_plan(
     step_id: str,
     trusted_facts: Mapping[str, Any],
     expected_verified_fields: frozenset[str],
+    evidence_binding: Mapping[str, Any] | None = None,
 ) -> JsonMutationPlan:
     if not all(isinstance(v, str) and v.strip() and len(v) <= 128
                for v in (run_id, client_id, target_id, step_id)):
@@ -177,6 +180,9 @@ def build_json_mutation_plan(
         "approval_classification": instruction.approval_classification,
         "required_readback_fields": sorted(expected_verified_fields),
     }
+    if evidence_binding is not None:
+        evidence_binding = json.loads(_canonical(evidence_binding))
+        intent["evidence_binding"] = evidence_binding
     digest = sha256(_canonical(intent).encode()).hexdigest()
     return JsonMutationPlan(
         run_id=run_id, client_id=client_id, target_id=target_id,
@@ -187,6 +193,7 @@ def build_json_mutation_plan(
         intent_fingerprint=digest,
         approval_classification="modifying",
         expected_verified_fields=expected_verified_fields,
+        evidence_binding=evidence_binding,
     )
 
 
@@ -246,7 +253,8 @@ def _assert_exact_mutation_intent(
     plan: JsonMutationPlan, document: PlaybookDocument,
 ) -> None:
     """Recalculate immutable source/target/argument intent before any claim."""
-    if (plan.playbook_id != document.playbook_id or
+    if (plan.evidence_binding is not None or
+        plan.playbook_id != document.playbook_id or
         plan.playbook_version != document.version or
         plan.document_fingerprint != document.fingerprint or
         plan.capability != "service.ticket.update" or
@@ -421,6 +429,401 @@ def reconcile_indeterminate_json_mutation(
             read_port, plan=plan, document=document,
         )
     except JsonGovernedMutationBoundaryError:
+        return False
+    checkpoint.complete(plan, evidence=observed)
+    return True
+
+
+# Reuse the existing governed action gateway and one-shot checkpoint for
+# internal-note projections. This is an internal, isolated source composition;
+# it is not an MCP operation, approval issuer, or production dispatcher.
+_NOTE_FIELDS = frozenset({
+    "id", "ticketID", "creatorResourceID", "title", "description",
+    "noteType", "publish",
+})
+_NOTE_CAPS = frozenset({"service.ticket.note.create", "service.ticket.note.update"})
+_LIFECYCLE_FIELDS = (
+    "id", "companyID", "queueID", "status", "assignedResourceID",
+    "configurationItemID", "title", "description", "source",
+)
+
+
+def _digest(value: Any) -> str:
+    return sha256(_canonical(value).encode()).hexdigest()
+
+
+def _note_text_digest(value: str) -> str:
+    return sha256(value.encode()).hexdigest()
+
+
+def _note_need(value: bool, reason: str) -> None:
+    if not value:
+        raise JsonGovernedMutationBoundaryError(reason)
+
+
+def _positive_id(value: Any) -> int:
+    _note_need(type(value) in (int, str) and
+               re.fullmatch(r"[1-9][0-9]{0,18}", str(value)) is not None,
+               "NOTE_EXACT_ID_REQUIRED")
+    return int(value)
+
+
+def _note_lifecycle(ticket: Mapping[str, Any]) -> Mapping[str, Any]:
+    _note_need(all(k in ticket for k in _LIFECYCLE_FIELDS),
+               "NOTE_TICKET_SOURCE_FIELDS_MISSING")
+    return {k: ticket[k] for k in _LIFECYCLE_FIELDS}
+
+
+def _note_records(response: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    _note_need(isinstance(response, Mapping), "NOTE_GOVERNED_READ_INCOMPLETE")
+    evidence = response.get("evidence")
+    data = evidence.get("data") if isinstance(evidence, Mapping) else None
+    _note_need(response.get("status") == "succeeded" and isinstance(data, Mapping)
+               and isinstance(data.get("items"), list),
+               "NOTE_GOVERNED_READ_INCOMPLETE")
+    items = data["items"]
+    pagination = data.get("jasonPagination")
+    page = data.get("pageDetails")
+    if pagination is not None:
+        _note_need(isinstance(pagination, Mapping) and not any(
+            pagination.get(k) for k in ("has_more", "hasMore", "next_cursor",
+                "nextCursor", "nextPageUrl", "next_page_url", "requestedLimitSatisfied")),
+            "NOTE_GOVERNED_READ_TRUNCATED")
+        if "itemCount" in pagination:
+            _note_need(type(pagination["itemCount"]) is int
+                       and pagination["itemCount"] == len(items),
+                       "NOTE_GOVERNED_READ_TRUNCATED")
+    if page is not None:
+        _note_need(isinstance(page, Mapping) and not any(
+            page.get(k) for k in ("nextPageUrl", "next_page_url", "nextCursor", "hasMore")),
+            "NOTE_GOVERNED_READ_TRUNCATED")
+        if "count" in page:
+            _note_need(type(page["count"]) is int and page["count"] == len(items),
+                       "NOTE_GOVERNED_READ_TRUNCATED")
+        if "requestCount" in page:
+            _note_need(type(page["requestCount"]) is int and page["requestCount"] > len(items),
+                       "NOTE_GOVERNED_READ_TRUNCATED")
+    _note_need(not any(data.get(k) for k in (
+        "has_more", "hasMore", "next_cursor", "nextCursor", "nextPageUrl",
+    )), "NOTE_GOVERNED_READ_TRUNCATED")
+    for k in ("total_count", "totalCount"):
+        if data.get(k) is not None:
+            try:
+                count = int(data[k])
+            except (ValueError, TypeError) as exc:
+                raise JsonGovernedMutationBoundaryError("NOTE_READ_COUNT_INVALID") from exc
+            _note_need(count == len(items), "NOTE_GOVERNED_READ_TRUNCATED")
+    _note_need(all(isinstance(x, Mapping) for x in items), "NOTE_READ_ITEM_INVALID")
+    return items
+
+
+def _note_current_ticket(reads: Any, *, plan: JsonMutationPlan) -> Mapping[str, Any]:
+    _note_need(getattr(reads, "client_id", None) == plan.client_id,
+               "NOTE_READ_PORT_CLIENT_UNBOUND")
+    ticket_id = _positive_id(plan.target_id)
+    items = _note_records(reads.execute("service.ticket.read", {"ticket_id": ticket_id}))
+    _note_need(len(items) == 1 and str(items[0].get("id")) == plan.target_id
+               and str(items[0].get("companyID")) == plan.client_id,
+               "NOTE_CURRENT_TICKET_SCOPE_CHANGED")
+    return items[0]
+
+
+def _note_current_title(reads: Any, *, plan: JsonMutationPlan) -> Mapping[str, Any] | None:
+    from .managed_ticket_notes import exact_named_note, ManagedTicketNoteError
+    _note_need(getattr(reads, "client_id", None) == plan.client_id,
+               "NOTE_READ_PORT_CLIENT_UNBOUND")
+    items = _note_records(reads.execute(
+        "service.ticket.notes.search", {"ticket_id": _positive_id(plan.target_id)}))
+    try:
+        return exact_named_note(items, title=plan.arguments["payload"]["title"])
+    except ManagedTicketNoteError as exc:
+        raise JsonGovernedMutationBoundaryError("NOTE_MANAGED_TITLE_NOT_UNIQUE") from exc
+
+
+def _note_payload(document: PlaybookDocument, arguments: Mapping[str, Any],
+                  capability: str, target_id: str) -> Mapping[str, Any]:
+    _note_need(capability in _NOTE_CAPS and isinstance(arguments, Mapping)
+               and set(arguments) == {"payload"} and isinstance(arguments["payload"], Mapping),
+               "NOTE_EXACT_INTERNAL_PAYLOAD_REQUIRED")
+    payload = arguments["payload"]
+    keys = {"ticketID", "title", "description", "noteType", "publish"}
+    if capability == "service.ticket.note.update":
+        keys.add("id")
+    _note_need(set(payload) == keys and type(payload.get("ticketID")) is int
+               and str(payload["ticketID"]) == target_id
+               and type(payload.get("noteType")) is int and payload["noteType"] == 3
+               and type(payload.get("publish")) is int and payload["publish"] == 2
+               and isinstance(payload.get("description"), str) and bool(payload["description"].strip())
+               and isinstance(payload.get("title"), str),
+               "NOTE_EXACT_INTERNAL_PAYLOAD_REQUIRED")
+    if "id" in keys:
+        _positive_id(payload["id"])
+    expected = document.payload["expected_state"]
+    if document.playbook_id == "gpt_insights_tech_assist":
+        _note_need(payload["title"] == expected["base_note_title"],
+                   "NOTE_REVIEWED_TITLE_CHANGED")
+    elif document.playbook_id == "jason_activity_log":
+        base = expected["activity_note_title"]
+        _note_need(payload["title"] == base or re.fullmatch(
+            re.escape(base) + r" (?:[2-9]|[1-9][0-9]+)", payload["title"]) is not None,
+            "NOTE_REVIEWED_TITLE_CHANGED")
+    else:
+        raise JsonGovernedMutationBoundaryError("NOTE_PROJECTION_SOURCE_UNSUPPORTED")
+    return payload
+
+
+def _note_projection_contract(document: PlaybookDocument, projection: Any):
+    from .json_activity_projection import ActivityProjectionIntent
+    from .json_gpt_insights_projection import GptInsightProjection
+    if (document.playbook_id == "gpt_insights_tech_assist"
+        and type(projection) is GptInsightProjection):
+        return (projection.previous_sha256, projection.revised_sha256, "classify",
+                "verified_material_disposition", "trusted_exact_note_mutation_arguments",
+                "exact_promoted_jason_internal_note_create",
+                "exact_promoted_jason_owned_internal_note_update")
+    if (document.playbook_id == "jason_activity_log"
+        and type(projection) is ActivityProjectionIntent):
+        return (projection.prior_sha256, projection.revised_sha256, "projection_gate",
+                "verified_projection_disposition", "verified_exact_note_mutation_arguments",
+                "exact_owner_promotion_and_intent_bound",
+                "exact_jason_internal_note_owned_and_promotion_bound")
+    raise JsonGovernedMutationBoundaryError("NOTE_TRUSTED_PROJECTION_REQUIRED")
+
+
+def _note_scope(plan_or_doc, capability: str) -> PlaybookScope:
+    return PlaybookScope(
+        playbook_id=plan_or_doc.playbook_id,
+        playbook_version=(plan_or_doc.version if isinstance(plan_or_doc, PlaybookDocument)
+                          else plan_or_doc.playbook_version),
+        policy_id=f"playbook-autonomy:{plan_or_doc.playbook_id}",
+        required_action_capabilities=(capability,),
+    )
+
+
+def build_projected_managed_note_plan(
+    *, document: PlaybookDocument, projection: Any, run_id: str,
+    client_id: str, target_id: str, source_snapshot: Mapping[str, Any],
+    creator_resource_id: int, actions: GovernedAutonomyActionPort,
+) -> JsonMutationPlan:
+    """Bind an existing server-owned projection to an exact JSON instruction.
+
+    Call only with the existing trusted GPT Insights/Activity projector's
+    output and source snapshot. No caller-supplied approval facts are accepted.
+    A fresh same-client ticket/notes read is still required before dispatch.
+    """
+    from autonomous_remediation.playbook_document import validate_playbook_document
+    _note_need(validate_playbook_document(document.payload).fingerprint == document.fingerprint,
+               "NOTE_DOCUMENT_CHANGED")
+    _note_need(getattr(actions, "client_id", None) == client_id,
+               "NOTE_ACTION_PORT_CLIENT_UNBOUND")
+    _note_need(str(source_snapshot.get("id")) == target_id
+               and str(source_snapshot.get("companyID")) == client_id,
+               "NOTE_SOURCE_TICKET_SCOPE_CHANGED")
+    creator = _positive_id(creator_resource_id)
+    prior, revised, gate, disposition_fact, args_fact, create_fact, update_fact = (
+        _note_projection_contract(document, projection))
+    disposition = projection.disposition
+    _note_need(disposition in {"create", "update"}
+               and projection.capability == f"service.ticket.note.{disposition}",
+               "NOTE_PROJECTION_NOT_MUTATING")
+    payload = _note_payload(document, projection.arguments, projection.capability, target_id)
+    _note_need(revised == _note_text_digest(payload["description"])
+               and ((disposition == "create" and prior is None) or (
+                   disposition == "update" and isinstance(prior, str)
+                   and re.fullmatch(r"[0-9a-f]{64}", prior) is not None
+                   and prior != revised)), "NOTE_PROJECTION_HASH_CHANGED")
+    # The existing gateway checks the exact current version/capability
+    # promotion. It checks again at actual dispatch. No approval is minted.
+    actions._standing_policy(_note_scope(document, projection.capability), projection.capability)
+    binding = {
+        "kind": "managed_internal_note_v1", "creator_resource_id": creator,
+        "prior_sha256": prior, "revised_sha256": revised,
+        "ticket_snapshot_sha256": _digest(source_snapshot),
+        "ticket_lifecycle_sha256": _digest(_note_lifecycle(source_snapshot)),
+    }
+    facts = {
+        "client_id": client_id, "target_id": target_id,
+        disposition_fact: disposition, args_fact: dict(projection.arguments),
+        create_fact if disposition == "create" else update_fact: True,
+    }
+    plan = build_json_mutation_plan(
+        document=document, run_id=run_id, client_id=client_id, target_id=target_id,
+        step_id=gate, trusted_facts=facts, expected_verified_fields=_NOTE_FIELDS,
+        evidence_binding=binding,
+    )
+    _assert_projected_note_intent(plan, document)
+    return plan
+
+
+def _assert_projected_note_intent(plan: JsonMutationPlan, document: PlaybookDocument) -> None:
+    from autonomous_remediation.playbook_document import validate_playbook_document
+    _note_need(validate_playbook_document(document.payload).fingerprint == document.fingerprint
+               and plan.playbook_id == document.playbook_id
+               and plan.playbook_version == document.version
+               and plan.document_fingerprint == document.fingerprint
+               and document.autonomy_activation == "shadow"
+               and document.payload.get("scope", {}).get("direct_provider_access") is False
+               and plan.approval_classification == "modifying"
+               and plan.expected_verified_fields == _NOTE_FIELDS
+               and plan.capability in document.capabilities,
+               "NOTE_EXACT_DOCUMENT_INTENT_REQUIRED")
+    _note_need(all(isinstance(x, str) and x.strip() and len(x) <= 128 for x in (
+        plan.run_id, plan.client_id, plan.target_id, plan.step_id)),
+        "NOTE_EXACT_IDENTITY_REQUIRED")
+    payload = _note_payload(document, plan.arguments, plan.capability, plan.target_id)
+    step = next((s for s in document.payload["steps"] if s["id"] == plan.step_id), None)
+    _note_need(isinstance(step, Mapping) and step.get("type") == "remediation"
+               and step.get("capability") == plan.capability
+               and step.get("approval_required") is True
+               and step.get("approval_classification") == "modifying",
+               "NOTE_EXACT_STEP_REQUIRED")
+    expected_arg = ("trusted_exact_note_mutation_arguments"
+                    if document.playbook_id == "gpt_insights_tech_assist"
+                    else "verified_exact_note_mutation_arguments")
+    _note_need(step.get("arguments") == {"$fact": expected_arg},
+               "NOTE_REVIEWED_STEP_ARGUMENTS_CHANGED")
+    binding = plan.evidence_binding
+    _note_need(isinstance(binding, Mapping) and set(binding) == {
+        "kind", "creator_resource_id", "prior_sha256", "revised_sha256",
+        "ticket_snapshot_sha256", "ticket_lifecycle_sha256",
+    } and binding["kind"] == "managed_internal_note_v1",
+        "NOTE_EVIDENCE_BINDING_REQUIRED")
+    _positive_id(binding["creator_resource_id"])
+    _note_need(all(isinstance(binding[k], str) and re.fullmatch(r"[0-9a-f]{64}", binding[k])
+                   for k in ("revised_sha256", "ticket_snapshot_sha256", "ticket_lifecycle_sha256"))
+               and binding["revised_sha256"] == _note_text_digest(payload["description"]),
+               "NOTE_EVIDENCE_HASH_CHANGED")
+    prior = binding["prior_sha256"]
+    _note_need((plan.capability == "service.ticket.note.create" and prior is None) or (
+        plan.capability == "service.ticket.note.update" and isinstance(prior, str)
+        and re.fullmatch(r"[0-9a-f]{64}", prior) is not None and prior != binding["revised_sha256"]),
+        "NOTE_PRIOR_BINDING_CHANGED")
+    intent = {
+        "run_id": plan.run_id, "client_id": plan.client_id, "target_id": plan.target_id,
+        "source_fingerprint": document.fingerprint, "step_id": plan.step_id,
+        "capability": plan.capability, "arguments": dict(plan.arguments),
+        "approval_classification": plan.approval_classification,
+        "required_readback_fields": sorted(plan.expected_verified_fields),
+        "evidence_binding": dict(binding),
+    }
+    _note_need(_digest(intent) == plan.intent_fingerprint, "NOTE_INTENT_FINGERPRINT_CHANGED")
+
+
+def _note_check_owned(note: Mapping[str, Any], plan: JsonMutationPlan) -> int:
+    payload = plan.arguments["payload"]
+    binding = plan.evidence_binding
+    note_id = _positive_id(note.get("id"))
+    _note_need(str(note.get("ticketID")) == plan.target_id
+               and str(note.get("creatorResourceID")) == str(binding["creator_resource_id"])
+               and note.get("title") == payload["title"]
+               and type(note.get("noteType")) is int and note["noteType"] == 3
+               and type(note.get("publish")) is int and note["publish"] == 2
+               and isinstance(note.get("description"), str)
+               and ("id" not in payload or note_id == payload["id"]),
+               "NOTE_OWNER_VISIBILITY_OR_ID_CHANGED")
+    return note_id
+
+
+def _note_preflight(reads: Any, plan: JsonMutationPlan) -> None:
+    current = _note_current_ticket(reads, plan=plan)
+    _note_need(_digest(current) == plan.evidence_binding["ticket_snapshot_sha256"],
+               "NOTE_TICKET_SNAPSHOT_CHANGED")
+    prior = _note_current_title(reads, plan=plan)
+    if plan.capability == "service.ticket.note.create":
+        _note_need(prior is None, "NOTE_CREATE_TITLE_ALREADY_EXISTS")
+    else:
+        _note_need(prior is not None, "NOTE_UPDATE_TARGET_MISSING")
+        _note_check_owned(prior, plan)
+        _note_need(_note_text_digest(prior["description"]) == plan.evidence_binding["prior_sha256"],
+                   "NOTE_PRIOR_BODY_CHANGED")
+        if plan.playbook_id == "jason_activity_log":
+            _note_need(bool(prior["description"]) and
+                       plan.arguments["payload"]["description"].startswith(prior["description"]),
+                       "NOTE_ACTIVITY_APPEND_ONLY_REQUIRED")
+
+
+def _note_after(reads: Any, plan: JsonMutationPlan) -> Mapping[str, Any]:
+    current = _note_current_ticket(reads, plan=plan)
+    _note_need(_digest(_note_lifecycle(current)) == plan.evidence_binding["ticket_lifecycle_sha256"],
+               "NOTE_TICKET_LIFECYCLE_CHANGED")
+    note = _note_current_title(reads, plan=plan)
+    _note_need(note is not None, "NOTE_READBACK_MISSING")
+    note_id = _note_check_owned(note, plan)
+    _note_need(note["description"] == plan.arguments["payload"]["description"]
+               and _note_text_digest(note["description"]) == plan.evidence_binding["revised_sha256"],
+               "NOTE_READBACK_BODY_MISMATCH")
+    return {"ticket_id": plan.target_id, "client_id": plan.client_id, "note_id": note_id,
+            "creator_resource_id": plan.evidence_binding["creator_resource_id"],
+            "body_sha256": plan.evidence_binding["revised_sha256"],
+            "ticket_lifecycle_sha256": plan.evidence_binding["ticket_lifecycle_sha256"]}
+
+
+def _note_connector_receipt(response: Mapping[str, Any], plan: JsonMutationPlan,
+                            observed: Mapping[str, Any]) -> None:
+    data = response.get("data")
+    v = data.get("jasonVerification") if isinstance(data, Mapping) else None
+    _note_need(isinstance(v, Mapping) and v.get("readbackVerified") is True
+               and _positive_id(v.get("ticketNoteId")) == observed["note_id"],
+               "NOTE_CONNECTOR_READBACK_MISSING")
+    if plan.capability == "service.ticket.note.create":
+        _note_need(str(v.get("creatorResourceId")) == str(observed["creator_resource_id"])
+                   and v.get("impersonatorRecorded") is False,
+                   "NOTE_CONNECTOR_CREATOR_MISMATCH")
+    else:
+        _note_need(str(v.get("ticketId")) == plan.target_id
+                   and str(v.get("ownerResourceId")) == str(observed["creator_resource_id"])
+                   and v.get("priorSha256") == plan.evidence_binding["prior_sha256"]
+                   and v.get("revisedSha256") == observed["body_sha256"],
+                   "NOTE_CONNECTOR_UPDATE_PROOF_MISMATCH")
+
+
+def dispatch_projected_managed_note_once(
+    *, plan: JsonMutationPlan, document: PlaybookDocument,
+    checkpoint: SQLiteJsonMutationCheckpoint, actions: GovernedAutonomyActionPort,
+    read_port: Any,
+) -> Mapping[str, Any]:
+    """Reuse one exact governed action and independent provider readback."""
+    _assert_projected_note_intent(plan, document)
+    _note_need(getattr(actions, "client_id", None) == plan.client_id
+               and getattr(read_port, "client_id", None) == plan.client_id,
+               "NOTE_GOVERNED_PORT_CLIENT_UNBOUND")
+    if checkpoint.read(plan) is not None:
+        state, first = checkpoint.claim(plan)
+        assert not first
+        return {"state": state, "provider_call_attempted": False}
+    scope = _note_scope(plan, plan.capability)
+    actions._standing_policy(scope, plan.capability)
+    _note_preflight(read_port, plan)
+    state, first = checkpoint.claim(plan)
+    if not first:
+        return {"state": state, "provider_call_attempted": False}
+    try:
+        response = actions.execute(scope, plan.capability, plan.arguments)
+        observed = _note_after(read_port, plan)
+        _note_connector_receipt(response, plan, observed)
+    except Exception:
+        # A committed provider change may be hidden by a transport failure.
+        # Recovery is independent readback only, never another dispatch.
+        return {"state": "indeterminate", "provider_call_attempted": True}
+    checkpoint.complete(plan, evidence=observed)
+    return {"state": "verified", "provider_call_attempted": True}
+
+
+def reconcile_projected_managed_note(
+    *, plan: JsonMutationPlan, document: PlaybookDocument,
+    checkpoint: SQLiteJsonMutationCheckpoint, read_port: Any,
+) -> bool:
+    _assert_projected_note_intent(plan, document)
+    row = checkpoint.read(plan)
+    if not row or row["state"] != "indeterminate":
+        return False
+    state, first = checkpoint.claim(plan)
+    assert not first
+    if state != "indeterminate":
+        return False
+    try:
+        observed = _note_after(read_port, plan)
+    except Exception:
         return False
     checkpoint.complete(plan, evidence=observed)
     return True
