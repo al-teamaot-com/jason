@@ -21,6 +21,9 @@ from .json_registered_shadow import (
 )
 
 
+WRITES = frozenset({"service.ticket.note.create", "service.ticket.note.update"})
+
+
 @dataclass(frozen=True)
 class ReviewedActivitySelection:
     entry: ReviewedShadowEntry
@@ -105,7 +108,7 @@ class RegisteredJsonActivityProjection:
         writes = {step["capability"] for step in document.payload["steps"]
                   if step.get("type") in {"remediation", "document"}
                   and step.get("capability")}
-        if writes != {"service.ticket.note.create", "service.ticket.note.update"}:
+        if writes != WRITES:
             raise JsonShadowBoundaryError("JSON_ACTIVITY_MUTATION_SCOPE_CHANGED")
 
         def require_current():
