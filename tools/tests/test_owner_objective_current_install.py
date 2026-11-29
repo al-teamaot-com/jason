@@ -53,6 +53,10 @@ def test_exact_activation_scope_and_source_pins():
     registration=json.loads(after[p.REGISTRATION])
     assert config["policy_digest"]==registration["policy_digest"]==p.hash_bytes(after[p.APPROVAL_POLICY])
     assert config["operations"]==["coordinated-release"]
+    assert after[p.OWNER_POLICY] == args["source"][p.OWNER_POLICY_SOURCE]
+    owner_file = next(f for f in plan.files if f.path == p.OWNER_POLICY)
+    assert owner_file.before is None and owner_file.uid == 0 and owner_file.mode == 0o444
+    assert json.loads(after[p.OWNER_POLICY])["jason_owner_identity"] == config["owner_identity_id"]
     assert set(config["files_sha256"])==set(p.TRUSTED_FILES)
     assert len(plan.grants)==2 and all(g["capability"]=="release.production.native.promote" for g in plan.grants)
     assert plan.scope()["production_container_replacement_allowed"] is False
@@ -174,3 +178,16 @@ def test_root_file_compare_replace_and_exact_restore(tmp_path,monkeypatch):
     with pytest.raises(PermissionError):
         installer.read(link,0,0o600)
     assert path.read_bytes()==b"before"
+
+@pytest.mark.parametrize("change", [
+    {"jason_owner_identity":"person-al"},
+    {"microsoft_admin_jason_owner_authority":True},
+    {"enabled":False},
+    {"approval_per_exact_action":False},
+])
+def test_initial_install_rejects_owner_configuration_conflict(change):
+    args=fixture()
+    doc=json.loads(args["source"][p.OWNER_POLICY_SOURCE])
+    args["source"][p.OWNER_POLICY_SOURCE]=p.canonical({**doc,**change})
+    with pytest.raises(PermissionError,match="OWNER_POLICY_BINDING"):
+        p.build_plan(**args)

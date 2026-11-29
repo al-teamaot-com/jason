@@ -113,6 +113,46 @@ Proceed with work that has already been authorized; do not demand redundant appr
   without a custom script. Retain immutable before/after, audit, and rollback
   evidence. No additional approval engine, scheduler, or broad root executor.
 
+## JES-009 — Canonical licensed Owner and deployment identity proof
+
+- **Owner direction, November 29, 2026:** The normal licensed AOT identity
+  `al@teamaot.com` is the Jason Owner. The Microsoft administration identity
+  `al_admin@teamaot.com` has no Jason Owner authority. The exact binding is
+  declared in `config/jason-owner-authorization-profile.json`, including the
+  immutable tenant, object and Jason principal. A Microsoft administrative
+  role, old `person-al` alias, email address, chat text, or generic AOT
+  membership does not establish Jason ownership.
+- **Required first check:** Before a Jason Owner authorization or diagnosis,
+  inspect the effective deployed gate, not merely protected-main source or an
+  image label. Distinguish unavailable authentication, incorrect account
+  binding, incorrect authorization policy, and a legacy deployed gate.
+  An Owner denial alone is not evidence that the Owner used the wrong account.
+  Do not recommend an account switch or reconnection until independently
+  verified identity evidence establishes an actual authentication defect.
+- **Separate authority:** Provider work uses Jason's governed service identity.
+  Human Owner verification never substitutes for exact scope, current grants,
+  independent production safety checks, signed consent, expiry, audit,
+  rollback, and one-use verification. No automatic authority escalation.
+- **Release acceptance:** For any change claiming an Owner correction, prove
+  the candidate contains the actual gate implementation AND the required
+  effective policy, not merely a Teams canary identity change. Run the real
+  candidate gate with the licensed Owner allowed, Microsoft administrator
+  denied, mismatched/unscoped/revoked identities denied, and inspect the exact
+  deployed component and policy. Complete a real normal-account post-release
+  readback before claiming completion. Historical images are rollback
+  artifacts, not authorization policy for new releases.
+- **Configuration-first (JES-008):** Read the effective Owner identity and
+  activation setting from the existing validated policy JSON at its governed
+  Root-custodied, read-only installation path. Do not add duplicate hardcoded
+  account IDs or an independent Owner allowlist. Reload validated policy for
+  each authorization decision; changing policy inside its approved envelope
+  needs no new code or image. Identity or authority changes outside the
+  approved envelope still require exact reviewed policy authorization.
+- **Enforcement:** Mandatory AGENTS preflight and existing engineering
+  standards CI, source and candidate-image positive/negative checks, and
+  production verification. The standard cannot guarantee compliance merely
+  by existing in source; deployment and live verification are required.
+
 ## Conflict and priority
 These standards do not replace existing human-governance, production-freeze, non-disruptive-operation or security requirements. More restrictive safeguards remain in force.
 

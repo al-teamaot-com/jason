@@ -7,7 +7,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 REGISTRY = Path("docs/engineering/JASON_ENGINEERING_STANDARDS.md")
 AGENTS = Path("AGENTS.md")
-REQUIRED = ("JES-001", "JES-002", "JES-003", "JES-004")
+REQUIRED = ("JES-001", "JES-002", "JES-003", "JES-004", "JES-008", "JES-009")
 STATUS_FIELDS = ("Status:", "Completed:", "Still required:", "What I'm doing next:", "What you need to do:")
 
 
@@ -24,6 +24,14 @@ def validate(registry: str, agents: str) -> list[str]:
     for phrase in ("Before making development changes", "background", "authorization"):
         if phrase.casefold() not in (agents + registry).casefold():
             errors.append(f"Missing instruction concept: {phrase}")
+    for text in (registry, agents):
+        for phrase in ("al@teamaot.com", "al_admin@teamaot.com",
+                       "config/jason-owner-authorization-profile.json",
+                       "effective deployed"):
+            if phrase not in text:
+                errors.append("Missing canonical Owner preflight: " + phrase)
+    if "JES-008" not in agents or "validated configuration or database" not in agents:
+        errors.append("Missing mandatory configuration-first preflight")
     return errors
 
 

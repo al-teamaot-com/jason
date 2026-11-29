@@ -26,6 +26,8 @@ SPOOL = Path("/var/lib/jason/authority/owner-objective-inbox")
 PUBLIC = CONTROL / "coordinated-readback"
 RESULTS = PUBLIC / "owner-objective-results"
 REGISTRATION = PUBLIC / "owner-objective-registration.json"
+OWNER_POLICY_SOURCE = "config/jason-owner-authorization-profile.json"
+OWNER_POLICY = PUBLIC / "jason-owner-authorization-profile.json"
 CONFIG = CONTROL / "owner-objective.json"
 NATIVE_POLICY = CONTROL / "scoped-backport-coordinated-installed.json"
 HOST_POLICY = Path("/etc/jason/release-readback-recovery/production-desired-state.json")
@@ -54,13 +56,13 @@ TRUSTED_FILES = (
 )
 UNIT_SOURCES = {Path("/etc/systemd/system") / u:
                 "infrastructure/jason-owner-objective/current-mode/" + u for u in UNITS}
-SOURCE_FILES = tuple(NATIVE_FILES.values()) + TRUSTED_FILES + tuple(UNIT_SOURCES.values())
+SOURCE_FILES = tuple(NATIVE_FILES.values()) + TRUSTED_FILES + tuple(UNIT_SOURCES.values()) + (OWNER_POLICY_SOURCE,)
 EXISTING = {**{NATIVE / f: (0, 0o444) for f in NATIVE_FILES.values()},
             NATIVE_POLICY: (0, 0o600), HOST_POLICY: (0, 0o600),
             APPROVAL_POLICY: (1000, 0o600)}
 NEW = {**{TRUSTED / f: (0, 0o444) for f in TRUSTED_FILES},
        **{p: (0, 0o644) for p in UNIT_SOURCES},
-       GATEWAY_PEM: (0, 0o444), CONFIG: (0, 0o600), REGISTRATION: (0, 0o444)}
+       GATEWAY_PEM: (0, 0o444), CONFIG: (0, 0o600), REGISTRATION: (0, 0o444), OWNER_POLICY: (0, 0o444)}
 DIRS = {BASE: (0, 0o755), TRUSTED: (0, 0o755), PRIVATE: (0, 0o700),
         PRIVATE / "processed": (0, 0o700), SPOOL: (1000, 0o700),
         SPOOL / "requests": (1000, 0o700), SPOOL / "staging": (1000, 0o700),
@@ -152,6 +154,37 @@ def build_plan(*, source_sha, reviewed_sha, observed, source, gateway, token_dig
              HOST_POLICY:new_host, NATIVE_POLICY:canonical(old), APPROVAL_POLICY:new_approval,
              **{TRUSTED / n:source[n] for n in TRUSTED_FILES},
              **{p:source[n] for p,n in UNIT_SOURCES.items()}, GATEWAY_PEM:gateway["pem"].encode()}
+    # The initial install must agree with the already reviewed canonical
+    # Owner and Teams role; policy bytes are an exact, independently approved
+    # file delta, not a new grant. Subsequent policy edits require their own
+    # governed config transaction, not a rebuild of the consumer.
+    try:
+        owner_profile = json.loads(source[OWNER_POLICY_SOURCE])
+        owner_org = json.loads(new_approval)["organizations"]["aot"]
+        need(set(owner_profile) == {
+            "schema_version", "policy_id", "organization_id", "microsoft_tenant_id",
+            "jason_owner_object_id", "jason_owner_identity", "microsoft_admin_object_id",
+            "microsoft_admin_jason_owner_authority", "provider_execution_uses_jason_service_identity",
+            "preserve_production_freeze", "approval_per_exact_action", "enabled"},
+            "OWNER_POLICY_SCHEMA")
+        need(owner_profile["schema_version"] == "1.0"
+             and owner_profile["policy_id"] == "aot-jason-owner-exact-entra-v1"
+             and owner_profile["organization_id"] == "aot"
+             and owner_profile["microsoft_tenant_id"] == TENANT
+             and owner_profile["jason_owner_object_id"] == OWNER_OID
+             and owner_profile["jason_owner_identity"] == OWNER
+             and owner_org["role_members"]["owner"] == [OWNER]
+             and re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}",
+                              owner_profile["microsoft_admin_object_id"])
+             and owner_profile["microsoft_admin_object_id"] != OWNER_OID
+             and owner_profile["microsoft_admin_jason_owner_authority"] is False
+             and all(owner_profile[k] is True for k in (
+                 "enabled", "provider_execution_uses_jason_service_identity",
+                 "preserve_production_freeze", "approval_per_exact_action")),
+             "OWNER_POLICY_BINDING")
+    except (TypeError, ValueError, KeyError) as exc:
+        raise PermissionError("NATIVE_OBJECTIVE_INSTALL_OWNER_POLICY_INVALID") from exc
+    after[OWNER_POLICY] = source[OWNER_POLICY_SOURCE]
     grants = exact_grants(OPERATIONS)
     policy_digest = hash_bytes(new_approval)
     config = dict(schema_version="2.0",enabled=True,source_sha=source_sha,

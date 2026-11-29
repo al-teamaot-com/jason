@@ -25,6 +25,16 @@ class EngineeringStandardsAcceptance(unittest.TestCase):
     def test_missing_ai_bootstrap_fails(self):
         self.assertTrue(gate.validate(self.registry, "No instructions"))
 
+    def test_owner_identity_preflight_cannot_be_removed(self):
+        self.assertTrue(gate.validate(self.registry, self.agents.replace(
+            "config/jason-owner-authorization-profile.json", "legacy allowlist")))
+        self.assertTrue(gate.validate(self.registry.replace("## JES-009", "## DELETED"), self.agents))
+
+    def test_configuration_first_preflight_cannot_be_removed(self):
+        self.assertTrue(gate.validate(self.registry, self.agents.replace(
+            "validated configuration or database", "hardcoded settings")))
+        self.assertTrue(gate.validate(self.registry.replace("## JES-008", "## DELETED"), self.agents))
+
     def test_missing_owner_action_fails(self):
         broken = self.registry.replace("What you need to do:", "Owner field removed")
         self.assertTrue(any("What you need to do" in v for v in gate.validate(broken, self.agents)))
