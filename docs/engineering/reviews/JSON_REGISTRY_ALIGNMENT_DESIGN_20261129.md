@@ -1,0 +1,154 @@
+# Preserved JSON registry alignment — reviewed source design
+
+Status: source preparation only. This document does not record a live admission,
+approval, registry copy, container replacement or operational acceptance.
+
+## Exact existing control path
+
+The separately typed production action is
+**ALIGN-EXACT-JSON-REGISTRY-CONSUMERS / json-registry-consumer-alignment-v1**,
+under release.production.native.promote@2.0.0, component coordinated-release.
+It uses the existing Root reviewed offer, original signed Owner claim, fixed
+executor, release mutex, terminal receipt and canonical plan completion. It accepts
+no caller database, SQL, path, image, environment, executable or payload.
+
+The domain is tools/owner_objective_json_registry_alignment.py. Shared routing
+is supplied by the existing Root worker and independently admitted action
+catalogue. Source support does not create that admission. Older boundaries reject
+the action. Equal candidate and rollback source revisions are allowed only for
+this explicit configuration/data profile; consumer images remain unchanged.
+
+## Fixed projection and preserved state
+
+| Item | Exact behavior |
+| --- | --- |
+| Original registry | /var/lib/jason/openclaw/json-playbooks.sqlite3 |
+| Shared registry | /var/lib/jason/governed-ticket-shared/json-playbooks.sqlite3 |
+| Consumers | jason-runtime, jason-mcp-pilot, jason-pmv4-ticket-core |
+| Configuration | Set only JASON_JSON_PLAYBOOK_DB to the shared registry; declare the existing deployer's exact source/audit-label projection |
+| Images | Preserve each exact existing image and its original JASON_SOURCE_REVISION; historical missing revision labels are allowed, conflicting labels are denied |
+| Work/promotion stores | Preserve the existing shared files, inodes, settings and mounts |
+| Authority and policies | No grants, provider credentials, policy publication, playbook lifecycle or promotion effects |
+| Before/after inventory | Bind exact container IDs/images/config fingerprints, original labels, canonical files, independent boundary, protected files/peers, active freeze and journal producers |
+| Storage bounds | Fixed source/destination, strict UID1000/mode0600/no aliases, complete database at most 256 MiB; destination and private Root staging must share a filesystem for atomic no-replace publication |
+
+The shared destination must be absent. All three consumers already need the
+existing narrow shared-directory mount. This action does not mount the broader
+OpenClaw state directory into Ticket Core.
+
+## Data preservation and cutover
+
+A complete logical digest covers every table, row multiplicity, rowid where
+applicable, table metadata, schema objects, SQLite sequence state and relevant
+database properties. Unknown ordinary tables are preserved. Unsupported virtual
+tables, incomplete journals, unsafe custody or unverifiable schemas deny review.
+Nonempty WAL uses SQLite's WAL-aware read-only mode and the existing index,
+never immutable=1. When WAL is absent or empty, a bounded private main-image
+snapshot prevents SQLite's read-only opener from creating canonical WAL/SHM
+sidecars. Exact image and complete-family checks before and after reject any
+concurrent commit or missing WAL data. Private scratch is removed after use.
+
+After the original exact claim is retained, the shared
+RetainedJournalAdmission adapter pauses new governed requests, drains original
+outcomes and fences a fresh failed Ticket Core scan from the same exclusive
+owner. Root retains that fence before the exact child stop. All three writers
+stop before the copy.
+
+The existing UID1000 data owner creates a complete SQLite backup, including
+committed WAL data. Root retains an immutable closed snapshot and the full
+logical proof before a Linux atomic no-replace rename publishes the destination.
+The published image is produced through SQLite backup. Filesystem copying is
+limited to closed retained images and the verified no-WAL private read snapshot;
+it is never used to omit a live database's committed WAL.
+
+The existing deploy_live_container helper clones each unchanged image through
+its typed group lifecycle ports. The original containers remain available,
+stopped, under deterministic scope-bound rollback names. Root independently
+checks each exact replacement and the shared adapter re-probes the actual
+segmented journal producers before restoring admission.
+
+## Actual verification and prerequisite order
+
+Readiness here means configuration and storage alignment. It requires the same
+approved images, exact projected configuration, normal existing health, the actual
+process's registry environment, the mounted canonical inode, complete read-only
+database integrity and the existing kernel-verified Ticket Core lock owner.
+
+This action does not require the new Ticket Core policy-readback module, because
+that module arrives in the separately reviewed Ticket Core image release. It
+does not claim that Ticket Core has loaded a JSON selection policy or that any
+playbook is operationally accepted.
+
+The practical sequence is:
+
+1. Put compatible reviewed Runtime/MCP images in place through the existing
+   coordinated release path if their current images lack the pure registry
+   settings contract.
+2. Independently admit the exact reviewed production action source through the
+   existing governed boundary mechanism.
+3. Review and approve this exact registry alignment.
+4. Separately review and approve the Ticket Core image/read-only-policy-mount
+   release, which proves actual policy loading and normal worker scan behavior.
+5. Separately approve exact selection publication, lifecycle and promotion
+   transitions, then verify the original operational acceptance criteria.
+
+## Recovery and rollback
+
+All effects stay under the original retained signed claim and held shared release
+lock. Recovery does not dispatch a new forward cutover or extend approval time.
+
+Before rollback, admission is paused and drained again and the exact executing
+Ticket Core child is fenced. All three writers stop. The inactive original
+registry must still match its retained quiescent state. Any foreign source,
+container, policy, mount, file identity or destination state holds recovery.
+
+A newly created Ticket Core process that fails during startup can be removed
+only while the original retained cycle was continuously blocked with zero
+reservations. A running replacement must obtain its own fresh failed-scan fence.
+The original clone intent, exact replacement identity and predecessor fence are
+required. This exception never applies after admission resumed.
+
+Rollback snapshots the **latest** canonical destination, including writes made
+after cutover, and retains an immutable Root copy before a restore intent. SQLite
+backup restores that latest state into the original inode. An interrupted restore
+may resolve only to the retained before state or the exact latest state; an
+unrelated third state is never overwritten.
+
+After exact restoration and durable proof, cleanup removes only this operation's
+owned destination family. The immutable latest snapshot remains. Original
+containers resume with their original IDs and settings, then admission and actual
+original-process health/storage are verified.
+
+If the originals already resumed before a response was lost, recovery recognizes
+the retained restore proof and never recopies the old snapshot over their later
+writes. A durable successful forward receipt similarly leads only to historical
+canonical completion, not a new rollback.
+
+## Isolated verification
+
+tools/tests/test_json_registry_preservation.py uses a real staged registry with
+multiple immutable versions, activation/lifecycle rows, additional tables,
+triggers, indexes, a view, blobs, Unicode, sequences and committed WAL data.
+
+tools/tests/test_owner_objective_json_registry_alignment.py exercises the real
+Root signed claim/store, domain dispatcher, host transaction, data-owner port,
+SQLite backups and retained recovery, with private Docker/process boundaries and
+the shared real journal adapter over a private journal. It includes exact
+same-image projections, consumer drift, partial group stops, publication/restore/
+cleanup response loss, approval expiry, later-write preservation, actual private
+process environment/inode evidence and arbitrary data-port argument denial.
+
+Final executed commands, source hashes, XML and logs are retained separately in
+the engineering evidence archive. Passing source tests do not establish live
+admission, deployment, policy consumption or operational acceptance.
+
+### Executed source gate
+
+The coherent two-module gate passed **43 tests, zero failures and zero skips**
+in 24.99 seconds after merging shared dependency
+2063377f067c1df967979d5a06ebfe55bc5d87e6. This includes ten real SQLite
+preservation cases and 33 signed-host, process, settings and boundary cases.
+Evidence is retained at
+/srv/jason/archive/engineering-artifacts/json-registry-alignment-20261129.43_qt3h0
+(coherent-final.log, coherent-final.xml and coherent-final-command.json).
+Earlier development-overlay runs are explicitly labeled and are not the final gate.
