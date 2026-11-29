@@ -599,3 +599,67 @@ def test_terminal_recovery_lock_contention_is_only_a_read_only_deferral(monkeypa
             "recovery_verified":False,"retry":"next_scheduled_run"}
     else:
         with pytest.raises(HostGateDenied):h.recover(m)
+
+
+@pytest.mark.parametrize("fault", ["legacy_live", "teams_live", "initial_intent",
+    "stale", "future", "inactive_worker", "wrong_timeout", "bad_approval",
+    "failed_outcome", "unknown_phase", "foreign_scope", "malformed_timestamp"])
+def test_active_exact_native_recovery_contention_defers_without_mutation(monkeypatch, fault):
+    from datetime import datetime, timedelta, timezone
+    from tools.pmv4_host_release_guard import HostGateDenied
+    m = manifest()
+    h = host_fixture(monkeypatch, m)
+    now = datetime.now(timezone.utc)
+    journal = {"schema_version":"2.0", "release_id":m["release_id"],
+               "manifest_sha256":digest(m), "scope_sha256":m["scope_sha256"],
+               "status":"mutating_" + m["targets"][0]["name"].replace("-", "_"),
+               "approval_id":"owner-mcp-"+"a"*32, "mutation_attempted":True,
+               "created_at":(now-timedelta(seconds=45)).isoformat(),
+               "updated_at":(now-timedelta(seconds=10)).isoformat()}
+    if fault == "teams_live":
+        journal.update(approval_id="planapproval-objective-"+"a"*32,
+            authority_kind="verified_original_teams_plan", teams_claim_consumed=True,
+            teams_claim={"approval_id":"planapproval-objective-"+"a"*32})
+    if fault == "initial_intent":
+        journal.update(status="intent_durable_no_mutation", mutation_attempted=False)
+        journal.pop("updated_at")
+    if fault == "stale":
+        journal["created_at"] = (now-timedelta(hours=2)).isoformat()
+    if fault == "future":
+        journal["updated_at"] = (now+timedelta(seconds=10)).isoformat()
+    if fault == "bad_approval":
+        journal["approval_id"] = "untrusted"
+    if fault == "failed_outcome":
+        journal["outcome"] = "recovery_required"
+    if fault == "unknown_phase":
+        journal["status"] = "unreviewed"
+    if fault == "foreign_scope":
+        journal["scope_sha256"] = "f"*64
+    if fault == "malformed_timestamp":
+        journal["updated_at"] = None
+    @contextmanager
+    def lock(_):
+        raise HostGateDenied("PMV4_HOST_TRANSACTION_BUSY")
+        yield
+    def run(*argv, **kwargs):
+        assert argv[:2] == ("systemctl", "show")
+        worker = ("jason-owner-objective-executor.service" if fault == "teams_live"
+                  else "jason-scoped-backport-requests.service")
+        active = argv[2] == worker and fault != "inactive_worker"
+        return subprocess.CompletedProcess(argv, 0, stdout=(
+            "ActiveState=" + ("activating" if active else "inactive") + "\n"
+            "SubState=" + ("start-post" if active else "dead") + "\n"
+            "TimeoutStartUSec=" + ("infinity" if fault == "wrong_timeout" else "1h") + "\n"
+        ).encode())
+    monkeypatch.setattr(h,"release_lock",lock)
+    monkeypatch.setattr(native,"root_json",lambda p:journal)
+    monkeypatch.setattr(native,"run",run)
+    for name in ("open_breaker","restore_exact_target","verify_rollback",
+                 "clear_component_readback","record_outcome"):
+        monkeypatch.setattr(h,name,lambda *a,**k:pytest.fail("unexpected recovery mutation"))
+    if fault in ("legacy_live","teams_live","initial_intent"):
+        assert h.recover(m)=={"status":"coordinated_recovery_deferred_host_transaction_busy",
+            "release_id":m["release_id"],"mutation_attempted":False,
+            "recovery_verified":False,"retry":"next_scheduled_run"}
+    else:
+        with pytest.raises(HostGateDenied):h.recover(m)

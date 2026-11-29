@@ -1131,6 +1131,59 @@ class CoordinatedHost(NativeScopedBackportHost):
             deny("COORDINATED_UNKNOWN_OUTCOME")
         self._journal_update(m, "outcome_recorded", outcome=outcome, failure_class=error[:120])
 
+    def _active_recovery_contention(self, manifest: Mapping, journal: Mapping) -> bool:
+        """Recognize a bounded in-flight native transaction, never authority.
+
+        Called only after failure to acquire the independently validated host
+        lease. Exact root-custodied intent, known progress, and a live bounded
+        native worker distinguish scheduling contention from a failed recovery.
+        The native worker's existing verified one-hour start timeout bounds
+        this deferral; an abandoned, failed, or stale journal is not success.
+        """
+        phases = {
+            "intent_durable_no_mutation", "one_use_owner_proof_consumed",
+            "one_use_teams_claim_consumed", "exact_signed_normal_policy_scope",
+            "exact_signed_scope_under_active_freeze", "candidate_identity_durable",
+            "component_replacement_verified", "component_readback_prepared",
+            "normal_policy_preserved_pending_verify", "freeze_preserved_pending_verify",
+            "normal_policy_preserved_verified", "freeze_preserved_verified",
+            *("mutating_" + t["name"].replace("-", "_") for t in manifest["targets"]),
+        }
+        approval = journal.get("approval_id")
+        if (journal.get("schema_version") != "2.0" or "outcome" in journal
+                or journal.get("status") not in phases
+                or type(journal.get("mutation_attempted")) is not bool
+                or not isinstance(approval, str)):
+            return False
+        if journal.get("authority_kind") == "verified_original_teams_plan":
+            claim = journal.get("teams_claim")
+            if (not re.fullmatch(r"planapproval-(?:objective-)?[0-9a-f]{32}", approval)
+                    or not isinstance(claim, dict) or claim.get("approval_id") != approval
+                    or type(journal.get("teams_claim_consumed")) is not bool):
+                return False
+        elif ("authority_kind" in journal or "teams_claim" in journal
+              or not APPROVAL.fullmatch(approval)):
+            return False
+        try:
+            created = datetime.fromisoformat(journal["created_at"].replace("Z", "+00:00"))
+            updated = datetime.fromisoformat(journal.get("updated_at", journal["created_at"]).replace("Z", "+00:00"))
+            now = datetime.now(timezone.utc)
+            if not now - timedelta(hours=1) <= created <= updated <= now:
+                return False
+        except (AttributeError, KeyError, TypeError, ValueError):
+            return False
+        for unit in ("jason-scoped-backport-requests.service",
+                     "jason-owner-objective-executor.service"):
+            raw = run("systemctl", "show", unit, "-p", "ActiveState",
+                      "-p", "SubState", "-p", "TimeoutStartUSec",
+                      timeout=12).stdout.decode()
+            values = dict(line.split("=", 1) for line in raw.splitlines() if "=" in line)
+            if (values.get("ActiveState") == "activating"
+                    and values.get("SubState") in ("start", "start-post")
+                    and values.get("TimeoutStartUSec") == "1h"):
+                return True
+        return False
+
     def recover(self, m: Mapping) -> dict:
         """Crash recovery only; never promotes or closes a breaker."""
         self._bound(m)
@@ -1157,20 +1210,21 @@ class CoordinatedHost(NativeScopedBackportHost):
                 self.record_outcome(m,"rollback_verified" if journal.get("mutation_attempted") else "failed_before_mutation")
                 return {"status":"interrupted_rollback_verified_breaker_open"}
         except HostGateDenied as exc:
-            # Only actual lock-acquisition contention on an independently
-            # root-custodied TERMINAL transaction is an expected deferral.
-            # Never suppress a failure inside recovery, a changed/unresolved
-            # journal, an untrusted lock, or a failure to read exact evidence.
-            # No release mutation, rollback, breaker reset or success receipt
-            # occurs here. The existing scheduler retries on its next tick.
+            # Defer only actual acquisition contention with exact trusted
+            # terminal evidence or a bounded live native transaction. Never
+            # suppress a failure inside recovery, foreign/stale evidence,
+            # unresolved terminal failure, or an untrusted lock. No effect
+            # or success receipt occurs; retry under the same existing timer.
             if entered or str(exc) != "PMV4_HOST_TRANSACTION_BUSY":
                 raise
             journal = root_json(self._journal_path(m))
             if (journal.get("release_id") != m["release_id"]
                     or journal.get("manifest_sha256") != digest(m)
-                    or journal.get("scope_sha256") != m["scope_sha256"]
-                    or journal.get("status") != "outcome_recorded"
-                    or journal.get("outcome") not in RESOLVED):
+                    or journal.get("scope_sha256") != m["scope_sha256"]):
+                raise
+            terminal = (journal.get("status") == "outcome_recorded"
+                        and journal.get("outcome") in RESOLVED)
+            if not terminal and not self._active_recovery_contention(m, journal):
                 raise
             return {"status": "coordinated_recovery_deferred_host_transaction_busy",
                     "release_id": m["release_id"], "mutation_attempted": False,
