@@ -373,3 +373,35 @@ its historical read receipt are preserved. No hidden capability substitution,
 new grant, provider credential or write authority. The successor has no
 provider mutations and remains shadow-only; live autonomous acceptance and
 full parity are still separate gates.
+
+## Registry-driven read-only worker composition (2026-11-29)
+
+The existing audited JSON registry is now a source-level runtime selector for
+independently reviewed read-only scopes. The existing interpreter and governed
+Observe port consume the active definition, with a version/fingerprint, exact
+client, target and independent read-selector envelope. A lifecycle event must
+account for the active row, its actor and activation timestamp. The interpreter
+binds its checkpoint to that activation. Retirement, replacement or reactivation
+cannot silently return a previous activation's terminal receipt. Revalidate
+before and after each provider observation; discard a result if its activation
+changed while the read was in flight. No registry setting creates authority.
+
+The same in-process adapter was tested with the DRMM read-only and offline
+ticket context families. The existing Windows Time maintenance worker accepts
+an optional registered classifier for exact reviewed alert scopes, keeping the
+same cadence, classification state and audit projection. Other alerts retain
+their existing legacy path. Once an exact scope is selected for JSON, a denied,
+retired or inconclusive version does not fall back to legacy. The source
+composition remains unconfigured by default; no second scheduler, registry,
+approval engine or provider connector is introduced.
+
+110 focused tests and 658 full isolated matrix tests passed (198 shared
+recovery, 35 governance, zero failures/errors/skips, 19/19 source and immutable
+draft reopens). All source generators rerun without changing candidate
+definitions. Isolated fixtures prove activation/version/review changes,
+retirement, exact read scope, same-worker cadence, and equivalence of the
+existing operational read-only Windows Time outcomes. No production activation,
+provider credentials, provider mutation or live autonomous acceptance. The
+independent approved-scope configuration, actual deployed composition, provider
+test authority and full legacy acceptance remain open; this source seam does
+not claim completion of the broader authored self-heal behavior.

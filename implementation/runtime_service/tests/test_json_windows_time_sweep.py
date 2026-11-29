@@ -224,3 +224,62 @@ def test_changed_source_after_next_due_reclassifies_not_reuses_stale_checkpoint(
         assert second["mutations"] == 0
     finally:
         state.close()
+
+
+@pytest.mark.parametrize("case,online,history", [
+    ("current", True, ()),
+    ("recurring", True, (time_alert("old-1",age_days=2),time_alert("old-2",age_days=3))),
+    ("waiting", False, ()),
+])
+def test_existing_cadence_worker_consumes_registry_selected_json_without_second_scheduler(
+        tmp_path,case,online,history):
+    from dataclasses import replace
+    from jason_runtime.json_registered_shadow import RegisteredJsonShadowRuntime, ReviewedShadowSelection
+    from jason_runtime.json_windows_time_sweep import RegisteredWindowsTimeClassifier, ReviewedTimeSourceScope
+    from jason_runtime.json_windows_time_preprod import READ_CAPABILITIES
+    from implementation.runtime_service.tests.test_windows_time_source_shadow import DEVICE
+    db=tmp_path/"registry.sqlite3"
+    registry=SQLitePlaybookRegistry(db)
+    raw=json.loads(CANDIDATE.read_text())
+    doc=registry.stage(raw,actor="synthetic-only").document
+    registry.activate(doc.playbook_id,doc.version,actor="synthetic-owner",
+                      expected_fingerprint=doc.fingerprint)
+    selection=ReviewedShadowSelection(doc.playbook_id,doc.version,doc.fingerprint,
+        "riggins-company",ALERT,READ_CAPABILITIES)
+    reviewed=[ReviewedTimeSourceScope(selection,"Riggins Company",DEVICE,"CR412LT")]
+    factory=ExactObserveFactory()
+    scoped_provider=Reads([time_alert()],history,online=online)
+    discovery=Reads([time_alert()],history,online=online)
+    legacy=Reads([time_alert()],history,online=online)
+    legacy_state=SQLiteWindowsTimeSourceShadowState(tmp_path/"legacy.sqlite3")
+    audit=Audit()
+    legacy_audit=Audit()
+    state=SQLiteWindowsTimeSourceShadowState(tmp_path/"same-worker-state.sqlite3")
+    runtime=RegisteredJsonShadowRuntime(registry_path=db,state_path=tmp_path/"json-runs.sqlite3",
+        request_factory=factory,orchestrator=SyntheticOrchestrator(scoped_provider),clock=lambda:NOW)
+    classifier=RegisteredWindowsTimeClassifier(runtime=runtime,
+        selection_for_alert=lambda uid:reviewed[0] if uid==ALERT else None,audit=audit)
+    service=WindowsTimeSourceShadowMaintenance(reads=discovery,state=state,
+        now=lambda:NOW,audit=audit,registered_classifier=classifier)
+    old=WindowsTimeSourceShadowMaintenance(reads=legacy,state=legacy_state,
+        now=lambda:NOW,audit=legacy_audit)
+    try:
+        assert service.run_once(now=NOW)==old.run_once(now=NOW)
+        assert audit.events==legacy_audit.events
+        assert discovery.calls==[("management.alert.search",{"status":"open"})]
+        assert len(factory.calls)==(3 if online else 2)
+        assert all(x["client_id"]=="riggins-company" for x in factory.calls)
+        assert service.tick() is False
+        # Registry retirement does not let the old selected alert silently
+        # revert to the legacy handler, or trigger a second provider read.
+        registry.retire(doc.playbook_id,actor="synthetic-owner")
+        count=len(scoped_provider.calls)
+        summary=service.run_once(now=NOW+timedelta(minutes=15))
+        assert summary["matched"]==1 and summary["identified"]==0
+        assert summary["inconclusive"]==1 and summary["mutations"]==0
+        assert len(scoped_provider.calls)==count
+        assert all(c[0]=="management.alert.search" for c in discovery.calls)
+    finally:
+        registry.close()
+        state.close()
+        legacy_state.close()
