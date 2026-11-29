@@ -298,9 +298,81 @@ class Host:
             for grant in grants:
                 row=db.execute("SELECT payload FROM authority_grants WHERE grant_id=?",(grant["grant_id"],)).fetchone()
                 need((row is not None and json.loads(row[0])==grant) if installed else row is None,"GRANT_STATE")
+                # Successor IDs never permit duplicate or foreign active
+                # authority for the same exact native subject/capability.
+                active = db.execute(
+                    "SELECT payload FROM authority_grants WHERE "
+                    "json_extract(payload,'$.subject_id')=? AND "
+                    "json_extract(payload,'$.capability')=? AND "
+                    "json_extract(payload,'$.organization_id')=? AND "
+                    "json_extract(payload,'$.status')='active'",
+                    (grant["subject_id"],grant["capability"],grant["organization_id"])).fetchall()
+                need([json.loads(r[0]) for r in active] == ([grant] if installed else []),
+                     "CONFLICTING_ACTIVE_NATIVE_GRANT")
         if not installed:
             with sqlite3.connect("file:"+str(p.APPROVAL_DB)+"?mode=ro",uri=True,timeout=2) as db:
                 need(db.execute("SELECT count(*) FROM universal_plan_progress WHERE state NOT IN ('completed','denied')").fetchone()==(0,),"ACTIVE_APPROVAL_PLAN")
+
+    def prior_rollback_scope(self):
+        """Accept only a single fully rolled-back Root-custodied lineage.
+
+        No consumed grant is reactivated. Failed or incomplete attempts are
+        recovered through the original retained intent, never a new enrollment.
+        """
+        p = self.p
+        if not os.path.lexists(p.LEDGER):
+            return None
+        root_dir(p.LEDGER)
+        need(stat.S_IMODE(p.LEDGER.stat().st_mode) == 0o700, "LEDGER_MODE")
+        intents = {}
+        results = set()
+        for path in p.LEDGER.iterdir():
+            match = re.fullmatch(r"([0-9a-f]{64})\.(intent|result)\.json", path.name)
+            if not match:
+                continue  # other separately governed operations
+            key, kind = match.groups()
+            row = json.loads(read(path, 0, 0o400, maximum=16_000_000))
+            need(row.get("scope_sha256") == key, "HISTORICAL_SCOPE")
+            if kind == "result":
+                need(row.get("status") in ("rollback_verified", "interrupted_rollback_verified"),
+                     "HISTORICAL_ENROLLMENT_NOT_ROLLED_BACK")
+                results.add(key)
+                continue
+            scope = row.get("scope")
+            need(isinstance(scope, dict) and scope.get("action") == p.ACTION
+                 and row.get("owner_oid") == p.OWNER_OID
+                 and sha256(p.canonical(scope)).hexdigest() == key
+                 and scope.get("operations") == list(p.OPERATIONS)
+                 and all(isinstance(scope.get(k), str) and re.fullmatch(r"[0-9a-f]{40}", scope[k])
+                         for k in ("source_sha", "reviewed_sha"))
+                 and isinstance(scope.get("observed"), dict),
+                 "HISTORICAL_ENROLLMENT_INTENT")
+            parent = scope["observed"].get("prior_rollback_scope_sha256")
+            grants = p.exact_grants(p.OPERATIONS, parent)
+            need(scope.get("grants") == list(grants), "HISTORICAL_GRANTS")
+            intents[key] = (parent, grants)
+        need(set(intents) == results, "HISTORICAL_ENROLLMENT_UNRESOLVED")
+        if not intents:
+            return None
+        successors = {}
+        for key, (parent, grants) in intents.items():
+            need(parent is None or parent in intents, "HISTORICAL_LINEAGE")
+            need(parent not in successors, "HISTORICAL_LINEAGE_FORK")
+            successors[parent] = key
+        current = None
+        visited = set()
+        with sqlite3.connect("file:" + str(p.AUTHORITY) + "?mode=ro", uri=True, timeout=2) as db:
+            while current in successors:
+                current = successors[current]
+                need(current not in visited, "HISTORICAL_LINEAGE_CYCLE")
+                visited.add(current)
+                for grant in intents[current][1]:
+                    row = db.execute("SELECT payload FROM authority_grants WHERE grant_id=?",
+                                     (grant["grant_id"],)).fetchone()
+                    need(row is None or json.loads(row[0]) == dict(grant, status="revoked"),
+                         "HISTORICAL_GRANT_NOT_REVOKED")
+        need(visited == set(intents), "HISTORICAL_LINEAGE_DISCONNECTED")
+        return current
 
     def inspect(self):
         p=self.p
@@ -312,7 +384,8 @@ class Host:
         for name,raw in source.items():
             if name.endswith(".py"):compile(raw,name,"exec")
         observed={path:read(path,uid,mode) for path,(uid,mode) in p.EXISTING.items()}
-        self.identity(p.exact_grants(p.OPERATIONS))
+        predecessor=self.prior_rollback_scope()
+        self.identity(p.exact_grants(p.OPERATIONS, predecessor))
         native=self.native_observation()
         gates=self.gates()
         # Check both existing consumers see the same canonical stores and the
@@ -325,6 +398,7 @@ class Host:
             need(actual==expected,"CANONICAL_MOUNTS")
             mounts[name]=actual
         evidence={"native":native,"gates":gates,"mounts":mounts}
+        if predecessor is not None:evidence["prior_rollback_scope_sha256"]=predecessor
         return p.build_plan(source_sha=self.candidate,reviewed_sha=self.reviewed,
             observed=observed,source=source,gateway=self.gateway(),token_digest=sha256(read(TOKEN,1000,0o600)).hexdigest(),evidence=evidence)
 
@@ -395,6 +469,29 @@ class Host:
         need(state(p.UNITS[1])=="active" and systemctl("is-enabled",p.UNITS[1]).strip()==b"enabled","ROOT_PATH")
         self.verify_native_and_drift(plan)
 
+    def stop_verified_executor_for_rollback(self):
+        """Called only after exact installed unit bytes have been checked."""
+        unit = self.p.UNITS[0]
+        systemctl("stop",unit)
+        # A failed oneshot can remain failed after stop. Clear only this
+        # verified newly installed unit, not the production release breaker.
+        if state(unit) == "failed":
+            systemctl("reset-failed",unit)
+        need(state(unit) == "inactive","ROLLBACK_EXECUTOR_STOP")
+
+    def clear_removed_executor_failure(self):
+        """Recover an interrupted rollback that already removed its unit."""
+        unit = self.p.UNITS[0]
+        if state(unit) != "failed":
+            return
+        values = dict(line.split("=",1) for line in systemctl(
+            "show",unit,"-p","LoadState","-p","FragmentPath","-p","DropInPaths"
+        ).decode().splitlines() if "=" in line)
+        need(values == {"LoadState":"not-found","FragmentPath":"","DropInPaths":""},
+             "FOREIGN_REMOVED_EXECUTOR")
+        systemctl("reset-failed",unit)
+        need(state(unit) == "inactive","ROLLBACK_EXECUTOR_STOP")
+
     def rollback(self,plan):
         p=self.p
         # Revoke the ready marker and stop the new queue before restoring any
@@ -411,7 +508,7 @@ class Host:
             if os.path.lexists(Path("/etc/systemd/system")/p.UNITS[1]):
                 systemctl("disable","--now",p.UNITS[1])
             if os.path.lexists(Path("/etc/systemd/system")/p.UNITS[0]):
-                systemctl("stop",p.UNITS[0])
+                self.stop_verified_executor_for_rollback()
         self.pause_existing()
         grant_operation(p,"revoke",plan.grants)
         with sqlite3.connect("file:"+str(p.AUTHORITY)+"?mode=ro",uri=True,timeout=2) as db:
@@ -428,7 +525,7 @@ class Host:
             if f.before is None:
                 need(f.uid==0,"NEW_FILE_UID");f.path.unlink();sync(f.path.parent)
             else:self.apply_file(p.FileChange(f.path,f.uid,f.mode,f.after,f.before))
-        self.reload_units();self.resume_existing()
+        self.reload_units();self.clear_removed_executor_failure();self.resume_existing()
         for path,(uid,mode) in sorted(p.DIRS.items(),key=lambda row:len(row[0].parts),reverse=True):
             if not os.path.lexists(path):continue
             m=path.lstat()
@@ -462,7 +559,8 @@ class Host:
         plan=p.Plan(self.candidate,self.reviewed,tuple(files),tuple(scope["grants"]),scope["observed"])
         need(plan.scope()==scope and plan.digest==digest
              and {f.path for f in files}==set(p.EXISTING)|set(p.NEW)
-             and plan.grants==p.exact_grants(p.OPERATIONS),"RECOVERY_SCOPE")
+             and plan.grants==p.exact_grants(p.OPERATIONS,
+                 scope["observed"].get("prior_rollback_scope_sha256")),"RECOVERY_SCOPE")
         return plan
 
 

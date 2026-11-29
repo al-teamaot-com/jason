@@ -47,7 +47,7 @@ jobs:
         run: |
           set -euo pipefail
           python_exe="$(command -v python)"
-          sudo -n env PYTHONPATH=.:tools:implementation:implementation/runtime_service/src:implementation/connectors/openclaw/src:implementation/cap-007/src \
+          sudo -n env JASON_TEST_REAL_SYSTEMD_SANDBOX=1 PYTHONPATH=.:tools:implementation:implementation/runtime_service/src:implementation/connectors/openclaw/src:implementation/cap-007/src \
             "$python_exe" -B -m pytest -q \
               tools/tests/test_pmv4_teams_objective_admission.py \
               tools/tests/test_pmv4_teams_objective_store.py \

@@ -185,7 +185,7 @@ def build_plan(*, source_sha, reviewed_sha, observed, source, gateway, token_dig
     except (TypeError, ValueError, KeyError) as exc:
         raise PermissionError("NATIVE_OBJECTIVE_INSTALL_OWNER_POLICY_INVALID") from exc
     after[OWNER_POLICY] = source[OWNER_POLICY_SOURCE]
-    grants = exact_grants(OPERATIONS)
+    grants = exact_grants(OPERATIONS, evidence.get("prior_rollback_scope_sha256"))
     policy_digest = hash_bytes(new_approval)
     config = dict(schema_version="2.0",enabled=True,source_sha=source_sha,
                   operations=list(OPERATIONS),policy_path=str(APPROVAL_POLICY),policy_digest=policy_digest,
