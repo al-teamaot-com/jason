@@ -281,6 +281,9 @@ def admission(pins):
     schema-2 pin record itself must be installed by a separately reviewed trust
     transition; this transaction cannot write that path or those bytes.
     """
+    if isinstance(pins, dict) and pins.get("schema_version") == "3.0":
+        from tools.owner_objective_anchor_successor import admitted_action
+        return admitted_action(pins, ACTION, SCHEMA)
     need(isinstance(pins, dict) and pins.get("schema_version") == "2.0"
          and set(pins) == {"schema_version", "source_sha", "files_sha256", "admitted_actions"},
          "INDEPENDENT_V2_BOUNDARY_REQUIRED")
@@ -305,6 +308,7 @@ def reference_fields(reference):
 
 class SignedAuthorityEnrollmentDecision:
     """Original signed Teams claim, independently reverified; no actor/boolean approval."""
+    _profile = staticmethod(profile)
     def __init__(self, *, store, approval_id, signed_envelope, verify_ports, clock):
         from tools.pmv4_teams_objective_store import RootObjectiveStore
         need(isinstance(store, RootObjectiveStore), "CANONICAL_STORE")
@@ -313,7 +317,7 @@ class SignedAuthorityEnrollmentDecision:
 
     def retained(self, plan):
         from tools.scoped_backport_coordinated import teams_reference
-        expected = profile(plan)
+        expected = self._profile(plan)
         claim, outcome = self.store.historical_native_claim(
             approval_id=self.approval_id, step_index=0, signed_envelope=self.signed_envelope,
             authenticator=self.verify_ports["authenticator"],
@@ -325,7 +329,7 @@ class SignedAuthorityEnrollmentDecision:
 
     def authorize(self, plan, *, boundary_pins, native_preflight):
         admission(boundary_pins)
-        expected, ports = profile(plan), self.verify_ports
+        expected, ports = self._profile(plan), self.verify_ports
         owner = owner_from(plan.owner_policy)
         need(expected in ports.get("registered_profiles", ())
              and expected.component_id in ports.get("allowed_components", ())
@@ -355,7 +359,7 @@ class SignedAuthorityEnrollmentDecision:
         need(actual == receipt, "INDEPENDENT_LOADED_READBACK_REQUIRED")
         def exact(claim):
             from tools.scoped_backport_coordinated import teams_reference
-            need(teams_reference(claim, capability=CONTRACT[0], version=CONTRACT[1], arguments=profile(plan).steps[0]["arguments"])
+            need(teams_reference(claim, capability=CONTRACT[0], version=CONTRACT[1], arguments=self._profile(plan).steps[0]["arguments"])
                  == reference, "READBACK_CLAIM_CHANGED")
             return actual
         return self.store.complete_from_native_readback(approval_id=self.approval_id, step_index=0,
@@ -650,7 +654,7 @@ print(json.dumps([dict(name=c.capability_name,version=c.version,contract_token=c
 _GRANT_CODE = """import json,os,sqlite3,stat,sys
 from pathlib import Path
 assert os.geteuid()==1000
-sys.path[:0]=['/usr/local/lib/jason/owner-objective/anchor']
+sys.path[:0]=[__PINNED_AUTHORITY_ANCHOR__]
 from tools.owner_objective_authority_enrollment import restore_intent,grant_transition
 from tools.owner_objective_current_install_plan import AUTHORITY
 row=json.loads(sys.stdin.read(2_000_001));assert set(row)=={'intent','rollback'}
@@ -822,7 +826,8 @@ class AuthorityEnrollmentHost(install.RefreshHost):
         self.mutation_boundary(); self.verify_quiescent(plan)
         row = self.retained_intent(plan)
         need(row["teams_claim"] == reference, "GRANT_ORIGINAL_CLAIM")
-        install.run(*install.AL, "/usr/bin/python3", "-I", "-B", "-c", _GRANT_CODE,
+        code = _GRANT_CODE.replace("__PINNED_AUTHORITY_ANCHOR__", repr(str(p.ANCHOR)))
+        install.run(*install.AL, "/usr/bin/python3", "-I", "-B", "-c", code,
             input=p.canonical(dict(intent=row, rollback=rollback)), timeout=30)
 
     def apply_file(self, file):

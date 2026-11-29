@@ -23,6 +23,32 @@ ENTRY=ANCHOR/"tools/owner_objective_maintenance_anchor.py"
 PINS=Path("/etc/jason-owner-release/owner-objective-maintenance-anchor.json")
 NATIVE=Path("/usr/local/lib/jason/scoped-backport")
 WORKER=ROOT/"trusted/tools/owner_objective_root_worker.py"
+BOOTSTRAP_ROOT=ANCHOR
+BOOTSTRAP_PINS=Path("/etc/jason-owner-release/owner-objective-maintenance-bootstrap.json")
+GENERATIONS=ROOT/"anchor-generations"
+RECOVERY_ONLY=False
+
+# Literal reviewed declarations are consumed without executing candidate code.
+# A future exact signed generation update may add a handler and its declaration;
+# it cannot silently change or remove an existing action contract.
+MAINTENANCE_ACTION_SCOPES = (
+    {"action_id": "REFRESH-EXACT-NATIVE-APPROVAL-CLOSURE", "scope_schema_id": "native-approval-closure-v2",
+     "title": "Refresh the exact native approval implementation"},
+    {"action_id": "ENROLL-EXACT-FINITE-CLIENT-AUTHORITY", "scope_schema_id": "authority-enrollment-v1",
+     "title": "Enroll exact finite client authority actions"},
+    {"action_id": "UPGRADE-EXACT-INDEPENDENT-MAINTENANCE-ANCHOR", "scope_schema_id": "maintenance-anchor-successor-v1",
+     "title": "Upgrade the independently verified maintenance generation"},
+    {"action_id": "PUBLISH-EXACT-REGISTERED-JSON-SELECTION", "scope_schema_id": "registered-json-selection-v1",
+     "title": "Publish an exact registered JSON worker selection"},
+    {"action_id": "ENROLL-EXACT-JSON-PLAYBOOK-ADMINISTRATION", "scope_schema_id": "json-playbook-admin-enrollment-v1",
+     "title": "Enroll exact JSON playbook administration"},
+)
+ANCHOR_EXTENSION_FILES = (
+    "tools/owner_objective_authority_enrollment.py",
+    "implementation/kernel/owner_authorization_policy.py",
+    "tools/owner_objective_anchor_successor.py",
+    "tools/owner_objective_json_policy.py",
+)
 
 
 def need(value,code):
@@ -44,10 +70,87 @@ def pinned_bytes(path,mode=0o444,maximum=2_000_000):
     return raw
 
 
+def _stdlib_bundle(root,pins):
+    # This verifier deliberately imports only stdlib. In particular, no
+    # candidate helper or packages may establish their own initial trust.
+    need(isinstance(pins,dict) and isinstance(pins.get("files_sha256"),dict)
+         and 1<=len(pins["files_sha256"])<=64,"BOOTSTRAP_PIN_FIELDS")
+    total=0
+    for name,digest in pins["files_sha256"].items():
+        path=Path(name)
+        need(isinstance(name,str) and str(path)==name and not path.is_absolute()
+             and ".." not in path.parts and path.suffix==".py" and 2<=len(path.parts)<=8
+             and path.parts[0] in ("tools","implementation")
+             and all(re.fullmatch(r"[A-Za-z0-9_.-]+",part) for part in path.parts)
+             and isinstance(digest,str) and re.fullmatch(r"[0-9a-f]{64}",digest),"BOOTSTRAP_PIN_NAME")
+        raw=pinned_bytes(root/path);total+=len(raw)
+        need(sha256(raw).hexdigest()==digest and total<=8_000_000,"BOOTSTRAP_PIN_CHANGED")
+    paths=tuple(root.rglob("*"))
+    need(not root.is_symlink() and not any(path.is_symlink() for path in paths)
+         and {str(path.relative_to(root)) for path in paths if not path.is_dir()}==set(pins["files_sha256"]),
+         "BOOTSTRAP_EXACT_CLOSURE")
+
+
+def _preliminary_generation(entry,doc,raw):
+    bootstrap_raw=pinned_bytes(BOOTSTRAP_PINS,0o400)
+    bootstrap=json.loads(bootstrap_raw)
+    need(set(bootstrap)=={"schema_version","source_sha","files_sha256"}
+         and bootstrap["schema_version"]=="1.0"
+         and re.fullmatch(r"[0-9a-f]{40}",bootstrap["source_sha"])
+         and {"tools/owner_objective_maintenance_anchor.py","tools/owner_objective_anchor_successor.py"}
+             <=set(bootstrap["files_sha256"]),"IMMUTABLE_BOOTSTRAP_RECORD")
+    _stdlib_bundle(BOOTSTRAP_ROOT,bootstrap)
+    if entry==BOOTSTRAP_ROOT/"tools/owner_objective_maintenance_anchor.py":
+        return BOOTSTRAP_ROOT,bootstrap_raw
+    need(set(doc)=={"schema_version","source_sha","files_sha256","admitted_actions","generation_id","bootstrap_sha256"}
+         and doc["bootstrap_sha256"]==sha256(bootstrap_raw).hexdigest(),"ACTIVE_GENERATION_FIELDS")
+    selected=doc
+    expected=GENERATIONS/str(doc["generation_id"])/"tools/owner_objective_maintenance_anchor.py"
+    if entry!=expected:
+        # A Root-retained before-image may choose old verified recovery code;
+        # that code must still authenticate the original claim before effects.
+        body=json.loads(pinned_bytes(Path("/var/lib/jason-owner-release/objectives/maintenance-handoff.json"),0o400))
+        need(set(body)=={"scope_sha256","reference"} and re.fullmatch(r"[0-9a-f]{64}",body["scope_sha256"]),
+             "RETAINED_GENERATION_HANDOFF")
+        import base64
+        intent=json.loads(pinned_bytes(Path("/etc/jason-owner-release/native-objective-current-install-ledger")/
+            (body["scope_sha256"]+".intent.json"),0o400,maximum=16_000_000))
+        need(intent.get("scope",{}).get("action")=="UPGRADE-EXACT-INDEPENDENT-MAINTENANCE-ANCHOR"
+             and intent["scope_sha256"]==body["scope_sha256"]==sha256(
+                 json.dumps(intent["scope"],sort_keys=True,separators=(",",":"),ensure_ascii=True,allow_nan=False).encode()).hexdigest()
+             and intent["teams_claim"]==body["reference"]
+             and raw in (base64.b64decode(intent["before_pins"],validate=True),
+                         base64.b64decode(intent["after_pins"],validate=True)),"RETAINED_EXACT_GENERATION")
+        selected=json.loads(base64.b64decode(intent["before_pins"],validate=True))
+    need(selected.get("schema_version")=="3.0"
+         and selected.get("bootstrap_sha256")==sha256(bootstrap_raw).hexdigest()
+         and isinstance(selected.get("source_sha"),str) and re.fullmatch(r"[0-9a-f]{40}",selected["source_sha"])
+         and isinstance(selected.get("generation_id"),str)
+         and re.fullmatch(re.escape(selected["source_sha"])+r"-[0-9a-f]{24}",selected["generation_id"]),
+         "EXECUTING_GENERATION_ID")
+    root=GENERATIONS/selected["generation_id"]
+    need(entry==root/"tools/owner_objective_maintenance_anchor.py","EXECUTING_GENERATION_ENTRY")
+    _stdlib_bundle(root,selected)
+    return root,bootstrap_raw
+
+
 def verify_anchor():
+    global ANCHOR,RECOVERY_ONLY
+    entry=Path(__file__)
     need(os.geteuid()==0 and sys.flags.isolated and sys.dont_write_bytecode
-         and Path(__file__).resolve()==ENTRY,"INSTALLED_ROOT")
-    doc=json.loads(pinned_bytes(PINS,0o400))
+         and entry.is_absolute() and entry.resolve()==entry,"INSTALLED_ROOT")
+    raw=pinned_bytes(PINS,0o400)
+    doc=json.loads(raw)
+    if doc.get("schema_version")=="3.0":
+        root,bootstrap_raw=_preliminary_generation(entry,doc,raw)
+        sys.path[:0]=[str(root),str(NATIVE)]
+        from tools import owner_objective_anchor_successor as successor
+        pins,root,recovery=successor.select_verified_generation(entry_path=entry,
+            active_raw=raw,bootstrap_raw=bootstrap_raw,read_bytes=pinned_bytes)
+        from tools import owner_objective_current_install_plan as p
+        ANCHOR=p.ANCHOR=root;RECOVERY_ONLY=recovery
+        return pins,p
+    need(entry==ENTRY,"INSTALLED_ROOT")
     legacy = doc.get("schema_version") == "1.0"
     expected_fields = {"schema_version", "source_sha", "files_sha256"}
     if not legacy:
@@ -82,6 +185,7 @@ def authority_boundary_pins(*, execution=False):
     pins, p = verify_anchor()
     from tools.owner_objective_authority_enrollment import admission
     admission(pins)
+    need(not RECOVERY_ONLY,"SELECTED_GENERATION_REQUIRED")
     if execution:
         need(state_is_own_executor(p), "FIXED_SERVICE")
     return pins
@@ -192,12 +296,23 @@ def handle_handoff(p,pins):
     body=json.loads(pinned_bytes(p.ANCHOR_HANDOFF,0o400))
     need(set(body)=={"scope_sha256","reference"} and re.fullmatch("[0-9a-f]{64}",body["scope_sha256"]),"HANDOFF")
     ref=body["reference"]
-    if pins.get("schema_version") == "2.0":
+    if pins.get("schema_version") in ("2.0","3.0"):
         # Only the independently pinned v2 closure can import the expanded
         # action. It consumes the SAME immutable handoff and original store.
         from tools.pmv4_teams_objective_store import RootObjectiveStore
         from tools.owner_objective_authority_enrollment import ACTION, dispatch_authority_handoff
         offered = RootObjectiveStore().reviewed_offer(p.MAINTENANCE_COMPONENT)
+        if (pins.get("schema_version")=="3.0" and offered is not None
+                and offered["scope"].get("action") in ("PUBLISH-EXACT-REGISTERED-JSON-SELECTION",
+                    "ENROLL-EXACT-JSON-PLAYBOOK-ADMINISTRATION")
+                and p.hash_bytes(p.canonical(offered["scope"]))==body["scope_sha256"]):
+            from tools.owner_objective_json_policy import dispatch_json_policy_handoff
+            return dispatch_json_policy_handoff(pins,body)
+        if (pins.get("schema_version")=="3.0" and offered is not None
+                and offered["scope"].get("action")=="UPGRADE-EXACT-INDEPENDENT-MAINTENANCE-ANCHOR"
+                and p.hash_bytes(p.canonical(offered["scope"]))==body["scope_sha256"]):
+            from tools.owner_objective_anchor_successor import dispatch_successor_handoff
+            return dispatch_successor_handoff(pins,body)
         if (offered is not None and offered["scope"].get("action") == ACTION
                 and p.hash_bytes(p.canonical(offered["scope"])) == body["scope_sha256"]):
             return dispatch_authority_handoff(pins, body)
@@ -288,9 +403,89 @@ def exclusive(p):
     finally:os.close(fd)
 
 
+def maintenance_catalogue(pins):
+    if pins.get("schema_version")=="3.0":
+        from tools.owner_objective_anchor_successor import catalogue
+        return catalogue(pins)
+    from tools.owner_objective_authority_enrollment import admission
+    admission(pins)
+    return dict(schema_version="1.0",capability_name="release.approval.maintenance.refresh",
+        capability_version="2.0.0",anchor_source_sha=pins["source_sha"],actions=list(MAINTENANCE_ACTION_SCOPES[:2]))
+
+
+def review_action(p,pins,action,schema,candidate,reviewed,rollback,*,selection_policy=None):
+    pairs={(row["action_id"],row["scope_schema_id"]) for row in maintenance_catalogue(pins)["actions"]}
+    need((action,schema) in pairs,"ACTION_NOT_INDEPENDENTLY_ADMITTED")
+    publication=(action,schema)==("PUBLISH-EXACT-REGISTERED-JSON-SELECTION","registered-json-selection-v1")
+    need((publication and isinstance(selection_policy,dict)) or (not publication and selection_policy is None),
+         "EXACT_PUBLICATION_PAYLOAD_ONLY")
+    if publication:
+        from tools.owner_objective_json_policy import review_selection
+        return review_selection(candidate,reviewed,rollback,selection_policy)
+    if (action,schema)==("ENROLL-EXACT-JSON-PLAYBOOK-ADMINISTRATION","json-playbook-admin-enrollment-v1"):
+        from tools.owner_objective_json_policy import review_admin
+        return review_admin(candidate,reviewed,rollback)
+    if (action,schema)==("REFRESH-EXACT-NATIVE-APPROVAL-CLOSURE","native-approval-closure-v2"):
+        return review(p,pins,candidate,reviewed,rollback)
+    if (action,schema)==("ENROLL-EXACT-FINITE-CLIENT-AUTHORITY","authority-enrollment-v1"):
+        from tools.owner_objective_authority_enrollment import review_authority
+        return review_authority(candidate,reviewed,rollback)
+    if (action,schema)==("UPGRADE-EXACT-INDEPENDENT-MAINTENANCE-ANCHOR","maintenance-anchor-successor-v1"):
+        from tools.owner_objective_anchor_successor import review_successor
+        return review_successor(candidate,reviewed,rollback)
+    raise PermissionError("MAINTENANCE_ANCHOR_TYPED_HANDLER_UNAVAILABLE")
+
+
+def exec_verified_generation(pins,args=()):
+    from tools import owner_objective_anchor_successor as successor
+    root=successor.generation_root(pins)
+    successor.validate_generation(pins,pinned_bytes(BOOTSTRAP_PINS,0o400))
+    successor.verified_bundle(root,pins,pinned_bytes)
+    os.execv("/usr/bin/python3",["/usr/bin/python3","-I","-B",str(root/successor.ENTRY),*args])
+
+
+def route_bootstrap(p,args):
+    """Cold starts visit original trusted recovery code before any successor."""
+    if Path(__file__)!=BOOTSTRAP_ROOT/"tools/owner_objective_maintenance_anchor.py":return
+    from tools import owner_objective_anchor_successor as successor
+    raw=pinned_bytes(PINS,0o400)
+    active=successor.validate_generation(json.loads(raw),pinned_bytes(BOOTSTRAP_PINS,0o400))
+    if args:
+        # Read-only calls report the currently selected implementation. They
+        # do not reconcile a transaction or borrow service mutation authority.
+        if active["generation_id"]!="bootstrap":exec_verified_generation(active,args)
+        return
+    need(state_is_own_executor(p),"FIXED_SERVICE")
+    transition=successor.retained_transition(pinned_bytes,raw)
+    target=json.loads(transition.before_pins) if transition is not None else active
+    if target["generation_id"]!="bootstrap":exec_verified_generation(target)
+
+
+def forward_after_handoff(p,pins,outcome):
+    if pins.get("schema_version")!="3.0":return
+    from tools import owner_objective_anchor_successor as successor
+    active=successor.validate_generation(json.loads(pinned_bytes(PINS,0o400)),pinned_bytes(BOOTSTRAP_PINS,0o400))
+    if outcome is not None and outcome.get("status")=="anchor_successor_ready":
+        # Only the independently authenticated original handler returns ready.
+        # The unchanged handoff survives exec and is closed by the new MainPID.
+        exec_verified_generation(active)
+    if Path(__file__)!=successor.generation_root(active)/successor.ENTRY:
+        exec_verified_generation(active)
+
+
 def main():
     pins,p=verify_anchor()
     args=sys.argv[1:]
+    if pins.get("schema_version")=="3.0":route_bootstrap(p,args)
+    if args==["maintenance-catalogue"]:
+        print(json.dumps(maintenance_catalogue(pins),sort_keys=True));return
+    if len(args)==6 and args[0]=="review-action":
+        need(not RECOVERY_ONLY,"SELECTED_GENERATION_REQUIRED")
+        payload=None
+        if tuple(args[1:3])==("PUBLISH-EXACT-REGISTERED-JSON-SELECTION","registered-json-selection-v1"):
+            from tools.owner_objective_authority_enrollment import document
+            payload=document(sys.stdin.buffer.read(131073),131072)
+        print(json.dumps(review_action(p,pins,*args[1:],selection_policy=payload),sort_keys=True));return
     if args == ["authority-admission"]:
         from tools.owner_objective_authority_enrollment import admission
         print(json.dumps(admission(pins), sort_keys=True));return
@@ -310,19 +505,34 @@ def main():
                 from tools.owner_objective_authority_enrollment import admission, exact_before_scope
                 admission(pins)
                 ready=exact_before_scope(offer["scope"])
+            elif offer["scope"].get("action")=="UPGRADE-EXACT-INDEPENDENT-MAINTENANCE-ANCHOR":
+                from tools.owner_objective_anchor_successor import exact_before_scope
+                ready=exact_before_scope(offer["scope"])
+            elif offer["scope"].get("action") in ("PUBLISH-EXACT-REGISTERED-JSON-SELECTION",
+                    "ENROLL-EXACT-JSON-PLAYBOOK-ADMINISTRATION"):
+                from tools.owner_objective_json_policy import exact_before_scope
+                ready=exact_before_scope(offer["scope"])
             else:
                 ready=exact_before(p,offer["scope"])
         print(json.dumps({"ready":ready}));return
-    if args==["--verify-only"]:
+    if args in (["--verify-only"],["generation-proof"]):
+        need(not RECOVERY_ONLY,"SELECTED_GENERATION_REQUIRED")
         context(p,pins)
-        subprocess.run(["/usr/bin/python3","-I","-B",str(WORKER),"--verify-only"],check=True,timeout=120,cwd="/")
+        subprocess.run(["/usr/bin/python3","-I","-B",str(WORKER),"--verify-only"],check=True,timeout=120,cwd="/",capture_output=True)
+        if args==["generation-proof"]:
+            from tools.owner_objective_anchor_successor import generation_proof
+            print(json.dumps(generation_proof(pins),sort_keys=True))
         return
     need(not args and state_is_own_executor(p),"FIXED_SERVICE")
     with exclusive(p):
         # Recover a retained transaction before starting a new child.
-        handle_handoff(p,pins)
+        outcome=handle_handoff(p,pins)
+        forward_after_handoff(p,pins,outcome)
+        pins,p=verify_anchor()
+        need(not RECOVERY_ONLY,"RECOVERY_MUST_FINISH_BEFORE_NEW_WORK")
         subprocess.run(["/usr/bin/python3","-I","-B",str(WORKER)],check=True,timeout=3500,cwd="/")
-        handle_handoff(p,pins)
+        outcome=handle_handoff(p,pins)
+        forward_after_handoff(p,pins,outcome)
 
 
 if __name__=="__main__":

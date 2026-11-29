@@ -450,6 +450,8 @@ def integrated_host(case, tmp_path, monkeypatch):
     monkeypatch.setattr(anchor,"authority_boundary_pins",lambda **kwargs:pins())
     monkeypatch.setattr(anchor,"pinned_bytes",lambda path,mode=0o444,maximum=2_000_000:read(path,0,mode))
     monkeypatch.setattr(anchor,"context",lambda *args,**kwargs:(cfg,store,ports))
+    monkeypatch.setattr(worker,"admitted_maintenance_pairs",lambda:frozenset(
+        (row["action_id"],row["scope_schema_id"]) for row in anchor.maintenance_catalogue(pins())["actions"]))
     monkeypatch.setattr(drift,"eval_guard",lambda path:dict(status="pass",problems=[]))
     # Anchor's default store remains the real class, rooted only in this private fixture.
     original_init=RootObjectiveStore.__init__
@@ -497,7 +499,7 @@ def integrated_host(case, tmp_path, monkeypatch):
             event("health:"+name)
             return json.dumps(value).encode()
         assert argv[:4]==a.install.AL
-        if argv[-1]==a._GRANT_CODE:
+        if argv[-1]==a._GRANT_CODE.replace("__PINNED_AUTHORITY_ANCHOR__",repr(str(p.ANCHOR))):
             row=json.loads(kwargs["input"]);actual,ref=a.restore_intent(row["intent"])
             assert actual==plan and all(not c["State"]["Running"] for c in containers.values())
             with sqlite3.connect(p.AUTHORITY) as db:
