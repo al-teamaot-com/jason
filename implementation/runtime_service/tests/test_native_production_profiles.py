@@ -131,3 +131,62 @@ def test_missing_external_publication_payload_denied_before_root():
     with pytest.raises(PermissionError):
         prepare(app, EXTERNAL_JSON_SELECTION_PUBLICATION, selection_policy=None)
     assert not calls
+
+
+def cli_fixture(monkeypatch, pair, *, changes=(), payload=None):
+    import io
+    import sys
+    from types import ModuleType
+    app, calls = application(pair)
+    constructed = []
+    composition = ModuleType("jason_runtime.composition")
+    composition.RuntimeSettings = SimpleNamespace(from_env=lambda: "private-test-settings")
+    def build(settings):
+        constructed.append(settings)
+        return app
+    composition.build_runtime_application = build
+    maintenance = ModuleType("jason_runtime.maintenance_process")
+    maintenance.http_runtime_settings = lambda settings: ("http-only", settings)
+    monkeypatch.setitem(sys.modules, "jason_runtime.composition", composition)
+    monkeypatch.setitem(sys.modules, "jason_runtime.maintenance_process", maintenance)
+    args = ["native_objective_issuance", "--component", "coordinated-release", "--prepare-review",
+            "--candidate-sha", "a"*40, "--reviewed-sha", "e"*40, "--rollback-sha", "b"*40,
+            "--action-id", pair[0], "--scope-schema-id", pair[1]]
+    if pair == EXTERNAL_JSON_SELECTION_PUBLICATION:
+        args.append("--selection-policy-stdin")
+    args.extend(changes)
+    monkeypatch.setattr(sys, "argv", args)
+    raw = json.dumps(POLICY).encode() if payload is None else payload
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(raw)))
+    return calls, constructed
+
+
+@pytest.mark.parametrize("pair", PAIRS)
+def test_actual_cli_reaches_exact_prepare_and_review_without_issuance(monkeypatch, capsys, pair):
+    calls, constructed = cli_fixture(monkeypatch, pair)
+    issue.main()
+    value = json.loads(capsys.readouterr().out)
+    assert value["status"] == "reviewed_not_approved"
+    assert constructed == [("http-only", "private-test-settings")]
+    assert [op for op, _ in calls] == ["prepare", "review"]
+    assert (calls[0][1]["action_id"], calls[0][1]["scope_schema_id"]) == pair
+
+
+@pytest.mark.parametrize("changes", [
+    ("--component", "approval-infrastructure"),
+    ("--scope-schema-id", "json-registry-consumer-alignment-v1"),
+    ("--action-id", "ALIGN-EXACT-JSON-REGISTRY-CONSUMERS"),
+])
+def test_cli_cross_component_or_scope_fails_before_application_construction(monkeypatch, changes):
+    calls, constructed = cli_fixture(monkeypatch, EXTERNAL_JSON_SELECTION_PUBLICATION, changes=changes)
+    with pytest.raises(SystemExit) as error:
+        issue.main()
+    assert error.value.code == 2
+    assert not constructed and not calls
+
+
+def test_cli_bad_private_policy_fails_before_application_construction(monkeypatch):
+    calls, constructed = cli_fixture(monkeypatch, EXTERNAL_JSON_SELECTION_PUBLICATION, payload=b"x"*131073)
+    with pytest.raises(PermissionError):
+        issue.main()
+    assert not constructed and not calls
