@@ -1,6 +1,8 @@
 from pathlib import Path
 import json
 
+import pytest
+
 from connectors.core.contracts import ConnectorTransportError
 
 from jason_runtime.support_repair_reasoning import (
@@ -425,13 +427,14 @@ def test_engineering_edit_prompt_requests_source_evidence_instead_of_guessing(tm
     assert 'Do not' in client.calls[0]['system']
 
 
-def test_owner_development_last_evidence_turn_requires_patch_or_genuine_blocker(tmp_path):
+@pytest.mark.parametrize('support_item', ['DEV-1545', 'SUPPORT-OPS-054', 'SUPPORT-DEV-1196'])
+def test_last_evidence_turn_requires_patch_or_genuine_blocker(tmp_path, support_item):
     request_dir = tmp_path / 'reasoning' / 'requests'
     request_dir.mkdir(parents=True)
     request = _request('edit_plan')
-    request['support_item'] = 'DEV-1545'
+    request['support_item'] = support_item
     request['context'] = {
-        'work_class': 'owner_approved_development',
+        'work_class': 'owner_approved_development' if support_item.startswith('DEV-') else 'support_repair',
         'source_excerpts': [{'path': 'tools/example.py', 'content': 'def task(): pass'}],
         'evidence_turn': 4,
         'evidence_turns_remaining': 0,
