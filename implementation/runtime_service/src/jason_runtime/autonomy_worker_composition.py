@@ -64,6 +64,7 @@ def build_autonomy_worker_maintenance(
     audit=None,
     completion_notifier=None,
     registered_policy_path: Path | None = None,
+    registered_registry_path: Path = Path("/var/lib/jason/openclaw/json-playbooks.sqlite3"),
 ):
     """Build the production worker or return None without side effects."""
 
@@ -137,13 +138,22 @@ def build_autonomy_worker_maintenance(
         if os.getenv("JASON_TICKET_CONTACT_CONTEXT_PROFILE", "") == "approved-v1"
         else None
     )
+    work_store = SQLiteOperationalWorkStore(work_db)
+    registered_activity = None
+    if registered_policy_path is not None:
+        from .json_activity_worker import RegisteredJsonActivityProjection
+        from .json_registered_shadow import ReviewedShadowPolicyFile
+        registered_activity = RegisteredJsonActivityProjection(
+            policy=ReviewedShadowPolicyFile(registered_policy_path),
+            registry_path=registered_registry_path, request_factory=request_factory,
+            orchestrator=orchestrator, promotion_store=promotion_store)
     worker = OperationalAutonomyMaintenance(
         queue_source=queue_source,
         reads=reads,
         contact_reads=contact_reads,
         vulscan_notification_reads=vulscan_notification_reads,
         actions=actions,
-        store=SQLiteOperationalWorkStore(work_db),
+        store=work_store,
         promotion_store=promotion_store,
         max_active_work_items=max_active_work_items,
         triage_note_pilot_ticket_ids=TRIAGE_NOTE_PILOT_TICKET_IDS,
@@ -152,6 +162,7 @@ def build_autonomy_worker_maintenance(
         completion_notifier=completion_notifier,
         ticket_splitter=ticket_splitter,
         legacy_ticket_holds=legacy_ticket_holds,
+        registered_activity=registered_activity,
     )
     # No new send authority is created by constructing the worker. A separate
     # exact activation profile plus durable owner-promoted playbook scope are

@@ -1561,6 +1561,7 @@ class OperationalAutonomyMaintenance:
         contact_reads=None,
         vulscan_notification_reads=None,
         legacy_ticket_holds=None,
+        registered_activity=None,
     ) -> None:
         if not 1 <= int(max_active_work_items) <= 20:
             raise ValueError("max_active_work_items must be between 1 and 20")
@@ -1596,6 +1597,7 @@ class OperationalAutonomyMaintenance:
         self.contact_reads = contact_reads
         self.vulscan_notification_reads = vulscan_notification_reads
         self.legacy_ticket_holds = legacy_ticket_holds
+        self.registered_activity = registered_activity
         self._next_due = 0.0
         self._resource_automation_cache: dict[int, bool] = {}
         self._ticket_status_cache: dict[int, str] = {}
@@ -2486,6 +2488,18 @@ class OperationalAutonomyMaintenance:
             resume_phase="queue_reassessment",
         )
 
+    def _current_ticket_holds(self):
+        holds = self.legacy_ticket_holds() if self.legacy_ticket_holds is not None else {}
+        if self.registered_activity is not None:
+            activity_holds = self.registered_activity.ticket_holds()
+            if len(activity_holds) > self.max_candidate_evaluations_per_scan:
+                raise OperationalAutonomyError("JSON_ACTIVITY_REVIEWED_TARGET_LIMIT")
+            for ticket_id, company_id in activity_holds.items():
+                if ticket_id in holds and holds[ticket_id] != company_id:
+                    raise OperationalAutonomyError("JSON_ACTIVITY_HOLD_CLIENT_CONFLICT")
+            holds = {**holds, **activity_holds}
+        return holds
+
     def tick(self) -> None:
         now = self.monotonic()
         if now < self._next_due:
@@ -2493,12 +2507,11 @@ class OperationalAutonomyMaintenance:
         self._next_due = now + self.interval_seconds
         self.store.mark_scan_started(started_at=datetime.now(timezone.utc).isoformat())
         try:
-            holds = self.legacy_ticket_holds() if self.legacy_ticket_holds is not None else {}
+            holds = self._current_ticket_holds()
             candidates = tuple(self.queue_source.reconcile_candidates())
             # Keep holds observed on either side of the provider queue read.
             # A concurrent reviewed removal takes effect on a later full scan.
-            if self.legacy_ticket_holds is not None:
-                holds = {**holds, **self.legacy_ticket_holds()}
+            holds = {**holds, **self._current_ticket_holds()}
         except Exception:
             # Provider/read failures are never authority to mutate or redispatch.
             # A later cadence retry will reconcile again.
@@ -3211,6 +3224,26 @@ class OperationalAutonomyMaintenance:
         # local activity ledger is authoritative; unchanged consecutive state is
         # suppressed and Autotask notes are updated only through the Jason-owned
         # managed-note boundary.
+        # Reviewed JSON tickets were excluded from every legacy lane above.
+        # Service their persisted activity explicitly, even when not returned
+        # by queue discovery, on this same worker cadence.
+        if self.registered_activity is not None:
+            for ticket_id in sorted(held_ids):
+                try:
+                    result = self.registered_activity.sync(
+                        work_store=self.store, ticket_id=ticket_id)
+                    if result is not None:
+                        self._audit_diagnostic("jason_activity.json.sync", {
+                            "ticket_id": ticket_id,
+                            "status": result if isinstance(result, str) else result.status,
+                            "verified_writes": getattr(result, "verified_writes", 0),
+                            "recovered_writes": getattr(result, "recovered_writes", 0),
+                            "source_fingerprint": getattr(result, "source_fingerprint", None),
+                        })
+                except Exception as exc:
+                    self._audit_diagnostic("jason_activity.json.sync.failed", {
+                        "ticket_id": ticket_id, "error_type": type(exc).__name__,
+                    })
         if self._scope_is_promoted(JASON_ACTIVITY_SCOPE):
             for item in candidates:
                 work = self.store.get(int(item.resource_id))

@@ -2653,6 +2653,7 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
             audit=reflection_audit,
             completion_notifier=worker_completion_notifier,
             registered_policy_path=settings.registered_json_shadow_policy,
+            registered_registry_path=settings.registered_json_shadow_registry,
         )
         ticket_attention_relay.bind(worker_maintenance)
         return TicketWorkerComponentRuntime(maintenance=worker_maintenance)
@@ -3316,6 +3317,7 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
         audit=reflection_audit,
         completion_notifier=autonomous_completion_notifier,
         registered_policy_path=settings.registered_json_shadow_policy,
+        registered_registry_path=settings.registered_json_shadow_registry,
     )
     drmm_recent_alert_reconciliation_maintenance = build_daily_drmm_alert_reconciliation_maintenance(
         enabled=settings.drmm_recent_alert_reconciliation_enabled,

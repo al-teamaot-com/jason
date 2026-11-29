@@ -2,7 +2,7 @@
   "autonomy": {
     "activation": "shadow",
     "allowed_capabilities": [
-      "service.ticket.read",
+      "service.ticket.search",
       "service.ticket.notes.search",
       "service.ticket.note.create",
       "service.ticket.note.update"
@@ -26,14 +26,13 @@
     "publish": 2
   },
   "migration": {
-    "source_conversion": "guarded_one_chunk_projection_candidate_not_accepted",
+    "source_conversion": "governed_persisted_activity_batch_candidate_not_accepted",
     "legacy_source_blob_sha": "727db8ae9808c3464e1f4eb348944ee4542c64c5",
     "legacy_registry_version": "1.0.0",
     "source_map": "docs/playbooks/json/migration/source_maps/jason_activity_log.source-map.json",
     "missing_or_unimplemented_parity": [
-      "No live versioned internal persisted activity read adapter attached to the JSON interpreter",
-      "The JSON v1 runtime does not orchestrate multiple consecutive rollover chunks as one durable batch",
-      "No exact owner-promoted provider write/readback acceptance of create/update through this candidate",
+      "No independently approved deployed registry selection and exact legacy exclusion verified in live worker",
+      "No exact owner-promoted provider write/readback acceptance of create/update and rollover through this candidate",
       "No independent continued/changed source-state and reboot recovery acceptance with real Autotask session"
     ],
     "production_activation_authorized": false,
@@ -46,7 +45,7 @@
     "owner": "AOT",
     "source": "docs/playbooks/Jason-Activity-Log.md",
     "target_type": "ticket",
-    "version": "1.0.0-migration.2"
+    "version": "1.0.0-migration.3"
   },
   "schema_version": 1,
   "scope": {
@@ -73,17 +72,19 @@
     ],
     "no_provider_write_retry_on_uncertain_result": true,
     "mutation_requires_existing_exact_owner_promotion": true,
-    "source_activity_read": "existing autonomy_ticket_activity via authorized worker-store API; no new provider capability"
+    "source_activity_read": "existing autonomy_ticket_activity via authorized worker-store API; no new provider capability",
+    "ticket_identity_read": "declared exact ticket search and durable original selector; recovery never substitutes capabilities"
   },
   "steps": [
     {
       "id": "read_ticket",
       "type": "diagnostic",
-      "capability": "service.ticket.read",
+      "capability": "service.ticket.search",
       "arguments": {
-        "ticket_id": {
-          "$fact": "target_id"
-        }
+        "resource_id": {
+          "$fact": "ticket_id"
+        },
+        "page_size": 2
       },
       "next": "ticket_gate"
     },

@@ -176,7 +176,7 @@ def reviewed_ticket_hold_loader(policy_path: Path | None):
     return policy.legacy_ticket_holds
 
 
-def _read_active(registry_path: Path, selection: ReviewedShadowSelection):
+def read_active_reviewed_document(registry_path: Path, selection: ReviewedShadowSelection):
     store = SQLitePlaybookRegistry(registry_path, read_only=True)
     try:
         _, active = store.audited_read_only_snapshot()
@@ -191,12 +191,19 @@ def _read_active(registry_path: Path, selection: ReviewedShadowSelection):
         if (row.state != "active" or not row.activated_by or not row.activated_at or
                 doc.version != selection.version or doc.fingerprint != selection.fingerprint):
             raise JsonShadowBoundaryError("REGISTERED_SHADOW_REVIEW_CHANGED")
-        # An active registry definition is not an authorization. Only the
-        # independently reviewed read-only safety envelope is accepted here.
-        _validate_shadow_document(doc, allowed_read_capabilities=selection.allowed_read_capabilities)
+        # Activation and immutable review binding are independent of authority.
+        # Each consumer must additionally enforce its own allowed operations.
         return row
     finally:
         store.close()
+
+
+def _read_active(registry_path: Path, selection: ReviewedShadowSelection):
+    row = read_active_reviewed_document(registry_path, selection)
+    if row is not None:
+        _validate_shadow_document(
+            row.document, allowed_read_capabilities=selection.allowed_read_capabilities)
+    return row
 
 
 class _RegistryBoundReadPort:
