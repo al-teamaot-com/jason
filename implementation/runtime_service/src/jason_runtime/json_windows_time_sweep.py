@@ -156,14 +156,27 @@ class ReviewedTimeSourceScope:
     site_name: str
     device_uid: str
     hostname: str
+    enabled: bool = True
 
     def __post_init__(self):
         if (type(self.selection) is not ReviewedShadowSelection
+                or type(self.enabled) is not bool
                 or self.selection.playbook_id != PLAYBOOK_ID
                 or self.selection.allowed_read_capabilities != READ_CAPABILITIES
                 or not all(isinstance(x, str) and x and x.strip() == x for x in (
                     self.site_name, self.device_uid, self.hostname))):
             raise JsonShadowBoundaryError("TIME_SOURCE_REVIEWED_SCOPE_INVALID")
+
+
+def reviewed_time_scope_from_policy(policy, alert_uid: str) -> ReviewedTimeSourceScope | None:
+    entry = policy.select(PLAYBOOK_ID, alert_uid)
+    if entry is None:
+        return None
+    context = dict(entry.selector_context)
+    if set(context) != {"site_name", "device_uid", "hostname"}:
+        raise JsonShadowBoundaryError("TIME_SOURCE_REVIEWED_CONTEXT_INVALID")
+    return ReviewedTimeSourceScope(entry.selection, context["site_name"],
+                                   context["device_uid"], context["hostname"], entry.enabled)
 
 
 class RegisteredWindowsTimeClassifier:
@@ -189,6 +202,8 @@ class RegisteredWindowsTimeClassifier:
                 return False, None
             if type(scope) is not ReviewedTimeSourceScope or scope.selection.target_id != uid:
                 raise JsonShadowBoundaryError("TIME_SOURCE_REVIEWED_TARGET_CHANGED")
+            if scope.enabled is False:
+                return True, None
             source = alert.get("alertSourceInfo")
             if not isinstance(source, Mapping) or (
                 str(source.get("siteName") or "").casefold() != scope.site_name.casefold()
@@ -207,8 +222,11 @@ class RegisteredWindowsTimeClassifier:
                 normalize=lambda cap, res, facts: reduce_windows_time_shadow(
                     cap, res, facts, at=now, expected_site=scope.site_name),
                 verify_selector=lambda sel, cap, args: (
-                    sel == scope.selection and cap in selectors and args == selectors[cap]),
+                    sel == scope.selection and cap in selectors and args == selectors[cap]
+                    and self.selection_for_alert(uid) == scope),
             )
+            if self.selection_for_alert(uid) != scope:
+                raise JsonShadowBoundaryError("TIME_SOURCE_REVIEWED_POLICY_CHANGED")
             if result is None:
                 return True, None
             decision = windows_time_decision_from_json(result)
