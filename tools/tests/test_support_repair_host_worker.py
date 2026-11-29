@@ -2387,6 +2387,46 @@ def test_github_issue_inventory_rejects_duplicate_numeric_identity(monkeypatch, 
         worker.open_support_issue_records(tmp_path)
 
 
+def test_malformed_p0_support_identity_blocks_admission_and_closure(monkeypatch, tmp_path):
+    title = 'P0 SUPPORT-OPS-INVALID: unassigned support incident'
+    records = [
+        {'number': 900001, 'title': title},
+        {'number': 900002, 'title': 'P0 TODO - unrelated work'},
+    ]
+    monkeypatch.setattr(worker, 'gh_json', lambda args, cwd: records)
+    issues = worker.open_support_issue_records(tmp_path)
+    audit_id = 'SUPPORT-INVALID-ISSUE-900001'
+    canonical_id = 'SUPPORT-OPS-054'
+    support = [{'id': canonical_id, 'priority': 'P0'}, {'id': audit_id, 'priority': 'P0'}]
+    state = {}
+
+    assert set(issues) == {audit_id}
+    assert worker.audit_support_admission(issues, support, state, event_root=tmp_path) == [audit_id]
+    audit = state['admission_audit']
+    assert audit['status'] == 'degraded'
+    assert audit['open_issue_count'] == 1
+    assert audit['logical_work_id_count'] == 0
+    reason = 'Title has no valid canonical SUPPORT ID'
+    assert audit['invalid_issue_identities'] == {
+        audit_id: {'issue_numbers': [900001], 'reason': reason},
+    }
+    assert worker.eligible_support_items(support, worker.open_support_issue_ids(tmp_path)) == []
+
+    worker.audit_support_admission(issues, support, state, event_root=tmp_path)
+    event_path, = tmp_path.glob('*.json')
+    event = json.loads(event_path.read_text())
+    assert event['event_type'] == 'work_blocked'
+    assert event['work_id'] == audit_id
+    assert '#900001' in event['summary']
+    assert reason in event['summary']
+
+    calls = []
+    monkeypatch.setattr(worker, 'run', lambda argv, **kwargs: calls.append(argv))
+    for item_id in (canonical_id, audit_id):
+        worker.close_support_issue(tmp_path, item_id, '0' * 40)
+    assert calls == []
+
+
 def test_open_issue_id_helper_excludes_ambiguous_manual_id(monkeypatch, tmp_path):
     records = [
         {'number': 1102, 'title': 'SUPPORT-OPS-053: previous controller'},

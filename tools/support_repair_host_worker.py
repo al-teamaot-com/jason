@@ -293,12 +293,20 @@ def open_support_issue_records(repo: Path) -> dict[str, dict[str, Any]]:
         numbers = confirmation
 
     grouped: dict[str, list[tuple[int, str]]] = {}
+    records: dict[str, dict[str, Any]] = {}
     for number, title in numbers.items():
         item_id = support_id_from_title(title)
         if item_id:
             grouped.setdefault(item_id, []).append((number, title))
+        elif re.search(r'\bP0\b', title, re.I) and re.search(r'\bSUPPORT-', title, re.I):
+            records[f'SUPPORT-INVALID-ISSUE-{number}'] = {
+                'title': title,
+                'priority': 'P0',
+                'issue_numbers': [number],
+                'issue_count': 1,
+                'invalid_identity_reason': 'Title has no valid canonical SUPPORT ID',
+            }
 
-    records: dict[str, dict[str, Any]] = {}
     for item_id, issues in grouped.items():
         ordered = sorted(issues)
         records[item_id] = {
@@ -318,7 +326,7 @@ def open_support_issue_records(repo: Path) -> dict[str, dict[str, Any]]:
 def open_support_issue_ids(repo: Path) -> set[str]:
     return {
         item_id for item_id, issue in open_support_issue_records(repo).items()
-        if not issue.get('identity_conflict')
+        if not issue.get('identity_conflict') and not issue.get('invalid_identity_reason')
     }
 
 
@@ -337,23 +345,34 @@ def audit_support_admission(issues: Mapping[str, Mapping[str, Any]],
         key: list(value.get('issue_numbers') or [])
         for key, value in issues.items() if value.get('duplicate_issue_records')
     }
+    invalid_identities = {
+        key: {'issue_numbers': list(issue['issue_numbers']),
+              'reason': issue['invalid_identity_reason']}
+        for key, issue in issues.items() if issue.get('invalid_identity_reason')
+    }
     missing = sorted(
         item_id for item_id, issue in issues.items()
         if (issue.get('priority') == 'P0' or priorities.get(item_id) == 'P0')
-        and (item_id not in known or item_id in conflicts)
+        and (item_id not in known or item_id in conflicts or item_id in invalid_identities)
     )
     state['admission_audit'] = {
         'checked_at': now(),
         'open_issue_count': sum(int(value.get('issue_count') or 1)
                                 for value in issues.values()),
-        'logical_work_id_count': len(issues),
+        'logical_work_id_count': len(issues) - len(invalid_identities),
         'identity_conflicts': conflicts,
+        'invalid_issue_identities': invalid_identities,
         'duplicate_issue_records': duplicates,
         'unadmitted_p0': missing,
         'status': 'degraded' if missing or duplicates else 'healthy',
     }
     for item_id in missing:
-        if item_id in conflicts:
+        if item_id in invalid_identities:
+            identity = invalid_identities[item_id]
+            number = identity['issue_numbers'][0]
+            summary = f"GitHub issue #{number} is blocked from admission. {identity['reason']}."
+            owner_action = 'Reconcile the GitHub issue title with its canonical SUPPORT.md row.'
+        elif item_id in conflicts:
             summary = ('Multiple open GitHub issues share one manual SUPPORT ID; '
                        'no issue may be selected or closed by ambiguous ID.')
             owner_action = ('Assign distinct canonical IDs to GitHub issues '
@@ -3545,7 +3564,7 @@ def main() -> int:
     # fingerprint duplicates remain one item, with every GitHub ID audited.
     open_issue_ids = {
         item_id for item_id, info in open_issue_records.items()
-        if not info.get('identity_conflict')
+        if not info.get('identity_conflict') and not info.get('invalid_identity_reason')
     }
     unadmitted_p0 = audit_support_admission(
         open_issue_records, parsed_support + auto_incidents + development_recovery_incidents, state,

@@ -258,6 +258,89 @@ def test_critical_support_routes_are_not_hidden_by_truncated_inventory(tmp_path)
     blocker["critical_support_blocker"]["blocked_items"] = [{}]
     assert supervisor.critical_support_disposition(blocker, snap) == "diagnostic_review"
 
+def test_malformed_p0_audit_reaches_supervisor_and_pipeline(monkeypatch, tmp_path):
+    from tools import engineering_pipeline, support_repair_host_worker
+
+    audit_id = "SUPPORT-INVALID-ISSUE-900001"
+    monkeypatch.setattr(support_repair_host_worker, "gh_json", lambda args, cwd: [
+        {"number": 900001, "title": "P0 SUPPORT-OPS-INVALID: unassigned support incident"},
+    ])
+    monkeypatch.setattr(engineering_pipeline, "canonical_support_rows", lambda repo: "")
+    issues = support_repair_host_worker.open_support_issue_records(tmp_path)
+    state = {"items": {}}
+    assert support_repair_host_worker.audit_support_admission(
+        issues, [], state, event_root=tmp_path,
+    ) == [audit_id]
+    write(tmp_path, "state.json", state)
+    write(tmp_path, "development-state.json", {})
+    write(tmp_path, "todo-intake-state.json", {})
+
+    snapshot = supervisor.build_snapshot(tmp_path)
+    assert snapshot["items"] == []
+    assert snapshot["support_blocker_routes"] == {audit_id: {
+        "category": "needs_triage",
+        "next_action": "reconcile_canonical_support_admission",
+        "issue_number": 900001,
+        "unchanged_cycles": 0,
+    }}
+    assert engineering_pipeline.blocked_critical_support(tmp_path, tmp_path) == {
+        "reason": "critical_support_stalled",
+        "blocked_count": 0,
+        "blocked_items": [],
+        "unadmitted_count": 1,
+        "unadmitted_items": [audit_id],
+    }
+
+
+@pytest.mark.parametrize(("suffix", "entry"), [
+    pytest.param("900001", None, id="missing-entry"),
+    pytest.param("900001", [900001], id="non-mapping-entry"),
+    pytest.param("900001", {"reason": "Malformed title"}, id="missing-numbers"),
+    pytest.param("900001", {"issue_numbers": 900001, "reason": "Malformed title"}, id="non-list"),
+    pytest.param("900001", {"issue_numbers": [900002], "reason": "Malformed title"}, id="wrong-number"),
+    pytest.param("0900001", {"issue_numbers": [900001], "reason": "Malformed title"}, id="nonmatching-id"),
+    pytest.param("True", {"issue_numbers": [True], "reason": "Malformed title"}, id="boolean"),
+    pytest.param("0", {"issue_numbers": [0], "reason": "Malformed title"}, id="zero"),
+    pytest.param("-1", {"issue_numbers": [-1], "reason": "Malformed title"}, id="negative"),
+    pytest.param("900001", {"issue_numbers": [900001, 900002], "reason": "Malformed title"}, id="multiple"),
+    pytest.param("900001", {"issue_numbers": [900001], "reason": " \t"}, id="blank-reason"),
+    pytest.param("900001", {"issue_numbers": [900001], "reason": 1}, id="non-string-reason"),
+])
+def test_supervisor_rejects_uncorroborated_malformed_p0(suffix, entry, tmp_path):
+    audit_id = f"SUPPORT-INVALID-ISSUE-{suffix}"
+    write(tmp_path, "state.json", {"admission_audit": {
+        "unadmitted_p0": [audit_id],
+        "invalid_issue_identities": {} if entry is None else {audit_id: entry},
+    }})
+    write(tmp_path, "development-state.json", {})
+    write(tmp_path, "todo-intake-state.json", {})
+
+    with pytest.raises(ValueError, match="invalid unadmitted support identity"):
+        supervisor.build_snapshot(tmp_path)
+
+
+def test_supervisor_preserves_canonical_p0_admission_routes(tmp_path):
+    write(tmp_path, "state.json", {"admission_audit": {
+        "unadmitted_p0": ["SUPPORT-OPS-054", "SUPPORT-OPS-055"],
+        "identity_conflicts": {"SUPPORT-OPS-055": [101, 102]},
+    }})
+    write(tmp_path, "development-state.json", {})
+    write(tmp_path, "todo-intake-state.json", {})
+
+    assert supervisor.build_snapshot(tmp_path)["support_blocker_routes"] == {
+        "SUPPORT-OPS-054": {
+            "category": "needs_triage",
+            "next_action": "reconcile_canonical_support_admission",
+            "unchanged_cycles": 0,
+        },
+        "SUPPORT-OPS-055": {
+            "category": "human_authority",
+            "next_action": "reconcile_exact_issue_scope_and_owner_authority",
+            "unchanged_cycles": 0,
+        },
+    }
+
+
 def test_retired_paid_credit_failure_routes_to_local_recovery():
     from tools.engineering_supervisor import classify
     assert classify("blocked","Hosted reasoning blocked: credit_balance_exhausted; Owner action: restore_provider_credits",lane="support")==(
