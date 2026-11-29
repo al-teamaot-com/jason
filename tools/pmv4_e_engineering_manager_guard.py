@@ -156,6 +156,46 @@ def validate_receipt(row):
     return row
 
 
+# A source-only plan may select existing non-privileged support workers.
+# This does not extend validate_receipt(), native installation or any grant.
+WORKER_REPLACEMENT_ARTIFACTS = frozenset({
+    "support_repair_host_worker.py", "engineering_supervisor.py",
+})
+
+
+def validate_worker_replacement_profile(profile, receipt_raw):
+    """Bind a planning record to the exact existing receipt; grant no authority."""
+    need(isinstance(receipt_raw, bytes) and 0 < len(receipt_raw) <= 2_000_000,
+         "WORKER_PLAN_RECEIPT")
+    try:
+        receipt = validate_receipt(json.loads(receipt_raw))
+    except (ValueError, TypeError, KeyError) as exc:
+        raise Denied("ENGINEERING_MANAGER_WORKER_PLAN_RECEIPT") from exc
+    fields = {"schema_version", "mode", "source_sha", "predecessor_candidate_sha",
+              "predecessor_receipt_sha256", "required_scheduled_cycles", "workers"}
+    need(isinstance(profile, dict) and set(profile) == fields
+         and profile["schema_version"] == "1.0" and profile["mode"] == "plan_only"
+         and exact(profile["source_sha"], 40)
+         and profile["source_sha"] != receipt["candidate_sha"]
+         and profile["predecessor_candidate_sha"] == receipt["candidate_sha"]
+         and profile["predecessor_receipt_sha256"] == digest(receipt_raw)
+         and type(profile["required_scheduled_cycles"]) is int
+         and 2 <= profile["required_scheduled_cycles"] <= 5,
+         "WORKER_PLAN_PROFILE")
+    workers = profile["workers"]
+    installed = receipt.get("pipeline_artifact_sha256", {})
+    need(isinstance(workers, dict) and workers
+         and set(workers) <= WORKER_REPLACEMENT_ARTIFACTS & set(installed),
+         "WORKER_PLAN_TARGETS")
+    for name, row in workers.items():
+        need(isinstance(row, dict) and set(row) == {"before_sha256", "after_sha256"}
+             and exact(row["before_sha256"], 64) and exact(row["after_sha256"], 64)
+             and row["before_sha256"] == installed[name]
+             and row["before_sha256"] != row["after_sha256"],
+             "WORKER_PLAN_ARTIFACT")
+    return receipt
+
+
 def properties(name, *, user):
     need(name in UNITS, "UNKNOWN_UNIT")
     cmd = ["/usr/bin/systemctl"]

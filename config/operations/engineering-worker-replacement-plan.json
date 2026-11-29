@@ -1,0 +1,18 @@
+{
+  "schema_version": "1.0",
+  "mode": "plan_only",
+  "source_sha": "cdf1076e32f81ccc897023ff23f4f87affdb9855",
+  "predecessor_candidate_sha": "a027db56dff24e7adbad056e68038fb02ca9f126",
+  "predecessor_receipt_sha256": "c553af586eba85728b5df655b5448f94d6b621ebd28d11382b806e48f96b73f7",
+  "required_scheduled_cycles": 2,
+  "workers": {
+    "engineering_supervisor.py": {
+      "before_sha256": "cbcb970a8d09fb31bf79e2ea87a734bd2e3080537c55da43004f6592ab1e5131",
+      "after_sha256": "89e5e8e1206fe714104b68c858d119c0b3e6e29b36223f69fa6fbfdd81f20909"
+    },
+    "support_repair_host_worker.py": {
+      "before_sha256": "d5d3b9e3b0f2d2921fe244e89277468f5512ecfad21d077b8f066895838d07bd",
+      "after_sha256": "bcd61f15a0438a66658c1af736ae8514e9d28bc7706c2b1b9b9db352e30b6e01"
+    }
+  }
+}
