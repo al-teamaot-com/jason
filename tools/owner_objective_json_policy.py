@@ -778,7 +778,7 @@ class _FixedJsonPolicyHost(a.AuthorityEnrollmentHost):
         consumers={};environment={};baselines={}
         for name in CONSUMERS:
             row,identity=self._container(name)
-            need(row["State"]["Running"] and row["State"].get("Health",{}).get("Status")=="healthy","CURRENT_HEALTHY_CONSUMER")
+            need(self._consumer_healthy(name,row),"CURRENT_HEALTHY_CONSUMER")
             consumers[name]=identity;environment[name]=self._environment(row);baselines[name]=self._health(name)
         selection_environment(environment)
         prior_raw=(observed[SELECTION_POLICY] if self.policy_path==SELECTION_POLICY
@@ -863,7 +863,7 @@ class _FixedJsonPolicyHost(a.AuthorityEnrollmentHost):
         for name in CONSUMERS:
             row,identity=self._container(name,plan.evidence["consumers"][name])
             need(self._environment(row)==plan.evidence["selection_environment"][name],"CONSUMER_ENVIRONMENT_CHANGED")
-            result[name]=dict(identity,healthy=row["State"]["Running"] and row["State"].get("Health",{}).get("Status")=="healthy",
+            result[name]=dict(identity,healthy=self._consumer_healthy(name,row),
                 json_playbook_admin_enrollment=self._health(name))
         return result
 
