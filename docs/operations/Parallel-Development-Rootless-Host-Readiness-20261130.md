@@ -89,6 +89,12 @@ on the strength of source tests alone.
 4. Keep this preparation in an independent engineering branch; do not merge
    merely to publish a readiness note or invalidate current release source pins.
 
+The detailed, verified service identity/source/spool custody matrix and
+configuration-first split-release gates are in
+[Parallel-Development-Execution-Identity-Boundary-20261130.md](Parallel-Development-Execution-Identity-Boundary-20261130.md).
+It is **source release preparation**, not a request to rewrite the protected
+engineering systemd unit while Teams is processing.
+
 ## Ordered future activation (each existing governance gate applies)
 
 1. After determining that production changes can occur without disrupting
