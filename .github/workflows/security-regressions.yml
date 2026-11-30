@@ -134,6 +134,7 @@ jobs:
             implementation/mcp_service/tests/test_authority_grant_admin.py \
             implementation/mcp_service/tests/test_json_playbook_admin_surface.py \
             implementation/mcp_service/tests/test_native_approval_health.py \
+            implementation/mcp_service/tests/test_initial_anchor_release_approval.py \
             implementation/mcp_service/tests/test_autonomy_admin.py \
             tests/test_pmv4_runbook_readonly_path.py \
             implementation/mcp_service/tests/test_autotask_catalog_grant_admin.py \
