@@ -9,6 +9,7 @@ on:
       - 'tools/tests/test_deploy_retained_lifecycle.py'
       - 'tools/tests/test_json_registry_preservation.py'
       - 'tools/tests/test_json_registry_legacy_ticket_core.py'
+      - 'tools/tests/test_initial_anchor_issuer_interop.py'
       - 'tools/audit_journal_container_release.py'
       - 'tools/deploy_live_container.py'
       - 'tools/pmv4_e_ticket_owner_readback.py'
@@ -31,7 +32,7 @@ permissions:
 jobs:
   signed-objective-and-root-recovery:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
         with:
@@ -77,6 +78,11 @@ jobs:
               tools/tests/test_owner_objective_source_verifier.py \
               tools/tests/test_owner_objective_install_scope.py \
               tools/tests/test_owner_objective_current_install.py \
+              tools/tests/test_owner_objective_initial_anchor.py \
+              tools/tests/test_owner_objective_initial_anchor_host.py \
+              tools/tests/test_owner_objective_initial_anchor_boundary.py \
+              tools/tests/test_owner_objective_initial_anchor_journal.py \
+              tools/tests/test_initial_anchor_issuer_interop.py \
               tools/tests/test_owner_objective_authority_enrollment.py \
               tools/tests/test_owner_objective_anchor_launcher.py \
               tools/tests/test_owner_objective_anchor_successor.py \
