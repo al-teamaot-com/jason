@@ -8,6 +8,7 @@ on:
       - 'tools/tests/test_ticket_core_*.py'
       - 'tools/tests/test_deploy_retained_lifecycle.py'
       - 'tools/tests/test_json_registry_preservation.py'
+      - 'tools/tests/test_json_registry_legacy_ticket_core.py'
       - 'tools/audit_journal_container_release.py'
       - 'tools/deploy_live_container.py'
       - 'tools/pmv4_e_ticket_owner_readback.py'
@@ -34,6 +35,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          # Compatibility proof reads the immutable legacy source and ancestry.
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
@@ -89,6 +92,7 @@ jobs:
               tools/tests/test_ticket_core_signed_journal_recovery.py \
               tools/tests/test_owner_objective_json_registry_alignment.py \
               tools/tests/test_json_registry_preservation.py \
+              tools/tests/test_json_registry_legacy_ticket_core.py \
               tools/tests/test_owner_objective_external_json_policy.py \
               tools/tests/test_ticket_core_release_host.py \
               tools/tests/test_ticket_core_deploy_projection.py \
