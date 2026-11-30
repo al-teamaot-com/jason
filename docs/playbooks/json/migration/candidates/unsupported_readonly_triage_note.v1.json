@@ -3,7 +3,7 @@
   "playbook": {
     "id": "unsupported_readonly_triage_note",
     "name": "Jason - Unsupported Read-Only Triage Note Pilot",
-    "version": "1.0.0-migration.1",
+    "version": "1.0.0-migration.2",
     "lifecycle": "pilot",
     "target_type": "ticket",
     "owner": "AOT Service Manager",
@@ -27,7 +27,10 @@
     "note_title": "Jason - Governed Read-Only Investigation",
     "note_type": 3,
     "publish": 2,
-    "ticket_unresolved": true
+    "ticket_unresolved": true,
+    "note_mode": "managed_internal",
+    "managed_note_title": "Jason - Governed Read-Only Investigation",
+    "internal_note_type": 3
   },
   "state_model": {
     "entry_step": "read_ticket",
@@ -40,7 +43,10 @@
       "last_error",
       "last_provider_readback"
     ],
-    "retry": "managed_by_existing_worker_contract"
+    "retry": "managed_by_existing_worker_contract",
+    "source_worker_triage_state": "autonomy_unsupported_triage",
+    "source_worker_note_delivery": "autonomy_unsupported_note_delivery",
+    "no_replay_after_uncertain_action": true
   },
   "steps": [
     {
@@ -53,18 +59,8 @@
         },
         "page_size": 2
       },
-      "next": "read_notes"
-    },
-    {
-      "id": "read_notes",
-      "type": "diagnostic",
-      "capability": "service.ticket.notes.search",
-      "arguments": {
-        "ticket_id": {
-          "$fact": "ticket_id"
-        }
-      },
-      "next": "pilot_gate"
+      "next": "pilot_gate",
+      "approval_required": false
     },
     {
       "id": "pilot_gate",
@@ -79,210 +75,316 @@
               143272
             ]
           },
-          "next": "source_gate"
+          "next": "eligibility_gate"
         }
       ],
       "default": "blocked"
     },
     {
-      "id": "source_gate",
+      "id": "eligibility_gate",
       "type": "decision",
       "branches": [
         {
           "when": {
-            "fact": "source_version_current",
+            "fact": "verified_current_unsupported_source",
             "operator": "eq",
             "value": true
           },
-          "next": "company_gate"
+          "next": "read_notes"
         }
       ],
       "default": "blocked"
     },
     {
-      "id": "company_gate",
+      "id": "read_notes",
+      "type": "diagnostic",
+      "capability": "service.ticket.notes.search",
+      "arguments": {
+        "ticket_id": {
+          "$fact": "target_id"
+        }
+      },
+      "next": "contact_gate",
+      "approval_required": false
+    },
+    {
+      "id": "contact_gate",
       "type": "decision",
       "branches": [
         {
           "when": {
-            "fact": "company_identity_verified",
+            "fact": "contact_available",
             "operator": "eq",
             "value": true
           },
-          "next": "assignment_gate"
+          "next": "read_contact"
+        }
+      ],
+      "default": "device_category_gate"
+    },
+    {
+      "id": "read_contact",
+      "type": "diagnostic",
+      "capability": "service.contact.read",
+      "arguments": {
+        "resource_id": {
+          "$fact": "contact_id"
+        }
+      },
+      "next": "device_category_gate",
+      "approval_required": false,
+      "optional_evidence": true
+    },
+    {
+      "id": "device_category_gate",
+      "type": "decision",
+      "branches": [
+        {
+          "when": {
+            "fact": "device_category",
+            "operator": "eq",
+            "value": true
+          },
+          "next": "configuration_gate"
+        }
+      ],
+      "default": "projection_gate"
+    },
+    {
+      "id": "configuration_gate",
+      "type": "decision",
+      "branches": [
+        {
+          "when": {
+            "fact": "configuration_available",
+            "operator": "eq",
+            "value": true
+          },
+          "next": "read_configuration"
+        }
+      ],
+      "default": "hint_gate"
+    },
+    {
+      "id": "hint_gate",
+      "type": "decision",
+      "branches": [
+        {
+          "when": {
+            "fact": "configuration_hint_available",
+            "operator": "eq",
+            "value": true
+          },
+          "next": "read_configuration_hint"
+        }
+      ],
+      "default": "projection_gate"
+    },
+    {
+      "id": "read_configuration_hint",
+      "type": "diagnostic",
+      "capability": "service.configuration.search",
+      "arguments": {
+        "company_id": {
+          "$fact": "company_id"
+        },
+        "name": {
+          "$fact": "configuration_hint"
+        },
+        "page_size": 25
+      },
+      "next": "projection_gate",
+      "approval_required": false,
+      "optional_evidence": true
+    },
+    {
+      "id": "read_configuration",
+      "type": "diagnostic",
+      "capability": "service.configuration.read",
+      "arguments": {
+        "resource_id": {
+          "$fact": "configuration_item_id"
+        }
+      },
+      "next": "endpoint_gate",
+      "approval_required": false
+    },
+    {
+      "id": "endpoint_gate",
+      "type": "decision",
+      "branches": [
+        {
+          "when": {
+            "fact": "exact_active_ci_device",
+            "operator": "eq",
+            "value": true
+          },
+          "next": "read_endpoint"
+        }
+      ],
+      "default": "projection_gate"
+    },
+    {
+      "id": "read_endpoint",
+      "type": "diagnostic",
+      "capability": "endpoint.device.read",
+      "arguments": {
+        "resource_id": {
+          "$fact": "device_uid"
+        }
+      },
+      "next": "audit_gate",
+      "approval_required": false
+    },
+    {
+      "id": "audit_gate",
+      "type": "decision",
+      "branches": [
+        {
+          "when": {
+            "fact": "exact_online_disk_device",
+            "operator": "eq",
+            "value": true
+          },
+          "next": "read_audit"
+        }
+      ],
+      "default": "projection_gate"
+    },
+    {
+      "id": "read_audit",
+      "type": "diagnostic",
+      "capability": "endpoint.audit.read",
+      "arguments": {
+        "resource_id": {
+          "$fact": "device_uid"
+        }
+      },
+      "next": "projection_gate",
+      "approval_required": false
+    },
+    {
+      "id": "projection_gate",
+      "type": "decision",
+      "branches": [
+        {
+          "when": {
+            "fact": "verified_managed_note_disposition",
+            "operator": "eq",
+            "value": "current"
+          },
+          "next": "current"
+        },
+        {
+          "when": {
+            "fact": "verified_managed_note_disposition",
+            "operator": "eq",
+            "value": "create"
+          },
+          "next": "create_gate"
+        },
+        {
+          "when": {
+            "fact": "verified_managed_note_disposition",
+            "operator": "eq",
+            "value": "update"
+          },
+          "next": "update_gate"
         }
       ],
       "default": "blocked"
     },
     {
-      "id": "assignment_gate",
+      "id": "create_gate",
       "type": "decision",
       "branches": [
         {
           "when": {
-            "fact": "assigned_elsewhere",
+            "fact": "exact_promoted_internal_note_create",
             "operator": "eq",
-            "value": false
+            "value": true
           },
-          "next": "draft_gate"
+          "next": "create_note"
         }
       ],
       "default": "blocked"
     },
     {
-      "id": "draft_gate",
+      "id": "update_gate",
       "type": "decision",
       "branches": [
         {
           "when": {
-            "fact": "valid_nontransient_note_draft",
+            "fact": "exact_promoted_owned_internal_note_update",
             "operator": "eq",
             "value": true
           },
-          "next": "promotion_gate"
+          "next": "update_note"
         }
       ],
       "default": "blocked"
     },
     {
-      "id": "promotion_gate",
-      "type": "decision",
-      "branches": [
-        {
-          "when": {
-            "fact": "exact_note_promotion_verified",
-            "operator": "eq",
-            "value": true
-          },
-          "next": "already_verified_gate"
-        }
-      ],
-      "default": "blocked"
-    },
-    {
-      "id": "already_verified_gate",
-      "type": "decision",
-      "branches": [
-        {
-          "when": {
-            "fact": "note_fingerprint_already_verified",
-            "operator": "eq",
-            "value": true
-          },
-          "next": "documented"
-        }
-      ],
-      "default": "note_exists_gate"
-    },
-    {
-      "id": "note_exists_gate",
-      "type": "decision",
-      "branches": [
-        {
-          "when": {
-            "fact": "existing_managed_note",
-            "operator": "eq",
-            "value": true
-          },
-          "next": "update_ownership_gate"
-        }
-      ],
-      "default": "note_create"
-    },
-    {
-      "id": "update_ownership_gate",
-      "type": "decision",
-      "branches": [
-        {
-          "when": {
-            "fact": "existing_note_content_matches_last_owned_fingerprint",
-            "operator": "eq",
-            "value": true
-          },
-          "next": "note_update"
-        }
-      ],
-      "default": "blocked"
-    },
-    {
-      "id": "note_create",
+      "id": "create_note",
       "type": "remediation",
       "capability": "service.ticket.note.create",
       "arguments": {
-        "payload": {
-          "ticketID": {
-            "$fact": "ticket_id"
-          },
-          "title": "Jason - Governed Read-Only Investigation",
-          "description": {
-            "$fact": "note_body"
-          },
-          "noteType": 3,
-          "publish": 2
-        }
+        "$fact": "verified_exact_note_mutation_arguments"
       },
-      "approval_classification": "modifying",
       "approval_required": true,
-      "verification_step": "readback_notes",
+      "approval_classification": "modifying",
+      "verification_step": "verify_note",
       "retry": {
-        "max_attempts": 2
+        "max_attempts": 1
       }
     },
     {
-      "id": "note_update",
+      "id": "update_note",
       "type": "remediation",
       "capability": "service.ticket.note.update",
       "arguments": {
-        "payload": {
-          "id": {
-            "$fact": "managed_note_id"
-          },
-          "ticketID": {
-            "$fact": "ticket_id"
-          },
-          "title": "Jason - Governed Read-Only Investigation",
-          "description": {
-            "$fact": "note_body"
-          },
-          "noteType": 3,
-          "publish": 2
-        }
+        "$fact": "verified_exact_note_mutation_arguments"
       },
-      "approval_classification": "modifying",
       "approval_required": true,
-      "verification_step": "readback_notes",
+      "approval_classification": "modifying",
+      "verification_step": "verify_note",
       "retry": {
-        "max_attempts": 2
+        "max_attempts": 1
       }
     },
     {
-      "id": "readback_notes",
+      "id": "verify_note",
       "type": "verification",
       "capability": "service.ticket.notes.search",
       "arguments": {
         "ticket_id": {
-          "$fact": "ticket_id"
+          "$fact": "target_id"
         }
       },
-      "next": "note_readback_gate"
+      "approval_required": false,
+      "next": "readback_gate"
     },
     {
-      "id": "note_readback_gate",
+      "id": "readback_gate",
       "type": "decision",
       "branches": [
         {
           "when": {
-            "fact": "exact_note_body_readback_verified",
+            "fact": "exact_managed_note_creator_body_and_fingerprint_readback",
             "operator": "eq",
             "value": true
           },
-          "next": "documented"
+          "next": "verified_complete"
         }
       ],
       "default": "blocked"
     },
     {
-      "id": "documented",
+      "id": "current",
+      "type": "complete"
+    },
+    {
+      "id": "verified_complete",
       "type": "complete"
     },
     {
@@ -302,25 +404,31 @@
     "allowed_capabilities": [
       "service.ticket.search",
       "service.ticket.notes.search",
+      "service.contact.read",
+      "service.configuration.search",
+      "service.configuration.read",
+      "endpoint.device.read",
+      "endpoint.audit.read",
       "service.ticket.note.create",
       "service.ticket.note.update"
     ],
     "approval_bound_branches": [
-      "note_create",
-      "note_update"
+      "create_note",
+      "update_note"
     ],
     "disruptive_branches": []
   },
   "migration": {
     "status": "candidate_not_accepted",
     "legacy_source_blob_sha": "edce573413941881154dd13cbc1b1e08a7c70727",
-    "first_readonly_shadow_candidate": true,
+    "source_conversion": "registered_worker_existing_triage_and_managed_note_contract",
+    "source_map": "docs/playbooks/json/migration/source_maps/unsupported_readonly_triage_note.source-map.json",
     "known_gaps": [
-      "Legacy gather_unsupported_triage classification and note rendering remain Python worker logic and have not yet been migrated as reusable registered capabilities.",
-      "Existing interpreter has no durable next_due_at/throttled retry/recheck scheduler, so blocked step does not implement legacy waiting state.",
-      "Trusted adapter must derive source-version, company identity, fingerprint ownership, note history and promotion from governed results; externally supplied facts are not authority.",
-      "Current candidate covers note publication/update path only; no claim of complete legacy-vs-JSON behavioral parity or live shadow acceptance."
+      "Exact selected activation, finite promotion and scoped read/write authority remain undeployed for this candidate.",
+      "Contact-dependent evidence requires the existing approved-v1 contact-read profile and scoped Observe authority; an absent profile must remain unavailable evidence, without a substitute read policy.",
+      "Real controlled pilot note readbacks, normal cadence/restart and dependent human-review handoff remain operationally unaccepted."
     ],
+    "accepted_for_execution": false,
     "production_activation_authorized": false
   }
 }

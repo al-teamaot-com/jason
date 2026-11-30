@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "playbook_id": "drmm_recent_alert_readonly_shadow_pilot",
+  "version": "0.1.0",
+  "expected_fingerprint": "0b537a13c70339e35f3d49a73f9c02689aa472b2f6e5d095ba7fc64bf270ef06",
+  "direct_provider_access": false,
+  "authorization_grant": false,
+  "fact_sources": {
+    "agent_id": "endpoint.security.status.read",
+    "alert_in_24_hour_window": "management.alert.search",
+    "alert_uid": "management.alert.search",
+    "current_nonarchived_detection_count": "endpoint.security.detection.search",
+    "device_uid": "management.alert.search",
+    "exact_agent_and_av_engine_healthy": "endpoint.security.status.read",
+    "exact_alert_device_identity": "management.alert.search",
+    "exact_endpoint_online": "endpoint.device.read",
+    "registered_alert_class": "management.alert.search",
+    "ticket_number": "management.alert.search"
+  }
+}

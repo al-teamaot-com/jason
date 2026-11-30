@@ -14,6 +14,9 @@ jobs:
       PYTHONPATH: implementation:implementation/cap-001/src:implementation/cap-003/src:implementation/cap-007/src:implementation/connectors/openclaw/src:implementation/runtime_service/src:implementation/mcp_service/src
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Admission tests verify exact reviewed Git blobs and ancestry.
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -129,6 +132,11 @@ jobs:
             implementation/connectors/tests/test_autotask_ticket_attachments.py \
             implementation/mcp_service/tests/test_contract_client_context.py \
             implementation/mcp_service/tests/test_authority_grant_admin.py \
+            implementation/mcp_service/tests/test_json_playbook_admin_surface.py \
+            implementation/mcp_service/tests/test_native_approval_health.py \
+            implementation/mcp_service/tests/test_initial_anchor_release_approval.py \
+            implementation/mcp_service/tests/test_autonomy_admin.py \
+            tests/test_pmv4_runbook_readonly_path.py \
             implementation/mcp_service/tests/test_autotask_catalog_grant_admin.py \
             implementation/orchestrator/tests/test_governed_execution_replay.py \
             implementation/orchestrator/tests/test_approval_continuation_guard.py \
@@ -201,6 +209,19 @@ jobs:
             implementation/runtime_service/tests/test_teams_message_send_execution_plan.py \
             implementation/connectors/tests/test_autotask_mutation_connector.py \
             implementation/connectors/tests/test_autotask_procurement_mutation_connector.py
+      - name: Shared request idempotency and ticket closeout
+        run: |
+          python -m pytest -q \
+            implementation/mcp_service/tests/test_shared_approval_mode.py \
+            implementation/mcp_service/tests/test_generic_governed_execution_contract.py \
+            implementation/mcp_service/tests/test_datto_component_approval_policy.py \
+            implementation/mcp_service/tests/test_workflow_approval_mcp.py \
+            implementation/mcp_service/tests/test_ticket_work_claim_store.py \
+            implementation/mcp_service/tests/test_ticket_work_lifecycle_contract.py \
+            implementation/runtime_service/tests/test_shared_mcp_approval_intake.py \
+            implementation/runtime_service/tests/test_ticket_work_closeout.py \
+            implementation/runtime_service/tests/test_direct_ticket_work_guard.py \
+            implementation/runtime_service/tests/test_current_native_registration.py
       - name: Approval and transport authority regressions
         run: |
           python -m pytest -q \

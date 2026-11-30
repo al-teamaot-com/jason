@@ -55,29 +55,41 @@ OWNER_CANARY_TEST_PATH = "implementation/mcp_service/tests/test_autotask_catalog
 OWNER_CANARY_REVIEWED_COMMIT = "4aa7b5fe5afb3c0948e7e18d9ca98e14a7cb891f"
 OWNER_CANARY_REVIEWED_SHA256 = "47b3419267a81928ca86a0aaa1ce655170a319acd2e3b98d5a2614f5af3a36ae"
 
+# JES-010 removes the legacy catalog self-grant mutation path. This reviewed
+# test successor requires denial without the canonical signed Owner workflow.
+# Each revision remains byte-pinned AND must be ancestral to independently
+# verified protected main before release admission; a draft branch is not enough.
+OWNER_CANARY_REVIEWED_REVISIONS = (
+    (OWNER_CANARY_REVIEWED_COMMIT, OWNER_CANARY_REVIEWED_SHA256),
+    ("ea7083a34fbefefc623c9af4d8c9646262a81b6f",
+     "c462fc541f07376e0e30d6346ccc35b5cc4802a7ef936b05e5ab568358b57a8b"),
+)
+
 
 def verified_owner_canary_test_only(repo: Path, *, original: bytes,
                                      protected: bytes, current: bytes,
                                      main_sha: str) -> None:
-    """Accept only a byte-pinned later test assertion, not catalog code drift.
+    """Accept only a byte-pinned reviewed test revision, not catalog code drift.
 
-    Snapshot and catalog-feature test bytes must still match. The one permitted
-    later test file must be identical to the reviewed change at the approved
-    merge, and that commit must precede the live protected-main revision.
+    Snapshot and catalog-feature test bytes must still match. A permitted
+    later test file must be identical to its individually reviewed Git blob,
+    and that commit must precede the live protected-main revision.
     No provider ACL, image, grant-admin runtime, or catalog function is added.
     """
     if original != protected:
         fail("CATALOG_SOURCE_BLOB_CHANGED")
     if current == original:
         return
-    if sha256(current).hexdigest() != OWNER_CANARY_REVIEWED_SHA256:
+    reviewed_commit = next(
+        (commit for commit, digest in OWNER_CANARY_REVIEWED_REVISIONS
+         if digest == sha256(current).hexdigest()), None)
+    if reviewed_commit is None:
         fail("CATALOG_SOURCE_BLOB_CHANGED")
-    if (git(repo, "show", OWNER_CANARY_REVIEWED_COMMIT + ":" + OWNER_CANARY_TEST_PATH)
-            != current):
+    if (git(repo, "show", reviewed_commit + ":" + OWNER_CANARY_TEST_PATH) != current):
         fail("CATALOG_SOURCE_BLOB_CHANGED")
     result = subprocess.run([
         "git", "-c", f"safe.directory={repo}", "-C", str(repo),
-        "merge-base", "--is-ancestor", OWNER_CANARY_REVIEWED_COMMIT, main_sha],
+        "merge-base", "--is-ancestor", reviewed_commit, main_sha],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
     if result.returncode:
         fail("CATALOG_SOURCE_BLOB_CHANGED")

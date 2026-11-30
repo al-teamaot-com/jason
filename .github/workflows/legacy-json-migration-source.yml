@@ -17,17 +17,43 @@ on:
       - "implementation/runtime_service/src/jason_runtime/json_activity_projection.py"
       - "implementation/runtime_service/tests/test_json_activity_projection.py"
       - "implementation/runtime_service/src/jason_runtime/json_gpt_insights_projection.py"
+      - "implementation/runtime_service/src/jason_runtime/json_gpt_insights_worker.py"
+      - "implementation/runtime_service/src/jason_runtime/json_handoff_worker.py"
+      - "implementation/runtime_service/src/jason_runtime/json_triage_note_worker.py"
+      - "implementation/runtime_service/src/jason_runtime/json_registered_ticket_worker.py"
+      - "implementation/runtime_service/src/jason_runtime/json_governed_mutation_bridge.py"
+      - "implementation/runtime_service/src/jason_runtime/json_internal_note_projection.py"
+      - "implementation/runtime_service/src/jason_runtime/autonomy_worker_composition.py"
+      - "implementation/runtime_service/src/jason_runtime/autonomy_worker_runtime.py"
+      - "implementation/autonomous_remediation/autotask_queue_source.py"
+      - "implementation/runtime_service/tests/test_json_gpt_insights_worker.py"
+      - "implementation/runtime_service/tests/test_json_registered_ticket_worker.py"
+      - "implementation/runtime_service/tests/test_json_triage_note_worker.py"
       - "implementation/runtime_service/tests/test_json_gpt_insights_projection.py"
       - "implementation/runtime_service/src/jason_runtime/json_shutdown_classification.py"
       - "implementation/runtime_service/tests/test_json_shutdown_classification.py"
       - "implementation/runtime_service/src/jason_runtime/json_client_question_plan.py"
+      - "implementation/runtime_service/src/jason_runtime/client_information_requests.py"
+      - "implementation/runtime_service/src/jason_runtime/client_question_binding.py"
+      - "implementation/runtime_service/tests/test_client_question_json_binding.py"
+      - "implementation/runtime_service/tests/test_client_information_requests_engine.py"
       - "implementation/runtime_service/tests/test_json_client_question_plan.py"
       - "implementation/runtime_service/src/jason_runtime/json_low_disk_classification.py"
+      - "implementation/runtime_service/src/jason_runtime/json_readonly_evidence.py"
+      - "implementation/runtime_service/src/jason_runtime/json_recent_alert_shadow.py"
+      - "implementation/runtime_service/tests/test_json_recent_alert_shadow.py"
+      - "implementation/runtime_service/tests/test_json_readonly_evidence.py"
       - "implementation/runtime_service/tests/test_json_low_disk_classification.py"
       - "implementation/runtime_service/src/jason_runtime/json_hardware_triage.py"
+      - "implementation/runtime_service/src/jason_runtime/json_hardware_worker.py"
       - "implementation/runtime_service/tests/test_json_hardware_triage.py"
+      - "implementation/runtime_service/tests/test_json_hardware_worker.py"
       - "implementation/runtime_service/src/jason_runtime/json_vulscan_split_plan.py"
       - "implementation/runtime_service/tests/test_json_vulscan_split_plan.py"
+      - "implementation/runtime_service/src/jason_runtime/json_vulscan_worker.py"
+      - "implementation/runtime_service/tests/test_json_vulscan_worker.py"
+      - "implementation/runtime_service/src/jason_runtime/ticket_split_runtime.py"
+      - "implementation/runtime_service/tests/test_ticket_split_runtime.py"
       - "implementation/runtime_service/src/jason_runtime/json_backupiq_classifier.py"
       - "implementation/runtime_service/src/jason_runtime/json_edr_av_planner.py"
       - "implementation/runtime_service/src/jason_runtime/json_vulscan_patch_classifier.py"
@@ -44,7 +70,9 @@ on:
       - "tools/legacy_json_migration_source_maps.py"
       - "tools/legacy_json_conversion_drafts.py"
       - "tools/legacy_json_acceptance_ledger.py"
+      - "tests/test_json_boolean_decision_guards.py"
       - "tests/test_json_playbook_isolated_trace.py"
+      - "tests/test_json_governed_read_fact_sources.py"
       - "tests/test_json_governed_shadow_integration.py"
       - "tests/test_json_readonly_shadow_pilot_acceptance.py"
       - "tests/test_playbook_ticket_evidence.py"
@@ -89,7 +117,9 @@ jobs:
             tests/test_legacy_json_acceptance_ledger.py \
             tests/test_legacy_json_migration_candidate.py \
             tests/test_legacy_json_behavioral_parity.py \
+            tests/test_json_boolean_decision_guards.py \
             tests/test_json_playbook_isolated_trace.py \
+            tests/test_json_governed_read_fact_sources.py \
             tests/test_json_governed_shadow_integration.py \
             tests/test_json_readonly_shadow_pilot_acceptance.py \
             implementation/runtime_service/tests/test_json_playbook_readonly_preprod.py \
@@ -99,13 +129,24 @@ jobs:
             implementation/runtime_service/tests/test_json_windows_time_sweep.py \
             implementation/runtime_service/tests/test_json_offline_context_shadow.py \
             implementation/runtime_service/tests/test_json_offline_context_preprod.py \
+            implementation/runtime_service/tests/test_json_offline_context_worker.py \
             implementation/runtime_service/tests/test_json_activity_projection.py \
             implementation/runtime_service/tests/test_json_gpt_insights_projection.py \
+            implementation/runtime_service/tests/test_json_gpt_insights_worker.py \
+            implementation/runtime_service/tests/test_json_registered_ticket_worker.py \
+            implementation/runtime_service/tests/test_json_triage_note_worker.py \
             implementation/runtime_service/tests/test_json_shutdown_classification.py \
             implementation/runtime_service/tests/test_json_client_question_plan.py \
+            implementation/runtime_service/tests/test_client_question_json_binding.py \
+            implementation/runtime_service/tests/test_client_information_requests_engine.py \
             implementation/runtime_service/tests/test_json_low_disk_classification.py \
+            implementation/runtime_service/tests/test_json_readonly_evidence.py \
+            implementation/runtime_service/tests/test_json_recent_alert_shadow.py \
             implementation/runtime_service/tests/test_json_hardware_triage.py \
+            implementation/runtime_service/tests/test_json_hardware_worker.py \
             implementation/runtime_service/tests/test_json_vulscan_split_plan.py \
+            implementation/runtime_service/tests/test_json_vulscan_worker.py \
+            implementation/runtime_service/tests/test_ticket_split_runtime.py \
             implementation/runtime_service/tests/test_json_backupiq_classifier.py \
             implementation/runtime_service/tests/test_json_edr_av_planner.py \
             implementation/runtime_service/tests/test_json_vulscan_patch_classifier.py \

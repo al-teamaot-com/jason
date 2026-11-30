@@ -197,3 +197,71 @@ def test_duplicate_child_identity_is_rejected(tmp_path):
             TicketSplitExecutor(actions=Duplicate(),store=store).execute(scope=Scope(),request=request())
         assert len(store.list_for_source(123))==1
     finally:store.close()
+
+
+@pytest.mark.parametrize("damage", ["mode", "owner", "hardlink", "symlink", "parent", "missing", "directory"])
+def test_readonly_split_receipts_require_trusted_file_custody(tmp_path, monkeypatch, damage):
+    import os
+    path = tmp_path / "split.sqlite3"
+    writer = SQLiteTicketSplitStore(path)
+    writer.close()
+    if damage == "mode":
+        path.chmod(0o622)
+    elif damage == "owner":
+        actual_uid = os.geteuid()
+        monkeypatch.setattr(os, "geteuid", lambda: actual_uid + 1)
+    elif damage == "hardlink":
+        os.link(path, tmp_path / "other.sqlite3")
+    elif damage == "symlink":
+        linked = tmp_path / "linked.sqlite3"
+        linked.symlink_to(path)
+        path = linked
+    elif damage == "parent":
+        linked = tmp_path / "linked-directory"
+        linked.symlink_to(tmp_path, target_is_directory=True)
+        path = linked / path.name
+    elif damage == "missing":
+        path = tmp_path / "missing.sqlite3"
+    else:
+        path = tmp_path
+    with pytest.raises(TicketSplitError, match="read-only path is untrusted"):
+        SQLiteTicketSplitStore(path, read_only=True)
+
+
+def test_readonly_split_store_reads_current_wal_without_schema_or_receipt_mutation(tmp_path):
+    import sqlite3
+    path = tmp_path / "split.sqlite3"
+    writer = SQLiteTicketSplitStore(path)
+    material = {"request": "synthetic exact plan"}
+    digest = TicketSplitExecutor.digest(material)
+    writer.bind_plan(123, digest, plan_material=material)
+    mode = path.stat().st_mode
+    reader = SQLiteTicketSplitStore(path, read_only=True)
+    try:
+        assert reader.source_plan(123) == material
+        with pytest.raises(sqlite3.OperationalError, match="readonly"):
+            reader.claim(123, "source-completion", "synthetic")
+        assert writer.operation(123, "source-completion", "synthetic") is None
+        assert path.stat().st_mode == mode
+    finally:
+        reader.close()
+        writer.close()
+
+
+def test_readonly_historical_split_store_does_not_migrate_missing_plan_material(tmp_path):
+    import sqlite3
+    path = tmp_path / "historical.sqlite3"
+    connection = sqlite3.connect(path)
+    connection.execute("CREATE TABLE ticket_split_source_plans(source_ticket_id INTEGER PRIMARY KEY, plan_sha256 TEXT NOT NULL)")
+    connection.commit()
+    path.chmod(0o600)
+    before = path.read_bytes()
+    reader = SQLiteTicketSplitStore(path, read_only=True)
+    try:
+        with pytest.raises(sqlite3.OperationalError, match="no such column"):
+            reader.source_plan(123)
+        assert path.read_bytes() == before
+        assert [row[1] for row in connection.execute("PRAGMA table_info(ticket_split_source_plans)")] == ["source_ticket_id", "plan_sha256"]
+    finally:
+        reader.close()
+        connection.close()

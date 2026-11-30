@@ -10,6 +10,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Mapping, Sequence
 
+from .json_readonly_evidence import bounded_record_shape
+
 
 class JsonSecurityLogBoundaryError(RuntimeError):
     pass
@@ -43,10 +45,14 @@ def classify_security_log_readonly(
     possible_side_effects: Sequence[Mapping[str, Any]] = (),
 ) -> JsonSecurityLogAssessment:
     if (not client_id or not device_uid or not original_alert_uid or
+        not isinstance(endpoint, Mapping) or not isinstance(source_alert, Mapping) or
         str(endpoint.get("resource_id") or "")!=device_uid or
         str(endpoint.get("companyID") or "")!=client_id or
         str(source_alert.get("alertUid") or "")!=original_alert_uid):
         raise JsonSecurityLogBoundaryError("SECURITY_LOG_EXACT_SCOPE_CHANGED")
+    if (source_alert.get("companyID") is not None and
+        str(source_alert["companyID"])!=client_id):
+        raise JsonSecurityLogBoundaryError("SECURITY_LOG_ORIGINAL_ALERT_CROSS_CLIENT")
     context=source_alert.get("alertSourceInfo")
     if not isinstance(context, Mapping) or str(
         context.get("deviceUid") or "")!=device_uid:
@@ -60,8 +66,9 @@ def classify_security_log_readonly(
         not isinstance(quick_test_stdout,str) or
         not quick_test_stdout.strip() or
         not isinstance(quick_test_stderr,str) or
-        quick_test_stderr.strip() or repair_attempt_count not in (0,1) or
-        observed_at.tzinfo is None):
+        quick_test_stderr.strip() or type(repair_attempt_count) is not int or
+        repair_attempt_count not in (0,1) or
+        not isinstance(observed_at, datetime) or observed_at.tzinfo is None):
         raise JsonSecurityLogBoundaryError("SECURITY_LOG_QUICK_TEST_JOB_UNVERIFIED")
     text=quick_test_stdout.casefold()
     healthy=any(x in text for x in ("status=healthy","status: healthy"))
@@ -72,7 +79,7 @@ def classify_security_log_readonly(
     ))
     if healthy and unhealthy:
         raise JsonSecurityLogBoundaryError("SECURITY_LOG_CONTRADICTORY_TEST")
-    if len(possible_side_effects)>100:
+    if not bounded_record_shape(possible_side_effects, maximum=100):
         raise JsonSecurityLogBoundaryError("SECURITY_LOG_SIDE_EFFECTS_UNBOUNDED")
     matches=[]
     for record in possible_side_effects:

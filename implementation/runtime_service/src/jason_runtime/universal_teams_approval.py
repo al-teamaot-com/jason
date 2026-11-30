@@ -186,7 +186,7 @@ class UniversalTeamsApprovalInteractionFlow:
             return True
         return False
 
-    def request_approval(self, *, request, identity):
+    def request_approval(self, *, request, identity, reuse_intent=False, request_key=None):
         if self.issuer is None:
             raise RuntimeError('universal approval issuance is not composed')
         title = request.capability_name
@@ -194,10 +194,20 @@ class UniversalTeamsApprovalInteractionFlow:
             cap = self.policy.capabilities.get_current(capability_name=request.capability_name,
                                                         allow_pilot=False)
             title = cap.display_name
+        summary = 'Review the exact action and target below. One decision covers this bounded plan only.'
+        impacts = tuple(p.removeprefix('reviewed-remediation-impact:') for p in request.policy_ids
+                        if p.startswith('reviewed-remediation-impact:'))
+        if impacts:
+            if len(impacts) != 1 or impacts[0] not in {'targeted','service_interruption','host_disruption'}:
+                raise PermissionError('invalid reviewed remediation impact')
+            if impacts[0] == 'service_interruption':
+                summary += ' This action may interrupt an affected service.'
+            elif impacts[0] == 'host_disruption':
+                summary += ' This action may disrupt the affected device or user session.'
         return self.issuer.submit_plan(requests=(request,),identity=identity,
-            title=('Approval required: '+title)[:180],
-            summary='Review the exact action and target below. One decision covers this bounded plan only.',
-            production=request.permission_mode not in {'observe','recommend'},ttl_seconds=1800)
+            title=('Approval required: '+title)[:180], summary=summary,
+            production=request.permission_mode not in {'observe','recommend'},ttl_seconds=1800,
+            **({'reuse_intent':True,'request_key':request_key} if reuse_intent else {}))
 
     def handle(self, *, approval_id: str, decision: str,
             microsoft_tenant_id: str, microsoft_object_id: str,
@@ -553,7 +563,8 @@ def build_universal_teams_approval_runtime(*, mode: str, database_path, policy_p
     if mode != 'enforced':
         raise ValueError('universal approval mode must be off or enforced')
     from pathlib import Path
-    from connectors.src.jason_connectors.approval_requests import ApprovalRequestService, SQLiteApprovalRequestRepository
+    from connectors.src.jason_connectors.approval_requests import ApprovalRequestService
+    from .universal_approval_repository import OperationBoundApprovalRequestRepository
     from orchestrator.approval_audit import ApprovalAuditRecorder
     from orchestrator.approval_audit_sqlite import SQLiteApprovalAuditSink
     from orchestrator.approval_continuation import ApprovalExecutionContinuation
@@ -572,7 +583,7 @@ def build_universal_teams_approval_runtime(*, mode: str, database_path, policy_p
     requests = PlanRequestRepository(path, current_policy_digest=policy.digest)
     proposals = PlanProposalRepository(path)
     ledger = PlanGrantLedger(path)
-    pending = SQLiteApprovalRequestRepository(path)
+    pending = OperationBoundApprovalRequestRepository(path)
     checker = ConfiguredPlanApprovalAuthority(policy, JKD001ApprovalAuthorityChecker(identities, grants, clock))
     approval_service = ApprovalRequestService(pending, checker)
     verifier = SignedTeamsApprovalEvidenceVerifier(

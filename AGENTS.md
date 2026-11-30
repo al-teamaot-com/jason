@@ -28,16 +28,25 @@ For every Jason approval, Owner-only task, and authorization troubleshooting ope
 
 Keep configurable settings in the existing validated configuration or database, not hardcoded values, new per-workflow services, or image rebuilds for routine changes. Reuse existing policy readers, schedulers, workers and audit interfaces. Document approved bounds, validation, live reload/readback, immutable before/after evidence and rollback. Settings outside the approved safety envelope require the existing exact authorization; configuration cannot grant itself production, identity, provider, or client authority.
 
-## Mandatory Teams approval preflight (JES-010)
+## Mandatory authenticated approval preflight (JES-010)
 
-Route every human approval through the existing authenticated Teams approval
-service. This includes native host and approval-infrastructure maintenance,
-production release, recovery, configuration, authority, technician and financial
-decisions. Do not treat chat/terminal confirmations or caller approval flags as
-alternate approval evidence, or require repeated decisions for an unchanged
-valid approved objective. Verify the effective deployed approval route; any
-remaining alternative human approval entrypoint is an implementation gap.
-Preserve existing exact-action, independent trust and production safety gates.
-The one-time initial trust setup permitted on November 29, 2026 is not a
-standing approval-channel exception. Fail closed if the Teams route is
-unavailable; do not fabricate or widen authorization.
+Every human approval requires an independently verified identity and auditable
+exact-action evidence. The Owner's November 30, 2026 UTC (November 29 Eastern) instruction permits an
+authenticated Owner session in ChatGPT when Jason independently verifies the
+current regular Owner, records the exact decision, and enforces existing safety
+and production controls. Preserve the existing authenticated Teams approval
+service and its original signed decisions; Teams is no longer the only permitted
+presentation channel. Plain chat text, shell confirmations, caller approval
+flags, email addresses and historical/admin identities do not establish Owner
+authority. Reuse an unchanged valid approval without demanding another decision.
+Verify the effective deployed route, exact scope, expiry, replay protections,
+freeze and independent admission before effects. Source support does not approve
+or activate production changes or privileged Root staging/invocation. The
+consumed one-time initial trust enrollment from November 29, 2026 is preserved
+and cannot be reused. Fail closed when the required verified evidence or an
+independent safety gate is unavailable; do not fabricate or widen authorization.
+
+The installed ordinary native release and approval-maintenance handlers retain
+their original signed Teams proof contract until an independently reviewed
+and authorized deployment changes it. A source policy amendment cannot
+change that verifier or reuse the consumed initial enrollment.
