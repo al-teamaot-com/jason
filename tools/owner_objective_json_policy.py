@@ -1043,4 +1043,3 @@ def dispatch_json_policy_handoff(pins,body,*,host_factory=None,context_factory=N
     need(a.document(install.read(p.ANCHOR_HANDOFF,0,0o400))==body,"HANDOFF_CHANGED")
     p.ANCHOR_HANDOFF.unlink();install.sync(p.ANCHOR_HANDOFF.parent)
     return outcome
-
