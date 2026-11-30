@@ -60,6 +60,33 @@ def test_actual_existing_workstreams_block_overlapping_new_claims():
     assert state['dependency_admission']['production_authority'] is False
 
 
+def test_legacy_existing_editors_with_case_variant_contract_are_held():
+    from copy import deepcopy
+    inventory = deepcopy(scopes())
+    older = inventory['DEV-1117']
+    newer = inventory['DEV-2294']
+    for domain in admission.DOMAINS:
+        if domain != 'contracts':
+            older[domain] = ['a-' + domain]
+            newer[domain] = ['b-' + domain]
+    older['contracts'] = ['  SharePoint-Shared-API ']
+    newer['contracts'] = ['sharepoint-shared-api']
+    state = {'items': {'DEV-1117': {'phase': 'diagnosing'},
+                       'DEV-2294': {'phase': 'implementing'}}}
+    selected = admission.plan_worker_claims(
+        state, [issue(1117), issue(2294)], inventory, capacity=0,
+        production_healthy=True,
+    )
+    assert selected == ['DEV-1117']
+    assert state['dependency_admission']['active_editor_holds']['DEV-2294'] == [
+        {'with': 'DEV-1117', 'reasons': ['contracts']}
+    ]
+    assert state['dependency_admission']['existing_conflicts'] == [
+        {'a': 'DEV-1117', 'b': 'DEV-2294', 'reasons': ['contracts']}
+    ]
+    assert state['dependency_admission']['production_authority'] is False
+
+
 def test_stale_merged_work_does_not_strand_independent_claims():
     # Ten of eleven historical PR-ready IDs from the live 2026-11-23 queue
     # were independently observed merged on GitHub; the only open PR is 1330.

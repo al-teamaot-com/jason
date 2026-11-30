@@ -80,3 +80,23 @@ def test_legacy_overlap_analysis_also_sees_shared_authorization_and_tenant_scope
     result = analyze([a, b])
     assert result['status'] == 'conflict'
     assert set(result['conflicts'][0]['reasons']) == {'authorization_paths', 'tenant_scopes'}
+
+
+def test_legacy_overlap_normalizes_shared_scope_like_new_claim_admission():
+    from tools.dependency_conflict_service import analyze
+    older = work('DEV-OLD', contracts=['  SharePoint-Shared-API '],
+                 depends_on=[' DEV-OTHER '])
+    newer = work('DEV-OTHER', contracts=['sharepoint-shared-api'])
+    assert admission(newer, [older])['state'] == 'blocked_by_dependency'
+    result = analyze([older, newer])
+    assert result['status'] == 'conflict'
+    assert set(result['conflicts'][0]['reasons']) == {'contracts', 'dependency'}
+
+
+def test_legacy_scope_comparison_refuses_malformed_nonstring_tokens():
+    from tools.dependency_conflict_service import analyze
+    import pytest
+    older = work('DEV-A', contracts=['sharepoint-api'])
+    older['contracts'] = [{'unreviewed': 'object'}]
+    with pytest.raises(ValueError):
+        analyze([older, work('DEV-B', contracts=['sharepoint-api'])])

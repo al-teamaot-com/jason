@@ -8,14 +8,35 @@ try:
 except ModuleNotFoundError:
  from tools.isolated_service_common import atomic_json,load_json,now_iso
 
-def overlaps(a:dict[str,Any],b:dict[str,Any])->list[str]:
- keys=("files","components","contracts","providers","schemas","deployment_paths","authorization_paths","tenant_scopes")
- out=[]
- for k in keys:
-  av=set(a.get(k) or []); bv=set(b.get(k) or [])
-  if av & bv: out.append(k)
- if a.get("id") in set(b.get("depends_on") or []) or b.get("id") in set(a.get("depends_on") or []): out.append("dependency")
- return out
+def _overlap_tokens(item: dict[str, Any], key: str) -> set[str]:
+    # Legacy/shadow inventories may omit a domain. An *existing* domain must
+    # still be a list of valid tokens, and comparisons must use the same
+    # normalization as the stricter new-claim admission path.
+    values = item.get(key, [])
+    if values is None:
+        values = []
+    if not isinstance(values, list) or any(
+        not isinstance(value, str) or not value.strip() for value in values
+    ):
+        raise ValueError(f'{key} has invalid dependency-scope tokens')
+    return {value.strip().casefold() for value in values}
+
+
+def overlaps(a: dict[str, Any], b: dict[str, Any]) -> list[str]:
+    keys = ("files", "components", "contracts", "providers", "schemas",
+            "deployment_paths", "authorization_paths", "tenant_scopes")
+    out = []
+    for key in keys:
+        if _overlap_tokens(a, key) & _overlap_tokens(b, key):
+            out.append(key)
+    left = a.get('id')
+    right = b.get('id')
+    left_id = left.strip().casefold() if isinstance(left, str) else ''
+    right_id = right.strip().casefold() if isinstance(right, str) else ''
+    if ((left_id and left_id in _overlap_tokens(b, 'depends_on'))
+            or (right_id and right_id in _overlap_tokens(a, 'depends_on'))):
+        out.append('dependency')
+    return out
 
 def analyze(items:list[dict[str,Any]])->dict[str,Any]:
  conflicts=[]
