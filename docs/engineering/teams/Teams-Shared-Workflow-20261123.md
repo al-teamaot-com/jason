@@ -314,3 +314,36 @@ denied when the requester is that sole eligible approver; these changes neither
 relax self-approval policy nor invent a service requester or additional authority.
 Production deployment, configured route activation and live end-to-end acceptance
 remain separate governed work.
+
+### Root-custodied, hot-reloadable shared workflow policy (2026-11-30)
+
+The existing `JASON_TEAMS_WORKFLOW_POLICY_PATH` selector continues to work as
+before. If it is empty, normal runtime startup selects the *already existing*
+`/etc/jason-owner-release/coordinated-readback/teams-workflow-policy-v1.json`
+only after a separately reviewed Root installation. A missing file preserves
+the prior disabled behavior. This directory is already mounted read-only
+inside the runtime and is Root-owned end-to-end; unlike the writable authority
+volume, no runtime principal can swap or replay a Root-owned configuration
+through a writable parent. No new Teams bot, environment mutation, mount,
+provider credential, scheduler, or approval system is required.
+
+The automatic path requires a regular, single-linked, Root:Root-owned, mode
+0444 file **and Root-owned non-writable ancestry**. Contents are read under
+an O_NOFOLLOW descriptor and checked with fstat of that descriptor on every
+operation. Broken links, non-Root substitutions, malformed policies, oversized
+policies, or concurrent in-place edits fail closed rather than enabling a
+default notification or substituting authorization. Changes to presentation
+or reminder intervals can be applied
+by atomic, separately governed Root-owned replacement and are then reloaded
+on the next operation. Sending a notification never creates an approval or
+grants permission to execute an action.
+
+Production sequence requires an exact, separately authorized Root seed of a
+**disabled** policy before installing the reviewed runtime-only image. An
+explicitly authorized activation may replace that policy with an enabled,
+bounded, versioned file after deployment. Both stages need immutable before
+and after evidence, exact hashes, original rollback, and live delivery,
+decision and one-continuation acceptance. The native coordinated image
+release protects MCP, Teams Gateway, Ticket Core, OpenBao and the stopped
+shadow and cannot itself authorize policy modification. No production
+installation or activation is claimed by this source change.

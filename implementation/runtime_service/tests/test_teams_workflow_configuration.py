@@ -163,6 +163,68 @@ def test_notification_registry_enforces_capacity_and_explicit_card_presentation(
     with pytest.raises(TeamsConfigurationError, match="invalid governed notification"):
         TeamsWorkflowConfiguration.parse(raw)
 
+
+def test_root_policy_default_is_on_existing_root_readonly_mount():
+    from jason_runtime.teams_workflow_configuration import ROOT_TEAMS_WORKFLOW_POLICY
+    assert str(ROOT_TEAMS_WORKFLOW_POLICY) == (
+        "/etc/jason-owner-release/coordinated-readback/teams-workflow-policy-v1.json"
+    )
+
+
+def test_optional_root_policy_requires_preexisting_sealed_file(tmp_path):
+    from jason_runtime.teams_workflow_configuration import select_teams_workflow_source
+    target = tmp_path / "teams-policy.json"
+    assert select_teams_workflow_source("", fallback_path=target) is None
+    raw = json.loads(POLICY.read_text())
+    raw["enabled"] = True
+    target.write_text(json.dumps(raw))
+    selected = select_teams_workflow_source("", fallback_path=target)
+    assert selected.require_root_owner is True
+    with pytest.raises(TeamsConfigurationError, match="untrusted Root-owned"):
+        selected.load()
+    # A symlink is never trusted, including if it points to a readable policy.
+    link = tmp_path / "linked-policy.json"
+    link.symlink_to(target)
+    with pytest.raises(TeamsConfigurationError, match="Root-owned Teams"):
+        select_teams_workflow_source("", fallback_path=link).load()
+    # No fallback is permitted for an invalid selected policy.
+    with pytest.raises(TeamsConfigurationError):
+        selected.load()
+
+
+def test_explicit_policy_selection_preserves_legacy_hot_reload(tmp_path):
+    from jason_runtime.teams_workflow_configuration import select_teams_workflow_source
+    path = tmp_path / "selected.json"
+    raw = json.loads(POLICY.read_text())
+    raw["enabled"] = True
+    path.write_text(json.dumps(raw))
+    source = select_teams_workflow_source(str(path), fallback_path=tmp_path / "absent")
+    assert source.require_root_owner is False
+    assert source.load().enabled
+    raw["events"]["ops.completed"] = {
+        "title": "Operations completed", "message": "The external test event completed.",
+    }
+    replacement = tmp_path / "replacement"
+    replacement.write_text(json.dumps(raw))
+    replacement.replace(path)
+    assert source.load().event("ops.completed")["title"] == "Operations completed"
+    path.write_text("{}")
+    with pytest.raises(TeamsConfigurationError):
+        source.load()
+
+
+def test_root_policy_read_fails_closed_on_nonregular_files_and_broken_links(tmp_path):
+    from jason_runtime.teams_workflow_configuration import select_teams_workflow_source
+    folder = tmp_path / "directory-policy"
+    folder.mkdir()
+    source = select_teams_workflow_source("", fallback_path=folder)
+    with pytest.raises(TeamsConfigurationError, match="Root-owned Teams"):
+        source.load()
+    link = tmp_path / "broken"
+    link.symlink_to(tmp_path / "nonexistent")
+    with pytest.raises(TeamsConfigurationError, match="Root-owned Teams"):
+        select_teams_workflow_source("", fallback_path=link).load()
+
 def test_card_configuration_cannot_omit_required_purchase_scope():
     p = json.loads(POLICY.read_text())
     p['templates'][0]['primary'] = []

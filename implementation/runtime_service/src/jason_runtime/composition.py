@@ -368,7 +368,7 @@ from .procurement_billing_audit_maintenance import (
 )
 from .procurement_supervisor_policy import SupervisorSpendingPolicy
 from .procurement_approval_maintenance import ProcurementApprovalMaintenance
-from .teams_workflow_configuration import TeamsWorkflowConfigurationFile
+from .teams_workflow_configuration import select_teams_workflow_source
 from .parts_inventory_lifecycle import SQLitePartsLifecycleLedger
 from .procurement_inventory_billing import (
     HardwareBillingDispositionFlow,
@@ -2764,9 +2764,8 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
     from .universal_teams_approval import build_universal_teams_approval_runtime
     trusted_keys = FileBackedTrustedKeyRegistry(settings.trusted_keys_registry)
     teams_authenticator = trusted_keys.build_authenticator()
-    workflow_policy_path = os.getenv('JASON_TEAMS_WORKFLOW_POLICY_PATH', '').strip()
-    workflow_configuration = (
-        TeamsWorkflowConfigurationFile(Path(workflow_policy_path)) if workflow_policy_path else None)
+    workflow_configuration = select_teams_workflow_source(
+        os.getenv('JASON_TEAMS_WORKFLOW_POLICY_PATH', ''))
     if workflow_configuration is not None:
         workflow_configuration.load()  # explicit invalid configuration fails closed
     if universal_approval_handler is None:
