@@ -19,6 +19,15 @@ The preflight verifies socket ownership, type, absence of a production socket
 alias, effective Docker endpoint, and server-side rootless security mode. A
 renamed production Docker context is not an isolated development daemon.
 
+A blocked preflight **still exits 3**, retaining the original
+`DEVELOPMENT_DOCKER_ISOLATION=BLOCKED reason=IsolationError` signature, but
+adds safe structured `code`, `next_action`, and `missing_components` fields.
+Codes distinguish missing/untrusted user sockets, invalid endpoints, production
+Docker aliases, unreachable daemons, malformed server attestation, absent
+rootless server security mode, and untrusted data roots. These diagnostics
+are read-only: missing tools are not installed, Docker is never redirected
+to the production daemon, and failed attestation never becomes a PASS.
+
 Privileged Docker/systemd integration tests use the existing GitHub-hosted
 production-manager-disposable-lab.yml. The new
 parallel-development-isolation.yml launches two independent GitHub-hosted

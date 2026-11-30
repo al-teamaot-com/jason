@@ -12,6 +12,7 @@ import argparse
 import json
 import os
 import pwd
+import shutil
 from pathlib import Path
 import stat
 import subprocess
@@ -27,7 +28,44 @@ PRODUCTION_MARKERS = (
 
 
 class IsolationError(RuntimeError):
-    pass
+    """Stable failure code without weakening the existing denial contract."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
+# Diagnostics are advisory. A missing tool is never grounds to use the
+# privileged production Docker daemon or to install software automatically.
+NEXT_ACTION = {
+    "invalid_endpoint": "review_engineering_docker_environment",
+    "rootless_socket_missing": "review_rootless_user_backend_setup",
+    "rootless_socket_unavailable": "investigate_rootless_socket_access",
+    "rootless_socket_untrusted": "investigate_socket_identity",
+    "production_daemon_alias": "stop_untrusted_docker_endpoint",
+    "rootless_daemon_unreachable": "investigate_user_docker_service",
+    "backend_attestation_malformed": "investigate_backend_attestation",
+    "rootless_attestation_failed": "investigate_rootless_daemon_identity",
+    "untrusted_data_root": "investigate_rootless_storage_boundary",
+    "backend_probe_failed": "investigate_backend_probe",
+}
+
+
+def blocker_diagnostics(error: IsolationError, *, find=shutil.which) -> dict[str, str]:
+    """Bounded machine-readable preflight denial, with no privileged probes."""
+    code = error.code if error.code in NEXT_ACTION else "backend_probe_failed"
+    missing = []
+    if code == "rootless_socket_missing":
+        if not find("docker"):
+            missing.append("docker_cli")
+        if not find("newuidmap") or not find("newgidmap"):
+            missing.append("uidmap")
+        if not any(find(tool) for tool in (
+            "slirp4netns", "pasta", "vpnkit", "gvisor-tap-vsock", "lxc-user-nic"
+        )):
+            missing.append("rootless_network_backend")
+    return {"code": code, "next_action": NEXT_ACTION[code],
+            "missing_components": ",".join(missing) or "none"}
 
 
 def safe_endpoint(
@@ -45,21 +83,23 @@ def safe_endpoint(
         return endpoint or "unix:///var/run/docker.sock"
     expected = f"unix:///run/user/{uid}/docker.sock"
     if uid <= 0 or endpoint != expected or environment.get("DOCKER_CONTEXT"):
-        raise IsolationError("development Docker endpoint is not the pinned rootless user socket")
+        raise IsolationError("invalid_endpoint", "development Docker endpoint is not the pinned rootless user socket")
     path = Path(expected.removeprefix("unix://"))
     try:
         metadata = path.lstat() if socket_stat is None else socket_stat(path)
         resolved = path.resolve(strict=True) if socket_resolve is None else socket_resolve(path)
+    except FileNotFoundError as exc:
+        raise IsolationError("rootless_socket_missing", "pinned rootless Docker socket is absent") from exc
     except (OSError, ValueError) as exc:
-        raise IsolationError("pinned rootless Docker socket is unavailable") from exc
+        raise IsolationError("rootless_socket_unavailable", "pinned rootless Docker socket is unavailable") from exc
     if (not stat.S_ISSOCK(metadata.st_mode) or metadata.st_uid != uid
             or resolved != path):
-        raise IsolationError("rootless Docker socket owner, type, or path is untrusted")
+        raise IsolationError("rootless_socket_untrusted", "rootless Docker socket owner, type, or path is untrusted")
     # Refuse host Docker even when a caller supplies an alias or custom context.
     for alias in (Path("/run/docker.sock"), Path("/var/run/docker.sock")):
         try:
             if resolved.samefile(alias):
-                raise IsolationError("production Docker daemon is forbidden in development")
+                raise IsolationError("production_daemon_alias", "production Docker daemon is forbidden in development")
         except FileNotFoundError:
             pass
     return expected
@@ -88,21 +128,21 @@ def verify_backend(
         env=docker_env, text=True, capture_output=True, timeout=12, check=False,
     )
     if result.returncode != 0:
-        raise IsolationError("isolated Docker daemon is unreachable")
+        raise IsolationError("rootless_daemon_unreachable", "isolated Docker daemon is unreachable")
     lines = result.stdout.splitlines()
     if len(lines) != 2:
-        raise IsolationError("Docker backend attestation is malformed")
+        raise IsolationError("backend_attestation_malformed", "Docker backend attestation is malformed")
     try:
         security = json.loads(lines[0])
     except (TypeError, ValueError) as exc:
-        raise IsolationError("Docker security options are invalid") from exc
+        raise IsolationError("backend_attestation_malformed", "Docker security options are invalid") from exc
     root = lines[1].strip()
     if marked:
         if not isinstance(security, list) or "name=rootless" not in security:
-            raise IsolationError("non-rootless Docker backend is forbidden on Jason")
+            raise IsolationError("rootless_attestation_failed", "non-rootless Docker backend is forbidden on Jason")
         home = Path(pwd.getpwuid(user).pw_dir)
         if root == "/var/lib/docker" or not root.startswith(str(home) + "/"):
-            raise IsolationError("Docker backend uses an untrusted data root")
+            raise IsolationError("untrusted_data_root", "Docker backend uses an untrusted data root")
     return {
         "mode": "local_rootless" if marked else "github_disposable",
         "isolation": "verified",
@@ -116,7 +156,16 @@ def main() -> int:
     try:
         result = verify_backend()
     except (IsolationError, subprocess.TimeoutExpired, OSError) as exc:
-        print("DEVELOPMENT_DOCKER_ISOLATION=BLOCKED reason=" + type(exc).__name__, file=sys.stderr)
+        denial = exc if isinstance(exc, IsolationError) else IsolationError(
+            "backend_probe_failed", "Docker backend probe could not finish")
+        detail = blocker_diagnostics(denial)
+        # Retain the established reason field for existing CI consumers;
+        # append stable non-sensitive diagnostics rather than raw exceptions.
+        print("DEVELOPMENT_DOCKER_ISOLATION=BLOCKED reason=IsolationError "
+              + "code=" + detail["code"]
+              + " next_action=" + detail["next_action"]
+              + " missing_components=" + detail["missing_components"],
+              file=sys.stderr)
         return 3
     print("DEVELOPMENT_DOCKER_ISOLATION=PASS mode=" + result["mode"])
     return 0

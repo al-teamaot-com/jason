@@ -38,8 +38,12 @@ on the strength of source tests alone.
   pending verified storage requirements. Re-run the
   package simulation before an approved actual installation.
 - Existing development Docker preflight exits 3 and reports
-  `DEVELOPMENT_DOCKER_ISOLATION=BLOCKED reason=IsolationError`. This is the
-  expected safety outcome while the rootless socket is absent.
+  `DEVELOPMENT_DOCKER_ISOLATION=BLOCKED reason=IsolationError` (exit 3).
+  The updated candidate also identifies `code=rootless_socket_missing`,
+  `next_action=review_rootless_user_backend_setup`, and
+  `missing_components=uidmap,rootless_network_backend`. This is the expected
+  safety outcome while rootless Docker is unavailable; it grants no setup
+  or release authority.
 
 ## Work that can proceed without changing production
 

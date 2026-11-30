@@ -1,5 +1,7 @@
 """Fail-closed, provider-neutral development Docker isolation contracts."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stderr
+import io
 import importlib.util
 import os
 import pwd
@@ -87,6 +89,57 @@ class DockerBoundaryTests(unittest.TestCase):
                 socket_stat=lambda _: (_ for _ in ()).throw(FileNotFoundError()),
             )
 
+    def test_missing_socket_returns_stable_diagnostic_without_daemon_contact(self):
+        with self.assertRaises(isolation.IsolationError) as caught:
+            isolation.safe_endpoint(
+                {"DOCKER_HOST": "unix:///run/user/1000/docker.sock"},
+                uid=1000, markers_present=True,
+                socket_stat=lambda _: (_ for _ in ()).throw(FileNotFoundError()),
+            )
+        self.assertEqual(caught.exception.code, "rootless_socket_missing")
+        result = isolation.blocker_diagnostics(
+            caught.exception,
+            find=lambda tool: "/usr/bin/docker" if tool == "docker" else None,
+        )
+        self.assertEqual(result["code"], "rootless_socket_missing")
+        self.assertEqual(result["next_action"], "review_rootless_user_backend_setup")
+        self.assertEqual(result["missing_components"], "uidmap,rootless_network_backend")
+
+    def test_rootless_diagnostic_does_not_demand_uidmap_if_tools_are_present(self):
+        detail = isolation.blocker_diagnostics(
+            isolation.IsolationError("rootless_socket_missing", "not running"),
+            find=lambda tool: "/usr/bin/" + tool if tool in (
+                "docker", "newuidmap", "newgidmap", "slirp4netns"
+            ) else None,
+        )
+        self.assertEqual(detail["missing_components"], "none")
+
+    def test_check_only_reports_stable_denial_code_and_still_exits_three(self):
+        from unittest.mock import patch
+        with patch.object(isolation, "verify_backend", side_effect=isolation.IsolationError(
+            "rootless_socket_untrusted", "unsafe socket")), patch.object(
+                isolation.sys, "argv", ["require_isolated_docker.py", "--check-only"]):
+            buffer = io.StringIO()
+            with redirect_stderr(buffer):
+                code = isolation.main()
+        self.assertEqual(code, 3)
+        self.assertIn("DEVELOPMENT_DOCKER_ISOLATION=BLOCKED reason=IsolationError",
+                      buffer.getvalue())
+        self.assertIn("code=rootless_socket_untrusted", buffer.getvalue())
+        self.assertIn("next_action=investigate_socket_identity", buffer.getvalue())
+        self.assertNotIn("unsafe socket", buffer.getvalue())
+
+    def test_backend_probe_timeout_keeps_fail_closed(self):
+        from unittest.mock import patch
+        with patch.object(isolation, "verify_backend", side_effect=subprocess.TimeoutExpired(
+            ["docker", "info"], 12)), patch.object(
+                isolation.sys, "argv", ["require_isolated_docker.py", "--check-only"]):
+            buffer = io.StringIO()
+            with redirect_stderr(buffer):
+                code = isolation.main()
+        self.assertEqual(code, 3)
+        self.assertIn("code=backend_probe_failed", buffer.getvalue())
+
     def test_symlink_or_foreign_socket_refused(self):
         good = {"DOCKER_HOST": "unix:///run/user/1000/docker.sock"}
         p = Path("/run/user/1000/docker.sock")
@@ -131,8 +184,9 @@ class DockerBoundaryTests(unittest.TestCase):
             self.assertEqual(result["mode"], "local_rootless")
             def rootful(argv, **kwargs):
                 return subprocess.CompletedProcess(argv, 0, '["name=seccomp"]\n/var/lib/docker\n', "")
-            with self.assertRaises(isolation.IsolationError):
+            with self.assertRaises(isolation.IsolationError) as caught:
                 isolation.verify_backend(good, uid=1000, marker_test=True, runner=rootful)
+            self.assertEqual(caught.exception.code, "rootless_attestation_failed")
 
     def test_disposable_host_accepts_only_explicit_hosted_runner(self):
         def fake(argv, **kwargs):
