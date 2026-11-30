@@ -33,7 +33,6 @@ KNOWN_TIMER_DESCRIPTIONS = {
     "jason-openclaw-authority-health.timer": "Verify OpenClaw/JKD-001 authority health.",
     "jason-delegation-maintenance.timer": "Maintain bounded delegation lifecycle state.",
     "jason-grafana-assurance.timer": "Verify Grafana/Prometheus source and provisioning integrity.",
-    "jason-pr-integration-reconciler.timer": "Integrate eligible owner-approved development pull requests.",
     "jason-owner-approved-development-worker.timer": "Advance owner-approved TODO/support engineering work.",
     "jason-todo-engineering-intake.timer": "Admit eligible TODO work into governed engineering.",
     "jason-kfs-collector.timer": "Collect scheduled KFS copier telemetry.",
