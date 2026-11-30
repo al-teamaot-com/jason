@@ -1,8 +1,8 @@
 {
   "candidate_sha": "26db27340cfd8eb9f173f1456d088fdff599b2be",
-  "manifest_sha256": "8e73e53a005d0f5873358a76ea4b7a13acfa9efb2d0ee22c0ecba33e36f97a71",
+  "manifest_sha256": "3a13f80e221decc72749e025100c074d5f15baf2a5f2e3eb6705e04f27d1ae01",
   "production_authority": false,
   "profile": "ticket-core-create-restore",
   "schema_version": "3.0",
-  "scope_sha256": "d6d8dede374f56f81fbcc213be9fda9dd8109a4cf041b2d05c8cb36107754f97"
+  "scope_sha256": "f17a5d05029f6072fa7fda4e4660f55073893c2cf9af20445222cb9079dd9897"
 }
