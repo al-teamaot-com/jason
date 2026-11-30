@@ -2,8 +2,11 @@
   "autonomy": {
     "activation": "shadow",
     "allowed_capabilities": [
-      "service.ticket.read",
+      "service.ticket.search",
       "service.ticket.notes.search",
+      "service.configuration.read",
+      "endpoint.device.read",
+      "endpoint.powershell.read",
       "service.ticket.note.create",
       "service.ticket.note.update"
     ],
@@ -24,16 +27,14 @@
     "same_material_fingerprint_no_write": true
   },
   "migration": {
-    "source_conversion": "guarded_rendering_projection_only_not_accepted",
+    "source_conversion": "registered_worker_existing_governed_managed_note_and_readback",
     "legacy_registry_version": "0.2.1",
     "legacy_source_blob_sha": "12b770b6dc74546215c5196c1d72fb533e0dd243",
     "source_map": "docs/playbooks/json/migration/source_maps/gpt_insights_tech_assist.source-map.json",
     "missing_or_unimplemented_parity": [
-      "Exact same-company CI and endpoint optional governed read composition and network-specific PowerShell evidence collection",
-      "Full bounded same-company related-ticket correlation and source Recurring exclusion integration",
-      "Persisted augmentation state and no-duplicate source-version wake/recheck composition",
-      "Per-provider exact owner-promoted internal note update, creator guard and authoritative post-write readback",
-      "Full shadow end-to-end acceptance against live client-scoped provider connection"
+      "Fresh live provider-connected acceptance of the same-company CI/device/network/related-ticket evidence and existing worker cadence",
+      "Owner-reviewed selection, immutable activation, exact-version promotion and client-scoped grants not deployed for this version",
+      "Operational create/current/update, restart/recovery and source-exclusion verification remains unaccepted"
     ],
     "accepted_for_execution": false,
     "production_activation_authorized": false
@@ -45,7 +46,7 @@
     "owner": "AOT",
     "source": "docs/playbooks/Jason-GPT-Insights-Tech-Assist.md",
     "target_type": "ticket",
-    "version": "0.2.1-migration.2"
+    "version": "0.2.1-migration.3"
   },
   "schema_version": 1,
   "scope": {
@@ -53,7 +54,8 @@
     "internal_technical_note_only": true,
     "no_ticket_state_change": true,
     "no_external_communication": true,
-    "no_remediation": true
+    "no_remediation": true,
+    "source_labels": "current normal AutotaskQueueSource provider metadata, compared with fresh ticket lifecycle"
   },
   "state_model": {
     "entry_step": "read_ticket",
@@ -68,17 +70,19 @@
       "after_sha256"
     ],
     "source_worker_augmented_state": "existing GPT_INSIGHTS_AUGMENTATION_ID",
-    "no_replay_after_uncertain_action": true
+    "no_replay_after_uncertain_action": true,
+    "pending_action_recovery": "existing json_mutation_checkpoints; reconcile original exact intent before new evidence"
   },
   "steps": [
     {
       "id": "read_ticket",
       "type": "diagnostic",
-      "capability": "service.ticket.read",
+      "capability": "service.ticket.search",
       "arguments": {
-        "ticket_id": {
-          "$fact": "target_id"
-        }
+        "resource_id": {
+          "$fact": "ticket_id"
+        },
+        "page_size": 2
       },
       "next": "eligibility_gate"
     },
@@ -106,7 +110,105 @@
           "$fact": "target_id"
         }
       },
-      "next": "classify"
+      "next": "configuration_gate"
+    },
+    {
+      "id": "configuration_gate",
+      "type": "decision",
+      "branches": [
+        {
+          "when": {
+            "fact": "configuration_item_available",
+            "operator": "eq",
+            "value": true
+          },
+          "next": "read_configuration"
+        }
+      ],
+      "default": "read_related"
+    },
+    {
+      "id": "read_configuration",
+      "type": "diagnostic",
+      "capability": "service.configuration.read",
+      "arguments": {
+        "resource_id": {
+          "$fact": "configuration_item_id"
+        }
+      },
+      "next": "configuration_verified_gate",
+      "optional_evidence": true
+    },
+    {
+      "id": "configuration_verified_gate",
+      "type": "decision",
+      "branches": [
+        {
+          "when": {
+            "fact": "exact_active_same_company_ci",
+            "operator": "eq",
+            "value": true
+          },
+          "next": "read_endpoint"
+        }
+      ],
+      "default": "read_related"
+    },
+    {
+      "id": "read_endpoint",
+      "type": "diagnostic",
+      "capability": "endpoint.device.read",
+      "arguments": {
+        "resource_id": {
+          "$fact": "device_uid"
+        }
+      },
+      "next": "network_gate",
+      "optional_evidence": true
+    },
+    {
+      "id": "network_gate",
+      "type": "decision",
+      "branches": [
+        {
+          "when": {
+            "fact": "network_read_eligible",
+            "operator": "eq",
+            "value": true
+          },
+          "next": "read_network"
+        }
+      ],
+      "default": "read_related"
+    },
+    {
+      "id": "read_network",
+      "type": "diagnostic",
+      "capability": "endpoint.powershell.read",
+      "arguments": {
+        "device_uid": {
+          "$fact": "device_uid"
+        },
+        "command": {
+          "$fact": "network_read_command"
+        },
+        "timeout_seconds": 45
+      },
+      "next": "read_related",
+      "optional_evidence": true
+    },
+    {
+      "id": "read_related",
+      "type": "diagnostic",
+      "capability": "service.ticket.search",
+      "arguments": {
+        "company_id": {
+          "$fact": "company_id"
+        },
+        "page_size": 100
+      },
+      "next": "classify",
+      "optional_evidence": true
     },
     {
       "id": "classify",

@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Mapping, Sequence
 
+from .json_readonly_evidence import bounded_record_shape
 from .vulscan_client_policy import resolve_vulscan_policy
 from .vulscan_non_kb import analyze_non_kb_vulscan, render_non_kb_assessment
 
@@ -40,12 +41,18 @@ def classify_vulscan_readonly(
     first_not_approved_at: datetime | None,
     observed_at: datetime,
 ) -> JsonVulscanPatchAssessment:
-    if (ticket_id<=0 or company_id<0 or not device_uid or
+    if (type(ticket_id) is not int or type(company_id) is not int or
+        ticket_id<=0 or company_id<0 or not device_uid or
+        not isinstance(endpoint, Mapping) or
         str(endpoint.get("resource_id") or "")!=device_uid or
         str(endpoint.get("companyID") or "")!=str(company_id)):
         raise JsonVulscanPatchBoundaryError("VULSCAN_EXACT_DEVICE_CLIENT_MISMATCH")
-    if observed_at.tzinfo is None or not isinstance(
-        patch_inventory,Sequence) or len(patch_inventory)>1000:
+    if (not isinstance(observed_at, datetime) or observed_at.tzinfo is None or
+        not isinstance(source_text, str) or
+        type(approved_patch_window_complete) is not bool or
+        type(endpoint.get("reboot_required")) is not bool or
+        not bounded_record_shape(patch_inventory, maximum=1000) or
+        not bounded_record_shape(installed_software, maximum=1000)):
         raise JsonVulscanPatchBoundaryError("VULSCAN_PATCH_EVIDENCE_UNVERIFIED")
     policy=resolve_vulscan_policy(client_id=company_id,device_id=device_uid,
                                   ticket_id=ticket_id)
@@ -57,6 +64,8 @@ def classify_vulscan_readonly(
             "non_kb_"+assessment.classification,
             policy.terminal_status,None,render_non_kb_assessment(assessment),
             policy.client_notification_required)
+    if not isinstance(target_kb, str):
+        raise JsonVulscanPatchBoundaryError("VULSCAN_INVALID_KB_IDENTITY")
     exact=target_kb.upper().replace(" ","")
     if not exact.startswith("KB") or not exact[2:].isdigit():
         raise JsonVulscanPatchBoundaryError("VULSCAN_INVALID_KB_IDENTITY")
@@ -69,6 +78,10 @@ def classify_vulscan_readonly(
     if len(matches)!=1:
         raise JsonVulscanPatchBoundaryError("VULSCAN_PATCH_NOT_EXACT_UNIQUE")
     patch=matches[0]
+    if (not isinstance(patch.get("status"), str) or not patch["status"].strip() or
+        any(type(patch.get(key)) is not bool for key in
+            ("approved", "installed", "superseded"))):
+        raise JsonVulscanPatchBoundaryError("VULSCAN_PATCH_STATE_UNVERIFIED")
     current=str(patch.get("status") or "").strip().casefold()
     approved=patch.get("approved") is True
     installed=patch.get("installed") is True

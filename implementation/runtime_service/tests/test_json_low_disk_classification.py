@@ -145,3 +145,33 @@ def test_json_low_disk_mutation_is_not_authorized_by_source_facts():
     assert action.capability == "automation.component.execute"
     assert action.approval_required
     assert action.approval_classification == "modifying"
+
+
+@pytest.mark.parametrize("changes,expected_disposition", [
+    ({"endpoint": {**DEVICE, "device_type": {"category": "Server"}}},
+     "protected_device_human_review"),
+    ({"evidence_failures": ["vss"]},
+     "evidence_inconclusive_human_review"),
+    ({"authoritative_low_disk_monitor_open": False},
+     "monitor_cleared_verify_ticket"),
+])
+def test_non_actionable_low_disk_result_never_leaks_cleanup_intent(changes, expected_disposition):
+    actual = assess(evidence=evidence(sysmon_bytes=5 * GIB), **changes)
+    assert actual.disposition == expected_disposition
+    assert actual.cleanup_kind is None
+    assert actual.cleanup_bytes == 0
+    assert "one approved cleanup" not in actual.recommendation.casefold()
+    assert actual.mutation_permitted is False
+
+
+@pytest.mark.parametrize("changes", [
+    {"current_volume": {"DriveLetter": "C", "Size": float("nan"), "SizeRemaining": 1}},
+    {"current_volume": {"DriveLetter": "C", "Size": float("inf"), "SizeRemaining": 1}},
+    {"current_volume": {"DriveLetter": "C", "Size": True, "SizeRemaining": 1}},
+    {"evidence": {**evidence(), "physical_disks": "not a record sequence"}},
+    {"evidence": {**evidence(), "reliability": ["not a record"]}},
+    {"evidence_failures": "sysmon_dependencies"},
+])
+def test_malformed_low_disk_observations_fail_closed(changes):
+    with pytest.raises(JsonLowDiskBoundaryError):
+        assess(**changes)

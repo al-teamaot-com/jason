@@ -1,14 +1,8 @@
-"""Owner-governed durable playbook-autonomy promotion admin.
+"""Legacy read-only promotion scope inspection.
 
-This module is intentionally provider-neutral. It can only promote a playbook
-that is already registered as production, enabled, and autonomy.activation=
-"autonomous" in the source-controlled playbook registry. The durable promotion
-record remains separate from source metadata.
-
-The CLI exists for bounded operational recovery when the MCP tool catalog has
-not refreshed yet. It verifies the configured owner identity, validates the
-exact registry scope, writes the same durable approval store consumed by the
-runtime, and appends a local audit record. It does not call any provider.
+Promotion requests now use the existing execute_governed_capability surface with
+playbook.json.manage. Neither an arbitrary --approved-by string nor this legacy
+helper may write the promotion store without the original signed Teams plan.
 """
 
 from __future__ import annotations
@@ -24,7 +18,6 @@ from autonomous_remediation.playbook_autonomy_approval import (
     PlaybookAutonomyApproval,
     SQLitePlaybookAutonomyApprovalStore,
 )
-from jason_runtime.datto_component_approval_registry import approval_owner_identities
 
 
 class AutonomyPromotionAdminError(RuntimeError):
@@ -102,33 +95,7 @@ def promote_registered_playbook(
     playbook_id: str,
     approved_by: str,
 ) -> tuple[PlaybookAutonomyApproval, bool, dict[str, Any]]:
-    actor = str(approved_by or "").strip()
-    owners = approval_owner_identities()
-    if not owners or actor not in owners:
-        raise AutonomyPromotionAdminError("PLAYBOOK_AUTONOMY_OWNER_REQUIRED")
-
-    scope = registered_autonomy_scope(
-        registry_path=registry_path, playbook_id=str(playbook_id or "").strip()
-    )
-    existing = store.find_scope_approved(
-        playbook_id=scope["playbook_id"],
-        playbook_version=scope["playbook_version"],
-        policy_id=scope["policy_id"],
-        required_capabilities=scope["allowed_capabilities"],
-    )
-    if existing is not None:
-        return existing, False, scope
-
-    record = store.new(
-        playbook_id=scope["playbook_id"],
-        playbook_version=scope["playbook_version"],
-        policy_id=scope["policy_id"],
-        allowed_capabilities=scope["allowed_capabilities"],
-        approved_by=actor,
-        expires_at=None,
-    )
-    store.put(record)
-    return record, True, scope
+    raise AutonomyPromotionAdminError("PLAYBOOK_AUTONOMY_SIGNED_TEAMS_PLAN_REQUIRED")
 
 
 def append_admin_audit(
@@ -172,36 +139,13 @@ def _main() -> int:
         "--audit",
         default="/var/lib/jason/openclaw/autonomy-promotion-admin.jsonl",
     )
-    args = parser.parse_args()
-
-    store = SQLitePlaybookAutonomyApprovalStore(args.store)
-    try:
-        record, created, scope = promote_registered_playbook(
-            store=store,
-            registry_path=Path(args.registry),
-            playbook_id=args.playbook_id,
-            approved_by=args.approved_by,
-        )
-        append_admin_audit(
-            audit_path=Path(args.audit),
-            actor=args.approved_by,
-            record=record,
-            created=created,
-            scope=scope,
-        )
-        print(json.dumps({
-            "status": "succeeded",
-            "created": created,
-            "approval_id": record.approval_id,
-            "playbook_id": record.playbook_id,
-            "playbook_version": record.playbook_version,
-            "policy_id": record.policy_id,
-            "allowed_capabilities": list(record.allowed_capabilities),
-            "registry_sha256": scope["registry_sha256"],
-        }, sort_keys=True))
-    finally:
-        store.close()
-    return 0
+    parser.parse_args()
+    # Do not open or initialize a store before rejecting the obsolete direct path.
+    print(json.dumps({"status": "rejected",
+        "error_code": "PLAYBOOK_AUTONOMY_SIGNED_TEAMS_PLAN_REQUIRED",
+        "instruction": "Request playbook.json.manage through execute_governed_capability."},
+        sort_keys=True))
+    return 2
 
 
 if __name__ == "__main__":

@@ -132,7 +132,7 @@ def test_synthetic_registry_stage_restart_without_activation(tmp_path):
     try:
         assert store.generation() == 1
         assert store.active("unsupported_triage_human_review") is None
-        assert store.get("unsupported_triage_human_review", "1.0.0-migration.1").state == "draft"
+        assert store.get("unsupported_triage_human_review", "1.0.0-migration.3").state == "draft"
     finally:
         store.close()
 
@@ -148,17 +148,24 @@ def test_absent_fact_never_satisfies_negative_decision(operator, value):
     assert JsonPlaybookInterpreter._decision_target(decision, {"approval": False}) == "handoff_update"
 
 READONLY_NOTE = ROOT / "docs/playbooks/json/migration/candidates/unsupported_readonly_triage_note.v1.json"
-NOTE_GOOD = {
-    "ticket_id": 143305,
-    "source_version_current": True,
-    "company_identity_verified": True,
-    "assigned_elsewhere": False,
-    "valid_nontransient_note_draft": True,
-    "exact_note_promotion_verified": True,
-    "note_fingerprint_already_verified": False,
-    "existing_managed_note": False,
-    "note_body": "JASON READ-ONLY INVESTIGATION - exact verified finding",
-}
+NOTE_GOOD = {'ticket_id': 143305,
+ 'target_id': '143305',
+ 'client_id': 'synthetic-client',
+ 'verified_current_unsupported_source': True,
+ 'contact_available': False,
+ 'device_category': False,
+ 'verified_managed_note_disposition': 'create',
+ 'exact_promoted_internal_note_create': True,
+ 'verified_exact_note_mutation_arguments': {'payload': {'ticketID': 143305,
+                                                        'title': 'Jason - Governed Read-Only '
+                                                                 'Investigation',
+                                                        'description': 'JASON READ-ONLY '
+                                                                       'INVESTIGATION - synthetic '
+                                                                       'evidence only',
+                                                        'noteType': 3,
+                                                        'publish': 2}},
+ 'exact_managed_note_creator_body_and_fingerprint_readback': True}
+
 
 
 def note_engine():
@@ -173,54 +180,50 @@ def test_readonly_first_candidate_schema_and_no_provider_execution():
     assert doc["migration"]["production_activation_authorized"] is False
 
 
+def note_proposal(facts):
+    engine = note_engine()
+    step_id = "pilot_gate"
+    for _ in range(10):
+        instruction = engine.instruction(step_id=step_id,facts=facts)
+        if instruction.step_type != "diagnostic":
+            return instruction
+        step_id = engine.next_step(instruction.step_id)
+    raise AssertionError("bounded diagnostic graph did not reach a proposal")
+
+
 def test_readonly_note_create_is_exact_approval_bound_proposal_only():
-    instruction = note_engine().instruction(step_id="pilot_gate", facts=NOTE_GOOD)
-    assert instruction.step_id == "note_create"
-    assert instruction.capability == "service.ticket.note.create"
-    assert instruction.approval_required is True
-    assert instruction.arguments["payload"] == {
-        "ticketID": 143305,
-        "title": "Jason - Governed Read-Only Investigation",
-        "description": NOTE_GOOD["note_body"], "noteType": 3, "publish": 2,
-    }
+    instruction = note_proposal(NOTE_GOOD)
+    assert instruction.step_id == "create_note"
+    assert instruction.capability == "service.ticket.note.create" and instruction.approval_required
+    assert instruction.arguments == NOTE_GOOD["verified_exact_note_mutation_arguments"]
 
 
 @pytest.mark.parametrize("change", [
-    {"ticket_id": 143073},
-    {"source_version_current": False},
-    {"company_identity_verified": False},
-    {"assigned_elsewhere": True},
-    {"valid_nontransient_note_draft": False},
-    {"exact_note_promotion_verified": False},
-    {"existing_managed_note": True,
-     "existing_note_content_matches_last_owned_fingerprint": False},
+    {"ticket_id":143073}, {"verified_current_unsupported_source":False},
+    {"verified_managed_note_disposition":"unverified"},
+    {"exact_promoted_internal_note_create":False},
+    {"verified_managed_note_disposition":"update", "exact_promoted_owned_internal_note_update":False},
 ])
 def test_readonly_note_rejects_unapproved_or_unowned_writes(change):
-    facts = dict(NOTE_GOOD)
-    facts.update(change)
-    step = note_engine().instruction(step_id="pilot_gate", facts=facts)
-    assert step.step_id == "blocked"
+    assert note_proposal({**NOTE_GOOD,**change}).step_id == "blocked"
 
 
 def test_readonly_note_suppresses_duplicate_and_proposes_safe_update():
-    once = note_engine().instruction(
-        step_id="pilot_gate", facts=dict(NOTE_GOOD, note_fingerprint_already_verified=True))
-    assert once.step_id == "documented"
-    update = note_engine().instruction(step_id="pilot_gate", facts=dict(
-        NOTE_GOOD, existing_managed_note=True,
-        existing_note_content_matches_last_owned_fingerprint=True,
-        managed_note_id=9001))
-    assert update.step_id == "note_update"
-    assert update.approval_required is True
+    assert note_proposal({**NOTE_GOOD,"verified_managed_note_disposition":"current"}).step_id == "current"
+    arguments = copy.deepcopy(NOTE_GOOD["verified_exact_note_mutation_arguments"])
+    arguments["payload"]["id"] = 9001
+    update = note_proposal({**NOTE_GOOD,"verified_managed_note_disposition":"update",
+        "exact_promoted_owned_internal_note_update":True,"verified_exact_note_mutation_arguments":arguments})
+    assert update.step_id == "update_note" and update.approval_required
     assert update.arguments["payload"]["id"] == 9001
 
 
 def test_readonly_note_readback_requires_exact_body_evidence():
     engine = note_engine()
-    assert engine.instruction(step_id="note_readback_gate", facts={
-        "exact_note_body_readback_verified": True}).step_id == "documented"
-    assert engine.instruction(step_id="note_readback_gate", facts={
-        "exact_note_body_readback_verified": False}).step_id == "blocked"
+    assert engine.instruction(step_id="readback_gate", facts={
+        "exact_managed_note_creator_body_and_fingerprint_readback":True}).step_id == "verified_complete"
+    assert engine.instruction(step_id="readback_gate", facts={
+        "exact_managed_note_creator_body_and_fingerprint_readback":False}).step_id == "blocked"
 
 
 @pytest.mark.parametrize("op", ["in", "not_in"])

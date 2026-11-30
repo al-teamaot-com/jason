@@ -62,6 +62,8 @@ class NativeApprovalBoundary:
     contracts: tuple[tuple[str, str], ...] = ()
     requester_identity_id: str | None = None
     policy_digest: str | None = None
+    # Registration actually loaded by this retained application, not current disk state.
+    source_sha: str | None = None
 
     def stage(self, *, proposal, requests, pending):
         if len(pending.authorized_approver_ids) != 1:
@@ -102,6 +104,102 @@ CONTRACTS = {
     "coordinated-controller": ("release.controller.maintenance.upgrade", "1.0.0"),
     "approval-infrastructure": ("release.approval.maintenance.refresh", "1.0.0"),
 }
+# Source support is not admission. Only the installed Root-custodied registration
+# may replace the existing maintenance contract with this separately reviewed one.
+MAINTENANCE_V2 = ("release.approval.maintenance.refresh", "2.0.0")
+PRODUCTION_V2 = ("release.production.native.promote", "2.0.0")
+TICKET_CORE_PRODUCTION_RELEASE = (
+    "RELEASE-EXACT-TICKET-CORE-POLICY-CONSUMER", "ticket-core-policy-consumer-release-v1")
+JSON_REGISTRY_ALIGNMENT = (
+    "ALIGN-EXACT-JSON-REGISTRY-CONSUMERS", "json-registry-consumer-alignment-v1")
+EXTERNAL_JSON_SELECTION_PUBLICATION = (
+    "PUBLISH-EXACT-EXTERNAL-TICKET-JSON-SELECTION", "external-ticket-json-selection-v1")
+ROOT_JSON_POLICY_PUBLICATION = (
+    "PUBLISH-EXACT-ROOT-JSON-POLICY", "root-json-policy-publication-v1")
+PRODUCTION_V2_SCOPES = dict((
+    TICKET_CORE_PRODUCTION_RELEASE, JSON_REGISTRY_ALIGNMENT,
+    EXTERNAL_JSON_SELECTION_PUBLICATION, ROOT_JSON_POLICY_PUBLICATION))
+PRODUCTION_SAME_SOURCE_ACTIONS = frozenset({
+    JSON_REGISTRY_ALIGNMENT[0], EXTERNAL_JSON_SELECTION_PUBLICATION[0],
+    ROOT_JSON_POLICY_PUBLICATION[0]})
+SUPPORTED_CONTRACTS = frozenset((*CONTRACTS.values(), MAINTENANCE_V2, PRODUCTION_V2))
+JSON_SELECTION_PUBLICATION = (
+    "PUBLISH-EXACT-REGISTERED-JSON-SELECTION", "registered-json-selection-v1")
+MAINTENANCE_ANCHOR_SUCCESSOR = (
+    "UPGRADE-EXACT-INDEPENDENT-MAINTENANCE-ANCHOR", "maintenance-anchor-successor-v1")
+JSON_PLAYBOOK_ADMIN_ENROLLMENT = (
+    "ENROLL-EXACT-JSON-PLAYBOOK-ADMINISTRATION", "json-playbook-admin-enrollment-v1")
+MAINTENANCE_V2_SCOPES = {
+    "ENROLL-EXACT-FINITE-CLIENT-AUTHORITY": "authority-enrollment-v1",
+    "REFRESH-EXACT-NATIVE-APPROVAL-CLOSURE": "native-approval-closure-v2",
+    JSON_SELECTION_PUBLICATION[0]: JSON_SELECTION_PUBLICATION[1],
+    MAINTENANCE_ANCHOR_SUCCESSOR[0]: MAINTENANCE_ANCHOR_SUCCESSOR[1],
+    JSON_PLAYBOOK_ADMIN_ENROLLMENT[0]: JSON_PLAYBOOK_ADMIN_ENROLLMENT[1],
+}
+# Exact policy/data enrollment can have effects without changing source revision.
+# Code refresh and independent-anchor replacement retain distinct rollback source.
+MAINTENANCE_SAME_SOURCE_ACTIONS = frozenset({
+    "ENROLL-EXACT-FINITE-CLIENT-AUTHORITY", JSON_SELECTION_PUBLICATION[0],
+    JSON_PLAYBOOK_ADMIN_ENROLLMENT[0],
+})
+
+
+def admitted_component_contract(boundary, component):
+    if component not in CONTRACTS:
+        raise PermissionError("exact registered native component required")
+    name = CONTRACTS[component][0]
+    matches = tuple(c for c in boundary.contracts if c[0] == name)
+    if len(matches) != 1 or matches[0] not in SUPPORTED_CONTRACTS:
+        raise PermissionError("one independently admitted native contract required")
+    return matches[0]
+
+
+def validate_reviewed_contract_arguments(contract, arguments):
+    if contract == PRODUCTION_V2:
+        fields = {"component_id", "candidate_sha", "rollback_sha", "scope_sha256", "manifest_sha256",
+                  "action_id", "scope_schema_id"}
+        publication = (isinstance(arguments, dict) and
+            (arguments.get("action_id"), arguments.get("scope_schema_id")) in (
+                EXTERNAL_JSON_SELECTION_PUBLICATION, ROOT_JSON_POLICY_PUBLICATION))
+        if publication:
+            fields.add("selection_policy_sha256")
+        if (not isinstance(arguments, dict) or set(arguments) != fields
+                or not all(isinstance(value, str) for value in arguments.values())
+                or arguments.get("component_id") != "coordinated-release"
+                or PRODUCTION_V2_SCOPES.get(arguments.get("action_id")) != arguments.get("scope_schema_id")
+                or any(re.fullmatch(r"[0-9a-f]{40}", arguments[key]) is None
+                       for key in ("candidate_sha", "rollback_sha"))
+                or (arguments["candidate_sha"] == arguments["rollback_sha"]
+                    and arguments["action_id"] not in PRODUCTION_SAME_SOURCE_ACTIONS)
+                or any(re.fullmatch(r"[0-9a-f]{64}", arguments[key]) is None
+                       for key in ("scope_sha256", "manifest_sha256"))
+                or (publication and re.fullmatch(r"[0-9a-f]{64}", arguments["selection_policy_sha256"]) is None)
+                or arguments["manifest_sha256"] != arguments["scope_sha256"]):
+            raise PermissionError("exact independently admitted production action and scope required")
+        return
+    if contract != MAINTENANCE_V2:
+        if any(key in arguments for key in ("action_id", "scope_schema_id",
+                                            "selection_policy", "selection_policy_sha256")):
+            raise PermissionError("versioned maintenance scope requires independent v2 admission")
+        return
+    fields = {"component_id", "candidate_sha", "rollback_sha", "scope_sha256",
+              "manifest_sha256", "action_id", "scope_schema_id"}
+    publication = (isinstance(arguments, dict) and
+        (arguments.get("action_id"), arguments.get("scope_schema_id")) == JSON_SELECTION_PUBLICATION)
+    if publication:
+        fields.add("selection_policy_sha256")
+    if (not isinstance(arguments, dict) or set(arguments) != fields
+            or not all(isinstance(value, str) for value in arguments.values())
+            or arguments["component_id"] != "approval-infrastructure"
+            or MAINTENANCE_V2_SCOPES.get(arguments["action_id"]) != arguments["scope_schema_id"]
+            or any(not isinstance(arguments[k], str) or re.fullmatch(r"[0-9a-f]{40}", arguments[k]) is None
+                   for k in ("candidate_sha", "rollback_sha"))
+            or any(not isinstance(arguments[k], str) or re.fullmatch(r"[0-9a-f]{64}", arguments[k]) is None
+                   for k in ("scope_sha256", "manifest_sha256"))
+            or (publication and re.fullmatch(r"[0-9a-f]{64}", arguments["selection_policy_sha256"]) is None)
+            or (arguments["candidate_sha"] == arguments["rollback_sha"]
+                and arguments["action_id"] not in MAINTENANCE_SAME_SOURCE_ACTIONS)):
+        raise PermissionError("exact reviewed v2 maintenance action and scope required")
 
 
 def parse_registration(raw):
@@ -113,9 +211,9 @@ def parse_registration(raw):
             or not re.fullmatch(r"[0-9a-f]{40}", data["source_sha"])
             or not re.fullmatch(r"[0-9a-f]{64}", data["policy_digest"])
             or not isinstance(data["contracts"], list) or not data["contracts"]
-            or any(not isinstance(x, list) or tuple(x) not in CONTRACTS.values()
+            or any(not isinstance(x, list) or tuple(x) not in SUPPORTED_CONTRACTS
                    for x in data["contracts"])
-            or len({tuple(x) for x in data["contracts"]}) != len(data["contracts"])):
+            or len({x[0] for x in data["contracts"]}) != len(data["contracts"])):
         raise PermissionError("invalid native objective registration")
     return data
 
@@ -156,4 +254,101 @@ def load_installed_native_boundary(settings):
     return NativeApprovalBoundary(ObjectiveRootClient(SPOOL, results_directory=RESULTS),
         lambda: datetime.now(timezone.utc),
         tuple(tuple(x) for x in data["contracts"]),
-        data["requester_identity_id"], data["policy_digest"])
+        data["requester_identity_id"], data["policy_digest"], data["source_sha"])
+
+
+def build_native_approval_readback(*, boundary, capabilities, handler, invoker,
+                                   registration_loader=None):
+    """Read-only comparison of this application's loaded native ports and disk.
+
+    Composition supplies retained objects. A health request never loads another
+    boundary, composes another application, issues a plan or invokes Root.
+    This is readiness evidence, not authority or proof of an executed action.
+    """
+    from .registry_approval_policy import contract_token
+
+    registration_loader = registration_loader or read_registration
+    loaded = {
+        "source_sha": boundary.source_sha if boundary is not None else None,
+        "policy_digest": boundary.policy_digest if boundary is not None else None,
+        "requester_identity_id": boundary.requester_identity_id if boundary is not None else None,
+        "contracts": tuple(boundary.contracts) if boundary is not None else (),
+    }
+    issuer = handler.issuer if handler is not None else None
+
+    def registered():
+        # Include unexpected current native contracts so they cannot disappear
+        # from the readiness comparison. Preserve the exact registration order.
+        names = [name for name, _ in loaded["contracts"]]
+        extras = {cap.capability_name for cap in capabilities.list_all()
+                  if cap.metadata.get("native_objective") == "true"
+                  and cap.lifecycle_status is CapabilityLifecycle.ACTIVE} - set(names)
+        result, tokens = [], []
+        for name in names + sorted(extras):
+            cap = capabilities.get_current(capability_name=name, allow_pilot=False)
+            if (cap.lifecycle_status is not CapabilityLifecycle.ACTIVE
+                    or cap.metadata.get("native_objective") != "true"):
+                raise PermissionError("current native contract is no longer active")
+            result.append([name, cap.version])
+            tokens.append(contract_token(cap))
+        return result, tokens
+
+    try:
+        _, loaded_tokens = registered()
+        loaded_approval = issuer.policy.digest() if issuer is not None else None
+    except (PermissionError, ValueError, TypeError, LookupError, AttributeError, OSError):
+        loaded_tokens, loaded_approval = None, None
+
+    def readback():
+        result = {
+            "schema_version": "1.0", "status": "drifted", "process_id": os.getpid(),
+            "loaded_source_sha": loaded["source_sha"], "current_source_sha": None,
+            "loaded_policy_digest": loaded["policy_digest"], "current_policy_digest": None,
+            "loaded_requester_identity_id": loaded["requester_identity_id"],
+            "current_requester_identity_id": None,
+            "loaded_contracts": [list(item) for item in loaded["contracts"]],
+            "current_contracts": [], "registered_contracts": [],
+            "loaded_approval_policy_digest": loaded_approval,
+            "current_approval_policy_digest": None, "workflow_ready": False,
+        }
+        try:
+            current = registration_loader()
+            if current is not None:
+                for name in ("source_sha", "policy_digest", "requester_identity_id", "contracts"):
+                    result["current_" + name] = current[name]
+            result["registered_contracts"], tokens = registered()
+            if boundary is None:
+                if current is None and not result["registered_contracts"] and invoker is None:
+                    result["status"] = "inactive"
+                return result
+            result["current_approval_policy_digest"] = issuer.policy.digest() if issuer is not None else None
+            result["workflow_ready"] = bool(
+                handler is not None and issuer is not None and invoker is not None
+                and handler.issuer is issuer and handler.native_boundary is boundary
+                and issuer.native_boundary is boundary and issuer.capabilities is capabilities
+                and invoker.handler() is handler and invoker.native_registry is capabilities
+                and invoker.root_client is boundary.client
+                and callable(handler.plan_runner.native_plan_selector)
+                and handler.plan_runner.historical_native_receipt == invoker.historical_receipt
+                and handler.plan_runner.native_handoff_recovery == handler.recover_native_handoffs
+            )
+            if (not result["workflow_ready"] or current is None or loaded_tokens is None
+                    or not loaded["contracts"] or not loaded["source_sha"]
+                    or tokens != loaded_tokens
+                    or result["registered_contracts"] != result["loaded_contracts"]
+                    or result["current_contracts"] != result["loaded_contracts"]
+                    or any(result["current_" + name] != loaded[name]
+                           for name in ("source_sha", "policy_digest", "requester_identity_id"))
+                    or any(getattr(boundary, name) != loaded[name]
+                           for name in ("source_sha", "policy_digest", "requester_identity_id", "contracts"))
+                    or loaded_approval != loaded["policy_digest"]
+                    or result["current_approval_policy_digest"] != loaded_approval):
+                return result
+            result["status"] = "ready"
+        except (PermissionError, ValueError, TypeError, LookupError, AttributeError, OSError):
+            # Registration, policy or a live registry port can drift while the
+            # ordinary service stays available. Never promote cached readiness.
+            pass
+        return result
+
+    return readback

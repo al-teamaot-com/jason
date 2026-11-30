@@ -368,7 +368,7 @@ from .procurement_billing_audit_maintenance import (
 )
 from .procurement_supervisor_policy import SupervisorSpendingPolicy
 from .procurement_approval_maintenance import ProcurementApprovalMaintenance
-from .teams_workflow_configuration import TeamsWorkflowConfigurationFile
+from .teams_workflow_configuration import select_teams_workflow_source
 from .parts_inventory_lifecycle import SQLitePartsLifecycleLedger
 from .procurement_inventory_billing import (
     HardwareBillingDispositionFlow,
@@ -450,6 +450,89 @@ from .quickbooks_reads import (
 )
 
 
+def _effective_registered_json_shadow_policy() -> Path | None:
+    """Preserve explicit configuration, otherwise select the existing fixed Root file."""
+    from .json_playbook_admin import SELECTION_POLICY_PATH
+    key = "JASON_REGISTERED_JSON_SHADOW_POLICY"
+    if key in os.environ:
+        return Path(os.environ[key]) if os.environ[key] else None
+    return SELECTION_POLICY_PATH if os.path.lexists(SELECTION_POLICY_PATH) else None
+
+
+def _bind_local_action_recovery(runner, action_invokers):
+    """One read-only recovery map admits mixed local plans without replacing other ports."""
+    if not action_invokers:
+        return
+    bound = dict(action_invokers)
+    previous_selector = runner.readonly_recovery_selector
+    previous_receipt = runner.historical_readonly_receipt
+    previous_readback = runner.indeterminate_readback
+
+    def selected(steps):
+        if steps and all(step.capability_name in bound for step in steps):
+            return True
+        return bool(previous_selector is not None and previous_selector(steps))
+
+    def historical(request):
+        invoker = bound.get(request.capability_name)
+        if invoker is not None:
+            return invoker.historical_receipt(request)
+        return previous_receipt(request) if previous_receipt is not None else None
+
+    def readback(request):
+        invoker = bound.get(request.capability_name)
+        if invoker is not None:
+            return invoker.readback(request)
+        if previous_readback is None:
+            raise PermissionError("no independent readback for this approved plan")
+        return previous_readback(request)
+
+    runner.readonly_recovery_selector = selected
+    runner.historical_readonly_receipt = historical
+    runner.indeterminate_readback = readback
+
+
+def _compose_json_playbook_admin(*, settings, handler, authority, capabilities,
+                                 providers, execution_ledger, invokers, now):
+    from . import json_playbook_admin as admin
+    from .json_playbook_admin_readback import build_json_admin_readback
+    policy = admin.load_installed_policy()
+    workflow = None
+    action_invokers = {}
+    selection_path = settings.registered_json_shadow_policy
+
+    def selections():
+        if selection_path != admin.SELECTION_POLICY_PATH:
+            raise PermissionError("this consumer has not loaded the fixed Root JSON selection")
+        return admin.installed_selections()
+
+    if policy is not None and policy.enabled:
+        if selection_path is not None and selection_path != admin.SELECTION_POLICY_PATH:
+            raise PermissionError("JSON administration and worker selection paths conflict")
+        if (handler is None or handler.issuer is None
+                or settings.universal_approval_mode != "enforced"):
+            raise PermissionError("JSON administration requires the existing enforced Teams service")
+        from kernel.owner_authorization_policy import read_policy as read_owner_policy
+        if not read_owner_policy().enabled:
+            raise PermissionError("canonical Owner policy is not enabled")
+        from autonomous_remediation.autonomous_principal import AutonomousPrincipal
+        from .json_playbook_admin_stores import JsonAdminRegistry, JsonAdminPromotions
+        admin.register_actions(capabilities=capabilities, providers=providers, now=now, policy=policy)
+        registry = JsonAdminRegistry(settings.registered_json_shadow_registry)
+        promotions = JsonAdminPromotions(settings.autonomy_promotion_db)
+        invoker = admin.JsonPlaybookAdminInvoker(lambda: handler, authority, registry,
+            promotions, execution_ledger, capabilities, policy_loader=admin.load_installed_policy,
+            owner_loader=read_owner_policy, selection_loader=selections)
+        invokers.register(admin.CAPABILITY, invoker)
+        action_invokers[admin.CAPABILITY] = invoker
+        workflow = admin.JsonPlaybookAdminWorkflow(handler.issuer, invoker, AutonomousPrincipal())
+    readback = build_json_admin_readback(policy=policy, workflow=workflow,
+        capabilities=capabilities, handler=handler, selection_path=selection_path,
+        selection_loader=selections, registry_path=settings.registered_json_shadow_registry,
+        promotion_db=settings.autonomy_promotion_db, policy_loader=admin.load_installed_policy)
+    return workflow, readback, action_invokers
+
+
 @dataclass(frozen=True, slots=True)
 class RuntimeSettings:
     authority_db: Path
@@ -476,6 +559,7 @@ class RuntimeSettings:
     resolution_memory_db: Path = Path(
         "/var/lib/jason/openclaw/resolution-memory.sqlite3"
     )
+    ticket_work_claims_path: Path = Path("/var/lib/jason/openclaw/ticket-work-claims.json")
     # When omitted by tests/custom composition, colocate reflection with the
     # configured orchestration event store. from_env() still supplies the
     # explicit production path under /var/lib/jason/openclaw.
@@ -753,6 +837,8 @@ class RuntimeSettings:
                     "/var/lib/jason/openclaw/resolution-memory.sqlite3",
                 )
             ),
+            ticket_work_claims_path=Path(os.getenv("JASON_TICKET_WORK_CLAIMS_PATH",
+                "/var/lib/jason/openclaw/ticket-work-claims.json")),
             reflection_db=Path(
                 os.getenv(
                     "JASON_REFLECTION_DB",
@@ -1128,10 +1214,7 @@ class RuntimeSettings:
             windows_time_source_shadow_cadence_minutes=int(
                 os.getenv("JASON_WINDOWS_TIME_SOURCE_SHADOW_CADENCE_MINUTES", "15")
             ),
-            registered_json_shadow_policy=(
-                Path(os.environ["JASON_REGISTERED_JSON_SHADOW_POLICY"])
-                if os.environ.get("JASON_REGISTERED_JSON_SHADOW_POLICY") else None
-            ),
+            registered_json_shadow_policy=_effective_registered_json_shadow_policy(),
             registered_json_shadow_registry=Path(os.getenv(
                 "JASON_JSON_PLAYBOOK_DB", "/var/lib/jason/openclaw/json-playbooks.sqlite3")),
             registered_json_shadow_state_db=Path(os.getenv(
@@ -2681,9 +2764,8 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
     from .universal_teams_approval import build_universal_teams_approval_runtime
     trusted_keys = FileBackedTrustedKeyRegistry(settings.trusted_keys_registry)
     teams_authenticator = trusted_keys.build_authenticator()
-    workflow_policy_path = os.getenv('JASON_TEAMS_WORKFLOW_POLICY_PATH', '').strip()
-    workflow_configuration = (
-        TeamsWorkflowConfigurationFile(Path(workflow_policy_path)) if workflow_policy_path else None)
+    workflow_configuration = select_teams_workflow_source(
+        os.getenv('JASON_TEAMS_WORKFLOW_POLICY_PATH', ''))
     if workflow_configuration is not None:
         workflow_configuration.load()  # explicit invalid configuration fails closed
     if universal_approval_handler is None:
@@ -2702,6 +2784,7 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
             governed_execution_ledger=governed_execution_ledger,
             capabilities=capabilities,
         )
+    native_invoker = None
     if native_approval_boundary is not None:
         # This is an internal composition port for a separately reviewed,
         # installed native consumer. Configuration or request fields alone
@@ -2715,6 +2798,12 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
         from dataclasses import replace as replace_dataclass
         from .universal_plan_issuance import UniversalPlanIssuer, ExistingTeamsApprovalDelivery
         from .universal_teams_approval import UniversalApprovalPolicyFile
+        from orchestrator.ticket_work_claim_store import TicketWorkClaimStore
+        from .ticket_work_closeout import TicketWorkCloseout
+        universal_approval_handler.plan_runner.ticket_closeout = TicketWorkCloseout(
+            claims=TicketWorkClaimStore(settings.ticket_work_claims_path),
+            resolutions=resolution_memory_service, requests=universal_approval_handler.requests,
+            execution_ledger=governed_execution_ledger)
         if native_approval_boundary is not None:
             from .owner_objective_capabilities import register_native_objective_actions, ObjectiveRootInvoker
             register_native_objective_actions(capabilities=capabilities, providers=providers,
@@ -2756,6 +2845,40 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
         if native_approval_boundary is not None:
             universal_approval_handler.plan_runner.native_handoff_recovery = (
                 universal_approval_handler.recover_native_handoffs)
+    local_action_invokers = {}
+    authority_grant_workflow = None
+    from .authority_grant_actions import (
+        load_installed_policy, register_actions, AuthorityGrantInvoker, AuthorityGrantWorkflow, ACTIONS,
+    )
+    authority_action_policy = load_installed_policy()
+    if authority_action_policy is not None and authority_action_policy.enabled:
+        if (universal_approval_handler is None or universal_approval_handler.issuer is None
+                or settings.universal_approval_mode != "enforced"):
+            raise PermissionError("authority enrollment requires the existing enforced Teams service")
+        from kernel.owner_authorization_policy import read_policy as read_owner_policy
+        owner_policy = read_owner_policy()
+        if not owner_policy.enabled:
+            raise PermissionError("canonical Owner policy is not enabled")
+        register_actions(capabilities=capabilities, providers=providers, now=now, policy=authority_action_policy)
+        grant_invoker = AuthorityGrantInvoker(lambda: universal_approval_handler,
+            identity_authority, capabilities, governed_execution_ledger)
+        for name in ACTIONS:
+            invokers.register(name, grant_invoker)
+        local_action_invokers.update({name: grant_invoker for name in ACTIONS})
+        from autonomous_remediation.autonomous_principal import AutonomousPrincipal
+        authority_grant_workflow = AuthorityGrantWorkflow(universal_approval_handler.issuer,
+            grant_invoker, AutonomousPrincipal())
+    from .authority_grant_readback import build_enrollment_readback
+    authority_grant_enrollment_readback = build_enrollment_readback(
+        policy=authority_action_policy, workflow=authority_grant_workflow,
+        capabilities=capabilities, handler=universal_approval_handler)
+    json_playbook_admin_workflow, json_playbook_admin_readback, json_action_invokers = (
+        _compose_json_playbook_admin(settings=settings, handler=universal_approval_handler,
+            authority=identity_authority, capabilities=capabilities, providers=providers,
+            execution_ledger=governed_execution_ledger, invokers=invokers, now=now))
+    local_action_invokers.update(json_action_invokers)
+    if universal_approval_handler is not None:
+        _bind_local_action_recovery(universal_approval_handler.plan_runner, local_action_invokers)
     constant_contact_import_workflow = None
     if constant_contact_import_invoker is not None:
         from .constant_contact_import_workflow import ConstantContactImportWorkflow
@@ -3370,13 +3493,21 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
     # supervised runtime process; slow Teams providers must never delay ticket
     # discovery, admission, readback verification or scan heartbeats.
     from .json_registered_shadow import reviewed_ticket_hold_loader
+    from autonomous_remediation.autonomous_principal import AutonomousPrincipal, AutonomousRequestFactory
+    ticket_hold_read_factory = AutonomousRequestFactory(
+        principal=AutonomousPrincipal(), authority=identity_authority, capabilities=capabilities,
+        approvals=approval_repository, execution_ledger=governed_execution_ledger, promotion_store=None)
     ticket_owner_notification_maintenance = (
         TicketOwnerNotificationMaintenance(
             store=SQLiteOperationalWorkStore(settings.autonomy_worker_db),
             notifier=autonomous_completion_notifier,
             audit=reflection_audit,
             interval_seconds=15,
-            legacy_ticket_holds=reviewed_ticket_hold_loader(settings.registered_json_shadow_policy),
+            legacy_ticket_holds=reviewed_ticket_hold_loader(
+                settings.registered_json_shadow_policy,
+                split_store_path=settings.autonomy_worker_db.with_name("ticket-split.sqlite3"),
+                registry_path=settings.registered_json_shadow_registry,
+                request_factory=ticket_hold_read_factory, orchestrator=orchestrator),
         )
         # Auxiliary settings disable ticket admission, not owner-notification delivery.
         if maintenance_profile != "ticket_worker"
@@ -3429,6 +3560,10 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
         )
     ticket_attention_relay.bind(autonomy_maintenance)
 
+    from .native_approval_boundary import build_native_approval_readback
+    native_approval_readback = build_native_approval_readback(
+        boundary=native_approval_boundary, capabilities=capabilities,
+        handler=universal_approval_handler, invoker=native_invoker)
     return RuntimeHttpApplication(
         ingress=OpenClawReturnPathConversationIngress(
             ingress=governed_ingress,
@@ -3437,6 +3572,11 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
         conversation_reasoning_client=hosted_conversation_client or ollama_client,
         governed_orchestrator=orchestrator,
         universal_approval_handler=universal_approval_handler,
+        native_approval_readback=native_approval_readback,
+        authority_grant_workflow=authority_grant_workflow,
+        authority_grant_enrollment_readback=authority_grant_enrollment_readback,
+        json_playbook_admin_workflow=json_playbook_admin_workflow,
+        json_playbook_admin_enrollment_readback=json_playbook_admin_readback,
         constant_contact_import_workflow=constant_contact_import_workflow,
         constant_contact_reconciliation_worker=constant_contact_reconciliation_worker,
         identity_authority=identity_authority,

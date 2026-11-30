@@ -182,10 +182,31 @@ def current_registration(config):
             or (isinstance(config.get("controller_scope"), dict)
                 and config.get("controller_reviewed_offers") is True)):
         raise PermissionError("OBJECTIVE_CURRENT_REGISTRATION")
+    contracts = dict(CURRENT_CONTRACTS)
+    version = config.get("maintenance_contract_version", "1.0.0")
+    if version not in ("1.0.0", "2.0.0"):
+        raise PermissionError("OBJECTIVE_MAINTENANCE_CONTRACT_VERSION")
+    if version == "2.0.0":
+        if "approval-infrastructure" not in operations or anchor_call("authority-admission") != {
+                "action_id": "ENROLL-EXACT-FINITE-CLIENT-AUTHORITY",
+                "scope_schema_id": "authority-enrollment-v1",
+                "capability_name": "release.approval.maintenance.refresh", "capability_version": "2.0.0"}:
+            raise PermissionError("OBJECTIVE_INDEPENDENT_V2_ADMISSION_REQUIRED")
+        contracts["approval-infrastructure"] = ("release.approval.maintenance.refresh", "2.0.0")
+    production_version = config.get("production_release_contract_version", "1.0.0")
+    if production_version not in ("1.0.0", "2.0.0"):
+        raise PermissionError("OBJECTIVE_PRODUCTION_CONTRACT_VERSION")
+    if production_version == "2.0.0":
+        if ("coordinated-release" not in operations or anchor_call("production-admission") != {
+                "action_id": "RELEASE-EXACT-TICKET-CORE-POLICY-CONSUMER",
+                "scope_schema_id": "ticket-core-policy-consumer-release-v1",
+                "capability_name": "release.production.native.promote", "capability_version": "2.0.0"}):
+            raise PermissionError("OBJECTIVE_INDEPENDENT_PRODUCTION_V2_ADMISSION_REQUIRED")
+        contracts["coordinated-release"] = ("release.production.native.promote", "2.0.0")
     return {"schema_version": "2.0", "ready": True, "source_sha": config["source_sha"],
             "policy_digest": config["policy_digest"],
             "requester_identity_id": config["requester_identity_id"],
-            "contracts": [list(CURRENT_CONTRACTS[name]) for name in sorted(operations)]}
+            "contracts": [list(contracts[name]) for name in sorted(operations)]}
 
 
 def current_policy(config, plan_digest):
@@ -239,10 +260,19 @@ def current_runtime(config, files, authenticator, machines, *, recover_interrupt
                 action = ApprovalInfrastructureObjective(offer,config)
                 bindings.append(NativeOperationBinding(action.profile,action))
     if "coordinated-release" in config["operations"]:
-        offer = live.active_staged_offer()
-        if offer is not None:
-            action = CoordinatedReleaseObjective(offer["manifest"], offer["profile"], config["policy_digest"])
-            bindings.append(NativeOperationBinding(action.profile, action))
+        if config.get("production_release_contract_version", "1.0.0") == "2.0.0":
+            offer = store.reviewed_offer("coordinated-release")
+            if offer is not None:
+                if offer["profile"]["policy_digest"] != config["policy_digest"]:
+                    store.require_review_replaceable(offer, at=datetime.now(timezone.utc))
+                else:
+                    action = TicketCoreProductionObjective(offer, config)
+                    bindings.append(NativeOperationBinding(action.profile, action))
+        else:
+            offer = live.active_staged_offer()
+            if offer is not None:
+                action = CoordinatedReleaseObjective(offer["manifest"], offer["profile"], config["policy_digest"])
+                bindings.append(NativeOperationBinding(action.profile, action))
     actions = RegisteredNativeOperations(tuple(bindings), allow_empty=True)
     caps = tuple(name for name, version in expected["contracts"])
 
@@ -295,15 +325,50 @@ def runtime(config, *, recover_interrupted=True):
 ANCHOR_ENTRY = Path("/usr/local/lib/jason/owner-objective/anchor/tools/owner_objective_maintenance_anchor.py")
 
 
-def anchor_call(operation,*args):
+def anchor_call(operation,*args,selection_policy=None):
     import subprocess
-    if operation not in ("review","preflight"):
+    if operation not in ("review","review-authority","review-action","preflight","authority-admission","maintenance-catalogue","production-admission","review-production","production-preflight"):
         raise PermissionError("OBJECTIVE_MAINTENANCE_ANCHOR_OPERATION")
+    payload=None
+    if selection_policy is not None:
+        allowed = (
+            operation == "review-action" and tuple(args[:2]) ==
+                ("PUBLISH-EXACT-REGISTERED-JSON-SELECTION", "registered-json-selection-v1")
+        ) or (
+            operation == "review-production" and tuple(args[:2]) in PRODUCTION_PUBLICATIONS
+        )
+        if not allowed or not isinstance(selection_policy,dict):
+            raise PermissionError("OBJECTIVE_TYPED_SELECTION_PAYLOAD")
+        payload=json.dumps(selection_policy,sort_keys=True,separators=(",",":"),ensure_ascii=False,allow_nan=False).encode()
+        if not 0<len(payload)<=131072:raise PermissionError("OBJECTIVE_SELECTION_PAYLOAD_BOUND")
     result=subprocess.run(["/usr/bin/python3","-I","-B",str(ANCHOR_ENTRY),operation,*args],
-                          cwd="/",capture_output=True,timeout=180)
+                          cwd="/",capture_output=True,timeout=180,input=payload)
     if result.returncode!=0 or len(result.stdout)>196608:
         raise PermissionError("OBJECTIVE_MAINTENANCE_ANCHOR_DENIED")
     return json.loads(result.stdout)
+
+
+def admitted_maintenance_pairs():
+    """The independently verified Root closure owns this catalogue, not callers."""
+    value=anchor_call("maintenance-catalogue")
+    if (not isinstance(value,dict) or set(value)!={"schema_version","capability_name","capability_version","anchor_source_sha","actions"}
+            or value["schema_version"]!="1.0" or value["capability_name"]!="release.approval.maintenance.refresh"
+            or value["capability_version"]!="2.0.0" or not re.fullmatch(r"[0-9a-f]{40}",value["anchor_source_sha"])
+            or not isinstance(value["actions"],list) or not 2<=len(value["actions"])<=12):
+        raise PermissionError("OBJECTIVE_MAINTENANCE_CATALOGUE")
+    pairs=set()
+    for row in value["actions"]:
+        if (not isinstance(row,dict) or set(row)!={"action_id","scope_schema_id","title"}
+                or not isinstance(row["action_id"],str) or not re.fullmatch(r"[A-Z][A-Z0-9-]{2,95}",row["action_id"])
+                or not isinstance(row["scope_schema_id"],str) or not re.fullmatch(r"[a-z][a-z0-9-]{2,95}",row["scope_schema_id"])
+                or not isinstance(row["title"],str) or not 1<=len(row["title"])<=64):
+            raise PermissionError("OBJECTIVE_MAINTENANCE_CATALOGUE_ACTION")
+        pairs.add((row["action_id"],row["scope_schema_id"]))
+    if len(pairs)!=len(value["actions"]) or not {
+            ("REFRESH-EXACT-NATIVE-APPROVAL-CLOSURE","native-approval-closure-v2"),
+            ("ENROLL-EXACT-FINITE-CLIENT-AUTHORITY","authority-enrollment-v1")}<=pairs:
+        raise PermissionError("OBJECTIVE_MAINTENANCE_CATALOGUE_CONTRACTS")
+    return frozenset(pairs)
 
 
 class ApprovalInfrastructureObjective:
@@ -322,6 +387,29 @@ class ApprovalInfrastructureObjective:
                 self.profile.policy_digest!=config["policy_digest"] or
                 self.profile.steps[0]["arguments"]["scope_sha256"]!=digest(offer["scope"])):
             raise PermissionError("OBJECTIVE_MAINTENANCE_OFFER_CHANGED")
+        version=config.get("maintenance_contract_version","1.0.0")
+        if (len(self.profile.steps)!=1 or self.profile.steps[0]["capability_name"]!=CURRENT_CONTRACTS["approval-infrastructure"][0]
+                or self.profile.steps[0]["capability_version"]!=version):
+            raise PermissionError("OBJECTIVE_MAINTENANCE_EXACT_CONTRACT")
+        args=self.profile.steps[0]["arguments"]
+        if version=="1.0.0":
+            if offer["scope"].get("action")!="REFRESH-EXACT-NATIVE-APPROVAL-CLOSURE" or any(
+                    key in args for key in ("action_id","scope_schema_id")):
+                raise PermissionError("OBJECTIVE_V1_CLOSURE_ONLY")
+        elif (args.get("action_id"),args.get("scope_schema_id")) not in admitted_maintenance_pairs() or (
+                args["action_id"]!=offer["scope"].get("action") or
+                args["scope_schema_id"]!=offer["scope"].get("scope_schema_id")):
+            raise PermissionError("OBJECTIVE_V2_EXACT_TYPED_ACTION")
+        publication=(args.get("action_id"),args.get("scope_schema_id"))==(
+            "PUBLISH-EXACT-REGISTERED-JSON-SELECTION","registered-json-selection-v1")
+        if publication:
+            raw=json.dumps(offer["scope"].get("selection_policy"),sort_keys=True,separators=(",",":"),ensure_ascii=False,allow_nan=False).encode()
+            from hashlib import sha256
+            if (not isinstance(offer["scope"].get("selection_policy"),dict) or len(raw)>131072
+                    or args.get("selection_policy_sha256")!=sha256(raw).hexdigest()):
+                raise PermissionError("OBJECTIVE_PUBLICATION_EXACT_POLICY")
+        elif "selection_policy_sha256" in args or "selection_policy" in offer["scope"]:
+            raise PermissionError("OBJECTIVE_SELECTION_BINDING_ONLY_PUBLICATION")
 
     def preflight(self,*,step_index,after_attempt):
         if step_index!=0:
@@ -335,7 +423,8 @@ class ApprovalInfrastructureObjective:
     def execute(self,claim,*,reauthorize):
         from tools.scoped_backport_coordinated import teams_reference
         args=self.profile.steps[0]["arguments"]
-        ref=teams_reference(reauthorize(),capability=self.profile.steps[0]["capability_name"],arguments=args)
+        ref=teams_reference(reauthorize(),capability=self.profile.steps[0]["capability_name"],
+                            version=self.profile.steps[0]["capability_version"],arguments=args)
         if ref["claim_id"]!=claim["claim_id"]:
             raise PermissionError("OBJECTIVE_MAINTENANCE_CLAIM_CHANGED")
         handoff=PRIVATE/"maintenance-handoff.json"
@@ -363,6 +452,69 @@ class ApprovalInfrastructureObjective:
                 or result.get("scope_sha256")!=self.profile.steps[0]["arguments"]["scope_sha256"]):
             raise PermissionError("OBJECTIVE_MAINTENANCE_READBACK_PENDING")
         return result
+
+
+PRODUCTION_ACTION_SCOPES = {
+    "RELEASE-EXACT-TICKET-CORE-POLICY-CONSUMER": "ticket-core-policy-consumer-release-v1",
+    "ALIGN-EXACT-JSON-REGISTRY-CONSUMERS": "json-registry-consumer-alignment-v1",
+    "PUBLISH-EXACT-EXTERNAL-TICKET-JSON-SELECTION": "external-ticket-json-selection-v1",
+    "PUBLISH-EXACT-ROOT-JSON-POLICY": "root-json-policy-publication-v1",
+}
+PRODUCTION_PUBLICATION = (
+    "PUBLISH-EXACT-EXTERNAL-TICKET-JSON-SELECTION", "external-ticket-json-selection-v1")
+ROOT_JSON_PUBLICATION = ("PUBLISH-EXACT-ROOT-JSON-POLICY", "root-json-policy-publication-v1")
+PRODUCTION_PUBLICATIONS = frozenset({PRODUCTION_PUBLICATION, ROOT_JSON_PUBLICATION})
+
+
+class TicketCoreProductionObjective(ApprovalInfrastructureObjective):
+    """Original-claim handoff for one exactly admitted production profile."""
+
+    def __init__(self, offer, config):
+        from tools.pmv4_teams_objective_admission import ReviewedNativeProfile
+        from tools.scoped_backport_release import digest
+        self.offer = offer
+        self.profile = ReviewedNativeProfile(**{**offer["profile"], "steps": tuple(offer["profile"]["steps"])})
+        pair = (offer["scope"].get("action"), offer["scope"].get("scope_schema_id"))
+        if (not isinstance(pair[0], str) or PRODUCTION_ACTION_SCOPES.get(pair[0]) != pair[1]
+                or config.get("production_release_contract_version") != "2.0.0"
+                or self.profile.component_id != "coordinated-release"
+                or self.profile.policy_digest != config["policy_digest"]
+                or self.profile.sha256 != offer["profile_sha256"] or len(self.profile.steps) != 1):
+            raise PermissionError("OBJECTIVE_EXACT_PRODUCTION_V2_OFFER")
+        expected = {"action_id": pair[0], "scope_schema_id": pair[1],
+                    "capability_name": "release.production.native.promote", "capability_version": "2.0.0"}
+        admission_args = () if pair[0] == "RELEASE-EXACT-TICKET-CORE-POLICY-CONSUMER" else pair
+        if anchor_call("production-admission", *admission_args) != expected:
+            raise PermissionError("OBJECTIVE_INDEPENDENT_PRODUCTION_ACTION_REQUIRED")
+        step = self.profile.steps[0]
+        args = step["arguments"]
+        fields = {"component_id", "candidate_sha", "rollback_sha", "scope_sha256",
+                  "manifest_sha256", "action_id", "scope_schema_id"}
+        if pair in PRODUCTION_PUBLICATIONS:
+            fields.add("selection_policy_sha256")
+        if (step["capability_name"] != expected["capability_name"]
+                or step["capability_version"] != expected["capability_version"]
+                or not isinstance(args, dict) or set(args) != fields
+                or not all(isinstance(value, str) for value in args.values())
+                or args["component_id"] != "coordinated-release"
+                or (args["action_id"], args["scope_schema_id"]) != pair
+                or any(re.fullmatch(r"[0-9a-f]{40}", args[key]) is None
+                       for key in ("candidate_sha", "rollback_sha"))
+                or (pair[0] == "RELEASE-EXACT-TICKET-CORE-POLICY-CONSUMER"
+                    and args["candidate_sha"] == args["rollback_sha"])
+                or args["scope_sha256"] != digest(offer["scope"])
+                or args["manifest_sha256"] != args["scope_sha256"]
+                or (pair in PRODUCTION_PUBLICATIONS and
+                    (re.fullmatch(r"[0-9a-f]{64}", args["selection_policy_sha256"]) is None
+                     or args["selection_policy_sha256"] != offer["scope"].get("selection_policy_sha256")))):
+            raise PermissionError("OBJECTIVE_EXACT_PRODUCTION_ACTION")
+
+    def preflight(self, *, step_index, after_attempt):
+        return step_index == 0 and (after_attempt or anchor_call("production-preflight",
+            self.profile.steps[0]["arguments"]["scope_sha256"]) == {"ready": True})
+
+    def prove_unattempted(self, claim):
+        return anchor_call("production-preflight", self.profile.steps[0]["arguments"]["scope_sha256"]) == {"ready": True}
 
 
 @dataclass(frozen=True)
@@ -430,26 +582,87 @@ def process(message: dict, config: dict, context) -> dict:
     if message.get("schema_version") != "1.0":
         raise PermissionError("OBJECTIVE_REQUEST_SCHEMA")
     now = datetime.now(timezone.utc)
-    if op == "prepare" and set(message) == {
-            "schema_version", "operation", "component_id", "candidate_sha", "reviewed_sha", "rollback_sha"} and registered:
+    prepare_fields={"schema_version", "operation", "component_id", "candidate_sha", "reviewed_sha", "rollback_sha"}
+    prepare_selectors={"action_id","scope_schema_id"}
+    if op == "prepare" and set(message) in (prepare_fields,prepare_fields|prepare_selectors,
+            prepare_fields|prepare_selectors|{"selection_policy"}) and registered:
+        if "selection_policy" in message and not (
+                message["component_id"] == "approval-infrastructure"
+                or (message["component_id"] == "coordinated-release" and
+                    (message.get("action_id"), message.get("scope_schema_id")) in PRODUCTION_PUBLICATIONS)):
+            raise PermissionError("OBJECTIVE_PREPARE_SELECTION_COMPONENT")
         if message["component_id"] == "approval-infrastructure":
             if ("approval-infrastructure" not in config["operations"]
                     or ports["current_owner_identity"](config["tenant_id"],config["owner_oid"])
                         != config["owner_identity_id"]):
                 raise PermissionError("OBJECTIVE_MAINTENANCE_NOT_REGISTERED")
-            row=anchor_call("review",message["candidate_sha"],message["reviewed_sha"],message["rollback_sha"])
+            version=config.get("maintenance_contract_version","1.0.0")
+            pair=(message.get("action_id"),message.get("scope_schema_id"))
+            publication=pair==("PUBLISH-EXACT-REGISTERED-JSON-SELECTION","registered-json-selection-v1")
+            if (publication and (version!="2.0.0" or not isinstance(message.get("selection_policy"),dict))) or (
+                    not publication and "selection_policy" in message):
+                raise PermissionError("OBJECTIVE_PREPARE_EXACT_SELECTION_PAYLOAD")
+            operation="review"
+            if set(message)&prepare_selectors:
+                if version!="2.0.0" or pair not in admitted_maintenance_pairs():
+                    raise PermissionError("OBJECTIVE_PREPARE_EXPLICIT_V2_ACTION_REQUIRED")
+                operation="review-action"
+            selector=pair if operation=="review-action" else ()
+            extra={"selection_policy":message["selection_policy"]} if publication else {}
+            row=anchor_call(operation,*selector,message["candidate_sha"],message["reviewed_sha"],message["rollback_sha"],**extra)
             from tools.pmv4_teams_objective_admission import ReviewedNativeProfile
             profile=ReviewedNativeProfile(**{**row["profile"],"steps":tuple(row["profile"]["steps"])})
             if (profile.sha256!=row["profile_sha256"] or profile.policy_digest!=ports["policy_digest"]
                     or profile.component_id!="approval-infrastructure"):
                 raise PermissionError("OBJECTIVE_MAINTENANCE_PROFILE")
+            ApprovalInfrastructureObjective(row,config)
+            expected_pair=pair if set(message)&prepare_selectors else (
+                ("REFRESH-EXACT-NATIVE-APPROVAL-CLOSURE","native-approval-closure-v2") if version=="2.0.0" else (None,None))
+            actual_args=profile.steps[0]["arguments"]
+            if (actual_args.get("action_id"),actual_args.get("scope_schema_id"))!=expected_pair:
+                raise PermissionError("OBJECTIVE_PREPARE_SELECTED_ACTION_CHANGED")
+            if publication:
+                from hashlib import sha256
+                raw=json.dumps(message["selection_policy"],sort_keys=True,separators=(",",":"),ensure_ascii=False,allow_nan=False).encode()
+                if actual_args.get("selection_policy_sha256")!=sha256(raw).hexdigest():
+                    raise PermissionError("OBJECTIVE_PREPARE_SELECTION_CHANGED")
             retained=store.retain_reviewed_offer(scope=row["scope"],profile=profile,at=now)
             return {"profile":retained["profile"],"profile_sha256":retained["profile_sha256"],
                     "expected_steps":list(profile.expected_steps())}
+        if message["component_id"] == "coordinated-release":
+            pair = (message.get("action_id"), message.get("scope_schema_id"))
+            publication = pair in PRODUCTION_PUBLICATIONS
+            expected_fields = prepare_fields | prepare_selectors | ({"selection_policy"} if publication else set())
+            if (set(message) != expected_fields
+                    or config.get("production_release_contract_version") != "2.0.0"
+                    or "coordinated-release" not in config.get("operations", [])
+                    or not isinstance(pair[0], str) or PRODUCTION_ACTION_SCOPES.get(pair[0]) != pair[1]
+                    or (publication and not isinstance(message.get("selection_policy"), dict))
+                    or ports["current_owner_identity"](config["tenant_id"], config["owner_oid"]) != config["owner_identity_id"]):
+                raise PermissionError("OBJECTIVE_EXPLICIT_PRODUCTION_V2_REVIEW_REQUIRED")
+            selectors = () if pair[0] == "RELEASE-EXACT-TICKET-CORE-POLICY-CONSUMER" else pair
+            extra = {"selection_policy": message["selection_policy"]} if publication else {}
+            row = anchor_call("review-production", *selectors,
+                message["candidate_sha"], message["reviewed_sha"], message["rollback_sha"], **extra)
+            action = TicketCoreProductionObjective(row, config)
+            args = action.profile.steps[0]["arguments"]
+            if (args["candidate_sha"] != message["candidate_sha"]
+                    or args["rollback_sha"] != message["rollback_sha"]
+                    or (args["action_id"], args["scope_schema_id"]) != pair):
+                raise PermissionError("OBJECTIVE_PRODUCTION_ARTIFACT_CHANGED")
+            if publication:
+                from hashlib import sha256
+                raw = json.dumps(message["selection_policy"], sort_keys=True, separators=(",", ":"),
+                                 ensure_ascii=False, allow_nan=False).encode()
+                if args["selection_policy_sha256"] != sha256(raw).hexdigest():
+                    raise PermissionError("OBJECTIVE_PRODUCTION_SELECTION_CHANGED")
+            retained = store.retain_reviewed_offer(scope=row["scope"], profile=action.profile, at=now)
+            return {"profile": retained["profile"], "profile_sha256": retained["profile_sha256"],
+                    "expected_steps": list(action.profile.expected_steps())}
         # Staging a typed, independently reviewed offer is non-mutating with
         # respect to application/authority policy. No request selects code,
         # file paths, grants, scope bytes or an approval decision.
-        if (message["component_id"] != "coordinated-controller"
+        if (set(message)&prepare_selectors or message["component_id"] != "coordinated-controller"
                 or config.get("controller_reviewed_offers") is not True
                 or "coordinated-controller" not in config.get("operations", [])
                 or ports["current_owner_identity"](config["tenant_id"], config["owner_oid"]) !=

@@ -108,3 +108,67 @@ def test_claim_store_marks_completion_idempotently(tmp_path: Path) -> None:
             777,
             resolution_case_id="different-resolution-case",
         )
+
+
+def _competing_reservation(path, claim_sha, intent, barrier, queue):
+    import time
+
+    class SlowReadStore(TicketWorkClaimStore):
+        def _load_all(self):
+            value = super()._load_all()
+            time.sleep(0.05)  # Force the read/replace race if the shared lock is absent.
+            return value
+
+    barrier.wait(timeout=10)
+    try:
+        SlowReadStore(path).reserve_completion(123, claim_sha256=claim_sha,
+                                               completion_intent_sha256=intent)
+        queue.put("reserved")
+    except ValueError as exc:
+        queue.put(str(exc))
+
+
+def test_completion_reservation_serializes_competing_processes(tmp_path):
+    import multiprocessing
+    store = TicketWorkClaimStore(tmp_path / "claims.json")
+    store.stage({"id": 123, "queueID": 8, "status": 1})
+    claim = store.mark_claimed(123)
+    context = multiprocessing.get_context("fork")
+    barrier, queue = context.Barrier(2), context.Queue()
+    processes = [context.Process(target=_competing_reservation,
+        args=(store.path, claim.fingerprint, character * 64, barrier, queue))
+        for character in ("a", "b")]
+    for process in processes:
+        process.start()
+    for process in processes:
+        process.join(timeout=15)
+        assert process.exitcode == 0
+    assert sorted(queue.get(timeout=2) for _ in processes) == [
+        "AUTOTASK_TICKET_WORK_COMPLETION_CONFLICT", "reserved"]
+    assert store.get(123).completion_intent_sha256 in ("a" * 64, "b" * 64)
+
+
+def test_existing_claim_format_is_readable_and_claim_epoch_survives_completion(tmp_path):
+    import json
+    from dataclasses import asdict
+    from jason_mcp.ticket_work_claim_store import TicketWorkClaim
+    from orchestrator.ticket_work_claim_store import TicketWorkClaimStore as SharedStore
+    assert SharedStore is TicketWorkClaimStore
+    claim = TicketWorkClaim(123, 8, 1, "claimed", "2026-11-29T00:00:00Z",
+                           claimed_at="2026-11-29T00:01:00Z")
+    original = asdict(claim)
+    for key in ("completion_intent_sha256", "transition_intent_sha256", "transition_approval_id"):
+        original.pop(key)
+    path = tmp_path / "claims.json"
+    path.write_text(json.dumps({"123": original}))
+    store = TicketWorkClaimStore(path)
+    assert store.get(123) == claim
+    store.reserve_completion(123, claim_sha256=claim.fingerprint, completion_intent_sha256="a" * 64)
+    with pytest.raises(ValueError, match="CLAIM_CHANGED"):
+        store.mark_completed(123, resolution_case_id="case")
+    completed = store.mark_completed(123, resolution_case_id="case",
+        claim_sha256=claim.fingerprint, completion_intent_sha256="a" * 64)
+    assert completed.fingerprint == claim.fingerprint
+    with pytest.raises(ValueError, match="COMPLETION_CONFLICT"):
+        store.mark_completed(123, resolution_case_id="case",
+            claim_sha256=claim.fingerprint, completion_intent_sha256="b" * 64)

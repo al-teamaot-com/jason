@@ -1,7 +1,7 @@
 {
   "authority_granted": false,
-  "facts_sha256": "ac5f0599084e57cac9c4656a00ba8399e94aa99b83c4533e19a6a84eb7d4d00e",
-  "fingerprint": "d0b54b17155b7126226242d462ccb8db3180654a244a5ce92ab8e1bb219f7ad7",
+  "facts_sha256": "125b18647c362b092ac712d6c7e630df260d4d4e83869912464b249d35732b3c",
+  "fingerprint": "bf299c5db367ecbff576801f5117a3095cac2aa4efc456f1462c5e7804851770",
   "instructions": [
     {
       "approval_classification": null,
@@ -16,13 +16,13 @@
       "step_id": "read_ticket",
       "step_type": "diagnostic",
       "terminal": false,
-      "version": "1.0.0-migration.1"
+      "version": "1.0.0-migration.2"
     },
     {
       "approval_classification": null,
       "approval_required": false,
       "arguments": {
-        "ticket_id": 143305
+        "ticket_id": "143305"
       },
       "capability": "service.ticket.notes.search",
       "execution_status": "proposed_only_no_provider_call",
@@ -30,7 +30,7 @@
       "step_id": "read_notes",
       "step_type": "diagnostic",
       "terminal": false,
-      "version": "1.0.0-migration.1"
+      "version": "1.0.0-migration.2"
     },
     {
       "approval_classification": null,
@@ -42,7 +42,7 @@
       "step_id": "blocked",
       "step_type": "human_review",
       "terminal": true,
-      "version": "1.0.0-migration.1"
+      "version": "1.0.0-migration.2"
     }
   ],
   "mode": "synthetic_shadow_trace",
@@ -51,5 +51,5 @@
   "provider_calls": 0,
   "provider_mutations": 0,
   "terminal_step": "blocked",
-  "version": "1.0.0-migration.1"
+  "version": "1.0.0-migration.2"
 }

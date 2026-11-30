@@ -414,6 +414,9 @@ def review_breaker_custody_delta(git, candidate):
 
 
 def reviewed_source_delta(git, baseline, candidate, source_files):
+    if baseline == REVIEWED_WORKER_BASELINE:
+        need(set(source_files)==REVIEWED_WORKER_SCOPE_FILES,"REVIEWED_WORKER_SOURCE_SCOPE")
+        return review_reviewed_worker_delta(git,candidate)
     if baseline == POST_RETIREMENT_MANAGER_BASELINE:
         need(set(source_files) == POST_RETIREMENT_SCOPE_FILES,
              "POST_RETIREMENT_SOURCE_SCOPE_INVALID")
@@ -1059,7 +1062,7 @@ class NativeAdapter:
         peers={r["Name"].lstrip("/"):{"id":r["Id"],"image":r["Image"],"started_at":r["State"]["StartedAt"]}
                for r in peer_rows}
         controls=self.plan["protected_health"]["controls"]
-        if getattr(self,"predecessor",None)==POST_RETIREMENT_MANAGER_BASELINE:
+        if getattr(self,"predecessor",None) in (POST_RETIREMENT_MANAGER_BASELINE,REVIEWED_WORKER_BASELINE):
             need(self.retired_control_snapshot()==controls,"POST_RETIREMENT_CONTROL_CHANGED")
         else:
             for path in (self.n["FREEZE"],self.n["HOLD"]):
@@ -1430,8 +1433,50 @@ POST_RETIREMENT_POLICY = Path("/etc/jason-owner-release/scoped-backport-coordina
 POST_RETIREMENT_READER_TARGETS = frozenset({POST_RETIREMENT_MIGRATION,POST_RETIREMENT_POLICY})
 POST_RETIREMENT_TRIGGERS = ("jason-scoped-backport-recovery.timer","jason-scoped-backport-requests.path")
 POST_RETIREMENT_SERVICES = ("jason-scoped-backport-recovery.service","jason-scoped-backport-requests.service")
-CLOSED_LOOP_BASELINES = (CLOSED_LOOP_BASELINE, BREAKER_CUSTODY_BASELINE, WATCHDOG_RECOVERY_BASELINE, NORMAL_MANAGER_BASELINE, POST_RETIREMENT_MANAGER_BASELINE)
-CUSTODY_BASELINES = (BREAKER_CUSTODY_BASELINE, WATCHDOG_RECOVERY_BASELINE, NORMAL_MANAGER_BASELINE, POST_RETIREMENT_MANAGER_BASELINE)
+# Latest native receipt is the exact predecessor of this reusable, single
+# reviewed-worker successor. The successor never grants arbitrary file writes:
+# the reviewed worker, manager metadata, supporting source and install targets
+# remain exhaustively enumerated and bound to protected CI.
+REVIEWED_WORKER_BASELINE = "a027db56dff24e7adbad056e68038fb02ca9f126"
+REVIEWED_WORKER_WORKERS = frozenset({"engineering_pipeline.py"})
+REVIEWED_WORKER_SCOPE_FILES = frozenset({
+    "tools/engineering_pipeline.py",
+    "tools/pmv4_e_engineering_manager_install.py",
+    "tools/pmv4_e_engineering_manager_guard.py",
+    "tests/test_pmv4_e_engineering_pipeline_successor.py",
+    "docs/operations/Reviewed-Engineering-Worker-Successor-20261130.md",
+})
+REVIEWED_WORKER_SUPPORTING_FILES = frozenset({
+    "tools/pmv4_e_engineering_manager_relocation.py",
+    "tools/pmv4_e_engineering_manager_transaction.py",
+    "tools/production_freeze_retirement.py",
+    "tools/owner_approved_development_worker.py",
+    "infrastructure/pmv4-e-engineering-manager/systemd/jason-pmv4-engineering.service",
+})
+REVIEWED_WORKER_PROTECTED_SOURCE_PATHS = frozenset({
+    "tools/pmv4_e_engineering_manager_relocation.py",
+    "tools/pmv4_e_engineering_manager_transaction.py",
+    "tools/pmv4_e_engineering_manager_client.py",
+    "tools/pmv4_e_unit_admission.py",
+    "tools/production_freeze_retirement.py",
+    "tools/owner_approved_development_worker.py",
+    "infrastructure/pmv4-e-engineering-manager/systemd/jason-pmv4-engineering.service",
+    "config/release-breaker-self-recovery-policy.json",
+})
+def review_reviewed_worker_delta(git,candidate):
+    git("merge-base", "--is-ancestor", REVIEWED_WORKER_BASELINE,candidate)
+    changed=set(git("diff","--no-renames","--name-only",REVIEWED_WORKER_BASELINE,candidate).decode().splitlines())
+    need(REVIEWED_WORKER_SCOPE_FILES <= changed,"REVIEWED_WORKER_DELTA_INCOMPLETE")
+    excluded=changed-REVIEWED_WORKER_SCOPE_FILES
+    need(not (excluded & REVIEWED_WORKER_PROTECTED_SOURCE_PATHS)
+         and not any(path.startswith("infrastructure/pmv4-e-engineering-manager/")
+                     for path in excluded),"REVIEWED_WORKER_PROTECTED_SOURCE_DRIFT")
+    return {"baseline":REVIEWED_WORKER_BASELINE,"candidate":candidate,
+            "reviewed_source_paths":sorted(REVIEWED_WORKER_SCOPE_FILES),
+            "excluded_source_paths":sorted(excluded)}
+
+CLOSED_LOOP_BASELINES = (CLOSED_LOOP_BASELINE, BREAKER_CUSTODY_BASELINE, WATCHDOG_RECOVERY_BASELINE, NORMAL_MANAGER_BASELINE, POST_RETIREMENT_MANAGER_BASELINE, REVIEWED_WORKER_BASELINE)
+CUSTODY_BASELINES = (BREAKER_CUSTODY_BASELINE, WATCHDOG_RECOVERY_BASELINE, NORMAL_MANAGER_BASELINE, POST_RETIREMENT_MANAGER_BASELINE, REVIEWED_WORKER_BASELINE)
 SOURCE_POLICY_BASELINES = (SOURCE_INTEGRATION_BASELINE, *CLOSED_LOOP_BASELINES)
 SCHEDULED_BASELINES = (TODO_CONFLICT_BASELINE, RELEASE_RETRY_BASELINE, *SOURCE_POLICY_BASELINES)
 SUCCESSOR_BASELINES = (PIPELINE_BASELINE, *SCHEDULED_BASELINES)
@@ -1499,7 +1544,8 @@ def pipeline_scope_sha(plan):
          and plan.get("queue_cutover") is False
          and plan.get("temporary_timer_stops") == list(
              TIMERS + (POST_RETIREMENT_TRIGGERS
-                       if plan.get("predecessor_candidate_sha")==POST_RETIREMENT_MANAGER_BASELINE else ()))
+                       if plan.get("predecessor_candidate_sha") in
+                       (POST_RETIREMENT_MANAGER_BASELINE,REVIEWED_WORKER_BASELINE) else ()))
          and plan.get("resume_after_verified_cutover") is True
          and plan.get("restore_pause_on_completed_work_stage_failure") is True
          and plan.get("restore_pause_on_failed_scheduled_acceptance") is True
@@ -1616,6 +1662,36 @@ def pipeline_scope_sha(plan):
              and plan.get("conflicted_issues") == [1459,1500]
              and plan.get("preserve_existing_issue_authority") is True,
              "NORMAL_MANAGER_EXACT_SCOPE_INVALID")
+    if plan["predecessor_candidate_sha"] == REVIEWED_WORKER_BASELINE:
+        source = plan.get("reviewed_worker_source_review")
+        need(isinstance(source,dict) and set(source)=={
+                "baseline","candidate","reviewed_source_paths","excluded_source_paths"}
+             and source["baseline"]==REVIEWED_WORKER_BASELINE
+             and source["candidate"]==plan["policy"]["candidate_sha"]
+             and source["reviewed_source_paths"]==sorted(REVIEWED_WORKER_SCOPE_FILES)
+             and isinstance(source["excluded_source_paths"],list)
+             and source["excluded_source_paths"]==sorted(set(source["excluded_source_paths"]))
+             and not (set(source["excluded_source_paths"]) & REVIEWED_WORKER_PROTECTED_SOURCE_PATHS)
+             and plan.get("worker_replacements")==sorted(REVIEWED_WORKER_WORKERS)
+             and plan.get("required_scheduled_cycles")==2
+             and plan.get("source_integration_policy")=="independent_source_v1"
+             and plan.get("production_transaction_mutex_preserved") is True
+             and plan.get("exact_native_release_records_unchanged") is True
+             and plan.get("source_merges_not_rolled_back") is True
+             and plan.get("release_gate_retry_budget_seconds")==20
+             and plan.get("quarantine_existing_todo_identity")=="TODO-OPS-013"
+             and plan.get("conflicted_issues")==[1459,1500]
+             and plan.get("preserve_existing_issue_authority") is True
+             and plan.get("engineering_progress_detector_required") is True
+             and plan.get("breaker_policy_source")==BREAKER_POLICY_SOURCE
+             and plan.get("post_retirement_reader_targets")==sorted(map(str,POST_RETIREMENT_READER_TARGETS))
+             and plan.get("post_retirement_source_baseline")==POST_RETIREMENT_SOURCE_BASELINE
+             and plan.get("preserve_retired_freeze_and_components") is True
+             and set(map(str,POST_RETIREMENT_READER_TARGETS)) <= set(plan.get("installation_targets",()))
+             and not any(str(path) in plan["installation_targets"] for path in
+                         (POST_RETIREMENT_CONFIG,POST_RETIREMENT_RECEIPT,POST_RETIREMENT_COMPONENTS))
+             and plan.get("protected_health",{}).get("effective_policy_sha256") is not None,
+             "REVIEWED_WORKER_EXACT_SCOPE_INVALID")
     if plan["predecessor_candidate_sha"] == POST_RETIREMENT_MANAGER_BASELINE:
         need(plan.get("worker_replacements")==sorted(POST_RETIREMENT_WORKERS)
              and plan.get("required_scheduled_cycles")==2
@@ -1681,7 +1757,11 @@ class PipelineSuccessor(NativeAdapter):
     def __init__(self, candidate, n, p, code, *, predecessor=PIPELINE_BASELINE):
         need(predecessor in SUCCESSOR_BASELINES, "PIPELINE_UNKNOWN_PREDECESSOR")
         self.predecessor = predecessor
-        if predecessor == TODO_CONFLICT_BASELINE:
+        if predecessor == REVIEWED_WORKER_BASELINE:
+            self.source_files = REVIEWED_WORKER_SCOPE_FILES
+            self.supporting_files = REVIEWED_WORKER_SUPPORTING_FILES
+            self.changed_workers = REVIEWED_WORKER_WORKERS
+        elif predecessor == TODO_CONFLICT_BASELINE:
             self.source_files = TODO_CONFLICT_SCOPE_FILES
             self.supporting_files = TODO_CONFLICT_SUPPORTING_FILES
             self.changed_workers = TODO_CONFLICT_WORKERS
@@ -1738,7 +1818,7 @@ class PipelineSuccessor(NativeAdapter):
                    *(self.release / name for name in names)}
         if self.predecessor == NORMAL_MANAGER_BASELINE:
             targets.update(NORMAL_MANAGER_STAGE_FILES)
-        if self.predecessor == POST_RETIREMENT_MANAGER_BASELINE:
+        if self.predecessor in (POST_RETIREMENT_MANAGER_BASELINE,REVIEWED_WORKER_BASELINE):
             targets.update(POST_RETIREMENT_READER_TARGETS)
         return targets
 
@@ -1773,11 +1853,11 @@ class PipelineSuccessor(NativeAdapter):
 
     def transaction_triggers(self):
         return TIMERS + (POST_RETIREMENT_TRIGGERS
-                         if self.predecessor==POST_RETIREMENT_MANAGER_BASELINE else ())
+                         if self.predecessor in (POST_RETIREMENT_MANAGER_BASELINE,REVIEWED_WORKER_BASELINE) else ())
 
     def transaction_reader_services(self):
         return (SERVICES[1],) + (POST_RETIREMENT_SERVICES
-                                if self.predecessor==POST_RETIREMENT_MANAGER_BASELINE else ())
+                                if self.predecessor in (POST_RETIREMENT_MANAGER_BASELINE,REVIEWED_WORKER_BASELINE) else ())
 
     def retired_control_snapshot(self):
         p=self.p
@@ -1803,7 +1883,14 @@ class PipelineSuccessor(NativeAdapter):
                "from tools import scoped_backport_coordinated_host as h;"
                "from tools import scoped_backport_component_readback as r;"
                "p=h.verify_installed_policy();s=r.verify_live();"
-               "assert h.active_staged_offer() is None;"
+               "offer=h.active_staged_offer();"
+               "j=(h.root_json(h.PRIVATE/'transactions'/(offer['manifest']['release_id']+'.json')) "
+               "if offer is not None else None);"
+               "assert offer is None or (j['outcome']=='production_components_verified' "
+               "and j['status']=='outcome_recorded' "
+               "and j['manifest_sha256']==h.digest(offer['manifest']) "
+               "and j['scope_sha256']==offer['manifest']['scope_sha256'] "
+               "and s['release_id']==offer['manifest']['release_id']);"
                "assert all(h.root_json(x).get('outcome') in h.RESOLVED "
                "for x in (h.PRIVATE/'transactions').glob('release-*.json'));"
                "print(json.dumps({'policy_source':p['source_sha'],'schema':p['schema_version'],"
@@ -1869,7 +1956,7 @@ class PipelineSuccessor(NativeAdapter):
                 "effective_policy_sha256":digest(p["read"](POLICY,0,0o600))}
 
     def protected(self, *, failed_manager_recovery=False):
-        if self.predecessor==POST_RETIREMENT_MANAGER_BASELINE:
+        if self.predecessor in (POST_RETIREMENT_MANAGER_BASELINE,REVIEWED_WORKER_BASELINE):
             need(not failed_manager_recovery,"POST_RETIREMENT_WRONG_RECOVERY_MODE")
             return self.component_aware_protected()
         p = self.p
@@ -2281,7 +2368,7 @@ class PipelineSuccessor(NativeAdapter):
                 after[LIB/name] = (raw,*live[1:])
             after[self.release/name] = image(raw,0,0o444)
             artifact_hashes[name] = digest(raw)
-        if self.predecessor==POST_RETIREMENT_MANAGER_BASELINE:
+        if self.predecessor in (POST_RETIREMENT_MANAGER_BASELINE,REVIEWED_WORKER_BASELINE):
             after.update(self.post_retirement_reader_images(before,after))
         recipe = {k:v for k,v in receipt.items() if k not in
                   ("candidate_sha","scope_sha256","approval_sha256","accepted_at",
@@ -2333,6 +2420,11 @@ class PipelineSuccessor(NativeAdapter):
                 lambda *args: self.p["git"](REPO,*args),self.candidate),
                 breaker_policy_source=self.verify_breaker_policy_source(),
                 engineering_progress_detector_required=True)
+        if self.predecessor == REVIEWED_WORKER_BASELINE:
+            plan.update(reviewed_worker_source_review=review_reviewed_worker_delta(
+                            lambda *args:self.p["git"](REPO,*args),self.candidate),
+                        breaker_policy_source=self.verify_breaker_policy_source(),
+                        engineering_progress_detector_required=True)
         if self.predecessor == NORMAL_MANAGER_BASELINE:
             plan.update(normal_manager_source_review=review_normal_manager_delta(
                             lambda *args:self.p["git"](REPO,*args),self.candidate),
@@ -2349,7 +2441,7 @@ class PipelineSuccessor(NativeAdapter):
                             "unit":DRIFT_REPORTER_UNIT,"pins":DRIFT_REPORTER_PINS,
                             "properties":DRIFT_REPORTER_EXIT2},
                         local_reasoning_runtime_activation=False)
-        if self.predecessor==POST_RETIREMENT_MANAGER_BASELINE:
+        if self.predecessor in (POST_RETIREMENT_MANAGER_BASELINE,REVIEWED_WORKER_BASELINE):
             plan.update(post_retirement_reader_targets=sorted(map(str,POST_RETIREMENT_READER_TARGETS)),
                         post_retirement_source_baseline=POST_RETIREMENT_SOURCE_BASELINE,
                         preserve_retired_freeze_and_components=True,
@@ -2532,7 +2624,7 @@ print('PIPELINE_NAMESPACE_CONTRACT_VERIFIED')
         self.actor = self.n["owner"](exact)
         sha = manager_sha
         self.plan = plan
-        if "normal_retirement" in plan or self.predecessor==POST_RETIREMENT_MANAGER_BASELINE:
+        if "normal_retirement" in plan or self.predecessor in (POST_RETIREMENT_MANAGER_BASELINE,REVIEWED_WORKER_BASELINE):
             self.wait_for_fresh_pipeline_readback()
         with self.n["locks"]():
             need(source_review(self.candidate,self.p,baseline=self.predecessor,
@@ -2547,7 +2639,7 @@ print('PIPELINE_NAMESPACE_CONTRACT_VERIFIED')
             if not fault_recovery:
                 with self.n["locks"](): self.pause()
                 self.quiesce((SERVICES[0],))
-            if "normal_retirement" in plan or self.predecessor==POST_RETIREMENT_MANAGER_BASELINE:
+            if "normal_retirement" in plan or self.predecessor in (POST_RETIREMENT_MANAGER_BASELINE,REVIEWED_WORKER_BASELINE):
                 self.wait_for_fresh_pipeline_readback()
             with self.n["locks"]():
                 protected = (self.protected(failed_manager_recovery=True)
@@ -2614,7 +2706,7 @@ print('PIPELINE_NAMESPACE_CONTRACT_VERIFIED')
                 self.read_guard(self.candidate)
                 self.namespace_probe()
             self.native_revalidation()
-            if "normal_retirement" in plan or self.predecessor==POST_RETIREMENT_MANAGER_BASELINE:
+            if "normal_retirement" in plan or self.predecessor in (POST_RETIREMENT_MANAGER_BASELINE,REVIEWED_WORKER_BASELINE):
                 self.wait_for_fresh_pipeline_readback()
             with self.n["locks"]():
                 self.verify_successor_topology_and_source()
@@ -3001,6 +3093,7 @@ def main():
     successor.add_argument("--watchdog-recovery-successor",action="store_true")
     successor.add_argument("--normal-manager-successor",action="store_true")
     successor.add_argument("--post-retirement-manager-successor",action="store_true")
+    successor.add_argument("--reviewed-worker-successor",action="store_true")
     successor.add_argument("--rollback-retention",action="store_true")
     successor.add_argument("--rollback-retention-scheduler",action="store_true")
     cli.add_argument("--release-id")
@@ -3100,9 +3193,11 @@ def main():
     if (a.pipeline_successor or a.todo_conflict_successor or a.release_retry_successor
             or a.source_integration_successor or a.closed_loop_successor or a.breaker_custody_successor
             or a.watchdog_recovery_successor or a.normal_manager_successor
-            or a.post_retirement_manager_successor):
+            or a.post_retirement_manager_successor or a.reviewed_worker_successor):
         need(not a.resume,"PIPELINE_RESUME_REQUIRES_VERIFIED_TRANSACTION")
-        if a.post_retirement_manager_successor:
+        if a.reviewed_worker_successor:
+            predecessor,files,supporting=REVIEWED_WORKER_BASELINE,REVIEWED_WORKER_SCOPE_FILES,REVIEWED_WORKER_SUPPORTING_FILES
+        elif a.post_retirement_manager_successor:
             predecessor,files,supporting=POST_RETIREMENT_MANAGER_BASELINE,POST_RETIREMENT_SCOPE_FILES,POST_RETIREMENT_SUPPORTING_FILES
         elif a.normal_manager_successor:
             predecessor,files,supporting=NORMAL_MANAGER_BASELINE,NORMAL_MANAGER_SCOPE_FILES,NORMAL_MANAGER_SUPPORTING_FILES

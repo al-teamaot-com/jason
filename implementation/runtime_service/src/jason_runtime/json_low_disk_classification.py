@@ -5,8 +5,10 @@ endpoint evidence; the output is NOT an execution grant.
 """
 from __future__ import annotations
 from dataclasses import dataclass
+import math
 from typing import Any, Mapping, Sequence
 
+from .json_readonly_evidence import bounded_record_shape
 from .low_disk_analysis import (
     storage_health_summary, choose_cleanup, relevant_findings,
     artifact_bytes, recommendation,
@@ -57,7 +59,8 @@ def classify_low_disk_readonly(
         raise JsonLowDiskBoundaryError("LOW_DISK_VOLUME_IDENTITY_CHANGED")
     for key in ("Size", "SizeRemaining"):
         value = current_volume.get(key)
-        if not isinstance(value, (int, float)) or value < 0:
+        if (isinstance(value, bool) or not isinstance(value, (int, float))
+                or not math.isfinite(value) or value < 0):
             raise JsonLowDiskBoundaryError("LOW_DISK_VOLUME_CAPACITY_INVALID")
     if current_volume["SizeRemaining"] > current_volume["Size"]:
         raise JsonLowDiskBoundaryError("LOW_DISK_VOLUME_FREE_EXCEEDS_SIZE")
@@ -65,6 +68,10 @@ def classify_low_disk_readonly(
         raise JsonLowDiskBoundaryError("LOW_DISK_MONITOR_NOT_AUTHORITATIVE")
     if not isinstance(source_grace_elapsed, bool):
         raise JsonLowDiskBoundaryError("LOW_DISK_SOURCE_GRACE_UNVERIFIED")
+    if (isinstance(storage_risk_event_count, bool) or
+            not isinstance(storage_risk_event_count, int) or
+            storage_risk_event_count < 0):
+        raise JsonLowDiskBoundaryError("LOW_DISK_STORAGE_EVENT_COUNT_INVALID")
     if not source_grace_elapsed and authoritative_low_disk_monitor_open:
         return JsonLowDiskAssessment(
             "waiting_existing_autotask_cleanup", False, "Grace period active",
@@ -78,11 +85,14 @@ def classify_low_disk_readonly(
         "software_distribution", "large_files", "top_folders",
         "vss", "system_files",
     )
-    if any(key not in evidence or not isinstance(evidence[key], Sequence)
+    if any(key not in evidence or not bounded_record_shape(evidence[key], maximum=100)
            for key in required):
         raise JsonLowDiskBoundaryError("LOW_DISK_READONLY_EVIDENCE_INCOMPLETE")
-    if any(len(evidence[key]) > 100 for key in required):
-        raise JsonLowDiskBoundaryError("LOW_DISK_EVIDENCE_UNBOUNDED")
+    if (isinstance(evidence_failures, (str, bytes)) or
+            not isinstance(evidence_failures, Sequence) or
+            any(not isinstance(item, str) or not item.strip()
+                for item in evidence_failures)):
+        raise JsonLowDiskBoundaryError("LOW_DISK_EVIDENCE_FAILURES_INVALID")
     risk, health_text = storage_health_summary(
         evidence["physical_disks"], evidence["reliability"],
         storage_risk_event_count,
@@ -92,14 +102,18 @@ def classify_low_disk_readonly(
     safe_deps = (evidence["sysmon_dependencies"]
                  if "sysmon_dependencies" not in failed
                  else ({"Name": "Dependency evidence unavailable"},))
-    clean, amount = choose_cleanup(
-        sysmon=safe_sysmon,
-        sysmon_dependencies=safe_deps,
-        software_distribution=(
-            evidence["software_distribution"]
-            if "software_distribution" not in failed else ()),
-        storage_health_risk=risk,
-    )
+    # Only an open, fully observed workstation incident may advertise a
+    # cleanup candidate. Human Review and cleared-monitor paths never carry
+    # an executable-looking cleanup intent in the structured result.
+    if protected or failed or not authoritative_low_disk_monitor_open or risk:
+        clean, amount = None, 0.0
+    else:
+        clean, amount = choose_cleanup(
+            sysmon=safe_sysmon,
+            sysmon_dependencies=safe_deps,
+            software_distribution=evidence["software_distribution"],
+            storage_health_risk=risk,
+        )
     findings = tuple(relevant_findings(
         top_folders=evidence["top_folders"],
         large_files=evidence["large_files"],

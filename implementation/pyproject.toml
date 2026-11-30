@@ -21,7 +21,7 @@ constant_contact = ["openpyxl>=3.1,<4"]
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["connectors*", "kernel*"]
+include = ["connectors*", "kernel*", "orchestrator*", "autonomous_remediation*", "usage_ledger*", "decision_memory*", "reflection*"]
 
 [tool.pytest.ini_options]
 pythonpath = [".", "connectors", "connectors/src"]

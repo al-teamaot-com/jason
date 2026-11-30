@@ -2,48 +2,55 @@
   "autonomy": {
     "activation": "shadow",
     "allowed_capabilities": [
-      "endpoint.alert.history.search",
-      "endpoint.device.read",
-      "service.ticket.note.create",
+      "service.ticket.search",
       "service.ticket.notes.search",
-      "service.ticket.read",
+      "service.configuration.read",
+      "endpoint.device.read",
+      "endpoint.alert.history.search",
+      "service.ticket.note.create",
       "service.ticket.update"
     ],
     "approval_bound_branches": [
       "create_note",
-      "handoff_ticket"
+      "handoff_update"
     ],
     "disruptive_branches": []
   },
   "completion": {
-    "terminal_disposition": "Human Review; no autonomous alert resolution because original registry lacks endpoint.alert.resolve"
+    "terminal_disposition": "exact internal diagnostic note and fixed Human Review queue/status independently verified; diagnostic-only observation is not hardware remediation or alert resolution"
   },
   "expected_state": {
-    "classification": [
-      "isolated_post_diagnostic_only_human_review",
+    "append_note_title": "Jason - Autonomous POST Diagnostic",
+    "autonomous_alert_resolution_allowed": false,
+    "autonomous_hardware_mutation_allowed": false,
+    "classification_states": [
       "protected_role_human_review",
       "recurring_post_human_review",
-      "waiting_device_access"
+      "isolated_post_diagnostic_only_human_review",
+      "no_authoritative_matching_alert_human_review"
     ],
-    "exact_alert_and_device_required": true,
-    "source_authorized_alert_resolve": false,
-    "source_authorized_ticket_note": true,
-    "physical_changes_forbidden": true
+    "diagnostic_only": true,
+    "internal_note_type": 3,
+    "note_mode": "append_history",
+    "publish": 2,
+    "queue_id": 29682833,
+    "status_id": 37,
+    "ticket_transition": "verified_note_to_human_review_v1"
   },
   "migration": {
-    "source_conversion": "installed_readonly_hardware_classifier_and_governed_handoff_intent_not_accepted",
-    "legacy_source_blob_sha": "5596e879ceefb139cfc74e100a795b00683cbe4b",
-    "legacy_registry_version": "1.0.0",
-    "source_map": "docs/playbooks/json/migration/source_maps/post_error_investigation.source-map.json",
-    "missing_or_unimplemented_parity": [
-      "Full original authored playbook includes alert resolution but original registry does NOT authorize endpoint.alert.resolve; exact-scope governed approval and source change needed",
-      "Exact physical disk model/serial/HarddiskX mapping (Event 7) or POST firmware/WHEA/boot evidence requires independent controlled diagnostic job and source-scoped normalization",
-      "Bounded provider component job status and useful StdOut readback, no duplicate execution, and available safe diagnostic capability must be independently validated",
-      "Owner-promoted note/handoff and provider readback plus full outcome/restart tests pending",
-      "Isolated provider-connected live preproduction acceptance pending"
-    ],
     "accepted_for_execution": false,
-    "production_activation_authorized": false
+    "legacy_registry_version": "1.0.0",
+    "legacy_source_blob_sha": "5596e879ceefb139cfc74e100a795b00683cbe4b",
+    "missing_or_unimplemented_parity": [
+      "Normal source binding requires an already Jason-owned exact selected ticket; discovery acquisition/assignment is not implemented and cannot fall back to legacy under the reviewed hold",
+      "Fresh provider-connected normal-worker acceptance remains unverified",
+      "Broader authored component diagnostics and any alert resolution/closure remain separately gated; this preserves the installed conservative diagnostic-only branch",
+      "Owner-reviewed exact selection, immutable activation, finite promotion and client-scoped grants are not deployed",
+      "The original legacy registry does not authorize endpoint.alert.resolve; alert resolution or ticket closure requires separately reviewed source and exact authority"
+    ],
+    "production_activation_authorized": false,
+    "source_conversion": "registered_worker_conservative_hardware_diagnostic_note_human_review",
+    "source_map": "docs/playbooks/json/migration/source_maps/post_error_investigation.source-map.json"
   },
   "playbook": {
     "id": "post_error_investigation",
@@ -52,248 +59,351 @@
     "owner": "AOT",
     "source": "docs/playbooks/Jason-Windows-POST-Error-Investigation.md",
     "target_type": "ticket",
-    "version": "1.0.0-migration.2"
+    "version": "1.0.0-migration.3"
   },
   "schema_version": 1,
   "scope": {
+    "cross_client_evidence_forbidden": true,
     "direct_provider_access": false,
-    "no_hardware_mutation": true,
-    "no_firmware_changes": true,
+    "no_alert_resolution": true,
     "no_alert_resolution_without_separate_authority": true,
-    "no_disruptive_action": true
+    "no_disruptive_action": true,
+    "no_external_communication": true,
+    "no_firmware_changes": true,
+    "no_hardware_mutation": true
   },
   "state_model": {
     "entry_step": "read_ticket",
+    "no_replay_after_unknown_write": true,
     "persist": [
-      "ticket_id",
-      "company_id",
-      "device_uid",
-      "hostname",
-      "source_alert_uid",
-      "event_timestamp",
-      "device_classification",
-      "notes_fingerprint",
-      "handoff_state",
-      "last_recheck_at"
+      "original_note_intent",
+      "verified_note_receipt_or_observation",
+      "original_handoff_intent",
+      "exact_handoff_completion"
     ],
-    "no_duplicate_action_after_uncertain_result": true
+    "resume_from_original_claim": true
   },
   "steps": [
     {
+      "arguments": {
+        "page_size": 2,
+        "resource_id": {
+          "$fact": "ticket_id"
+        }
+      },
+      "capability": "service.ticket.search",
       "id": "read_ticket",
-      "type": "diagnostic",
-      "capability": "service.ticket.read",
-      "arguments": {
-        "ticket_id": {
-          "$fact": "target_id"
-        }
-      },
-      "next": "ticket_gate"
+      "next": "ticket_gate",
+      "type": "diagnostic"
     },
     {
+      "branches": [
+        {
+          "next": "ci_gate",
+          "when": {
+            "fact": "verified_current_hardware_ticket",
+            "operator": "eq",
+            "value": true
+          }
+        }
+      ],
+      "default": "inconclusive",
       "id": "ticket_gate",
-      "type": "decision",
-      "branches": [
-        {
-          "when": {
-            "fact": "exact_ticket_client_ci_owner_verified",
-            "operator": "eq",
-            "value": true
-          },
-          "next": "read_endpoint"
-        }
-      ],
-      "default": "human_review"
+      "type": "decision"
     },
     {
-      "id": "read_endpoint",
-      "type": "diagnostic",
+      "branches": [
+        {
+          "next": "read_configuration",
+          "when": {
+            "fact": "configuration_available",
+            "operator": "eq",
+            "value": true
+          }
+        }
+      ],
+      "default": "waiting_evidence",
+      "id": "ci_gate",
+      "type": "decision"
+    },
+    {
+      "arguments": {
+        "resource_id": {
+          "$fact": "configuration_item_id"
+        }
+      },
+      "capability": "service.configuration.read",
+      "id": "read_configuration",
+      "next": "ci_identity_gate",
+      "type": "diagnostic"
+    },
+    {
+      "branches": [
+        {
+          "next": "read_endpoint",
+          "when": {
+            "fact": "exact_active_ci_device",
+            "operator": "eq",
+            "value": true
+          }
+        }
+      ],
+      "default": "inconclusive",
+      "id": "ci_identity_gate",
+      "type": "decision"
+    },
+    {
+      "arguments": {
+        "resource_id": {
+          "$fact": "device_uid"
+        }
+      },
       "capability": "endpoint.device.read",
+      "id": "read_endpoint",
+      "next": "online_gate",
+      "type": "diagnostic"
+    },
+    {
+      "branches": [
+        {
+          "next": "read_history",
+          "when": {
+            "fact": "exact_online_device",
+            "operator": "eq",
+            "value": true
+          }
+        }
+      ],
+      "default": "waiting_device_access",
+      "id": "online_gate",
+      "type": "decision"
+    },
+    {
       "arguments": {
         "resource_id": {
           "$fact": "device_uid"
         }
       },
-      "next": "endpoint_gate"
-    },
-    {
-      "id": "endpoint_gate",
-      "type": "decision",
-      "branches": [
-        {
-          "when": {
-            "fact": "exact_device_uid_hostname_and_online",
-            "operator": "eq",
-            "value": true
-          },
-          "next": "read_alerts"
-        }
-      ],
-      "default": "human_review"
-    },
-    {
-      "id": "read_alerts",
-      "type": "diagnostic",
       "capability": "endpoint.alert.history.search",
-      "arguments": {
-        "resource_id": {
-          "$fact": "device_uid"
-        }
-      },
-      "next": "alert_gate"
+      "id": "read_history",
+      "next": "classification_gate",
+      "type": "diagnostic"
     },
     {
-      "id": "alert_gate",
-      "type": "decision",
       "branches": [
         {
+          "next": "read_notes",
           "when": {
-            "fact": "exact_incident_alert_current_scope_verified",
+            "fact": "diagnostic_material_verified",
             "operator": "eq",
             "value": true
-          },
-          "next": "classification_gate"
+          }
         }
       ],
-      "default": "human_review"
-    },
-    {
+      "default": "inconclusive",
       "id": "classification_gate",
-      "type": "decision",
-      "branches": [
-        {
-          "when": {
-            "fact": "source_diagnostic_and_human_review_disposition_verified",
-            "operator": "eq",
-            "value": true
-          },
-          "next": "note_gate"
-        }
-      ],
-      "default": "human_review"
+      "type": "decision"
     },
     {
-      "id": "note_gate",
-      "type": "decision",
-      "branches": [
-        {
-          "when": {
-            "fact": "exact_approved_note_and_same_ticket_intent",
-            "operator": "eq",
-            "value": true
-          },
-          "next": "create_note"
-        }
-      ],
-      "default": "human_review"
-    },
-    {
-      "id": "create_note",
-      "type": "remediation",
-      "capability": "service.ticket.note.create",
       "arguments": {
-        "$fact": "trusted_exact_internal_note_create_args"
+        "ticket_id": {
+          "$fact": "target_id"
+        }
       },
-      "approval_classification": "modifying",
-      "approval_required": true,
-      "retry": {
-        "max_attempts": 1
-      },
-      "verification_step": "read_note"
-    },
-    {
-      "id": "read_note",
-      "type": "verification",
       "capability": "service.ticket.notes.search",
-      "arguments": {
-        "ticket_id": {
-          "$fact": "target_id"
-        }
-      },
-      "next": "note_readback_gate"
+      "id": "read_notes",
+      "next": "operation_gate",
+      "type": "diagnostic"
     },
     {
-      "id": "note_readback_gate",
-      "type": "decision",
       "branches": [
         {
+          "next": "handoff_gate",
           "when": {
-            "fact": "exact_internal_note_provider_readback",
+            "fact": "verified_original_note_available",
             "operator": "eq",
             "value": true
-          },
-          "next": "handoff_gate"
+          }
         }
       ],
-      "default": "human_review"
+      "default": "append_gate",
+      "id": "operation_gate",
+      "type": "decision"
     },
     {
-      "id": "handoff_gate",
-      "type": "decision",
       "branches": [
         {
+          "next": "current",
           "when": {
-            "fact": "exact_owner_promotion_to_helpdesk_human_review",
+            "fact": "verified_append_disposition",
             "operator": "eq",
-            "value": true
-          },
-          "next": "handoff_ticket"
+            "value": "current"
+          }
+        },
+        {
+          "next": "append_authority_gate",
+          "when": {
+            "fact": "verified_append_disposition",
+            "operator": "eq",
+            "value": "create"
+          }
         }
       ],
-      "default": "human_review"
+      "default": "inconclusive",
+      "id": "append_gate",
+      "type": "decision"
     },
     {
-      "id": "handoff_ticket",
-      "type": "remediation",
-      "capability": "service.ticket.update",
-      "arguments": {
-        "$fact": "trusted_exact_helpdesk_human_review_args"
-      },
+      "branches": [
+        {
+          "next": "create_note",
+          "when": {
+            "fact": "exact_promoted_internal_note_append",
+            "operator": "eq",
+            "value": true
+          }
+        }
+      ],
+      "default": "inconclusive",
+      "id": "append_authority_gate",
+      "type": "decision"
+    },
+    {
       "approval_classification": "modifying",
       "approval_required": true,
+      "arguments": {
+        "$fact": "verified_exact_note_mutation_arguments"
+      },
+      "capability": "service.ticket.note.create",
+      "id": "create_note",
       "retry": {
         "max_attempts": 1
       },
-      "verification_step": "verify_ticket"
+      "type": "remediation",
+      "verification_step": "verify_note"
     },
     {
-      "id": "verify_ticket",
-      "type": "verification",
-      "capability": "service.ticket.read",
       "arguments": {
         "ticket_id": {
           "$fact": "target_id"
         }
       },
-      "next": "ticket_readback_gate"
+      "capability": "service.ticket.notes.search",
+      "id": "verify_note",
+      "next": "note_readback_gate",
+      "type": "verification"
     },
     {
-      "id": "ticket_readback_gate",
-      "type": "decision",
       "branches": [
         {
+          "next": "verified_complete",
           "when": {
-            "fact": "exact_ticket_helpdesk_human_review_readback",
+            "fact": "exact_appended_note_creator_body_and_baseline_readback",
             "operator": "eq",
             "value": true
-          },
-          "next": "human_review"
+          }
         }
       ],
-      "default": "human_review"
+      "default": "inconclusive",
+      "id": "note_readback_gate",
+      "type": "decision"
     },
     {
-      "id": "human_review",
+      "branches": [
+        {
+          "next": "handoff_update",
+          "when": {
+            "fact": "exact_verified_note_and_handoff_promotion",
+            "operator": "eq",
+            "value": true
+          }
+        }
+      ],
+      "default": "inconclusive",
+      "id": "handoff_gate",
+      "type": "decision"
+    },
+    {
+      "approval_classification": "modifying",
+      "approval_required": true,
+      "arguments": {
+        "payload": {
+          "id": {
+            "$fact": "ticket_id"
+          },
+          "queueID": "Help Desk I",
+          "status": "Human Review"
+        }
+      },
+      "capability": "service.ticket.update",
+      "id": "handoff_update",
+      "retry": {
+        "max_attempts": 1
+      },
+      "type": "remediation",
+      "verification_step": "verify_handoff"
+    },
+    {
+      "arguments": {
+        "page_size": 2,
+        "resource_id": {
+          "$fact": "ticket_id"
+        }
+      },
+      "capability": "service.ticket.search",
+      "id": "verify_handoff",
+      "next": "handoff_readback_gate",
+      "type": "verification"
+    },
+    {
+      "branches": [
+        {
+          "next": "handoff_complete",
+          "when": {
+            "fact": "exact_handoff_readback_verified",
+            "operator": "eq",
+            "value": true
+          }
+        }
+      ],
+      "default": "inconclusive",
+      "id": "handoff_readback_gate",
+      "type": "decision"
+    },
+    {
+      "id": "verified_complete",
+      "type": "complete"
+    },
+    {
+      "id": "current",
+      "type": "complete"
+    },
+    {
+      "id": "handoff_complete",
+      "type": "complete"
+    },
+    {
+      "id": "waiting_evidence",
+      "type": "human_review"
+    },
+    {
+      "id": "waiting_device_access",
+      "type": "human_review"
+    },
+    {
+      "id": "inconclusive",
       "type": "human_review"
     }
   ],
   "trigger": {
-    "provider": "Autotask/Datto RMM",
-    "source_specific_exact_alert": true,
-    "type": "POST/BIOS startup error"
+    "cannot_claim_ticket": true,
+    "exact_ticket_only": true,
+    "provider": "Autotask",
+    "source_classifier": "existing_operational_worker",
+    "source_queue": "Jason"
   },
   "verification": {
-    "authoritative_source": "exact current Autotask ticket, DRMM endpoint/alert history and read-only device audit; ticket note and handoff readback",
-    "success_condition": "same source incident identified, hardware untouched, exact technician evidence and Human Review verified"
+    "authoritative_source": "governed exact same-client ticket/CI/device/history/audit and independent PSA note and ticket reads",
+    "success_condition": "original note proof followed by exact fixed Help Desk I / Human Review readback, with unchanged non-effect source fields"
   }
 }

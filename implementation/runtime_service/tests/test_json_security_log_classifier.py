@@ -149,3 +149,15 @@ def test_security_log_json_requires_sensitive_promotion_no_auto_alert_cleanup():
     assert planned.approval_required is True
     assert planned.approval_classification=="modifying"
     assert planned.capability=="automation.component.execute"
+
+
+@pytest.mark.parametrize("change", [
+    {"possible_side_effects": "not an alert list"},
+    {"possible_side_effects": ["invalid SOC item"]},
+    {"repair_attempt_count": True},
+    {"source_alert": {**ALERT, "companyID": "different"}},
+    {"observed_at": "invalid time"},
+])
+def test_unverified_security_log_evidence_must_not_be_classified(change):
+    with pytest.raises(JsonSecurityLogBoundaryError):
+        classify(**change)

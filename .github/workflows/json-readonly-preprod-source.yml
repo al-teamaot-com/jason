@@ -8,6 +8,7 @@ on:
       - "implementation/runtime_service/tests/test_json_*preprod.py"
       - "implementation/runtime_service/tests/test_json_governed_action_reuse.py"
       - "implementation/runtime_service/tests/test_json_readonly_shadow_pilot_legacy_parity.py"
+      - "tests/test_json_governed_read_fact_sources.py"
       - "tests/test_json_governed_shadow_integration.py"
       - "tests/test_json_readonly_shadow_pilot_acceptance.py"
       - "docs/playbooks/json/migration/**"
@@ -33,6 +34,7 @@ jobs:
           PYTHONPATH: .:implementation:implementation/runtime_service/src
         run: |
           python -m pytest -q \
+            tests/test_json_governed_read_fact_sources.py \
             tests/test_json_governed_shadow_integration.py \
             tests/test_json_readonly_shadow_pilot_acceptance.py \
             implementation/runtime_service/tests/test_json_playbook_readonly_preprod.py \

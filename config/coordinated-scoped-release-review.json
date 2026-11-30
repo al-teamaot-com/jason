@@ -1,8 +1,8 @@
 {
-  "candidate_sha": "665d376d1927fa542ae76b6592deb40adca3ef44",
-  "manifest_sha256": "9e7047bf9cb92bcd168a22c5474ab313332faf95e24381a783d3d8a1e941a194",
+  "candidate_sha": "4b5c707e07b700606c52bc22555337db21f373ca",
+  "manifest_sha256": "8d898ca6b9fb71246cd675e786e992f7b6a0a9aea763b1cdba83cc17d778e399",
   "production_authority": false,
-  "profile": "coordinated-core-release",
+  "profile": "teams-universal-runtime-20261130",
   "schema_version": "3.0",
-  "scope_sha256": "4bc291281a3021b9c0b6cf8f9a6159c1c5c51d681f1165cd506eedf8224f4f7f"
+  "scope_sha256": "0e9015c4fb45a83f5857c5c5eb5aa29e99bfffe9c198e8f0a29c6de52aa55861"
 }

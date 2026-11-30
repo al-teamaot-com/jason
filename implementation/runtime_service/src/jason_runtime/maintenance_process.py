@@ -101,11 +101,20 @@ def run_autonomy_maintenance_process(
         maintenance = application.maintenance
         if maintenance is None:
             return
+        readback = None
+        if maintenance_profile == "ticket_worker":
+            from .ticket_worker_readback import TicketWorkerReadbackPublisher
+            readback = TicketWorkerReadbackPublisher(maintenance=maintenance, settings=settings)
+            readback.publish(force=True)
         while True:
+            failed = False
             try:
                 maintenance.tick()
             except Exception:
+                failed = True
                 # Match existing bounded retry behavior; the owner lock is
                 # retained across any recoverable maintenance tick failure.
                 logger.exception("Autonomy maintenance cycle failed; retrying on next tick")
+            if readback is not None:
+                readback.publish(tick_failed=failed)
             time.sleep(max(0.05, float(idle_sleep_seconds)))

@@ -984,6 +984,9 @@ class AutotaskTicketUpdateConnector(AutotaskMutationConnector):
                 ticket_id=expected["id"],
             )
             self._verify(expected=expected, observed=observed)
+            before = request.arguments.get("expected_before")
+            if isinstance(before, Mapping) and "companyID" in before:
+                self._verify(expected={"id": expected["id"], "companyID": before["companyID"]}, observed=observed)
         except Exception as error:
             self._audit.record(
                 "connector.mutation.verification_failed",
@@ -1015,6 +1018,8 @@ class AutotaskTicketUpdateConnector(AutotaskMutationConnector):
             "ticketId": expected["id"],
             "verifiedFields": sorted(key for key in expected if key != "id"),
         }
+        if type(observed.get("companyID")) is int and observed["companyID"] > 0:
+            data["jasonVerification"]["companyId"] = observed["companyID"]
         self._notify_ticket_attention("ticket_changed", int(expected["id"]))
         return ConnectorResult(
             capability=result.capability,

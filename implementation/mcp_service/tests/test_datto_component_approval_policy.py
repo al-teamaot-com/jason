@@ -1,9 +1,31 @@
 from types import SimpleNamespace
 
+import pytest
+
 from jason_mcp import server
 
 
+@pytest.fixture(autouse=True)
+def isolate_execution_ledger(monkeypatch, tmp_path):
+    ledger = server.SQLiteGovernedExecutionLedger(str(tmp_path / "approvals.sqlite3"))
+    ledger.initialize()
+    monkeypatch.setattr(server, "_governed_execution_ledger", lambda: ledger)
+
+
 def set_scope(monkeypatch):
+    # UID-only requests must resolve against the complete live catalog.
+    catalog = {
+        "component-dns": "Get-DNS Settings AOT Ver 06042025-1",
+        "component-edr": "Check Datto EDR/AV Status AOT Ver 12122025-1",
+        "component-reboot": "Scheduled Reboot AOT Ver 12112025-1",
+    }
+
+    def resolve_uid(uid):
+        if uid not in catalog:
+            raise ValueError("DATTO_COMPONENT_IDENTITY_MISMATCH")
+        return uid, catalog[uid]
+
+    monkeypatch.setattr(server, "_resolve_live_datto_component_uid", resolve_uid)
     monkeypatch.setattr(
         server,
         "_verify_managed_datto_component_target",
@@ -358,6 +380,7 @@ def test_exact_technician_approved_reboot_with_failed_narrower_remedy_has_bound_
     approvals, calls = install_runtime(monkeypatch)
     review = remediation_review("other-managed-device", reboot=True)
     review["problem"] = "Printer queue still fails after verified targeted spooler restart."
+    review["narrower_options"][0]["action"] = "Restart the print spooler service"
     result = server._governed_execute(
         capability_name="automation.component.execute",
         arguments={
@@ -465,3 +488,136 @@ def test_jason_root_probe_positive_approval_is_exact_per_run(monkeypatch, tmp_pa
     assert len(calls) == 1 and len(approvals) == 1
     assert approvals[0].decided_by == "person-al"
     assert calls[0].arguments["variables"] == {"usrInput": "id -u"}
+
+
+def install_shared_approval(monkeypatch, *, delivery=True):
+    app = server._runtime()
+    requests = []
+    def issue(*, request, identity, reuse_intent=False, request_key=None):
+        assert reuse_intent is True
+        requests.append((request, identity))
+        if not delivery:
+            raise PermissionError("no reviewed route")
+        return {"delivered": True, "approval_id": "planapproval-controlled-test"}
+    app.universal_approval_handler = SimpleNamespace(request_approval=issue)
+    monkeypatch.setattr(server, "_runtime", lambda: app)
+    monkeypatch.setattr(server, "_authenticated_microsoft_transport_identity",
+                        lambda: ("tenant", "object"))
+    return requests
+
+
+def test_shared_approval_requires_signed_teams_decision_for_per_run_action(monkeypatch):
+    set_scope(monkeypatch)
+    approvals, calls = install_runtime(monkeypatch)
+    requests = install_shared_approval(monkeypatch)
+    result = server._governed_execute(
+        capability_name="automation.component.execute",
+        arguments={"device_uid": "other-managed-device",
+                   "component_uid": "component-reboot",
+                   "jason_remediation_review": remediation_review("other-managed-device", reboot=True)},
+        explicit_approval=True,
+    )
+    assert result["status"] == "awaiting_approval"
+    assert result["executed"] is False
+    assert result["channel"] == "microsoft_teams"
+    assert len(requests) == 1
+    request, identity = requests[0]
+    assert request.arguments["device_uid"] == "other-managed-device"
+    assert request.arguments["component_uid"] == "component-reboot"
+    assert "reviewed-remediation-impact:host_disruption" in request.policy_ids
+    assert request.approval_id is None and not request.approval_present
+    assert identity.authentication_assurance == "entra-oauth-bearer"
+    assert approvals == calls == []
+
+
+def test_shared_approval_does_not_require_chat_confirmation_before_card(monkeypatch):
+    set_scope(monkeypatch)
+    approvals, calls = install_runtime(monkeypatch)
+    requests = install_shared_approval(monkeypatch)
+    result = server._governed_execute(
+        capability_name="automation.component.execute",
+        arguments={"device_uid": "other-managed-device",
+                   "component_uid": "component-reboot",
+                   "jason_remediation_review": remediation_review("other-managed-device", reboot=True)},
+    )
+    assert result["status"] == "awaiting_approval"
+    assert len(requests) == 1 and approvals == calls == []
+
+
+def test_shared_approval_no_legacy_fallback_when_route_missing(monkeypatch):
+    set_scope(monkeypatch)
+    approvals, calls = install_runtime(monkeypatch)
+    requests = install_shared_approval(monkeypatch, delivery=False)
+    result = server._governed_execute(
+        capability_name="automation.component.execute",
+        arguments={"device_uid": "other-managed-device",
+                   "component_uid": "component-reboot",
+                   "jason_remediation_review": remediation_review("other-managed-device", reboot=True)},
+        explicit_approval=True,
+    )
+    assert result["status"] == "blocked"
+    assert len(requests) == 1 and approvals == calls == []
+
+
+def test_shared_approval_preserves_existing_standing_safe_policy(monkeypatch):
+    set_scope(monkeypatch)
+    approvals, calls = install_runtime(monkeypatch)
+    requests = install_shared_approval(monkeypatch)
+    result = server._governed_execute(
+        capability_name="automation.component.execute",
+        arguments={"device_uid": "device-123", "component_uid": "component-dns"},
+    )
+    assert result["status"] == "succeeded"
+    assert len(calls) == len(approvals) == 1
+    assert approvals[0].decided_by == "policy:datto-standing-safe"
+    assert requests == []
+
+
+def test_enforced_mode_with_missing_handler_never_falls_back_to_chat_approval(monkeypatch):
+    set_scope(monkeypatch)
+    approvals,calls=install_runtime(monkeypatch)
+    monkeypatch.setenv("JASON_UNIVERSAL_APPROVAL_MODE","enforced")
+    result=server._governed_execute(
+        capability_name="automation.component.execute",
+        arguments={"device_uid":"other-managed-device","component_uid":"component-reboot",
+                   "jason_remediation_review":remediation_review("other-managed-device",reboot=True)},
+        explicit_approval=True)
+    assert result["status"]=="blocked"
+    assert result["error_code"]=="SHARED_TEAMS_APPROVAL_NOT_AVAILABLE"
+    assert not result["executed"] and not approvals and not calls
+
+
+def test_shared_request_key_is_provenance_and_removed_from_provider_arguments(monkeypatch):
+    set_scope(monkeypatch)
+    approvals,calls=install_runtime(monkeypatch)
+    app=server._runtime()
+    captured=[]
+    def issue(**kw):
+        captured.append(kw)
+        return {"delivered":True,"approval_id":"planapproval-test"}
+    app.universal_approval_handler=SimpleNamespace(request_approval=issue)
+    monkeypatch.setattr(server,"_runtime",lambda:app)
+    monkeypatch.setattr(server,"_authenticated_microsoft_transport_identity",lambda:("tenant","object"))
+    result=server._governed_execute(capability_name="automation.component.execute",arguments={
+        "device_uid":"other-managed-device","component_uid":"component-reboot",
+        "jason_request_key":"agent-generated-operation-2",
+        "jason_remediation_review":remediation_review("other-managed-device",reboot=True)})
+    assert result["status"]=="awaiting_approval" and not approvals and not calls
+    assert captured[0]["request_key"]=="agent-generated-operation-2" and captured[0]["reuse_intent"] is True
+    assert "jason_request_key" not in captured[0]["request"].arguments
+
+
+def test_shared_helper_reports_retained_unknown_plan_id(monkeypatch):
+    set_scope(monkeypatch)
+    approvals,calls=install_runtime(monkeypatch)
+    app=server._runtime()
+    app.universal_approval_handler=SimpleNamespace(request_approval=lambda **kw:{
+        "approval_id":"planapproval-retained","status":"indeterminate","retained":True,
+        "reason_code":"step_execution_OSError"})
+    monkeypatch.setattr(server,"_runtime",lambda:app)
+    monkeypatch.setattr(server,"_authenticated_microsoft_transport_identity",lambda:("tenant","object"))
+    result=server._governed_execute(capability_name="automation.component.execute",arguments={
+        "device_uid":"other-managed-device","component_uid":"component-reboot",
+        "jason_remediation_review":remediation_review("other-managed-device",reboot=True)})
+    assert result["status"]=="indeterminate" and result["approval_id"]=="planapproval-retained"
+    assert result["retained"] is True and not approvals and not calls

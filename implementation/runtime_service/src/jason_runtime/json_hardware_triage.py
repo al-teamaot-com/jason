@@ -40,6 +40,7 @@ def classify_hardware_triage(
     endpoint: Mapping[str, Any],
     alerts: Sequence[Mapping[str, Any]],
     audit: Mapping[str, Any] | None = None,
+    ticket_title: str = "",
 ) -> HardwareTriageAssessment:
     if playbook not in {"disk_bad_block_event_7", "post_error_investigation"}:
         raise JsonHardwareTriageError("HARDWARE_SOURCE_NOT_ALLOWED")
@@ -88,7 +89,7 @@ def classify_hardware_triage(
         raise JsonHardwareTriageError("HARDWARE_ALERT_UID_MISSING")
     recurring = len(valid) >= 2 or len(unique_tickets) >= 2
     role = json.dumps({
-        "device_type":endpoint.get("device_type"),
+        "device_type":endpoint.get("device_type"), "ticket_title":ticket_title,
         "operating_system":endpoint.get("operating_system") or endpoint.get("operatingSystem"),
     },sort_keys=True,default=str).casefold()
     protected = any(token in role for token in (

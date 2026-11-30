@@ -112,6 +112,119 @@ def test_reload_picks_up_atomic_configuration_update_and_rejects_invalid_replace
         source.load()
 
 
+
+def test_notification_event_is_a_configured_registry_not_a_fixed_workflow_enum():
+    raw = json.loads(POLICY.read_text())
+    raw["enabled"] = True
+    raw["events"]["vulscan.ticket.blocked"] = {
+        "title": "Investigation requires action",
+        "message": "An authorized technician needs to review the evidence.",
+    }
+    policy = TeamsWorkflowConfiguration.parse(raw)
+    assert policy.event("vulscan.ticket.blocked")["title"] == "Investigation requires action"
+    assert policy.event("completed")["title"] == "Request completed"
+    assert "vulscan.ticket.blocked" in policy.raw["events"]
+    # This registry only configures presentation; no approval, actor or
+    # execution authority is added by a new event definition.
+    assert "vulscan.ticket.blocked" not in {t["capability"] for t in policy.raw["templates"]}
+    with pytest.raises(TeamsConfigurationError, match="registered"):
+        policy.event("not_registered")
+    raw["enabled"] = False
+    with pytest.raises(TeamsConfigurationError, match="enabled"):
+        TeamsWorkflowConfiguration.parse(raw).event("vulscan.ticket.blocked")
+
+
+@pytest.mark.parametrize("event_name", [
+    "", "Invalid Uppercase", "a/b", "a..b", ".leading", "trailing.",
+    "x" * 97, "drop;tables", "claim:execute",
+])
+def test_notification_registry_rejects_invalid_event_identifiers(event_name):
+    raw = json.loads(POLICY.read_text())
+    raw["events"][event_name] = {"title": "Bad", "message": "Rejected"}
+    with pytest.raises(TeamsConfigurationError, match="invalid governed notification"):
+        TeamsWorkflowConfiguration.parse(raw)
+
+
+def test_notification_registry_enforces_capacity_and_explicit_card_presentation():
+    from jason_runtime.universal_interaction.teams import render_configured_event
+    raw = json.loads(POLICY.read_text())
+    raw["enabled"] = True
+    raw["events"]["backup.validation_failed"] = {
+        "title": "Backup verification failed",
+        "message": "An operator should inspect the backup job.",
+    }
+    active = TeamsWorkflowConfiguration.parse(raw)
+    result = render_configured_event(active, card(), event="backup.validation_failed")
+    assert result["body"][0]["text"] == "Backup verification failed"
+    assert result["actions"] == []
+    with pytest.raises(TeamsConfigurationError, match="registered"):
+        render_configured_event(active, card(), event="unknown")
+    raw["events"] = {f"event.{i}": {"title": "a", "message": "b"} for i in range(129)}
+    with pytest.raises(TeamsConfigurationError, match="invalid governed notification"):
+        TeamsWorkflowConfiguration.parse(raw)
+
+
+def test_root_policy_default_is_on_existing_root_readonly_mount():
+    from jason_runtime.teams_workflow_configuration import ROOT_TEAMS_WORKFLOW_POLICY
+    assert str(ROOT_TEAMS_WORKFLOW_POLICY) == (
+        "/etc/jason-owner-release/coordinated-readback/teams-workflow-policy-v1.json"
+    )
+
+
+def test_optional_root_policy_requires_preexisting_sealed_file(tmp_path):
+    from jason_runtime.teams_workflow_configuration import select_teams_workflow_source
+    target = tmp_path / "teams-policy.json"
+    assert select_teams_workflow_source("", fallback_path=target) is None
+    raw = json.loads(POLICY.read_text())
+    raw["enabled"] = True
+    target.write_text(json.dumps(raw))
+    selected = select_teams_workflow_source("", fallback_path=target)
+    assert selected.require_root_owner is True
+    with pytest.raises(TeamsConfigurationError, match="untrusted Root-owned"):
+        selected.load()
+    # A symlink is never trusted, including if it points to a readable policy.
+    link = tmp_path / "linked-policy.json"
+    link.symlink_to(target)
+    with pytest.raises(TeamsConfigurationError, match="Root-owned Teams"):
+        select_teams_workflow_source("", fallback_path=link).load()
+    # No fallback is permitted for an invalid selected policy.
+    with pytest.raises(TeamsConfigurationError):
+        selected.load()
+
+
+def test_explicit_policy_selection_preserves_legacy_hot_reload(tmp_path):
+    from jason_runtime.teams_workflow_configuration import select_teams_workflow_source
+    path = tmp_path / "selected.json"
+    raw = json.loads(POLICY.read_text())
+    raw["enabled"] = True
+    path.write_text(json.dumps(raw))
+    source = select_teams_workflow_source(str(path), fallback_path=tmp_path / "absent")
+    assert source.require_root_owner is False
+    assert source.load().enabled
+    raw["events"]["ops.completed"] = {
+        "title": "Operations completed", "message": "The external test event completed.",
+    }
+    replacement = tmp_path / "replacement"
+    replacement.write_text(json.dumps(raw))
+    replacement.replace(path)
+    assert source.load().event("ops.completed")["title"] == "Operations completed"
+    path.write_text("{}")
+    with pytest.raises(TeamsConfigurationError):
+        source.load()
+
+
+def test_root_policy_read_fails_closed_on_nonregular_files_and_broken_links(tmp_path):
+    from jason_runtime.teams_workflow_configuration import select_teams_workflow_source
+    folder = tmp_path / "directory-policy"
+    folder.mkdir()
+    source = select_teams_workflow_source("", fallback_path=folder)
+    with pytest.raises(TeamsConfigurationError, match="Root-owned Teams"):
+        source.load()
+    link = tmp_path / "broken"
+    link.symlink_to(tmp_path / "nonexistent")
+    with pytest.raises(TeamsConfigurationError, match="Root-owned Teams"):
+        select_teams_workflow_source("", fallback_path=link).load()
+
 def test_card_configuration_cannot_omit_required_purchase_scope():
     p = json.loads(POLICY.read_text())
     p['templates'][0]['primary'] = []

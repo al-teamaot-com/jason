@@ -1390,3 +1390,225 @@ def test_worker_replacement_retained_plan_restores_partial_fixture_write(tmp_pat
             path.chmod(before[path][3])
     assert {p: p.read_bytes() for p in paths} == {p: image[0] for p, image in before.items()}
     assert retained["preserved_images"] == m.encode({m.RECEIPT: inputs["observed"][m.RECEIPT]})
+
+
+def reviewed_worker_plan():
+    p=plan()
+    p.update(predecessor_candidate_sha=m.REVIEWED_WORKER_BASELINE,
+             temporary_timer_stops=list(m.TIMERS+m.POST_RETIREMENT_TRIGGERS),
+             installation_targets=sorted(map(str,m.POST_RETIREMENT_READER_TARGETS)),
+             post_retirement_reader_targets=sorted(map(str,m.POST_RETIREMENT_READER_TARGETS)),
+             post_retirement_source_baseline=m.POST_RETIREMENT_SOURCE_BASELINE,
+             preserve_retired_freeze_and_components=True,
+             reviewed_worker_source_review={
+                 "baseline":m.REVIEWED_WORKER_BASELINE,
+                 "candidate":p["policy"]["candidate_sha"],
+                 "reviewed_source_paths":sorted(m.REVIEWED_WORKER_SCOPE_FILES),
+                 "excluded_source_paths":["docs/roadmaps/Project-Jason-TODO-and-Future-Ideas.md"],
+             },
+             worker_replacements=sorted(m.REVIEWED_WORKER_WORKERS),
+             required_scheduled_cycles=2,
+             source_integration_policy="independent_source_v1",
+             production_transaction_mutex_preserved=True,
+             exact_native_release_records_unchanged=True,
+             source_merges_not_rolled_back=True,
+             release_gate_retry_budget_seconds=20,
+             quarantine_existing_todo_identity="TODO-OPS-013",
+             conflicted_issues=[1459,1500],
+             preserve_existing_issue_authority=True,
+             engineering_progress_detector_required=True,
+             breaker_policy_source=m.BREAKER_POLICY_SOURCE,
+             protected_health={"effective_policy_sha256":"a"*64})
+    return p
+
+
+def test_reviewed_worker_successor_preserves_exact_bounded_authority():
+    p=reviewed_worker_plan()
+    assert m.pipeline_scope_sha(p)==m.digest(m.canon(p))
+    assert m.REVIEWED_WORKER_WORKERS=={"engineering_pipeline.py"}
+    assert not (set(m.REVIEWED_WORKER_SCOPE_FILES) & set(m.REVIEWED_WORKER_SUPPORTING_FILES))
+    assert m.REVIEWED_WORKER_BASELINE in m.CLOSED_LOOP_BASELINES
+    assert m.REVIEWED_WORKER_BASELINE in m.CUSTODY_BASELINES
+    assert m.REVIEWED_WORKER_BASELINE in m.SUCCESSOR_BASELINES
+
+
+@pytest.mark.parametrize("key,value",[
+    ("worker_replacements",["release_manager_host_runner.py"]),
+    ("required_scheduled_cycles",0),
+    ("provider_writes",True),
+    ("production_authority",True),
+    ("runtime_or_mcp_restart_allowed",True),
+    ("release_gate_retry_budget_seconds",0),
+    ("production_transaction_mutex_preserved",False),
+    ("breaker_policy_source",{}),
+    ("reviewed_worker_source_review",{}),
+])
+def test_reviewed_worker_exact_scope_denies_widened_authority(key,value):
+    p=reviewed_worker_plan()
+    p[key]=value
+    with pytest.raises(PermissionError):
+        m.pipeline_scope_sha(p)
+
+
+def test_reviewed_worker_delta_inventories_unrelated_source_without_installing_it():
+    names=set(m.REVIEWED_WORKER_SCOPE_FILES)|{"docs/roadmaps/Project-Jason-TODO-and-Future-Ideas.md"}
+    def fake_git(*args):
+        if args[0]=="merge-base":
+            assert args[-2:]==(m.REVIEWED_WORKER_BASELINE,"a"*40)
+            return b""
+        assert args[:3]==("diff","--no-renames","--name-only")
+        return ("\n".join(sorted(names))+"\n").encode()
+    result=m.review_reviewed_worker_delta(fake_git,"a"*40)
+    assert result["reviewed_source_paths"]==sorted(m.REVIEWED_WORKER_SCOPE_FILES)
+    assert result["excluded_source_paths"]==["docs/roadmaps/Project-Jason-TODO-and-Future-Ideas.md"]
+    assert "tools/engineering_pipeline.py" not in result["excluded_source_paths"]
+
+
+@pytest.mark.parametrize("foreign", [
+    "tools/pmv4_e_engineering_manager_transaction.py",
+    "tools/pmv4_e_engineering_manager_client.py",
+    "infrastructure/pmv4-e-engineering-manager/systemd/jason-pmv4-engineering.service",
+    "config/release-breaker-self-recovery-policy.json",
+])
+def test_reviewed_worker_source_review_rejects_protected_drift(foreign):
+    names=set(m.REVIEWED_WORKER_SCOPE_FILES)|{foreign}
+    def fake_git(*args):
+        return (("\n".join(sorted(names))+"\n").encode()
+                if args[0]=="diff" else b"")
+    with pytest.raises(PermissionError,match="PROTECTED_SOURCE_DRIFT"):
+        m.review_reviewed_worker_delta(fake_git,"a"*40)
+
+
+def test_reviewed_worker_source_delta_rejects_missing_scope():
+    names=set(m.REVIEWED_WORKER_SCOPE_FILES)-{"tools/engineering_pipeline.py"}
+    def fake_git(*args):
+        return (("\n".join(sorted(names))+"\n").encode()
+                if args[0]=="diff" else b"")
+    with pytest.raises(PermissionError,match="DELTA_INCOMPLETE"):
+        m.review_reviewed_worker_delta(fake_git,"a"*40)
+
+
+def test_reviewed_worker_uses_retired_freeze_component_readback_not_legacy_file():
+    a=object.__new__(m.PipelineSuccessor)
+    a.predecessor=m.REVIEWED_WORKER_BASELINE
+    a.component_aware_protected=lambda: {"health":"component-aware"}
+    assert a.protected()=={"health":"component-aware"}
+    a.n={"FREEZE":object()}
+    assert a.transaction_triggers()==m.TIMERS+m.POST_RETIREMENT_TRIGGERS
+    assert a.transaction_reader_services()==(m.SERVICES[1],)+m.POST_RETIREMENT_SERVICES
+
+
+def test_reviewed_worker_retains_native_reader_rebind_targets():
+    from tools import pmv4_e_engineering_manager_guard as g
+    a=object.__new__(m.PipelineSuccessor)
+    a.predecessor=m.REVIEWED_WORKER_BASELINE
+    a.changed_workers=m.REVIEWED_WORKER_WORKERS
+    a.release=m.ROOT/"releases"/("a"*40)/"tools"
+    a.g={"ARTIFACTS":g.ARTIFACTS,"PIPELINE_ARTIFACTS":g.PIPELINE_ARTIFACTS}
+    targets=a.approved_targets()
+    assert m.POST_RETIREMENT_READER_TARGETS <= targets
+    assert m.POLICY not in targets and m.ENV not in targets
+    assert m.POST_RETIREMENT_CONFIG not in targets
+
+
+@pytest.mark.parametrize("key,value",[
+    ("post_retirement_reader_targets",[]),
+    ("post_retirement_source_baseline","0"*40),
+    ("preserve_retired_freeze_and_components",False),
+    ("temporary_timer_stops",list(m.TIMERS)),
+])
+def test_reviewed_worker_rejects_legacy_freeze_topology_or_reader_skip(key,value):
+    p=reviewed_worker_plan()
+    p[key]=value
+    with pytest.raises(PermissionError):
+        m.pipeline_scope_sha(p)
+
+
+def _retained_offer_probe():
+    """Capture the real reviewed Root reader command; never execute Root code."""
+    a=object.__new__(m.PipelineSuccessor)
+    a.p={}
+    a.retired_control_snapshot=lambda: {}
+    seen=[]
+    def record(argv,timeout=90):
+        seen.append(argv)
+        raise RuntimeError("probe_captured")
+    a.command=record
+    with pytest.raises(RuntimeError,match="probe_captured"):
+        a.component_aware_protected()
+    assert len(seen)==1
+    assert seen[0][:4]==["/usr/bin/python3","-I","-B","-c"]
+    return seen[0][4]
+
+
+@pytest.mark.parametrize("alter",[
+    {},
+    {"journal_status":"pending"},
+    {"journal_outcome":"rollback_complete"},
+    {"journal_manifest":"wrong"},
+    {"journal_scope":"wrong"},
+    {"live_release_id":"release-foreign"},
+    {"unresolved_extra_journal":True},
+])
+def test_retained_release_pointer_requires_exact_completed_readback(monkeypatch,tmp_path,capsys,alter):
+    import sys
+    import tools
+    from types import SimpleNamespace
+    probe=_retained_offer_probe()
+    release_id="release-665d376d1927fa54"
+    directory=tmp_path/"transactions"
+    directory.mkdir()
+    (directory/(release_id+".json")).write_text("{}")
+    if alter.get("unresolved_extra_journal"):
+        (directory/"release-foreign.json").write_text("{}")
+    manifest={"release_id":release_id,"scope_sha256":"expected-scope"}
+    offer={"manifest":manifest}
+    journal={"outcome":alter.get("journal_outcome","production_components_verified"),
+             "status":alter.get("journal_status","outcome_recorded"),
+             "manifest_sha256":alter.get("journal_manifest","expected-manifest"),
+             "scope_sha256":alter.get("journal_scope","expected-scope")}
+    def root_json(path):
+        return journal if path.name==release_id+".json" else {
+            "outcome":"unresolved"
+        }
+    h=SimpleNamespace(
+        verify_installed_policy=lambda: {
+            "source_sha":"source","schema_version":"3.0",
+            "per_release_review_required":True
+        },
+        active_staged_offer=lambda:offer,
+        root_json=root_json,
+        PRIVATE=tmp_path,
+        RESOLVED={"production_components_verified"},
+        digest=lambda _: "expected-manifest",
+    )
+    r=SimpleNamespace(verify_live=lambda:{
+        "schema_version":"3.0",
+        "release_id":alter.get("live_release_id",release_id),
+        "host_revision":"lkg",
+    })
+    monkeypatch.setattr(tools,"scoped_backport_coordinated_host",h,raising=False)
+    monkeypatch.setattr(tools,"scoped_backport_component_readback",r,raising=False)
+    prior=list(sys.path)
+    try:
+        if alter:
+            with pytest.raises((AssertionError,FileNotFoundError,KeyError,ValueError)):
+                exec(probe,{"__name__":"test_readonly_probe"})
+        else:
+            exec(probe,{"__name__":"test_readonly_probe"})
+            assert '"release_id": "release-665d376d1927fa54"' in capsys.readouterr().out
+    finally:
+        sys.path[:]=prior
+
+
+def test_completed_offer_probe_does_not_mutate_root_state():
+    probe=_retained_offer_probe()
+    assert "active_staged_offer()" in probe
+    assert "production_components_verified" in probe
+    assert "outcome_recorded" in probe
+    assert "manifest_sha256" in probe
+    assert "scope_sha256" in probe
+    assert "s['release_id']" in probe
+    assert "all(h.root_json(x).get('outcome') in h.RESOLVED" in probe
+    assert "os.unlink" not in probe
+    assert "atomic_root_json" not in probe

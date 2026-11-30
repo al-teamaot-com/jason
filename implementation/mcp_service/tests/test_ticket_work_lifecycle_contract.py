@@ -106,11 +106,9 @@ def test_start_captures_original_queue_and_status(monkeypatch):
 
 
 def test_human_review_handoff_routes_to_helpdesk_i_in_progress(monkeypatch):
-    claim = SimpleNamespace(
-        state="claimed",
-        original_queue_id=8,
-        original_status_id=1,
-    )
+    from jason_mcp.ticket_work_claim_store import TicketWorkClaim
+    claim = TicketWorkClaim(123, 8, 1, "claimed", "2026-11-29T00:00:00Z",
+                            claimed_at="2026-11-29T00:01:00Z")
     monkeypatch.setattr(
         server,
         "_ticket_work_claim_store",
@@ -136,11 +134,9 @@ def test_human_review_handoff_routes_to_helpdesk_i_in_progress(monkeypatch):
 
 
 def test_legacy_human_intervention_alias_routes_to_human_review(monkeypatch):
-    claim = SimpleNamespace(
-        state="claimed",
-        original_queue_id=8,
-        original_status_id=1,
-    )
+    from jason_mcp.ticket_work_claim_store import TicketWorkClaim
+    claim = TicketWorkClaim(123, 8, 1, "claimed", "2026-11-29T00:00:00Z",
+                            claimed_at="2026-11-29T00:01:00Z")
     monkeypatch.setattr(
         server,
         "_ticket_work_claim_store",
@@ -162,11 +158,9 @@ def test_legacy_human_intervention_alias_routes_to_human_review(monkeypatch):
 
 
 def test_non_human_review_handoff_restores_only_trusted_preclaim_state(monkeypatch):
-    claim = SimpleNamespace(
-        state="claimed",
-        original_queue_id=8,
-        original_status_id=1,
-    )
+    from jason_mcp.ticket_work_claim_store import TicketWorkClaim
+    claim = TicketWorkClaim(123, 8, 1, "claimed", "2026-11-29T00:00:00Z",
+                            claimed_at="2026-11-29T00:01:00Z")
     monkeypatch.setattr(
         server,
         "_ticket_work_claim_store",
@@ -623,7 +617,9 @@ def _verified_resolution_package():
 
 
 def test_complete_work_builds_verified_resolution_ingestion_package(monkeypatch):
-    claim = SimpleNamespace(state="claimed")
+    from jason_mcp.ticket_work_claim_store import TicketWorkClaim
+    claim = TicketWorkClaim(123, 8, 1, "claimed", "2026-11-29T00:00:00Z",
+                            claimed_at="2026-11-29T00:01:00Z")
     monkeypatch.setattr(
         server,
         "_ticket_work_claim_store",
@@ -646,8 +642,9 @@ def test_complete_work_builds_verified_resolution_ingestion_package(monkeypatch)
 
     assert result["payload"] == {"id": 123, "status": "Complete"}
     assert result["jason_policy_class"] == "ticket_work_complete"
+    assert result["jason_work_claim_sha256"] == claim.fingerprint
     package = result["jason_resolution_package"]
-    assert package["case_id"] == "autotask-ticket-123-resolution-v1"
+    assert package["case_id"] == "autotask-ticket-123-resolution-" + claim.fingerprint
     assert package["company_id"] == "99"
     assert len(package["steps"]) == 3
     assert package["steps"][1]["approval_required"] is True
@@ -716,3 +713,52 @@ def test_complete_work_requires_terminal_verification_step(monkeypatch):
                 "resolution": package,
             },
         )
+
+
+def test_mcp_recovers_expired_held_success_before_new_approval_or_provider(tmp_path, monkeypatch):
+    from datetime import timedelta
+    from pathlib import Path
+
+    # This adapter regression needs the MCP suite's declared SDK dependencies.
+    monkeypatch.syspath_prepend(str(
+        Path(__file__).resolve().parents[2] / "runtime_service" / "tests"))
+    from test_direct_ticket_work_guard import completion_env, direct_request, provider_effect
+    from jason_runtime.ticket_work_closeout import direct_ticket_work_guard
+
+    env = completion_env(tmp_path)
+    request = direct_request(env, "ticket_work_complete")
+    hook = env.handler.plan_runner.ticket_closeout
+    with direct_ticket_work_guard(claims=hook.claims, request=request, execution_ledger=env.execution_ledger):
+        provider_effect(env, request, known_success=True)
+    env.now += timedelta(minutes=6)
+    before = env.execution_ledger.evidence(request.approval_id)
+    authority = env.handler.service.teams_flow.resume_bridge.authority
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("historical closeout attempted a new approval or provider action")
+
+    app = SimpleNamespace(identity_authority=authority, universal_approval_handler=env.handler,
+        capabilities=SimpleNamespace(get_current=lambda **_: SimpleNamespace(
+            metadata={"mcp_action_enabled": "true"}, risk_level=SimpleNamespace(value="low"))),
+        governed_orchestrator=SimpleNamespace(execute=forbidden))
+    monkeypatch.setattr(server, "_runtime", lambda: app)
+    monkeypatch.setattr(server, "_authenticated_write_identity", lambda: (
+        request.principal_id, request.organization_id, "entra-oauth-bearer", request.client_id))
+    monkeypatch.setattr(server, "_canonicalize_governed_action_arguments", lambda *_: request.arguments)
+    monkeypatch.setattr(server, "_ticket_work_claim_store", lambda: hook.claims)
+    monkeypatch.setattr(server, "_governed_execution_ledger", lambda: env.execution_ledger)
+    monkeypatch.setattr(server, "_resolution_memory_ingestion_service", lambda: hook.resolutions)
+    monkeypatch.setattr(type(env.execution_ledger), "reserve_approval", forbidden)
+    monkeypatch.setattr(type(authority.approvals), "put", forbidden)
+    monkeypatch.setattr(server, "_request_shared_teams_approval", forbidden)
+    result = server._governed_execute(capability_name=request.capability_name,
+                                     arguments=request.arguments)
+    assert result["status"] == "succeeded" and result["executed"] is False
+    assert result["historical_execution_id"] == request.execution_id
+    assert result["resolution_memory"]["status"] == "succeeded"
+    claim = hook.claims.get(123)
+    assert claim.state == "completed" and not claim.transition_intent_sha256
+    assert hook.resolutions.store.get_case(case_id=claim.resolution_case_id,
+        organization_id=request.organization_id, client_id=request.client_id).owner == request.principal_id
+    assert env.execution_ledger.evidence(request.approval_id) == before
+    assert len(env.transport.calls) == 1

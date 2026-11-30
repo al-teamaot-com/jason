@@ -470,6 +470,54 @@ def test_other_owner_level_request_uses_identical_teams_interface(harness):
     assert harness.approvals.get(existing.approval_id).status.value == "pending"
 
 
+
+def test_new_workflow_reuses_one_notification_and_approval_interface(harness):
+    """No Teams-specific sender, gateway callback or workflow exception."""
+    from jason_runtime.universal_interaction import interaction_from_owner_approval
+    notification = notice(
+        workflow="unregistered.asset.audit",
+        interaction_id="ui.new.asset.notice",
+        correlation_id="trace.new.asset.1",
+        title="Asset audit completed",
+        summary="AOT internal verification finished",
+        facts=(Fact("Source", "registered asset audit"),),
+    )
+    notice_receipt = harness.svc.dispatch(notification)
+    assert notice_receipt.channel_id == "teams"
+    assert len(harness.transport.calls) == 1
+    assert "actions" not in harness.transport.calls[0][2]
+
+    request = ApprovalRequest(
+        approval_id="approval.new.asset.1", request_id="new.asset.recheck",
+        correlation_id="trace.new.asset.2",
+        organization_id="aot", client_id=None,
+        requested_by="svc-asset-audit", capability="asset.audit.recheck",
+        requested_mode="governed:test", requested_at=NOW,
+        expires_at=NOW + timedelta(minutes=30),
+        authorized_approver_ids=("owner-al",),
+        presentation=ApprovalPresentation(
+            title="Asset audit follow-up", summary="Approve a no-write check",
+            facts=(("Scope", "AOT internal only"),)),
+    )
+    harness.approvals.put(request)
+    harness.auth.route = route(purpose=MessagePurpose.APPROVAL_REQUEST)
+    harness.teams.approval_callbacks_registered = True
+    harness.svc.approval_dispatch_enabled = True
+    proposal = interaction_from_owner_approval(
+        request, interaction_id="ui.new.asset.approval", workflow="unregistered.asset.audit",
+    )
+    approval_receipt = harness.svc.dispatch(proposal)
+    assert approval_receipt.channel_id == notice_receipt.channel_id
+    assert len(harness.transport.calls) == 2
+    assert {a["data"]["decision"] for a in harness.transport.calls[1][2]["actions"]} >= {
+        "approve", "deny",
+    }
+    assert harness.approvals.get(request.approval_id).status.value == "pending"
+    # Publishing a card is never itself approval or permission to execute.
+    with pytest.raises(InteractionRejected, match="already claimed"):
+        harness.svc.dispatch(proposal)
+    assert len(harness.transport.calls) == 2
+
 def test_owner_request_wrong_recipient_or_terminal_status_blocks_message(harness):
     from dataclasses import replace
     from connectors.src.jason_connectors.approval_requests import ApprovalRequestStatus

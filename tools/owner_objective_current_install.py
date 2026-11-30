@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Reviewed, one-use bootstrap of current-mode native release approval.
+"""Reviewed installation and recovery of the existing native approval control.
 
 Run only from a Root-sealed exact protected-source bundle. Inspection is
-read-only. Apply requires an independently authenticated Entra Owner and the
-exact displayed activation digest. A retained intent permits rollback only.
-Never deploy a container or issue an approval for a production release here.
+read-only. Each apply mode requires its own independently verified exact
+approval. Initial independent-anchor admission preserves the consumed earlier
+enrollment and may reload only its reviewed existing containers. Its original
+retained proof permits exact rollback or completion of a verified ready state.
+This installer does not issue approval for a production release.
 """
 from __future__ import annotations
 import argparse
@@ -162,6 +164,19 @@ def sync(path):
     finally:os.close(fd)
 
 
+def _publish_absent(source, destination):
+    """Publish one complete durable file without a hard-link crash window."""
+    import ctypes
+    library = ctypes.CDLL(None, use_errno=True)
+    function = getattr(library, "renameat2", None)
+    need(function is not None, "ATOMIC_NOREPLACE_UNAVAILABLE")
+    function.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    function.restype = ctypes.c_int
+    if function(-100, os.fsencode(source), -100, os.fsencode(destination), 1):
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), str(destination))
+
+
 def write_root(path, before, after, mode):
     root_dir(path.parent)
     if before is None:need(not os.path.lexists(path),"NEW_FILE_PRESENT")
@@ -170,7 +185,7 @@ def write_root(path, before, after, mode):
     try:
         with os.fdopen(fd,"wb") as out:
             os.fchmod(out.fileno(),mode);out.write(after);out.flush();os.fsync(out.fileno())
-        if before is None:os.link(tmp,path,follow_symlinks=False);os.unlink(tmp)
+        if before is None:_publish_absent(tmp,path)
         else:os.replace(tmp,path)
         sync(path.parent)
         need(read(path,0,mode,maximum=16_000_000)==after,"FILE_READBACK")
@@ -212,16 +227,38 @@ def verify_refresh_review(candidate, plan):
          "REFRESH_PROTECTED_MAIN_MOVED_DURING_REVIEW")
 
 
-def verify_bundle(candidate, reviewed, *, recovery_scope=None, refresh_review=False):
+def verify_bundle(candidate, reviewed, *, recovery_scope=None, refresh_review=False,
+                  initial_anchor=False, recovery_approval_id=None):
     need(os.geteuid()==0 and sys.flags.isolated and sys.dont_write_bytecode,
          "ISOLATED_ROOT_REQUIRED")
     root_dir(BUNDLE);root_dir(REPO)
     need(all(re.fullmatch(r"[0-9a-f]{40}",v) for v in (candidate,reviewed)),"SOURCE")
     need(git("remote","get-url","origin").strip()==b"https://github.com/al-teamaot-com/jason.git","ORIGIN")
     need(git("rev-parse",candidate+"^{tree}")==git("rev-parse",reviewed+"^{tree}"),"REVIEWED_TREE")
-    need({str(p.relative_to(BUNDLE)) for p in BUNDLE.rglob("*") if not p.is_dir()}
-         ==set(BOOTSTRAP_FILES),"BOOTSTRAP_CLOSURE")
     for name in BOOTSTRAP_FILES:
+        need(read(BUNDLE/name,0,0o444)==git("show",candidate+":"+name),"BOOTSTRAP_SOURCE")
+    names = set(BOOTSTRAP_FILES)
+    if initial_anchor:
+        # A separately typed fresh bundle is needed for the existing journal
+        # ports. Ordinary bootstrap/refresh keeps its original exact closure.
+        # Load only the already hashed stdlib file. In particular an unlisted
+        # tools/__init__.py cannot run before the complete inventory is denied.
+        import importlib.util
+        declared_path = BUNDLE / "tools/owner_objective_current_scope.py"
+        spec = importlib.util.spec_from_file_location("_jason_sealed_initial_declarations", declared_path)
+        need(spec is not None and spec.loader is not None, "INITIAL_DECLARATION_LOADER")
+        declaration = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = declaration
+        spec.loader.exec_module(declaration)
+        _, extra = declaration.anchor_source_declarations(
+            git("show", candidate + ":" + declaration.ANCHOR_ENTRY), declaration.ANCHOR_FILES)
+        names.update(extra)
+        names.update(declaration.TRUSTED_FILES)
+        need(all(path.lstat().st_mode & 0o001 for path in (BUNDLE, *BUNDLE.parents)),
+             "INITIAL_WRITER_SOURCE_TRAVERSAL")
+    need({str(path.relative_to(BUNDLE)) for path in BUNDLE.rglob("*") if not path.is_dir()} == names
+         and not any(path.is_symlink() for path in BUNDLE.rglob("*")), "BOOTSTRAP_CLOSURE")
+    for name in names:
         need(read(BUNDLE/name,0,0o444)==git("show",candidate+":"+name),"BOOTSTRAP_SOURCE")
     if recovery_scope is not None:
         # Recovery uses the original verified Root intent, not fresh online
@@ -229,7 +266,16 @@ def verify_bundle(candidate, reviewed, *, recovery_scope=None, refresh_review=Fa
         # restoration of exact original bytes.
         need(re.fullmatch(r"[0-9a-f]{64}",recovery_scope),"RECOVERY_SCOPE")
         ledger=Path("/etc/jason-owner-release/native-objective-current-install-ledger")
-        row=json.loads(read(ledger/(recovery_scope+".intent.json"),0,0o400,maximum=16_000_000))
+        target = ledger / (recovery_scope + ".intent.json")
+        if initial_anchor:
+            need(isinstance(recovery_approval_id, str)
+                 and re.fullmatch(r"owner-mcp-[0-9a-f]{32}", recovery_approval_id), "INITIAL_RECOVERY_APPROVAL_ID")
+            target = ledger / (recovery_approval_id + ".initial-consumed.json")
+        row=json.loads(read(target,0,0o400,maximum=16_000_000))
+        if initial_anchor:
+            need(row.get("authority_kind") == "verified_initial_owner_exact_release"
+                 and row.get("reference", {}).get("approval_id") == recovery_approval_id,
+                 "INITIAL_RECOVERY_SIGNED_AUTHORITY")
         scope=row["scope"]
         need(row["scope_sha256"]==recovery_scope
              and sha256(json.dumps(scope,sort_keys=True,separators=(",",":"),allow_nan=False).encode()).hexdigest()==recovery_scope
@@ -287,7 +333,7 @@ class Host:
         try:
             ready,_,_=select.select([child.stdout],[],[],15)
             need(bool(ready) and child.stdout.readline().strip()=="LOCKED","SHARED_LOCK")
-            yield
+            yield child
         finally:
             if child.poll() is None:
                 try:child.stdin.write("RELEASE\n");child.stdin.flush()
@@ -959,7 +1005,7 @@ for directory in sorted(store.root.iterdir()):
             args=claim['step_material']['arguments']
             assert args['component_id']=='approval-infrastructure'
             assert args['scope_sha256']==args['manifest_sha256']==own['scope_sha256']
-            assert l.co.teams_reference(claim,capability=step['capability_name'],
+            assert l.co.teams_reference(claim,capability=step['capability_name'],version=step['capability_version'],
                 arguments={k:v for k,v in args.items() if k!='native_profile_sha256'})==own['reference']
         elif outcome is None:
             assert not started and step['capability_name']==l.co.TEAMS_RELEASE_CAPABILITY
@@ -1021,20 +1067,52 @@ class RefreshHost(Host):
             scope=row["scope"]
             need(row["owner_oid"]==p.OWNER_OID and row["scope_sha256"]==key
                  and p.hash_bytes(p.canonical(scope))==key,"REFRESH_HISTORY")
-            if scope["action"] not in (p.SUCCESSOR_ACTION,p.REFRESH_ACTION,
-                                       p.ENROLLMENT_ACTION):continue
+            authority_action = scope["action"] == "ENROLL-EXACT-FINITE-CLIENT-AUTHORITY"
+            initial_action = scope["action"] == p.INITIAL_ANCHOR_ACTION
+            if (scope["action"] not in (p.SUCCESSOR_ACTION,p.REFRESH_ACTION,p.ENROLLMENT_ACTION)
+                    and not authority_action and not initial_action):continue
+            if initial_action:
+                initial_plan, reference = p.restore_initial_anchor_intent(row)
+                verifier = InitialAnchorHost(p, initial_plan.source_sha, initial_plan.reviewed_sha)
+                verifier._verify_proof(initial_plan, row["signed_owner_proof"],
+                    at=datetime.fromisoformat(row["accepted_at"]), consumed_ids=())
+                need(read(verifier._consumed(reference["approval_id"]), 0, 0o400, maximum=16_000_000)
+                     == p.canonical(row), "INITIAL_PREDECESSOR_ORIGINAL_CONSUMPTION")
+                completed = json.loads(read(p.LEDGER/(key+".result.json"), 0, 0o400))
+                if completed["status"] == "initial_anchor_admission_rollback_verified":
+                    continue
+                ready = json.loads(read(p.LEDGER/(key+".initial-ready.json"), 0, 0o400, maximum=262144))
+                need(completed == dict(scope_sha256=key, status="initial_anchor_admission_verified", reference=reference)
+                     and set(ready) == {"scope_sha256","reference","status","consumer_readbacks"}
+                     and ready["scope_sha256"] == key and ready["reference"] == reference
+                     and ready["status"] == "initial_anchor_loaded_verified",
+                     "INITIAL_PREDECESSOR_TERMINAL_PROOF")
+            authority_plan = None
+            if authority_action:
+                from tools.owner_objective_authority_enrollment import restore_intent
+                authority_plan, _ = restore_intent(row)
             result=json.loads(read(p.LEDGER/(key+".result.json"),0,0o400))
             need(result["scope_sha256"]==key,"REFRESH_HISTORY_RESULT")
-            if (scope["source_sha"]==config["source_sha"] and result["status"] in
+            worker_source = scope["source_sha"]
+            if authority_plan is not None:
+                worker_source = json.loads(next(f.after for f in authority_plan.files if f.path==p.CONFIG))["source_sha"]
+            if (worker_source==config["source_sha"] and result["status"] in
                     ("successor_activation_verified","successor_activation_verified_recovered",
                      "refresh_verified","refresh_verified_recovered",
-                     "maintenance_enrollment_verified")):
+                      "maintenance_enrollment_verified","authority_enrollment_verified",
+                      "initial_anchor_admission_verified")):
                 entries={f["path"]:f for f in scope["files"]}
+                if authority_plan is not None:
+                    entries.update({path:{"after_sha256":digest} for path,digest in
+                                    authority_plan.evidence["protected_files"].items()})
                 if scope["action"]==p.ENROLLMENT_ACTION:
                     entries.update({f["path"]:f for f in scope["activation_files"]})
-                need(all(entries[str(t)]["after_sha256"]==p.hash_bytes(raw)
-                         for t,raw in observed.items()),"REFRESH_PREDECESSOR_BYTES")
-                matches.append(key)
+                # A separately verified policy enrollment can preserve the
+                # worker source while superseding its policy pins. Select the
+                # one exact current image, never a mismatching older receipt.
+                if all(entries.get(str(t),{}).get("after_sha256")==p.hash_bytes(raw)
+                       for t,raw in observed.items()):
+                    matches.append(key)
         need(len(matches)==1,"REFRESH_EXACT_PREDECESSOR")
         return matches[0]
 
@@ -1631,6 +1709,686 @@ class EnrollmentHost(RefreshHost):
                 return "maintenance_anchor_installed_waiting_for_teams_runtime"
             return self.activate(plan)
 
+
+# Fresh initial trust uses the already installed independent Owner verifier.
+# This mode is not reachable through the old anchor or the consumed enrollment.
+INITIAL_OWNER_LIB = Path("/usr/local/lib/jason/owner_signed_release.py")
+INITIAL_OWNER_LIB_SHA256 = "f50eea90102d9a1de82b3753ec8d0cd225280d385ac7a658ae2c2a303934a0e3"
+INITIAL_OWNER_KEY = Path("/etc/jason-owner-release/verified-owner-public-key.json")
+INITIAL_FREEZE = Path("/var/lib/jason/openclaw/release-manager/production-deployment-freeze")
+INITIAL_NATIVE_HEALTH = """import json,sys,urllib.request,urllib.error
+port={'jason-runtime':8080,'jason-mcp-pilot':8000}[sys.argv[1]]
+try:r=urllib.request.urlopen('http://127.0.0.1:'+str(port)+'/healthz',timeout=5)
+except urllib.error.HTTPError as e:r=e
+with r:
+ raw=r.read(262145)
+ assert 0<len(raw)<=262144
+ body=json.loads(raw)
+ print(json.dumps({'http_status':r.code,'body':body},sort_keys=True))
+"""
+
+
+# Reuse the existing installed release/journal/peer verification unchanged.
+# A rollback restores the old contracts and preserves any late original native
+# request, so its readback intentionally does not require that request's state
+# to remain equal to the earlier review.
+INITIAL_PROTECTED_NATIVE_PROBE = REFRESH_PROBE.split(
+    "cfg=json.loads(w.root_read(w.CONFIG,0o600))", 1)[0] + """names=sorted(set(l.co.TARGET_ORDER)|set(l.co.ALWAYS_PROTECTED))
+peers={n:l.peer_snapshot(l.required_container(n),n) for n in names}
+assert all(row['running'] and not row['oom'] for n,row in peers.items() if n!='jason-pmv4-shadow-gateway')
+print(json.dumps(dict(effective=effective,staged_release=m['release_id'],staged_scope=m['scope_sha256'],
+                     native_intent_present=started,peers=peers),sort_keys=True))
+"""
+
+
+INITIAL_READONLY_ROOT_STORE_CLASS = """class ReadOnlyStore(RootObjectiveStore):
+ @contextmanager
+ def _locked(self,path):
+  fd=os.open(path/'root-plan.lock',os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+  try:
+   m=os.fstat(fd)
+   assert stat.S_ISREG(m.st_mode) and m.st_uid==m.st_gid==0 and m.st_nlink==1 and stat.S_IMODE(m.st_mode)==0o600
+   fcntl.flock(fd,fcntl.LOCK_SH)
+   yield
+  finally:os.close(fd)
+"""
+
+need(REFRESH_PROBE.count("store=RootObjectiveStore()") == 1, "INITIAL_FIXED_READBACK_PROBE")
+INITIAL_READONLY_NATIVE_PROBE = REFRESH_PROBE.replace("store=RootObjectiveStore()",
+    "import fcntl,stat\nfrom contextlib import contextmanager\n" +
+    INITIAL_READONLY_ROOT_STORE_CLASS + "store=ReadOnlyStore()", 1)
+
+INITIAL_SETTLED_NATIVE_PROBE = """import sys,json,hashlib,os,fcntl,stat
+from contextlib import contextmanager
+from pathlib import Path
+sys.path[:0]=['/usr/local/lib/jason/owner-objective/trusted']
+from tools import owner_objective_root_worker as w
+from tools.pmv4_teams_objective_store import RootObjectiveStore
+cfg=json.loads(w.root_read(w.CONFIG,0o600))
+files=w.verify_code_closure(cfg)
+auth,machines=w.gateway_verifier(cfg,files)
+""" + INITIAL_READONLY_ROOT_STORE_CLASS + """store=ReadOnlyStore();records={}
+for directory in sorted(store.root.iterdir()):
+ if not directory.name.startswith('planapproval-'):continue
+ store._plan(directory.name);enrollment=store._enrollment(directory)
+ status=store.status(approval_id=directory.name)
+ assert status['state'] in ('verified_complete','verified_not_started','verified_rolled_back')
+ for index,step in enumerate(enrollment['material']['requests']):
+  if not os.path.lexists(directory/('claim-'+str(index)+'.json')):continue
+  signed=store._read(directory/'verified-decision.json')['signed_envelope']
+  claim,outcome=store.historical_native_claim(approval_id=directory.name,step_index=index,
+    signed_envelope=signed,authenticator=auth,allowed_machine_identities=machines)
+  assert outcome is not None or (status['state'] in ('verified_not_started','verified_rolled_back') and index==status['completed_steps'])
+ records[directory.name]={'status':status['state'],'records':{
+  file.name:hashlib.sha256(w.root_read(file,0o600,maximum=196608)).hexdigest()
+  for file in sorted(directory.glob('*.json'))}}
+print(json.dumps(records,sort_keys=True))
+"""
+
+
+def initial_owner_verifier():
+    import importlib.util
+    raw = read(INITIAL_OWNER_LIB, 0, 0o644)
+    need(sha256(raw).hexdigest() == INITIAL_OWNER_LIB_SHA256, "INITIAL_OWNER_VERIFIER_PIN")
+    spec = importlib.util.spec_from_file_location("_jason_pinned_initial_owner", INITIAL_OWNER_LIB)
+    need(spec is not None and spec.loader is not None, "INITIAL_OWNER_VERIFIER")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module, module.read_pinned_root_owner_public_key(INITIAL_OWNER_KEY, require_root_owned=True)
+
+
+class InitialAnchorHost(RefreshHost):
+    """Existing sealed installer, a new exact scope and one fresh original proof.
+
+    Independent Root staging/invocation is still required. No legacy native
+    action, terminal confirmation or application setting can invoke this mode.
+    """
+    def __init__(self, p, candidate, reviewed):
+        super().__init__(p, candidate, reviewed)
+        self._initial_lock = None
+        self._initial_row = None
+        self._initial_barrier = None
+        self._initial_recovery = False
+
+    @contextmanager
+    def lock(self):
+        with super().lock() as guard:
+            self._initial_lock = guard
+            try:
+                yield
+            finally:
+                if self._initial_barrier is not None:
+                    self._initial_barrier.close()
+                    self._initial_barrier = None
+                self._initial_lock = None
+
+    def native_observation(self):
+        observed = json.loads(run("/usr/bin/python3", "-I", "-B", "-c",
+            INITIAL_READONLY_NATIVE_PROBE, "null", timeout=120))
+        need(observed.pop("own_plan_records") is None, "INITIAL_UNEXPECTED_NATIVE_OWN_PLAN")
+        return observed
+
+    @staticmethod
+    def clock():
+        return datetime.now(timezone.utc)
+
+    def _locked(self):
+        need(self._initial_lock is not None and self._initial_lock.poll() is None,
+             "INITIAL_SHARED_LOCK_REQUIRED")
+
+    def _container(self, name):
+        need(name in self.p.INITIAL_ANCHOR_CONSUMERS, "INITIAL_EXACT_CONSUMER")
+        rows = json.loads(run("/usr/bin/docker", "inspect", "--type", "container", name, timeout=20))
+        need(isinstance(rows, list) and len(rows) == 1 and rows[0]["Name"] == "/" + name,
+             "INITIAL_CONSUMER_IDENTITY")
+        row = rows[0]
+        env = row["Config"].get("Env") or []
+        versions = [value.split("=", 1)[1] for value in env if value.startswith("JASON_SOURCE_REVISION=")]
+        need(len(versions) == 1 and re.fullmatch(r"[0-9a-f]{40}", versions[0]),
+             "INITIAL_APPLICATION_SOURCE")
+        from tools.owner_objective_ticket_core_release import config_fingerprint
+        return row, dict(id=row["Id"], image=row["Image"], config_sha256=config_fingerprint(row),
+            source_sha=versions[0], running=row["State"]["Running"], started_at=row["State"]["StartedAt"],
+            host_pid=row["State"]["Pid"])
+
+    def _health(self, name, expected, *, healthy):
+        row, identity = self._container(name)
+        need(identity["running"] is True, "INITIAL_RUNNING_CONSUMER")
+        raw = run("/usr/bin/docker", "exec", "--user", "1000:1000", row["Id"],
+                  "python", "-I", "-B", "-c", INITIAL_NATIVE_HEALTH, name, timeout=15)
+        need(len(raw) <= 262144, "INITIAL_HEALTH_BOUND")
+        health = json.loads(raw)
+        proof = health["body"].get("native_approval")
+        need(isinstance(proof, dict) and proof.get("schema_version") == "1.0"
+             and proof.get("status") == "ready" and proof.get("workflow_ready") is True
+             and type(proof.get("process_id")) is int and proof["process_id"] > 0,
+             "INITIAL_LOADED_NATIVE_CONTRACTS_REQUIRED")
+        for prefix in ("loaded", "current"):
+            need(proof.get(prefix + "_source_sha") == expected["source_sha"]
+                 and proof.get(prefix + "_policy_digest") == expected["policy_digest"]
+                 and proof.get(prefix + "_approval_policy_digest") == expected["policy_digest"]
+                 and proof.get(prefix + "_requester_identity_id") == expected["requester_identity_id"]
+                 and proof.get(prefix + "_contracts") == expected["contracts"],
+                 "INITIAL_LOADED_NATIVE_REGISTRATION")
+        need(proof.get("registered_contracts") == expected["contracts"],
+             "INITIAL_REGISTERED_NATIVE_CONTRACTS")
+        if healthy:
+            need(health["http_status"] == 200 and health["body"].get("status") == "ok", "INITIAL_PROCESS_HEALTH")
+            if name == "jason-runtime":
+                need(row["State"].get("Health", {}).get("Status") == "healthy", "INITIAL_RUNTIME_DOCKER_HEALTH")
+            else:
+                from tools.owner_objective_authority_enrollment import validate_mcp_readiness
+                validate_mcp_readiness(self.p.canonical(health["body"]))
+        need(self._container(name)[1] == identity, "INITIAL_CONSUMER_CHANGED_DURING_READBACK")
+        return dict(identity, application_pid=proof["process_id"])
+
+    def _completed_enrollment(self, observed):
+        p = self.p
+        matches = []
+        for path in p.LEDGER.glob("*.intent.json"):
+            if not re.fullmatch(r"[0-9a-f]{64}\.intent\.json", path.name):
+                continue
+            row = json.loads(read(path, 0, 0o400, maximum=16_000_000))
+            scope = row.get("scope", {})
+            if scope.get("action") != p.ENROLLMENT_ACTION:
+                continue
+            key = path.name.split(".")[0]
+            need(row.get("scope_sha256") == key == p.hash_bytes(p.canonical(scope))
+                 and row.get("owner_oid") == p.OWNER_OID, "INITIAL_ENROLLMENT_HISTORY")
+            result_path = p.LEDGER / (key + ".result.json")
+            if not os.path.lexists(result_path):
+                continue
+            result = json.loads(read(result_path, 0, 0o400))
+            if result.get("status") != "maintenance_enrollment_verified":
+                continue
+            need(result.get("scope_sha256") == key, "INITIAL_ENROLLMENT_RESULT")
+            old = EnrollmentHost(p, scope["source_sha"], scope["reviewed_sha"]).retained_enrollment(key)
+            selected = {file.path: file.after for file in old.files if file.path in
+                        {p.ANCHOR / name for name in p.ANCHOR_FILES} | {p.ANCHOR_CONFIG, p.EXECUTOR_UNIT}}
+            if any(observed[path] != raw for path, raw in selected.items()):
+                continue
+            marker = json.loads(read(p.LEDGER / (key + ".activation-ready.json"), 0, 0o400))
+            need(marker == dict(scope_sha256=key, status="maintenance_enrollment_activation_verified"),
+                 "INITIAL_COMPLETED_ENROLLMENT_REQUIRED")
+            records = {}
+            for suffix in ("intent", "phase1-ready", "phase1-result", "activation-started", "activation-ready", "result"):
+                record = p.LEDGER / (key + "." + suffix + ".json")
+                if os.path.lexists(record):
+                    records[record.name] = p.hash_bytes(read(record, 0, 0o400, maximum=16_000_000))
+            matches.append((key, records))
+        need(len(matches) == 1, "INITIAL_EXACT_SUCCESSFUL_ENROLLMENT")
+        return matches[0]
+
+    def _settled(self, expected):
+        p = self.p
+        need(not any((p.SPOOL / "requests").iterdir()) and not any((p.SPOOL / "staging").iterdir()),
+             "INITIAL_NATIVE_QUEUE_BUSY")
+        records = json.loads(run("/usr/bin/python3", "-I", "-B", "-c", INITIAL_SETTLED_NATIVE_PROBE, timeout=120))
+        need(records == expected, "INITIAL_NATIVE_CLAIM_OR_OUTCOME_CHANGED")
+        native_names = set(p.CAPABILITIES.values())
+        with sqlite3.connect("file:" + str(p.APPROVAL_DB) + "?mode=ro", uri=True, timeout=3) as db:
+            rows = db.execute("SELECT q.approval_id,q.material_json,g.state,g.progress_json,o.proposal_json "
+                "FROM universal_plan_requests q LEFT JOIN universal_plan_progress g ON g.approval_id=q.approval_id "
+                "LEFT JOIN plan_proposals o ON o.approval_id=q.approval_id").fetchall()
+            seen = set()
+            for approval_id, raw, phase, progress, proposal_raw in rows:
+                material = json.loads(raw)
+                requests = material.get("requests")
+                need(isinstance(requests, list) and 1 <= len(requests) <= 32
+                     and all(isinstance(step, dict) and isinstance(step.get("capability_name"), str)
+                             and isinstance(step.get("arguments"), dict) for step in requests),
+                     "INITIAL_CANONICAL_PLAN_MATERIAL")
+                request_names = {step["capability_name"] for step in requests}
+                native = approval_id in records or bool(request_names & native_names) or any(
+                    "native_profile_sha256" in step["arguments"] for step in requests)
+                if not native:
+                    # Ordinary business approvals keep their own original lifecycle.
+                    continue
+                need(approval_id in records and proposal_raw is not None, "INITIAL_NATIVE_ROOT_COUNTERPART_REQUIRED")
+                proposal = json.loads(proposal_raw)
+                need(proposal.get("approval_id") == approval_id and
+                     set(proposal.get("scope", {}).get("allowed_capabilities", ())) == request_names
+                     and request_names <= native_names, "INITIAL_VERIFIED_NATIVE_IDENTITIES")
+                seen.add(approval_id)
+                if phase in ("completed", "denied"):
+                    continue
+                need(phase == "blocked" and json.loads(progress).get("reason_code") == "native_expired_verified_not_started"
+                     and records[approval_id]["status"] == "verified_not_started",
+                     "INITIAL_ORIGINAL_APPROVAL_STILL_ACTIVE")
+            need(set(records) <= seen, "INITIAL_NATIVE_CANONICAL_COUNTERPART_REQUIRED")
+            orphan = db.execute("SELECT g.approval_id FROM universal_plan_progress g LEFT JOIN "
+                "universal_plan_requests q ON q.approval_id=g.approval_id WHERE q.approval_id IS NULL").fetchall()
+            need(not orphan, "INITIAL_CANONICAL_PROGRESS_WITHOUT_MATERIAL")
+        return records
+
+    def _freeze(self):
+        meta = INITIAL_FREEZE.lstat()
+        need(meta.st_uid == meta.st_gid == 0 and stat.S_ISREG(meta.st_mode) and not meta.st_mode & 0o022,
+             "INITIAL_FREEZE_CUSTODY")
+        return self.p.hash_bytes(read(INITIAL_FREEZE, 0, stat.S_IMODE(meta.st_mode), maximum=65536,
+                                      empty=True, fixed_read=True))
+
+    def _owner(self, plan=None):
+        from tools.owner_objective_authority_enrollment import owner_from
+        raw = read(self.p.OWNER_POLICY, 0, 0o444)
+        owner = owner_from(raw)
+        need((owner.tenant, owner.owner_oid, owner.owner_principal) ==
+             (self.p.TENANT, self.p.OWNER_OID, self.p.OWNER), "INITIAL_CANONICAL_REGULAR_OWNER")
+        if plan is not None:
+            need(self.p.hash_bytes(raw) == plan.evidence["unchanged_files"][str(self.p.OWNER_POLICY)],
+                 "INITIAL_OWNER_POLICY_CHANGED")
+            self.identity(plan.grants, installed=True)
+        return owner
+
+    def inspect(self):
+        from tools import owner_objective_journal_admission as journal
+        p = self.p
+        verify_refresh_review(self.candidate, p)
+        need(state(p.UNITS[1]) == "active" and state(p.UNITS[0]) == "inactive",
+             "INITIAL_EXISTING_EXECUTOR_IDLE")
+        need(not os.path.lexists(p.INITIAL_ANCHOR_BOOTSTRAP)
+             and not os.path.lexists(p.INITIAL_ANCHOR_GENERATIONS), "INITIAL_ALREADY_ADMITTED")
+        entry = git("show", self.candidate + ":" + p.ANCHOR_ENTRY)
+        _, names = p.anchor_source_declarations(entry, p.ANCHOR_FILES)
+        anchor = {name: git("show", self.candidate + ":" + name) for name in names}
+        source = {name: git("show", self.candidate + ":" + name) for name in p.TRUSTED_FILES}
+        need(all(raw == git("show", self.reviewed + ":" + name) for name, raw in {**source, **anchor}.items()),
+             "INITIAL_REVIEWED_SOURCE")
+        observed = {path: read(path, uid, mode) if os.path.lexists(path) else None
+                    for path, (uid, mode) in p.initial_anchor_targets(anchor).items()}
+        pins = json.loads(observed[p.ANCHOR_CONFIG])
+        need(set(pins) == {"schema_version", "source_sha", "files_sha256"}
+             and pins["schema_version"] == "1.0", "INITIAL_SCHEMA1_BASELINE")
+        root_dir(p.ANCHOR)
+        need({str(path.relative_to(p.ANCHOR)) for path in p.ANCHOR.rglob("*") if not path.is_dir()}
+             == set(p.ANCHOR_FILES) and not any(path.is_symlink() for path in p.ANCHOR.rglob("*")),
+             "INITIAL_EXACT_OLD_CLOSURE")
+        for name in p.ANCHOR_FILES:
+            need(observed[p.ANCHOR / name] == git("show", pins["source_sha"] + ":" + name),
+                 "INITIAL_OLD_ANCHOR_SOURCE")
+        git("merge-base", "--is-ancestor", pins["source_sha"], self.candidate)
+        for directory in p.initial_anchor_directories(anchor):
+            need(not os.path.lexists(directory), "INITIAL_NEW_DIRECTORY_PRESENT")
+        cfg = json.loads(observed[p.CONFIG])
+        git("merge-base", "--is-ancestor", cfg["source_sha"], self.candidate)
+        need(all(observed[p.TRUSTED / name] == git("show", cfg["source_sha"] + ":" + name)
+                 for name in p.TRUSTED_FILES), "INITIAL_OLD_WORKER_SOURCE")
+        predecessor = self.predecessor({path: observed[path] for path in p.REFRESH_TARGETS})
+        unchanged, grants = self.preserved(cfg)
+        self._owner()
+        module, _ = initial_owner_verifier()
+        key_meta = INITIAL_OWNER_KEY.lstat()
+        unchanged[str(INITIAL_OWNER_KEY)] = p.hash_bytes(read(INITIAL_OWNER_KEY, 0, stat.S_IMODE(key_meta.st_mode)))
+        unchanged[str(INITIAL_OWNER_LIB)] = p.hash_bytes(read(INITIAL_OWNER_LIB, 0, 0o644))
+        enrollment, records = self._completed_enrollment(observed)
+        expected = json.loads(observed[p.REGISTRATION])
+        consumers = {name: self._health(name, expected, healthy=True) for name in p.INITIAL_ANCHOR_CONSUMERS}
+        native = self.native_observation()
+        need(native["effective"]["release_id"] == "release-" + self.candidate[:16], "INITIAL_COMPATIBILITY_RELEASE_REQUIRED")
+        self._settled(native["retained_plans"])
+        evidence = dict(predecessor_scope=predecessor, policy_digest=cfg["policy_digest"],
+            unchanged_files=unchanged, native=native, gates=self.gates(), enrollment_scope=enrollment,
+            enrollment_records=records, consumer_states=consumers, journal_admission=journal.inspect_before(),
+            freeze_sha256=self._freeze(), prior_initial_results=self._prior_initial_results())
+        return p.build_initial_anchor_plan(source_sha=self.candidate, reviewed_sha=self.reviewed, observed=observed,
+            source=source, anchor_source=anchor, grants=grants, evidence=evidence)
+
+    def publish_offer(self, plan):
+        self._locked()
+        need(self.inspect() == plan, "INITIAL_REVIEW_CHANGED")
+        raw = self.p.canonical(self.p.initial_anchor_offer(plan))
+        retained = self.p.LEDGER / (plan.digest + ".initial-offer.json")
+        if os.path.lexists(retained):
+            need(read(retained, 0, 0o400, maximum=self.p.INITIAL_ANCHOR_OFFER_MAX_BYTES) == raw,
+                 "INITIAL_IMMUTABLE_OFFER_CHANGED")
+        else:
+            write_root(retained, None, raw, 0o400)
+        target = self.p.INITIAL_ANCHOR_OFFER
+        before = read(target, 0, 0o444, maximum=self.p.INITIAL_ANCHOR_OFFER_MAX_BYTES) if os.path.lexists(target) else None
+        if before != raw:
+            write_root(target, before, raw, 0o444)
+        return self.p.initial_anchor_offer(plan)
+
+    def _verify_proof(self, plan, signed, *, at, consumed_ids):
+        offer = self.p.initial_anchor_offer(plan)
+        module, public = initial_owner_verifier()
+        proof = module.verify_exact_owner_release(signed, public_key=public,
+            expected_candidate_sha=offer["candidate_sha"], expected_rollback_sha=offer["rollback_sha"],
+            expected_release_id=offer["release_id"], expected_scope_sha256=offer["scope_sha256"],
+            expected_manifest_sha256=offer["manifest_sha256"], expected_freeze_sha256=offer["freeze_sha256"],
+            at=at, consumed_ids=frozenset(consumed_ids))
+        owner = self._owner(plan)
+        need((proof["tenant_id"], proof["owner_oid"], proof["owner_principal"], proof["organization_id"]) ==
+             (owner.tenant, owner.owner_oid, owner.owner_principal, "aot"), "INITIAL_REGULAR_OWNER_ONLY")
+        return proof
+
+    def _path(self, plan, suffix):
+        return self.p.LEDGER / (plan.digest + "." + suffix + ".json")
+
+    def _consumed(self, approval_id):
+        need(isinstance(approval_id, str) and re.fullmatch(r"owner-mcp-[0-9a-f]{32}", approval_id),
+             "INITIAL_OWNER_APPROVAL_ID")
+        return self.p.LEDGER / (approval_id + ".initial-consumed.json")
+
+    def _record(self, path, row):
+        raw = self.p.canonical(row)
+        if os.path.lexists(path):
+            need(read(path, 0, 0o400, maximum=16_000_000) == raw, "INITIAL_IMMUTABLE_RECORD_CHANGED")
+            # Complete durability after a lost publication response before any
+            # nonterminal recovery effect; terminal readback never calls this.
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            sync(path.parent)
+        else:
+            write_root(path, None, raw, 0o400)
+
+    def _retire_offer(self, plan):
+        self._retained(plan)
+        target = self.p.INITIAL_ANCHOR_OFFER
+        if os.path.lexists(target):
+            need(read(target, 0, 0o444, maximum=self.p.INITIAL_ANCHOR_OFFER_MAX_BYTES) ==
+                 self.p.canonical(self.p.initial_anchor_offer(plan)), "INITIAL_PUBLIC_OFFER_CHANGED")
+            target.unlink(); sync(target.parent)
+
+    def _prior_initial_results(self):
+        result = {}
+        for path in self.p.LEDGER.glob("owner-mcp-*.initial-consumed.json"):
+            raw = read(path, 0, 0o400, maximum=16_000_000)
+            row = json.loads(raw)
+            old, reference = self.p.restore_initial_anchor_intent(row)
+            need(path == self._consumed(reference["approval_id"]), "INITIAL_HISTORY_PROOF_ID")
+            self._verify_proof(old, row["signed_owner_proof"],
+                               at=datetime.fromisoformat(row["accepted_at"]), consumed_ids=())
+            terminal = self._path(old, "result")
+            actual = json.loads(read(terminal, 0, 0o400))
+            need(actual == dict(scope_sha256=old.digest, status="initial_anchor_admission_rollback_verified",
+                                reference=reference), "INITIAL_PREVIOUS_ATTEMPT_UNRESOLVED")
+            need(read(self._path(old, "intent"), 0, 0o400, maximum=16_000_000) == raw,
+                 "INITIAL_HISTORY_INTENT")
+            for name in (path, self._path(old, "intent"), terminal):
+                result[name.name] = self.p.hash_bytes(read(name, 0, 0o400, maximum=16_000_000))
+        need(len(result) <= 192, "INITIAL_HISTORY_BOUND")
+        return result
+
+    def _protected(self, plan):
+        p = self.p
+        for name, digest in {**plan.evidence["enrollment_records"], **plan.evidence["prior_initial_results"]}.items():
+            need(p.hash_bytes(read(p.LEDGER / name, 0, 0o400, maximum=16_000_000)) == digest,
+                 "INITIAL_ORIGINAL_ENROLLMENT_CHANGED")
+        for name, digest in plan.evidence["unchanged_files"].items():
+            path = Path(name)
+            if path == p.EXECUTOR_UNIT:
+                file = next(file for file in plan.files if file.path == path)
+                need(read(path, 0, 0o644) in (file.before, file.after), "INITIAL_EXECUTOR_CHANGED")
+                continue
+            uid = 1000 if path == p.APPROVAL_POLICY else 0
+            modes = {p.APPROVAL_POLICY: 0o600, p.NATIVE_POLICY: 0o600, p.HOST_POLICY: 0o600,
+                     INITIAL_OWNER_LIB: 0o644, **{file: 0o644 for file in p.UNIT_SOURCES}}
+            mode = stat.S_IMODE(path.lstat().st_mode) if path == INITIAL_OWNER_KEY else modes.get(path, 0o444)
+            need(p.hash_bytes(read(path, uid, mode)) == digest, "INITIAL_PROTECTED_AUTHORITY_CHANGED")
+        need(self._freeze() == plan.evidence["freeze_sha256"], "INITIAL_FREEZE_CHANGED")
+        self._owner(plan)
+
+    def _retained(self, plan, *, forward=False):
+        self._locked()
+        row = self._initial_row
+        need(row is not None, "INITIAL_RETAINED_ORIGINAL_PROOF_REQUIRED")
+        rebuilt, reference = self.p.restore_initial_anchor_intent(row)
+        need(rebuilt == plan, "INITIAL_RETAINED_PLAN_CHANGED")
+        raw = self.p.canonical(row)
+        need(read(self._consumed(reference["approval_id"]), 0, 0o400, maximum=16_000_000) == raw,
+             "INITIAL_DURABLE_PROOF_CONSUMPTION_REQUIRED")
+        need(read(self._path(plan, "intent"), 0, 0o400, maximum=16_000_000) == raw,
+             "INITIAL_DURABLE_INTENT_REQUIRED")
+        self._verify_proof(plan, row["signed_owner_proof"], at=datetime.fromisoformat(row["accepted_at"]), consumed_ids=())
+        self._protected(plan)
+        if forward:
+            need(not self._initial_recovery, "INITIAL_RECOVERY_CANNOT_REEXECUTE")
+            self._verify_proof(plan, row["signed_owner_proof"], at=self.clock(), consumed_ids=())
+        return reference
+
+    def _journal(self, plan):
+        from tools.owner_objective_journal_admission import RetainedJournalAdmission
+        reference = self._retained(plan)
+        if self._initial_barrier is None:
+            self._initial_barrier = RetainedJournalAdmission(scope_sha256=plan.digest, reference=reference,
+                before=plan.evidence["journal_admission"], require_original_claim=lambda: self._retained(plan))
+        need(self._initial_barrier.scope == plan.digest and self._initial_barrier.reference == reference,
+             "INITIAL_ORIGINAL_JOURNAL_TRANSACTION")
+        return self._initial_barrier
+
+    def _consumer_exact(self, plan, name):
+        row, current = self._container(name)
+        expected = plan.evidence["consumer_states"][name]
+        need(all(current[key] == expected[key] for key in ("id", "image", "config_sha256", "source_sha")),
+             "INITIAL_FOREIGN_CONSUMER")
+        return row, current
+
+    def pause(self, plan, *, forward):
+        self._retained(plan, forward=forward)
+        self.pause_refresh()
+        barrier = self._journal(plan)
+        barrier.arm_and_drain()
+        owner = barrier.host.ticket_owner()
+        need(owner["container_id"] == plan.evidence["journal_admission"]["producer_before"]["jason-pmv4-ticket-core"]["container_id"],
+             "INITIAL_PROTECTED_TICKET_OWNER")
+        barrier.fence_ticket_core(container_id=owner["container_id"], owner_lock_inode=owner["lock_inode"])
+        for name in reversed(self.p.INITIAL_ANCHOR_CONSUMERS):
+            self._retained(plan, forward=forward)
+            row, current = self._consumer_exact(plan, name)
+            if current["running"]:
+                run("/usr/bin/docker", "stop", "--time", "30", row["Id"], timeout=90)
+            need(not self._consumer_exact(plan, name)[1]["running"], "INITIAL_CONSUMER_NOT_STOPPED")
+        if forward:
+            self._settled(plan.evidence["native"]["retained_plans"])
+
+    def _mutation_fence(self, plan):
+        """Do not switch contracts while an old issuer/executor can still run."""
+        need(state(self.p.UNITS[1]) == "inactive" and state(self.p.UNITS[0]) == "inactive"
+             and all(not self._consumer_exact(plan, name)[1]["running"]
+                     for name in self.p.INITIAL_ANCHOR_CONSUMERS), "INITIAL_ISSUERS_NOT_QUIESCENT")
+        need(not any((self.p.SPOOL / "requests").iterdir())
+             and not any((self.p.SPOOL / "staging").iterdir()), "INITIAL_NATIVE_QUEUE_BUSY")
+
+    def start_consumers(self, plan, *, forward=False):
+        self._retained(plan, forward=forward)
+        for name in self.p.INITIAL_ANCHOR_CONSUMERS:
+            row, current = self._consumer_exact(plan, name)
+            if not current["running"]:
+                self._retained(plan, forward=forward)
+                run("/usr/bin/docker", "start", row["Id"], timeout=90)
+            need(self._consumer_exact(plan, name)[1]["running"], "INITIAL_CONSUMER_START_FAILED")
+
+    def verify_files(self, plan, *, after):
+        for file in plan.files:
+            expected = file.after if after else file.before
+            actual = read(file.path, file.uid, file.mode) if os.path.lexists(file.path) else None
+            need(actual == expected, "INITIAL_FILE_READBACK")
+        self._protected(plan)
+        if after:
+            run("/usr/bin/python3", "-I", "-B", self.p.ANCHOR / self.p.ANCHOR_ENTRY, "--verify-only", timeout=120)
+        else:
+            need(not os.path.lexists(self.p.INITIAL_ANCHOR_BOOTSTRAP), "INITIAL_ROLLBACK_BOOTSTRAP_PRESENT")
+            run("/usr/bin/python3", "-I", "-B", self.p.ANCHOR / self.p.ANCHOR_ENTRY, "--verify-only", timeout=120)
+
+    def verify_consumers(self, plan, *, after, healthy):
+        expected = json.loads(next((file.after if after else file.before) for file in plan.files
+                                   if file.path == self.p.REGISTRATION))
+        deadline = time.monotonic() + 180
+        while True:
+            try:
+                result = {}
+                for name in self.p.INITIAL_ANCHOR_CONSUMERS:
+                    self._consumer_exact(plan, name)
+                    result[name] = self._health(name, expected, healthy=healthy)
+                return result
+            except (OSError, ValueError, PermissionError, subprocess.SubprocessError):
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(3)
+
+    def verify_native(self, plan, *, restoring=False):
+        prior = json.loads(self.p.canonical(plan.evidence["native"]))
+        if restoring:
+            # A late original @1 request can require rollback before the switch.
+            # Preserve it and restore the old capable consumer; never require
+            # its record to disappear or mark it complete to restore service.
+            current = json.loads(run("/usr/bin/python3", "-I", "-B", "-c",
+                                     INITIAL_PROTECTED_NATIVE_PROBE, timeout=120))
+            need(set(current) == {"effective", "staged_release", "staged_scope", "native_intent_present", "peers"},
+                 "INITIAL_ROLLBACK_NATIVE_PROJECTION")
+            prior.pop("retained_plans")
+        else:
+            current = self.native_observation()
+        for name in self.p.INITIAL_ANCHOR_CONSUMERS:
+            prior["peers"][name]["started_at"] = current["peers"][name]["started_at"]
+        need(current == prior and self.gates() == plan.evidence["gates"], "INITIAL_PROTECTED_NATIVE_CHANGED")
+
+    def ready(self, plan):
+        path = self._path(plan, "initial-ready")
+        if not os.path.lexists(path):
+            return False
+        row = json.loads(read(path, 0, 0o400, maximum=262144))
+        need(set(row) == {"scope_sha256", "reference", "status", "consumer_readbacks"}
+             and row["scope_sha256"] == plan.digest and row["reference"] == self._retained(plan)
+             and row["status"] == "initial_anchor_loaded_verified", "INITIAL_READY_RECEIPT")
+        return True
+
+    def _finish(self, plan):
+        need(self.ready(plan), "INITIAL_READY_REQUIRED")
+        self.start_consumers(plan)
+        self.verify_files(plan, after=True)
+        self.verify_consumers(plan, after=True, healthy=False)
+        self._journal(plan).resume()
+        self.verify_consumers(plan, after=True, healthy=True)
+        self.verify_native(plan)
+        self.resume_refresh()
+        self._journal(plan).assert_restored()
+        self._record(self._path(plan, "result"), dict(scope_sha256=plan.digest,
+            status="initial_anchor_admission_verified", reference=self._retained(plan)))
+        return "initial_anchor_admission_verified"
+
+    def rollback(self, plan):
+        need(not self.ready(plan), "INITIAL_VERIFIED_READY_CANNOT_ROLL_BACK")
+        self.pause(plan, forward=False)
+        for file in reversed(plan.files):
+            self._retained(plan)
+            current = read(file.path, file.uid, file.mode) if os.path.lexists(file.path) else None
+            need(current in (file.before, file.after), "INITIAL_FOREIGN_ROLLBACK_FILE")
+            if current == file.after and file.before != file.after:
+                if file.before is None:
+                    file.path.unlink(); sync(file.path.parent)
+                else:
+                    self.apply_file(self.p.FileChange(file.path, file.uid, file.mode, file.after, file.before))
+        for directory in reversed(plan.directories):
+            if os.path.lexists(directory):
+                root_dir(directory)
+                need(not any(directory.iterdir()), "INITIAL_FOREIGN_ROLLBACK_DIRECTORY")
+                directory.rmdir(); sync(directory.parent)
+        self.reload_units()
+        self.verify_files(plan, after=False)
+        self.start_consumers(plan)
+        self.verify_consumers(plan, after=False, healthy=False)
+        self._journal(plan).resume()
+        self.verify_consumers(plan, after=False, healthy=True)
+        self.verify_native(plan, restoring=True)
+        self.resume_refresh()
+        self._journal(plan).assert_restored()
+        self._record(self._path(plan, "result"), dict(scope_sha256=plan.digest,
+            status="initial_anchor_admission_rollback_verified", reference=self._retained(plan)))
+        return "initial_anchor_admission_rollback_verified"
+
+    def apply_initial(self, plan, approval_id):
+        with self.lock():
+            need(self.inspect() == plan, "INITIAL_LIVE_SCOPE_CHANGED")
+            offer_raw = self.p.canonical(self.p.initial_anchor_offer(plan))
+            need(read(self.p.INITIAL_ANCHOR_OFFER, 0, 0o444, maximum=self.p.INITIAL_ANCHOR_OFFER_MAX_BYTES) == offer_raw
+                 and read(self._path(plan, "initial-offer"), 0, 0o400,
+                          maximum=self.p.INITIAL_ANCHOR_OFFER_MAX_BYTES) == offer_raw,
+                 "INITIAL_ROOT_OFFER_REQUIRED")
+            consumed = {path.name.removesuffix(".initial-consumed.json")
+                        for path in self.p.LEDGER.glob("owner-mcp-*.initial-consumed.json")}
+            need(not os.path.lexists(self._path(plan, "intent")), "INITIAL_SCOPE_ALREADY_CONSUMED")
+            envelope = json.loads(read(self.p.initial_anchor_receipt_path(plan.digest, approval_id), 1000, 0o600, maximum=32768))
+            signed = self.p.validate_initial_anchor_receipt(plan, envelope)
+            need(signed["payload"]["approval_id"] == approval_id, "INITIAL_APPROVAL_ID_CHANGED")
+            at = self.clock()
+            proof = self._verify_proof(plan, signed, at=at, consumed_ids=consumed)
+            row = self.p.initial_anchor_intent(plan, issuer_receipt=envelope, accepted_at=at.isoformat())
+            need(len(self.p.canonical(row)) <= 16_000_000, "INITIAL_RETAINED_INTENT_BOUND")
+            # Atomic no-overwrite publication consumes the proof before any effect.
+            write_root(self._consumed(proof["approval_id"]), None, self.p.canonical(row), 0o400)
+            self._record(self._path(plan, "intent"), row)
+            self._initial_row = row
+            self._retire_offer(plan)
+            try:
+                self.pause(plan, forward=True)
+                for directory in plan.directories:
+                    self._retained(plan, forward=True)
+                    self._mutation_fence(plan)
+                    self.create_directory(directory, 0, 0o755)
+                for file in plan.files:
+                    self._retained(plan, forward=True)
+                    self._mutation_fence(plan)
+                    if file.before != file.after:
+                        self.apply_file(file)
+                self._mutation_fence(plan)
+                self.reload_units()
+                self.verify_files(plan, after=True)
+                self.start_consumers(plan, forward=True)
+                loaded = self.verify_consumers(plan, after=True, healthy=False)
+                self._retained(plan, forward=True)
+                self._record(self._path(plan, "initial-ready"), dict(scope_sha256=plan.digest,
+                    reference=row["reference"], status="initial_anchor_loaded_verified", consumer_readbacks=loaded))
+            except BaseException:
+                if not self.ready(plan):
+                    self.rollback(plan)
+                raise
+            return self._finish(plan)
+
+    def _terminal_readback(self, plan, reference, result):
+        success = result.get("status") == "initial_anchor_admission_verified"
+        expected = "initial_anchor_admission_verified" if success else "initial_anchor_admission_rollback_verified"
+        need(result == dict(scope_sha256=plan.digest, status=expected, reference=reference),
+             "INITIAL_TERMINAL_RECOVERY")
+        need(self.ready(plan) if success else not self.ready(plan), "INITIAL_TERMINAL_READY_STATE")
+        need(state(self.p.UNITS[1]) == "active"
+             and all(self._consumer_exact(plan, name)[1]["running"] for name in self.p.INITIAL_ANCHOR_CONSUMERS),
+             "INITIAL_TERMINAL_CURRENT_STATE_DRIFT")
+        self.verify_files(plan, after=success)
+        self.verify_consumers(plan, after=success, healthy=True)
+        self.verify_native(plan, restoring=not success)
+        self._journal(plan).assert_restored()
+        return expected
+
+    def recover_initial(self, approval_id):
+        with self.lock():
+            row = json.loads(read(self._consumed(approval_id), 0, 0o400, maximum=16_000_000))
+            plan, reference = self.p.restore_initial_anchor_intent(row)
+            need(plan.source_sha == self.candidate and plan.reviewed_sha == self.reviewed
+                 and reference["approval_id"] == approval_id, "INITIAL_RECOVERY_SOURCE")
+            self._verify_proof(plan, row["signed_owner_proof"],
+                               at=datetime.fromisoformat(row["accepted_at"]), consumed_ids=())
+            self._initial_row, self._initial_recovery = row, True
+            result = self._path(plan, "result")
+            if os.path.lexists(result):
+                # A completed action confers no authority to repair later drift.
+                # Do not write a missing intent, retire an offer, start a process
+                # or resume a listener on this strictly read-only terminal path.
+                need(read(self._path(plan, "intent"), 0, 0o400, maximum=16_000_000) == self.p.canonical(row),
+                     "INITIAL_TERMINAL_ORIGINAL_INTENT")
+                return self._terminal_readback(plan, reference, json.loads(read(result, 0, 0o400)))
+            self._record(self._consumed(approval_id), row)
+            self._record(self._path(plan, "intent"), row)
+            self._retire_offer(plan)
+            if self.ready(plan):
+                return self._finish(plan)
+            return self.rollback(plan)
+
+
 def main():
     ap=argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--candidate",required=True);ap.add_argument("--reviewed",required=True)
@@ -1651,16 +2409,41 @@ def main():
     mode.add_argument("--recover-maintenance-runtime-rebind",action="store_true")
     ap.add_argument("--enrollment-scope")
     ap.add_argument("--runtime-release-id")
+    mode.add_argument("--inspect-initial-anchor", action="store_true")
+    mode.add_argument("--prepare-initial-anchor", action="store_true")
+    mode.add_argument("--apply-initial-anchor", action="store_true")
+    mode.add_argument("--recover-initial-anchor", action="store_true")
+    ap.add_argument("--approval-id")
     mode.add_argument("--inspect-breaker",action="store_true")
     mode.add_argument("--revalidate-breaker",action="store_true")
     ap.add_argument("--scope")
     args=ap.parse_args()
     rebinding=args.inspect_maintenance_runtime_rebind or args.apply_maintenance_runtime_rebind or args.recover_maintenance_runtime_rebind
     enrolling=args.inspect_maintenance_enrollment or args.apply_maintenance_enrollment
-    recovering=args.recover or args.recover_successor or args.recover_refresh or args.resume_maintenance_enrollment or args.recover_maintenance_runtime_rebind
+    initial_anchor = args.inspect_initial_anchor or args.prepare_initial_anchor or args.apply_initial_anchor or args.recover_initial_anchor
+    recovering=args.recover or args.recover_successor or args.recover_refresh or args.resume_maintenance_enrollment or args.recover_maintenance_runtime_rebind or args.recover_initial_anchor
     need(not recovering or args.scope is not None,"RECOVERY_SCOPE")
     p=verify_bundle(args.candidate,args.reviewed,recovery_scope=args.scope if recovering else None,
-                    refresh_review=args.inspect_refresh or args.apply_refresh or enrolling or rebinding)
+                    refresh_review=args.inspect_refresh or args.apply_refresh or enrolling or rebinding,
+                    initial_anchor=initial_anchor, recovery_approval_id=args.approval_id if args.recover_initial_anchor else None)
+    if initial_anchor:
+        host = InitialAnchorHost(p, args.candidate, args.reviewed)
+        if args.recover_initial_anchor:
+            result = host.recover_initial(args.approval_id)
+            print(json.dumps(dict(status=result, scope_sha256=args.scope)), flush=True)
+            return
+        if args.inspect_initial_anchor or args.prepare_initial_anchor:
+            with host.lock():
+                plan = host.inspect()
+                offer = host.publish_offer(plan) if args.prepare_initial_anchor else p.initial_anchor_offer(plan)
+            print(json.dumps(dict(status="initial_anchor_offer_published" if args.prepare_initial_anchor else
+                                  "reviewed_initial_anchor_not_admitted", offer=offer), sort_keys=True), flush=True)
+            return
+        plan = host.inspect()
+        need(args.scope == plan.digest, "INITIAL_EXACT_SCOPE_REQUIRED")
+        result = host.apply_initial(plan, args.approval_id)
+        print(json.dumps(dict(status=result, scope_sha256=plan.digest)), flush=True)
+        return
     if rebinding:
         from tools.owner_objective_enrollment_rebind import run_cli
         run_cli(args,p)

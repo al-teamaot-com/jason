@@ -67,7 +67,7 @@ class SyntheticCentralOrchestrator:
                         "status": "Human Review"}
         }
         assert request.standing_policy.playbook_id == "unsupported_triage_human_review"
-        assert request.standing_policy.playbook_version == "1.0.0-migration.1"
+        assert request.standing_policy.playbook_version == "1.0.0-migration.3"
         assert request.standing_policy.policy_id == (
             "playbook-autonomy:unsupported_triage_human_review"
         )
@@ -83,7 +83,7 @@ class SyntheticCentralOrchestrator:
         )
 
 
-def setup(tmp_path, *, promoted=True, approved_version="1.0.0-migration.1",
+def setup(tmp_path, *, promoted=True, approved_version="1.0.0-migration.3",
           expired=False, result_status="succeeded", readback=True):
     doc = validate_playbook_document(json.loads(CANDIDATE.read_text()))
     instruction = JsonPlaybookInterpreter(doc).instruction(
@@ -140,7 +140,7 @@ def test_exact_json_action_passes_existing_governed_port_with_fixture_promotion(
 def test_missing_wrong_version_or_expired_owner_authority_fails_before_execution(tmp_path, kind):
     instruction, scope, gateway, factory, orchestrator, store = setup(
         tmp_path, promoted=kind != "missing",
-        approved_version="1.0.0" if kind == "wrong_version" else "1.0.0-migration.1",
+        approved_version="1.0.0" if kind == "wrong_version" else "1.0.0-migration.3",
         expired=kind == "expired",
     )
     try:
