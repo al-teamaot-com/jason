@@ -1,5 +1,6 @@
 """Current native composition uses only existing canonical service and exact profiles."""
 from copy import deepcopy
+from dataclasses import replace
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -10,12 +11,12 @@ from pathlib import Path
 import pytest
 
 from jason_runtime.native_approval_boundary import (
-    CONTRACTS, NativeApprovalBoundary, parse_registration, read_registration,
+    CONTRACTS, PRODUCTION_V2, NativeApprovalBoundary, parse_registration, read_registration,
 )
 from jason_runtime.native_objective_issuance import review
 from jason_runtime.owner_objective_capabilities import register_native_objective_actions
 from jason_runtime.registry_approval_policy import validate_document, resolve_route
-from kernel.capabilities import CapabilityRegistryService, InMemoryCapabilityRegistry
+from kernel.capabilities import CapabilityLifecycle, CapabilityRegistryService, InMemoryCapabilityRegistry
 from kernel.execution_providers import ExecutionProviderRegistryService, InMemoryExecutionProviderRegistry
 from tools.owner_objective_current_scope import desired_approval_policy, desired_host_policy, exact_grants, OWNER, SERVICE
 from tools.owner_objective_root_worker import current_registration
@@ -295,3 +296,213 @@ def test_existing_native_issue_reaches_real_shared_plan_and_original_signed_team
     assert not env.provider.calls
     repeat=issue(app,component="approval-infrastructure",scope="c"*64,request_id="a"*32)
     assert repeat["reissued"] is False and len(root.delivered)==1
+
+def test_request_reviewed_binds_exact_candidate_and_reuses_existing_issuer(monkeypatch):
+    from jason_runtime import native_objective_issuance as issuance
+    comp="coordinated-release"
+    name,version=CONTRACTS[comp]
+    profile=dict(component_id=comp,policy_digest="b"*64,title="Review",impact="Bounded",
+        exclusions="No other effects",maximum_lifetime_seconds=900,steps=[dict(
+            capability_name=name,capability_version=version,arguments=dict(
+                component_id=comp,candidate_sha="a"*40,rollback_sha="b"*40,
+                scope_sha256="c"*64,manifest_sha256="d"*64))])
+    digest=hashlib.sha256(json.dumps(profile,sort_keys=True,separators=(",",":")).encode()).hexdigest()
+    result=dict(profile=profile,profile_sha256=digest,expected_steps=[{
+        **profile["steps"][0],"arguments":{**profile["steps"][0]["arguments"],"native_profile_sha256":digest}}])
+    boundary=NativeApprovalBoundary(SimpleNamespace(call=lambda *a,**kw:deepcopy(result)),
+        lambda:datetime.now(timezone.utc),(CONTRACTS[comp],),SERVICE,"b"*64)
+    app=SimpleNamespace(universal_approval_handler=SimpleNamespace(issuer=SimpleNamespace(native_boundary=boundary)))
+    calls=[]
+    def issue(actual,**kw):
+        assert actual is app
+        calls.append(kw)
+        return {"status":"awaiting_approval"}
+    monkeypatch.setattr(issuance,"issue",issue)
+    assert issuance.request_reviewed(app,component=comp,candidate="a"*40)["status"]=="awaiting_approval"
+    assert calls==[dict(component=comp,scope="c"*64,request_id="c"*32)]
+    for candidate in ("e"*40,"main"):
+        with pytest.raises(PermissionError):
+            issuance.request_reviewed(app,component=comp,candidate=candidate)
+    result["expected_steps"][0]["arguments"]["scope_sha256"]="e"*64
+    with pytest.raises(PermissionError):
+        issuance.request_reviewed(app,component=comp,candidate="a"*40)
+    assert len(calls)==1
+
+def native_release_app(contracts=None):
+    """In-memory installed composition; never reads host policy or registration."""
+    contracts = contracts or (CONTRACTS["coordinated-release"],)
+    registration = {**document(), "contracts": [list(item) for item in contracts]}
+    capabilities = CapabilityRegistryService(registry=InMemoryCapabilityRegistry())
+    providers = ExecutionProviderRegistryService(registry=InMemoryExecutionProviderRegistry())
+    register_native_objective_actions(capabilities=capabilities, providers=providers,
+        now=datetime.now(timezone.utc), contracts=contracts)
+    policy = SimpleNamespace(digest=lambda: registration["policy_digest"])
+    boundary = NativeApprovalBoundary(SimpleNamespace(), lambda: datetime.now(timezone.utc),
+        contracts, SERVICE, registration["policy_digest"])
+    issuer_handler = SimpleNamespace(native_boundary=boundary, policy=policy)
+    issuer = SimpleNamespace(handler=issuer_handler, native_boundary=boundary,
+                             capabilities=capabilities, policy=policy)
+    handler = SimpleNamespace(issuer=issuer, native_boundary=boundary, policy=policy)
+    return SimpleNamespace(universal_approval_handler=handler, capabilities=capabilities), registration
+
+
+def test_release_route_preserves_owner_path_without_native_enrollment(monkeypatch):
+    from jason_runtime import native_objective_issuance as issuance
+    monkeypatch.setattr(issuance, "read_registration", lambda: None)
+    registry = CapabilityRegistryService(registry=InMemoryCapabilityRegistry())
+    for handler in (None, SimpleNamespace(issuer=None), SimpleNamespace(
+            issuer=SimpleNamespace(capabilities=registry))):
+        app = SimpleNamespace(universal_approval_handler=handler, capabilities=registry)
+        assert issuance.requires_native_release_approval(app) is False
+
+
+@pytest.mark.parametrize("composed", [False, True])
+def test_release_route_ignores_other_registered_native_contract(monkeypatch, composed):
+    from jason_runtime import native_objective_issuance as issuance
+    app, registration = native_release_app((CONTRACTS["coordinated-controller"],))
+    monkeypatch.setattr(issuance, "read_registration", lambda: registration)
+    if not composed:
+        app = SimpleNamespace(universal_approval_handler=None)
+    assert issuance.requires_native_release_approval(app) is False
+
+
+@pytest.mark.parametrize("contracts", [(CONTRACTS["coordinated-release"],), tuple(CONTRACTS.values()), (PRODUCTION_V2,)])
+def test_release_route_requires_exact_active_registered_composition(monkeypatch, contracts):
+    from jason_runtime import native_objective_issuance as issuance
+    app, registration = native_release_app(contracts)
+    monkeypatch.setattr(issuance, "read_registration", lambda: registration)
+    assert issuance.requires_native_release_approval(app) is True
+    # A current policy change cannot reuse the previously composed digest.
+    app.universal_approval_handler.policy.digest = lambda: "c" * 64
+    with pytest.raises(PermissionError, match="policy changed"):
+        issuance.requires_native_release_approval(app)
+
+
+@pytest.mark.parametrize("drift", ["handler", "issuer", "issuer_handler", "all_boundaries",
+    "handler_boundary", "issuer_boundary", "issuer_handler_boundary", "registry",
+    "different_registry", "handler_policy", "issuer_policy", "issuer_handler_policy",
+    "boundary_contracts", "boundary_policy", "boundary_requester"])
+def test_release_route_denies_registered_but_missing_or_drifted_composition(monkeypatch, drift):
+    from jason_runtime import native_objective_issuance as issuance
+    app, registration = native_release_app()
+    monkeypatch.setattr(issuance, "read_registration", lambda: registration)
+    handler = app.universal_approval_handler
+    issuer = handler.issuer
+    if drift == "handler":
+        app.universal_approval_handler = None
+    elif drift == "issuer":
+        handler.issuer = None
+    elif drift == "issuer_handler":
+        issuer.handler = None
+    elif drift == "all_boundaries":
+        handler.native_boundary = issuer.native_boundary = issuer.handler.native_boundary = None
+    elif drift in ("handler_boundary", "issuer_boundary", "issuer_handler_boundary"):
+        target = {"handler_boundary": handler, "issuer_boundary": issuer,
+                  "issuer_handler_boundary": issuer.handler}[drift]
+        target.native_boundary = None
+    elif drift == "registry":
+        app.capabilities = None
+    elif drift == "different_registry":
+        issuer.capabilities = CapabilityRegistryService(registry=InMemoryCapabilityRegistry())
+    elif drift in ("handler_policy", "issuer_policy", "issuer_handler_policy"):
+        target = {"handler_policy": handler, "issuer_policy": issuer,
+                  "issuer_handler_policy": issuer.handler}[drift]
+        target.policy = None
+    else:
+        changes = {"boundary_contracts": {"contracts": (CONTRACTS["coordinated-controller"],)},
+                   "boundary_policy": {"policy_digest": "c" * 64},
+                   "boundary_requester": {"requester_identity_id": "another-service"}}[drift]
+        boundary = replace(issuer.native_boundary, **changes)
+        handler.native_boundary = issuer.native_boundary = issuer.handler.native_boundary = boundary
+    with pytest.raises(PermissionError):
+        issuance.requires_native_release_approval(app)
+
+
+@pytest.mark.parametrize("drift", ["missing", "pilot", "suspended", "version", "ordinary"])
+def test_release_route_denies_inexact_or_inactive_capability(monkeypatch, drift):
+    from jason_runtime import native_objective_issuance as issuance
+    app, registration = native_release_app()
+    monkeypatch.setattr(issuance, "read_registration", lambda: registration)
+    capability = app.capabilities.list_all()[0]
+    registry = InMemoryCapabilityRegistry()
+    changes = {"pilot": {"lifecycle_status": CapabilityLifecycle.PILOT},
+               "suspended": {"lifecycle_status": CapabilityLifecycle.SUSPENDED},
+               "version": {"version": "2.0.0"}, "ordinary": {"metadata": {}}}
+    if drift != "missing":
+        registry.register(replace(capability, **changes[drift]))
+    app.capabilities = app.universal_approval_handler.issuer.capabilities = CapabilityRegistryService(registry=registry)
+    with pytest.raises(PermissionError):
+        issuance.requires_native_release_approval(app)
+
+
+@pytest.mark.parametrize("evidence", ["boundary", "capability", "issuer_registry", "other_contract"])
+def test_release_route_denies_native_evidence_without_trusted_registration(monkeypatch, evidence):
+    from jason_runtime import native_objective_issuance as issuance
+    contracts = ((CONTRACTS["coordinated-controller"],) if evidence == "other_contract" else None)
+    app, registration = native_release_app(contracts)
+    monkeypatch.setattr(issuance, "read_registration", lambda: None)
+    if evidence == "boundary":
+        app.capabilities = app.universal_approval_handler.issuer.capabilities = None
+    elif evidence in ("capability", "other_contract"):
+        app.universal_approval_handler = None
+    else:
+        app.capabilities = CapabilityRegistryService(registry=InMemoryCapabilityRegistry())
+        handler = app.universal_approval_handler
+        handler.native_boundary = handler.issuer.native_boundary = handler.issuer.handler.native_boundary = None
+    with pytest.raises(PermissionError, match="no trusted registration"):
+        issuance.requires_native_release_approval(app)
+
+
+def test_release_route_denies_release_evidence_with_only_other_registration(monkeypatch):
+    from jason_runtime import native_objective_issuance as issuance
+    app, registration = native_release_app()
+    registration["contracts"] = [list(CONTRACTS["coordinated-controller"])]
+    monkeypatch.setattr(issuance, "read_registration", lambda: registration)
+    with pytest.raises(PermissionError):
+        issuance.requires_native_release_approval(app)
+
+
+@pytest.mark.parametrize("error", [PermissionError("untrusted registration"),
+    OSError("unsafe registration path"), ValueError("malformed registration")])
+def test_release_route_never_treats_bad_registration_as_absent(monkeypatch, error):
+    from jason_runtime import native_objective_issuance as issuance
+    def fail():
+        raise error
+    monkeypatch.setattr(issuance, "read_registration", fail)
+    with pytest.raises(type(error)):
+        issuance.requires_native_release_approval(SimpleNamespace(universal_approval_handler=None))
+
+
+def test_request_reviewed_preserves_independently_admitted_production_v2(monkeypatch):
+    from jason_runtime import native_objective_issuance as issuance
+    name, version = PRODUCTION_V2
+    component = "coordinated-release"
+    arguments = dict(component_id=component, candidate_sha="a"*40, rollback_sha="b"*40,
+        scope_sha256="c"*64, manifest_sha256="d"*64,
+        action_id="ALIGN-EXACT-JSON-REGISTRY-CONSUMERS",
+        scope_schema_id="json-registry-consumer-alignment-v1")
+    profile = dict(component_id=component, policy_digest="e"*64, title="Exact alignment",
+        impact="Preserve the existing shared registry", exclusions="No grants or activation",
+        maximum_lifetime_seconds=900, steps=[dict(
+            capability_name=name, capability_version=version, arguments=arguments)])
+    digest = hashlib.sha256(json.dumps(profile, sort_keys=True,
+        separators=(",", ":")).encode()).hexdigest()
+    reviewed = dict(profile=profile, profile_sha256=digest, expected_steps=[dict(
+        capability_name=name, capability_version=version,
+        arguments={**arguments, "native_profile_sha256": digest})])
+    boundary = NativeApprovalBoundary(
+        SimpleNamespace(call=lambda *args, **kwargs: deepcopy(reviewed)),
+        lambda: datetime.now(timezone.utc), (PRODUCTION_V2,), SERVICE, "e"*64)
+    app = SimpleNamespace(universal_approval_handler=SimpleNamespace(
+        issuer=SimpleNamespace(native_boundary=boundary)))
+    calls = []
+    monkeypatch.setattr(issuance, "issue", lambda actual, **kwargs:
+        calls.append((actual, kwargs)) or {"status": "awaiting_approval"})
+    assert issuance.request_reviewed(app, component=component,
+        candidate="a"*40)["status"] == "awaiting_approval"
+    assert calls == [(app, dict(component=component, scope="c"*64, request_id="c"*32))]
+    app.universal_approval_handler.issuer.native_boundary = replace(
+        boundary, contracts=(CONTRACTS[component],))
+    with pytest.raises(PermissionError):
+        issuance.request_reviewed(app, component=component, candidate="a"*40)
+    assert len(calls) == 1

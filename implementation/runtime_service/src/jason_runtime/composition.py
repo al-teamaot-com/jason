@@ -559,6 +559,7 @@ class RuntimeSettings:
     resolution_memory_db: Path = Path(
         "/var/lib/jason/openclaw/resolution-memory.sqlite3"
     )
+    ticket_work_claims_path: Path = Path("/var/lib/jason/openclaw/ticket-work-claims.json")
     # When omitted by tests/custom composition, colocate reflection with the
     # configured orchestration event store. from_env() still supplies the
     # explicit production path under /var/lib/jason/openclaw.
@@ -836,6 +837,8 @@ class RuntimeSettings:
                     "/var/lib/jason/openclaw/resolution-memory.sqlite3",
                 )
             ),
+            ticket_work_claims_path=Path(os.getenv("JASON_TICKET_WORK_CLAIMS_PATH",
+                "/var/lib/jason/openclaw/ticket-work-claims.json")),
             reflection_db=Path(
                 os.getenv(
                     "JASON_REFLECTION_DB",
@@ -2796,6 +2799,12 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
         from dataclasses import replace as replace_dataclass
         from .universal_plan_issuance import UniversalPlanIssuer, ExistingTeamsApprovalDelivery
         from .universal_teams_approval import UniversalApprovalPolicyFile
+        from orchestrator.ticket_work_claim_store import TicketWorkClaimStore
+        from .ticket_work_closeout import TicketWorkCloseout
+        universal_approval_handler.plan_runner.ticket_closeout = TicketWorkCloseout(
+            claims=TicketWorkClaimStore(settings.ticket_work_claims_path),
+            resolutions=resolution_memory_service, requests=universal_approval_handler.requests,
+            execution_ledger=governed_execution_ledger)
         if native_approval_boundary is not None:
             from .owner_objective_capabilities import register_native_objective_actions, ObjectiveRootInvoker
             register_native_objective_actions(capabilities=capabilities, providers=providers,

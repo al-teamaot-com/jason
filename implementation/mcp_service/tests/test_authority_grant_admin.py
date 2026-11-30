@@ -12,6 +12,14 @@ from kernel.identity_authority import (
 )
 
 
+@pytest.fixture(autouse=True, params=("off", "enforced"))
+def shared_request_mode_preserves_authenticated_decision_contract(request, monkeypatch):
+    # Shared provider-request routing does not invalidate a separate existing
+    # authenticated exact-scope decision contract. Both modes must retain
+    # identity, audit, expiry, rejection and replay checks in these fixtures.
+    monkeypatch.setenv("JASON_UNIVERSAL_APPROVAL_MODE", request.param)
+
+
 class Audit:
     def __init__(self): self.events=[]
     def append_authority_audit(self, **kwargs): self.events.append(kwargs)

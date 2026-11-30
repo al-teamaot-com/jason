@@ -35,3 +35,8 @@ or activate production changes or privileged Root staging/invocation. The
 consumed one-time initial trust enrollment from November 29, 2026 is preserved
 and cannot be reused. Fail closed when the required verified evidence or an
 independent safety gate is unavailable; do not fabricate or widen authorization.
+
+The installed ordinary native release and approval-maintenance handlers retain
+their original signed Teams proof contract until an independently reviewed
+and authorized deployment changes it. A source policy amendment cannot
+change that verifier or reuse the consumed initial enrollment.

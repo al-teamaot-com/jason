@@ -7,6 +7,7 @@ plan ledger are independently checked before each exact step.
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -19,6 +20,7 @@ from orchestrator.approval_audit import ApprovalAuditEventType, ApprovalAuditRec
 from orchestrator.approval_plan_scope import ProposedPlanStep
 from orchestrator.teams_approval_flow import TeamsApprovalFlowResult
 from orchestrator.teams_plan_grant_bridge import record_verified_teams_plan_grant
+from .ticket_work_closeout import is_ticket_work_mutation
 
 logger = logging.getLogger(__name__)
 _RISK = {'low':0,'medium':1,'high':2,'critical':3}
@@ -55,6 +57,8 @@ class UniversalPlanContinuationMaintenance:
     historical_native_receipt: Callable | None = None
     readonly_recovery_selector: Callable | None = None
     historical_readonly_receipt: Callable | None = None
+
+    ticket_closeout: Any | None = None
     _next_due: datetime | None = field(default=None,init=False)
 
     def tick(self) -> bool:
@@ -67,6 +71,24 @@ class UniversalPlanContinuationMaintenance:
         for approval_id in self.requests.candidate_ids(limit=32):
             self.process(approval_id)
             return True  # One bounded plan per maintenance iteration.
+        if self.ticket_closeout is not None:
+            for approval_id in self.requests.candidate_ids(limit=32, include_indeterminate=True):
+                progress = self.requests.progress(approval_id)
+                if (progress and progress["state"] == "indeterminate"
+                        and str(progress.get("reason_code") or "").startswith("ticket_closeout_")
+                        and now >= datetime.fromisoformat(progress["updated_at"]) + timedelta(seconds=15)):
+                    # The historical path below requires a successful canonical
+                    # provider result. This retry cannot dispatch another action.
+                    try:
+                        proposal = self.proposals.require(approval_id)
+                        ready = any(is_ticket_work_mutation(step) and self.ticket_closeout.completed_request(step,
+                            parent_approval_id=approval_id, plan_fingerprint=proposal.plan_fingerprint) is not None
+                            for step in self.requests.steps(approval_id))
+                    except (PermissionError, LookupError, ValueError):
+                        continue
+                    if ready:
+                        self.process(approval_id)
+                        return True
         native_reader = self.native_plan_selector is not None and self.historical_native_receipt is not None
         readonly_reader = self.readonly_recovery_selector is not None and self.historical_readonly_receipt is not None
         if native_reader or readonly_reader:
@@ -88,8 +110,20 @@ class UniversalPlanContinuationMaintenance:
         return False
 
     def _progress(self, approval_id, state, *, completed=0, execution_id=None, reason=None):
+        ticket_error = False
+        if state in ("blocked", "indeterminate") and execution_id and self.ticket_closeout is not None:
+            try:
+                ticket_error = any(step.execution_id == execution_id and is_ticket_work_mutation(step)
+                                   for step in self.requests.steps(approval_id))
+            except (PermissionError, LookupError, ValueError):
+                pass
+        if ticket_error and state == "indeterminate" and not str(reason or "").startswith("ticket_closeout_"):
+            reason = "ticket_closeout_" + str(reason or "pending")
+        # A losing same-ticket worker may finish its error path after another
+        # worker's verified closeout. Only this local race preserves completion.
         self.requests.record_progress(approval_id,state=state,now=self.clock(),
-            completed_steps=completed,current_execution_id=execution_id,reason_code=reason)
+            completed_steps=completed,current_execution_id=execution_id,reason_code=reason,
+            preserve_completed=ticket_error)
         logger.info('UNIVERSAL_PLAN state=%s approval_id=%s completed_steps=%s execution_id=%s reason=%s',
                     state,approval_id,completed,execution_id,reason)
 
@@ -145,6 +179,8 @@ class UniversalPlanContinuationMaintenance:
         stage='decision_validation'
         completed=0
         current_execution_id=None
+        steps=()
+        proposal=None
         try:
             accepted=self.service.teams_flow.approval_service.repository.accepted_decision(approval_id)
             if accepted is None:
@@ -297,6 +333,33 @@ class UniversalPlanContinuationMaintenance:
                     return
                 completed=0
                 stage="decision_validation"
+
+            if self.ticket_closeout is not None and any(is_ticket_work_mutation(r) for r in steps):
+                # Finishing already verified local effects is historical recovery,
+                # not authority to dispatch an expired or unknown provider action.
+                stage = "ticket_closeout"
+                for original in steps:
+                    current_execution_id = original.execution_id
+                    prior = self.requests.step_result(approval_id, current_execution_id)
+                    if not is_ticket_work_mutation(original):
+                        if prior is None or prior["status"] != "succeeded":
+                            break
+                    else:
+                        historical = self.ticket_closeout.completed_request(original,
+                            parent_approval_id=approval_id, plan_fingerprint=proposal.plan_fingerprint)
+                        if historical is None:
+                            break
+                        if prior is not None and prior["status"] != "succeeded":
+                            raise PermissionError("ticket closeout conflicts with prior failed step")
+                        result = self.ticket_closeout.finish(historical,
+                            parent_approval_id=approval_id, plan_fingerprint=proposal.plan_fingerprint)
+                        self.requests.record_step_result(approval_id, result, now=self.clock())
+                    completed += 1
+                if completed == len(steps):
+                    self._progress(approval_id, "completed", completed=completed)
+                    return
+                completed = 0
+                stage = "decision_validation"
             self._require_policy(proposal,accepted,steps)
             self._require_or_recover_grant(proposal,accepted,steps[0])
             for original in steps:
@@ -307,6 +370,9 @@ class UniversalPlanContinuationMaintenance:
                         self._progress(approval_id,'blocked',completed=completed,
                             execution_id=current_execution_id,reason='prior_step_not_successful')
                         return
+                    if is_ticket_work_mutation(original):
+                        stage = "ticket_closeout"
+                        self._finish_ticket(original, approval_id, proposal)
                     completed+=1
                     continue
                 stage='step_reauthorization'
@@ -354,23 +420,43 @@ class UniversalPlanContinuationMaintenance:
                     self.execution_ledger.reconcile_consumed_success(resumed, output=output)
                 replay=self.execution_ledger.check_intent(resumed).replay_result
                 if replay is not None:
-                    self.requests.record_step_result(approval_id,replay,now=self.clock())
                     if replay.status.value != 'succeeded':
                         raise PermissionError('canonical prior execution was not successful')
+                    if is_ticket_work_mutation(resumed):
+                        stage = "ticket_closeout"
+                        replay = self._finish_ticket(resumed, approval_id, proposal)
+                    self.requests.record_step_result(approval_id,replay,now=self.clock())
                     completed+=1
                     continue
-                self._progress(approval_id,'running',completed=completed,execution_id=current_execution_id)
-                stage='step_execution'
-                result=self.continuation.execute(approval_id=child_id,approved_by=child.decided_by,
-                    request=resumed,channel=child.channel,channel_reference_id=child.channel_response_id)
+                guard = nullcontext(None)
+                if is_ticket_work_mutation(resumed):
+                    stage = "ticket_closeout_prepare"
+                    if self.ticket_closeout is None:
+                        raise PermissionError("ticket work closeout is not configured")
+                    guard = self.ticket_closeout.execution_guard(resumed, parent_approval_id=approval_id,
+                        plan_fingerprint=proposal.plan_fingerprint)
+                with guard as guarded_replay:
+                    if guarded_replay is not None:
+                        result = guarded_replay
+                    else:
+                        self._progress(approval_id,'running',completed=completed,execution_id=current_execution_id)
+                        stage='step_execution'
+                        result=self.continuation.execute(approval_id=child_id,approved_by=child.decided_by,
+                            request=resumed,channel=child.channel,channel_reference_id=child.channel_response_id)
                 if "provider_outcome_indeterminate" in getattr(result, "reason_codes", ()):
                     # Preserve the original canonical consumed claim. A native
                     # readback can reconcile it; no second vote or blind retry.
                     self._progress(approval_id, "indeterminate", completed=completed,
                         execution_id=current_execution_id, reason="native_readback_required")
                     return
+                if result.status.value == "succeeded" and is_ticket_work_mutation(resumed):
+                    stage = "ticket_closeout"
+                    result = self._finish_ticket(resumed, approval_id, proposal)
                 self.requests.record_step_result(approval_id,result,now=self.clock())
                 if result.status.value != 'succeeded':
+                    if is_ticket_work_mutation(resumed) and self.ticket_closeout is not None:
+                        self.ticket_closeout.release_unstarted(resumed,
+                            parent_approval_id=approval_id, plan_fingerprint=proposal.plan_fingerprint)
                     self._progress(approval_id,'blocked',completed=completed,
                         execution_id=current_execution_id,reason='governed_execution_'+result.status.value)
                     return
@@ -379,6 +465,25 @@ class UniversalPlanContinuationMaintenance:
         except Exception as exc:
             # Never restart a claimed provider step blindly after a crash or an
             # uncertain outcome. Keep its existing claim and report indeterminate.
-            state='indeterminate' if stage in ('step_execution', 'native_readback', 'historical_readback') else 'blocked'
+            if self.ticket_closeout is not None and proposal is not None:
+                for original in steps:
+                    if is_ticket_work_mutation(original):
+                        try:
+                            self.ticket_closeout.release_unstarted(original,
+                                parent_approval_id=approval_id, plan_fingerprint=proposal.plan_fingerprint)
+                        except Exception:
+                            logger.warning("Ticket completion claim remains held after failed cleanup", exc_info=True)
+            state='indeterminate' if stage in ('step_execution', 'native_readback', 'historical_readback', 'ticket_closeout') else 'blocked'
             self._progress(approval_id,state,completed=completed,execution_id=current_execution_id,
                            reason=stage+'_'+type(exc).__name__)
+
+
+    def _finish_ticket(self, original, approval_id, proposal):
+        if self.ticket_closeout is None:
+            raise PermissionError("ticket completion closeout is not configured")
+        historical = self.ticket_closeout.completed_request(original,
+            parent_approval_id=approval_id, plan_fingerprint=proposal.plan_fingerprint)
+        if historical is None:
+            raise PermissionError("ticket completion lacks a verified provider result")
+        return self.ticket_closeout.finish(historical,
+            parent_approval_id=approval_id, plan_fingerprint=proposal.plan_fingerprint)

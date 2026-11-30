@@ -213,3 +213,64 @@ must never treat audit-only evidence as a release grant. Changed scope or
 manifest fails closed. The existing source and live authority paths remain
 unchanged for current schema 3.1. This is source/fixture evidence, not a real
 Owner decision, live delivery, production release, or root policy adoption.
+
+
+### November 29 ticket work continuation (source verification)
+
+The existing universal-plan worker now closes the existing ticket start, handoff
+and completion transitions through the canonical execution ledger and durable
+work-claim store. Completion records the reviewed, verified resolution package
+and closes the exact work epoch before the plan can report completion. This adds
+no capability, grant, approval channel, scheduler or approval database.
+
+The approved request pins the ticket, original work claim and complete resolution
+package. A typed review shows the actual company, ticket-status change, full root
+cause and final resolution, historical evidence counts, explicit resolution-memory
+effect and retained-package digest. The complete package remains in the immutable
+request fingerprint. Material review text that exceeds the visible fact bounds
+is rejected; unknown oversized ordinary arguments retain their existing limit.
+
+Owner execution scope remains unchanged. The MCP canonicalizer pins the company
+from its existing authoritative ticket read as expected_before. The existing
+provider precondition independently reads that ticket/company before PATCH.
+Post-mutation readback must prove the same ticket, status and company. Resolution
+memory uses that proven company; an unscoped Owner request remains unscoped and
+does not gain a derived client execution context. A scoped request must also match
+the proven company.
+
+A short cross-process lock protects every JSON-store mutation. A separate
+per-ticket lock spans provider admission and outcome recording, so unrelated
+tickets are not blocked behind one provider call. Durable transition holds exclude
+competing start/handoff/completion actions after an unknown outcome. Cancellation
+releases an unstarted hold only after an exact ledger compare-and-set has made
+that child non-executable. The same-plan loser cannot cancel an active winner or
+overwrite the winner's completed progress.
+
+Recovery accepts an exact canonical successful result and performs local closeout
+only, including after the original execution approval expires. It cannot replay a
+provider mutation. Direct MCP recovery runs before legacy approval reservation can
+replace expired successful evidence. Changed actor, client, payload, work epoch,
+resolution evidence or provider-company proof fails closed. A denied or expired
+unstarted decision performs no provider action.
+
+The completed closeout receipt is durable before the terminal reservation is
+released. A new start may then create a new work epoch. Fresh MCP resolution case
+identifiers include that epoch's fingerprint; prior approved packages and immutable
+case records remain readable. A second completion of the completed old epoch is
+not executable, and reading old completion evidence never modifies a new epoch.
+
+Claim readers accept the previous JSON record format. New optional transition
+fields and per-ticket locks require compatible MCP and Runtime consumers sharing
+the configured JASON_TICKET_WORK_CLAIMS_PATH. A Runtime-only activation against an
+older MCP writer is not verified compatible. Source rollback must preserve retained
+decisions, transition holds, closeout receipts and successful provider evidence.
+
+Isolated source tests cover actual Entra/MCP intake and rendered review, signed
+decision, canonical provider dispatch, exact company proof, interrupted local
+publication, expiry recovery, cross-process exclusion, same-plan races, new work
+epochs and the existing direct route. They substitute external provider transport
+and do not establish live acceptance. The current sole-Owner-role case remains
+denied when the requester is that sole eligible approver; these changes neither
+relax self-approval policy nor invent a service requester or additional authority.
+Production deployment, configured route activation and live end-to-end acceptance
+remain separate governed work.

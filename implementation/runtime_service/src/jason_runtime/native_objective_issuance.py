@@ -14,14 +14,85 @@ import json
 import re
 import sys
 
+from kernel.capabilities import CapabilityLifecycle
+
 from .native_approval_boundary import (
     CONTRACTS, MAINTENANCE_V2, MAINTENANCE_V2_SCOPES, JSON_SELECTION_PUBLICATION,
     PRODUCTION_V2, PRODUCTION_V2_SCOPES, EXTERNAL_JSON_SELECTION_PUBLICATION,
-    admitted_component_contract, validate_reviewed_contract_arguments,
+    admitted_component_contract, read_registration, validate_reviewed_contract_arguments,
 )
 
 PREFIX = "planapproval-objective-"
 TTL = 600
+
+
+def requires_native_release_approval(app):
+    """Select the installed release contract without weakening a broken boundary.
+
+    An ordinary shared approval handler does not enroll native releases. Read the
+    existing trusted registration afresh, including when composition disabled a
+    drifted native boundary, before allowing the existing Owner proof route.
+    """
+    registration = read_registration()
+    contract = CONTRACTS["coordinated-release"]
+    handler = getattr(app, "universal_approval_handler", None)
+    issuer = getattr(handler, "issuer", None)
+    issuer_handler = getattr(issuer, "handler", None)
+    boundary = getattr(issuer, "native_boundary", None)
+    boundaries = tuple(getattr(value, "native_boundary", None)
+                       for value in (handler, issuer, issuer_handler))
+    capabilities = getattr(app, "capabilities", None)
+    registries = (capabilities, getattr(issuer, "capabilities", None))
+    try:
+        records = tuple(cap for registry in registries if registry is not None
+                        for cap in registry.list_all())
+        native = tuple(cap for cap in records
+                       if cap.metadata.get("native_objective") == "true")
+        release_evidence = any(cap.capability_name == contract[0] for cap in records)
+        if registration is None:
+            if any(value is not None for value in boundaries) or native or release_evidence:
+                raise PermissionError("native approval evidence has no trusted registration")
+            return False
+        registered = tuple(tuple(item) for item in registration["contracts"])
+        if any((cap.capability_name, cap.version) not in registered for cap in native):
+            raise PermissionError("native capability differs from trusted registration")
+        if any(value is not None for value in boundaries):
+            if (boundary is None or any(value is not boundary for value in boundaries)
+                    or boundary.contracts != registered
+                    or boundary.requester_identity_id != registration["requester_identity_id"]
+                    or boundary.policy_digest != registration["policy_digest"]):
+                raise PermissionError("native approval composition differs from trusted registration")
+        release_contracts = tuple(item for item in registered if item[0] == contract[0])
+        if not release_contracts:
+            if release_evidence:
+                raise PermissionError("native release capability has no trusted registration")
+            return False
+        if len(release_contracts) != 1:
+            raise PermissionError("native release registration is ambiguous")
+        if (boundary is None or capabilities is None
+                or getattr(issuer, "capabilities", None) is not capabilities):
+            raise PermissionError("registered native release approval composition unavailable")
+        contract = admitted_component_contract(boundary, "coordinated-release")
+        if contract != release_contracts[0]:
+            raise PermissionError("native release version differs from trusted registration")
+        capability = capabilities.get_current(capability_name=contract[0], allow_pilot=True)
+        if ((capability.capability_name, capability.version) != contract
+                or capability.lifecycle_status is not CapabilityLifecycle.ACTIVE
+                or capability.metadata.get("native_objective") != "true"):
+            raise PermissionError("registered native release capability is not active and exact")
+        policies = tuple(getattr(value, "policy", None)
+                         for value in (handler, issuer, issuer_handler))
+        checked = set()
+        for policy in policies:
+            if policy is None:
+                raise PermissionError("registered native release approval policy unavailable")
+            if id(policy) not in checked:
+                if policy.digest() != registration["policy_digest"]:
+                    raise PermissionError("registered native release approval policy changed")
+                checked.add(id(policy))
+    except (AttributeError, LookupError, TypeError) as exc:
+        raise PermissionError("registered native release approval composition invalid") from exc
+    return True
 
 
 def review(boundary, component, scope):
@@ -136,6 +207,36 @@ def prepare_review(app, *, component, candidate, reviewed, rollback, action_id=N
     return {"status": "reviewed_not_approved", "component_id": component,
             "scope_sha256": scope, "profile_sha256": digest, "profile": profile,
             **({"selection_policy_sha256": selection_digest} if selection_digest is not None else {})}
+
+
+def request_reviewed(app, *, component, candidate):
+    """Select the current exact Root-reviewed operation, without approving it.
+
+    Used by authenticated request origins; the canonical issuer independently
+    checks the service requester, installed contract, grants, policy, expiry
+    and reviewed scope. No legacy signer or caller-supplied decision.
+    """
+    handler = getattr(app,"universal_approval_handler",None)
+    issuer = getattr(handler,"issuer",None)
+    boundary = getattr(issuer,"native_boundary",None)
+    if (boundary is None or component not in CONTRACTS
+            or not isinstance(candidate,str) or not re.fullmatch(r"[0-9a-f]{40}",candidate)):
+        raise PermissionError("exact registered reviewed native candidate required")
+    admitted_component_contract(boundary, component)
+    observed = boundary.client.call("review",component_id=component)
+    try:
+        profile = observed["profile"]
+        scope = profile["steps"][0]["arguments"]["scope_sha256"]
+    except (KeyError,IndexError,TypeError) as exc:
+        raise PermissionError("exact native review missing") from exc
+    actual,digest,steps = review(boundary,component,scope)
+    if (actual != profile or observed["profile_sha256"] != digest
+            or observed["expected_steps"] != steps
+            or any(s["arguments"]["candidate_sha"] != candidate for s in steps)):
+        raise PermissionError("requested candidate does not match current Root review")
+    # Repeated requests for the exact same scope return the retained status.
+    # An expired/unknown effect is not a reason to mint another approval ID.
+    return issue(app,component=component,scope=scope,request_id=scope[:32])
 
 
 def issue(app, *, component, scope, request_id):
