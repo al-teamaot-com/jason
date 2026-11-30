@@ -1522,3 +1522,93 @@ def test_reviewed_worker_rejects_legacy_freeze_topology_or_reader_skip(key,value
     p[key]=value
     with pytest.raises(PermissionError):
         m.pipeline_scope_sha(p)
+
+
+def _retained_offer_probe():
+    """Capture the real reviewed Root reader command; never execute Root code."""
+    a=object.__new__(m.PipelineSuccessor)
+    a.p={}
+    a.retired_control_snapshot=lambda: {}
+    seen=[]
+    def record(argv,timeout=90):
+        seen.append(argv)
+        raise RuntimeError("probe_captured")
+    a.command=record
+    with pytest.raises(RuntimeError,match="probe_captured"):
+        a.component_aware_protected()
+    assert len(seen)==1
+    assert seen[0][:4]==["/usr/bin/python3","-I","-B","-c"]
+    return seen[0][4]
+
+
+@pytest.mark.parametrize("alter",[
+    {},
+    {"journal_status":"pending"},
+    {"journal_outcome":"rollback_complete"},
+    {"journal_manifest":"wrong"},
+    {"journal_scope":"wrong"},
+    {"live_release_id":"release-foreign"},
+    {"unresolved_extra_journal":True},
+])
+def test_retained_release_pointer_requires_exact_completed_readback(monkeypatch,tmp_path,capsys,alter):
+    import sys
+    import tools
+    from types import SimpleNamespace
+    probe=_retained_offer_probe()
+    release_id="release-665d376d1927fa54"
+    directory=tmp_path/"transactions"
+    directory.mkdir()
+    (directory/(release_id+".json")).write_text("{}")
+    if alter.get("unresolved_extra_journal"):
+        (directory/"release-foreign.json").write_text("{}")
+    manifest={"release_id":release_id,"scope_sha256":"expected-scope"}
+    offer={"manifest":manifest}
+    journal={"outcome":alter.get("journal_outcome","production_components_verified"),
+             "status":alter.get("journal_status","outcome_recorded"),
+             "manifest_sha256":alter.get("journal_manifest","expected-manifest"),
+             "scope_sha256":alter.get("journal_scope","expected-scope")}
+    def root_json(path):
+        return journal if path.name==release_id+".json" else {
+            "outcome":"unresolved"
+        }
+    h=SimpleNamespace(
+        verify_installed_policy=lambda: {
+            "source_sha":"source","schema_version":"3.0",
+            "per_release_review_required":True
+        },
+        active_staged_offer=lambda:offer,
+        root_json=root_json,
+        PRIVATE=tmp_path,
+        RESOLVED={"production_components_verified"},
+        digest=lambda _: "expected-manifest",
+    )
+    r=SimpleNamespace(verify_live=lambda:{
+        "schema_version":"3.0",
+        "release_id":alter.get("live_release_id",release_id),
+        "host_revision":"lkg",
+    })
+    monkeypatch.setattr(tools,"scoped_backport_coordinated_host",h,raising=False)
+    monkeypatch.setattr(tools,"scoped_backport_component_readback",r,raising=False)
+    prior=list(sys.path)
+    try:
+        if alter:
+            with pytest.raises((AssertionError,FileNotFoundError,KeyError,ValueError)):
+                exec(probe,{"__name__":"test_readonly_probe"})
+        else:
+            exec(probe,{"__name__":"test_readonly_probe"})
+            assert '"release_id": "release-665d376d1927fa54"' in capsys.readouterr().out
+    finally:
+        sys.path[:]=prior
+
+
+def test_completed_offer_probe_does_not_mutate_root_state():
+    probe=_retained_offer_probe()
+    assert "active_staged_offer()" in probe
+    assert "production_components_verified" in probe
+    assert "outcome_recorded" in probe
+    assert "manifest_sha256" in probe
+    assert "scope_sha256" in probe
+    assert "s['release_id']" in probe
+    assert "all(h.root_json(x).get('outcome') in h.RESOLVED" in probe
+    assert "os.unlink" not in probe
+    assert "atomic_root_json" not in probe
