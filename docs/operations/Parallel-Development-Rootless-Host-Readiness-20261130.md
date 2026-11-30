@@ -22,9 +22,12 @@ on the strength of source tests alone.
   `78e0b9667db5ba687411bf6a7767ede7b64b902ee960a90b58e7938153d5ed0e`.
 - `/run/user/1000/docker.sock` is absent and user `docker.service` is not
   installed. `newuidmap`, `newgidmap`, `slirp4netns` and `fuse-overlayfs` are absent.
-  No alternative rootless network-driver executable (`pasta`, `vpnkit`,
-  `gvisor-tap-vsock`, `lxc-user-nic`) is available; plan a supported
-  networking backend before activation.
+  No external `pasta` or `vpnkit` network driver binary is installed.
+  However RootlessKit **3.0.2 advertises a built-in `gvisor-tap-vsock`
+  network driver**, and Docker's documented default is that driver when
+  external drivers are absent. Its functional readiness still requires a
+  separately approved live rootless-daemon test; do not label the missing
+  `slirp4netns` package itself as a blocker.
 - Docker's vendor setup tool (`dockerd-rootless-setuptool.sh --force check`)
   fails on missing `uidmap`. The `--force` flag in a *check* only skips the
   rootful-daemon coexistence veto; this observation is not an approval to
@@ -32,16 +35,16 @@ on the strength of source tests alone.
 - Read-only `apt-get -s install uidmap` proposes exactly `uidmap` and
   `libsubid4`, with **0 upgrades and 0 removals**. A broader recommended
   rootless networking/storage simulation adds `slirp4netns`, `libslirp0`,
-  and `fuse-overlayfs`, still with **0 upgrades and 0 removals**. Because
-  no alternative driver is installed, include `slirp4netns` in the
-  reviewed network prerequisite scope; `fuse-overlayfs` remains optional
-  pending verified storage requirements. Re-run the
+  and `fuse-overlayfs`, still with **0 upgrades and 0 removals**.
+  Both are optional choices pending supported runtime networking/storage
+  acceptance; `uidmap` is the only vendor-check-confirmed missing package.
+  Re-run the
   package simulation before an approved actual installation.
 - Existing development Docker preflight exits 3 and reports
   `DEVELOPMENT_DOCKER_ISOLATION=BLOCKED reason=IsolationError` (exit 3).
   The updated candidate also identifies `code=rootless_socket_missing`,
   `next_action=review_rootless_user_backend_setup`, and
-  `missing_components=uidmap,rootless_network_backend`. This is the expected
+  `missing_components=uidmap`. This is the expected
   safety outcome while rootless Docker is unavailable; it grants no setup
   or release authority.
 
@@ -60,8 +63,8 @@ on the strength of source tests alone.
 1. After determining that production changes can occur without disrupting
    Teams, obtain exact-action approval for a reversible **host prerequisite**
    change. Review an up-to-date package simulation including a supported
-   rootless networking backend and the retained Root,
-   systemd and Docker states. Install only the approved missing dependencies.
+   rootless networking backend selection (including the built-in fallback)
+   and the retained Root, systemd and Docker states. Install only the approved missing dependencies.
    Do not run apt autoremove or upgrade unrelated packages.
 2. Re-run the vendor rootless prerequisites check **read-only**. Fix any
    remaining prerequisite through its own reviewed scope rather than silently

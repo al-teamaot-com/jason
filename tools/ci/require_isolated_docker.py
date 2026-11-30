@@ -60,10 +60,9 @@ def blocker_diagnostics(error: IsolationError, *, find=shutil.which) -> dict[str
             missing.append("docker_cli")
         if not find("newuidmap") or not find("newgidmap"):
             missing.append("uidmap")
-        if not any(find(tool) for tool in (
-            "slirp4netns", "pasta", "vpnkit", "gvisor-tap-vsock", "lxc-user-nic"
-        )):
-            missing.append("rootless_network_backend")
+        # Do not infer unavailable networking from absent external binaries:
+        # RootlessKit may include a compiled-in gvisor-tap-vsock fallback.
+        # Only report dependencies we can actually establish as missing.
     return {"code": code, "next_action": NEXT_ACTION[code],
             "missing_components": ",".join(missing) or "none"}
 

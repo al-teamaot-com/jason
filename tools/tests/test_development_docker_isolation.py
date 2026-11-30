@@ -103,7 +103,17 @@ class DockerBoundaryTests(unittest.TestCase):
         )
         self.assertEqual(result["code"], "rootless_socket_missing")
         self.assertEqual(result["next_action"], "review_rootless_user_backend_setup")
-        self.assertEqual(result["missing_components"], "uidmap,rootless_network_backend")
+        self.assertEqual(result["missing_components"], "uidmap")
+
+    def test_no_external_network_binary_does_not_imply_missing_backend(self):
+        # RootlessKit can supply gvisor-tap-vsock without a separate binary.
+        details = isolation.blocker_diagnostics(
+            isolation.IsolationError("rootless_socket_missing", "not running"),
+            find=lambda tool: "/usr/bin/" + tool if tool in (
+                "docker", "newuidmap", "newgidmap", "rootlesskit"
+            ) else None,
+        )
+        self.assertEqual(details["missing_components"], "none")
 
     def test_rootless_diagnostic_does_not_demand_uidmap_if_tools_are_present(self):
         detail = isolation.blocker_diagnostics(
