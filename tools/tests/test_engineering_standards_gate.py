@@ -35,10 +35,10 @@ class EngineeringStandardsAcceptance(unittest.TestCase):
             "validated configuration or database", "hardcoded settings")))
         self.assertTrue(gate.validate(self.registry.replace("## JES-008", "## DELETED"), self.agents))
 
-    def test_teams_approval_preflight_cannot_be_removed(self):
+    def test_authenticated_approval_preflight_cannot_be_removed(self):
         self.assertTrue(gate.validate(self.registry.replace("## JES-010", "## DELETED"), self.agents))
         self.assertTrue(gate.validate(self.registry, self.agents.split(
-            "## Mandatory Teams approval preflight")[0]))
+            "## Mandatory authenticated approval preflight")[0]))
 
     def test_missing_owner_action_fails(self):
         broken = self.registry.replace("What you need to do:", "Owner field removed")

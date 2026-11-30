@@ -153,41 +153,56 @@ Proceed with work that has already been authorized; do not demand redundant appr
   production verification. The standard cannot guarantee compliance merely
   by existing in source; deployment and live verification are required.
 
-## JES-010 — Every human approval uses the shared Teams process
+## JES-010 — Every human approval has independently verified exact evidence
 
-- **Owner direction, November 29, 2026:** Every Jason human approval, not
-  merely ordinary ticket or release approvals, must use the existing
-  authenticated Microsoft Teams approval process. This includes privileged
-  host maintenance, deployments, recovery decisions requiring authorization,
-  security, provider and financial operations, configuration/authority changes,
-  and maintenance of the approval infrastructure itself.
-- An already authorized standing-safe action or a subordinate step of an
-  unchanged, valid approved objective does not require a new human approval.
-  Where governance requires a new decision, issue one exact immutable plan
-  through the shared approval service and consume the original signed Teams
-  decision. Chat text, direct MCP confirmation flags, shell confirmations,
-  ordinary Teams messages and test-only votes are not alternative approval
-  evidence. Preserve exact identity, scope, risk, expiry, replay prevention,
-  existing independent safety gates and rollback.
-- Keep the independently established root execution boundary distinct from
-  approval presentation. The Owner permitted the necessary one-time initial
-  trust setup on November 29, 2026, under separately authenticated exact
-  enrollment/deployment authorization. That is not a standing exception or
-  authority to approve future operations outside Teams. A failed or unavailable
-  approval service pauses new human-authorized mutations safely; it does not
-  authorize an alternate channel or synthetic receipt.
-- Reuse the existing canonical approval service, registry, gateway, audit,
-  scheduler and typed native executors. Future maintenance and configuration
-  must use the same exact signed approval contract, not a general root shell,
-  new per-task approval mechanism, or self-authorizing policy change.
-- Verify the deployed entrypoints, not just repository coverage. Inventory
-  all current approval paths and migrate every human decision path; prove
-  genuine Teams approve/deny, automatic execution and independent outcome,
+- **Prior Owner direction, November 29, 2026:** Every Jason human approval
+  was required to use the existing authenticated Microsoft Teams approval
+  process. That decision is retained here as history; its channel exclusivity
+  is superseded by the following explicit instruction. Existing signed Teams
+  decisions, exact scopes and safety controls remain valid on their own terms.
+- **Successor Owner instruction, November 30, 2026 UTC (November 29 Eastern):** Approvals may be granted
+  through an authenticated Owner session in ChatGPT, provided Jason
+  independently verifies the Owner's identity, records auditable exact-action
+  approval evidence, and enforces existing safety and production controls.
+  Teams approval is not required. This permits a verified existing issuer; it
+  does not make ordinary chat text an approval receipt or approve a particular
+  production action, privileged staging operation or new trust boundary.
+- An already authorized standing-safe action or subordinate step of an
+  unchanged, valid approved objective does not require another human decision.
+  When a new decision is required, show the complete immutable exact scope,
+  then record authenticated evidence through an existing governed issuer.
+  For an Owner-only decision, independently verify the current regular Owner
+  under JES-009 and the active unscoped human binding. Caller approval flags,
+  email strings, shell
+  confirmations, ordinary Teams messages, historical/admin identities and
+  test-only votes cannot substitute for that verification.
+- Preserve exact identity, scope, risk, source/artifact hashes, expiry, replay
+  prevention, production freeze, current authority, independent admission,
+  audit, rollback and verified outcomes. Approval presentation and the
+  independently established Root execution boundary remain distinct. A
+  signed application receipt cannot install its own trusted verifier or
+  authorize an executor to expand its contract.
+- The one-time initial trust setup permitted on November 29, 2026 remains
+  a separately authenticated consumed enrollment. Its proof, effects and
+  history must be preserved; the successor channel instruction does not renew
+  or replay it. Any new initial trust transition needs its own exact fresh
+  evidence and separately authorized Root staging/invocation under the
+  existing release and safety controls.
+- Reuse the canonical approval service, existing authenticated MCP release
+  issuer, registry, gateway, audit, scheduler and typed native executors as
+  applicable. Do not create a general Root shell, alternate approval database,
+  per-task approval engine, or self-authorizing policy change. An unavailable
+  verified issuer or independent safety gate blocks the affected operation;
+  it never authorizes fabricated evidence or weaker identity checks.
+- Verify the effective deployed entrypoints and exact approved action. Test
+  genuine authenticated approve/deny, independent signature and outcome,
   wrong identity/scope, expiry, replay, concurrent work and interruption.
-  The initial native release registration alone is not universal acceptance.
+  Repository source, a passing test, or initial native registration alone
+  does not establish production enforcement or operational acceptance.
 - Enforcement: mandatory AI/source preflight and engineering standards CI
-  record this requirement. Production enforcement is not established by this
-  source document; independently review and activate the actual migration.
+  record this successor instruction. Implementation remains subject to
+  ordinary protected-source review, exact release approval and live outcome
+  verification. No production action is authorized by this source document.
 
 ## Conflict and priority
 These standards do not replace existing human-governance, production-freeze, non-disruptive-operation or security requirements. More restrictive safeguards remain in force.

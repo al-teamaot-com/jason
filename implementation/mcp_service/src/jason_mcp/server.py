@@ -5426,16 +5426,40 @@ def approve_release_candidate(
     release_id: str,
     candidate_sha: str,
     reason: str = "",
+    action_id: str | None = None,
+    scope_schema_id: str | None = None,
+    reviewed_sha: str | None = None,
+    rollback_sha: str | None = None,
+    scope_sha256: str | None = None,
+    manifest_sha256: str | None = None,
+    freeze_sha256: str | None = None,
+    offer_sha256: str | None = None,
+    approval_request_id: str | None = None,
+    affirmative_decision: str | None = None,
 ) -> dict[str, Any]:
     """Owner-only: approve one exact production-eligible Jason release candidate.
 
     This records an exact-SHA approval request in shared governed state. It does
     not promote production directly; the host Release Manager independently
     validates and consumes the request before its normal promotion transaction.
+    The explicit initial-anchor selector signs only the complete Root-reviewed
+    offer. Root staging and invocation remain separately authorized; the signer
+    cannot install its own trust. Review through jason_mcp_status first.
     """
 
+    typed = dict(action_id=action_id, scope_schema_id=scope_schema_id,
+        reviewed_sha=reviewed_sha, rollback_sha=rollback_sha, scope_sha256=scope_sha256,
+        manifest_sha256=manifest_sha256, freeze_sha256=freeze_sha256, offer_sha256=offer_sha256,
+        approval_request_id=approval_request_id, affirmative_decision=affirmative_decision)
+    initial = any(value is not None for value in typed.values())
     try:
-        principal, organization = _release_approval_owner()
+        if initial:
+            from jason_mcp.initial_anchor_release_approval import require_selector
+            require_selector(action_id, scope_schema_id)
+            # No historical/admin allowlist or just-in-time identity fallback.
+            principal, organization = _licensed_jason_owner()
+        else:
+            principal, organization = _release_approval_owner()
         state_root = Path(
             os.getenv(
                 "JASON_RELEASE_MANAGER_STATE_ROOT",
@@ -5463,10 +5487,18 @@ def approve_release_candidate(
             reason=reason,
             verified_token_claims=token.claims or {},
             service_signer=signer,
+            **(typed if initial else {}),
         )
     except (PermissionError, ValueError, OSError, json.JSONDecodeError) as exc:
         return {"status": "rejected", "error_code": str(exc)}
 
+    if initial:
+        proof = request["signed_owner_proof"]["payload"]
+        return {"status": "succeeded", "approval_status": "signed_exact_offer_only",
+            "approval_id": proof["approval_id"], "expires_at": proof["expires_at"],
+            **{key: request[key] for key in ("release_id", "candidate_sha", "action_id", "scope_schema_id",
+                "scope_sha256", "manifest_sha256", "offer_sha256", "approved_by")},
+            "root_staging_and_invocation": "separate_independently_authorized_step", "production_effects": False}
     return {
         "status": "succeeded",
         "release_id": request["release_id"],
@@ -6991,8 +7023,24 @@ def _owner_identity_policy_readback() -> dict[str, Any]:
 
 
 @mcp.tool()
-def jason_mcp_status() -> dict[str, object]:
-    """Return Jason MCP governed capability state."""
+def jason_mcp_status(
+    review_action_id: str | None = None,
+    review_scope_schema_id: str | None = None,
+) -> dict[str, object]:
+    """Return governed state, or explicitly review one fixed Root initial offer.
+
+    The typed review is read-only and regular-Owner-only. It exposes the complete
+    bounded scope and exact approval arguments without reading the signing key.
+    """
+    if review_action_id is not None or review_scope_schema_id is not None:
+        try:
+            from jason_mcp.initial_anchor_release_approval import require_selector, review_initial_anchor_offer
+            require_selector(review_action_id, review_scope_schema_id)
+            _licensed_jason_owner()
+            return review_initial_anchor_offer(action_id=review_action_id,
+                scope_schema_id=review_scope_schema_id)
+        except (PermissionError, ValueError, OSError, json.JSONDecodeError) as exc:
+            return {"status": "rejected", "error_code": str(exc)}
 
     actions = _active_action_capabilities()
     write_enabled = bool(actions)
