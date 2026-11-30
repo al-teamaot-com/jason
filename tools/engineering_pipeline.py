@@ -179,6 +179,29 @@ def stage_repository(stage: Stage, scripts: Path, repo: Path) -> Path:
     return repo
 
 
+def development_docker_environment(
+    parent: dict[str, str] | None = None, *, uid: int | None = None,
+) -> dict[str, str]:
+    """Route ordinary engineering work away from production Docker.
+
+    A missing rootless socket fails Docker commands closed, while ordinary
+    Python/Git tests continue. Real Docker tests must use a verified rootless
+    daemon or the already-isolated GitHub-hosted CI runner.
+    """
+    identity = os.getuid() if uid is None else uid
+    if not isinstance(identity, int) or identity <= 0:
+        raise ValueError("development process must run as a nonroot user")
+    env = dict(os.environ if parent is None else parent)
+    # Ignore caller-supplied Docker context and host values. Do not let a
+    # release-controller environment silently widen a development stage.
+    env.pop("DOCKER_CONTEXT", None)
+    env.pop("DOCKER_CERT_PATH", None)
+    env.pop("DOCKER_TLS_VERIFY", None)
+    env["DOCKER_HOST"] = f"unix:///run/user/{identity}/docker.sock"
+    env["JASON_DEVELOPMENT_DOCKER_ISOLATION"] = "rootless_required"
+    return env
+
+
 def run_pipeline(
     *,
     scripts: Path,
@@ -216,9 +239,16 @@ def run_pipeline(
                 command += ["--release-state", str(release_state)]
             print(f"ENGINEERING_STAGE_START name={stage.name}", flush=True)
             try:
+                # Development and support subprocesses must never inherit the
+                # production Docker endpoint. Root-governed release-control
+                # stages deliberately retain their independently reviewed
+                # environment and authorization path.
+                run_kwargs = {"cwd": str(repo), "timeout": stage_timeout, "check": False}
+                if stage.name in ISOLATABLE_WORK_STAGES:
+                    run_kwargs["env"] = development_docker_environment()
                 # Child output flows to journald; never persist raw provider output,
                 # secrets, or an unbounded traceback in the durable summary.
-                result = runner(command, cwd=str(repo), timeout=stage_timeout, check=False)
+                result = runner(command, **run_kwargs)
                 code = int(result.returncode)
                 item = {
                     "status": "succeeded" if code == 0 else "failed",
@@ -227,6 +257,10 @@ def run_pipeline(
                 }
             except subprocess.TimeoutExpired:
                 item = {"status": "failed", "reason": "stage_timeout", "checked_at": now()}
+            except ValueError:
+                # A denied development sandbox is a work-stage failure, not
+                # reason to trip the protected production drift watchdog.
+                item = {"status": "failed", "reason": "development_isolation_denied", "checked_at": now()}
             except OSError:
                 item = {"status": "failed", "reason": "stage_process_launch_failed", "checked_at": now()}
             if stage.name == "release_breaker_recovery":

@@ -1,0 +1,112 @@
+name: Verify Parallel Development Docker Isolation
+
+on:
+  pull_request:
+    paths:
+      - "tools/engineering_pipeline.py"
+      - "tools/ci/require_isolated_docker.py"
+      - "tools/tests/test_development_docker_isolation.py"
+      - ".github/workflows/parallel-development-isolation.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  isolated-workstream:
+    name: Isolated ${{ matrix.workstream }} development
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        workstream: [teams, operations]
+    steps:
+      - name: Checkout pinned review source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Prove GitHub disposable runner and isolated Docker
+        env:
+          JASON_WORKSTREAM: ${{ matrix.workstream }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_ACTIONS" = true
+          test "$RUNNER_OS" = Linux
+          test ! -e /opt/jason/current
+          test ! -e /var/lib/jason/openclaw
+          test ! -e /etc/jason-owner-release
+          python3 tools/ci/require_isolated_docker.py --check-only
+          python3 -m unittest -q tools.tests.test_development_docker_isolation
+          python3 -m unittest -q tools.tests.test_engineering_pipeline
+
+      - name: Run a disposable unprivileged container only on this runner
+        shell: bash
+        env:
+          JASON_WORKSTREAM: ${{ matrix.workstream }}
+        run: |
+          set -euo pipefail
+          docker run --pull=missing --rm --network none --read-only             --cap-drop ALL --security-opt no-new-privileges             --user 65534:65534 --memory 96m --cpus 0.5             alpine:3.20 /bin/sh -c 'test "$(id -u)" = 65534 && echo CONTAINER_ISOLATION=PASS'
+          python3 - <<'PY'
+          import json,os,subprocess,pathlib,datetime
+          data={
+            "schema_version":"1.0",
+            "workstream":os.environ["JASON_WORKSTREAM"],
+            "runner_name":os.environ["RUNNER_NAME"],
+            "runner_os":os.environ["RUNNER_OS"],
+            "github_sha":os.environ["GITHUB_SHA"],
+            "docker_id":subprocess.check_output(
+                ["docker","info","--format","{{.ID}}"],text=True).strip(),
+            "disposable_container_verified":True,
+            "production_host_markers_absent":all(
+                not pathlib.Path(p).exists() for p in
+                ("/opt/jason/current","/var/lib/jason/openclaw","/etc/jason-owner-release")
+            ),
+            "finished_at":datetime.datetime.now(datetime.timezone.utc).isoformat(),
+          }
+          assert data["docker_id"] and data["production_host_markers_absent"]
+          p=pathlib.Path("parallel-"+data["workstream"]+".json")
+          p.write_text(json.dumps(data,indent=2,sort_keys=True)+"\n")
+          print("WORKSTREAM_ISOLATION=PASS",data["workstream"])
+          PY
+
+      - name: Retain immutable workstream evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: parallel-${{ matrix.workstream }}
+          path: parallel-${{ matrix.workstream }}.json
+          retention-days: 14
+          if-no-files-found: error
+
+  verify-independent-backends:
+    name: Independently compare two workstreams
+    needs: isolated-workstream
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - name: Retrieve two workstream receipts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: parallel-*
+          merge-multiple: true
+
+      - name: Require two distinct runners and container daemons
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json,pathlib
+          rows=[json.loads(p.read_text()) for p in pathlib.Path(".").glob("parallel-*.json")]
+          assert len(rows)==2, "two independent workstream receipts required"
+          assert {x["workstream"] for x in rows}=={"teams","operations"}
+          assert len({x["runner_name"] for x in rows})==2, "runner was shared"
+          assert len({x["docker_id"] for x in rows})==2, "Docker daemon was shared"
+          assert len({x["github_sha"] for x in rows})==1, "source revisions differed"
+          assert all(x["production_host_markers_absent"] and
+                     x["disposable_container_verified"] for x in rows)
+          print("PARALLEL_DEVELOPMENT_DOCKER_ISOLATION=PASS")
+          PY

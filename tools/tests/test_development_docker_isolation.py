@@ -1,0 +1,210 @@
+"""Fail-closed, provider-neutral development Docker isolation contracts."""
+from concurrent.futures import ThreadPoolExecutor
+import importlib.util
+import os
+from pathlib import Path
+import stat
+import subprocess
+import tempfile
+from types import SimpleNamespace
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[2]
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, ROOT / path)
+    module = importlib.util.module_from_spec(spec)
+    import sys
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+isolation = load("development_docker_isolation_contract", "tools/ci/require_isolated_docker.py")
+pipeline = load("engineering_pipeline_isolation_contract", "tools/engineering_pipeline.py")
+
+
+class DockerBoundaryTests(unittest.TestCase):
+    def test_engineering_stage_forces_rootless_without_inheriting_prod_context(self):
+        base = {"DOCKER_HOST": "unix:///run/docker.sock", "DOCKER_CONTEXT": "production",
+                "DOCKER_TLS_VERIFY": "1", "DOCKER_CERT_PATH": "/home/al/.docker/certs",
+                "SENTINEL": "keep"}
+        new = pipeline.development_docker_environment(base, uid=1000)
+        self.assertEqual(new["DOCKER_HOST"], "unix:///run/user/1000/docker.sock")
+        self.assertEqual(new["JASON_DEVELOPMENT_DOCKER_ISOLATION"], "rootless_required")
+        self.assertNotIn("DOCKER_CONTEXT", new)
+        self.assertNotIn("DOCKER_TLS_VERIFY", new)
+        self.assertNotIn("DOCKER_CERT_PATH", new)
+        self.assertEqual(new["SENTINEL"], "keep")
+        self.assertEqual(base["DOCKER_HOST"], "unix:///run/docker.sock")
+
+    def test_root_uid_not_allowed_for_ordinary_development(self):
+        with self.assertRaises(ValueError):
+            pipeline.development_docker_environment({}, uid=0)
+
+    def test_denied_development_environment_does_not_crash_control_pipeline(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            calls = []
+            def fake(argv, **kwargs):
+                calls.append(Path(argv[1]).stem)
+                return subprocess.CompletedProcess(argv, 0)
+            with patch.object(pipeline, "development_docker_environment",
+                              side_effect=ValueError("untrusted effective UID")):
+                result = pipeline.run_pipeline(
+                    scripts=base / "tools", repo=base / "repo",
+                    spool=base / "spool", release_state=base / "releases",
+                    runner=fake,
+                )
+            self.assertEqual(result["status"], "degraded")
+            self.assertEqual(result["failure_domain"], "engineering_operations")
+            self.assertEqual(result["stages"]["support_repair"]["reason"],
+                             "development_isolation_denied")
+            self.assertEqual(result["stages"]["development"]["status"],
+                             "skipped_dependency")
+            self.assertIn("release_breaker_recovery_manager", calls)
+            self.assertEqual(pipeline.service_exit_code(result), 0)
+
+    def test_no_production_daemon_or_context_even_with_forged_actions(self):
+        for bad in (
+            {"DOCKER_HOST": "unix:///run/docker.sock"},
+            {"DOCKER_HOST": "tcp://127.0.0.1:2375"},
+            {"DOCKER_HOST": "unix:///run/user/1000/docker.sock",
+             "DOCKER_CONTEXT": "production"},
+            {"GITHUB_ACTIONS": "true", "GITHUB_WORKSPACE": "/tmp/forge",
+             "RUNNER_OS": "Linux", "DOCKER_HOST": "unix:///run/docker.sock"},
+        ):
+            with self.subTest(bad=bad), self.assertRaises(isolation.IsolationError):
+                isolation.safe_endpoint(bad, uid=1000, markers_present=True)
+
+    def test_missing_rootless_socket_blocks_before_daemon_contact(self):
+        with self.assertRaises(isolation.IsolationError):
+            isolation.safe_endpoint(
+                {"DOCKER_HOST": "unix:///run/user/1000/docker.sock"},
+                uid=1000, markers_present=True,
+                socket_stat=lambda _: (_ for _ in ()).throw(FileNotFoundError()),
+            )
+
+    def test_symlink_or_foreign_socket_refused(self):
+        good = {"DOCKER_HOST": "unix:///run/user/1000/docker.sock"}
+        p = Path("/run/user/1000/docker.sock")
+        for metadata, resolved in (
+            (SimpleNamespace(st_mode=stat.S_IFLNK | 0o777, st_uid=1000), p),
+            (SimpleNamespace(st_mode=stat.S_IFSOCK | 0o600, st_uid=0), p),
+            (SimpleNamespace(st_mode=stat.S_IFSOCK | 0o600, st_uid=1000), Path("/run/docker.sock")),
+        ):
+            with self.subTest(metadata=metadata, resolved=resolved):
+                with self.assertRaises(isolation.IsolationError):
+                    isolation.safe_endpoint(
+                        good, uid=1000, markers_present=True,
+                        socket_stat=lambda _: metadata,
+                        socket_resolve=lambda _: resolved,
+                    )
+
+    def test_rootless_host_attestation_mandatory(self):
+        good = {"DOCKER_HOST": "unix:///run/user/1000/docker.sock", "USER": "al"}
+        metadata = SimpleNamespace(st_mode=stat.S_IFSOCK | 0o600, st_uid=1000)
+        p = Path("/run/user/1000/docker.sock")
+        old_stat, old_resolve = isolation.Path.lstat, isolation.Path.resolve
+        def mock_stat(obj):
+            if obj == p: return metadata
+            return old_stat(obj)
+        def mock_resolve(obj, *args, **kwargs):
+            if obj == p: return p
+            return old_resolve(obj, *args, **kwargs)
+        from unittest.mock import patch
+        with patch.object(isolation.Path, "lstat", mock_stat), patch.object(
+            isolation.Path, "resolve", mock_resolve
+        ):
+            def runner(argv, **kwargs):
+                self.assertEqual(argv[:3], ["docker", "--host", good["DOCKER_HOST"]])
+                self.assertEqual(kwargs["env"]["DOCKER_HOST"], good["DOCKER_HOST"])
+                return subprocess.CompletedProcess(
+                    argv, 0, '["name=seccomp,profile=builtin","name=rootless"]\n'
+                    '/home/al/.local/share/docker\n', ""
+                )
+            result = isolation.verify_backend(
+                good, uid=1000, marker_test=True, runner=runner
+            )
+            self.assertEqual(result["mode"], "local_rootless")
+            def rootful(argv, **kwargs):
+                return subprocess.CompletedProcess(argv, 0, '["name=seccomp"]\n/var/lib/docker\n', "")
+            with self.assertRaises(isolation.IsolationError):
+                isolation.verify_backend(good, uid=1000, marker_test=True, runner=rootful)
+
+    def test_disposable_host_accepts_only_explicit_hosted_runner(self):
+        def fake(argv, **kwargs):
+            return subprocess.CompletedProcess(argv, 0, '["name=seccomp"]\n/var/lib/docker\n', "")
+        ci = {"GITHUB_ACTIONS": "true", "GITHUB_WORKSPACE": "/home/runner/work/jason",
+              "RUNNER_OS": "Linux"}
+        self.assertEqual(
+            isolation.verify_backend(ci, uid=1001, marker_test=False, runner=fake)["mode"],
+            "github_disposable"
+        )
+        with self.assertRaises(isolation.IsolationError):
+            isolation.verify_backend(ci, uid=1001, marker_test=True, runner=fake)
+
+    def test_stage_scoping_preserves_independent_root_control(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            calls = {}
+            def fake(argv, **kwargs):
+                name = Path(argv[1]).stem
+                calls[name] = kwargs
+                return subprocess.CompletedProcess(argv, 0)
+            pipeline.run_pipeline(
+                scripts=base / "tools", repo=base / "repo",
+                spool=base / "spool", release_state=base / "release",
+                runner=fake,
+            )
+            mapping = {s.script.replace(".py", ""): s.name for s in pipeline.STAGES}
+            for script, opts in calls.items():
+                if mapping[script] in pipeline.ISOLATABLE_WORK_STAGES:
+                    self.assertIn("env", opts, script)
+                    self.assertEqual(
+                        opts["env"]["DOCKER_HOST"],
+                        f"unix:///run/user/{os.getuid()}/docker.sock"
+                    )
+                else:
+                    self.assertNotIn("env", opts, script)
+
+    def test_parallel_worktrees_have_independent_file_mutations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            repo.mkdir()
+            def git(*args):
+                return subprocess.run(
+                    ["git", "-C", str(repo), *args],
+                    check=True, capture_output=True, text=True,
+                ).stdout.strip()
+            git("init", "-b", "main")
+            (repo / "readme.txt").write_text("trusted baseline\n")
+            git("add", ".")
+            subprocess.run(["git", "-C", str(repo), "-c", "user.name=Test",
+                            "-c", "user.email=test@example.invalid",
+                            "commit", "-m", "baseline"], check=True, capture_output=True)
+            before = git("rev-parse", "HEAD")
+            dirs = [base / "team-a", base / "team-b"]
+            for i, path in enumerate(dirs):
+                git("worktree", "add", "-b", f"dev-{i}", str(path))
+            def work(i):
+                path = dirs[i]
+                (path / f"change-{i}.txt").write_text(f"workstream-{i}\n")
+                return (
+                    (path / "readme.txt").read_text(),
+                    (path / f"change-{i}.txt").read_text(),
+                    (path / f"change-{1-i}.txt").exists(),
+                )
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                outcomes = list(pool.map(work, range(2)))
+            self.assertEqual([row[0] for row in outcomes], ["trusted baseline\n"] * 2)
+            self.assertEqual([row[1] for row in outcomes], ["workstream-0\n", "workstream-1\n"])
+            self.assertFalse(any(row[2] for row in outcomes))
+            self.assertEqual(git("rev-parse", "HEAD"), before)
+            self.assertEqual(git("status", "--porcelain"), "")
+
+
+if __name__ == "__main__":
+    unittest.main()
