@@ -142,16 +142,16 @@ def test_duplicate_claim_denies_before_policy_write(isolated):
 
 
 def test_bounded_registration_and_untrusted_path_fail_closed():
-    with pytest.raises(subject.PolicyPublicationDenied, match="ABSOLUTE_REGISTERED_TARGET"):
+    with pytest.raises(subject.PolicyPublicationDenied, match="FIXED_ROOT_POLICY_DIRECTORY"):
         subject.RegisteredPolicy("teams.workflow", Path("relative.json"), "jason-runtime")
     with pytest.raises(subject.PolicyPublicationDenied, match="REGISTERED_CONSUMER"):
-        subject.RegisteredPolicy("teams.workflow", Path("/etc/test.json"), "untrusted")
+        subject.RegisteredPolicy("teams.workflow", Path("/etc/jason-owner-release/coordinated-readback/test.json"), "untrusted")
     with pytest.raises(subject.PolicyPublicationDenied, match="MAXIMUM_BYTES"):
-        subject.RegisteredPolicy("teams.workflow", Path("/etc/test.json"), "jason-runtime", 1000000)
+        subject.RegisteredPolicy("teams.workflow", Path("/etc/jason-owner-release/coordinated-readback/test.json"), "jason-runtime", 1000000)
 
 def test_missing_effective_runtime_readback_fails_closed_to_disabled(isolated):
     isolated.state["wrong_readback"] = True
-    with pytest.raises(subject.PolicyPublicationDenied, match="EFFECTIVE_CONSUMER_READBACK"):
+    with pytest.raises(subject.PolicyPublicationDenied, match="DISABLED_CONSUMER_READBACK"):
         subject.apply_reviewed_policy(reviewed(), **isolated.callbacks)
     assert isolated.state["file"] == reviewed().disabled
     assert len(isolated.state["restarts"]) == 1

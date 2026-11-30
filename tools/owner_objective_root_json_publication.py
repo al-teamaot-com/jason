@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from hashlib import sha256
+import ctypes
 import json
 import os
 from pathlib import Path
@@ -45,6 +46,8 @@ class RegisteredPolicy:
     maximum_bytes: int = 131072
 
     def __post_init__(self):
+        protected_root = Path("/etc/jason-owner-release/coordinated-readback")
+        need(self.target.parent == protected_root, "FIXED_ROOT_POLICY_DIRECTORY")
         need(bool(re.fullmatch(r"[a-z][a-z0-9._-]{2,95}", self.policy_id)),
              "POLICY_IDENTIFIER")
         need(isinstance(self.target, Path) and self.target.is_absolute()
@@ -111,6 +114,18 @@ def _verified_existing(path: Path, *, maximum: int) -> bytes | None:
         return result
 
 
+def _rename_noreplace(source: str, destination: Path) -> None:
+    """Linux RENAME_NOREPLACE keeps initial publish atomic without a hard-link window."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    fn = getattr(libc, "renameat2", None)
+    need(fn is not None, "ATOMIC_NOREPLACE_UNAVAILABLE")
+    fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    fn.restype = ctypes.c_int
+    if fn(-100, os.fsencode(source), -100, os.fsencode(destination), 1):
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), str(destination))
+
+
 def _atomic_root_file(path: Path, *, before: bytes | None,
                       after: bytes, maximum: int) -> None:
     need(os.geteuid() == 0, "ROOT_ONLY")
@@ -126,8 +141,7 @@ def _atomic_root_file(path: Path, *, before: bytes | None,
             output.flush()
             os.fsync(output.fileno())
         if before is None:
-            os.link(temporary, path, follow_symlinks=False)
-            os.unlink(temporary)
+            _rename_noreplace(temporary, path)
         else:
             os.replace(temporary, path)
         parent_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -200,6 +214,8 @@ def apply_reviewed_policy(
                  and current.get("id") == info.get("id")
                  and current.get("healthy") is True,
                  "PROTECTED_SERVICE_CHANGED")
+        need(read_effective_policy_sha256(plan.registration.consumer)
+             == plan.disabled_sha256, "DISABLED_CONSUMER_READBACK")
         verify_admission()
         _atomic_root_file(target, before=plan.disabled, after=plan.enabled,
                           maximum=plan.registration.maximum_bytes)

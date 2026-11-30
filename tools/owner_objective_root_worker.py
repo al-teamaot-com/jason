@@ -335,8 +335,7 @@ def anchor_call(operation,*args,selection_policy=None):
             operation == "review-action" and tuple(args[:2]) ==
                 ("PUBLISH-EXACT-REGISTERED-JSON-SELECTION", "registered-json-selection-v1")
         ) or (
-            operation == "review-production" and tuple(args[:2]) ==
-                ("PUBLISH-EXACT-EXTERNAL-TICKET-JSON-SELECTION", "external-ticket-json-selection-v1")
+            operation == "review-production" and tuple(args[:2]) in PRODUCTION_PUBLICATIONS
         )
         if not allowed or not isinstance(selection_policy,dict):
             raise PermissionError("OBJECTIVE_TYPED_SELECTION_PAYLOAD")
@@ -459,9 +458,12 @@ PRODUCTION_ACTION_SCOPES = {
     "RELEASE-EXACT-TICKET-CORE-POLICY-CONSUMER": "ticket-core-policy-consumer-release-v1",
     "ALIGN-EXACT-JSON-REGISTRY-CONSUMERS": "json-registry-consumer-alignment-v1",
     "PUBLISH-EXACT-EXTERNAL-TICKET-JSON-SELECTION": "external-ticket-json-selection-v1",
+    "PUBLISH-EXACT-ROOT-JSON-POLICY": "root-json-policy-publication-v1",
 }
 PRODUCTION_PUBLICATION = (
     "PUBLISH-EXACT-EXTERNAL-TICKET-JSON-SELECTION", "external-ticket-json-selection-v1")
+ROOT_JSON_PUBLICATION = ("PUBLISH-EXACT-ROOT-JSON-POLICY", "root-json-policy-publication-v1")
+PRODUCTION_PUBLICATIONS = frozenset({PRODUCTION_PUBLICATION, ROOT_JSON_PUBLICATION})
 
 
 class TicketCoreProductionObjective(ApprovalInfrastructureObjective):
@@ -488,7 +490,7 @@ class TicketCoreProductionObjective(ApprovalInfrastructureObjective):
         args = step["arguments"]
         fields = {"component_id", "candidate_sha", "rollback_sha", "scope_sha256",
                   "manifest_sha256", "action_id", "scope_schema_id"}
-        if pair == PRODUCTION_PUBLICATION:
+        if pair in PRODUCTION_PUBLICATIONS:
             fields.add("selection_policy_sha256")
         if (step["capability_name"] != expected["capability_name"]
                 or step["capability_version"] != expected["capability_version"]
@@ -502,7 +504,7 @@ class TicketCoreProductionObjective(ApprovalInfrastructureObjective):
                     and args["candidate_sha"] == args["rollback_sha"])
                 or args["scope_sha256"] != digest(offer["scope"])
                 or args["manifest_sha256"] != args["scope_sha256"]
-                or (pair == PRODUCTION_PUBLICATION and
+                or (pair in PRODUCTION_PUBLICATIONS and
                     (re.fullmatch(r"[0-9a-f]{64}", args["selection_policy_sha256"]) is None
                      or args["selection_policy_sha256"] != offer["scope"].get("selection_policy_sha256")))):
             raise PermissionError("OBJECTIVE_EXACT_PRODUCTION_ACTION")
@@ -587,7 +589,7 @@ def process(message: dict, config: dict, context) -> dict:
         if "selection_policy" in message and not (
                 message["component_id"] == "approval-infrastructure"
                 or (message["component_id"] == "coordinated-release" and
-                    (message.get("action_id"), message.get("scope_schema_id")) == PRODUCTION_PUBLICATION)):
+                    (message.get("action_id"), message.get("scope_schema_id")) in PRODUCTION_PUBLICATIONS)):
             raise PermissionError("OBJECTIVE_PREPARE_SELECTION_COMPONENT")
         if message["component_id"] == "approval-infrastructure":
             if ("approval-infrastructure" not in config["operations"]
@@ -629,7 +631,7 @@ def process(message: dict, config: dict, context) -> dict:
                     "expected_steps":list(profile.expected_steps())}
         if message["component_id"] == "coordinated-release":
             pair = (message.get("action_id"), message.get("scope_schema_id"))
-            publication = pair == PRODUCTION_PUBLICATION
+            publication = pair in PRODUCTION_PUBLICATIONS
             expected_fields = prepare_fields | prepare_selectors | ({"selection_policy"} if publication else set())
             if (set(message) != expected_fields
                     or config.get("production_release_contract_version") != "2.0.0"

@@ -54,6 +54,10 @@ MAINTENANCE_ACTION_SCOPES = (
      "title": "Publish an exact external ticket JSON selection",
      "component_id": "coordinated-release", "capability_name": "release.production.native.promote",
      "capability_version": "2.0.0"},
+    {"action_id": "PUBLISH-EXACT-ROOT-JSON-POLICY", "scope_schema_id": "root-json-policy-publication-v1",
+     "title": "Publish a reviewed Root-owned JSON workflow policy",
+     "component_id": "coordinated-release", "capability_name": "release.production.native.promote",
+     "capability_version": "2.0.0"},
 )
 ANCHOR_EXTENSION_FILES = (
     "tools/owner_objective_authority_enrollment.py",
@@ -69,6 +73,8 @@ ANCHOR_EXTENSION_FILES = (
     "implementation/orchestrator/event_store.py",
     "tools/owner_objective_json_registry_alignment.py",
     "tools/owner_objective_external_json_policy.py",
+    "tools/owner_objective_root_json_publication.py",
+    "tools/owner_objective_root_json_policy.py",
     "tools/deploy_live_container.py",
     "tools/pmv4_host_release_guard.py",
     "tools/pmv4_mcp_projection.py",
@@ -523,6 +529,10 @@ def production_handler(action, schema):
                             "external-ticket-json-selection-v1"):
         from tools import owner_objective_external_json_policy as domain
         return domain, domain.review_publication, domain.dispatch_publication_handoff
+    if (action, schema) == ("PUBLISH-EXACT-ROOT-JSON-POLICY",
+                            "root-json-policy-publication-v1"):
+        from tools import owner_objective_root_json_policy as domain
+        return domain, domain.review_publication, domain.dispatch_publication_handoff
     raise PermissionError("OBJECTIVE_EXACT_PRODUCTION_ACTION_REQUIRED")
 
 def main():
@@ -541,9 +551,13 @@ def main():
         domain, review, _ = production_handler(*pair)
         domain.admission(pins)
         extra = {}
-        if tuple(pair) == ("PUBLISH-EXACT-EXTERNAL-TICKET-JSON-SELECTION", "external-ticket-json-selection-v1"):
+        if tuple(pair) in (
+                ("PUBLISH-EXACT-EXTERNAL-TICKET-JSON-SELECTION", "external-ticket-json-selection-v1"),
+                ("PUBLISH-EXACT-ROOT-JSON-POLICY", "root-json-policy-publication-v1")):
             from tools.owner_objective_authority_enrollment import document
-            extra["selection_policy"] = document(sys.stdin.buffer.read(131073), 131072)
+            maximum = (65536 if tuple(pair) == (
+                "PUBLISH-EXACT-ROOT-JSON-POLICY", "root-json-policy-publication-v1") else 131072)
+            extra["selection_policy"] = document(sys.stdin.buffer.read(maximum + 1), maximum)
         revisions = args[3:] if len(args) == 6 else args[1:]
         print(json.dumps(review(*revisions, **extra), sort_keys=True)); return
     if len(args) == 2 and args[0] == "production-preflight":
