@@ -19,6 +19,7 @@ from kernel.capabilities import CapabilityLifecycle
 from kernel.identity_authority import AuthorityOutcome, AuthorityRequest, PermissionMode
 from orchestrator.approval_delivery import ApprovalDeliveryReceipt, ApprovalRequestDeliveryCoordinator
 from orchestrator.approval_plan_scope import ApprovedPlanScope
+from orchestrator.approvals import REQUESTER_ORIGIN_PREFIX
 from orchestrator.contracts import OrchestrationRequest
 from orchestrator.teams_plan_grant_bridge import ServerOwnedPlanProposal
 from orchestrator.teams_plan_request_repository import plan_fingerprint, request_material
@@ -65,24 +66,45 @@ class UniversalPlanIssuer:
     delivery: Any
     clock: Callable[[],datetime] = lambda:datetime.now(timezone.utc)
     approval_id_factory: Callable[[],str] = lambda:'planapproval-'+uuid4().hex
+    objective_enrollment: Any = None
+    native_boundary: Any = None
 
     def submit_plan(self, *, requests: tuple[OrchestrationRequest,...], identity,
                     title: str, summary: str, production: bool,
                     ttl_seconds: int = 1800) -> dict:
-        """Issue a plan for the independently authenticated Teams requester."""
+        """Issue a Teams approval for a request from a trusted human ingress.
+
+        Request authentication is distinct from decision authentication. The
+        Teams gateway and the MCP Entra verifier may supply requester evidence
+        in-process. Neither this method nor a bearer-authenticated request can
+        accept a decision, create a grant or resume execution. The original
+        signed Teams card response remains mandatory in the callback handler.
+        """
         if not 1 <= len(requests) <= 32:
             raise ValueError('approval plan requires one to 32 explicit steps')
         first = requests[0]
-        if identity.authentication_assurance!='botframework-authenticated':
-            raise PermissionError('authenticated Teams requester required')
-        binding=self.bindings.find(microsoft_tenant_id=identity.microsoft_tenant_id,
-                                   microsoft_object_id=identity.microsoft_object_id)
+        assurance = getattr(identity, 'authentication_assurance', None)
+        if assurance not in {'botframework-authenticated', 'entra-oauth-bearer'}:
+            raise PermissionError('authenticated Microsoft requester required')
+        tenant_id = getattr(identity, 'microsoft_tenant_id', None)
+        object_id = getattr(identity, 'microsoft_object_id', None)
+        if (type(tenant_id) is not str or not tenant_id.strip()
+                or type(object_id) is not str or not object_id.strip()):
+            raise PermissionError('authenticated Microsoft requester binding required')
+        binding=self.bindings.find(microsoft_tenant_id=tenant_id,
+                                   microsoft_object_id=object_id)
         if binding is None or binding.status!='active' or binding.jason_identity_id!=first.principal_id:
-            raise PermissionError('requester does not match active Teams identity binding')
+            raise PermissionError('requester does not match active Microsoft identity binding')
+        if self.policy.is_registry_policy() or assurance == 'entra-oauth-bearer':
+            record = self.authority.identities.get(first.principal_id)
+            if (record is None or record.status != 'active' or record.identity_type != 'human'
+                    or record.organization_id != first.organization_id
+                    or any(r.requester_kind != 'human' or r.client_id != binding.client_id for r in requests)):
+                raise PermissionError('requester identity or client binding does not cover the reviewed plan')
         return self._submit_plan(
             requests=requests, title=title, summary=summary, production=production,
-            ttl_seconds=ttl_seconds, tenant_id=identity.microsoft_tenant_id,
-            authentication_assurance=identity.authentication_assurance)
+            ttl_seconds=ttl_seconds, tenant_id=tenant_id,
+            authentication_assurance=assurance)
 
     def submit_service_plan(self, *, requests: tuple[OrchestrationRequest,...],
                             principal, title: str, summary: str, production: bool,
@@ -105,8 +127,7 @@ class UniversalPlanIssuer:
                 or record.organization_id != principal.organization_id):
             raise PermissionError('workload identity is not active in this organization')
         policy = self.policy.for_organization(principal.organization_id)
-        configured = policy.get('service_requesters', {})
-        entry = configured.get(principal.principal_id) if isinstance(configured, dict) else None
+        entry = self.policy.service_requester(principal.organization_id, principal.principal_id)
         if (not isinstance(entry, dict)
                 or set(entry) != {'microsoft_tenant_id', 'maximum_plan_steps'}
                 or type(entry['microsoft_tenant_id']) is not str
@@ -156,6 +177,9 @@ class UniversalPlanIssuer:
             if request.principal_id!=first.principal_id or request.organization_id!=first.organization_id:
                 raise PermissionError('approval plan cannot mix requesters or organizations')
             self.policy.assert_request_allowed(request)
+            binding_token = self.policy.contract_binding(request)
+            if binding_token is not None and request.permission_mode == 'execute' and not production:
+                raise PermissionError('registered mutation cannot be classified as nonproduction')
             cap=self.capabilities.get_current(capability_name=request.capability_name,allow_pilot=True)
             if cap.lifecycle_status not in {CapabilityLifecycle.ACTIVE,CapabilityLifecycle.PILOT}:
                 raise PermissionError('approval plan capability is not executable')
@@ -176,17 +200,24 @@ class UniversalPlanIssuer:
                 raise PermissionError('requester lacks authority for reviewed plan step')
             # Explicit versioned retention policy allows the minimum reviewed material;
             # request_material rejects embedded credentials rather than retaining them.
+            if any(p.startswith(REQUESTER_ORIGIN_PREFIX) for p in request.policy_ids):
+                raise PermissionError('request cannot supply its own approval requester origin')
+            policy_ids = (*request.policy_ids, binding_token) if binding_token else request.policy_ids
+            if authentication_assurance == 'entra-oauth-bearer':
+                policy_ids += (REQUESTER_ORIGIN_PREFIX + authentication_assurance,)
             normalized=replace(request,capability_version=cap.version,risk=risk,
                 authority_allowed=False,approval_present=False,authority_context_id=None,approval_id=None,
                 allow_pilot_capability=cap.lifecycle_status is CapabilityLifecycle.PILOT,
                 allow_pilot_provider=cap.lifecycle_status is CapabilityLifecycle.PILOT,
                 data_handling=replace(request.data_handling,retention_allowed=True),
+                policy_ids=policy_ids,
                 idempotency_key=(request.idempotency_key or ('plan-'+request.execution_id)
                                  if cap.idempotency_key_required else request.idempotency_key))
             request_material(normalized)
             pinned.append(normalized)
             candidates=set(self.policy.candidates(organization_id=request.organization_id,
-                capability=request.capability_name,requester_id=request.principal_id))
+                capability=request.capability_name,requester_id=request.principal_id,
+                requested_mode=request.permission_mode))
             candidates={actor for actor in candidates if self.handler.service.teams_flow.approval_service.authority.can_approve(
                 approver_identity_id=actor,organization_id=request.organization_id,client_id=request.client_id,
                 capability=request.capability_name,requested_mode=request.permission_mode)}
@@ -199,7 +230,16 @@ class UniversalPlanIssuer:
             recipient=self.bindings.find_active_by_jason_identity(jason_identity_id=actor)
             if recipient is None or recipient.status!='active' or recipient.microsoft_tenant_id!=tenant_id:
                 raise PermissionError('approver delivery binding is unavailable or outside request tenant')
+            if self.policy.is_registry_policy() and recipient.client_id is not None and any(
+                    r.client_id != recipient.client_id for r in pinned):
+                raise PermissionError('approver delivery binding is outside reviewed client scope')
         pinned=tuple(pinned)
+        from .native_approval_boundary import requires_native_enrollment
+        native = requires_native_enrollment(pinned, self.capabilities)
+        if native and (self.native_boundary is None or self.objective_enrollment is not None):
+            raise PermissionError("native approval enrollment is not installed")
+        enrollment = self.native_boundary if native else self.objective_enrollment
+        delivery = self.native_boundary if native else self.delivery
         first=pinned[0]
         approval_id=self.approval_id_factory()
         if not approval_id.startswith('planapproval-') or len(approval_id)>256:
@@ -240,13 +280,45 @@ class UniversalPlanIssuer:
                 'card_instance_challenge_sha256':hashlib.sha256(
                     card_challenge.encode('ascii')).hexdigest(),
             })
-        self.handler.requests.store(proposal,pinned,now=now)
-        self.handler.proposals.store(proposal)
+        if enrollment is not None:
+            # The installed privileged consumer seals exact candidate material
+            # before a human is asked to approve. It supplies only its card nonce;
+            # no decision or execution authority is returned by staging.
+            enrolled = enrollment.stage(
+                proposal=proposal, requests=pinned, pending=pending)
+            challenge = enrolled.get("card_instance_challenge")
+            if (enrolled.get("approval_id") != approval_id
+                    or enrolled.get("plan_fingerprint") != fingerprint
+                    or type(challenge) is not str
+                    or len(challenge) != 48
+                    or any(c not in "0123456789abcdef" for c in challenge)):
+                raise PermissionError("Root enrollment changed the reviewed objective")
+            pending = replace(pending, metadata=dict(pending.metadata,
+                card_instance_challenge=challenge,
+                card_instance_challenge_sha256=hashlib.sha256(challenge.encode("ascii")).hexdigest()))
+        if enrollment is not None and self.handler.requests.contains(approval_id):
+            self.handler.requests.verify_proposal(proposal)
+        else:
+            self.handler.requests.store(proposal,pinned,now=now)
+        if enrollment is not None and self.handler.proposals.contains(approval_id):
+            if self.handler.proposals.require(approval_id) != proposal:
+                raise PermissionError("retained objective proposal changed during recovery")
+        else:
+            self.handler.proposals.store(proposal)
+        existing = self.handler.service.teams_flow.approval_service.repository.get(approval_id)
+        if enrollment is not None and existing is not None:
+            # A pending row exists before any delivery call. Its presence means
+            # a send may already have happened; never resend after restart.
+            return {"approval_id": approval_id, "status": existing.status.value,
+                    "reissued": False, "plan_fingerprint": fingerprint}
         self.handler.requests.record_progress(approval_id,state='awaiting_approval',now=now)
         coordinator=ApprovalRequestDeliveryCoordinator(self.handler.service.teams_flow.approval_service,
-            self.handler.service.teams_flow.audit,self.delivery)
+            self.handler.service.teams_flow.audit,delivery)
         try:
             receipt=coordinator.create_and_deliver(pending,now=now)
+            if enrollment is not None:
+                enrollment.record_delivery(
+                    approval_id=approval_id, receipt=receipt)
         except Exception as exc:
             # A partial/unknown delivery is observable and not automatically resent.
             # A valid delivered card can still be decided safely; callback revalidates.

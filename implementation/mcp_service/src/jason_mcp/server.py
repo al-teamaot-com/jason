@@ -8806,6 +8806,8 @@ async def grafana_component_control_bulk(request: StarletteRequest):
 
 async def healthz(_request):
     actions = _active_action_capabilities()
+    runtime = _runtime()
+    native_readback = getattr(runtime, "native_approval_readback", None)
 
     return JSONResponse(
         {
@@ -8819,6 +8821,8 @@ async def healthz(_request):
             "write_tools_enabled": bool(actions),
             "write_capabilities": actions,
             "mcp_path": "/mcp",
+            **({"native_approval": dict(native_readback())}
+               if native_readback is not None else {}),
         }
     )
 

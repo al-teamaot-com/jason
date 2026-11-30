@@ -354,7 +354,7 @@ from .procurement_billing_audit_maintenance import (
 )
 from .procurement_supervisor_policy import SupervisorSpendingPolicy
 from .procurement_approval_maintenance import ProcurementApprovalMaintenance
-from .teams_workflow_configuration import TeamsWorkflowConfigurationFile
+from .teams_workflow_configuration import select_teams_workflow_source
 from .parts_inventory_lifecycle import SQLitePartsLifecycleLedger
 from .procurement_inventory_billing import (
     HardwareBillingDispositionFlow,
@@ -1465,10 +1465,25 @@ def _deterministic_resource_contracts(
 
 def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile: str = "all",
                               health_probe=None, universal_approval_handler=None,
-        teams_workflow_approval_handlers: Mapping[str, Any] | None = None) -> RuntimeHttpApplication:
+        teams_workflow_approval_handlers: Mapping[str, Any] | None = None,
+        native_approval_boundary=None
+        ) -> RuntimeHttpApplication:
     settings.validate()
     if maintenance_profile not in {"all", "ticket_worker", "auxiliary"}:
         raise ValueError("unknown maintenance profile")
+    if maintenance_profile == "ticket_worker" and native_approval_boundary is not None:
+        raise PermissionError("native objectives cannot be hosted in protected Ticket Core")
+
+    if (native_approval_boundary is None and maintenance_profile != "ticket_worker"
+            and settings.universal_approval_mode == "enforced"):
+        from .native_approval_boundary import load_installed_native_boundary
+        # Drift in the optional native registration must fail closed for native
+        # execution, not stop ordinary ticket and approval HTTP traffic.
+        try:
+            native_approval_boundary = load_installed_native_boundary(settings)
+        except (OSError, ValueError, PermissionError, TypeError):
+            import logging
+            logging.getLogger(__name__).error("Native objective registration unavailable; native execution disabled")
 
     authority_store = SQLiteIdentityAuthorityStore(settings.authority_db)
     approval_repository = SQLiteApprovalRepository(authority_store)
@@ -2466,9 +2481,8 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
     from .universal_teams_approval import build_universal_teams_approval_runtime
     trusted_keys = FileBackedTrustedKeyRegistry(settings.trusted_keys_registry)
     teams_authenticator = trusted_keys.build_authenticator()
-    workflow_policy_path = os.getenv('JASON_TEAMS_WORKFLOW_POLICY_PATH', '').strip()
-    workflow_configuration = (
-        TeamsWorkflowConfigurationFile(Path(workflow_policy_path)) if workflow_policy_path else None)
+    workflow_configuration = select_teams_workflow_source(
+        os.getenv('JASON_TEAMS_WORKFLOW_POLICY_PATH', ''))
     if workflow_configuration is not None:
         workflow_configuration.load()  # explicit invalid configuration fails closed
     if universal_approval_handler is None:
@@ -2485,15 +2499,51 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
             allowed_machine_identities=settings.allowed_machine_identities,
             orchestrator=orchestrator,
             governed_execution_ledger=governed_execution_ledger,
+            capabilities=capabilities,
         )
+    if native_approval_boundary is not None:
+        # This is an internal composition port for a separately reviewed,
+        # installed native consumer. Configuration or request fields alone
+        # must not create the port or authority.
+        from .native_approval_boundary import NativeApprovalBoundary
+        if (not isinstance(native_approval_boundary, NativeApprovalBoundary)
+                or universal_approval_handler is None
+                or settings.universal_approval_mode != "enforced"):
+            raise PermissionError("native approval requires the canonical enforced approval service")
+    native_invoker = None
     if universal_approval_handler is not None and settings.universal_approval_mode == "enforced":
         from dataclasses import replace as replace_dataclass
         from .universal_plan_issuance import UniversalPlanIssuer, ExistingTeamsApprovalDelivery
         from .universal_teams_approval import UniversalApprovalPolicyFile
+        if native_approval_boundary is not None:
+            from .owner_objective_capabilities import register_native_objective_actions, ObjectiveRootInvoker
+            register_native_objective_actions(capabilities=capabilities, providers=providers,
+                now=now, contracts=native_approval_boundary.contracts)
+            native_invoker = ObjectiveRootInvoker(lambda: universal_approval_handler,
+                native_approval_boundary.client, governed_execution_ledger, native_registry=capabilities)
+            for name, _ in native_approval_boundary.contracts:
+                invokers.register(name, native_invoker)
+            previous_readback = universal_approval_handler.plan_runner.indeterminate_readback
+            def shared_readback(request):
+                # A retained native binding may never fall back to an ordinary provider.
+                from .native_approval_boundary import requires_native_enrollment
+                if requires_native_enrollment((request,), capabilities):
+                    return native_invoker.readback(request)
+                if previous_readback is None:
+                    raise PermissionError("no registered independent readback for ordinary plan")
+                return previous_readback(request)
+            universal_approval_handler.plan_runner.indeterminate_readback = shared_readback
+            from .native_approval_boundary import requires_native_enrollment
+            universal_approval_handler.plan_runner.native_plan_selector = (
+                lambda steps: requires_native_enrollment(steps,capabilities))
+            universal_approval_handler.plan_runner.historical_native_receipt = native_invoker.historical_receipt
+            universal_approval_handler = replace_dataclass(universal_approval_handler,
+                native_boundary=native_approval_boundary)
         universal_approval_handler = replace_dataclass(universal_approval_handler,
             issuer=UniversalPlanIssuer(
-                handler=universal_approval_handler,
-                policy=UniversalApprovalPolicyFile(settings.universal_approval_policy),
+                handler=universal_approval_handler, native_boundary=native_approval_boundary,
+                policy=(universal_approval_handler.policy or UniversalApprovalPolicyFile(
+                    settings.universal_approval_policy, capabilities=capabilities)),
                 authority=identity_authority, capabilities=capabilities, bindings=durable_bindings,
                 delivery=ExistingTeamsApprovalDelivery(
                     gateway_url=settings.teams_gateway_internal_url,
@@ -2503,6 +2553,9 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
                 ),
             ),
         )
+        if native_approval_boundary is not None:
+            universal_approval_handler.plan_runner.native_handoff_recovery = (
+                universal_approval_handler.recover_native_handoffs)
     constant_contact_import_workflow = None
     if constant_contact_import_invoker is not None:
         from .constant_contact_import_workflow import ConstantContactImportWorkflow
@@ -3165,6 +3218,12 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
         )
     ticket_attention_relay.bind(autonomy_maintenance)
 
+    # Passive health readback of the already composed native boundary. This
+    # makes no new grant and never issues or executes a native objective.
+    from .native_approval_boundary import build_native_approval_readback
+    native_approval_readback = build_native_approval_readback(
+        boundary=native_approval_boundary, capabilities=capabilities,
+        handler=universal_approval_handler, invoker=native_invoker)
     return RuntimeHttpApplication(
         ingress=OpenClawReturnPathConversationIngress(
             ingress=governed_ingress,
@@ -3173,6 +3232,7 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
         conversation_reasoning_client=hosted_conversation_client or ollama_client,
         governed_orchestrator=orchestrator,
         universal_approval_handler=universal_approval_handler,
+        native_approval_readback=native_approval_readback,
         constant_contact_import_workflow=constant_contact_import_workflow,
         constant_contact_reconciliation_worker=constant_contact_reconciliation_worker,
         identity_authority=identity_authority,
