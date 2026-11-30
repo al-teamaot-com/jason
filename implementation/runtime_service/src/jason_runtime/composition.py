@@ -2510,6 +2510,7 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
                 or universal_approval_handler is None
                 or settings.universal_approval_mode != "enforced"):
             raise PermissionError("native approval requires the canonical enforced approval service")
+    native_invoker = None
     if universal_approval_handler is not None and settings.universal_approval_mode == "enforced":
         from dataclasses import replace as replace_dataclass
         from .universal_plan_issuance import UniversalPlanIssuer, ExistingTeamsApprovalDelivery
@@ -3217,6 +3218,12 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
         )
     ticket_attention_relay.bind(autonomy_maintenance)
 
+    # Passive health readback of the already composed native boundary. This
+    # makes no new grant and never issues or executes a native objective.
+    from .native_approval_boundary import build_native_approval_readback
+    native_approval_readback = build_native_approval_readback(
+        boundary=native_approval_boundary, capabilities=capabilities,
+        handler=universal_approval_handler, invoker=native_invoker)
     return RuntimeHttpApplication(
         ingress=OpenClawReturnPathConversationIngress(
             ingress=governed_ingress,
@@ -3225,6 +3232,7 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
         conversation_reasoning_client=hosted_conversation_client or ollama_client,
         governed_orchestrator=orchestrator,
         universal_approval_handler=universal_approval_handler,
+        native_approval_readback=native_approval_readback,
         constant_contact_import_workflow=constant_contact_import_workflow,
         constant_contact_reconciliation_worker=constant_contact_reconciliation_worker,
         identity_authority=identity_authority,

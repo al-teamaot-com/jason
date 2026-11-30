@@ -141,3 +141,21 @@ def test_root_publication_payload_does_not_select_unrelated_native_action():
             scope_schema_id="ticket-core-policy-consumer-release-v1",
             selection_policy=value)
     assert calls == []
+
+
+
+def test_runtime_health_exposes_only_passive_native_contract_readback():
+    from jason_runtime.http import RuntimeHttpApplication
+
+    calls = []
+    def observe():
+        calls.append("read")
+        return {"schema_version": "1.0", "status": "ready",
+                "workflow_ready": True, "loaded_contracts": [["release.production.native.promote", "1.0.0"]]}
+    app = RuntimeHttpApplication(ingress=None, native_approval_readback=observe)
+    response = app.dispatch(method="GET", path="/healthz", headers={}, body=b"")
+    assert response.status_code == 200
+    assert response.body["native_approval"]["status"] == "ready"
+    assert calls == ["read"]
+    assert "native_approval" not in RuntimeHttpApplication(
+        ingress=None).dispatch(method="GET", path="/healthz", headers={}, body=b"").body
