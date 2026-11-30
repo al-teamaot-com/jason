@@ -97,6 +97,17 @@ class TodoEngineeringIntakeTests(unittest.TestCase):
         self.assertIsNone(candidate)
         self.assertIn("Support-first", reason)
 
+    def test_parallel_todo_admission_preserves_support_capacity(self):
+        todos = module.parse_todo_sections(TODO_TEXT)
+        support = "| SUPPORT-OPS-099 | P1 | Open | Broken thing | evidence | fix |\n"
+        candidate, reason = module.select_candidate(
+            todos=todos, support_text=support, support_state={"items": {}},
+            max_support_repairs=2, existing_issues={},
+            todo_may_start_when_support_capacity_available=True,
+        )
+        self.assertEqual(reason, "eligible")
+        self.assertEqual(candidate.item_id, "TODO-OPS-010")
+
     def test_support_row_without_repair_issue_does_not_create_phantom_pressure(self):
         todos = module.parse_todo_sections(TODO_TEXT)
         support = (

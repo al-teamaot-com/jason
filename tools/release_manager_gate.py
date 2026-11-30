@@ -92,6 +92,7 @@ def work_priority_plan(
     active_support_ids: list[str] | None = None,
     blocked_support_ids: list[str] | None = None,
     max_active_support_repairs: int = 2,
+    todo_may_start_when_support_capacity_available: bool = False,
 ) -> dict[str, Any]:
     active = set(active_support_ids or [])
     blocked = set(blocked_support_ids or [])
@@ -110,7 +111,8 @@ def work_priority_plan(
         "support_to_start": [item["id"] for item in support_to_start],
         "next_support_item": open_support[0]["id"] if open_support else None,
         "next_todo_item": todos[0]["id"] if todos else None,
-        "todo_start_allowed": not open_support or capacity_full,
+        "todo_start_allowed": (not open_support or capacity_full
+                               or todo_may_start_when_support_capacity_available),
     }
 
 
@@ -183,6 +185,11 @@ def evaluate_transition(
                 active_support_ids=active_support,
                 blocked_support_ids=blocked_support,
                 max_active_support_repairs=maximum,
+                todo_may_start_when_support_capacity_available=bool(
+                    (policy.get("priority") or {}).get(
+                        "todo_may_start_when_support_capacity_available", False
+                    )
+                ),
             )
             if not plan["todo_start_allowed"]:
                 reasons.append(

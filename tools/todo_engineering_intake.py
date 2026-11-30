@@ -24,6 +24,7 @@ import support_repair_host_worker as support_worker
 DEFAULT_REPO = Path("/home/al/projects/jason")
 DEFAULT_SPOOL = Path("/var/lib/jason/openclaw/support-repair")
 DEFAULT_CONFIG = Path("config/development-release-coordinator.json")
+RELEASE_POLICY = Path("config/release-manager-policy.json")
 TODO_PATH = Path("docs/roadmaps/Project-Jason-TODO-and-Future-Ideas.md")
 SUPPORT_PATH = Path("SUPPORT.md")
 
@@ -309,6 +310,7 @@ def select_candidate(
     max_support_repairs: int,
     existing_issues: Mapping[str, Any],
     eligible_support_ids: set[str] | None = None,
+    todo_may_start_when_support_capacity_available: bool = False,
 ) -> tuple[TodoItem | None, str]:
     support = release_gate.parse_support(support_text)
     if eligible_support_ids is not None:
@@ -332,6 +334,9 @@ def select_candidate(
         active_support_ids=active_support_ids(support_state),
         blocked_support_ids=blocked_support_ids(support_state),
         max_active_support_repairs=max_support_repairs,
+        todo_may_start_when_support_capacity_available=(
+            todo_may_start_when_support_capacity_available
+        ),
     )
     if not plan["todo_start_allowed"]:
         return (
@@ -450,6 +455,11 @@ def main() -> int:
     spool = args.spool.resolve()
     config = load_json(repo / DEFAULT_CONFIG)
     policy = dict(config.get("todo_autonomy") or {})
+    release_policy_path = repo / RELEASE_POLICY
+    release_priority = (
+        dict(load_json(release_policy_path).get("priority") or {})
+        if release_policy_path.is_file() else {}
+    )
     state_path = spool / "todo-intake-state.json"
 
     if not policy.get("enabled", False):
@@ -499,6 +509,9 @@ def main() -> int:
             max_support_repairs=support_limit,
             existing_issues=issues,
             eligible_support_ids=support_worker.open_support_issue_ids(repo),
+            todo_may_start_when_support_capacity_available=bool(
+                release_priority.get("todo_may_start_when_support_capacity_available", False)
+            ),
         )
 
     state: dict[str, Any] = {

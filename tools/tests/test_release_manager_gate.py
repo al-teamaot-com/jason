@@ -62,7 +62,8 @@ class ReleaseManagerGateTests(unittest.TestCase):
         )
         self.assertTrue(result["allowed"])
 
-    def test_actionable_support_still_preempts_feature_release(self):
+    def test_actionable_support_still_preempts_feature_release_when_policy_disabled(self):
+        self.policy["priority"]["todo_may_start_when_support_capacity_available"] = False
         result = self.evaluate(
             {
                 "state": "requested",
@@ -74,6 +75,24 @@ class ReleaseManagerGateTests(unittest.TestCase):
         )
         self.assertFalse(result["allowed"])
         self.assertTrue(any("Support-first scheduling" in item for item in result["reasons"]))
+
+    def test_parallel_feature_development_does_not_consume_support_slot(self):
+        record = {
+            "state": "requested",
+            "change_class": "feature",
+            "active_support_repairs": [],
+            "blocked_support_repairs": ["SUPPORT-OPS-001"],
+        }
+        accepted = self.evaluate(record, "development")
+        self.assertTrue(accepted["allowed"], accepted["reasons"])
+        plan = gate.work_priority_plan(
+            self.support, self.todos,
+            active_support_ids=[], blocked_support_ids=["SUPPORT-OPS-001"],
+            max_active_support_repairs=2,
+            todo_may_start_when_support_capacity_available=True,
+        )
+        self.assertTrue(plan["todo_start_allowed"])
+        self.assertEqual(plan["support_to_start"], ["SUPPORT-OPS-002"])
 
     def test_release_blocker_can_start_while_support_work_remains(self):
         result = self.evaluate(

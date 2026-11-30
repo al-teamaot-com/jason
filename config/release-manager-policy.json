@@ -102,7 +102,7 @@
     ],
     "support_first": true,
     "max_active_support_repairs": 2,
-    "todo_may_start_when_support_capacity_available": false,
+    "todo_may_start_when_support_capacity_available": true,
     "todo_may_continue_when_support_capacity_full": true
   },
   "states": [
