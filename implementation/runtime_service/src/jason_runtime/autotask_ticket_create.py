@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -50,6 +51,7 @@ from .autotask_ticket_update import AutotaskTicketUpdateConnector, _positive_int
 AUTOTASK_TICKET_CREATE_PROVIDER = "autotask_ticket_create"
 AUTOTASK_TICKET_CREATE_PROFILE_ENV = "JASON_AUTOTASK_TICKET_CREATE_MCP_PROFILE"
 AUTOTASK_TICKET_CREATE_PROFILE = "owner-ticket-create-v1"
+AUTOTASK_TICKET_CREATE_PROFILE_FILE = Path("/app/config/autotask-ticket-create-profile.json")
 
 SAFE_TICKET_CREATE_FIELDS = frozenset(
     {
@@ -107,8 +109,37 @@ class AutotaskTicketCreateActivationState:
     capability_names: tuple[str, ...]
 
 
+def source_declared_autotask_ticket_create_profile() -> str:
+    """Resolve the immutable container-bundled policy only when no host override exists.
+
+    The normal coordinated release clones the runtime environment unchanged.
+    Image-bound configuration is therefore authoritative for new source revisions,
+    but explicit host OFF always wins (including isolated preproduction).
+    """
+    override = os.environ.get(AUTOTASK_TICKET_CREATE_PROFILE_ENV)
+    if override is not None:
+        return override
+    path = AUTOTASK_TICKET_CREATE_PROFILE_FILE
+    try:
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise AutotaskTicketCreateActivationError("ticket-create source declaration is not a regular file")
+        if not path.exists():
+            return ""
+        if path.stat().st_size > 4096:
+            raise AutotaskTicketCreateActivationError("ticket-create source declaration exceeds size limit")
+        declaration = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise AutotaskTicketCreateActivationError("ticket-create source declaration unavailable or invalid") from exc
+    if (not isinstance(declaration, dict)
+            or set(declaration) != {"schema_version", "profile"}
+            or declaration.get("schema_version") != "1.0"
+            or declaration.get("profile") not in {"off", AUTOTASK_TICKET_CREATE_PROFILE}):
+        raise AutotaskTicketCreateActivationError("ticket-create source declaration is unreviewed")
+    return "" if declaration["profile"] == "off" else declaration["profile"]
+
+
 def autotask_ticket_create_mcp_surface_enabled() -> bool:
-    profile = os.getenv(AUTOTASK_TICKET_CREATE_PROFILE_ENV, "").strip().casefold()
+    profile = source_declared_autotask_ticket_create_profile().strip().casefold()
     mutation_enabled = os.getenv(AUTOTASK_MUTATION_ENABLED_ENV, "").strip().casefold()
     return profile == AUTOTASK_TICKET_CREATE_PROFILE and mutation_enabled == "true"
 
@@ -477,7 +508,7 @@ def register_autotask_ticket_create_runtime_foundation(*, capabilities: Capabili
     return apply_autotask_ticket_create_activation(
         capabilities=capabilities,
         providers=providers,
-        profile=os.getenv(AUTOTASK_TICKET_CREATE_PROFILE_ENV, ""),
+        profile=source_declared_autotask_ticket_create_profile(),
     )
 
 
