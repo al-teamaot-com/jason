@@ -275,6 +275,7 @@ class ReleaseManagerHostRunnerTests(unittest.TestCase):
 
     def test_preprod_mutation_guards_disable_known_write_paths(self):
         self.assertEqual(runner.MUTATION_ENV_OVERRIDES["JASON_AUTOTASK_MUTATION_ENABLED"], "false")
+        self.assertEqual(runner.MUTATION_ENV_OVERRIDES["JASON_AUTOTASK_TICKET_CREATE_MCP_PROFILE"], "")
         self.assertEqual(runner.MUTATION_ENV_OVERRIDES["JASON_AUTONOMY_WORKER_ENABLED"], "false")
         self.assertEqual(runner.MUTATION_ENV_OVERRIDES["JASON_PLAYBOOK_AUTONOMY_REVIEW_ENABLED"], "false")
         self.assertEqual(runner.MUTATION_ENV_OVERRIDES["JASON_SUPPORT_REPAIR_AUTONOMY_ENABLED"], "false")
