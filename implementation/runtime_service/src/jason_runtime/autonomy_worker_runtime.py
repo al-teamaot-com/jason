@@ -3265,6 +3265,7 @@ class OperationalAutonomyMaintenance:
                     kwargs = {
                         "candidate": registered_candidates.get(ticket_id),
                         "max_actions": max(0, self.max_active_work_items - registered_action_attempts),
+                        "source_admission": self._registered_source_admission,
                     } if adapter is self.registered_ticket_dispatcher else {}
                     result = adapter.sync(work_store=self.store, ticket_id=ticket_id, **kwargs)
                     if adapter is self.registered_ticket_dispatcher and isinstance(result, Mapping):
@@ -4480,6 +4481,25 @@ class OperationalAutonomyMaintenance:
             "get idle log off status" in title
             and ("compliant: false" in title or "enabled: false" in title)
         )
+
+    def _registered_source_admission(self, candidate, ticket):
+        """Local existing admission rules; no provider reads or authority changes."""
+        if (candidate is None or str(ticket.get("id")) != candidate.resource_id
+                or candidate.context.get("_jason_assigned_elsewhere") is True):
+            return None
+        from autonomous_remediation.autotask_queue_source import AutotaskQueueDiscoveryConfig
+        config = getattr(self.queue_source, "config", None) or AutotaskQueueDiscoveryConfig()
+        status = str(candidate.context.get("_jason_source_status_label") or "").strip().casefold()
+        queue = str(candidate.source_queue).strip().casefold()
+        owned = queue in {value.casefold() for value in config.owned_queue_labels}
+        discovered = queue in {value.casefold() for value in config.discovery_queue_labels}
+        allowed = config.owned_status_labels if owned else config.discovery_status_labels
+        if not (owned or discovered) or status not in {value.casefold() for value in allowed}:
+            return None
+        scope = self._match_scope(ticket)
+        if scope is None:
+            return self._unsupported_capability_reason(ticket)
+        return None if self._scope_is_promoted(scope) else "playbook_not_promoted"
 
     @staticmethod
     def _unsupported_capability_reason(ticket: Mapping[str, Any]) -> str:

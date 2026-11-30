@@ -23,7 +23,9 @@ executor. Unknown selected ticket playbooks stay held with
 The shared dispatcher checks the exact selected document fingerprint and active
 registry identity, declared read/write sets, held ticket/company and quiescent
 legacy work. Normal ports recheck current exact version promotion before and
-after each call; the existing request factory and Central Orchestrator enforce
+after each call. The triage binding explicitly permits scoped Observe-only
+evidence while retaining the exact promotion-scope identity; every write still
+requires the current finite Execute promotion. The existing request factory and Central Orchestrator enforce
 client-bound Observe/Execute authority. A binding cannot supply approval flags
 or bypass the action gateway.
 
@@ -37,7 +39,7 @@ executors and their existing bounds are unchanged.
 ## Human-review handoff binding
 
 `json_handoff_worker.py` implements the exact existing
-`unsupported_triage_human_review@1.0.0-migration.1` declaration. It does not
+`unsupported_triage_human_review@1.0.0-migration.3` declaration. It does not
 expand the pilot's reviewed targets or write fields.
 
 A new action requires the actual current Jason-owned queue candidate, an exact
@@ -47,6 +49,13 @@ document's read/decision graph using `JsonPlaybookInterpreter`, then uses the
 existing handoff preflight, governed action port and independent queue/status
 readback. Fresh lifecycle fields are checked again immediately before mutation
 so intervening technician changes cannot be overwritten.
+
+When the JSON triage producer is selected or JSON provenance already exists,
+the handoff requires that exact current producer activation plus its immutable
+mutation receipt or distinct read-only current-note observation. Disabled,
+removed or reselected producers cannot fall back to mutable legacy cache.
+Original handoff recovery also verifies the unchanged ticket source fields,
+allowing only the queue/status changes from its own declared action.
 
 The handoff changes only the declared queue/status. Its terminal means the
 handoff was independently verified; it does not mean the incident was resolved.
@@ -82,7 +91,7 @@ integrated source, not a deployed or provider-accepted playbook.
 | Candidate | Current candidate version | Normal source path / remaining work |
 |---|---|---|
 | backupiq_endpoint_backup | 1.3.0-migration.2 | Unconnected classifier; trusted backup facts, reinstall/job continuation and provider verification remain. |
-| client_information_request | 1.0.0-migration.2 | Unconnected question plan; existing delivery/reply lifecycle needs selected JSON binding. |
+| client_information_request | 1.0.0-migration.4 | No selected JSON binding; delivery correlation and originating continuation remain unproved. |
 | datto_edr_av | 1.3.0-migration.2 | Unconnected source-plan projection; persisted run/job and provider verification need JSON binding. |
 | disk_bad_block_event_7 | 1.0.0-migration.2 | Unconnected hardware assessment; exact diagnostic evidence, note and handoff continuation remain. |
 | dns_agent_diagnostic | 1.0.0-migration.2 | Unconnected classifier; controlled component/job lifecycle and exact verifier remain. |
@@ -91,18 +100,18 @@ integrated source, not a deployed or provider-accepted playbook.
 | idle_log_off | 1.1.0-migration.2 | Unconnected classifier; setter job, refresh wait and exact completion readback remain. |
 | jason_activity_log | 1.0.0-migration.3 | Existing registered Activity adapter on normal worker; persisted activity and managed-note readback. |
 | low_disk_space | 1.1.0-migration.2 | Unconnected classifier; trusted cleanup/job/recheck continuation remains. |
-| offline_ticket_context_augmentation | 0.1.0-migration.3 | Isolated read-only candidate only; full active witness, ten-minute/material-change lifecycle and technical note/readback remain. |
+| offline_ticket_context_augmentation | 0.1.0-migration.4 | Connected Offline Context lifecycle and exact append receipt; the canonical one-witness bound differs from the legacy fallback loop. |
 | post_error_investigation | 1.0.0-migration.2 | Unconnected hardware assessment; trusted POST evidence, note and human handoff remain. |
 | security_log_self_heal | 1.0.0-migration.2 | Unconnected classifier; exact sensitive repair approval, component/job lifecycle and verification remain. |
 | unexpected_shutdown | 1.1.0-migration.2 | Unconnected classifier; current ownership and note/ticket action verification remain. |
-| unsupported_readonly_triage_note | 1.0.0-migration.1 | JSON note execution remains unconnected; legacy verified notes can satisfy the independently bounded handoff prerequisite. |
-| unsupported_triage_human_review | 1.0.0-migration.1 | Connected by this shared binding; original claim, source-matched triage/note, exact pilot scope and fresh handoff readback. |
+| unsupported_readonly_triage_note | 1.0.0-migration.2 | Connected existing triage gather/render/scheduling with exact pilot scope, managed note and immutable read-only current-note adoption. |
+| unsupported_triage_human_review | 1.0.0-migration.3 | Connected original claim and exact producer/note provenance, including current selection and source checks after restart. |
 | vulscan_missing_patch | 1.1.0-migration.2 | Unconnected classifier; trusted job facts and note/notification/ticket continuation remain. |
 | vulscan_multi_device_split | 1.0.0-migration.3 | Existing registered split adapter on normal worker, using the durable TicketSplitExecutor. |
 | windows_time_source | 0.1.0-migration.1 | Existing registered read-only classifier on the Windows Time cadence. |
 
-At this source checkpoint there are **four connected ticket mutation bindings/
-adapters, one connected read-only cadence, and fourteen unconnected candidates**.
+At this source checkpoint there are **six connected ticket mutation bindings/
+adapters, one connected read-only cadence, and twelve unconnected candidates**.
 The shared runner is not a generic endpoint mutation executor. Source-specific
 trusted reducers and existing component/job continuations are still necessary;
 the bridge's ticket/note verifier must not be relabelled as endpoint proof.
@@ -116,7 +125,9 @@ private authority/promotion/registry stores, the real request factory and
 governed ports, actual normal worker ticks and actual worker composition; only
 provider transport is synthetic.
 
-The final affected suite passed **181 tests with zero failures, errors or skips**.
+The original shared-dispatcher affected suite passed **181 tests with zero failures, errors or skips**.
+The later triage producer and dependent handoff evidence is recorded separately in
+`REGISTERED-TRIAGE-NOTE-SOURCE-20261130.md`.
 
 Coverage includes changed identity/scope/activation/promotion, source and note
 drift, unknown/disabled bindings, original-intent recovery with no redispatch,

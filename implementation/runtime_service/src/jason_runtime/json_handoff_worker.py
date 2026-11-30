@@ -45,7 +45,7 @@ def _verify_read(context, capability, arguments):
             and type(arguments["ticket_id"]) is int and arguments["ticket_id"] == ticket_id)
 
 
-def _plan(context):
+def _plan(context, dependency=None):
     selection = context.entry.selection
     return build_json_mutation_plan(
         document=context.document, run_id=context.run_id,
@@ -53,7 +53,8 @@ def _plan(context):
         step_id="handoff_update",
         trusted_facts={"client_id": selection.client_id, "target_id": selection.target_id,
                        "ticket_id": int(selection.target_id)},
-        expected_verified_fields=frozenset({"queueID", "status"}))
+        expected_verified_fields=frozenset({"queueID", "status"}),
+        evidence_binding=dependency)
 
 
 def _execute(context):
@@ -61,19 +62,59 @@ def _execute(context):
     document = context.document
     ticket_id = int(selection.target_id)
     context.require_current()
+    from .json_triage_note_worker import triage_note_dependency
+    dependency, require_producer = triage_note_dependency(context)
+
+    def verify_note_dependency(response):
+        if dependency is None:
+            return
+        from .json_triage_note_worker import _notes
+        from .managed_ticket_notes import exact_named_note
+        notes = _notes(response, selection.target_id)
+        note = exact_named_note(notes, title=MANAGED_NOTE_TITLE)
+        if (note is None or str(note.get("id")) != str(dependency["note_id"])
+                or str(note.get("creatorResourceID")) != str(dependency["note_creator_id"])
+                or type(note.get("noteType")) is not int or note["noteType"] != 3
+                or type(note.get("publish")) is not int or note["publish"] != 2
+                or not isinstance(note.get("description"), str)
+                or sha256(note["description"].encode()).hexdigest() != dependency["body_sha256"]):
+            raise JsonShadowBoundaryError("JSON_HANDOFF_PRODUCER_NOTE_CHANGED")
+
+    def verify_source_dependency(ticket):
+        if dependency is not None:
+            from .json_governed_mutation_bridge import _digest, _managed_note_source
+            from .json_triage_note_worker import _source_version
+            if (dependency["source_version"] != _source_version(ticket)
+                    or dependency["source_identity_sha256"] != _digest(_managed_note_source(ticket))):
+                raise JsonShadowBoundaryError("JSON_HANDOFF_PRODUCER_SOURCE_CHANGED")
+
     original = context.checkpoint.pending_handoff(document=document,
         client_id=selection.client_id, target_id=selection.target_id)
     if original is not None:
-        if original.run_id != context.run_id:
+        if original.run_id != context.run_id or original.evidence_binding != dependency:
             raise JsonShadowBoundaryError("JSON_HANDOFF_ORIGINAL_REVIEW_CHANGED")
+        recovery = context.recovery_reads(original)
+        class RecoveryReads:
+            client_id = selection.client_id
+            def execute(self, capability, arguments):
+                require_producer()
+                response = recovery.execute(capability, arguments)
+                if dependency is not None:
+                    from .json_governed_mutation_bridge import _digest, _managed_note_stable_source
+                    current = exact_ticket_search_record(response, ticket_id=ticket_id, client_id=selection.client_id)
+                    if _digest(_managed_note_stable_source(current)) != dependency["stable_source_sha256"]:
+                        raise JsonShadowBoundaryError("JSON_HANDOFF_RECOVERY_SOURCE_CHANGED")
+                    verify_note_dependency(recovery.execute("service.ticket.notes.search", {"ticket_id": ticket_id}))
+                require_producer()
+                return response
         verified = reconcile_indeterminate_json_mutation(
             plan=original, document=document, checkpoint=context.checkpoint,
-            read_port=context.recovery_reads(original))
+            read_port=RecoveryReads())
         return {"status": "verified" if verified else "indeterminate",
                 "provider_call_attempted": False, "recovered": verified}
     # Recover completion after a process interruption between the canonical
     # checkpoint transaction and this worker's ordinary audit/cache projection.
-    expected = _plan(context)
+    expected = _plan(context, dependency)
     previous = context.checkpoint.read(expected)
     if previous is not None:
         receipt = context.checkpoint.existing_claim(expected, document=document)
@@ -107,6 +148,11 @@ def _execute(context):
             or not isinstance(body, str) or not 0 < len(body) <= 50000
             or not body.startswith("JASON READ-ONLY INVESTIGATION")):
         raise JsonShadowBoundaryError("JSON_HANDOFF_VERIFIED_NOTE_DRAFT_REQUIRED")
+    if dependency is not None:
+        from .json_governed_mutation_bridge import _digest, _managed_note_source
+        if (dependency["source_version"] != source_version or
+                dependency["source_identity_sha256"] != _digest(_managed_note_source(snapshot))):
+            raise JsonShadowBoundaryError("JSON_HANDOFF_PRODUCER_SOURCE_CHANGED")
     digest = sha256(body.encode()).hexdigest()
     if context.work_store.last_note_fingerprint(
             ticket_id, "unsupported_readonly_triage_note", MANAGED_NOTE_TITLE) != digest:
@@ -133,11 +179,14 @@ def _execute(context):
         if instruction.step_type == "diagnostic":
             if instruction.capability not in READS or instruction.capability in observed:
                 raise JsonShadowBoundaryError("JSON_HANDOFF_READ_GRAPH_CHANGED")
+            require_producer()
             result = context.reads.execute(instruction.capability, instruction.arguments)
+            require_producer()
             observed[instruction.capability] = result
             if instruction.capability == "service.ticket.search":
                 current = exact_ticket_search_record(result, ticket_id=ticket_id,
                                                      client_id=selection.client_id)
+                verify_source_dependency(current)
                 # The fresh exact provider record must still describe the
                 # actual queue snapshot whose triage/note was independently
                 # persisted. Current raw lifecycle fields corroborate labels.
@@ -146,6 +195,8 @@ def _execute(context):
                              "configurationItemID", "source"):
                     if name not in snapshot or name not in current or snapshot[name] != current[name]:
                         raise JsonShadowBoundaryError("JSON_HANDOFF_FRESH_SNAPSHOT_CHANGED")
+            if instruction.capability == "service.ticket.notes.search":
+                verify_note_dependency(result)
             if set(observed) == READS:
                 facts.update(handoff_identity_facts(
                     source_snapshot=snapshot, source_queue=candidate.source_queue,
@@ -173,21 +224,35 @@ def _execute(context):
             client_id = selection.client_id
 
             def execute(self, capability, arguments):
+                require_producer()
                 result = context.reads.execute(capability, arguments)
+                require_producer()
                 if capability == "service.ticket.search":
                     current = exact_ticket_search_record(
                         result, ticket_id=ticket_id, client_id=selection.client_id)
                     fields = {"id", "companyID", "assignedResourceID", "ticketNumber",
                               "title", "description", "configurationItemID", "source"}
                     if context.checkpoint.read(expected) is None:
+                        verify_source_dependency(current)
                         fields.update({"queueID", "status"})
                     if any(name not in current or current[name] != snapshot[name] for name in fields):
                         raise JsonShadowBoundaryError("JSON_HANDOFF_PREFLIGHT_SNAPSHOT_CHANGED")
+                if capability == "service.ticket.notes.search":
+                    verify_note_dependency(result)
                 return result
 
+        class DependentActions:
+            client_id = selection.client_id
+            def _standing_policy(self, scope, capability):
+                require_producer()
+                return context.actions._standing_policy(scope, capability)
+            def execute(self, scope, capability, arguments):
+                require_producer()
+                return context.actions.execute(scope, capability, arguments)
+        require_producer()
         result = dispatch_json_mutation_once(
             plan=expected, document=document, checkpoint=context.checkpoint,
-            actions=context.actions, read_port=SnapshotReads(),
+            actions=DependentActions(), read_port=SnapshotReads(),
             source_snapshot=snapshot, expected_note_body=body,
             source_status_label=status_label, review_reason=triage["state"],
             owned_by_jason=candidate.owned_by_jason)

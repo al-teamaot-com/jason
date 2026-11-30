@@ -1,8 +1,20 @@
 {
-  "assigned_elsewhere": false,
-  "company_identity_verified": true,
-  "exact_note_promotion_verified": false,
-  "source_version_current": true,
+  "client_id": "synthetic-client",
+  "contact_available": false,
+  "device_category": false,
+  "exact_managed_note_creator_body_and_fingerprint_readback": true,
+  "exact_promoted_internal_note_create": false,
+  "target_id": "143305",
   "ticket_id": 143305,
-  "valid_nontransient_note_draft": true
+  "verified_current_unsupported_source": true,
+  "verified_exact_note_mutation_arguments": {
+    "payload": {
+      "description": "JASON READ-ONLY INVESTIGATION - synthetic evidence only",
+      "noteType": 3,
+      "publish": 2,
+      "ticketID": 143305,
+      "title": "Jason - Governed Read-Only Investigation"
+    }
+  },
+  "verified_managed_note_disposition": "create"
 }
