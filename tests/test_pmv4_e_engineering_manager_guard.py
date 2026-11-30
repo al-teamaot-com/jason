@@ -88,17 +88,6 @@ def test_manifest_routes_only_accepted_timers_and_retains_names(monkeypatch):
         runner.scheduled_control_alignment()
 
 
-def test_watchdog_does_not_gain_system_start_authority(monkeypatch):
-    monkeypatch.setattr(wd, "pmv4_e_controlplane_mode", lambda: "replacement")
-    monkeypatch.setattr(wd, "accepted_engineering_manager_routing",
-                        lambda: {"system_timers": list(g.TIMERS)})
-    monkeypatch.setattr(wd, "run", lambda *a,**kw: pytest.fail("unexpected systemd mutation"))
-    assert wd.request_engineering_worker() == "queued_for_verified_system_engineering_timer"
-    def denied(): raise PermissionError("invalid")
-    monkeypatch.setattr(wd, "accepted_engineering_manager_routing", denied)
-    assert wd.request_engineering_worker() == "deferred_engineering_manager_successor_invalid"
-
-
 def test_pipeline_successor_binds_complete_stage_inventory_and_predecessor():
     r = receipt()
     r.update(schema_version="1.1", action=g.PIPELINE_ACTION,

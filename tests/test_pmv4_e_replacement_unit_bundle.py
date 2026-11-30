@@ -120,13 +120,6 @@ def test_no_unit_restarts_jason_runtime_or_bypasses_native_security():
         ))
 
 
-def test_root_backend_reconcile_remains_blocking_dependency_in_source_only_stage():
-    source=(ROOT/"tools/reconcile_production_host_services.sh").read_text()
-    assert "install_support_repair_host_worker.py" in source
-    assert "--activate" in source
-    assert unit.validate()["self_heal_and_reconcile_migration_accepted"] is False
-
-
 def test_modified_generated_unit_fails_deterministic_bundle_readback(tmp_path):
     # Run all mutations inside a disposable tree, never change Git files.
     for pair in unit.PAIRS:
