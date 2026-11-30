@@ -20,6 +20,8 @@ import sys
 from typing import Mapping
 
 
+PRODUCTION_DOCKER_SOCKETS = (Path("/run/docker.sock"), Path("/var/run/docker.sock"))
+
 PRODUCTION_MARKERS = (
     "/opt/jason/current",
     "/var/lib/jason/openclaw",
@@ -43,6 +45,8 @@ NEXT_ACTION = {
     "rootless_socket_unavailable": "investigate_rootless_socket_access",
     "rootless_socket_untrusted": "investigate_socket_identity",
     "production_daemon_alias": "stop_untrusted_docker_endpoint",
+    "production_socket_accessible": "isolate_engineering_service_identity_from_production_docker",
+    "production_socket_probe_denied": "review_production_socket_custody",
     "rootless_daemon_unreachable": "investigate_user_docker_service",
     "backend_attestation_malformed": "investigate_backend_attestation",
     "rootless_attestation_failed": "investigate_rootless_daemon_identity",
@@ -108,6 +112,26 @@ def verify_independent_workstream_receipts(
             raise ValueError("hosted Docker local-boundary attestation failed")
 
 
+def production_socket_accessible(*, socket_access=os.access) -> bool:
+    """Read-only proof: refuse local acceptance when the user can access Root Docker.
+
+    This is an acceptance gate, not a claim that environment variables alone
+    sandbox arbitrary developer commands. No socket connection is made.
+    """
+    for alias in PRODUCTION_DOCKER_SOCKETS:
+        try:
+            metadata = alias.stat()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise IsolationError("production_socket_probe_denied",
+                                 "production socket custody could not be verified") from exc
+        # Linux AF_UNIX connect requires write permission; read is optional.
+        if stat.S_ISSOCK(metadata.st_mode) and socket_access(alias, os.W_OK):
+            return True
+    return False
+
+
 def safe_endpoint(
     environment: Mapping[str, str], *, uid: int, markers_present: bool,
     socket_stat=None, socket_resolve=None,
@@ -136,7 +160,7 @@ def safe_endpoint(
             or resolved != path):
         raise IsolationError("rootless_socket_untrusted", "rootless Docker socket owner, type, or path is untrusted")
     # Refuse host Docker even when a caller supplies an alias or custom context.
-    for alias in (Path("/run/docker.sock"), Path("/var/run/docker.sock")):
+    for alias in PRODUCTION_DOCKER_SOCKETS:
         try:
             if resolved.samefile(alias):
                 raise IsolationError("production_daemon_alias", "production Docker daemon is forbidden in development")
@@ -158,6 +182,9 @@ def verify_backend(
         if marker_test is None else bool(marker_test)
     )
     endpoint = safe_endpoint(env, uid=user, markers_present=marked)
+    if marked and production_socket_accessible():
+        raise IsolationError("production_socket_accessible",
+                             "development user can access the production Docker socket")
     docker_env = dict(env)
     docker_env.pop("DOCKER_CONTEXT", None)
     docker_env["DOCKER_HOST"] = endpoint

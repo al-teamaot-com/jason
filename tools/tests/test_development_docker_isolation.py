@@ -180,7 +180,7 @@ class DockerBoundaryTests(unittest.TestCase):
         from unittest.mock import patch
         with patch.object(isolation.Path, "lstat", mock_stat), patch.object(
             isolation.Path, "resolve", mock_resolve
-        ):
+        ), patch.object(isolation, "production_socket_accessible", return_value=False):
             def runner(argv, **kwargs):
                 self.assertEqual(argv[:3], ["docker", "--host", good["DOCKER_HOST"]])
                 self.assertEqual(kwargs["env"]["DOCKER_HOST"], good["DOCKER_HOST"])
@@ -197,6 +197,34 @@ class DockerBoundaryTests(unittest.TestCase):
             with self.assertRaises(isolation.IsolationError) as caught:
                 isolation.verify_backend(good, uid=1000, marker_test=True, runner=rootful)
             self.assertEqual(caught.exception.code, "rootless_attestation_failed")
+
+    def test_production_socket_access_never_admitted_as_rootless(self):
+        from unittest.mock import patch
+        good = {"DOCKER_HOST": "unix:///run/user/1000/docker.sock"}
+        metadata = SimpleNamespace(st_mode=stat.S_IFSOCK | 0o600, st_uid=1000)
+        with patch.object(isolation, "safe_endpoint", return_value=good["DOCKER_HOST"]), \
+             patch.object(isolation, "production_socket_accessible", return_value=True):
+            def prohibited_docker_call(*args, **kwargs):
+                self.fail("must reject unsafe host before contacting Docker daemon")
+            with self.assertRaises(isolation.IsolationError) as caught:
+                isolation.verify_backend(good, uid=1000, marker_test=True,
+                                         runner=prohibited_docker_call)
+            self.assertEqual(caught.exception.code, "production_socket_accessible")
+        detail = isolation.blocker_diagnostics(caught.exception)
+        self.assertEqual(detail["next_action"],
+                         "isolate_engineering_service_identity_from_production_docker")
+
+    def test_production_socket_probe_does_not_contact_daemon(self):
+        from unittest.mock import patch
+        with patch.object(isolation.Path, "stat", return_value=SimpleNamespace(
+            st_mode=stat.S_IFSOCK | 0o660)), patch.object(
+                isolation, "PRODUCTION_DOCKER_SOCKETS", (Path("/run/docker.sock"),)):
+            checks = []
+            def access(path, mode):
+                checks.append((path, mode))
+                return True
+            self.assertTrue(isolation.production_socket_accessible(socket_access=access))
+            self.assertEqual(checks, [(Path("/run/docker.sock"), os.W_OK)])
 
     def test_disposable_host_accepts_only_explicit_hosted_runner(self):
         def fake(argv, **kwargs):

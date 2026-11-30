@@ -18,6 +18,11 @@ python3 tools/ci/require_isolated_docker.py --check-only
 The preflight verifies socket ownership, type, absence of a production socket
 alias, effective Docker endpoint, and server-side rootless security mode. A
 renamed production Docker context is not an isolated development daemon.
+Even after the rootless daemon is installed, **local acceptance must fail** if
+its engineering service identity has **write permission** on the rootful
+production Docker socket (sufficient for a Unix-socket connection). The check is metadata/permission-only and never connects to
+that socket. The existing release-control stages remain under their separate
+governed installation, not the ordinary development identity.
 
 A blocked preflight **still exits 3**, retaining the original
 `DEVELOPMENT_DOCKER_ISOLATION=BLOCKED reason=IsolationError` signature, but
@@ -52,6 +57,10 @@ The distinction between source merge, installed policy and end-to-end
 operational acceptance must remain visible.
 
 This protects governed engineering subprocesses against accidental Docker
-access. It does not prohibit someone with direct shell and the production
-Docker group from explicitly invoking that daemon; that broader interactive
-access-control boundary requires its own governed deployment decision.
+access **and prevents claiming rootless acceptance** while the ordinary
+engineering identity retains direct production Docker socket access. A
+preflight test alone cannot sandbox arbitrary shell code: actual service
+isolation requires a separately approved, enforced identity or operating-system
+boundary. The host's currently shared operator account must not lose Docker
+group access or have service privileges changed just to satisfy this gate while
+Teams and release-control work remain in progress.

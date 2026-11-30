@@ -22,6 +22,24 @@ on the strength of source tests alone.
   `78e0b9667db5ba687411bf6a7767ede7b64b902ee960a90b58e7938153d5ed0e`.
 - `/run/user/1000/docker.sock` is absent and user `docker.service` is not
   installed. `newuidmap`, `newgidmap`, `slirp4netns` and `fuse-overlayfs` are absent.
+- **Independent isolation blocker**: `al` belongs to the `docker` group,
+  and the existing production `/run/docker.sock` is root:docker, mode 0660.
+  The current user **can** read and write that socket. The reviewed source
+  preflight now refuses a local rootless PASS under this condition, even after
+  a separate rootless socket appears. This does not justify removing the
+  existing operator account's group access while Teams is active. Establish
+  an independent engineering execution identity or another governed,
+  demonstrably enforced OS boundary that retains the Root release controller
+  on its own authorized path, then verify the actual service identity cannot
+  access the rootful socket.
+- AppArmor's `kernel.apparmor_restrict_unprivileged_userns=1`; a RootlessKit
+  profile file is present with `userns,`, but its **loaded** status is not
+  readable from this unprivileged session. A nonpersistent
+  `unshare --user --map-root-user /usr/bin/true` test fails with
+  `write failed /proc/self/uid_map: Operation not permitted` before installing
+  `uidmap`. Do not attribute this uniquely to AppArmor or weaken kernel policy.
+  Revalidate UID/GID mapping and the installed profile after the separately
+  approved prerequisite installation, before daemon promotion.
   No external `pasta` or `vpnkit` network driver binary is installed.
   However RootlessKit **3.0.2 advertises a built-in `gvisor-tap-vsock`
   network driver**, and Docker's documented default is that driver when
@@ -70,10 +88,15 @@ on the strength of source tests alone.
    remaining prerequisite through its own reviewed scope rather than silently
    choosing a privileged daemon or context alias.
 3. Under a separate, appropriate exact installation approval, establish the
-   `al` **user-owned** rootless Docker service and pinned socket at
-   `unix:///run/user/1000/docker.sock`. The existing rootful production Docker
-   daemon, contexts, containers and networks must not be changed. Require
-   unprivileged UID mapping and rootless server-side attestation.
+   non-root engineering Docker service and pinned per-user socket at
+   `unix:///run/user/<engineering-uid>/docker.sock`. The existing rootful
+   production Docker daemon, contexts, containers and networks must not be
+   changed. **Do not use an engineering account that retains direct access
+   to the rootful Docker socket.** The current reviewed default happens to
+   be UID 1000, but adoption requires an approved identity separation plan
+   before calling it safe. Require working unprivileged UID/GID mapping,
+   enforced user namespace policy, server-side rootless attestation, and
+   documented Root release-controller separation.
 4. Resolve the independently governed Root breaker and engineering-manager
    successor path using its approved separate exact scopes. No manual breaker
    edit or retry reset; no modifications to Teams/Gateway/Runtime/MCP.
@@ -111,8 +134,11 @@ on the strength of source tests alone.
   acceptance succeeded; run `46416010803` reports both workstreams and the
   independent daemon/runner comparison PASS.
 - #2846-#2848: reviewed engineering-manager successor source merged, not
-  installed. #2850/#2851: Root recovery/anchor-rotation source merged, not
-  authorization or evidence of installation.
+  installed. #2850/#2851: Root recovery/anchor-rotation source merged.
+  Later live read-only evidence found the independent Root rotation runner
+  installed at reviewed SHA256 `65f95bdae5397b073aa9e8fa6926a8be5d6242d6f8cc1ec2faf5f9d5724e666e`,
+  with Root-owned mode-0400 trust policy. This **does not** prove Root ledger,
+  rotation, breaker close or promotion completed.
 - Reproduced from exact `0d014ea6b3638559ddf2f756ab3176a012765405`
   isolated checkout: 10/10 `test_development_docker_isolation.py` tests PASS;
   source worktree clean; host rootless preflight BLOCKED as expected.
