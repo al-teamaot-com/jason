@@ -4482,7 +4482,7 @@ class OperationalAutonomyMaintenance:
             and ("compliant: false" in title or "enabled: false" in title)
         )
 
-    def _registered_source_admission(self, candidate, ticket):
+    def _registered_source_admission(self, candidate, ticket, *, expected_playbook_id=None):
         """Local existing admission rules; no provider reads or authority changes."""
         if (candidate is None or str(ticket.get("id")) != candidate.resource_id
                 or candidate.context.get("_jason_assigned_elsewhere") is True):
@@ -4497,6 +4497,8 @@ class OperationalAutonomyMaintenance:
         if not (owned or discovered) or status not in {value.casefold() for value in allowed}:
             return None
         scope = self._match_scope(ticket)
+        if expected_playbook_id is not None:
+            return expected_playbook_id if scope is not None and scope.playbook_id == expected_playbook_id else None
         if scope is None:
             return self._unsupported_capability_reason(ticket)
         return None if self._scope_is_promoted(scope) else "playbook_not_promoted"

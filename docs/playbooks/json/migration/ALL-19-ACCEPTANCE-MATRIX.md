@@ -8,7 +8,7 @@ Track the entire migration outcome using current candidate identities and explic
 
 - Fully accepted for operational use: **0 of 19**.
 - Canonical source candidates: **19**, with schema/known-capability/exact legacy mutation-scope validation.
-- Connected execution source: **six normal ticket-worker bindings**, plus the **Windows Time read-only scheduled path**. These seven paths do not establish full behavioral parity for seven playbooks.
+- Connected execution source: **eight normal ticket-worker bindings**, plus the **Windows Time read-only scheduled path**. These nine paths do not establish full behavioral parity for nine playbooks.
 - Client-information lifecycle state and evidence checks are implemented but have no normal JSON worker binding, exact delivery-correlation proof or originating JSON continuation.
 - Offline Context uses the canonical maximum of one active fixed-server witness. The legacy Python loop could try another after failure; that difference is documented in its source review and is not covered by an equivalence claim.
 - Production activation and legacy retirement remain unauthorized by this matrix.
@@ -19,7 +19,7 @@ Track the entire migration outcome using current candidate identities and explic
 | --- | --- | --- | --- |
 | backupiq_endpoint_backup | 1.3.0-migration.2 | No normal JSON worker binding | NOT ACCEPTED |
 | datto_edr_av | 1.3.0-migration.2 | No normal JSON worker binding | NOT ACCEPTED |
-| disk_bad_block_event_7 | 1.0.0-migration.2 | No normal JSON worker binding | NOT ACCEPTED |
+| disk_bad_block_event_7 | 1.0.0-migration.3 | Normal worker: conservative Event 7 diagnosis, internal note and Human Review for an already Jason-owned ticket | NOT ACCEPTED |
 | dns_agent_diagnostic | 1.0.0-migration.2 | No normal JSON worker binding | NOT ACCEPTED |
 | drmm_recent_alert_reconciliation | 1.0.0-migration.1 | No normal JSON worker binding | NOT ACCEPTED |
 | gpt_insights_tech_assist | 0.2.1-migration.3 | Normal worker: GPT Insights projection | NOT ACCEPTED |
@@ -27,7 +27,7 @@ Track the entire migration outcome using current candidate identities and explic
 | jason_activity_log | 1.0.0-migration.3 | Normal worker: managed Activity note projection | NOT ACCEPTED |
 | low_disk_space | 1.1.0-migration.2 | No normal JSON worker binding | NOT ACCEPTED |
 | offline_ticket_context_augmentation | 0.1.0-migration.4 | Normal worker: Offline Context append projection | NOT ACCEPTED |
-| post_error_investigation | 1.0.0-migration.2 | No normal JSON worker binding | NOT ACCEPTED |
+| post_error_investigation | 1.0.0-migration.3 | Normal worker: conservative POST diagnosis, internal note and Human Review for an already Jason-owned ticket | NOT ACCEPTED |
 | security_log_self_heal | 1.0.0-migration.2 | No normal JSON worker binding | NOT ACCEPTED |
 | unexpected_shutdown | 1.1.0-migration.2 | No normal JSON worker binding | NOT ACCEPTED |
 | vulscan_missing_patch | 1.1.0-migration.2 | No normal JSON worker binding | NOT ACCEPTED |
@@ -107,13 +107,13 @@ Immutable fingerprint: 08cca798a22392ad71c94ce95a49ff988c735a30a6e9d13c982b9676c
 
 Source: docs/playbooks/Jason-Windows-Disk-Bad-Block-Event-ID-7.md
 Candidate: docs/playbooks/json/migration/candidates/disk_bad_block_event_7.v1.json
-Immutable fingerprint: 6bde35361a6732af1dd75e6ffe4ceef86f8a96ca91079a577a1edebb414ac427
+Immutable fingerprint: 188858437362b0c6ff2a647e149510ec527a8e6ca7773c0c25bd8be4d7d75cda
 
-- Full original authored playbook includes alert resolution but original registry does NOT authorize endpoint.alert.resolve; exact-scope governed approval and source change needed
-- Exact physical disk model/serial/HarddiskX mapping (Event 7) or POST firmware/WHEA/boot evidence requires independent controlled diagnostic job and source-scoped normalization
-- Bounded provider component job status and useful StdOut readback, no duplicate execution, and available safe diagnostic capability must be independently validated
-- Owner-promoted note/handoff and provider readback plus full outcome/restart tests pending
-- Isolated provider-connected live preproduction acceptance pending
+- The existing shared registered dispatcher now reads the exact same-client ticket/CI/device, complete bounded alert history and (Event 7 only) audit, then writes one internal diagnostic note and the fixed Help Desk I / Human Review transition through existing governed ports.
+- Original note and handoff claims are independently recovered without replay. A current legacy-owned note may supply an immutable fresh-read observation; the mutable legacy cache alone is never the handoff proof.
+- Discovery acquisition/assignment is not implemented. The selected ticket must already be Jason-owned, and the reviewed hold prevents legacy takeover as a fallback.
+- The broader authored component diagnostics, physical mapping or firmware/WHEA/boot evidence remain outside this conservative branch. Original registry mutation scope does not authorize endpoint.alert.resolve; alert resolution/closure requires its separate exact scope.
+- Normal-worker source tests cover outcome/restart/changed-source/readback/hold cases. Finite exact promotion, scoped grants, production selection/activation and provider-connected operational acceptance remain unverified.
 
 ### dns_agent_diagnostic
 
@@ -198,13 +198,13 @@ Immutable fingerprint: 7882908a375158f7111795aaf5cb45d7402bae0ef8eb1d7f1c108fc58
 
 Source: docs/playbooks/Jason-Windows-POST-Error-Investigation.md
 Candidate: docs/playbooks/json/migration/candidates/post_error_investigation.v1.json
-Immutable fingerprint: 6d93920c32e13583c40a74fee13d31d72dc7d2c7f3744a645836d390a0b2f9cc
+Immutable fingerprint: 556f8e66a197f9d9755d2f4820b51e6bb3a5f4325f5fdab2131ca190e42439b0
 
-- Full original authored playbook includes alert resolution but original registry does NOT authorize endpoint.alert.resolve; exact-scope governed approval and source change needed
-- Exact physical disk model/serial/HarddiskX mapping (Event 7) or POST firmware/WHEA/boot evidence requires independent controlled diagnostic job and source-scoped normalization
-- Bounded provider component job status and useful StdOut readback, no duplicate execution, and available safe diagnostic capability must be independently validated
-- Owner-promoted note/handoff and provider readback plus full outcome/restart tests pending
-- Isolated provider-connected live preproduction acceptance pending
+- The existing shared registered dispatcher now reads the exact same-client ticket/CI/device, complete bounded alert history and (Event 7 only) audit, then writes one internal diagnostic note and the fixed Help Desk I / Human Review transition through existing governed ports.
+- Original note and handoff claims are independently recovered without replay. A current legacy-owned note may supply an immutable fresh-read observation; the mutable legacy cache alone is never the handoff proof.
+- Discovery acquisition/assignment is not implemented. The selected ticket must already be Jason-owned, and the reviewed hold prevents legacy takeover as a fallback.
+- The broader authored component diagnostics, physical mapping or firmware/WHEA/boot evidence remain outside this conservative branch. Original registry mutation scope does not authorize endpoint.alert.resolve; alert resolution/closure requires its separate exact scope.
+- Normal-worker source tests cover outcome/restart/changed-source/readback/hold cases. Finite exact promotion, scoped grants, production selection/activation and provider-connected operational acceptance remain unverified.
 
 ### security_log_self_heal
 

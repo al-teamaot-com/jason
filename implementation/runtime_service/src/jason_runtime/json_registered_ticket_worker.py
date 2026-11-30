@@ -394,5 +394,6 @@ def default_registered_ticket_bindings():
     from .json_gpt_insights_worker import gpt_insights_binding
     from .json_offline_context_worker import offline_context_binding
     from .json_triage_note_worker import triage_note_binding
+    from .json_hardware_worker import hardware_ticket_bindings
     return (unsupported_handoff_binding(), gpt_insights_binding(), offline_context_binding(),
-            triage_note_binding())
+            triage_note_binding(), *hardware_ticket_bindings())

@@ -182,11 +182,13 @@ def _settled_mutation(row, registry):
         if row["verification_step_id"] != verification.step_id or row["terminal_step_id"] != terminal:
             return False
         raw = row.get("verified_note_receipt_json")
-        if record.document.payload["expected_state"].get("note_mode") == "managed_internal":
+        from .json_governed_mutation_bridge import _declared_note_handoff, _source_bound_note
+        if row["capability"] in {"service.ticket.note.create", "service.ticket.note.update"} and _source_bound_note(record.document):
             from .json_governed_mutation_bridge import verified_managed_note_receipt
             verified_managed_note_receipt(row, document=record.document)
             return True
-        if record.document.playbook_id == "unsupported_triage_human_review":
+        if (record.document.playbook_id == "unsupported_triage_human_review"
+                or row["capability"] == "service.ticket.update" and _declared_note_handoff(record.document)):
             # Its original exact action/verifier/evidence was atomically bound
             # at completion; this branch does not infer an observation from a flag.
             return raw is None

@@ -99,11 +99,11 @@
       "interruption_recovery_end_to_end_pass": false,
       "isolated_live_provider_shadow_pass": false,
       "json_activation": "shadow",
-      "json_fingerprint": "6bde35361a6732af1dd75e6ffe4ceef86f8a96ca91079a577a1edebb414ac427",
+      "json_fingerprint": "188858437362b0c6ff2a647e149510ec527a8e6ca7773c0c25bd8be4d7d75cda",
       "json_schema_pass": true,
       "json_semantic_known_capabilities_pass": true,
       "json_source_path": "docs/playbooks/json/migration/candidates/disk_bad_block_event_7.v1.json",
-      "json_version": "1.0.0-migration.2",
+      "json_version": "1.0.0-migration.3",
       "legacy_registry_version": "1.0.0",
       "legacy_retired": false,
       "legacy_source": "docs/playbooks/Jason-Windows-Disk-Bad-Block-Event-ID-7.md",
@@ -123,11 +123,11 @@
       ],
       "synthetic_dry_run_smoke_available": true,
       "unresolved_gaps": [
-        "Full original authored playbook includes alert resolution but original registry does NOT authorize endpoint.alert.resolve; exact-scope governed approval and source change needed",
-        "Exact physical disk model/serial/HarddiskX mapping (Event 7) or POST firmware/WHEA/boot evidence requires independent controlled diagnostic job and source-scoped normalization",
-        "Bounded provider component job status and useful StdOut readback, no duplicate execution, and available safe diagnostic capability must be independently validated",
-        "Owner-promoted note/handoff and provider readback plus full outcome/restart tests pending",
-        "Isolated provider-connected live preproduction acceptance pending"
+        "Normal source binding requires an already Jason-owned exact selected ticket; discovery acquisition/assignment is not implemented and cannot fall back to legacy under the reviewed hold",
+        "Fresh provider-connected normal-worker acceptance remains unverified",
+        "Broader authored component diagnostics and any alert resolution/closure remain separately gated; this preserves the installed conservative diagnostic-only branch",
+        "Owner-reviewed exact selection, immutable activation, finite promotion and client-scoped grants are not deployed",
+        "The original legacy registry does not authorize endpoint.alert.resolve; alert resolution or ticket closure requires separately reviewed source and exact authority"
       ]
     },
     {
@@ -425,11 +425,11 @@
       "interruption_recovery_end_to_end_pass": false,
       "isolated_live_provider_shadow_pass": false,
       "json_activation": "shadow",
-      "json_fingerprint": "6d93920c32e13583c40a74fee13d31d72dc7d2c7f3744a645836d390a0b2f9cc",
+      "json_fingerprint": "556f8e66a197f9d9755d2f4820b51e6bb3a5f4325f5fdab2131ca190e42439b0",
       "json_schema_pass": true,
       "json_semantic_known_capabilities_pass": true,
       "json_source_path": "docs/playbooks/json/migration/candidates/post_error_investigation.v1.json",
-      "json_version": "1.0.0-migration.2",
+      "json_version": "1.0.0-migration.3",
       "legacy_registry_version": "1.0.0",
       "legacy_retired": false,
       "legacy_source": "docs/playbooks/Jason-Windows-POST-Error-Investigation.md",
@@ -449,11 +449,11 @@
       ],
       "synthetic_dry_run_smoke_available": true,
       "unresolved_gaps": [
-        "Full original authored playbook includes alert resolution but original registry does NOT authorize endpoint.alert.resolve; exact-scope governed approval and source change needed",
-        "Exact physical disk model/serial/HarddiskX mapping (Event 7) or POST firmware/WHEA/boot evidence requires independent controlled diagnostic job and source-scoped normalization",
-        "Bounded provider component job status and useful StdOut readback, no duplicate execution, and available safe diagnostic capability must be independently validated",
-        "Owner-promoted note/handoff and provider readback plus full outcome/restart tests pending",
-        "Isolated provider-connected live preproduction acceptance pending"
+        "Normal source binding requires an already Jason-owned exact selected ticket; discovery acquisition/assignment is not implemented and cannot fall back to legacy under the reviewed hold",
+        "Fresh provider-connected normal-worker acceptance remains unverified",
+        "Broader authored component diagnostics and any alert resolution/closure remain separately gated; this preserves the installed conservative diagnostic-only branch",
+        "Owner-reviewed exact selection, immutable activation, finite promotion and client-scoped grants are not deployed",
+        "The original legacy registry does not authorize endpoint.alert.resolve; alert resolution or ticket closure requires separately reviewed source and exact authority"
       ]
     },
     {
