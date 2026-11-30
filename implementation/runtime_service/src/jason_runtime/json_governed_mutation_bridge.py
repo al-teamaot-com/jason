@@ -392,7 +392,6 @@ class SQLiteJsonMutationCheckpoint:
         declared verification graph. Historical incomplete receipts cannot
         silently become provenance for a new dependent action.
         """
-        from types import SimpleNamespace
         row = self.db.execute(
             "SELECT * FROM json_mutation_checkpoints WHERE client_id=? AND target_id=?"
             " AND playbook_id=? AND state='verified' ORDER BY rowid DESC LIMIT 1",
@@ -400,29 +399,7 @@ class SQLiteJsonMutationCheckpoint:
         if row is None:
             return None
         record = dict(row)
-        try:
-            verification, fact, terminal = _verification_contract(SimpleNamespace(**record), document)
-            receipt = json.loads(record["verified_note_receipt_json"])
-            _note_need(isinstance(receipt, dict) and set(receipt) == {
-                "ticket_id", "client_id", "note_id", "creator_resource_id", "title",
-                "body_sha256", "ticket_lifecycle_sha256", "source_identity_sha256", "stable_source_sha256", "source_version"}, "MANAGED_RECEIPT_FIELDS_INVALID")
-            _note_need(receipt["ticket_id"] == target_id and receipt["client_id"] == client_id
-                and type(receipt["note_id"]) is int and receipt["note_id"] > 0
-                and type(receipt["creator_resource_id"]) is int and receipt["creator_resource_id"] > 0
-                and receipt["title"] == document.payload["expected_state"]["managed_note_title"]
-                and all(isinstance(receipt[k], str) and re.fullmatch(r"[0-9a-f]{64}", receipt[k])
-                        for k in ("body_sha256", "ticket_lifecycle_sha256", "source_identity_sha256", "stable_source_sha256"))
-                and isinstance(receipt["source_version"], str) and 0 < len(receipt["source_version"]) <= 256
-                and record["verification_step_id"] == verification.step_id
-                and record["terminal_step_id"] == terminal
-                and record["verified_scope_sha256"] == verified_completion_scope_sha256(record)
-                and record["evidence_sha256"] == _digest({
-                    "intent_fingerprint": record["intent_fingerprint"],
-                    "verification_step_id": verification.step_id, "verified_fact": fact,
-                    "terminal_step_id": terminal, "observed": receipt}),
-                "MANAGED_RECEIPT_UNTRUSTED")
-        except (ValueError, TypeError, KeyError) as exc:
-            raise JsonGovernedMutationBoundaryError("MANAGED_RECEIPT_UNTRUSTED") from exc
+        receipt = verified_managed_note_receipt(record, document=document)
         return {"receipt": receipt, "run_id": record["run_id"],
                 "intent_fingerprint": record["intent_fingerprint"]}
 
@@ -490,6 +467,53 @@ class SQLiteJsonMutationCheckpoint:
 
     def close(self) -> None:
         self.db.close()
+
+
+def verified_managed_note_receipt(record: Mapping[str, Any], *,
+                                  document: PlaybookDocument) -> Mapping[str, Any]:
+    """Validate existing immutable managed-note completion without opening a DB.
+
+    Both worker recovery and the SELECT-only hold-release reader use the same
+    receipt, original scope and declared verifier checks. No historical record
+    is migrated or backfilled by this pure reader.
+    """
+    from types import SimpleNamespace
+    try:
+        _note_need(record["state"] == "verified"
+            and record.get("pending_note_intent_json") is None
+            and record.get("pending_handoff_intent_json") is None
+            and record["capability"] in {"service.ticket.note.create", "service.ticket.note.update"}
+            and document.payload["expected_state"].get("note_mode") == "managed_internal",
+            "MANAGED_RECEIPT_NOT_COMPLETE")
+        verification, fact, terminal = _verification_contract(SimpleNamespace(**record), document)
+        raw = record["verified_note_receipt_json"]
+        _note_need(isinstance(raw, str) and 0 < len(raw) <= 100000,
+                   "MANAGED_RECEIPT_UNAVAILABLE")
+        receipt = json.loads(raw)
+        _note_need(isinstance(receipt, dict) and set(receipt) == {
+            "ticket_id", "client_id", "note_id", "creator_resource_id", "title",
+            "body_sha256", "ticket_lifecycle_sha256", "source_identity_sha256",
+            "stable_source_sha256", "source_version"}, "MANAGED_RECEIPT_FIELDS_INVALID")
+        _note_need(receipt["ticket_id"] == record["target_id"]
+            and receipt["client_id"] == record["client_id"]
+            and type(receipt["note_id"]) is int and receipt["note_id"] > 0
+            and type(receipt["creator_resource_id"]) is int and receipt["creator_resource_id"] > 0
+            and receipt["title"] == document.payload["expected_state"]["managed_note_title"]
+            and all(isinstance(receipt[k], str) and re.fullmatch(r"[0-9a-f]{64}", receipt[k])
+                    for k in ("body_sha256", "ticket_lifecycle_sha256",
+                              "source_identity_sha256", "stable_source_sha256"))
+            and isinstance(receipt["source_version"], str) and 0 < len(receipt["source_version"]) <= 256
+            and record["verification_step_id"] == verification.step_id
+            and record["terminal_step_id"] == terminal
+            and record["verified_scope_sha256"] == verified_completion_scope_sha256(record)
+            and record["evidence_sha256"] == _digest({
+                "intent_fingerprint": record["intent_fingerprint"],
+                "verification_step_id": verification.step_id, "verified_fact": fact,
+                "terminal_step_id": terminal, "observed": receipt}),
+            "MANAGED_RECEIPT_UNTRUSTED")
+    except (ValueError, TypeError, KeyError, AttributeError) as exc:
+        raise JsonGovernedMutationBoundaryError("MANAGED_RECEIPT_UNTRUSTED") from exc
+    return receipt
 
 
 def _canonical(value: Any) -> str:
