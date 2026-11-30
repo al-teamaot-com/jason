@@ -2214,7 +2214,7 @@ class OperationalAutonomyMaintenance:
             site = str(endpoint.get("site") or "").strip() or None
 
             witnesses: list[SiteWitness] = []
-            live_server_found = False
+            live_server_attempted = False
             if site:
                 site_data = self._read_data(
                     "endpoint.device.search",
@@ -2270,13 +2270,15 @@ class OperationalAutonomyMaintenance:
                         if (
                             role == "server"
                             and peer_online is True
-                            and not live_server_found
+                            and not live_server_attempted
                         ):
+                            # The approved assessment allows one active witness,
+                            # including a failed or empty provider read.
+                            live_server_attempted = True
                             live_read = self._offline_augmentation_live_server_witness(
                                 device_uid=peer_uid,
                             )
                             if live_read:
-                                live_server_found = True
                                 site_confirmed = True
 
                         witnesses.append(

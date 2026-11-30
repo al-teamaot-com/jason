@@ -68,6 +68,7 @@ def offline_case(gpt_case):
         c.peer_inventory_override = None
         c.failed_peer_ids = set()
         c.witness_stdout, c.witness_exit = "InterfaceAlias: Ethernet", 0
+        c.failed_witness_ids, c.witness_results = set(), {}
         c.bad_receipt = False
         c.after_commit = None
         original = c.transport
@@ -112,7 +113,11 @@ def offline_case(gpt_case):
                         assert args["command"] == "Get-NetIPConfiguration" and args["timeout_seconds"] == 30
                         exact = [row for row in c.peer_records if row["resource_id"] == args["device_uid"]]
                         assert len(exact) == 1 and exact[0]["online"] is True
-                        output = {"data":{"stdout":c.witness_stdout, "exit_code":c.witness_exit}}
+                        if args["device_uid"] in c.failed_witness_ids:
+                            raise TimeoutError("synthetic exact witness read failed")
+                        stdout, exit_code = c.witness_results.get(
+                            args["device_uid"], (c.witness_stdout, c.witness_exit))
+                        output = {"data":{"stdout":stdout, "exit_code":exit_code}}
                     response = SimpleNamespace(status=SimpleNamespace(value="succeeded"),
                         stage=SimpleNamespace(value="completed"), provider_id="synthetic-only",
                         execution_id=request.execution_id, correlation_id=request.correlation_id,
@@ -294,6 +299,89 @@ def test_one_witness_attempt_with_multiple_servers_and_first_failure(offline_cas
     c.tick()
     assert result(c)["status"] == "verified" and result(c)["classification"] == "site_likely_up"
     assert len(witness_requests(c)) == 1
+
+
+def legacy_offline_check(c):
+    from jason_runtime.autonomy_shadow_runtime import GovernedAutonomyReadPort
+    from jason_runtime.autonomy_worker_runtime import GovernedAutonomyActionPort
+    c.promotion.put(replace(c.approval, approval_id="synthetic-legacy-offline",
+                            playbook_version="0.1.0"))
+    c.worker.reads = GovernedAutonomyReadPort(request_factory=c.factory,
+        orchestrator=c.transport, client_id="777", policy_id="synthetic-legacy-offline-read")
+    c.worker.actions = GovernedAutonomyActionPort(request_factory=c.factory,
+        orchestrator=c.transport, promotion_store=c.promotion, client_id="777")
+    item = replace(candidate(), resource_id="321", source_queue="Help Desk I",
+        source_version="version-1", context={**deepcopy(c.ticket), "_jason_source_status_label":"New"})
+    c.worker._augment_offline_ticket_context(item)
+
+
+@pytest.mark.parametrize("failure", ["timeout", "empty"])
+def test_failed_first_witness_preserves_canonical_limit_and_next_due_success(offline_case, failure):
+    legacy, registered = offline_case(), offline_case()
+    for c in (legacy, registered):
+        c.peer_records = [peer("server-1", "Server-1"), peer("server-2", "Server-2")]
+        if failure == "timeout":
+            c.failed_witness_ids.add("server-1")
+        else:
+            c.witness_results["server-1"] = ("", 0)
+    legacy_offline_check(legacy)
+    registered.tick()
+    for c in (legacy, registered):
+        assert [r.arguments["device_uid"] for r in witness_requests(c)] == ["server-1"]
+        assert c.work_store.augmentation_state(321, PLAYBOOK_ID)["classification"] == "site_likely_up"
+        assert len(c.writes) == 1 and c.work_store.get(321) is None
+    assert legacy.writes[0].arguments == registered.writes[0].arguments
+    legacy_offline_check(legacy)
+    registered.tick()
+    for c in (legacy, registered):
+        assert len(witness_requests(c)) == 1 and len(c.writes) == 1
+        c.failed_witness_ids.clear()
+        c.witness_results.clear()
+        expire_check(c)
+    legacy_offline_check(legacy)
+    registered.tick()
+    for c in (legacy, registered):
+        assert len(witness_requests(c)) == 2 and len(c.writes) == 2
+        assert c.work_store.augmentation_state(321, PLAYBOOK_ID)["classification"] == "site_confirmed_up"
+    assert legacy.writes[1].arguments == registered.writes[1].arguments
+    assert_no_legacy(registered)
+
+
+def test_all_failed_servers_keep_one_active_attempt_inside_twenty_peer_sample(offline_case):
+    legacy, registered = offline_case(), offline_case()
+    for c in (legacy, registered):
+        c.peer_records = [peer("server-"+str(i), "Server-"+str(i)) for i in range(1, 22)]
+        c.failed_witness_ids.update(row["resource_id"] for row in c.peer_records)
+    legacy_offline_check(legacy)
+    registered.tick()
+    for c in (legacy, registered):
+        assert [r.arguments["device_uid"] for r in witness_requests(c)] == ["server-1"]
+        assert all(r.arguments["timeout_seconds"] == 30 and r.client_id == "777" for r in witness_requests(c))
+        assert "server-21" not in [r.arguments.get("resource_id") for r in c.requests]
+        assert c.work_store.augmentation_state(321, PLAYBOOK_ID)["classification"] == "site_likely_up"
+        assert len(c.writes) == 1
+    assert legacy.writes[0].arguments == registered.writes[0].arguments
+    assert_no_legacy(registered)
+
+
+@pytest.mark.parametrize("committed", [True, False])
+def test_failed_witness_note_recovery_never_retries_probe_or_note(offline_case, committed):
+    c = offline_case()
+    c.peer_records = [peer("server-1", "Server-1"), peer("server-2", "Server-2")]
+    c.failed_witness_ids.add("server-1")
+    c.commit, c.lose_response = committed, True
+    c.tick()
+    assert result(c)["status"] == "indeterminate" and len(c.writes) == 1
+    assert [r.arguments["device_uid"] for r in witness_requests(c)] == ["server-1"]
+    c.restart()
+    c.in_queue = False
+    c.lose_response = False
+    c.tick()
+    assert result(c)["status"] == ("verified" if committed else "indeterminate")
+    assert len(c.writes) == 1 and len(c.notes) == (1 if committed else 0)
+    assert checkpoint_rows(c)[0]["state"] == ("verified" if committed else "indeterminate")
+    assert len(witness_requests(c)) == 1
+    assert_no_legacy(c)
 
 
 def test_larger_inventory_preserves_twenty_refresh_bound(offline_case):

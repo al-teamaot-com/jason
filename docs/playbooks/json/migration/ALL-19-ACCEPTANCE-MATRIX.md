@@ -10,7 +10,7 @@ Track the entire migration outcome using current candidate identities and explic
 - Canonical source candidates: **19**, with schema/known-capability/exact legacy mutation-scope validation.
 - Connected execution source: **eight normal ticket-worker bindings**, plus the **Windows Time read-only scheduled path**. These nine paths do not establish full behavioral parity for nine playbooks.
 - Client-information lifecycle state and evidence checks are implemented but have no normal JSON worker binding, exact delivery-correlation proof or originating JSON continuation.
-- Offline Context uses the canonical maximum of one active fixed-server witness. The legacy Python loop could try another after failure; that difference is documented in its source review and is not covered by an equivalence claim.
+- Offline Context uses the canonical maximum of one active fixed-server witness. The legacy failure-fallback loop is corrected to the same approved ceiling; failed-first-witness, cadence and retained-note recovery are compared through the existing governed ports. Historical extra attempts remain documented in the source review. This source correction does not establish operational acceptance.
 - Production activation and legacy retirement remain unauthorized by this matrix.
 
 ## Candidate and execution coverage
