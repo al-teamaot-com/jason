@@ -236,3 +236,26 @@ def test_ticket_search_boolean_like_pagination_is_not_complete():
         verify_recent_alert_ticket_link_readonly(
             alert=alert(), expected_client_id=CLIENT,
             reads=WrongPagination([ticket_record()]))
+
+
+@pytest.mark.parametrize("state,port_options", [
+    ("healthy", {}),
+    ("offline", {"online": False}),
+    ("engine_unhealthy", {"av_enabled": False}),
+    ("active_detection", {"detections": [{"id": "active-1"}]}),
+])
+def test_same_fixture_legacy_verifier_and_json_shadow_agree(state, port_options):
+    """Explicit same-evidence decision parity; no provider actions in either lane."""
+    from jason_runtime.daily_drmm_alert_reconciliation import RecentAlertVerifierRegistry
+    original_port = ReadPort(**port_options)
+    shadow_port = ReadPort(**port_options)
+    legacy = RecentAlertVerifierRegistry(original_port).verify(alert())
+    shadow, _ = classify(reads=shadow_port)
+    assert shadow.verifier_outcome == legacy.outcome, state
+    assert shadow.provider_execution_authorized is False
+    assert [(capability, arguments) for capability, arguments in original_port.calls] == [
+        (capability, arguments) for capability, arguments in shadow_port.calls], state
+    if legacy.outcome == "healthy":
+        assert shadow.disposition == "healthy_evidence_requires_exact_promotion"
+    else:
+        assert shadow.disposition.endswith("_no_mutation")
