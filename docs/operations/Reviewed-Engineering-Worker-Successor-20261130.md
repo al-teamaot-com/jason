@@ -51,3 +51,22 @@ source integration mutex, and immutable receipt/rollback images.
 This source-only PR does **not** deploy or authorize a new manager, restart
 services, change provider authority, reset the protected breaker, create a
 Docker daemon, or activate a production release.
+
+
+## Post-retirement compatibility closure
+
+A read-only preflight of the first source candidate found that the formerly
+required legacy `production-deployment-freeze` file is correctly absent.
+The amended successor therefore uses the existing component-aware post-
+retirement health and Root migration-reader attestation rather than
+reintroducing an obsolete file. The signed native reader migration and
+coordinated-policy digest must be re-bound from the accepted manager's
+`jason_self_heal_watchdog.py` path to the next immutable release path.
+The extra scoped release request/recovery triggers are quiesced only inside
+the same authenticated Root successor transaction. No old freeze, retry
+budget or provider authority is created or reset.
+
+The source closure now includes the unchanged `production_freeze_retirement.py`
+and `owner_approved_development_worker.py` dependencies to permit the existing
+component-aware protected readback. The protected source delta requires these
+to be byte-identical to the accepted predecessor; they are not deployed.

@@ -1395,6 +1395,11 @@ def test_worker_replacement_retained_plan_restores_partial_fixture_write(tmp_pat
 def reviewed_worker_plan():
     p=plan()
     p.update(predecessor_candidate_sha=m.REVIEWED_WORKER_BASELINE,
+             temporary_timer_stops=list(m.TIMERS+m.POST_RETIREMENT_TRIGGERS),
+             installation_targets=sorted(map(str,m.POST_RETIREMENT_READER_TARGETS)),
+             post_retirement_reader_targets=sorted(map(str,m.POST_RETIREMENT_READER_TARGETS)),
+             post_retirement_source_baseline=m.POST_RETIREMENT_SOURCE_BASELINE,
+             preserve_retired_freeze_and_components=True,
              reviewed_worker_source_review={
                  "baseline":m.REVIEWED_WORKER_BASELINE,
                  "candidate":p["policy"]["candidate_sha"],
@@ -1481,3 +1486,39 @@ def test_reviewed_worker_source_delta_rejects_missing_scope():
                 if args[0]=="diff" else b"")
     with pytest.raises(PermissionError,match="DELTA_INCOMPLETE"):
         m.review_reviewed_worker_delta(fake_git,"a"*40)
+
+
+def test_reviewed_worker_uses_retired_freeze_component_readback_not_legacy_file():
+    a=object.__new__(m.PipelineSuccessor)
+    a.predecessor=m.REVIEWED_WORKER_BASELINE
+    a.component_aware_protected=lambda: {"health":"component-aware"}
+    assert a.protected()=={"health":"component-aware"}
+    a.n={"FREEZE":object()}
+    assert a.transaction_triggers()==m.TIMERS+m.POST_RETIREMENT_TRIGGERS
+    assert a.transaction_reader_services()==(m.SERVICES[1],)+m.POST_RETIREMENT_SERVICES
+
+
+def test_reviewed_worker_retains_native_reader_rebind_targets():
+    from tools import pmv4_e_engineering_manager_guard as g
+    a=object.__new__(m.PipelineSuccessor)
+    a.predecessor=m.REVIEWED_WORKER_BASELINE
+    a.changed_workers=m.REVIEWED_WORKER_WORKERS
+    a.release=m.ROOT/"releases"/("a"*40)/"tools"
+    a.g={"ARTIFACTS":g.ARTIFACTS,"PIPELINE_ARTIFACTS":g.PIPELINE_ARTIFACTS}
+    targets=a.approved_targets()
+    assert m.POST_RETIREMENT_READER_TARGETS <= targets
+    assert m.POLICY not in targets and m.ENV not in targets
+    assert m.POST_RETIREMENT_CONFIG not in targets
+
+
+@pytest.mark.parametrize("key,value",[
+    ("post_retirement_reader_targets",[]),
+    ("post_retirement_source_baseline","0"*40),
+    ("preserve_retired_freeze_and_components",False),
+    ("temporary_timer_stops",list(m.TIMERS)),
+])
+def test_reviewed_worker_rejects_legacy_freeze_topology_or_reader_skip(key,value):
+    p=reviewed_worker_plan()
+    p[key]=value
+    with pytest.raises(PermissionError):
+        m.pipeline_scope_sha(p)
