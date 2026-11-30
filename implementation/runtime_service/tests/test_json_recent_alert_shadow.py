@@ -116,6 +116,8 @@ def test_invalid_scope_and_time_are_denied_before_provider_read(change):
 @pytest.mark.parametrize("mutate", [
     lambda p: p.responses["endpoint.device.read"]["evidence"]["record"].update(companyID="foreign"),
     lambda p: p.responses["endpoint.device.read"]["evidence"]["record"].update(online="true"),
+    lambda p: p.responses["endpoint.security.status.read"]["evidence"]["data"]["resource_matches"][0].pop("resource_id"),
+    lambda p: p.responses["endpoint.security.status.read"]["evidence"]["data"]["resource_matches"][0].pop("companyID"),
     lambda p: p.responses["endpoint.security.status.read"]["evidence"]["data"]["resource_matches"].append(
         {"agent_id": "different", "datto_av": {"enabled": True, "connected": True, "engine_ready": True}}),
     lambda p: p.responses["endpoint.security.status.read"]["evidence"]["data"]["resource_matches"][0]["datto_av"].update(enabled="true"),
@@ -158,3 +160,79 @@ def test_failed_authoritative_read_cannot_claim_healthy():
     assert outcome.disposition == "inconclusive_no_mutation"
     assert outcome.provider_execution_authorized is False
     assert len(observed.calls) == 2
+
+
+class TicketReadPort:
+    def __init__(self, records=(), *, complete=True):
+        self.records = list(records)
+        self.complete = complete
+        self.calls = []
+
+    def execute(self, capability, arguments):
+        self.calls.append((capability, dict(arguments)))
+        assert capability == "service.ticket.search"
+        return {"status": "succeeded", "evidence": {"data": {
+            "items": self.records,
+            "pageDetails": {"totalCount": len(self.records)
+                            + (0 if self.complete else 1),
+                            "hasNextPage": False}}}}
+
+
+def ticket_record(**change):
+    record = {"id": 101, "ticketNumber": "T-42", "companyID": CLIENT,
+              "status": 1}
+    record.update(change)
+    return record
+
+
+def test_exact_ticket_link_reader_never_creates_mutation_authority():
+    from jason_runtime.json_recent_alert_shadow import verify_recent_alert_ticket_link_readonly
+    port = TicketReadPort([ticket_record()])
+    result = verify_recent_alert_ticket_link_readonly(
+        alert=alert(), expected_client_id=CLIENT, reads=port)
+    assert result.disposition == "unique_open_requires_exact_action_grant"
+    assert result.ticket_id == 101 and not result.provider_execution_authorized
+    assert port.calls == [("service.ticket.search", {
+        "ticket_number": "T-42", "page_size": 5})]
+    completed = verify_recent_alert_ticket_link_readonly(
+        alert=alert(), expected_client_id=CLIENT,
+        reads=TicketReadPort([ticket_record(status=5)]))
+    assert completed.disposition == "already_complete_no_mutation"
+    absent = verify_recent_alert_ticket_link_readonly(
+        alert=alert(), expected_client_id=CLIENT, reads=TicketReadPort())
+    assert absent.disposition == "exact_ticket_not_found_human_review"
+
+
+@pytest.mark.parametrize("records,complete", [
+    ([ticket_record(companyID="foreign")], True),
+    ([ticket_record(ticketNumber="unrelated")], True),
+    ([ticket_record(id=0)], True),
+    ([ticket_record(status="unknown")], True),
+    ([ticket_record(), ticket_record(id=102)], True),
+    ([ticket_record()], False),
+    (["not an Autotask ticket"], True),
+])
+def test_foreign_ambiguous_or_incomplete_ticket_search_denied(records, complete):
+    from jason_runtime.json_recent_alert_shadow import (
+        verify_recent_alert_ticket_link_readonly,
+    )
+    with pytest.raises(JsonRecentAlertBoundaryError):
+        verify_recent_alert_ticket_link_readonly(
+            alert=alert(), expected_client_id=CLIENT,
+            reads=TicketReadPort(records, complete=complete))
+
+
+def test_ticket_search_boolean_like_pagination_is_not_complete():
+    from jason_runtime.json_recent_alert_shadow import (
+        verify_recent_alert_ticket_link_readonly,
+    )
+    class WrongPagination(TicketReadPort):
+        def execute(self, capability, arguments):
+            result = super().execute(capability, arguments)
+            result["evidence"]["data"]["pageDetails"]["hasNextPage"] = 0
+            return result
+    with pytest.raises(JsonRecentAlertBoundaryError,
+                       match="TICKET_SEARCH_INCOMPLETE"):
+        verify_recent_alert_ticket_link_readonly(
+            alert=alert(), expected_client_id=CLIENT,
+            reads=WrongPagination([ticket_record()]))

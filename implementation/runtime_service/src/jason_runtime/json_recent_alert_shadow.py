@@ -74,10 +74,8 @@ class _GuardedSecurityReads:
             if not bounded_record_shape(matches, maximum=1, nonempty=True):
                 raise JsonRecentAlertBoundaryError("RECENT_ALERT_SECURITY_IDENTITY_AMBIGUOUS")
             security = matches[0]
-            if ("resource_id" in security and
-                str(security["resource_id"]) != self.device_uid or
-                "companyID" in security and
-                str(security["companyID"]) != self.client_id):
+            if (str(security.get("resource_id") or "") != self.device_uid or
+                str(security.get("companyID") or "") != self.client_id):
                 raise JsonRecentAlertBoundaryError("RECENT_ALERT_SECURITY_SCOPE_CHANGED")
             av = security.get("datto_av")
             if (not isinstance(av, Mapping) or
@@ -159,3 +157,66 @@ def classify_recent_alert_json_shadow(
     return JsonRecentAlertShadowResult(
         disposition, uid, device_uid, ticket, decision.outcome,
         tuple(guarded.calls))
+
+
+@dataclass(frozen=True)
+class JsonRecentAlertTicketLink:
+    disposition: str
+    ticket_number: str
+    ticket_id: int | None
+    provider_execution_authorized: bool = False
+
+
+def verify_recent_alert_ticket_link_readonly(
+    *, alert: Mapping[str, Any], expected_client_id: str, reads,
+) -> JsonRecentAlertTicketLink:
+    """Reuse a governed exact PSA search; no note, closure, or write authority."""
+    if (not isinstance(alert, Mapping) or
+        not isinstance(expected_client_id, str) or not expected_client_id.strip() or
+        not isinstance(alert.get("alertUid"), str) or not alert["alertUid"].strip()):
+        raise JsonRecentAlertBoundaryError("RECENT_ALERT_TICKET_LINK_SCOPE_INVALID")
+    source = alert.get("alertSourceInfo")
+    if (not isinstance(source, Mapping) or
+        not isinstance(source.get("deviceUid"), str) or
+        not source["deviceUid"].strip()):
+        raise JsonRecentAlertBoundaryError("RECENT_ALERT_TICKET_LINK_DEVICE_UNVERIFIED")
+    if (alert.get("companyID") is not None and
+        str(alert["companyID"]) != expected_client_id):
+        raise JsonRecentAlertBoundaryError("RECENT_ALERT_TICKET_LINK_CROSS_CLIENT")
+    ticket_number = alert.get("ticketNumber")
+    if not isinstance(ticket_number, str) or not ticket_number.strip():
+        raise JsonRecentAlertBoundaryError("RECENT_ALERT_TICKET_NUMBER_REQUIRED")
+    if not callable(getattr(reads, "execute", None)):
+        raise JsonRecentAlertBoundaryError("RECENT_ALERT_GOVERNED_READ_PORT_REQUIRED")
+    result = reads.execute("service.ticket.search", {
+        "ticket_number": ticket_number, "page_size": 5})
+    if not isinstance(result, Mapping) or result.get("status") != "succeeded":
+        raise JsonRecentAlertBoundaryError("RECENT_ALERT_TICKET_READ_FAILED")
+    evidence = result.get("evidence")
+    data = evidence.get("data") if isinstance(evidence, Mapping) else None
+    items = data.get("items") if isinstance(data, Mapping) else None
+    if not bounded_record_shape(items, maximum=5):
+        raise JsonRecentAlertBoundaryError("RECENT_ALERT_TICKET_RESULTS_UNVERIFIED")
+    details = data.get("pageDetails")
+    if (not isinstance(details, Mapping) or
+        type(details.get("totalCount")) is not int or
+        details["totalCount"] != len(items) or
+        (details.get("hasNextPage") is not None and
+         details.get("hasNextPage") is not False)):
+        raise JsonRecentAlertBoundaryError("RECENT_ALERT_TICKET_SEARCH_INCOMPLETE")
+    if not items:
+        return JsonRecentAlertTicketLink(
+            "exact_ticket_not_found_human_review", ticket_number, None)
+    if len(items) != 1:
+        raise JsonRecentAlertBoundaryError("RECENT_ALERT_TICKET_AMBIGUOUS")
+    ticket = items[0]
+    raw_id, raw_status = ticket.get("id"), ticket.get("status")
+    if (str(ticket.get("ticketNumber") or "") != ticket_number or
+        str(ticket.get("companyID") or "") != expected_client_id or
+        type(raw_id) not in (int, str) or not str(raw_id).isdigit() or
+        int(raw_id) <= 0 or
+        type(raw_status) not in (int, str) or not str(raw_status).isdigit()):
+        raise JsonRecentAlertBoundaryError("RECENT_ALERT_TICKET_IDENTITY_UNVERIFIED")
+    return JsonRecentAlertTicketLink(
+        "already_complete_no_mutation" if int(raw_status) == 5 else
+        "unique_open_requires_exact_action_grant", ticket_number, int(raw_id))

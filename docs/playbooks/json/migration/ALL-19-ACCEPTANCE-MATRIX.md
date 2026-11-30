@@ -138,7 +138,7 @@ Candidate: docs/playbooks/json/migration/candidates/drmm_recent_alert_reconcilia
 Immutable fingerprint: 53753e4f1d69f243f614c52b82de44384626a06e16d3686b0762c99127507055
 
 - A source-only JSON shadow adapter now reuses the existing endpoint_security_threat_ctx verifier through an exact read-only port. It requires current same-client device readback, a unique current AV/EDR identity, typed engine flags and complete bounded detection evidence; malformed evidence cannot become a healthy disposition. This adapter is not bound to the daily worker, does not provide native authorization, and has no provider or ticket mutation path.
-- The current JSON interpreter cannot provide durable 24-hour sweep scheduling, alert-item iteration, provider result-to-fact mapping or multi-alert fanout.
+- A separate source-only exact Autotask ticket-link readback now rejects incomplete pages, ambiguous ticket numbers and cross-client matches; it does not prove linked configuration/device identity, authorize note creation, or complete a ticket. The JSON interpreter still lacks durable 24-hour sweep scheduling, multi-alert iteration, trusted provider-result fact binding and multi-alert fanout.
 - After creating an internal resolution note the legacy worker immediately updates the ticket without independent note readback; broader new readback requirement must be defined and parity-tested before acceptance.
 - The existing worker does not expose general exact-owner promotion as an explicit internal gate; the JSON candidate adds a conservative gate and requires existing Central Orchestrator enforcement.
 - No actual isolated end-to-end shadow, provider write, nor unattended ticket completion acceptance has been performed.
