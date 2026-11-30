@@ -82,18 +82,43 @@ def mounts(row):
 
 
 def config_fingerprint(row, *, env_delta=None, with_public=False):
-    """Hash private configuration; never put credential values into a card."""
-    from tools.scoped_backport_coordinated_host import config_fingerprint as fingerprint
+    """Exact historical container digest without importing an unpinned module.
+
+    The Root bootstrap is a deliberately closed source bundle. Keep this
+    computation byte-compatible with scoped_backport_coordinated_host, while
+    rejecting duplicate/conflicting RO mounts and never logging credentials.
+    """
     from copy import deepcopy
     normalized = deepcopy(row)
-    # Docker represents an empty entrypoint as either null or []. Both mean
-    # the identical fixed command vector; no alternate executable is accepted.
-    normalized["Config"]["Entrypoint"] = normalized["Config"].get("Entrypoint") or []
-    health = normalized["Config"].get("Healthcheck") or {}
+    cfg, host = normalized["Config"], normalized["HostConfig"]
+    # Docker's null and [] entrypoints mean the same empty command vector.
+    cfg["Entrypoint"] = cfg.get("Entrypoint") or []
+    health = cfg.get("Healthcheck") or {}
     if health.get("Test") == ["CMD", "python", "-m", "jason_runtime.ticket_worker_health"]:
         health["Test"] = ["CMD-SHELL", "python -m jason_runtime.ticket_worker_health"]
-    return fingerprint(normalized, environment=env_delta,
-                       extra_mount=READBACK_MOUNT if with_public else None)
+    values = environment(normalized)
+    values.pop("JASON_SOURCE_REVISION", None)
+    values.update(env_delta or {})
+    bindings = mounts(normalized)
+    if with_public:
+        existing = [item for item in bindings if item[2] == READBACK_MOUNT[2]]
+        need(not existing or existing == [READBACK_MOUNT],
+             "ROOT_PUBLIC_READBACK_MOUNT_CONFLICT")
+        if not existing:
+            bindings.append(READBACK_MOUNT)
+    material = {
+        "environment": values,
+        "config": {key: cfg.get(key) for key in
+                   ("User", "WorkingDir", "Entrypoint", "Cmd", "Healthcheck")},
+        "host": {key: host.get(key) for key in
+                 ("ReadonlyRootfs", "Privileged", "CapDrop", "CapAdd", "SecurityOpt",
+                  "Memory", "NanoCpus", "PidsLimit", "NetworkMode", "RestartPolicy",
+                  "PortBindings", "Devices", "Tmpfs", "PidMode", "IpcMode")},
+        "mounts": sorted(bindings),
+        "networks": sorted(normalized.get("NetworkSettings", {}).get("Networks", {})),
+    }
+    return sha256(json.dumps(material, sort_keys=True, separators=(",", ":"),
+                             allow_nan=False, ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
 def exact_baseline(row):
