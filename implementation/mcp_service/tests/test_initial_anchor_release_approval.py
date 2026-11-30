@@ -283,3 +283,91 @@ def test_pinned_root_plan_canonical_hash_convention_includes_unicode():
     value = {"review": "café", "scope": {"label": "\u03b1"}}
     assert initial.canonical(value) == canonical(value)
     assert initial.canonical(value) != signing.canonical(value)
+
+
+@pytest.mark.parametrize("boundary", ["short_write", "write_error", "file_fsync"])
+def test_interrupted_private_write_never_publishes_partial_receipt(case, monkeypatch, boundary):
+    original_fdopen = initial.os.fdopen
+    class InterruptedWriter:
+        def __init__(self, stream): self.stream = stream
+        def __enter__(self): return self
+        def __exit__(self, *exc): return self.stream.__exit__(*exc)
+        def write(self, value):
+            count = self.stream.write(value[:31])
+            self.stream.flush()
+            if boundary == "write_error": raise OSError("interrupted private write")
+            return count
+        def flush(self): return self.stream.flush()
+        def fileno(self): return self.stream.fileno()
+    def fdopen(fd, mode, *args, **kwargs):
+        stream = original_fdopen(fd, mode, *args, **kwargs)
+        return InterruptedWriter(stream) if mode == "wb" else stream
+    with monkeypatch.context() as patch:
+        if boundary == "file_fsync":
+            patch.setattr(initial.os, "fsync", lambda fd: (_ for _ in ()).throw(OSError("interrupted private fsync")))
+        else:
+            patch.setattr(initial.os, "fdopen", fdopen)
+        assert case.issue()["status"] == "rejected"
+    assert not case.receipt().exists() and not list(case.proofs.iterdir())
+    assert case.issue()["status"] == "succeeded"
+    assert case.receipt().stat().st_nlink == 1 and len(list(case.proofs.iterdir())) == 1
+
+
+@pytest.mark.parametrize("boundary", ["rename_response", "directory_fsync"])
+def test_complete_publication_loss_preserves_original_same_id_proof(case, monkeypatch, boundary):
+    import stat
+    original_rename, original_fsync = initial._rename_noreplace, initial.os.fsync
+    def rename_then_lose(source, target):
+        original_rename(source, target)
+        raise OSError("lost publication response")
+    def fsync(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError("lost directory sync response")
+        return original_fsync(fd)
+    with monkeypatch.context() as patch:
+        if boundary == "rename_response": patch.setattr(initial, "_rename_noreplace", rename_then_lose)
+        else: patch.setattr(initial.os, "fsync", fsync)
+        assert case.issue()["status"] == "rejected"
+    raw = case.receipt().read_bytes(); original = json.loads(raw)
+    inode = case.receipt().stat().st_ino
+    monkeypatch.setattr(signing, "issue_exact_owner_release", lambda **kw:pytest.fail("retry renewed original signature"))
+    synced = []
+    def record_sync(fd):
+        synced.append(stat.S_ISDIR(os.fstat(fd).st_mode))
+        return original_fsync(fd)
+    monkeypatch.setattr(initial.os, "fsync", record_sync)
+    result = case.issue()
+    assert synced == [True]  # retry also completes a lost durable-publication acknowledgement
+    assert result["status"] == "succeeded"
+    assert result["expires_at"] == original["signed_owner_proof"]["payload"]["expires_at"]
+    assert case.receipt().read_bytes() == raw and case.receipt().stat().st_ino == inode
+    assert case.receipt().stat().st_nlink == 1 and len(list(case.proofs.iterdir())) == 1
+
+
+def test_concurrent_same_id_decisions_publish_one_complete_original(case, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    gate = Barrier(2)
+    original = initial._rename_noreplace
+    def simultaneous(source, target):
+        staged = json.loads(source.read_bytes())
+        assert staged["signed_owner_proof"]["payload"]["approval_id"] == "owner-mcp-"+"1"*32
+        assert source.stat().st_nlink == 1
+        gate.wait(timeout=10)
+        return original(source, target)
+    monkeypatch.setattr(initial, "_rename_noreplace", simultaneous)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = list(executor.map(lambda _:case.issue(), range(2)))
+    assert all(row["status"] == "succeeded" for row in results) and results[0] == results[1], results
+    stored = json.loads(case.receipt().read_bytes())
+    assert results[0]["expires_at"] == stored["signed_owner_proof"]["payload"]["expires_at"]
+    assert case.receipt().stat().st_nlink == 1 and len(list(case.proofs.iterdir())) == 1
+
+
+def test_atomic_no_overwrite_unavailable_has_no_unsafe_fallback(case, monkeypatch):
+    def unavailable(*args):
+        raise initial.StageA0OwnerIssuerDenied("STAGE_A0_ATOMIC_PUBLISH_UNAVAILABLE")
+    monkeypatch.setattr(initial, "_rename_noreplace", unavailable)
+    result = case.issue()
+    assert result["status"] == "rejected" and "ATOMIC_PUBLICATION_FAILED" in result["error_code"]
+    assert not case.receipt().exists() and not list(case.proofs.iterdir())

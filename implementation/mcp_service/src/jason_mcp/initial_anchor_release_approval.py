@@ -19,6 +19,7 @@ from uuid import uuid4
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from kernel import owner_authorization_policy as owner_policy
 from kernel import signed_owner_release as signing
+from jason_mcp.pmv4_stage_a0_owner_issuer import _rename_noreplace, StageA0OwnerIssuerDenied
 
 ACTION = "ADMIT-EXACT-INITIAL-INDEPENDENT-ANCHOR"
 SCHEMA = "initial-independent-anchor-admission-v1"
@@ -207,6 +208,19 @@ def _receipt(path, *, expected, owner, key, at):
     return row
 
 
+def _durable_receipt(path, *, expected, owner, key):
+    # Concurrent publishers may have signed after this call first began. Verify
+    # the winner at readback time, and make a lost directory-sync response
+    # durable before reporting the unchanged original proof on a retry.
+    row = _receipt(path, expected=expected, owner=owner, key=key, at=datetime.now(timezone.utc))
+    directory = os.open(PROOFS, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+    return row
+
+
 def queue_initial_anchor_approval(*, release_id, candidate_sha, reviewed_sha, rollback_sha, scope_sha256,
         manifest_sha256, freeze_sha256, offer_sha256, action_id, scope_schema_id, approval_request_id,
         affirmative_decision, approved_by, organization_id, verified_token_claims, service_signer):
@@ -232,7 +246,7 @@ def queue_initial_anchor_approval(*, release_id, candidate_sha, reviewed_sha, ro
     at = datetime.now(timezone.utc)
     if os.path.lexists(path):
         # Return original evidence only. Expiry is an explicit rejection, never renewal.
-        return _receipt(path, expected=expected, owner=owner, key=service_signer, at=at)
+        return _durable_receipt(path, expected=expected, owner=owner, key=service_signer)
     offer, raw = _offer(owner_digest)
     need(all(offer[k] == expected[k] for k in BINDINGS) and digest(offer) == offer_sha256,
          "CURRENT_OFFER_MISMATCH")
@@ -246,17 +260,27 @@ def queue_initial_anchor_approval(*, release_id, candidate_sha, reviewed_sha, ro
     encoded = canonical(payload) + b"\n"
     need(len(encoded) <= MAX_RECEIPT_BYTES, "RECEIPT_BOUND")
     _spool()
+    temporary = PROOFS / (".initial-anchor-approval-" + uuid4().hex + ".tmp")
     try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    except FileExistsError:
-        return _receipt(path, expected=expected, owner=owner, key=service_signer, at=at)
-    with os.fdopen(fd, "wb") as stream:
-        stream.write(encoded)
-        stream.flush()
-        os.fsync(stream.fileno())
-    directory = os.open(PROOFS, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        os.fsync(directory)
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "wb") as stream:
+            need(stream.write(encoded) == len(encoded), "RECEIPT_SHORT_WRITE")
+            stream.flush()
+            os.fsync(stream.fileno())
+        need(_read_file(temporary, uid=os.geteuid(), mode=0o600,
+                        maximum=MAX_RECEIPT_BYTES, root_parents=False) == encoded,
+             "STAGED_RECEIPT_CHANGED")
+        _spool()
+        try:
+            # Reuse only the existing atomic filesystem primitive. A complete
+            # durable private file becomes visible once, without a hardlink
+            # window or any Stage A0 authority/approval routing.
+            _rename_noreplace(temporary, path)
+        except StageA0OwnerIssuerDenied as exc:
+            if str(exc) != "STAGE_A0_ONE_SOURCE_REQUEST_ALREADY_EXISTS":
+                raise PermissionError("INITIAL_ANCHOR_APPROVAL_ATOMIC_PUBLICATION_FAILED") from exc
+            # A concurrent same-ID publisher won. Its original proof, including
+            # expiry, is verified below; it is never replaced or renewed.
+        return _durable_receipt(path, expected=expected, owner=owner, key=service_signer)
     finally:
-        os.close(directory)
-    return _receipt(path, expected=expected, owner=owner, key=service_signer, at=at)
+        temporary.unlink(missing_ok=True)

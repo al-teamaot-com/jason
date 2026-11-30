@@ -1,6 +1,6 @@
 # Exact initial-anchor approval through the existing authenticated MCP issuer
 
-Date: 2026-11-30. Status: source preparation and isolated SDK verification.
+Date: 2026-11-30 UTC (2026-11-29 Eastern session). Status: source preparation and isolated SDK verification.
 No production approval, Root staging, deployment, admission or operational
 acceptance is established by this record.
 
@@ -74,9 +74,10 @@ The receipt remains in the existing service-owned approval spool:
 `/var/lib/jason/authority/scoped-backport-release/owner-approvals/initial-independent-anchor-<scope_sha256>-owner-mcp-<approval_request_id>.json`
 
 The filename namespace is distinct from ordinary `release-<sha>.json` files.
-Old consumers cannot select the new action by release ID. Creation uses
-exclusive no-follow mode, private file custody and file/directory fsync.
-There is no overwrite or automatic dispatch.
+Old consumers cannot select the new action by release ID. Creation first writes and fsyncs a complete private no-follow temporary file,
+then reuses the existing atomic no-overwrite rename primitive and fsyncs the
+spool. The final filename is never visible with a partial payload or temporary
+hardlink. No existing decision is overwritten and no execution is dispatched.
 
 A retry of the same ID verifies and returns the original immutable proof,
 including its original expiry. Expired proof returns a rejection; the issuer
@@ -113,11 +114,15 @@ checks in the isolated UID0 gate. It covers wrong/missing selectors and hashes,
 admin/legacy/scoped/revoked/inactive/nonhuman identities, malformed/widened Root
 offers, symlinks/hardlinks/permissions/size/duplicate keys, unchanged retries,
 expiry, offer retirement, ordinary-release isolation and the Root Unicode
-canonicalization convention. No production filesystem, network or provider is
+canonicalization convention. The durability follow-up also injects short writes,
+private-file sync failures, publication/directory-sync response loss and a real
+concurrent same-ID race. It proves the final receipt is complete and single-link,
+retries return the published original expiry, and missing atomic no-overwrite
+support has no unsafe fallback. No production filesystem, network or provider is
 mounted or contacted.
 
 The focused actual MCP 2.2.0 run passed 43 tests with zero failures or skips;
 the command, XML, log and unchanged source hashes are archived under
 `/srv/jason/archive/engineering-artifacts/initial-anchor-mcp-issuer-20261130.bz0wlyti`.
-The affected existing issuer/status/identity/standards gate is recorded in the
-same directory. Source evidence remains distinct from production verification.
+The affected existing issuer/status/identity/standards gate and its
+`durable-final` follow-up are recorded in the same directory. Source evidence remains distinct from production verification.

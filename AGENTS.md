@@ -21,7 +21,7 @@ Keep configurable settings in the existing validated configuration or database, 
 ## Mandatory authenticated approval preflight (JES-010)
 
 Every human approval requires an independently verified identity and auditable
-exact-action evidence. The Owner's November 30, 2026 instruction permits an
+exact-action evidence. The Owner's November 30, 2026 UTC (November 29 Eastern) instruction permits an
 authenticated Owner session in ChatGPT when Jason independently verifies the
 current regular Owner, records the exact decision, and enforces existing safety
 and production controls. Preserve the existing authenticated Teams approval

@@ -160,7 +160,7 @@ Proceed with work that has already been authorized; do not demand redundant appr
   process. That decision is retained here as history; its channel exclusivity
   is superseded by the following explicit instruction. Existing signed Teams
   decisions, exact scopes and safety controls remain valid on their own terms.
-- **Successor Owner instruction, November 30, 2026:** Approvals may be granted
+- **Successor Owner instruction, November 30, 2026 UTC (November 29 Eastern):** Approvals may be granted
   through an authenticated Owner session in ChatGPT, provided Jason
   independently verifies the Owner's identity, records auditable exact-action
   approval evidence, and enforces existing safety and production controls.
