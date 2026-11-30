@@ -71,15 +71,42 @@ def load_campaign(config: Path = CONFIG, *, now: datetime | None = None) -> dict
 
 
 def settings_defaults(environ: Mapping[str, str], config: Path = CONFIG, *, now=None,
-                      persistent_policy: Path = Path(DEFAULT_POLICY)) -> tuple[str, str]:
+                      persistent_policy: Path = Path(DEFAULT_POLICY),
+                      mcp_native_registration_loader=None) -> tuple[str, str]:
     # Explicit OFF in isolated preproduction always wins. This never modifies
     # deployment environment or widens an existing operator-selected policy.
     if 'JASON_UNIVERSAL_APPROVAL_MODE' in environ:
         return (environ['JASON_UNIVERSAL_APPROVAL_MODE'].strip().lower(),
                 environ.get('JASON_UNIVERSAL_APPROVAL_POLICY', DEFAULT_POLICY))
-    # MCP embeds the same composition for governed tools, not the Teams
-    # callback/maintenance service. Never activate this runtime-only default there.
+    # MCP normally remains off: it is not the Teams callback or maintenance
+    # worker. The exception is an independently admitted native approval
+    # registration on the existing Root-owned readback volume, bound to the
+    # *same* enabled canonical policy as Runtime. Both records are configuration,
+    # not a provider, requester flag, extra grant or a second approval system.
     if 'JASON_MCP_RESOURCE_URL' in environ:
+        if (re.fullmatch(r'[0-9a-f]{40}', environ.get('JASON_SOURCE_REVISION', '')) is None
+                or persistent_policy.is_symlink() or not persistent_policy.is_file()):
+            return 'off', DEFAULT_POLICY
+        try:
+            from .native_approval_boundary import read_registration
+            from .universal_teams_approval import UniversalApprovalPolicyFile
+            loader = mcp_native_registration_loader or read_registration
+            native = loader()
+            if (not isinstance(native, dict) or native.get('schema_version') != '2.0'
+                    or native.get('ready') is not True
+                    or native.get('requester_identity_id') != 'jason-autonomy-worker'
+                    or not native.get('contracts')
+                    or persistent_policy.stat().st_mode & 0o077):
+                return 'off', DEFAULT_POLICY
+            policy = UniversalApprovalPolicyFile(persistent_policy)
+            doc = policy.document()
+            if (doc.get('schema_version') == '2.0' and doc.get('enabled') is True
+                    and policy.digest() == native.get('policy_digest')):
+                return 'enforced', str(persistent_policy)
+        except (OSError, PermissionError, ValueError, TypeError, KeyError):
+            # Invalid or missing native registration never widens MCP authority.
+            # The independent Root health/readback gate will reject activation.
+            pass
         return 'off', DEFAULT_POLICY
     if re.fullmatch(r'[0-9a-f]{40}', environ.get('JASON_SOURCE_REVISION', '')) is None:
         return 'off', DEFAULT_POLICY
