@@ -61,6 +61,9 @@ Earlier independently verified evidence includes:
 | Authenticated typed issuer and durable evidence, actual MCP SDK | 128 passed; no failures or skips | aeb00ee21fa89596cf85fc591408a36e4ecdf6f9 |
 | Typed Owner journal with real private SQLite | 60 passed; no failures or skips | initial-owner-journal-final-20261129.xb8yeqj4 |
 | Legacy Ticket Core compatibility with actual Git history | 29 passed; no failures or skips | json-registry-legacy-tc-20261129.zteqkc5u |
+| Triage and handoff final focused candidate/trace/worker cases | 145 passed; no failures or skips | c984d42f7941b25909a9545e6d9aeeff4b2ee8b5 |
+| Initial Root transaction/recovery matrix and subsequent targeted corrections | 63-case matrix, then 2 and 1 targeted cases; no failures or skips | 21304d8de82d6e12233e166b9b5563f5149eeb22; verification-handoff.json distinguishes the tested snapshots |
+| Actual UID1000 issuer to isolated UID0 consumer | 1 passed; no failures or skips | initial-anchor-issuer-interop-20261130.gcasfti8 |
 
 These runs are not added together as a single aggregate result. Final integration can expose interactions that an earlier feature run did not cover.
 

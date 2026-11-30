@@ -63,6 +63,14 @@ All three use the adopted segmented journal, an exact owned admission pause, ori
 
 Source reviews and test records are in the engineering reviews for TICKET_CORE_RETAINED_DRAIN_20261129, JSON_REGISTRY_ALIGNMENT_DESIGN_20261129, EXTERNAL_TICKET_JSON_SELECTION_PUBLICATION_20261129, and EXACT_PRODUCTION_PROFILE_ROUTING_20261129. Protected repository checks, independent native admission, exact production approvals and real provider acceptance remain outstanding.
 
+## Initial independent admission and loaded-contract proof
+
+The existing sealed installer now has an exact initial schema-1-to-schema-3 transition. It preserves the consumed enrollment history, grants, Owner/approval policy and existing consumer images/configuration. A separate independently authorized Root staging/invocation and a fresh exact regular Owner proof remain required. The existing authenticated MCP release issuer reviews the complete Root-retained offer and atomically records the typed receipt; it cannot admit its own Root execution.
+
+Runtime and MCP expose the native boundary actually retained by their serving application. The transition compares loaded/current registration source, policy, requester and ordered contracts, then reloads the same consumers under the original scoped transaction. Recovery retains original evidence; completed recovery cannot restart later stopped consumers or repair later drift. Source details and evidence are in INITIAL_INDEPENDENT_ANCHOR_ADMISSION_20261130, INITIAL_ANCHOR_AUTHENTICATED_MCP_ISSUER_20261130 and JSON_MIGRATION_INTEGRATION_READINESS_20261129 under docs/engineering/reviews.
+
+At 7:44 p.m. Eastern on November 29, a further read-only observation confirmed the same three container identities/images and that JASON_TICKET_CONTACT_CONTEXT_PROFILE is absent on all three. Contact-dependent triage retains unavailable evidence until the existing exact profile and scoped Observe authority exist. Observation SHA-256: c77f07fcf8c77722873bf968736179114f52a5861af2d089938a8d5e7b7fddf5.
+
 ## Current acceptance prerequisites
 
 Provider-connected acceptance requires the exact source to pass the required repository checks, independently admitted native controls, a verified Owner decision for each exact production effect, preserved canonical registry alignment, actual Ticket Core policy/hold readback, exact version activation and finite authority, and controlled real provider effects with independent readback and recovery evidence.
@@ -292,8 +300,10 @@ Immutable fingerprint: e26b90fffec87b97bddc92769fd81aa76e55a02f86528e0e677f153d2
 
 ## Evidence interpretation
 
-The integrated source run before the handoff metadata reconciliation passed **980 tests**, with **four existing empty-draft skips** and no failures. Six synthetic trace fixtures regenerated without differences. Evidence is retained under /srv/jason/archive/engineering-artifacts/json-governed-admin-20261129.cb59qxfn/six-worker-integration-d7xi76qo.
+Source tests remain distinct from operational acceptance. The earlier aggregate at 214159d passed 1,613 application cases with four empty-draft parameter skips; a separate actual MCP SDK run passed 75 cases. Later feature receipts cover retained native-contract readback, durable authenticated Owner evidence, the initial Root transaction/recovery path and the new triage producer. They are not summed or presented as one coherent final-source run.
 
-The handoff candidate was versioned to .2 only to reconcile its migration-gap metadata with the implemented normal worker and to state its still-missing triage producer explicitly. Its trigger, graph, allowed effects and runtime behavior are unchanged. The focused candidate/registry/ledger/normal-worker suite passed 168 tests after updating the version-pinned assertion; both affected synthetic trace identities were regenerated. Evidence is retained as metadata-final-command.json, metadata-final.log and metadata-final.xml in the same directory.
+The triage producer candidate is now 1.0.0-migration.2 and the handoff is 1.0.0-migration.3. Their current immutable fingerprints are listed above. The normal-worker source, producer dependencies, managed-note receipts and read-only observations replace the earlier missing-producer condition. The focused final triage/candidate/trace/ledger/maps/inventory gate passed 145 cases; its preceding coherent bridge/worker gate passed 337. Exact commands and source identities are retained in json-triage-note-worker-20261130.zu5r96kt.
+
+The final combined source validation is recorded separately by exact clean revision under /srv/jason/archive/engineering-artifacts/json-governed-final-validation-20261129.6zu2698l. Its source-before/source-after manifests, commands, result XML and verification receipts determine the accepted local gate results. The required real-systemd executor check remains a separate protected repository gate. The integration review documents the release order and unresolved public-publication and connected-session boundaries.
 
 Each acceptance-ledger boolean remains false until its independent evidence exists. This matrix is not an approval, provider mutation receipt, production cutover or retirement record.
