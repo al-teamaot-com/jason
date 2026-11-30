@@ -19,6 +19,19 @@ from tests.test_json_governed_shadow_integration import (
 )
 
 ROOT = Path(__file__).resolve().parents[3]
+FACT_POLICY_PATH = ROOT / "docs/playbooks/json/migration/fact_source_policies/drmm_recent_alert_readonly_shadow_pilot.v1.json"
+
+
+def reviewed_fact_sources():
+    raw = json.loads(FACT_POLICY_PATH.read_text())
+    assert raw["playbook_id"] == PILOT_ID
+    assert raw["version"] == PILOT_VERSION
+    from jason_runtime.json_playbook_readonly_preprod import PILOT_FINGERPRINT, PILOT_READS
+    assert raw["expected_fingerprint"] == PILOT_FINGERPRINT
+    assert raw["direct_provider_access"] is False
+    assert raw["authorization_grant"] is False
+    assert set(raw["fact_sources"].values()) <= PILOT_READS
+    return raw["fact_sources"]
 CANDIDATE = ROOT / "docs/playbooks/json/migration/candidates/drmm_recent_alert_readonly_shadow_pilot.v1.json"
 
 
@@ -66,7 +79,7 @@ def compose(tmp_path, *, case):
     runner = build_json_readonly_preprod_pilot(
         enabled=True, isolated_root=tmp_path, client_id="company-1",
         request_factory=factory, orchestrator=orchestrator,
-        clock=lambda: NOW,
+        clock=lambda: NOW, fact_sources=reviewed_fact_sources(),
     )
     return runner, factory, orchestrator
 
@@ -93,6 +106,7 @@ def test_exact_staged_draft_real_governed_observe_composition(
     runner, factory, orchestrator = compose(tmp_path, case=case)
     try:
         result = execute(runner)
+        assert runner.fact_sources == reviewed_fact_sources()
         assert result.status == "completed_readonly"
         assert result.step_id == expected
         assert len(factory.calls) == reads

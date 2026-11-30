@@ -1,7 +1,7 @@
 {
   "authority_granted": false,
   "facts_sha256": "73de1273aefa4ce4498b7b97b3b1423dc91bc587548ee685a93bd59c2331ba51",
-  "fingerprint": "5c8388351ff72d0cbe8e8bac7950c8b99f27bff310f61ff7ae7c2197ade2c662",
+  "fingerprint": "e26b90fffec87b97bddc92769fd81aa76e55a02f86528e0e677f153d2226e680",
   "instructions": [
     {
       "approval_classification": null,
@@ -16,7 +16,7 @@
       "step_id": "read_ticket",
       "step_type": "diagnostic",
       "terminal": false,
-      "version": "1.0.0-migration.1"
+      "version": "1.0.0-migration.3"
     },
     {
       "approval_classification": null,
@@ -30,7 +30,7 @@
       "step_id": "read_notes",
       "step_type": "diagnostic",
       "terminal": false,
-      "version": "1.0.0-migration.1"
+      "version": "1.0.0-migration.3"
     },
     {
       "approval_classification": null,
@@ -42,7 +42,7 @@
       "step_id": "blocked",
       "step_type": "human_review",
       "terminal": true,
-      "version": "1.0.0-migration.1"
+      "version": "1.0.0-migration.3"
     }
   ],
   "mode": "synthetic_shadow_trace",
@@ -51,5 +51,5 @@
   "provider_calls": 0,
   "provider_mutations": 0,
   "terminal_step": "blocked",
-  "version": "1.0.0-migration.1"
+  "version": "1.0.0-migration.3"
 }

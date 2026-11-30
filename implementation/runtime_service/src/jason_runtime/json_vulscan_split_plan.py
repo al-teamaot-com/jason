@@ -179,8 +179,50 @@ class ReviewedVulscanSplitScope:
             raise JsonVulscanSplitBoundaryError("VULSCAN_SPLIT_REVIEWED_SCOPE_INVALID")
 
 
+def _split_collection(response, limit):
+    from .json_governed_mutation_bridge import _note_records
+    items = _note_records(response)
+    data = response["evidence"]["data"]
+    page, pagination = data.get("pageDetails"), data.get("jasonPagination")
+    if not (isinstance(page, Mapping) and isinstance(pagination, Mapping)
+            and page.get("count") == len(items) and page.get("requestCount") == limit
+            and pagination.get("itemCount") == len(items)
+            and pagination.get("requestedMaxRecords") == limit
+            and pagination.get("requestedLimitSatisfied") is False and len(items) < limit):
+        raise JsonVulscanSplitBoundaryError("VULSCAN_SPLIT_COLLECTION_INCOMPLETE")
+    return items
+
+
+def observe_exact_split_child(*, request, target, read):
+    """One exact same-client/CI/payload/lineage verifier shared by split and holds."""
+    from autonomous_remediation.playbook_ticket_evidence import exact_ticket_search_record
+    payload = TicketSplitExecutor.child_payload(request, target)
+    marker = TicketSplitExecutor.marker(request.source_ticket_number, target.target_key)
+    args = {"company_id": request.company_id, "filters": {"title": payload["title"]}, "page_size": 25}
+    records = _split_collection(read("find_existing_child", "service.ticket.search", args,
+                                    {"child_title": payload["title"]}), 25)
+    if not all(str(r.get("companyID")) == str(request.company_id) and r.get("title") == payload["title"]
+               for r in records):
+        raise JsonVulscanSplitBoundaryError("VULSCAN_SPLIT_CHILD_SEARCH_SCOPE_CHANGED")
+    matches = [r for r in records if f"Split marker: {marker}" in str(r.get("description") or "")]
+    if len(matches) > 1:
+        raise JsonVulscanSplitBoundaryError("VULSCAN_SPLIT_CHILD_MARKER_AMBIGUOUS")
+    if not matches:
+        return None
+    ident = matches[0].get("id")
+    if type(ident) is not int or ident < 1 or ident == request.source_ticket_id:
+        raise JsonVulscanSplitBoundaryError("VULSCAN_SPLIT_CHILD_ID_INVALID")
+    exact = exact_ticket_search_record(
+        read("verify_child", "service.ticket.search", {"resource_id": ident, "page_size": 2},
+             {"created_child_ticket_id": ident}), ticket_id=ident, client_id=str(request.company_id))
+    if not (all(k in exact and exact[k] == v for k, v in payload.items())
+            and TicketSplitExecutor.is_split_child_description(exact["description"])):
+        raise JsonVulscanSplitBoundaryError("VULSCAN_SPLIT_CHILD_READBACK_CHANGED")
+    return ident
+
+
 def execute_json_vulscan_split(*, document, review: ReviewedVulscanSplitScope,
-                               reads, executor: TicketSplitExecutor):
+                               reads, executor: TicketSplitExecutor, selection_binding=None):
     """Execute the declared composite through the existing split executor.
 
     All target facts originate in the exact governed provider reads. The
@@ -264,18 +306,7 @@ def execute_json_vulscan_split(*, document, review: ReviewedVulscanSplitScope,
     need(engine.instruction(step_id="complete").step_type=="complete",
          "VULSCAN_SPLIT_TERMINAL_CHANGED")
 
-    def collection(response,limit):
-        items=_note_records(response)
-        data=response["evidence"]["data"]
-        page=data.get("pageDetails")
-        pagination=data.get("jasonPagination")
-        need(isinstance(page,Mapping) and isinstance(pagination,Mapping)
-             and page.get("count")==len(items) and page.get("requestCount")==limit
-             and pagination.get("itemCount")==len(items)
-             and pagination.get("requestedMaxRecords")==limit
-             and pagination.get("requestedLimitSatisfied") is False and len(items)<limit,
-             "VULSCAN_SPLIT_COLLECTION_INCOMPLETE")
-        return items
+    collection = _split_collection
 
     def ticket(step="read_source",child_id=None):
         wanted=ticket_id if child_id is None else child_id
@@ -323,8 +354,15 @@ def execute_json_vulscan_split(*, document, review: ReviewedVulscanSplitScope,
                   ci_search_by_hostname=cis,endpoint_read_by_uid=devices,
                   approved_site_uids=frozenset(review.site_uids)),
                   queue_id=review.jason_queue_id,status=review.new_status_id)
-    binding=executor.digest({"review":asdict(review),"source":stable})
-    executor.bind(scope=scope,request=request,definition_binding=binding)
+    material={"review":asdict(review),"source":stable}
+    if selection_binding is not None:
+        need(isinstance(selection_binding,str) and
+             re.fullmatch(r"[a-f0-9]{64}",selection_binding) is not None,
+             "VULSCAN_SPLIT_SELECTION_BINDING_INVALID")
+        material["selection_binding"]=selection_binding
+    binding=executor.digest(material)
+    executor.bind(scope=scope,request=request,definition_binding=binding,
+                  selection_binding=selection_binding)
 
     claim_args={"payload":{"id":ticket_id,"queueID":review.jason_queue_id,
                            "status":review.in_progress_status_id,
@@ -370,21 +408,7 @@ def execute_json_vulscan_split(*, document, review: ReviewedVulscanSplitScope,
 
     def observe_child(target,payload,marker):
         require_claim(allow_complete=True)
-        args={"company_id":int(client),"filters":{"title":payload["title"]},"page_size":25}
-        records=collection(read("find_existing_child","service.ticket.search",args,
-                                {"child_title":payload["title"]}),25)
-        need(all(str(r.get("companyID"))==client and r.get("title")==payload["title"] for r in records),
-             "VULSCAN_SPLIT_CHILD_SEARCH_SCOPE_CHANGED")
-        matches=[r for r in records if f"Split marker: {marker}" in str(r.get("description") or "")]
-        need(len(matches)<=1,"VULSCAN_SPLIT_CHILD_MARKER_AMBIGUOUS")
-        if not matches:return None
-        ident=matches[0].get("id")
-        need(type(ident) is int and ident>0 and ident!=ticket_id,"VULSCAN_SPLIT_CHILD_ID_INVALID")
-        exact=ticket("verify_child",ident)
-        need(all(k in exact and exact[k]==v for k,v in payload.items())
-             and TicketSplitExecutor.is_split_child_description(exact["description"]),
-             "VULSCAN_SPLIT_CHILD_READBACK_CHANGED")
-        return ident
+        return observe_exact_split_child(request=request,target=target,read=read)
     def before_create(target,payload):
         require_claim()
         args={"payload":payload}
@@ -396,6 +420,7 @@ def execute_json_vulscan_split(*, document, review: ReviewedVulscanSplitScope,
         require_claim(allow_complete=True)
 
     result=executor.execute(scope=scope,request=request,definition_binding=binding,
+                            selection_binding=selection_binding,
                             observe_child=observe_child,before_create=before_create,
                             after_create=after_create)
     def all_children():

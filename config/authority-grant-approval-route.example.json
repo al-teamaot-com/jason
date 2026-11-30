@@ -1,0 +1,30 @@
+{
+  "id": "finite-client-authority",
+  "approval_classes": [
+    "owner"
+  ],
+  "risk_levels": [
+    "critical"
+  ],
+  "data_classifications": [
+    "internal"
+  ],
+  "permission_modes": [
+    "execute"
+  ],
+  "registry_metadata": {
+    "resource_types": [
+      "authority_grant"
+    ],
+    "authority_enrollment": [
+      "true"
+    ],
+    "operation": [
+      "create",
+      "revoke"
+    ]
+  },
+  "requester_kinds": [
+    "service"
+  ]
+}

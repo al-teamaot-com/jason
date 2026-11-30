@@ -43,12 +43,14 @@ def test_mcp_non_owner_denied_before_authority_or_provider(monkeypatch):
 
 
 def test_mcp_group_create_requires_explicit_owner_exact_action(monkeypatch):
+    from kernel.capabilities import CapabilityRisk
     from kernel.identity_authority import AuthorityOutcome
     from types import SimpleNamespace
     capability=SimpleNamespace(
         metadata={"mcp_action_enabled":"true",
                   "conversation_authenticated_imperative_is_approval":"false"},
         approval=SimpleNamespace(required=True),
+        risk_level=CapabilityRisk.HIGH,
     )
     app=SimpleNamespace(
         capabilities=SimpleNamespace(get_current=lambda **kw: capability),

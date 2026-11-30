@@ -1562,6 +1562,8 @@ class OperationalAutonomyMaintenance:
         vulscan_notification_reads=None,
         legacy_ticket_holds=None,
         registered_activity=None,
+        registered_vulscan_split=None,
+        registered_ticket_dispatcher=None,
     ) -> None:
         if not 1 <= int(max_active_work_items) <= 20:
             raise ValueError("max_active_work_items must be between 1 and 20")
@@ -1598,6 +1600,8 @@ class OperationalAutonomyMaintenance:
         self.vulscan_notification_reads = vulscan_notification_reads
         self.legacy_ticket_holds = legacy_ticket_holds
         self.registered_activity = registered_activity
+        self.registered_vulscan_split = registered_vulscan_split
+        self.registered_ticket_dispatcher = registered_ticket_dispatcher
         self._next_due = 0.0
         self._resource_automation_cache: dict[int, bool] = {}
         self._ticket_status_cache: dict[int, str] = {}
@@ -2210,7 +2214,7 @@ class OperationalAutonomyMaintenance:
             site = str(endpoint.get("site") or "").strip() or None
 
             witnesses: list[SiteWitness] = []
-            live_server_found = False
+            live_server_attempted = False
             if site:
                 site_data = self._read_data(
                     "endpoint.device.search",
@@ -2266,13 +2270,15 @@ class OperationalAutonomyMaintenance:
                         if (
                             role == "server"
                             and peer_online is True
-                            and not live_server_found
+                            and not live_server_attempted
                         ):
+                            # The approved assessment allows one active witness,
+                            # including a failed or empty provider read.
+                            live_server_attempted = True
                             live_read = self._offline_augmentation_live_server_witness(
                                 device_uid=peer_uid,
                             )
                             if live_read:
-                                live_server_found = True
                                 site_confirmed = True
 
                         witnesses.append(
@@ -2498,6 +2504,22 @@ class OperationalAutonomyMaintenance:
                 if ticket_id in holds and holds[ticket_id] != company_id:
                     raise OperationalAutonomyError("JSON_ACTIVITY_HOLD_CLIENT_CONFLICT")
             holds = {**holds, **activity_holds}
+        if self.registered_vulscan_split is not None:
+            if len(self.registered_vulscan_split.selections()) > self.max_admission_attempts_per_scan:
+                raise OperationalAutonomyError("JSON_SPLIT_REVIEWED_TARGET_LIMIT")
+            split_holds = self.registered_vulscan_split.ticket_holds()
+            if any(ident in holds and holds[ident] != client for ident, client in split_holds.items()):
+                raise OperationalAutonomyError("JSON_SPLIT_HOLD_CLIENT_CONFLICT")
+            holds = {**holds, **split_holds}
+        if self.registered_ticket_dispatcher is not None:
+            dispatcher = self.registered_ticket_dispatcher
+            if len(dispatcher.selections()) > self.max_candidate_evaluations_per_scan:
+                raise OperationalAutonomyError("REGISTERED_TICKET_REVIEWED_TARGET_LIMIT")
+            selected_holds = dispatcher.ticket_holds()
+            if any(ident in holds and holds[ident] != client
+                   for ident, client in selected_holds.items()):
+                raise OperationalAutonomyError("REGISTERED_TICKET_HOLD_CLIENT_CONFLICT")
+            holds = {**holds, **selected_holds}
         return holds
 
     def tick(self) -> None:
@@ -2512,6 +2534,12 @@ class OperationalAutonomyMaintenance:
             # Keep holds observed on either side of the provider queue read.
             # A concurrent reviewed removal takes effect on a later full scan.
             holds = {**holds, **self._current_ticket_holds()}
+            if self.registered_vulscan_split is not None:
+                child_holds = self.registered_vulscan_split.discovered_child_holds(candidates)
+                if any(ident in holds and holds[ident] != client
+                       for ident, client in child_holds.items()):
+                    raise OperationalAutonomyError("JSON_SPLIT_CHILD_HOLD_CLIENT_CONFLICT")
+                holds = {**holds, **child_holds}
         except Exception:
             # Provider/read failures are never authority to mutate or redispatch.
             # A later cadence retry will reconcile again.
@@ -2521,6 +2549,7 @@ class OperationalAutonomyMaintenance:
             return
         held_ids = frozenset(holds)
         held_candidates = tuple(item for item in candidates if int(item.resource_id) in held_ids)
+        registered_candidates = {int(item.resource_id): item for item in held_candidates}
         candidates = tuple(item for item in candidates if int(item.resource_id) not in held_ids)
         if held_ids:
             self._audit_diagnostic("autonomy.json_preprod_ticket_holds_observed", {
@@ -3227,21 +3256,35 @@ class OperationalAutonomyMaintenance:
         # Reviewed JSON tickets were excluded from every legacy lane above.
         # Service their persisted activity explicitly, even when not returned
         # by queue discovery, on this same worker cadence.
-        if self.registered_activity is not None:
+        registered_action_attempts = 0
+        for family, adapter in (("jason_activity", self.registered_activity),
+                                ("vulscan_split", self.registered_vulscan_split),
+                                ("registered_ticket", self.registered_ticket_dispatcher)):
+            if adapter is None:
+                continue
             for ticket_id in sorted(held_ids):
                 try:
-                    result = self.registered_activity.sync(
-                        work_store=self.store, ticket_id=ticket_id)
+                    kwargs = {
+                        "candidate": registered_candidates.get(ticket_id),
+                        "max_actions": max(0, self.max_active_work_items - registered_action_attempts),
+                        "source_admission": self._registered_source_admission,
+                    } if adapter is self.registered_ticket_dispatcher else {}
+                    result = adapter.sync(work_store=self.store, ticket_id=ticket_id, **kwargs)
+                    if adapter is self.registered_ticket_dispatcher and isinstance(result, Mapping):
+                        registered_action_attempts += result.get("action_attempts", 0)
                     if result is not None:
-                        self._audit_diagnostic("jason_activity.json.sync", {
-                            "ticket_id": ticket_id,
-                            "status": result if isinstance(result, str) else result.status,
+                        status = (result if isinstance(result, str) else
+                                  result.get("status") if isinstance(result, Mapping) else result.status)
+                        self._audit_diagnostic(family + ".json.sync", {
+                            "ticket_id": ticket_id, "status": status,
                             "verified_writes": getattr(result, "verified_writes", 0),
                             "recovered_writes": getattr(result, "recovered_writes", 0),
                             "source_fingerprint": getattr(result, "source_fingerprint", None),
+                            **({"bindings": result.get("bindings", [])}
+                               if family == "registered_ticket" and isinstance(result, Mapping) else {}),
                         })
                 except Exception as exc:
-                    self._audit_diagnostic("jason_activity.json.sync.failed", {
+                    self._audit_diagnostic(family + ".json.sync.failed", {
                         "ticket_id": ticket_id, "error_type": type(exc).__name__,
                     })
         if self._scope_is_promoted(JASON_ACTIVITY_SCOPE):
@@ -4440,6 +4483,27 @@ class OperationalAutonomyMaintenance:
             "get idle log off status" in title
             and ("compliant: false" in title or "enabled: false" in title)
         )
+
+    def _registered_source_admission(self, candidate, ticket, *, expected_playbook_id=None):
+        """Local existing admission rules; no provider reads or authority changes."""
+        if (candidate is None or str(ticket.get("id")) != candidate.resource_id
+                or candidate.context.get("_jason_assigned_elsewhere") is True):
+            return None
+        from autonomous_remediation.autotask_queue_source import AutotaskQueueDiscoveryConfig
+        config = getattr(self.queue_source, "config", None) or AutotaskQueueDiscoveryConfig()
+        status = str(candidate.context.get("_jason_source_status_label") or "").strip().casefold()
+        queue = str(candidate.source_queue).strip().casefold()
+        owned = queue in {value.casefold() for value in config.owned_queue_labels}
+        discovered = queue in {value.casefold() for value in config.discovery_queue_labels}
+        allowed = config.owned_status_labels if owned else config.discovery_status_labels
+        if not (owned or discovered) or status not in {value.casefold() for value in allowed}:
+            return None
+        scope = self._match_scope(ticket)
+        if expected_playbook_id is not None:
+            return expected_playbook_id if scope is not None and scope.playbook_id == expected_playbook_id else None
+        if scope is None:
+            return self._unsupported_capability_reason(ticket)
+        return None if self._scope_is_promoted(scope) else "playbook_not_promoted"
 
     @staticmethod
     def _unsupported_capability_reason(ticket: Mapping[str, Any]) -> str:

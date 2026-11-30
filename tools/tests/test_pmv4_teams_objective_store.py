@@ -296,7 +296,11 @@ def test_independent_store_requires_its_full_anchor_verification(monkeypatch):
     monkeypatch.setattr(module.os,"geteuid",lambda:0)
     monkeypatch.setattr(module,"__file__",str(module.ANCHOR_ENTRY))
     calls=[]
-    monkeypatch.setattr(anchor,"verify_anchor",lambda:calls.append("verified"))
+    from types import SimpleNamespace
+    def verified():
+        calls.append("verified")
+        return {},SimpleNamespace(ANCHOR=module.ANCHOR_ENTRY.parents[1])
+    monkeypatch.setattr(anchor,"verify_anchor",verified)
     module.require_installed_store(module.ROOT)
     assert calls==["verified"]
     def denied():raise PermissionError("unverified anchor")

@@ -149,3 +149,30 @@ def test_numeric_aot_company_zero_is_not_falsely_rejected():
     result=classify(endpoint={**ENDPOINT,"companyID":0})
     assert result.classification=="stale_or_recovered_alert"
     assert not result.provider_mutation_allowed
+
+
+@pytest.mark.parametrize("change", [
+    {"provider_assets": ["missing asset record"]},
+    {"current_provider_alerts": ["missing alert record"]},
+    {"current_provider_alerts": "not a list of alerts"},
+    {"endpoint": {**ENDPOINT, "online": "false"}},
+    {"observed_at": NOW - timedelta(days=2)},
+    {"ticket_created_at": "not a timestamp"},
+])
+def test_invalid_backupiq_read_evidence_must_fail_closed(change):
+    with pytest.raises(JsonBackupIQBoundaryError):
+        classify(**change)
+
+
+def test_backupiq_unknown_provider_state_is_not_a_reinstall_candidate():
+    result = classify(assets=[asset(status="indeterminate")])
+    assert not result.reinstall_candidate
+    assert result.classification == "provider_asset_evidence_unavailable"
+
+
+def test_backupiq_missing_authoritative_success_is_not_a_reinstall_candidate():
+    item = asset()
+    item["lastSuccessfulBackupTimestamp"] = None
+    result = classify(assets=[item])
+    assert not result.reinstall_candidate
+    assert result.classification == "provider_asset_evidence_unavailable"

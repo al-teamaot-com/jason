@@ -16,7 +16,7 @@ from implementation.runtime_service.tests.test_json_offline_context_shadow impor
 )
 
 ROOT = Path(__file__).resolve().parents[3]
-CANDIDATE = ROOT / "docs/playbooks/json/migration/candidates/offline_ticket_context_augmentation.v1.json"
+CANDIDATE = Path(__file__).parent / "fixtures/offline_context_migration_3.json"
 
 
 class Factory:

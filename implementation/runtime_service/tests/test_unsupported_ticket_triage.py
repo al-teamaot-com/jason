@@ -534,7 +534,8 @@ class NoteReadStub(ReadStub):
 
 
 class NoteActionStub:
-    def __init__(self, reads, *, verify_handoff=True):
+    def __init__(self, reads, *, verify_handoff=True, ticket_id=200001):
+        self.ticket_id = ticket_id
         self.reads = reads
         self.verify_handoff = verify_handoff
         self.calls = []
@@ -544,7 +545,7 @@ class NoteActionStub:
         self.calls.append((scope.playbook_id, capability, payload))
         if capability in ("service.ticket.note.create", "service.ticket.note.update"):
             assert scope.playbook_id == "unsupported_readonly_triage_note"
-            assert payload["ticketID"] == 200001
+            assert payload["ticketID"] == self.ticket_id
             assert payload["title"] == "Jason - Governed Read-Only Investigation"
             assert payload["noteType"] == 3
             assert payload["publish"] == 2

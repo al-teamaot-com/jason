@@ -109,6 +109,20 @@ class JsonPlaybookInterpreter:
         return resolve(arguments)
 
     @staticmethod
+    def _boolean_compatible(actual: Any, expected: Any) -> bool:
+        """A JSON Boolean is not a numeric status, counter or approval ID.
+
+        Python considers ``True == 1`` and ``False == 0``. JSON runbook
+        predicates must not promote numeric provider evidence to Boolean
+        health, identity, completion or Owner-approval assertions.
+        """
+        # The coercion risk is limited to JSON number/Boolean pairs. Keep
+        # historical nonnumeric negative comparisons (e.g. False != "approved")
+        # intact while forbidding int/float impersonation of a Boolean.
+        return not ((type(actual) is bool and type(expected) in {int, float})
+                    or (type(expected) is bool and type(actual) in {int, float}))
+
+    @staticmethod
     def _decision_target(step: Mapping[str, Any], facts: Mapping[str, Any]) -> str:
         for branch in step["branches"]:
             condition = branch["when"]
@@ -123,14 +137,18 @@ class JsonPlaybookInterpreter:
             if not present and operator != "exists":
                 continue
             matched = False
-            if operator == "eq":
-                matched = actual == expected
-            elif operator == "ne":
-                matched = actual != expected
-            elif operator == "in":
-                matched = actual in (expected or ())
-            elif operator == "not_in":
-                matched = actual not in (expected or ())
+            if operator in {"eq", "ne"}:
+                if not JsonPlaybookInterpreter._boolean_compatible(actual, expected):
+                    continue
+                matched = (actual == expected) if operator == "eq" else (actual != expected)
+            elif operator in {"in", "not_in"}:
+                choices = expected or ()
+                # A mixed Boolean/numeric membership test must also fail
+                # closed for negative predicates; 'not in' is not proof.
+                if any(not JsonPlaybookInterpreter._boolean_compatible(actual, item)
+                       for item in choices):
+                    continue
+                matched = (actual in choices) if operator == "in" else (actual not in choices)
             elif operator == "exists":
                 matched = present
             elif operator == "truthy":

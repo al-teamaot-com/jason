@@ -110,22 +110,21 @@ def test_source_json_hardware_actions_are_internal_notes_and_handoff_only(playbo
          f"docs/playbooks/json/migration/candidates/{playbook}.v1.json").read_text()))
     runner = JsonPlaybookInterpreter(doc)
     assert "endpoint.alert.resolve" not in doc.capabilities
-    assert runner.instruction(step_id="ticket_gate", facts={}).step_id == "human_review"
-    assert runner.instruction(step_id="classification_gate", facts={}).step_id == "human_review"
-    for gate, fact, operation, action in (
-        ("note_gate", "exact_approved_note_and_same_ticket_intent",
-         "service.ticket.note.create", "create_note"),
-        ("handoff_gate", "exact_owner_promotion_to_helpdesk_human_review",
-         "service.ticket.update", "handoff_ticket"),
-    ):
-        assert runner.instruction(step_id=gate, facts={}).step_id == "human_review"
-        intent=runner.instruction(step_id=gate, facts={fact:True,
-           ("trusted_exact_internal_note_create_args" if action=="create_note"
-            else "trusted_exact_helpdesk_human_review_args"): {
-                "payload": {"id": 123, "status": "Human Review"}},
-        })
-        assert intent.step_id == action
-        assert intent.capability == operation
-        assert intent.approval_required
-        assert intent.approval_classification == "modifying"
-    assert runner.instruction(step_id="ticket_readback_gate", facts={}).step_id == "human_review"
+    assert runner.instruction(step_id="ticket_gate", facts={}).step_type == "human_review"
+    assert runner.instruction(step_id="classification_gate", facts={}).step_type == "human_review"
+    assert runner.instruction(step_id="append_gate", facts={}).step_type == "human_review"
+    note=runner.instruction(step_id="append_gate", facts={
+        "verified_append_disposition":"create", "exact_promoted_internal_note_append":True,
+        "verified_exact_note_mutation_arguments":{"payload":{"ticketID":123,
+            "title":doc.payload["expected_state"]["append_note_title"],
+            "description":"synthetic diagnostic", "noteType":3, "publish":2}}})
+    assert note.step_id == "create_note" and note.capability == "service.ticket.note.create"
+    assert note.approval_required and note.approval_classification == "modifying"
+    assert runner.instruction(step_id="handoff_gate", facts={}).step_type == "human_review"
+    handoff=runner.instruction(step_id="handoff_gate", facts={
+        "exact_verified_note_and_handoff_promotion":True, "ticket_id":123})
+    assert handoff.step_id == "handoff_update" and handoff.capability == "service.ticket.update"
+    assert handoff.arguments == {"payload":{"id":123,"queueID":"Help Desk I","status":"Human Review"}}
+    assert handoff.approval_required and handoff.approval_classification == "modifying"
+    assert runner.instruction(step_id="note_readback_gate", facts={}).step_type == "human_review"
+    assert runner.instruction(step_id="handoff_readback_gate", facts={}).step_type == "human_review"

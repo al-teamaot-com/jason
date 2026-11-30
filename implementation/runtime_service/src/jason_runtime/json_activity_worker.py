@@ -17,7 +17,11 @@ from .json_governed_mutation_bridge import SQLiteJsonMutationCheckpoint, _note_s
 from .json_playbook_readonly_preprod import _validate_shadow_document
 from .json_registered_shadow import (
     ReviewedShadowPolicyFile, ReviewedShadowEntry, read_active_reviewed_document,
+    RegisteredJsonSelectionGuard,
 )
+
+
+WRITES = frozenset({"service.ticket.note.create", "service.ticket.note.update"})
 
 
 @dataclass(frozen=True)
@@ -96,24 +100,19 @@ class RegisteredJsonActivityProjection:
         if row is None:
             return "inactive"
         document = row.document
-        activation = (row.activated_by, row.activated_at)
+        guard = RegisteredJsonSelectionGuard(
+            policy=self.policy, registry_path=self.registry_path, entry=entry, active_row=row)
         _validate_shadow_document(
             document, allowed_read_capabilities=selection.allowed_read_capabilities,
             allow_mutation_planning=True)
         writes = {step["capability"] for step in document.payload["steps"]
                   if step.get("type") in {"remediation", "document"}
                   and step.get("capability")}
-        if writes != {"service.ticket.note.create", "service.ticket.note.update"}:
+        if writes != WRITES:
             raise JsonShadowBoundaryError("JSON_ACTIVITY_MUTATION_SCOPE_CHANGED")
 
         def require_current():
-            current = next((item for item in self.selections()
-                            if item.ticket_id == ticket_id), None)
-            if current != reviewed or not current.entry.enabled:
-                raise JsonShadowBoundaryError("JSON_ACTIVITY_POLICY_CHANGED")
-            active = read_active_reviewed_document(self.registry_path, selection)
-            if active is None or (active.activated_by, active.activated_at) != activation:
-                raise JsonShadowBoundaryError("JSON_ACTIVITY_ACTIVATION_CHANGED")
+            guard.require_current()
             work = work_store.get(ticket_id)
             if (work is None or work.ticket_id != ticket_id
                     or work.company_id != reviewed.company_id):

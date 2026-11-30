@@ -97,7 +97,8 @@ class SyntheticAutotask:
             "payload": {"id": 143305, "queueID": "Help Desk I",
                         "status": "Human Review"}
         }
-        assert request.standing_policy.playbook_version == "1.0.0-migration.1"
+        assert request.standing_policy.playbook_version == validate_playbook_document(
+            json.loads(DOC.read_text())).version
         if self.commit:
             self.reads.updated = True
         return SimpleNamespace(
@@ -111,9 +112,10 @@ class SyntheticAutotask:
         )
 
 
-def build(tmp_path, *, approved=True, version="1.0.0-migration.1",
+def build(tmp_path, *, approved=True, version=None,
           success=True, verification=True, commit=True):
     document = validate_playbook_document(json.loads(DOC.read_text()))
+    version = document.version if version is None else version
     facts = {
         "client_id": CLIENT, "target_id": TARGET,
         "ticket_id": 143305, "unique_current_ticket": True,
