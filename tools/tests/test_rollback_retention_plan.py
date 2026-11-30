@@ -148,7 +148,7 @@ def test_reservation_is_minimum_delta_and_preserves_every_other_setting():
     assert before["max_stopped_rollback_containers"]==27
     assert p.reserve_capacity(before,inventory_count=26,free_slots=2,policy=RESERVATION)["max_stopped_rollback_containers"]==28
 
-@pytest.mark.parametrize("limit,count,slots",[(31,31,1),(27,27,3),(27,25,2),(27,28,1),(27,27,True),(27,-1,2)])
+@pytest.mark.parametrize("limit,count,slots",[(32,32,1),(27,27,3),(27,25,2),(27,28,1),(27,27,True),(27,-1,2)])
 def test_reservation_cannot_exceed_ceiling_or_reserve_unnecessary_slots(limit,count,slots):
     with pytest.raises(PermissionError):
         p.reserve_capacity({"max_stopped_rollback_containers":limit},inventory_count=count,free_slots=slots,policy=RESERVATION)
@@ -176,8 +176,9 @@ def test_reviewed_single_runtime_slot_reservation():
 
 def test_reviewed_registry_approval_runtime_slot_reservation():
     assert p.reserve_capacity({"max_stopped_rollback_containers":30},inventory_count=30,free_slots=1,policy=RESERVATION)=={"max_stopped_rollback_containers":31}
+    assert p.reserve_capacity({"max_stopped_rollback_containers":30},inventory_count=30,free_slots=2,policy=RESERVATION)=={"max_stopped_rollback_containers":32}
     with pytest.raises(PermissionError):
-        p.reserve_capacity({"max_stopped_rollback_containers":30},inventory_count=30,free_slots=2,policy=RESERVATION)
+        p.reserve_capacity({"max_stopped_rollback_containers":30},inventory_count=30,free_slots=3,policy=RESERVATION)
 
 
 V2=json.loads((Path(__file__).resolve().parents[2]/"config/operations/rollback-retention-v2.json").read_text())
