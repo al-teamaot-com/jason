@@ -19,6 +19,15 @@ from jason_mcp import owner_policy, release_approval_request as queue, server
 REPO = Path(__file__).resolve().parents[3]
 
 
+def replace_readonly_fixture(path, value):
+    """Model an owner's atomic fixture update without writing a 0444 inode."""
+    replacement = path.with_name(path.name + ".fixture-update")
+    replacement.write_bytes(initial.canonical(value))
+    replacement.chmod(0o444)
+    replacement.replace(path)
+    assert path.stat().st_mode & 0o777 == 0o444
+
+
 def offer_for(owner_digest):
     scope = dict(action=initial.ACTION, scope_schema_id=initial.SCHEMA,
         source_sha="a"*40, reviewed_sha="a"*40, files=[dict(path="/fixed/anchor.py",
@@ -176,7 +185,7 @@ def test_affirmative_flag_cannot_replace_current_regular_owner_identity(case, mo
     elif defect == "service_identity": case.identity.identity_type = "service"
     elif defect == "foreign_organization": case.identity.organization_id = "foreign"
     elif defect == "missing_token": monkeypatch.setattr(server, "get_access_token", lambda:None)
-    elif defect == "disabled_policy": case.owner_file.write_bytes(initial.canonical({**case.policy,"enabled":False}))
+    elif defect == "disabled_policy": replace_readonly_fixture(case.owner_file, {**case.policy, "enabled": False})
     else: monkeypatch.setenv("JASON_AOT_ADMIN_APPROVER_PROFILE", "admin-separated-v1")
     assert case.issue()["status"] == "rejected" and not list(case.proofs.iterdir())
     assert server.jason_mcp_status(review_action_id=initial.ACTION,
@@ -249,7 +258,7 @@ def test_root_offer_must_be_exact_complete_typed_material(case, defect):
     elif defect == "different_reload": offer["scope"]["reload_same_containers"].append("unrelated"); rehash(offer)
     elif defect == "extra_manifest_key": offer["manifest"]["execute"] = "anything"; offer["manifest_sha256"] = initial.digest(offer["manifest"])
     else: offer["scope"]["new_permission"] = True; rehash(offer)
-    case.offer_file.write_bytes(initial.canonical(offer))
+    replace_readonly_fixture(case.offer_file, offer)
     result = server.approve_release_candidate(**case.arguments(offer))
     assert result["status"] == "rejected" and not list(case.proofs.iterdir())
 
