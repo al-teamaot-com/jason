@@ -480,6 +480,40 @@ def test_source_fence_contract_matches_the_actual_successor_loop_and_denies_drif
         j.validate_ticket_loop(changed)
 
 
+def test_local_source_admission_successor_preserves_exact_reviewed_predecessor_loop():
+    source = current_loop_source()
+    assert j.validate_ticket_loop(source)["contract_sha256"] == (
+        "0f736b062a10c72ceda687f799985062ceb1ecaac7b48ab088822f54a13d597a")
+    previous = deepcopy(source)
+    row = previous["autonomy_worker_runtime.py"]["functions"]
+    line = '                        "source_admission": self._registered_source_admission,\n'
+    assert row["OperationalAutonomyMaintenance.tick"].count(line) == 1
+    row["OperationalAutonomyMaintenance.tick"] = row["OperationalAutonomyMaintenance.tick"].replace(line, "", 1)
+    # Reversing only that local synchronous callback recreates the entire
+    # previously reviewed four-function contract, without a Git test dependency.
+    assert j.validate_ticket_loop(previous)["contract_sha256"] == (
+        "21ceaddae1bd8a648c071b76453e77e4d321c6aa6f27fcfe7cf9e3482128e6a5")
+    assert "f3f7f29617f23df951dcab6fe353c9dd807f1b8d87377b65f97c6708a10a5a19" in j.LOOP_CONTRACTS
+
+
+@pytest.mark.parametrize("fault", ["foreign_callback", "asynchronous_tick", "successful_failure"])
+def test_local_source_admission_successor_keeps_unknown_loop_semantics_denied(fault):
+    source = current_loop_source()
+    functions = source["autonomy_worker_runtime.py"]["functions"]
+    key = "OperationalAutonomyMaintenance.tick"
+    if fault == "foreign_callback":
+        before, after = "self._registered_source_admission", "self._unreviewed_source_admission"
+    elif fault == "asynchronous_tick":
+        before, after = "def tick(", "async def tick("
+    else:
+        key = "SQLiteOperationalWorkStore.mark_scan_failed"
+        before, after = "state='failed'", "state='completed'"
+    assert before in functions[key]
+    functions[key] = functions[key].replace(before, after, 1)
+    with pytest.raises(PermissionError, match="UNREVIEWED_TICKET_LOOP|SYNCHRONOUS_LOOP_FUNCTION"):
+        j.validate_ticket_loop(source)
+
+
 def test_continuous_blocked_start_proof_cannot_survive_any_admission_resume(private):
     host, adapter, _, _ = private
     adapter.arm_and_drain()

@@ -80,10 +80,14 @@ def _journal():
 
 # Exact reviewed synchronous failure-loop contracts. The first was read from
 # deployed image a949be28 and matched protected source 13917410 byte-for-byte;
-# the second is the reviewed policy-consumer successor. Unknown semantics deny.
+# the second is the reviewed policy-consumer successor. The third adds only
+# the existing synchronous local source-admission callback to that dispatcher
+# (c984d42f); initial-read failure and local completion ordering are unchanged.
+# Unknown semantics deny.
 LOOP_CONTRACTS = frozenset({
     "f3f7f29617f23df951dcab6fe353c9dd807f1b8d87377b65f97c6708a10a5a19",
     "21ceaddae1bd8a648c071b76453e77e4d321c6aa6f27fcfe7cf9e3482128e6a5",
+    "0f736b062a10c72ceda687f799985062ceb1ecaac7b48ab088822f54a13d597a",
 })
 # Adopted and source-successor journal bundles have identical reservation/terminal
 # semantics; their only difference is sealed archive cursor/connection lifetime.
