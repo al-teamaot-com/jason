@@ -125,3 +125,92 @@ def test_failed_readback_retains_intent_and_does_not_repeat(setup):
     with pytest.raises(FileExistsError):
         r.execute(host,scope,p.OWNER_OID,ports=ports)
     assert ports.requests==1
+
+
+def test_fixed_root_cli_denies_untrusted_unprivileged_execution():
+    # The source checkout must never serve as an executable Root entrypoint.
+    with pytest.raises(PermissionError,match="PINNED_ROOT_ENTRY_REQUIRED"):
+        r.require_sealed_root_entry()
+
+
+def fixed_cli_ports(monkeypatch):
+    import tools
+    calls=[]
+    pins={"files_sha256":{"tools/owner_objective_manual_revalidation.py":r.digest(b"pinned")}}
+    source_policy=object()
+    class Anchor:
+        ANCHOR=Path("/usr/local/lib/jason/owner-objective/anchor")
+        @staticmethod
+        def verify_anchor():
+            calls.append("verify_anchor")
+            return pins,source_policy
+        @staticmethod
+        def pinned_bytes(path):
+            calls.append("pinned_bytes")
+            assert path == r.TRUSTED_ROOT_ENTRY
+            return b"pinned"
+        @staticmethod
+        def verify_review_source(plan,candidate,reviewed):
+            calls.append(("review",plan,candidate,reviewed))
+    monkeypatch.setattr(tools,"owner_objective_maintenance_anchor",Anchor,raising=False)
+    monkeypatch.setattr(r,"require_sealed_root_entry",lambda:calls.append("entry"))
+    def host(plan,candidate,reviewed):
+        calls.append(("host",plan,candidate,reviewed))
+        return SimpleNamespace(candidate=candidate,reviewed=reviewed)
+    monkeypatch.setattr(r.installer,"Host",host)
+    return calls,pins,source_policy
+
+
+def test_native_fixed_root_cli_uses_sealed_anchor_before_and_after_owner(monkeypatch):
+    calls,pins,policy=fixed_cli_ports(monkeypatch)
+    def fake_cli(*,host,inspect_only,expected_scope,verify_bundle):
+        calls.append(("cli",expected_scope))
+        assert not inspect_only
+        assert host.candidate=="a"*40 and host.reviewed=="a"*40
+        verify_bundle(host.candidate,host.reviewed)
+    monkeypatch.setattr(r,"run_cli",fake_cli)
+    r.sealed_root_main(["--candidate","a"*40,"--reviewed","a"*40,"--scope","b"*64])
+    assert calls.count("verify_anchor")==2
+    assert calls.count("pinned_bytes")==2
+    assert calls.count(("review",policy,"a"*40,"a"*40))==2
+    assert calls.index(("review",policy,"a"*40,"a"*40)) < calls.index(("cli","b"*64))
+
+
+def test_native_fixed_root_cli_denies_changed_pin_before_owner(monkeypatch):
+    calls,pins,policy=fixed_cli_ports(monkeypatch)
+    pins["files_sha256"]["tools/owner_objective_manual_revalidation.py"]="0"*64
+    monkeypatch.setattr(r,"run_cli",lambda **kw:pytest.fail("unauthorized CLI"))
+    with pytest.raises(PermissionError,match="FIXED_CLI_ROOT_PIN_CHANGED"):
+        r.sealed_root_main(["--candidate","a"*40,"--reviewed","a"*40,"--scope","b"*64])
+    assert not any(isinstance(x,tuple) and x[0]=="host" for x in calls)
+
+
+def test_native_fixed_root_cli_denies_mutated_pins_after_owner(monkeypatch):
+    calls,pins,policy=fixed_cli_ports(monkeypatch)
+    def fake_cli(*,host,verify_bundle,**kw):
+        pins["files_sha256"]["tools/owner_objective_manual_revalidation.py"]="0"*64
+        verify_bundle(host.candidate,host.reviewed)
+    monkeypatch.setattr(r,"run_cli",fake_cli)
+    with pytest.raises(PermissionError,match="FIXED_CLI_ROOT_PIN_CHANGED"):
+        r.sealed_root_main(["--candidate","a"*40,"--reviewed","a"*40,"--scope","b"*64])
+    assert calls.count(("review",policy,"a"*40,"a"*40))==1
+
+
+@pytest.mark.parametrize("value",["not-a-sha","a"*39,"a"*41,"x"*40])
+def test_fixed_root_cli_rejects_invalid_candidate_before_review(monkeypatch,value):
+    calls,_,_=fixed_cli_ports(monkeypatch)
+    with pytest.raises(PermissionError,match="FIXED_CLI_SCOPE_FORMAT"):
+        r.sealed_root_main(["--candidate",value,"--reviewed","a"*40,"--scope","b"*64])
+    assert calls==["entry"]
+
+
+def test_fixed_root_cli_inspection_has_no_new_authority(monkeypatch):
+    calls,_,_=fixed_cli_ports(monkeypatch)
+    def fake_cli(*,host,inspect_only,verify_bundle,expected_scope):
+        assert inspect_only is True
+        assert expected_scope=="b"*64
+        calls.append("readonly")
+    monkeypatch.setattr(r,"run_cli",fake_cli)
+    r.sealed_root_main(["--candidate","a"*40,"--reviewed","a"*40,"--scope","b"*64,"--inspect"])
+    assert "readonly" in calls
+    assert calls.count("verify_anchor")==1
