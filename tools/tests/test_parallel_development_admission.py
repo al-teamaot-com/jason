@@ -100,3 +100,39 @@ def test_legacy_scope_comparison_refuses_malformed_nonstring_tokens():
     older['contracts'] = [{'unreviewed': 'object'}]
     with pytest.raises(ValueError):
         analyze([older, work('DEV-B', contracts=['sharepoint-api'])])
+
+
+def test_casefold_duplicate_existing_identity_is_not_a_new_claim():
+    candidate = work('DEV-42', components=['independent-new-work'])
+    existing = work('DEV-42', components=['other-component'])
+    assert admission(candidate, [existing]) == {
+        'state': 'blocked', 'reasons': ['invalid_existing_inventory']}
+    case_variant = work('dev-42', components=['other-component'])
+    assert admission(candidate, [case_variant]) == {
+        'state': 'blocked', 'reasons': ['invalid_existing_inventory']}
+
+
+def test_existing_case_variant_identifiers_are_not_independent_records():
+    candidate = work('DEV-99', components=['unrelated-component'])
+    old = work('DEV-42', components=['other-component'])
+    duplicate = work('dev-42', components=['different-component'])
+    assert admission(candidate, [old, duplicate]) == {
+        'state': 'blocked', 'reasons': ['invalid_existing_inventory']}
+
+
+def test_scope_registry_rejects_case_variant_workstream_identifiers(tmp_path):
+    import json
+    import pytest
+    from tools.dependency_conflict_service import load_claim_scopes
+    registry = tmp_path / 'registry.json'
+    a = work('DEV-42', components=['component-a'])
+    b = work('DEV-42', components=['component-b'])
+    a.pop('id'); a.pop('state')
+    b.pop('id'); b.pop('state')
+    registry.write_text(json.dumps({'schema_version': '1.0',
+                                    'workstreams': {'DEV-42': a, 'DEV-42X': b}}))
+    assert set(load_claim_scopes(registry)) == {'DEV-42', 'DEV-42X'}
+    registry.write_text(json.dumps({'schema_version': '1.0',
+                                    'workstreams': {'DEV-X': a, 'DEV-x': b}}))
+    with pytest.raises(ValueError):
+        load_claim_scopes(registry)

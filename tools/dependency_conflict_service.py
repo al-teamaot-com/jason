@@ -70,6 +70,13 @@ def _tokens(item: dict[str, Any], key: str) -> set[str]:
     return {v.strip().casefold() for v in values}
 
 
+def _canonical_work_id(value: Any) -> str | None:
+    """Fail closed on non-canonical IDs; compare identities consistently."""
+    if not isinstance(value, str) or not value or value != value.strip():
+        return None
+    return value.casefold()
+
+
 def admission(candidate: dict[str, Any], existing: list[dict[str, Any]],
               *, production_healthy: bool = False) -> dict[str, Any]:
     """Fail-closed, deterministic non-mutating development admission decision.
@@ -78,7 +85,8 @@ def admission(candidate: dict[str, Any], existing: list[dict[str, Any]],
     Owner approval and production release authorization remain separate.
     """
     cid = candidate.get('id')
-    if not isinstance(cid, str) or not cid.strip():
+    cid_key = _canonical_work_id(cid)
+    if cid_key is None:
         return {'state': 'blocked', 'reasons': ['missing_workstream_id']}
     if candidate.get('kind') not in ('repair', 'infrastructure', 'feature'):
         return {'state': 'blocked', 'reasons': ['unknown_workstream_kind']}
@@ -90,23 +98,23 @@ def admission(candidate: dict[str, Any], existing: list[dict[str, Any]],
         deps = _tokens(candidate, 'depends_on')
         if not any(_tokens(candidate, key) for key in DOMAINS):
             return {'state': 'blocked', 'reasons': ['no_declared_scope']}
-        if cid.casefold() in deps:
+        if cid_key in deps:
             return {'state': 'blocked', 'reasons': ['self_dependency']}
         conflicts = []
         by_id = {}
         for work in existing:
-            wid = work.get('id')
-            if not isinstance(wid, str) or not wid.strip() or wid in by_id or wid == cid:
+            wid_key = _canonical_work_id(work.get('id'))
+            if wid_key is None or wid_key in by_id or wid_key == cid_key:
                 return {'state': 'blocked', 'reasons': ['invalid_existing_inventory']}
-            by_id[wid] = work
+            by_id[wid_key] = work
             if work.get('state') not in ACTIVE_STATES | FINAL_STATES | frozenset(('queued', 'blocked_by_dependency')):
                 return {'state': 'blocked', 'reasons': ['unknown_existing_state']}
             for key in DOMAINS:
                 _tokens(work, key)
             _tokens(work, 'depends_on')
         for dep in sorted(deps):
-            matching = [v for k, v in by_id.items() if k.casefold() == dep]
-            if len(matching) != 1 or matching[0]['state'] != 'production_verified':
+            matching = by_id.get(dep)
+            if matching is None or matching['state'] != 'production_verified':
                 conflicts.append({'with': dep, 'reasons': ['dependency_not_verified']})
         for work in existing:
             if work['state'] not in ACTIVE_STATES:
@@ -115,7 +123,7 @@ def admission(candidate: dict[str, Any], existing: list[dict[str, Any]],
             for key in DOMAINS:
                 if _tokens(candidate, key) & _tokens(work, key):
                     reasons.append(key)
-            if cid.casefold() in _tokens(work, 'depends_on') or work['id'].casefold() in deps:
+            if cid_key in _tokens(work, 'depends_on') or _canonical_work_id(work['id']) in deps:
                 reasons.append('dependency')
             if reasons:
                 conflicts.append({'with': work['id'], 'reasons': sorted(set(reasons))})
@@ -138,9 +146,13 @@ def load_claim_scopes(path: Path) -> dict[str, dict[str, Any]]:
             or not isinstance(source.get('workstreams'), dict)):
         raise ValueError('invalid development concurrency scope registry')
     scopes = {}
+    canonical_ids = set()
     for work_id, value in source['workstreams'].items():
-        if not isinstance(work_id, str) or not work_id.startswith('DEV-') or not isinstance(value, dict):
-            raise ValueError('invalid development scope identifier')
+        key = _canonical_work_id(work_id)
+        if (key is None or not work_id.startswith('DEV-')
+                or key in canonical_ids or not isinstance(value, dict)):
+            raise ValueError('invalid or duplicate development scope identifier')
+        canonical_ids.add(key)
         if value.get('kind') not in ('repair', 'infrastructure', 'feature'):
             raise ValueError('invalid development workstream kind')
         if any(key not in value for key in (*DOMAINS, 'depends_on')):
