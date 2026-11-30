@@ -139,7 +139,8 @@ def test_completed_append_note_never_settles_unknown_handoff(hardware_case, play
 
 
 @pytest.mark.parametrize("playbook", PLAYBOOKS)
-def test_append_state_source_cannot_drift_even_with_rehashed_completion(hardware_case, playbook):
+@pytest.mark.parametrize("fault", ["original_append_source", "invalid_verified_revision"])
+def test_append_state_source_cannot_drift_even_with_rehashed_completion(hardware_case, playbook, fault):
     from types import SimpleNamespace
     c = hardware_case(playbook)
     c.rows = [c.row]
@@ -148,7 +149,10 @@ def test_append_state_source_cannot_drift_even_with_rehashed_completion(hardware
     row = dict(c.work_store._connection.execute(
         "SELECT * FROM json_mutation_checkpoints WHERE capability='service.ticket.note.create'").fetchone())
     receipt = json.loads(row["verified_note_receipt_json"])
-    receipt["append_state"]["source_version"] = "foreign-source"
+    if fault == "original_append_source":
+        receipt["append_state"]["source_version"] = "foreign-source"
+    else:
+        receipt["verified_source_version"] = ""
     verification, fact, terminal = _verification_contract(SimpleNamespace(**row), c.document)
     row["evidence_sha256"] = _digest(dict(intent_fingerprint=row["intent_fingerprint"],
         verification_step_id=verification.step_id, verified_fact=fact,

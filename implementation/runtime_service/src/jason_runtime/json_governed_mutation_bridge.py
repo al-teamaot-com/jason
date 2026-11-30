@@ -513,8 +513,13 @@ def verified_managed_note_receipt(record: Mapping[str, Any], *,
                   "stable_source_sha256", "source_version"}
         if appended:
             fields.add("append_state")
-        _note_need(isinstance(receipt, dict) and set(receipt) == fields,
+        allowed_fields = (fields, fields | {"verified_source_version"}) if appended else (fields,)
+        _note_need(isinstance(receipt, dict) and set(receipt) in allowed_fields,
                    "MANAGED_RECEIPT_FIELDS_INVALID")
+        if "verified_source_version" in receipt:
+            _note_need(isinstance(receipt["verified_source_version"], str)
+                and 0 < len(receipt["verified_source_version"]) <= 256,
+                "MANAGED_RECEIPT_VERIFIED_REVISION_INVALID")
         if appended:
             from .json_internal_note_projection import validate_append_state
             state = validate_append_state(receipt["append_state"])
@@ -827,7 +832,7 @@ def _preflight_handoff(
             client_id=plan.client_id, target_id=plan.target_id)
         _note_need(_managed_note_source(current) == _managed_note_source(source_snapshot)
             and _digest(_managed_note_source(current)) == receipt["source_identity_sha256"]
-            and (current.get("lastTrackedModificationDateTime") or current.get("lastActivityDate")) == receipt["source_version"]
+            and (current.get("lastTrackedModificationDateTime") or current.get("lastActivityDate")) == verified_note_source_version(receipt)
             and _note_text_digest(expected_note_body) == receipt["body_sha256"],
             "MUTATION_NOTE_SOURCE_CHANGED")
         verify_note_receipt_present(receipt, _note_records(read_port.execute(
@@ -1439,6 +1444,11 @@ def _note_after(reads: Any, plan: JsonMutationPlan,
     _note_need(note["description"] == plan.arguments["payload"]["description"]
                and _note_text_digest(note["description"]) == plan.evidence_binding["revised_sha256"],
                "NOTE_READBACK_BODY_MISMATCH")
+    verified_revision = current.get("lastTrackedModificationDateTime") or current.get("lastActivityDate")
+    dependent_append = _declared_note_handoff(document) and "append_baseline" in plan.evidence_binding
+    if dependent_append:
+        _note_need(isinstance(verified_revision, str) and 0 < len(verified_revision) <= 256,
+                   "NOTE_VERIFIED_SOURCE_REVISION_MISSING")
     return {"ticket_id": plan.target_id, "client_id": plan.client_id, "note_id": note_id,
             "title": plan.arguments["payload"]["title"],
             "creator_resource_id": plan.evidence_binding["creator_resource_id"],
@@ -1449,7 +1459,10 @@ def _note_after(reads: Any, plan: JsonMutationPlan,
                 "stable_source_sha256": plan.evidence_binding["stable_source_sha256"]}
                if "source_identity_sha256" in plan.evidence_binding else {}),
             **({"append_state": dict(plan.evidence_binding["append_state"])}
-               if "append_baseline" in plan.evidence_binding else {})}
+               if "append_baseline" in plan.evidence_binding else {}),
+            # Observed at the first exact original-effect verification, not a
+            # claim that the note alone caused a provider timestamp change.
+            **({"verified_source_version": verified_revision} if dependent_append else {})}
 
 
 def _note_connector_receipt(response: Mapping[str, Any], plan: JsonMutationPlan,
@@ -1678,6 +1691,11 @@ def _current_note_terminal(document):
         facts={"verified_append_disposition" if appended else "verified_managed_note_disposition": "current"})
 
 
+def verified_note_source_version(receipt):
+    """Revision atomically retained at effect verification; old receipts stay strict."""
+    return receipt.get("verified_source_version", receipt["source_version"])
+
+
 def managed_note_dependency(*, document, producer_run_id, proof, client_id, target_id):
     """Exact prerequisite identity from a retained mutation or read observation."""
     receipt = proof["receipt"]
@@ -1690,7 +1708,7 @@ def managed_note_dependency(*, document, producer_run_id, proof, client_id, targ
         "note_proof_id": proof["observation_id"] if observation else proof["intent_fingerprint"],
         "note_proof_sha256": _digest(proof), "note_id": receipt["note_id"],
         "note_creator_id": receipt["creator_resource_id"], "body_sha256": receipt["body_sha256"],
-        "source_version": receipt["source_version"],
+        "source_version": verified_note_source_version(receipt),
         "source_identity_sha256": receipt["source_identity_sha256"],
         "stable_source_sha256": receipt["stable_source_sha256"]}
 

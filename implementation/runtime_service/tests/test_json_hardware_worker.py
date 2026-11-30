@@ -184,7 +184,7 @@ def hardware_case(gpt_case):
         def tick():
             item = replace(candidate(), resource_id="321", source_queue=c.source_queue,
                 owned_by_jason=c.owned,
-                source_version=c.ticket["lastTrackedModificationDateTime"],
+                source_version=(c.ticket.get("lastTrackedModificationDateTime") or c.ticket["lastActivityDate"]),
                 context={**deepcopy(c.ticket), "_jason_source_status_label": c.source_status,
                     "_jason_source_label": c.source_label,
                     "_jason_assigned_elsewhere": c.assigned_elsewhere})
@@ -342,7 +342,7 @@ def test_untrusted_or_ineligible_evidence_never_mutates(hardware_case, playbook,
     if fault == "ticket_client": c.ticket["companyID"] = 778
     elif fault == "ci_client": c.configuration["companyID"] = 778
     elif fault == "ci_inactive": c.configuration["isActive"] = False
-    elif fault == "ci_hostname": c.configuration["referenceTitle"] = "Different-PC"
+    elif fault == "ci_hostname": c.configuration["rmmDeviceAuditHostname"] = "Different-PC"
     elif fault == "endpoint_uid": c.device["resource_id"] = "foreign-device"
     elif fault == "endpoint_client": c.device["companyID"] = 778
     elif fault == "endpoint_hostname": c.device["hostname"] = "Different-PC"
@@ -563,4 +563,137 @@ def test_actual_datto_raw_device_uses_verified_ci_company_without_invented_provi
     assert result(c)["status"] == "verified"
     assert c.configuration["companyID"] == 777
     assert all(r.client_id == "777" for r in c.requests)
+    assert_no_legacy(c)
+
+
+@pytest.mark.parametrize("playbook", PLAYBOOKS)
+@pytest.mark.parametrize("hostname_source", ["rmm_audit", "datto", "uid_and_provider"])
+def test_ci_display_label_does_not_replace_original_rmm_identity_contract(hardware_case, playbook, hostname_source):
+    c = hardware_case(playbook)
+    c.configuration["referenceTitle"] = "Friendly hardware asset label"
+    if hostname_source != "rmm_audit":
+        c.configuration.pop("rmmDeviceAuditHostname")
+    if hostname_source == "datto":
+        c.configuration["dattoHostname"] = c.device["hostname"]
+    c.worker.max_active_work_items = 1
+    c.tick()
+    c.restart()
+    c.worker.max_active_work_items = 1
+    c.tick()
+    assert result(c)["status"] == "verified"
+    assert [r.capability_name for r in c.writes] == [
+        "service.ticket.note.create", "service.ticket.update"]
+    assert "Device=Fixture-PC;" in c.notes[0]["description"]
+    assert "Friendly hardware asset label" not in c.notes[0]["description"]
+    assert_no_legacy(c)
+
+
+def note_receipt(c):
+    row = next(r for r in checkpoints(c) if r["capability"] == "service.ticket.note.create")
+    return json.loads(row["verified_note_receipt_json"])
+
+
+@pytest.mark.parametrize("playbook", PLAYBOOKS)
+@pytest.mark.parametrize("budget", [1, 2])
+def test_last_activity_only_revision_survives_own_note_and_handoff(hardware_case, playbook, budget):
+    c = hardware_case(playbook)
+    c.ticket.pop("lastTrackedModificationDateTime")
+    original = c.ticket["lastActivityDate"]
+    def provider_activity(request):
+        if request.capability_name == "service.ticket.update":
+            c.ticket["lastActivityDate"] = "handoff-provider-activity"
+    c.after_commit = provider_activity
+    c.worker.max_active_work_items = budget
+    c.tick()
+    if budget == 1:
+        assert len(c.writes) == 1
+        receipt = note_receipt(c)
+        assert receipt["source_version"] == original
+        assert receipt["append_state"]["source_version"] == original
+        assert receipt["verified_source_version"] == "write-1"
+        c.restart()
+        c.worker.max_active_work_items = 1
+        c.tick()
+    assert result(c)["status"] == "verified"
+    receipt = note_receipt(c)
+    assert receipt["source_version"] == original
+    assert receipt["append_state"]["source_version"] == original
+    assert receipt["verified_source_version"] == "write-1"
+    assert c.ticket["lastActivityDate"] == "handoff-provider-activity"
+    c.in_queue = False
+    c.restart()
+    c.tick()
+    assert result(c)["status"] == "verified"
+    assert note_receipt(c) == receipt
+    assert [r.capability_name for r in c.writes] == [
+        "service.ticket.note.create", "service.ticket.update"]
+    assert_no_legacy(c)
+
+
+@pytest.mark.parametrize("playbook", PLAYBOOKS)
+@pytest.mark.parametrize("committed", [False, True])
+def test_last_activity_only_lost_note_response_recovers_only_original_effect(hardware_case, playbook, committed):
+    c = hardware_case(playbook)
+    c.ticket.pop("lastTrackedModificationDateTime")
+    original = c.ticket["lastActivityDate"]
+    c.worker.max_active_work_items = 1
+    c.commit, c.lose_response = committed, True
+    c.tick()
+    assert len(c.writes) == 1
+    assert checkpoints(c)[0]["state"] == "indeterminate"
+    c.commit, c.lose_response = True, False
+    c.restart()
+    c.worker.max_active_work_items = 1
+    c.tick()
+    if committed:
+        assert result(c)["status"] == "verified"
+        assert note_receipt(c)["source_version"] == original
+        assert note_receipt(c)["verified_source_version"] == "write-1"
+        assert [r.capability_name for r in c.writes] == [
+            "service.ticket.note.create", "service.ticket.update"]
+    else:
+        assert result(c)["status"] == "indeterminate"
+        assert len(c.writes) == 1 and not c.notes
+    assert_no_legacy(c)
+
+
+@pytest.mark.parametrize("playbook", PLAYBOOKS)
+def test_revision_after_first_verified_note_cannot_be_rebound_for_handoff(hardware_case, playbook):
+    c = hardware_case(playbook)
+    c.ticket.pop("lastTrackedModificationDateTime")
+    c.worker.max_active_work_items = 1
+    c.tick()
+    original = note_receipt(c)
+    assert original["verified_source_version"] == "write-1"
+    c.ticket["lastActivityDate"] = "unrelated-later-revision"
+    c.restart()
+    c.worker.max_active_work_items = 1
+    c.tick()
+    assert result(c)["status"] == "failed_closed"
+    assert len(c.writes) == 1
+    assert note_receipt(c) == original
+    assert len(checkpoints(c)) == 1
+    assert_no_legacy(c)
+
+
+@pytest.mark.parametrize("playbook", PLAYBOOKS)
+def test_first_lost_response_verification_binds_observed_revision_without_claiming_causality(hardware_case, playbook):
+    c = hardware_case(playbook)
+    c.ticket.pop("lastTrackedModificationDateTime")
+    original = c.ticket["lastActivityDate"]
+    c.worker.max_active_work_items = 1
+    c.lose_response = True
+    c.tick()
+    assert checkpoints(c)[0]["state"] == "indeterminate"
+    c.ticket["lastActivityDate"] = "current-at-first-verification"
+    c.lose_response = False
+    c.restart()
+    c.worker.max_active_work_items = 1
+    c.tick()
+    assert result(c)["status"] == "verified"
+    receipt = note_receipt(c)
+    assert receipt["source_version"] == original
+    assert receipt["verified_source_version"] == "current-at-first-verification"
+    assert [r.capability_name for r in c.writes] == [
+        "service.ticket.note.create", "service.ticket.update"]
     assert_no_legacy(c)

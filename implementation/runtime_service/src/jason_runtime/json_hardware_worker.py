@@ -21,7 +21,7 @@ from .json_governed_mutation_bridge import (
     dispatch_json_mutation_once, dispatch_projected_managed_note_once,
     managed_note_dependency, observe_current_managed_note, read_managed_note_observation,
     read_declared_note_dependency, reconcile_indeterminate_json_mutation,
-    reconcile_projected_managed_note, verify_note_receipt_present,
+    reconcile_projected_managed_note, verify_note_receipt_present, verified_note_source_version,
 )
 from .json_hardware_triage import classify_hardware_triage
 from .json_internal_note_projection import append_note_baseline, plan_append_internal_note
@@ -75,13 +75,21 @@ def _ticket(context, reads):
         client_id=context.entry.selection.client_id, target_id=context.entry.selection.target_id)
 
 
-def _admit(context, ticket):
+def _admit(context, ticket, *, note_receipt=None):
     candidate = context.candidate
+    revision = _source_version(ticket)
+    same_revision = candidate is not None and candidate.source_version == revision
+    # Only a separately validated immutable original-note proof permits this
+    # tick's pre-note candidate to advance to its retained verified revision.
+    own_note_revision = (candidate is not None and isinstance(note_receipt, Mapping)
+        and candidate.source_version == note_receipt["source_version"]
+        and revision == verified_note_source_version(note_receipt)
+        and _digest(_managed_note_source(ticket)) == note_receipt["source_identity_sha256"])
     _need(candidate is not None and candidate.resource_id == context.entry.selection.target_id
         and candidate.owned_by_jason is True and str(candidate.source_queue).casefold() == "jason"
         and candidate.context.get("_jason_assigned_elsewhere") is not True
         and _managed_note_source(candidate.context) == _managed_note_source(ticket)
-        and candidate.source_version == _source_version(ticket), "CURRENT_OWNED_SOURCE_REQUIRED")
+        and (same_revision or own_note_revision), "CURRENT_OWNED_SOURCE_REQUIRED")
     _need(callable(context.source_admission) and context.source_admission(
         candidate, ticket, expected_playbook_id=context.document.playbook_id) == context.document.playbook_id,
         "SOURCE_CLASSIFIER_CHANGED")
@@ -218,18 +226,24 @@ def _gather(context, reads):
     configuration = _one(_data(read("read_configuration", "service.configuration.read", {"resource_id": facts["configuration_item_id"]})))
     _need(str(configuration.get("id")) == str(ci) and str(configuration.get("companyID")) == selection.client_id
         and configuration.get("isActive") is True, "CONFIGURATION_SCOPE_CHANGED")
-    uid, hostname = configuration.get("referenceNumber"), configuration.get("referenceTitle")
+    uid = configuration.get("referenceNumber")
+    # Match the original worker admission: referenceTitle is a display label,
+    # while the optional RMM audit hostname corroborates the durable CI UID.
+    ci_hostname = configuration.get("rmmDeviceAuditHostname") or configuration.get("dattoHostname") or ""
     _need(isinstance(uid, str) and 0 < len(uid.strip()) <= 256
         and not any(ch.isspace() or ord(ch) < 32 for ch in uid)
-        and isinstance(hostname, str) and 0 < len(hostname.strip()) <= 256, "DEVICE_IDENTITY_MISSING")
+        and isinstance(ci_hostname, str) and len(ci_hostname) <= 256, "DEVICE_IDENTITY_MISSING")
+    ci_hostname = ci_hostname.strip()
     facts.update(exact_active_ci_device=True, device_uid=uid.strip())
     endpoint = _one(_data(read("read_endpoint", "endpoint.device.read", {"resource_id": facts["device_uid"]})))
     endpoint = dict(endpoint)
     actual_uid = endpoint.get("resource_id") or endpoint.get("uid") or endpoint.get("deviceUid")
     actual_host = endpoint.get("hostname") or endpoint.get("hostName") or endpoint.get("name")
     _need(actual_uid == facts["device_uid"] and isinstance(actual_host, str)
-        and actual_host.casefold() == hostname.strip().casefold()
+        and 0 < len(actual_host.strip()) <= 256
+        and (not ci_hostname or actual_host.strip().casefold() == ci_hostname.casefold())
         and type(endpoint.get("online")) is bool, "ENDPOINT_SCOPE_CHANGED")
+    actual_host = actual_host.strip()
     for key in ("companyID", "company_id"):
         _need(endpoint.get(key) is None or str(endpoint[key]) == selection.client_id,
               "ENDPOINT_CLIENT_CHANGED")
@@ -371,7 +385,10 @@ def _execute(context):
             _need(proof is not None, "NOTE_COMPLETION_MISSING")
         context.work_store.remember_note_fingerprint(int(selection.target_id), doc.playbook_id, TITLES[doc.playbook_id], digest)
     receipt = proof["receipt"]
-    _need(receipt["body_sha256"] == digest and receipt["source_version"] == source_version
+    ticket = _ticket(context, reads)
+    _admit(context, ticket, note_receipt=receipt)
+    _need(receipt["body_sha256"] == digest
+        and verified_note_source_version(receipt) == _source_version(ticket)
         and receipt["source_identity_sha256"] == _digest(_managed_note_source(ticket))
         and receipt["creator_resource_id"] == creator, "NOTE_DIAGNOSIS_OR_SOURCE_CHANGED")
     verify_note_receipt_present(receipt, _notes(reads.execute("service.ticket.notes.search",
@@ -391,9 +408,11 @@ def _execute(context):
         client_id = selection.client_id
         def execute(self, scope, capability, arguments):
             current = _ticket(context, reads)
-            _admit(context, current)
-            _need(_digest(_managed_note_source(current)) == receipt["source_identity_sha256"]
-                and _source_version(current) == receipt["source_version"], "SOURCE_CHANGED_BEFORE_HANDOFF")
+            retained = read_declared_note_dependency(checkpoint=context.checkpoint, document=doc, plan=plan)
+            _admit(context, current, note_receipt=retained)
+            _need(_digest(_managed_note_source(current)) == retained["source_identity_sha256"]
+                and _source_version(current) == verified_note_source_version(retained),
+                "SOURCE_CHANGED_BEFORE_HANDOFF")
             verify_note_receipt_present(receipt, _notes(reads.execute("service.ticket.notes.search",
                 {"ticket_id": selection.target_id}), selection.target_id, TITLES[doc.playbook_id]))
             return context.actions.execute(scope, capability, arguments)
