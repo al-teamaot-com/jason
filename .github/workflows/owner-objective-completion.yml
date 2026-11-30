@@ -71,7 +71,7 @@ jobs:
           test "$(git -C "$native_test_dir/source" rev-parse HEAD)" = "$tested_sha"
           sudo -n chown -R 0:0 "$native_test_dir/source"
           cd "$native_test_dir/source"
-          sudo -n env JASON_TEST_REAL_SYSTEMD_SANDBOX=1 PYTHONPATH=.:tools:implementation:implementation/runtime_service/src:implementation/mcp_service/src:implementation/connectors/openclaw/src:implementation/cap-007/src \
+          sudo -n env JASON_TEST_REAL_SYSTEMD_SANDBOX=1 PYTHONPATH="$PWD:$PWD/tools:$PWD/implementation:$PWD/implementation/runtime_service/src:$PWD/implementation/mcp_service/src:$PWD/implementation/connectors/openclaw/src:$PWD/implementation/cap-007/src" \
             "$python_exe" -B -m pytest -q \
               tools/tests/test_pmv4_teams_objective_admission.py \
               tools/tests/test_pmv4_teams_objective_store.py \
