@@ -1822,6 +1822,42 @@ class InitialAnchorHost(RefreshHost):
                     self._initial_barrier = None
                 self._initial_lock = None
 
+    @staticmethod
+    def _verify_native_component_release(effective, consumers):
+        """Bind a Root-verified coordinated release to both actual consumers.
+
+        The Root initial-anchor source revision is a distinct authorization
+        boundary. A coordinated component release has its own independently
+        signed release ID, anchored to its Runtime projection revision. It
+        cannot be relabeled as the future Root trust source.
+        """
+        required = {"jason-runtime", "jason-mcp-pilot"}
+        need(isinstance(effective, dict)
+             and effective.get("schema_version") == "3.0"
+             and effective.get("status") == "verified_component_release"
+             and isinstance(consumers, dict) and set(consumers) == required
+             and isinstance(effective.get("components"), dict)
+             and set(effective["components"]) ==
+                 {"jason-runtime", "jason-mcp-pilot", "jason-teams-gateway"},
+             "INITIAL_COMPATIBILITY_RELEASE_SCHEMA")
+        runtime = consumers["jason-runtime"]
+        expected = runtime.get("source_sha")
+        need(isinstance(expected, str) and re.fullmatch(r"[0-9a-f]{40}", expected)
+             and effective.get("release_id") == "release-" + expected[:16]
+             and all(re.fullmatch(r"[0-9a-f]{64}", effective.get(k, "")) is not None
+                     for k in ("manifest_sha256", "scope_sha256", "release_policy_sha256")),
+             "INITIAL_COMPATIBILITY_RELEASE_REQUIRED")
+        for name in sorted(required):
+            observed, actual = consumers[name], effective["components"][name]
+            need(isinstance(observed, dict) and isinstance(actual, dict)
+                 and re.fullmatch(r"[0-9a-f]{40}", observed.get("source_sha", "")) is not None
+                 and re.fullmatch(r"[0-9a-f]{64}", observed.get("id", "")) is not None
+                 and re.fullmatch(r"sha256:[0-9a-f]{64}", observed.get("image", "")) is not None
+                 and actual.get("revision") == observed["source_sha"]
+                 and actual.get("container_id") == observed["id"]
+                 and actual.get("image_id") == observed["image"],
+                 "INITIAL_COMPATIBILITY_EXACT_COMPONENT_BINDING")
+
     def native_observation(self):
         observed = json.loads(run("/usr/bin/python3", "-I", "-B", "-c",
             INITIAL_READONLY_NATIVE_PROBE, "null", timeout=120))
@@ -2127,7 +2163,7 @@ class InitialAnchorHost(RefreshHost):
         expected = json.loads(observed[p.REGISTRATION])
         consumers = {name: self._health(name, expected, healthy=True) for name in p.INITIAL_ANCHOR_CONSUMERS}
         native = self.native_observation()
-        need(native["effective"]["release_id"] == "release-" + self.candidate[:16], "INITIAL_COMPATIBILITY_RELEASE_REQUIRED")
+        self._verify_native_component_release(native["effective"], consumers)
         self._settled(native["retained_plans"])
         evidence = dict(predecessor_scope=predecessor, policy_digest=cfg["policy_digest"],
             unchanged_files=unchanged, native=native, gates=self.gates(), enrollment_scope=enrollment,
