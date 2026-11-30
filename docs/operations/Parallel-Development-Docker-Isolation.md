@@ -33,6 +33,26 @@ rootless server security mode, and untrusted data roots. These diagnostics
 are read-only: missing tools are not installed, Docker is never redirected
 to the production daemon, and failed attestation never becomes a PASS.
 
+To inspect **all local prerequisites in one pass**, without contacting either
+Docker daemon, use:
+
+```shell
+python3 tools/ci/require_isolated_docker.py --inspect-local
+```
+
+The machine-readable `DEVELOPMENT_DOCKER_READINESS` result includes
+`status=blocked` or `status=attestation_required`, `blockers` with stable
+`code`/`next_action`, `missing_components`, `effective_uid`, and
+`expected_endpoint`. It always sets `backend_verified=false`. The inspection
+exits zero when it completed, **not** when isolation passed; only the existing
+`--check-only` server attestation may produce
+`DEVELOPMENT_DOCKER_ISOLATION=PASS`. The aggregate check independently
+assesses the user socket **and** production socket accessibility even if the
+former is absent. Its scope is the effective Unix identity of the calling
+process; run it as the actual engineering service identity when verifying
+an installed service. Never infer a safe production identity from a developer
+shell run as a different user.
+
 Privileged Docker/systemd integration tests use the existing GitHub-hosted
 production-manager-disposable-lab.yml. The new
 parallel-development-isolation.yml launches two independent GitHub-hosted
@@ -48,7 +68,10 @@ On the November 30 draft-review workflow run `46434255200`, both separate
 hosted Docker workloads passed, but the old final verifier incorrectly
 rejected their matching image-derived Docker IDs. The source revision after
 this finding replaces that test with boot identity plus local socket
-attestation. The corrected hosted run must pass before claiming acceptance.
+attestation. The corrected hosted run `46436742314` on draft #2852 was
+verified PASS across both workstream jobs and their independent comparison;
+current-run receipt pairs were independently validated on Jason. Source
+passing these checks is not evidence of a completed native manager rollout.
 
 The source requires a separately approved, exact, governed rollout into the
 pinned engineering worker before it is an operational production guard.

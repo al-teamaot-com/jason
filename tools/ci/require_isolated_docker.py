@@ -216,10 +216,75 @@ def verify_backend(
     }
 
 
+
+def inspect_local_prerequisites(
+    environment: Mapping[str, str] | None = None, *, uid: int | None = None,
+    socket_stat=None, socket_resolve=None,
+    production_access_check=None, binary_lookup=None,
+) -> dict[str, object]:
+    """Read-only aggregate blockers for a local engineering execution identity.
+
+    A successful inspection is *never* Docker or production attestation. It
+    does not connect to either daemon, discover secrets, install dependencies,
+    or change systemd/Root permissions. Checks are independent, so an absent
+    rootless socket cannot conceal access to the production Docker socket.
+    """
+    env = dict(os.environ if environment is None else environment)
+    user = os.getuid() if uid is None else uid
+    lookup = shutil.which if binary_lookup is None else binary_lookup
+    access = production_socket_accessible if production_access_check is None else production_access_check
+    issues: list[dict[str, str]] = []
+    missing = []
+    for name, programs in (
+        ("docker_cli", ("docker",)),
+        ("uidmap", ("newuidmap", "newgidmap")),
+    ):
+        if not all(lookup(program) for program in programs):
+            missing.append(name)
+    try:
+        safe_endpoint(env, uid=user, markers_present=True,
+                      socket_stat=socket_stat, socket_resolve=socket_resolve)
+    except IsolationError as exc:
+        d = blocker_diagnostics(exc, find=lookup)
+        issues.append({"code": d["code"], "next_action": d["next_action"]})
+    except (OSError, ValueError):
+        issues.append({"code": "rootless_socket_unavailable",
+                       "next_action": NEXT_ACTION["rootless_socket_unavailable"]})
+    try:
+        if access():
+            issues.append({"code": "production_socket_accessible",
+                           "next_action": NEXT_ACTION["production_socket_accessible"]})
+    except (IsolationError, OSError):
+        issues.append({"code": "production_socket_probe_denied",
+                       "next_action": NEXT_ACTION["production_socket_probe_denied"]})
+    # Do not return PASS. The local daemon's actual rootless security mode,
+    # Docker data root and execution sandbox still require separate attestation.
+    return {
+        "schema_version": "1.0",
+        "mode": "local_rootless_prerequisites_only",
+        "status": "blocked" if issues or missing else "attestation_required",
+        "backend_verified": False,
+        "effective_uid": user,
+        "expected_endpoint": (f"unix:///run/user/{user}/docker.sock"
+                              if isinstance(user, int) and user > 0 else "untrusted"),
+        "blockers": issues,
+        "missing_components": missing,
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--check-only", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check-only", action="store_true")
+    mode.add_argument("--inspect-local", action="store_true")
     args = parser.parse_args()
+    if args.inspect_local:
+        report = inspect_local_prerequisites()
+        print("DEVELOPMENT_DOCKER_READINESS "
+              + json.dumps(report, sort_keys=True, separators=(",", ":")))
+        # Exit zero indicates that the read-only inspection completed, NEVER
+        # that Docker is verified or any production admission was granted.
+        return 0
     try:
         result = verify_backend()
     except (IsolationError, subprocess.TimeoutExpired, OSError) as exc:

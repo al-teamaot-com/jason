@@ -65,6 +65,19 @@ on the strength of source tests alone.
   `missing_components=uidmap`. This is the expected
   safety outcome while rootless Docker is unavailable; it grants no setup
   or release authority.
+- The current candidate's new `--inspect-local` read-only inspection reports
+  **both** `rootless_socket_missing` and `production_socket_accessible` for
+  effective UID 1000, plus `missing_components=["uidmap"]`. It does not
+  contact production/rootless Docker and is never an authorization.
+- The installed `jason-pmv4-engineering.service` is `User=al`, `Group=al`
+  with `PrivateUsers=no` and no `InaccessiblePaths`; its existing path and
+  spool bindings depend on `/home/al`. Existing account `jason` does not
+  have the required subordinate ID allocation or installed worktree access,
+  while account `jason-admin` has separate administrative authority. Neither
+  can be assumed an approved drop-in engineering substitute. Develop an
+  explicitly reviewed **configuration-first isolated execution identity**
+  and filesystem/approval mapping, while retaining the independent protected
+  release controller. No account/group/unit modification is authorized here.
 
 ## Work that can proceed without changing production
 

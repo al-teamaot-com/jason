@@ -226,6 +226,63 @@ class DockerBoundaryTests(unittest.TestCase):
             self.assertTrue(isolation.production_socket_accessible(socket_access=access))
             self.assertEqual(checks, [(Path("/run/docker.sock"), os.W_OK)])
 
+    def test_readiness_reports_independent_blockers_without_contacting_daemon(self):
+        env = {"DOCKER_HOST": "unix:///run/user/1000/docker.sock"}
+        report = isolation.inspect_local_prerequisites(
+            env, uid=1000,
+            socket_stat=lambda _: (_ for _ in ()).throw(FileNotFoundError()),
+            production_access_check=lambda: True,
+            binary_lookup=lambda name: "/usr/bin/docker" if name == "docker" else None,
+        )
+        self.assertEqual(report["status"], "blocked")
+        self.assertIs(report["backend_verified"], False)
+        self.assertEqual(report["missing_components"], ["uidmap"])
+        self.assertEqual([x["code"] for x in report["blockers"]],
+                         ["rootless_socket_missing", "production_socket_accessible"])
+        self.assertEqual(report["effective_uid"], 1000)
+
+    def test_readiness_all_prerequisites_never_claims_backend_pass(self):
+        env = {"DOCKER_HOST": "unix:///run/user/1000/docker.sock"}
+        path = Path("/run/user/1000/docker.sock")
+        socket = SimpleNamespace(st_mode=stat.S_IFSOCK | 0o600, st_uid=1000)
+        report = isolation.inspect_local_prerequisites(
+            env, uid=1000, socket_stat=lambda _: socket,
+            socket_resolve=lambda _: path,
+            production_access_check=lambda: False,
+            binary_lookup=lambda _: "/usr/bin/expected-tool",
+        )
+        self.assertEqual(report["status"], "attestation_required")
+        self.assertIs(report["backend_verified"], False)
+        self.assertEqual(report["blockers"], [])
+        self.assertEqual(report["missing_components"], [])
+
+    def test_readiness_probe_denial_fails_closed_without_changing_endpoint(self):
+        report = isolation.inspect_local_prerequisites(
+            {"DOCKER_HOST": "unix:///run/docker.sock"}, uid=1000,
+            production_access_check=lambda: (_ for _ in ()).throw(PermissionError()),
+            binary_lookup=lambda _: "/usr/bin/expected-tool",
+        )
+        self.assertEqual([x["code"] for x in report["blockers"]],
+                         ["invalid_endpoint", "production_socket_probe_denied"])
+        self.assertEqual(report["status"], "blocked")
+
+    def test_cli_local_readiness_exits_zero_only_for_successful_inspection(self):
+        from unittest.mock import patch
+        report = {"status": "blocked", "backend_verified": False,
+                  "blockers": [{"code": "production_socket_accessible"}],
+                  "missing_components": ["uidmap"]}
+        with patch.object(isolation, "inspect_local_prerequisites", return_value=report), \
+             patch.object(isolation, "verify_backend", side_effect=AssertionError(
+                 "readiness inspection must not probe a Docker daemon")), \
+             patch.object(isolation.sys, "argv", ["require_isolated_docker.py", "--inspect-local"]):
+            capture = io.StringIO()
+            from contextlib import redirect_stdout
+            with redirect_stdout(capture):
+                result = isolation.main()
+        self.assertEqual(result, 0)
+        self.assertIn('"backend_verified":false', capture.getvalue())
+        self.assertNotIn("ISOLATION=PASS", capture.getvalue())
+
     def test_disposable_host_accepts_only_explicit_hosted_runner(self):
         def fake(argv, **kwargs):
             return subprocess.CompletedProcess(argv, 0, '["name=seccomp"]\n/var/lib/docker\n', "")
