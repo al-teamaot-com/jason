@@ -1,8 +1,8 @@
 {
-  "candidate_sha": "b131a507bd5d7fb7d606569b65b465ba78f2254d",
-  "manifest_sha256": "b003830ded5d41bbbd78c0809bb1a3d293bc56dfa339d90d0a646a345ecd2510",
+  "candidate_sha": "502577e9ee190c4a898a9a0e7975de31314991b1",
+  "manifest_sha256": "febadd76fc1962cf5a598f852cf251fba96fad8a489d3b6450fc80e24ab93b1c",
   "production_authority": false,
-  "profile": "teams-native-compatibility",
+  "profile": "teams-native-mode-paired",
   "schema_version": "3.0",
-  "scope_sha256": "c14f7f0c43f9190056bb81199d210cc8a1549cfe90fb66982048b1c5cc625071"
+  "scope_sha256": "e300d8ed86476ac57e92a7baf8e9cfe66a2ab173b3b2c8aa88d4fa7fb4696cd0"
 }
