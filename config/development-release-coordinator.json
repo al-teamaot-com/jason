@@ -46,7 +46,6 @@
   },
   "active_display_days": 3,
   "support_autonomy": {
-    "enabled": true,
     "owner_approved": true,
     "reconcile_interval_minutes": 5,
     "max_active_items": 2,
@@ -62,7 +61,6 @@
     "playbook_path": "docs/playbooks/Jason-Support-List-Autonomous-Repair.md"
   },
   "integration_automation": {
-    "enabled": true,
     "mode": "host_authenticated_native_pr_update",
     "eligibility_marker": "Integration automation: enabled",
     "additional_required_checks": [
@@ -76,7 +74,6 @@
     "systemd_scope": "user"
   },
   "todo_autonomy": {
-    "enabled": true,
     "owner_approved": true,
     "eligibility_statuses": [
       "Planned",

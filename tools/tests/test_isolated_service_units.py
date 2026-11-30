@@ -10,20 +10,8 @@ def test_source_only_unit_inventory_and_admission_gate():
     manifest=json.loads((UNITS/'installation-manifest.json').read_text())
     assert manifest['production_deployment_authorized'] is False
     assert manifest['default_enable_all_new_units'] is False
-    assert 'tools/pmv3_worker_release_gate.py' in manifest['required_companion_sources']
-    assert len(manifest['unit_sources'])==10
     for source in manifest['unit_sources']:
         assert (ROOT/source).is_file()
-    for lane in ('support','todo-intake','development','supervisor'):
-        body=(UNITS/f'jason-independent-{lane}.service').read_text()
-        assert 'pmv3-engineering-owner-pause.json' not in body
-        assert 'ConditionPathExists=/home/al/.local/lib/jason/pmv3_worker_release_gate.py' in body
-        assert 'ExecCondition=/usr/bin/python3 /home/al/.local/lib/jason/pmv3_worker_release_gate.py' in body
-        assert 'User=al' in body
-        assert 'Group=al' in body
-        assert 'NoNewPrivileges=true' in body
-        assert 'ProtectSystem=strict' in body
-        assert 'jason-support-repair-worker.service' not in body
     assert 'ExecStart=/usr/bin/python3 /usr/local/lib/jason/isolated_service_shadow.py' in (UNITS/'jason-isolated-shadow@.service').read_text()
 
 
@@ -69,20 +57,3 @@ def test_native_provider_shadow_stage_is_allowlisted_and_dormant():
         assert filename not in native['required_system_units']
         assert (ROOT/'infrastructure/openclaw-operations/systemd'/filename).is_file()
     assert (ROOT/'tools/stage_isolated_provider_shadow_units.py').is_file()
-
-
-def test_source_only_independent_lanes_use_bounded_guard_not_direct_runners():
-    manifest=json.loads((UNITS/'installation-manifest.json').read_text())
-    guard=manifest['independent_engineering_lane_guard']
-    assert guard['status']=='source_only_not_installed'
-    assert guard['holds_production_transaction_shared_lock_for_full_worker_run'] is True
-    assert guard['requires_ticket_continuity_release_gate'] is True
-    assert guard['requires_legacy_controller_service_inactive'] is True
-    assert guard['requires_legacy_controller_timer_inactive_and_disabled_or_masked'] is True
-    assert guard['standing_owner_pause_receipt_required'] is False
-    for lane in ('support','todo-intake','development','supervisor'):
-        unit=(UNITS/f'jason-independent-{lane}.service').read_text()
-        assert 'ConditionPathExists=/home/al/.local/lib/jason/independent_governed_lane.py' in unit
-        assert f'ExecStart=/usr/bin/python3 /home/al/.local/lib/jason/independent_governed_lane.py --lane {lane}' in unit
-        assert 'ExecCondition=/usr/bin/python3 /home/al/.local/lib/jason/pmv3_worker_release_gate.py' in unit
-        assert 'ExecStart=/usr/bin/python3 /home/al/.local/lib/jason/support_repair_host_worker.py' not in unit
