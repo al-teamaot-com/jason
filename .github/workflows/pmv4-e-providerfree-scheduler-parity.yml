@@ -26,6 +26,7 @@ on:
       - "tools/pmv4_e_engineering_manager_guard.py"
       - "tools/pmv4_e_engineering_manager_transaction.py"
       - "tools/pmv4_e_engineering_manager_install.py"
+      - "config/operations/engineering-worker-replacement-plan.json"
       - "tests/test_pmv4_e_engineering_manager_install.py"
       - "tests/test_pmv4_e_engineering_manager_transaction.py"
       - "tools/pmv4_e_engineering_manager_client.py"
