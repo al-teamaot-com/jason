@@ -72,6 +72,7 @@ on:
       - "tools/legacy_json_acceptance_ledger.py"
       - "tests/test_json_boolean_decision_guards.py"
       - "tests/test_json_playbook_isolated_trace.py"
+      - "tests/test_json_governed_read_fact_sources.py"
       - "tests/test_json_governed_shadow_integration.py"
       - "tests/test_json_readonly_shadow_pilot_acceptance.py"
       - "tests/test_playbook_ticket_evidence.py"
@@ -118,6 +119,7 @@ jobs:
             tests/test_legacy_json_behavioral_parity.py \
             tests/test_json_boolean_decision_guards.py \
             tests/test_json_playbook_isolated_trace.py \
+            tests/test_json_governed_read_fact_sources.py \
             tests/test_json_governed_shadow_integration.py \
             tests/test_json_readonly_shadow_pilot_acceptance.py \
             implementation/runtime_service/tests/test_json_playbook_readonly_preprod.py \

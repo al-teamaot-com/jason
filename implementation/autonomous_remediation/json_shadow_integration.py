@@ -14,6 +14,7 @@ import json
 import os
 import re
 from pathlib import Path
+from types import MappingProxyType
 import sqlite3
 from typing import Any, Callable, Mapping
 
@@ -140,6 +141,7 @@ class GovernedJsonShadowIntegration:
         promotion_store: Any | None = None,
         promotion_fact_name: str | None = None,
         checkpoint_binding: str | None = None,
+        fact_sources: Mapping[str, str] | None = None,
     ) -> None:
         if document.autonomy_activation != "shadow":
             raise JsonShadowBoundaryError("SHADOW_ACTIVATION_REQUIRED")
@@ -154,6 +156,31 @@ class GovernedJsonShadowIntegration:
         self.read_capabilities = read_capabilities
         self.normalize = normalize
         self.clock = clock
+        # This reviewed source-owned policy lives outside immutable JSON
+        # metadata. It constrains which governed Observe result may introduce
+        # each fact. It does not vouch for provider authenticity or mint grants.
+        if fact_sources is not None:
+            if (not isinstance(fact_sources, Mapping) or
+                    not 0 < len(fact_sources) <= 128 or
+                    any(type(fact) is not str or
+                        re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,127}", fact) is None or
+                        fact in {"client_id", "target_id"} or
+                        fact.endswith(("_promotion_verified", "_readback_verified")) or
+                        type(capability) is not str or
+                        capability not in read_capabilities
+                        for fact, capability in fact_sources.items())):
+                raise JsonShadowBoundaryError("READ_FACT_POLICY_INVALID")
+            declared = frozenset(step["capability"]
+                for step in document.payload["steps"]
+                if step.get("type") in READ_TYPES and step.get("capability"))
+            if not set(fact_sources.values()) <= declared:
+                raise JsonShadowBoundaryError("READ_FACT_POLICY_CAPABILITY_UNDECLARED")
+            reviewed = dict(sorted(fact_sources.items()))
+            self.fact_source_binding = sha256(_json(reviewed).encode()).hexdigest()
+            self.fact_sources = MappingProxyType(reviewed)
+        else:
+            self.fact_sources = None
+            self.fact_source_binding = None
         if checkpoint_binding is not None and (
             not isinstance(checkpoint_binding, str)
             or re.fullmatch(r"[0-9a-f]{64}", checkpoint_binding) is None
@@ -228,6 +255,9 @@ class GovernedJsonShadowIntegration:
         # previous activation's terminal result, even with identical JSON.
         if self.checkpoint_binding is not None:
             entry_identity["_registry_activation_binding"] = self.checkpoint_binding
+        if self.fact_source_binding is not None:
+            # A read-fact policy change must not reuse the prior checkpoint.
+            entry_identity["_read_fact_policy_sha256"] = self.fact_source_binding
         row = self.state.get(run_id)
         if row is None:
             if not isinstance(trusted_seed, Mapping):
@@ -260,6 +290,7 @@ class GovernedJsonShadowIntegration:
             record = dict(row)
             facts = json.loads(row["facts_json"])
             if (facts.get("_registry_activation_binding") != self.checkpoint_binding
+                    or facts.get("_read_fact_policy_sha256") != self.fact_source_binding
                     or any(facts.get(k) != v for k, v in entry_identity.items())):
                 raise JsonShadowBoundaryError("RUN_RESUME_ENTRY_IDENTITY_CHANGED")
             history = json.loads(row["history_json"])
@@ -356,7 +387,25 @@ class GovernedJsonShadowIntegration:
                         result = self.read_port.execute(capability, dict(instruction.arguments))
                         if not isinstance(result, Mapping) or result.get("status") != "succeeded":
                             raise JsonShadowBoundaryError("GOVERNED_READ_FAILED")
-                        observed = dict(self.normalize(capability, result, facts))
+                        reduced = self.normalize(capability, result, facts)
+                        if not isinstance(reduced, Mapping):
+                            raise JsonShadowBoundaryError("READ_FACT_REDUCER_INVALID")
+                        observed = dict(reduced)
+                        if self.fact_sources is not None:
+                            if any(self.fact_sources.get(name) != capability
+                                   for name in observed):
+                                raise JsonShadowBoundaryError("READ_FACT_SOURCE_NOT_REVIEWED")
+                            evidence = result.get("evidence")
+                            if not isinstance(evidence, Mapping):
+                                raise JsonShadowBoundaryError("READ_FACT_EVIDENCE_UNVERIFIED")
+                            # Hash only. Do not persist raw provider records,
+                            # tokens, source exception text or result envelopes.
+                            event["capability"] = capability
+                            event["selector_sha256"] = sha256(
+                                _json(dict(instruction.arguments)).encode()).hexdigest()
+                            event["provider_evidence_sha256"] = sha256(
+                                _json(evidence).encode()).hexdigest()
+                            event["fact_names"] = sorted(observed)
                         if any(k.endswith("_promotion_verified") or
                                k.endswith("_readback_verified") for k in observed):
                             raise JsonShadowBoundaryError("READ_REDUCER_MUST_NOT_MINT_APPROVAL")

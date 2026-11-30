@@ -9,6 +9,7 @@ Observe port handles identity/authority with Central Orchestrator.
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Mapping
 
 from autonomous_remediation.json_shadow_facts import reduce_daily_drmm_alert
 from autonomous_remediation.json_shadow_integration import (
@@ -96,6 +97,7 @@ def build_json_readonly_preprod_candidate(
     allow_mutation_planning: bool = False,
     promotion_store=None,
     promotion_fact_name: str | None = None,
+    fact_sources: Mapping[str, str] | None = None,
 ):
     """Open one explicitly fingerprinted isolated draft via the existing registry.
 
@@ -158,6 +160,7 @@ def build_json_readonly_preprod_candidate(
         clock=clock,
         promotion_store=promotion_store,
         promotion_fact_name=promotion_fact_name,
+        fact_sources=fact_sources,
     )
 
 
@@ -169,6 +172,7 @@ def build_json_readonly_preprod_pilot(
     request_factory,
     orchestrator,
     clock,
+    fact_sources: Mapping[str, str] | None = None,
 ):
     """Backwards-compatible governed DRMM read-only pilot composition."""
     return build_json_readonly_preprod_candidate(
@@ -182,6 +186,7 @@ def build_json_readonly_preprod_pilot(
         version=PILOT_VERSION,
         expected_fingerprint=PILOT_FINGERPRINT,
         allowed_read_capabilities=PILOT_READS,
+        fact_sources=fact_sources,
         normalize=lambda capability, result, facts: reduce_daily_drmm_alert(
             capability, result, facts, at=clock()),
     )

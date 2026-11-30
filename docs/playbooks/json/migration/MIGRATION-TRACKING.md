@@ -281,3 +281,26 @@ independent full provider readback/retry/interrupt acceptance and real
 preproduction service-identity client-bound execution gates. The
 `ALL-19-ACCEPTANCE-MATRIX.md` lists exact source versions and remaining
 gaps; production activation and legacy retirement remain **0**.
+
+## November 30 source-only reusable governed read-fact contract
+
+The existing `GovernedJsonShadowIntegration` now accepts an optional, server-owned
+`fact_sources` configuration mapping **fact name to exact governed Observe
+capability**. In configured mode it rejects unreviewed outputs and authority
+facts, keeps only selector/provider-evidence hashes plus fact names in the
+existing SQLite read history, and binds the reviewed contract digest to the
+resume identity. Changing or removing that policy cannot inherit earlier
+assertions. No additional provider, worker, registry or action path is created.
+
+The generic preproduction builder forwards this configuration. The DRMM
+read-only pilot uses `fact_source_policies/drmm_recent_alert_readonly_shadow_pilot.v1.json`
+in isolated tests; its reviewed identity, document fingerprint and read scope
+are checked by the test fixture before use. Existing unconfigured callers keep
+their previous semantics, pending their own separately reviewed fact-source
+policies. Source normalization still requires independently governed provider
+identity, freshness, completeness and tenant proof; a fact-source map does
+**not** create that proof or grant Owner approval.
+
+The acceptance count remains **0/19**. A separately governed service-identity
+consumer, real provider readback, signed activation, exact approvals and
+independent operational parity are still prerequisites.

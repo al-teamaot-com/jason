@@ -8,6 +8,7 @@ Track the entire migration outcome using current candidate identities and explic
 
 - Fully accepted for operational use: **0 of 19**.
 - Canonical source candidates: **19**, with schema/known-capability/exact legacy mutation-scope validation.
+- A generic optional read-fact provenance contract now constrains each normalized JSON decision fact to its reviewed governed read capability; it retains selector/provider-evidence fingerprints and fact names in the existing shadow checkpoint (not raw records). The DRMM read-only pilot is exercised with a separate JSON policy file. A policy change or removal invalidates restart continuation. This is a source-only acceptance guard, **not** live-provider proof, Owner authorization, worker binding or migration acceptance.
 - Shared JSON decision evaluation now rejects Boolean-versus-numeric type confusion in equality and membership predicates, while preserving established nonnumeric negative-branch semantics. Numeric `1` and `0` cannot satisfy JSON `true`/`false` health, identity, approval or completion gates, including negative predicates. This is a source-only guard; it does not create authority or increase the operational acceptance count.
 - Connected execution source: **eight normal ticket-worker bindings**, plus the **Windows Time read-only scheduled path**. These nine paths do not establish full behavioral parity for nine playbooks.
 - Client-information lifecycle state and evidence checks are implemented but have no normal JSON worker binding, exact delivery-correlation proof or originating JSON continuation.
