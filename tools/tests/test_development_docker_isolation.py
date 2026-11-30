@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import importlib.util
 import os
+import pwd
 from pathlib import Path
 import stat
 import subprocess
@@ -121,8 +122,8 @@ class DockerBoundaryTests(unittest.TestCase):
                 self.assertEqual(argv[:3], ["docker", "--host", good["DOCKER_HOST"]])
                 self.assertEqual(kwargs["env"]["DOCKER_HOST"], good["DOCKER_HOST"])
                 return subprocess.CompletedProcess(
-                    argv, 0, '["name=seccomp,profile=builtin","name=rootless"]\n'
-                    '/home/al/.local/share/docker\n', ""
+                    argv, 0, '["name=seccomp,profile=builtin","name=rootless"]\n' +
+                    pwd.getpwuid(1000).pw_dir + '/.local/share/docker\n', ""
                 )
             result = isolation.verify_backend(
                 good, uid=1000, marker_test=True, runner=runner
