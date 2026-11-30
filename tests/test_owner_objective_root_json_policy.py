@@ -197,3 +197,47 @@ def test_interrupted_unknown_file_fails_without_replacement(monkeypatch):
                         lambda *args, **kwargs: b"alien foreign file")
     with pytest.raises(PermissionError, match="UNSAFE_INTERRUPTED_POLICY"):
         domain._recover_policy(plan, Host(), claim)
+
+
+def test_worker_requires_independently_admitted_exact_production_v2(monkeypatch):
+    from tools import owner_objective_root_worker as worker
+    from tools.pmv4_teams_objective_admission import ReviewedNativeProfile
+    from tools.scoped_backport_release import digest
+    pair = worker.ROOT_JSON_PUBLICATION
+    scope = dict(action=pair[0], scope_schema_id=pair[1],
+                 selection_policy_sha256="e" * 64, source_sha="a"*40,
+                 reviewed_sha="b"*40, rollback_sha="c"*40)
+    args = dict(component_id="coordinated-release",
+                candidate_sha="a"*40, rollback_sha="c"*40,
+                scope_sha256=digest(scope), manifest_sha256=digest(scope),
+                action_id=pair[0], scope_schema_id=pair[1],
+                selection_policy_sha256=scope["selection_policy_sha256"])
+    profile = ReviewedNativeProfile(
+        "coordinated-release", "d"*64, "Exact synthetic policy review",
+        "One approved internal notification workflow", "No provider writes",
+        (dict(capability_name="release.production.native.promote",
+              capability_version="2.0.0", arguments=args),),
+        maximum_lifetime_seconds=900)
+    offer = dict(scope=scope, profile=profile.material(),
+                 profile_sha256=profile.sha256)
+    expected = dict(action_id=pair[0], scope_schema_id=pair[1],
+                    capability_name="release.production.native.promote",
+                    capability_version="2.0.0")
+    calls = []
+    def anchor_call(operation, *args):
+        calls.append((operation, args))
+        return expected
+    monkeypatch.setattr(worker, "anchor_call", anchor_call)
+    cfg = dict(production_release_contract_version="2.0.0",
+               policy_digest="d"*64)
+    action = worker.TicketCoreProductionObjective(offer, cfg)
+    assert action.profile.sha256 == profile.sha256
+    assert calls == [("production-admission", pair)]
+    with pytest.raises(PermissionError, match="OBJECTIVE_EXACT_PRODUCTION_V2_OFFER"):
+        worker.TicketCoreProductionObjective(offer,
+            dict(cfg, production_release_contract_version="1.0.0"))
+    assert calls == [("production-admission", pair)]
+    changed = json.loads(json.dumps(offer))
+    changed["scope"]["selection_policy_sha256"] = "f" * 64
+    with pytest.raises(PermissionError):
+        worker.TicketCoreProductionObjective(changed, cfg)
