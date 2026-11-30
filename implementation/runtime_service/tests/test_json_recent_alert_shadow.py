@@ -259,3 +259,51 @@ def test_same_fixture_legacy_verifier_and_json_shadow_agree(state, port_options)
         assert shadow.disposition == "healthy_evidence_requires_exact_promotion"
     else:
         assert shadow.disposition.endswith("_no_mutation")
+
+
+@pytest.mark.parametrize("state,options,expected", [
+    ("healthy", {}, "healthy_evidence_requires_exact_promotion"),
+    ("offline", {"online": False}, "waiting_device_no_mutation"),
+    ("engine_unhealthy", {"av_enabled": False}, "unhealthy_no_mutation"),
+    ("active_detection", {"detections": [{"id": "active-1"}]}, "unhealthy_no_mutation"),
+])
+def test_only_verified_non_authorizing_facts_reach_json_decisions(state, options, expected):
+    """The existing JSON interpreter may inspect evidence, never derive approval."""
+    from autonomous_remediation.playbook_document import validate_playbook_document
+    from autonomous_remediation.playbook_runtime import JsonPlaybookInterpreter
+    candidate = (Path(__file__).resolve().parents[3] /
+        "docs/playbooks/json/migration/candidates/drmm_recent_alert_reconciliation.v1.json")
+    interpreter = JsonPlaybookInterpreter(
+        validate_playbook_document(json.loads(candidate.read_text())))
+    result, _ = classify(reads=ReadPort(**options))
+    facts = dict(result.diagnostic_facts)
+    assert result.disposition == expected
+    assert result.provider_execution_authorized is False
+    assert "exact_reconciliation_owner_promotion_verified" not in facts
+    assert interpreter.instruction(step_id="recent_gate", facts=facts).step_id == "read_device"
+    if state == "healthy":
+        assert facts["current_nonarchived_detection_count"] == 0
+        assert interpreter.instruction(step_id="online_gate", facts=facts).step_id == "read_security_status"
+        assert interpreter.instruction(step_id="engine_gate", facts=facts).step_id == "read_active_detections"
+        assert interpreter.instruction(step_id="detections_gate", facts=facts).step_id == "skip_no_mutation"
+    elif state == "offline":
+        assert facts["exact_endpoint_online"] is False
+        assert interpreter.instruction(step_id="online_gate", facts=facts).step_id == "skip_no_mutation"
+        assert "exact_agent_and_av_engine_healthy" not in facts
+    elif state == "engine_unhealthy":
+        assert facts["exact_agent_and_av_engine_healthy"] is False
+        assert interpreter.instruction(step_id="engine_gate", facts=facts).step_id == "skip_no_mutation"
+        assert "current_nonarchived_detection_count" not in facts
+    else:
+        assert facts["current_nonarchived_detection_count"] == 1
+        assert interpreter.instruction(step_id="detections_gate", facts=facts).step_id == "skip_no_mutation"
+    assert interpreter.instruction(step_id="approval_gate", facts=facts).step_id == "skip_no_mutation"
+
+
+def test_old_or_unsupported_alert_does_not_claim_current_healthy_facts():
+    old, _ = classify(alert=alert(timestamp=int((NOW - timedelta(days=2)).timestamp() * 1000)))
+    assert dict(old.diagnostic_facts) == {"alert_in_24_hour_window": False}
+    unsupported, _ = classify(alert=alert(alertContext={"@class": "eventlog_ctx"}))
+    assert dict(unsupported.diagnostic_facts) == {
+        "alert_in_24_hour_window": True, "registered_alert_class": "unsupported"}
+    assert "exact_reconciliation_owner_promotion_verified" not in dict(unsupported.diagnostic_facts)

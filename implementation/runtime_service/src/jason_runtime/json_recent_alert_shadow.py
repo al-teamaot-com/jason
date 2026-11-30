@@ -27,6 +27,8 @@ class JsonRecentAlertShadowResult:
     verifier_outcome: str | None
     read_capabilities: tuple[str, ...]
     provider_execution_authorized: bool = False
+    # Source-only instruction facts. Never include an Owner approval, grant or action authority.
+    diagnostic_facts: tuple[tuple[str, Any], ...] = ()
 
 
 class _GuardedSecurityReads:
@@ -41,6 +43,7 @@ class _GuardedSecurityReads:
         self.device_uid = device_uid
         self.agent_id = None
         self.calls: list[str] = []
+        self.verified_facts: dict[str, Any] = {}
 
     def execute(self, capability: str, arguments: Mapping[str, Any]):
         index = len(self.calls)
@@ -68,6 +71,8 @@ class _GuardedSecurityReads:
                 str(record.get("companyID") or "") != self.client_id or
                 type(record.get("online")) is not bool):
                 raise JsonRecentAlertBoundaryError("RECENT_ALERT_DEVICE_SCOPE_UNVERIFIED")
+            self.verified_facts.update(
+                exact_alert_device_identity=True, exact_endpoint_online=record["online"])
         elif capability == "endpoint.security.status.read":
             data = evidence.get("data")
             matches = data.get("resource_matches") if isinstance(data, Mapping) else None
@@ -86,6 +91,10 @@ class _GuardedSecurityReads:
             if not isinstance(agent_id, str) or not agent_id.strip():
                 raise JsonRecentAlertBoundaryError("RECENT_ALERT_AGENT_ID_UNVERIFIED")
             self.agent_id = agent_id
+            self.verified_facts.update(
+                agent_id=agent_id,
+                exact_agent_and_av_engine_healthy=(
+                    av["enabled"] and av["connected"] and av["engine_ready"]))
         else:
             data = evidence.get("data")
             alerts = data.get("alerts") if isinstance(data, Mapping) else None
@@ -99,6 +108,7 @@ class _GuardedSecurityReads:
                 any(data.get(key) not in (None, False, "") for key in
                     ("nextPage", "next_page", "next", "has_more"))):
                 raise JsonRecentAlertBoundaryError("RECENT_ALERT_DETECTIONS_INCOMPLETE")
+            self.verified_facts["current_nonarchived_detection_count"] = len(alerts)
         return result
 
 
@@ -136,13 +146,16 @@ def classify_recent_alert_json_shadow(
         raise JsonRecentAlertBoundaryError("RECENT_ALERT_PROVIDER_TIMESTAMP_INVALID") from exc
     if created > observed_at or created < observed_at - timedelta(hours=lookback_hours):
         return JsonRecentAlertShadowResult(
-            "outside_window_no_mutation", uid, device_uid, ticket, None, ())
+            "outside_window_no_mutation", uid, device_uid, ticket, None, (),
+            diagnostic_facts=(("alert_in_24_hour_window", False),))
     context = alert.get("alertContext")
     source_class = context.get("@class") if isinstance(context, Mapping) else None
     if source_class != "endpoint_security_threat_ctx":
         return JsonRecentAlertShadowResult(
             "unsupported_alert_no_mutation", uid, device_uid, ticket,
-            "unsupported", ())
+            "unsupported", (), diagnostic_facts=(
+                ("alert_in_24_hour_window", True),
+                ("registered_alert_class", "unsupported")))
     if not callable(getattr(reads, "execute", None)):
         raise JsonRecentAlertBoundaryError("RECENT_ALERT_GOVERNED_READ_PORT_REQUIRED")
     guarded = _GuardedSecurityReads(reads, client_id=expected_client_id,
@@ -154,9 +167,15 @@ def classify_recent_alert_json_shadow(
         "waiting": "waiting_device_no_mutation",
         "inconclusive": "inconclusive_no_mutation",
     }).get(decision.outcome, "unsupported_alert_no_mutation")
+    safe_facts = {
+        "alert_uid": uid, "device_uid": device_uid,
+        "alert_in_24_hour_window": True,
+        "registered_alert_class": "endpoint_security_threat_ctx",
+        **guarded.verified_facts,
+    }
     return JsonRecentAlertShadowResult(
         disposition, uid, device_uid, ticket, decision.outcome,
-        tuple(guarded.calls))
+        tuple(guarded.calls), diagnostic_facts=tuple(sorted(safe_facts.items())))
 
 
 @dataclass(frozen=True)
