@@ -9,6 +9,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from hashlib import sha256
+import os
+import stat
 import json
 import re
 from pathlib import Path
@@ -196,14 +198,64 @@ class TeamsWorkflowConfiguration:
         return render_configured_approval(self, card, actionable=actionable)
 
 
+# The existing authority volume is already bound into the runtime. The
+# fallback is dormant until an exact Root-reviewed 0444 policy is installed.
+# Explicit operator-selected paths retain their previous configuration semantics.
+ROOT_TEAMS_WORKFLOW_POLICY = Path(
+    "/var/lib/jason/authority/teams-workflow-policy-v1.json"
+)
+
+
 @dataclass(frozen=True)
 class TeamsWorkflowConfigurationFile:
     path: Path
+    require_root_owner: bool = False
 
     def load(self) -> TeamsWorkflowConfiguration:
-        # Read at each operation: invalid replacement fails closed, never a
-        # silent fallback to stale cached policy. Atomic replacement is required.
-        content = self.path.read_bytes()
+        # Always reload an exact policy. On the shared, auto-discovered
+        # Root-owned path, use O_NOFOLLOW + fstat on the same opened descriptor,
+        # so a concurrently replaced policy cannot bypass identity checks.
+        if self.require_root_owner:
+            try:
+                descriptor = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW)
+                try:
+                    details = os.fstat(descriptor)
+                    if (not stat.S_ISREG(details.st_mode) or details.st_uid != 0
+                            or details.st_gid != 0
+                            or stat.S_IMODE(details.st_mode) != 0o444
+                            or details.st_nlink != 1
+                            or not 0 < details.st_size <= 131072):
+                        raise TeamsConfigurationError("untrusted Root-owned Teams workflow policy")
+                    content = os.read(descriptor, 131073)
+                    if len(content) != details.st_size:
+                        raise TeamsConfigurationError("Teams workflow policy changed during read")
+                finally:
+                    os.close(descriptor)
+            except OSError as exc:
+                raise TeamsConfigurationError("Root-owned Teams workflow policy unreadable") from exc
+        else:
+            content = self.path.read_bytes()
         if len(content) > 131072:
             raise TeamsConfigurationError("workflow configuration exceeds size bound")
         return TeamsWorkflowConfiguration.parse(json.loads(content))
+
+
+def select_teams_workflow_source(
+    explicit_path: str,
+    *,
+    fallback_path: Path = ROOT_TEAMS_WORKFLOW_POLICY,
+) -> TeamsWorkflowConfigurationFile | None:
+    """Use a configured path, otherwise only an independently installed Root
+    policy. Absence preserves the prior disabled behavior. It cannot grant
+    approver authority or change the signed callback route.
+    """
+    if not isinstance(explicit_path, str):
+        raise TeamsConfigurationError("Teams workflow policy selection must be text")
+    chosen = explicit_path.strip()
+    if chosen:
+        return TeamsWorkflowConfigurationFile(Path(chosen))
+    try:
+        fallback_path.lstat()
+    except FileNotFoundError:
+        return None
+    return TeamsWorkflowConfigurationFile(fallback_path, require_root_owner=True)

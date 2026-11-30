@@ -254,3 +254,33 @@ continuation, terminal notification, rollback and Ticket Core noninterference
 before declaring the unified system production-complete. Preserve the current
 breaker's open state and concurrent runbook deployment until separately
 authorized transition.
+
+### Root-custodied, hot-reloadable shared workflow policy (2026-11-30)
+
+The existing `JASON_TEAMS_WORKFLOW_POLICY_PATH` selector continues to work as
+before. If it is empty, normal runtime startup selects the *already existing*
+`/var/lib/jason/authority/teams-workflow-policy-v1.json` only after a
+separately reviewed Root installation. A missing file preserves the prior
+disabled behavior. This file is on the existing authority-volume mount; no
+new Teams bot, environment mutation, mount, provider credential, scheduler,
+or approval system is required.
+
+The automatic path requires a regular, single-linked, Root:Root-owned, mode
+0444 file. Its contents are read under an O_NOFOLLOW descriptor and checked
+with fstat of that descriptor on every operation. Broken links, non-Root
+substitutions, malformed policies, oversized policies, or concurrent in-place
+edits fail closed rather than enabling a default notification or substituting
+authorization. Changes to presentation or reminder intervals can be applied
+by atomic, separately governed Root-owned replacement and are then reloaded
+on the next operation. Sending a notification never creates an approval or
+grants permission to execute an action.
+
+Production sequence requires an exact, separately authorized Root seed of a
+**disabled** policy before installing the reviewed runtime-only image. An
+explicitly authorized activation may replace that policy with an enabled,
+bounded, versioned file after deployment. Both stages need immutable before
+and after evidence, exact hashes, original rollback, and live delivery,
+decision and one-continuation acceptance. The native coordinated image
+release protects MCP, Teams Gateway, Ticket Core, OpenBao and the stopped
+shadow and cannot itself authorize policy modification. No production
+installation or activation is claimed by this source change.
