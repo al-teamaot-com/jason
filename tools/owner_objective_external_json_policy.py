@@ -477,8 +477,13 @@ class ExternalJsonSelectionHost(ticket.TicketCoreReleaseHost):
         need(name in CONSUMERS, "FIXED_CONSUMER")
         row = self._container(name)
         env = ticket.environment(row)
+        # Runtime/MCP preserve an absent setting and load the existing fixed Root
+        # default. Their actual effective path is still required by readback.
+        # Explicit empty/foreign values and Ticket Core absence remain denied.
+        fixed_policy = (env.get(ticket.POLICY_ENV) == str(POLICY)
+            or (name in CONSUMERS[:2] and ticket.POLICY_ENV not in env))
         need(env.get(ticket.REGISTRY_ENV) == str(REGISTRY)
-             and env.get(ticket.POLICY_ENV) == str(POLICY)
+             and fixed_policy
              and env.get("JASON_AUTONOMY_PROMOTION_DB") == str(ticket.PROMOTION_DB)
              and env.get("JASON_AUTONOMY_WORKER_DB") == str(ticket.WORK_DB), "ALIGNED_ACTUAL_CONSUMERS")
         if name in ("jason-runtime", ticket.CONTAINER):
