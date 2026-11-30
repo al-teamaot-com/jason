@@ -41,7 +41,9 @@ on:
       - "implementation/runtime_service/src/jason_runtime/json_low_disk_classification.py"
       - "implementation/runtime_service/tests/test_json_low_disk_classification.py"
       - "implementation/runtime_service/src/jason_runtime/json_hardware_triage.py"
+      - "implementation/runtime_service/src/jason_runtime/json_hardware_worker.py"
       - "implementation/runtime_service/tests/test_json_hardware_triage.py"
+      - "implementation/runtime_service/tests/test_json_hardware_worker.py"
       - "implementation/runtime_service/src/jason_runtime/json_vulscan_split_plan.py"
       - "implementation/runtime_service/tests/test_json_vulscan_split_plan.py"
       - "implementation/runtime_service/src/jason_runtime/json_vulscan_worker.py"
@@ -131,6 +133,7 @@ jobs:
             implementation/runtime_service/tests/test_client_information_requests_engine.py \
             implementation/runtime_service/tests/test_json_low_disk_classification.py \
             implementation/runtime_service/tests/test_json_hardware_triage.py \
+            implementation/runtime_service/tests/test_json_hardware_worker.py \
             implementation/runtime_service/tests/test_json_vulscan_split_plan.py \
             implementation/runtime_service/tests/test_json_vulscan_worker.py \
             implementation/runtime_service/tests/test_ticket_split_runtime.py \

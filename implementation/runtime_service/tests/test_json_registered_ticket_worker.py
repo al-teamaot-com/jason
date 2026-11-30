@@ -491,3 +491,70 @@ def test_zero_action_budget_permits_only_existing_readback_recovery(handoff_case
         candidate=None, max_actions=0)
     assert recovered["status"] == "verified" and recovered["action_attempts"] == 0
     assert len(writes(c)) == 1
+
+
+def _select_json_revision(c, payload, *, approve):
+    """Private registry/policy enrollment; never a production approval."""
+    document = validate_playbook_document(payload)
+    c.registry.stage(payload, actor="synthetic-json-editor")
+    c.registry.activate(PLAYBOOK, document.version, actor="synthetic-owner",
+                        expected_fingerprint=document.fingerprint)
+    c.row.update(version=document.version, fingerprint=document.fingerprint)
+    publish(c.policy.path, [c.row])
+    if approve:
+        c.promotion.put(PlaybookAutonomyApproval(
+            approval_id="synthetic-revision-" + document.version,
+            playbook_id=PLAYBOOK, playbook_version=document.version,
+            policy_id="playbook-autonomy:" + PLAYBOOK,
+            allowed_capabilities=("service.ticket.update",),
+            approved_by="synthetic-owner",
+            approved_at=c.now - timedelta(minutes=1),
+            expires_at=c.now + timedelta(hours=1)))
+    return document
+
+
+def _restricted_json_revision(c):
+    payload = json.loads(c.document.canonical_json)
+    payload["playbook"]["version"] = "1.0.0-config.1"
+    gate, = (step for step in payload["steps"] if step["id"] == "state_gate")
+    # This is a workflow eligibility change, not an authority or target change.
+    gate["branches"][0]["when"]["value"] = ["read_only_assessed"]
+    return payload
+
+
+def test_json_only_gate_change_and_rollback_use_same_running_worker(handoff_case):
+    c = handoff_case()
+    original = json.loads(c.document.canonical_json)
+    runtime_files = (
+        ROOT / "implementation/autonomous_remediation/playbook_runtime.py",
+        ROOT / "implementation/runtime_service/src/jason_runtime/json_handoff_worker.py",
+        ROOT / "implementation/runtime_service/src/jason_runtime/json_registered_ticket_worker.py",
+    )
+    code_before = {path: sha256(path.read_bytes()).hexdigest() for path in runtime_files}
+    worker, dispatcher = c.worker, c.dispatcher
+
+    revised = _select_json_revision(c, _restricted_json_revision(c), approve=True)
+    assert revised.fingerprint != c.document.fingerprint
+    worker.tick()
+    assert status(c) == "needs_human_review"
+    assert not writes(c) and not checkpoint_rows(c)
+    assert {r.capability_name for r in c.requests} == {
+        "service.ticket.search", "service.ticket.notes.search"}
+    assert c.ticket["queueID"] == 101 and c.ticket["status"] == 8
+
+    _select_json_revision(c, original, approve=False)
+    worker.tick()
+    assert c.worker is worker and c.dispatcher is dispatcher
+    assert status(c) == "verified" and len(writes(c)) == 1
+    assert c.ticket["queueID"] == 29682833 and c.ticket["status"] == 37
+    assert not c.legacy_actions.calls
+    assert code_before == {path: sha256(path.read_bytes()).hexdigest() for path in runtime_files}
+
+
+def test_json_version_selection_cannot_reuse_previous_version_promotion(handoff_case):
+    c = handoff_case()
+    _select_json_revision(c, _restricted_json_revision(c), approve=False)
+    c.worker.tick()
+    assert status(c) == "failed_closed"
+    assert not writes(c) and not checkpoint_rows(c) and not c.legacy_actions.calls
+    assert c.ticket["queueID"] == 101 and c.ticket["status"] == 8

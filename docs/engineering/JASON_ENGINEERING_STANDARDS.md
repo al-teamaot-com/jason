@@ -113,6 +113,25 @@ Proceed with work that has already been authorized; do not demand redundant appr
   without a custom script. Retain immutable before/after, audit, and rollback
   evidence. No additional approval engine, scheduler, or broad root executor.
 
+### JSON runbook acceptance — Owner clarification, November 30, 2026
+
+Runbook workflows belong in versioned JSON consumed by the shared runtime.
+For behavior inside an already supported and approved execution envelope,
+editing, validating, selecting and activating JSON must not require a new
+runbook-specific Python implementation, application rebuild or image release.
+First reuse existing configuration, workers, provider adapters and stores.
+A missing reusable mechanism may require a separately reviewed shared-runtime
+change; adding another workflow must not become an automatic software project.
+
+Acceptance must exercise the same running worker with two reviewed JSON
+versions that produce different declared behavior, then restore the original
+version. Verify unchanged executable bytes, exact-version authorization,
+independent results and no duplicate effects. An old version's promotion
+cannot authorize its successor. Private synthetic proof demonstrates the
+source contract only; real-provider execution and production activation still
+require their existing exact approvals and operational evidence. Do not claim
+that all 19 migrations meet this standard from a single supported workflow.
+
 ## JES-009 — Canonical licensed Owner and deployment identity proof
 
 - **Owner direction, November 29, 2026:** The normal licensed AOT identity
