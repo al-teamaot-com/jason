@@ -478,6 +478,12 @@ def test_actual_process_environment_and_filesystem_proof(host_case,monkeypatch,s
         row = deepcopy(c.containers["jason-runtime"])
         row["State"]["Pid"] = child.pid
         c.host._container = lambda name: deepcopy(row)
+        def settings_transport(*args, **kwargs):
+            assert args == ("exec", "--user", "1000:1000", "-e", m.REGISTRY_ENV+"="+str(c.destination),
+                row["Id"], "python", "-B", "-c", m._SETTINGS_PROGRAM, "jason-runtime")
+            assert kwargs == {"timeout": 20}
+            return m.p.canonical(c.plan.evidence["consumers"]["jason-runtime"]["configuration_contract"])
+        c.host._docker = settings_transport
         method = m.RegistryAlignmentHost._process_proof
         if setting == "exact":
             proof = method(c.host,"jason-runtime",row,c.destination)
