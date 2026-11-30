@@ -154,10 +154,17 @@ engineering systemd unit while Teams is processing.
   independent daemon/runner comparison PASS.
 - #2846-#2848: reviewed engineering-manager successor source merged, not
   installed. #2850/#2851: Root recovery/anchor-rotation source merged.
-  Later live read-only evidence found the independent Root rotation runner
-  installed at reviewed SHA256 `65f95bdae5397b073aa9e8fa6926a8be5d6242d6f8cc1ec2faf5f9d5724e666e`,
-  with Root-owned mode-0400 trust policy. This **does not** prove Root ledger,
-  rotation, breaker close or promotion completed.
+  The independent Root rotation runner is installed at reviewed SHA256
+  `65f95bdae5397b073aa9e8fa6926a8be5d6242d6f8cc1ec2faf5f9d5724e666e`,
+  with Root-owned mode-0400 trust policy. Owner-recorded protected Root repair
+  scope `4f97cdb7e96d142a51058e2a66a8eceaf8e68026fe01582612c2418361fb281a`
+  is **verified** in issue #2849; 14/14 installed Root anchor files also
+  independently match the reviewed after-images with Root ownership/mode
+  0444, and the Owner approval listener is active. Only the subsequent
+  breaker scope `76261f96d59a768c52420d788fbca003ac94a92cc3747a2ab142987c21008241`
+  remains unexecuted and requires a separately authenticated exact approval;
+  manager promotion remains independent. Unprivileged readback does not
+  expose the protected Root-only transaction ledger.
 - Reproduced from exact `0d014ea6b3638559ddf2f756ab3176a012765405`
   isolated checkout: 10/10 `test_development_docker_isolation.py` tests PASS;
   source worktree clean; host rootless preflight BLOCKED as expected.

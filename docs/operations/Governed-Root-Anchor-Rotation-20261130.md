@@ -1,9 +1,22 @@
 # Root anchor rotation — governed native transaction
 
-**State:** Reviewed engineering source only; no installation or production
-execution. The separately enrolled transaction runner does not currently
-exist on Jason. An approved three-file Root anchor repair is waiting for
-an independently trusted execution path.
+**Current state (verified 2026-11-30):** Independent Root trust enrollment
+and the exact three-file Root anchor repair have completed. The installed
+14-file anchor closure matches the reviewed candidate SHA256 inventory,
+all files are Root-owned, mode 0444, and the Owner approval listener is
+active/waiting. The reviewed pin candidate SHA256 is
+`dec422f6370baa5dc9966917c1e19426d5a3257981384693f41e5499ac3ead67`.
+GitHub issue #2849 records a verified protected rotation transaction for exact
+scope `4f97cdb7e96d142a51058e2a66a8eceaf8e68026fe01582612c2418361fb281a`.
+Our independent non-privileged file-hash/mode readback corroborates the full
+reviewed file inventory and listener state; it cannot read the Root-only
+transaction ledger. No production breaker revalidation or engineering-manager
+promotion is implied by this result.
+
+**Historical draft state:** Before that enrollment and rotation, this runbook
+correctly described a source-only candidate and missing trusted Root runner.
+The installation procedure and historical approvals below are retained as
+release provenance, not as an instruction to repeat completed mutations.
 
 ## Why this is necessary
 
@@ -102,9 +115,16 @@ The new canonical pin manifest hash is
 
 This previously authorized repair **does not authorize enrolling a new
 Root rotation runner** or activating any breaker or engineering manager.
-The old breaker scope was expressly superseded. The read-only candidate
-breaker scope will be recomputed **after successful anchor rotation**,
-then requires a separate exact Owner authorization and immutable closeout.
+The historical breaker scope `fc6e6814f69a512bd2a2afcfd3ed02d581d09032489a1cae25f5f0f659bb6bb4`
+was expressly superseded. Following the verified Root rotation, the read-only
+breaker inspection produced the new exact scope
+`76261f96d59a768c52420d788fbca003ac94a92cc3747a2ab142987c21008241`
+for reviewed protected Main `64f6a0b2bae57e0c07c810938cebbc1ef247e6fc`
+and existing LKG `d1b8c196dadd4b672ec8ba47075f27bb61c98d63`.
+The protected breaker remains open; its two historical failed attempts have
+not been reset. That scope is **evidence, not an approval**: exact authenticated
+Owner authorization and a fresh pinned Root readback are still required
+before executing a breaker transition or manager promotion.
 The engineering-manager successor installation requires its own exact
 Owner approval, rollback and live two-workstream acceptance.
 
