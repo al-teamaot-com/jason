@@ -58,7 +58,10 @@ jobs:
         run: |
           set -euo pipefail
           # Native worker tests spawn python3 from disposable worktrees.
+          # Host release tests also import the trusted implementation/kernel
+          # source tree; the checkout root alone does not expose that package.
           export PATH="$PWD/.isolated-ci-venv/bin:$PATH"
+          export PYTHONPATH="$PWD:$PWD/implementation"
           .isolated-ci-venv/bin/python -m pytest -q \
             tools/tests/test_isolated_service_live_sources.py \
             tools/tests/test_isolated_service_github_sources.py \
