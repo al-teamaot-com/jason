@@ -44,8 +44,9 @@ The machine-readable `DEVELOPMENT_DOCKER_READINESS` result includes
 `status=blocked` or `status=attestation_required`, `blockers` with stable
 `code`/`next_action`, `missing_components`, `effective_uid`, and
 `expected_endpoint`. It always sets `backend_verified=false`. The inspection
-exits zero when it completed, **not** when isolation passed; only the existing
-`--check-only` server attestation may produce
+returns exit **3** for blocked prerequisites and exit **4** when those
+prerequisites are present but daemon attestation remains outstanding. It never
+returns zero: only the existing `--check-only` server attestation may produce
 `DEVELOPMENT_DOCKER_ISOLATION=PASS`. The aggregate check independently
 assesses the user socket **and** production socket accessibility even if the
 former is absent. Its scope is the effective Unix identity of the calling

@@ -266,7 +266,7 @@ class DockerBoundaryTests(unittest.TestCase):
                          ["invalid_endpoint", "production_socket_probe_denied"])
         self.assertEqual(report["status"], "blocked")
 
-    def test_cli_local_readiness_exits_zero_only_for_successful_inspection(self):
+    def test_cli_local_readiness_never_returns_success_when_unverified(self):
         from unittest.mock import patch
         report = {"status": "blocked", "backend_verified": False,
                   "blockers": [{"code": "production_socket_accessible"}],
@@ -279,9 +279,15 @@ class DockerBoundaryTests(unittest.TestCase):
             from contextlib import redirect_stdout
             with redirect_stdout(capture):
                 result = isolation.main()
-        self.assertEqual(result, 0)
+        self.assertEqual(result, 3)
         self.assertIn('"backend_verified":false', capture.getvalue())
         self.assertNotIn("ISOLATION=PASS", capture.getvalue())
+        with patch.object(isolation, "inspect_local_prerequisites", return_value={
+            "status": "attestation_required", "backend_verified": False,
+            "blockers": [], "missing_components": [],
+        }), patch.object(isolation.sys, "argv", ["require_isolated_docker.py", "--inspect-local"]):
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(isolation.main(), 4)
 
     def test_disposable_host_accepts_only_explicit_hosted_runner(self):
         def fake(argv, **kwargs):

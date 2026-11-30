@@ -282,9 +282,10 @@ def main() -> int:
         report = inspect_local_prerequisites()
         print("DEVELOPMENT_DOCKER_READINESS "
               + json.dumps(report, sort_keys=True, separators=(",", ":")))
-        # Exit zero indicates that the read-only inspection completed, NEVER
-        # that Docker is verified or any production admission was granted.
-        return 0
+        # A diagnostic report is not a production admission or Docker PASS.
+        # Keep every unverified outcome nonzero so shell/agent callers cannot
+        # accidentally treat successful data collection as authorization.
+        return 3 if report["status"] == "blocked" else 4
     try:
         result = verify_backend()
     except (IsolationError, subprocess.TimeoutExpired, OSError) as exc:
