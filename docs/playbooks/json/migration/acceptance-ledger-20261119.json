@@ -708,11 +708,11 @@
       "interruption_recovery_end_to_end_pass": false,
       "isolated_live_provider_shadow_pass": false,
       "json_activation": "shadow",
-      "json_fingerprint": "d0b54b17155b7126226242d462ccb8db3180654a244a5ce92ab8e1bb219f7ad7",
+      "json_fingerprint": "bf299c5db367ecbff576801f5117a3095cac2aa4efc456f1462c5e7804851770",
       "json_schema_pass": true,
       "json_semantic_known_capabilities_pass": true,
       "json_source_path": "docs/playbooks/json/migration/candidates/unsupported_readonly_triage_note.v1.json",
-      "json_version": "1.0.0-migration.1",
+      "json_version": "1.0.0-migration.2",
       "legacy_registry_version": "1.0.0",
       "legacy_retired": false,
       "legacy_source": "docs/playbooks/Jason-Unsupported-ReadOnly-Triage-Note-Pilot.md",
@@ -732,10 +732,9 @@
       ],
       "synthetic_dry_run_smoke_available": true,
       "unresolved_gaps": [
-        "Legacy gather_unsupported_triage classification and note rendering remain Python worker logic and have not yet been migrated as reusable registered capabilities.",
-        "Existing interpreter has no durable next_due_at/throttled retry/recheck scheduler, so blocked step does not implement legacy waiting state.",
-        "Trusted adapter must derive source-version, company identity, fingerprint ownership, note history and promotion from governed results; externally supplied facts are not authority.",
-        "Current candidate covers note publication/update path only; no claim of complete legacy-vs-JSON behavioral parity or live shadow acceptance."
+        "Exact selected activation, finite promotion and scoped read/write authority remain undeployed for this candidate.",
+        "Contact-dependent evidence requires the existing approved-v1 contact-read profile and scoped Observe authority; an absent profile must remain unavailable evidence, without a substitute read policy.",
+        "Real controlled pilot note readbacks, normal cadence/restart and dependent human-review handoff remain operationally unaccepted."
       ]
     },
     {
@@ -748,11 +747,11 @@
       "interruption_recovery_end_to_end_pass": false,
       "isolated_live_provider_shadow_pass": false,
       "json_activation": "shadow",
-      "json_fingerprint": "62acf6f182e33a550ae7a2143d681aff2a664b67782f0417de6f8d83565093b1",
+      "json_fingerprint": "e26b90fffec87b97bddc92769fd81aa76e55a02f86528e0e677f153d2226e680",
       "json_schema_pass": true,
       "json_semantic_known_capabilities_pass": true,
       "json_source_path": "docs/playbooks/json/migration/candidates/unsupported_triage_human_review.v1.json",
-      "json_version": "1.0.0-migration.2",
+      "json_version": "1.0.0-migration.3",
       "legacy_registry_version": "1.0.0",
       "legacy_retired": false,
       "legacy_source": "docs/playbooks/Jason-Unsupported-Triage-Human-Review-Handoff-Pilot.md",
@@ -771,7 +770,7 @@
       "synthetic_dry_run_smoke_available": true,
       "unresolved_gaps": [
         "The normal registered ticket dispatcher, original one-shot mutation checkpoint and independent queue/status readback are source-tested, but the exact selected candidate has not passed provider-connected operational acceptance.",
-        "The source-matched read-only triage and managed-note prerequisites must exist in the canonical worker store; the separate JSON read-only triage-note playbook still lacks a normal-worker producer binding.",
+        "The source now produces the triage and exact managed-note prerequisite through the shared registered worker; live producer-to-handoff cadence, original-claim recovery and no duplicate legacy execution remain unaccepted.",
         "Exact Owner-reviewed pilot tickets, current client scope, immutable activation, finite promotion and separately deployed actual Ticket Core policy consumption are required before execution.",
         "Live duplicate/restart recovery, continued source exclusion and end-to-end handoff verification remain unaccepted."
       ]

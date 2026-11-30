@@ -91,11 +91,30 @@ class SQLiteJsonShadowState:
               AND json_shadow_runs.client_id=excluded.client_id
               AND json_shadow_runs.target_id=excluded.target_id
               AND json_shadow_runs.playbook_id=excluded.playbook_id
+              AND json_shadow_runs.status != 'observation_complete'
             """, tuple(row[key] for key in (
                 "run_id", "playbook_id", "fingerprint", "client_id", "target_id",
                 "status", "step_id", "facts_json", "history_json", "due_at")))
             if self.db.execute("SELECT changes()").fetchone()[0] != 1:
                 raise JsonShadowBoundaryError("CHECKPOINT_IDENTITY_CHANGED")
+
+    def put_observation_once(self, row: Mapping[str, Any]) -> None:
+        """Retain an immutable read-only terminal, distinct from mutation claims."""
+        keys = ("run_id", "playbook_id", "fingerprint", "client_id", "target_id",
+                "status", "step_id", "facts_json", "history_json", "due_at")
+        if (set(row) != set(keys) or row["status"] != "observation_complete"
+                or row["due_at"] is not None):
+            raise JsonShadowBoundaryError("OBSERVATION_COMPLETION_INVALID")
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            existing = self.get(row["run_id"])
+            if existing is not None:
+                if existing != dict(row):
+                    raise JsonShadowBoundaryError("OBSERVATION_COMPLETION_CHANGED")
+                return
+            self.db.execute("INSERT INTO json_shadow_runs(" + ",".join(keys) + ") "
+                            "VALUES(" + ",".join("?" for _ in keys) + ")",
+                            tuple(row[key] for key in keys))
 
     def close(self) -> None:
         self.db.close()

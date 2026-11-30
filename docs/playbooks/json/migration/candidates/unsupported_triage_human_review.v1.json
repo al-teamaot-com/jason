@@ -3,7 +3,7 @@
   "playbook": {
     "id": "unsupported_triage_human_review",
     "name": "Jason - Unsupported Triage Human Review Handoff Pilot",
-    "version": "1.0.0-migration.2",
+    "version": "1.0.0-migration.3",
     "lifecycle": "pilot",
     "target_type": "ticket",
     "owner": "AOT Service Manager",
@@ -41,7 +41,8 @@
       "action_correlation",
       "next_due_at"
     ],
-    "waiting_and_retry": "existing_worker_contract"
+    "waiting_and_retry": "existing_worker_contract",
+    "managed_note_prerequisite": "Current exact selected producer plus original verified mutation or immutable read-only observation; historical legacy cache is insufficient when JSON provenance or selection exists."
   },
   "steps": [
     {
@@ -311,7 +312,7 @@
     "legacy_source_blob_sha": "5f28c92f9d44e7f2a58cec30258b7d8f4c08ab27",
     "known_gaps": [
       "The normal registered ticket dispatcher, original one-shot mutation checkpoint and independent queue/status readback are source-tested, but the exact selected candidate has not passed provider-connected operational acceptance.",
-      "The source-matched read-only triage and managed-note prerequisites must exist in the canonical worker store; the separate JSON read-only triage-note playbook still lacks a normal-worker producer binding.",
+      "The source now produces the triage and exact managed-note prerequisite through the shared registered worker; live producer-to-handoff cadence, original-claim recovery and no duplicate legacy execution remain unaccepted.",
       "Exact Owner-reviewed pilot tickets, current client scope, immutable activation, finite promotion and separately deployed actual Ticket Core policy consumption are required before execution.",
       "Live duplicate/restart recovery, continued source exclusion and end-to-end handoff verification remain unaccepted."
     ],

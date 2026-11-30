@@ -384,6 +384,48 @@ class SQLiteJsonMutationCheckpoint:
             raise JsonGovernedMutationBoundaryError("NOTE_APPEND_RECEIPT_UNTRUSTED") from exc
         return receipt
 
+    def latest_managed_note_receipt(self, *, document: PlaybookDocument,
+                                    client_id: str, target_id: str):
+        """Exact completed managed-note proof for cache repair and dependencies.
+
+        This SELECT-only read uses the original immutable completion scope and
+        declared verification graph. Historical incomplete receipts cannot
+        silently become provenance for a new dependent action.
+        """
+        from types import SimpleNamespace
+        row = self.db.execute(
+            "SELECT * FROM json_mutation_checkpoints WHERE client_id=? AND target_id=?"
+            " AND playbook_id=? AND state='verified' ORDER BY rowid DESC LIMIT 1",
+            (client_id, target_id, document.playbook_id)).fetchone()
+        if row is None:
+            return None
+        record = dict(row)
+        try:
+            verification, fact, terminal = _verification_contract(SimpleNamespace(**record), document)
+            receipt = json.loads(record["verified_note_receipt_json"])
+            _note_need(isinstance(receipt, dict) and set(receipt) == {
+                "ticket_id", "client_id", "note_id", "creator_resource_id", "title",
+                "body_sha256", "ticket_lifecycle_sha256", "source_identity_sha256", "stable_source_sha256", "source_version"}, "MANAGED_RECEIPT_FIELDS_INVALID")
+            _note_need(receipt["ticket_id"] == target_id and receipt["client_id"] == client_id
+                and type(receipt["note_id"]) is int and receipt["note_id"] > 0
+                and type(receipt["creator_resource_id"]) is int and receipt["creator_resource_id"] > 0
+                and receipt["title"] == document.payload["expected_state"]["managed_note_title"]
+                and all(isinstance(receipt[k], str) and re.fullmatch(r"[0-9a-f]{64}", receipt[k])
+                        for k in ("body_sha256", "ticket_lifecycle_sha256", "source_identity_sha256", "stable_source_sha256"))
+                and isinstance(receipt["source_version"], str) and 0 < len(receipt["source_version"]) <= 256
+                and record["verification_step_id"] == verification.step_id
+                and record["terminal_step_id"] == terminal
+                and record["verified_scope_sha256"] == verified_completion_scope_sha256(record)
+                and record["evidence_sha256"] == _digest({
+                    "intent_fingerprint": record["intent_fingerprint"],
+                    "verification_step_id": verification.step_id, "verified_fact": fact,
+                    "terminal_step_id": terminal, "observed": receipt}),
+                "MANAGED_RECEIPT_UNTRUSTED")
+        except (ValueError, TypeError, KeyError) as exc:
+            raise JsonGovernedMutationBoundaryError("MANAGED_RECEIPT_UNTRUSTED") from exc
+        return {"receipt": receipt, "run_id": record["run_id"],
+                "intent_fingerprint": record["intent_fingerprint"]}
+
     def pending_managed_note(self, *, document: PlaybookDocument,
                              client_id: str, target_id: str) -> JsonMutationPlan | None:
         """Recover the original exact pending intent; never mint a retry."""
@@ -563,6 +605,11 @@ def _verification_contract(plan: JsonMutationPlan, document: PlaybookDocument):
         profiles[plan.playbook_id] = (
             "service.ticket.notes.search", {"ticket_id": plan.target_id},
             "exact_appended_note_creator_body_and_baseline_readback", "verified_complete")
+    if (plan.playbook_id not in profiles and
+            document.payload.get("expected_state", {}).get("note_mode") == "managed_internal"):
+        profiles[plan.playbook_id] = (
+            "service.ticket.notes.search", {"ticket_id": plan.target_id},
+            "exact_managed_note_creator_body_and_fingerprint_readback", "verified_complete")
     if plan.playbook_id not in profiles:
         raise JsonGovernedMutationBoundaryError("MUTATION_VERIFICATION_PROFILE_UNSUPPORTED")
     capability, arguments, fact_name, terminal = profiles[plan.playbook_id]
@@ -632,12 +679,33 @@ def _bounded_ticket_read(
     return dict(ticket)
 
 
+def _validate_managed_note_dependency(value, client_id, target_id):
+    keys = {"kind", "run_id", "playbook_id", "version", "fingerprint", "client_id", "target_id",
+            "note_run_id", "note_proof_kind", "note_proof_id", "note_proof_sha256", "note_id", "note_creator_id", "body_sha256", "source_version",
+            "source_identity_sha256", "stable_source_sha256"}
+    if (not isinstance(value, Mapping) or set(value) != keys
+            or value["kind"] != "verified_managed_note_dependency_v1"
+            or value["client_id"] != client_id or value["target_id"] != target_id
+            or value["note_proof_kind"] not in {"mutation", "observation"}
+            or not isinstance(value["note_proof_id"], str)
+            or re.fullmatch(r"[0-9a-f]{64}" if value["note_proof_kind"] == "mutation" else
+                            r"managed-note-observation:[0-9a-f]{64}", value["note_proof_id"]) is None
+            or type(value["note_id"]) is not int or value["note_id"] <= 0
+            or type(value["note_creator_id"]) is not int or value["note_creator_id"] <= 0
+            or not all(isinstance(value[k], str) and 0 < len(value[k]) <= 256 for k in
+                       ("run_id", "note_run_id", "playbook_id", "version", "source_version"))
+            or not all(isinstance(value[k], str) and re.fullmatch(r"[0-9a-f]{64}", value[k]) for k in
+                       ("fingerprint", "note_proof_sha256", "body_sha256", "source_identity_sha256", "stable_source_sha256"))):
+        raise JsonGovernedMutationBoundaryError("MUTATION_MANAGED_NOTE_DEPENDENCY_INVALID")
+
+
 def _assert_exact_mutation_intent(
     plan: JsonMutationPlan, document: PlaybookDocument,
 ) -> None:
     """Recalculate immutable source/target/argument intent before any claim."""
-    if (plan.evidence_binding is not None or
-        plan.playbook_id != document.playbook_id or
+    if plan.evidence_binding is not None:
+        _validate_managed_note_dependency(plan.evidence_binding, plan.client_id, plan.target_id)
+    if (plan.playbook_id != document.playbook_id or
         plan.playbook_version != document.version or
         plan.document_fingerprint != document.fingerprint or
         plan.capability != "service.ticket.update" or
@@ -660,6 +728,7 @@ def _assert_exact_mutation_intent(
         "arguments": dict(plan.arguments),
         "approval_classification": plan.approval_classification,
         "required_readback_fields": sorted(plan.expected_verified_fields),
+        **({"evidence_binding": dict(plan.evidence_binding)} if plan.evidence_binding is not None else {}),
     }
     if (plan.approval_classification != "modifying" or
         sha256(_canonical(intent).encode()).hexdigest() != plan.intent_fingerprint):
@@ -859,6 +928,16 @@ def _note_lifecycle(ticket: Mapping[str, Any]) -> Mapping[str, Any]:
     return {k: ticket[k] for k in _LIFECYCLE_FIELDS}
 
 
+def _managed_note_source(ticket: Mapping[str, Any]):
+    return {**_note_lifecycle(ticket), "ticketNumber": ticket.get("ticketNumber"),
+            "contactID": ticket.get("contactID")}
+
+
+def _managed_note_stable_source(ticket: Mapping[str, Any]):
+    return {key: value for key, value in _managed_note_source(ticket).items()
+            if key not in {"queueID", "status"}}
+
+
 def _note_records(response: Mapping[str, Any]) -> list[Mapping[str, Any]]:
     _note_need(isinstance(response, Mapping), "NOTE_GOVERNED_READ_INCOMPLETE")
     evidence = response.get("evidence")
@@ -867,6 +946,14 @@ def _note_records(response: Mapping[str, Any]) -> list[Mapping[str, Any]]:
                and isinstance(data.get("items"), list),
                "NOTE_GOVERNED_READ_INCOMPLETE")
     items = data["items"]
+    for part in (data, data.get("pageDetails", {}), data.get("jasonPagination", {})):
+        _note_need(isinstance(part, Mapping) and not any(part.get(key) for key in
+            ("has_more", "hasMore", "next_cursor", "nextCursor", "nextPageUrl", "next_page_url")),
+            "NOTE_GOVERNED_READ_TRUNCATED")
+        for key in ("total_count", "totalCount"):
+            if key in part:
+                _note_need(type(part[key]) is int and part[key] == len(items),
+                           "NOTE_GOVERNED_READ_TRUNCATED")
     pagination = data.get("jasonPagination")
     page = data.get("pageDetails")
     if pagination is not None:
@@ -992,6 +1079,10 @@ def _note_payload(document: PlaybookDocument, arguments: Mapping[str, Any],
         _note_need(payload["title"] == base or re.fullmatch(
             re.escape(base) + r" (?:[2-9]|[1-9][0-9]+)", payload["title"]) is not None,
             "NOTE_REVIEWED_TITLE_CHANGED")
+    elif expected.get("note_mode") == "managed_internal":
+        _note_need(payload["title"] == expected.get("managed_note_title")
+                   and expected.get("internal_note_type") == 3 and expected.get("publish") == 2,
+                   "NOTE_REVIEWED_MANAGED_CONTRACT_CHANGED")
     elif expected.get("note_mode") == "append_history":
         _note_need(capability == "service.ticket.note.create"
                    and payload["title"] == expected.get("append_note_title")
@@ -1005,7 +1096,12 @@ def _note_payload(document: PlaybookDocument, arguments: Mapping[str, Any],
 def _note_projection_contract(document: PlaybookDocument, projection: Any):
     from .json_activity_projection import ActivityProjectionIntent
     from .json_gpt_insights_projection import GptInsightProjection
-    from .json_internal_note_projection import AppendInternalNoteProjection
+    from .json_internal_note_projection import AppendInternalNoteProjection, ManagedInternalNoteProjection
+    if (type(projection) is ManagedInternalNoteProjection and
+            document.payload["expected_state"].get("note_mode") == "managed_internal"):
+        return (projection.prior_sha256, projection.revised_sha256, "projection_gate",
+                "verified_managed_note_disposition", "verified_exact_note_mutation_arguments",
+                "exact_promoted_internal_note_create", "exact_promoted_owned_internal_note_update")
     if (type(projection) is AppendInternalNoteProjection and
             document.payload["expected_state"].get("note_mode") == "append_history"):
         return (None, projection.revised_sha256, "append_gate",
@@ -1079,6 +1175,10 @@ def build_projected_managed_note_plan(
         "ticket_read": _note_ticket_selector(document, client_id=client_id,
                                              target_id=target_id),
     }
+    if document.payload["expected_state"].get("note_mode") == "managed_internal":
+        binding["source_identity_sha256"] = _digest(_managed_note_source(source_snapshot))
+        binding["stable_source_sha256"] = _digest(_managed_note_stable_source(source_snapshot))
+        binding["source_version"] = source_snapshot.get("lastTrackedModificationDateTime") or source_snapshot.get("lastActivityDate")
     if document.payload["expected_state"].get("note_mode") == "append_history":
         from .json_internal_note_projection import validate_append_baseline, validate_append_state
         binding["append_baseline"] = list(validate_append_baseline(projection.baseline))
@@ -1130,11 +1230,20 @@ def _assert_projected_note_intent(plan: JsonMutationPlan, document: PlaybookDocu
         "ticket_snapshot_sha256", "ticket_lifecycle_sha256",
     }
     append_mode = document.payload["expected_state"].get("note_mode") == "append_history"
-    allowed_keys = (binding_keys | {"ticket_read", "append_baseline", "append_state"},) if append_mode else (
-        binding_keys, binding_keys | {"ticket_read"})
+    managed_mode = document.payload["expected_state"].get("note_mode") == "managed_internal"
+    allowed_keys = ((binding_keys | {"ticket_read", "source_identity_sha256", "stable_source_sha256", "source_version"},) if managed_mode else
+        (binding_keys | {"ticket_read", "append_baseline", "append_state"},) if append_mode else
+        (binding_keys, binding_keys | {"ticket_read"}))
     _note_need(isinstance(binding, Mapping) and set(binding) in allowed_keys
         and binding["kind"] == "managed_internal_note_v1",
         "NOTE_EVIDENCE_BINDING_REQUIRED")
+    if managed_mode:
+        _note_need(isinstance(binding["source_version"], str) and 0 < len(binding["source_version"]) <= 256
+                   and isinstance(binding["stable_source_sha256"], str)
+                   and re.fullmatch(r"[0-9a-f]{64}", binding["stable_source_sha256"])
+                   and isinstance(binding["source_identity_sha256"], str) and
+                   re.fullmatch(r"[0-9a-f]{64}", binding["source_identity_sha256"]),
+                   "NOTE_SOURCE_IDENTITY_HASH_CHANGED")
     if append_mode:
         from .json_internal_note_projection import validate_append_baseline, validate_append_state
         validate_append_baseline(binding["append_baseline"])
@@ -1225,6 +1334,9 @@ def _note_after(reads: Any, plan: JsonMutationPlan,
     current = _note_current_ticket(reads, plan=plan, document=document)
     _note_need(_digest(_note_lifecycle(current)) == plan.evidence_binding["ticket_lifecycle_sha256"],
                "NOTE_TICKET_LIFECYCLE_CHANGED")
+    if "source_identity_sha256" in plan.evidence_binding:
+        _note_need(_digest(_managed_note_source(current)) == plan.evidence_binding["source_identity_sha256"],
+                   "NOTE_SOURCE_IDENTITY_CHANGED")
     verification, _, _ = _verification_contract(plan, document)
     if "append_baseline" in plan.evidence_binding:
         notes, current_baseline = _note_append_records(reads, plan=plan, verification=verification)
@@ -1248,6 +1360,10 @@ def _note_after(reads: Any, plan: JsonMutationPlan,
             "creator_resource_id": plan.evidence_binding["creator_resource_id"],
             "body_sha256": plan.evidence_binding["revised_sha256"],
             "ticket_lifecycle_sha256": plan.evidence_binding["ticket_lifecycle_sha256"],
+            **({"source_identity_sha256": plan.evidence_binding["source_identity_sha256"],
+                "source_version": plan.evidence_binding["source_version"],
+                "stable_source_sha256": plan.evidence_binding["stable_source_sha256"]}
+               if "source_identity_sha256" in plan.evidence_binding else {}),
             **({"append_state": dict(plan.evidence_binding["append_state"])}
                if "append_baseline" in plan.evidence_binding else {})}
 
@@ -1322,3 +1438,137 @@ def reconcile_projected_managed_note(
         return False
     checkpoint.complete(plan, document=document, evidence=observed)
     return True
+
+
+def observe_current_managed_note(
+    *, document, producer_run_id, client_id, target_id, source_version,
+    source_snapshot, body, creator_resource_id, last_owned_sha256, read_port, state_path,
+):
+    """Record fresh read-only adoption of an already verified owned note.
+
+    This is an immutable observation in the existing JSON run store. It creates
+    no mutation claim, approval, provider action or manufactured write receipt.
+    """
+    from autonomous_remediation.json_shadow_integration import SQLiteJsonShadowState
+    from .json_internal_note_projection import plan_managed_internal_note
+    from .managed_ticket_notes import exact_named_note
+    from autonomous_remediation.playbook_document import validate_playbook_document
+    _note_need(validate_playbook_document(document.payload).fingerprint == document.fingerprint
+               and document.autonomy_activation == "shadow"
+               and document.payload.get("scope", {}).get("direct_provider_access") is False,
+               "NOTE_OBSERVATION_DOCUMENT_CHANGED")
+    expected = document.payload.get("expected_state", {})
+    _note_need(source_version == (source_snapshot.get("lastTrackedModificationDateTime") or source_snapshot.get("lastActivityDate"))
+               and expected.get("note_mode") == "managed_internal"
+               and isinstance(source_version, str) and 0 < len(source_version) <= 256,
+               "NOTE_OBSERVATION_SCOPE_INVALID")
+    _note_need(isinstance(producer_run_id, str) and
+               re.fullmatch(r"registered-ticket:[0-9a-f]{64}", producer_run_id),
+               "NOTE_OBSERVATION_PRODUCER_INVALID")
+    selector = _note_ticket_selector(document, client_id=client_id, target_id=target_id)
+    history = []
+
+    class ObservedReads:
+        client_id = read_port.client_id
+        def execute(self, capability, arguments):
+            result = read_port.execute(capability, arguments)
+            _note_need(result.get("status") == "succeeded"
+                       and result.get("capability") == capability
+                       and isinstance(result.get("correlation_id"), str)
+                       and 0 < len(result["correlation_id"]) <= 256,
+                       "NOTE_OBSERVATION_READ_IDENTITY_MISSING")
+            history.append({"capability": capability, "arguments": dict(arguments),
+                "correlation_id": result["correlation_id"], "response_sha256": _digest(result)})
+            return result
+
+    reads = ObservedReads()
+    current = _note_read_ticket(reads, selector=selector, client_id=client_id, target_id=target_id)
+    _note_need(current == source_snapshot, "NOTE_OBSERVATION_SOURCE_CHANGED")
+    response = reads.execute("service.ticket.notes.search", {"ticket_id": target_id})
+    projection = plan_managed_internal_note(ticket_id=int(target_id),
+        title=expected["managed_note_title"], body=body, notes_response=response,
+        creator_resource_id=creator_resource_id, last_owned_sha256=last_owned_sha256)
+    _note_need(projection.disposition == "current", "NOTE_OBSERVATION_NOT_CURRENT")
+    note = exact_named_note(_note_records(response), title=expected["managed_note_title"])
+    _note_need(_note_read_ticket(reads, selector=selector, client_id=client_id, target_id=target_id) == current,
+               "NOTE_OBSERVATION_SOURCE_CHANGED")
+    terminal = JsonPlaybookInterpreter(document).instruction(step_id="projection_gate",
+        facts={"verified_managed_note_disposition": "current"})
+    _note_need(terminal.step_type == "complete" and terminal.step_id == "current",
+               "NOTE_OBSERVATION_TERMINAL_CHANGED")
+    receipt = {"ticket_id": target_id, "client_id": client_id, "note_id": _positive_id(note["id"]),
+        "creator_resource_id": creator_resource_id, "title": expected["managed_note_title"],
+        "body_sha256": projection.revised_sha256, "ticket_lifecycle_sha256": _digest(_note_lifecycle(current)),
+        "source_identity_sha256": _digest(_managed_note_source(current)),
+        "stable_source_sha256": _digest(_managed_note_stable_source(current)), "source_version": source_version}
+    facts = {"kind": "managed_internal_note_observation_v1", "producer_run_id": producer_run_id,
+        "playbook_version": document.version, "source_version": source_version,
+        "source_snapshot_sha256": _digest(current), "receipt": receipt}
+    row = {"playbook_id": document.playbook_id, "fingerprint": document.fingerprint,
+        "client_id": client_id, "target_id": target_id, "status": "observation_complete",
+        "step_id": terminal.step_id, "facts_json": _canonical(facts), "history_json": _canonical(history),
+        "due_at": None}
+    observation_id = "managed-note-observation:" + _digest(row)
+    state = SQLiteJsonShadowState(state_path)
+    try:
+        state.put_observation_once({"run_id": observation_id, **row})
+    finally:
+        state.close()
+    return {"kind": "observation", "observation_id": observation_id,
+        "producer_run_id": producer_run_id, "source_version": source_version, "receipt": receipt}
+
+
+def read_managed_note_observation(*, checkpoint, observation_id, document,
+                                 producer_run_id, client_id, target_id):
+    """Validate one original observation without initializing or migrating state."""
+    _note_need(isinstance(observation_id, str) and
+        re.fullmatch(r"managed-note-observation:[0-9a-f]{64}", observation_id),
+        "NOTE_OBSERVATION_ID_INVALID")
+    row = checkpoint.db.execute("SELECT * FROM json_shadow_runs WHERE run_id=?",
+                                (observation_id,)).fetchone()
+    _note_need(row is not None, "NOTE_OBSERVATION_MISSING")
+    row = dict(row)
+    ident = row.pop("run_id")
+    _note_need(ident == "managed-note-observation:" + _digest(row)
+        and row["playbook_id"] == document.playbook_id and row["fingerprint"] == document.fingerprint
+        and row["client_id"] == client_id and row["target_id"] == target_id
+        and row["status"] == "observation_complete" and row["step_id"] == "current"
+        and row["due_at"] is None, "NOTE_OBSERVATION_SCOPE_CHANGED")
+    facts, history = json.loads(row["facts_json"]), json.loads(row["history_json"])
+    _note_need(isinstance(facts, dict) and set(facts) == {"kind", "producer_run_id",
+        "playbook_version", "source_version", "source_snapshot_sha256", "receipt"}
+        and facts["kind"] == "managed_internal_note_observation_v1"
+        and facts["producer_run_id"] == producer_run_id and facts["playbook_version"] == document.version
+        and isinstance(facts["source_version"], str) and 0 < len(facts["source_version"]) <= 256
+        and re.fullmatch(r"[0-9a-f]{64}", str(facts["source_snapshot_sha256"])),
+        "NOTE_OBSERVATION_FACTS_CHANGED")
+    selector = _note_ticket_selector(document, client_id=client_id, target_id=target_id)
+    expected_reads = [(selector["capability"], selector["arguments"]),
+                      ("service.ticket.notes.search", {"ticket_id": target_id}),
+                      (selector["capability"], selector["arguments"])]
+    _note_need(isinstance(history, list) and len(history) == 3, "NOTE_OBSERVATION_READS_CHANGED")
+    for entry, (cap, args) in zip(history, expected_reads):
+        _note_need(isinstance(entry, dict) and set(entry) == {
+            "capability", "arguments", "correlation_id", "response_sha256"}
+            and entry["capability"] == cap and entry["arguments"] == args
+            and isinstance(entry["correlation_id"], str) and 0 < len(entry["correlation_id"]) <= 256
+            and re.fullmatch(r"[0-9a-f]{64}", str(entry["response_sha256"])),
+            "NOTE_OBSERVATION_READS_CHANGED")
+    receipt = facts["receipt"]
+    _note_need(isinstance(receipt, dict) and set(receipt) == {
+        "ticket_id", "client_id", "note_id", "creator_resource_id", "title",
+        "body_sha256", "ticket_lifecycle_sha256", "source_identity_sha256", "stable_source_sha256", "source_version"}
+        and receipt["ticket_id"] == target_id and receipt["client_id"] == client_id
+        and type(receipt["note_id"]) is int and receipt["note_id"] > 0
+        and type(receipt["creator_resource_id"]) is int and receipt["creator_resource_id"] > 0
+        and receipt["source_version"] == facts["source_version"]
+        and receipt["title"] == document.payload["expected_state"].get("managed_note_title")
+        and all(re.fullmatch(r"[0-9a-f]{64}", str(receipt[key])) for key in
+            ("body_sha256", "ticket_lifecycle_sha256", "source_identity_sha256", "stable_source_sha256")),
+        "NOTE_OBSERVATION_RECEIPT_CHANGED")
+    terminal = JsonPlaybookInterpreter(document).instruction(step_id="projection_gate",
+        facts={"verified_managed_note_disposition": "current"})
+    _note_need(terminal.step_type == "complete" and terminal.step_id == "current",
+               "NOTE_OBSERVATION_TERMINAL_CHANGED")
+    return {"kind": "observation", "observation_id": observation_id,
+        "producer_run_id": producer_run_id, "source_version": facts["source_version"], "receipt": receipt}

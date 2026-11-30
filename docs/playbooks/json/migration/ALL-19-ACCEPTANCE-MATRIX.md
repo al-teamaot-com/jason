@@ -8,7 +8,7 @@ Track the entire migration outcome using current candidate identities and explic
 
 - Fully accepted for operational use: **0 of 19**.
 - Canonical source candidates: **19**, with schema/known-capability/exact legacy mutation-scope validation.
-- Connected execution source: **five normal ticket-worker bindings**, plus the **Windows Time read-only scheduled path**. These six paths do not establish full behavioral parity for six playbooks.
+- Connected execution source: **six normal ticket-worker bindings**, plus the **Windows Time read-only scheduled path**. These seven paths do not establish full behavioral parity for seven playbooks.
 - Client-information lifecycle state and evidence checks are implemented but have no normal JSON worker binding, exact delivery-correlation proof or originating JSON continuation.
 - Offline Context uses the canonical maximum of one active fixed-server witness. The legacy Python loop could try another after failure; that difference is documented in its source review and is not covered by an equivalence claim.
 - Production activation and legacy retirement remain unauthorized by this matrix.
@@ -34,8 +34,8 @@ Track the entire migration outcome using current candidate identities and explic
 | vulscan_multi_device_split | 1.0.0-migration.3 | Normal worker: retained split/child execution | NOT ACCEPTED |
 | windows_time_source | 0.1.0-migration.1 | Scheduled read-only source path; full self-heal absent | NOT ACCEPTED |
 | client_information_request | 1.0.0-migration.4 | No normal JSON worker binding | NOT ACCEPTED |
-| unsupported_readonly_triage_note | 1.0.0-migration.1 | No normal JSON worker binding | NOT ACCEPTED |
-| unsupported_triage_human_review | 1.0.0-migration.2 | Normal worker: handoff using persisted triage/note | NOT ACCEPTED |
+| unsupported_readonly_triage_note | 1.0.0-migration.2 | Normal worker: existing triage lifecycle and managed internal note | NOT ACCEPTED |
+| unsupported_triage_human_review | 1.0.0-migration.3 | Normal worker: handoff using immutable producer/note provenance | NOT ACCEPTED |
 
 ## Verified live registry and consumer observation
 
@@ -273,21 +273,20 @@ Immutable fingerprint: 428c0619c9294c8d5d5f2cbd432497344cac55bb04db4cf9d3adefcd9
 
 Source: docs/playbooks/Jason-Unsupported-ReadOnly-Triage-Note-Pilot.md
 Candidate: docs/playbooks/json/migration/candidates/unsupported_readonly_triage_note.v1.json
-Immutable fingerprint: d0b54b17155b7126226242d462ccb8db3180654a244a5ce92ab8e1bb219f7ad7
+Immutable fingerprint: bf299c5db367ecbff576801f5117a3095cac2aa4efc456f1462c5e7804851770
 
-- Legacy gather_unsupported_triage classification and note rendering remain Python worker logic and have not yet been migrated as reusable registered capabilities.
-- Existing interpreter has no durable next_due_at/throttled retry/recheck scheduler, so blocked step does not implement legacy waiting state.
-- Trusted adapter must derive source-version, company identity, fingerprint ownership, note history and promotion from governed results; externally supplied facts are not authority.
-- Current candidate covers note publication/update path only; no claim of complete legacy-vs-JSON behavioral parity or live shadow acceptance.
+- Exact selected activation, finite promotion and scoped read/write authority remain undeployed for this candidate.
+- Contact-dependent evidence requires the existing approved-v1 contact-read profile and scoped Observe authority; an absent profile must remain unavailable evidence, without a substitute read policy.
+- Real controlled pilot note readbacks, normal cadence/restart and dependent human-review handoff remain operationally unaccepted.
 
 ### unsupported_triage_human_review
 
 Source: docs/playbooks/Jason-Unsupported-Triage-Human-Review-Handoff-Pilot.md
 Candidate: docs/playbooks/json/migration/candidates/unsupported_triage_human_review.v1.json
-Immutable fingerprint: 62acf6f182e33a550ae7a2143d681aff2a664b67782f0417de6f8d83565093b1
+Immutable fingerprint: e26b90fffec87b97bddc92769fd81aa76e55a02f86528e0e677f153d2226e680
 
 - The normal registered ticket dispatcher, original one-shot mutation checkpoint and independent queue/status readback are source-tested, but the exact selected candidate has not passed provider-connected operational acceptance.
-- The source-matched read-only triage and managed-note prerequisites must exist in the canonical worker store; the separate JSON read-only triage-note playbook still lacks a normal-worker producer binding.
+- The source now produces the triage and exact managed-note prerequisite through the shared registered worker; live producer-to-handoff cadence, original-claim recovery and no duplicate legacy execution remain unaccepted.
 - Exact Owner-reviewed pilot tickets, current client scope, immutable activation, finite promotion and separately deployed actual Ticket Core policy consumption are required before execution.
 - Live duplicate/restart recovery, continued source exclusion and end-to-end handoff verification remain unaccepted.
 

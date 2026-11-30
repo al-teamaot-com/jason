@@ -38,6 +38,8 @@ class RegisteredTicketBinding:
     validate_context: Callable[[ReviewedShadowEntry], None]
     execute: Callable[["RegisteredTicketContext"], Mapping[str, Any]]
     verify_read: Callable[["RegisteredTicketContext", str, Mapping[str, Any]], bool]
+    reads_require_action_promotion: bool = True
+    read_policy_requirements: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -56,6 +58,8 @@ class RegisteredTicketContext:
     actions: Any = None
     recovery_reads: Any = None
     can_start_action: Any = None
+    source_admission: Any = None
+    prerequisite: Any = None
 
 
 def _positive_id(value):
@@ -72,6 +76,26 @@ def _canonical(value):
                       ensure_ascii=False, allow_nan=False)
 
 
+@dataclass(frozen=True)
+class RegisteredTicketPrerequisite:
+    entry: ReviewedShadowEntry
+    document: PlaybookDocument
+    run_id: str
+    require_current: Callable[[], None]
+
+
+def _registered_run_id(entry, active):
+    selection, document = entry.selection, active.document
+    material = {
+        "playbook_id": selection.playbook_id, "version": selection.version,
+        "fingerprint": selection.fingerprint, "client_id": selection.client_id,
+        "target_id": selection.target_id, "reads": sorted(selection.allowed_read_capabilities),
+        "selector_context": dict(entry.selector_context),
+        "activation": [active.activated_by, active.activated_at],
+    }
+    return "registered-ticket:" + sha256(_canonical(material).encode()).hexdigest()
+
+
 class RegisteredJsonTicketDispatcher:
     """Use current reviewed bindings without a new scheduler or approval path."""
 
@@ -79,6 +103,7 @@ class RegisteredJsonTicketDispatcher:
                  request_factory, orchestrator, promotion_store,
                  bindings: tuple[RegisteredTicketBinding, ...],
                  delegated_playbook_ids: frozenset[str] = frozenset(),
+                 read_policy_bindings: Mapping[str, str] | None = None,
                  clock=lambda: datetime.now(timezone.utc)):
         if type(bindings) is not tuple or not bindings:
             raise JsonShadowBoundaryError("REGISTERED_TICKET_BINDINGS_REQUIRED")
@@ -88,16 +113,24 @@ class RegisteredJsonTicketDispatcher:
                     or not binding.playbook_id
                     or type(binding.read_capabilities) is not frozenset
                     or type(binding.action_capabilities) is not frozenset
+                    or type(binding.reads_require_action_promotion) is not bool
                     or not binding.read_capabilities
                     or binding.read_capabilities & binding.action_capabilities
                     or not all(callable(x) for x in (
                         binding.validate_context, binding.execute, binding.verify_read))
                     or binding.playbook_id in self.bindings):
                 raise JsonShadowBoundaryError("REGISTERED_TICKET_BINDING_INVALID")
+            requirements = binding.read_policy_requirements
+            if (type(requirements) is not tuple or any(type(item) is not tuple or len(item) != 2
+                    or item[0] not in binding.read_capabilities
+                    or not isinstance(item[1], str) or not item[1] for item in requirements)
+                    or len(dict(requirements)) != len(requirements)):
+                raise JsonShadowBoundaryError("REGISTERED_TICKET_READ_POLICY_INVALID")
             self.bindings[binding.playbook_id] = binding
         if (type(delegated_playbook_ids) is not frozenset
                 or delegated_playbook_ids & self.bindings.keys()):
             raise JsonShadowBoundaryError("REGISTERED_TICKET_DELEGATION_CONFLICT")
+        self.read_policy_bindings = dict(read_policy_bindings or {})
         self.policy = policy
         self.registry_path = Path(registry_path)
         self.request_factory = request_factory
@@ -128,7 +161,7 @@ class RegisteredJsonTicketDispatcher:
         # Disabled and unknown bindings remain excluded from legacy execution.
         return self.policy.legacy_ticket_holds()
 
-    def sync(self, *, work_store, ticket_id, candidate=None, max_actions=1):
+    def sync(self, *, work_store, ticket_id, candidate=None, max_actions=1, source_admission=None):
         if (not isinstance(work_store, SQLiteOperationalWorkStore)
                 or not work_store.path.is_absolute() or work_store.path.is_symlink()
                 or work_store.path.resolve() == self.registry_path.resolve()):
@@ -149,7 +182,7 @@ class RegisteredJsonTicketDispatcher:
                 result = {"status": "disabled"}
             else:
                 try:
-                    result = self._execute(entry, binding, work_store, candidate, budget)
+                    result = self._execute(entry, binding, work_store, candidate, budget, source_admission)
                 except Exception as exc:
                     # A failed binding cannot enable another legacy path or
                     # publish raw provider exception material into the audit.
@@ -161,7 +194,7 @@ class RegisteredJsonTicketDispatcher:
         return {"status": results[0]["status"] if len(results) == 1 else "bindings_checked",
                 "bindings": results, "action_attempts": budget["attempts"]}
 
-    def _execute(self, entry, binding, work_store, candidate, budget):
+    def _execute(self, entry, binding, work_store, candidate, budget, source_admission=None):
         binding.validate_context(entry)
         selection = entry.selection
         if selection.allowed_read_capabilities != binding.read_capabilities:
@@ -188,6 +221,11 @@ class RegisteredJsonTicketDispatcher:
         raw_reads = GovernedAutonomyReadPort(request_factory=self.request_factory,
             orchestrator=self.orchestrator, client_id=selection.client_id,
             policy_id="registered-json-ticket-read-v1")
+        policy_reads = {cap: GovernedAutonomyReadPort(request_factory=self.request_factory,
+            orchestrator=self.orchestrator, client_id=selection.client_id, policy_id=policy)
+            for cap, policy in binding.read_policy_requirements
+            if self.read_policy_bindings.get(cap) == policy}
+        required_read_policies = dict(binding.read_policy_requirements)
         raw_actions = GovernedAutonomyActionPort(request_factory=self.request_factory,
             orchestrator=self.orchestrator, promotion_store=self.promotion_store,
             client_id=selection.client_id)
@@ -197,6 +235,18 @@ class RegisteredJsonTicketDispatcher:
                 "playbook-autonomy:" + document.playbook_id, (capability,))
 
         promotion_ids = {}
+        read_promotion_scope = None
+        if not binding.reads_require_action_promotion:
+            read_promotion_scope = _canonical(self.promotion_store.scope_binding(
+                playbook_id=document.playbook_id, playbook_version=document.version,
+                policy_id="playbook-autonomy:" + document.playbook_id))
+
+        def require_read_scope():
+            require_current()
+            if read_promotion_scope is not None and _canonical(self.promotion_store.scope_binding(
+                    playbook_id=document.playbook_id, playbook_version=document.version,
+                    policy_id="playbook-autonomy:" + document.playbook_id)) != read_promotion_scope:
+                raise JsonShadowBoundaryError("REGISTERED_TICKET_PROMOTION_CHANGED")
 
         def require_current():
             guard.require_current()
@@ -207,7 +257,7 @@ class RegisteredJsonTicketDispatcher:
                     or work.phase not in {"complete", "escalated", "blocked"}):
                 raise JsonShadowBoundaryError("REGISTERED_TICKET_LEGACY_WORK_NOT_QUIESCENT")
         def require_authority():
-            require_current()
+            require_read_scope()
             current = {name: raw_actions._standing_policy(scope(name), name).promotion_approval_id
                        for name in sorted(binding.action_capabilities)}
             if promotion_ids and current != promotion_ids:
@@ -219,20 +269,14 @@ class RegisteredJsonTicketDispatcher:
         now = self.clock()
         if not isinstance(now, datetime) or now.tzinfo is None:
             raise JsonShadowBoundaryError("REGISTERED_TICKET_AWARE_CLOCK_REQUIRED")
-        material = {
-            "playbook_id": selection.playbook_id, "version": selection.version,
-            "fingerprint": selection.fingerprint, "client_id": selection.client_id,
-            "target_id": selection.target_id, "reads": sorted(selection.allowed_read_capabilities),
-            "selector_context": dict(entry.selector_context),
-            "activation": [active.activated_by, active.activated_at],
-        }
-        run_id = "registered-ticket:" + sha256(_canonical(material).encode()).hexdigest()
+        run_id = _registered_run_id(entry, active)
         checkpoint = SQLiteJsonMutationCheckpoint(work_store.path)
         try:
             context = RegisteredTicketContext(entry=entry, document=document,
                 activation_identity=(active.activated_by, active.activated_at),
                 work_store=work_store, checkpoint=checkpoint, run_id=run_id,
-                now=now, require_current=require_current, candidate=candidate)
+                now=now, require_current=require_current, candidate=candidate,
+                source_admission=source_admission)
 
             class GuardedReads:
                 client_id = selection.client_id
@@ -242,7 +286,7 @@ class RegisteredJsonTicketDispatcher:
 
                 def _check(self):
                     if self.recovery_plan is None:
-                        require_authority()
+                        require_authority() if binding.reads_require_action_promotion else require_read_scope()
                     else:
                         require_current()
                         original = self.recovery_plan
@@ -254,7 +298,9 @@ class RegisteredJsonTicketDispatcher:
                     if (capability not in binding.read_capabilities
                             or binding.verify_read(context, capability, arguments) is not True):
                         raise JsonShadowBoundaryError("REGISTERED_TICKET_READ_SELECTOR_CHANGED")
-                    result = raw_reads.execute(capability, arguments)
+                    if capability in required_read_policies and capability not in policy_reads:
+                        raise PermissionError("REGISTERED_TICKET_READ_PROFILE_NOT_ENABLED")
+                    result = policy_reads.get(capability, raw_reads).execute(capability, arguments)
                     self._check()
                     if binding.verify_read(context, capability, arguments) is not True:
                         raise JsonShadowBoundaryError("REGISTERED_TICKET_READ_SELECTOR_CHANGED")
@@ -303,6 +349,32 @@ class RegisteredJsonTicketDispatcher:
                 port._check()
                 return port
 
+            def prerequisite(playbook_id):
+                # Resolve a same-ticket dependency from the current reviewed
+                # selections, never from a mutable cache or a caller's facts.
+                require_current()
+                matches = [item for item in self.selections()
+                    if item.selection.playbook_id == playbook_id
+                    and item.selection.target_id == selection.target_id]
+                if not matches:
+                    return None
+                if len(matches) != 1 or not matches[0].enabled:
+                    raise JsonShadowBoundaryError("REGISTERED_TICKET_PREREQUISITE_DISABLED")
+                item = matches[0]
+                dependency = self.bindings.get(playbook_id)
+                if dependency is None or item.selection.client_id != selection.client_id:
+                    raise JsonShadowBoundaryError("REGISTERED_TICKET_PREREQUISITE_SCOPE_CHANGED")
+                dependency.validate_context(item)
+                selected = read_active_reviewed_document(self.registry_path, item.selection)
+                if selected is None:
+                    raise JsonShadowBoundaryError("REGISTERED_TICKET_PREREQUISITE_INACTIVE")
+                dependency_guard = RegisteredJsonSelectionGuard(policy=self.policy,
+                    registry_path=self.registry_path, entry=item, active_row=selected)
+                dependency_guard.require_current()
+                return RegisteredTicketPrerequisite(item, selected.document,
+                    _registered_run_id(item, selected), dependency_guard.require_current)
+
+            object.__setattr__(context, "prerequisite", prerequisite)
             object.__setattr__(context, "reads", GuardedReads())
             object.__setattr__(context, "actions", GuardedActions())
             object.__setattr__(context, "recovery_reads", recovery_reads)
@@ -321,4 +393,6 @@ def default_registered_ticket_bindings():
     from .json_handoff_worker import unsupported_handoff_binding
     from .json_gpt_insights_worker import gpt_insights_binding
     from .json_offline_context_worker import offline_context_binding
-    return (unsupported_handoff_binding(), gpt_insights_binding(), offline_context_binding())
+    from .json_triage_note_worker import triage_note_binding
+    return (unsupported_handoff_binding(), gpt_insights_binding(), offline_context_binding(),
+            triage_note_binding())

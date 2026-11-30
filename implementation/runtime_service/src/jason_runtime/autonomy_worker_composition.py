@@ -165,6 +165,8 @@ def build_autonomy_worker_maintenance(
             registry_path=registered_registry_path, request_factory=request_factory,
             orchestrator=orchestrator, promotion_store=promotion_store,
             bindings=default_registered_ticket_bindings(),
+            read_policy_bindings=({"service.contact.read": contact_reads.policy_id}
+                                  if contact_reads is not None else {}),
             delegated_playbook_ids=frozenset({"jason_activity_log", "vulscan_multi_device_split"}))
     worker = OperationalAutonomyMaintenance(
         queue_source=queue_source,
