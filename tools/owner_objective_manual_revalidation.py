@@ -16,6 +16,21 @@ import sqlite3
 import stat
 import sys
 
+TRUSTED_ROOT_ENTRY = Path(
+    "/usr/local/lib/jason/owner-objective/anchor/tools/"
+    "owner_objective_manual_revalidation.py"
+)
+
+# Python -I excludes the script directory from module lookup. Only the
+# exact installed, isolated Root entrypoint may add its Root-owned bundle
+# location; never import packages from a caller-selected working directory.
+if __name__ == "__main__":
+    if (os.geteuid() != 0 or not sys.flags.isolated
+            or not sys.dont_write_bytecode
+            or Path(__file__).resolve() != TRUSTED_ROOT_ENTRY):
+        raise SystemExit("NATIVE_MANUAL_REVALIDATION_PINNED_ROOT_ENTRY_REQUIRED")
+    sys.path.insert(0, str(TRUSTED_ROOT_ENTRY.parents[1]))
+
 from tools import owner_objective_current_install as installer
 from tools import release_breaker_recovery_manager as recovery
 
@@ -238,3 +253,61 @@ def run_cli(*,host,inspect_only,expected_scope,verify_bundle):
     verify_bundle(host.candidate,host.reviewed)
     result=execute(host,scope,actor)
     print(json.dumps({"status":"native_revalidation_verified","scope_sha256":result}),flush=True)
+
+
+# Stable installed operator entrypoint. The historical current-install CLI
+# accepts only its original bootstrap closure; the independently enrolled
+# maintenance anchor has a larger, separately pinned closure. Do not mutate
+# that closure or execute caller-supplied Python to invoke the manual action.
+def require_sealed_root_entry():
+    need(os.geteuid() == 0 and sys.flags.isolated and sys.dont_write_bytecode
+         and Path(__file__).resolve() == TRUSTED_ROOT_ENTRY,
+         "PINNED_ROOT_ENTRY_REQUIRED")
+
+
+def sealed_root_main(argv=None):
+    """Re-use the pinned maintenance-anchor source gate and original action."""
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        description="Existing exact Owner native breaker revalidation")
+    parser.add_argument("--candidate", required=True)
+    parser.add_argument("--reviewed", required=True)
+    parser.add_argument("--scope", required=True)
+    parser.add_argument("--inspect", action="store_true")
+    args = parser.parse_args(argv)
+    require_sealed_root_entry()
+    need(re.fullmatch(r"[0-9a-f]{40}", args.candidate) is not None
+         and re.fullmatch(r"[0-9a-f]{40}", args.reviewed) is not None
+         and re.fullmatch(r"[0-9a-f]{64}", args.scope) is not None,
+         "FIXED_CLI_SCOPE_FORMAT")
+
+    # The independently installed anchor checks every Root-owned byte,
+    # its immutable enrollment pins, exact file modes and absence of extras.
+    # No generic privilege launcher, new approval path or new state writer.
+    from tools import owner_objective_maintenance_anchor as anchor
+
+    pinned, policy = anchor.verify_anchor()
+    entry_rel = str(TRUSTED_ROOT_ENTRY.relative_to(anchor.ANCHOR))
+    need(pinned["files_sha256"].get(entry_rel)
+         == digest(anchor.pinned_bytes(TRUSTED_ROOT_ENTRY)),
+         "FIXED_CLI_ROOT_PIN_CHANGED")
+    anchor.verify_review_source(policy, args.candidate, args.reviewed)
+    host = installer.Host(policy, args.candidate, args.reviewed)
+
+    def review_after_owner_sign_in(candidate, reviewed):
+        current, current_policy = anchor.verify_anchor()
+        need(current == pinned, "FIXED_CLI_ANCHOR_CHANGED")
+        need(current["files_sha256"].get(entry_rel)
+             == digest(anchor.pinned_bytes(TRUSTED_ROOT_ENTRY)),
+             "FIXED_CLI_ROOT_PIN_CHANGED")
+        anchor.verify_review_source(current_policy, candidate, reviewed)
+
+    # run_cli already enforces a matching scoped TTY decision, fresh Microsoft
+    # Owner sign-in, one immutable native intent and independent Root closeout.
+    run_cli(host=host, inspect_only=args.inspect, expected_scope=args.scope,
+            verify_bundle=review_after_owner_sign_in)
+
+
+if __name__ == "__main__":
+    sealed_root_main()
