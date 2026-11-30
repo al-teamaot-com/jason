@@ -1542,7 +1542,7 @@ def scheduled_control_alignment() -> dict[str, str]:
         if not moved.issubset(user_required):
             raise ReleaseManagerError("PMv4 successor scope differs from original schedule")
         user_required = tuple(n for n in user_required if n not in moved)
-        system_required = tuple(system_required) + tuple(routing["system_timers"])
+        system_required = tuple(system_required) + tuple(n for n in routing["system_timers"] if n in moved)
         for unit in routing["system_timers"]:
             if unit_active(unit, user=True):
                 raise ReleaseManagerError(f"retired user control still active: {unit}")

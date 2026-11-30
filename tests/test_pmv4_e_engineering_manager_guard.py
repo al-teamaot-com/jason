@@ -82,7 +82,10 @@ def test_manifest_routes_only_accepted_timers_and_retains_names(monkeypatch):
     monkeypatch.setattr(runner, "unit_active", active)
     out = runner.scheduled_control_alignment()
     assert all(out[x] == "active" for x in required)
-    assert all((x,True) in calls and (x,False) in calls for x in g.TIMERS)
+    assert ("jason-pmv4-engineering.timer", False) not in calls
+    assert ("jason-pmv4-engineering.timer", True) in calls
+    assert ("jason-self-heal-watchdog.timer", False) in calls
+    assert ("jason-self-heal-watchdog.timer", True) in calls
     monkeypatch.setattr(runner, "unit_active", lambda name,user: name in required)
     with pytest.raises(runner.ReleaseManagerError, match="retired user"):
         runner.scheduled_control_alignment()
