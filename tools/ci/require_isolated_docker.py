@@ -67,6 +67,47 @@ def blocker_diagnostics(error: IsolationError, *, find=shutil.which) -> dict[str
             "missing_components": ",".join(missing) or "none"}
 
 
+
+def verify_independent_workstream_receipts(
+    receipts: list[dict], *, expected_workstreams: frozenset[str],
+) -> None:
+    """Prove independent hosted execution without trusting cloned Docker IDs.
+
+    Some hosted runner images carry an identical `docker info .ID` even on
+    distinct machines. Distinct kernel-boot identities and real local Unix
+    Docker sockets are the actual isolation evidence. Neither environment
+    variables nor Docker IDs alone confer authority.
+    """
+    if (len(receipts) != len(expected_workstreams)
+            or len(expected_workstreams) < 2
+            or not all(isinstance(row, dict) for row in receipts)):
+        raise ValueError("workstream receipt population mismatch")
+    if {row.get("workstream") for row in receipts} != expected_workstreams:
+        raise ValueError("workstream identities mismatch")
+    if any(row.get("schema_version") != "2.0" for row in receipts):
+        raise ValueError("unsupported workstream receipt schema")
+    source = {row.get("github_sha") for row in receipts}
+    runners = {row.get("runner_name") for row in receipts}
+    boots = {row.get("runner_boot_id_sha256") for row in receipts}
+    if (len(source) != 1 or not all(isinstance(x, str) and x for x in source)
+            or len(runners) != len(receipts)
+            or not all(isinstance(x, str) and x for x in runners)
+            or len(boots) != len(receipts)
+            or not all(isinstance(x, str) and len(x) == 64
+                       and all(c in "0123456789abcdef" for c in x)
+                       for x in boots)):
+        raise ValueError("source or runner isolation could not be attested")
+    for row in receipts:
+        if (row.get("runner_os") != "Linux"
+                or row.get("docker_endpoint") != "unix:///var/run/docker.sock"
+                or row.get("local_docker_socket_verified") is not True
+                or row.get("production_host_markers_absent") is not True
+                or row.get("disposable_container_verified") is not True
+                or not isinstance(row.get("docker_id"), str)
+                or not row["docker_id"]):
+            raise ValueError("hosted Docker local-boundary attestation failed")
+
+
 def safe_endpoint(
     environment: Mapping[str, str], *, uid: int, markers_present: bool,
     socket_stat=None, socket_resolve=None,

@@ -31,9 +31,19 @@ to the production daemon, and failed attestation never becomes a PASS.
 Privileged Docker/systemd integration tests use the existing GitHub-hosted
 production-manager-disposable-lab.yml. The new
 parallel-development-isolation.yml launches two independent GitHub-hosted
-workstreams and verifies separate runner identities, Docker daemons, and
-successful unprivileged disposable containers. Neither workflow is authorized
+workstreams and verifies separate runner boot identities, **local Unix Docker
+sockets**, and successful unprivileged disposable containers. Hosted VM images
+may carry identical `docker info .ID` identifiers even on distinct runners;
+engine IDs alone are not reliable daemon-isolation proof. The shared receipt
+validator rejects identical boot identities, remote Docker endpoints,
+unverified local sockets or source mismatches. Neither workflow is authorized
 to use the Jason production host.
+
+On the November 30 draft-review workflow run `46434255200`, both separate
+hosted Docker workloads passed, but the old final verifier incorrectly
+rejected their matching image-derived Docker IDs. The source revision after
+this finding replaces that test with boot identity plus local socket
+attestation. The corrected hosted run must pass before claiming acceptance.
 
 The source requires a separately approved, exact, governed rollout into the
 pinned engineering worker before it is an operational production guard.
