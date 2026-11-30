@@ -1945,7 +1945,7 @@ class InitialAnchorHost(RefreshHost):
         need(0 < len(files) <= 32, "INITIAL_ROTATION_AUDIT_BOUND")
         steps = {}
         for intent_path in files:
-            need(re.fullmatch(r"[0-9a-f]{64}\\.intent\\.json", intent_path.name),
+            need(re.fullmatch(r"[0-9a-f]{64}\.intent\.json", intent_path.name),
                  "INITIAL_ROTATION_INTENT_NAME")
             identity = intent_path.name[:64]
             row = json.loads(module.root_file(intent_path, mode=0o400, size=16_000_000))

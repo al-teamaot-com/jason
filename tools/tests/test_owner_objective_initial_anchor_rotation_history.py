@@ -82,3 +82,28 @@ def test_existing_exact_enrollment_requires_no_new_rotation_claim():
     old, _, _, _, _ = case()
     # Historical exact-match path continues to avoid loading a Root verifier.
     assert all(old[path] == raw for path, raw in old.items())
+
+
+def test_rotation_ledger_filename_pattern_accepts_actual_digest_names():
+    """Regression: escaping a literal dot twice previously denied real ledger intents."""
+    import ast
+    import re
+    from tools import owner_objective_current_install as installer
+    source = Path(installer.__file__).read_text()
+    tree = ast.parse(source)
+    matches = []
+    for node in ast.walk(tree):
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "fullmatch" and len(node.args) == 2
+                and isinstance(node.args[1], ast.Attribute)
+                and node.args[1].attr == "name"
+                and isinstance(node.args[0], ast.Constant)):
+            pattern = node.args[0].value
+            if (isinstance(pattern, str) and pattern.startswith("[0-9a-f]{64}")
+                    and "intent" in pattern and "\\." in pattern):
+                matches.append(pattern)
+    assert len(matches) >= 2
+    valid = "4f97cdb7e96d142a51058e2a66a8eceaf8e68026fe01582612c2418361fb281a.intent.json"
+    assert all(re.fullmatch(pattern, valid) is not None for pattern in matches)
+    assert all(re.fullmatch(pattern, valid.replace(".intent.json", "Xintent.json")) is None
+               for pattern in matches)
