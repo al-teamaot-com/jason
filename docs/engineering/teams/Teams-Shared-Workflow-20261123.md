@@ -319,18 +319,21 @@ remain separate governed work.
 
 The existing `JASON_TEAMS_WORKFLOW_POLICY_PATH` selector continues to work as
 before. If it is empty, normal runtime startup selects the *already existing*
-`/var/lib/jason/authority/teams-workflow-policy-v1.json` only after a
-separately reviewed Root installation. A missing file preserves the prior
-disabled behavior. This file is on the existing authority-volume mount; no
-new Teams bot, environment mutation, mount, provider credential, scheduler,
-or approval system is required.
+`/etc/jason-owner-release/coordinated-readback/teams-workflow-policy-v1.json`
+only after a separately reviewed Root installation. A missing file preserves
+the prior disabled behavior. This directory is already mounted read-only
+inside the runtime and is Root-owned end-to-end; unlike the writable authority
+volume, no runtime principal can swap or replay a Root-owned configuration
+through a writable parent. No new Teams bot, environment mutation, mount,
+provider credential, scheduler, or approval system is required.
 
 The automatic path requires a regular, single-linked, Root:Root-owned, mode
-0444 file. Its contents are read under an O_NOFOLLOW descriptor and checked
-with fstat of that descriptor on every operation. Broken links, non-Root
-substitutions, malformed policies, oversized policies, or concurrent in-place
-edits fail closed rather than enabling a default notification or substituting
-authorization. Changes to presentation or reminder intervals can be applied
+0444 file **and Root-owned non-writable ancestry**. Contents are read under
+an O_NOFOLLOW descriptor and checked with fstat of that descriptor on every
+operation. Broken links, non-Root substitutions, malformed policies, oversized
+policies, or concurrent in-place edits fail closed rather than enabling a
+default notification or substituting authorization. Changes to presentation
+or reminder intervals can be applied
 by atomic, separately governed Root-owned replacement and are then reloaded
 on the next operation. Sending a notification never creates an approval or
 grants permission to execute an action.

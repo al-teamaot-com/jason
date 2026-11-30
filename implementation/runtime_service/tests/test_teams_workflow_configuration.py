@@ -164,6 +164,13 @@ def test_notification_registry_enforces_capacity_and_explicit_card_presentation(
         TeamsWorkflowConfiguration.parse(raw)
 
 
+def test_root_policy_default_is_on_existing_root_readonly_mount():
+    from jason_runtime.teams_workflow_configuration import ROOT_TEAMS_WORKFLOW_POLICY
+    assert str(ROOT_TEAMS_WORKFLOW_POLICY) == (
+        "/etc/jason-owner-release/coordinated-readback/teams-workflow-policy-v1.json"
+    )
+
+
 def test_optional_root_policy_requires_preexisting_sealed_file(tmp_path):
     from jason_runtime.teams_workflow_configuration import select_teams_workflow_source
     target = tmp_path / "teams-policy.json"
@@ -178,7 +185,7 @@ def test_optional_root_policy_requires_preexisting_sealed_file(tmp_path):
     # A symlink is never trusted, including if it points to a readable policy.
     link = tmp_path / "linked-policy.json"
     link.symlink_to(target)
-    with pytest.raises(TeamsConfigurationError, match="unreadable"):
+    with pytest.raises(TeamsConfigurationError, match="Root-owned Teams"):
         select_teams_workflow_source("", fallback_path=link).load()
     # No fallback is permitted for an invalid selected policy.
     with pytest.raises(TeamsConfigurationError):
@@ -211,11 +218,11 @@ def test_root_policy_read_fails_closed_on_nonregular_files_and_broken_links(tmp_
     folder = tmp_path / "directory-policy"
     folder.mkdir()
     source = select_teams_workflow_source("", fallback_path=folder)
-    with pytest.raises(TeamsConfigurationError, match="Root-owned Teams workflow policy"):
+    with pytest.raises(TeamsConfigurationError, match="Root-owned Teams"):
         source.load()
     link = tmp_path / "broken"
     link.symlink_to(tmp_path / "nonexistent")
-    with pytest.raises(TeamsConfigurationError, match="unreadable"):
+    with pytest.raises(TeamsConfigurationError, match="Root-owned Teams"):
         select_teams_workflow_source("", fallback_path=link).load()
 
 def test_card_configuration_cannot_omit_required_purchase_scope():

@@ -198,11 +198,12 @@ class TeamsWorkflowConfiguration:
         return render_configured_approval(self, card, actionable=actionable)
 
 
-# The existing authority volume is already bound into the runtime. The
-# fallback is dormant until an exact Root-reviewed 0444 policy is installed.
-# Explicit operator-selected paths retain their previous configuration semantics.
+# The existing Root-owned coordinated readback is already mounted READ-ONLY
+# into the runtime. Its directory ancestry is owned by Root, unlike the
+# writable authority volume, so runtime principals cannot rename, replay or
+# substitute old Root-owned policy files. No new mount or environment change.
 ROOT_TEAMS_WORKFLOW_POLICY = Path(
-    "/var/lib/jason/authority/teams-workflow-policy-v1.json"
+    "/etc/jason-owner-release/coordinated-readback/teams-workflow-policy-v1.json"
 )
 
 
@@ -216,7 +217,16 @@ class TeamsWorkflowConfigurationFile:
         # Root-owned path, use O_NOFOLLOW + fstat on the same opened descriptor,
         # so a concurrently replaced policy cannot bypass identity checks.
         if self.require_root_owner:
+            # File ownership is not enough: a non-Root-owned parent could
+            # rename/replay a previously installed Root-owned policy. Every
+            # ancestor, including the existing mount directory, must be
+            # Root-custodied without group/other write permission.
             try:
+                for parent in self.path.parents:
+                    parent_stat = parent.lstat()
+                    if (parent.is_symlink() or not stat.S_ISDIR(parent_stat.st_mode)
+                            or parent_stat.st_uid != 0 or parent_stat.st_mode & 0o022):
+                        raise TeamsConfigurationError("untrusted Root-owned Teams policy directory")
                 descriptor = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW)
                 try:
                     details = os.fstat(descriptor)
