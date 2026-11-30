@@ -68,7 +68,6 @@
   ],
   "required_user_units": [
     "jason-release-manager.timer",
-    "jason-support-repair-worker.timer",
     "jason-self-heal-watchdog.timer",
     "jason-dnsfilter-boundary-reconcile.timer",
     "jason-kfs-collector.timer",
@@ -81,8 +80,7 @@
     "jason-openclaw-recovery-source-bridge.timer",
     "jason-release-approval-only.service",
     "jason-release-manager.service",
-    "jason-self-heal-watchdog.service",
-    "jason-support-repair-worker.service"
+    "jason-self-heal-watchdog.service"
   ],
   "rollback_container_prefixes": [
     "jason-runtime-rollback-",

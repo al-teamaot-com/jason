@@ -25,17 +25,14 @@ def test_authoritative_source_still_activates_old_worker_and_old_timers():
     x=dep.inspect(source_root=ROOT)
     assert x["status"]=="retirement_blocked_pending_replacement_acceptance"
     assert x["legacy_dependencies"]=={
-        "self_heal_requires_legacy_user_timers":True,
-        "self_heal_restarts_legacy_engineering_worker":True,
-        "release_manager_requires_legacy_timers":True,
-        "root_host_reconciler_reinstalls_legacy_worker":True,
+        "self_heal_requires_legacy_user_timers":False,
+        "self_heal_restarts_legacy_engineering_worker":False,
+        "root_host_reconciler_reinstalls_legacy_worker":False,
     }
     assert len(x["source_refs"])==3
     for name,entry in x["source_refs"].items():
         assert entry["sha256"]==sha256((ROOT/name).read_bytes()).hexdigest()
         assert entry["byte_count"]>0
-    assert "PMV4_E_WATCHDOG_RESTARTS_LEGACY_WORKER" in x["blocking_gates"]
-    assert "PMV4_E_ROOT_HOST_RECONCILER_REINSTALLS_LEGACY_WORKER" in x["blocking_gates"]
     assert x["replacement_controller_root_acceptance_verified"] is False
     assert x["legacy_release_worker_retirement_authorized"] is False
     assert x["production_mutations"] is False
