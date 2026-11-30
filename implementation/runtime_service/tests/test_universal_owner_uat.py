@@ -548,6 +548,9 @@ def test_chatgpt_fallback_and_signed_teams_share_one_terminal_receipt(env):
 def test_coordinated_readiness_requires_exact_component_and_fresh_root_evidence(monkeypatch):
     from jason_runtime.universal_interaction.owner_uat import OwnerUatReleaseGate
 
+    # The full runtime suite can exceed the three-minute drift freshness gate.
+    # Capture this fixture's clock at execution, not at module import.
+    fresh = datetime.now(timezone.utc).replace(microsecond=0)
     release = "release-" + "a" * 16
     anchor = "b" * 40
     readback = {
@@ -562,18 +565,18 @@ def test_coordinated_readiness_requires_exact_component_and_fresh_root_evidence(
     }
     control = {"schema_version": "1.0", "circuit_breaker": {"state": "closed"},
                "last_known_good": {"manifest": {"complete": True, "revision": anchor}}}
-    drift = {"status": "pass", "problems": [], "observed_at": NOW.isoformat()}
+    drift = {"status": "pass", "problems": [], "observed_at": fresh.isoformat()}
     monkeypatch.setattr(OwnerUatReleaseGate, "read_coordinated_receipt", staticmethod(lambda: readback))
     monkeypatch.setattr(OwnerUatReleaseGate, "_private_json", staticmethod(
         lambda path, **_: drift if path.name == "production-drift.json" else control))
     gate = OwnerUatReleaseGate(Path("/unused"), "a" * 40, release,
-                               campaign_expires_at=(NOW + timedelta(hours=1)).isoformat())
+                               campaign_expires_at=(fresh + timedelta(hours=1)).isoformat())
     assert gate.ready()
     assert replace(gate, source_revision="c" * 40, component="jason-mcp-pilot").ready()
     assert not replace(gate, source_revision="c" * 40).ready()
     assert not replace(gate, coordinated_release_id="release-" + "b" * 16).ready()
-    assert not replace(gate, campaign_expires_at=(NOW - timedelta(minutes=1)).isoformat()).ready()
-    drift["observed_at"] = (NOW - timedelta(minutes=5)).isoformat()
+    assert not replace(gate, campaign_expires_at=(fresh - timedelta(minutes=1)).isoformat()).ready()
+    drift["observed_at"] = (fresh - timedelta(minutes=5)).isoformat()
     assert not gate.ready()
 
 
