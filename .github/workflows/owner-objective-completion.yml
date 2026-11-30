@@ -60,7 +60,18 @@ jobs:
         run: |
           set -euo pipefail
           python_exe="$(command -v python)"
-          sudo -n env JASON_TEST_REAL_SYSTEMD_SANDBOX=1 PYTHONPATH=.:tools:implementation:implementation/runtime_service/src:implementation/connectors/openclaw/src:implementation/cap-007/src \
+          # UID1000 subprocesses must read exact source without traversing the
+          # runner's private home. Keep that home and every custody check intact.
+          native_test_dir="$(mktemp -d /tmp/jason-native-ci.XXXXXX)"
+          chmod 0755 "$native_test_dir"
+          tested_sha="$(git rev-parse HEAD)"
+          git clone --quiet --local --no-hardlinks "$GITHUB_WORKSPACE" "$native_test_dir/source"
+          git -C "$native_test_dir/source" checkout --quiet --detach "$tested_sha"
+          git -C "$native_test_dir/source" remote set-url origin https://github.com/al-teamaot-com/jason.git
+          test "$(git -C "$native_test_dir/source" rev-parse HEAD)" = "$tested_sha"
+          sudo -n chown -R 0:0 "$native_test_dir/source"
+          cd "$native_test_dir/source"
+          sudo -n env JASON_TEST_REAL_SYSTEMD_SANDBOX=1 PYTHONPATH=.:tools:implementation:implementation/runtime_service/src:implementation/mcp_service/src:implementation/connectors/openclaw/src:implementation/cap-007/src \
             "$python_exe" -B -m pytest -q \
               tools/tests/test_pmv4_teams_objective_admission.py \
               tools/tests/test_pmv4_teams_objective_store.py \

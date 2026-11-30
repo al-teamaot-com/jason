@@ -478,7 +478,7 @@ def test_request_reviewed_preserves_independently_admitted_production_v2(monkeyp
     name, version = PRODUCTION_V2
     component = "coordinated-release"
     arguments = dict(component_id=component, candidate_sha="a"*40, rollback_sha="b"*40,
-        scope_sha256="c"*64, manifest_sha256="d"*64,
+        scope_sha256="c"*64, manifest_sha256="c"*64,
         action_id="ALIGN-EXACT-JSON-REGISTRY-CONSUMERS",
         scope_schema_id="json-registry-consumer-alignment-v1")
     profile = dict(component_id=component, policy_digest="e"*64, title="Exact alignment",
