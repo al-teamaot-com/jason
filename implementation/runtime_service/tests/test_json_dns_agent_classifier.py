@@ -90,3 +90,26 @@ def test_offline_endpoint_only_waits():
 def test_unverified_identity_provider_scope_or_job_completion_denied(override):
     with pytest.raises(JsonDnsAgentBoundaryError):
         classify(**override)
+
+
+@pytest.mark.parametrize("change", [
+    {"services": ["invalid service row"], "installed_products": []},
+    {"services": [], "installed_products": ["invalid software row"]},
+    {"services": [{"Name": "DNS Agent", "State": "Running"},
+                  {"Name": "DNS Agent", "State": "Stopped"}]},
+    {"services": [], "installed_products": [],
+     "native_agents": [{"deviceUid": "irrelevant", "companyID": "777"}] * 501},
+    {"dns_resolution_success": "true"},
+    {"source_alert": {**ALERT, "companyID": "foreign"}},
+])
+def test_incomplete_or_ambiguous_provider_evidence_never_claims_agent_install(change):
+    with pytest.raises(JsonDnsAgentBoundaryError):
+        classify(**change)
+
+
+def test_unknown_service_status_is_not_a_verified_reinstall_candidate():
+    outcome = classify(services=[{**FILTER, "State": "UNKNOWN"}, MANAGER])
+    assert outcome.disposition == "diagnostic_inconclusive_human_review"
+    assert not outcome.install_candidate
+    assert not outcome.reinstall_candidate
+    assert outcome.execute_authorized is False

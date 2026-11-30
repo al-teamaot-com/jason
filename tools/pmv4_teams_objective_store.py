@@ -53,13 +53,15 @@ ANCHOR_ENTRY = Path("/usr/local/lib/jason/owner-objective/anchor/tools/pmv4_team
 
 def require_installed_store(root):
     entry=Path(__file__).resolve()
-    need(os.geteuid()==0 and root==ROOT and entry in (ENTRY,ANCHOR_ENTRY),
+    generation=re.fullmatch(r"/usr/local/lib/jason/owner-objective/anchor-generations/[0-9a-f]{40}-[0-9a-f]{24}/tools/pmv4_teams_objective_store.py",str(entry))
+    need(os.geteuid()==0 and root==ROOT and (entry in (ENTRY,ANCHOR_ENTRY) or generation is not None),
          "INSTALLED_ROOT_STORE_REQUIRED")
-    if entry==ANCHOR_ENTRY:
+    if entry!=ENTRY:
         # The independent copy must pass its complete separately enrolled
         # root-owned closure verification. A second path alone is not trust.
         from tools.owner_objective_maintenance_anchor import verify_anchor
-        verify_anchor()
+        _,p=verify_anchor()
+        need(entry==p.ANCHOR/"tools/pmv4_teams_objective_store.py","VERIFIED_GENERATION_STORE_REQUIRED")
 _ID = re.compile(r"planapproval-(?:objective-)?[0-9a-f]{32}\Z")
 
 

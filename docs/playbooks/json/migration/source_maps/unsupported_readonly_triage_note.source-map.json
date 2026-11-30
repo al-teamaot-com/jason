@@ -1,7 +1,9 @@
 {
   "id": "unsupported_readonly_triage_note",
   "implementation_mentions_unreviewed": [
-    "implementation/runtime_service/src/jason_runtime/autonomy_worker_runtime.py"
+    "implementation/runtime_service/src/jason_runtime/autonomy_worker_runtime.py",
+    "implementation/runtime_service/src/jason_runtime/json_handoff_worker.py",
+    "implementation/runtime_service/src/jason_runtime/json_triage_note_worker.py"
   ],
   "json_source_conversion_accepted": false,
   "legacy_enabled": true,

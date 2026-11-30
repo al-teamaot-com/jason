@@ -9,17 +9,81 @@ from __future__ import annotations
 from dataclasses import dataclass
 from hashlib import sha256
 import json
+import re
 from typing import Any, Mapping, Sequence
+
+from autonomous_remediation.playbook_document import PlaybookDocument
 
 from .client_information_requests import (
     CLIENT_QUESTION_WORKFLOW_ID, ClientQuestionError,
     ClientQuestionCatalog, load_round1_catalog,
     render_question, select_question_from_diagnostic, TICKET_NUMBER_PATTERN,
+    client_question_catalog_digest,
 )
+from .client_question_binding import ClientQuestionJsonBinding, JsonQuestionRunIdentity, digest
+from .json_registered_shadow import ReviewedShadowEntry
 
 
 class JsonClientQuestionBoundaryError(RuntimeError):
     pass
+
+
+def bind_client_question_run(*, document, entry, activation_identity, run_id,
+                            catalog=None, origin=None, origin_resume_step=None):
+    """Bind existing lifecycle storage to exact reviewed JSON; grants no authority.
+
+    A caller must still supply the real current selection/activation guard and
+    exact promoted action scope to ClientQuestionWorkflow. No normal-worker
+    continuation is registered here, and a known origin identity alone cannot
+    mark the originating JSON diagnostic resumed.
+    """
+    if type(document) is not PlaybookDocument or type(entry) is not ReviewedShadowEntry:
+        raise JsonClientQuestionBoundaryError("CLIENT_QUESTION_TYPED_JSON_RUN_REQUIRED")
+    selection = entry.selection
+    reads = frozenset({"service.ticket.read", "service.contact.read", "service.ticket.notes.search",
+                       "service.notification.history.search"})
+    writes = frozenset({"service.ticket.client.notification.create"})
+    declared_reads = frozenset(step["capability"] for step in document.payload["steps"]
+        if step.get("type") in {"diagnostic", "verification"} and step.get("capability"))
+    declared_writes = frozenset(step["capability"] for step in document.payload["steps"]
+        if step.get("type") in {"remediation", "document"} and step.get("capability"))
+    sending = [step for step in document.payload["steps"] if step.get("id") == "send_question"]
+    if (document.playbook_id != CLIENT_QUESTION_WORKFLOW_ID or document.target_type != "ticket"
+            or document.autonomy_activation != "shadow"
+            or document.payload.get("scope", {}).get("direct_provider_access") is not False
+            or declared_reads != reads or declared_writes != writes
+            or set(document.capabilities) != reads | writes
+            or (selection.playbook_id, selection.version, selection.fingerprint)
+                != (document.playbook_id, document.version, document.fingerprint)
+            or entry.enabled is not True or selection.allowed_read_capabilities != reads
+            or dict(entry.selector_context) != {"target_type": "ticket", "legacy_ticket_hold": "true"}
+            or not isinstance(activation_identity, tuple) or len(activation_identity) != 2):
+        raise JsonClientQuestionBoundaryError("CLIENT_QUESTION_EXACT_JSON_RUN_REQUIRED")
+    if (len(sending) != 1 or sending[0].get("type") != "remediation"
+            or sending[0].get("capability") != "service.ticket.client.notification.create"
+            or sending[0].get("arguments") != {"$fact": "trusted_exact_catalog_notification_arguments"}
+            or sending[0].get("approval_required") is not True
+            or sending[0].get("approval_classification") != "modifying"
+            or sending[0].get("retry") != {"max_attempts": 1}
+            or sending[0].get("verification_step") != "verify_outbound"):
+        raise JsonClientQuestionBoundaryError("CLIENT_QUESTION_EXACT_JSON_SEND_STEP_REQUIRED")
+    days = document.payload.get("state_model", {}).get("aging_review_days")
+    if type(days) is not int or not 1 <= days <= 30:
+        raise JsonClientQuestionBoundaryError("CLIENT_QUESTION_JSON_AGING_POLICY_REQUIRED")
+    if any(not isinstance(value, str) or not re.fullmatch(r"[1-9][0-9]{0,18}", value)
+           for value in (selection.client_id, selection.target_id)):
+        raise JsonClientQuestionBoundaryError("CLIENT_QUESTION_EXACT_JSON_TARGET_REQUIRED")
+    material = dict(playbook_id=selection.playbook_id, version=selection.version,
+        fingerprint=selection.fingerprint, client_id=selection.client_id, target_id=selection.target_id,
+        allowed_read_capabilities=sorted(selection.allowed_read_capabilities), enabled=True,
+        selector_context=dict(entry.selector_context))
+    return ClientQuestionJsonBinding(
+        run=JsonQuestionRunIdentity(playbook_id=document.playbook_id, version=document.version,
+            fingerprint=document.fingerprint, activation_actor=activation_identity[0],
+            activation_at=activation_identity[1], run_id=run_id, step_id="send_question"),
+        client_id=int(selection.client_id), ticket_id=int(selection.target_id),
+        selection_sha256=digest(material), catalog_sha256=client_question_catalog_digest(catalog or load_round1_catalog()),
+        aging_review_seconds=days * 24 * 60 * 60, origin=origin, origin_resume_step=origin_resume_step)
 
 
 @dataclass(frozen=True)

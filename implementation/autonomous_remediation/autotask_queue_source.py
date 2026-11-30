@@ -77,6 +77,7 @@ class AutotaskQueueSource:
         self._critical_priority_ids: set[int] | None = None
         self._status_labels_by_id: dict[int, str] | None = None
         self._ticket_source_ids: set[int] | None = None
+        self._ticket_source_labels_by_id: dict[int, str] | None = None
         self.last_trace = TicketDiscoveryTrace()
 
     def reconcile_candidates(self) -> Sequence[QueueCandidate]:
@@ -201,6 +202,7 @@ class AutotaskQueueSource:
                     )
                     context = dict(ticket)
                     context["_jason_source_status_label"] = source_status_label
+                    context["_jason_source_label"] = self._ticket_source_label(ticket.get("source"))
                     context["_jason_assigned_elsewhere"] = assigned_elsewhere
                     candidate = QueueCandidate(
                         resource_id=str(ticket_id),
@@ -281,6 +283,18 @@ class AutotaskQueueSource:
         self._critical_priority_ids = critical_priority_ids
         self._status_labels_by_id = status_labels_by_id
         self._ticket_source_ids = {source_map[label] for label in self.config.excluded_ticket_source_labels}
+        source_labels: dict[int, str] = {}
+        for label, value in source_map.items():
+            source_labels[value] = label if value not in source_labels else ""
+        self._ticket_source_labels_by_id = source_labels
+
+    def _ticket_source_label(self, value: Any) -> str:
+        """Expose only a unique active provider source label to registered bindings."""
+        try:
+            ident = self._integer(value, "ticket source")
+        except (TypeError, ValueError):
+            return ""
+        return (self._ticket_source_labels_by_id or {}).get(ident, "")
 
     def _is_excluded_ticket_source(self, value: Any) -> bool:
         if not self.config.excluded_ticket_source_labels:

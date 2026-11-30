@@ -564,14 +564,12 @@ def _set_datto_action_scope(monkeypatch):
             "Get-DNS Settings AOT Ver 06042025-1",
         ),
     )
-    monkeypatch.setattr(
-        server,
-        "_resolve_live_datto_component_uid",
-        lambda uid: (
-            str(uid),
-            "Get-DNS Settings AOT Ver 06042025-1",
-        ),
-    )
+    def resolve_uid(uid):
+        if uid != "component-456":
+            raise ValueError("DATTO_COMPONENT_IDENTITY_MISMATCH")
+        return uid, "Get-DNS Settings AOT Ver 06042025-1"
+
+    monkeypatch.setattr(server, "_resolve_live_datto_component_uid", resolve_uid)
     monkeypatch.delenv(
         "JASON_DATTO_COMPONENT_EXECUTION_COMPONENTS_JSON",
         raising=False,
@@ -1351,6 +1349,7 @@ def test_status_surfaces_pmv3_engineering_controller(monkeypatch, tmp_path):
         encoding="utf-8",
     )
     monkeypatch.setenv("JASON_PMV3_ENGINEERING_STATE", str(state))
+    monkeypatch.setenv("JASON_RELEASE_MANAGER_STATE_ROOT", str(tmp_path / "absent-release-state"))
     monkeypatch.setattr(server, "_active_action_capabilities", lambda: [])
     monkeypatch.setattr(server, "_autonomous_ticket_work_snapshot", lambda: {"status": "succeeded"})
     monkeypatch.setattr(server, "_production_commitment_snapshot", lambda: {"status": "succeeded"})

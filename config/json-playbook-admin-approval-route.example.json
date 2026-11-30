@@ -1,0 +1,29 @@
+{
+  "id": "json-playbook-administration-v1",
+  "approval_classes": [
+    "owner"
+  ],
+  "risk_levels": [
+    "critical"
+  ],
+  "data_classifications": [
+    "internal"
+  ],
+  "permission_modes": [
+    "execute"
+  ],
+  "registry_metadata": {
+    "resource_types": [
+      "json_playbook"
+    ],
+    "operation": [
+      "manage"
+    ],
+    "json_playbook_admin": [
+      "true"
+    ]
+  },
+  "requester_kinds": [
+    "service"
+  ]
+}

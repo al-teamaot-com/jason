@@ -139,7 +139,7 @@ def test_mcp_admin_defaults_writer_but_supports_explicit_readonly(tmp_path,monke
     assert "json_playbook_lifecycle_events" not in schema_tables(db)
 
 
-def test_mcp_list_handler_invokes_strict_readonly_without_changing_writes():
+def test_mcp_list_is_readonly_and_authority_changes_use_signed_workflow():
     source=(Path(__file__).parents[1]/
         "implementation/mcp_service/src/jason_mcp/server.py")
     tree=ast.parse(source.read_text())
@@ -152,12 +152,16 @@ def test_mcp_list_handler_invokes_strict_readonly_without_changing_writes():
     assert read_calls[0].keywords[0].arg=="read_only"
     assert isinstance(read_calls[0].keywords[0].value,ast.Constant)
     assert read_calls[0].keywords[0].value.value is True
-    for mutation in ("stage_json_playbook","activate_json_playbook","retire_json_playbook"):
+    for mutation in ("stage_json_playbook",):
         calls=[node for node in ast.walk(funcs[mutation])
                if isinstance(node,ast.Call) and isinstance(node.func,ast.Name)
                and node.func.id=="open_json_playbook_registry"]
         assert len(calls)==1
         assert not calls[0].keywords
+    for mutation in ("activate_json_playbook", "retire_json_playbook"):
+        calls = [node for node in ast.walk(funcs[mutation])
+                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)]
+        assert [call.func.id for call in calls] == ["_request_json_playbook_admin"]
 
 
 def test_readonly_sqlite_connection_denies_raw_write(tmp_path):

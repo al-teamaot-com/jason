@@ -11,6 +11,8 @@ from hashlib import sha256
 import json
 from typing import Any, Mapping, Sequence
 
+from .json_readonly_evidence import bounded_record_shape
+
 from autonomous_remediation.deb_availability import (
     DebAvailabilityState, parse_deb_timestamp, select_deb_asset,
 )
@@ -48,15 +50,18 @@ def classify_backupiq_readonly(
         verified_provider_customer_boundary is not True):
         raise JsonBackupIQBoundaryError("BACKUPIQ_EXACT_PROVIDER_CUSTOMER_SCOPE_UNVERIFIED")
     # The AOT self-company can validly have Autotask company ID 0.
-    if (str(endpoint.get("resource_id") or "") != exact_device_uid or
+    if (not isinstance(endpoint, Mapping) or
+        str(endpoint.get("resource_id") or "") != exact_device_uid or
         str(endpoint.get("companyID") if endpoint.get("companyID") is not None else "") != exact_autotask_company_id or
         str(endpoint.get("hostname") or "").casefold()
         != exact_hostname.casefold()):
         raise JsonBackupIQBoundaryError("BACKUPIQ_ENDPOINT_CLIENT_UID_CHANGED")
-    if (observed_at.tzinfo is None or ticket_created_at.tzinfo is None or
-        not isinstance(provider_assets, Sequence) or
-        not isinstance(current_provider_alerts, Sequence) or
-        len(provider_assets)>200 or len(current_provider_alerts)>100):
+    if (not isinstance(observed_at, datetime) or observed_at.tzinfo is None or
+        not isinstance(ticket_created_at, datetime) or ticket_created_at.tzinfo is None or
+        ticket_created_at > observed_at or
+        type(endpoint.get("online")) is not bool or
+        not bounded_record_shape(provider_assets, maximum=200) or
+        not bounded_record_shape(current_provider_alerts, maximum=100)):
         raise JsonBackupIQBoundaryError("BACKUPIQ_OBSERVATION_INCOMPLETE_OR_UNBOUNDED")
     selection=select_deb_asset(
         provider_assets,hostname=exact_hostname,observed_at=observed_at)
@@ -72,12 +77,17 @@ def classify_backupiq_readonly(
             DebAvailabilityState.AMBIGUOUS:"duplicate_or_ambiguous_provider_asset",
         }.get(selection.state,"provider_asset_evidence_unavailable")
     else:
-        provider_online=str(asset.get("status") or "").strip().casefold()=="online"
-        backup_enabled=asset.get("backupEnabled") is True
+        provider_status=str(asset.get("status") or "").strip().casefold()
+        provider_online=provider_status=="online"
+        backup_config=asset.get("backupEnabled")
+        backup_enabled=backup_config is True
         last_success=parse_deb_timestamp(asset.get("lastSuccessfulBackupTimestamp"))
         last_online=parse_deb_timestamp(asset.get("lastOnlineTimestamp"))
         recovered=(last_success is not None and last_success>=ticket_created_at)
-        if not backup_enabled:
+        if (provider_status not in {"online", "offline"} or
+            type(backup_config) is not bool or last_success is None):
+            classification="provider_asset_evidence_unavailable"
+        elif not backup_enabled:
             classification="backup_configuration_issue"
         elif not endpoint_online and not provider_online:
             classification="true_offline_both_sources"

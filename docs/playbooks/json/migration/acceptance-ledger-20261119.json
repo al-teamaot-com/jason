@@ -99,11 +99,11 @@
       "interruption_recovery_end_to_end_pass": false,
       "isolated_live_provider_shadow_pass": false,
       "json_activation": "shadow",
-      "json_fingerprint": "6bde35361a6732af1dd75e6ffe4ceef86f8a96ca91079a577a1edebb414ac427",
+      "json_fingerprint": "188858437362b0c6ff2a647e149510ec527a8e6ca7773c0c25bd8be4d7d75cda",
       "json_schema_pass": true,
       "json_semantic_known_capabilities_pass": true,
       "json_source_path": "docs/playbooks/json/migration/candidates/disk_bad_block_event_7.v1.json",
-      "json_version": "1.0.0-migration.2",
+      "json_version": "1.0.0-migration.3",
       "legacy_registry_version": "1.0.0",
       "legacy_retired": false,
       "legacy_source": "docs/playbooks/Jason-Windows-Disk-Bad-Block-Event-ID-7.md",
@@ -123,11 +123,11 @@
       ],
       "synthetic_dry_run_smoke_available": true,
       "unresolved_gaps": [
-        "Full original authored playbook includes alert resolution but original registry does NOT authorize endpoint.alert.resolve; exact-scope governed approval and source change needed",
-        "Exact physical disk model/serial/HarddiskX mapping (Event 7) or POST firmware/WHEA/boot evidence requires independent controlled diagnostic job and source-scoped normalization",
-        "Bounded provider component job status and useful StdOut readback, no duplicate execution, and available safe diagnostic capability must be independently validated",
-        "Owner-promoted note/handoff and provider readback plus full outcome/restart tests pending",
-        "Isolated provider-connected live preproduction acceptance pending"
+        "Normal source binding requires an already Jason-owned exact selected ticket; discovery acquisition/assignment is not implemented and cannot fall back to legacy under the reviewed hold",
+        "Fresh provider-connected normal-worker acceptance remains unverified",
+        "Broader authored component diagnostics and any alert resolution/closure remain separately gated; this preserves the installed conservative diagnostic-only branch",
+        "Owner-reviewed exact selection, immutable activation, finite promotion and client-scoped grants are not deployed",
+        "The original legacy registry does not authorize endpoint.alert.resolve; alert resolution or ticket closure requires separately reviewed source and exact authority"
       ]
     },
     {
@@ -226,11 +226,11 @@
       "interruption_recovery_end_to_end_pass": false,
       "isolated_live_provider_shadow_pass": false,
       "json_activation": "shadow",
-      "json_fingerprint": "2f7f8c15d3e233284270e55a38a838cf7a09ff11ddc1c08ef81a2915e280fe51",
+      "json_fingerprint": "719adbf00155de21e63faff2caa2a0d41399ab2f5cc25b734fa3833b25b355cc",
       "json_schema_pass": true,
       "json_semantic_known_capabilities_pass": true,
       "json_source_path": "docs/playbooks/json/migration/candidates/gpt_insights_tech_assist.v1.json",
-      "json_version": "0.2.1-migration.2",
+      "json_version": "0.2.1-migration.3",
       "legacy_registry_version": "0.2.1",
       "legacy_retired": false,
       "legacy_source": "docs/playbooks/Jason-GPT-Insights-Tech-Assist.md",
@@ -250,11 +250,9 @@
       ],
       "synthetic_dry_run_smoke_available": true,
       "unresolved_gaps": [
-        "Exact same-company CI and endpoint optional governed read composition and network-specific PowerShell evidence collection",
-        "Full bounded same-company related-ticket correlation and source Recurring exclusion integration",
-        "Persisted augmentation state and no-duplicate source-version wake/recheck composition",
-        "Per-provider exact owner-promoted internal note update, creator guard and authoritative post-write readback",
-        "Full shadow end-to-end acceptance against live client-scoped provider connection"
+        "Fresh live provider-connected acceptance of the same-company CI/device/network/related-ticket evidence and existing worker cadence",
+        "Owner-reviewed selection, immutable activation, exact-version promotion and client-scoped grants not deployed for this version",
+        "Operational create/current/update, restart/recovery and source-exclusion verification remains unaccepted"
       ]
     },
     {
@@ -390,11 +388,11 @@
       "interruption_recovery_end_to_end_pass": false,
       "isolated_live_provider_shadow_pass": false,
       "json_activation": "shadow",
-      "json_fingerprint": "0ab72803eb8ada6790c20fe485e95e4b204283525e94eeeded8040c642f062d5",
+      "json_fingerprint": "7882908a375158f7111795aaf5cb45d7402bae0ef8eb1d7f1c108fc5844ab1dc",
       "json_schema_pass": true,
       "json_semantic_known_capabilities_pass": true,
       "json_source_path": "docs/playbooks/json/migration/candidates/offline_ticket_context_augmentation.v1.json",
-      "json_version": "0.1.0-migration.3",
+      "json_version": "0.1.0-migration.4",
       "legacy_registry_version": "0.1.0",
       "legacy_retired": false,
       "legacy_source": "docs/playbooks/Jason-Offline-Ticket-Context-Augmentation.md",
@@ -404,17 +402,17 @@
       "narrow_same_fixture_legacy_intent_parity": true,
       "no_legacy_registry_mutation_authority_expansion": true,
       "production_json_activated": false,
-      "source_declared_write_capabilities": [],
+      "source_declared_write_capabilities": [
+        "service.ticket.note.create"
+      ],
       "source_legacy_allowed_write_capabilities": [
         "service.ticket.note.create"
       ],
       "synthetic_dry_run_smoke_available": true,
       "unresolved_gaps": [
-        "10-minute source-version conditional recheck and durable augmentation state",
-        "same-site role refresh, active fixed-server read-only Get-NetIPConfiguration witness and complete evidence correlation",
-        "per-company exact DEB asset selection identity and all uncertainty branches",
-        "approved internal note creation, deterministic technical note renderer and no-duplicate provider note readback",
-        "full worker source-to-JSON isolation and live preproduction provider acceptance"
+        "Fresh provider-connected acceptance of exact CI/device/DEB/site peer and active server witness evidence",
+        "Owner-reviewed selection, exact immutable activation, finite promotion and client-scoped grants not deployed for this version",
+        "Live ten-minute/material-change lifecycle, note readback/recovery and source isolation remain unaccepted"
       ]
     },
     {
@@ -427,11 +425,11 @@
       "interruption_recovery_end_to_end_pass": false,
       "isolated_live_provider_shadow_pass": false,
       "json_activation": "shadow",
-      "json_fingerprint": "6d93920c32e13583c40a74fee13d31d72dc7d2c7f3744a645836d390a0b2f9cc",
+      "json_fingerprint": "556f8e66a197f9d9755d2f4820b51e6bb3a5f4325f5fdab2131ca190e42439b0",
       "json_schema_pass": true,
       "json_semantic_known_capabilities_pass": true,
       "json_source_path": "docs/playbooks/json/migration/candidates/post_error_investigation.v1.json",
-      "json_version": "1.0.0-migration.2",
+      "json_version": "1.0.0-migration.3",
       "legacy_registry_version": "1.0.0",
       "legacy_retired": false,
       "legacy_source": "docs/playbooks/Jason-Windows-POST-Error-Investigation.md",
@@ -451,11 +449,11 @@
       ],
       "synthetic_dry_run_smoke_available": true,
       "unresolved_gaps": [
-        "Full original authored playbook includes alert resolution but original registry does NOT authorize endpoint.alert.resolve; exact-scope governed approval and source change needed",
-        "Exact physical disk model/serial/HarddiskX mapping (Event 7) or POST firmware/WHEA/boot evidence requires independent controlled diagnostic job and source-scoped normalization",
-        "Bounded provider component job status and useful StdOut readback, no duplicate execution, and available safe diagnostic capability must be independently validated",
-        "Owner-promoted note/handoff and provider readback plus full outcome/restart tests pending",
-        "Isolated provider-connected live preproduction acceptance pending"
+        "Normal source binding requires an already Jason-owned exact selected ticket; discovery acquisition/assignment is not implemented and cannot fall back to legacy under the reviewed hold",
+        "Fresh provider-connected normal-worker acceptance remains unverified",
+        "Broader authored component diagnostics and any alert resolution/closure remain separately gated; this preserves the installed conservative diagnostic-only branch",
+        "Owner-reviewed exact selection, immutable activation, finite promotion and client-scoped grants are not deployed",
+        "The original legacy registry does not authorize endpoint.alert.resolve; alert resolution or ticket closure requires separately reviewed source and exact authority"
       ]
     },
     {
@@ -668,11 +666,11 @@
       "interruption_recovery_end_to_end_pass": false,
       "isolated_live_provider_shadow_pass": false,
       "json_activation": "shadow",
-      "json_fingerprint": "a1848fe643728391707e1dc35096811cffcc7749d49738835ca0ae4d193430f5",
+      "json_fingerprint": "428c0619c9294c8d5d5f2cbd432497344cac55bb04db4cf9d3adefcd9f832251",
       "json_schema_pass": true,
       "json_semantic_known_capabilities_pass": true,
       "json_source_path": "docs/playbooks/json/migration/candidates/client_information_request.v1.json",
-      "json_version": "1.0.0-migration.2",
+      "json_version": "1.0.0-migration.4",
       "legacy_registry_version": "1.0.0",
       "legacy_retired": false,
       "legacy_source": "docs/playbooks/Jason-Client-Information-Requests-Round1.md",
@@ -690,11 +688,14 @@
       ],
       "synthetic_dry_run_smoke_available": true,
       "unresolved_gaps": [
-        "Exact resumed originating playbook authority from persisted worker state not fully composed with JSON runtime",
-        "Existing SQLiteClientQuestionLedger reservation, uncertain-send reconciliation, reply verifier and 10-day expiration not wired to JSON interpreter",
+        "The actual NotificationHistory contract has no exact TicketNote/message/body correlation or successful-delivery field; templateName and notificationSentTime alone cannot prove this catalog question was delivered, so delivery_correlation_unavailable remains pending even for historical advanced states",
+        "No actual originating JSON diagnostic currently exposes a typed original-run and step continuation; a verified reply remains reply_verified with origin_resume_unavailable, never resumed through a legacy phase callback or by bypassing a legacy hold",
+        "The existing ledger now retains exact JSON version, fingerprint, activation, selection, origin, catalog, body and recipient bindings and performs provider-read-only recovery and bounded aging, but no normal-worker client-information binding is registered",
+        "Except for the existing legacy JQ-001 intake, an actual originating diagnostic must persist and corroborate the exact missing-fact handoff before a JSON worker can request a catalog question; ticket prose is not diagnostic authority",
+        "The actual external Ticket Core worker requires separately reviewed policy consumption, legacy holds and loaded readiness before any ticket-selection publication; Runtime and MCP policy readback alone is insufficient",
         "External notification provider write, independent new same-contact recipient history and note readback not accepted in isolated live preproduction",
         "Server-side immutable catalog body reconstruction and client profile/Owner promotion must be independently verified for source version and exact action",
-        "One send per ticket/question/evidence fingerprint across crashes and duplicates needs full end-to-end acceptance"
+        "One send per exact JSON run, ticket, question and evidence across crashes, original-claim recovery, verified reply and actual originating continuation still needs full end-to-end acceptance"
       ]
     },
     {
@@ -707,11 +708,11 @@
       "interruption_recovery_end_to_end_pass": false,
       "isolated_live_provider_shadow_pass": false,
       "json_activation": "shadow",
-      "json_fingerprint": "d0b54b17155b7126226242d462ccb8db3180654a244a5ce92ab8e1bb219f7ad7",
+      "json_fingerprint": "bf299c5db367ecbff576801f5117a3095cac2aa4efc456f1462c5e7804851770",
       "json_schema_pass": true,
       "json_semantic_known_capabilities_pass": true,
       "json_source_path": "docs/playbooks/json/migration/candidates/unsupported_readonly_triage_note.v1.json",
-      "json_version": "1.0.0-migration.1",
+      "json_version": "1.0.0-migration.2",
       "legacy_registry_version": "1.0.0",
       "legacy_retired": false,
       "legacy_source": "docs/playbooks/Jason-Unsupported-ReadOnly-Triage-Note-Pilot.md",
@@ -731,10 +732,9 @@
       ],
       "synthetic_dry_run_smoke_available": true,
       "unresolved_gaps": [
-        "Legacy gather_unsupported_triage classification and note rendering remain Python worker logic and have not yet been migrated as reusable registered capabilities.",
-        "Existing interpreter has no durable next_due_at/throttled retry/recheck scheduler, so blocked step does not implement legacy waiting state.",
-        "Trusted adapter must derive source-version, company identity, fingerprint ownership, note history and promotion from governed results; externally supplied facts are not authority.",
-        "Current candidate covers note publication/update path only; no claim of complete legacy-vs-JSON behavioral parity or live shadow acceptance."
+        "Exact selected activation, finite promotion and scoped read/write authority remain undeployed for this candidate.",
+        "Contact-dependent evidence requires the existing approved-v1 contact-read profile and scoped Observe authority; an absent profile must remain unavailable evidence, without a substitute read policy.",
+        "Real controlled pilot note readbacks, normal cadence/restart and dependent human-review handoff remain operationally unaccepted."
       ]
     },
     {
@@ -747,11 +747,11 @@
       "interruption_recovery_end_to_end_pass": false,
       "isolated_live_provider_shadow_pass": false,
       "json_activation": "shadow",
-      "json_fingerprint": "5c8388351ff72d0cbe8e8bac7950c8b99f27bff310f61ff7ae7c2197ade2c662",
+      "json_fingerprint": "e26b90fffec87b97bddc92769fd81aa76e55a02f86528e0e677f153d2226e680",
       "json_schema_pass": true,
       "json_semantic_known_capabilities_pass": true,
       "json_source_path": "docs/playbooks/json/migration/candidates/unsupported_triage_human_review.v1.json",
-      "json_version": "1.0.0-migration.1",
+      "json_version": "1.0.0-migration.3",
       "legacy_registry_version": "1.0.0",
       "legacy_retired": false,
       "legacy_source": "docs/playbooks/Jason-Unsupported-Triage-Human-Review-Handoff-Pilot.md",
@@ -769,10 +769,10 @@
       ],
       "synthetic_dry_run_smoke_available": true,
       "unresolved_gaps": [
-        "Current interpreter does not persist or enforce the declared workflow state, retries, queue/status field allowlist or live readback.",
-        "A trusted orchestrator must supply fresh facts after each capability call; synthetic facts alone do not prove provider integration.",
-        "No live acceptance or behavioral parity against production ticket write has been performed.",
-        "Source action arguments now match the legacy worker: payload.id/queueID/status; pre-read uses resource_id and page_size=2. Actual returned jasonVerification.verifiedFields remains an external trusted fact and has not been mapped from adapter output."
+        "The normal registered ticket dispatcher, original one-shot mutation checkpoint and independent queue/status readback are source-tested, but the exact selected candidate has not passed provider-connected operational acceptance.",
+        "The source now produces the triage and exact managed-note prerequisite through the shared registered worker; live producer-to-handoff cadence, original-claim recovery and no duplicate legacy execution remain unaccepted.",
+        "Exact Owner-reviewed pilot tickets, current client scope, immutable activation, finite promotion and separately deployed actual Ticket Core policy consumption are required before execution.",
+        "Live duplicate/restart recovery, continued source exclusion and end-to-end handoff verification remain unaccepted."
       ]
     }
   ],

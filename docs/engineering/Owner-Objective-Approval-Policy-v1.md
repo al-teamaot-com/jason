@@ -290,3 +290,71 @@ finishes its audit record and never undoes separately authorized later activatio
 The original sealed enrollment runner reconstructs that standard replacement
 plan and completes phase two after its exact Teams-approved release and canonical
 terminal receipts are independently verified.
+
+
+## Verified native enrollment and Runtime continuation — 2026-11-29
+
+The latest Owner policy permits independently verified authenticated ChatGPT
+approval with auditable exact-action evidence and unchanged safety controls;
+Teams is not universally required. The native paths documented here still
+accept their original signed Teams proof. This policy successor neither changes
+those deployed verifiers nor supplies a new exact-action decision. Their
+original Teams approvals and bootstrap records remain authoritative for the
+actions they cover.
+
+At 16:59:01 UTC (11:59:01 EST), the existing independent enrollment ledger
+recorded `maintenance_enrollment_verified` for replacement enrollment
+`7336d3ede7304b81b3ffb9fd4b0fcce3da09f0f3fe0a7dd39077e88cda210f2f`.
+The original authenticated enrollment and its subsequent independently
+authenticated artifact correction remain immutable. The original enrollment
+is recorded as superseded, not silently rewritten or replayed.
+
+The actual Teams decision for
+`planapproval-objective-4bc291281a3021b9c0b6cf8f9a6159c1` automatically
+deployed and independently verified the reviewed Runtime. Its canonical plan
+is completed, with matching original signed decision, native claim and Root
+outcome. The retained enrollment authorization then completed activation
+without another human decision.
+
+| Evidence | Verified value |
+| --- | --- |
+| Runtime source | `665d376d1927fa542ae76b6592deb40adca3ef44` |
+| Runtime image | `sha256:1cefd04cb33ffc8ca079b19302ebb78156f7f6c6f0b5aa6165db5df3064b6c45` |
+| Runtime container | `2e15ae7006c9be71a775f6558c6de474fa82c8aae239bdc8a827f90c37cec720` |
+| Release manifest | `9e7047bf9cb92bcd168a22c5474ab313332faf95e24381a783d3d8a1e941a194` |
+| Native approval source | `53f0c96b11972d0028d13b16b84fdd1baade3320` |
+| Effective approval policy | `a53234e9881b4c7bf2be342d2e43b07a92e04f3189bf737544f0fdb572e329e7` |
+| Correction review | Protected PR #2839, with current-main verification at `2dd451deb3633c112c7b6998e378cb1b179cefa0` |
+
+Independent postactivation verification matched all 29 effective file images,
+the four preserved and two additional grants, the active licensed Owner
+binding, and the policy/configuration/registration digests. The actual Runtime
+loads exactly the three registered contracts: production promotion,
+controller maintenance and approval-infrastructure maintenance. The fixed
+anchor verifies, the existing executor path is enabled and waiting, the
+breaker is closed, and drift checks pass.
+
+Activation restarted the same newly deployed Runtime container; its ID and
+image did not change. MCP, Teams Gateway, Ticket Core, OpenBao and the retained
+shadow gateway identities remained unchanged. The old expired release
+objective `062e0965b55e87f684cd94494f08a36f` reconciled to the honest terminal
+condition `blocked / native_expired_verified_not_started`, preserving its
+Root receipt rather than reporting success or repeating a mutation.
+
+### Remaining acceptance and scope
+
+This establishes actual enrollment and signed Runtime deployment, including
+automatic continuation. It does not establish a live approval-infrastructure
+maintenance execution: no plan or outcome for that contract exists yet.
+All ten mutable approval-worker files still match protected main
+`2dd451de`, so there is no necessary refresh delta. The next necessary,
+reviewed worker change must use the installed maintenance contract, obtain
+its exact authenticated decision, verify its native outcome, and prove a
+subsequent approval before that maintenance acceptance item can close.
+
+Shared MCP ingress remains a separate, undeployed source change in PR #2820.
+The live MCP embedding has shared approval mode off and lacks that PR's
+ingress/continuation changes. The live Runtime policy currently admits the
+service-management and native-objective routes. This evidence therefore
+does not close universal workflow coverage or issue #2337. No client/provider
+mutation or new standing release authority is established by this record.

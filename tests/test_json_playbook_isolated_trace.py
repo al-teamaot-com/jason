@@ -21,7 +21,7 @@ def load_case(playbook_id: str, case: str):
 
 
 @pytest.mark.parametrize("playbook_id,case,expected_terminal,write_intents", [
-    ("unsupported_readonly_triage_note", "positive", "documented", ["service.ticket.note.create"]),
+    ("unsupported_readonly_triage_note", "positive", "verified_complete", ["service.ticket.note.create"]),
     ("unsupported_readonly_triage_note", "no_promotion", "blocked", []),
     ("unsupported_triage_human_review", "positive", "handoff_complete", ["service.ticket.update"]),
     ("unsupported_triage_human_review", "human_owned", "blocked", []),
@@ -69,7 +69,7 @@ def test_isolated_trace_rejects_direct_provider_access():
 
 def test_isolated_trace_requires_all_argument_facts():
     document, facts = load_case("unsupported_readonly_triage_note", "positive")
-    facts.pop("note_body")
+    facts.pop("verified_exact_note_mutation_arguments")
     with pytest.raises(KeyError, match="PLAYBOOK_REQUIRED_FACT_MISSING"):
         trace_synthetic(document, facts=facts)
 

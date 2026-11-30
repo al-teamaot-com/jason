@@ -23,7 +23,7 @@ from autonomous_remediation.offline_ticket_augmentation import (
 from jason_runtime.json_offline_context_facts import reduce_offline_context_shadow
 
 ROOT = Path(__file__).resolve().parents[3]
-CANDIDATE = ROOT / "docs/playbooks/json/migration/candidates/offline_ticket_context_augmentation.v1.json"
+CANDIDATE = Path(__file__).parent / "fixtures/offline_context_migration_3.json"
 SCHEMA = ROOT / "docs/playbooks/json/playbook-v1.schema.json"
 NOW = datetime(2026, 11, 19, 16, tzinfo=timezone.utc)
 SITE = "site-uid-101"
