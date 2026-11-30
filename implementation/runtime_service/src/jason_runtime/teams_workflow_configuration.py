@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from hashlib import sha256
 import json
+import re
 from pathlib import Path
 from typing import Any, Mapping
 from zoneinfo import ZoneInfo
@@ -109,11 +110,16 @@ class TeamsWorkflowConfiguration:
         fallback = _text(raw["fallback_email"], 254)
         if fallback.count("@") != 1 or any(c.isspace() for c in fallback):
             raise TeamsConfigurationError("fallback email required; identity authority is checked separately")
-        allowed_events = {"approval_replaced", "approved", "approval_required", "reminder", "escalated", "completed",
-                          "blocked", "denied", "cancelled", "restored"}
-        if (not isinstance(raw["events"], dict) or not raw["events"]
-                or set(raw["events"]) - allowed_events):
-            raise TeamsConfigurationError("unknown or duplicate notification event")
+        # Event names are a governed registry, not a code-defined list of
+        # workflows. A new Jason producer can register a semantic event in
+        # configuration; the sender still enforces audience, authority and
+        # a durable one-send claim before transport.
+        if (not isinstance(raw["events"], dict)
+                or not 1 <= len(raw["events"]) <= 128
+                or any(not isinstance(name, str) or len(name) > 96
+                       or re.fullmatch(r"[a-z][a-z0-9]*(?:[._-][a-z0-9]+)*", name) is None
+                       for name in raw["events"])):
+            raise TeamsConfigurationError("invalid governed notification event registry")
         for event in raw['events'].values():
             _keys(event, {'title', 'message'})
             _text(event['title'])
@@ -164,6 +170,14 @@ class TeamsWorkflowConfiguration:
     def template(self, capability: str, mode: str) -> Mapping[str, Any] | None:
         return next((t for t in self.raw["templates"]
                      if (t["capability"], t["mode"]) == (capability, mode)), None)
+
+    def event(self, name: str) -> Mapping[str, str]:
+        """Resolve only an explicitly registered event; never synthesize an
+        authority, recipient, default action or unreviewed message.
+        """
+        if not self.enabled or not isinstance(name, str) or name not in self.raw["events"]:
+            raise TeamsConfigurationError("notification event is not enabled or registered")
+        return self.raw["events"][name]
 
     def due(self, *, since: datetime, now: datetime, last_reminder: datetime | None = None) -> str | None:
         if not self.enabled or not self.calendar.is_open(now):
