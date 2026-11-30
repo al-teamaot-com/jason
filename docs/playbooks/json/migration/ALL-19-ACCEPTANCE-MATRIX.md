@@ -8,6 +8,7 @@ Track the entire migration outcome using current candidate identities and explic
 
 - Fully accepted for operational use: **0 of 19**.
 - Canonical source candidates: **19**, with schema/known-capability/exact legacy mutation-scope validation.
+- Shared JSON decision evaluation now rejects Boolean-versus-numeric type confusion in equality and membership predicates, while preserving established nonnumeric negative-branch semantics. Numeric `1` and `0` cannot satisfy JSON `true`/`false` health, identity, approval or completion gates, including negative predicates. This is a source-only guard; it does not create authority or increase the operational acceptance count.
 - Connected execution source: **eight normal ticket-worker bindings**, plus the **Windows Time read-only scheduled path**. These nine paths do not establish full behavioral parity for nine playbooks.
 - Client-information lifecycle state and evidence checks are implemented but have no normal JSON worker binding, exact delivery-correlation proof or originating JSON continuation.
 - Low Disk Space source-only classification now rejects malformed volume/record evidence and suppresses structured cleanup candidates on protected, inconclusive, storage-risk, or cleared-monitor paths. The candidate still lacks a normal-worker binding and is **not operationally accepted**.
