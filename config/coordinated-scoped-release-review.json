@@ -1,8 +1,8 @@
 {
-  "candidate_sha": "502577e9ee190c4a898a9a0e7975de31314991b1",
-  "manifest_sha256": "febadd76fc1962cf5a598f852cf251fba96fad8a489d3b6450fc80e24ab93b1c",
+  "candidate_sha": "26db27340cfd8eb9f173f1456d088fdff599b2be",
+  "manifest_sha256": "8e73e53a005d0f5873358a76ea4b7a13acfa9efb2d0ee22c0ecba33e36f97a71",
   "production_authority": false,
-  "profile": "teams-native-mode-paired",
+  "profile": "ticket-core-create-restore",
   "schema_version": "3.0",
-  "scope_sha256": "e300d8ed86476ac57e92a7baf8e9cfe66a2ab173b3b2c8aa88d4fa7fb4696cd0"
+  "scope_sha256": "d6d8dede374f56f81fbcc213be9fda9dd8109a4cf041b2d05c8cb36107754f97"
 }
