@@ -163,14 +163,13 @@ def test_initial_disabled_held_selection_is_publishable_before_admin_enrollment(
     assert j.profile(plan).steps[0]["arguments"]["scope_sha256"] == plan.digest
 
 
-@pytest.mark.parametrize("defect", ["enabled", "missing_hold", "empty_selection"])
+@pytest.mark.parametrize("defect", ["enabled", "missing_hold"])
 def test_initial_selection_requires_disabled_entries_and_ticket_holds(defect):
     args = selection_args(); policy = args["selection_policy"]
     if defect == "enabled": policy["entries"][0]["enabled"] = True
-    elif defect == "missing_hold": del policy["entries"][0]["selector_context"]["legacy_ticket_hold"]
-    else: policy["entries"] = []
+    else: del policy["entries"][0]["selector_context"]["legacy_ticket_hold"]
     _, records = selection_fixture()
-    args["evidence"]["selection_after"] = j.selection_validation(policy, [] if defect == "empty_selection" else records)
+    args["evidence"]["selection_after"] = j.selection_validation(policy, records)
     with pytest.raises(PermissionError): j.build_selection_plan(**args)
 
 
@@ -345,7 +344,8 @@ def integrated_host(case, tmp_path, monkeypatch, request):
     from tools import owner_objective_root_worker as worker
     from tools import scoped_backport_coordinated_host as native_host
     from tools import scoped_backport_four_unit_drift_reconcile as drift
-    kind = request.param
+    empty_foundation = request.param == "empty-selection"
+    kind = "selection" if empty_foundation else request.param
     ledger = tmp_path / "ledger"; ledger.mkdir(mode=0o700)
     queue = tmp_path / "queue"; queue.mkdir(mode=0o700)
     files = tmp_path / "files"; files.mkdir(mode=0o700)
@@ -361,6 +361,11 @@ def integrated_host(case, tmp_path, monkeypatch, request):
     args = selection_args() if kind == "selection" else admin_args()
     cfg = json.loads(args["observed"][p.CONFIG])
     selected_policy, _ = selection_fixture()
+    if empty_foundation:
+        selected_policy = {"schema_version": "1.0", "organization_id": "aot", "entries": []}
+        args["selection_policy"] = deepcopy(selected_policy)
+        args["evidence"]["selection_after"] = j.selection_validation(selected_policy, [])
+        monkeypatch.setenv("JASON_TICKET_WORKER_HOSTING", "external")
     registry_path = tmp_path / "json-registry.sqlite"
     registry = SQLitePlaybookRegistry(registry_path)
     payload = json.loads((REPO / "docs/playbooks/json/migration/candidates/jason_activity_log.v1.json").read_bytes())
@@ -505,10 +510,11 @@ def integrated_host(case, tmp_path, monkeypatch, request):
             policy_loader=policy_loader)
     containers = {}
     for name, identity in args["evidence"]["consumers"].items():
+        environment = ["JASON_TICKET_WORKER_HOSTING=external"] if empty_foundation and name == "jason-runtime" else []
         containers[name] = dict(Name="/" + name, Id=identity["container_id"], Image=identity["image_id"],
-            Config={"Labels": {"org.opencontainers.image.revision": identity["revision_sha"]}, "Env": []}, HostConfig={},
+            Config={"Labels": {"org.opencontainers.image.revision": identity["revision_sha"]}, "Env": environment}, HostConfig={},
             State={"Running": True, "Health": None if name=="jason-mcp-pilot" else {"Status":"healthy"},
-                   "Pid":101,"StartedAt":"before"}, probe=consumer_probe([]))
+                   "Pid":101,"StartedAt":"before"}, probe=consumer_probe(environment))
     def run(*argv, **kwargs):
         if argv[:3] == ("/usr/bin/docker", "inspect", "--type"):
             assert argv[3] == "container" and argv[4] in j.CONSUMERS
@@ -868,3 +874,141 @@ def test_existing_windows_time_scope_keeps_its_exact_context_and_runtime_enable_
         assert json.loads(result.stdout)["bindings_sha256"] == semantic_bindings(policy)[1]
     else:
         assert result.returncode != 0 and result.stdout == b""
+
+
+def empty_foundation_args():
+    args = selection_args()
+    args["selection_policy"] = {"schema_version": "1.0", "organization_id": "aot", "entries": []}
+    args["evidence"]["selection_after"] = j.selection_validation(args["selection_policy"], [])
+    return args
+
+
+def test_initial_empty_foundation_has_exact_zero_effect_scope_and_explicit_owner_review():
+    from jason_runtime.native_objective_issuance import _selection_policy_material
+    args = empty_foundation_args()
+    plan = j.build_selection_plan(**args)
+    policy, digest = _selection_policy_material(args["selection_policy"])
+    assert policy == args["selection_policy"] and digest == p.hash_bytes(plan.files[0].after)
+    proof = plan.evidence["selection_after"]
+    assert proof["bindings"] == [] and proof["ticket_holds"] == {} and proof["versions"] == []
+    assert len(plan.files) == 1 and plan.files[0].before is None
+    assert plan.files[0].path == j.SELECTION_POLICY and plan.files[0].uid == 0 and plan.files[0].mode == 0o444
+    assert plan.grants == () and plan.preserved_grants == args["grants"]
+    scope = plan.scope()
+    assert scope["selection_before"] is None and scope["selection_policy"] == policy
+    for key in ("provider_mutations_allowed", "provider_grants_created", "playbook_activation_allowed",
+                "version_promotion_allowed", "operational_acceptance_allowed", "independent_boundary_update_allowed"):
+        assert scope[key] is False
+    profile = j.profile(plan)
+    assert "absent -> empty" in profile.impact
+    assert "selected entries=0" in profile.impact and "legacy ticket holds=0" in profile.impact
+    assert profile.steps[0]["arguments"]["selection_policy_sha256"] == digest
+    assert profile.steps[0]["arguments"]["scope_sha256"] == plan.digest
+
+
+@pytest.mark.parametrize("defect", ["extra_policy_field", "nonempty_holds", "invented_version", "prior_proof", "already_loaded"])
+def test_initial_empty_foundation_cannot_hide_other_material_or_existing_state(defect):
+    args = empty_foundation_args(); evidence = args["evidence"]; proof = evidence["selection_after"]
+    if defect == "extra_policy_field":
+        args["selection_policy"]["enabled"] = True
+        proof["policy_sha256"] = p.hash_bytes(j.policy_bytes(args["selection_policy"]))
+    elif defect == "nonempty_holds":
+        proof["ticket_holds"] = {"99": 10}
+    elif defect == "invented_version":
+        proof["versions"] = selection_fixture()[1]
+    elif defect == "prior_proof":
+        evidence["selection_before"] = deepcopy(proof)
+    else:
+        for health in evidence["consumer_baselines"].values():
+            health.update(selection_status="ready", effective_selection_path=str(j.SELECTION_POLICY),
+                          selection_bindings_sha256=proof["bindings_sha256"])
+    with pytest.raises(PermissionError):
+        j.build_selection_plan(**args)
+
+
+def test_existing_empty_policy_formatting_change_is_not_new_initial_foundation():
+    args = empty_foundation_args()
+    policy = args["selection_policy"]; proof = deepcopy(args["evidence"]["selection_after"])
+    # Different bytes with unchanged semantics may not borrow the absent-file exception.
+    args["observed"][j.SELECTION_POLICY] = json.dumps(policy, indent=2).encode()
+    args["evidence"]["selection_before"] = proof
+    digest = json.loads(args["observed"][p.CONFIG])["policy_digest"]
+    args["evidence"]["consumer_baselines"] = {
+        name: inactive_readback(policy, digest) for name in j.CONSUMERS}
+    plan = j.build_selection_plan(**args)
+    with pytest.raises(PermissionError, match="SEMANTIC_SELECTION_CHANGE_REQUIRED"):
+        j.profile(plan)
+
+
+def test_admin_enrollment_can_follow_loaded_empty_foundation_without_a_ticket_claim():
+    args = admin_args()
+    policy = empty_foundation_args()["selection_policy"]
+    proof = j.selection_validation(policy, [])
+    args["evidence"]["selection_before"] = deepcopy(proof)
+    args["evidence"]["selection_after"] = deepcopy(proof)
+    digest = json.loads(args["observed"][p.CONFIG])["policy_digest"]
+    args["evidence"]["consumer_baselines"] = {
+        name: inactive_readback(policy, digest) for name in j.CONSUMERS}
+    plan = j.build_admin_plan(**args)
+    assert len(plan.grants) == 2 and {row["capability"] for row in plan.grants} == {"playbook.json.manage"}
+    assert j.SELECTION_POLICY not in {file.path for file in plan.files}
+    assert plan.evidence["selection_before"] == plan.evidence["selection_after"] == proof
+    assert all(health["selection_status"] == "ready" and health["status"] == "inactive"
+               for health in args["evidence"]["consumer_baselines"].values())
+
+
+@pytest.mark.parametrize("integrated_host", ["empty-selection"], indirect=True)
+def test_actual_signed_empty_foundation_publishes_and_loads_without_registry_or_grant_mutation(integrated_host):
+    x = integrated_host
+    before_registry = x.registry_path.read_bytes()
+    before_grants = grant_rows(p.AUTHORITY)
+    original = x.decision.retained(x.plan)[0]
+    assert x.plan.evidence["selection_after"]["bindings"] == []
+    assert "JASON_TICKET_WORKER_HOSTING=external" in x.containers["jason-runtime"]["Config"]["Env"]
+    assert all(row["probe"]()["selection_status"] == "not_loaded" for row in x.containers.values())
+    result = x.dispatch()
+    assert result["status"] == "verified" and result["claim_id"] == original["claim_id"]
+    assert json.loads(j.SELECTION_POLICY.read_bytes()) == {"schema_version": "1.0", "organization_id": "aot", "entries": []}
+    assert x.registry_path.read_bytes() == before_registry and grant_rows(p.AUTHORITY) == before_grants
+    assert x.plan.grants == () and not any(event.startswith("cas:") for event in x.log)
+    expected_digest = hashlib.sha256(b"[]").hexdigest()
+    for name, identity in x.plan.evidence["consumers"].items():
+        row = x.containers[name]; health = row["probe"]()
+        assert row["Id"] == identity["container_id"] and row["Image"] == identity["image_id"]
+        assert health["selection_status"] == "ready" and health["selection_bindings_sha256"] == expected_digest
+        assert health["effective_selection_path"] == str(j.SELECTION_POLICY)
+        assert health["status"] == "inactive" and health["workflow_ready"] is False and health["contracts"] == []
+        assert x.log.count("stop:" + name) == x.log.count("start:" + name) == 1
+    assert not p.ANCHOR_HANDOFF.exists()
+    before_log = list(x.log)
+    assert x.dispatch() is None and x.log == before_log
+
+
+@pytest.mark.parametrize("integrated_host", ["empty-selection"], indirect=True)
+def test_actual_empty_foundation_failure_restores_absence_and_unloaded_consumer_state(integrated_host):
+    x = integrated_host
+    original = x.decision.retained(x.plan)[0]
+    before_grants = grant_rows(p.AUTHORITY); before_registry = x.registry_path.read_bytes()
+    x.fault[0] = "write:" + j.SELECTION_POLICY.name
+    result = x.dispatch()
+    assert result["status"] == "verified_rolled_back" and result["claim_id"] == original["claim_id"]
+    assert not j.SELECTION_POLICY.exists() and not p.ANCHOR_HANDOFF.exists()
+    assert x.registry_path.read_bytes() == before_registry and grant_rows(p.AUTHORITY) == before_grants
+    assert all(row["probe"]()["selection_status"] == "not_loaded" and row["probe"]()["status"] == "inactive"
+               for row in x.containers.values())
+
+
+@pytest.mark.parametrize("integrated_host", ["empty-selection"], indirect=True)
+def test_actual_empty_foundation_ready_loss_recovers_expired_original_claim_without_republication(integrated_host):
+    x = integrated_host
+    original = x.decision.retained(x.plan)[0]
+    x.fault[0] = "write:" + x.plan.digest + ".ready.json"
+    with pytest.raises(RuntimeError, match="lost response"):
+        x.dispatch()
+    assert j.SELECTION_POLICY.exists() and p.ANCHOR_HANDOFF.exists()
+    x.clock[0] += timedelta(hours=1)
+    result = x.dispatch()
+    assert result["status"] == "verified" and result["claim_id"] == original["claim_id"]
+    assert x.log.count("write:" + j.SELECTION_POLICY.name) == 1
+    assert not any(event.startswith("cas:") for event in x.log)
+    assert not p.ANCHOR_HANDOFF.exists()
