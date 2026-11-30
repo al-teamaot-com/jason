@@ -7,12 +7,17 @@ use the existing host transaction and the exact authenticated Owner decision.
 from __future__ import annotations
 from dataclasses import dataclass
 from hashlib import sha256
-from pathlib import Path
+from functools import lru_cache
+from pathlib import Path, PurePosixPath
+import ast
 import json
 import re
 
 from tools.owner_objective_current_scope import (
     OWNER, SERVICE, TENANT, UNITS, CAPABILITIES, desired_approval_policy, desired_host_policy, exact_grants,
+    TRUSTED_FILES, ANCHOR_ENTRY, ANCHOR_FILES, ANCHOR_DECLARATION_MAX_FILES,
+    ANCHOR_SUCCESSOR_IMPLEMENTATION, ANCHOR_REQUIRED_ACTIONS, _anchor_declaration_need,
+    _anchor_source_file_name, anchor_source_declarations,
 )
 
 ACTION = "INSTALL-EXACT-CURRENT-NATIVE-APPROVAL"
@@ -42,18 +47,6 @@ NATIVE_FILES = {
     "host": "tools/scoped_backport_coordinated_host.py",
     "coordinator": "tools/scoped_backport_coordinated.py",
 }
-TRUSTED_FILES = (
-    "tools/owner_objective_root_worker.py",
-    "tools/owner_objective_teams_delivery.py",
-    "tools/pmv4_teams_objective_admission.py",
-    "tools/pmv4_teams_objective_store.py",
-    "tools/pmv4_objective_coordinated_release.py",
-    "tools/pmv4_objective_controller_upgrade.py",
-    "tools/scoped_backport_controller_upgrade_root.py",
-    "tools/scoped_backport_controller_upgrade.py",
-    "tools/scoped_backport_four_unit_drift_reconcile.py",
-    "implementation/connectors/openclaw/src/jason_openclaw/signed_transport.py",
-)
 UNIT_SOURCES = {Path("/etc/systemd/system") / u:
                 "infrastructure/jason-owner-objective/current-mode/" + u for u in UNITS}
 SOURCE_FILES = tuple(NATIVE_FILES.values()) + TRUSTED_FILES + tuple(UNIT_SOURCES.values()) + (OWNER_POLICY_SOURCE,)
@@ -261,25 +254,8 @@ MAINTENANCE_COMPONENT = "approval-infrastructure"
 MAINTENANCE_OPERATIONS = tuple(sorted((*SUCCESSOR_OPERATIONS,MAINTENANCE_COMPONENT)))
 ANCHOR = BASE / "anchor"
 ANCHOR_CONFIG = CONTROL / "owner-objective-maintenance-anchor.json"
-ANCHOR_ENTRY = "tools/owner_objective_maintenance_anchor.py"
 ANCHOR_HANDOFF = PRIVATE / "maintenance-handoff.json"
 ANCHOR_LOCK = PRIVATE / "maintenance-anchor.lock"
-ANCHOR_FILES = tuple(sorted({
-    ANCHOR_ENTRY,
-    "tools/owner_objective_current_install.py",
-    "tools/owner_objective_current_install_plan.py",
-    "tools/owner_objective_current_scope.py",
-    "tools/owner_objective_ci.py",
-    "tools/manual_release_scope.py",
-    "tools/pmv4_e_ci_refresh.py",
-    "tools/scoped_backport_four_unit_drift_reconcile.py",
-    "tools/release_breaker_recovery_manager.py",
-    "tools/owner_objective_manual_revalidation.py",
-    "tools/owner_objective_root_worker.py",
-    "tools/pmv4_teams_objective_admission.py",
-    "tools/pmv4_teams_objective_store.py",
-    "implementation/connectors/openclaw/src/jason_openclaw/signed_transport.py",
-}))
 
 
 def registration_for(config):
@@ -788,3 +764,343 @@ def transact_enrollment_phase1(plan,actor,*,host):
             raise
         host.resume_refresh()
         host.record_enrollment_marker(plan,"phase1-result","maintenance_anchor_installed_waiting_for_teams_runtime")
+
+
+# Initial independent trust admission is deliberately outside ordinary refresh
+# and the schema-3 successor. It consumes new exact Owner evidence; the old
+# successful enrollment and all of its retained records remain unchanged.
+INITIAL_ANCHOR_ACTION = "ADMIT-EXACT-INITIAL-INDEPENDENT-ANCHOR"
+INITIAL_ANCHOR_SCHEMA = "initial-independent-anchor-admission-v1"
+INITIAL_ANCHOR_BOOTSTRAP = CONTROL / "owner-objective-maintenance-bootstrap.json"
+INITIAL_ANCHOR_GENERATIONS = BASE / "anchor-generations"
+INITIAL_ANCHOR_CONSUMERS = ("jason-runtime", "jason-mcp-pilot")
+INITIAL_ANCHOR_MAX_BYTES = 8_000_000
+
+
+def initial_anchor_unit(before):
+    """Preserve the enrolled fixed launcher; add its sole generation write root."""
+    expected = ("ExecStart=/usr/bin/python3 -I -B " + str(ANCHOR / ANCHOR_ENTRY) + "\n").encode()
+    retained = ("ReadWritePaths=" + str(TRUSTED) + "\n").encode()
+    added = ("ReadWritePaths=" + str(INITIAL_ANCHOR_GENERATIONS) + "\n").encode()
+    need(isinstance(before, bytes) and before.count(expected) == 1
+         and before.count(b"ExecStart=") == 1 and before.count(retained) == 1
+         and before.count(b"ProtectSystem=strict\n") == 1
+         and before.count(b"NoNewPrivileges=yes\n") == 1
+         and before.count(b"Restart=on-failure\n") == 1
+         and str(INITIAL_ANCHOR_GENERATIONS).encode() not in before,
+         "INITIAL_ANCHOR_FIXED_EXECUTOR")
+    return before.replace(retained, retained + added, 1)
+
+
+def initial_anchor_targets(anchor_source):
+    return {**REFRESH_TARGETS, **{ANCHOR / name: (0, 0o444) for name in anchor_source},
+            ANCHOR_CONFIG: (0, 0o400), INITIAL_ANCHOR_BOOTSTRAP: (0, 0o400),
+            EXECUTOR_UNIT: (0, 0o644)}
+
+
+def initial_anchor_directories(anchor_source):
+    existing = set(ENROLLMENT_DIRS)
+    requested = {parent for name in anchor_source for parent in (ANCHOR / name).parents
+                 if parent == ANCHOR or ANCHOR in parent.parents}
+    return tuple(sorted((requested - existing) | {INITIAL_ANCHOR_GENERATIONS},
+                        key=lambda path: (len(path.parts), str(path))))
+
+
+@dataclass(frozen=True)
+class InitialAnchorPlan:
+    source_sha: str
+    reviewed_sha: str
+    files: tuple[FileChange, ...]
+    grants: tuple[dict, ...]
+    evidence: dict
+
+    @property
+    def anchor_source(self):
+        return {str(file.path.relative_to(ANCHOR)): file.after for file in self.files
+                if ANCHOR in file.path.parents}
+
+    @property
+    def directories(self):
+        return initial_anchor_directories(self.anchor_source)
+
+    def scope(self):
+        from tools.owner_objective_journal_admission import scope_effect
+        before = json.loads(next(file.before for file in self.files if file.path == CONFIG))
+        after = json.loads(next(file.after for file in self.files if file.path == CONFIG))
+        selected = json.loads(next(file.after for file in self.files if file.path == ANCHOR_CONFIG))
+        return dict(action=INITIAL_ANCHOR_ACTION, scope_schema_id=INITIAL_ANCHOR_SCHEMA,
+            source_sha=self.source_sha, reviewed_sha=self.reviewed_sha,
+            files=[file.scope() for file in self.files],
+            directories=[dict(path=str(path), uid=0, mode="0o755") for path in self.directories],
+            independent_schema_before="1.0", independent_schema_after="3.0",
+            admitted_actions=selected["admitted_actions"],
+            native_contracts_before=registration_for(before)["contracts"],
+            native_contracts_after=registration_for(after)["contracts"],
+            grants_preserved=list(self.grants), observed=self.evidence,
+            canonical_database=str(APPROVAL_DB), activation_ledger=str(LEDGER),
+            temporarily_paused_listeners=[UNITS[1]],
+            reload_same_containers=list(INITIAL_ANCHOR_CONSUMERS),
+            governed_admission=scope_effect(self.evidence["journal_admission"]),
+            production_container_replacement_allowed=False,
+            production_image_or_configuration_changes_allowed=False,
+            provider_mutations_allowed=False, authority_grant_changes_allowed=False,
+            approval_policy_changes_allowed=False, prior_enrollment_changes_allowed=False,
+            standing_authority=False, consumed_enrollment_reuse_allowed=False,
+            rollback="restore-exact-before-images-and-original-contracts-preserve-enrollment-history")
+
+    @property
+    def digest(self):
+        return hash_bytes(canonical(self.scope()))
+
+
+@lru_cache(maxsize=64)
+def _initial_source_syntax(name, raw):
+    # Exact immutable input bytes, at most 1 MB per entry. Only pure syntax
+    # work is cached; scope, custody, signatures and current state are not.
+    compile(raw, name, "exec")
+
+
+def build_initial_anchor_plan(*, source_sha, reviewed_sha, observed, source, anchor_source, grants, evidence):
+    """Construct a fixed source-and-registration delta, never approval evidence.
+
+    This pure builder is shared by the existing sealed installer, retained
+    recovery and private tests. It cannot admit itself through schema 1, change
+    provider authority, or manufacture a first schema-3 successor receipt.
+    """
+    need(all(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}", value)
+             for value in (source_sha, reviewed_sha)), "INITIAL_ANCHOR_SOURCE")
+    need(isinstance(anchor_source, dict) and ANCHOR_ENTRY in anchor_source,
+         "INITIAL_ANCHOR_CLOSURE")
+    actions, names = anchor_source_declarations(anchor_source[ANCHOR_ENTRY], ANCHOR_FILES)
+    need(set(anchor_source) == set(names) and set(source) == set(TRUSTED_FILES)
+         and all(isinstance(raw, bytes) and 0 < len(raw) <= 1_000_000
+                 for raw in (*source.values(), *anchor_source.values()))
+         and sum(map(len, anchor_source.values())) <= INITIAL_ANCHOR_MAX_BYTES,
+         "INITIAL_ANCHOR_CLOSURE")
+    for name, raw in {**source, **anchor_source}.items():
+        _initial_source_syntax(name, raw)
+    need(all(source[name] == anchor_source[name] for name in set(source) & set(anchor_source)),
+         "INITIAL_ANCHOR_SPLIT_SOURCE")
+    targets = initial_anchor_targets(anchor_source)
+    need(set(observed) == set(targets), "INITIAL_ANCHOR_EXACT_TARGETS")
+    required = set(REFRESH_TARGETS) | {ANCHOR / name for name in ANCHOR_FILES} | {ANCHOR_CONFIG, EXECUTOR_UNIT}
+    need(all(isinstance(observed[path], bytes) and 0 < len(observed[path]) <= 1_000_000
+             for path in required)
+         and all(observed[path] is None for path in set(targets) - required),
+         "INITIAL_ANCHOR_EXACT_BEFORE")
+    pins = json.loads(observed[ANCHOR_CONFIG])
+    need(isinstance(pins, dict) and set(pins) == {"schema_version", "source_sha", "files_sha256"}
+         and pins["schema_version"] == "1.0"
+         and isinstance(pins["source_sha"], str) and re.fullmatch(r"[0-9a-f]{40}", pins["source_sha"])
+         and pins["files_sha256"] == {name: hash_bytes(observed[ANCHOR / name]) for name in ANCHOR_FILES},
+         "INITIAL_ANCHOR_SCHEMA1_REQUIRED")
+    before = json.loads(observed[CONFIG])
+    need(before.get("schema_version") == "2.0" and before.get("enabled") is True
+         and before.get("operations") == list(MAINTENANCE_OPERATIONS)
+         and before.get("controller_reviewed_offers") is True
+         and before.get("maintenance_contract_version", "1.0.0") == "1.0.0"
+         and before.get("production_release_contract_version", "1.0.0") == "1.0.0"
+         and before.get("policy_path") == str(APPROVAL_POLICY)
+         and before.get("authority_db") == str(AUTHORITY) and before.get("bindings_db") == str(BINDINGS)
+         and before.get("activation_path") == str(REGISTRATION)
+         and before.get("requester_identity_id") == SERVICE and before.get("owner_identity_id") == OWNER
+         and before.get("owner_oid") == OWNER_OID and before.get("tenant_id") == TENANT,
+         "INITIAL_ANCHOR_CURRENT_REGISTRATION")
+    need(json.loads(observed[REGISTRATION]) == registration_for(before)
+         and before["files_sha256"] == {name: hash_bytes(observed[TRUSTED / name]) for name in TRUSTED_FILES}
+         and before["required_grants_sha256"] == {grant["grant_id"]: hash_bytes(canonical(grant)) for grant in grants}
+         and len(grants) == 2 * len(MAINTENANCE_OPERATIONS), "INITIAL_ANCHOR_CURRENT_PINS")
+    need({(grant["subject_id"], grant["capability"]) for grant in grants} ==
+         {(subject, CAPABILITIES[operation]) for subject in (OWNER, SERVICE) for operation in MAINTENANCE_OPERATIONS}
+         and all(grant == dict(grant, organization_id="aot", client_id=None, permission="execute",
+                               approval_required=grant["subject_id"] == SERVICE, effective_from=None,
+                               effective_until=None, status="active") for grant in grants),
+         "INITIAL_ANCHOR_EXISTING_GRANTS_ONLY")
+    need(isinstance(evidence, dict) and set(evidence) == {
+         "predecessor_scope", "policy_digest", "unchanged_files", "native", "gates",
+         "enrollment_scope", "enrollment_records", "consumer_states", "journal_admission", "freeze_sha256", "prior_initial_results"}
+         and all(isinstance(evidence[key], str) and re.fullmatch(r"[0-9a-f]{64}", evidence[key])
+                 for key in ("predecessor_scope", "enrollment_scope", "policy_digest", "freeze_sha256"))
+         and evidence["policy_digest"] == before["policy_digest"]
+         and isinstance(evidence["enrollment_records"], dict) and evidence["enrollment_records"]
+         and all(isinstance(name, str) and re.fullmatch(re.escape(evidence["enrollment_scope"]) +
+                    r"\.(?:intent|phase1-ready|phase1-result|activation-started|activation-ready|result)\.json", name)
+                 and isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value)
+                 for name, value in evidence["enrollment_records"].items())
+         and {evidence["enrollment_scope"] + suffix for suffix in (".intent.json", ".result.json", ".activation-ready.json")}
+              <= set(evidence["enrollment_records"]), "INITIAL_ANCHOR_COMPLETED_ENROLLMENT")
+    from tools.owner_objective_journal_admission import validate_before
+    validate_before(evidence["journal_admission"])
+    prior = evidence["prior_initial_results"]
+    need(isinstance(prior, dict) and len(prior) <= 192
+         and all(isinstance(name, str) and re.fullmatch(
+             r"(?:[0-9a-f]{64}\.(?:intent|result)|owner-mcp-[0-9a-f]{32}\.initial-consumed)\.json", name)
+             and isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest)
+             for name, digest in prior.items()), "INITIAL_PRIOR_ROLLBACK_RECORDS")
+    consumers = evidence["consumer_states"]
+    need(isinstance(consumers, dict) and set(consumers) == set(INITIAL_ANCHOR_CONSUMERS),
+         "INITIAL_ANCHOR_CONSUMERS")
+    for name, row in consumers.items():
+        need(isinstance(row, dict) and set(row) == {"id", "image", "config_sha256", "source_sha", "running",
+                                                    "started_at", "host_pid", "application_pid"}
+             and isinstance(row["started_at"], str) and 1 <= len(row["started_at"]) <= 80
+             and type(row["host_pid"]) is int and row["host_pid"] > 0
+             and type(row["application_pid"]) is int and row["application_pid"] > 0
+             and row["running"] is True and row["source_sha"] == source_sha
+             and all(isinstance(row[key], str) and re.fullmatch(r"[0-9a-f]{64}", row[key])
+                     for key in ("id", "config_sha256"))
+             and isinstance(row["image"], str) and re.fullmatch(r"sha256:[0-9a-f]{64}", row["image"]),
+             "INITIAL_ANCHOR_COMPATIBLE_CONSUMER")
+    updated = dict(before, source_sha=source_sha,
+                   files_sha256={name: hash_bytes(source[name]) for name in TRUSTED_FILES},
+                   maintenance_contract_version="2.0.0", production_release_contract_version="2.0.0")
+    bootstrap = canonical(dict(schema_version="1.0", source_sha=source_sha,
+                               files_sha256={name: hash_bytes(anchor_source[name]) for name in names}))
+    selected = canonical(dict(schema_version="3.0", source_sha=source_sha,
+                              files_sha256=json.loads(bootstrap)["files_sha256"], admitted_actions=list(actions),
+                              generation_id="bootstrap", bootstrap_sha256=hash_bytes(bootstrap)))
+    after = {**{TRUSTED / name: raw for name, raw in source.items()},
+             **{ANCHOR / name: raw for name, raw in anchor_source.items()},
+             INITIAL_ANCHOR_BOOTSTRAP: bootstrap, ANCHOR_CONFIG: selected,
+             EXECUTOR_UNIT: initial_anchor_unit(observed[EXECUTOR_UNIT]),
+             CONFIG: canonical(updated), REGISTRATION: canonical(registration_for(updated))}
+    # The immutable bootstrap descriptor precedes selected schema-3 admission;
+    # public registration is the final file publication while consumers are stopped.
+    order = sorted(set(after) - {INITIAL_ANCHOR_BOOTSTRAP, ANCHOR_CONFIG, CONFIG, REGISTRATION})
+    order += [INITIAL_ANCHOR_BOOTSTRAP, ANCHOR_CONFIG, CONFIG, REGISTRATION]
+    files = tuple(FileChange(path, *targets[path], observed[path], after[path]) for path in order)
+    return InitialAnchorPlan(source_sha, reviewed_sha, files, tuple(grants), evidence)
+
+
+def validate_initial_anchor_plan(plan):
+    need(isinstance(plan, InitialAnchorPlan), "INITIAL_ANCHOR_PLAN_TYPE")
+    rebuilt = build_initial_anchor_plan(source_sha=plan.source_sha, reviewed_sha=plan.reviewed_sha,
+        observed={file.path: file.before for file in plan.files},
+        source={str(file.path.relative_to(TRUSTED)): file.after for file in plan.files if TRUSTED in file.path.parents},
+        anchor_source=plan.anchor_source, grants=plan.grants, evidence=plan.evidence)
+    need(rebuilt == plan, "INITIAL_ANCHOR_EXACT_PLAN")
+    return plan
+
+
+def initial_anchor_reference(reference):
+    """A distinct original Owner proof reference, never a fabricated Teams claim."""
+    need(isinstance(reference, dict) and set(reference) == {
+        "authority_kind", "approval_id", "action_id", "scope_schema_id",
+        "scope_sha256", "manifest_sha256", "owner_evidence_sha256"}
+        and reference["authority_kind"] == "authenticated_owner_exact_release"
+        and isinstance(reference["approval_id"], str)
+        and re.fullmatch(r"owner-mcp-[0-9a-f]{32}", reference["approval_id"])
+        and reference["action_id"] == INITIAL_ANCHOR_ACTION and reference["scope_schema_id"] == INITIAL_ANCHOR_SCHEMA
+        and all(isinstance(reference[key], str) and re.fullmatch(r"[0-9a-f]{64}", reference[key])
+                for key in ("scope_sha256", "manifest_sha256", "owner_evidence_sha256")),
+        "INITIAL_ANCHOR_ORIGINAL_OWNER_REFERENCE")
+    return dict(reference)
+
+
+INITIAL_ANCHOR_OFFER = PUBLIC / "initial-independent-anchor-offer.json"
+INITIAL_ANCHOR_OFFER_MAX_BYTES = 262144
+
+
+def initial_anchor_offer(plan):
+    """Full material for the existing authenticated exact-Owner issuer."""
+    validate_initial_anchor_plan(plan)
+    before = json.loads(next(file.before for file in plan.files if file.path == CONFIG))
+    owner_digest = plan.evidence["unchanged_files"].get(str(OWNER_POLICY))
+    need(isinstance(owner_digest, str) and re.fullmatch(r"[0-9a-f]{64}", owner_digest),
+         "INITIAL_ANCHOR_OWNER_POLICY_PIN")
+    manifest = dict(schema_version="1.0", action_id=INITIAL_ANCHOR_ACTION,
+        scope_schema_id=INITIAL_ANCHOR_SCHEMA, candidate_sha=plan.source_sha,
+        reviewed_sha=plan.reviewed_sha, rollback_sha=before["source_sha"],
+        scope_sha256=plan.digest, owner_policy_sha256=owner_digest)
+    offer = dict(schema_version="1.0", offer_kind="initial-independent-anchor-admission",
+        action_id=INITIAL_ANCHOR_ACTION, scope_schema_id=INITIAL_ANCHOR_SCHEMA,
+        release_id="release-" + plan.source_sha[:16], candidate_sha=plan.source_sha,
+        reviewed_sha=plan.reviewed_sha, rollback_sha=before["source_sha"],
+        scope_sha256=plan.digest, manifest_sha256=hash_bytes(canonical(manifest)),
+        freeze_sha256=plan.evidence["freeze_sha256"], owner_policy_sha256=owner_digest,
+        scope=plan.scope(), manifest=manifest)
+    need(len(canonical(offer)) <= INITIAL_ANCHOR_OFFER_MAX_BYTES, "INITIAL_ANCHOR_REVIEW_BOUND")
+    return offer
+
+
+def initial_anchor_intent(plan, *, issuer_receipt, accepted_at):
+    """Serialize a proof that the independent installer has already verified."""
+    import base64
+    from datetime import datetime
+    offer = initial_anchor_offer(plan)
+    signed_owner_proof = validate_initial_anchor_receipt(plan, issuer_receipt)
+    need(isinstance(signed_owner_proof, dict) and set(signed_owner_proof) == {"payload", "signature_base64url"},
+         "INITIAL_ANCHOR_SIGNED_OWNER_ENVELOPE")
+    at = datetime.fromisoformat(accepted_at)
+    need(at.tzinfo is not None, "INITIAL_ANCHOR_ACCEPTED_TIME")
+    reference = initial_anchor_reference(dict(authority_kind="authenticated_owner_exact_release",
+        approval_id=signed_owner_proof["payload"]["approval_id"], action_id=INITIAL_ANCHOR_ACTION,
+        scope_schema_id=INITIAL_ANCHOR_SCHEMA, scope_sha256=plan.digest,
+        manifest_sha256=offer["manifest_sha256"], owner_evidence_sha256=hash_bytes(canonical(signed_owner_proof))))
+    encode = lambda raw: None if raw is None else base64.b64encode(raw).decode()
+    return dict(scope=plan.scope(), scope_sha256=plan.digest, owner_oid=OWNER_OID,
+        authority_kind="verified_initial_owner_exact_release", accepted_at=accepted_at,
+        reference=reference, signed_owner_proof=signed_owner_proof, issuer_receipt=issuer_receipt, offer=offer,
+        images=[dict(path=str(file.path), before=encode(file.before), after=encode(file.after)) for file in plan.files])
+
+
+def restore_initial_anchor_intent(row):
+    """Rebuild fixed targets and material; historical signature verification is separate."""
+    import base64
+    need(isinstance(row, dict) and set(row) == {"scope", "scope_sha256", "owner_oid", "authority_kind",
+         "accepted_at", "reference", "signed_owner_proof", "issuer_receipt", "offer", "images"}
+         and row["owner_oid"] == OWNER_OID and row["authority_kind"] == "verified_initial_owner_exact_release",
+         "INITIAL_ANCHOR_RETAINED_AUTHORITY")
+    scope = row["scope"]
+    need(scope.get("action") == INITIAL_ANCHOR_ACTION and scope.get("scope_schema_id") == INITIAL_ANCHOR_SCHEMA
+         and row["scope_sha256"] == hash_bytes(canonical(scope))
+         and isinstance(row["images"], list) and 1 <= len(row["images"]) <= 96,
+         "INITIAL_ANCHOR_RETAINED_SCOPE")
+    images = {}
+    for image in row["images"]:
+        need(isinstance(image, dict) and set(image) == {"path", "before", "after"}
+             and isinstance(image["path"], str) and image["path"] not in images,
+             "INITIAL_ANCHOR_RETAINED_IMAGES")
+        decode = lambda raw: None if raw is None else base64.b64decode(raw, validate=True)
+        images[image["path"]] = (decode(image["before"]), decode(image["after"]))
+    anchor = {str(Path(name).relative_to(ANCHOR)): after for name, (_, after) in images.items()
+              if ANCHOR in Path(name).parents}
+    plan = build_initial_anchor_plan(source_sha=scope["source_sha"], reviewed_sha=scope["reviewed_sha"],
+        observed={Path(name): before for name, (before, _) in images.items()},
+        source={str(Path(name).relative_to(TRUSTED)): after for name, (_, after) in images.items()
+                if TRUSTED in Path(name).parents}, anchor_source=anchor,
+        grants=tuple(scope["grants_preserved"]), evidence=scope["observed"])
+    need(plan.scope() == scope and row == initial_anchor_intent(plan,
+         issuer_receipt=row["issuer_receipt"], accepted_at=row["accepted_at"]),
+         "INITIAL_ANCHOR_RETAINED_EXACT")
+    return plan, initial_anchor_reference(row["reference"])
+
+
+INITIAL_ANCHOR_APPROVALS = AUTHORITY.parent / "scoped-backport-release" / "owner-approvals"
+
+
+def initial_anchor_receipt_path(scope, approval_id):
+    need(isinstance(scope, str) and re.fullmatch(r"[0-9a-f]{64}", scope)
+         and isinstance(approval_id, str) and re.fullmatch(r"owner-mcp-[0-9a-f]{32}", approval_id),
+         "INITIAL_EXACT_APPROVAL_REFERENCE")
+    return INITIAL_ANCHOR_APPROVALS / ("initial-independent-anchor-" + scope + "-" + approval_id + ".json")
+
+
+def validate_initial_anchor_receipt(plan, envelope):
+    offer = initial_anchor_offer(plan)
+    keys = {"schema_version", "offer_kind", "action_id", "scope_schema_id", "release_id", "candidate_sha",
+            "reviewed_sha", "rollback_sha", "scope_sha256", "manifest_sha256", "freeze_sha256", "owner_policy_sha256"}
+    need(isinstance(envelope, dict) and set(envelope) == keys | {
+         "offer_sha256", "approved_by", "organization_id", "source", "signed_owner_proof"}
+         and all(envelope[key] == offer[key] for key in keys)
+         and envelope["offer_sha256"] == hash_bytes(canonical(offer))
+         and envelope["approved_by"] == OWNER and envelope["organization_id"] == "aot"
+         and isinstance(envelope["signed_owner_proof"], dict)
+         and set(envelope["signed_owner_proof"]) == {"payload", "signature_base64url"}
+         and isinstance(envelope["signed_owner_proof"]["payload"], dict), "INITIAL_EXACT_ISSUER_RECEIPT")
+    proof = envelope["signed_owner_proof"]
+    approval_id = proof["payload"].get("approval_id")
+    initial_anchor_receipt_path(plan.digest, approval_id)
+    need(envelope["source"] == "authenticated_jason_mcp_owner:" + approval_id
+         and len(canonical(envelope)) <= 32768, "INITIAL_EXACT_ISSUER_SOURCE")
+    return proof

@@ -533,11 +533,18 @@ class RetainedJournalAdmission:
     def __init__(self, *, scope_sha256, reference, before, require_original_claim):
         need(isinstance(scope_sha256, str) and re.fullmatch(r"[0-9a-f]{64}", scope_sha256),
              "EXACT_SCOPE")
-        a.reference_fields(reference)
+        if isinstance(reference, dict) and reference.get("authority_kind") == "authenticated_owner_exact_release":
+            # The initial sealed installer uses the existing independent Owner
+            # signer. Retain its own typed proof, never synthesize a Teams claim.
+            p.initial_anchor_reference(reference)
+            need(reference["scope_sha256"] == scope_sha256, "EXACT_INITIAL_OWNER_SCOPE")
+        else:
+            a.reference_fields(reference)
         validate_before(before)
         need(callable(require_original_claim), "TRUSTED_RETAINED_CLAIM_CALLBACK")
         self.scope = scope_sha256
         self.reference = json.loads(p.canonical(reference))
+        self.reference_key = "owner_release_claim" if reference.get("authority_kind") == "authenticated_owner_exact_release" else "teams_claim"
         self.before = json.loads(p.canonical(before))
         self.require_original_claim = require_original_claim
         self.host = _JournalHost()
@@ -554,8 +561,8 @@ class RetainedJournalAdmission:
     def _token(self, row=None):
         if row is None:
             row = self._load()
-        return _hash(dict(scope_sha256=self.scope, teams_claim=self.reference,
-                          cycle=1 if row is None else row["cycle"]))
+        return _hash({"scope_sha256": self.scope, self.reference_key: self.reference,
+                      "cycle": 1 if row is None else row["cycle"]})
 
     def _check(self):
         self.require_original_claim()
@@ -574,10 +581,10 @@ class RetainedJournalAdmission:
         row = self.host.load(self.scope)
         if row is not None:
             need(isinstance(row, dict) and set(row) == {
-                "schema_version", "scope_sha256", "teams_claim", "before", "phase", "cycle", "history"},
+                "schema_version", "scope_sha256", self.reference_key, "before", "phase", "cycle", "history"},
                 "RETAINED_STATE_SCHEMA")
             need(row["schema_version"] == "1.0" and row["scope_sha256"] == self.scope
-                 and row["teams_claim"] == self.reference and row["before"] == self.before,
+                 and row[self.reference_key] == self.reference and row["before"] == self.before,
                  "ORIGINAL_RETAINED_STATE")
             need(row["phase"] in ("arming", "armed", "drained", "fencing", "fenced", "resuming", "resumed")
                  and type(row["cycle"]) is int and 1 <= row["cycle"] <= 8
@@ -594,8 +601,8 @@ class RetainedJournalAdmission:
         history = [] if row is None else row["history"]
         event = dict(phase=phase, cycle=next_cycle, observed=state,
                      confirmed_at=self.host.utcnow().isoformat())
-        value = dict(schema_version="1.0", scope_sha256=self.scope, teams_claim=self.reference,
-                     before=self.before, phase=phase, cycle=next_cycle, history=history + [event])
+        value = {"schema_version": "1.0", "scope_sha256": self.scope, self.reference_key: self.reference,
+                 "before": self.before, "phase": phase, "cycle": next_cycle, "history": history + [event]}
         need(next_cycle <= 8 and len(value["history"]) <= 64, "BOUNDED_RECOVERY_CYCLES")
         self.host.save(self.scope, row, value)
         return value

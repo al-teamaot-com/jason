@@ -7,14 +7,17 @@ recovery; no new approval service, queue, root shell or bootstrap exists here.
 """
 from __future__ import annotations
 
-import ast
 import base64
 from dataclasses import dataclass
 import json
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import re
 
 from tools import owner_objective_current_install_plan as p
+
+MAX_FILES = p.ANCHOR_DECLARATION_MAX_FILES
+_REQUIRED = p.ANCHOR_REQUIRED_ACTIONS
+_file_name = p._anchor_source_file_name
 
 ACTION = "UPGRADE-EXACT-INDEPENDENT-MAINTENANCE-ANCHOR"
 SCHEMA = "maintenance-anchor-successor-v1"
@@ -25,68 +28,15 @@ BOOTSTRAP_PINS = Path("/etc/jason-owner-release/owner-objective-maintenance-boot
 GENERATIONS = Path("/usr/local/lib/jason/owner-objective/anchor-generations")
 ENTRY = "tools/owner_objective_maintenance_anchor.py"
 MAX_CLOSURE_BYTES = 8_000_000
-MAX_FILES = 64
-_REQUIRED = {
-    ("REFRESH-EXACT-NATIVE-APPROVAL-CLOSURE", "native-approval-closure-v2"),
-    ("ENROLL-EXACT-FINITE-CLIENT-AUTHORITY", "authority-enrollment-v1"),
-    (ACTION, SCHEMA),
-}
-
 
 def need(value, code):
     if not value:
         raise PermissionError("ANCHOR_SUCCESSOR_" + code)
 
 
-def _file_name(name):
-    need(isinstance(name, str) and len(name) <= 240, "FILE_NAME")
-    path = PurePosixPath(name)
-    need(str(path) == name and not path.is_absolute() and ".." not in path.parts
-         and path.suffix == ".py" and 2 <= len(path.parts) <= 8
-         and path.parts[0] in ("tools", "implementation")
-         and all(re.fullmatch(r"[A-Za-z0-9_.-]+", part) for part in path.parts), "FILE_NAME")
-    return name
-
-
 def source_declarations(entry_bytes):
-    """Read only literal declarations; candidate source is never executed at review."""
-    tree = ast.parse(entry_bytes)
-    found = {}
-    for node in tree.body:
-        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-            name = node.targets[0].id
-            if name in ("MAINTENANCE_ACTION_SCOPES", "ANCHOR_EXTENSION_FILES"):
-                need(name not in found, "DUPLICATE_SOURCE_DECLARATION")
-                try: found[name] = ast.literal_eval(node.value)
-                except (ValueError, TypeError) as exc:
-                    raise PermissionError("ANCHOR_SUCCESSOR_LITERAL_DECLARATION_REQUIRED") from exc
-    need(set(found) == {"MAINTENANCE_ACTION_SCOPES", "ANCHOR_EXTENSION_FILES"}, "SOURCE_DECLARATIONS")
-    actions = found["MAINTENANCE_ACTION_SCOPES"]
-    extensions = found["ANCHOR_EXTENSION_FILES"]
-    need(isinstance(actions, tuple) and 3 <= len(actions) <= 12, "ACTION_CATALOGUE")
-    pairs = set()
-    for row in actions:
-        need(isinstance(row, dict) and set(row) in (
-                 {"action_id", "scope_schema_id", "title"},
-                 {"action_id", "scope_schema_id", "title", "component_id", "capability_name", "capability_version"})
-             and re.fullmatch(r"[A-Z][A-Z0-9-]{2,95}", row["action_id"])
-             and re.fullmatch(r"[a-z][a-z0-9-]{2,95}", row["scope_schema_id"])
-             and isinstance(row["title"], str) and row["title"].strip() == row["title"]
-             and 1 <= len(row["title"]) <= 64, "ACTION_DECLARATION")
-        if "component_id" in row:
-            need(isinstance(row["component_id"], str) and re.fullmatch(r"[a-z][a-z0-9-]{0,79}", row["component_id"])
-                 and isinstance(row["capability_name"], str)
-                 and re.fullmatch(r"[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*){1,10}", row["capability_name"])
-                 and isinstance(row["capability_version"], str)
-                 and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", row["capability_version"]), "ACTION_CONTRACT")
-        pair = row["action_id"], row["scope_schema_id"]
-        need(pair not in pairs, "DUPLICATE_ACTION")
-        pairs.add(pair)
-    need(_REQUIRED <= pairs and isinstance(extensions, tuple) and len(set(extensions)) == len(extensions)
-         and IMPLEMENTATION in extensions and len(extensions) <= 32, "REQUIRED_RECOVERY_ACTIONS")
-    names = tuple(sorted(set(p.ANCHOR_FILES) | {_file_name(name) for name in extensions}))
-    need(len(names) <= MAX_FILES, "CLOSURE_BOUND")
-    return tuple(dict(row) for row in actions), names
+    """Preserve the existing validated catalogue API with one shared parser."""
+    return p.anchor_source_declarations(entry_bytes, p.ANCHOR_FILES)
 
 
 def validate_bootstrap(document):
