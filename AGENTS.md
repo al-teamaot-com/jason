@@ -10,6 +10,16 @@ At any stopping point, report verified completion percentage, a single concrete 
 
 When the project owner establishes a new engineering standard, add it to the registry with scope, rationale and enforcement plan in the same authorized development workflow. Do not silently reinterpret prior standards.
 
+## Mandatory parallel-development container isolation (JES-011)
+
+On production Jason, ordinary development, CI, and integration tests must not
+use the production Docker socket. Governed development subprocesses use a
+user-owned rootless endpoint only; if it is unavailable, Docker-backed tests
+must fail closed or run on an independently disposable GitHub-hosted runner.
+Keep Root release-control and approved deployments in their separate authority
+domain. Never add container-name exceptions to the drift watchdog, redirect
+development back to production Docker, or infer production approval from tests.
+
 ## Mandatory Jason Owner identity preflight (JES-009)
 
 For every Jason approval, Owner-only task, and authorization troubleshooting operation, first read `config/jason-owner-authorization-profile.json` and establish the **effective deployed** Owner gate. The regular licensed account `al@teamaot.com` is Jason's Owner; `al_admin@teamaot.com` is Microsoft administration only. Never infer the required account from a tool name containing `admin` or from an authorization denial. Independently verify the signed tenant/object ID and active unscoped Jason binding, not an email string. If the deployed policy is absent, legacy, or inconsistent, investigate Jason's source projection and effective configuration before asking the Owner to take any account action. Do not tell the Owner to switch accounts or reconnect merely because a legacy gate rejects access. Only the applicable exact authenticated Owner decision authorizes a production change.

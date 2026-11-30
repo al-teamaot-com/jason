@@ -223,6 +223,22 @@ that all 19 migrations meet this standard from a single supported workflow.
   ordinary protected-source review, exact release approval and live outcome
   verification. No production action is authorized by this source document.
 
+## JES-011 - Parallel development container isolation
+
+- Keep multiple approved development workstreams in independent Git worktrees
+  and admit only nonconflicting source scope through the existing scheduler.
+- Route the four ordinary development/support pipeline stages to the per-user
+  rootless Docker socket, never to production Docker. The independent Root
+  release, engineering supervision, and breaker recovery controls retain
+  their existing authorization and environment.
+- Missing, symlinked, foreign, rootful, or context-overridden local Docker
+  endpoints must fail closed. Use existing GitHub-hosted disposable runners
+  for Docker/systemd tests until a separately approved rootless service exists.
+- Test separate workstreams on distinct disposable runner and Docker identities.
+  Prove no production control, provider grant, or release state was mutated.
+- Source tests and CI do not establish production deployment. Exact reviewed
+  release, immutable rollback, and real post-release acceptance remain required.
+
 ## Conflict and priority
 These standards do not replace existing human-governance, production-freeze, non-disruptive-operation or security requirements. More restrictive safeguards remain in force.
 
