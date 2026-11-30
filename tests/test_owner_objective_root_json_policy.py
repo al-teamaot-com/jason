@@ -116,3 +116,84 @@ def test_reviewed_plan_binds_the_entire_bundle_to_unchangeable_scope():
             source_sha="a"*40, reviewed_sha="b"*40, rollback_sha="c"*40,
             registry=row, bundle=bad, owner_policy=b'{"owner":true}',
             native_config=cfg, observed={}).scope()
+
+
+def test_interrupted_enabled_file_restores_disabled_without_second_restart(monkeypatch):
+    """Retained original claim may recover, but cannot spend a second restart."""
+    reg, bundle = fixture()
+    r = reg["policies"][0]
+    plan = domain.RootJsonPolicyPlan(
+        "a"*40, "b"*40, "c"*40, r, bundle, b'{"owner":true}',
+        b'{"policy_digest":"test"}', {"services": {"jason-runtime": {"healthy": True}}})
+    review = plan.review()
+    claim = {"claim_id": "f"*64}
+    state = {"file": review.enabled, "writes": [], "receipts": []}
+
+    class Host:
+        _held = True
+        _own_reference = claim
+        def _admission(self, plan, *, execution):
+            assert execution is True
+        def _path(self, plan, which):
+            return Path("/mock/ledger/" + which + ".json")
+        def _services(self, registration):
+            return plan.observed["services"]
+        def _effective(self, plan, name):
+            return sha256(state["file"]).hexdigest()
+        def _receipt(self, plan, typ, claim_id, payload):
+            state["receipts"].append((typ, claim_id, payload))
+        def _restart(self, *args):
+            raise AssertionError("REPLAYED_RESTART")
+
+    def read(path, *_args, **_kwargs):
+        assert str(path).endswith("intent.json")
+        return json.dumps({"status": "intent",
+            "original_signed_claim": claim,
+            "native_scope_sha256": plan.digest}).encode()
+
+    def replace(path, *, before, after, maximum):
+        assert state["file"] == before
+        state["writes"].append((before, after))
+        state["file"] = after
+
+    monkeypatch.setattr(domain.install, "read", read)
+    monkeypatch.setattr(domain.os.path, "lexists", lambda path: False)
+    monkeypatch.setattr(domain.root_json, "_verified_existing",
+                        lambda *args, **kwargs: state["file"])
+    monkeypatch.setattr(domain.root_json, "_atomic_root_file", replace)
+
+    outcome = domain._recover_policy(plan, Host(), claim)
+    assert outcome == "disabled_rollback_verified"
+    assert state["file"] == review.disabled
+    assert state["writes"] == [(review.enabled, review.disabled)]
+    assert len(state["receipts"]) == 1
+    assert state["receipts"][0][2]["status"] == "disabled_rollback_verified"
+
+
+def test_interrupted_unknown_file_fails_without_replacement(monkeypatch):
+    reg, bundle = fixture()
+    plan = domain.RootJsonPolicyPlan(
+        "a"*40, "b"*40, "c"*40, reg["policies"][0], bundle,
+        b'{"owner":true}', b'{"policy_digest":"test"}',
+        {"services": {"jason-runtime": {"healthy": True}}})
+    claim = {"claim_id": "e"*64}
+
+    class Host:
+        _held = True
+        _own_reference = claim
+        def _admission(self, plan, *, execution):
+            assert execution
+        def _path(self, plan, which):
+            return Path("/mock/ledger/" + which + ".json")
+
+    def read(*args, **kwargs):
+        return json.dumps({"status": "intent",
+                           "original_signed_claim": claim,
+                           "native_scope_sha256": plan.digest}).encode()
+
+    monkeypatch.setattr(domain.install, "read", read)
+    monkeypatch.setattr(domain.os.path, "lexists", lambda path: False)
+    monkeypatch.setattr(domain.root_json, "_verified_existing",
+                        lambda *args, **kwargs: b"alien foreign file")
+    with pytest.raises(PermissionError, match="UNSAFE_INTERRUPTED_POLICY"):
+        domain._recover_policy(plan, Host(), claim)

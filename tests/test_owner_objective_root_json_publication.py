@@ -173,3 +173,26 @@ def test_nonexistent_file_first_install_error_does_not_restart(isolated, monkeyp
         subject.apply_reviewed_policy(reviewed(), **isolated.callbacks)
     assert isolated.state["file"] is None
     assert not isolated.state["restarts"]
+
+
+def test_native_atomic_noreplace_and_exact_replacement(tmp_path, monkeypatch):
+    """Real renameat2/replace/fsync path, with Root identity syscalls mocked."""
+    monkeypatch.setattr(subject.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(subject.os, "fchown", lambda fd, uid, gid: None)
+    monkeypatch.setattr(subject, "_root_directory", lambda path: None)
+    def existing(path, maximum):
+        try:
+            return path.read_bytes()
+        except FileNotFoundError:
+            return None
+    monkeypatch.setattr(subject, "_verified_existing", existing)
+    target = tmp_path / "exact.json"
+    subject._atomic_root_file(target, before=None, after=b'{"enabled":false}', maximum=1024)
+    assert target.read_bytes() == b'{"enabled":false}'
+    assert (target.stat().st_mode & 0o777) == 0o444
+    with pytest.raises(subject.PolicyPublicationDenied, match="BEFORE_IMAGE_CHANGED"):
+        subject._atomic_root_file(target, before=None, after=b'{"enabled":true}', maximum=1024)
+    subject._atomic_root_file(target, before=b'{"enabled":false}',
+                              after=b'{"enabled":true}', maximum=1024)
+    assert target.read_bytes() == b'{"enabled":true}'
+    assert list(tmp_path.iterdir()) == [target]
