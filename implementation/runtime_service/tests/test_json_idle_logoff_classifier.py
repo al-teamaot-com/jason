@@ -123,3 +123,16 @@ def test_idle_json_exact_component_not_autoexecuted():
     assert planned.step_id=="run_setter"
     assert planned.approval_required
     assert planned.capability=="automation.component.execute"
+
+
+@pytest.mark.parametrize("change", [
+    {"current_alerts": "not a bounded alert list"},
+    {"current_alerts": ["invalid alert"]},
+    {"current_alerts": [{**ALERT, "companyID": "foreign"}]},
+    {"setter_attempts": True},
+    {"monitor_recheck_grace": timedelta(seconds=-1)},
+    {"observed_at": "invalid time"},
+])
+def test_idle_logoff_unverified_evidence_never_selects_setter(change):
+    with pytest.raises(JsonIdleLogoffBoundaryError):
+        classify(**change)

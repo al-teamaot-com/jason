@@ -155,3 +155,22 @@ def test_virtual_or_unverified_target_cannot_inflate_site_threshold(is_virtual):
     with pytest.raises(ShutdownJsonBoundaryError,
                        match="TARGET_PHYSICAL_SCOPE_UNVERIFIED"):
         assess(endpoint={**ENDPOINT, "is_virtual": is_virtual})
+
+
+@pytest.mark.parametrize("change", [
+    {"health_evidence_complete": "true"},
+    {"incident_timestamp_ms": True},
+    {"independent_recurring_incidents": True},
+    {"peer_shutdowns": [peer("endpoint-2", shift=60) | {"incident_timestamp_ms": True}]},
+    {"peer_shutdowns": "not a peer collection"},
+    {"windows_events": "bad evidence"},
+    {"whea_events": "bad evidence"},
+    {"physical_disks": ["bad evidence"]},
+    {"reliability": ["bad evidence"]},
+    {"volumes": ["bad evidence"]},
+    {"physical_disks": []},
+    {"volumes": []},
+])
+def test_incomplete_shutdown_health_evidence_must_fail_closed(change):
+    with pytest.raises(ShutdownJsonBoundaryError):
+        assess(**change)

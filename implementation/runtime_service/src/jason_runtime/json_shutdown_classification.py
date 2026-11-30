@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
+from .json_readonly_evidence import bounded_record_shape
 from .unexpected_shutdown_analysis import (
     INCIDENT_WINDOW_MS, classify_site_scope, protected_role,
     shutdown_character, site_event_id, storage_health_risk,
@@ -50,19 +51,28 @@ def classify_shutdown_json_readonly(
 ) -> ShutdownJsonAssessment:
     if not exact_client_id or not target_uid or not target_site_uid:
         raise ShutdownJsonBoundaryError("SHUTDOWN_EXACT_SCOPE_REQUIRED")
-    if (str(endpoint.get("resource_id") or "") != target_uid or
+    if (not isinstance(endpoint, Mapping) or
+        str(endpoint.get("resource_id") or "") != target_uid or
         str(endpoint.get("companyID") or "") != exact_client_id or
         str(endpoint.get("site_uid") or endpoint.get("siteUid") or endpoint.get("site_id") or "")
         != target_site_uid):
         raise ShutdownJsonBoundaryError("SHUTDOWN_ENDPOINT_SCOPE_MISMATCH")
-    if not isinstance(incident_timestamp_ms, int) or incident_timestamp_ms <= 0:
+    if type(incident_timestamp_ms) is not int or incident_timestamp_ms <= 0:
         raise ShutdownJsonBoundaryError("SHUTDOWN_INCIDENT_TIME_UNVERIFIED")
-    if not isinstance(independent_recurring_incidents, int) or independent_recurring_incidents < 0:
+    if type(independent_recurring_incidents) is not int or independent_recurring_incidents < 0:
         raise ShutdownJsonBoundaryError("SHUTDOWN_RECURRENCE_UNVERIFIED")
-    if not health_evidence_complete:
+    if health_evidence_complete is not True:
         raise ShutdownJsonBoundaryError("SHUTDOWN_HEALTH_EVIDENCE_INCOMPLETE")
-    if not isinstance(peer_shutdowns, Sequence) or len(peer_shutdowns) > 100:
+    if not bounded_record_shape(peer_shutdowns, maximum=100):
         raise ShutdownJsonBoundaryError("SHUTDOWN_PEERS_UNBOUNDED")
+    for label, records, maximum, nonempty in (
+            ("EVENTS", windows_events, 5000, False),
+            ("WHEA", whea_events, 5000, False),
+            ("DISKS", physical_disks, 500, True),
+            ("RELIABILITY", reliability, 500, False),
+            ("VOLUMES", volumes, 500, True)):
+        if not bounded_record_shape(records, maximum=maximum, nonempty=nonempty):
+            raise ShutdownJsonBoundaryError("SHUTDOWN_" + label + "_UNVERIFIED")
     if endpoint.get("is_virtual") is not False:
         raise ShutdownJsonBoundaryError("SHUTDOWN_TARGET_PHYSICAL_SCOPE_UNVERIFIED")
     affected = {target_uid}
@@ -79,7 +89,7 @@ def classify_shutdown_json_readonly(
         if not uid:
             raise ShutdownJsonBoundaryError("SHUTDOWN_PEER_UID_MISSING")
         timestamp = item.get("incident_timestamp_ms")
-        if not isinstance(timestamp, int) or timestamp <= 0:
+        if type(timestamp) is not int or timestamp <= 0:
             raise ShutdownJsonBoundaryError("SHUTDOWN_PEER_TIME_UNVERIFIED")
         if abs(timestamp - incident_timestamp_ms) > INCIDENT_WINDOW_MS:
             continue

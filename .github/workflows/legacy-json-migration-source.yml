@@ -39,6 +39,8 @@ on:
       - "implementation/runtime_service/tests/test_client_information_requests_engine.py"
       - "implementation/runtime_service/tests/test_json_client_question_plan.py"
       - "implementation/runtime_service/src/jason_runtime/json_low_disk_classification.py"
+      - "implementation/runtime_service/src/jason_runtime/json_readonly_evidence.py"
+      - "implementation/runtime_service/tests/test_json_readonly_evidence.py"
       - "implementation/runtime_service/tests/test_json_low_disk_classification.py"
       - "implementation/runtime_service/src/jason_runtime/json_hardware_triage.py"
       - "implementation/runtime_service/src/jason_runtime/json_hardware_worker.py"
@@ -132,6 +134,7 @@ jobs:
             implementation/runtime_service/tests/test_client_question_json_binding.py \
             implementation/runtime_service/tests/test_client_information_requests_engine.py \
             implementation/runtime_service/tests/test_json_low_disk_classification.py \
+            implementation/runtime_service/tests/test_json_readonly_evidence.py \
             implementation/runtime_service/tests/test_json_hardware_triage.py \
             implementation/runtime_service/tests/test_json_hardware_worker.py \
             implementation/runtime_service/tests/test_json_vulscan_split_plan.py \

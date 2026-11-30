@@ -8,6 +8,7 @@ from dataclasses import dataclass
 import math
 from typing import Any, Mapping, Sequence
 
+from .json_readonly_evidence import bounded_record_shape
 from .low_disk_analysis import (
     storage_health_summary, choose_cleanup, relevant_findings,
     artifact_bytes, recommendation,
@@ -84,12 +85,9 @@ def classify_low_disk_readonly(
         "software_distribution", "large_files", "top_folders",
         "vss", "system_files",
     )
-    if any(key not in evidence or not isinstance(evidence[key], (list, tuple))
-           or any(not isinstance(record, Mapping) for record in evidence[key])
+    if any(key not in evidence or not bounded_record_shape(evidence[key], maximum=100)
            for key in required):
         raise JsonLowDiskBoundaryError("LOW_DISK_READONLY_EVIDENCE_INCOMPLETE")
-    if any(len(evidence[key]) > 100 for key in required):
-        raise JsonLowDiskBoundaryError("LOW_DISK_EVIDENCE_UNBOUNDED")
     if (isinstance(evidence_failures, (str, bytes)) or
             not isinstance(evidence_failures, Sequence) or
             any(not isinstance(item, str) or not item.strip()

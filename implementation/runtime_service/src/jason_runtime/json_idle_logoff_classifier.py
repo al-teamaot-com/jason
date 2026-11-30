@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Mapping, Sequence
 
+from .json_readonly_evidence import bounded_record_shape
+
 
 class JsonIdleLogoffBoundaryError(RuntimeError):
     pass
@@ -39,12 +41,15 @@ def classify_idle_logoff_readonly(
     monitor_recheck_grace: timedelta = timedelta(minutes=15),
 ) -> JsonIdleLogoffAssessment:
     if (not client_id or not device_uid or
-        not isinstance(policy_required,bool) or
+        type(policy_required) is not bool or
+        not isinstance(endpoint, Mapping) or
         str(endpoint.get("resource_id") or "")!=device_uid or
         str(endpoint.get("companyID") or "")!=client_id or
         not exact_monitor_component_uid or
-        observed_at.tzinfo is None or
-        setter_attempts not in (0,1)):
+        not isinstance(observed_at, datetime) or observed_at.tzinfo is None or
+        type(setter_attempts) is not int or setter_attempts not in (0,1) or
+        not isinstance(monitor_recheck_grace, timedelta) or
+        monitor_recheck_grace < timedelta(0)):
         raise JsonIdleLogoffBoundaryError("IDLE_EXACT_SCOPE_OR_ATTEMPT_UNVERIFIED")
     if endpoint.get("online") is not True:
         return JsonIdleLogoffAssessment("waiting_device_access",None,None,False)
@@ -54,12 +59,12 @@ def classify_idle_logoff_readonly(
     if protected or not policy_required:
         return JsonIdleLogoffAssessment(
             "not_applicable_human_review",None,None,False)
-    if (not isinstance(current_alerts,Sequence) or len(current_alerts)>100):
+    if not bounded_record_shape(current_alerts, maximum=100):
         raise JsonIdleLogoffBoundaryError("IDLE_MONITOR_PAGE_UNVERIFIED")
     matching=[]
     for alert in current_alerts:
-        if not isinstance(alert,Mapping):
-            raise JsonIdleLogoffBoundaryError("IDLE_ALERT_MALFORMED")
+        if alert.get("companyID") is not None and str(alert["companyID"]) != client_id:
+            raise JsonIdleLogoffBoundaryError("IDLE_MONITOR_ALERT_CROSS_CLIENT")
         context=alert.get("alertSourceInfo")
         if not isinstance(context,Mapping):
             raise JsonIdleLogoffBoundaryError("IDLE_ALERT_SOURCE_MISSING")
