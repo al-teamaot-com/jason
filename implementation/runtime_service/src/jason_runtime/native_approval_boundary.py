@@ -62,6 +62,8 @@ class NativeApprovalBoundary:
     contracts: tuple[tuple[str, str], ...] = ()
     requester_identity_id: str | None = None
     policy_digest: str | None = None
+    # Registration actually loaded by this retained application, not current disk state.
+    source_sha: str | None = None
 
     def stage(self, *, proposal, requests, pending):
         if len(pending.authorized_approver_ids) != 1:
@@ -247,4 +249,101 @@ def load_installed_native_boundary(settings):
     return NativeApprovalBoundary(ObjectiveRootClient(SPOOL, results_directory=RESULTS),
         lambda: datetime.now(timezone.utc),
         tuple(tuple(x) for x in data["contracts"]),
-        data["requester_identity_id"], data["policy_digest"])
+        data["requester_identity_id"], data["policy_digest"], data["source_sha"])
+
+
+def build_native_approval_readback(*, boundary, capabilities, handler, invoker,
+                                   registration_loader=None):
+    """Read-only comparison of this application's loaded native ports and disk.
+
+    Composition supplies retained objects. A health request never loads another
+    boundary, composes another application, issues a plan or invokes Root.
+    This is readiness evidence, not authority or proof of an executed action.
+    """
+    from .registry_approval_policy import contract_token
+
+    registration_loader = registration_loader or read_registration
+    loaded = {
+        "source_sha": boundary.source_sha if boundary is not None else None,
+        "policy_digest": boundary.policy_digest if boundary is not None else None,
+        "requester_identity_id": boundary.requester_identity_id if boundary is not None else None,
+        "contracts": tuple(boundary.contracts) if boundary is not None else (),
+    }
+    issuer = handler.issuer if handler is not None else None
+
+    def registered():
+        # Include unexpected current native contracts so they cannot disappear
+        # from the readiness comparison. Preserve the exact registration order.
+        names = [name for name, _ in loaded["contracts"]]
+        extras = {cap.capability_name for cap in capabilities.list_all()
+                  if cap.metadata.get("native_objective") == "true"
+                  and cap.lifecycle_status is CapabilityLifecycle.ACTIVE} - set(names)
+        result, tokens = [], []
+        for name in names + sorted(extras):
+            cap = capabilities.get_current(capability_name=name, allow_pilot=False)
+            if (cap.lifecycle_status is not CapabilityLifecycle.ACTIVE
+                    or cap.metadata.get("native_objective") != "true"):
+                raise PermissionError("current native contract is no longer active")
+            result.append([name, cap.version])
+            tokens.append(contract_token(cap))
+        return result, tokens
+
+    try:
+        _, loaded_tokens = registered()
+        loaded_approval = issuer.policy.digest() if issuer is not None else None
+    except (PermissionError, ValueError, TypeError, LookupError, AttributeError, OSError):
+        loaded_tokens, loaded_approval = None, None
+
+    def readback():
+        result = {
+            "schema_version": "1.0", "status": "drifted", "process_id": os.getpid(),
+            "loaded_source_sha": loaded["source_sha"], "current_source_sha": None,
+            "loaded_policy_digest": loaded["policy_digest"], "current_policy_digest": None,
+            "loaded_requester_identity_id": loaded["requester_identity_id"],
+            "current_requester_identity_id": None,
+            "loaded_contracts": [list(item) for item in loaded["contracts"]],
+            "current_contracts": [], "registered_contracts": [],
+            "loaded_approval_policy_digest": loaded_approval,
+            "current_approval_policy_digest": None, "workflow_ready": False,
+        }
+        try:
+            current = registration_loader()
+            if current is not None:
+                for name in ("source_sha", "policy_digest", "requester_identity_id", "contracts"):
+                    result["current_" + name] = current[name]
+            result["registered_contracts"], tokens = registered()
+            if boundary is None:
+                if current is None and not result["registered_contracts"] and invoker is None:
+                    result["status"] = "inactive"
+                return result
+            result["current_approval_policy_digest"] = issuer.policy.digest() if issuer is not None else None
+            result["workflow_ready"] = bool(
+                handler is not None and issuer is not None and invoker is not None
+                and handler.issuer is issuer and handler.native_boundary is boundary
+                and issuer.native_boundary is boundary and issuer.capabilities is capabilities
+                and invoker.handler() is handler and invoker.native_registry is capabilities
+                and invoker.root_client is boundary.client
+                and callable(handler.plan_runner.native_plan_selector)
+                and handler.plan_runner.historical_native_receipt == invoker.historical_receipt
+                and handler.plan_runner.native_handoff_recovery == handler.recover_native_handoffs
+            )
+            if (not result["workflow_ready"] or current is None or loaded_tokens is None
+                    or not loaded["contracts"] or not loaded["source_sha"]
+                    or tokens != loaded_tokens
+                    or result["registered_contracts"] != result["loaded_contracts"]
+                    or result["current_contracts"] != result["loaded_contracts"]
+                    or any(result["current_" + name] != loaded[name]
+                           for name in ("source_sha", "policy_digest", "requester_identity_id"))
+                    or any(getattr(boundary, name) != loaded[name]
+                           for name in ("source_sha", "policy_digest", "requester_identity_id", "contracts"))
+                    or loaded_approval != loaded["policy_digest"]
+                    or result["current_approval_policy_digest"] != loaded_approval):
+                return result
+            result["status"] = "ready"
+        except (PermissionError, ValueError, TypeError, LookupError, AttributeError, OSError):
+            # Registration, policy or a live registry port can drift while the
+            # ordinary service stays available. Never promote cached readiness.
+            pass
+        return result
+
+    return readback

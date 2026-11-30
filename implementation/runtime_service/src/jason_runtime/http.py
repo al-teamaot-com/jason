@@ -42,6 +42,7 @@ class RuntimeHttpApplication:
     governed_orchestrator: Any | None = None
     # Trusted in-process pilot issuance only; never exposed through HTTP.
     universal_approval_handler: Any | None = None
+    native_approval_readback: Any | None = None
     # A source-only, trusted in-process preview/approval/readback service.
     # Not exposed as an unauthenticated HTTP route; inactive by default.
     authority_grant_workflow: Any | None = None
@@ -85,6 +86,8 @@ class RuntimeHttpApplication:
             }
             if worker is not None:
                 result["ticket_worker"] = dict(worker)
+            if self.native_approval_readback is not None:
+                result["native_approval"] = dict(self.native_approval_readback())
             if self.authority_grant_enrollment_readback is not None:
                 result["authority_grant_enrollment"] = dict(self.authority_grant_enrollment_readback())
             if self.json_playbook_admin_enrollment_readback is not None:

@@ -2782,6 +2782,7 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
             governed_execution_ledger=governed_execution_ledger,
             capabilities=capabilities,
         )
+    native_invoker = None
     if native_approval_boundary is not None:
         # This is an internal composition port for a separately reviewed,
         # installed native consumer. Configuration or request fields alone
@@ -3551,6 +3552,10 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
         )
     ticket_attention_relay.bind(autonomy_maintenance)
 
+    from .native_approval_boundary import build_native_approval_readback
+    native_approval_readback = build_native_approval_readback(
+        boundary=native_approval_boundary, capabilities=capabilities,
+        handler=universal_approval_handler, invoker=native_invoker)
     return RuntimeHttpApplication(
         ingress=OpenClawReturnPathConversationIngress(
             ingress=governed_ingress,
@@ -3559,6 +3564,7 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
         conversation_reasoning_client=hosted_conversation_client or ollama_client,
         governed_orchestrator=orchestrator,
         universal_approval_handler=universal_approval_handler,
+        native_approval_readback=native_approval_readback,
         authority_grant_workflow=authority_grant_workflow,
         authority_grant_enrollment_readback=authority_grant_enrollment_readback,
         json_playbook_admin_workflow=json_playbook_admin_workflow,
