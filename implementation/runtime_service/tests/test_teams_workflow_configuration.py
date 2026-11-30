@@ -112,6 +112,57 @@ def test_reload_picks_up_atomic_configuration_update_and_rejects_invalid_replace
         source.load()
 
 
+
+def test_notification_event_is_a_configured_registry_not_a_fixed_workflow_enum():
+    raw = json.loads(POLICY.read_text())
+    raw["enabled"] = True
+    raw["events"]["vulscan.ticket.blocked"] = {
+        "title": "Investigation requires action",
+        "message": "An authorized technician needs to review the evidence.",
+    }
+    policy = TeamsWorkflowConfiguration.parse(raw)
+    assert policy.event("vulscan.ticket.blocked")["title"] == "Investigation requires action"
+    assert policy.event("completed")["title"] == "Request completed"
+    assert "vulscan.ticket.blocked" in policy.raw["events"]
+    # This registry only configures presentation; no approval, actor or
+    # execution authority is added by a new event definition.
+    assert "vulscan.ticket.blocked" not in {t["capability"] for t in policy.raw["templates"]}
+    with pytest.raises(TeamsConfigurationError, match="registered"):
+        policy.event("not_registered")
+    raw["enabled"] = False
+    with pytest.raises(TeamsConfigurationError, match="enabled"):
+        TeamsWorkflowConfiguration.parse(raw).event("vulscan.ticket.blocked")
+
+
+@pytest.mark.parametrize("event_name", [
+    "", "Invalid Uppercase", "a/b", "a..b", ".leading", "trailing.",
+    "x" * 97, "drop;tables", "claim:execute",
+])
+def test_notification_registry_rejects_invalid_event_identifiers(event_name):
+    raw = json.loads(POLICY.read_text())
+    raw["events"][event_name] = {"title": "Bad", "message": "Rejected"}
+    with pytest.raises(TeamsConfigurationError, match="invalid governed notification"):
+        TeamsWorkflowConfiguration.parse(raw)
+
+
+def test_notification_registry_enforces_capacity_and_explicit_card_presentation():
+    from jason_runtime.universal_interaction.teams import render_configured_event
+    raw = json.loads(POLICY.read_text())
+    raw["enabled"] = True
+    raw["events"]["backup.validation_failed"] = {
+        "title": "Backup verification failed",
+        "message": "An operator should inspect the backup job.",
+    }
+    active = TeamsWorkflowConfiguration.parse(raw)
+    result = render_configured_event(active, card(), event="backup.validation_failed")
+    assert result["body"][0]["text"] == "Backup verification failed"
+    assert result["actions"] == []
+    with pytest.raises(TeamsConfigurationError, match="registered"):
+        render_configured_event(active, card(), event="unknown")
+    raw["events"] = {f"event.{i}": {"title": "a", "message": "b"} for i in range(129)}
+    with pytest.raises(TeamsConfigurationError, match="invalid governed notification"):
+        TeamsWorkflowConfiguration.parse(raw)
+
 def test_card_configuration_cannot_omit_required_purchase_scope():
     p = json.loads(POLICY.read_text())
     p['templates'][0]['primary'] = []

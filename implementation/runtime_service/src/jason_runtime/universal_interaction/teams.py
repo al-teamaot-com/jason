@@ -182,7 +182,7 @@ def render_configured_approval(configuration, card: Any, *, actionable: bool = T
 
 def render_configured_event(configuration, card: Any, *, event: str) -> dict[str, Any]:
     """All event presentation remains in the existing canonical Teams adapter."""
-    template = configuration.raw['events'][event]
+    template = configuration.event(event)
     approved_layout = render_configured_approval(configuration, card, actionable=False)
     facts = []
     if approved_layout is not None:
