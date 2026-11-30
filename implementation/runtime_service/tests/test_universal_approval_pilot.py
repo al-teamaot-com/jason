@@ -119,7 +119,8 @@ def test_pilot_cli_preserves_pending_request_and_requires_actual_deny_first(tmp_
 def test_source_pilot_does_not_activate_in_embedded_mcp_application(tmp_path):
     root=source_config(tmp_path)
     env={'JASON_SOURCE_REVISION':'a'*40,'JASON_MCP_RESOURCE_URL':'https://example.invalid/mcp'}
-    assert settings_defaults(env,root,now=datetime(2026,11,28,tzinfo=timezone.utc))==('off',DEFAULT_POLICY)
+    assert settings_defaults(env,root,now=datetime(2026,11,28,tzinfo=timezone.utc),
+        persistent_policy=root/'absent-persistent-policy.json')==('off',DEFAULT_POLICY)
 
 @pytest.mark.parametrize('decision',['approve','deny'])
 def test_single_reviewed_card_covers_ordered_service_steps_without_second_approval(tmp_path,decision):
