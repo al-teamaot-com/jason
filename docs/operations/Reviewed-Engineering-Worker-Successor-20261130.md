@@ -70,3 +70,21 @@ The source closure now includes the unchanged `production_freeze_retirement.py`
 and `owner_approved_development_worker.py` dependencies to permit the existing
 component-aware protected readback. The protected source delta requires these
 to be byte-identical to the accepted predecessor; they are not deployed.
+
+
+## Completed release pointer versus active release transaction
+
+The first post-retirement Root preflight exposed a retained active-offer pointer
+for an **already completed** independent Runtime component release. Root's
+protected journal reports `production_components_verified` with
+`status=outcome_recorded`, matching manifest and scope hashes; the live
+component readback has that exact release ID. The pointer is not automatically
+removed after a completed normal release.
+
+The reader accepts such an existing pointer **only** if Root validates the
+immutable active offer, the matching journal is completed, the manifest and
+scope digests agree, and the live component release ID is identical. The
+existing check that **every** release journal is resolved remains mandatory.
+A pending, missing, changed, rolled-back or unmatched release still fails
+closed. No pointer is deleted, replaced, or bypassed, and Root's normal
+transaction lock remains authoritative for any subsequent production action.
