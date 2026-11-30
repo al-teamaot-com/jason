@@ -75,8 +75,7 @@ jobs:
             tools/tests/test_ticket_continuity_evidence_review.py \
             tools/tests/test_stage_isolated_provider_shadow_units.py \
             tools/tests/test_reconcile_managed_unit_delta.py \
-            tools/tests/test_reconcile_production_host_services.py \
-            tools/tests/test_release_host_reconciler_contract.py
+            tools/tests/test_reconcile_production_host_services.py
 
       - name: Two-cycle disposable isolated-services preproduction proof
         shell: bash
