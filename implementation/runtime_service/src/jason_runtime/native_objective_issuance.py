@@ -6,6 +6,8 @@ arguments or authorizes a mutation. No independent approval database or worker.
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 from dataclasses import replace
 from datetime import timedelta
 from decimal import Decimal
@@ -19,6 +21,7 @@ from kernel.capabilities import CapabilityLifecycle
 from .native_approval_boundary import (
     CONTRACTS, MAINTENANCE_V2, MAINTENANCE_V2_SCOPES, JSON_SELECTION_PUBLICATION,
     PRODUCTION_V2, PRODUCTION_V2_SCOPES, EXTERNAL_JSON_SELECTION_PUBLICATION,
+    ROOT_JSON_POLICY_PUBLICATION,
     admitted_component_contract, read_registration, validate_reviewed_contract_arguments,
 )
 
@@ -137,6 +140,68 @@ def _selection_policy_material(value):
     return json.loads(raw), sha256(raw).hexdigest()
 
 
+def _root_policy_material(value):
+    """Bounded reviewed JSON bundle; Root selects the registered destination.
+
+    This parser grants no path or authority. Source/target, live policy parser,
+    signed Owner plan, independent admission and effect remain Root-owned.
+    """
+    from .owner_objective_root_client import encoded
+    if (not isinstance(value, dict)
+            or set(value) != {"policy_id", "manifest_b64", "disabled_b64", "enabled_b64"}
+            or not isinstance(value["policy_id"], str)
+            or not re.fullmatch(r"[a-z][a-z0-9._-]{2,95}", value["policy_id"])):
+        raise PermissionError("root policy requires exact reviewed bundle")
+    try:
+        raw = encoded(value)
+        if not 0 < len(raw) <= 65536:
+            raise ValueError("bounded raw policy bundle")
+        materials = {}
+        for field in ("manifest_b64", "disabled_b64", "enabled_b64"):
+            item = value[field]
+            if not isinstance(item, str) or not 0 < len(item) <= 180000:
+                raise ValueError("bounded Base64 material")
+            material = base64.b64decode(item, validate=True)
+            if not 0 < len(material) <= 131072:
+                raise ValueError("bounded policy bytes")
+            materials[field] = material
+        meta = json.loads(materials["manifest_b64"])
+        meta_policy = meta["policy"]
+        if (not isinstance(meta, dict)
+                or meta.get("execution_approval_required") is not True
+                or meta.get("independent_exact_signed_owner_evidence_required") is not True
+                or meta.get("standing_authority") is not False
+                or meta_policy.get("disabled_sha256") != sha256(materials["disabled_b64"]).hexdigest()
+                or meta_policy.get("enabled_pilot_sha256") != sha256(materials["enabled_b64"]).hexdigest()):
+            raise ValueError("exact reviewed policy manifest")
+    except (ValueError, TypeError, KeyError, UnicodeError, RecursionError,
+            binascii.Error) as exc:
+        raise PermissionError("root policy requires exact bounded reviewed manifest") from exc
+    return json.loads(raw), sha256(raw).hexdigest()
+
+
+def _root_policy_stdin():
+    """Read only a reviewed bundle with duplicate-key and size rejection."""
+    raw = getattr(sys.stdin, "buffer", sys.stdin).read(65537)
+    if isinstance(raw, str):
+        raw = raw.encode("utf-8")
+    if not 0 < len(raw) <= 65536:
+        raise PermissionError("root policy input exceeds exact bound")
+    def unique(pairs):
+        out = {}
+        for key, value in pairs:
+            if key in out:
+                raise ValueError("duplicate policy key")
+            out[key] = value
+        return out
+    try:
+        doc = json.loads(raw, object_pairs_hook=unique)
+    except (ValueError, UnicodeError, RecursionError) as exc:
+        raise PermissionError("root policy input is not unique JSON") from exc
+    selected, _ = _root_policy_material(doc)
+    return selected
+
+
 def _selection_policy_stdin():
     from .json_registered_shadow import ReviewedShadowPolicyFile, JsonShadowBoundaryError
     raw = getattr(sys.stdin, "buffer", sys.stdin).read(ReviewedShadowPolicyFile.MAX_BYTES + 1)
@@ -181,11 +246,14 @@ def prepare_review(app, *, component, candidate, reviewed, rollback, action_id=N
     publication_contract = {
         JSON_SELECTION_PUBLICATION: MAINTENANCE_V2,
         EXTERNAL_JSON_SELECTION_PUBLICATION: PRODUCTION_V2,
+        ROOT_JSON_POLICY_PUBLICATION: PRODUCTION_V2,
     }.get((action_id, scope_schema_id))
     if publication_contract is not None:
         if contract != publication_contract or not selectors or selection_policy is None:
             raise PermissionError("publication requires an explicit admitted selector and exact selection policy")
-        selected, selection_digest = _selection_policy_material(selection_policy)
+        material = (_root_policy_material if (action_id, scope_schema_id)
+                    == ROOT_JSON_POLICY_PUBLICATION else _selection_policy_material)
+        selected, selection_digest = material(selection_policy)
         selectors["selection_policy"] = selected
     elif selection_policy is not None:
         raise PermissionError("selection policy is only allowed for exact JSON selection publication")
@@ -318,14 +386,18 @@ def main():
             if component_scopes.get(args.action_id) != args.scope_schema_id:
                 parser.error("review action and schema must belong to the exact component")
         publication = (args.action_id, args.scope_schema_id) in (
-            JSON_SELECTION_PUBLICATION, EXTERNAL_JSON_SELECTION_PUBLICATION)
+            JSON_SELECTION_PUBLICATION, EXTERNAL_JSON_SELECTION_PUBLICATION,
+            ROOT_JSON_POLICY_PUBLICATION)
         if args.selection_policy_stdin != publication:
             parser.error("exact selection publication review requires --selection-policy-stdin only for its typed action")
     elif (not args.scope_sha256 or not args.request_id or
             any((args.candidate_sha, args.reviewed_sha, args.rollback_sha,
                  args.action_id, args.scope_schema_id, args.selection_policy_stdin))):
         parser.error("issuance requires exact scope and stable request ID only")
-    selection_policy = _selection_policy_stdin() if args.selection_policy_stdin else None
+    selection_policy = ((
+        _root_policy_stdin() if (args.action_id, args.scope_schema_id) ==
+        ROOT_JSON_POLICY_PUBLICATION else _selection_policy_stdin())
+        if args.selection_policy_stdin else None)
     from .composition import RuntimeSettings, build_runtime_application
     from .maintenance_process import http_runtime_settings
     app = build_runtime_application(http_runtime_settings(RuntimeSettings.from_env()))

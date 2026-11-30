@@ -114,10 +114,14 @@ JSON_REGISTRY_ALIGNMENT = (
     "ALIGN-EXACT-JSON-REGISTRY-CONSUMERS", "json-registry-consumer-alignment-v1")
 EXTERNAL_JSON_SELECTION_PUBLICATION = (
     "PUBLISH-EXACT-EXTERNAL-TICKET-JSON-SELECTION", "external-ticket-json-selection-v1")
+ROOT_JSON_POLICY_PUBLICATION = (
+    "PUBLISH-EXACT-ROOT-JSON-POLICY", "root-json-policy-publication-v1")
 PRODUCTION_V2_SCOPES = dict((
-    TICKET_CORE_PRODUCTION_RELEASE, JSON_REGISTRY_ALIGNMENT, EXTERNAL_JSON_SELECTION_PUBLICATION))
+    TICKET_CORE_PRODUCTION_RELEASE, JSON_REGISTRY_ALIGNMENT,
+    EXTERNAL_JSON_SELECTION_PUBLICATION, ROOT_JSON_POLICY_PUBLICATION))
 PRODUCTION_SAME_SOURCE_ACTIONS = frozenset({
-    JSON_REGISTRY_ALIGNMENT[0], EXTERNAL_JSON_SELECTION_PUBLICATION[0]})
+    JSON_REGISTRY_ALIGNMENT[0], EXTERNAL_JSON_SELECTION_PUBLICATION[0],
+    ROOT_JSON_POLICY_PUBLICATION[0]})
 SUPPORTED_CONTRACTS = frozenset((*CONTRACTS.values(), MAINTENANCE_V2, PRODUCTION_V2))
 JSON_SELECTION_PUBLICATION = (
     "PUBLISH-EXACT-REGISTERED-JSON-SELECTION", "registered-json-selection-v1")
@@ -155,7 +159,8 @@ def validate_reviewed_contract_arguments(contract, arguments):
         fields = {"component_id", "candidate_sha", "rollback_sha", "scope_sha256", "manifest_sha256",
                   "action_id", "scope_schema_id"}
         publication = (isinstance(arguments, dict) and
-            (arguments.get("action_id"), arguments.get("scope_schema_id")) == EXTERNAL_JSON_SELECTION_PUBLICATION)
+            (arguments.get("action_id"), arguments.get("scope_schema_id")) in (
+                EXTERNAL_JSON_SELECTION_PUBLICATION, ROOT_JSON_POLICY_PUBLICATION))
         if publication:
             fields.add("selection_policy_sha256")
         if (not isinstance(arguments, dict) or set(arguments) != fields
