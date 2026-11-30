@@ -1,0 +1,160 @@
+"""DRMM JSON source-only exact read/legacy-verifier/approval-denial evidence."""
+from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
+
+import pytest
+
+from jason_runtime.json_recent_alert_shadow import (
+    JsonRecentAlertBoundaryError, classify_recent_alert_json_shadow,
+)
+
+NOW = datetime(2026, 11, 30, 12, tzinfo=timezone.utc)
+DEVICE = "device-1"
+CLIENT = "777"
+
+
+def alert(**changes):
+    record = {
+        "alertUid": "a-123",
+        "timestamp": int((NOW - timedelta(hours=1)).timestamp() * 1000),
+        "ticketNumber": "T-42",
+        "alertContext": {"@class": "endpoint_security_threat_ctx"},
+        "alertSourceInfo": {"deviceUid": DEVICE},
+    }
+    record.update(changes)
+    return record
+
+
+class ReadPort:
+    """Synthetic read-only port; it has no action execution credentials."""
+    def __init__(self, *, online=True, av_enabled=True, detections=None):
+        self.responses = {
+            "endpoint.device.read": {"status": "succeeded", "evidence": {
+                "record": {"resource_id": DEVICE, "companyID": CLIENT, "online": online}}},
+            "endpoint.security.status.read": {"status": "succeeded", "evidence": {
+                "data": {"resource_matches": [{"agent_id": "edr-1", "resource_id": DEVICE,
+                    "companyID": CLIENT, "datto_av": {
+                        "enabled": av_enabled, "connected": True,
+                        "engine_ready": True}}]}}},
+            "endpoint.security.detection.search": {"status": "succeeded", "evidence": {
+                "data": {"alerts": detections or [],
+                    "total_count": len(detections or [])}}},
+        }
+        self.calls = []
+
+    def execute(self, capability, arguments):
+        self.calls.append((capability, dict(arguments)))
+        if capability not in self.responses:
+            raise AssertionError("Source-only verifier requested an unauthorized action")
+        return self.responses[capability]
+
+
+def classify(reads=None, **changes):
+    port = reads if reads is not None else ReadPort()
+    args = {"alert": alert(), "expected_client_id": CLIENT,
+            "observed_at": NOW, "reads": port}
+    args.update(changes)
+    return classify_recent_alert_json_shadow(**args), port
+
+
+def test_verified_healthy_evidence_is_never_an_execution_grant():
+    result, port = classify()
+    assert result.disposition == "healthy_evidence_requires_exact_promotion"
+    assert result.verifier_outcome == "healthy"
+    assert result.provider_execution_authorized is False
+    assert result.alert_uid == "a-123" and result.device_uid == DEVICE
+    assert result.read_capabilities == (
+        "endpoint.device.read", "endpoint.security.status.read",
+        "endpoint.security.detection.search")
+    assert port.calls[-1] == ("endpoint.security.detection.search", {
+        "agent_id": "edr-1", "archived": False, "limit": 50})
+
+
+@pytest.mark.parametrize("state,expected,reads", [
+    ("offline", "waiting_device_no_mutation", {"online": False}),
+    ("active", "unhealthy_no_mutation", {"detections": [{"id": "active-1"}]}),
+    ("av_unhealthy", "unhealthy_no_mutation", {"av_enabled": False}),
+])
+def test_existing_legacy_verifier_safe_negative_decisions(state, expected, reads):
+    result, port = classify(reads=ReadPort(**reads))
+    assert result.disposition == expected
+    assert not result.provider_execution_authorized
+    assert len(port.calls) <= 3
+
+
+def test_unsupported_and_old_alerts_do_not_call_providers():
+    for record, expected in (
+        (alert(alertContext={"@class": "not_registered"}), "unsupported_alert_no_mutation"),
+        (alert(timestamp=int((NOW - timedelta(hours=25)).timestamp()*1000)),
+         "outside_window_no_mutation"),
+        (alert(timestamp=int((NOW + timedelta(minutes=1)).timestamp()*1000)),
+         "outside_window_no_mutation"),
+    ):
+        result, reads = classify(alert=record)
+        assert result.disposition == expected
+        assert reads.calls == []
+
+
+@pytest.mark.parametrize("change", [
+    {"expected_client_id": ""},
+    {"observed_at": NOW.replace(tzinfo=None)},
+    {"lookback_hours": True},
+    {"alert": alert(alertUid="")},
+    {"alert": alert(timestamp=True)},
+    {"alert": alert(companyID="different")},
+    {"alert": alert(alertSourceInfo={"deviceUid": ""})},
+    {"alert": alert(ticketNumber=123)},
+])
+def test_invalid_scope_and_time_are_denied_before_provider_read(change):
+    reads = ReadPort()
+    with pytest.raises(JsonRecentAlertBoundaryError):
+        classify(reads=reads, **change)
+    assert reads.calls == []
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda p: p.responses["endpoint.device.read"]["evidence"]["record"].update(companyID="foreign"),
+    lambda p: p.responses["endpoint.device.read"]["evidence"]["record"].update(online="true"),
+    lambda p: p.responses["endpoint.security.status.read"]["evidence"]["data"]["resource_matches"].append(
+        {"agent_id": "different", "datto_av": {"enabled": True, "connected": True, "engine_ready": True}}),
+    lambda p: p.responses["endpoint.security.status.read"]["evidence"]["data"]["resource_matches"][0]["datto_av"].update(enabled="true"),
+    lambda p: p.responses["endpoint.security.detection.search"]["evidence"]["data"].pop("total_count"),
+    lambda p: p.responses["endpoint.security.detection.search"]["evidence"]["data"].update(next_page="cursor"),
+    lambda p: p.responses["endpoint.security.detection.search"]["evidence"]["data"].update(alerts=["invalid"]),
+])
+def test_no_healthy_inference_from_malformed_or_truncated_provider_records(mutate):
+    reads = ReadPort()
+    mutate(reads)
+    with pytest.raises(JsonRecentAlertBoundaryError):
+        classify(reads=reads)
+    assert len(reads.calls) <= 3
+
+
+def test_canonical_json_graph_still_blocks_unapproved_mutations():
+    from autonomous_remediation.playbook_document import validate_playbook_document
+    from autonomous_remediation.playbook_runtime import JsonPlaybookInterpreter
+    candidate = (Path(__file__).resolve().parents[3] /
+        "docs/playbooks/json/migration/candidates/drmm_recent_alert_reconciliation.v1.json")
+    doc = validate_playbook_document(json.loads(candidate.read_text()))
+    interpreter = JsonPlaybookInterpreter(doc)
+    assert interpreter.instruction(step_id="approval_gate", facts={}).step_id == "skip_no_mutation"
+    assert interpreter.instruction(step_id="approval_gate", facts={
+        "current_nonarchived_detection_count": 0,
+        "exact_agent_and_av_engine_healthy": True,
+    }).step_id == "skip_no_mutation"
+
+
+def test_missing_governed_read_port_is_explicitly_denied():
+    with pytest.raises(JsonRecentAlertBoundaryError,
+                       match="READ_PORT_REQUIRED"):
+        classify(reads=object())
+
+
+def test_failed_authoritative_read_cannot_claim_healthy():
+    port = ReadPort()
+    port.responses["endpoint.security.status.read"] = {"status": "unavailable"}
+    outcome, observed = classify(reads=port)
+    assert outcome.disposition == "inconclusive_no_mutation"
+    assert outcome.provider_execution_authorized is False
+    assert len(observed.calls) == 2

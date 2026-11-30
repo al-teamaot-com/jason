@@ -137,7 +137,7 @@ Source: docs/playbooks/Jason-DRMM-Recent-Alert-Reconciliation.md
 Candidate: docs/playbooks/json/migration/candidates/drmm_recent_alert_reconciliation.v1.json
 Immutable fingerprint: 53753e4f1d69f243f614c52b82de44384626a06e16d3686b0762c99127507055
 
-- Single registered endpoint_security_threat_ctx verifier relies on existing Python verifier and trusted normalized facts from Datto provider; no JSON-bound governed verifier capability proven.
+- A source-only JSON shadow adapter now reuses the existing endpoint_security_threat_ctx verifier through an exact read-only port. It requires current same-client device readback, a unique current AV/EDR identity, typed engine flags and complete bounded detection evidence; malformed evidence cannot become a healthy disposition. This adapter is not bound to the daily worker, does not provide native authorization, and has no provider or ticket mutation path.
 - The current JSON interpreter cannot provide durable 24-hour sweep scheduling, alert-item iteration, provider result-to-fact mapping or multi-alert fanout.
 - After creating an internal resolution note the legacy worker immediately updates the ticket without independent note readback; broader new readback requirement must be defined and parity-tested before acceptance.
 - The existing worker does not expose general exact-owner promotion as an explicit internal gate; the JSON candidate adds a conservative gate and requires existing Central Orchestrator enforcement.
