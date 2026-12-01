@@ -3524,6 +3524,16 @@ class EngineeringRetirement(NativeAdapter):
             proof=snapshot(RETIRE_RECEIPT)
             need(proof is None or proof==image(stored,0,0o444),
                  "RETIREMENT_RECOVERY_FOREIGN_SIGNED_RECEIPT")
+            pause=snapshot(PAUSE)
+            need(pause is not None
+                 and digest(pause[0])==plan.get("pause_sha256")
+                 and self.p["control_bytes"]()==plan["protected_health"]["controls"],
+                 "RETIREMENT_RECOVERY_PROTECTED_CONTROL_CHANGED")
+            for unit in WATCHDOG_UNITS:
+                current=snapshot(SYSTEM_UNITS/unit)
+                need(current is not None and current[1:]==(0,0,0o644)
+                     and digest(current[0])==previous["unit_sha256"][unit],
+                     "RETIREMENT_RECOVERY_WATCHDOG_CHANGED")
             # If the transaction failed mid-apply, restore rather than trying
             # to infer whether a watchdog or root publication was activated.
             self.rollback_retirement()

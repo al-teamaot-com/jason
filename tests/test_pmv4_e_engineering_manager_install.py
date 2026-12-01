@@ -168,8 +168,12 @@ def test_interrupted_retirement_recovery_requires_exact_prior_owner_journal(
             before[p],after[p]=None,final_image
         else:
             before[p],after[p]=prior_image,final_image
+    mock_pause=m.image(b"original owner pause receipt",1000,0o600)
+    monkeypatch.setattr(m,"PAUSE",tmp_path/"owner-pause.json")
     plan={
         "action":m.RETIRE_ACTION,
+        "pause_sha256":h(mock_pause[0]),
+        "protected_health":{"controls":{"breaker":"closed"}},
         "policy":{"candidate_sha":candidate,"rollback_sha":m.LKG},
         "predecessor_candidate_sha":prior,"predecessor_receipt_sha256":"",
         "preserve_watchdog":list(m.WATCHDOG_UNITS),
@@ -208,6 +212,7 @@ def test_interrupted_retirement_recovery_requires_exact_prior_owner_journal(
             snapshots[p]=after[p]
     for name in m.WATCHDOG_UNITS:
         snapshots[system/name]=m.image(("watchdog:"+name).encode(),0,0o644)
+    snapshots[m.PAUSE]=mock_pause
     monkeypatch.setattr(m,"snapshot",lambda p:snapshots.get(p))
     class Engine(EngineeringRetirement):
         def __init__(self):
@@ -222,7 +227,8 @@ def test_interrupted_retirement_recovery_requires_exact_prior_owner_journal(
             def read(p,*args):
                 if p==m.RECEIPT:return original
                 return p.read_bytes()
-            self.p={"read":read}
+            self.p={"read":read,
+                    "control_bytes":lambda:{"breaker":"closed"}}
             self.before=self.after=self.previous=self.plan=None
             self.scope_sha=None
             self.retirement_receipt_bytes=None
