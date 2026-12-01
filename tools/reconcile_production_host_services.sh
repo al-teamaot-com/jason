@@ -590,57 +590,12 @@ done
 # A production release is not complete until scheduled user-level workers and the
 # self-heal watchdog are installed from the exact same SHA and their timers are live.
 step_start user_worker_reconciliation
-wait_user_unit_inactive jason-support-repair-worker.service
 wait_user_unit_inactive jason-self-heal-watchdog.service
-if [ "$PMV4_E_HOST_MODE" = replacement ]; then
-  # Never invoke a PMv3 worker installer after accepted Stage E retirement.
-  if [ "$(run_as_al systemctl --user is-active jason-support-repair-worker.timer 2>/dev/null || true)" = active ]; then
-    echo "ERROR: retired PMv3 engineering timer reactivated" >&2
-    exit 14
-  fi
-  run_as_al /usr/bin/python3 -I -B "/usr/local/lib/jason/pmv4-e-bootstrap/native/tools/pmv4_e_unit_admission.py" --mode engineering >/dev/null
-  PMV4_E_ENGINEERING_TIMER=jason-pmv4-engineering.timer
-else
-  run_as_al /usr/bin/python3 "$ENGINEERING_SOURCE_REPO/tools/install_support_repair_host_worker.py" \
-    --repo "$ENGINEERING_SOURCE_REPO" \
-    --spool /var/lib/jason/openclaw/support-repair \
-    --activate
-  PMV4_E_ENGINEERING_TIMER=jason-support-repair-worker.timer
-fi
 run_as_al /usr/bin/python3 "$ENGINEERING_SOURCE_REPO/tools/install_self_heal_watchdog.py" \
   --repo "$ENGINEERING_SOURCE_REPO" \
   --root /var/lib/jason/openclaw/self-heal \
   --activate
 
-ENGINEERING_SOURCE="$(readlink -f /home/al/.local/lib/jason/engineering-worker-source)"
-if [ "$ENGINEERING_SOURCE" != "$ENGINEERING_SOURCE_REPO" ]; then
-  echo "ERROR: engineering-worker-source does not match managed production Git source." >&2
-  exit 9
-fi
-if [ "$(run_as_al git -C "$ENGINEERING_SOURCE" rev-parse HEAD)" != "$SOURCE_REVISION" ]; then
-  echo "ERROR: engineering-worker-source revision does not match production." >&2
-  exit 9
-fi
-for worker in \
-  support_repair_host_worker.py \
-  owner_approved_development_worker.py \
-  engineering_pipeline.py \
-  pmv3_engineering_controller.py \
-  release_breaker_recovery_manager.py \
-  engineering_supervisor.py \
-  engineering_evidence_tools.py \
-  todo_engineering_intake.py \
-  todo_release_bridge.py \
-  operational_acceptance_reader.py \
-  release_manager_gate.py \
-  pmv3_worker_release_gate.py \
-  change_integration_gate.py \
-  documentation_impact_gate.py; do
-  cmp -s "$ENGINEERING_SOURCE_REPO/tools/$worker" "/home/al/.local/lib/jason/$worker" || {
-    echo "ERROR: installed worker differs from production source: $worker" >&2
-    exit 9
-  }
-done
 cmp -s "$ENGINEERING_SOURCE_REPO/tools/jason_self_heal_watchdog.py" /home/al/.local/lib/jason/jason_self_heal_watchdog.py || {
   echo "ERROR: installed self-heal watchdog differs from production source" >&2
   exit 9
@@ -649,13 +604,6 @@ cmp -s "$ENGINEERING_SOURCE_REPO/tools/issue_resolution_engine.py" /home/al/.loc
   echo "ERROR: installed issue-resolution engine differs from production source" >&2
   exit 9
 }
-for timer in "$PMV4_E_ENGINEERING_TIMER" jason-self-heal-watchdog.timer; do
-  if [ "$(run_as_al systemctl --user is-active "$timer" 2>/dev/null || true)" != "active" ]; then
-    echo "ERROR: required user timer is not active after production install: $timer" >&2
-    exit 9
-  fi
-done
-
 # Remove unmanaged legacy user units that are not represented in authoritative production source.
 # These are dormant residues superseded by governed production paths and/or
 # canonical system services. Their developer/worktree execution sources are

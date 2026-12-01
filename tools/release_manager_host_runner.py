@@ -79,7 +79,6 @@ CONTROLLER_SOURCE = Path(__file__).resolve()
 CONTROL_STATE_SCHEMA_VERSION = "1.0"
 USER_CONTROL_TIMERS = (
     "jason-release-manager.timer",
-    "jason-support-repair-worker.timer",
     "jason-self-heal-watchdog.timer",
 )
 SYSTEM_CONTROL_TIMERS = (
@@ -1456,7 +1455,6 @@ PMV4_E_UNIT_GUARD = Path(
     "/usr/local/lib/jason/pmv4-e-bootstrap/native/tools/pmv4_e_unit_admission.py"
 )
 PMV4_E_USER_TIMERS = (
-    "jason-pmv4-engineering.timer",
     "jason-pmv4-release-approval.timer",
     "jason-pmv4-component-release.timer",
     "jason-self-heal-watchdog.timer",
@@ -1467,9 +1465,9 @@ PMV4_E_ROOT_TRIGGERS = (
     "jason-pmv4-component-reconcile.path",
 )
 PMV4_E_RETIRED_USER = (
-    "jason-support-repair-worker.timer",
     "jason-release-manager.timer",
     "jason-release-approval-only.timer",
+    "jason-support-repair-worker.timer",
 )
 PMV4_E_RETIRED_ROOT = (
     "jason-release-control-transition.timer",
@@ -1540,11 +1538,11 @@ def scheduled_control_alignment() -> dict[str, str]:
                        if mode == "replacement" else SYSTEM_CONTROL_TIMERS)
     routing = accepted_engineering_manager_routing() if mode == "replacement" else None
     if routing is not None:
-        moved = set(routing["system_timers"])
+        moved = set(routing["system_timers"]) - {"jason-pmv4-engineering.timer"}
         if not moved.issubset(user_required):
             raise ReleaseManagerError("PMv4 successor scope differs from original schedule")
         user_required = tuple(n for n in user_required if n not in moved)
-        system_required = tuple(system_required) + tuple(routing["system_timers"])
+        system_required = tuple(system_required) + tuple(n for n in routing["system_timers"] if n in moved)
         for unit in routing["system_timers"]:
             if unit_active(unit, user=True):
                 raise ReleaseManagerError(f"retired user control still active: {unit}")

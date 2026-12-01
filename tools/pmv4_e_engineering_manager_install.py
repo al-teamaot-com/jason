@@ -42,6 +42,27 @@ SERVICES = tuple(x.replace(".timer", ".service") for x in TIMERS)
 UNITS = TIMERS + SERVICES
 LKG = "d1b8c196dadd4b672ec8ba47075f27bb61c98d63"
 ACTION = "RELOCATE-EXACT-PMV4-ENGINEERING-AND-WATCHDOG-MANAGERS"
+RETIRE_ACTION = "RETIRE-EXACT-AUTONOMOUS-ENGINEERING-KEEP-WATCHDOG"
+RETIRE_RECEIPT = RECEIPT.with_name("engineering-timer-retirement-accepted.json")
+COORDINATED_POLICY = Path("/etc/jason-owner-release/scoped-backport-coordinated-installed.json")
+COORDINATED_HOST = Path("/usr/local/lib/jason/scoped-backport/tools/scoped_backport_coordinated_host.py")
+RETIRED_UNITS = (TIMERS[0], SERVICES[0])
+WATCHDOG_UNITS = (TIMERS[1], SERVICES[1])
+OWNER_PROFILE_SOURCE = "config/jason-owner-authorization-profile.json"
+RETIRE_SOURCE_FILES = frozenset({
+    OWNER_PROFILE_SOURCE,
+    "tools/pmv4_e_engineering_manager_install.py",
+    "tools/pmv4_e_engineering_manager_guard.py",
+    "tools/pmv4_e_engineering_manager_client.py",
+    "tools/pmv4_e_engineering_manager_relocation.py",
+    "tools/pmv4_e_engineering_manager_transaction.py",
+    "tools/release_manager_host_runner.py",
+    "tools/jason_self_heal_watchdog.py",
+    "tools/scoped_backport_coordinated_host.py",
+    "tests/test_pmv4_e_engineering_manager_guard.py",
+    "tests/test_pmv4_e_engineering_manager_install.py",
+    "tools/tests/test_scoped_backport_coordinated_host.py",
+})
 NATIVE = {
     "tools/pmv4_e_dispatch_install.py": "6d276b67538e1bf988a751dc9ef10ac6996cc6955ff6bc3e562a506da13282f7",
     "tools/parallel_development_install.py": "e38e1c4f227d9d785c5610f6dece06b16064d98e7bc1ddd9f74cbb299ed198c8",
@@ -535,8 +556,10 @@ def source_review(candidate, p, *, recovery=False, baseline=BASELINE, source_fil
         # Every operation still requires exact current protected main CI and
         # hash-bound source, configuration and authenticated execution scope.
         need(((operation_profile == "rollback-retention-v1" and set(source_files) == RETENTION_SOURCE_FILES)
-              or (operation_profile == "rollback-retention-scheduler-v1" and set(source_files) == RETENTION_SCHEDULER_SOURCE_FILES))
-             and not supporting_files and not recovery,
+              or (operation_profile == "rollback-retention-scheduler-v1" and set(source_files) == RETENTION_SCHEDULER_SOURCE_FILES)
+              or (operation_profile == "engineering-retirement-v1" and set(source_files) == RETIRE_SOURCE_FILES))
+             and not supporting_files
+             and (not recovery or operation_profile == "engineering-retirement-v1"),
              "RETENTION_SOURCE_PROFILE")
     if not recovery:
         helper_path = p["NATIVE"] / "pmv4_e_ci_refresh.py"
@@ -3080,9 +3103,554 @@ class FinalRetirementRetry(PipelineSuccessor):
         return self.retirement_helper()["activate"](self,globals())
 
 
+def retirement_policy_delta(policy):
+    """Remove only the two engineering unit declarations, preserve watchdog."""
+    need(isinstance(policy, dict) and policy.get("schema_version") == "1.0",
+         "RETIREMENT_POLICY_SCHEMA")
+    keys = (("required_system_units", TIMERS[0], TIMERS[1]),
+            ("allowed_system_units", SERVICES[0], SERVICES[1]))
+    out = json.loads(canon(policy))
+    for key, obsolete, retained in keys:
+        entries = out.get(key)
+        need(isinstance(entries, list) and len(entries) == len(set(entries))
+             and obsolete in entries and retained in entries,
+             "RETIREMENT_UNIT_POLICY_DRIFT:" + key)
+        out[key] = [unit for unit in entries if unit != obsolete]
+    for key in ("required_user_units", "allowed_user_units"):
+        need(not any(x in out.get(key, ()) for x in UNITS),
+             "RETIREMENT_USER_UNIT_REINSTALLED")
+    return out
+
+
+class EngineeringRetirement(NativeAdapter):
+    """The existing native Root transaction, bounded to engineering *removal*.
+
+    This is deliberately not a new daemon, generic privileged CLI or approval
+    path. The pinned owner verifier, native locks and CI review are reused.
+    """
+
+    def __init__(self, candidate, n, p, code):
+        super().__init__(candidate, n, p, code)
+        self.coordinated_policy = None
+        self.previous = None
+        self.scope_sha = None
+        self.retirement_receipt_bytes = None
+        self.approval_bytes = None
+        self.retirement_directory = STATE / ("retire-" + candidate)
+
+    def coordinated_release_proof(self):
+        # The production release host is independently pinned by its own Root
+        # policy. Verify the actual installed entrypoint, not a source copy.
+        script = (
+            "import json,sys;"
+            "sys.path.insert(0,'/usr/local/lib/jason/scoped-backport');"
+            "from tools import scoped_backport_coordinated_host as h;"
+            "p=h.verify_installed_policy();"
+            "print(json.dumps({'source_sha':p['source_sha'],"
+            "'schema_version':p['schema_version']}))"
+        )
+        return json.loads(self.command(
+            ["/usr/bin/python3","-I","-B","-c",script],130))
+
+    def retirement_control_bytes(self):
+        values={}
+        for path,(uid,mode,_) in self.p["CONTROLS"].items():
+            record=snapshot(path)
+            need(record is not None and record[1:]==(uid,uid,mode)
+                 and not path.is_symlink(), "RETIREMENT_CONTROL_CUSTODY:"+path.name)
+            values[str(path)]=digest(record[0])
+        return values
+
+    def retirement_protected_health(self):
+        """Recheck the *installed* coordinated component-native LKG.
+
+        The earlier Stage C helper is bound to obsolete identical runtime/MCP
+        revisions and its immutable pause bytes are no longer current. It is
+        not an admissible proof for a component-scoped production deployment.
+        Reuse the signed, already-installed native coordinated health reader.
+        """
+        self.coordinated_release_proof()
+        code=(
+            "import importlib.util,json;from pathlib import Path;"
+            "p=Path('/usr/local/lib/jason/scoped-backport/tools/release_control_transition_worker.py');"
+            "m=p.lstat();assert m.st_uid==m.st_gid==0 and not m.st_mode&0o022;"
+            "s=importlib.util.spec_from_file_location('jason_signed_root_transition',p);"
+            "t=importlib.util.module_from_spec(s);s.loader.exec_module(t);"
+            "c=t.protected_read(Path('/var/lib/jason/openclaw/release-manager/production-control-state.json'));"
+            "l=c['last_known_good']['manifest'];"
+            "assert l['revision']=='" + LKG + "';"
+            "b=c['circuit_breaker'];"
+            "assert b['state']=='closed' and b['revalidated_revision']==l['revision'];"
+            "v=t.verify_health(l['revision']);"
+            "t.verify_immutable_lkg_fingerprint(l,v);"
+            "print(json.dumps({'revision':v['revision'],"
+            "'coordinated_readback_sha256':v['coordinated_readback_sha256']}))"
+        )
+        result=json.loads(self.command(
+            ["/usr/bin/python3","-I","-B","-c",code],140))
+        need(result.get("revision")==LKG
+             and re.fullmatch(r"[0-9a-f]{64}",str(result.get("coordinated_readback_sha256",""))) is not None,
+             "RETIREMENT_NATIVE_COORDINATED_HEALTH_DENIED")
+        controls={}
+        for path,(uid,mode,_) in self.p["CONTROLS"].items():
+            record=snapshot(path)
+            need(record is not None and record[1:]==(uid,uid,mode)
+                 and not path.is_symlink(), "RETIREMENT_CONTROL_CUSTODY:"+path.name)
+            controls[str(path)]=digest(record[0])
+        pause=snapshot(PAUSE)
+        need(pause is not None and controls.get(str(PAUSE))==digest(pause[0]),
+             "RETIREMENT_PAUSE_CONTROL_UNPINNED")
+        native=Path('/opt/jason/current/tools/production_drift_guard.py')
+        need(digest(self.p["read"](native,0))==self.p["PINNED"][str(native)],
+             "RETIREMENT_NATIVE_DRIFT_READER_CHANGED")
+        drift=json.loads(self.command(
+            ["/usr/bin/python3",str(native),"--config",str(POLICY)],75))
+        need(drift.get("schema_version")=="1.0" and drift.get("status")=="pass"
+             and drift.get("problems")==[], "RETIREMENT_NATIVE_DRIFT_DENIED")
+        peers={}
+        for name in self.p["PEERS"]:
+            rows=json.loads(self.command(
+                ["/usr/bin/docker","inspect","--type","container",name],25))
+            need(len(rows)==1 and rows[0].get("Name")=="/"+name
+                 and rows[0]["State"].get("Running") is True
+                 and (rows[0]["State"].get("Health") or {}).get("Status")
+                    in (None,"healthy"),
+                 "RETIREMENT_PROTECTED_PEER_UNHEALTHY:"+name)
+            peer=rows[0]
+            peers[name]={"id":peer["Id"],"image":peer["Image"],
+                         "started_at":peer["State"]["StartedAt"]}
+        return {"controls":controls,"protected_peers":peers,
+                "root_native_coordinated_health":result}
+
+    def required_owner_oid(self):
+        policy=json.loads(self.code[OWNER_PROFILE_SOURCE])
+        need(isinstance(policy,dict)
+             and policy.get("schema_version")=="1.0"
+             and policy.get("enabled") is True
+             and policy.get("policy_id")=="aot-jason-owner-exact-entra-v1"
+             and policy.get("microsoft_admin_jason_owner_authority") is False
+             and policy.get("approval_per_exact_action") is True
+             and re.fullmatch(r"[0-9a-f-]{36}",
+                              str(policy.get("jason_owner_object_id",""))) is not None
+             and re.fullmatch(r"[0-9a-f-]{36}",
+                              str(policy.get("microsoft_admin_object_id",""))) is not None
+             and policy["jason_owner_object_id"]!=policy["microsoft_admin_object_id"],
+             "RETIREMENT_CANONICAL_LICENSED_OWNER_REQUIRED")
+        return policy["jason_owner_object_id"]
+
+    def inspect_retirement(self):
+        need(not os.path.lexists(RETIRE_RECEIPT)
+             and not os.path.lexists(self.retirement_directory)
+             and not os.path.lexists(self.release.parent),
+             "RETIREMENT_ALREADY_ACCEPTED_OR_ATTEMPTED")
+        previous_bytes = self.p["read"](RECEIPT, 0, 0o444)
+        previous = self.g["validate_receipt"](json.loads(previous_bytes))
+        need(previous["candidate_sha"] != self.candidate,
+             "RETIREMENT_PREDECESSOR_SAME_CANDIDATE")
+        need(digest(self.p["read"](ROOT / "manager_guard.py", 0, 0o444))
+             == previous["guard_sha256"], "RETIREMENT_PREDECESSOR_GUARD_DRIFT")
+        signed_readback = json.loads(self.command([
+            *self.p["USER"], "/usr/bin/python3", "-I", "-B",
+            str(ROOT / "manager_guard.py"), "--status"], 150))
+        need(signed_readback.get("status") == "verified_system_manager"
+             and signed_readback.get("candidate_sha") == previous["candidate_sha"]
+             and signed_readback.get("system_timers") == list(TIMERS)
+             and signed_readback.get("operational_ready") is True,
+             "RETIREMENT_PREDECESSOR_NOT_ACCEPTED")
+        for name in UNITS:
+            need(self.properties(name, True).get("LoadState") == "not-found",
+                 "RETIREMENT_OLD_USER_UNIT_REAPPEARED")
+            state = self.properties(name, False)
+            need(state.get("LoadState") == "loaded" and
+                 state.get("FragmentPath") == str(SYSTEM_UNITS / name)
+                 and not state.get("DropInPaths"),
+                 "RETIREMENT_SYSTEM_UNIT_CHANGED:" + name)
+            if name in TIMERS:
+                need(state.get("ActiveState") == "active"
+                     and state.get("UnitFileState") == "enabled",
+                     "RETIREMENT_SYSTEM_TIMER_NOT_ACTIVE:" + name)
+            else:
+                need(state.get("ActiveState") == "inactive"
+                     and state.get("MainPID") in ("0", ""),
+                     "RETIREMENT_SYSTEM_SERVICE_BUSY:" + name)
+        pause_image = snapshot(PAUSE)
+        need(pause_image is not None and pause_image[1:] == (1000, 1000, 0o600),
+             "RETIREMENT_OWNER_PAUSE_CUSTODY")
+        pause = json.loads(pause_image[0])
+        need(pause.get("status") == "paused_by_owner"
+             and pause.get("scope", {}).get("action") ==
+                 "TEMPORARY_OWNER_ENGINEERING_PAUSE_FOR_TEAMS_RELEASE",
+             "RETIREMENT_OWNER_PAUSE_INEXACT")
+        before = {}
+        targets = {SYSTEM_UNITS / name for name in RETIRED_UNITS}
+        targets |= {ROOT / "manager_guard.py", LIB / CLIENT,
+                    LIB / "release_manager_host_runner.py", POLICY,
+                    COORDINATED_POLICY, COORDINATED_HOST}
+        targets |= {self.release / name for name in previous["artifact_sha256"]}
+        for name in UNITS:
+            state = snapshot(SYSTEM_UNITS / name)
+            need(state is not None and state[1:] == (0, 0, 0o644)
+                 and digest(state[0]) == previous["unit_sha256"][name],
+                 "RETIREMENT_ORIGINAL_UNIT_IMAGE_DRIFT:" + name)
+        for target in targets:
+            before[target] = snapshot(target)
+        for target in (ROOT / "manager_guard.py", LIB / CLIENT,
+                       LIB / "release_manager_host_runner.py", POLICY,
+                       COORDINATED_POLICY, COORDINATED_HOST):
+            need(before[target] is not None, "RETIREMENT_TARGET_MISSING:" + target.name)
+        for name in RETIRED_UNITS:
+            need(before[SYSTEM_UNITS / name] is not None,
+                 "RETIREMENT_TARGET_UNIT_MISSING:" + name)
+        for name in previous["artifact_sha256"]:
+            target = self.release / name
+            need(before[target] is None, "RETIREMENT_ARTIFACT_DESTINATION_OCCUPIED")
+        need(before[LIB / CLIENT][1:] == (1000, 1000, 0o600)
+             and before[LIB / "release_manager_host_runner.py"][1:] == (1000, 1000, 0o755)
+             and before[POLICY][1:] == (0, 0, 0o600)
+             and before[COORDINATED_POLICY][1:] == (0, 0, 0o600)
+             and before[COORDINATED_HOST][1:] == (0, 0, 0o444),
+             "RETIREMENT_SOURCE_CUSTODY")
+        for name in previous["artifact_sha256"]:
+            live = snapshot(LIB / name)
+            saved = snapshot(ROOT / "releases" / previous["candidate_sha"] / "tools" / name)
+            need(live is not None and saved is not None
+                 and live[1] == live[2] == 1000
+                 and saved[1:] == (0, 0, 0o444)
+                 and digest(live[0]) == previous["artifact_sha256"][name]
+                 and digest(saved[0]) == previous["artifact_sha256"][name],
+                 "RETIREMENT_PREDECESSOR_ARTIFACT_DRIFT:" + name)
+        protected = self.retirement_protected_health()
+        installed_coordinated = self.coordinated_release_proof()
+        current_policy = json.loads(before[POLICY][0])
+        next_policy = retirement_policy_delta(current_policy)
+        coordinated = json.loads(before[COORDINATED_POLICY][0])
+        need(coordinated.get("schema_version") == "3.0"
+             and installed_coordinated ==
+                 {"schema_version":"3.0","source_sha":coordinated.get("source_sha")}
+             and coordinated.get("per_release_review_required") is True
+             and coordinated.get("file_sha256", {}).get("host")
+                 == digest(before[COORDINATED_HOST][0])
+             and coordinated["file_sha256"].get("desired_state")
+                 == digest(before[POLICY][0]), "RETIREMENT_COORDINATED_POLICY_DRIFT")
+        after = dict(before)
+        for name in RETIRED_UNITS:
+            after[SYSTEM_UNITS / name] = None
+        after[ROOT / "manager_guard.py"] = image(
+            self.code["tools/pmv4_e_engineering_manager_guard.py"], 0, 0o444)
+        after[LIB / CLIENT] = image(
+            self.code["tools/pmv4_e_engineering_manager_client.py"], 1000, 0o600)
+        after[LIB / "release_manager_host_runner.py"] = image(
+            self.code["tools/release_manager_host_runner.py"], 1000, 0o755)
+        after[COORDINATED_HOST] = image(
+            self.code["tools/scoped_backport_coordinated_host.py"], 0, 0o444)
+        after[POLICY] = image(
+            json.dumps(next_policy, sort_keys=True, indent=2).encode()+b"\n", 0, 0o600)
+        coordinated["file_sha256"]["host"] = digest(after[COORDINATED_HOST][0])
+        coordinated["file_sha256"]["desired_state"] = digest(after[POLICY][0])
+        after[COORDINATED_POLICY] = image(
+            json.dumps(coordinated, sort_keys=True, indent=2).encode()+b"\n", 0, 0o600)
+        final_artifacts = {}
+        for name, pin in previous["artifact_sha256"].items():
+            if name == CLIENT:
+                data = after[LIB / CLIENT][0]
+            elif name == "release_manager_host_runner.py":
+                data = after[LIB / name][0]
+            else:
+                data = snapshot(LIB / name)[0]
+            final_artifacts[name] = digest(data)
+            after[self.release / name] = image(data, 0, 0o444)
+            if name not in (CLIENT, "release_manager_host_runner.py"):
+                need(final_artifacts[name] == pin,
+                     "RETIREMENT_UNRELATED_WORKER_CHANGED")
+        self.g["validate_retirement_receipt"]({
+            "schema_version":"1.0", "action":RETIRE_ACTION, "state":"accepted",
+            "candidate_sha":self.candidate,
+            "predecessor_candidate_sha":previous["candidate_sha"],
+            "predecessor_receipt_sha256":digest(previous_bytes),
+            "scope_sha256":"1"*64, "approval_sha256":"2"*64,
+            "effective_policy_sha256":digest(after[POLICY][0]),
+            "guard_sha256":digest(after[ROOT/"manager_guard.py"][0]),
+            "unit_sha256":{name:previous["unit_sha256"][name] for name in WATCHDOG_UNITS},
+            "artifact_sha256":final_artifacts, "accepted_at":stamp()},
+            previous, previous_bytes)
+        plan = {
+            "schema_version":"1.0", "action":RETIRE_ACTION,
+            "policy":{"candidate_sha":self.candidate,"rollback_sha":LKG},
+            "predecessor_candidate_sha":previous["candidate_sha"],
+            "predecessor_receipt_sha256":digest(previous_bytes),
+            "preserve_watchdog":list(WATCHDOG_UNITS),
+            "retire_only":list(RETIRED_UNITS),
+            "pause_sha256":digest(pause_image[0]),
+            "protected_services_not_restarted":list(self.p["PEERS"]),
+            "production_authority":False,"provider_writes":False,
+            "freeze_or_hold_change":False,"owner_identity_required":True,
+            "required_owner_oid":self.required_owner_oid(),
+            "owner_policy_sha256":digest(self.code[OWNER_PROFILE_SOURCE]),
+            "rollback_authorized":True,
+            "installation_targets":sorted(str(t) for t in after | {RETIRE_RECEIPT}),
+            "before":{str(k):describe(v) for k,v in before.items()},
+            "after":{str(k):describe(v) for k,v in after.items()},
+            "source_hashes":{k:digest(v) for k,v in self.code.items()},
+            "protected_health": protected,
+            "coordinated_source_sha":coordinated["source_sha"],
+            "coordinated_policy_sha256":digest(after[COORDINATED_POLICY][0]),
+            "effective_policy_sha256":digest(after[POLICY][0]),
+            "guard_sha256":digest(after[ROOT/"manager_guard.py"][0]),
+            "rollback":"restore exact before-images, original system engineering timer, and signed guard; keep owner pause and watchdog continuous",
+        }
+        self.before, self.after, self.previous, self.plan = before, after, previous, plan
+        return plan
+
+    def retirement_receipt(self, approval_bytes, approved_at):
+        need(self.previous is not None and self.plan is not None
+             and self.scope_sha == digest(canon(self.plan)), "RETIREMENT_PLAN_UNVERIFIED")
+        prior_bytes = self.p["read"](RECEIPT, 0, 0o444)
+        row = {
+            "schema_version":"1.0", "action":RETIRE_ACTION, "state":"accepted",
+            "candidate_sha":self.candidate,
+            "predecessor_candidate_sha":self.previous["candidate_sha"],
+            "predecessor_receipt_sha256":digest(prior_bytes),
+            "scope_sha256":self.scope_sha,
+            "approval_sha256":digest(approval_bytes),
+            "effective_policy_sha256":self.plan["effective_policy_sha256"],
+            "guard_sha256":self.plan["guard_sha256"],
+            "unit_sha256":{name:self.previous["unit_sha256"][name]
+                           for name in WATCHDOG_UNITS},
+            "artifact_sha256":{name:digest(self.after[self.release / name][0])
+                                for name in self.previous["artifact_sha256"]},
+            "accepted_at":approved_at,
+        }
+        self.g["validate_retirement_receipt"](row,self.previous,prior_bytes)
+        return canon(row)
+
+    def rollback_retirement(self):
+        # Retain immutable approval/history after rollback; avoid hiding failure.
+        self.systemctl(["stop", TIMERS[1]])
+        self.systemctl(["disable", "--now", TIMERS[0]])
+        receipt_image = snapshot(RETIRE_RECEIPT)
+        if receipt_image is not None:
+            need(receipt_image[0] == self.retirement_receipt_bytes,
+                 "RETIREMENT_ROLLBACK_FOREIGN_RECEIPT")
+            replace_exact(RETIRE_RECEIPT, receipt_image, None, self.p["rename_noreplace"])
+        for path, old in reversed(list(self.before.items())):
+            actual = snapshot(path)
+            need(actual in (old, self.after[path]),
+                 "RETIREMENT_ROLLBACK_FOREIGN_FILE:" + path.name)
+            if actual != old:
+                replace_exact(path, actual, old, self.p["rename_noreplace"])
+        self.systemctl(["daemon-reload"])
+        self.systemctl(["enable", "--now", TIMERS[0]])
+        self.systemctl(["start", TIMERS[1]])
+        need(all(snapshot(p) == v for p,v in self.before.items()),
+             "RETIREMENT_ROLLBACK_IMAGE_UNVERIFIED")
+
+    def execute_retirement(self, exact_scope_sha):
+        plan = self.inspect_retirement()
+        self.scope_sha = digest(canon(plan))
+        need(exact_scope_sha == self.scope_sha,
+             "RETIREMENT_EXACT_SCOPE_REQUIRED")
+        actor = self.n["owner"](plan)
+        need(isinstance(actor,str) and actor.lower()==plan["required_owner_oid"]
+             and actor.lower()!=json.loads(self.code[OWNER_PROFILE_SOURCE])[
+                 "microsoft_admin_object_id"],
+             "RETIREMENT_LICENSED_OWNER_IDENTITY_MISMATCH")
+        with self.n["locks"]():
+            need(source_review(self.candidate, self.p,
+                    source_files=RETIRE_SOURCE_FILES,
+                    operation_profile="engineering-retirement-v1")==self.code,
+                 "RETIREMENT_SOURCE_CHANGED_AFTER_APPROVAL")
+            need(self.inspect_retirement() == plan,
+                 "RETIREMENT_REVIEWED_SCOPE_CHANGED_AFTER_APPROVAL")
+            self.scope_sha = digest(canon(plan))
+            need(not os.path.lexists(RETIRE_RECEIPT),
+                 "RETIREMENT_ALREADY_APPLIED")
+            self.n["directory"](STATE, 0o700)
+            self.retirement_directory.mkdir(mode=0o700)
+            self.n["sync_dir"](STATE)
+            approved_at = stamp()
+            approval={
+                "schema_version":"1.0","action":RETIRE_ACTION,
+                "scope":plan,"scope_sha256":self.scope_sha,
+                "owner_oid":actor,"approved_at":approved_at,
+                "before_images":encode(self.before),"after_images":encode(self.after),
+            }
+            self.approval_bytes=canon(approval)
+            self.n["write"](self.retirement_directory/"approval.json",self.approval_bytes,0o400)
+            self.retirement_receipt_bytes=self.retirement_receipt(self.approval_bytes,approved_at)
+            self.n["write"](self.retirement_directory/"retirement-receipt.json",
+                            self.retirement_receipt_bytes,0o400)
+            mutated=False
+            try:
+                self.systemctl(["stop", TIMERS[1]])
+                mutated=True
+                self.systemctl(["disable", "--now", TIMERS[0]])
+                need(all(self.properties(n,False).get("ActiveState")=="inactive"
+                         for n in SERVICES), "RETIREMENT_SERVICE_NOT_QUIESCENT")
+                for folder in (self.release.parent, self.release):
+                    folder.mkdir(mode=0o755)
+                    self.n["sync_dir"](folder.parent)
+                for path, before in self.before.items():
+                    if before != self.after[path]:
+                        replace_exact(path,before,self.after[path],
+                                      self.p["rename_noreplace"])
+                self.systemctl(["daemon-reload"])
+                replace_exact(RETIRE_RECEIPT,None,
+                    image(self.retirement_receipt_bytes,0,0o444),
+                    self.p["rename_noreplace"])
+                self.systemctl(["start", TIMERS[1]])
+                proof = json.loads(self.command([
+                    *self.p["USER"], "/usr/bin/python3","-I","-B",
+                    str(ROOT/"manager_guard.py"),"--status"],120))
+                need(proof.get("status")=="verified_system_manager"
+                     and proof.get("candidate_sha")==self.candidate
+                     and proof.get("engineering_retired") is True
+                     and proof.get("system_timers")==[TIMERS[1]],
+                     "RETIREMENT_WATCHDOG_SIGNED_PROOF_FAILED")
+                need(self.properties(TIMERS[1],False).get("ActiveState")=="active"
+                     and self.properties(TIMERS[0],False).get("LoadState")=="not-found",
+                     "RETIREMENT_SCHEDULE_POSTFLIGHT")
+                current=json.loads(self.command([
+                    "/usr/bin/python3",str(Path("/opt/jason/current/tools/production_drift_guard.py")),
+                    "--config",str(POLICY)],75))
+                need(current.get("status")=="pass" and current.get("problems")==[],
+                     "RETIREMENT_NATIVE_DRIFT_DENIED")
+                need(self.retirement_control_bytes()==plan["protected_health"]["controls"],
+                     "RETIREMENT_CONTROL_FREEZE_HOLD_CHANGED")
+                need(snapshot(PAUSE) is not None
+                     and digest(snapshot(PAUSE)[0])==plan["pause_sha256"],
+                     "RETIREMENT_OWNER_PAUSE_CHANGED")
+                rows=json.loads(self.command(["/usr/bin/docker","inspect","--type",
+                                              "container",*self.p["PEERS"]],60))
+                peers={r["Name"].lstrip("/"):{"id":r["Id"],"image":r["Image"],
+                        "started_at":r["State"]["StartedAt"]} for r in rows}
+                need(self.coordinated_release_proof() ==
+                     {"schema_version":"3.0",
+                      "source_sha":plan["coordinated_source_sha"]},
+                     "RETIREMENT_COORDINATED_RELEASE_ADMISSION_DENIED")
+                need(peers==plan["protected_health"]["protected_peers"]
+                     and all(r["State"].get("Running") is True
+                             and (r["State"].get("Health") or {}).get("Status")
+                                 in (None,"healthy") for r in rows),
+                     "RETIREMENT_PROTECTED_RUNTIME_PEER_CHANGED")
+                self.n["write"](self.retirement_directory/"result.json",
+                    canon({"status":"retired_engineering_watchdog_verified",
+                           "scope_sha256":self.scope_sha,
+                           "at":stamp(),"production_authority":False}),0o400)
+            except BaseException:
+                if mutated:
+                    self.rollback_retirement()
+                self.n["write"](self.retirement_directory/"failed.json",
+                    canon({"status":"retirement_failed_restored",
+                           "scope_sha256":self.scope_sha,"at":stamp()}),0o400)
+                raise
+        return {"status":"retired_engineering_watchdog_verified",
+                "candidate_sha":self.candidate,"scope_sha256":self.scope_sha}
+
+    def recover_retirement(self):
+        """Recover only a previously authenticated, immutable exact-scope attempt.
+
+        This path never creates new Owner authority or blindly overwrites
+        foreign files. The original receipt, after-images and journal must all
+        match the intended transaction.
+        """
+        journal=self.retirement_directory/"approval.json"
+        raw=self.p["read"](journal,0,0o400)
+        row=json.loads(raw)
+        fixed = ({SYSTEM_UNITS / name for name in RETIRED_UNITS}
+                 | {ROOT / "manager_guard.py", LIB / CLIENT,
+                    LIB / "release_manager_host_runner.py", POLICY,
+                    COORDINATED_POLICY, COORDINATED_HOST}
+                 | {self.release / name for name in self.g["ARTIFACTS"]})
+        need(isinstance(row,dict)
+             and set(row)=={"schema_version","action","scope","scope_sha256",
+                            "owner_oid","approved_at","before_images","after_images"}
+             and row["schema_version"]=="1.0"
+             and row["action"]==RETIRE_ACTION
+             and re.fullmatch("[0-9a-f-]{36}",str(row.get("owner_oid",""))) is not None,
+             "RETIREMENT_RECOVERY_OWNER_RECORD_INVALID")
+        plan=row["scope"]
+        need(isinstance(plan,dict) and plan.get("action")==RETIRE_ACTION
+             and plan.get("policy",{}).get("candidate_sha")==self.candidate
+             and plan.get("policy",{}).get("rollback_sha")==LKG
+             and plan.get("preserve_watchdog")==list(WATCHDOG_UNITS)
+             and plan.get("retire_only")==list(RETIRED_UNITS)
+             and plan.get("owner_identity_required") is True
+             and plan.get("required_owner_oid")==self.required_owner_oid()
+             and plan.get("owner_policy_sha256")==digest(self.code[OWNER_PROFILE_SOURCE])
+             and row.get("owner_oid")==plan["required_owner_oid"]
+             and plan.get("provider_writes") is False
+             and plan.get("production_authority") is False
+             and plan.get("freeze_or_hold_change") is False
+             and plan.get("rollback_authorized") is True
+             and plan.get("source_hashes")=={k:digest(v) for k,v in self.code.items()}
+             and set(plan.get("installation_targets",())) ==
+                 {str(t) for t in fixed | {RETIRE_RECEIPT}}
+             and row["scope_sha256"]==digest(canon(plan)),
+             "RETIREMENT_RECOVERY_SCOPE_INVALID")
+        before=decode(row["before_images"],fixed)
+        after=decode(row["after_images"],fixed)
+        need(plan.get("before")=={str(k):describe(v) for k,v in before.items()}
+             and plan.get("after")=={str(k):describe(v) for k,v in after.items()}
+             and all(before[SYSTEM_UNITS / n] is not None
+                     and after[SYSTEM_UNITS / n] is None for n in RETIRED_UNITS)
+             and all(after[self.release / n] is not None
+                     and before[self.release / n] is None for n in self.g["ARTIFACTS"])
+             and digest(after[POLICY][0])==plan["effective_policy_sha256"]
+             and digest(after[COORDINATED_POLICY][0])==plan["coordinated_policy_sha256"]
+             and digest(after[ROOT/"manager_guard.py"][0])==plan["guard_sha256"],
+             "RETIREMENT_RECOVERY_IMAGES_INVALID")
+        prev_raw=self.p["read"](RECEIPT,0,0o444)
+        previous=self.g["validate_receipt"](json.loads(prev_raw))
+        need(previous["candidate_sha"]==plan["predecessor_candidate_sha"]
+             and digest(prev_raw)==plan["predecessor_receipt_sha256"],
+             "RETIREMENT_RECOVERY_PREDECESSOR_CHANGED")
+        self.before,self.after,self.previous,self.plan=before,after,previous,plan
+        self.scope_sha=row["scope_sha256"]
+        stored=self.p["read"](self.retirement_directory/"retirement-receipt.json",0,0o400)
+        expected=self.retirement_receipt(raw,row["approved_at"])
+        need(stored==expected,"RETIREMENT_RECOVERY_RECEIPT_CHANGED")
+        self.retirement_receipt_bytes=stored
+        with self.n["locks"]():
+            need(not os.path.lexists(self.retirement_directory/"result.json")
+                 and not os.path.lexists(self.retirement_directory/"failed.json")
+                 and not os.path.lexists(self.retirement_directory/"recovered.json"),
+                 "RETIREMENT_RECOVERY_TERMINAL")
+            need(all(snapshot(k) in (v,after[k]) for k,v in before.items()),
+                 "RETIREMENT_RECOVERY_FOREIGN_FILE")
+            proof=snapshot(RETIRE_RECEIPT)
+            need(proof is None or proof==image(stored,0,0o444),
+                 "RETIREMENT_RECOVERY_FOREIGN_SIGNED_RECEIPT")
+            pause=snapshot(PAUSE)
+            need(pause is not None
+                 and digest(pause[0])==plan.get("pause_sha256")
+                 and self.retirement_control_bytes()==plan["protected_health"]["controls"],
+                 "RETIREMENT_RECOVERY_PROTECTED_CONTROL_CHANGED")
+            for unit in WATCHDOG_UNITS:
+                current=snapshot(SYSTEM_UNITS/unit)
+                need(current is not None and current[1:]==(0,0,0o644)
+                     and digest(current[0])==previous["unit_sha256"][unit],
+                     "RETIREMENT_RECOVERY_WATCHDOG_CHANGED")
+            # If the transaction failed mid-apply, restore rather than trying
+            # to infer whether a watchdog or root publication was activated.
+            self.rollback_retirement()
+            need(snapshot(RETIRE_RECEIPT) is None,
+                 "RETIREMENT_RECOVERY_UNEXPECTED_RECEIPT")
+            for n in UNITS:
+                expected=previous["unit_sha256"][n]
+                need(digest(snapshot(SYSTEM_UNITS/n)[0])==expected,
+                     "RETIREMENT_RECOVERY_ORIGINAL_UNIT_DRIFT")
+            self.n["write"](self.retirement_directory/"recovered.json",
+                canon({"status":"original_manager_restored_after_interruption",
+                       "scope_sha256":self.scope_sha,"at":stamp()}),0o400)
+        return {"status":"original_manager_restored_after_interruption",
+                "scope_sha256":self.scope_sha}
+
+
+
 def main():
     cli = argparse.ArgumentParser()
     cli.add_argument("--candidate", required=True)
+    cli.add_argument("--retire-engineering", action="store_true")
     successor = cli.add_mutually_exclusive_group()
     successor.add_argument("--pipeline-successor",action="store_true")
     successor.add_argument("--todo-conflict-successor",action="store_true")
@@ -3132,6 +3700,35 @@ def main():
          or a.activate_retirement or a.recover_retirement or a.restore_failed_activation),
          "FAILED_RETENTION_RECONCILIATION_NO_REMOVAL")
     n,p = native()
+    if a.retire_engineering:
+        need(not any((a.pipeline_successor,a.todo_conflict_successor,a.release_retry_successor,
+                      a.source_integration_successor,a.closed_loop_successor,
+                      a.breaker_custody_successor,a.watchdog_recovery_successor,
+                      a.normal_manager_successor,a.post_retirement_manager_successor,
+                      a.reviewed_worker_successor,a.rollback_retention,
+                      a.rollback_retention_scheduler,a.resume,
+                      a.verify_activation,a.activate_retirement,a.recover_retirement,
+                      a.restore_failed_activation,a.retire_production_freeze,
+                      a.retry_retirement,a.release_id is not None)),
+             "RETIREMENT_MIXED_ACTION_DENIED")
+        need(not a.recover or not (a.apply or a.scope_sha),
+             "RETIREMENT_RECOVERY_ONLY")
+        code=source_review(a.candidate,p,recovery=a.recover,
+                           source_files=RETIRE_SOURCE_FILES,
+                           operation_profile="engineering-retirement-v1")
+        adapter=EngineeringRetirement(a.candidate,n,p,code)
+        if a.recover:
+            print(json.dumps(adapter.recover_retirement(),sort_keys=True))
+            return
+        with n["locks"]():
+            plan=adapter.inspect_retirement()
+        sha=digest(canon(plan))
+        if not a.apply:
+            print(json.dumps({"status":"exact_engineering_retirement_preflight_passed",
+                              "scope_sha256":sha,"scope":plan},sort_keys=True))
+            return
+        print(json.dumps(adapter.execute_retirement(a.scope_sha),sort_keys=True))
+        return
     if a.rollback_retention_scheduler:
         need(a.release_id is not None and not (a.retire_production_freeze
              or a.retry_retirement or a.recover or a.verify_activation

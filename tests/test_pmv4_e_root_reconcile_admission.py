@@ -157,15 +157,14 @@ def test_existing_release_host_script_routes_accepted_marker_before_mutations():
 def test_old_installers_are_within_explicit_legacy_only_branches():
     source=(SOURCE/"tools/reconcile_production_host_services.sh").read_text()
     for old,new in (
-        ("install_support_repair_host_worker.py","jason-pmv4-engineering.timer"),
         ("install_release_host_reconciler.py","jason-pmv4-component-reconcile.path"),
         ("install_release_manager.py","jason-pmv4-component-release.timer"),
         ("install_release_control_transition.py","jason-pmv4-component-transition.timer"),
     ):
         assert old in source
         assert new in source
-    assert source.count('if [ "$PMV4_E_HOST_MODE" = replacement ]; then')>=5
-    assert source.count("ERROR: retired")>=2
+    assert source.count('if [ "$PMV4_E_HOST_MODE" = replacement ]; then')>=4
+    assert source.count("ERROR: retired")>=1
     assert "PMV4_E_LEGACY_ROOT_POLICY_STAGE=SKIPPED_ACCEPTED_REPLACEMENT" in source
 
 

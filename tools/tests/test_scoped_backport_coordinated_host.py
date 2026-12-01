@@ -663,3 +663,65 @@ def test_active_exact_native_recovery_contention_defers_without_mutation(monkeyp
             "recovery_verified":False,"retry":"next_scheduled_run"}
     else:
         with pytest.raises(HostGateDenied):h.recover(m)
+
+
+def test_manager_retirement_requires_independent_root_bound_receipt_and_watchdog_proof(
+        monkeypatch, tmp_path):
+    from hashlib import sha256
+    from types import SimpleNamespace
+    receipt=tmp_path/"accepted.json"
+    retirement=tmp_path/"retired.json"
+    guard=tmp_path/"guard.py"
+    root=tmp_path/"manager"
+    candidate="b"*40
+    prior="a"*40
+    guard.write_bytes(b"reviewed successor watchdog guard")
+    sha=lambda value:sha256(value).hexdigest()
+    path=root/"releases"/candidate/"tools"
+    path.mkdir(parents=True)
+    names=("jason_self_heal_watchdog.py", "owner_approved_development_worker.py")
+    for name in names:
+        (path/name).write_bytes(("reviewed-"+name).encode())
+    previous={"candidate_sha":prior,"guard_sha256":"c"*64,
+              "artifact_sha256":{name:"d"*64 for name in names}}
+    receipt.write_text(json.dumps(previous))
+    successor={"action":"RETIRE-EXACT-AUTONOMOUS-ENGINEERING-KEEP-WATCHDOG",
+               "state":"accepted", "candidate_sha":candidate,
+               "predecessor_candidate_sha":prior,
+               "predecessor_receipt_sha256":sha(receipt.read_bytes()),
+               "guard_sha256":sha(guard.read_bytes()),
+               "artifact_sha256":{name:sha((path/name).read_bytes()) for name in names}}
+    retirement.write_text(json.dumps(successor))
+    monkeypatch.setattr(native,"MANAGER_RECEIPT",receipt)
+    monkeypatch.setattr(native,"MANAGER_RETIREMENT",retirement)
+    monkeypatch.setattr(native,"MANAGER_GUARD",guard)
+    monkeypatch.setattr(native,"MANAGER_ROOT",root)
+    monkeypatch.setattr(native,"trusted_bytes",lambda p,**kw:p.read_bytes())
+    proof={"status":"verified_system_manager","candidate_sha":candidate,
+           "engineering_retired":True,"operational_ready":True,
+           "production_authority":False,
+           "system_timers":["jason-self-heal-watchdog.timer"],
+           "artifact_sources":{name:{"source":str(path/name),
+                                     "sha256":successor["artifact_sha256"][name]}
+                               for name in names}}
+    monkeypatch.setattr(native,"run",lambda *a,**kw:SimpleNamespace(
+        stdout=json.dumps(proof).encode()))
+    result=native.verified_manager_artifacts()
+    assert set(result)==set(names)
+    changed=deepcopy(successor)
+    changed["predecessor_receipt_sha256"]="0"*64
+    retirement.write_text(json.dumps(changed))
+    with pytest.raises(ScopedBackportDenied,match="RETIREMENT_PROOF_DENIED"):
+        native.verified_manager_artifacts()
+    retirement.write_text(json.dumps(successor))
+    proof["system_timers"]=["jason-pmv4-engineering.timer", "jason-self-heal-watchdog.timer"]
+    with pytest.raises(ScopedBackportDenied,match="MANAGER_READBACK_DENIED"):
+        native.verified_manager_artifacts()
+    proof["system_timers"]=["jason-self-heal-watchdog.timer"]
+    guard.write_bytes(b"unreviewed guard")
+    with pytest.raises(ScopedBackportDenied,match="MANAGER_GUARD_DRIFT"):
+        native.verified_manager_artifacts()
+    guard.write_bytes(b"reviewed successor watchdog guard")
+    retirement.unlink()
+    with pytest.raises(ScopedBackportDenied,match="MANAGER_GUARD_DRIFT"):
+        native.verified_manager_artifacts()

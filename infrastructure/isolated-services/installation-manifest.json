@@ -21,21 +21,11 @@
     "tools/source_baseline_monitor_service.py",
     "tools/rollback_readiness_service.py",
     "tools/operational_acceptance_service.py",
-    "tools/pmv3_worker_release_gate.py",
-    "tools/ticket_continuity_evidence_review.py",
-    "tools/independent_governed_lane.py"
+    "tools/ticket_continuity_evidence_review.py"
   ],
   "unit_sources": [
     "infrastructure/isolated-services/jason-isolated-shadow@.service",
-    "infrastructure/isolated-services/jason-isolated-shadow@.timer",
-    "infrastructure/isolated-services/jason-independent-support.service",
-    "infrastructure/isolated-services/jason-independent-support.timer",
-    "infrastructure/isolated-services/jason-independent-todo-intake.service",
-    "infrastructure/isolated-services/jason-independent-todo-intake.timer",
-    "infrastructure/isolated-services/jason-independent-development.service",
-    "infrastructure/isolated-services/jason-independent-development.timer",
-    "infrastructure/isolated-services/jason-independent-supervisor.service",
-    "infrastructure/isolated-services/jason-independent-supervisor.timer"
+    "infrastructure/isolated-services/jason-isolated-shadow@.timer"
   ],
   "expected_initial_units": "all_disabled_until_explicit_migration_phase",
   "production_safety_invariants": [
@@ -84,27 +74,5 @@
     "does_not_modify_existing_workers": true,
     "native_invocation": "reconcile_production_host_services.sh isolated_provider_shadow_disabled_stage",
     "rollback_planner_compatible_with_lkg": true
-  },
-  "independent_engineering_lane_guard": {
-    "status": "source_only_not_installed",
-    "helper": "tools/independent_governed_lane.py",
-    "serialized_lanes": [
-      "support",
-      "todo-intake",
-      "development"
-    ],
-    "independent_read_only_lane": [
-      "supervisor"
-    ],
-    "support_receipt_max_age_seconds": 600,
-    "holds_production_transaction_shared_lock_for_full_worker_run": true,
-    "worker_runtime_sources_remain_native_and_governed": true,
-    "does_not_grant_provider_or_ticket_write_authority": true,
-    "requires_ticket_continuity_release_gate": true,
-    "does_not_enable_or_replace_existing_workers": true,
-    "requires_legacy_controller_service_inactive": true,
-    "requires_legacy_controller_timer_inactive_and_disabled_or_masked": true,
-    "standing_owner_pause_receipt_required": false
-  },
-  "legacy_controller_retirement": "old monolithic engineering service must be inactive and its timer inactive plus disabled or masked before replacement lanes can run"
+  }
 }

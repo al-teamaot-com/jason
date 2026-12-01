@@ -25,7 +25,6 @@ WATCHDOG_START=b'"jason-support-repair-worker.service"'
 ROOT_INSTALL=b'install_support_repair_host_worker.py'
 ROOT_RECONCILER_START=b'--activate'
 RELEASE_MANAGER_TIMER=b'"jason-release-manager.timer"'
-RELEASE_MANAGER_REPAIR=b'"jason-support-repair-worker.timer"'
 
 
 class ControlplaneEvidenceDenied(RuntimeError):
@@ -67,8 +66,6 @@ def inspect(*,source_root:Path=SOURCE_ROOT)->dict[str,Any]:
         "self_heal_requires_legacy_user_timers":(
             WATCHDOG_TIMER in watchdog and WATCHDOG_REPAIR in watchdog),
         "self_heal_restarts_legacy_engineering_worker":WATCHDOG_START in watchdog,
-        "release_manager_requires_legacy_timers":(
-            RELEASE_MANAGER_TIMER in release and RELEASE_MANAGER_REPAIR in release),
         "root_host_reconciler_reinstalls_legacy_worker":(
             ROOT_INSTALL in root and ROOT_RECONCILER_START in root),
     }
@@ -78,8 +75,6 @@ def inspect(*,source_root:Path=SOURCE_ROOT)->dict[str,Any]:
          "PMV4_E_WATCHDOG_REQUIRES_LEGACY_TIMERS"),
         ("self_heal_restarts_legacy_engineering_worker",
          "PMV4_E_WATCHDOG_RESTARTS_LEGACY_WORKER"),
-        ("release_manager_requires_legacy_timers",
-         "PMV4_E_RELEASE_MANAGER_REQUIRES_LEGACY_TIMERS"),
         ("root_host_reconciler_reinstalls_legacy_worker",
          "PMV4_E_ROOT_HOST_RECONCILER_REINSTALLS_LEGACY_WORKER"),
     ):

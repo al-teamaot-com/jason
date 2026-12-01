@@ -298,15 +298,6 @@ class DevelopmentReleaseCoordinatorTests(unittest.TestCase):
         self.assertIn("Maximum open TODO engineering issues: **1**", rendered)
 
 
-    def test_repository_todo_open_issue_capacity_matches_engineering_capacity(self):
-        import json
-        from pathlib import Path
-
-        config = json.loads((Path(__file__).resolve().parents[2] / "config/development-release-coordinator.json").read_text())
-        todo = config["todo_autonomy"]
-        self.assertEqual(todo["max_open_todo_issues"], 3)
-        self.assertEqual(todo["max_active_items"], 1)
-
     def test_production_health_view_marks_stale_health_for_revalidation(self):
         production = {
             "status": "aligned_and_healthy",
