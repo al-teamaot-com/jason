@@ -113,8 +113,8 @@ _FORCED_PER_RUN_COMPONENT_NAMES = frozenset(
 
 # Standing-safe PowerShell is intentionally narrow. These cmdlets are
 # operational reads whose normal behavior does not modify endpoint state.
-# Generic filesystem, registry, event-log, WMI/CIM, shell and executable
-# access remains per-run because "read-looking" input can expose sensitive
+# Generic filesystem, registry, nonstandard event-log, WMI/CIM, shell and
+# executable access remains per-run because "read-looking" input can expose sensitive
 # data, cross scope boundaries, or have provider-specific side effects.
 _READ_ONLY_POWERSHELL_PRIMARY = frozenset(
     {
@@ -124,6 +124,7 @@ _READ_ONLY_POWERSHELL_PRIMARY = frozenset(
         "get-counter",
         "get-date",
         "get-disk",
+        "get-eventlog",
         "get-dnsclient",
         "get-dnsclientserveraddress",
         "get-filehash",
@@ -150,6 +151,7 @@ _READ_ONLY_POWERSHELL_PRIMARY = frozenset(
         "get-smbconnection",
         "get-timezone",
         "get-volume",
+        "get-winevent",
         "resolve-dnsname",
         "test-netconnection",
         "test-path",
@@ -285,6 +287,24 @@ def _powershell_is_deterministically_read_only(
 
         if risky_parameter.search(segment):
             return False
+
+        # Standing observation for bounded, standard operational logs only.
+        # Other event channels, complex filters and native executables stay
+        # on their existing governed approval/information-access path.
+        if command_name == "get-winevent":
+            if re.fullmatch(
+                r"(?i)get-winevent\s+-logname\s+['\"]?(?:system|application|setup)['\"]?\s+"
+                r"-maxevents\s+(?:[1-9]|[1-9][0-9]|[1-4][0-9][0-9]|500)",
+                segment,
+            ) is None:
+                return False
+        if command_name == "get-eventlog":
+            if re.fullmatch(
+                r"(?i)get-eventlog\s+-logname\s+['\"]?(?:system|application)['\"]?\s+"
+                r"-newest\s+(?:[1-9]|[1-9][0-9]|[1-4][0-9][0-9]|500)",
+                segment,
+            ) is None:
+                return False
 
         # Test-NetConnection is expressly a local diagnostic whose normal
         # purpose is testing a named remote network destination. Other

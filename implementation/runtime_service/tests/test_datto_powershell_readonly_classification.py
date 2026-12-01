@@ -22,6 +22,9 @@ def component():
     "command",
     [
         "Get-Date",
+        "Get-WinEvent -LogName System -MaxEvents 50",
+        "Get-WinEvent -LogName 'Application' -MaxEvents 100 | Select-Object TimeCreated,Id,Message",
+        "Get-EventLog -LogName System -Newest 25",
         "Get-Service -Name 'EndpointProtectionService'",
         (
             "Get-Service -Name 'EndpointProtectionService' "
@@ -61,6 +64,13 @@ def test_known_read_only_commands_use_standing_policy(
     "command",
     [
         "Start-Service -Name 'EndpointProtectionService'",
+        "Get-WinEvent -LogName Security -MaxEvents 50",
+        "Get-WinEvent -LogName System -MaxEvents 999999",
+        "Get-WinEvent -ListLog *",
+        "Get-WinEvent -LogName System -MaxEvents 50 -ComputerName OTHERPC",
+        "Get-WinEvent -LogName System -MaxEvents 50; Stop-Service Spooler",
+        "Get-EventLog -LogName Security -Newest 25",
+        "wevtutil qe System /c:10",
         "Stop-Service -Name 'EndpointProtectionService'",
         "Restart-Service -Name 'EndpointProtectionService'",
         "Set-Service -Name 'EndpointProtectionService' -StartupType Automatic",
