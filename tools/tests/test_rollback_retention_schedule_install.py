@@ -75,14 +75,18 @@ def test_existing_pinned_retention_native_upgrades_only_changed_file_and_its_pin
         values[path]=(old_install[key],0,0,0o444)
         policy['file_sha256'][key]=s.raw_digest(old_install[key])
     values[s.POLICY]=(json.dumps(policy).encode(),0,0,0o600)
-    for key,(path,_) in s.REPLACE.items():
-        code[s.REPLACE[key][1]]=values[path][0]
+    # Main contains unrelated reviewed controller changes; the existing
+    # retention upgrade must not install them or change their native pins.
+    for key,(path,source) in s.REPLACE.items():
+        assert code[source] != values[path][0]
     for key,(path,_) in s.NEW.items():
         if key != 'retention_review_native':
             code[s.NEW[key][1]]=old_install[key]
     before,after=s.project_images(policy,code,ops)
     changed=[k for k in before if before[k]!=after[k]]
     assert set(changed)=={s.NEW['retention_review_native'][0],s.POLICY}
+    for path,_ in s.REPLACE.values():
+        assert before[path] == after[path] == values[path]
     assert json.loads(after[s.POLICY][0])['file_sha256']=={
         **policy['file_sha256'], 'retention_review_native':s.raw_digest(code[s.NEW['retention_review_native'][1]])}
     s.replace_images(before,after,ops,{'rename_noreplace':None})
