@@ -21,7 +21,9 @@ Determine what exists, what actually runs, and what evidence is missing for Jaso
 7. **Live autonomous execution authority.** `autonomous_ticket_worker_status` reports active exact observe/execute grants but `promotion=null`; `autonomy_execution_acceptance_status` reports the historical test-specific read grants revoked and `promotion=null`. These states neither revoke the existing independent governance rules nor prove current general autonomous completion.
 8. **Runtime source-of-truth qualification.** `docs/control/CURRENT.md` says `Updated: 2026-09-27`; its claims about healthy production then must **not** be silently promoted to December operational truth. J-406 requires actual installed/released/runtime/provider convergence evidence.
 
-The live readbacks above were performed without invoking actions, mutations, paid AI backends, or any OpenClaw network/configuration service. Volatile counts are a **December 1 snapshot**, not timeless assertions.
+**Subsequent live readback (also December 1):** the autonomous ticket summary changed to `processing_state=BLOCKED`, `processing_state_reason=no_actionable_work_selected_but_blocked_work_remains`, `eligible_now=0`, `active_count=0`, and `worker_heartbeat_state=running`. This explicitly supersedes the earlier `STALLED/eligible_now=3` point-in-time metric as the *latest observed* ticket summary, without proving any ticket progressed to successful closure. `release_approval_policy.status=unknown` with reason `protected_production_approval_evidence_unavailable_or_mismatched` was also reported; neither an active Teams approval rule nor a production unfreeze can be inferred from the MCP status. Do not use this finding to modify the release policy under #2.
+
+The live readbacks above were performed without invoking actions, mutations, paid AI backends, or any OpenClaw network/configuration service. Volatile counts are **December 1 snapshots**, not timeless assertions.
 
 ## ADR-014 acceptance matrix (no invented passes)
 
