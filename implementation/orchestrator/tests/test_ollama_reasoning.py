@@ -165,6 +165,8 @@ def test_resource_inquiry_reasoner_uses_closed_registered_language_contract():
     assert "requested_facts must describe only" in system_prompt
     assert "Return the smallest set of requested facts necessary" in system_prompt
     assert "Never add related, adjacent, potentially useful, or merely available facts" in system_prompt
+    assert "Distinguish the grammatical actor" in system_prompt
+    assert "A broad collection question normally requires an empty resource_selector" in system_prompt
 
 
 def test_capability_reasoner_selects_only_candidate_and_builds_arguments_deterministically():
