@@ -1031,3 +1031,73 @@ def test_terminal_retention_rejects_unverified_promotion_facts(completed_retenti
         t.module.active_staged_offer=lambda:{"manifest":{}}
     with pytest.raises(PermissionError,match=expected):
         n.verify_terminal_coordinated_release(t.host,t.manifest,t.module)
+
+
+def test_current_completed_active_offer_requires_terminal_live_identity(tmp_path):
+    release="release-"+"a"*16
+    manifest={"schema_version":"3.0","release_id":release,"scope_sha256":"b"*64}
+    offer={"manifest":manifest,"profile":{"source":"reviewed"}}
+    live={"schema_version":"3.0","release_id":release,"components":{"jason-mcp-pilot":{"image_id":"sha256:"+"c"*64}}}
+    journal={"status":"outcome_recorded","release_id":release,
+             "manifest_sha256":n.digest(manifest),"scope_sha256":manifest["scope_sha256"],
+             "outcome":"production_components_verified","mutation_attempted":True,
+             "proposed_readback":live}
+    ledger=tmp_path/"transactions";ledger.mkdir()
+    filename=ledger/(release+".json");filename.write_bytes(n.canonical(journal))
+    host=SimpleNamespace(active_staged_offer=lambda:offer,PRIVATE=tmp_path,
+                         root_json=lambda path:json.loads(path.read_bytes()),
+                         readback=SimpleNamespace(verify_live=lambda:live))
+    with pytest.raises(PermissionError,match="ACTIVE_OFFER_EXISTS"):
+        n.completed_active_offer(host,release)
+    good=n.completed_active_offer(host,release,allow_current_terminal=True)
+    assert good=={"release_id":release,"offer_sha256":n.digest(offer),
+                  "journal_sha256":n.digest(journal),"outcome":"production_components_verified"}
+    assert filename.read_bytes()==n.canonical(journal)
+
+
+@pytest.mark.parametrize("fault,expected",[
+    ("pending","CURRENT_OFFER_NOT_VERIFIED_TERMINAL"),
+    ("rollback_only","CURRENT_OFFER_NOT_VERIFIED_TERMINAL"),
+    ("no_mutation","CURRENT_OFFER_NOT_VERIFIED_TERMINAL"),
+    ("invalid_scope","ACTIVE_OFFER_UNRESOLVED"),
+    ("wrong_candidate","CURRENT_OFFER_LIVE_READBACK_CHANGED"),
+    ("changed_live_release","CURRENT_OFFER_LIVE_READBACK_CHANGED"),
+    ("missing_record","ACTIVE_OFFER_UNRESOLVED")])
+def test_current_offer_rejects_unverified_terminal_history(tmp_path,fault,expected):
+    release="release-"+"b"*16
+    manifest={"release_id":release,"scope_sha256":"c"*64}
+    offer={"manifest":manifest}
+    live={"release_id":release,"components":{"jason-mcp-pilot":{"image_id":"sha256:"+"d"*64}}}
+    journal={"status":"outcome_recorded","release_id":release,
+             "manifest_sha256":n.digest(manifest),"scope_sha256":manifest["scope_sha256"],
+             "outcome":"production_components_verified","mutation_attempted":True,
+             "proposed_readback":live}
+    if fault=="pending":journal["status"]="attempt_started"
+    elif fault=="rollback_only":journal["outcome"]="rollback_verified"
+    elif fault=="no_mutation":journal["mutation_attempted"]=False
+    elif fault=="invalid_scope":journal["scope_sha256"]="e"*64
+    elif fault=="wrong_candidate":journal["proposed_readback"]={"release_id":release,"components":{}}
+    elif fault=="changed_live_release":live={"release_id":"release-"+"f"*16,"components":live["components"]}
+    path=tmp_path/"transactions";path.mkdir()
+    f=path/(release+".json")
+    if fault!="missing_record":f.write_bytes(n.canonical(journal))
+    host=SimpleNamespace(active_staged_offer=lambda:offer,PRIVATE=tmp_path,
+                         root_json=lambda p:json.loads(p.read_bytes()),
+                         readback=SimpleNamespace(verify_live=lambda:live))
+    with pytest.raises(PermissionError,match=expected):
+        n.completed_active_offer(host,release,allow_current_terminal=True)
+
+
+def test_current_terminal_offer_does_not_waive_foreign_active_offer(tmp_path):
+    requested="release-"+"c"*16
+    active="release-"+"d"*16
+    manifest={"release_id":active,"scope_sha256":"e"*64}
+    offer={"manifest":manifest};journal={"release_id":active,"manifest_sha256":n.digest(manifest),
+            "scope_sha256":manifest["scope_sha256"],"outcome":"failed_before_mutation"}
+    path=tmp_path/"transactions";path.mkdir();(path/(active+".json")).write_bytes(n.canonical(journal))
+    host=SimpleNamespace(active_staged_offer=lambda:offer,PRIVATE=tmp_path,
+                         root_json=lambda p:json.loads(p.read_bytes()))
+    actual=n.completed_active_offer(host,requested,allow_current_terminal=True)
+    assert actual["release_id"]==active and actual["outcome"]=="failed_before_mutation"
+    with pytest.raises(PermissionError,match="ACTIVE_OFFER_EXISTS"):
+        n.completed_active_offer(host,active)
