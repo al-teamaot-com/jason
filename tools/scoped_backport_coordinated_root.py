@@ -77,6 +77,7 @@ def publish_normal_eligibility(record):
 
 def eligibility_record(m):
     return {
+        **({"standing_authority": True} if m["standing_authority"] is True else {}),
         "schema_version": m["schema_version"], "release_id": m["release_id"],
         "candidate_sha": m["candidate_sha"], "rollback_sha": m["rollback_sha"],
         "manifest_sha256": digest(m), "scope_sha256": m["scope_sha256"],
@@ -178,6 +179,7 @@ def stage(host, m):
             "schema_version":m["schema_version"], "release_id":m["release_id"],
             "candidate_sha":m["candidate_sha"], "rollback_sha":m["rollback_sha"],
             "manifest_sha256":digest(m), "scope_sha256":m["scope_sha256"],
+            **({"standing_authority": True} if m["standing_authority"] is True else {}),
             **co.binding(m),
             "status":"native_coordinated_eligible_not_approved",
             "production_mutations":False,"provider_writes":False,
@@ -230,7 +232,7 @@ def promote(host, m, profile):
                                  uid=uid, mode=0o600, max_size=32768))
     if (proof.get("release_id") != m["release_id"] or proof.get("candidate_sha") != m["candidate_sha"]
             or proof.get("manifest_sha256") != digest(m)
-            or proof.get("standing_authority") is not False
+            or proof.get("standing_authority") is not m["standing_authority"]
             or proof.get("provider_mutations_approved") is not False
             or not isinstance(proof.get("signed_owner_proof"), dict)):
         deny("COORDINATED_OWNER_PROOF_ENVELOPE")

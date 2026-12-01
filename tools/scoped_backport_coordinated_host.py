@@ -205,6 +205,7 @@ def validate_staged_offer(value: Mapping) -> dict:
     require_sha(value["review_source_sha"], "REVIEW_SOURCE")
     e = value["eligibility"]
     expected = {
+        **({"standing_authority": True} if m["standing_authority"] is True else {}),
         "schema_version": "3.0", "release_id": m["release_id"],
         "candidate_sha": m["candidate_sha"], "rollback_sha": m["rollback_sha"],
         "manifest_sha256": digest(m), "scope_sha256": m["scope_sha256"],
@@ -813,10 +814,11 @@ class CoordinatedHost(NativeScopedBackportHost):
         if environment:
             for key, value in sorted(environment.items()):
                 args.extend(("--set-env", key + "=" + value))
-            mounts = [(row["Type"], row["Source"], row["Destination"], row["RW"])
-                      for row in required_container(name).get("Mounts", [])]
-            if extra_mount_required(mounts, OWNER_UAT_BIND):
-                args.extend(("--add-readonly-bind", OWNER_UAT_READBACK_DIRECTORY + ":" + OWNER_UAT_READBACK_DIRECTORY))
+            if "JASON_OWNER_UAT_MODE" in environment:
+                mounts = [(row["Type"], row["Source"], row["Destination"], row["RW"])
+                          for row in required_container(name).get("Mounts", [])]
+                if extra_mount_required(mounts, OWNER_UAT_BIND):
+                    args.extend(("--add-readonly-bind", OWNER_UAT_READBACK_DIRECTORY + ":" + OWNER_UAT_READBACK_DIRECTORY))
         return args
 
     def _frozen(self, manifest: Mapping) -> dict:
@@ -880,9 +882,15 @@ class CoordinatedHost(NativeScopedBackportHost):
         self.original_components = readback.inspect_components()
         self.original_configs = {}
         self.candidate_configs = {}
-        self.canary_environment = owner_uat_environment(self.repo, manifest, now=datetime.now(timezone.utc))
-        if self.canary_environment:
-            trusted_directory(Path(OWNER_UAT_READBACK_DIRECTORY))
+        # Source-bound standing OBSERVE activation changes only one reviewed
+        # environment variable in the exact Runtime/MCP pair. The existing
+        # owner UAT path remains separate and may not add an unapproved mount.
+        if manifest["standing_authority"] is True:
+            self.canary_environment = co.source_environment(manifest)
+        else:
+            self.canary_environment = owner_uat_environment(self.repo, manifest, now=datetime.now(timezone.utc))
+            if self.canary_environment:
+                trusted_directory(Path(OWNER_UAT_READBACK_DIRECTORY))
         for t in manifest["targets"]:
             name = t["name"]
             item = required_container(name)
@@ -892,7 +900,8 @@ class CoordinatedHost(NativeScopedBackportHost):
             self.original_configs[name] = config_fingerprint(item)
             environment = self.canary_environment.get(name)
             self.candidate_configs[name] = config_fingerprint(
-                item, environment=environment, extra_mount=OWNER_UAT_BIND if environment else None)
+                item, environment=environment,
+                extra_mount=OWNER_UAT_BIND if environment and "JASON_OWNER_UAT_MODE" in environment else None)
             for key, rev in (("candidate_image", manifest["projections"][t["projection"]]["candidate_sha"]),
                              ("rollback_image", t["rollback_revision"])):
                 image = json.loads(run("docker", "image", "inspect", t[key], timeout=15).stdout)
