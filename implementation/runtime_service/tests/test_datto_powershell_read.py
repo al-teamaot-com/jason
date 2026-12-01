@@ -122,7 +122,7 @@ def test_aot_event_diagnostic_dispatches_exactly_one_bounded_job(monkeypatch, co
     assert puts[0][2]["jobComponent"]["variables"] == [
         {"name": "usrInput", "value": command},
     ]
-    assert result.data["stdout"] == "Running\\n"
+    assert result.data["stdout"] == "Running\n"
     assert result.data["stderr"] == ""
 
 
