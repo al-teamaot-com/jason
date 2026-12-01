@@ -108,6 +108,36 @@ def test_general_read_only_pipeline_runs_through_exact_component(monkeypatch):
     ]
 
 
+@pytest.mark.parametrize("command", [
+    "Get-WinEvent -LogName 'Microsoft-Windows-CAPI2/Operational' -MaxEvents 5 | Select-Object TimeCreated,Id,LevelDisplayName",
+    "wevtutil qe Microsoft-Windows-CAPI2/Operational /c:5 /rd:true /f:text",
+])
+def test_aot_event_diagnostic_dispatches_exactly_one_bounded_job(monkeypatch, command):
+    c = connector(monkeypatch)
+    result = c.execute(request(command))
+    assert result.data["status"] == "succeeded"
+    puts = [call for call in c._transport.calls if call[0] == "PUT"]
+    assert len(puts) == 1
+    assert puts[0][2]["jobComponent"]["componentUid"] == DATTO_AD_HOC_POWERSHELL_UID
+    assert puts[0][2]["jobComponent"]["variables"] == [
+        {"name": "usrInput", "value": command},
+    ]
+    assert result.data["stdout"] == "Running\n"
+    assert result.data["stderr"] == ""
+
+
+@pytest.mark.parametrize("command", [
+    "wevtutil cl Application",
+    "wevtutil qe Security /c:5",
+    "Get-WinEvent -ComputerName OTHER-CLIENT -LogName System -MaxEvents 5",
+])
+def test_rejected_event_diagnostic_never_issues_provider_job(monkeypatch, command):
+    c = connector(monkeypatch)
+    with pytest.raises(module.ConnectorAuthorizationError):
+        c.execute(request(command))
+    assert c._transport.calls == []
+
+
 def test_windows_powershell_event_channel_runs_through_governed_read(monkeypatch):
     c = connector(monkeypatch)
     command = (

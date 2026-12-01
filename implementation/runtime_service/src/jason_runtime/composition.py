@@ -182,7 +182,10 @@ from orchestrator.semantic_fact_resolver import DEFAULT_SEMANTIC_FACT_RESOLVER
 from orchestrator.semantic_fact_reasoning import OllamaSemanticFactReasoner
 from orchestrator.semantic_mapping_registry import JsonSemanticMappingRegistryLoader
 from orchestrator.provider_read_authority import GovernedProviderReadAuthorityMatcher
-from .aot_operational_read_authority import ensure_aot_technician_read_authority
+from .aot_operational_read_authority import (
+    configured_aot_technician_diagnostic_read,
+    ensure_aot_technician_read_authority,
+)
 from .aot_routine_write_authority import (
     configured_aot_routine_autotask_write,
     ensure_aot_routine_autotask_write_authority,
@@ -1735,6 +1738,7 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
             identities=identity_repository,
             routine_write_enabled=routine_autotask_write_enabled,
             internal_note_write_enabled=staff_internal_note_enabled,
+            technician_diagnostic_read_enabled=configured_aot_technician_diagnostic_read(),
             privileged_admin_principal_ids=privileged_admin_principals,
         ),
     )

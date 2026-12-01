@@ -153,6 +153,22 @@ if [ -z "$REVISION" ]; then
   REVISION="$(docker image inspect "$IMAGE" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')"
 fi
 
+# The single AOT standing diagnostic-read exception is source controlled.
+# Never accept an unreviewed host-only profile, and never carry it into rollback.
+SOURCE_AOT_DIAGNOSTIC_READ_PROFILE="$(python3 "$REPO_ROOT/tools/aot_technician_diagnostic_read_profile.py" \
+  --source "$REPO_ROOT/config/aot-technician-diagnostic-read-profile.json")" || exit 2
+case "$IMAGE" in
+  *:rollback-current) AOT_DIAGNOSTIC_READ_PROFILE="" ;;
+  *)
+    if [ -n "${JASON_AOT_TECHNICIAN_DIAGNOSTIC_READ_PROFILE:-}" ] &&
+       [ "$JASON_AOT_TECHNICIAN_DIAGNOSTIC_READ_PROFILE" != "$SOURCE_AOT_DIAGNOSTIC_READ_PROFILE" ]; then
+      echo "DENIED: unreviewed AOT diagnostic read profile override" >&2
+      exit 2
+    fi
+    AOT_DIAGNOSTIC_READ_PROFILE="$SOURCE_AOT_DIAGNOSTIC_READ_PROFILE"
+    ;;
+esac
+
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 ROLLBACK="jason-runtime-rollback-$STAMP"
 
@@ -348,6 +364,7 @@ exec python3 "$REPO_ROOT/tools/deploy_live_container.py"   --live jason-runtime 
   --set-env "JASON_QUICKBOOKS_OPENBAO_SECRET_ID_PATH=$QBO_MOUNT_BASE/secret_id" \
   --set-env "JASON_QUICKBOOKS_OAUTH_DB=$QBO_DB" \
   --set-env "JASON_AUTOTASK_TICKET_CREATE_MCP_PROFILE=$TICKET_CREATE_PROFILE" \
+  --set-env "JASON_AOT_TECHNICIAN_DIAGNOSTIC_READ_PROFILE=$AOT_DIAGNOSTIC_READ_PROFILE" \
   --set-env "JASON_AOT_STAFF_INTERNAL_NOTE_PROFILE=$STAFF_NOTE_PROFILE" \
   --set-env "JASON_UNIVERSAL_QUERY_ENABLED=$UNIVERSAL_QUERY_ENABLED" \
   --set-env "JASON_PROVIDER_READ_ACTIVATION_PROFILE=$AUTOTASK_READ_PROFILE" \
