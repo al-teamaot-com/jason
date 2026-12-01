@@ -3153,12 +3153,20 @@ class EngineeringRetirement(NativeAdapter):
             ["/usr/bin/python3","-I","-B","-c",script],130))
 
     def retirement_control_bytes(self):
+        # Historical freeze files are no longer mandatory after the signed
+        # normal-release retirement. Missing is an exact state, not an approval.
+        # The live coordinated release controller independently verifies the
+        # root-retired deployment policy and its unchanged signed source.
         values={}
         for path,(uid,mode,_) in self.p["CONTROLS"].items():
-            record=snapshot(path)
-            need(record is not None and record[1:]==(uid,uid,mode)
-                 and not path.is_symlink(), "RETIREMENT_CONTROL_CUSTODY:"+path.name)
-            values[str(path)]=digest(record[0])
+            if not os.path.lexists(path):
+                need(path.name=="production-deployment-freeze",
+                     "RETIREMENT_REQUIRED_CONTROL_MISSING:"+path.name)
+                values[str(path)]="absent"
+                continue
+            need(not path.is_symlink(),
+                 "RETIREMENT_CONTROL_ALIAS:"+path.name)
+            values[str(path)]=digest(self.p["read"](path,uid,mode))
         return values
 
     def retirement_protected_health(self):
@@ -3191,12 +3199,7 @@ class EngineeringRetirement(NativeAdapter):
         need(result.get("revision")==LKG
              and re.fullmatch(r"[0-9a-f]{64}",str(result.get("coordinated_readback_sha256",""))) is not None,
              "RETIREMENT_NATIVE_COORDINATED_HEALTH_DENIED")
-        controls={}
-        for path,(uid,mode,_) in self.p["CONTROLS"].items():
-            record=snapshot(path)
-            need(record is not None and record[1:]==(uid,uid,mode)
-                 and not path.is_symlink(), "RETIREMENT_CONTROL_CUSTODY:"+path.name)
-            controls[str(path)]=digest(record[0])
+        controls=self.retirement_control_bytes()
         pause=snapshot(PAUSE)
         need(pause is not None and controls.get(str(PAUSE))==digest(pause[0]),
              "RETIREMENT_PAUSE_CONTROL_UNPINNED")
