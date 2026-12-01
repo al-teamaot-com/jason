@@ -111,9 +111,24 @@ def run_action(args,n,p,code,planner,pending,verify_source,wait_fresh,ops,retent
     expected_targets={POLICY}|{v[0] for v in (*NEW.values(),*REPLACE.values())}
     update_existing=set(NEW)<=set(json.loads(base[0])["file_sha256"])
     def current_source():
-        need(p["command"]([*p["USER"],"/usr/bin/git","ls-remote",
+        remote=lambda: p["command"]([*p["USER"],"/usr/bin/git","ls-remote",
              "https://github.com/al-teamaot-com/jason.git","refs/heads/main"]).decode().split()
-             ==[args.candidate,"refs/heads/main"],"PROTECTED_SOURCE_ADVANCED")
+        pair=remote()
+        need(len(pair)==2 and pair[1]=="refs/heads/main" and re.fullmatch(r"[0-9a-f]{40}",pair[0]),
+             "PROTECTED_MAIN_UNVERIFIED")
+        def git(*argv):
+            return p["command"]([*p["USER"],"/usr/bin/git","-C",str(p["REPO"]),*argv])
+        def ci(revision):
+            helper=p["native_code"](p["NATIVE"]/"pmv4_e_ci_refresh.py",
+                str(p["NATIVE"]/"pmv4_e_ci_refresh.py"),0,0o444)
+            attestor=helper["load_pinned_attestor"](helper["SOURCE"],production=True)
+            helper["paginate_required_checks"](attestor)
+            return attestor["verify_ci"](revision)
+        def checked():
+            result=remote()
+            return result[0] if len(result)==2 and result[1]=="refs/heads/main" else ""
+        planner["verify_source_continuity"](args.candidate,pair[0],git=git,
+            checked_remote=checked,protected_paths=set(source_pins),verify_ci=ci)
     def systemctl(*args):
         return p["command"](["/usr/bin/systemctl",*args],90)
     def triggers_active():
@@ -193,6 +208,12 @@ def run_action(args,n,p,code,planner,pending,verify_source,wait_fresh,ops,retent
             "before":{str(k):ops["describe"](v) for k,v in before.items()},
             "after":{str(k):ops["describe"](v) for k,v in after.items()},
             "existing_review_upgrade":update_existing,
+            "approved_inflight_retention":retention["pending_exact_retention_recovery"](
+                p,args.release_id,args.candidate,manifest_sha256=digest(manifest),
+                expected_source_files=set(source_pins)-{
+                    "tools/rollback_retention_schedule_install.py",
+                    "tools/scoped_backport_coordinated_host.py",
+                    "tools/scoped_backport_coordinated_root.py"}),
             "changed_installed_targets":[str(k) for k in sorted(expected_targets,key=str)
                                          if before[k]!=after[k]],
             "preserved":preserved(guard),"temporarily_paused_triggers":list(TRIGGERS),
