@@ -2,6 +2,7 @@ name: Validate Jason Teams Gateway
 
 on:
   push:
+    branches: [main]
   pull_request:
 
 permissions:

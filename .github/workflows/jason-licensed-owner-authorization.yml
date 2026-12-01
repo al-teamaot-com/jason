@@ -1,6 +1,7 @@
 name: Jason licensed Owner authorization source (no production)
 on:
   push:
+    branches: [main]
   pull_request:
 permissions:
   contents: read
