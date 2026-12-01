@@ -112,6 +112,34 @@ def test_read_only_path_denies_mutating_unbounded_sensitive_or_cross_target_even
         policy().prepare_command(device_uid="managed-device-1", command=command)
 
 
+@pytest.mark.parametrize("command", [
+    "Get-Service | C:\\Tools\\unknown.exe",
+    "Get-Service | cmd /c whoami",
+    "Get-Service; C:\\Tools\\unknown.exe",
+    "Get-Service | & { Get-Process }",
+    "Get-Process -Name $(Get-Date)",
+    "Get-WinEvent -FilterHashtable @{LogName='System';Command='Get-Process'}",
+    "Get-Service | NotAnExecutable",
+])
+def test_ordinary_read_verb_cannot_launder_arbitrary_execution_or_untrusted_pipeline(command):
+    classification = ReadOnlyPowerShellClassifier.classify(command)
+    assert classification.classification == "uncertain", (command, classification)
+    with pytest.raises(PermissionError):
+        policy().prepare_command(device_uid="managed-device-1", command=command)
+
+
+def test_reviewed_bounded_event_filter_and_read_pipeline_remain_available():
+    command = (
+        "Get-WinEvent -FilterHashtable @{LogName='System'; "
+        "StartTime=(Get-Date).AddDays(-3)} | "
+        "Where-Object Id -in 41,6008 | Select-Object TimeCreated,Id,Message"
+    )
+    assert ReadOnlyPowerShellClassifier.classify(command).allowed_as_read_only
+    assert policy().prepare_command(
+        device_uid="managed-device-1", command=command,
+    ).command == command
+
+
 def test_named_network_probe_remains_explicitly_supported_without_secondary_endpoint_shell():
     result = ReadOnlyPowerShellClassifier.classify(
         "Test-NetConnection -ComputerName example.com -Port 443"
