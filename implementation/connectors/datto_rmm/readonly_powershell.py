@@ -118,17 +118,17 @@ METHOD_CALL = re.compile(r"\.([A-Za-z_][A-Za-z0-9_]*)\s*\(")
 
 # Native event-log query, when used as a local, bounded observation only.
 # This is NOT a general exemption for arbitrary native executables.
-_WEVTUTIL_READ_COMMAND = re.compile(r"wevtutil(?:\\.exe)?", re.IGNORECASE)
-_WEVTUTIL_CHANNEL = re.compile(r"[A-Za-z0-9_.\\-/]{1,180}")
-_WEVTUTIL_COUNT = re.compile(r"/c:(\\d{1,3})", re.IGNORECASE)
+_WEVTUTIL_READ_COMMAND = re.compile(r"wevtutil(?:\.exe)?", re.IGNORECASE)
+_WEVTUTIL_CHANNEL = re.compile(r"[A-Za-z0-9_.\-/]{1,180}")
+_WEVTUTIL_COUNT = re.compile(r"/c:(\d{1,3})", re.IGNORECASE)
 _WEVTUTIL_ORDER = re.compile(r"/rd:(?:true|false)", re.IGNORECASE)
 _WEVTUTIL_FORMAT = re.compile(r"/f:(?:text|xml)", re.IGNORECASE)
 _REMOTE_SCOPE_OPTION = re.compile(
-    r"(?i)(?:^|\\s)-(?:credential|cimsession|session|connectionuri|computername|"
-    r"authentication|scriptblock|argumentlist|encodedcommand)\\b"
+    r"(?i)(?:^|\s)-(?:credential|cimsession|session|connectionuri|computername|"
+    r"authentication|scriptblock|argumentlist|encodedcommand)\b"
 )
 _SECURITY_EVENT_LOG = re.compile(
-    r"(?i)(?:-LogName\\s+['\\\"]?Security\\b|LogName\\s*=\\s*['\\\"]Security['\\\"])"
+    r"(?i)(?:-LogName\s+['\\"]?Security\b|LogName\s*=\s*['\\"]Security['\\"])"
 )
 
 
