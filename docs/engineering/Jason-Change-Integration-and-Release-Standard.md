@@ -123,6 +123,9 @@ Before merging a material PR:
    create root receipts, attest current live host readiness, issue an approval,
    or authorize deployment. The normal post-merge exact-SHA root/health/CI
    gate remains authoritative.
+   To avoid redundant hosted CI, Validate Jason runs once for an unmerged PR
+   and again on a protected-main push, not separately for its feature-branch
+   push. The same required checks remain mandatory in both phases.
 3. Review active overlapping PRs reported by the integration gate.
 4. Reconcile or explicitly coordinate any implementation-sensitive overlap.
 5. Re-run validation after reconciliation.

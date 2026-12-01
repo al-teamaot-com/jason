@@ -98,3 +98,23 @@ class ChangeIntegrationGateTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+
+def test_required_validate_jason_runs_once_on_pr_and_on_protected_main_push():
+    # Avoid duplicate feature-branch push+PR CI for identical commits while
+    # retaining all eight protected-main required checks. This test is in the
+    # existing required repository-hygiene job, with no extra CI workflow.
+    from pathlib import Path
+    import re
+    root = Path(__file__).resolve().parents[2]
+    raw = (root / ".github/workflows/validate.yml").read_text()
+    header = raw.split("permissions:", 1)[0]
+    assert re.search(
+        r"(?m)^on:\n  push:\n    branches: \[main\]\n  pull_request:\n",
+        header,
+    )
+    assert "pull_request_target:" not in header
+    assert "workflow_dispatch:" not in header
+    assert re.search(r"(?m)^  repository-hygiene:\n", raw)
+    assert "Replay full normal-release native preflight before merge" in raw
