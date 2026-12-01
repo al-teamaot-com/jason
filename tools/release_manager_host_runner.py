@@ -1678,7 +1678,8 @@ def controller_identity(repo: Path) -> dict[str, Any]:
                 if (immutable.parent.parent.name != routing["rollback_sha"]
                         or file_digest(installed) != "sha256:" + approved["sha256"]
                         or file_digest(successor) != file_digest(installed)
-                        or successor.parents[1].name != routing["candidate_sha"]):
+                        or successor.parents[1].name != routing.get(
+                            "controller_successor_sha", routing["candidate_sha"])):
                     raise ReleaseManagerError("PMv4 successor controller identity mismatch")
                 immutable = successor
             else:

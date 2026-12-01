@@ -321,3 +321,83 @@ def test_retirement_marker_is_fail_closed_and_not_a_self_authorizing_source_file
         g.accepted_retirement(original,raw)
     p.unlink()
     assert g.accepted_retirement(original,raw) is None
+
+
+def manager_refresh_receipt(retirement, raw):
+    from hashlib import sha256
+    return {
+        "schema_version": "1.0",
+        "action": g.MANAGER_REFRESH_ACTION,
+        "state": "accepted",
+        "candidate_sha": "4"*40,
+        "retirement_candidate_sha": retirement["candidate_sha"],
+        "retirement_receipt_sha256": sha256(raw).hexdigest(),
+        "scope_sha256": "5"*64,
+        "approval_sha256": "6"*64,
+        "guard_sha256": "7"*64,
+        "runner_sha256": "8"*64,
+        "previous_runner_sha256":retirement["artifact_sha256"]["release_manager_host_runner.py"],
+        "client_sha256": "9"*64,
+        "previous_client_sha256":retirement["artifact_sha256"]["pmv4_e_engineering_manager_client.py"],
+        "owner_oid": "d71192cf-87e3-40ac-b8a5-9006c8126644",
+        "accepted_at": datetime.now(timezone.utc).isoformat(),
+        "rollback_authorized":True,
+        "provider_writes":False,
+        "production_authority":False,
+    }
+
+
+def test_retired_manager_refresh_is_separate_owner_scope_with_immutable_predecessor():
+    import json
+    from hashlib import sha256
+    original=receipt()
+    original_raw=json.dumps(original,sort_keys=True).encode()
+    retired=retirement_receipt(original,original_raw)
+    retired_raw=json.dumps(retired,sort_keys=True).encode()
+    successor=manager_refresh_receipt(retired,retired_raw)
+    assert g.validate_manager_refresh(successor,retired,retired_raw)==successor
+    assert retired["artifact_sha256"]["release_manager_host_runner.py"] == original["artifact_sha256"]["release_manager_host_runner.py"]
+    assert successor["retirement_receipt_sha256"]==sha256(retired_raw).hexdigest()
+    for key,bad in (
+        ("action","REUSE-OLD-APPROVAL"),
+        ("state","pending"),
+        ("candidate_sha",retired["candidate_sha"]),
+        ("retirement_candidate_sha","a"*40),
+        ("retirement_receipt_sha256","0"*64),
+        ("previous_runner_sha256","0"*64),
+        ("previous_client_sha256","0"*64),
+        ("client_sha256",successor["previous_client_sha256"]),
+        ("owner_oid",""),
+        ("scope_sha256","0"),
+        ("guard_sha256",""),
+        ("runner_sha256",successor["previous_runner_sha256"]),
+        ("rollback_authorized",False),
+        ("provider_writes",True),
+        ("production_authority",True),
+        ("accepted_at","2999-01-01T00:00:00+00:00"),
+    ):
+        changed=deepcopy(successor)
+        changed[key]=bad
+        with pytest.raises(g.Denied):
+            g.validate_manager_refresh(changed,retired,retired_raw)
+    with pytest.raises(g.Denied,match="OWNER_SCOPE"):
+        g.validate_manager_refresh(successor,retired,retired_raw+b"foreign")
+    bad=deepcopy(successor)
+    bad["arbitrary_unit_reactivation"]="enabled"
+    with pytest.raises(g.Denied):
+        g.validate_manager_refresh(bad,retired,retired_raw)
+
+
+def test_retired_manager_refresh_marker_cannot_be_forged_by_operator(tmp_path,monkeypatch):
+    import json
+    original=receipt()
+    original_raw=json.dumps(original,sort_keys=True).encode()
+    retired=retirement_receipt(original,original_raw)
+    raw=json.dumps(retired,sort_keys=True).encode()
+    p=tmp_path/"refresh.json"
+    p.write_text(json.dumps(manager_refresh_receipt(retired,raw)))
+    monkeypatch.setattr(g,"MANAGER_REFRESH",p)
+    with pytest.raises(g.Denied,match="FILE_CUSTODY"):
+        g.accepted_manager_refresh(retired,raw)
+    p.unlink()
+    assert g.accepted_manager_refresh(retired,raw) is None

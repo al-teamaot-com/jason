@@ -276,6 +276,31 @@ def verified_manager_artifacts() -> dict:
             deny("COORDINATED_MANAGER_RETIREMENT_PROOF_DENIED")
         expected = root_retirement
         retired = True
+        refresh_path = MANAGER_RECEIPT.with_name(
+            "release-manager-controller-successor-accepted.json")
+        try:
+            refresh = json.loads(trusted_bytes(refresh_path))
+        except FileNotFoundError:
+            refresh = None
+        if refresh is not None:
+            if (not isinstance(refresh,dict)
+                    or refresh.get("schema_version")!="1.0"
+                    or refresh.get("action")!=
+                        "MAINTAIN-EXACT-RETIRED-PMV4-RELEASE-CONTROLLER"
+                    or refresh.get("state")!="accepted"
+                    or refresh.get("retirement_candidate_sha")!=root_retirement["candidate_sha"]
+                    or refresh.get("retirement_receipt_sha256")!=
+                        sha256(trusted_bytes(MANAGER_RETIREMENT)).hexdigest()
+                    or refresh.get("previous_runner_sha256")!=
+                        root_retirement["artifact_sha256"]["release_manager_host_runner.py"]
+                    or refresh.get("rollback_authorized") is not True
+                    or refresh.get("provider_writes") is not False
+                    or refresh.get("production_authority") is not False):
+                deny("COORDINATED_MANAGER_REFRESH_PROOF_DENIED")
+            require_sha(refresh.get("candidate_sha"),"MANAGER_REFRESH_CANDIDATE")
+            require_hash(refresh.get("guard_sha256"),"MANAGER_REFRESH_GUARD")
+            require_hash(refresh.get("runner_sha256"),"MANAGER_REFRESH_RUNNER")
+            expected = {**root_retirement, "guard_sha256":refresh["guard_sha256"]}
     require_sha(expected.get("candidate_sha"), "MANAGER_SOURCE")
     require_hash(expected.get("guard_sha256"), "MANAGER_GUARD")
     if sha256(trusted_bytes(MANAGER_GUARD)).hexdigest() != expected["guard_sha256"]:
@@ -305,6 +330,14 @@ def verified_manager_artifacts() -> dict:
             deny("COORDINATED_MANAGER_ARTIFACT_DRIFT")
         checked[name] = (path, pin)
     if retired:
+        # Root status must bind the separate successor before this reader can
+        # admit the coordinated release controller.
+        if refresh is not None:
+            if (status.get("controller_successor_sha")!=refresh["candidate_sha"]
+                    or (status.get("artifact_sources") or {}).get(
+                        "release_manager_host_runner.py",{}).get("sha256")!=
+                        refresh["runner_sha256"]):
+                deny("COORDINATED_MANAGER_REFRESH_READBACK_CHANGED")
         # The immutable native reader-migration receipt pins the original
         # watchdog's *path* as well as its bytes. A signed retirement does
         # not relocate that reader: preserve the accepted root-custodied
