@@ -14,9 +14,30 @@
 
 ## Open issues
 
-None currently identified for the documentation-control-plane consolidation. New documentation conflicts or migration defects must be recorded here rather than silently normalized.
+None currently identified. Newly discovered conflicts must be recorded here rather than silently normalized.
 
 ## Resolved / controlled issues
+
+### MIG-DOC-014 — Competing ten-article Canon in November Handbook versus J-002
+
+**State:** Resolved by explicit Owner constitutional reconciliation decision on December 1, 2026; incorporation into authoritative J-002 is subject to protected source merge. Historical reason the earlier Canon was reintroduced remains undocumented.
+**Workstream:** [Foundation Update #2885](https://github.com/al-teamaot-com/jason/issues/2885), [draft PR #2886](https://github.com/al-teamaot-com/jason/pull/2886). This entry retains conflicting evidence and records the Owner's explicit resolution; the governed J-002 amendment is enacted only when merged.
+
+**Verified source lineage (not a substitute for approval):**
+
+- [J-002 introduction](https://github.com/al-teamaot-com/jason/commit/0e670a4adcdecfc395f1e524687ef7daffab83dd): original July 30, 2026 approved *foundation draft*, then 15 articles. Subsequent [expanded constitutional text](https://github.com/al-teamaot-com/jason/commit/a3663c7b966b7bd98ace9dd4bc110d13d8341f24) and [Article XIX](https://github.com/al-teamaot-com/jason/commit/7a98f13014098f0b7ce26ebe7335b75b5e24a7d2) led to the 19-article J-002. Its file still labels itself **Approved foundation draft**, version Draft 0.4.
+- [August 11 Article VII reconciliation](https://github.com/al-teamaot-com/jason/commit/2ab956bf17a986d7c261aa4a8c06a15483933671) and the [governance authority map](../governance/README.md) identify J-002's Article VII (Knowledge as an Asset) as canonical over a separate historical Platform Integrity article. This is evidence of the repository's intended J-002 authority, but does not directly adjudicate the later Handbook.
+- The supplied **Jason V1.odt** Canon contains ten articles, starting with Human Governance and Deterministic Runtime. The **November 3, 2026 Project_Jason_Governance_Handbook_Updated.docx**, Part I, reproduces that same ten-article constitutional passage (verified by normalized passage comparison, ignoring dash typography and whitespace). The Handbook labels itself a governing consolidation and says named parts retain their original function and authority. Its Part II explicitly instructs that documentary conflicts be exposed and missing history not invented. Thus *where the ten-article wording came from is established*, but *why it was reintroduced* and *whether a specific Owner approval made it replace J-002* remain unproved.
+- [September 26 certification review](../governance/CONSTITUTIONAL-CERTIFICATION-2026-09-26.md), [closeout commit](https://github.com/al-teamaot-com/jason/commit/487adceb904a27127dab99af1832ebb3b1544feb), and [issue #382](https://github.com/al-teamaot-com/jason/issues/382) explicitly certified the **19 J-002 articles** as of that historical baseline, not current December production.
+- [ADR-014](../decisions/ADR-014-Outcome-Centered-Reasoning-and-Governed-Execution.md) was Owner-approved November 25 and [merged in PR #2732](https://github.com/al-teamaot-com/jason/pull/2732). It supports intent-based AI reasoning, cross-provider orchestration, and deterministic execution authority. It does not itself authorize constitutional supersession or new production policy.
+
+**Historical material conflicts / compatibility:** The ten-article Canon narrowly frames Jason as a security-knowledge platform and states that generative AI shall not influence runtime decisions. J-002 frames a broader MSP service mission; ADR-014 explicitly supports AI reasoning at runtime while retaining deterministic identity, plan, client-boundary, approval and execution gates. The later decision provides a narrower interpretation of *governed execution*, but must not be silently used to erase a constitutional statement if the Handbook was itself formally adopted as superseding authority.
+
+**Owner decision — December 1, 2026 (Foundation Update #1):** The Owner explicitly approved the proposed resolution in the active Foundation Update conversation, after review of source chronology and the GitHub draft. J-002 remains the single controlling **19-article Jason Constitution**. The ten-article text in the November 3 Handbook Part I is retained as a **historical Canon reproduction**, not a parallel operative Constitution and not an amendment or supersession of J-002. The Handbook's compatible Operating Agreement, Communication Agreement, PMv3/production safeguards, audit requirements, and other independently approved subordinate obligations remain in force until separately amended. The earlier Canon's blanket statement that generative AI must not influence runtime decisions is not adopted as a restriction on Jason's authorized AI reasoning and orchestration: independently enforced identity, permission, tenant/client scope, approval, safety, exact-plan and audit gates still control consequential execution, consistent with approved ADR-014. No provider or production authority is conferred.
+
+**Amendment disposition:** Owner also approved the reviewed narrow J-002 Article I/II/VI mission clarification for constitutional adoption, subject to normal protected GitHub checks and merge; J-002's article numbering, Article VII meaning, and remaining 16 articles are unchanged. This decision is not Owner approval to alter Teams workflows, remove a production freeze, deploy software, change a gateway, or modify OpenClaw access/configuration. Historical uncertainty about why the Handbook republished the older text remains preserved as provenance, not an unresolved precedence question.
+
+**Verification boundary:** The December source review and protected CI check constitutional documentation only. A separate runtime/provider readback and separately approved release are required to claim operational implementation of broader Foundation Update objectives #2–#5.
 
 ### MIG-DOC-001 — Duplicate ADR-004 identifier
 
