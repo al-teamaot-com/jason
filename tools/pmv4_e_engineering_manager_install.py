@@ -4336,11 +4336,25 @@ class RetiredManagerAdvance(RetiredManagerRefresh):
         new_pin = (b'ROOT_OWNER_PROOF_SUCCESSOR_SHA256 = "' +
                    digest(new_proof).encode() + b'"')
         original_reconciler = before[NATIVE_RELEASE_HOST_RECONCILER][0]
-        need(original_reconciler.count(old_pin) == 1
+        # Some accepted Root hosts still retain the original v1-only host
+        # reconciler. It consumes owner_signed_release.py, not the v2 proof,
+        # and may be superseded by a separately governed journal worker.
+        # Preserve its *exact* trusted bytes instead of installing unrelated
+        # changes merely to add a hash for a verifier it never loads.
+        legacy_v1_only = (
+            original_reconciler.count(
+                b'ROOT_OWNER_PROOF_VERIFIER = Path("/usr/local/lib/jason/owner_signed_release.py")') == 1
+            and b'ROOT_OWNER_PROOF_SUCCESSOR_SHA256' not in original_reconciler
+            and b'owner_signed_release_v2.py' not in original_reconciler
+            and b'read_normal_release_approval_channel' not in original_reconciler
+        )
+        need((original_reconciler.count(old_pin) == 1 or legacy_v1_only)
              and reviewed_reconciler.count(new_pin) == 1,
              "RETIRED_MANAGER_ROOT_RECONCILER_FOREIGN_PIN")
-        new_reconciler = (original_reconciler if old_pin == new_pin
-                          else original_reconciler.replace(old_pin, new_pin, 1))
+        new_reconciler = (
+            original_reconciler if legacy_v1_only or old_pin == new_pin
+            else original_reconciler.replace(old_pin, new_pin, 1)
+        )
         need(digest(before[NATIVE_NORMAL_OWNER_PROOF][0]) ==
              digest(before[COORDINATED_NORMAL_OWNER_PROOF][0]),
              "RETIRED_MANAGER_NATIVE_OWNER_PROOF_DRIFT")
@@ -4369,8 +4383,8 @@ class RetiredManagerAdvance(RetiredManagerRefresh):
         expected_owner_pin = (
             'NATIVE_NORMAL_OWNER_PROOF_SHA256 = "' + digest(new_proof) + '"').encode()
         need(expected_owner_pin in new_runner
-             and (b'ROOT_OWNER_PROOF_SUCCESSOR_SHA256 = "' +
-                  digest(new_proof).encode() + b'"') in new_reconciler
+             and (legacy_v1_only or (b'ROOT_OWNER_PROOF_SUCCESSOR_SHA256 = "' +
+                  digest(new_proof).encode() + b'"') in new_reconciler)
              and (b'NORMAL_VERIFIER_SHA256 = "' +
                   digest(new_proof).encode() + b'"') in updated_installer,
              "RETIRED_MANAGER_OWNER_PROOF_PIN_STALE")
