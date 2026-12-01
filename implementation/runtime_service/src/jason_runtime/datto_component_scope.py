@@ -6,6 +6,8 @@ import re
 from dataclasses import dataclass
 from typing import Mapping
 
+from connectors.datto_rmm.readonly_powershell import ReadOnlyPowerShellClassifier
+
 from .datto_component_approval_registry import (
     DattoComponentApprovalRegistryError,
     latest_records_by_identity,
@@ -124,6 +126,7 @@ _READ_ONLY_POWERSHELL_PRIMARY = frozenset(
         "get-counter",
         "get-date",
         "get-disk",
+        "get-eventlog",
         "get-dnsclient",
         "get-dnsclientserveraddress",
         "get-filehash",
@@ -150,6 +153,7 @@ _READ_ONLY_POWERSHELL_PRIMARY = frozenset(
         "get-smbconnection",
         "get-timezone",
         "get-volume",
+        "get-winevent",
         "resolve-dnsname",
         "test-netconnection",
         "test-path",
@@ -219,6 +223,13 @@ def _powershell_is_deterministically_read_only(
     if not text or len(text) > 4000:
         return False
 
+    # The dedicated bounded read endpoint owns the common classification.
+    # The ad-hoc component retains a *narrower* plain-pipeline whitelist; a
+    # complex but observational request should route to endpoint.powershell.read,
+    # not bypass the review with a broad raw SYSTEM component exception.
+    if not ReadOnlyPowerShellClassifier.classify(text).allowed_as_read_only:
+        return False
+
     # Standing-safe is limited to a simple one-line PowerShell pipeline.
     # Any construct that can chain commands, invoke expressions, redirect
     # data, expand variables, create script blocks, call methods, splat
@@ -285,6 +296,16 @@ def _powershell_is_deterministically_read_only(
 
         if risky_parameter.search(segment):
             return False
+
+        # Local event history must always have a bounded count. More complex
+        # time/ID/hashtable selectors use the dedicated read-only endpoint.
+        if command_name in ("get-winevent", "get-eventlog"):
+            count_match = re.search(
+                r"(?i)(?:^|\s)-(?:MaxEvents|Newest)\s+(\d{1,3})(?=\s|$)",
+                segment,
+            )
+            if count_match is None or not 1 <= int(count_match.group(1)) <= 500:
+                return False
 
         # Test-NetConnection is expressly a local diagnostic whose normal
         # purpose is testing a named remote network destination. Other

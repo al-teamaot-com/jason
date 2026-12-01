@@ -75,6 +75,78 @@ def test_event_channel_selector_does_not_override_mutation_guard():
     assert ReadOnlyPowerShellClassifier.classify(command).classification == 'mutating'
 
 
+@pytest.mark.parametrize("command", [
+    "Get-WinEvent -LogName 'Microsoft-Windows-CAPI2/Operational' -MaxEvents 25",
+    "Get-EventLog -LogName Application -Newest 40",
+    "Get-CimInstance Win32_OperatingSystem",
+    "Get-ItemProperty HKLM:\\Software\\Microsoft\\Windows",
+    "wevtutil qe Microsoft-Windows-CAPI2/Operational /c:25 /rd:true /f:text",
+    "wevtutil.exe qe Application /c:100 /f:xml",
+])
+def test_all_reviewed_observational_diagnostic_forms_use_dedicated_read_path(command):
+    cls = ReadOnlyPowerShellClassifier.classify(command)
+    assert cls.allowed_as_read_only, (command, cls)
+    prepared = policy().prepare_command(device_uid="managed-device-1", command=command)
+    assert prepared.command == command
+    assert prepared.device_uid == "managed-device-1"
+
+
+@pytest.mark.parametrize("command,expected", [
+    ("wevtutil cl Application", "mutating"),
+    ("wevtutil qe Application /c:501", "uncertain"),
+    ("wevtutil qe Application /e:true /c:50", "uncertain"),
+    ("wevtutil qe Application /c:20 /q:Event[System]", "uncertain"),
+    ("wevtutil qe Application /rd:true", "uncertain"),
+    ("wevtutil qe Application /c:20 & Stop-Service Spooler", "uncertain"),
+    ("wevtutil qe Security /c:25", "sensitive"),
+    ("Get-WinEvent -LogName 'Security' -MaxEvents 20", "sensitive"),
+    ("Get-EventLog -LogName Security -Newest 20", "sensitive"),
+    ("Get-WinEvent -ComputerName OTHERCLIENT -LogName System -MaxEvents 10", "uncertain"),
+    ("Get-CimInstance -CimSession OTHERCLIENT Win32_OperatingSystem", "uncertain"),
+    ("Get-EventLog -LogName System -Credential admin", "uncertain"),
+])
+def test_read_only_path_denies_mutating_unbounded_sensitive_or_cross_target_event_queries(command, expected):
+    result = ReadOnlyPowerShellClassifier.classify(command)
+    assert result.classification == expected, (command, result)
+    with pytest.raises(PermissionError):
+        policy().prepare_command(device_uid="managed-device-1", command=command)
+
+
+@pytest.mark.parametrize("command", [
+    "Get-Service | C:\\Tools\\unknown.exe",
+    "Get-Service | cmd /c whoami",
+    "Get-Service; C:\\Tools\\unknown.exe",
+    "Get-Service | & { Get-Process }",
+    "Get-Process -Name $(Get-Date)",
+    "Get-WinEvent -FilterHashtable @{LogName='System';Command='Get-Process'}",
+    "Get-Service | NotAnExecutable",
+])
+def test_ordinary_read_verb_cannot_launder_arbitrary_execution_or_untrusted_pipeline(command):
+    classification = ReadOnlyPowerShellClassifier.classify(command)
+    assert classification.classification == "uncertain", (command, classification)
+    with pytest.raises(PermissionError):
+        policy().prepare_command(device_uid="managed-device-1", command=command)
+
+
+def test_reviewed_bounded_event_filter_and_read_pipeline_remain_available():
+    command = (
+        "Get-WinEvent -FilterHashtable @{LogName='System'; "
+        "StartTime=(Get-Date).AddDays(-3)} | "
+        "Where-Object Id -in 41,6008 | Select-Object TimeCreated,Id,Message"
+    )
+    assert ReadOnlyPowerShellClassifier.classify(command).allowed_as_read_only
+    assert policy().prepare_command(
+        device_uid="managed-device-1", command=command,
+    ).command == command
+
+
+def test_named_network_probe_remains_explicitly_supported_without_secondary_endpoint_shell():
+    result = ReadOnlyPowerShellClassifier.classify(
+        "Test-NetConnection -ComputerName example.com -Port 443"
+    )
+    assert result.allowed_as_read_only
+
+
 def test_general_read_only_pipeline_can_be_prepared():
     command = (
         "Get-Process | Sort-Object WorkingSet -Descending | "
