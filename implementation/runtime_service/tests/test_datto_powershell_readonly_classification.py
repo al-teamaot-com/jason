@@ -93,6 +93,41 @@ def test_mutating_sensitive_or_ambiguous_commands_require_approval(
     assert reason == "DATTO_POWERSHELL_COMMAND_APPROVAL_REQUIRED"
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        "Get-WinEvent -LogName 'Microsoft-Windows-CAPI2/Operational' -MaxEvents 20",
+        "Get-EventLog -LogName Application -Newest 25",
+    ],
+)
+def test_simple_bounded_event_log_observation_uses_shared_standing_classification(command):
+    mode, reason = effective_datto_component_approval_mode(
+        component(), {"usrInput": command}
+    )
+    assert mode == DATTO_APPROVAL_MODE_STANDING_SAFE
+    assert reason == "DATTO_POWERSHELL_READ_ONLY_COMMAND"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "Get-WinEvent -LogName System",
+        "Get-WinEvent -LogName System -MaxEvents 999",
+        "Get-WinEvent -LogName Security -MaxEvents 20",
+        "Get-WinEvent -ComputerName OTHERCLIENT -LogName System -MaxEvents 20",
+        "Get-EventLog -LogName System -Newest 0",
+        "Get-WinEvent -LogName System -MaxEvents 20; Stop-Service Spooler",
+        "wevtutil cl Application",
+    ],
+)
+def test_unbounded_sensitive_remote_or_mutating_event_commands_never_gain_standing_ad_hoc_authority(command):
+    mode, reason = effective_datto_component_approval_mode(
+        component(), {"usrInput": command}
+    )
+    assert mode == DATTO_APPROVAL_MODE_PER_RUN
+    assert reason == "DATTO_POWERSHELL_COMMAND_APPROVAL_REQUIRED"
+
+
 def test_extra_variables_cannot_receive_standing_policy():
     mode, reason = (
         effective_datto_component_approval_mode(
