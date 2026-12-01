@@ -14,6 +14,8 @@ The seven file changes are the existing operator-owned Release Manager runner an
 
 One new Root-owned accepted successor receipt is published **after** these changes, bound to the original unmodified retirement receipt, exact source SHA, approved scope, licensed Owner object ID and immutable artifact hashes. All other receipt, historical code, component image, source revision, unit and security paths remain untouched.
 
+The historical immutable host-fingerprint reader remains untouched. This new controller-only maintenance preflight independently requires a verified signed Root retirement and projects **only** the removed `jason-pmv4-engineering.timer` from the old LKG schedule; it rejects any other schedule change or changed host fingerprint. Ordinary legacy operations retain their original strict baseline check.
+
 The watchdog timer and the two coordinated-release triggers may be briefly stopped then restored while their service processes finish naturally. The retired engineering units stay absent. Application containers, Ticket Core, Teams Gateway, production freeze, credentials, provider data and business workflows are not modified.
 
 The operation writes an exact Owner approval and before/after journal before changing any file; a failed mutation rolls back only expected bytes. A separate **rollback-only** recovery mode accepts only an existing, fully matched Owner journal. Foreign values and concurrent state changes deny rollback instead of overwriting them. Original signed history is preserved.
