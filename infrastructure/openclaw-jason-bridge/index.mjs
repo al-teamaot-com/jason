@@ -26,7 +26,6 @@ const HOOK_TIMEOUT_MS = 180_000;
 const BINDING_CONTEXT_TTL_MS = 10 * 60_000;
 const BINDING_APPROVAL_TTL_MS = 5 * 60_000;
 const MAX_BINDING_CONTEXTS = 256;
-const WORKING_ACK_TEXT = "Received - working on that now...";
 
 function asObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value : {};
@@ -95,40 +94,6 @@ function commandChannel(ctx) {
 
 function agentChannel(ctx) {
   return nonBlank(ctx.channel ?? ctx.messageProvider)?.toLowerCase();
-}
-
-async function sendWorkingAcknowledgement({
-  api,
-  conversationId,
-  accountId,
-  threadId,
-}) {
-  try {
-    const adapter = await api.runtime.channel.outbound.loadAdapter("msteams");
-    if (!adapter?.sendText) {
-      api.logger.warn?.(
-        "jason-bridge: Teams working acknowledgement unavailable; governed request continues",
-      );
-      return false;
-    }
-
-    const cleanAccountId = nonBlank(accountId);
-
-    await adapter.sendText({
-      cfg: api.config,
-      to: conversationId,
-      text: WORKING_ACK_TEXT,
-      ...(cleanAccountId ? { accountId: cleanAccountId } : {}),
-      ...(threadId !== undefined && threadId !== null ? { threadId } : {}),
-    });
-
-    return true;
-  } catch {
-    api.logger.warn?.(
-      "jason-bridge: Teams working acknowledgement failed; governed request continues",
-    );
-    return false;
-  }
 }
 
 function resolvePluginRoot(api) {
@@ -284,8 +249,6 @@ async function forwardGovernedTeamsTurn({
   text,
   microsoftObjectId,
   conversationId,
-  accountId,
-  threadId,
   messageId,
   correlationId,
 }) {
@@ -321,13 +284,6 @@ async function forwardGovernedTeamsTurn({
     return safeReply("Jason could not validate the conversation context for this request.");
   }
 
-  await sendWorkingAcknowledgement({
-    api,
-    conversationId: cleanConversationId,
-    accountId,
-    threadId,
-  });
-
   try {
     const envelope = buildConversationEnvelope({
       text: cleanText,
@@ -358,23 +314,25 @@ async function forwardGovernedTeamsTurn({
 }
 
 async function handleJasonCommand(ctx, compatibility) {
-  // OpenClaw 2026.9+ retired the legacy plugin-scoped conversation binding API.
-  // Fail closed for obsolete manual bindings instead of changing modern session routing.
+  if (commandChannel(ctx) !== "msteams") {
+    return commandReply("Jason conversation binding is currently available only in Microsoft Teams.");
+  }
+  if (!compatibility.pluginRoot) {
+    return commandReply("Jason cannot safely manage the Teams binding because its OpenClaw plugin identity is unavailable.");
+  }
+
+  // OpenClaw 2026.9+ stopped exporting the approval-protected manual
+  // conversation-binding SDK. Do not replace it with a direct unapproved
+  // session bind, and do not change any existing binding implicitly.
   if ([
     detachPluginConversationBinding,
     getCurrentPluginConversationBinding,
     requestPluginConversationBinding,
   ].some((fn) => typeof fn !== "function")) {
     return commandReply(
-      "Legacy per-conversation Jason binding is unavailable on this OpenClaw version. " +
-      "Ordinary Teams messages use Jason's governed direct ingress; no binding was changed.",
+      "Legacy /jason conversation-binding commands are unavailable on this " +
+      "OpenClaw release; no binding was changed. Governed Teams ingress remains active.",
     );
-  }
-  if (commandChannel(ctx) !== "msteams") {
-    return commandReply("Jason conversation binding is currently available only in Microsoft Teams.");
-  }
-  if (!compatibility.pluginRoot) {
-    return commandReply("Jason cannot safely manage the Teams binding because its OpenClaw plugin identity is unavailable.");
   }
 
   const action = (nonBlank(ctx.args) ?? "status").toLowerCase();
@@ -549,8 +507,6 @@ export default definePluginEntry({
             ctx.conversationId ??
             event.sessionKey ??
             ctx.sessionKey,
-          accountId: event.accountId ?? ctx.accountId,
-          threadId: event.threadId ?? ctx.threadId,
           messageId: event.messageId ?? ctx.messageId,
           correlationId: event.runId ?? ctx.runId,
         });
