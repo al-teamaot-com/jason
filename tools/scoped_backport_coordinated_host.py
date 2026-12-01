@@ -26,7 +26,8 @@ from tools import scoped_backport_coordinated as co
 from tools import scoped_backport_component_readback as readback
 from implementation.kernel.signed_owner_release_v2 import (
     read_retired_release_policy, require_retired_release_mode,
-    require_normal_deployment_enabled, OWNER_PRINCIPAL,
+    require_normal_deployment_enabled, read_normal_release_approval_channel,
+    OWNER_PRINCIPAL,
 )
 from tools.pmv4_host_release_guard import IndependentHostGuard, HostGateDenied
 from tools.scoped_backport_native_host import (
@@ -300,7 +301,83 @@ def verified_manager_artifacts() -> dict:
             require_sha(refresh.get("candidate_sha"),"MANAGER_REFRESH_CANDIDATE")
             require_hash(refresh.get("guard_sha256"),"MANAGER_REFRESH_GUARD")
             require_hash(refresh.get("runner_sha256"),"MANAGER_REFRESH_RUNNER")
+            # An independently authorized Root successor adds a new immutable
+            # receipt. Never overwrite the original accepted retirement/refresh.
+            advances = MANAGER_RECEIPT.with_name("release-manager-controller-advances")
+            if os.path.lexists(advances):
+                root_directory(advances)
+                entries = list(advances.iterdir())
+                if len(entries) > 64:
+                    deny("COORDINATED_MANAGER_ADVANCE_UNBOUNDED")
+                previous = refresh
+                previous_raw = trusted_bytes(refresh_path)
+                if entries:
+                    require_hash(previous.get("client_sha256"),
+                                 "MANAGER_REFRESH_CLIENT")
+                pending = {}
+                for entry in entries:
+                    if (entry.suffix != ".json"
+                            or not re.fullmatch(r"[0-9a-f]{40}", entry.stem)):
+                        deny("COORDINATED_MANAGER_ADVANCE_FOREIGN_FILE")
+                    raw = trusted_bytes(entry)
+                    row = json.loads(raw)
+                    if (not isinstance(row,dict) or row.get("candidate_sha") != entry.stem
+                            or entry.stem in pending):
+                        deny("COORDINATED_MANAGER_ADVANCE_FILE_IDENTITY")
+                    pending[entry.stem] = (row,raw)
+                while pending:
+                    children = [(name,row,raw) for name,(row,raw) in pending.items()
+                                if row.get("predecessor_candidate_sha") == previous["candidate_sha"]]
+                    if len(children) != 1:
+                        deny("COORDINATED_MANAGER_ADVANCE_FORK_OR_GAP")
+                    name,advance,raw=children[0]
+                    fields = {"schema_version","action","state","candidate_sha",
+                              "predecessor_candidate_sha","predecessor_receipt_sha256",
+                              "retirement_candidate_sha","retirement_receipt_sha256",
+                              "scope_sha256","approval_sha256","guard_sha256",
+                              "runner_sha256","previous_runner_sha256",
+                              "client_sha256","previous_client_sha256","owner_oid",
+                              "accepted_at","rollback_authorized","provider_writes",
+                              "production_authority"}
+                    if (set(advance) != fields or advance.get("schema_version") != "2.0"
+                            or advance.get("action") !=
+                                "MAINTAIN-EXACT-RETIRED-PMV4-RELEASE-CONTROLLER"
+                            or advance.get("state") != "accepted"
+                            or advance.get("candidate_sha") in
+                                (previous["candidate_sha"],root_retirement["candidate_sha"])
+                            or advance.get("predecessor_receipt_sha256") !=
+                                sha256(previous_raw).hexdigest()
+                            or advance.get("retirement_candidate_sha") !=
+                                root_retirement["candidate_sha"]
+                            or advance.get("retirement_receipt_sha256") !=
+                                sha256(trusted_bytes(MANAGER_RETIREMENT)).hexdigest()
+                            or advance.get("previous_runner_sha256") != previous["runner_sha256"]
+                            or advance.get("previous_client_sha256") != previous["client_sha256"]
+                            or advance.get("rollback_authorized") is not True
+                            or advance.get("provider_writes") is not False
+                            or advance.get("production_authority") is not False
+                            or not isinstance(advance.get("owner_oid"),str)
+                            or not re.fullmatch(r"[0-9a-f-]{36}",advance["owner_oid"])):
+                        deny("COORDINATED_MANAGER_ADVANCE_NOT_EXACT")
+                    for key in ("guard_sha256","runner_sha256","client_sha256",
+                                "scope_sha256","approval_sha256"):
+                        require_hash(advance.get(key),"COORDINATED_MANAGER_ADVANCE_"+key)
+                    if (advance["runner_sha256"] == previous["runner_sha256"]
+                            and advance["client_sha256"] == previous["client_sha256"]):
+                        deny("COORDINATED_MANAGER_ADVANCE_NOT_A_CHANGE")
+                    try:
+                        accepted = datetime.fromisoformat(advance["accepted_at"])
+                        if accepted.tzinfo is None or accepted > datetime.now(timezone.utc):
+                            deny("COORDINATED_MANAGER_ADVANCE_TIME")
+                    except (KeyError, ValueError, TypeError) as exc:
+                        deny("COORDINATED_MANAGER_ADVANCE_TIME")
+                    previous,previous_raw=advance,raw
+                    del pending[name]
+                refresh=previous
             expected = {**root_retirement, "guard_sha256":refresh["guard_sha256"]}
+        elif os.path.lexists(MANAGER_RECEIPT.with_name(
+                "release-manager-controller-advances")):
+            deny("COORDINATED_MANAGER_ADVANCE_WITHOUT_REFRESH")
     require_sha(expected.get("candidate_sha"), "MANAGER_SOURCE")
     require_hash(expected.get("guard_sha256"), "MANAGER_GUARD")
     if sha256(trusted_bytes(MANAGER_GUARD)).hexdigest() != expected["guard_sha256"]:
@@ -982,6 +1059,13 @@ class CoordinatedHost(NativeScopedBackportHost):
     def record_intent(self, manifest: Mapping, decision: Mapping, protected: Mapping) -> None:
         self._bound(manifest)
         self._locked()
+        # The existing Root-custodied deployment setting gates *all* normal
+        # promotion entries. The original Teams-plan verifier and current
+        # signed reauthorization run under the same native transaction lock.
+        if (manifest["schema_version"] == "3.0"
+                and read_normal_release_approval_channel() == "signed_teams_owner_only"
+                and decision.get("authority_kind") != "verified_original_teams_plan"):
+            deny("COORDINATED_TEAMS_ONLY_PRODUCTION_RELEASE_REQUIRED")
         authority = {}
         if decision.get("authority_kind") == "verified_original_teams_plan":
             reference = self.verify_teams_claim(manifest, decision["teams_claim"])

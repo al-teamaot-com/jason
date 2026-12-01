@@ -27,7 +27,8 @@ from tools import scoped_backport_coordinated as co
 from tools.scoped_backport_coordinated_host import CoordinatedHost, MANIFEST, PROFILE, PRIVATE, trusted_directory, POLICY, RESOLVED, active_staged_offer, validate_staged_offer, verify_installed_policy
 from tools.scoped_backport_native_host import exact_file, root_json, atomic_root_json, root_directory, utcnow
 from tools.scoped_backport_release import digest, deny
-from implementation.kernel.signed_owner_release_v2 import read_normal_deployment_freeze
+from implementation.kernel.signed_owner_release_v2 import (
+    read_normal_deployment_freeze, read_normal_release_approval_channel)
 
 AUTH = Path("/var/lib/jason/authority/scoped-backport-release")
 
@@ -197,6 +198,12 @@ def stage(host, m):
 
 
 def promote(host, m, profile):
+    # This historical signed-MCP CLI is not a Teams decision verifier.
+    # A Root-enabled Teams-only release must use the existing signed
+    # CoordinatedReleaseObjective rather than this legacy promotion port.
+    if (m["schema_version"] == "3.0"
+            and read_normal_release_approval_channel() == "signed_teams_owner_only"):
+        deny("COORDINATED_LEGACY_OWNER_CHANNEL_RETIRED")
     if host is not None and getattr(host, "policy", {}).get("schema_version") == "3.0":
         offer = active_staged_offer()
         if offer is None or offer["manifest"] != m or offer["profile"] != profile:

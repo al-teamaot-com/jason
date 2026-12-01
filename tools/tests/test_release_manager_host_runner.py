@@ -6640,6 +6640,7 @@ def test_retired_mode_exact_mcp_decision_required_before_mutation(tmp_path, monk
     signer=Ed25519PrivateKey.generate()
     monkeypatch.setattr(owner,"read_retired_release_policy",lambda:policy)
     monkeypatch.setattr(owner,"read_normal_deployment_freeze",lambda:False)
+    monkeypatch.setattr(owner,"read_normal_release_approval_channel",lambda:"legacy_oauth_owner")
     monkeypatch.setattr(issuer,"read_retired_release_policy",lambda:policy)
     monkeypatch.setattr(owner,"read_pinned_root_owner_public_key",lambda _:signer.public_key())
     receipt=queue_release_approval_request(
@@ -6653,6 +6654,12 @@ def test_retired_mode_exact_mcp_decision_required_before_mutation(tmp_path, monk
     record["owner_approval"]={"approved":True,"candidate_sha":sha,
         "source":"authenticated_signed_mcp_owner:"+receipt["signed_owner_proof"]["payload"]["approval_id"]}
     runner.require_retired_mode_approval(tmp_path,record)
+    # No historical MCP signature is valid once the same Root setting
+    # requires a signed Teams Owner decision.
+    monkeypatch.setattr(owner,"read_normal_release_approval_channel",lambda:"signed_teams_owner_only")
+    with pytest.raises(runner.ReleaseManagerError,match="Root-verified signed Teams"):
+        runner.require_retired_mode_approval(tmp_path,record)
+    monkeypatch.setattr(owner,"read_normal_release_approval_channel",lambda:"legacy_oauth_owner")
     record["owner_approval"]["source"]="explicit_owner_instruction"
     with pytest.raises(runner.ReleaseManagerError,match="fresh exact Owner"):
         runner.require_retired_mode_approval(tmp_path,record)

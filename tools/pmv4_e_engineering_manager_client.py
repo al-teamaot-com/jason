@@ -48,6 +48,12 @@ def read_routing():
         raise PermissionError("ENGINEERING_MANAGER_SUCCESSOR_PROOF_INVALID")
     root = GUARD.parent / "releases" / j["candidate_sha"] / "tools"
     successor = j.get("controller_successor_sha")
+    # The installed Root guard independently validates every chained
+    # successor. A requested unbounded/ambiguous chain cannot route code.
+    advances = j.get("controller_advance_count", 0)
+    if (type(advances) is not int or not 0 <= advances <= 64
+            or (advances and successor is None)):
+        raise PermissionError("ENGINEERING_MANAGER_UNTRUSTED_CONTROLLER_LINEAGE")
     refreshed = {"release_manager_host_runner.py", "pmv4_e_engineering_manager_client.py"}
     if successor is not None:
         if (j.get("engineering_retired") is not True
