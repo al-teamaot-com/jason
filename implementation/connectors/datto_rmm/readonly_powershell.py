@@ -123,12 +123,65 @@ _WEVTUTIL_CHANNEL = re.compile(r"[A-Za-z0-9_.\-/]{1,180}")
 _WEVTUTIL_COUNT = re.compile(r"/c:(\d{1,3})", re.IGNORECASE)
 _WEVTUTIL_ORDER = re.compile(r"/rd:(?:true|false)", re.IGNORECASE)
 _WEVTUTIL_FORMAT = re.compile(r"/f:(?:text|xml)", re.IGNORECASE)
+MAX_EVENT_RESULTS = 500  # One bounded diagnostic job; paginate additional reads.
+_EVENT_PRIMARY_COMMAND = re.compile(r"(?i)^(get-winevent|get-eventlog)\b")
+_EVENT_QUERY_SELECTOR = re.compile(r"(?i)(?:^|\s)-(?:LogName|FilterHashtable)\b")
+_EVENT_LIST_LOG = re.compile(
+    r"(?i)get-winevent\s+-ListLog\s+(['\"]?)[A-Za-z0-9_./-]{1,180}\1"
+)
+
+
+def _event_log_request_is_bounded(text: str) -> bool:
+    """Require a finite <=500 event count for each event-producing pipeline stage.
+
+    The classifier cannot treat an output-size cap as a provider query cap:
+    unbounded endpoint event reads can still be expensive or over-disclose.
+    Listing one exact channel's metadata is observational, not event retrieval.
+    Unknown forms are reformulated by Jason rather than per-run escalated.
+    """
+    for stage in text.split("|"):
+        segment = stage.strip()
+        match = _EVENT_PRIMARY_COMMAND.match(segment)
+        if match is None:
+            continue
+        name = match.group(1).casefold()
+        if name == "get-winevent" and _EVENT_LIST_LOG.fullmatch(segment):
+            continue
+        if _EVENT_QUERY_SELECTOR.search(segment) is None:
+            return False
+        param = "MaxEvents" if name == "get-winevent" else "Newest"
+        # Require precisely one literal positive integer; duplicate or dynamic
+        # parameter values cannot expand the query's work/row bound.
+        values = re.findall(r"(?i)(?:^|\s)-" + param + r"\s+([^\s|]+)", segment)
+        if len(values) != 1 or not values[0].isascii() or not values[0].isdecimal():
+            return False
+        if not 1 <= int(values[0]) <= MAX_EVENT_RESULTS:
+            return False
+    return True
 _REMOTE_SCOPE_OPTION = re.compile(
     r"(?i)(?:^|\s)-(?:credential|cimsession|session|connectionuri|computername|"
     r"authentication|scriptblock|argumentlist|encodedcommand)\b"
 )
 _SECURITY_EVENT_LOG = re.compile(
     r'(?i)\bLogName\s*(?:=|\s)\s*["\x27]?Security\b'
+)
+
+# A SYSTEM-context read can still reveal protected data. Generic file
+# contents, arbitrary registry values and process command lines are not
+# standing-safe observations just because the verb starts with Get-.
+# Route these through a separately governed information-access path, not a
+# remote shell exception. Keep ordinary system/service/process metadata reads.
+_PROTECTED_CONTENT_COMMAND = re.compile(
+    r"(?i)(?:^|\|)\s*(?:get-content|gc|cat|type|get-itemproperty|gp|"
+    r"get-itempropertyvalue|select-string|sls)\b"
+)
+_PROTECTED_CIM_PROCESS = re.compile(
+    r"(?i)(?:^|\|)\s*(?:get-ciminstance|get-wmiobject)\b[^|]*\bwin32_process\b"
+)
+_PROTECTED_FIELD = re.compile(
+    r"(?i)\b(?:password|passphrase|secret|credentials?|api[_-]?key|"
+    r"private[_-]?key|client[_-]?secret|commandline|connectionstring|"
+    r"access[_-]?token|refresh[_-]?token)\b"
 )
 
 def _classify_native_event_query(text: str) -> "PowerShellClassification | None":
@@ -148,7 +201,7 @@ def _classify_native_event_query(text: str) -> "PowerShellClassification | None"
         seen.add(tag)
         if tag == "/c":
             match = _WEVTUTIL_COUNT.fullmatch(option)
-            if match is None or not 1 <= int(match.group(1)) <= 500:
+            if match is None or not 1 <= int(match.group(1)) <= MAX_EVENT_RESULTS:
                 return PowerShellClassification("uncertain", ("event-log count must be 1..500",))
         elif tag == "/rd":
             if _WEVTUTIL_ORDER.fullmatch(option) is None:
@@ -346,12 +399,21 @@ class ReadOnlyPowerShellClassifier:
                 sensitive=bool(sensitive_reasons),
             )
 
+        if (_PROTECTED_CONTENT_COMMAND.search(text)
+                or _PROTECTED_CIM_PROCESS.search(text)
+                or _PROTECTED_FIELD.search(text)):
+            return PowerShellClassification(
+                "sensitive",
+                ("content, registry property, process command-line or secret-like field "
+                 "requires separate information-access authorization",),
+                sensitive=True,
+            )
+
         # A read-looking verb is insufficient: reject unknown executables,
         # shell chaining, interpolation, unsafe pipelines or remote sessions.
         # This shared syntax proof is adapted from reviewed parallel P0
         # #2907; strict CAPI2 channel and bounded native-query support remain.
         syntax_safe = _safe_pipeline_syntax(text)
-
         # An event channel name's Microsoft-Windows prefix is provider data,
         # not an executable command. Do not alter the command sent to Windows.
         token_text = re.sub(
@@ -410,6 +472,12 @@ class ReadOnlyPowerShellClassifier:
         if unsafe_methods:
             reasons.extend(
                 f"unclassified method call: {name}" for name in unsafe_methods
+            )
+
+        if not _event_log_request_is_bounded(text):
+            return PowerShellClassification(
+                "uncertain", (f"event-log read requires exactly 1..{MAX_EVENT_RESULTS} events",),
+                sensitive=bool(sensitive_reasons),
             )
 
         if not syntax_safe:
@@ -535,8 +603,8 @@ class DattoRmmReadOnlyPowerShellPolicy:
                 allowed_extra={"max_events"},
             )
             max_events = int(args.get("max_events", 100))
-            if not 1 <= max_events <= 500:
-                raise ValueError("max_events must be between 1 and 500")
+            if not 1 <= max_events <= MAX_EVENT_RESULTS:
+                raise ValueError(f"max_events must be between 1 and {MAX_EVENT_RESULTS}")
             command = (
                 f"Get-WinEvent -LogName {self._quote(log_name)} "
                 f"-MaxEvents {max_events}"

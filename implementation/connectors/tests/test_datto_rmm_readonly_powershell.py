@@ -47,7 +47,7 @@ def policy():
         "gsv | Where-Object Status -eq 'Running' | Select-Object -First 10",
         (
             "Get-WinEvent -FilterHashtable "
-            "@{LogName='System'; StartTime=(Get-Date).AddDays(-3)} | "
+            "@{LogName='System'; StartTime=(Get-Date).AddDays(-3)} -MaxEvents 200 | "
             "Where-Object Id -in 41,6008 | "
             "Select-Object TimeCreated,Id,Message"
         ),
@@ -79,7 +79,7 @@ def test_event_channel_selector_does_not_override_mutation_guard():
     "Get-WinEvent -LogName 'Microsoft-Windows-CAPI2/Operational' -MaxEvents 25",
     "Get-EventLog -LogName Application -Newest 40",
     "Get-CimInstance Win32_OperatingSystem",
-    "Get-ItemProperty HKLM:\\Software\\Microsoft\\Windows",
+    "Get-Item HKLM:\\Software\\Microsoft\\Windows",
     "wevtutil qe Microsoft-Windows-CAPI2/Operational /c:25 /rd:true /f:text",
     "wevtutil.exe qe Application /c:100 /f:xml",
 ])
@@ -131,13 +131,68 @@ def test_ordinary_read_verb_cannot_launder_arbitrary_execution_or_untrusted_pipe
 def test_reviewed_bounded_event_filter_and_read_pipeline_remain_available():
     command = (
         "Get-WinEvent -FilterHashtable @{LogName='System'; "
-        "StartTime=(Get-Date).AddDays(-3)} | "
+        "StartTime=(Get-Date).AddDays(-3)} -MaxEvents 200 | "
         "Where-Object Id -in 41,6008 | Select-Object TimeCreated,Id,Message"
     )
     assert ReadOnlyPowerShellClassifier.classify(command).allowed_as_read_only
     assert policy().prepare_command(
         device_uid="managed-device-1", command=command,
     ).command == command
+
+
+@pytest.mark.parametrize("command", [
+    "Get-WinEvent -LogName System -MaxEvents 1000",
+    "Get-WinEvent -LogName System",
+    "Get-WinEvent -LogName System -MaxEvents 0",
+    "Get-WinEvent -LogName System -MaxEvents -1",
+    "Get-WinEvent -LogName System -MaxEvents 501",
+    "Get-WinEvent -LogName System -MaxEvents 5 -MaxEvents 1000",
+    "Get-WinEvent -LogName System -MaxEvents 5 | Get-WinEvent -LogName Application",
+    "Get-WinEvent -FilterHashtable @{LogName='System';Id=41}",
+    "Get-EventLog -LogName Application",
+    "Get-EventLog -LogName Application -Newest 0",
+    "Get-EventLog -LogName Application -Newest 501",
+    "Get-EventLog -LogName Application -Newest 30 -Newest 999",
+    "Get-WinEvent -ListLog *",
+])
+def test_standing_endpoint_diagnostics_deny_unbounded_event_reads(command):
+    verdict = ReadOnlyPowerShellClassifier.classify(command)
+    assert not verdict.allowed_as_read_only, (command, verdict)
+    with pytest.raises(PermissionError):
+        policy().prepare_command(device_uid="managed-device-1", command=command)
+
+
+@pytest.mark.parametrize("command", [
+    r"Get-Content C:\ProgramData\BusinessApp\secrets.json",
+    r"Get-Content C:\ProgramData\BusinessApp\settings.ini",
+    r"gc C:\ProgramData\BusinessApp\settings.ini",
+    r"Get-ItemProperty HKLM:\Software\BusinessApp -Name Password",
+    r"Get-ItemProperty HKLM:\Software\BusinessApp -Name ApiKey",
+    r"gp HKLM:\Software\BusinessApp",
+    "Get-CimInstance Win32_Process | Select-Object CommandLine",
+    "Get-CimInstance Win32_Process",
+    "Get-WmiObject Win32_Process",
+    "Get-Service | Select-Object Password",
+    r"Select-String -Path C:\ProgramData\BusinessApp\settings.ini -Pattern api",
+])
+def test_standing_observational_transport_separates_potentially_sensitive_disclosure(command):
+    verdict = ReadOnlyPowerShellClassifier.classify(command)
+    assert verdict.classification == "sensitive", (command, verdict)
+    assert not verdict.allowed_as_read_only
+    with pytest.raises(PermissionError, match="sensitive information"):
+        policy().prepare_command(device_uid="managed-device-1", command=command)
+
+
+@pytest.mark.parametrize("command", [
+    "Get-WinEvent -LogName System -MaxEvents 500",
+    "Get-WinEvent -FilterHashtable @{LogName='System';Id=41} -MaxEvents 50",
+    "Get-EventLog -LogName Application -Newest 500",
+    "Get-WinEvent -ListLog 'Microsoft-Windows-CAPI2/Operational'",
+])
+def test_standing_endpoint_diagnostics_allow_bounded_event_queries(command):
+    verdict = ReadOnlyPowerShellClassifier.classify(command)
+    assert verdict.allowed_as_read_only, (command, verdict)
+    assert policy().prepare_command(device_uid="managed-device-1",command=command).command == command
 
 
 def test_named_network_probe_remains_explicitly_supported_without_secondary_endpoint_shell():

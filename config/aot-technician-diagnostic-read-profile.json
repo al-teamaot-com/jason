@@ -1,4 +1,4 @@
 {
   "schema_version": "1.0",
-  "profile": "off"
+  "profile": "bounded-endpoint-observe-v1"
 }

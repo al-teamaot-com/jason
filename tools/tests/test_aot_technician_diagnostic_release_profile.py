@@ -14,15 +14,23 @@ SCRIPTS = (
 )
 
 
-def test_default_off_source_and_no_host_shortcut():
-    assert read_profile(SOURCE) == ""
-    assert json.loads(SOURCE.read_text()) == {"schema_version": "1.0", "profile": "off"}
+def test_exact_source_activation_and_no_host_shortcut():
+    assert read_profile(SOURCE) == "bounded-endpoint-observe-v1"
+    assert json.loads(SOURCE.read_text()) == {
+        "schema_version": "1.0", "profile": "bounded-endpoint-observe-v1"
+    }
     for script in SCRIPTS:
         text = script.read_text()
         assert 'aot_technician_diagnostic_read_profile.py' in text
         assert 'JASON_AOT_TECHNICIAN_DIAGNOSTIC_READ_PROFILE=$AOT_DIAGNOSTIC_READ_PROFILE' in text
         assert 'AOT_DIAGNOSTIC_READ_PROFILE=""' in text
         assert 'DENIED: unreviewed AOT diagnostic read profile override' in text
+
+
+def test_off_profile_is_valid_and_has_no_diagnostic_authority(tmp_path):
+    off = tmp_path / "rollback-off.json"
+    off.write_text(json.dumps({"schema_version": "1.0", "profile": "off"}))
+    assert read_profile(off) == ""
 
 
 def test_exact_reviewed_on_source_candidate(tmp_path):
