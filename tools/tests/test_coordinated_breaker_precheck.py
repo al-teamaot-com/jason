@@ -111,3 +111,34 @@ def test_coordinated_mode_rejects_unprotected_control_file(context, monkeypatch)
     monkeypatch.setattr(runner,"save_control_state",lambda *a,**kw:pytest.fail("write"))
     with pytest.raises(runner.ReleaseManagerError,match="protected root transition"):
         runner.revalidate_circuit_breaker(root)
+
+
+def test_only_root_accepted_engineering_timer_retirement_is_allowed(context, monkeypatch):
+    root, old, live, _ = context
+    old["scheduled_control_units"] = {"worker": True, "jason-pmv4-engineering.timer": "active"}
+    live["scheduled_control_units"] = {"worker": True}
+    monkeypatch.setattr(runner, "accepted_engineering_manager_routing", lambda: {
+        "status": "verified_system_manager", "engineering_retired": True,
+        "operational_ready": True})
+    assert runner._coordinated_breaker_manifest(root, old) == live
+
+
+@pytest.mark.parametrize("proof", [None, {"status": "unverified"},
+    {"status": "verified_system_manager", "engineering_retired": False, "operational_ready": True},
+    {"status": "verified_system_manager", "engineering_retired": True, "operational_ready": False}])
+def test_retired_timer_without_valid_root_retirement_proof_denies(context, monkeypatch, proof):
+    root, old, live, _ = context
+    old["scheduled_control_units"] = {"worker": True, "jason-pmv4-engineering.timer": "active"}
+    live["scheduled_control_units"] = {"worker": True}
+    monkeypatch.setattr(runner, "accepted_engineering_manager_routing", lambda: proof)
+    with pytest.raises(runner.ReleaseManagerError):
+        runner._coordinated_breaker_manifest(root, old)
+
+
+def test_retirement_cannot_mask_another_changed_control_unit(context, monkeypatch):
+    root, old, live, _ = context
+    old["scheduled_control_units"] = {"worker": True, "jason-pmv4-engineering.timer": "active"}
+    live["scheduled_control_units"] = {"worker": False}
+    monkeypatch.setattr(runner, "accepted_engineering_manager_routing", lambda: pytest.fail("never consult proof"))
+    with pytest.raises(runner.ReleaseManagerError):
+        runner._coordinated_breaker_manifest(root, old)
