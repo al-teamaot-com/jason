@@ -79,7 +79,7 @@ def test_event_channel_selector_does_not_override_mutation_guard():
     "Get-WinEvent -LogName 'Microsoft-Windows-CAPI2/Operational' -MaxEvents 25",
     "Get-EventLog -LogName Application -Newest 40",
     "Get-CimInstance Win32_OperatingSystem",
-    "Get-ItemProperty HKLM:\\Software\\Microsoft\\Windows",
+    "Get-Item HKLM:\\Software\\Microsoft\\Windows",
     "wevtutil qe Microsoft-Windows-CAPI2/Operational /c:25 /rd:true /f:text",
     "wevtutil.exe qe Application /c:100 /f:xml",
 ])
@@ -159,6 +159,27 @@ def test_standing_endpoint_diagnostics_deny_unbounded_event_reads(command):
     verdict = ReadOnlyPowerShellClassifier.classify(command)
     assert not verdict.allowed_as_read_only, (command, verdict)
     with pytest.raises(PermissionError):
+        policy().prepare_command(device_uid="managed-device-1", command=command)
+
+
+@pytest.mark.parametrize("command", [
+    r"Get-Content C:\ProgramData\BusinessApp\secrets.json",
+    r"Get-Content C:\ProgramData\BusinessApp\settings.ini",
+    r"gc C:\ProgramData\BusinessApp\settings.ini",
+    r"Get-ItemProperty HKLM:\Software\BusinessApp -Name Password",
+    r"Get-ItemProperty HKLM:\Software\BusinessApp -Name ApiKey",
+    r"gp HKLM:\Software\BusinessApp",
+    "Get-CimInstance Win32_Process | Select-Object CommandLine",
+    "Get-CimInstance Win32_Process",
+    "Get-WmiObject Win32_Process",
+    "Get-Service | Select-Object Password",
+    r"Select-String -Path C:\ProgramData\BusinessApp\settings.ini -Pattern api",
+])
+def test_standing_observational_transport_separates_potentially_sensitive_disclosure(command):
+    verdict = ReadOnlyPowerShellClassifier.classify(command)
+    assert verdict.classification == "sensitive", (command, verdict)
+    assert not verdict.allowed_as_read_only
+    with pytest.raises(PermissionError, match="sensitive information"):
         policy().prepare_command(device_uid="managed-device-1", command=command)
 
 

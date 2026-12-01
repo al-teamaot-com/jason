@@ -166,6 +166,24 @@ _SECURITY_EVENT_LOG = re.compile(
     r'(?i)\bLogName\s*(?:=|\s)\s*["\x27]?Security\b'
 )
 
+# A SYSTEM-context read can still reveal protected data. Generic file
+# contents, arbitrary registry values and process command lines are not
+# standing-safe observations just because the verb starts with Get-.
+# Route these through a separately governed information-access path, not a
+# remote shell exception. Keep ordinary system/service/process metadata reads.
+_PROTECTED_CONTENT_COMMAND = re.compile(
+    r"(?i)(?:^|\|)\s*(?:get-content|gc|cat|type|get-itemproperty|gp|"
+    r"get-itempropertyvalue|select-string|sls)\b"
+)
+_PROTECTED_CIM_PROCESS = re.compile(
+    r"(?i)(?:^|\|)\s*(?:get-ciminstance|get-wmiobject)\b[^|]*\bwin32_process\b"
+)
+_PROTECTED_FIELD = re.compile(
+    r"(?i)\b(?:password|passphrase|secret|credentials?|api[_-]?key|"
+    r"private[_-]?key|client[_-]?secret|commandline|connectionstring|"
+    r"access[_-]?token|refresh[_-]?token)\b"
+)
+
 def _classify_native_event_query(text: str) -> "PowerShellClassification | None":
     """Recognize precisely one local bounded wevtutil qe; never native writes."""
     parts = text.split()
@@ -379,6 +397,16 @@ class ReadOnlyPowerShellClassifier:
                 "mutating",
                 mutation_reasons,
                 sensitive=bool(sensitive_reasons),
+            )
+
+        if (_PROTECTED_CONTENT_COMMAND.search(text)
+                or _PROTECTED_CIM_PROCESS.search(text)
+                or _PROTECTED_FIELD.search(text)):
+            return PowerShellClassification(
+                "sensitive",
+                ("content, registry property, process command-line or secret-like field "
+                 "requires separate information-access authorization",),
+                sensitive=True,
             )
 
         # A read-looking verb is insufficient: reject unknown executables,
