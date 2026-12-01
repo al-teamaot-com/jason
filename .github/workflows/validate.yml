@@ -216,7 +216,16 @@ jobs:
       - name: Test production Release Manager host runner
         run: python3 -B -m unittest tools.tests.test_release_manager_host_runner
       - name: Install isolated rollback regression dependencies
-        run: python3 -m pip install --upgrade pytest
+        run: python3 -m pip install --upgrade pytest cryptography
+      - name: Replay full normal-release native preflight before merge
+        # Disposable source/host facts only; never a production authority,
+        # Docker socket, privileged installation or replacement for live gates.
+        env:
+          PYTHONPATH: .:tools:implementation:implementation/runtime_service/src:implementation/mcp_service/src
+        run: >-
+          python3 -B -m pytest -q
+          tools/tests/test_scoped_backport_coordinated_host.py
+          -k premerge_native_release_full_readonly_stage_replay
       - name: Require atomic production rollback and root-host fault-injection acceptance
         run: |
           PYTHONDONTWRITEBYTECODE=1 python3 -m pytest -q \

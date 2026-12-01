@@ -113,7 +113,16 @@ Automated documentation reconciliation may create follow-up PRs after validated 
 Before merging a material PR:
 
 1. Confirm the PR head contains current `main`.
-2. Run protected validation.
+2. Run protected validation. For the normal Runtime/MCP/Teams release path,
+   the required `repository-hygiene` check now replays the **entire native
+   read-only release preflight and eligibility stage** against isolated,
+   deliberately varied component facts on the PR revision, before merge. It
+   rejects incompatible installed source/policy declarations, changed original
+   container identity, mismatched candidate image provenance, and a failed
+   native preflight. This replay does not open the production Docker socket,
+   create root receipts, attest current live host readiness, issue an approval,
+   or authorize deployment. The normal post-merge exact-SHA root/health/CI
+   gate remains authoritative.
 3. Review active overlapping PRs reported by the integration gate.
 4. Reconcile or explicitly coordinate any implementation-sensitive overlap.
 5. Re-run validation after reconciliation.

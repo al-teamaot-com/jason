@@ -737,3 +737,153 @@ def test_manager_retirement_requires_independent_root_bound_receipt_and_watchdog
     retirement.unlink()
     with pytest.raises(ScopedBackportDenied,match="MANAGER_GUARD_DRIFT"):
         native.verified_manager_artifacts()
+
+
+@pytest.mark.parametrize(
+    ("fault", "denial"),
+    [
+        ("clean", None),
+        ("source_policy_changed", "COORDINATED_NORMAL_POLICY_DRIFT"),
+        ("original_container_changed", "COORDINATED_ORIGINAL_IDENTITY_OR_RETAINED_NAME"),
+        ("image_revision_changed", "COORDINATED_IMAGE_SOURCE_DRIFT"),
+        ("native_preflight_failed", "COORDINATED_NATIVE_PREFLIGHT_FAILED"),
+    ],
+)
+def test_premerge_native_release_full_readonly_stage_replay(monkeypatch, tmp_path, fault, denial):
+    """Execute the real normal-release source/host preflight before a PR merge.
+
+    GitHub's disposable runner has no Jason root receipts, production Docker,
+    Entra credentials or systemd. Replaying *all* read-only preflight methods
+    against explicit component facts catches interface/type/state regressions
+    without presenting fixture success as live deployment authority.
+    """
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from tools.tests.test_scoped_backport_coordinated import normal_manifest, normal_profile
+
+    m = normal_manifest()
+    p = normal_profile(m)
+    h = native.CoordinatedHost()
+    h.active_offer = m
+    h.active_profile = p
+    h.active_review_sha = m["protected_main_sha"]
+    h.policy = {"schema_version": "3.0", "source_sha": m["protected_main_sha"]}
+    h._staging = True
+
+    # Existing authority and transaction guards have independent negative
+    # regressions. This one replays the complete source/host *read* contract.
+    monkeypatch.setattr(h, "_require_root_trust", lambda: None)
+    monkeypatch.setattr(h, "_locked", lambda: None)
+
+    @contextmanager
+    def fake_review_lock(_manifest):
+        yield
+
+    monkeypatch.setattr(h, "release_lock", fake_review_lock)
+    monkeypatch.setattr(h, "ensure_breaker_closed_and_workers_quiescent", lambda: None)
+    monkeypatch.setattr(h, "deny_unresolved_attempt", lambda _manifest: None)
+    monkeypatch.setattr(native, "trusted_directory", lambda _path: None)
+    monkeypatch.setattr(native.readback, "verify_live", lambda: None)
+    # Independently installed component releases need not share one SHA.
+    monkeypatch.setattr(native.readback, "inspect_components", lambda: {
+        "jason-runtime": {"revision": "a" * 40},
+        "jason-mcp-pilot": {"revision": "b" * 40},
+    })
+    monkeypatch.setattr(native, "owner_uat_environment", lambda *a, **kw: {})
+    monkeypatch.setattr(native, "inspect_container", lambda _name: None)
+
+    originals = {
+        t["name"]: container(
+            t["name"], t["rollback_image"],
+            t["rollback_revision"], t["rollback_container_id"],
+        )
+        for t in m["targets"]
+    }
+    if fault == "original_container_changed":
+        originals[m["targets"][0]["name"]]["Id"] = "e" * 64
+    monkeypatch.setattr(native, "required_container", originals.__getitem__)
+
+    approved_policy = None if fault == "source_policy_changed" else m["release_policy_sha256"]
+    monkeypatch.setattr(native, "read_retired_release_policy", lambda: approved_policy)
+    monkeypatch.setattr(native, "require_retired_release_mode", lambda *a, **kw: None)
+    monkeypatch.setattr(native, "require_normal_deployment_enabled", lambda *a, **kw: None)
+
+    # Separate source ancestry/scope tests retain their full original Git
+    # evidence. Only remote responses and the already-reviewed source
+    # admission are provided here, never a forged approval or root receipt.
+    def fake_git(_repo, *args):
+        if args == ("remote", "get-url", "origin"):
+            return b"https://github.com/al-teamaot-com/jason.git"
+        if args == ("rev-parse", "--is-bare-repository"):
+            return b"true"
+        if args == ("ls-remote", "origin", "refs/heads/main"):
+            return (m["protected_main_sha"] + "\trefs/heads/main\n").encode()
+        if args == ("show", m["protected_main_sha"] + ":config/coordinated-scoped-release-review.json"):
+            return json.dumps({
+                "schema_version": m["schema_version"],
+                "manifest_sha256": digest(m),
+                "scope_sha256": m["scope_sha256"],
+                "profile": m["profile"],
+                "candidate_sha": m["candidate_sha"],
+                "production_authority": False,
+            }).encode()
+        raise AssertionError("unexpected Git read: " + repr(args))
+
+    monkeypatch.setattr(co, "_git", fake_git)
+    monkeypatch.setattr(co, "_ancestor", lambda *_: True)
+
+    def admitted(repo, manifest, profile):
+        assert co.validate_manifest(manifest) == m
+        assert co.validate_profile(profile, manifest) == p
+        return {"status": "coordinated_source_admitted_not_production_eligible"}
+
+    monkeypatch.setattr(co, "source_admission", admitted)
+
+    image_revisions = {}
+    for t in m["targets"]:
+        image_revisions[t["candidate_image"]] = m["projections"][t["projection"]]["candidate_sha"]
+        image_revisions[t["rollback_image"]] = t["rollback_revision"]
+    commands = []
+
+    def fake_native(*args, **kw):
+        commands.append(args)
+        if args[:2] == ("/usr/bin/git", "-C"):
+            return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+        if args[:3] == ("docker", "image", "inspect"):
+            image = args[3]
+            revision = image_revisions[image]
+            if fault == "image_revision_changed" and image == m["targets"][0]["candidate_image"]:
+                revision = "f" * 40
+            row = {"Id": image, "Config": {
+                "Labels": {"org.opencontainers.image.revision": revision}}}
+            return SimpleNamespace(returncode=0, stdout=json.dumps([row]).encode(), stderr=b"")
+        if args[0] == "/usr/bin/python3" and args[-1] == "--preflight":
+            if fault == "native_preflight_failed":
+                return SimpleNamespace(returncode=1, stdout=b"PREFLIGHT=DENIED", stderr=b"rejected")
+            return SimpleNamespace(returncode=0, stdout=b"PREFLIGHT=PASS\n", stderr=b"")
+        raise AssertionError("unexpected native read: " + repr(args))
+
+    monkeypatch.setattr(native, "run", fake_native)
+    monkeypatch.setattr(entry, "PRIVATE", tmp_path)
+    recorded, published = [], []
+    monkeypatch.setattr(entry, "atomic_root_json", lambda _path, row: recorded.append(row))
+    monkeypatch.setattr(entry, "publish_normal_eligibility", published.append)
+
+    if denial:
+        with pytest.raises(ScopedBackportDenied, match=denial):
+            entry.stage(h, m)
+        assert not recorded and not published
+    else:
+        row = entry.stage(h, m)
+        assert row == recorded[0] == published[0]
+        assert row["status"] == "native_coordinated_eligible_not_approved"
+        assert row["production_mutations"] is False
+        assert row["owner_approval_recorded"] is False
+        assert set(h.original_configs) == {t["name"] for t in m["targets"]}
+        assert len([c for c in commands if c and c[-1] == "--preflight"]) == len(m["targets"])
+    assert all(
+        not (c and c[0] == "docker" and
+             (len(c) < 2 or c[1] != "image"))
+        for c in commands
+    )
+    assert not (tmp_path / "eligible.json").exists()
