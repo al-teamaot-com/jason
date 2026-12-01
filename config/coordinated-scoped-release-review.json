@@ -1,8 +1,8 @@
 {
-  "candidate_sha": "51ac2fb902ae1346f094c436dde38930b6da3cf9",
-  "manifest_sha256": "11d92305008ee3c1bfe4f0813a07cbce7f39c6100cba34b14204262d5bcadd61",
+  "candidate_sha": "86a7c1c37db0603beaa8f8c39e0622343b1b03c1",
+  "manifest_sha256": "3f91e7230d54e4b27c53e0cebb182158ec75c7b60128e22c8a7ce761602d31e6",
   "production_authority": false,
   "profile": "mcp-one-shot-import-canary",
   "schema_version": "3.0",
-  "scope_sha256": "20b709a1599150587c38a9e05ae0cb2d4701882a7f7b4c03a7d787857324e7d9"
+  "scope_sha256": "ec44bd28220452480ae2c3238aeeb8891cfc7753b28cc8e068c9530d40964015"
 }
