@@ -2622,6 +2622,120 @@ def build_candidate(repo: Path, state_root: Path, candidate_sha: str) -> tuple[s
         remove_worktree(repo, path)
 
 
+COORDINATED_COMPONENT_READBACK = Path(
+    "/etc/jason-owner-release/coordinated-readback/component.json"
+)
+COORDINATED_HOST_CURRENT = Path("/opt/jason/current")
+
+
+def _root_custodied_component_readback() -> dict[str, Any] | None:
+    """Existing Root-authored, public *readback*, never an approval credential."""
+    path = COORDINATED_COMPONENT_READBACK
+    if not path.exists() and not path.is_symlink():
+        return None
+    for p in (path, *path.parents):
+        info = p.lstat()
+        if (info.st_uid != 0 or info.st_gid != 0 or
+                stat.S_IMODE(info.st_mode) & 0o022 or
+                (not stat.S_ISREG(info.st_mode) if p == path
+                 else not stat.S_ISDIR(info.st_mode))):
+            raise ReleaseManagerError("coordinated MCP Root readback custody mismatch")
+    if path.stat().st_size > 16_384:
+        raise ReleaseManagerError("coordinated MCP Root readback exceeds bounded size")
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise ReleaseManagerError("coordinated MCP Root readback is invalid") from exc
+    return value
+
+
+def _verified_scoped_mcp_base(
+    state_root: Path, control: Mapping[str, Any],
+) -> tuple[str, str] | None:
+    """Reuse independent component release authority; never infer one common SHA.
+
+    This is a preproduction *image-tag* operation only. Root's separately
+    installed release controller still owns admission, Owner approval, live
+    container promotion, verification, and rollback.
+    """
+    if Path(state_root) != DEFAULT_STATE:
+        return None
+    receipt = _root_custodied_component_readback()
+    if receipt is None:
+        return None
+    expected = {
+        "schema_version", "status", "host_revision", "release_id",
+        "scope_sha256", "manifest_sha256", "release_policy_sha256",
+        "components",
+    }
+    if not isinstance(receipt, dict) or set(receipt) != expected:
+        raise ReleaseManagerError("coordinated MCP Root readback schema drift")
+    if (receipt["schema_version"] != "3.0"
+            or receipt["status"] != "verified_component_release"
+            or not re.fullmatch(r"release-[0-9a-f]{16}", str(receipt["release_id"]))):
+        raise ReleaseManagerError("coordinated MCP Root release not accepted")
+    for name in ("scope_sha256", "manifest_sha256", "release_policy_sha256"):
+        if not re.fullmatch(r"[0-9a-f]{64}", str(receipt[name])):
+            raise ReleaseManagerError("coordinated MCP signed digest malformed")
+    anchor = str(receipt["host_revision"])
+    last_good = ((control.get("last_known_good") or {}).get("manifest") or {})
+    breaker = control.get("circuit_breaker") or {}
+    if (not SHA.fullmatch(anchor)
+            or COORDINATED_HOST_CURRENT.resolve(strict=True).name != anchor
+            or last_good.get("revision") != anchor
+            or last_good.get("complete") is not True
+            or last_good.get("mobile_release_approval_mode") != "owner_reviewed"
+            or breaker.get("state") != "closed"
+            or breaker.get("revalidated_revision") != anchor):
+        raise ReleaseManagerError(
+            "coordinated MCP base denied by Root breaker or host anchor"
+        )
+    components = receipt["components"]
+    required = ("jason-runtime", "jason-mcp-pilot", "jason-teams-gateway")
+    if not isinstance(components, dict) or set(components) != set(required):
+        raise ReleaseManagerError("coordinated MCP component scope drift")
+    for name in required:
+        accepted = components[name]
+        if not isinstance(accepted, dict) or set(accepted) != {
+            "container_id", "image_id", "revision",
+        }:
+            raise ReleaseManagerError("coordinated MCP component record malformed")
+        if (not SHA.fullmatch(str(accepted["revision"]))
+                or not re.fullmatch(r"sha256:[0-9a-f]{64}", str(accepted["image_id"]))
+                or not re.fullmatch(r"[0-9a-f]{64}", str(accepted["container_id"]))):
+            raise ReleaseManagerError("coordinated MCP component identity malformed")
+        row = json.loads(output(["docker", "inspect", "--type", "container", name]))
+        if len(row) != 1:
+            raise ReleaseManagerError("coordinated MCP live component unavailable")
+        live = row[0]
+        labels = (live.get("Config") or {}).get("Labels") or {}
+        health = ((live.get("State") or {}).get("Health") or {}).get("Status")
+        if (live.get("Id") != accepted["container_id"]
+                or live.get("Image") != accepted["image_id"]
+                or live.get("Name") != "/" + name
+                or (live.get("State") or {}).get("Running") is not True
+                or health not in (None, "healthy")
+                or labels.get("org.opencontainers.image.revision") != accepted["revision"]
+                or labels.get("com.teamaot.jason.source_revision") != accepted["revision"]):
+            raise ReleaseManagerError("coordinated MCP signed component differs from live")
+        if image_id(accepted["image_id"]) != accepted["image_id"]:
+            raise ReleaseManagerError("coordinated MCP pinned image missing")
+    mcp = components["jason-mcp-pilot"]
+    digest = mcp["image_id"]
+    tag = f"jason-mcp:attested-component-{mcp['revision'][:12]}-{digest[7:19]}"
+    try:
+        existing = image_id(tag)
+    except subprocess.CalledProcessError:
+        existing = ""
+    if existing and existing != digest:
+        raise ReleaseManagerError("coordinated MCP builder base tag was substituted")
+    if not existing:
+        run(["docker", "tag", digest, tag])
+    if image_id(tag) != digest:
+        raise ReleaseManagerError("coordinated MCP builder base tag readback mismatch")
+    return tag, digest
+
+
 def verified_mcp_preproduction_base(state_root: Path) -> tuple[str, str]:
     """Prefer pinned historical base; otherwise use root-attested current LKG.
 
@@ -2651,6 +2765,9 @@ def verified_mcp_preproduction_base(state_root: Path) -> tuple[str, str]:
     if (breaker.get("state") != "closed"
             or root_lkg.get("complete") is not True):
         raise ReleaseManagerError("missing MCP builder base and no root-attested V2 recovery base")
+    coordinated = _verified_scoped_mcp_base(state_root, control)
+    if coordinated is not None:
+        return coordinated
 
     # Normal releases after the Teams-free cutover no longer have V2 as the
     # production LKG. Take the *exact digest* and source revision from root's
