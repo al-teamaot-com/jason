@@ -58,6 +58,18 @@ RETIRED_MANAGER_REFRESH_SOURCES = frozenset({
     "docs/operations/Retired-Release-Manager-Native-Refresh-20261201.md",
 })
 COORDINATED_POLICY = Path("/etc/jason-owner-release/scoped-backport-coordinated-installed.json")
+# Small, Root-authenticated successor for the existing readback/policy pair.
+READBACK_ADOPTION_ACTION = "ADOPT-EXACT-VERIFIED-RETIREMENT-READBACK"
+READBACK_ADOPTION_SOURCE_FILES = frozenset({
+    "tools/pmv4_e_engineering_manager_install.py",
+    "tools/scoped_backport_component_readback.py",
+    "tools/tests/test_scoped_backport_component_readback.py",
+    "tools/tests/test_native_readback_adoption.py",
+})
+READBACK_ADOPTION_TARGET = Path(
+    "/usr/local/lib/jason/scoped-backport/tools/scoped_backport_component_readback.py")
+READBACK_ADOPTION_LEDGER = Path("/var/lib/jason-owner-release/native-readback-adoption")
+READBACK_ADOPTION_BEFORE_SHA = "290da9c6048ee3023c16664279e8c10522154711f0057f973460de2ddc8af5b6"
 COORDINATED_HOST = Path("/usr/local/lib/jason/scoped-backport/tools/scoped_backport_coordinated_host.py")
 RETIRED_UNITS = (TIMERS[0], SERVICES[0])
 WATCHDOG_UNITS = (TIMERS[1], SERVICES[1])
@@ -571,10 +583,12 @@ def source_review(candidate, p, *, recovery=False, baseline=BASELINE, source_fil
         need(((operation_profile == "rollback-retention-v1" and set(source_files) == RETENTION_SOURCE_FILES)
               or (operation_profile == "rollback-retention-scheduler-v1" and set(source_files) == RETENTION_SCHEDULER_SOURCE_FILES)
               or (operation_profile == "engineering-retirement-v1" and set(source_files) == RETIRE_SOURCE_FILES)
-              or (operation_profile == "retired-manager-refresh-v1" and set(source_files) == RETIRED_MANAGER_REFRESH_SOURCES))
+              or (operation_profile == "retired-manager-refresh-v1" and set(source_files) == RETIRED_MANAGER_REFRESH_SOURCES)
+              or (operation_profile == "native-readback-adoption-v1" and set(source_files) == READBACK_ADOPTION_SOURCE_FILES))
              and not supporting_files
              and (not recovery or operation_profile in ("engineering-retirement-v1",
-                                                          "retired-manager-refresh-v1")),
+                                                          "retired-manager-refresh-v1",
+                                                          "native-readback-adoption-v1")),
              "RETENTION_SOURCE_PROFILE")
     if not recovery:
         helper_path = p["NATIVE"] / "pmv4_e_ci_refresh.py"
@@ -4132,6 +4146,175 @@ class RetiredManagerRefresh(EngineeringRetirement):
 
 
 
+
+
+def native_readback_adoption_images(before_reader, before_policy, source_reader):
+    """Exact two-file replacement; unchanged fields and legacy custody."""
+    need(before_reader is not None and before_reader[1:] == (0,0,0o644)
+         and digest(before_reader[0]) == READBACK_ADOPTION_BEFORE_SHA,
+         "READBACK_ADOPTION_ORIGINAL_READER")
+    need(before_policy is not None and before_policy[1:] == (0,0,0o600),
+         "READBACK_ADOPTION_ORIGINAL_POLICY")
+    need(isinstance(source_reader,bytes) and len(source_reader) > 1000
+         and digest(source_reader) != READBACK_ADOPTION_BEFORE_SHA,
+         "READBACK_ADOPTION_SOURCE")
+    try:
+        raw=json.loads(before_policy[0])
+    except (TypeError,ValueError,UnicodeDecodeError):
+        need(False,"READBACK_ADOPTION_POLICY_JSON")
+    need(isinstance(raw,dict) and raw.get("schema_version") == "3.0"
+         and raw.get("per_release_review_required") is True
+         and isinstance(raw.get("file_sha256"),dict)
+         and raw["file_sha256"].get("readback") == READBACK_ADOPTION_BEFORE_SHA,
+         "READBACK_ADOPTION_POLICY_PIN")
+    updated={**raw,"file_sha256":{**raw["file_sha256"],
+                                   "readback":digest(source_reader)}}
+    return image(source_reader,0,0o644),image(canon(updated),0,0o600)
+
+
+def run_native_readback_adoption(args,n,p):
+    """Reuse native Owner, protected-main CI, locks, and exact CAS rollback."""
+    code=source_review(args.candidate,p,recovery=args.recover,
+          source_files=READBACK_ADOPTION_SOURCE_FILES,
+          operation_profile="native-readback-adoption-v1")
+    ledger=READBACK_ADOPTION_LEDGER/args.candidate
+    reader=READBACK_ADOPTION_TARGET
+    policy=COORDINATED_POLICY
+    def inspect():
+        old_reader=snapshot(reader)
+        old_policy=snapshot(policy)
+        new_reader,new_policy=native_readback_adoption_images(
+            old_reader,old_policy,code["tools/scoped_backport_component_readback.py"])
+        # The existing Root-pinned controller must be consistent before any
+        # replacement, even if the release breaker is already open.
+        observed=json.loads(p["command"](["/usr/bin/python3","-I","-B","-c",
+          "import sys,json;sys.path.insert(0,'/usr/local/lib/jason/scoped-backport');"
+          "from tools import scoped_backport_coordinated_host as h;"
+          "h.verify_installed_policy();print(json.dumps(h.readback.verify_live()))"],90))
+        need(observed.get("status")=="verified_component_release"
+             and observed.get("release_id")=="release-675385a0c0330470"
+             and observed.get("components",{}).get("jason-mcp-pilot",{}).get(
+               "image_id")=="sha256:7ddea96b0cbddda434bee81ab504d5f5a73e03aafc55eda248ccba1ca6862413",
+             "READBACK_ADOPTION_ROLLBACK_IMAGE_CHANGED")
+        scoped={"schema_version":"1.0","action":READBACK_ADOPTION_ACTION,
+                "preserved_component_sha256":digest(canon(observed)),
+                "source_sha":args.candidate,"change_targets":[str(reader),str(policy)],
+                "before":{"reader":describe(old_reader),"policy":describe(old_policy)},
+                "after":{"reader":describe(new_reader),"policy":describe(new_policy)},
+                "preserve_unrelated_pins":True,"service_restart_allowed":False,
+                "provider_writes":False,"container_mutations":False,
+                "breaker_revalidation_separate":True,
+                "mcp_canary_retry_separate":True,
+                "ledger":str(ledger)}
+        return scoped,(old_reader,old_policy),(new_reader,new_policy)
+    if args.recover:
+        # The immutable authenticated approval and original bytes authorize
+        # rollback of an interrupted attempt only, not a second promotion.
+        approval=json.loads(p["read"](ledger/"approval.json",0,0o400))
+        original_reader=p["read"](ledger/"before-reader.py",0,0o400)
+        original_policy=p["read"](ledger/"before-policy.json",0,0o400)
+        before=(image(original_reader,0,0o644),image(original_policy,0,0o600))
+        after=native_readback_adoption_images(before[0],before[1],
+                    code["tools/scoped_backport_component_readback.py"])
+        scope={"schema_version":"1.0","action":READBACK_ADOPTION_ACTION,
+               "preserved_component_sha256":approval.get("scope",{}).get(
+                  "preserved_component_sha256"),
+               "source_sha":args.candidate,"change_targets":[str(reader),str(policy)],
+               "before":{"reader":describe(before[0]),"policy":describe(before[1])},
+               "after":{"reader":describe(after[0]),"policy":describe(after[1])},
+               "preserve_unrelated_pins":True,"service_restart_allowed":False,
+               "provider_writes":False,"container_mutations":False,
+               "breaker_revalidation_separate":True,
+               "mcp_canary_retry_separate":True,"ledger":str(ledger)}
+        sha=digest(canon(scope))
+        need(approval.get("scope")==scope and approval.get("scope_sha256")==sha
+             and approval.get("owner_oid")=="bee80bdc-ffb0-4c50-b453-c09d4d411f5f"
+             and (args.scope_sha is None or args.scope_sha==sha),
+             "READBACK_ADOPTION_RECOVERY_AUTHORITY")
+        need(not os.path.lexists(ledger/"result.json"),
+             "READBACK_ADOPTION_ALREADY_RESOLVED")
+        with n["locks"]():
+            for target,original,updated in ((reader,before[0],after[0]),
+                                             (policy,before[1],after[1])):
+                actual=snapshot(target)
+                if actual==updated:
+                    replace_exact(target,updated,original,p["rename_noreplace"])
+                else:
+                    need(actual==original,"READBACK_ADOPTION_RECOVERY_FOREIGN")
+            need(snapshot(reader)==before[0] and snapshot(policy)==before[1],
+                 "READBACK_ADOPTION_RECOVERY_UNVERIFIED")
+            p["command"](["/usr/bin/python3","-I","-B","-c",
+                "import sys;sys.path.insert(0,'/usr/local/lib/jason/scoped-backport');"
+                "from tools import scoped_backport_coordinated_host as h;"
+                "h.verify_installed_policy()"],90)
+            n["write"](ledger/"result.json",canon({
+                "status":"readback_adoption_recovery_verified",
+                "scope_sha256":sha,"provider_writes":False}),0o400)
+        print(json.dumps({"status":"readback_adoption_recovery_verified",
+                          "scope_sha256":sha},sort_keys=True))
+        return
+    need(not os.path.lexists(ledger),"READBACK_ADOPTION_ALREADY_ATTEMPTED")
+    with n["locks"]():
+        scope,before,after=inspect()
+    scope_sha=digest(canon(scope))
+    if not args.apply:
+        print(json.dumps({"status":"exact_native_readback_adoption_preflight_passed",
+                          "scope_sha256":scope_sha,"scope":scope},sort_keys=True))
+        return
+    need(args.scope_sha==scope_sha,"READBACK_ADOPTION_SCOPE_NOT_EXACT")
+    owner=n["owner"](scope)
+    need(owner=="bee80bdc-ffb0-4c50-b453-c09d4d411f5f",
+         "READBACK_ADOPTION_OWNER_IDENTITY")
+    need(source_review(args.candidate,p,source_files=READBACK_ADOPTION_SOURCE_FILES,
+         operation_profile="native-readback-adoption-v1")==code,
+         "READBACK_ADOPTION_REVIEWED_SOURCE_CHANGED")
+    with n["locks"]():
+        need(not os.path.lexists(ledger),"READBACK_ADOPTION_ALREADY_ATTEMPTED")
+        need(inspect()==(scope,before,after),"READBACK_ADOPTION_SCOPE_CHANGED")
+        n["directory"](READBACK_ADOPTION_LEDGER,0o700)
+        n["directory"](ledger,0o700)
+        n["write"](ledger/"before-reader.py",before[0][0],0o400)
+        n["write"](ledger/"before-policy.json",before[1][0],0o400)
+        n["write"](ledger/"approval.json",canon({"scope":scope,
+                   "scope_sha256":scope_sha,"owner_oid":owner,
+                   "approved_at":stamp()}),0o400)
+        try:
+            cleanup_staged(policy,[before[1],after[1]])
+            cleanup_staged(reader,[before[0],after[0]])
+            replace_exact(policy,before[1],after[1],p["rename_noreplace"])
+            replace_exact(reader,before[0],after[0],p["rename_noreplace"])
+            need(snapshot(reader)==after[0] and snapshot(policy)==after[1],
+                 "READBACK_ADOPTION_AFTER_IMAGE")
+            p["command"](["/usr/bin/python3","-I","-B","-c",
+                "import sys;sys.path.insert(0,'/usr/local/lib/jason/scoped-backport');"
+                "from tools import scoped_backport_coordinated_host as h;"
+                "h.verify_installed_policy()"],90)
+        except BaseException:
+            for target,original,updated in ((reader,before[0],after[0]),
+                                             (policy,before[1],after[1])):
+                current=snapshot(target)
+                if current==updated:
+                    replace_exact(target,updated,original,p["rename_noreplace"])
+                else:
+                    need(current==original,"READBACK_ADOPTION_ROLLBACK_FOREIGN")
+            need(snapshot(reader)==before[0] and snapshot(policy)==before[1],
+                 "READBACK_ADOPTION_ROLLBACK_UNVERIFIED")
+            n["write"](ledger/"result.json",canon({
+                  "status":"readback_adoption_rollback_verified",
+                  "scope_sha256":scope_sha}),0o400)
+            raise
+        n["write"](ledger/"result.json",canon({
+               "status":"native_readback_adoption_verified",
+               "scope_sha256":scope_sha,"source_sha":args.candidate,
+               "reader_sha256":digest(after[0][0]),"policy_sha256":digest(after[1][0]),
+               "provider_writes":False,"service_restarts":0}),0o400)
+        print(json.dumps({"status":"native_readback_adoption_verified",
+                          "scope_sha256":scope_sha,"source_sha":args.candidate,
+                          "reader_sha256":digest(after[0][0]),
+                          "policy_sha256":digest(after[1][0]),
+                          "provider_writes":False,"service_restarts":0},sort_keys=True))
+
+
 def main():
     cli = argparse.ArgumentParser()
     cli.add_argument("--candidate", required=True)
@@ -4148,6 +4331,7 @@ def main():
     successor.add_argument("--post-retirement-manager-successor",action="store_true")
     successor.add_argument("--reviewed-worker-successor",action="store_true")
     successor.add_argument("--retired-manager-refresh",action="store_true")
+    successor.add_argument("--native-readback-adoption",action="store_true")
     successor.add_argument("--rollback-retention",action="store_true")
     successor.add_argument("--rollback-retention-scheduler",action="store_true")
     cli.add_argument("--release-id")
@@ -4186,6 +4370,19 @@ def main():
          or a.activate_retirement or a.recover_retirement or a.restore_failed_activation),
          "FAILED_RETENTION_RECONCILIATION_NO_REMOVAL")
     n,p = native()
+    if a.native_readback_adoption:
+        need(not any((a.rollback_retention,a.rollback_retention_scheduler,
+                      a.retire_engineering,a.retire_production_freeze,
+                      a.retry_retirement,a.resume,a.recover_binding_fault,
+                      a.verify_activation,a.activate_retirement,
+                      a.recover_retirement,a.restore_failed_activation,
+                      a.release_id is not None,a.reservation_source is not None,
+                      a.assess_capacity,a.reserve_capacity,a.reconcile_capacity_binding,
+                      a.reconcile_failed_retention_source is not None,
+                      a.scope_sha is not None and not a.apply)),
+             "READBACK_ADOPTION_MIXED_ACTION")
+        run_native_readback_adoption(a,n,p)
+        return
     if a.retired_manager_refresh:
         need(not any((a.retire_engineering,a.rollback_retention,a.rollback_retention_scheduler,
                       a.retire_production_freeze,a.retry_retirement,a.activate_retirement,
