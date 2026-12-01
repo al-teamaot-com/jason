@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 from copy import deepcopy
 import json
+import subprocess
 from pathlib import Path
 import pytest
 from tools import rollback_retention_plan as p
@@ -323,6 +324,72 @@ def test_unrelated_signed_descendant_does_not_invalidate_exact_retention():
     result=p.verify_source_continuity(CANDIDATE,DESCENDANT,**args)
     assert result['reviewed_source_unchanged'] is True
     assert [a[0] for a in cmds]==['merge-base','rev-list','log']
+    assert '--first-parent' in cmds[-1]
+    assert '--full-history' not in cmds[-1]
+
+
+def test_merged_feature_branch_churn_not_misclassified_as_integrated_drift(tmp_path):
+    """Only protected-main effective history counts; integrated reverts still deny."""
+    repo = tmp_path / 'git'
+    repo.mkdir()
+
+    def git(*args):
+        return subprocess.check_output(
+            ['git', '-C', str(repo), *args], stderr=subprocess.DEVNULL
+        )
+
+    def run(*args):
+        subprocess.run(
+            ['git', '-C', str(repo), *args], check=True,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+
+    run('init', '-b', 'main')
+    run('config', 'user.name', 'Source Continuity Test')
+    run('config', 'user.email', 'source-test@example.invalid')
+    protected = repo / 'tools' / 'rollback_retention_native.py'
+    protected.parent.mkdir()
+    protected.write_text('reviewed bytes\n')
+    run('add', '.')
+    run('commit', '-m', 'reviewed baseline')
+    baseline = git('rev-parse', 'HEAD').decode().strip()
+
+    run('checkout', '-b', 'feature')
+    protected.write_text('temporary branch-only edit\n')
+    run('commit', '-am', 'branch edit')
+    protected.write_text('reviewed bytes\n')
+    run('commit', '-am', 'branch revert')
+    run('checkout', 'main')
+    run('merge', '--no-ff', 'feature', '-m', 'integrate unchanged feature')
+    unchanged_main = git('rev-parse', 'HEAD').decode().strip()
+    assert git('diff', '--name-only', baseline, unchanged_main).strip() == b''
+    branch_history = git(
+        'log', '--format=', '--name-only', '--no-renames',
+        '--full-history', '--diff-merges=first-parent',
+        baseline + '..' + unchanged_main,
+    )
+    assert b'tools/rollback_retention_native.py' in branch_history
+
+    def verify_ci(revision):
+        return {'candidate_sha': revision, 'protected_main': revision,
+                'protected_main_ancestor': True, 'required_ci_passed': True}
+
+    def observe(revision):
+        return p.verify_source_continuity(
+            baseline, revision, git=git,
+            checked_remote=lambda: git('rev-parse', 'HEAD').decode().strip(),
+            protected_paths={'tools/rollback_retention_native.py'},
+            verify_ci=verify_ci,
+        )
+
+    assert observe(unchanged_main)['status'] == 'exact_source_continuity_verified'
+
+    protected.write_text('integrated mainline edit\n')
+    run('commit', '-am', 'integrated protected edit')
+    protected.write_text('reviewed bytes\n')
+    run('commit', '-am', 'integrated protected revert')
+    with pytest.raises(PermissionError, match='SOURCE_CONTINUITY_REVIEWED_FILES_CHANGED'):
+        observe(git('rev-parse', 'HEAD').decode().strip())
 
 
 @pytest.mark.parametrize('changed', [

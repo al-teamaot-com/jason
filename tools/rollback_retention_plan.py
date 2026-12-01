@@ -330,12 +330,13 @@ def verify_source_continuity(
     original, remote_head, *, git, checked_remote, protected_paths, verify_ci,
     maximum_new_commits=1000,
 ):
-    """Admit only a signed descendant with zero intervening protected edits.
+    """Admit only signed descendants without integrated protected-main edits.
 
-    The actor/target/source file identities remain the exact originally
-    reviewed ones. Scan *all intervening commits*, not only the final tree
-    diff, so a protected change followed by a revert still fails closed.
-    New, changed, missing, or reparented reviews require a new approval.
+    The actor, target and source bytes remain bound to the original review.
+    Audit protected main's first-parent history, including merge resolution
+    changes and later reverts. Feature-branch-only edits that never became
+    part of protected main are not operational source changes. Exact immutable
+    source hashes, signed CI and remote-head verification remain mandatory.
     """
     need(isinstance(original, str) and SHA.fullmatch(original) is not None
          and isinstance(remote_head, str) and SHA.fullmatch(remote_head) is not None
@@ -353,7 +354,7 @@ def verify_source_continuity(
         need(count.isascii() and count.isdecimal() and
              0 < int(count) <= maximum_new_commits,
              'SOURCE_CONTINUITY_HISTORY_BOUND')
-        paths = git('log', '--format=', '--name-only', '--no-renames', '--full-history',
+        paths = git('log', '--format=', '--name-only', '--no-renames', '--first-parent',
                     '--diff-merges=first-parent', original + '..' + remote_head).decode()
         changed = set(paths.splitlines()) - {''}
         need(len(changed) <= 10000 and all(not p.startswith('/')
