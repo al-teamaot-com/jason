@@ -306,7 +306,11 @@ def verified_manager_artifacts() -> dict:
             # receipt. Never overwrite the original accepted retirement/refresh.
             advances = MANAGER_RECEIPT.with_name("release-manager-controller-advances")
             if os.path.lexists(advances):
-                root_directory(advances)
+                # Root-installed immutable 0444 controller receipts reside
+                # under a Root:Root 0755 directory. The native installer
+                # enforces that exact custody; do not apply the unrelated
+                # private transaction directory default (0700) here.
+                root_directory(advances, mode=0o755)
                 entries = list(advances.iterdir())
                 if len(entries) > 64:
                     deny("COORDINATED_MANAGER_ADVANCE_UNBOUNDED")

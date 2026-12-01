@@ -322,7 +322,9 @@ def test_independent_root_host_accepts_only_linear_approved_advance(tmp_path, mo
     next_file.write_bytes(blob(advance))
     monkeypatch.setattr(host,"MANAGER_RECEIPT",manager_receipt)
     monkeypatch.setattr(host,"MANAGER_RETIREMENT",retirement_path)
-    monkeypatch.setattr(host,"root_directory",lambda path:None)
+    custody=[]
+    monkeypatch.setattr(host,"root_directory",
+                        lambda path,*,mode=0o700:custody.append((path,mode)))
     refresh_path=manager_receipt.with_name("release-manager-controller-successor-accepted.json")
     saved=host.MANAGER_ROOT/"releases"/retired/"tools"
     legacy_root=host.MANAGER_ROOT/"releases"/old/"tools"
@@ -348,6 +350,9 @@ def test_independent_root_host_accepts_only_linear_approved_advance(tmp_path, mo
     monkeypatch.setattr(host,"run",lambda *a,**kw:SimpleNamespace(stdout=blob(status)))
     assert host.verified_manager_artifacts()["jason_self_heal_watchdog.py"][0] == \
         legacy_root/"jason_self_heal_watchdog.py"
+    # Native controller installer creates this Root-owned immutable history
+    # directory 0755. The Root verifier must enforce that same exact mode.
+    assert (advances,0o755) in custody
     changed=dict(advance, predecessor_receipt_sha256="0"*64)
     data[next_file]=blob(changed)
     with pytest.raises(PermissionError):
