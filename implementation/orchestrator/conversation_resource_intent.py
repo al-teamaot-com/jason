@@ -173,9 +173,29 @@ class ReasonedResourceInquiryInterpreter:
         because the human supplied a hostname such as ``AOT-50282``.
         """
 
+        # An actor in a question about its managed collection is not itself
+        # the target resource. The actor's spelling occurring in the question
+        # is necessary lexical evidence, but not sufficient target evidence.
+        # This rule is grammar-based and independent of providers, clients, or
+        # product names; unsupported/ambiguous cases still fail closed.
+        actor_pattern = (
+            r"\b(?:does|do|can|will|could|should)\s+(?:the\s+)?"
+            + re.escape(value)
+            + r"\s+(?:manage|monitor|provide|host|own|support|contain|have)\b"
+        )
+        if re.search(actor_pattern, text, flags=re.IGNORECASE):
+            return False
+
         boundary = cls._IDENTIFIER_CHAR_CLASS
         pattern = rf"(?<![{boundary}]){re.escape(value)}(?![{boundary}])"
-        return re.search(pattern, text, flags=re.IGNORECASE) is not None
+        if re.search(pattern, text, flags=re.IGNORECASE):
+            return True
+
+        # The period ending a human sentence is punctuation, not the final
+        # byte of the named target. Do not relax dots *inside* hostnames,
+        # FQDNs, decimals, identifiers, or filename suffixes.
+        sentence_text = re.sub(r"(?<=[A-Za-z0-9])\.(?=\s*$)", "", text)
+        return re.search(pattern, sentence_text, flags=re.IGNORECASE) is not None
 
 
 @dataclass(frozen=True, slots=True)
