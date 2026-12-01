@@ -135,3 +135,14 @@ def test_default_runtime_matcher_cannot_authorize_without_role_source(monkeypatc
         capabilities, providers, authority.identities,
     )
     assert decision(authority, "tech-a").outcome is AuthorityOutcome.DENIED
+
+
+def test_inactive_capability_cannot_use_certified_diagnostic_grant(monkeypatch):
+    from dataclasses import replace
+    from kernel.capabilities import CapabilityLifecycle
+    authority, _, capabilities = setup_technicians(monkeypatch)
+    current = capabilities.get_current(capability_name=powershell.ENDPOINT_POWERSHELL_READ)
+    monkeypatch.setattr(capabilities, "get_current", lambda capability_name: replace(
+        current, lifecycle_status=CapabilityLifecycle.BUILDING,
+    ))
+    assert decision(authority, "tech-a").outcome is AuthorityOutcome.DENIED

@@ -29,7 +29,7 @@ from dataclasses import dataclass
 from typing import Callable
 from typing import Protocol
 
-from kernel.capabilities import CapabilityRegistryService
+from kernel.capabilities import CapabilityRegistryService, CapabilityLifecycle
 from kernel.capabilities.repository import CapabilityNotFoundError
 from kernel.execution_providers import ExecutionProviderRegistryService
 from kernel.execution_providers.repository import ProviderNotFoundError
@@ -135,7 +135,8 @@ class GovernedProviderReadAuthorityMatcher:
                 request.capability in ACTIVE_EXECUTION_READ_CERTIFICATION_REQUIRED
             )
             if active_diagnostic and (
-                capability.metadata.get("standing_observe_certified") != "true"
+                capability.lifecycle_status is not CapabilityLifecycle.ACTIVE
+                or capability.metadata.get("standing_observe_certified") != "true"
                 or capability.metadata.get("endpoint_state_mutation_allowed") != "false"
                 or not capability.metadata.get("component_uid_fixed_server_side")
             ):
