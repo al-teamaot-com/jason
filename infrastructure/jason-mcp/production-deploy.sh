@@ -143,6 +143,22 @@ else
   fi
 fi
 
+# The single AOT standing diagnostic-read exception is source controlled.
+# Never accept an unreviewed host-only profile, and never carry it into rollback.
+SOURCE_AOT_DIAGNOSTIC_READ_PROFILE="$(python3 "$REPO_ROOT/tools/aot_technician_diagnostic_read_profile.py" \
+  --source "$REPO_ROOT/config/aot-technician-diagnostic-read-profile.json")" || exit 2
+case "$IMAGE" in
+  *:rollback-current) AOT_DIAGNOSTIC_READ_PROFILE="" ;;
+  *)
+    if [ -n "${JASON_AOT_TECHNICIAN_DIAGNOSTIC_READ_PROFILE:-}" ] &&
+       [ "$JASON_AOT_TECHNICIAN_DIAGNOSTIC_READ_PROFILE" != "$SOURCE_AOT_DIAGNOSTIC_READ_PROFILE" ]; then
+      echo "DENIED: unreviewed AOT diagnostic read profile override" >&2
+      exit 2
+    fi
+    AOT_DIAGNOSTIC_READ_PROFILE="$SOURCE_AOT_DIAGNOSTIC_READ_PROFILE"
+    ;;
+esac
+
 # Exact source-bound Microsoft group pilot; rollbacks always disable write access.
 # AppRole credentials are independent, read-only, and mounted ONLY when active.
 if [ "$IMAGE" = "jason-mcp:rollback-current" ]; then
@@ -401,6 +417,7 @@ python3 "$REPO_ROOT/tools/deploy_live_container.py"   --live jason-mcp-pilot   -
   --set-env "JASON_AOT_ADMIN_APPROVER_PROFILE=$ADMIN_APPROVER_PROFILE" \
   --set-env "JASON_PROVIDER_READ_ACTIVATION_PROFILE=$AUTOTASK_READ_PROFILE" \
   --set-env "JASON_M365_GROUP_ADMIN_PROFILE=$M365_GROUP_PROFILE" \
+  --set-env "JASON_AOT_TECHNICIAN_DIAGNOSTIC_READ_PROFILE=$AOT_DIAGNOSTIC_READ_PROFILE" \
   "${M365_GROUP_BIND_ARGS[@]}" \
   --set-env "JASON_QUICKBOOKS_READ_PROFILE=$QUICKBOOKS_READ_PROFILE" \
   --set-env "JASON_DATTO_LINUX_SHELL_WORKER_DEVICE_UID=${JASON_DATTO_LINUX_SHELL_WORKER_DEVICE_UID:-}" \

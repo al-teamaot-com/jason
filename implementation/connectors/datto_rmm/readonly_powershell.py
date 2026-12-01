@@ -58,7 +58,7 @@ SENSITIVE_PATTERNS = tuple(
         r"(?:chrome|edge|firefox).*(?:cookies|login data)",
         r"(?:get-content|\bgc\b|\bcat\b|\btype\b).*\\users\\[^\\]+\\(?:documents|desktop|downloads)\\",
         r"private\s*key",
-        r"\\microsoft\\protect\\",
+        r"\\microsoft\\protect(?:\\|$)",
         r"ntds\.dit",
     )
 )
@@ -350,14 +350,7 @@ class ReadOnlyPowerShellClassifier:
         # shell chaining, interpolation, unsafe pipelines or remote sessions.
         # This shared syntax proof is adapted from reviewed parallel P0
         # #2907; strict CAPI2 channel and bounded native-query support remain.
-        if not _safe_pipeline_syntax(text):
-            return PowerShellClassification(
-                "sensitive" if sensitive_reasons else "uncertain",
-                sensitive_reasons or (
-                    "command contains unverified execution syntax or an unknown pipeline stage",
-                ),
-                sensitive=bool(sensitive_reasons),
-            )
+        syntax_safe = _safe_pipeline_syntax(text)
 
         # An event channel name's Microsoft-Windows prefix is provider data,
         # not an executable command. Do not alter the command sent to Windows.
@@ -417,6 +410,16 @@ class ReadOnlyPowerShellClassifier:
         if unsafe_methods:
             reasons.extend(
                 f"unclassified method call: {name}" for name in unsafe_methods
+            )
+
+        if not syntax_safe:
+            return PowerShellClassification(
+                "sensitive" if sensitive_reasons else "uncertain",
+                sensitive_reasons or (
+                    "command contains unverified execution syntax or an unknown pipeline stage",
+                ),
+                active_probe=active_probe,
+                sensitive=bool(sensitive_reasons),
             )
 
         if reasons or not saw_observational:
