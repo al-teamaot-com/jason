@@ -128,9 +128,8 @@ _REMOTE_SCOPE_OPTION = re.compile(
     r"authentication|scriptblock|argumentlist|encodedcommand)\b"
 )
 _SECURITY_EVENT_LOG = re.compile(
-    r"(?i)(?:-LogName\s+['\\"]?Security\b|LogName\s*=\s*['\\"]Security['\\"])"
+    r'(?i)\bLogName\s*(?:=|\s)\s*["\x27]?Security\b'
 )
-
 
 def _classify_native_event_query(text: str) -> "PowerShellClassification | None":
     """Recognize precisely one local bounded wevtutil qe; never native writes."""
