@@ -166,6 +166,7 @@ def _capability_definition(*, now: datetime) -> CapabilityDefinition:
             ),
             "provider_native_execution_identity_required": "true",
             "endpoint_state_mutation_allowed": "false",
+            "standing_observe_certified": "true",
             "provider_side_effect": "one Datto diagnostic job record",
             "component_uid_fixed_server_side": DATTO_AD_HOC_POWERSHELL_UID,
             "activation_state": "dedicated_readonly_profile",
@@ -215,6 +216,7 @@ def _provider(*, now: datetime) -> ExecutionProvider:
             "logical_secret": DATTO_RMM_EXECUTION_LOGICAL_SECRET,
             "transport": "api_v2_quickjob",
             "endpoint_state_read_only": "true",
+            "standing_observe_certified": "true",
         },
     )
 

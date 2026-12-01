@@ -26,6 +26,7 @@ status, audit, and execution-context controls remain inside JKD-001.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Callable
 from typing import Protocol
 
 from kernel.capabilities import CapabilityRegistryService
@@ -58,10 +59,12 @@ AOT_ROUTINE_AUTOTASK_WRITE_CAPABILITIES = frozenset(
 AOT_STAFF_INTERNAL_NOTE_POLICY = "routine-write:aot-staff-internal-note-v1"
 AOT_STAFF_INTERNAL_NOTE_CAPABILITY = "service.ticket.note.create"
 
-# A remote PowerShell script is an endpoint execution operation, not a passive
-# provider information read, even when AST validation says it is read-only.
-# It retains its separate bounded technician execution authorization.
-ACTIVE_EXECUTION_EXCLUSIONS = frozenset({"endpoint.powershell.read"})
+# Some operational reads launch a provider-side diagnostic job rather than
+# only retrieving stored information. AOT technicians may OBSERVE through these
+# capabilities only if the approved catalog explicitly certifies the bounded,
+# non-mutating provider execution path. Unknown active-execution reads do not
+# inherit standing authority by presenting a generic read_only flag.
+ACTIVE_EXECUTION_READ_CERTIFICATION_REQUIRED = frozenset({"endpoint.powershell.read"})
 
 
 class ActiveIdentityReader(Protocol):
@@ -75,6 +78,11 @@ class GovernedProviderReadAuthorityMatcher:
     identities: ActiveIdentityReader | None = None
     routine_write_enabled: bool = False
     internal_note_write_enabled: bool = False
+    # Endpoint diagnostics launch a SYSTEM-context provider job; the ordinary
+    # AOT human identity grant is not proof of technician membership. This
+    # attester must be backed by a trusted, fresh source of technician roles;
+    # it defaults to absent/deny rather than admitting every AOT employee.
+    technician_diagnostic_member: Callable[[str], bool] | None = None
     # In a separately activated V4 approval policy, the privileged signer is
     # never an ordinary technician under the broad organization ticket-write
     # grant. The signed admin is still free to use specifically approved and
@@ -118,23 +126,48 @@ class GovernedProviderReadAuthorityMatcher:
 
         if expression == AOT_TECHNICIAN_OPERATIONAL_READ_POLICY:
             # AOT's standing technician-read policy follows newly registered
-            # provider reads without another one-off grant. Human identity and
-            # approved provider are proven; it never grants an execution mode,
-            # raw credential access or arbitrary endpoint script execution.
-            if (request.organization_id != "aot" or self.identities is None
-                    or request.capability in ACTIVE_EXECUTION_EXCLUSIONS):
+            # provider reads without another one-off grant. Active diagnostics
+            # require an additional independently reviewed catalog certificate,
+            # enforced again by the provider's command classifier before launch.
+            if request.organization_id != "aot" or self.identities is None:
+                return False
+            active_diagnostic = (
+                request.capability in ACTIVE_EXECUTION_READ_CERTIFICATION_REQUIRED
+            )
+            if active_diagnostic and (
+                capability.metadata.get("standing_observe_certified") != "true"
+                or capability.metadata.get("endpoint_state_mutation_allowed") != "false"
+                or not capability.metadata.get("component_uid_fixed_server_side")
+            ):
                 return False
             principal = self.identities.get(request.principal_id)
             if (principal is None or principal.status != "active"
                     or principal.organization_id != "aot"
                     or principal.identity_type not in ("human", "person")):
                 return False
+            if active_diagnostic:
+                if self.technician_diagnostic_member is None:
+                    return False
+                try:
+                    if self.technician_diagnostic_member(request.principal_id) is not True:
+                        return False
+                except Exception:
+                    # Directory outage, stale membership or untrusted input
+                    # must not increase access to remote SYSTEM-context jobs.
+                    return False
             return any(
                 request.capability in provider.capabilities
                 and provider.provider_type is ProviderType.EXTERNAL_CONNECTOR
                 and provider.lifecycle_status is ProviderLifecycle.AVAILABLE
                 and provider.approval_status in (
                     ProviderApproval.APPROVED, ProviderApproval.PILOT
+                )
+                and (
+                    not active_diagnostic
+                    or (
+                        provider.metadata.get("standing_observe_certified") == "true"
+                        and provider.metadata.get("endpoint_state_read_only") == "true"
+                    )
                 )
                 for provider in self.providers.list_all()
             )

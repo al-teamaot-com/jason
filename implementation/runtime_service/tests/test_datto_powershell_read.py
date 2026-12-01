@@ -126,6 +126,17 @@ def test_windows_powershell_event_channel_runs_through_governed_read(monkeypatch
     ]
 
 
+def test_safe_native_event_query_dispatches_only_translated_powershell(monkeypatch):
+    c = connector(monkeypatch)
+    result = c.execute(request("wevtutil qe System /c:10"))
+    assert result.data["status"] == "succeeded"
+    puts = [call for call in c._transport.calls if call[0] == "PUT"]
+    assert len(puts) == 1
+    assert puts[0][2]["jobComponent"]["variables"] == [
+        {"name": "usrInput", "value": "Get-WinEvent -LogName 'System' -MaxEvents 10"}
+    ]
+
+
 @pytest.mark.parametrize(
     "command",
     [

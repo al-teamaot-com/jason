@@ -58,7 +58,7 @@ SENSITIVE_PATTERNS = tuple(
         r"(?:chrome|edge|firefox).*(?:cookies|login data)",
         r"(?:get-content|\bgc\b|\bcat\b|\btype\b).*\\users\\[^\\]+\\(?:documents|desktop|downloads)\\",
         r"private\s*key",
-        r"\\microsoft\\protect\\",
+        r"\\microsoft\\protect(?:\\|$)",
         r"ntds\.dit",
     )
 )
@@ -115,6 +115,77 @@ COMMAND_TOKEN = re.compile(
 )
 
 METHOD_CALL = re.compile(r"\.([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+
+# The Datto runner executes as SYSTEM. A verb-name heuristic alone is not a
+# safe read-only proof: an unrecognized executable can follow an observational
+# cmdlet, or be invoked via shell punctuation. Preserve a single simple
+# pipeline and explicitly validated event-log filter literals.
+_SAFE_EVENT_FILTER = re.compile(
+    r"(?i)@\{\s*LogName\s*=\s*'[A-Za-z][A-Za-z0-9_./-]{0,127}'"
+    r"(?:\s*;\s*(?:Id\s*=\s*[0-9]{1,6}(?:\s*,\s*[0-9]{1,6})*|"
+    r"StartTime\s*=\s*\(Get-Date\)\.AddDays\(-(?:[1-9]|[12][0-9]|30)\)))?\s*\}"
+)
+_EVENT_FILTER_LITERAL = re.compile(r"@\{[^{}]*\}")
+_UNSAFE_CONTROL = re.compile(r"[\r\n;&`$@{}()<>\[\]\x00]")
+_SIMPLE_COMMAND = re.compile(r"(?i)[a-z][a-z0-9]*-[a-z][a-z0-9]*|[a-z?][a-z0-9?]*")
+_WEVTUTIL_BOUNDED_QUERY = re.compile(
+    r"(?i)wevtutil(?:\.exe)?\s+qe\s+(?P<log>System|Application|Setup)"
+    r"\s+/c:(?P<count>[0-9]{1,3})(?:\s+/f:text)?"
+)
+
+
+def _translate_bounded_event_log_query(command: str) -> str | None:
+    """Translate a narrow native event-log read into an audited PowerShell read.
+
+    Native executables are never submitted to the dedicated diagnostic runner.
+    An unknown wevtutil form goes through the normal unknown-command denial.
+    """
+    match = _WEVTUTIL_BOUNDED_QUERY.fullmatch(command.strip())
+    if match is None:
+        return None
+    count = int(match.group("count"))
+    if count < 1 or count > 500:
+        return None
+    return f"Get-WinEvent -LogName '{match.group('log').title()}' -MaxEvents {count}"
+
+
+def _safe_pipeline_syntax(text: str) -> bool:
+    """Reject invocations, statements, interpolation and arbitrary pipelines.
+
+    One strict literal form of Get-WinEvent -FilterHashtable remains permitted
+    for historical read-only diagnostics; it cannot contain script blocks or
+    evaluated expressions beyond bounded Get-Date.AddDays.
+    """
+    filtered = text
+    for literal in _EVENT_FILTER_LITERAL.findall(text):
+        if _SAFE_EVENT_FILTER.fullmatch(literal) is None:
+            return False
+        filtered = filtered.replace(literal, "EVENT_FILTER", 1)
+    if _UNSAFE_CONTROL.search(filtered):
+        return False
+    if "||" in filtered or "|&" in filtered:
+        return False
+    segments = filtered.split("|")
+    if not segments or any(not part.strip() for part in segments):
+        return False
+    forbidden_parameters = re.compile(
+        r"(?i)(?:^|\s)-(credential|cimsession|session|connectionuri|"
+        r"scriptblock|argumentlist|encodedcommand|asjob)\b"
+    )
+    remote_target = re.compile(r"(?i)(?:^|\s)-computername\b")
+    for part in segments:
+        first = part.strip().split(None, 1)[0]
+        if _SIMPLE_COMMAND.fullmatch(first) is None:
+            return False
+        normalized = READ_ONLY_ALIASES.get(first.casefold(), first)
+        if normalized.casefold() not in SAFE_BARE_COMMANDS:
+            if "-" not in normalized or normalized.split("-", 1)[0].casefold() not in READ_ONLY_VERBS:
+                return False
+        if forbidden_parameters.search(part):
+            return False
+        if remote_target.search(part) and normalized.casefold() not in ACTIVE_PROBE_COMMANDS:
+            return False
+    return True
 
 
 @dataclass(frozen=True, slots=True)
@@ -209,6 +280,10 @@ class ReadOnlyPowerShellClassifier:
                 ("command exceeds read-only classifier size bound",),
             )
 
+        translated = _translate_bounded_event_log_query(text)
+        if translated is not None:
+            return cls.classify(translated)
+
         sensitive_reasons = tuple(
             f"sensitive pattern: {pattern.pattern}"
             for pattern in SENSITIVE_PATTERNS
@@ -226,6 +301,7 @@ class ReadOnlyPowerShellClassifier:
                 mutation_reasons,
                 sensitive=bool(sensitive_reasons),
             )
+        syntax_safe = _safe_pipeline_syntax(text)
 
         # An event channel name's Microsoft-Windows prefix is provider data,
         # not an executable command. Do not alter the command sent to Windows.
@@ -285,6 +361,14 @@ class ReadOnlyPowerShellClassifier:
         if unsafe_methods:
             reasons.extend(
                 f"unclassified method call: {name}" for name in unsafe_methods
+            )
+
+        if not syntax_safe:
+            return PowerShellClassification(
+                "sensitive" if sensitive_reasons else "uncertain",
+                sensitive_reasons or ("command contains unverified execution syntax or an unknown pipeline stage",),
+                active_probe=active_probe,
+                sensitive=bool(sensitive_reasons),
             )
 
         if reasons or not saw_observational:
@@ -354,12 +438,17 @@ class DattoRmmReadOnlyPowerShellPolicy:
                 + "; ".join(classification.reasons)
             )
 
-        normalized = str(command).strip()
+        original = str(command).strip()
+        translated = _translate_bounded_event_log_query(original)
+        normalized = translated or original
         return PreparedReadOnlyPowerShell(
             device_uid=target,
             operation="powershell.readonly",
             command=normalized,
-            normalized_arguments={},
+            normalized_arguments=(
+                {"source_command_sha256": hashlib.sha256(original.encode("utf-8")).hexdigest()}
+                if translated else {}
+            ),
             timeout_seconds=timeout,
             active_probe=classification.active_probe,
             classification=classification,

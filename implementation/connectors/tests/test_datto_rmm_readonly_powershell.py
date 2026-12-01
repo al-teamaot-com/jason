@@ -128,7 +128,6 @@ def test_mutating_or_stateful_commands_are_rejected(command):
     [
         "[Environment]::GetEnvironmentVariable('PATH')",
         "Get-Process | ForEach-Object { $_.Handles.ToString() }",
-        "Invoke-Command -ComputerName server1 -ScriptBlock { Get-Service }",
     ],
 )
 def test_ambiguous_constructs_fail_closed(command):
@@ -141,6 +140,49 @@ def test_ambiguous_constructs_fail_closed(command):
             device_uid="device-uid-1",
             command=command,
         )
+
+
+def test_remote_invoke_command_is_rejected_as_mutating():
+    classification = ReadOnlyPowerShellClassifier.classify(
+        "Invoke-Command -ComputerName server1 -ScriptBlock { Get-Service }"
+    )
+    assert classification.classification == "mutating"
+
+
+@pytest.mark.parametrize("command", [
+    "Get-Service; C:\\Tools\\unknown.exe",
+    "Get-Service | cmd /c whoami",
+    "Get-Service | C:\\Tools\\unknown.exe",
+    "Get-Service | & { Get-Process }",
+    "Get-Service | powershell -EncodedCommand AAAA",
+    "Get-Process -Name $(Get-Date)",
+    "Get-Service -ComputerName anotherclient",
+    "Get-WinEvent -LogName System -MaxEvents 10 -ComputerName anotherclient",
+    "Get-WinEvent -FilterHashtable @{LogName='System';Command='Get-Process'}",
+])
+def test_standing_read_rejects_unknown_execution_and_remote_target(command):
+    assert not ReadOnlyPowerShellClassifier.classify(command).allowed_as_read_only
+    with pytest.raises(PermissionError):
+        policy().prepare_command(device_uid="device-uid-1", command=command)
+
+
+@pytest.mark.parametrize("source,expected", [
+    ("wevtutil qe System /c:10", "Get-WinEvent -LogName 'System' -MaxEvents 10"),
+    ("wevtutil.exe qe Application /c:500 /f:text", "Get-WinEvent -LogName 'Application' -MaxEvents 500"),
+])
+def test_bounded_native_event_log_query_is_normalized_before_remote_execution(source, expected):
+    assert ReadOnlyPowerShellClassifier.classify(source).allowed_as_read_only
+    prepared = policy().prepare_command(device_uid="device-uid-1", command=source)
+    assert prepared.command == expected
+    assert prepared.normalized_arguments["source_command_sha256"]
+
+
+@pytest.mark.parametrize("command", [
+    "wevtutil cl System", "wevtutil qe Security /c:10",
+    "wevtutil qe System /c:501", "wevtutil qe System /c:10 & whoami",
+])
+def test_unbounded_or_nonread_native_event_log_queries_do_not_execute(command):
+    assert not ReadOnlyPowerShellClassifier.classify(command).allowed_as_read_only
 
 
 @pytest.mark.parametrize(
