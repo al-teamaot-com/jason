@@ -48,7 +48,9 @@ COORDINATED_POLICY = Path("/etc/jason-owner-release/scoped-backport-coordinated-
 COORDINATED_HOST = Path("/usr/local/lib/jason/scoped-backport/tools/scoped_backport_coordinated_host.py")
 RETIRED_UNITS = (TIMERS[0], SERVICES[0])
 WATCHDOG_UNITS = (TIMERS[1], SERVICES[1])
+OWNER_PROFILE_SOURCE = "config/jason-owner-authorization-profile.json"
 RETIRE_SOURCE_FILES = frozenset({
+    OWNER_PROFILE_SOURCE,
     "tools/pmv4_e_engineering_manager_install.py",
     "tools/pmv4_e_engineering_manager_guard.py",
     "tools/pmv4_e_engineering_manager_client.py",
@@ -3150,6 +3152,22 @@ class EngineeringRetirement(NativeAdapter):
         return json.loads(self.command(
             ["/usr/bin/python3","-I","-B","-c",script],130))
 
+    def required_owner_oid(self):
+        policy=json.loads(self.code[OWNER_PROFILE_SOURCE])
+        need(isinstance(policy,dict)
+             and policy.get("schema_version")=="1.0"
+             and policy.get("enabled") is True
+             and policy.get("policy_id")=="aot-jason-owner-exact-entra-v1"
+             and policy.get("microsoft_admin_jason_owner_authority") is False
+             and policy.get("approval_per_exact_action") is True
+             and re.fullmatch(r"[0-9a-f-]{36}",
+                              str(policy.get("jason_owner_object_id",""))) is not None
+             and re.fullmatch(r"[0-9a-f-]{36}",
+                              str(policy.get("microsoft_admin_object_id",""))) is not None
+             and policy["jason_owner_object_id"]!=policy["microsoft_admin_object_id"],
+             "RETIREMENT_CANONICAL_LICENSED_OWNER_REQUIRED")
+        return policy["jason_owner_object_id"]
+
     def inspect_retirement(self):
         need(not os.path.lexists(RETIRE_RECEIPT)
              and not os.path.lexists(self.retirement_directory)
@@ -3297,6 +3315,8 @@ class EngineeringRetirement(NativeAdapter):
             "protected_services_not_restarted":list(self.p["PEERS"]),
             "production_authority":False,"provider_writes":False,
             "freeze_or_hold_change":False,"owner_identity_required":True,
+            "required_owner_oid":self.required_owner_oid(),
+            "owner_policy_sha256":digest(self.code[OWNER_PROFILE_SOURCE]),
             "rollback_authorized":True,
             "installation_targets":sorted(str(t) for t in after | {RETIRE_RECEIPT}),
             "before":{str(k):describe(v) for k,v in before.items()},
@@ -3361,6 +3381,10 @@ class EngineeringRetirement(NativeAdapter):
         need(exact_scope_sha == self.scope_sha,
              "RETIREMENT_EXACT_SCOPE_REQUIRED")
         actor = self.n["owner"](plan)
+        need(isinstance(actor,str) and actor.lower()==plan["required_owner_oid"]
+             and actor.lower()!=json.loads(self.code[OWNER_PROFILE_SOURCE])[
+                 "microsoft_admin_object_id"],
+             "RETIREMENT_LICENSED_OWNER_IDENTITY_MISMATCH")
         with self.n["locks"]():
             need(source_review(self.candidate, self.p,
                     source_files=RETIRE_SOURCE_FILES,
@@ -3482,6 +3506,9 @@ class EngineeringRetirement(NativeAdapter):
              and plan.get("preserve_watchdog")==list(WATCHDOG_UNITS)
              and plan.get("retire_only")==list(RETIRED_UNITS)
              and plan.get("owner_identity_required") is True
+             and plan.get("required_owner_oid")==self.required_owner_oid()
+             and plan.get("owner_policy_sha256")==digest(self.code[OWNER_PROFILE_SOURCE])
+             and row.get("owner_oid")==plan["required_owner_oid"]
              and plan.get("provider_writes") is False
              and plan.get("production_authority") is False
              and plan.get("freeze_or_hold_change") is False

@@ -109,6 +109,7 @@ def test_retirement_reuses_exact_existing_root_authority_and_finite_sources():
     assert m.RETIRED_UNITS==(m.TIMERS[0],m.SERVICES[0])
     assert m.WATCHDOG_UNITS==(m.TIMERS[1],m.SERVICES[1])
     assert m.RETIRE_RECEIPT.parent==m.RECEIPT.parent
+    assert m.OWNER_PROFILE_SOURCE in m.RETIRE_SOURCE_FILES
     assert {"tools/pmv4_e_engineering_manager_guard.py",
             "tools/pmv4_e_engineering_manager_client.py",
             "tools/scoped_backport_coordinated_host.py",
@@ -170,8 +171,19 @@ def test_interrupted_retirement_recovery_requires_exact_prior_owner_journal(
             before[p],after[p]=prior_image,final_image
     mock_pause=m.image(b"original owner pause receipt",1000,0o600)
     monkeypatch.setattr(m,"PAUSE",tmp_path/"owner-pause.json")
+    owner_id="00000000-0000-4000-8000-000000000001"
+    owner_policy={
+        "schema_version":"1.0","policy_id":"aot-jason-owner-exact-entra-v1",
+        "enabled":True,"microsoft_admin_jason_owner_authority":False,
+        "approval_per_exact_action":True,
+        "jason_owner_object_id":owner_id,
+        "microsoft_admin_object_id":"00000000-0000-4000-8000-000000000002",
+    }
+    owner_raw=m.canon(owner_policy)
     plan={
         "action":m.RETIRE_ACTION,
+        "required_owner_oid":owner_id,
+        "owner_policy_sha256":h(owner_raw),
         "pause_sha256":h(mock_pause[0]),
         "protected_health":{"controls":{"breaker":"closed"}},
         "policy":{"candidate_sha":candidate,"rollback_sha":m.LKG},
@@ -181,7 +193,8 @@ def test_interrupted_retirement_recovery_requires_exact_prior_owner_journal(
         "owner_identity_required":True,
         "provider_writes":False,"production_authority":False,
         "freeze_or_hold_change":False,"rollback_authorized":True,
-        "source_hashes":{"tools/mock.py":h(b"source")},
+        "source_hashes":{"tools/mock.py":h(b"source"),
+                         m.OWNER_PROFILE_SOURCE:h(owner_raw)},
         "installation_targets":sorted(str(p) for p in fixed | {m.RETIRE_RECEIPT}),
         "before":{str(p):m.describe(image) for p,image in before.items()},
         "after":{str(p):m.describe(image) for p,image in after.items()},
@@ -198,7 +211,7 @@ def test_interrupted_retirement_recovery_requires_exact_prior_owner_journal(
     scope_hash=h(m.canon(plan))
     approved={"schema_version":"1.0","action":m.RETIRE_ACTION,
               "scope":plan,"scope_sha256":scope_hash,
-              "owner_oid":"00000000-0000-4000-8000-000000000001",
+              "owner_oid":owner_id,
               "approved_at":datetime.now(timezone.utc).isoformat(),
               "before_images":m.encode(before),"after_images":m.encode(after)}
     record=m.canon(approved)
@@ -219,7 +232,8 @@ def test_interrupted_retirement_recovery_requires_exact_prior_owner_journal(
             self.candidate=candidate
             self.release=root/"releases"/candidate/"tools"
             self.retirement_directory=journal
-            self.code={"tools/mock.py":b"source"}
+            self.code={"tools/mock.py":b"source",
+                       m.OWNER_PROFILE_SOURCE:owner_raw}
             self.g={"ARTIFACTS":{"owner_approved_development_worker.py":None},
                     "validate_receipt":lambda value:value}
             self.n={"locks":lambda:nullcontext(),
@@ -251,3 +265,26 @@ def test_interrupted_retirement_recovery_requires_exact_prior_owner_journal(
     (journal/"approval.json").write_bytes(m.canon(invalid))
     with pytest.raises(PermissionError,match="RETIREMENT_RECOVERY_SCOPE_INVALID"):
         Engine().recover_retirement()
+
+
+def test_signed_retirement_denies_legacy_admin_as_owner_even_if_legacy_signer_allows_it():
+    from copy import deepcopy
+    owner="00000000-0000-4000-8000-000000000001"
+    admin="00000000-0000-4000-8000-000000000002"
+    policy={"schema_version":"1.0","enabled":True,
+            "policy_id":"aot-jason-owner-exact-entra-v1",
+            "jason_owner_object_id":owner,
+            "microsoft_admin_object_id":admin,
+            "approval_per_exact_action":True,
+            "microsoft_admin_jason_owner_authority":False}
+    e=m.EngineeringRetirement.__new__(m.EngineeringRetirement)
+    e.code={m.OWNER_PROFILE_SOURCE:m.canon(policy)}
+    assert e.required_owner_oid()==owner
+    for k,v in (("enabled",False),("approval_per_exact_action",False),
+                ("microsoft_admin_jason_owner_authority",True),
+                ("jason_owner_object_id",admin),("policy_id","legacy")):
+        tampered=deepcopy(policy)
+        tampered[k]=v
+        e.code={m.OWNER_PROFILE_SOURCE:m.canon(tampered)}
+        with pytest.raises(PermissionError,match="CANONICAL_LICENSED_OWNER_REQUIRED"):
+            e.required_owner_oid()
