@@ -757,3 +757,172 @@ def test_post_release_review_uses_same_verified_floor_and_references(monkeypatch
     with pytest.raises(PermissionError,match="HEALTH"):
         n.post_release_review(host,manifest,V2,vars(p),module,**kw)
     assert not list(reviews.iterdir())
+
+
+@pytest.fixture
+def terminal_historical_sibling(tmp_path, monkeypatch, fixture):
+    rows, original_plan = fixture
+    # Synthetic IDs must have distinct 12-character prefixes, as real Docker
+    # IDs do. The scanner intentionally searches both full and short IDs.
+    old_ids = [item["id"] for item in original_plan["retirements"][0]["retained_siblings"]
+               + [original_plan["retirements"][0]["target"]]]
+    assert len(old_ids) == 2
+    raw = json.dumps(original_plan)
+    for old_id, prefix in zip(old_ids, ("19fdd2c3294f", "23ac4de8369b")):
+        raw = raw.replace(old_id, prefix + old_id[12:])
+    prior_plan = json.loads(raw)
+    original = prior_plan["retirements"][0]
+    sibling = original["retained_siblings"][0]
+    root = tmp_path / "root-ledger"
+    record = root / ("a" * 40) / ("release-" + "b" * 16)
+    record.mkdir(parents=True)
+    scope = {"action": n.ACTION,"policy":{"candidate_sha":"a"*40},
+             "release_id":record.name,"plan":prior_plan,"retention_policy":POLICY}
+    approval = {"scope":scope,"scope_sha256":n.digest(scope),
+                "owner_oid":"bee80bdc-ffb0-4c50-b453-c09d4d411f5f"}
+    receipt = {"status":"archived_and_retired","scope_sha256":n.digest(scope),
+               "retirement":original,"archive_receipt_sha256":"d"*64}
+    result = {"scope_sha256":n.digest(scope),
+              "status":"historical_rollback_capacity_verified","removed":1}
+    (record/"approval.json").write_bytes(n.canonical(approval))
+    (record/(original["target"]["id"]+".json")).write_bytes(n.canonical(receipt))
+    (record/"result.json").write_bytes(n.canonical(result))
+    monkeypatch.setattr(n,"LEDGER",root)
+    original_read=n.read
+    # Disposable test files are owned by CI, not the Root user. Production
+    # always applies native read(private=True) with Root-only custody.
+    monkeypatch.setattr(n,"read",lambda path,**kwargs:original_read(path))
+    return root,record,sibling,approval,result,receipt
+
+
+def test_terminal_historical_sibling_remains_blocked_without_explicit_review(terminal_historical_sibling):
+    root,record,sibling,approval,result,receipt=terminal_historical_sibling
+    assert n.scan_references(vars(p),[sibling],roots=(root,))=={sibling["id"]}
+    proof={}
+    assert n.scan_references(vars(p),[sibling],roots=(root,),
+                             historical_successor_review=proof)==set()
+    assert len(proof[sibling["id"]])==2
+    assert {Path(x["record"]).name for x in proof[sibling["id"]]}=={
+        "approval.json",receipt["retirement"]["target"]["id"]+".json"}
+    assert all(x["approval_sha256"]==n.digest(n.canonical(approval))
+               and x["result_sha256"]==n.digest(n.canonical(result))
+               for x in proof[sibling["id"]])
+
+
+@pytest.mark.parametrize("fault",[
+    "unresolved","wrong_owner","bad_scope","missing_archive_receipt",
+    "foreign_receipt","unrelated_reference","same_container_predecessor"])
+def test_historical_sibling_never_exempts_unverified_or_foreign_references(
+        terminal_historical_sibling,fault):
+    root,record,sibling,approval,result,receipt=terminal_historical_sibling
+    old=receipt["retirement"]["target"]["id"]
+    if fault=="unresolved":
+        (record/"result.json").unlink()
+    elif fault=="wrong_owner":
+        approval["owner_oid"]="foreign"
+        (record/"approval.json").write_bytes(n.canonical(approval))
+    elif fault=="bad_scope":
+        approval["scope_sha256"]="f"*64
+        (record/"approval.json").write_bytes(n.canonical(approval))
+    elif fault=="missing_archive_receipt":
+        (record/(old+".json")).unlink()
+    elif fault=="foreign_receipt":
+        receipt["status"]="planned"
+        (record/(old+".json")).write_bytes(n.canonical(receipt))
+    elif fault=="unrelated_reference":
+        (root/"external.json").write_bytes(n.canonical({"live_rollback_id":sibling["id"]}))
+    elif fault=="same_container_predecessor":
+        receipt["retirement"]["target"]["id"]=sibling["id"]
+        (record/(old+".json")).write_bytes(n.canonical(receipt))
+        approval["scope"]["plan"]["retirements"][0]["target"]["id"]=sibling["id"]
+        approval["scope_sha256"]=n.digest(approval["scope"])
+        (record/"approval.json").write_bytes(n.canonical(approval))
+        result["scope_sha256"]=approval["scope_sha256"]
+        (record/"result.json").write_bytes(n.canonical(result))
+    review={}
+    if fault in ("wrong_owner","bad_scope","missing_archive_receipt","foreign_receipt"):
+        with pytest.raises(PermissionError):
+            n.scan_references(vars(p),[sibling],roots=(root,),historical_successor_review=review)
+    else:
+        assert n.scan_references(vars(p),[sibling],roots=(root,),
+                                 historical_successor_review=review)=={sibling["id"]}
+        if fault == "same_container_predecessor":
+            assert review=={}  # Never proposes retiring its own predecessor.
+
+
+def test_retained_sibling_review_rejects_audit_and_active_reference(tmp_path,fixture):
+    _,plan=fixture
+    sibling=plan["retirements"][0]["retained_siblings"][0]
+    root=tmp_path/"audit-journal"
+    root.mkdir()
+    (root/"approval.json").write_bytes(n.canonical({
+        "historical_retained_sibling":sibling["id"]}))
+    report={}
+    assert n.scan_references(vars(p),[sibling],roots=(root,),
+                             historical_successor_review=report)=={sibling["id"]}
+    assert report=={}
+
+
+@pytest.mark.parametrize("fault",["none","archived_bytes_changed","archive_unavailable"])
+def test_historical_successor_requires_old_archive_independent_readback(
+        terminal_historical_sibling,monkeypatch,fault):
+    root,record,sibling,approval,result,receipt=terminal_historical_sibling
+    proposals={}
+    assert n.scan_references(vars(p),[sibling],roots=(root,),historical_successor_review=proposals)==set()
+    bound=proposals[sibling["id"]]
+    prior_archive={"metadata_sha256":"a"*64,"rootfs":{"sha256":"c"*64}}
+    receipt["archive_receipt_sha256"]=n.digest(prior_archive)
+    old=receipt["retirement"]["target"]["id"]
+    (record/(old+".json")).write_bytes(n.canonical(receipt))
+    proposals={}
+    n.scan_references(vars(p),[sibling],roots=(root,),historical_successor_review=proposals)
+    bound=proposals[sibling["id"]]
+    monkeypatch.setattr(n,"ARCHIVE",root/"archives")
+    old_archive_path=root/"archives"/record.relative_to(root)/old
+    if fault=="archive_unavailable":
+        def missing(*args,**kwargs):raise PermissionError("archived original missing")
+        monkeypatch.setattr(n,"archive_proof",missing)
+    else:
+        observed=prior_archive if fault=="none" else {"metadata_sha256":"f"*64}
+        monkeypatch.setattr(n,"archive_proof",lambda *args,**kwargs:observed)
+    if fault=="none":
+        n.verify_historical_predecessor_archives({},vars(p),bound)
+    else:
+        with pytest.raises(PermissionError):
+            n.verify_historical_predecessor_archives({},vars(p),bound)
+
+
+def test_historical_successor_recheck_rejects_additional_live_id_reference(
+        terminal_historical_sibling,monkeypatch):
+    root,record,sibling,approval,result,receipt=terminal_historical_sibling
+    proof={}
+    assert n.scan_references(vars(p),[sibling],roots=(root,),historical_successor_review=proof)==set()
+    monkeypatch.setattr(n,"REFERENCE_ROOTS",(root,))
+    bound=sorted(proof[sibling["id"]],key=lambda x:x["record"])
+    n.verify_historical_successor_references(vars(p),sibling,root/"future-exact-approval",bound)
+    (root/"live_dependency.json").write_bytes(n.canonical({"active_container_id":sibling["id"]}))
+    with pytest.raises(PermissionError,match="HISTORICAL_SUCCESSOR_REFERENCES_CHANGED"):
+        n.verify_historical_successor_references(vars(p),sibling,root/"future-exact-approval",bound)
+
+
+@pytest.mark.parametrize("existing,capacity,requested,expected",[
+    (3,3,1,1), (3,3,2,2), (3,4,2,1), (3,3,3,3)])
+def test_successor_selection_retires_only_needed_slots(existing,capacity,requested,expected):
+    names=[f"rollback-{i:02d}" for i in range(existing)]
+    reviewed={"maximum":capacity,"before_names":names,
+              "retirements":[{"target":{"name":name}} for name in names]}
+    selected=n.restrict_to_required_retirements(reviewed,names,requested)
+    assert len(selected["retirements"])==expected
+    assert selected["after_names"]==names[expected:]
+    assert len(selected["after_names"])+requested<=capacity
+    assert reviewed["retirements"]!=selected["retirements"] or expected==existing
+
+
+@pytest.mark.parametrize("existing,capacity,requested",[
+    (2,3,1), (3,3,0), (3,3,7), (3,3,4)])
+def test_successor_selection_cannot_overdelete_or_overallocate(existing,capacity,requested):
+    names=[f"rollback-{i:02d}" for i in range(existing)]
+    plan={"maximum":capacity,"before_names":names,"retirements":
+          [{"target":{"name":names[0]}}]}
+    with pytest.raises(PermissionError):
+        n.restrict_to_required_retirements(plan,names,requested)
