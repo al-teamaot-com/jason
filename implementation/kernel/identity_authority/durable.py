@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import time
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
@@ -111,10 +112,26 @@ class SQLiteIdentityAuthorityStore:
             )
 
     def get_identity(self, identity_id: str) -> IdentityRecord | None:
-        row = self.connection.execute(
-            "SELECT payload FROM identities WHERE identity_id=?", (identity_id,)
-        ).fetchone()
-        return None if row is None else IdentityRecord(**json.loads(row["payload"]))
+        # A bounded re-read is safe: identity lookup is read-only, and a
+        # temporarily busy shared authority database must never be interpreted
+        # as an absent or unauthorized identity. Permanent contention and all
+        # non-contention database failures still propagate fail-closed.
+        for attempt in range(3):
+            try:
+                row = self.connection.execute(
+                    "SELECT payload FROM identities WHERE identity_id=?", (identity_id,)
+                ).fetchone()
+                return None if row is None else IdentityRecord(**json.loads(row["payload"]))
+            except sqlite3.OperationalError as exc:
+                # Extended SQLite codes share the low eight bits of BUSY/LOCKED.
+                code = getattr(exc, "sqlite_errorcode", None)
+                busy = isinstance(code, int) and (code & 0xff) in (
+                    sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED,
+                )
+                if not busy or attempt == 2:
+                    raise
+                time.sleep((0.1, 0.25)[attempt])
+        raise AssertionError("unreachable identity read retry state")
 
     def put_grant(self, record: AuthorityGrant) -> None:
         with self.connection:
