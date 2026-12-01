@@ -47,8 +47,18 @@ def read_routing():
             and set(j.get("artifact_sources", {})) == ARTIFACTS):
         raise PermissionError("ENGINEERING_MANAGER_SUCCESSOR_PROOF_INVALID")
     root = GUARD.parent / "releases" / j["candidate_sha"] / "tools"
+    successor = j.get("controller_successor_sha")
+    refreshed = {"release_manager_host_runner.py", "pmv4_e_engineering_manager_client.py"}
+    if successor is not None:
+        if (j.get("engineering_retired") is not True
+                or not isinstance(successor,str)
+                or re.fullmatch("[0-9a-f]{40}",successor) is None
+                or successor == j["candidate_sha"]):
+            raise PermissionError("ENGINEERING_MANAGER_UNTRUSTED_REFRESH_SOURCE")
+        newer = GUARD.parent / "releases" / successor / "tools"
     for name, row in j["artifact_sources"].items():
-        if not (isinstance(row, dict) and row.get("source") == str(root / name)
+        pinned = newer / name if successor is not None and name in refreshed else root / name
+        if not (isinstance(row, dict) and row.get("source") == str(pinned)
                 and isinstance(row.get("sha256"), str) and re.fullmatch("[0-9a-f]{64}", row["sha256"])):
             raise PermissionError("ENGINEERING_MANAGER_ARTIFACT_PROOF_INVALID")
     return j
