@@ -106,9 +106,6 @@ from jason_mcp.production_read_acceptance import record_authenticated_owner_read
 from starlette.requests import Request as StarletteRequest
 from starlette.responses import JSONResponse
 
-from jason_runtime.autotask_ticket_create import (
-    SERVICE_TICKET_CREATE,
-)
 from orchestrator.provider_health_canary_policy import (
     PROVIDER_HEALTH_CANARY_CAPABILITIES,
     PROVIDER_HEALTH_CANARY_POLICY_ID,
