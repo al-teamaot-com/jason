@@ -6,15 +6,18 @@ The selected source policy stays v3.1 until a separately signed exact release.
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
 import pytest
 
-import release_manager_host_runner as manager
-from jason_runtime.mobile_release_approval import read_mobile_release_policy
-
-
 ROOT = Path(__file__).resolve().parents[2]
+# The installed manager is a source module, not a published Python package.
+# Load it through the repository's existing tool module path, without touching
+# any native Root state or invoking its command-line entrypoint.
+sys.path.insert(0, str(ROOT / "tools"))
+import release_manager_host_runner as manager  # noqa: E402
+from jason_runtime.mobile_release_approval import read_mobile_release_policy  # noqa: E402
 ACTIVE = ROOT / "config/mobile-release-approval-policy.json"
 CANDIDATE = ROOT / "config/mobile-release-approval-policy-v4.1-candidate.json"
 
