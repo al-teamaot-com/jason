@@ -168,14 +168,14 @@ jobs:
           # This disposable compatibility build is NOT a claim that the
           # public Python base equals the installed Root-attested MCP LKG.
           # Its digest and change in base are explicit in review evidence.
-          docker build --pull             --build-arg BASE_IMAGE=python:3.12.14-slim-bookworm             --label "org.opencontainers.image.revision=$EXPECTED_CANDIDATE_SHA"             --label "com.teamaot.jason.source_revision=$EXPECTED_CANDIDATE_SHA"             --label "com.teamaot.jason.deployment-purpose=isolated-preproduction"             --tag "$tag" --file infrastructure/jason-mcp/Dockerfile .
+          docker build --pull             --build-arg BASE_IMAGE=docker.io/library/python:3.12.14-slim-bookworm@sha256:392307d22300de8b5986851a12d9176dfc0fc073e65bf6523ebd7dcbeb23564e             --label "org.opencontainers.image.revision=$EXPECTED_CANDIDATE_SHA"             --label "com.teamaot.jason.source_revision=$EXPECTED_CANDIDATE_SHA"             --label "com.teamaot.jason.deployment-purpose=isolated-preproduction"             --tag "$tag" --file infrastructure/jason-mcp/Dockerfile .
           test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$tag")" = "$EXPECTED_CANDIDATE_SHA"
           docker run --rm --pull never --network none --read-only             --cap-drop ALL --security-opt no-new-privileges             --pids-limit 64 --memory 256m --user 1000:1000             --entrypoint python "$tag" -c 'import jason_mcp.server; import jason_runtime.main'
           mkdir -p "$RUNNER_TEMP/jason-mcp-oci"
           docker save --output "$RUNNER_TEMP/jason-mcp-oci/image.docker.tar" "$tag"
           echo "candidate_sha=$EXPECTED_CANDIDATE_SHA" > "$RUNNER_TEMP/jason-mcp-oci/manifest.txt"
           echo "image_id=$(docker image inspect --format '{{.Id}}' "$tag")" >> "$RUNNER_TEMP/jason-mcp-oci/manifest.txt"
-          echo "base_requested=python:3.12.14-slim-bookworm" >> "$RUNNER_TEMP/jason-mcp-oci/manifest.txt"
+          echo "base_requested=docker.io/library/python:3.12.14-slim-bookworm@sha256:392307d22300de8b5986851a12d9176dfc0fc073e65bf6523ebd7dcbeb23564e" >> "$RUNNER_TEMP/jason-mcp-oci/manifest.txt"
           echo "base_equivalent_to_live_mcp=UNVERIFIED" >> "$RUNNER_TEMP/jason-mcp-oci/manifest.txt"
           echo "production_authority=NONE" >> "$RUNNER_TEMP/jason-mcp-oci/manifest.txt"
           echo "source_archive_sha256=$(sha256sum "$RUNNER_TEMP/jason-mcp-oci/image.docker.tar" | cut -d' ' -f1)" >> "$RUNNER_TEMP/jason-mcp-oci/manifest.txt"
