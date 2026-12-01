@@ -1,7 +1,7 @@
 # PMv4.11112026.1 — Jason development operating contract
 
 **Source of design intent:** `Project Jason PMv4_outline.docx` in Project sources, added 2026-11-11.
-**Canonical constitutional source:** `docs/foundation/J-002-Constitution.md` in the current repository; see `docs/governance/README.md` and `docs/control/DOCUMENTATION-REGISTER.md` for its authoritative status. The November 3 `Project_Jason_Governance_Handbook_Updated.docx` is an older compilation: its Part I must not override J-002. Apply its Operating Agreement (Part II), Communication Agreement (Part III), PMV3 release agreement (Part IV), and release efficiency standard (Part V) only where currently effective and not superseded by approved later decisions.
+**Canonical constitutional source:** `docs/foundation/J-002-Constitution.md` in the current repository; see `docs/governance/README.md` and `docs/control/DOCUMENTATION-REGISTER.md` for its authoritative status. The November 3 `Project_Jason_Governance_Handbook_Updated.docx` is **later-dated**, but its Part I contains a different ten-article constitutional account. The repository's explicit authority map identifies J-002 as canonical; do not infer that chronology alone resolves this conflict or silently discard a later approved decision. Reconcile the Handbook's constitutional statements against J-002 and later approved decisions before changing policy. Continue to apply Parts II-V where currently effective and not superseded.
 **Status:** PMv4 is the Owner's requested development target, not an already deployed or formally amended production agreement. Follow approved operating constraints until separately amended.
 
 ## Operating mission
