@@ -361,3 +361,22 @@ def test_retirement_installation_targets_combine_existing_image_keys_and_receipt
     after={Path("/etc/systemd/system/jason-self-heal-watchdog.timer"):None}
     evaluated=eval(expression,{"RETIRE_RECEIPT":m.RETIRE_RECEIPT,"after":after})
     assert evaluated==sorted((str(next(iter(after))),str(m.RETIRE_RECEIPT)))
+
+
+
+def test_retirement_preflight_allows_inflight_watchdog_but_never_active_engineering():
+    def state(mode,pid="0",unit="static"):
+        return {"ActiveState":mode,"MainPID":pid,"UnitFileState":unit}
+    for service in m.SERVICES:
+        assert m.retirement_preflight_service_allowed(service,state("inactive"))
+        assert not m.retirement_preflight_service_allowed(service,state("inactive","1"))
+        assert not m.retirement_preflight_service_allowed(service,state("failed"))
+        assert not m.retirement_preflight_service_allowed(service,state("inactive",unit="disabled"))
+    for mode in ("active","activating","deactivating"):
+        assert m.retirement_preflight_service_allowed(m.SERVICES[1],state(mode,"123"))
+        assert not m.retirement_preflight_service_allowed(m.SERVICES[0],state(mode,"123"))
+    source=(ROOT/"tools/pmv4_e_engineering_manager_install.py").read_text()
+    assert 'self.systemctl(["stop", TIMERS[1]])' in source
+    assert 'deadline=time.monotonic()+90' in source
+    assert 'RETIREMENT_WATCHDOG_DID_NOT_EXIT_NATURALLY' in source
+    assert 'self.systemctl(["stop", SERVICES[1]])' not in source

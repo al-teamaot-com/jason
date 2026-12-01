@@ -3103,6 +3103,18 @@ class FinalRetirementRetry(PipelineSuccessor):
         return self.retirement_helper()["activate"](self,globals())
 
 
+def retirement_preflight_service_allowed(name, state):
+    # The independent watchdog may be running at review time. Its next
+    # invocation is stopped by the timer transaction, and the current one
+    # is allowed to exit naturally before any signed bytes are replaced.
+    if not isinstance(state, dict) or state.get("UnitFileState") != "static":
+        return False
+    if state.get("ActiveState") == "inactive":
+        return state.get("MainPID", "0") in ("0", "")
+    return (name == SERVICES[1]
+            and state.get("ActiveState") in ("active", "activating", "deactivating"))
+
+
 def retirement_policy_delta(policy):
     """Remove only the two engineering unit declarations, preserve watchdog."""
     need(isinstance(policy, dict) and policy.get("schema_version") == "1.0",
@@ -3273,8 +3285,7 @@ class EngineeringRetirement(NativeAdapter):
                      and state.get("UnitFileState") == "enabled",
                      "RETIREMENT_SYSTEM_TIMER_NOT_ACTIVE:" + name)
             else:
-                need(state.get("ActiveState") == "inactive"
-                     and state.get("MainPID") in ("0", ""),
+                need(retirement_preflight_service_allowed(name, state),
                      "RETIREMENT_SYSTEM_SERVICE_BUSY:" + name)
         pause_image = snapshot(PAUSE)
         need(pause_image is not None and pause_image[1:] == (1000, 1000, 0o600),
@@ -3487,8 +3498,24 @@ class EngineeringRetirement(NativeAdapter):
                 self.systemctl(["stop", TIMERS[1]])
                 mutated=True
                 self.systemctl(["disable", "--now", TIMERS[0]])
-                need(all(self.properties(n,False).get("ActiveState")=="inactive"
-                         for n in SERVICES), "RETIREMENT_SERVICE_NOT_QUIESCENT")
+                # Never terminate a running self-heal execution. Stopping its
+                # timer prevents the next invocation; wait for the existing
+                # one to exit successfully before switching its signed guard.
+                deadline=time.monotonic()+90
+                while True:
+                    current={n:self.properties(n,False) for n in SERVICES}
+                    need(current[SERVICES[0]].get("ActiveState")=="inactive"
+                         and current[SERVICES[0]].get("MainPID","0") in ("0",""),
+                         "RETIREMENT_ENGINEERING_SERVICE_NOT_QUIESCENT")
+                    active=current[SERVICES[1]].get("ActiveState")
+                    if (active=="inactive" and
+                            current[SERVICES[1]].get("MainPID","0") in ("0","")):
+                        break
+                    need(retirement_preflight_service_allowed(
+                         SERVICES[1],current[SERVICES[1]])
+                         and time.monotonic()<deadline,
+                         "RETIREMENT_WATCHDOG_DID_NOT_EXIT_NATURALLY")
+                    time.sleep(2)
                 for folder in (self.release.parent, self.release):
                     folder.mkdir(mode=0o755)
                     self.n["sync_dir"](folder.parent)
