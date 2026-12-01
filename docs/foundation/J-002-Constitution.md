@@ -1,7 +1,9 @@
 # J-002 — The Jason Constitution
 
-**Version:** Draft 0.4  
-**Status:** Approved foundation draft
+**Version:** 0.5 (Foundation Update #1; 2026-12-01)  
+**Status:** Owner-approved constitutional amendment, effective upon protected merge  
+**Prior version:** Draft 0.4 (approved foundation draft; 19 articles)  
+**Decision provenance:** Foundation Update issue #2885, draft PR #2886, and MIG-DOC-014 in `docs/control/DOCUMENTATION-MIGRATION-ISSUES.md`. The Owner approved J-002 as the controlling 19-article Constitution, treating the Handbook's reproduced ten-article Canon as historical constitutional context. This amendment does not change operational approval or production policy.
 
 ## Purpose
 
