@@ -301,7 +301,7 @@ def _powershell_is_deterministically_read_only(
         # time/ID/hashtable selectors use the dedicated read-only endpoint.
         if command_name in ("get-winevent", "get-eventlog"):
             count_match = re.search(
-                r"(?i)(?:^|\\s)-(?:MaxEvents|Newest)\\s+(\\d{1,3})(?=\\s|$)",
+                r"(?i)(?:^|\s)-(?:MaxEvents|Newest)\s+(\d{1,3})(?=\s|$)",
                 segment,
             )
             if count_match is None or not 1 <= int(count_match.group(1)) <= 500:
