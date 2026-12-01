@@ -30,6 +30,7 @@ RETIREMENT = RECEIPT.with_name("engineering-timer-retirement-accepted.json")
 RETIREMENT_ACTION = "RETIRE-EXACT-AUTONOMOUS-ENGINEERING-KEEP-WATCHDOG"
 MANAGER_REFRESH = RECEIPT.with_name("release-manager-controller-successor-accepted.json")
 MANAGER_REFRESH_ACTION = "MAINTAIN-EXACT-RETIRED-PMV4-RELEASE-CONTROLLER"
+MANAGER_ADVANCES = RECEIPT.with_name("release-manager-controller-advances")
 RETAINED = (TIMERS[1], SERVICES[1])
 RETIRED = (TIMERS[0], SERVICES[0])
 ARTIFACTS = {
@@ -265,13 +266,100 @@ def validate_manager_refresh(row, retirement, retirement_raw):
     return row
 
 
+def validate_manager_advance(row, previous, previous_raw, retirement, retirement_raw):
+    """Fail closed on an immutable, exact, separately Owner-authorized successor.
+
+    A successor is only a replacement of the already signed controller;
+    it cannot change the retired engineering topology or grant production.
+    """
+    fields = {
+        "schema_version", "action", "state", "candidate_sha",
+        "predecessor_candidate_sha", "predecessor_receipt_sha256",
+        "retirement_candidate_sha", "retirement_receipt_sha256",
+        "scope_sha256", "approval_sha256", "guard_sha256",
+        "runner_sha256", "previous_runner_sha256",
+        "client_sha256", "previous_client_sha256", "owner_oid",
+        "accepted_at", "rollback_authorized", "provider_writes",
+        "production_authority",
+    }
+    need(isinstance(row, dict) and set(row) == fields
+         and row.get("schema_version") == "2.0"
+         and row.get("action") == MANAGER_REFRESH_ACTION
+         and row.get("state") == "accepted"
+         and exact(row.get("candidate_sha"), 40)
+         and row["candidate_sha"] not in
+             (previous["candidate_sha"], retirement["candidate_sha"], LKG)
+         and row.get("predecessor_candidate_sha") == previous["candidate_sha"]
+         and row.get("predecessor_receipt_sha256") == digest(previous_raw)
+         and row.get("retirement_candidate_sha") == retirement["candidate_sha"]
+         and row.get("retirement_receipt_sha256") == digest(retirement_raw)
+         and row.get("previous_runner_sha256") == previous["runner_sha256"]
+         and row.get("previous_client_sha256") == previous["client_sha256"]
+         and all(exact(row.get(k), 64) for k in
+                 ("scope_sha256", "approval_sha256", "guard_sha256",
+                  "runner_sha256", "client_sha256"))
+         and row["runner_sha256"] != row["previous_runner_sha256"]
+         and row["client_sha256"] != row["previous_client_sha256"]
+         and isinstance(row.get("owner_oid"), str)
+         and re.fullmatch(r"[0-9a-f-]{36}", row["owner_oid"]) is not None
+         and row.get("rollback_authorized") is True
+         and row.get("provider_writes") is False
+         and row.get("production_authority") is False,
+         "RETIRED_MANAGER_ADVANCE_SCOPE")
+    try:
+        when = datetime.fromisoformat(row["accepted_at"])
+    except (ValueError, TypeError, KeyError) as exc:
+        raise Denied("ENGINEERING_MANAGER_ADVANCE_TIME") from exc
+    need(when.tzinfo is not None and when <= datetime.now(timezone.utc),
+         "RETIRED_MANAGER_ADVANCE_ACCEPTED_TIME")
+    return row
+
+
 def accepted_manager_refresh(retirement, retirement_raw):
+    """Read the immutable initial receipt and a linear series of exact advances.
+
+    The approved predecessor is never replaced. A fork, gap, unknown file,
+    duplicate or untrusted directory blocks *all* manager routing.
+    """
     try:
         MANAGER_REFRESH.lstat()
     except FileNotFoundError:
+        need(not MANAGER_ADVANCES.exists() and not MANAGER_ADVANCES.is_symlink(),
+             "RETIRED_MANAGER_ADVANCE_WITHOUT_PREDECESSOR")
         return None
-    row=json.loads(read(MANAGER_REFRESH,0,0o444))
-    return validate_manager_refresh(row,retirement,retirement_raw)
+    previous_raw = read(MANAGER_REFRESH, 0, 0o444)
+    previous = validate_manager_refresh(
+        json.loads(previous_raw), retirement, retirement_raw)
+    try:
+        MANAGER_ADVANCES.lstat()
+    except FileNotFoundError:
+        return previous
+    root_directory(MANAGER_ADVANCES)
+    entries = list(MANAGER_ADVANCES.iterdir())
+    need(len(entries) <= 64, "RETIRED_MANAGER_ADVANCE_CHAIN_BOUNDED")
+    pending = {}
+    for path in entries:
+        need(path.suffix == ".json" and exact(path.stem, 40),
+             "RETIRED_MANAGER_ADVANCE_FOREIGN_FILE")
+        raw = read(path, 0, 0o444)
+        row = json.loads(raw)
+        need(isinstance(row, dict) and row.get("candidate_sha") == path.stem
+             and path.stem not in pending,
+             "RETIRED_MANAGER_ADVANCE_FILE_IDENTITY")
+        pending[path.stem] = (row, raw)
+    seen = {previous["candidate_sha"]}
+    while pending:
+        children = [(sha, row, raw) for sha, (row, raw) in pending.items()
+                    if row.get("predecessor_candidate_sha") == previous["candidate_sha"]]
+        need(len(children) == 1, "RETIRED_MANAGER_ADVANCE_FORK_OR_GAP")
+        sha, row, raw = children[0]
+        need(sha not in seen, "RETIRED_MANAGER_ADVANCE_REPLAY")
+        previous = validate_manager_advance(
+            row, previous, previous_raw, retirement, retirement_raw)
+        previous_raw = raw
+        seen.add(sha)
+        del pending[sha]
+    return previous
 
 
 # A source-only plan may select existing non-privileged support workers.
@@ -462,7 +550,10 @@ def status(*, require_system=False, attest_failed_predecessor=False):
                 "system_timers": [TIMERS[1]],
                 "artifact_sources": artifacts,
                 "pipeline_artifact_sources": {}, "production_authority": False,
-                **({"controller_successor_sha":refresh["candidate_sha"]}
+                **({"controller_successor_sha":refresh["candidate_sha"],
+                    "controller_advance_count": (
+                        len(list(MANAGER_ADVANCES.iterdir()))
+                        if MANAGER_ADVANCES.is_dir() else 0)}
                    if refresh is not None else {})}
     need(digest(read(STAGE_E, 0, 0o444)) == row["stage_e_sha256"], "ORIGINAL_STAGE_E_CHANGED")
     # The native signed installer may use the reviewed successor source

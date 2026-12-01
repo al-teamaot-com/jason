@@ -94,7 +94,7 @@ class ReleaseManagerError(RuntimeError):
 
 
 NATIVE_NORMAL_OWNER_PROOF = Path("/usr/local/lib/jason/owner_signed_release_v2.py")
-NATIVE_NORMAL_OWNER_PROOF_SHA256 = "1200c5b6aedfeae55ceabd32d038c7cbdd1b9510ef9479c56af2107caeaf01f8"
+NATIVE_NORMAL_OWNER_PROOF_SHA256 = "0836b50929540f335caff1871c0471f0e3afb6ceadf577e9e75149607dbaede8"
 
 
 def _load_native_normal_owner_proof():
@@ -7324,6 +7324,13 @@ def require_retired_mode_approval(state_root: Path, record: Mapping[str, Any]) -
         raise ReleaseManagerError("unfrozen production requires root-attested retirement policy")
     try:
         require_normal_deployment_enabled(state_root, policy)
+        # Both native and historical Release Managers consume the same
+        # Root-custodied setting. A Teams-only rollout must not leave the
+        # old MCP OAuth release path as a fallback. Signed Teams authority is
+        # independently verified by the existing Root-native objective.
+        if proof_module.read_normal_release_approval_channel() == "signed_teams_owner_only":
+            raise ReleaseManagerError(
+                "production release requires original Root-verified signed Teams Owner plan")
         release_id = str(record.get("release_id") or "")
         candidate = str((record.get("release_candidate") or {}).get("candidate_sha") or "")
         if not SHA.fullmatch(candidate) or release_id != record_id(candidate):
