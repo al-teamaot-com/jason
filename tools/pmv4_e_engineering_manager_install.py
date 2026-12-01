@@ -3707,7 +3707,12 @@ class RetiredManagerRefresh(EngineeringRetirement):
                          "jason-scoped-backport-recovery.service")
 
     def __init__(self, candidate, n, p, code):
-        super().__init__(candidate, n, p, code)
+        # This is a controller-only operation. Do not load the retired
+        # engineering relocation/transaction workers from NativeAdapter.
+        self.candidate, self.n, self.p, self.code = candidate, n, p, code
+        self.g = load(code["tools/pmv4_e_engineering_manager_guard.py"],
+                      REPO / "tools/pmv4_e_engineering_manager_guard.py")
+        self.release = ROOT / "releases" / candidate / "tools"
         self.directory = STATE / ("refresh-" + candidate)
         self.before = self.after = self.scope = None
         self.approval_bytes = self.receipt_bytes = None
