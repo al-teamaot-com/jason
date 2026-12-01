@@ -237,6 +237,30 @@ def test_native_advance_preflight_reuses_exact_accepted_scope(monkeypatch):
         assert later["before"][str(path)] == later["after"][str(path)]
     assert later["before"][str(native.LIB/"release_manager_host_runner.py")] !=            later["after"][str(native.LIB/"release_manager_host_runner.py")]
 
+    # The actual Jason Root reconciler still uses only the legacy v1 proof;
+    # no unrelated Root worker bytes may be replaced or v2 pin injected.
+    legacy_root_worker = (
+        b'ROOT_OWNER_PROOF_VERIFIER = Path("/usr/local/lib/jason/owner_signed_release.py")\n'
+    )
+    snapshots[native.NATIVE_RELEASE_HOST_RECONCILER] = native.image(
+        legacy_root_worker, 0, 0o755)
+    legacy_scope = obj.inspect_refresh()
+    target = str(native.NATIVE_RELEASE_HOST_RECONCILER)
+    assert legacy_scope["before"][target] == legacy_scope["after"][target]
+
+    # A real v2 consumer without its expected verifier pin remains denied.
+    snapshots[native.NATIVE_RELEASE_HOST_RECONCILER] = native.image(
+        legacy_root_worker + b'from owner_signed_release_v2.py import unsafe\n',
+        0, 0o755)
+    with pytest.raises(PermissionError, match="ROOT_RECONCILER_FOREIGN_PIN"):
+        obj.inspect_refresh()
+    # An incorrect v2 pin is also denied rather than treated as legacy.
+    snapshots[native.NATIVE_RELEASE_HOST_RECONCILER] = native.image(
+        legacy_root_worker + b'ROOT_OWNER_PROOF_SUCCESSOR_SHA256 = "' + b'0'*64 + b'"\n',
+        0, 0o755)
+    with pytest.raises(PermissionError, match="ROOT_RECONCILER_FOREIGN_PIN"):
+        obj.inspect_refresh()
+
 
 def test_independent_root_host_accepts_only_linear_approved_advance(tmp_path, monkeypatch):
     from types import SimpleNamespace
