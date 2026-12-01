@@ -4279,7 +4279,13 @@ def run_native_readback_adoption(args,n,p):
     with n["locks"]():
         need(not os.path.lexists(ledger),"READBACK_ADOPTION_ALREADY_ATTEMPTED")
         need(inspect()==(scope,before,after),"READBACK_ADOPTION_SCOPE_CHANGED")
+        n["directory"](READBACK_ADOPTION_LEDGER.parent,0o700)
+        if not os.path.lexists(READBACK_ADOPTION_LEDGER):
+            READBACK_ADOPTION_LEDGER.mkdir(mode=0o700)
+            n["sync_dir"](READBACK_ADOPTION_LEDGER.parent)
         n["directory"](READBACK_ADOPTION_LEDGER,0o700)
+        ledger.mkdir(mode=0o700)
+        n["sync_dir"](READBACK_ADOPTION_LEDGER)
         n["directory"](ledger,0o700)
         n["write"](ledger/"before-reader.py",before[0][0],0o400)
         n["write"](ledger/"before-policy.json",before[1][0],0o400)
