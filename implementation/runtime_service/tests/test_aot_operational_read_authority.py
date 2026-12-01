@@ -119,5 +119,15 @@ def test_two_aot_human_technicians_get_bounded_read_without_per_run_approval(mon
 
     # The same existing group grant remains passive unless a separately
     # reviewed host profile enables this exact safe diagnostic transport.
-    authority.capability_matcher.technician_diagnostic_read_enabled = False
-    assert check("person-aot-tech-one").outcome is not AuthorityOutcome.ALLOWED
+    from dataclasses import replace
+    inactive_matcher = replace(
+        authority.capability_matcher, technician_diagnostic_read_enabled=False,
+    )
+    assert not inactive_matcher.matches(
+        grant=authority.grants.get(AOT_TECHNICIAN_READ_GRANT_ID),
+        request=AuthorityRequest(
+            "r-inactive", "corr-inactive", "person-aot-tech-one", "aot", None,
+            component.ENDPOINT_POWERSHELL_READ, PermissionMode.OBSERVE,
+            "microsoft_entra",
+        ),
+    )
