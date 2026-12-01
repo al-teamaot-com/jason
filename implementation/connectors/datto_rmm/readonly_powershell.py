@@ -168,6 +168,55 @@ def _classify_native_event_query(text: str) -> "PowerShellClassification | None"
 
 
 
+
+
+_SAFE_EVENT_FILTER = re.compile(
+    r"(?i)@\{\s*LogName\s*=\s*'[A-Za-z][A-Za-z0-9_./-]{0,127}'"
+    r"(?:\s*;\s*(?:Id\s*=\s*[0-9]{1,6}(?:\s*,\s*[0-9]{1,6})*|"
+    r"StartTime\s*=\s*\(Get-Date\)\.AddDays\(-(?:[1-9]|[12][0-9]|30)\)))?\s*\}"
+)
+_EVENT_FILTER_LITERAL = re.compile(r"@\{[^{}]*\}")
+_UNSAFE_CONTROL = re.compile(r"[\r\n;&`$@{}()<>\[\]\x00]")
+_SIMPLE_COMMAND = re.compile(r"(?i)[a-z][a-z0-9]*-[a-z][a-z0-9]*|[a-z?][a-z0-9?]*")
+
+def _safe_pipeline_syntax(text: str) -> bool:
+    """Reject invocations, statements, interpolation and arbitrary pipelines.
+
+    One strict literal form of Get-WinEvent -FilterHashtable remains permitted
+    for historical read-only diagnostics; it cannot contain script blocks or
+    evaluated expressions beyond bounded Get-Date.AddDays.
+    """
+    filtered = text
+    for literal in _EVENT_FILTER_LITERAL.findall(text):
+        if _SAFE_EVENT_FILTER.fullmatch(literal) is None:
+            return False
+        filtered = filtered.replace(literal, "EVENT_FILTER", 1)
+    if _UNSAFE_CONTROL.search(filtered):
+        return False
+    if "||" in filtered or "|&" in filtered:
+        return False
+    segments = filtered.split("|")
+    if not segments or any(not part.strip() for part in segments):
+        return False
+    forbidden_parameters = re.compile(
+        r"(?i)(?:^|\s)-(credential|cimsession|session|connectionuri|"
+        r"scriptblock|argumentlist|encodedcommand|asjob)\b"
+    )
+    remote_target = re.compile(r"(?i)(?:^|\s)-computername\b")
+    for part in segments:
+        first = part.strip().split(None, 1)[0]
+        if _SIMPLE_COMMAND.fullmatch(first) is None:
+            return False
+        normalized = READ_ONLY_ALIASES.get(first.casefold(), first)
+        if normalized.casefold() not in SAFE_BARE_COMMANDS:
+            if "-" not in normalized or normalized.split("-", 1)[0].casefold() not in READ_ONLY_VERBS:
+                return False
+        if forbidden_parameters.search(part):
+            return False
+        if remote_target.search(part) and normalized.casefold() not in ACTIVE_PROBE_COMMANDS:
+            return False
+    return True
+
 @dataclass(frozen=True, slots=True)
 class PowerShellClassification:
     classification: str
@@ -294,6 +343,19 @@ class ReadOnlyPowerShellClassifier:
             return PowerShellClassification(
                 "mutating",
                 mutation_reasons,
+                sensitive=bool(sensitive_reasons),
+            )
+
+        # A read-looking verb is insufficient: reject unknown executables,
+        # shell chaining, interpolation, unsafe pipelines or remote sessions.
+        # This shared syntax proof is adapted from reviewed parallel P0
+        # #2907; strict CAPI2 channel and bounded native-query support remain.
+        if not _safe_pipeline_syntax(text):
+            return PowerShellClassification(
+                "sensitive" if sensitive_reasons else "uncertain",
+                sensitive_reasons or (
+                    "command contains unverified execution syntax or an unknown pipeline stage",
+                ),
                 sensitive=bool(sensitive_reasons),
             )
 
