@@ -3196,7 +3196,7 @@ class EngineeringRetirement(NativeAdapter):
             values[str(path)]=digest(self.p["read"](path,uid,mode))
         return values
 
-    def retirement_protected_health(self):
+    def retirement_protected_health(self, *, signed_retired_watchdog_only=False):
         """Recheck the *installed* coordinated component-native LKG.
 
         The earlier Stage C helper is bound to obsolete identical runtime/MCP
@@ -3205,6 +3205,28 @@ class EngineeringRetirement(NativeAdapter):
         Reuse the signed, already-installed native coordinated health reader.
         """
         self.coordinated_release_proof()
+        # Do not reinterpret the historical LKG in ordinary release checks.
+        # Only the already independently accepted, Root-signed engineering
+        # retirement can authenticate the exact single-timer reduction.
+        if signed_retired_watchdog_only:
+            signed = self.manager_proof()
+            need(signed.get("engineering_retired") is True
+                 and signed.get("system_timers") == [TIMERS[1]]
+                 and signed.get("operational_ready") is True,
+                 "RETIRED_HOST_FINGERPRINT_SIGNED_MANAGER_REQUIRED")
+        retired_schedule_proof = (
+            "old=l['scheduled_control_units'];"
+            "new=v['scheduled_control_units'];"
+            "retired='jason-pmv4-engineering.timer';"
+            "assert isinstance(old,dict) and isinstance(new,dict);"
+            "assert retired in old and retired not in new;"
+            "assert len(old)==len(new)+1;"
+            "assert {k:value for k,value in old.items() if k!=retired}==new;"
+            "projected=dict(l);projected['scheduled_control_units']=new;"
+            "t.verify_immutable_lkg_fingerprint(projected,v);"
+            if signed_retired_watchdog_only
+            else "t.verify_immutable_lkg_fingerprint(l,v);"
+        )
         code=(
             "import importlib.util,json;from pathlib import Path;"
             "p=Path('/usr/local/lib/jason/scoped-backport/tools/release_control_transition_worker.py');"
@@ -3217,7 +3239,7 @@ class EngineeringRetirement(NativeAdapter):
             "b=c['circuit_breaker'];"
             "assert b['state']=='closed' and b['revalidated_revision']==l['revision'];"
             "v=t.verify_health(l['revision']);"
-            "t.verify_immutable_lkg_fingerprint(l,v);"
+            + retired_schedule_proof +
             "print(json.dumps({'revision':v['revision'],"
             "'coordinated_readback_sha256':v['coordinated_readback_sha256']}))"
         )
@@ -3779,7 +3801,7 @@ class RetiredManagerRefresh(EngineeringRetirement):
         self.control_timers()
         need(self.coordinated_release_proof()["schema_version"] == "3.0",
              "RETIRED_MANAGER_COORDINATED_POLICY")
-        health = self.retirement_protected_health()
+        health = self.retirement_protected_health(signed_retired_watchdog_only=True)
         required_runner = retirement["artifact_sha256"]["release_manager_host_runner.py"]
         need(live["artifact_sources"]["release_manager_host_runner.py"]["sha256"]
              == required_runner, "RETIRED_MANAGER_PREDECESSOR_RUNNER_CHANGED")
@@ -3931,7 +3953,7 @@ class RetiredManagerRefresh(EngineeringRetirement):
         need(result.get("schema_version")=="3.0"
              and result.get("source_sha")==self.scope["coordinated_source_sha"],
              "RETIRED_MANAGER_COORDINATED_POSTFLIGHT")
-        health=self.retirement_protected_health()
+        health=self.retirement_protected_health(signed_retired_watchdog_only=True)
         need(health==self.scope["protected_health"],
              "RETIRED_MANAGER_PROTECTED_HEALTH_DRIFT")
         return routing

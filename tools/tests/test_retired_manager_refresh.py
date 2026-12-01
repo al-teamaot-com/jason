@@ -83,7 +83,7 @@ def fixture(monkeypatch):
     monkeypatch.setattr(obj,"control_timers",lambda:None)
     monkeypatch.setattr(obj,"coordinated_release_proof",lambda:{
        "schema_version":"3.0","source_sha":"a"*40})
-    monkeypatch.setattr(obj,"retirement_protected_health",lambda:{"status":"healthy"})
+    monkeypatch.setattr(obj,"retirement_protected_health",lambda **kwargs:{"status":"healthy"})
     monkeypatch.setattr(obj,"required_owner_oid",lambda:owner)
     return obj,snapshots,records,owner
 
@@ -352,3 +352,67 @@ def test_live_manager_client_accepts_only_two_pinned_successor_artifacts(
         "sha256":"d"*64}
     with pytest.raises(PermissionError,match="ARTIFACT_PROOF_INVALID"):
         client.read_routing()
+
+
+def test_root_host_fingerprint_only_projects_signed_retired_timer(monkeypatch):
+    from types import SimpleNamespace
+    obj,fs,records,owner=fixture(monkeypatch)
+
+    class CapturedScript(Exception):
+        pass
+
+    def intercept(args,timeout=90):
+        assert args[0:4] == ["/usr/bin/python3", "-I", "-B", "-c"]
+        raise CapturedScript(args[-1])
+
+    monkeypatch.setattr(obj, "command", intercept)
+    monkeypatch.setattr(
+        obj,"retirement_protected_health",
+        n.EngineeringRetirement.retirement_protected_health.__get__(obj))
+    # Existing ordinary retirement/host checks must keep strict immutability.
+    with pytest.raises(CapturedScript) as legacy:
+        obj.retirement_protected_health()
+    assert "t.verify_immutable_lkg_fingerprint(l,v);" in str(legacy.value)
+    assert "projected['scheduled_control_units']" not in str(legacy.value)
+
+    # New exact controller maintenance may project only an independently
+    # accepted removal, with Root's original signed LKG record unmodified.
+    with pytest.raises(CapturedScript) as result:
+        obj.retirement_protected_health(signed_retired_watchdog_only=True)
+    command=str(result.value)
+    snippet=command[command.index("old=l['scheduled_control_units'];"):
+                    command.index("print(json.dumps(")]
+    expected_timer="jason-pmv4-engineering.timer"
+    old={expected_timer:"active","jason-self-heal-watchdog.timer":"active",
+         "jason-release-approval-only.timer":"active"}
+    projected={k:v for k,v in old.items() if k!=expected_timer}
+    checked=[]
+    t=SimpleNamespace(verify_immutable_lkg_fingerprint=lambda l,v:
+        checked.append((l["scheduled_control_units"],v["scheduled_control_units"])))
+
+    def evaluate(current, historical=None):
+        l={"scheduled_control_units":dict(old if historical is None else historical)}
+        v={"scheduled_control_units":dict(current)}
+        exec(snippet,{"l":l,"v":v,"t":t})
+        return l
+
+    observed=evaluate(projected)
+    assert observed["scheduled_control_units"]==old
+    assert checked[-1]==(projected,projected)
+    for wrong in (
+        {**projected,expected_timer:"inactive"},
+        {**projected,"jason-other.timer":"active"},
+        {"jason-self-heal-watchdog.timer":"active"},
+        {"jason-self-heal-watchdog.timer":"disabled",
+         "jason-release-approval-only.timer":"active"},
+    ):
+        with pytest.raises(AssertionError):
+            evaluate(wrong)
+    with pytest.raises(AssertionError):
+        evaluate(projected,{k:v for k,v in old.items() if k!=expected_timer})
+
+    # Even a correct single-timer delta cannot be used unless the installed
+    # Root guard proves retired topology before executing the host script.
+    monkeypatch.setattr(obj,"manager_proof",lambda:{"engineering_retired":False})
+    with pytest.raises(PermissionError,match="SIGNED_MANAGER_REQUIRED"):
+        obj.retirement_protected_health(signed_retired_watchdog_only=True)
