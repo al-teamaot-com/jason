@@ -2,6 +2,7 @@ name: SEC-007 Security Regressions
 
 on:
   push:
+    branches: [main]
   pull_request:
 
 permissions:

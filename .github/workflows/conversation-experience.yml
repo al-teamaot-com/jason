@@ -2,6 +2,7 @@ name: Validate Conversation Experience Foundation
 
 on:
   push:
+    branches: [main]
   pull_request:
 
 permissions:
