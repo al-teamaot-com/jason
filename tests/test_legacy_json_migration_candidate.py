@@ -52,6 +52,24 @@ def test_schema_and_project_semantics():
     assert doc["scope"]["direct_provider_access"] is False
 
 
+@pytest.mark.parametrize("cadence", [60, 600, 3600, 2592000])
+def test_optional_shared_cadence_accepts_bounded_integer_without_execution(cadence):
+    doc = payload()
+    doc["state_model"]["cadence_seconds"] = cadence
+    jsonschema.Draft202012Validator(json.loads(SCHEMA.read_text())).validate(doc)
+    assert validate_playbook_document(doc).payload["state_model"]["cadence_seconds"] == cadence
+
+
+@pytest.mark.parametrize("cadence", [-1, 0, 59, 2592001, True, 60.5, "3600", None])
+def test_optional_shared_cadence_rejects_bad_values_in_schema_and_validator(cadence):
+    doc = payload()
+    doc["state_model"]["cadence_seconds"] = cadence
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.Draft202012Validator(json.loads(SCHEMA.read_text())).validate(doc)
+    with pytest.raises(PlaybookValidationError, match="PLAYBOOK_CADENCE_SECONDS_INVALID"):
+        validate_playbook_document(doc)
+
+
 def test_proven_gate_chain_proposes_only_exact_approved_update():
     step = advance_gate(GOOD)
     assert step.step_id == "handoff_update"
