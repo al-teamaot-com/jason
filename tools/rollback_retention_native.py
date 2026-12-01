@@ -246,6 +246,79 @@ def completed_historical_retained_sibling(path, target, fields):
             "fields":sorted(fields),"archived_predecessors":matched}
 
 
+def signed_scheduler_retirement_metadata(path, target, fields, current_record):
+    """Classify only a Root-sealed, exact nonexecuting review of this approval.
+
+    A scheduler's independently authenticated *code-upgrade* approval may
+    identify the in-flight historical retirement it is restoring. Those two
+    immutable binding fields are not operative rollback dependencies. Every
+    other reference, including a foreign or modified review, still blocks.
+    This exception is available only inside the already Owner-approved exact
+    historical-successor resume, never during ordinary capacity assessment.
+    """
+    expected = {"scope.approved_inflight_retention.target_id",
+                "scope.approved_inflight_retention.target_name"}
+    if (not isinstance(current_record, Path) or set(fields) != expected
+            or path.name != "approval.json"
+            or not path.is_relative_to(SCHEDULER_LEDGER)
+            or not current_record.is_relative_to(LEDGER)):
+        return False
+    route = path.relative_to(SCHEDULER_LEDGER).parts
+    original_route = current_record.relative_to(LEDGER).parts
+    if (len(route) != 3 or route[2] != "approval.json"
+            or len(original_route) != 2 or not SHA.fullmatch(route[0])
+            or not SHA.fullmatch(original_route[0])
+            or route[1] != original_route[1]):
+        return False
+    # Custody checks are independent of the metadata in either signed scope.
+    for directory in (SCHEDULER_LEDGER, path.parent.parent, path.parent,
+                      LEDGER, current_record.parent, current_record):
+        private_directory(directory, {})
+    scheduler = json.loads(read(path, private=True))
+    original = json.loads(read(current_record / "approval.json", private=True))
+    try:
+        scope = scheduler["scope"]
+        old = original["scope"]
+        ref = scope["approved_inflight_retention"]
+        retirements = old["plan"]["retirements"]
+        return (
+            isinstance(scope, dict) and isinstance(old, dict)
+            and isinstance(ref, dict) and len(retirements) == 1
+            and scheduler.get("owner_oid") == original.get("owner_oid") == OWNER_OID
+            and scheduler.get("scope_sha256") == digest(scope)
+            and original.get("scope_sha256") == digest(old)
+            and scope.get("action") == "INSTALL-EXACT-POST-RELEASE-RETENTION-REVIEW"
+            and old.get("action") == ACTION
+            and scope.get("policy", {}).get("candidate_sha") == route[0]
+            and old.get("policy", {}).get("candidate_sha") == original_route[0]
+            and scope.get("release_id") == old.get("release_id") == route[1]
+            and scope.get("retirement_authorized") is False
+            and scope.get("production_release_approved") is False
+            and scope.get("provider_writes") is False
+            and scope.get("standing_authority") is False
+            and scope.get("runtime_or_mcp_restart_allowed") is False
+            and old.get("provider_writes") is False
+            and old.get("image_or_volume_removal_allowed") is False
+            and retirements[0]["target"]["id"] == target["id"]
+            and retirements[0]["target"]["name"] == target["name"]
+            and old["plan"]["before_ids"][target["name"]] == target["id"]
+            and ref.get("version") == "1.0"
+            and ref.get("mode") == "exact-pending-retention-source-continuation"
+            and ref.get("original_source_sha") == original_route[0]
+            and ref.get("original_scope_sha256") == original["scope_sha256"]
+            and ref.get("original_approval_sha256") == digest(original)
+            and ref.get("manifest_sha256") == old.get("manifest_sha256")
+            and ref.get("approved_at") == original.get("approved_at")
+            and ref.get("source_files_sha256") == old.get("source_files_sha256")
+            and ref.get("target_id") == target["id"]
+            and ref.get("target_name") == target["name"]
+            and ref.get("new_authenticated_approval_required_for_executor_revision") is True
+            and ref.get("existing_retirement_approval_reused_after_exact_refresh") is True
+        )
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return False
+
+
 def scan_references(planner, targets, *, roots=REFERENCE_ROOTS, historical_audit_accepted=False,
                     current_record=None, historical_successor_review=None):
     """Bounded native scan. Optional successor classification needs exact new
@@ -311,6 +384,8 @@ def scan_references(planner, targets, *, roots=REFERENCE_ROOTS, historical_audit
                         proof = completed_historical_retained_sibling(path,d,fields)
                         if proof is not None:
                             historical_successor_review.setdefault(d["id"],[]).append(proof)
+                            continue
+                        if signed_scheduler_retirement_metadata(path,d,fields,current_record):
                             continue
                     blocked.add(d["id"])
     # A checked-in plan describes a future action, never authority to remove
