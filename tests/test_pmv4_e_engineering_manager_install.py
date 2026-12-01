@@ -346,3 +346,18 @@ def test_retirement_health_uses_signed_coordinated_root_and_not_obsolete_uniform
     rows["jason-mcp-pilot"]["State"]["Running"]=False
     with pytest.raises(PermissionError,match="PROTECTED_PEER_UNHEALTHY"):
         e.retirement_protected_health()
+
+
+
+def test_retirement_installation_targets_combine_existing_image_keys_and_receipt():
+    import inspect
+    import textwrap
+    # Regression: dict | set raises TypeError in Python 3.12, and this path is
+    # reached only after the native Root checkout/CICD/health preflight.
+    source=inspect.getsource(m.EngineeringRetirement.inspect_retirement)
+    assert "installation_targets" in textwrap.dedent(source)
+    expression='sorted(str(t) for t in set(after) | {RETIRE_RECEIPT})'
+    assert expression in source
+    after={Path("/etc/systemd/system/jason-self-heal-watchdog.timer"):None}
+    evaluated=eval(expression,{"RETIRE_RECEIPT":m.RETIRE_RECEIPT,"after":after})
+    assert evaluated==sorted((str(next(iter(after))),str(m.RETIRE_RECEIPT)))

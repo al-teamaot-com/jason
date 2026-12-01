@@ -682,8 +682,14 @@ def test_manager_retirement_requires_independent_root_bound_receipt_and_watchdog
     names=("jason_self_heal_watchdog.py", "owner_approved_development_worker.py")
     for name in names:
         (path/name).write_bytes(("reviewed-"+name).encode())
+    original_path=root/"releases"/prior/"tools"
+    original_path.mkdir(parents=True)
+    original_watchdog=original_path/"jason_self_heal_watchdog.py"
+    original_watchdog.write_bytes((path/"jason_self_heal_watchdog.py").read_bytes())
     previous={"candidate_sha":prior,"guard_sha256":"c"*64,
-              "artifact_sha256":{name:"d"*64 for name in names}}
+              "artifact_sha256":{name:(sha(original_watchdog.read_bytes())
+                                     if name=="jason_self_heal_watchdog.py"
+                                     else "d"*64) for name in names}}
     receipt.write_text(json.dumps(previous))
     successor={"action":"RETIRE-EXACT-AUTONOMOUS-ENGINEERING-KEEP-WATCHDOG",
                "state":"accepted", "candidate_sha":candidate,
@@ -708,6 +714,12 @@ def test_manager_retirement_requires_independent_root_bound_receipt_and_watchdog
         stdout=json.dumps(proof).encode()))
     result=native.verified_manager_artifacts()
     assert set(result)==set(names)
+    assert result["jason_self_heal_watchdog.py"][0] == original_watchdog
+    assert result["owner_approved_development_worker.py"][0] == path/"owner_approved_development_worker.py"
+    original_watchdog.write_bytes(b"tampered-immutable-original")
+    with pytest.raises(ScopedBackportDenied,match="IMMUTABLE_WATCHDOG_READER_CHANGED"):
+        native.verified_manager_artifacts()
+    original_watchdog.write_bytes((path/"jason_self_heal_watchdog.py").read_bytes())
     changed=deepcopy(successor)
     changed["predecessor_receipt_sha256"]="0"*64
     retirement.write_text(json.dumps(changed))

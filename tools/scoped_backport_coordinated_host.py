@@ -304,6 +304,19 @@ def verified_manager_artifacts() -> dict:
                 or sha256(trusted_bytes(path)).hexdigest() != pin):
             deny("COORDINATED_MANAGER_ARTIFACT_DRIFT")
         checked[name] = (path, pin)
+    if retired:
+        # The immutable native reader-migration receipt pins the original
+        # watchdog's *path* as well as its bytes. A signed retirement does
+        # not relocate that reader: preserve the accepted root-custodied
+        # original and verify both original and successor images are equal.
+        name = "jason_self_heal_watchdog.py"
+        legacy = (MANAGER_ROOT / "releases" / receipt["candidate_sha"] /
+                  "tools" / name)
+        pinned = (receipt.get("artifact_sha256") or {}).get(name)
+        if (pinned != checked[name][1]
+                or sha256(trusted_bytes(legacy)).hexdigest() != pinned):
+            deny("COORDINATED_IMMUTABLE_WATCHDOG_READER_CHANGED")
+        checked[name] = (legacy, pinned)
     return checked
 
 
