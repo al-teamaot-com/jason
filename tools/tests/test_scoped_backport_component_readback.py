@@ -1,5 +1,7 @@
 """Effective component state is not a waiver of native host convergence."""
 from copy import deepcopy
+import sys
+from types import SimpleNamespace
 import pytest
 from tools import scoped_backport_component_readback as r
 
@@ -81,3 +83,43 @@ def test_normal_readback_cannot_accept_freeze_binding_or_policy_drift():
         r.verify(s,actual,host_revision=s["host_revision"],freeze_sha256=s["release_policy_sha256"])
     with pytest.raises(r.ComponentReadbackDenied,match="NORMAL_POLICY_DRIFT"):
         r.verify(s,actual,host_revision=s["host_revision"],release_policy_sha256="f"*64)
+
+
+def test_exact_root_verified_engineering_retirement_only(monkeypatch):
+    s=state()
+    legacy={key:"unchanged" for key in (
+        "host_release", "release_manager_source_revision",
+        "desired_state_policy_digest", "mobile_release_approval_policy_digest",
+        "mobile_release_approval_mode")}
+    legacy.update(complete=True, revision=s["host_revision"],
+                  host_revision=s["host_revision"], runtime_revision=s["host_revision"],
+                  mcp_revision=s["host_revision"], scheduled_control_units={
+                      "jason-pmv4-engineering.timer":"active", "watchdog.timer":"active"})
+    current=deepcopy(legacy)
+    current["scheduled_control_units"]={"watchdog.timer":"active"}
+    for name,prefix in (("jason-runtime","runtime"),("jason-mcp-pilot","mcp")):
+        current[prefix+"_revision"]=s["components"][name]["revision"]
+        current[prefix+"_image_id"]=s["components"][name]["image_id"]
+    current["coordinated_readback_sha256"]=r.digest(s)
+    proof={"status":"verified_system_manager","engineering_retired":True,
+           "operational_ready":True}
+    monkeypatch.setitem(sys.modules,"release_manager_host_runner",SimpleNamespace(
+        accepted_engineering_manager_routing=lambda:proof))
+    r.verify_host_fingerprint(legacy,current,s)
+    for invalid in (None,{}, {**proof,"operational_ready":False},
+                    {**proof,"engineering_retired":False}):
+        monkeypatch.setitem(sys.modules,"release_manager_host_runner",SimpleNamespace(
+            accepted_engineering_manager_routing=lambda invalid=invalid:invalid))
+        with pytest.raises(r.ComponentReadbackDenied,match="HOST_FINGERPRINT_DRIFT"):
+            r.verify_host_fingerprint(legacy,current,s)
+    monkeypatch.setitem(sys.modules,"release_manager_host_runner",SimpleNamespace(
+        accepted_engineering_manager_routing=lambda:proof))
+    for unexpected in ({}, {"watchdog.timer":"inactive"},
+                       {"watchdog.timer":"active","foreign.timer":"active"}):
+        altered=deepcopy(current)
+        altered["scheduled_control_units"]=unexpected
+        with pytest.raises(r.ComponentReadbackDenied,match="HOST_FINGERPRINT_DRIFT"):
+            r.verify_host_fingerprint(legacy,altered,s)
+    altered=deepcopy(current);altered["host_release"]="wrong"
+    with pytest.raises(r.ComponentReadbackDenied,match="HOST_FINGERPRINT_DRIFT"):
+        r.verify_host_fingerprint(legacy,altered,s)
