@@ -14,7 +14,26 @@
 
 ## Open issues
 
-None currently identified for the documentation-control-plane consolidation. New documentation conflicts or migration defects must be recorded here rather than silently normalized.
+### MIG-DOC-014 — Competing ten-article Canon in November Handbook versus J-002
+
+**State:** OPEN — constitutional source/approval conflict; no supersession or constitutional adoption established.
+**Workstream:** [Foundation Update #2885](https://github.com/al-teamaot-com/jason/issues/2885), [draft PR #2886](https://github.com/al-teamaot-com/jason/pull/2886). This entry records evidence and a pending disposition; it does **not** amend policy.
+
+**Verified source lineage (not a substitute for approval):**
+
+- [J-002 introduction](https://github.com/al-teamaot-com/jason/commit/0e670a4adcdecfc395f1e524687ef7daffab83dd): original July 30, 2026 approved *foundation draft*, then 15 articles. Subsequent [expanded constitutional text](https://github.com/al-teamaot-com/jason/commit/a3663c7b966b7bd98ace9dd4bc110d13d8341f24) and [Article XIX](https://github.com/al-teamaot-com/jason/commit/7a98f13014098f0b7ce26ebe7335b75b5e24a7d2) led to the 19-article J-002. Its file still labels itself **Approved foundation draft**, version Draft 0.4.
+- [August 11 Article VII reconciliation](https://github.com/al-teamaot-com/jason/commit/2ab956bf17a986d7c261aa4a8c06a15483933671) and the [governance authority map](../governance/README.md) identify J-002's Article VII (Knowledge as an Asset) as canonical over a separate historical Platform Integrity article. This is evidence of the repository's intended J-002 authority, but does not directly adjudicate the later Handbook.
+- The supplied **Jason V1.odt** Canon contains ten articles, starting with Human Governance and Deterministic Runtime. The **November 3, 2026 Project_Jason_Governance_Handbook_Updated.docx**, Part I, reproduces that same ten-article constitutional passage (verified by normalized passage comparison, ignoring dash typography and whitespace). The Handbook labels itself a governing consolidation and says named parts retain their original function and authority. Its Part II explicitly instructs that documentary conflicts be exposed and missing history not invented. Thus *where the ten-article wording came from is established*, but *why it was reintroduced* and *whether a specific Owner approval made it replace J-002* remain unproved.
+- [September 26 certification review](../governance/CONSTITUTIONAL-CERTIFICATION-2026-09-26.md), [closeout commit](https://github.com/al-teamaot-com/jason/commit/487adceb904a27127dab99af1832ebb3b1544feb), and [issue #382](https://github.com/al-teamaot-com/jason/issues/382) explicitly certified the **19 J-002 articles** as of that historical baseline, not current December production.
+- [ADR-014](../decisions/ADR-014-Outcome-Centered-Reasoning-and-Governed-Execution.md) was Owner-approved November 25 and [merged in PR #2732](https://github.com/al-teamaot-com/jason/pull/2732). It supports intent-based AI reasoning, cross-provider orchestration, and deterministic execution authority. It does not itself authorize constitutional supersession or new production policy.
+
+**Material conflicts / compatibility:** The ten-article Canon narrowly frames Jason as a security-knowledge platform and states that generative AI shall not influence runtime decisions. J-002 frames a broader MSP service mission; ADR-014 explicitly supports AI reasoning at runtime while retaining deterministic identity, plan, client-boundary, approval and execution gates. The later decision provides a narrower interpretation of *governed execution*, but must not be silently used to erase a constitutional statement if the Handbook was itself formally adopted as superseding authority.
+
+**Interim handling:** The repository currently *designates* J-002 as the constitutional source. Do not silently classify the Handbook's Part I as revoked, superseded, or non-governing until the actual approval/supersession history is reconciled. Preserve existing operational/approval restrictions. Draft J-002 clarification is proposed text, not adopted policy. Handbook Parts II-V and current production gates are not modified by this workstream.
+
+**Required disposition:** Find an explicit Owner adoption/supersession record for the November compilation, or obtain a fresh explicit constitutional reconciliation decision identifying (a) one controlling Constitution, (b) status of the ten-article passage as historical/retained reasoning or binding text, (c) treatment of its AI/runtime wording, (d) amendment authority, effective date and versions. Record the decision in the existing decision/documentation control plane before amending derivative guidance or adopting PR #2886. Independently verify subsequent runtime conformance; a documentation-only PR cannot prove production behavior.
+
+
 
 ## Resolved / controlled issues
 
