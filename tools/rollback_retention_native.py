@@ -1020,9 +1020,92 @@ def post_release_review(host, manifest, policy, planner, host_module, *,
         return {**report,"reused":False}
 
 
-def state(host, manifest, p, n, pending):
-    host.freshly_validate_live_scope(manifest)
-    host.deny_unresolved_attempt(manifest)
+def verify_terminal_coordinated_release(host, manifest, host_module):
+    """Independent post-release admission, never a second promotion gate.
+
+    Original identity and an unused rollback name are meaningful only before
+    the deployment. For maintenance after an exact verified promotion, require
+    the Root-sealed *completed* transaction and unchanged live component
+    readback. The legacy predeployment gate remains the default everywhere.
+    """
+    need(manifest.get("schema_version")=="3.0", "TERMINAL_RELEASE_V3_ONLY")
+    host._bound(manifest)
+    host._locked()
+    host._require_current_staged_scope()
+    offer=host_module.active_staged_offer()
+    need(offer is not None and offer["manifest"]==manifest
+         and offer["profile"]==host.active_profile
+         and offer["review_source_sha"]==host.active_review_sha,
+         "TERMINAL_ACTIVE_OFFER_CHANGED")
+    journal=host._journal(manifest)
+    need(journal.get("status")=="outcome_recorded"
+         and journal.get("outcome")=="production_components_verified"
+         and journal.get("mutation_attempted") is True
+         and journal.get("release_id")==manifest["release_id"]
+         and journal.get("manifest_sha256")==digest(manifest)
+         and journal.get("scope_sha256")==manifest["scope_sha256"],
+         "TERMINAL_APPROVED_RELEASE_NOT_VERIFIED")
+    actual=host_module.readback.verify_live()
+    observed=host_module.readback.inspect_components()
+    need(actual is not None and actual==journal.get("proposed_readback")
+         and actual.get("release_id")==manifest["release_id"]
+         and actual.get("components")==observed,
+         "TERMINAL_COMPONENT_READBACK_CHANGED")
+    for target in manifest["targets"]:
+        name=target["name"]
+        current=observed.get(name)
+        need(current=={
+            "container_id":current.get("container_id") if isinstance(current,dict) else None,
+            "image_id":target["candidate_image"],
+            "revision":manifest["projections"][target["projection"]]["candidate_sha"],
+        } and isinstance(current["container_id"],str)
+             and HEX.fullmatch(current["container_id"])
+             and current["container_id"]!=target["rollback_container_id"],
+             "TERMINAL_TARGET_NOT_PROMOTED")
+        need(journal.get("original_components",{}).get(name)=={
+            "container_id":target["rollback_container_id"],
+            "image_id":target["rollback_image"],
+            "revision":target["rollback_revision"],
+        },"TERMINAL_ORIGINAL_ROLLBACK_HISTORY")
+        # The current release's own rollback must remain available. Never
+        # mistake the completed release's old target for an expendable prior.
+        retained_name=host._rollback_name(name,manifest)
+        retained=host_module.inspect_container(retained_name)
+        need(retained is not None and retained.get("Id")==target["rollback_container_id"]
+             and retained.get("Name")=="/"+retained_name
+             and retained.get("Image")==target["rollback_image"]
+             and retained.get("State",{}).get("Status")=="exited",
+             "TERMINAL_CURRENT_RELEASE_ROLLBACK_NOT_RETAINED")
+        live=host_module.required_container(name)
+        need(live["Id"]==current["container_id"]
+             and host_module.config_fingerprint(live)==journal.get("candidate_configs",{}).get(name),
+             "TERMINAL_TARGET_CONFIG_CHANGED")
+    # Reject pending/failed other releases. The current completed release is
+    # checked above rather than passed to the *pre-release* unresolved gate.
+    for folder in (host_module.ROOT_STATE/"transactions",
+                   host_module.PRIVATE/"transactions"):
+        for path in folder.glob("release-*.json"):
+            prior=host_module.root_json(path)
+            if folder==host_module.PRIVATE/"transactions" and path==host._journal_path(manifest):
+                need(prior==journal,"TERMINAL_ROOT_JOURNAL_CHANGED")
+                continue
+            need(prior.get("outcome") in host_module.RESOLVED | {"production_pair_verified"},
+                 "TERMINAL_OTHER_RELEASE_UNRESOLVED")
+    host.freeze_before=host._frozen(manifest)
+    host.previous_readback=actual
+    host.original_components=observed
+    host.original_configs={target["name"]:journal["candidate_configs"][target["name"]]
+                           for target in manifest["targets"]}
+    return actual
+
+
+def state(host, manifest, p, n, pending, *, completed_release=False, host_module=None):
+    if completed_release:
+        need(host_module is not None,"TERMINAL_VERIFIER_REQUIRED")
+        verify_terminal_coordinated_release(host,manifest,host_module)
+    else:
+        host.freshly_validate_live_scope(manifest)
+        host.deny_unresolved_attempt(manifest)
     need(host.guard.host_mutation_quiescent(),"NATIVE_BREAKER_OR_DRIFT")
     # Reuse the original independent legacy/catalog pending checks.
     class Adapter:
@@ -1082,7 +1165,16 @@ def run_action(args, n, p, code, planner, pending, verify_source, wait_fresh, *,
         restore_interrupted_pair(args,n,p,code,planner,pending,verify_source,wait_fresh,
             host_module,manifest,profile,review_sha,replace_policy,cleanup_policy,replace_binding,cleanup_binding)
     host=host_module.CoordinatedHost()
-    host.bind_for_stage(manifest,profile,review_sha)
+    # A completed release already replaced the original target and retained
+    # its rollback name. Treat it through its independently verified sealed
+    # outcome, not by rerunning predeployment identity checks.
+    successor_mode=bool(getattr(args,"retained_sibling_successor",False))
+    if successor_mode:
+        host.enforce_installed_root_trust(profile)
+        need(host.active_offer==manifest and host.active_review_sha==review_sha,
+             "TERMINAL_ROOT_OFFER_IDENTITY")
+    else:
+        host.bind_for_stage(manifest,profile,review_sha)
     failed_source=getattr(args,"reconcile_failed_retention_source",None)
     if failed_source is not None:
         need(SHA.fullmatch(failed_source) and failed_source!=args.candidate
@@ -1130,7 +1222,8 @@ def run_action(args, n, p, code, planner, pending, verify_source, wait_fresh, *,
                   "https://github.com/al-teamaot-com/jason.git","refs/heads/main"]).decode().split()
              ==[args.candidate,"refs/heads/main"],"PROTECTED_SOURCE_ADVANCED")
     def inspect():
-        desired,preserved=state(host,manifest,p,n,pending)
+        desired,preserved=state(host,manifest,p,n,pending,
+            completed_release=successor_mode,host_module=host_module)
         prior = completed_active_offer(host_module, manifest["release_id"])
         if prior is not None:
             preserved["completed_active_offer"] = prior
@@ -1232,7 +1325,8 @@ def run_action(args, n, p, code, planner, pending, verify_source, wait_fresh, *,
     wait_fresh()
     with host.release_lock(manifest):
         current_source()
-        desired,preserved=state(host,manifest,p,n,pending)
+        desired,preserved=state(host,manifest,p,n,pending,
+            completed_release=successor_mode,host_module=host_module)
         prior = completed_active_offer(host_module, manifest["release_id"])
         if prior is not None:
             preserved["completed_active_offer"] = prior

@@ -926,3 +926,108 @@ def test_successor_selection_cannot_overdelete_or_overallocate(existing,capacity
           [{"target":{"name":names[0]}}]}
     with pytest.raises(PermissionError):
         n.restrict_to_required_retirements(plan,names,requested)
+
+
+@pytest.fixture
+def completed_retention_release(tmp_path):
+    """Fake exact completed release: identity changes after promotion are normal."""
+    old="1"*64;live="2"*64
+    old_image="sha256:"+"3"*64; new_image="sha256:"+"4"*64
+    old_revision="5"*40;new_revision="6"*40
+    release="release-"+new_revision[:16]
+    name="jason-mcp-pilot"
+    target={"name":name,"projection":"pilot","candidate_image":new_image,
+            "rollback_image":old_image,"rollback_revision":old_revision,
+            "rollback_container_id":old}
+    manifest={"schema_version":"3.0","release_id":release,
+              "scope_sha256":"7"*64,"targets":[target],
+              "projections":{"pilot":{"candidate_sha":new_revision}}}
+    current={"container_id":live,"image_id":new_image,"revision":new_revision}
+    other={"container_id":"8"*64,"image_id":"sha256:"+"9"*64,"revision":"a"*40}
+    components={name:current,"jason-runtime":other}
+    actual={"schema_version":"3.0","release_id":release,"components":components}
+    previous={"container_id":old,"image_id":old_image,"revision":old_revision}
+    journal={"status":"outcome_recorded","outcome":"production_components_verified",
+             "release_id":release,"manifest_sha256":n.digest(manifest),
+             "scope_sha256":manifest["scope_sha256"],"mutation_attempted":True,
+             "proposed_readback":actual,"original_components":{name:previous},
+             "candidate_configs":{name:"cfg-verified"}}
+    root=tmp_path/"private"
+    transactions=root/"coordinated"/"transactions"
+    transactions.mkdir(parents=True)
+    legacy=root/"transactions";legacy.mkdir()
+    current_path=transactions/(release+".json")
+    current_path.write_bytes(n.canonical(journal))
+    profile={"review":"exact"};review="b"*40
+    rollback_name="jason-mcp-pilot-rollback-scoped-"+new_revision[:12]
+    retained={"Id":old,"Name":"/"+rollback_name,"Image":old_image,
+              "State":{"Status":"exited"}}
+    live_container={"Id":live,"fp":"cfg-verified"}
+    host=SimpleNamespace(active_profile=profile,active_review_sha=review,
+        _bound=lambda m:None, _locked=lambda:None,
+        _require_current_staged_scope=lambda:None,
+        _journal=lambda m:journal,
+        _journal_path=lambda m:current_path,
+        _rollback_name=lambda role,m:rollback_name,
+        _frozen=lambda m:{"release_policy_sha256":"c"*64},
+        previous_readback=None, original_components=None,original_configs=None,
+        freeze_before=None)
+    module=SimpleNamespace(PRIVATE=root/"coordinated",ROOT_STATE=root,
+        active_staged_offer=lambda:{"manifest":manifest,"profile":profile,"review_source_sha":review},
+        readback=SimpleNamespace(verify_live=lambda:actual,inspect_components=lambda:components),
+        root_json=lambda path:json.loads(path.read_bytes()),
+        required_container=lambda role:live_container,
+        config_fingerprint=lambda row:row["fp"],
+        inspect_container=lambda name:retained if name==rollback_name else None,
+        RESOLVED={"production_components_verified","rollback_verified","failed_before_mutation"})
+    return SimpleNamespace(host=host,module=module,manifest=manifest,journal=journal,
+                           actual=actual,components=components,retained=retained,
+                           live_container=live_container,current_path=current_path,root=root)
+
+
+def test_terminal_retention_uses_completed_source_not_predeployment_identity(completed_retention_release):
+    t=completed_retention_release
+    result=n.verify_terminal_coordinated_release(t.host,t.manifest,t.module)
+    assert result==t.actual
+    assert t.host.previous_readback==t.actual
+    assert t.host.original_components==t.components
+    assert t.host.original_configs=={"jason-mcp-pilot":"cfg-verified"}
+    assert t.host.freeze_before=={"release_policy_sha256":"c"*64}
+
+
+@pytest.mark.parametrize("fault,expected",[
+    ("outcome_pending","TERMINAL_APPROVED_RELEASE_NOT_VERIFIED"),
+    ("wrong_manifest","TERMINAL_APPROVED_RELEASE_NOT_VERIFIED"),
+    ("failed_mutation","TERMINAL_APPROVED_RELEASE_NOT_VERIFIED"),
+    ("foreign_live_readback","TERMINAL_COMPONENT_READBACK_CHANGED"),
+    ("changed_live_image","TERMINAL_TARGET_NOT_PROMOTED"),
+    ("rollback_is_live","TERMINAL_TARGET_NOT_PROMOTED"),
+    ("absent_release_rollback","TERMINAL_CURRENT_RELEASE_ROLLBACK_NOT_RETAINED"),
+    ("changed_rollback_image","TERMINAL_CURRENT_RELEASE_ROLLBACK_NOT_RETAINED"),
+    ("changed_live_config","TERMINAL_TARGET_CONFIG_CHANGED"),
+    ("unresolved_parallel","TERMINAL_OTHER_RELEASE_UNRESOLVED"),
+    ("tampered_sealed_journal","TERMINAL_ROOT_JOURNAL_CHANGED"),
+    ("foreign_active_offer","TERMINAL_ACTIVE_OFFER_CHANGED")])
+def test_terminal_retention_rejects_unverified_promotion_facts(completed_retention_release,fault,expected):
+    t=completed_retention_release
+    if fault=="outcome_pending": t.journal["outcome"]="recovery_required"
+    elif fault=="wrong_manifest": t.journal["manifest_sha256"]="f"*64
+    elif fault=="failed_mutation": t.journal["mutation_attempted"]=False
+    elif fault=="foreign_live_readback":t.actual["release_id"]="release-"+"d"*16
+    elif fault=="changed_live_image":
+        t.components["jason-mcp-pilot"]["image_id"]="sha256:"+"e"*64
+    elif fault=="rollback_is_live":
+        t.components["jason-mcp-pilot"]["container_id"]=t.retained["Id"]
+    elif fault=="absent_release_rollback":
+        t.module.inspect_container=lambda name:None
+    elif fault=="changed_rollback_image":t.retained["Image"]="sha256:"+"e"*64
+    elif fault=="changed_live_config":t.live_container["fp"]="foreign"
+    elif fault=="unresolved_parallel":
+        other=t.root/"transactions"/('release-'+"f"*16+".json")
+        other.write_bytes(n.canonical({"outcome":"pending"}))
+    elif fault=="tampered_sealed_journal":
+        t.current_path.write_bytes(n.canonical({"outcome":"fraud"}))
+    elif fault=="foreign_active_offer":
+        t.module.active_staged_offer=lambda:{"manifest":{}}
+    with pytest.raises(PermissionError,match=expected):
+        n.verify_terminal_coordinated_release(t.host,t.manifest,t.module)
