@@ -82,21 +82,13 @@ def test_manifest_routes_only_accepted_timers_and_retains_names(monkeypatch):
     monkeypatch.setattr(runner, "unit_active", active)
     out = runner.scheduled_control_alignment()
     assert all(out[x] == "active" for x in required)
-    assert all((x,True) in calls and (x,False) in calls for x in g.TIMERS)
+    assert ("jason-pmv4-engineering.timer", False) not in calls
+    assert ("jason-pmv4-engineering.timer", True) in calls
+    assert ("jason-self-heal-watchdog.timer", False) in calls
+    assert ("jason-self-heal-watchdog.timer", True) in calls
     monkeypatch.setattr(runner, "unit_active", lambda name,user: name in required)
     with pytest.raises(runner.ReleaseManagerError, match="retired user"):
         runner.scheduled_control_alignment()
-
-
-def test_watchdog_does_not_gain_system_start_authority(monkeypatch):
-    monkeypatch.setattr(wd, "pmv4_e_controlplane_mode", lambda: "replacement")
-    monkeypatch.setattr(wd, "accepted_engineering_manager_routing",
-                        lambda: {"system_timers": list(g.TIMERS)})
-    monkeypatch.setattr(wd, "run", lambda *a,**kw: pytest.fail("unexpected systemd mutation"))
-    assert wd.request_engineering_worker() == "queued_for_verified_system_engineering_timer"
-    def denied(): raise PermissionError("invalid")
-    monkeypatch.setattr(wd, "accepted_engineering_manager_routing", denied)
-    assert wd.request_engineering_worker() == "deferred_engineering_manager_successor_invalid"
 
 
 def test_pipeline_successor_binds_complete_stage_inventory_and_predecessor():
@@ -249,3 +241,163 @@ def test_normal_manager_receipt_preserves_prior_worker_pins():
         bad["artifact_sha256"]["owner_approved_development_worker.py"]=pin
         with pytest.raises(g.Denied):
             g.validate_receipt(bad)
+
+
+def retirement_receipt(original, original_bytes):
+    from hashlib import sha256
+    return {
+        "schema_version": "1.0", "action": g.RETIREMENT_ACTION,
+        "state": "accepted", "candidate_sha": "2"*40,
+        "predecessor_candidate_sha": original["candidate_sha"],
+        "predecessor_receipt_sha256": sha256(original_bytes).hexdigest(),
+        "scope_sha256": "3"*64, "approval_sha256": "4"*64,
+        "effective_policy_sha256": "5"*64, "guard_sha256": "6"*64,
+        "unit_sha256": {name: "7"*64 for name in g.RETAINED},
+        "artifact_sha256": dict(original["artifact_sha256"]),
+        "accepted_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+def test_watchdog_only_retirement_requires_exact_prior_receipt_and_owner_scope():
+    import json
+    original=receipt()
+    raw=json.dumps(original, sort_keys=True).encode()
+    proof=retirement_receipt(original,raw)
+    assert g.validate_retirement_receipt(proof,original,raw) == proof
+    for key,bad in (("schema_version","0"),("action",g.ACTION),
+                    ("state","approved"),("candidate_sha",original["candidate_sha"]),
+                    ("predecessor_receipt_sha256","0"*64),
+                    ("scope_sha256","0"),("guard_sha256",None),
+                    ("accepted_at","2999-01-01T00:00:00+00:00")):
+        altered=deepcopy(proof);altered[key]=bad
+        with pytest.raises(g.Denied):
+            g.validate_retirement_receipt(altered,original,raw)
+    altered=deepcopy(proof)
+    altered["unit_sha256"][g.RETIRED[0]]="7"*64
+    with pytest.raises(g.Denied,match="RETIREMENT_OWNER_SCOPE_AND_HISTORY"):
+        g.validate_retirement_receipt(altered,original,raw)
+    altered=deepcopy(proof)
+    altered["artifact_sha256"]["owner_approved_development_worker.py"]="0"*64
+    with pytest.raises(g.Denied,match="RETIREMENT_UNRELATED_ARTIFACT_CHANGED"):
+        g.validate_retirement_receipt(altered,original,raw)
+    with pytest.raises(g.Denied,match="RETIREMENT_OWNER_SCOPE_AND_HISTORY"):
+        g.validate_retirement_receipt(proof,original,raw+b"tampered")
+
+
+def test_watchdog_only_retirement_keeps_runtime_service_security_and_rejects_reactivation():
+    old,new=topology()
+    for name in g.RETIRED:
+        new[name]={"LoadState":"not-found","ActiveState":"inactive",
+                   "FragmentPath":"","DropInPaths":"","MainPID":"0"}
+    assert g.verify_topology(lambda name,user:(old if user else new)[name],retired=True) is None
+    for source,name,key,bad in (
+        (new,g.RETIRED[0],"LoadState","loaded"),
+        (new,g.RETIRED[1],"ActiveState","active"),
+        (new,g.RETAINED[0],"UnitFileState","disabled"),
+        (new,g.RETAINED[1],"NoNewPrivileges","no"),
+        (old,g.RETIRED[0],"LoadState","loaded"),
+    ):
+        before=source[name][key];source[name][key]=bad
+        with pytest.raises(g.Denied):
+            g.verify_topology(lambda n,user:(old if user else new)[n],retired=True)
+        source[name][key]=before
+    with pytest.raises(g.Denied,match="RETIRED_ENGINEERING_RECOVERY_NOT_ADMITTED"):
+        g.verify_topology(lambda n,user:(old if user else new)[n],retired=True,
+                          attest_failed_pair=True)
+    with pytest.raises(g.Denied,match="SYSTEM_UNIT_NOT_EXACT"):
+        g.verify_topology(lambda n,user:(old if user else new)[n])
+
+
+def test_retirement_marker_is_fail_closed_and_not_a_self_authorizing_source_file(
+        tmp_path,monkeypatch):
+    import json
+    original=receipt()
+    raw=json.dumps(original,sort_keys=True).encode()
+    p=tmp_path/"retirement.json"
+    p.write_text(json.dumps(retirement_receipt(original,raw)))
+    monkeypatch.setattr(g,"RETIREMENT",p)
+    # A readable source/user-created JSON cannot create a trusted UID0 receipt.
+    with pytest.raises(g.Denied,match="FILE_CUSTODY"):
+        g.accepted_retirement(original,raw)
+    p.unlink()
+    assert g.accepted_retirement(original,raw) is None
+
+
+def manager_refresh_receipt(retirement, raw):
+    from hashlib import sha256
+    return {
+        "schema_version": "1.0",
+        "action": g.MANAGER_REFRESH_ACTION,
+        "state": "accepted",
+        "candidate_sha": "4"*40,
+        "retirement_candidate_sha": retirement["candidate_sha"],
+        "retirement_receipt_sha256": sha256(raw).hexdigest(),
+        "scope_sha256": "5"*64,
+        "approval_sha256": "6"*64,
+        "guard_sha256": "7"*64,
+        "runner_sha256": "8"*64,
+        "previous_runner_sha256":retirement["artifact_sha256"]["release_manager_host_runner.py"],
+        "client_sha256": "9"*64,
+        "previous_client_sha256":retirement["artifact_sha256"]["pmv4_e_engineering_manager_client.py"],
+        "owner_oid": "d71192cf-87e3-40ac-b8a5-9006c8126644",
+        "accepted_at": datetime.now(timezone.utc).isoformat(),
+        "rollback_authorized":True,
+        "provider_writes":False,
+        "production_authority":False,
+    }
+
+
+def test_retired_manager_refresh_is_separate_owner_scope_with_immutable_predecessor():
+    import json
+    from hashlib import sha256
+    original=receipt()
+    original_raw=json.dumps(original,sort_keys=True).encode()
+    retired=retirement_receipt(original,original_raw)
+    retired_raw=json.dumps(retired,sort_keys=True).encode()
+    successor=manager_refresh_receipt(retired,retired_raw)
+    assert g.validate_manager_refresh(successor,retired,retired_raw)==successor
+    assert retired["artifact_sha256"]["release_manager_host_runner.py"] == original["artifact_sha256"]["release_manager_host_runner.py"]
+    assert successor["retirement_receipt_sha256"]==sha256(retired_raw).hexdigest()
+    for key,bad in (
+        ("action","REUSE-OLD-APPROVAL"),
+        ("state","pending"),
+        ("candidate_sha",retired["candidate_sha"]),
+        ("retirement_candidate_sha","a"*40),
+        ("retirement_receipt_sha256","0"*64),
+        ("previous_runner_sha256","0"*64),
+        ("previous_client_sha256","0"*64),
+        ("client_sha256",successor["previous_client_sha256"]),
+        ("owner_oid",""),
+        ("scope_sha256","0"),
+        ("guard_sha256",""),
+        ("runner_sha256",successor["previous_runner_sha256"]),
+        ("rollback_authorized",False),
+        ("provider_writes",True),
+        ("production_authority",True),
+        ("accepted_at","2999-01-01T00:00:00+00:00"),
+    ):
+        changed=deepcopy(successor)
+        changed[key]=bad
+        with pytest.raises(g.Denied):
+            g.validate_manager_refresh(changed,retired,retired_raw)
+    with pytest.raises(g.Denied,match="OWNER_SCOPE"):
+        g.validate_manager_refresh(successor,retired,retired_raw+b"foreign")
+    bad=deepcopy(successor)
+    bad["arbitrary_unit_reactivation"]="enabled"
+    with pytest.raises(g.Denied):
+        g.validate_manager_refresh(bad,retired,retired_raw)
+
+
+def test_retired_manager_refresh_marker_cannot_be_forged_by_operator(tmp_path,monkeypatch):
+    import json
+    original=receipt()
+    original_raw=json.dumps(original,sort_keys=True).encode()
+    retired=retirement_receipt(original,original_raw)
+    raw=json.dumps(retired,sort_keys=True).encode()
+    p=tmp_path/"refresh.json"
+    p.write_text(json.dumps(manager_refresh_receipt(retired,raw)))
+    monkeypatch.setattr(g,"MANAGER_REFRESH",p)
+    with pytest.raises(g.Denied,match="FILE_CUSTODY"):
+        g.accepted_manager_refresh(retired,raw)
+    p.unlink()
+    assert g.accepted_manager_refresh(retired,raw) is None

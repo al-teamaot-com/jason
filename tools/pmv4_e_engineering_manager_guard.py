@@ -26,6 +26,12 @@ PARALLEL_RESULT = "e0fab889ba182db3092cfe55296dce66d27264834cfcaf1dd638f2b9d85f1
 TIMERS = ("jason-pmv4-engineering.timer", "jason-self-heal-watchdog.timer")
 SERVICES = tuple(x.replace(".timer", ".service") for x in TIMERS)
 UNITS = TIMERS + SERVICES
+RETIREMENT = RECEIPT.with_name("engineering-timer-retirement-accepted.json")
+RETIREMENT_ACTION = "RETIRE-EXACT-AUTONOMOUS-ENGINEERING-KEEP-WATCHDOG"
+MANAGER_REFRESH = RECEIPT.with_name("release-manager-controller-successor-accepted.json")
+MANAGER_REFRESH_ACTION = "MAINTAIN-EXACT-RETIRED-PMV4-RELEASE-CONTROLLER"
+RETAINED = (TIMERS[1], SERVICES[1])
+RETIRED = (TIMERS[0], SERVICES[0])
 ARTIFACTS = {
     "release_manager_host_runner.py": None,
     "pmv4_e_engineering_manager_client.py": None,
@@ -156,6 +162,118 @@ def validate_receipt(row):
     return row
 
 
+def validate_retirement_receipt(retired, predecessor, predecessor_bytes):
+    """Accept only a separately published Root-owned exact Owner retirement.
+
+    This is a *reader*. It never mints an approval, alters an existing
+    immutable predecessor, or accepts a source-tree retirement declaration.
+    The native Owner-approved transaction must issue the root receipt.
+    """
+    fields = {"schema_version", "action", "state", "candidate_sha",
+              "predecessor_candidate_sha", "predecessor_receipt_sha256",
+              "scope_sha256", "approval_sha256", "effective_policy_sha256",
+              "guard_sha256", "unit_sha256", "artifact_sha256", "accepted_at"}
+    need(isinstance(retired, dict) and set(retired) == fields
+         and retired.get("schema_version") == "1.0"
+         and retired.get("action") == RETIREMENT_ACTION
+         and retired.get("state") == "accepted"
+         and exact(retired.get("candidate_sha"), 40)
+         and retired["candidate_sha"] not in (predecessor["candidate_sha"], LKG)
+         and retired.get("predecessor_candidate_sha") == predecessor["candidate_sha"]
+         and retired.get("predecessor_receipt_sha256") == digest(predecessor_bytes)
+         and all(exact(retired.get(k), 64) for k in
+                 ("scope_sha256", "approval_sha256", "effective_policy_sha256", "guard_sha256"))
+         and isinstance(retired.get("unit_sha256"), dict)
+         and set(retired["unit_sha256"]) == set(RETAINED)
+         and all(exact(v, 64) for v in retired["unit_sha256"].values())
+         and isinstance(retired.get("artifact_sha256"), dict)
+         and set(retired["artifact_sha256"]) == set(ARTIFACTS)
+         and all(exact(v, 64) for v in retired["artifact_sha256"].values()),
+         "RETIREMENT_OWNER_SCOPE_AND_HISTORY")
+    # The unrelated pinned worker/security inventory is unchanged. Only the
+    # existing release, watchdog and manager-client readers may be replaced.
+    for name in set(ARTIFACTS) - {
+            "release_manager_host_runner.py", "jason_self_heal_watchdog.py",
+            "pmv4_e_engineering_manager_client.py"}:
+        need(retired["artifact_sha256"][name] == predecessor["artifact_sha256"][name],
+             "RETIREMENT_UNRELATED_ARTIFACT_CHANGED")
+    try:
+        when = datetime.fromisoformat(retired["accepted_at"])
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise Denied("ENGINEERING_MANAGER_RETIREMENT_TIME") from exc
+    need(when.tzinfo is not None and when <= datetime.now(timezone.utc),
+         "RETIREMENT_TIME")
+    return retired
+
+
+def accepted_retirement(predecessor, predecessor_bytes):
+    try:
+        RETIREMENT.lstat()
+    except FileNotFoundError:
+        return None
+    # A present but untrusted record is a hard denial; never fall back to the
+    # legacy two-timer topology if retirement was attempted but corrupted.
+    row = json.loads(read(RETIREMENT, 0, 0o444))
+    return validate_retirement_receipt(row, predecessor, predecessor_bytes)
+
+
+def validate_manager_refresh(row, retirement, retirement_raw):
+    """Accept only a Root-owned successor to the *immutable* retired manager.
+
+    No Owner approval is created by this reader. The separate native installer
+    must independently authenticate the Owner, bind its exact source/CI, seal
+    the before-image and publish this receipt under the release transaction.
+    """
+    fields = {
+        "schema_version", "action", "state", "candidate_sha",
+        "retirement_candidate_sha", "retirement_receipt_sha256",
+        "scope_sha256", "approval_sha256", "guard_sha256",
+        "runner_sha256", "previous_runner_sha256",
+        "client_sha256", "previous_client_sha256", "owner_oid",
+        "accepted_at", "rollback_authorized", "provider_writes",
+        "production_authority",
+    }
+    need(isinstance(row,dict) and set(row)==fields
+         and row.get("schema_version")=="1.0"
+         and row.get("action")==MANAGER_REFRESH_ACTION
+         and row.get("state")=="accepted"
+         and exact(row.get("candidate_sha"),40)
+         and row["candidate_sha"] not in (retirement["candidate_sha"],LKG)
+         and row.get("retirement_candidate_sha")==retirement["candidate_sha"]
+         and row.get("retirement_receipt_sha256")==digest(retirement_raw)
+         and row.get("previous_runner_sha256")
+             ==retirement["artifact_sha256"]["release_manager_host_runner.py"]
+         and row.get("previous_client_sha256")
+             ==retirement["artifact_sha256"]["pmv4_e_engineering_manager_client.py"]
+         and all(exact(row.get(k),64) for k in
+                 ("scope_sha256","approval_sha256","guard_sha256",
+                  "runner_sha256","client_sha256"))
+         and row["runner_sha256"]!=row["previous_runner_sha256"]
+         and row["client_sha256"]!=row["previous_client_sha256"]
+         and isinstance(row.get("owner_oid"),str)
+         and re.fullmatch(r"[0-9a-f-]{36}",row["owner_oid"]) is not None
+         and row.get("rollback_authorized") is True
+         and row.get("provider_writes") is False
+         and row.get("production_authority") is False,
+         "RETIRED_MANAGER_REFRESH_OWNER_SCOPE")
+    try:
+        when=datetime.fromisoformat(row["accepted_at"])
+    except (ValueError,TypeError,KeyError) as exc:
+        raise Denied("ENGINEERING_MANAGER_REFRESH_TIME") from exc
+    need(when.tzinfo is not None and when<=datetime.now(timezone.utc),
+         "RETIRED_MANAGER_REFRESH_ACCEPTED_TIME")
+    return row
+
+
+def accepted_manager_refresh(retirement, retirement_raw):
+    try:
+        MANAGER_REFRESH.lstat()
+    except FileNotFoundError:
+        return None
+    row=json.loads(read(MANAGER_REFRESH,0,0o444))
+    return validate_manager_refresh(row,retirement,retirement_raw)
+
+
 # A source-only plan may select existing non-privileged support workers.
 # This does not extend validate_receipt(), native installation or any grant.
 WORKER_REPLACEMENT_ARTIFACTS = frozenset({
@@ -214,7 +332,7 @@ def properties(name, *, user):
     return values
 
 
-def verify_topology(query, *, diagnostic_watchdog=False, attest_failed_pair=False):
+def verify_topology(query, *, diagnostic_watchdog=False, attest_failed_pair=False, retired=False):
     """Validate immutable unit topology independently from operational faults.
 
     Only the actual scheduled watchdog may be admitted when its exact peer
@@ -231,6 +349,12 @@ def verify_topology(query, *, diagnostic_watchdog=False, attest_failed_pair=Fals
              and not old.get("FragmentPath") and not old.get("DropInPaths")
              and old.get("MainPID", "0") in ("", "0"), "OLD_USER_UNIT_NOT_RETIRED")
         new = query(name, user=False)
+        if retired and name in RETIRED:
+            need(new.get("LoadState") == "not-found" and new.get("ActiveState") == "inactive"
+                 and not new.get("FragmentPath") and not new.get("DropInPaths")
+                 and new.get("MainPID", "0") in ("", "0"),
+                 "RETIRED_ENGINEERING_UNIT_REINSTALLED")
+            continue
         need(new.get("LoadState") == "loaded" and new.get("FragmentPath") == "/etc/systemd/system/" + name
              and not new.get("DropInPaths"), "SYSTEM_UNIT_NOT_EXACT")
         if name in TIMERS:
@@ -250,6 +374,9 @@ def verify_topology(query, *, diagnostic_watchdog=False, attest_failed_pair=Fals
             else:
                 need(active in ("inactive", "activating", "active"),
                      "SYSTEM_SERVICE_NOT_OPERATIONAL:" + name)
+    if retired:
+        need(not attest_failed_pair and failed_peer is None,
+             "RETIRED_ENGINEERING_RECOVERY_NOT_ADMITTED")
     if attest_failed_pair:
         need(set(failed_pair) == set(SERVICES), "RECOVERY_FAILED_PAIR_NOT_EXACT")
         return tuple(sorted(failed_pair))
@@ -282,7 +409,61 @@ def status(*, require_system=False, attest_failed_predecessor=False):
     need(os.geteuid() == os.getegid() == 1000, "UNEXPECTED_SERVICE_ACCOUNT")
     for path in (ROOT, RECEIPT.parent, RECEIPT.parent.parent, Path("/etc/systemd/system")):
         root_directory(path)
-    row = validate_receipt(json.loads(read(RECEIPT, 0, 0o444)))
+    original_receipt = read(RECEIPT, 0, 0o444)
+    row = validate_receipt(json.loads(original_receipt))
+    retirement = accepted_retirement(row, original_receipt)
+    if retirement is not None:
+        need(not attest_failed_predecessor, "RETIREMENT_FAILED_PREDECESSOR_NOT_SUPPORTED")
+        refresh = accepted_manager_refresh(retirement,read(RETIREMENT,0,0o444))
+        active_guard = (refresh or retirement)["guard_sha256"]
+        need(Path(__file__).resolve() == ENTRY
+             and digest(read(ENTRY, 0, 0o444)) == active_guard,
+             "RETIREMENT_GUARD_CHANGED")
+        need(digest(read(STAGE_E, 0, 0o444)) == row["stage_e_sha256"],
+             "RETIREMENT_PREDECESSOR_STAGE_E_CHANGED")
+        need(Path("/opt/jason/current").resolve(strict=True).name == row["rollback_sha"],
+             "RETIREMENT_RUNTIME_CHANGED")
+        release = ROOT / "releases" / retirement["candidate_sha"]
+        for folder in (ROOT / "releases", release, release / "tools"):
+            root_directory(folder)
+        for unit, expected in retirement["unit_sha256"].items():
+            need(digest(read(Path("/etc/systemd/system") / unit, 0, 0o644)) == expected,
+                 "RETIREMENT_WATCHDOG_UNIT_BYTES_CHANGED")
+        artifacts = {}
+        for name, expected in retirement["artifact_sha256"].items():
+            saved = release / "tools" / name
+            live = Path("/home/al/.local/lib/jason") / name
+            # Historical Root images are immutable, including the old runner.
+            need(digest(read(saved,0,0o444))==expected,
+                 "RETIREMENT_HISTORICAL_ARTIFACT_CHANGED:"+name)
+            if refresh is not None and name in {
+                    "release_manager_host_runner.py",
+                    "pmv4_e_engineering_manager_client.py"}:
+                saved = ROOT / "releases" / refresh["candidate_sha"] / "tools" / name
+                expected = (refresh["runner_sha256"]
+                            if name == "release_manager_host_runner.py"
+                            else refresh["client_sha256"])
+                for folder in (saved.parent.parent,saved.parent):
+                    root_directory(folder)
+            need(digest(read(saved, 0, 0o444)) == expected
+                 and digest(read(live, 1000)) == expected,
+                 "RETIREMENT_ARTIFACT_CHANGED:" + name)
+            artifacts[name] = {"source": str(saved), "sha256": expected}
+        service = (verify_service_context(Path("/proc/self/cgroup").read_text())
+                   if require_system else None)
+        need(not require_system or service == SERVICES[1],
+             "RETIREMENT_ONLY_WATCHDOG_SERVICE_AUTHORIZED")
+        verify_topology(properties, retired=True)
+        return {"status": "verified_system_manager", "engineering_retired": True,
+                "operational_ready": True,
+                "candidate_sha": retirement["candidate_sha"],
+                "rollback_sha": row["rollback_sha"],
+                "scope_sha256": retirement["scope_sha256"],
+                "system_timers": [TIMERS[1]],
+                "artifact_sources": artifacts,
+                "pipeline_artifact_sources": {}, "production_authority": False,
+                **({"controller_successor_sha":refresh["candidate_sha"]}
+                   if refresh is not None else {})}
     need(digest(read(STAGE_E, 0, 0o444)) == row["stage_e_sha256"], "ORIGINAL_STAGE_E_CHANGED")
     # The native signed installer may use the reviewed successor source
     # strictly as a read-only preflight of the failed predecessor. This is

@@ -102,3 +102,21 @@ or out-of-scope jobs remain blocked with a distinct next action for review.
 Live acceptance requires recording SUPPORT-OPS-054 as actively diagnosing or
 implementing on the corrected worker revision, then observing a code/test PR,
 verified existing repair, or explicit evidence-backed terminal disposition.
+
+
+## Independent AI evidence challenge for Foundation decisions and ChatGPT work
+
+**Purpose:** Reuse this existing evidence loop and the protected GitHub CI/review process to challenge **claims**, not to create another agent authority or approval platform. This is an executable **review procedure for an independently prompted ChatGPT pass**; it is not a claim that an always-running second AI supervisor is deployed. The existing native supervisor still owns its bounded source-only observations and durable no-progress classifications.
+
+**Input packet (pinned, minimal and nonsecret):** the requested outcome and approved scope; governing J-002/J-003, applicable ADR/standard versions and Owner decision receipt; exact candidate SHA and diff; branch protection/CI status; actual installed revision when operational conformance is claimed; timestamped Root/registry/provider/readback evidence; current blockers, parallel owners and authorized next action. Reject unverified or stale placeholders instead of silently replacing them with memory.
+
+**Independent reviewer procedure:**
+1. Check the named source and its *effective date* and status against the current authority map and decision register. Explicitly test whether a later approved decision superseded the cited source, rather than treating newest file location or commit as governing.
+2. Challenge each substantial assertion against **independently identifiable evidence**: accepted decision, committed source, tests, merge, installed image/configuration, actual provider outcome, requester attribution and non-regression. Return exactly one of **SUPPORTED**, **CONFLICT**, or **NOT PROVEN** with a reference and concise reason.
+3. Challenge scope and authorization: no model, configurator, agent, approval presenter, or generic chat transcript may create identity, grant, client scope or release rights. Verify every claimed action stayed in its approved tenant/target, risk and exact plan. Treat missing signed consent as **NOT PROVEN**, not a reason to bypass.
+4. Detect partial completion and drift: a health endpoint, merged PR, passing tests or staged JSON does not establish production completion; compare declared, observed and verified state. Identify where handoffs ended, bounded retries were exhausted or separate workstreams were unnecessarily blocked.
+5. Propose only the **smallest next authorized action**, using already existing workers, documents, configuration and approvals. Preserve original requester objective, accountable workstream, exact evidence needed and escalation decision. A review may recommend a correction or flag a blocker; it cannot approve, activate, deploy, contact providers, expose credentials or self-certify an operational outcome.
+
+**Output:** A short claim/evidence matrix, contradictions and stale references, source/operational completion states, proposed next action, Owner involvement (or `Nothing`) and whole-objective percentage. Store the outcome as a comment or a bounded evidence link on the **existing** issue/PR; do not duplicate source material into a parallel governance register.
+
+**Acceptance of the reviewer procedure:** Demonstrate it flags (a) an obsolete earlier constitutional or policy statement, (b) a correct source PR with an unsupported deployment claim, (c) a changed source SHA, (d) a decision/approval outside its approved scope, and (e) a real provider readback that supersedes an older failure. No extra paid AI API is needed; a separate ChatGPT review may apply the procedure, and the native deterministic controls remain authoritative. **Never claim independent human review merely because a second model pass ran.**

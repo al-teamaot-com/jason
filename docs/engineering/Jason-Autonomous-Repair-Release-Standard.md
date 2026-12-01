@@ -174,8 +174,6 @@ Client endpoint actions, provider mutations, disruptive user actions, and other 
 - `tools/tests/test_autonomous_repair_release_gate.py`
 - `implementation/runtime_service/src/jason_runtime/autonomous_repair_deployment.py`
 - `implementation/runtime_service/src/jason_runtime/autonomous_repair_maintenance.py`
-- `tools/autonomous_repair_host_runner.py`
-- `docs/operations/Autonomous-Repair-Deployment-Runner.md`
 - J-CHANGE-001
 - Jason Deployment System
 - Development & Release Coordinator

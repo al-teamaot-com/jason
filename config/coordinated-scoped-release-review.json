@@ -1,8 +1,8 @@
 {
-  "candidate_sha": "675385a0c0330470eb2b8dd9ee9709020048fa46",
-  "manifest_sha256": "b8a9c0a467f454248ecfb5a147abf02c49668628e7eb950bc2fdc1405e5ba027",
+  "candidate_sha": "86a7c1c37db0603beaa8f8c39e0622343b1b03c1",
+  "manifest_sha256": "3f91e7230d54e4b27c53e0cebb182158ec75c7b60128e22c8a7ce761602d31e6",
   "production_authority": false,
-  "profile": "teams-native-live-reconciliation",
+  "profile": "mcp-one-shot-import-canary",
   "schema_version": "3.0",
-  "scope_sha256": "6d2312efc140a5a2d5bc2ebdc40108ae29fce7e13a5fd96d97fb210d723752d9"
+  "scope_sha256": "ec44bd28220452480ae2c3238aeeb8891cfc7753b28cc8e068c9530d40964015"
 }

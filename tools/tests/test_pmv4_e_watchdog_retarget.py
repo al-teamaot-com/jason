@@ -62,76 +62,6 @@ def approval_stdout():
     })
 
 
-def test_absent_cutover_keeps_old_engineering_target(probe,monkeypatch):
-    marker,_,_=probe
-    marker.unlink()
-    requested=[]
-    def fake_run(argv,**kw):
-        requested.append(argv)
-        return SimpleNamespace(returncode=0,stdout="",stderr="")
-    monkeypatch.setattr(m,"run",fake_run)
-    assert m.pmv4_e_controlplane_mode()=="legacy"
-    assert m.request_engineering_worker()=="requested"
-    assert requested==[[
-        "systemctl","--user","start","--no-block",
-        "jason-support-repair-worker.service",
-    ]]
-
-
-def test_accepted_root_guard_retargets_engineering_under_same_lock(probe,monkeypatch):
-    marker,guard,lock=probe
-    requested=[]
-    def fake_run(argv,**kw):
-        requested.append(argv)
-        if argv[0]=="/usr/bin/python3":
-            return SimpleNamespace(returncode=0,stdout=approval_stdout(),stderr="")
-        return SimpleNamespace(returncode=0,stdout="",stderr="")
-    monkeypatch.setattr(m,"run",fake_run)
-    assert m.pmv4_e_controlplane_mode()=="replacement"
-    requested.clear()
-    assert m.request_engineering_worker()=="requested"
-    assert requested[0]==[
-        "/usr/bin/python3","-I","-B",str(guard),
-        "--mode","engineering",
-    ]
-    assert requested[1]==[
-        "systemctl","--user","start","--no-block",
-        "jason-pmv4-engineering.service",
-    ]
-
-
-def test_untrusted_root_marker_never_falls_back_to_old_worker(probe,monkeypatch):
-    marker,guard,lock=probe
-    marker.chmod(0o666)
-    requested=[]
-    monkeypatch.setattr(m,"run",lambda args,**kw:requested.append(args))
-    assert m.pmv4_e_controlplane_mode()=="denied"
-    assert m.request_engineering_worker()=="deferred_pmv4_e_root_acceptance_invalid"
-    assert requested==[]
-
-
-def test_invalid_root_guard_never_reactivates_legacy(probe,monkeypatch):
-    _,guard,_=probe
-    guard.chmod(0o666)
-    requested=[]
-    monkeypatch.setattr(m,"run",lambda args,**kw:requested.append(args))
-    assert m.pmv4_e_controlplane_mode()=="denied"
-    assert m.request_engineering_worker()=="deferred_pmv4_e_root_acceptance_invalid"
-    assert requested==[]
-
-
-def test_guard_denial_is_not_automatic_legacy_fallback(probe,monkeypatch):
-    requests=[]
-    def fake_run(argv,**kw):
-        requests.append(argv)
-        return SimpleNamespace(returncode=255,stdout="denied",stderr="")
-    monkeypatch.setattr(m,"run",fake_run)
-    assert m.pmv4_e_controlplane_mode()=="denied"
-    assert m.request_engineering_worker()=="deferred_pmv4_e_root_acceptance_invalid"
-    assert len(requests)==2
-    assert all(x[0]=="/usr/bin/python3" for x in requests)
-
-
 @pytest.mark.parametrize("payload",[
     {"status":"accepted_for_one_configured_service","role":"engineering",
      "unit":"jason-support-repair-worker.timer",
@@ -180,15 +110,6 @@ def test_replacement_production_convergence_expects_only_new_timer(probe,monkeyp
     assert "production_convergence_release_manager_source_drift" in problems
     assert evidence["pmv4_e_controlplane_mode"]=="replacement"
     assert evidence["desired_revision"]==candidate
-
-
-def test_source_preserves_existing_release_mutex_and_no_disruptive_change():
-    content=Path(m.__file__).read_text()
-    assert "with non_disruptive_release_guard() as admitted:" in content
-    assert "if control_mode==\"denied\":" in content
-    assert "jason-pmv4-engineering.service" in content
-    assert "PMV4_E_ROOT_RECONCILE_PATH" in content
-    assert "os.chown(" not in content.split("def pmv4_e_controlplane_mode",1)[1].split("def atomic_json",1)[0]
 
 
 def test_root_accepted_controlplane_can_run_new_source_with_pinned_old_images():
@@ -282,7 +203,6 @@ def test_accepted_controlplane_checks_runtime_baseline_and_isolated_worker(tmp_p
                         lambda:{"candidate_sha":control,"rollback_sha":runtime})
     monkeypatch.setattr(m,"_container_source_revision",lambda name:runtime)
     monkeypatch.setattr(m,"CURRENT_RELEASE_LINK",source_link)
-    monkeypatch.setattr(m,"ENGINEERING_SOURCE_LINK",engineering)
     monkeypatch.setattr(m,"PMV4_E_ROOT_HOST_RECONCILER",isolated_worker)
     monkeypatch.setattr(m,"SCHEDULED_ARTIFACTS",(
         ("root_host_reconciler","tools/release_host_reconcile_worker.py",shared),

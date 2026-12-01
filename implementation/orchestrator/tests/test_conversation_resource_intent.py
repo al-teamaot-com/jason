@@ -213,6 +213,78 @@ def test_language_reasoner_cannot_turn_read_question_into_execute_authority():
         )
 
 
+@pytest.mark.parametrize(
+    ("question", "actor"),
+    (
+        ("Which service catalog services does Jason manage?", "Jason"),
+        ("Which devices does Example-Team monitor?", "Example-Team"),
+        ("Which backups does Example-Account host?", "Example-Account"),
+    ),
+)
+def test_collection_actor_is_not_a_grounded_resource_name(question, actor):
+    # Mentioning the actor who manages a collection does not identify
+    # an individual resource in that collection.
+    reasoner = Reasoner(
+        {
+            "resource_type": "service",
+            "resource_selector": {"name": actor},
+            "requested_facts": ["service"],
+        }
+    )
+    interpreter = ReasonedResourceInquiryInterpreter(reasoner)
+    with pytest.raises(ValueError, match="grounded in identifiers explicitly supplied"):
+        interpreter.interpret(text=question, principal=principal())
+
+
+def test_explicit_named_resource_accepts_sentence_terminal_period():
+    reasoner = Reasoner(
+        {
+            "resource_type": "service",
+            "resource_selector": {"name": "Desktop Monitoring"},
+            "requested_facts": ["description"],
+            "result_intent": "inspect",
+        }
+    )
+    inquiry = ReasonedResourceInquiryInterpreter(reasoner).interpret(
+        text="Show details for the service named Desktop Monitoring.",
+        principal=principal(),
+    )
+    assert inquiry is not None
+    assert inquiry.resource_selector == {"name": "Desktop Monitoring"}
+    assert inquiry.requested_facts == ("description",)
+
+
+def test_explicit_named_target_can_share_the_managing_actor_name():
+    reasoner = Reasoner(
+        {
+            "resource_type": "service",
+            "resource_selector": {"name": "Jason"},
+            "requested_facts": ["description"],
+        }
+    )
+    inquiry = ReasonedResourceInquiryInterpreter(reasoner).interpret(
+        text="Does Jason manage the service named Jason?",
+        principal=principal(),
+    )
+    assert inquiry is not None
+    assert inquiry.resource_selector == {"name": "Jason"}
+
+
+def test_terminal_punctuation_does_not_make_part_of_dotted_hostname_a_target():
+    reasoner = Reasoner(
+        {
+            "resource_type": "endpoint",
+            "resource_selector": {"hostname": "AOT-50282"},
+            "requested_facts": ["operating system"],
+        }
+    )
+    with pytest.raises(ValueError, match="grounded in identifiers explicitly supplied"):
+        ReasonedResourceInquiryInterpreter(reasoner).interpret(
+            text="What OS runs on AOT-50282.branch?",
+            principal=principal(),
+        )
+
+
 def test_unrecognized_language_can_return_no_resource_inquiry():
     intent_resolver, _ = resolver(None)
 
