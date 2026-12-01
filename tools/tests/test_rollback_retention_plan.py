@@ -277,3 +277,101 @@ def test_historical_layer_limit_is_bounded_reviewed_configuration(value):
         p.validate_policy({**V2,"maximum_image_layers":value})
     legacy=dict(V2);legacy.pop("maximum_image_layers")
     assert p.validate_policy(legacy)==legacy
+
+
+# New source verification uses the same shared deterministic planner across
+# the native scheduler, archive retirement and capacity reservation pathways.
+# Calls below mock Git/CI only; no production path or protected ref is changed.
+CANDIDATE = "a"*40
+DESCENDANT = "b"*40
+
+def source_continuity_fixture(*, changed="docs/unrelated.md", history="4", ci=True,
+                              ancestor=True, latest=DESCENDANT):
+    commands=[]
+    def git(*args):
+        commands.append(args)
+        if args[0] == 'merge-base':
+            if not ancestor:
+                raise PermissionError('NOT_ANCESTOR')
+            return b''
+        if args[0]=='rev-list':
+            return history.encode()
+        if args[0]=='log':
+            return (changed+'\n').encode()
+        raise AssertionError('Unexpected Git command: '+repr(args))
+    def verify_ci(revision):
+        assert revision==DESCENDANT
+        return {'candidate_sha':revision,'protected_main':revision,
+                'protected_main_ancestor':True,'required_ci_passed':ci}
+    return {'git':git,'verify_ci':verify_ci,'checked_remote':lambda:latest,
+            'protected_paths':{'tools/rollback_retention_native.py',
+                              'tools/rollback_retention_plan.py',
+                              'tools/rollback_retention_schedule_install.py'}},commands
+
+
+def test_exact_source_continuity_does_not_require_new_ci_or_git():
+    args,cmds=source_continuity_fixture(latest=CANDIDATE)
+    args['verify_ci']=lambda *_: pytest.fail('Extra CI on exact same source')
+    result=p.verify_source_continuity(CANDIDATE,CANDIDATE,**args)
+    assert result['original']==CANDIDATE
+    assert result['verified_main']==CANDIDATE
+    assert not cmds
+
+
+def test_unrelated_signed_descendant_does_not_invalidate_exact_retention():
+    args,cmds=source_continuity_fixture()
+    result=p.verify_source_continuity(CANDIDATE,DESCENDANT,**args)
+    assert result['reviewed_source_unchanged'] is True
+    assert [a[0] for a in cmds]==['merge-base','rev-list','log']
+
+
+@pytest.mark.parametrize('changed', [
+    'tools/rollback_retention_native.py',
+    'tools/rollback_retention_schedule_install.py',
+    'tools/rollback_retention_plan.py',
+    '.github/workflows/validate.yml',
+    'config/release-manager-policy.json',
+    'config/production-desired-state.json',
+    'tools/parallel_development_install.py',
+    'tools/manual_release_scope.py',
+])
+def test_retention_continuity_rejects_protected_changes_or_reverts(changed):
+    args,_=source_continuity_fixture(changed=changed+'\n'+changed)
+    with pytest.raises(PermissionError,match='SOURCE_CONTINUITY_REVIEWED_FILES_CHANGED'):
+        p.verify_source_continuity(CANDIDATE,DESCENDANT,**args)
+
+
+@pytest.mark.parametrize('mutate,match',[('nonancestor','NOT_ANCESTOR'),
+                                       ('bad_history','SOURCE_CONTINUITY_HISTORY_BOUND'),
+                                       ('too_long','SOURCE_CONTINUITY_HISTORY_BOUND'),
+                                       ('bad_path','SOURCE_CONTINUITY_PATH_BOUNDS'),
+                                       ('failed_ci','SOURCE_CONTINUITY_PROTECTED_CI'),
+                                       ('changed_main','SOURCE_CONTINUITY_MAIN_CHANGED')])
+def test_retention_continuity_fails_closed_on_untrusted_source(mutate,match):
+    params={}
+    if mutate=='nonancestor':params['ancestor']=False
+    elif mutate=='bad_history':params['history']='nonsense'
+    elif mutate=='too_long':params['history']='2000'
+    elif mutate=='bad_path':params['changed']='../secrets'
+    elif mutate=='failed_ci':params['ci']=False
+    elif mutate=='changed_main':params['latest']='c'*40
+    args,_=source_continuity_fixture(**params)
+    with pytest.raises(PermissionError,match=match):
+        p.verify_source_continuity(CANDIDATE,DESCENDANT,**args)
+
+
+def test_continuity_invalid_source_identifiers_rejected_before_git():
+    args,cmds=source_continuity_fixture()
+    with pytest.raises(PermissionError,match='SOURCE_CONTINUITY_INPUTS'):
+        p.verify_source_continuity('not-sha',DESCENDANT,**args)
+    assert not cmds
+
+
+def test_reviewed_native_operations_share_source_continuity_guard():
+    repo=Path(__file__).resolve().parents[2]
+    schedule=(repo/'tools/rollback_retention_schedule_install.py').read_text()
+    native=(repo/'tools/rollback_retention_native.py').read_text()
+    assert schedule.count('planner["verify_source_continuity"]')==1
+    assert native.count('planner["verify_source_continuity"]')==2
+    assert 'PROTECTED_SOURCE_ADVANCED' not in schedule
+    assert 'PROTECTED_SOURCE_ADVANCED' in native  # unrelated older modes stay strict

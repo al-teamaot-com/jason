@@ -310,3 +310,64 @@ def reserve_capacity(desired, *, inventory_count, free_slots, policy):
     need(0 < after - maximum <= policy["maximum_increase_per_transaction"]
          and after <= policy["maximum_stopped_rollback_containers"], "RESERVATION_CEILING_OR_UNNEEDED")
     return {**desired, "max_stopped_rollback_containers": after}
+
+
+# Source-continuity is a reusable, read-only release gate. It does not create
+# an approval, rewrite Git refs, update a Root receipt, or alter release scope.
+SOURCE_CONTINUITY_CONTROL_PATHS = frozenset({
+    '.github/workflows/validate.yml',
+    'config/release-manager-policy.json',
+    'config/production-desired-state.json',
+    'tools/parallel_development_install.py',
+    'tools/manual_release_scope.py',
+    'tools/pmv4_e_ci_refresh.py',
+    'tools/pmv4_e_source_scope_guard.py',
+    'tools/pmv4_host_release_guard.py',
+})
+
+
+def verify_source_continuity(
+    original, remote_head, *, git, checked_remote, protected_paths, verify_ci,
+    maximum_new_commits=1000,
+):
+    """Admit only a signed descendant with zero intervening protected edits.
+
+    The actor/target/source file identities remain the exact originally
+    reviewed ones. Scan *all intervening commits*, not only the final tree
+    diff, so a protected change followed by a revert still fails closed.
+    New, changed, missing, or reparented reviews require a new approval.
+    """
+    need(isinstance(original, str) and SHA.fullmatch(original) is not None
+         and isinstance(remote_head, str) and SHA.fullmatch(remote_head) is not None
+         and isinstance(protected_paths, (set, frozenset, tuple, list))
+         and bool(protected_paths)
+         and all(isinstance(x, str) and x and not x.startswith('/')
+                 and '\n' not in x and '..' not in x.split('/') for x in protected_paths),
+         'SOURCE_CONTINUITY_INPUTS')
+    need(type(maximum_new_commits) is int and 1 <= maximum_new_commits <= 1000,
+         'SOURCE_CONTINUITY_BOUNDS')
+    required = frozenset(protected_paths) | SOURCE_CONTINUITY_CONTROL_PATHS
+    if remote_head != original:
+        git('merge-base', '--is-ancestor', original, remote_head)
+        count = git('rev-list', '--count', original + '..' + remote_head).decode().strip()
+        need(count.isascii() and count.isdecimal() and
+             0 < int(count) <= maximum_new_commits,
+             'SOURCE_CONTINUITY_HISTORY_BOUND')
+        paths = git('log', '--format=', '--name-only', '--no-renames', '--full-history',
+                    '--diff-merges=first-parent', original + '..' + remote_head).decode()
+        changed = set(paths.splitlines()) - {''}
+        need(len(changed) <= 10000 and all(not p.startswith('/')
+             and '\n' not in p and '..' not in p.split('/') for p in changed),
+             'SOURCE_CONTINUITY_PATH_BOUNDS')
+        need(not changed.intersection(required),
+             'SOURCE_CONTINUITY_REVIEWED_FILES_CHANGED')
+        ci = verify_ci(remote_head)
+        need(type(ci) is dict and ci.get('candidate_sha') == remote_head
+             and ci.get('protected_main') == remote_head
+             and ci.get('protected_main_ancestor') is True
+             and ci.get('required_ci_passed') is True,
+             'SOURCE_CONTINUITY_PROTECTED_CI')
+    need(checked_remote() == remote_head, 'SOURCE_CONTINUITY_MAIN_CHANGED')
+    return {'status': 'exact_source_continuity_verified',
+            'original': original, 'verified_main': remote_head,
+            'reviewed_source_unchanged': True}
