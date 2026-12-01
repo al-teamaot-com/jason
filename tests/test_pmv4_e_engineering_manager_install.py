@@ -185,7 +185,7 @@ def test_interrupted_retirement_recovery_requires_exact_prior_owner_journal(
         "required_owner_oid":owner_id,
         "owner_policy_sha256":h(owner_raw),
         "pause_sha256":h(mock_pause[0]),
-        "protected_health":{"controls":{"breaker":"closed"}},
+        "protected_health":{"controls":{str(m.PAUSE):h(mock_pause[0])}},
         "policy":{"candidate_sha":candidate,"rollback_sha":m.LKG},
         "predecessor_candidate_sha":prior,"predecessor_receipt_sha256":"",
         "preserve_watchdog":list(m.WATCHDOG_UNITS),
@@ -242,7 +242,7 @@ def test_interrupted_retirement_recovery_requires_exact_prior_owner_journal(
                 if p==m.RECEIPT:return original
                 return p.read_bytes()
             self.p={"read":read,
-                    "control_bytes":lambda:{"breaker":"closed"}}
+                    "CONTROLS":{m.PAUSE:(1000,0o600,None)}}
             self.before=self.after=self.previous=self.plan=None
             self.scope_sha=None
             self.retirement_receipt_bytes=None
@@ -288,3 +288,57 @@ def test_signed_retirement_denies_legacy_admin_as_owner_even_if_legacy_signer_al
         e.code={m.OWNER_PROFILE_SOURCE:m.canon(tampered)}
         with pytest.raises(PermissionError,match="CANONICAL_LICENSED_OWNER_REQUIRED"):
             e.required_owner_oid()
+
+
+def test_retirement_health_uses_signed_coordinated_root_and_not_obsolete_uniform_revisions(
+        tmp_path,monkeypatch):
+    from types import MethodType
+    import json
+    e=m.EngineeringRetirement.__new__(m.EngineeringRetirement)
+    pause=tmp_path/"owner-pause.json"
+    native=Path("/opt/jason/current/tools/production_drift_guard.py")
+    controls={pause:(1000,0o600,"stale-history-pin")}
+    raw=b"exact Owner pause receipt"
+    monkeypatch.setattr(m,"PAUSE",pause)
+    calls=[]
+    identity={"revision":m.LKG,"coordinated_readback_sha256":"1"*64}
+    rows={
+        "jason-runtime":{"Name":"/jason-runtime","Id":"runtime",
+                          "Image":"sha256:old-runtime",
+                          "State":{"Running":True,"StartedAt":"2026-12-01T01:00:00Z",
+                                   "Health":{"Status":"healthy"}}},
+        "jason-mcp-pilot":{"Name":"/jason-mcp-pilot","Id":"mcp",
+                           "Image":"sha256:different-mcp",
+                           "State":{"Running":True,"StartedAt":"2026-12-01T01:01:00Z"}},
+    }
+    def snap(p):
+        return m.image(raw,1000,0o600) if p==pause else None
+    monkeypatch.setattr(m,"snapshot",snap)
+    e.coordinated_release_proof=lambda:{"schema_version":"3.0","source_sha":"a"*40}
+    def command(args,timeout=90):
+        calls.append(args)
+        if args[0]=="/usr/bin/python3" and "-c" in args:
+            return json.dumps(identity).encode()
+        if args[0]=="/usr/bin/python3" and "--config" in args:
+            return json.dumps({"schema_version":"1.0","status":"pass","problems":[]}).encode()
+        if args[0]=="/usr/bin/docker":
+            return json.dumps([rows[args[-1]]]).encode()
+        raise AssertionError(args)
+    e.command=command
+    e.p={"CONTROLS":controls,"PEERS":tuple(rows),
+         "read":lambda p,uid:b"reviewed-native-reader",
+         "PINNED":{str(native):m.digest(b"reviewed-native-reader")}}
+    # The native source path in a test is fixed in the caller's namespace.
+    e.command=command
+    result=e.retirement_protected_health()
+    assert result["root_native_coordinated_health"]==identity
+    assert result["protected_peers"]["jason-runtime"]["image"] != result["protected_peers"]["jason-mcp-pilot"]["image"]
+    assert result["controls"][str(pause)]==m.digest(raw)
+    assert any("-c" in x for x in calls)
+    identity["coordinated_readback_sha256"]="invalid"
+    with pytest.raises(PermissionError,match="NATIVE_COORDINATED_HEALTH_DENIED"):
+        e.retirement_protected_health()
+    identity["coordinated_readback_sha256"]="1"*64
+    rows["jason-mcp-pilot"]["State"]["Running"]=False
+    with pytest.raises(PermissionError,match="PROTECTED_PEER_UNHEALTHY"):
+        e.retirement_protected_health()

@@ -3152,6 +3152,76 @@ class EngineeringRetirement(NativeAdapter):
         return json.loads(self.command(
             ["/usr/bin/python3","-I","-B","-c",script],130))
 
+    def retirement_control_bytes(self):
+        values={}
+        for path,(uid,mode,_) in self.p["CONTROLS"].items():
+            record=snapshot(path)
+            need(record is not None and record[1:]==(uid,uid,mode)
+                 and not path.is_symlink(), "RETIREMENT_CONTROL_CUSTODY:"+path.name)
+            values[str(path)]=digest(record[0])
+        return values
+
+    def retirement_protected_health(self):
+        """Recheck the *installed* coordinated component-native LKG.
+
+        The earlier Stage C helper is bound to obsolete identical runtime/MCP
+        revisions and its immutable pause bytes are no longer current. It is
+        not an admissible proof for a component-scoped production deployment.
+        Reuse the signed, already-installed native coordinated health reader.
+        """
+        self.coordinated_release_proof()
+        code=(
+            "import importlib.util,json;from pathlib import Path;"
+            "p=Path('/usr/local/lib/jason/scoped-backport/tools/release_control_transition_worker.py');"
+            "m=p.lstat();assert m.st_uid==m.st_gid==0 and not m.st_mode&0o022;"
+            "s=importlib.util.spec_from_file_location('jason_signed_root_transition',p);"
+            "t=importlib.util.module_from_spec(s);s.loader.exec_module(t);"
+            "c=t.protected_read(Path('/var/lib/jason/openclaw/release-manager/production-control-state.json'));"
+            "l=c['last_known_good']['manifest'];"
+            "assert l['revision']=='" + LKG + "';"
+            "b=c['circuit_breaker'];"
+            "assert b['state']=='closed' and b['revalidated_revision']==l['revision'];"
+            "v=t.verify_health(l['revision']);"
+            "t.verify_immutable_lkg_fingerprint(l,v);"
+            "print(json.dumps({'revision':v['revision'],"
+            "'coordinated_readback_sha256':v['coordinated_readback_sha256']}))"
+        )
+        result=json.loads(self.command(
+            ["/usr/bin/python3","-I","-B","-c",code],140))
+        need(result.get("revision")==LKG
+             and re.fullmatch(r"[0-9a-f]{64}",str(result.get("coordinated_readback_sha256",""))) is not None,
+             "RETIREMENT_NATIVE_COORDINATED_HEALTH_DENIED")
+        controls={}
+        for path,(uid,mode,_) in self.p["CONTROLS"].items():
+            record=snapshot(path)
+            need(record is not None and record[1:]==(uid,uid,mode)
+                 and not path.is_symlink(), "RETIREMENT_CONTROL_CUSTODY:"+path.name)
+            controls[str(path)]=digest(record[0])
+        pause=snapshot(PAUSE)
+        need(pause is not None and controls.get(str(PAUSE))==digest(pause[0]),
+             "RETIREMENT_PAUSE_CONTROL_UNPINNED")
+        native=Path('/opt/jason/current/tools/production_drift_guard.py')
+        need(digest(self.p["read"](native,0))==self.p["PINNED"][str(native)],
+             "RETIREMENT_NATIVE_DRIFT_READER_CHANGED")
+        drift=json.loads(self.command(
+            ["/usr/bin/python3",str(native),"--config",str(POLICY)],75))
+        need(drift.get("schema_version")=="1.0" and drift.get("status")=="pass"
+             and drift.get("problems")==[], "RETIREMENT_NATIVE_DRIFT_DENIED")
+        peers={}
+        for name in self.p["PEERS"]:
+            rows=json.loads(self.command(
+                ["/usr/bin/docker","inspect","--type","container",name],25))
+            need(len(rows)==1 and rows[0].get("Name")=="/"+name
+                 and rows[0]["State"].get("Running") is True
+                 and (rows[0]["State"].get("Health") or {}).get("Status")
+                    in (None,"healthy"),
+                 "RETIREMENT_PROTECTED_PEER_UNHEALTHY:"+name)
+            peer=rows[0]
+            peers[name]={"id":peer["Id"],"image":peer["Image"],
+                         "started_at":peer["State"]["StartedAt"]}
+        return {"controls":controls,"protected_peers":peers,
+                "root_native_coordinated_health":result}
+
     def required_owner_oid(self):
         policy=json.loads(self.code[OWNER_PROFILE_SOURCE])
         need(isinstance(policy,dict)
@@ -3249,8 +3319,7 @@ class EngineeringRetirement(NativeAdapter):
                  and digest(live[0]) == previous["artifact_sha256"][name]
                  and digest(saved[0]) == previous["artifact_sha256"][name],
                  "RETIREMENT_PREDECESSOR_ARTIFACT_DRIFT:" + name)
-        protected = self.p["protected_health"](
-            expected_guard_sha=self.p["GUARD_AFTER_SHA"])
+        protected = self.retirement_protected_health()
         installed_coordinated = self.coordinated_release_proof()
         current_policy = json.loads(before[POLICY][0])
         next_policy = retirement_policy_delta(current_policy)
@@ -3445,7 +3514,7 @@ class EngineeringRetirement(NativeAdapter):
                     "--config",str(POLICY)],75))
                 need(current.get("status")=="pass" and current.get("problems")==[],
                      "RETIREMENT_NATIVE_DRIFT_DENIED")
-                need(self.p["control_bytes"]()==plan["protected_health"]["controls"],
+                need(self.retirement_control_bytes()==plan["protected_health"]["controls"],
                      "RETIREMENT_CONTROL_FREEZE_HOLD_CHANGED")
                 need(snapshot(PAUSE) is not None
                      and digest(snapshot(PAUSE)[0])==plan["pause_sha256"],
@@ -3554,7 +3623,7 @@ class EngineeringRetirement(NativeAdapter):
             pause=snapshot(PAUSE)
             need(pause is not None
                  and digest(pause[0])==plan.get("pause_sha256")
-                 and self.p["control_bytes"]()==plan["protected_health"]["controls"],
+                 and self.retirement_control_bytes()==plan["protected_health"]["controls"],
                  "RETIREMENT_RECOVERY_PROTECTED_CONTROL_CHANGED")
             for unit in WATCHDOG_UNITS:
                 current=snapshot(SYSTEM_UNITS/unit)
