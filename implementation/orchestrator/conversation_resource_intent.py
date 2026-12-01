@@ -183,7 +183,17 @@ class ReasonedResourceInquiryInterpreter:
             + re.escape(value)
             + r"\s+(?:manage|monitor|provide|host|own|support|contain|have)\b"
         )
-        if re.search(actor_pattern, text, flags=re.IGNORECASE):
+        # An explicitly named target can happen to have the same name as
+        # the actor. Preserve that unambiguous target instead of blocking it.
+        named_target = (
+            r"\b(?:named|called|labelled|labeled)\s+"
+            + re.escape(value)
+            + r"(?=$|[\s.,?!:;])"
+        )
+        if (
+            re.search(actor_pattern, text, flags=re.IGNORECASE)
+            and not re.search(named_target, text, flags=re.IGNORECASE)
+        ):
             return False
 
         boundary = cls._IDENTIFIER_CHAR_CLASS
