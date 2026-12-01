@@ -127,3 +127,11 @@ def test_technician_entitlement_provider_error_fails_closed(monkeypatch):
         raise RuntimeError("directory unavailable")
     authority, _, _ = setup_technicians(monkeypatch, technician_member=unavailable)
     assert decision(authority, "tech-a").outcome is AuthorityOutcome.DENIED
+
+
+def test_default_runtime_matcher_cannot_authorize_without_role_source(monkeypatch):
+    authority, providers, capabilities = setup_technicians(monkeypatch)
+    authority.capability_matcher = GovernedProviderReadAuthorityMatcher(
+        capabilities, providers, authority.identities,
+    )
+    assert decision(authority, "tech-a").outcome is AuthorityOutcome.DENIED
