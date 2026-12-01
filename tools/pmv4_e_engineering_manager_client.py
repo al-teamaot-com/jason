@@ -9,6 +9,7 @@ import subprocess
 RECEIPT = Path("/etc/jason-owner-release/pmv4-e/engineering-manager-system-authorized.json")
 GUARD = Path("/usr/local/lib/jason/pmv4-e-engineering-manager/manager_guard.py")
 SYSTEM_TIMERS = ["jason-pmv4-engineering.timer", "jason-self-heal-watchdog.timer"]
+WATCHDOG_TIMERS = ["jason-self-heal-watchdog.timer"]
 ARTIFACTS = {"release_manager_host_runner.py", "jason_self_heal_watchdog.py",
              "pmv4_e_engineering_manager_client.py",
              "owner_approved_development_worker.py", "dependency_conflict_service.py",
@@ -36,7 +37,11 @@ def read_routing():
         raise PermissionError("ENGINEERING_MANAGER_SUCCESSOR_GUARD_DENIED")
     j = json.loads(p.stdout)
     if not (isinstance(j, dict) and j.get("status") == "verified_system_manager"
-            and j.get("system_timers") == SYSTEM_TIMERS and j.get("production_authority") is False
+            and ((j.get("system_timers") == SYSTEM_TIMERS
+                  and j.get("engineering_retired") is not True)
+                 or (j.get("system_timers") == WATCHDOG_TIMERS
+                     and j.get("engineering_retired") is True))
+            and j.get("production_authority") is False
             and all(isinstance(j.get(k), str) and re.fullmatch("[0-9a-f]{40}", j[k])
                     for k in ("candidate_sha", "rollback_sha"))
             and set(j.get("artifact_sources", {})) == ARTIFACTS):

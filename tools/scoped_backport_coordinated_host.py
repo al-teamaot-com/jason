@@ -127,6 +127,7 @@ REQUIRED_READERS = {
 
 MANAGER_ROOT = Path("/usr/local/lib/jason/pmv4-e-engineering-manager")
 MANAGER_RECEIPT = Path("/etc/jason-owner-release/pmv4-e/engineering-manager-system-authorized.json")
+MANAGER_RETIREMENT = MANAGER_RECEIPT.with_name("engineering-timer-retirement-accepted.json")
 MANAGER_GUARD = MANAGER_ROOT / "manager_guard.py"
 WATCHDOG_LIVE = Path("/home/al/.local/lib/jason/jason_self_heal_watchdog.py")
 TRANSITION_SUCCESSOR = INSTALL / "tools/release_control_transition_worker.py"
@@ -253,33 +254,56 @@ def verified_manager_artifacts() -> dict:
     # The active watchdog and development worker are UID1000 artifacts, not
     # root-owned files. The guard verifies their bytes against the immutable
     # root-owned copies and effective native unit topology.
-    receipt = json.loads(trusted_bytes(MANAGER_RECEIPT))
+    raw_receipt = trusted_bytes(MANAGER_RECEIPT)
+    receipt = json.loads(raw_receipt)
     require_sha(receipt.get("candidate_sha"), "MANAGER_SOURCE")
-    require_hash(receipt.get("guard_sha256"), "MANAGER_GUARD")
-    if sha256(trusted_bytes(MANAGER_GUARD)).hexdigest() != receipt["guard_sha256"]:
+    expected = receipt
+    retired = False
+    try:
+        root_retirement = json.loads(trusted_bytes(MANAGER_RETIREMENT))
+    except FileNotFoundError:
+        root_retirement = None
+    if root_retirement is not None:
+        # A later *Root-published*, exact-Owner retirement scope must be
+        # bound to the same immutable manager predecessor, never guessed from
+        # an inactive timer, a developer checkout, or a CI-only policy file.
+        if (not isinstance(root_retirement, dict)
+                or root_retirement.get("action") !=
+                    "RETIRE-EXACT-AUTONOMOUS-ENGINEERING-KEEP-WATCHDOG"
+                or root_retirement.get("state") != "accepted"
+                or root_retirement.get("predecessor_candidate_sha") != receipt["candidate_sha"]
+                or root_retirement.get("predecessor_receipt_sha256") != sha256(raw_receipt).hexdigest()):
+            deny("COORDINATED_MANAGER_RETIREMENT_PROOF_DENIED")
+        expected = root_retirement
+        retired = True
+    require_sha(expected.get("candidate_sha"), "MANAGER_SOURCE")
+    require_hash(expected.get("guard_sha256"), "MANAGER_GUARD")
+    if sha256(trusted_bytes(MANAGER_GUARD)).hexdigest() != expected["guard_sha256"]:
         deny("COORDINATED_MANAGER_GUARD_DRIFT")
     result = run("runuser", "-u", "al", "--", "/usr/bin/python3", "-I", "-B",
                  str(MANAGER_GUARD), "--status", timeout=130)
     status = json.loads(result.stdout)
     if (status.get("status") != "verified_system_manager"
-            or status.get("candidate_sha") != receipt["candidate_sha"]
+            or status.get("candidate_sha") != expected["candidate_sha"]
             or status.get("operational_ready") is not True
-            or status.get("production_authority") is not False):
+            or status.get("production_authority") is not False
+            or (status.get("engineering_retired") is True) != retired
+            or (retired and status.get("system_timers") != ["jason-self-heal-watchdog.timer"])):
         deny("COORDINATED_MANAGER_READBACK_DENIED")
     artifacts = status.get("artifact_sources")
     if not isinstance(artifacts, dict):
         deny("COORDINATED_MANAGER_ARTIFACTS_MISSING")
-    expected_root = MANAGER_ROOT / "releases" / receipt["candidate_sha"] / "tools"
+    expected_root = MANAGER_ROOT / "releases" / expected["candidate_sha"] / "tools"
     checked = {}
     for name in ("jason_self_heal_watchdog.py", "owner_approved_development_worker.py"):
         row = artifacts.get(name)
-        expected = (receipt.get("artifact_sha256") or {}).get(name)
+        pin = (expected.get("artifact_sha256") or {}).get(name)
         path = expected_root / name
         if (not isinstance(row, dict) or row.get("source") != str(path)
-                or row.get("sha256") != expected
-                or sha256(trusted_bytes(path)).hexdigest() != expected):
+                or row.get("sha256") != pin
+                or sha256(trusted_bytes(path)).hexdigest() != pin):
             deny("COORDINATED_MANAGER_ARTIFACT_DRIFT")
-        checked[name] = (path, expected)
+        checked[name] = (path, pin)
     return checked
 
 
