@@ -566,8 +566,15 @@ RETENTION_SCHEDULER_SOURCE_FILES = frozenset(RETENTION_SOURCE_FILES | {
 
 
 def source_review(candidate, p, *, recovery=False, baseline=BASELINE, source_files=SOURCE_FILES,
-                  supporting_files=frozenset(), operation_profile=None):
+                  supporting_files=frozenset(), operation_profile=None,
+                  inflight_continuation=False):
     git = lambda *args: p["git"](REPO, *args)
+    # Continuation never creates a new Owner scope. Only typed maintenance
+    # operations already in apply-after-Owner or immutable --resume may use it.
+    need(not inflight_continuation or (not recovery and not supporting_files
+         and operation_profile in ("rollback-retention-v1",
+                                   "rollback-retention-scheduler-v1")),
+         "UNAUTHORIZED_SOURCE_CONTINUATION")
     need(re.fullmatch("[0-9a-f]{40}", candidate) is not None and
          git("rev-parse", "HEAD").decode().strip() == candidate and
          not git("status", "--porcelain", "--untracked-files=all").strip() and
@@ -597,10 +604,39 @@ def source_review(candidate, p, *, recovery=False, baseline=BASELINE, source_fil
         helper["paginate_required_checks"](attestor)
         ci = attestor["verify_ci"](candidate)
         need(ci["candidate_sha"] == candidate and ci["required_ci_passed"] is True and
-             ci["protected_main_ancestor"] is True and ci["protected_main"] == candidate and
-             p["command"]([*p["USER"], "/usr/bin/git", "ls-remote",
-                           "https://github.com/al-teamaot-com/jason.git", "refs/heads/main"]).decode().split()
-             == [candidate, "refs/heads/main"], "CURRENT_MAIN_CI_NOT_EXACT")
+             ci["protected_main_ancestor"] is True,
+             "CURRENT_MAIN_CI_NOT_EXACT")
+        def remote():
+            result=p["command"]([*p["USER"], "/usr/bin/git", "ls-remote",
+                 "https://github.com/al-teamaot-com/jason.git", "refs/heads/main"]).decode().split()
+            need(len(result)==2 and result[1]=="refs/heads/main"
+                 and re.fullmatch(r"[0-9a-f]{40}",result[0]),"CURRENT_MAIN_SOURCE_UNAVAILABLE")
+            return result[0]
+        if not inflight_continuation:
+            need(ci["protected_main"] == candidate and remote()==candidate,
+                 "CURRENT_MAIN_CI_NOT_EXACT")
+        else:
+            # The signed candidate's immutable source is still loaded and
+            # byte-equal. A bounded in-flight continuation may accept *only*
+            # a fully signed descendant with every reviewed/control path
+            # untouched across its entire history. Never alter Git evidence.
+            verifier=load(git("show",candidate+":tools/rollback_retention_plan.py"),
+                          REPO/"tools/rollback_retention_plan.py")
+            for attempt in range(30):
+                head=remote()
+                try:
+                    verifier["verify_source_continuity"](candidate,head,git=git,
+                        checked_remote=remote,protected_paths=set(source_files),
+                        verify_ci=attestor["verify_ci"])
+                    break
+                except PermissionError as error:
+                    if ("SOURCE_CONTINUITY_PROTECTED_CI" in str(error)
+                            and attempt<29):
+                        time.sleep(12)
+                        continue
+                    raise
+            else:
+                need(False,"CURRENT_MAIN_CONTINUATION_TIMED_OUT")
     files = {}
     need(not (set(source_files) & set(supporting_files)), "DUPLICATE_SOURCE_REVIEW_PATH")
     for name in sorted(set(source_files) | set(supporting_files)):
@@ -4350,6 +4386,7 @@ def main():
     successor.add_argument("--rollback-retention-scheduler",action="store_true")
     cli.add_argument("--release-id")
     cli.add_argument("--retained-sibling-successor",action="store_true")
+    cli.add_argument("--retention-resume-source")
     capacity = cli.add_mutually_exclusive_group()
     capacity.add_argument("--reserve-capacity", action="store_true")
     capacity.add_argument("--assess-capacity", action="store_true")
@@ -4369,6 +4406,13 @@ def main():
     choice.add_argument("--restore-failed-activation",action="store_true")
     cli.add_argument("--scope-sha")
     a = cli.parse_args()
+    need(a.retention_resume_source is None or
+         (a.rollback_retention and a.resume and a.retained_sibling_successor
+          and re.fullmatch(r"[0-9a-f]{40}",a.retention_resume_source)
+          and a.retention_resume_source!=a.candidate
+          and not (a.reserve_capacity or a.assess_capacity or a.reconcile_capacity_binding
+                   or a.reconcile_failed_retention_source)),
+         "RETENTION_RECOVERY_EXACT_OLD_APPROVAL_ONLY")
     need(not a.retained_sibling_successor or (a.rollback_retention
          and a.release_id is not None
          and not (a.reserve_capacity or a.assess_capacity or a.reconcile_capacity_binding
@@ -4464,10 +4508,11 @@ def main():
              or a.retry_retirement or a.recover or a.verify_activation
              or a.activate_retirement or a.recover_retirement or a.restore_failed_activation),
              "RETENTION_SCHEDULER_TYPED_OPERATION_ONLY")
-        def reviewed_scheduler_source():
+        def reviewed_scheduler_source(*, inflight=False):
             return source_review(a.candidate,p,source_files=RETENTION_SCHEDULER_SOURCE_FILES,
-                                 operation_profile="rollback-retention-scheduler-v1")
-        code=reviewed_scheduler_source()
+                                 operation_profile="rollback-retention-scheduler-v1",
+                                 inflight_continuation=inflight)
+        code=reviewed_scheduler_source(inflight=a.resume)
         planner=load(code["tools/rollback_retention_plan.py"],REPO/"tools/rollback_retention_plan.py")
         retention=load(code["tools/rollback_retention_native.py"],REPO/"tools/rollback_retention_native.py")
         runner=load(code["tools/rollback_retention_schedule_install.py"],REPO/"tools/rollback_retention_schedule_install.py")
@@ -4477,7 +4522,8 @@ def main():
         wait.p=p;wait.command=p["command"]
         wait.systemctl=lambda args:p["command"](["/usr/bin/systemctl",*args],90)
         runner["run_action"](a,n,p,code,planner,pending["check_pending"],
-            reviewed_scheduler_source,lambda:PipelineSuccessor.wait_for_fresh_pipeline_readback(wait),
+            lambda:reviewed_scheduler_source(inflight=True),
+            lambda:PipelineSuccessor.wait_for_fresh_pipeline_readback(wait),
             globals(),retention)
         return
     if a.rollback_retention:
@@ -4485,10 +4531,11 @@ def main():
              or a.retry_retirement or a.recover or a.verify_activation
              or a.activate_retirement or a.recover_retirement or a.restore_failed_activation),
              "RETENTION_TYPED_OPERATION_ONLY")
-        def reviewed_retention_source():
+        def reviewed_retention_source(*, inflight=False):
             return source_review(a.candidate,p,source_files=RETENTION_SOURCE_FILES,
-                                 operation_profile="rollback-retention-v1")
-        code=reviewed_retention_source()
+                                 operation_profile="rollback-retention-v1",
+                                 inflight_continuation=inflight)
+        code=reviewed_retention_source(inflight=a.resume)
         planner=load(code["tools/rollback_retention_plan.py"],REPO/"tools/rollback_retention_plan.py")
         runner=load(code["tools/rollback_retention_native.py"],REPO/"tools/rollback_retention_native.py")
         pending=load(code["tools/production_freeze_retirement.py"],REPO/"tools/production_freeze_retirement.py")
@@ -4504,7 +4551,7 @@ def main():
             wait.systemctl(["start","jason-scoped-backport-recovery.service"])
             PipelineSuccessor.native_revalidation(wait)
         runner["run_action"](a,n,p,code,planner,pending["check_pending"],
-                             reviewed_retention_source,
+                             lambda:reviewed_retention_source(inflight=True),
                              lambda:PipelineSuccessor.wait_for_fresh_pipeline_readback(wait),
                              replace_policy=lambda before,after: replace_exact(
                                  POLICY,image(before,0,0o600),image(after,0,0o600),p["rename_noreplace"]),
