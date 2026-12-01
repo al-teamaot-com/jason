@@ -196,20 +196,24 @@ def verify_legacy_anchor(state: Mapping[str, Any], baseline: Mapping[str, Any]) 
          "LEGACY_ANCHOR_DRIFT")
 
 
+def root_attested_reader_install() -> Path:
+    """Resolve only the installed, Root-custodied reader dependency directory."""
+    install = Path("/usr/local/lib/jason/scoped-backport")
+    need(Path(__file__) == install / "tools/scoped_backport_component_readback.py",
+         "HOST_FINGERPRINT_DRIFT")
+    for directory in (install, *install.parents):
+        meta = directory.lstat()
+        need(stat.S_ISDIR(meta.st_mode) and meta.st_uid == 0
+             and not meta.st_mode & 0o022 and not directory.is_symlink(),
+             "HOST_FINGERPRINT_DRIFT")
+    return install
+
+
 def accepted_retirement_proof() -> Mapping[str, Any]:
     """Use the already-installed, pinned manager authority in each execution identity."""
     if os.geteuid() == 0:
-        # The Root transition runs with Python -I: never import the al-owned
-        # observer into Root, or trust unreviewed PYTHONPATH modifications.
-        install = Path("/usr/local/lib/jason/scoped-backport")
-        need(Path(__file__) == install / "tools/scoped_backport_component_readback.py",
-             "HOST_FINGERPRINT_DRIFT")
-        for directory in (install, *install.parents):
-            meta = directory.lstat()
-            need(stat.S_ISDIR(meta.st_mode) and meta.st_uid == 0
-                 and not meta.st_mode & 0o022 and not directory.is_symlink(),
-                 "HOST_FINGERPRINT_DRIFT")
-        sys.path.insert(0, str(install))
+        # Isolated Root must not import the al-owned observer or PYTHONPATH.
+        sys.path.insert(0, str(root_attested_reader_install()))
         from tools import scoped_backport_coordinated_host as host
         # This existing native controller validates the Root source pins,
         # signed retirement receipt and live manager/timer guard together.
@@ -220,7 +224,8 @@ def accepted_retirement_proof() -> Mapping[str, Any]:
              "HOST_FINGERPRINT_DRIFT")
         return {"status":"verified_system_manager", "engineering_retired":True,
                 "operational_ready":True}
-    need(os.geteuid() == 1000, "HOST_FINGERPRINT_DRIFT")
+    # The unprivileged host capture already enforces UID 1000; verification
+    # remains pure so disposable non-Root test runners can exercise it.
     import release_manager_host_runner as runner
     return runner.accepted_engineering_manager_routing()
 

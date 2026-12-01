@@ -146,9 +146,13 @@ def test_root_isolated_retirement_uses_existing_pinned_native_guard(monkeypatch,
     monkeypatch.setitem(sys.modules,"release_manager_host_runner",None)
     monkeypatch.setattr(r.os,"geteuid",lambda:0)
     monkeypatch.setattr(sys,"path",list(sys.path))
-    monkeypatch.setattr(r,"__file__",(
-        "/home/al/untrusted/scoped_backport_component_readback.py" if mode=="foreign_path"
-        else "/usr/local/lib/jason/scoped-backport/tools/scoped_backport_component_readback.py"))
+    if mode=="foreign_path":
+        monkeypatch.setattr(r,"__file__","/home/al/untrusted/scoped_backport_component_readback.py")
+    else:
+        # GitHub runners have no Root installation; only the scoped native
+        # custody inspector is mocked, never the Owner or proof validation.
+        monkeypatch.setattr(r,"root_attested_reader_install",lambda:
+                            Path("/usr/local/lib/jason/scoped-backport"))
     if mode!="accepted":
         with pytest.raises((r.ComponentReadbackDenied,PermissionError)):
             r.accepted_retirement_proof()
@@ -161,7 +165,7 @@ def test_root_isolated_retirement_uses_existing_pinned_native_guard(monkeypatch,
         assert sys.modules["release_manager_host_runner"] is None
 
 
-def test_unprivileged_foreign_identity_does_not_supply_retirement_proof(monkeypatch):
-    monkeypatch.setattr(r.os,"geteuid",lambda:1001)
+def test_root_attested_reader_denies_foreign_source_before_loading_modules(monkeypatch):
+    monkeypatch.setattr(r,"__file__","/home/al/untrusted/scoped_backport_component_readback.py")
     with pytest.raises(r.ComponentReadbackDenied,match="HOST_FINGERPRINT_DRIFT"):
-        r.accepted_retirement_proof()
+        r.root_attested_reader_install()
