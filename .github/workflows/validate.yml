@@ -228,8 +228,11 @@ jobs:
           tools/tests/test_scoped_backport_coordinated_host.py
           -k premerge_native_release_full_readonly_stage_replay
       - name: Require atomic production rollback and root-host fault-injection acceptance
+        env:
+          PYTHONPATH: .:tools
         run: |
           PYTHONDONTWRITEBYTECODE=1 python3 -m pytest -q \
+            tools/tests/test_mcp_attested_v2_fallback.py \
             tools/tests/test_manual_release_scope.py \
             tools/tests/test_release_current_main_gate.py \
             tools/tests/test_release_manager_atomic_surfaces.py \

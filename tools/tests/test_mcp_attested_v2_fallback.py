@@ -100,7 +100,8 @@ def test_fallback_cannot_use_unpinned_live_mcp_image():
     with patch.object(m, "image_id", side_effect=missing), \
          patch.object(m, "_read_protected_snapshot", return_value=control()), \
          patch.object(m, "live_production_alignment", return_value={"mcp_revision":REV}), \
-         patch.object(m, "live_mcp", return_value={"image_id":"sha256:"+ "7"*64}), \
+         patch.object(m, "live_mcp", return_value={"image_id":"sha256:"+"7"*64}), \
+         patch.object(m, "live_runtime", return_value={"image_id":RUNTIME}), \
          patch.object(m, "run") as mutation:
         with pytest.raises(m.ReleaseManagerError, match="differs from live"):
             m.verified_mcp_preproduction_base(Path("/tmp"))
@@ -252,3 +253,150 @@ def test_current_lkg_attested_tag_substitution_fail_closed():
         with pytest.raises(m.ReleaseManagerError, match="tag was replaced"):
             m.verified_mcp_preproduction_base(Path("/tmp"))
     mutation.assert_not_called()
+
+
+def scoped_receipt(anchor="a"*40):
+    return {
+        "schema_version":"3.0","status":"verified_component_release",
+        "host_revision":anchor,"release_id":"release-"+"b"*16,
+        "scope_sha256":"1"*64,"manifest_sha256":"2"*64,
+        "release_policy_sha256":"3"*64,
+        "components":{
+            name:{"revision":revision,"image_id":"sha256:"+image*64,
+                  "container_id":container*64}
+            for name,revision,image,container in (
+                ("jason-runtime","b"*40,"4","5"),
+                ("jason-mcp-pilot","c"*40,"6","7"),
+                ("jason-teams-gateway","d"*40,"8","9"),
+            )
+        }
+    }
+
+
+def scoped_control(anchor="a"*40):
+    return {"circuit_breaker":{"state":"closed","revalidated_revision":anchor},
+            "last_known_good":{"manifest":{
+                "complete":True,"revision":anchor,
+                "mcp_image_id":"sha256:"+"f"*64,
+                "runtime_image_id":"sha256:"+"e"*64,
+                "mobile_release_approval_mode":"owner_reviewed",
+            }}}
+
+
+def scoped_live(receipt):
+    for name, row in receipt["components"].items():
+        yield name, [{
+            "Name":"/"+name,"Id":row["container_id"],"Image":row["image_id"],
+            "Config":{"Labels":{
+                "org.opencontainers.image.revision":row["revision"],
+                "com.teamaot.jason.source_revision":row["revision"],
+            }},
+            "State":{"Running":True,
+                     "Health":{"Status":"healthy"} if name=="jason-runtime" else {}},
+        }]
+
+
+def test_current_signed_component_base_accepts_independent_revisions(
+        tmp_path, monkeypatch):
+    anchor="a"*40
+    receipt=scoped_receipt(anchor)
+    root=tmp_path/anchor
+    root.mkdir()
+    current=tmp_path/"current"
+    current.symlink_to(root,target_is_directory=True)
+    monkeypatch.setattr(m,"COORDINATED_HOST_CURRENT",current)
+    monkeypatch.setattr(m,"_root_custodied_component_readback",lambda:receipt)
+    running=dict(scoped_live(receipt))
+    image_id=receipt["components"]["jason-mcp-pilot"]["image_id"]
+    tag="jason-mcp:attested-component-"+"c"*12+"-"+"6"*12
+    tagged={"present":False}
+    calls=[]
+    def inspect_image(ref):
+        if ref==tag and not tagged["present"]:
+            return missing(ref)
+        return image_id if ref==tag else ref
+    def call_native(args):
+        assert args==["docker","tag",image_id,tag]
+        tagged["present"]=True
+        calls.append(args)
+    def source_info(args):
+        assert args[:4]==["docker","inspect","--type","container"]
+        return __import__("json").dumps(running[args[-1]])
+    with patch.object(m,"image_id",side_effect=inspect_image), \
+         patch.object(m,"output",side_effect=source_info), \
+         patch.object(m,"run",side_effect=call_native):
+        result=m._verified_scoped_mcp_base(m.DEFAULT_STATE,scoped_control(anchor))
+    assert result==(tag,image_id)
+    assert calls==[["docker","tag",image_id,tag]]
+    assert receipt["components"]["jason-runtime"]["revision"] != receipt["components"]["jason-mcp-pilot"]["revision"]
+    assert scoped_control(anchor)["last_known_good"]["manifest"]["mcp_image_id"] != image_id
+
+
+@pytest.mark.parametrize("tamper,denial",[
+    ("breaker_open","breaker"),
+    ("host_anchor","breaker"),
+    ("record_revoked","not accepted"),
+    ("mcp_identity","differs from live"),
+    ("runtime_source","differs from live"),
+])
+def test_signed_component_base_denies_foreign_or_revoked_state(tmp_path,monkeypatch,tamper,denial):
+    anchor="a"*40
+    receipt=scoped_receipt(anchor)
+    root=tmp_path/anchor
+    root.mkdir()
+    current=tmp_path/"current"
+    current.symlink_to(root,target_is_directory=True)
+    monkeypatch.setattr(m,"COORDINATED_HOST_CURRENT",current)
+    monkeypatch.setattr(m,"_root_custodied_component_readback",lambda:receipt)
+    running=dict(scoped_live(receipt))
+    control=scoped_control(anchor)
+    if tamper=="breaker_open":control["circuit_breaker"]["state"]="open"
+    if tamper=="host_anchor":receipt["host_revision"]="e"*40
+    if tamper=="record_revoked":receipt["status"]="withdrawn"
+    if tamper=="mcp_identity":running["jason-mcp-pilot"][0]["Id"]="0"*64
+    if tamper=="runtime_source":
+        running["jason-runtime"][0]["Config"]["Labels"]["org.opencontainers.image.revision"]="0"*40
+    def read(args):
+        assert args[:4]==["docker","inspect","--type","container"]
+        return __import__("json").dumps(running[args[-1]])
+    with patch.object(m,"image_id",side_effect=lambda ref:ref), \
+         patch.object(m,"output",side_effect=read), \
+         patch.object(m,"run") as mutation:
+        with pytest.raises(m.ReleaseManagerError,match=denial):
+            m._verified_scoped_mcp_base(m.DEFAULT_STATE,control)
+    mutation.assert_not_called()
+
+
+def test_component_base_rejects_substituted_tag(tmp_path,monkeypatch):
+    receipt=scoped_receipt()
+    anchor="a"*40
+    folder=tmp_path/anchor
+    folder.mkdir()
+    link=tmp_path/"current"
+    link.symlink_to(folder,target_is_directory=True)
+    monkeypatch.setattr(m,"COORDINATED_HOST_CURRENT",link)
+    monkeypatch.setattr(m,"_root_custodied_component_readback",lambda:receipt)
+    live=dict(scoped_live(receipt))
+    digest=receipt["components"]["jason-mcp-pilot"]["image_id"]
+    def inspected(ref):
+        return "sha256:"+"0"*64 if ref.startswith("jason-mcp:attested-component-") else ref
+    with patch.object(m,"output",side_effect=lambda c:__import__("json").dumps(live[c[-1]])), \
+         patch.object(m,"image_id",side_effect=inspected), \
+         patch.object(m,"run") as mutation:
+        with pytest.raises(m.ReleaseManagerError,match="was substituted"):
+            m._verified_scoped_mcp_base(m.DEFAULT_STATE,scoped_control())
+    mutation.assert_not_called()
+
+
+def test_component_base_file_custody_deny_foreign_writer(tmp_path,monkeypatch):
+    file=tmp_path/"component.json"
+    file.write_text(__import__("json").dumps(scoped_receipt()))
+    monkeypatch.setattr(m,"COORDINATED_COMPONENT_READBACK",file)
+    with pytest.raises(m.ReleaseManagerError,match="custody mismatch"):
+        m._root_custodied_component_readback()
+
+
+def test_component_base_not_used_by_legacy_nonproduction_test_root():
+    with patch.object(m,"_root_custodied_component_readback",
+                      side_effect=AssertionError("root receipt not in test root")):
+        assert m._verified_scoped_mcp_base(Path("/tmp"),scoped_control()) is None
