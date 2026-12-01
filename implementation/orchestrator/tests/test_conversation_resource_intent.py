@@ -254,6 +254,22 @@ def test_explicit_named_resource_accepts_sentence_terminal_period():
     assert inquiry.requested_facts == ("description",)
 
 
+def test_explicit_named_target_can_share_the_managing_actor_name():
+    reasoner = Reasoner(
+        {
+            "resource_type": "service",
+            "resource_selector": {"name": "Jason"},
+            "requested_facts": ["description"],
+        }
+    )
+    inquiry = ReasonedResourceInquiryInterpreter(reasoner).interpret(
+        text="Does Jason manage the service named Jason?",
+        principal=principal(),
+    )
+    assert inquiry is not None
+    assert inquiry.resource_selector == {"name": "Jason"}
+
+
 def test_terminal_punctuation_does_not_make_part_of_dotted_hostname_a_target():
     reasoner = Reasoner(
         {
