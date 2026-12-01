@@ -171,6 +171,8 @@ def test_interrupted_retirement_recovery_requires_exact_prior_owner_journal(
             before[p],after[p]=prior_image,final_image
     mock_pause=m.image(b"original owner pause receipt",1000,0o600)
     monkeypatch.setattr(m,"PAUSE",tmp_path/"owner-pause.json")
+    m.PAUSE.write_bytes(mock_pause[0])
+    m.PAUSE.chmod(0o600)
     owner_id="00000000-0000-4000-8000-000000000001"
     owner_policy={
         "schema_version":"1.0","policy_id":"aot-jason-owner-exact-entra-v1",
@@ -299,6 +301,8 @@ def test_retirement_health_uses_signed_coordinated_root_and_not_obsolete_uniform
     native=Path("/opt/jason/current/tools/production_drift_guard.py")
     controls={pause:(1000,0o600,"stale-history-pin")}
     raw=b"exact Owner pause receipt"
+    pause.write_bytes(raw)
+    pause.chmod(0o600)
     monkeypatch.setattr(m,"PAUSE",pause)
     calls=[]
     identity={"revision":m.LKG,"coordinated_readback_sha256":"1"*64}
@@ -326,7 +330,7 @@ def test_retirement_health_uses_signed_coordinated_root_and_not_obsolete_uniform
         raise AssertionError(args)
     e.command=command
     e.p={"CONTROLS":controls,"PEERS":tuple(rows),
-         "read":lambda p,uid:b"reviewed-native-reader",
+         "read":lambda p,uid,mode=None:raw if p==pause else b"reviewed-native-reader",
          "PINNED":{str(native):m.digest(b"reviewed-native-reader")}}
     # The native source path in a test is fixed in the caller's namespace.
     e.command=command
