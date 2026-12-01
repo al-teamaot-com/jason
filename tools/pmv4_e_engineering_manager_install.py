@@ -3390,7 +3390,7 @@ class EngineeringRetirement(NativeAdapter):
             "required_owner_oid":self.required_owner_oid(),
             "owner_policy_sha256":digest(self.code[OWNER_PROFILE_SOURCE]),
             "rollback_authorized":True,
-            "installation_targets":sorted(str(t) for t in after | {RETIRE_RECEIPT}),
+            "installation_targets":sorted(str(t) for t in set(after) | {RETIRE_RECEIPT}),
             "before":{str(k):describe(v) for k,v in before.items()},
             "after":{str(k):describe(v) for k,v in after.items()},
             "source_hashes":{k:digest(v) for k,v in self.code.items()},
