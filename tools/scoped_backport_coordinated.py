@@ -54,6 +54,70 @@ _REF = re.compile(r"refs/heads/prep/[a-z0-9-]{5,100}\Z")
 _SLUG = re.compile(r"[a-z][a-z0-9-]{2,63}\Z")
 _HEX = re.compile(r"[0-9a-f]{64}\Z")
 
+# Typed, source-bound authority expansion, never a generic new script grant.
+PROFILE = "aot-standing-endpoint-observe-v1"
+ACTIVATION = "bounded-endpoint-observe-v1"
+PROFILE_SOURCE = "config/aot-technician-diagnostic-read-profile.json"
+ENVIRONMENT_KEY = "JASON_AOT_TECHNICIAN_DIAGNOSTIC_READ_PROFILE"
+TARGETS = ("jason-runtime", "jason-mcp-pilot")
+
+# Exact bounded scope from merged #2906 + #2909, as reviewed. Historical
+# projection scripts can retain their baseline-specific unrelated code. These
+# paths cannot become a generic release API or arbitrary host mutation input.
+REVIEWED_CHANGED_PATHS = frozenset({
+    PROFILE_SOURCE,
+    "docs/operations/AOT-Technician-Standing-Read-Access-Policy-20261028.md",
+    "implementation/connectors/datto_rmm/readonly_powershell.py",
+    "implementation/connectors/tests/test_datto_rmm_readonly_powershell.py",
+    "implementation/orchestrator/provider_read_authority.py",
+    "implementation/runtime_service/src/jason_runtime/aot_operational_read_authority.py",
+    "implementation/runtime_service/src/jason_runtime/composition.py",
+    "implementation/runtime_service/src/jason_runtime/datto_component_scope.py",
+    "implementation/runtime_service/tests/test_aot_operational_read_authority.py",
+    "implementation/runtime_service/tests/test_datto_powershell_read.py",
+    "implementation/runtime_service/tests/test_datto_powershell_readonly_classification.py",
+    "infrastructure/jason-runtime/production-deploy.sh",
+    "infrastructure/jason-mcp/production-deploy.sh",
+    "tools/aot_technician_diagnostic_read_profile.py",
+    "tools/tests/test_aot_technician_diagnostic_release_profile.py",
+})
+
+
+def require_observe_scope(manifest: Mapping) -> None:
+    """Fail closed on every new standing-authority profile except this one.
+
+    Reject identity expansion outside existing AOT authenticated-human OBSERVE,
+    writes, extra services, changed scope paths, or unsolicited grants. The
+    actual Root controller separately verifies private manifest, signed Owner
+    decision, source exactness, candidate images and rollback containers.
+    """
+    if (
+        manifest.get("schema_version") != "3.0"
+        or manifest.get("profile") != PROFILE
+        or manifest.get("standing_authority") is not True
+        or manifest.get("provider_writes_allowed") is not False
+        or tuple(t.get("name") for t in manifest.get("targets", ())) != TARGETS
+        or not isinstance(manifest.get("projections"), dict)
+        or len(manifest["projections"]) != len(TARGETS)
+    ):
+        deny("STANDING_OBSERVE_RELEASE_SCOPE_NOT_APPROVED")
+    for target in manifest["targets"]:
+        projection = manifest["projections"].get(target.get("projection"))
+        if not isinstance(projection, dict) or set(projection.get("changed_files", ())) != REVIEWED_CHANGED_PATHS:
+            deny("STANDING_OBSERVE_PROJECTION_NOT_EXACT")
+
+
+def source_activated(doc: Mapping) -> None:
+    if (not isinstance(doc, Mapping) or set(doc) != {"schema_version", "profile"}
+            or doc.get("schema_version") != "1.0" or doc.get("profile") != ACTIVATION):
+        deny("STANDING_OBSERVE_SOURCE_NOT_ACTIVATED")
+
+
+def source_environment(manifest: Mapping) -> dict[str, dict[str, str]]:
+    require_observe_scope(manifest)
+    return {name: {ENVIRONMENT_KEY: ACTIVATION} for name in TARGETS}
+
+
 
 def _exact(obj: Any, fields: set[str], code: str) -> None:
     if not isinstance(obj, Mapping) or set(obj) != fields:
@@ -100,7 +164,7 @@ def validate_manifest(manifest: Mapping[str, Any]) -> dict[str, Any]:
         m["schema_version"] not in ("2.0", "3.0") or m["repository"] != REPO
         or not isinstance(m["profile"], str) or not _SLUG.fullmatch(m["profile"])
         or m["provider_writes_allowed"] is not False
-        or m["standing_authority"] is not False
+        or type(m["standing_authority"]) is not bool
     ):
         deny("COORDINATED_MANIFEST_AUTHORITY")
     for key in ("protected_main_sha", "reviewed_feature_sha", "candidate_sha", "rollback_sha"):
@@ -153,6 +217,10 @@ def validate_manifest(manifest: Mapping[str, Any]) -> dict[str, Any]:
     anchor = projections[m["targets"][0]["projection"]]
     if (m["candidate_sha"], m["rollback_sha"]) != (anchor["candidate_sha"], anchor["rollback_sha"]):
         deny("COORDINATED_SIGNED_ANCHOR")
+    if m["standing_authority"] is True:
+        require_observe_scope(m)
+    elif m["profile"] == PROFILE:
+        deny("STANDING_OBSERVE_PROFILE_REQUIRES_AUTHORITY_DISCLOSURE")
     protected = sorted(set(ALWAYS_PROTECTED) | (set(TARGET_ORDER) - set(names)))
     if m["protected_services"] != protected:
         deny("COORDINATED_PROTECTED_PEER_SCOPE")
@@ -210,6 +278,16 @@ def source_admission(repo: Path, manifest: Mapping[str, Any],
         patch = _git(repo, "diff", "--binary", p["rollback_sha"], p["candidate_sha"])
         if sorted(paths) != p["changed_files"] or sha256(patch).hexdigest() != p["patch_sha256"]:
             deny("COORDINATED_PROJECTION_SCOPE_DRIFT")
+    if m["standing_authority"] is True:
+        # Every projected image must carry the exact reviewed ON declaration;
+        # an arbitrary environment flag is never accepted as source authority.
+        for projection in m["projections"].values():
+            try:
+                doc = json.loads(_git(repo, "show", projection["candidate_sha"] + ":" + PROFILE_SOURCE))
+            except (ValueError, UnicodeError, KeyError):
+                deny("STANDING_OBSERVE_PROJECTED_CONFIG_INVALID")
+            source_activated(doc)
+        source_activated(json.loads(_git(repo, "show", m["protected_main_sha"] + ":" + PROFILE_SOURCE)))
     # Different image labels are valid only when the baseline's actual
     # build-input closure is identical. The only such alternate baseline
     # currently reviewed is the Teams Gateway; arbitrary equivalence is denied.

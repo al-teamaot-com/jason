@@ -75,6 +75,11 @@ def _queue_coordinated(*, state_root, view, policy, release_id, candidate_sha,
     expected = {"schema_version", "release_id", "candidate_sha", "rollback_sha",
                 "manifest_sha256", "scope_sha256", "release_policy_sha256", "status",
                 "production_mutations", "provider_writes", "owner_approval_recorded", "observed_at"}
+    standing = view.get("standing_authority", False)
+    if type(standing) is not bool:
+        raise PermissionError("RELEASE_APPROVAL_STANDING_RISK_FLAG_INVALID")
+    if standing:
+        expected.add("standing_authority")
     if (set(view) != expected or view["schema_version"] != "3.0"
             or view["status"] != "native_coordinated_eligible_not_approved"
             or view["release_id"] != release_id or view["candidate_sha"] != candidate_sha
@@ -114,7 +119,7 @@ def _queue_coordinated(*, state_root, view, policy, release_id, candidate_sha,
         raise PermissionError("RELEASE_APPROVAL_COORDINATED_ELIGIBILITY_CHANGED")
     require_normal_deployment_enabled(state_root, policy)
     payload = {"schema_version":"1.0","release_id":release_id,"candidate_sha":candidate_sha,
-        "manifest_sha256":view["manifest_sha256"],"standing_authority":False,
+        "manifest_sha256":view["manifest_sha256"],"standing_authority":standing,
         "provider_mutations_approved":False,"signed_owner_proof":proof}
     fd = os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
     with os.fdopen(fd,"wb") as out:
