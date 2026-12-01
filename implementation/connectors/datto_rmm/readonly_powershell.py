@@ -58,7 +58,7 @@ SENSITIVE_PATTERNS = tuple(
         r"(?:chrome|edge|firefox).*(?:cookies|login data)",
         r"(?:get-content|\bgc\b|\bcat\b|\btype\b).*\\users\\[^\\]+\\(?:documents|desktop|downloads)\\",
         r"private\s*key",
-        r"\\microsoft\\protect\\",
+        r"\\microsoft\\protect(?:\\|$)",
         r"ntds\.dit",
     )
 )
@@ -116,6 +116,106 @@ COMMAND_TOKEN = re.compile(
 
 METHOD_CALL = re.compile(r"\.([A-Za-z_][A-Za-z0-9_]*)\s*\(")
 
+# Native event-log query, when used as a local, bounded observation only.
+# This is NOT a general exemption for arbitrary native executables.
+_WEVTUTIL_READ_COMMAND = re.compile(r"wevtutil(?:\.exe)?", re.IGNORECASE)
+_WEVTUTIL_CHANNEL = re.compile(r"[A-Za-z0-9_.\-/]{1,180}")
+_WEVTUTIL_COUNT = re.compile(r"/c:(\d{1,3})", re.IGNORECASE)
+_WEVTUTIL_ORDER = re.compile(r"/rd:(?:true|false)", re.IGNORECASE)
+_WEVTUTIL_FORMAT = re.compile(r"/f:(?:text|xml)", re.IGNORECASE)
+_REMOTE_SCOPE_OPTION = re.compile(
+    r"(?i)(?:^|\s)-(?:credential|cimsession|session|connectionuri|computername|"
+    r"authentication|scriptblock|argumentlist|encodedcommand)\b"
+)
+_SECURITY_EVENT_LOG = re.compile(
+    r'(?i)\bLogName\s*(?:=|\s)\s*["\x27]?Security\b'
+)
+
+def _classify_native_event_query(text: str) -> "PowerShellClassification | None":
+    """Recognize precisely one local bounded wevtutil qe; never native writes."""
+    parts = text.split()
+    if not parts or not _WEVTUTIL_READ_COMMAND.fullmatch(parts[0]):
+        return None
+    if len(parts) < 2 or parts[1].casefold() != "qe":
+        return PowerShellClassification("mutating", ("wevtutil action is not qe",))
+    if len(parts) < 3 or _WEVTUTIL_CHANNEL.fullmatch(parts[2]) is None:
+        return PowerShellClassification("uncertain", ("event log channel is invalid",))
+    seen: set[str] = set()
+    for option in parts[3:]:
+        tag = option.split(":", 1)[0].casefold()
+        if tag in seen:
+            return PowerShellClassification("uncertain", ("duplicate event-log option",))
+        seen.add(tag)
+        if tag == "/c":
+            match = _WEVTUTIL_COUNT.fullmatch(option)
+            if match is None or not 1 <= int(match.group(1)) <= 500:
+                return PowerShellClassification("uncertain", ("event-log count must be 1..500",))
+        elif tag == "/rd":
+            if _WEVTUTIL_ORDER.fullmatch(option) is None:
+                return PowerShellClassification("uncertain", ("unsupported event-log direction",))
+        elif tag == "/f":
+            if _WEVTUTIL_FORMAT.fullmatch(option) is None:
+                return PowerShellClassification("uncertain", ("unsupported event-log format",))
+        else:
+            return PowerShellClassification("uncertain", ("unsupported event-log switch",))
+    if "/c" not in seen:
+        return PowerShellClassification("uncertain", ("bounded /c event count is required",))
+    if parts[2].casefold() == "security":
+        return PowerShellClassification("sensitive", ("Security event channel requires separate disclosure authority",), sensitive=True)
+    return PowerShellClassification("read_only", ("bounded local native event-log query",))
+
+
+
+
+
+
+
+_SAFE_EVENT_FILTER = re.compile(
+    r"(?i)@\{\s*LogName\s*=\s*'[A-Za-z][A-Za-z0-9_./-]{0,127}'"
+    r"(?:\s*;\s*(?:Id\s*=\s*[0-9]{1,6}(?:\s*,\s*[0-9]{1,6})*|"
+    r"StartTime\s*=\s*\(Get-Date\)\.AddDays\(-(?:[1-9]|[12][0-9]|30)\)))?\s*\}"
+)
+_EVENT_FILTER_LITERAL = re.compile(r"@\{[^{}]*\}")
+_UNSAFE_CONTROL = re.compile(r"[\r\n;&`$@{}()<>\[\]\x00]")
+_SIMPLE_COMMAND = re.compile(r"(?i)[a-z][a-z0-9]*-[a-z][a-z0-9]*|[a-z?][a-z0-9?]*")
+
+def _safe_pipeline_syntax(text: str) -> bool:
+    """Reject invocations, statements, interpolation and arbitrary pipelines.
+
+    One strict literal form of Get-WinEvent -FilterHashtable remains permitted
+    for historical read-only diagnostics; it cannot contain script blocks or
+    evaluated expressions beyond bounded Get-Date.AddDays.
+    """
+    filtered = text
+    for literal in _EVENT_FILTER_LITERAL.findall(text):
+        if _SAFE_EVENT_FILTER.fullmatch(literal) is None:
+            return False
+        filtered = filtered.replace(literal, "EVENT_FILTER", 1)
+    if _UNSAFE_CONTROL.search(filtered):
+        return False
+    if "||" in filtered or "|&" in filtered:
+        return False
+    segments = filtered.split("|")
+    if not segments or any(not part.strip() for part in segments):
+        return False
+    forbidden_parameters = re.compile(
+        r"(?i)(?:^|\s)-(credential|cimsession|session|connectionuri|"
+        r"scriptblock|argumentlist|encodedcommand|asjob)\b"
+    )
+    remote_target = re.compile(r"(?i)(?:^|\s)-computername\b")
+    for part in segments:
+        first = part.strip().split(None, 1)[0]
+        if _SIMPLE_COMMAND.fullmatch(first) is None:
+            return False
+        normalized = READ_ONLY_ALIASES.get(first.casefold(), first)
+        if normalized.casefold() not in SAFE_BARE_COMMANDS:
+            if "-" not in normalized or normalized.split("-", 1)[0].casefold() not in READ_ONLY_VERBS:
+                return False
+        if forbidden_parameters.search(part):
+            return False
+        if remote_target.search(part) and normalized.casefold() not in ACTIVE_PROBE_COMMANDS:
+            return False
+    return True
 
 @dataclass(frozen=True, slots=True)
 class PowerShellClassification:
@@ -209,6 +309,25 @@ class ReadOnlyPowerShellClassifier:
                 ("command exceeds read-only classifier size bound",),
             )
 
+        native_event_query = _classify_native_event_query(text)
+        if native_event_query is not None:
+            return native_event_query
+
+        # A diagnostic requested for one bound device may not redirect queries
+        # to another host or use a credential/session escape.
+        remote_scope = _REMOTE_SCOPE_OPTION.search(text)
+        if remote_scope is not None and not (
+            text.casefold().startswith("test-netconnection ")
+            and remote_scope.group(0).strip().casefold() == "-computername"
+        ):
+            return PowerShellClassification(
+                "uncertain", ("remote/session scope requires a separate governed target",)
+            )
+        if _SECURITY_EVENT_LOG.search(text):
+            return PowerShellClassification(
+                "sensitive", ("Security event channel requires separate disclosure authority",), sensitive=True
+            )
+
         sensitive_reasons = tuple(
             f"sensitive pattern: {pattern.pattern}"
             for pattern in SENSITIVE_PATTERNS
@@ -226,6 +345,12 @@ class ReadOnlyPowerShellClassifier:
                 mutation_reasons,
                 sensitive=bool(sensitive_reasons),
             )
+
+        # A read-looking verb is insufficient: reject unknown executables,
+        # shell chaining, interpolation, unsafe pipelines or remote sessions.
+        # This shared syntax proof is adapted from reviewed parallel P0
+        # #2907; strict CAPI2 channel and bounded native-query support remain.
+        syntax_safe = _safe_pipeline_syntax(text)
 
         # An event channel name's Microsoft-Windows prefix is provider data,
         # not an executable command. Do not alter the command sent to Windows.
@@ -285,6 +410,16 @@ class ReadOnlyPowerShellClassifier:
         if unsafe_methods:
             reasons.extend(
                 f"unclassified method call: {name}" for name in unsafe_methods
+            )
+
+        if not syntax_safe:
+            return PowerShellClassification(
+                "sensitive" if sensitive_reasons else "uncertain",
+                sensitive_reasons or (
+                    "command contains unverified execution syntax or an unknown pipeline stage",
+                ),
+                active_probe=active_probe,
+                sensitive=bool(sensitive_reasons),
             )
 
         if reasons or not saw_observational:

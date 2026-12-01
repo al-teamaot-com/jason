@@ -58,10 +58,12 @@ AOT_ROUTINE_AUTOTASK_WRITE_CAPABILITIES = frozenset(
 AOT_STAFF_INTERNAL_NOTE_POLICY = "routine-write:aot-staff-internal-note-v1"
 AOT_STAFF_INTERNAL_NOTE_CAPABILITY = "service.ticket.note.create"
 
-# A remote PowerShell script is an endpoint execution operation, not a passive
-# provider information read, even when AST validation says it is read-only.
-# It retains its separate bounded technician execution authorization.
+# Remote PowerShell is not a passive API read. The standing AOT human read
+# grant may include only this dedicated classifier-checked OBSERVE capability
+# after an independently approved versioned host profile is installed. Never
+# extend it to an arbitrary component runner or a general shell.
 ACTIVE_EXECUTION_EXCLUSIONS = frozenset({"endpoint.powershell.read"})
+AOT_BOUNDED_DIAGNOSTIC_READ_CAPABILITY = "endpoint.powershell.read"
 
 
 class ActiveIdentityReader(Protocol):
@@ -75,6 +77,7 @@ class GovernedProviderReadAuthorityMatcher:
     identities: ActiveIdentityReader | None = None
     routine_write_enabled: bool = False
     internal_note_write_enabled: bool = False
+    technician_diagnostic_read_enabled: bool = False
     # In a separately activated V4 approval policy, the privileged signer is
     # never an ordinary technician under the broad organization ticket-write
     # grant. The signed admin is still free to use specifically approved and
@@ -117,24 +120,41 @@ class GovernedProviderReadAuthorityMatcher:
             return False
 
         if expression == AOT_TECHNICIAN_OPERATIONAL_READ_POLICY:
-            # AOT's standing technician-read policy follows newly registered
-            # provider reads without another one-off grant. Human identity and
-            # approved provider are proven; it never grants an execution mode,
-            # raw credential access or arbitrary endpoint script execution.
-            if (request.organization_id != "aot" or self.identities is None
-                    or request.capability in ACTIVE_EXECUTION_EXCLUSIONS):
+            # The existing active AOT human OBSERVE boundary remains the
+            # principal and organization gate for ordinary registered reads.
+            # A separately released and activated profile may also admit the
+            # single dedicated bounded endpoint diagnostic command transport.
+            if request.organization_id != "aot" or self.identities is None:
                 return False
             principal = self.identities.get(request.principal_id)
             if (principal is None or principal.status != "active"
                     or principal.organization_id != "aot"
                     or principal.identity_type not in ("human", "person")):
                 return False
+
+            active_diagnostic = request.capability in ACTIVE_EXECUTION_EXCLUSIONS
+            if active_diagnostic:
+                if (not self.technician_diagnostic_read_enabled
+                        or request.capability != AOT_BOUNDED_DIAGNOSTIC_READ_CAPABILITY
+                        or capability.metadata.get("provider_native_execution_identity_required") != "true"
+                        or capability.metadata.get("endpoint_state_mutation_allowed") != "false"
+                        or not capability.metadata.get("component_uid_fixed_server_side")
+                        or capability.approval.required):
+                    return False
+
             return any(
                 request.capability in provider.capabilities
                 and provider.provider_type is ProviderType.EXTERNAL_CONNECTOR
                 and provider.lifecycle_status is ProviderLifecycle.AVAILABLE
                 and provider.approval_status in (
                     ProviderApproval.APPROVED, ProviderApproval.PILOT
+                )
+                and (
+                    not active_diagnostic
+                    or (
+                        provider.approval_status is ProviderApproval.APPROVED
+                        and provider.metadata.get("endpoint_state_read_only") == "true"
+                    )
                 )
                 for provider in self.providers.list_all()
             )
