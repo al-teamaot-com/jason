@@ -1,0 +1,5 @@
+{
+  "schema_version": "1.0",
+  "service": "aot-technician-diagnostic-read",
+  "profile": "off"
+}

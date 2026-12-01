@@ -189,6 +189,34 @@ if [ -n "$M365_GROUP_PROFILE" ]; then
   done
 fi
 
+# Separate source-bound AOT technician OBSERVE profile. No remote diagnostic
+# authority or group-read credential mounts are added when source is OFF.
+# The existing Microsoft group-admin write profile is never activated here.
+if [ "$IMAGE" = "jason-runtime:rollback-current" ]; then
+  TECH_DIAGNOSTIC_PAIR="|"
+else
+  TECH_DIAGNOSTIC_PAIR="$(python3 "$REPO_ROOT/tools/microsoft_group_admin_release_profile.py" \
+    --diagnostic-source "$REPO_ROOT/config/microsoft_graph/technician-diagnostic-read-release.json")" || exit 2
+fi
+IFS='|' read -r TECH_DIAGNOSTIC_TENANT TECH_DIAGNOSTIC_GROUP <<< "$TECH_DIAGNOSTIC_PAIR"
+TECH_DIAGNOSTIC_BIND_ARGS=()
+if [ -n "$TECH_DIAGNOSTIC_GROUP" ] && [ -z "$M365_GROUP_PROFILE" ]; then
+  tech_read_host="/opt/jason/bootstrap/secrets/openbao/microsoft-graph-group-read-approle"
+  tech_read_mount="/run/jason-secrets/openbao/microsoft-group-read"
+  for key_file in role-id secret-id; do
+    host_file="$tech_read_host/$key_file"
+    if [ ! -f "$host_file" ] || [ -L "$host_file" ] ||
+       [ "$(stat -c '%u:%g:%a' "$host_file")" != "0:1000:640" ]; then
+      echo "DENIED: reviewed AOT technician read-only AppRole projection unavailable or unsafe" >&2
+      exit 2
+    fi
+  done
+  TECH_DIAGNOSTIC_BIND_ARGS+=(
+    --add-readonly-bind "$tech_read_host/role-id:$tech_read_mount/role_id"
+    --add-readonly-bind "$tech_read_host/secret-id:$tech_read_mount/secret_id"
+  )
+fi
+
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 ROLLBACK="jason-runtime-rollback-$STAMP"
 
@@ -382,6 +410,9 @@ exec python3 "$REPO_ROOT/tools/deploy_live_container.py"   --live jason-runtime 
   --set-env "JASON_AUTONOMY_COMPLETION_TEAMS_PROFILE=$COMPLETION_TEAMS_PROFILE"   --set-env "JASON_PM_V2_CONTROL_PROFILE=$PM_V2_CONTROL_PROFILE"   --set-env "JASON_PM_V2_SHARED_ROOT=$PM_V2_SHARED_ROOT" \
   --set-env "JASON_M365_GROUP_ADMIN_PROFILE=$M365_GROUP_PROFILE" \
   "${M365_GROUP_BIND_ARGS[@]}" \
+  --set-env "JASON_AOT_TECHNICIAN_DIAGNOSTIC_TENANT_ID=$TECH_DIAGNOSTIC_TENANT" \
+  --set-env "JASON_AOT_TECHNICIAN_DIAGNOSTIC_GROUP_ID=$TECH_DIAGNOSTIC_GROUP" \
+  "${TECH_DIAGNOSTIC_BIND_ARGS[@]}" \
   --set-env "JASON_QUICKBOOKS_OPENBAO_ROLE_ID_PATH=$QBO_MOUNT_BASE/role_id" \
   --set-env "JASON_QUICKBOOKS_OPENBAO_SECRET_ID_PATH=$QBO_MOUNT_BASE/secret_id" \
   --set-env "JASON_QUICKBOOKS_OAUTH_DB=$QBO_DB" \

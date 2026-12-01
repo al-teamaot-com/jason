@@ -35,6 +35,9 @@ from jason_runtime.microsoft_group_admin import (
     build_microsoft_group_admin_openbao_invoker,
     register_microsoft_group_admin_invoker,
 )
+from jason_runtime.aot_technician_diagnostic_entitlement import (
+    configured_aot_technician_diagnostic_entitlement,
+)
 from jason_runtime.dnsfilter_mcp_mutation import (
     build_dnsfilter_mcp_mutation_invoker,
     register_dnsfilter_mcp_mutation_invokers,
@@ -1885,6 +1888,14 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
     )
 
     identity_repository = SQLiteIdentityRepository(authority_store)
+    # No AOT user inherits remote SYSTEM-context read commands by sign-in alone.
+    # Independent, current Microsoft security-group evidence is mandatory.
+    technician_diagnostic_member = configured_aot_technician_diagnostic_entitlement(
+        environment=os.environ,
+        boundaries=SQLiteClientBoundaryRepository(microsoft_directory.store),
+        transport=http_transport,
+        openbao_url=settings.openbao_url,
+    )
     routine_autotask_write_enabled = configured_aot_routine_autotask_write()
     staff_internal_note_enabled = configured_aot_staff_internal_note_write()
     privileged_admin_principals = frozenset()
@@ -1914,6 +1925,7 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
         capability_matcher=GovernedProviderReadAuthorityMatcher(
             capabilities=capabilities, providers=providers,
             identities=identity_repository,
+            technician_diagnostic_member=technician_diagnostic_member,
             routine_write_enabled=routine_autotask_write_enabled,
             internal_note_write_enabled=staff_internal_note_enabled,
             privileged_admin_principal_ids=privileged_admin_principals,

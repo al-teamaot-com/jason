@@ -155,3 +155,72 @@ def test_group_mount_omission_cli_rejects_nonrollback(monkeypatch, live, image, 
     with pytest.raises(SystemExit) as exc:
         deploy_live_container.main()
     assert exc.value.code == 2
+
+
+TECH_DIAGNOSTIC_PROFILE = ROOT / "config/microsoft_graph/technician-diagnostic-read-release.json"
+
+
+def test_technician_diagnostic_read_source_is_explicitly_off():
+    from tools.microsoft_group_admin_release_profile import read_technician_diagnostic_profile
+    assert json.loads(TECH_DIAGNOSTIC_PROFILE.read_text()) == {
+        "schema_version": "1.0", "service": "aot-technician-diagnostic-read",
+        "profile": "off",
+    }
+    assert read_technician_diagnostic_profile(TECH_DIAGNOSTIC_PROFILE) == ("", "")
+
+
+def test_exact_security_group_read_source_can_activate_without_write_profile(tmp_path):
+    from tools.microsoft_group_admin_release_profile import read_technician_diagnostic_profile
+    source = tmp_path / "approved-entra-technician-read.json"
+    tenant = "f7054323-d52b-4863-8c2f-1898f0b6077c"
+    group = "b3704b72-9849-42aa-9404-179a4d3ed180"
+    source.write_text(json.dumps({
+        "schema_version": "1.0", "service": "aot-technician-diagnostic-read",
+        "profile": "aot-entra-group-observe-v1", "client_id": "client-aot-internal",
+        "tenant_id": tenant, "group_id": group,
+    }))
+    assert read_technician_diagnostic_profile(source) == (tenant, group)
+
+
+@pytest.mark.parametrize("change", (
+    {"client_id": "client-not-aot"},
+    {"group_id": "not-a-uuid"},
+    {"group_id": "00000000-0000-0000-0000-000000000000"},
+    {"group_id": "B3704B72-9849-42AA-9404-179A4D3ED180"},
+    {"profile": "aot-group-admin-exact-pilot-v1"},
+    {"unexpected_key": True},
+))
+def test_technician_diagnostic_activation_drift_fails_closed(tmp_path, change):
+    from tools.microsoft_group_admin_release_profile import read_technician_diagnostic_profile
+    source = tmp_path / "drift.json"
+    data = {
+        "schema_version": "1.0", "service": "aot-technician-diagnostic-read",
+        "profile": "aot-entra-group-observe-v1", "client_id": "client-aot-internal",
+        "tenant_id": "f7054323-d52b-4863-8c2f-1898f0b6077c",
+        "group_id": "b3704b72-9849-42aa-9404-179a4d3ed180",
+    }
+    data.update(change)
+    source.write_text(json.dumps(data))
+    with pytest.raises(PermissionError, match="NOT_APPROVED"):
+        read_technician_diagnostic_profile(source)
+
+
+def test_technician_diagnostic_profile_symlink_denied(tmp_path):
+    from tools.microsoft_group_admin_release_profile import read_technician_diagnostic_profile
+    alias = tmp_path / "alias.json"
+    alias.symlink_to(TECH_DIAGNOSTIC_PROFILE)
+    with pytest.raises(PermissionError, match="NOT_REGULAR"):
+        read_technician_diagnostic_profile(alias)
+
+
+def test_release_scripts_activate_diagnostic_reads_without_group_writes():
+    for script in (SCRIPT_RUNTIME, SCRIPT_MCP):
+        source = script.read_text()
+        assert '--diagnostic-source "$REPO_ROOT/config/microsoft_graph/technician-diagnostic-read-release.json"' in source
+        assert 'JASON_AOT_TECHNICIAN_DIAGNOSTIC_TENANT_ID=$TECH_DIAGNOSTIC_TENANT' in source
+        assert 'JASON_AOT_TECHNICIAN_DIAGNOSTIC_GROUP_ID=$TECH_DIAGNOSTIC_GROUP' in source
+        assert '"${TECH_DIAGNOSTIC_BIND_ARGS[@]}"' in source
+        assert 'if [ -n "$TECH_DIAGNOSTIC_GROUP" ] && [ -z "$M365_GROUP_PROFILE" ]; then' in source
+        assert 'microsoft-graph-group-read-approle' in source
+        assert '0:1000:640' in source
+        assert 'for group_role in read write; do' in source  # separate legacy group-admin path
