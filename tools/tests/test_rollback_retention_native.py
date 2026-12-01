@@ -757,3 +757,277 @@ def test_post_release_review_uses_same_verified_floor_and_references(monkeypatch
     with pytest.raises(PermissionError,match="HEALTH"):
         n.post_release_review(host,manifest,V2,vars(p),module,**kw)
     assert not list(reviews.iterdir())
+
+
+@pytest.fixture
+def terminal_historical_sibling(tmp_path, monkeypatch, fixture):
+    rows, original_plan = fixture
+    # Synthetic IDs must have distinct 12-character prefixes, as real Docker
+    # IDs do. The scanner intentionally searches both full and short IDs.
+    old_ids = [item["id"] for item in original_plan["retirements"][0]["retained_siblings"]
+               + [original_plan["retirements"][0]["target"]]]
+    assert len(old_ids) == 2
+    raw = json.dumps(original_plan)
+    for old_id, prefix in zip(old_ids, ("19fdd2c3294f", "23ac4de8369b")):
+        raw = raw.replace(old_id, prefix + old_id[12:])
+    prior_plan = json.loads(raw)
+    original = prior_plan["retirements"][0]
+    sibling = original["retained_siblings"][0]
+    root = tmp_path / "root-ledger"
+    record = root / ("a" * 40) / ("release-" + "b" * 16)
+    record.mkdir(parents=True)
+    scope = {"action": n.ACTION,"policy":{"candidate_sha":"a"*40},
+             "release_id":record.name,"plan":prior_plan,"retention_policy":POLICY}
+    approval = {"scope":scope,"scope_sha256":n.digest(scope),
+                "owner_oid":"bee80bdc-ffb0-4c50-b453-c09d4d411f5f"}
+    receipt = {"status":"archived_and_retired","scope_sha256":n.digest(scope),
+               "retirement":original,"archive_receipt_sha256":"d"*64}
+    result = {"scope_sha256":n.digest(scope),
+              "status":"historical_rollback_capacity_verified","removed":1}
+    (record/"approval.json").write_bytes(n.canonical(approval))
+    (record/(original["target"]["id"]+".json")).write_bytes(n.canonical(receipt))
+    (record/"result.json").write_bytes(n.canonical(result))
+    monkeypatch.setattr(n,"LEDGER",root)
+    original_read=n.read
+    # Disposable test files are owned by CI, not the Root user. Production
+    # always applies native read(private=True) with Root-only custody.
+    monkeypatch.setattr(n,"read",lambda path,**kwargs:original_read(path))
+    return root,record,sibling,approval,result,receipt
+
+
+def test_terminal_historical_sibling_remains_blocked_without_explicit_review(terminal_historical_sibling):
+    root,record,sibling,approval,result,receipt=terminal_historical_sibling
+    assert n.scan_references(vars(p),[sibling],roots=(root,))=={sibling["id"]}
+    proof={}
+    assert n.scan_references(vars(p),[sibling],roots=(root,),
+                             historical_successor_review=proof)==set()
+    assert len(proof[sibling["id"]])==2
+    assert {Path(x["record"]).name for x in proof[sibling["id"]]}=={
+        "approval.json",receipt["retirement"]["target"]["id"]+".json"}
+    assert all(x["approval_sha256"]==n.digest(n.canonical(approval))
+               and x["result_sha256"]==n.digest(n.canonical(result))
+               for x in proof[sibling["id"]])
+
+
+@pytest.mark.parametrize("fault",[
+    "unresolved","wrong_owner","bad_scope","missing_archive_receipt",
+    "foreign_receipt","unrelated_reference","same_container_predecessor"])
+def test_historical_sibling_never_exempts_unverified_or_foreign_references(
+        terminal_historical_sibling,fault):
+    root,record,sibling,approval,result,receipt=terminal_historical_sibling
+    old=receipt["retirement"]["target"]["id"]
+    if fault=="unresolved":
+        (record/"result.json").unlink()
+    elif fault=="wrong_owner":
+        approval["owner_oid"]="foreign"
+        (record/"approval.json").write_bytes(n.canonical(approval))
+    elif fault=="bad_scope":
+        approval["scope_sha256"]="f"*64
+        (record/"approval.json").write_bytes(n.canonical(approval))
+    elif fault=="missing_archive_receipt":
+        (record/(old+".json")).unlink()
+    elif fault=="foreign_receipt":
+        receipt["status"]="planned"
+        (record/(old+".json")).write_bytes(n.canonical(receipt))
+    elif fault=="unrelated_reference":
+        (root/"external.json").write_bytes(n.canonical({"live_rollback_id":sibling["id"]}))
+    elif fault=="same_container_predecessor":
+        receipt["retirement"]["target"]["id"]=sibling["id"]
+        (record/(old+".json")).write_bytes(n.canonical(receipt))
+        approval["scope"]["plan"]["retirements"][0]["target"]["id"]=sibling["id"]
+        approval["scope_sha256"]=n.digest(approval["scope"])
+        (record/"approval.json").write_bytes(n.canonical(approval))
+        result["scope_sha256"]=approval["scope_sha256"]
+        (record/"result.json").write_bytes(n.canonical(result))
+    review={}
+    if fault in ("wrong_owner","bad_scope","missing_archive_receipt","foreign_receipt"):
+        with pytest.raises(PermissionError):
+            n.scan_references(vars(p),[sibling],roots=(root,),historical_successor_review=review)
+    else:
+        assert n.scan_references(vars(p),[sibling],roots=(root,),
+                                 historical_successor_review=review)=={sibling["id"]}
+        if fault == "same_container_predecessor":
+            assert review=={}  # Never proposes retiring its own predecessor.
+
+
+def test_retained_sibling_review_rejects_audit_and_active_reference(tmp_path,fixture):
+    _,plan=fixture
+    sibling=plan["retirements"][0]["retained_siblings"][0]
+    root=tmp_path/"audit-journal"
+    root.mkdir()
+    (root/"approval.json").write_bytes(n.canonical({
+        "historical_retained_sibling":sibling["id"]}))
+    report={}
+    assert n.scan_references(vars(p),[sibling],roots=(root,),
+                             historical_successor_review=report)=={sibling["id"]}
+    assert report=={}
+
+
+@pytest.mark.parametrize("fault",["none","archived_bytes_changed","archive_unavailable"])
+def test_historical_successor_requires_old_archive_independent_readback(
+        terminal_historical_sibling,monkeypatch,fault):
+    root,record,sibling,approval,result,receipt=terminal_historical_sibling
+    proposals={}
+    assert n.scan_references(vars(p),[sibling],roots=(root,),historical_successor_review=proposals)==set()
+    bound=proposals[sibling["id"]]
+    prior_archive={"metadata_sha256":"a"*64,"rootfs":{"sha256":"c"*64}}
+    receipt["archive_receipt_sha256"]=n.digest(prior_archive)
+    old=receipt["retirement"]["target"]["id"]
+    (record/(old+".json")).write_bytes(n.canonical(receipt))
+    proposals={}
+    n.scan_references(vars(p),[sibling],roots=(root,),historical_successor_review=proposals)
+    bound=proposals[sibling["id"]]
+    monkeypatch.setattr(n,"ARCHIVE",root/"archives")
+    old_archive_path=root/"archives"/record.relative_to(root)/old
+    if fault=="archive_unavailable":
+        def missing(*args,**kwargs):raise PermissionError("archived original missing")
+        monkeypatch.setattr(n,"archive_proof",missing)
+    else:
+        observed=prior_archive if fault=="none" else {"metadata_sha256":"f"*64}
+        monkeypatch.setattr(n,"archive_proof",lambda *args,**kwargs:observed)
+    if fault=="none":
+        n.verify_historical_predecessor_archives({},vars(p),bound)
+    else:
+        with pytest.raises(PermissionError):
+            n.verify_historical_predecessor_archives({},vars(p),bound)
+
+
+def test_historical_successor_recheck_rejects_additional_live_id_reference(
+        terminal_historical_sibling,monkeypatch):
+    root,record,sibling,approval,result,receipt=terminal_historical_sibling
+    proof={}
+    assert n.scan_references(vars(p),[sibling],roots=(root,),historical_successor_review=proof)==set()
+    monkeypatch.setattr(n,"REFERENCE_ROOTS",(root,))
+    bound=sorted(proof[sibling["id"]],key=lambda x:x["record"])
+    n.verify_historical_successor_references(vars(p),sibling,root/"future-exact-approval",bound)
+    (root/"live_dependency.json").write_bytes(n.canonical({"active_container_id":sibling["id"]}))
+    with pytest.raises(PermissionError,match="HISTORICAL_SUCCESSOR_REFERENCES_CHANGED"):
+        n.verify_historical_successor_references(vars(p),sibling,root/"future-exact-approval",bound)
+
+
+@pytest.mark.parametrize("existing,capacity,requested,expected",[
+    (3,3,1,1), (3,3,2,2), (3,4,2,1), (3,3,3,3)])
+def test_successor_selection_retires_only_needed_slots(existing,capacity,requested,expected):
+    names=[f"rollback-{i:02d}" for i in range(existing)]
+    reviewed={"maximum":capacity,"before_names":names,
+              "retirements":[{"target":{"name":name}} for name in names]}
+    selected=n.restrict_to_required_retirements(reviewed,names,requested)
+    assert len(selected["retirements"])==expected
+    assert selected["after_names"]==names[expected:]
+    assert len(selected["after_names"])+requested<=capacity
+    assert reviewed["retirements"]!=selected["retirements"] or expected==existing
+
+
+@pytest.mark.parametrize("existing,capacity,requested",[
+    (2,3,1), (3,3,0), (3,3,7), (3,3,4)])
+def test_successor_selection_cannot_overdelete_or_overallocate(existing,capacity,requested):
+    names=[f"rollback-{i:02d}" for i in range(existing)]
+    plan={"maximum":capacity,"before_names":names,"retirements":
+          [{"target":{"name":names[0]}}]}
+    with pytest.raises(PermissionError):
+        n.restrict_to_required_retirements(plan,names,requested)
+
+
+@pytest.fixture
+def completed_retention_release(tmp_path):
+    """Fake exact completed release: identity changes after promotion are normal."""
+    old="1"*64;live="2"*64
+    old_image="sha256:"+"3"*64; new_image="sha256:"+"4"*64
+    old_revision="5"*40;new_revision="6"*40
+    release="release-"+new_revision[:16]
+    name="jason-mcp-pilot"
+    target={"name":name,"projection":"pilot","candidate_image":new_image,
+            "rollback_image":old_image,"rollback_revision":old_revision,
+            "rollback_container_id":old}
+    manifest={"schema_version":"3.0","release_id":release,
+              "scope_sha256":"7"*64,"targets":[target],
+              "projections":{"pilot":{"candidate_sha":new_revision}}}
+    current={"container_id":live,"image_id":new_image,"revision":new_revision}
+    other={"container_id":"8"*64,"image_id":"sha256:"+"9"*64,"revision":"a"*40}
+    components={name:current,"jason-runtime":other}
+    actual={"schema_version":"3.0","release_id":release,"components":components}
+    previous={"container_id":old,"image_id":old_image,"revision":old_revision}
+    journal={"status":"outcome_recorded","outcome":"production_components_verified",
+             "release_id":release,"manifest_sha256":n.digest(manifest),
+             "scope_sha256":manifest["scope_sha256"],"mutation_attempted":True,
+             "proposed_readback":actual,"original_components":{name:previous},
+             "candidate_configs":{name:"cfg-verified"}}
+    root=tmp_path/"private"
+    transactions=root/"coordinated"/"transactions"
+    transactions.mkdir(parents=True)
+    legacy=root/"transactions";legacy.mkdir()
+    current_path=transactions/(release+".json")
+    current_path.write_bytes(n.canonical(journal))
+    profile={"review":"exact"};review="b"*40
+    rollback_name="jason-mcp-pilot-rollback-scoped-"+new_revision[:12]
+    retained={"Id":old,"Name":"/"+rollback_name,"Image":old_image,
+              "State":{"Status":"exited"}}
+    live_container={"Id":live,"fp":"cfg-verified"}
+    host=SimpleNamespace(active_profile=profile,active_review_sha=review,
+        _bound=lambda m:None, _locked=lambda:None,
+        _require_current_staged_scope=lambda:None,
+        _journal=lambda m:journal,
+        _journal_path=lambda m:current_path,
+        _rollback_name=lambda role,m:rollback_name,
+        _frozen=lambda m:{"release_policy_sha256":"c"*64},
+        previous_readback=None, original_components=None,original_configs=None,
+        freeze_before=None)
+    module=SimpleNamespace(PRIVATE=root/"coordinated",ROOT_STATE=root,
+        active_staged_offer=lambda:{"manifest":manifest,"profile":profile,"review_source_sha":review},
+        readback=SimpleNamespace(verify_live=lambda:actual,inspect_components=lambda:components),
+        root_json=lambda path:json.loads(path.read_bytes()),
+        required_container=lambda role:live_container,
+        config_fingerprint=lambda row:row["fp"],
+        inspect_container=lambda name:retained if name==rollback_name else None,
+        RESOLVED={"production_components_verified","rollback_verified","failed_before_mutation"})
+    return SimpleNamespace(host=host,module=module,manifest=manifest,journal=journal,
+                           actual=actual,components=components,retained=retained,
+                           live_container=live_container,current_path=current_path,root=root)
+
+
+def test_terminal_retention_uses_completed_source_not_predeployment_identity(completed_retention_release):
+    t=completed_retention_release
+    result=n.verify_terminal_coordinated_release(t.host,t.manifest,t.module)
+    assert result==t.actual
+    assert t.host.previous_readback==t.actual
+    assert t.host.original_components==t.components
+    assert t.host.original_configs=={"jason-mcp-pilot":"cfg-verified"}
+    assert t.host.freeze_before=={"release_policy_sha256":"c"*64}
+
+
+@pytest.mark.parametrize("fault,expected",[
+    ("outcome_pending","TERMINAL_APPROVED_RELEASE_NOT_VERIFIED"),
+    ("wrong_manifest","TERMINAL_APPROVED_RELEASE_NOT_VERIFIED"),
+    ("failed_mutation","TERMINAL_APPROVED_RELEASE_NOT_VERIFIED"),
+    ("foreign_live_readback","TERMINAL_COMPONENT_READBACK_CHANGED"),
+    ("changed_live_image","TERMINAL_TARGET_NOT_PROMOTED"),
+    ("rollback_is_live","TERMINAL_TARGET_NOT_PROMOTED"),
+    ("absent_release_rollback","TERMINAL_CURRENT_RELEASE_ROLLBACK_NOT_RETAINED"),
+    ("changed_rollback_image","TERMINAL_CURRENT_RELEASE_ROLLBACK_NOT_RETAINED"),
+    ("changed_live_config","TERMINAL_TARGET_CONFIG_CHANGED"),
+    ("unresolved_parallel","TERMINAL_OTHER_RELEASE_UNRESOLVED"),
+    ("tampered_sealed_journal","TERMINAL_ROOT_JOURNAL_CHANGED"),
+    ("foreign_active_offer","TERMINAL_ACTIVE_OFFER_CHANGED")])
+def test_terminal_retention_rejects_unverified_promotion_facts(completed_retention_release,fault,expected):
+    t=completed_retention_release
+    if fault=="outcome_pending": t.journal["outcome"]="recovery_required"
+    elif fault=="wrong_manifest": t.journal["manifest_sha256"]="f"*64
+    elif fault=="failed_mutation": t.journal["mutation_attempted"]=False
+    elif fault=="foreign_live_readback":t.actual["release_id"]="release-"+"d"*16
+    elif fault=="changed_live_image":
+        t.components["jason-mcp-pilot"]["image_id"]="sha256:"+"e"*64
+    elif fault=="rollback_is_live":
+        t.components["jason-mcp-pilot"]["container_id"]=t.retained["Id"]
+    elif fault=="absent_release_rollback":
+        t.module.inspect_container=lambda name:None
+    elif fault=="changed_rollback_image":t.retained["Image"]="sha256:"+"e"*64
+    elif fault=="changed_live_config":t.live_container["fp"]="foreign"
+    elif fault=="unresolved_parallel":
+        other=t.root/"transactions"/('release-'+"f"*16+".json")
+        other.write_bytes(n.canonical({"outcome":"pending"}))
+    elif fault=="tampered_sealed_journal":
+        t.current_path.write_bytes(n.canonical({"outcome":"fraud"}))
+    elif fault=="foreign_active_offer":
+        t.module.active_staged_offer=lambda:{"manifest":{}}
+    with pytest.raises(PermissionError,match=expected):
+        n.verify_terminal_coordinated_release(t.host,t.manifest,t.module)

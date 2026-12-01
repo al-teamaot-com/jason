@@ -18,7 +18,7 @@
       },
       "additionalProperties": true
     },
-    "state_model": {"type": "object", "required": ["entry_step"]},
+    "state_model": {"type": "object", "required": ["entry_step"], "properties": {"cadence_seconds": {"type": "integer", "minimum": 60, "maximum": 2592000}}},
     "steps": {
       "type": "array",
       "minItems": 1,

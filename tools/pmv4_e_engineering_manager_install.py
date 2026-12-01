@@ -4349,6 +4349,7 @@ def main():
     successor.add_argument("--rollback-retention",action="store_true")
     successor.add_argument("--rollback-retention-scheduler",action="store_true")
     cli.add_argument("--release-id")
+    cli.add_argument("--retained-sibling-successor",action="store_true")
     capacity = cli.add_mutually_exclusive_group()
     capacity.add_argument("--reserve-capacity", action="store_true")
     capacity.add_argument("--assess-capacity", action="store_true")
@@ -4368,6 +4369,11 @@ def main():
     choice.add_argument("--restore-failed-activation",action="store_true")
     cli.add_argument("--scope-sha")
     a = cli.parse_args()
+    need(not a.retained_sibling_successor or (a.rollback_retention
+         and a.release_id is not None
+         and not (a.reserve_capacity or a.assess_capacity or a.reconcile_capacity_binding
+                  or a.reconcile_failed_retention_source is not None or a.recover)),
+         "HISTORICAL_SUCCESSOR_EXACT_RETENTION_PROFILE_ONLY")
     need(not (a.retire_production_freeze or a.activate_retirement or a.recover_retirement)
          or a.normal_manager_successor,"NORMAL_RETIREMENT_REQUIRES_NORMAL_SUCCESSOR")
     need(not a.retry_retirement or (a.normal_manager_successor and a.retire_production_freeze

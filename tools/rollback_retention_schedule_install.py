@@ -56,13 +56,19 @@ def project_images(policy,code,ops):
          and json.loads(old[0])==policy and policy["schema_version"]=="3.0",
          "POLICY_CUSTODY")
     pins=policy["file_sha256"]
-    need(not set(NEW)&set(pins) and set(REPLACE)<=set(pins),"PRIOR_CLOSURE")
+    installed=set(NEW)&set(pins)
+    need(installed in (set(),set(NEW)) and set(REPLACE)<=set(pins),
+         "PRIOR_CLOSURE")
+    # A fully pinned existing installation is a governed refresh of this same
+    # native reader, not a second scheduler/approval engine. Partial installs
+    # and unpinned foreign artifacts always deny.
+    updating=installed==set(NEW)
     before={POLICY:old}
     after={}
     updated=json.loads(json.dumps(policy))
     for key,(path,source) in {**NEW,**REPLACE}.items():
         item=snap(path)
-        if key in REPLACE:
+        if key in REPLACE or updating:
             need(item is not None and item[1:]==(0,0,0o444)
                  and raw_digest(item[0])==pins[key],"PRIOR_FILE")
         else:need(item is None,"NEW_FILE_EXISTS")
@@ -103,6 +109,7 @@ def run_action(args,n,p,code,planner,pending,verify_source,wait_fresh,ops,retent
     record=ROOT/args.candidate/args.release_id
     source_pins={k:raw_digest(v) for k,v in code.items()}
     expected_targets={POLICY}|{v[0] for v in (*NEW.values(),*REPLACE.values())}
+    update_existing=set(NEW)<=set(json.loads(base[0])["file_sha256"])
     def current_source():
         need(p["command"]([*p["USER"],"/usr/bin/git","ls-remote",
              "https://github.com/al-teamaot-com/jason.git","refs/heads/main"]).decode().split()
@@ -185,6 +192,9 @@ def run_action(args,n,p,code,planner,pending,verify_source,wait_fresh,ops,retent
             "installation_targets":sorted(map(str,expected_targets)),
             "before":{str(k):ops["describe"](v) for k,v in before.items()},
             "after":{str(k):ops["describe"](v) for k,v in after.items()},
+            "existing_review_upgrade":update_existing,
+            "changed_installed_targets":[str(k) for k in sorted(expected_targets,key=str)
+                                         if before[k]!=after[k]],
             "preserved":preserved(guard),"temporarily_paused_triggers":list(TRIGGERS),
             "queue_cutover":False,"production_release_approved":False,
             "provider_writes":False,"retirement_authorized":False,"standing_authority":False,
@@ -268,7 +278,8 @@ def run_action(args,n,p,code,planner,pending,verify_source,wait_fresh,ops,retent
     except BaseException:
         publish_files(restore=True)
         raise
-    installed={"status":"retention_scheduler_installed_not_yet_scheduled_verified",
+    installed={"status":("retention_native_upgrade_pending_timer_verification"
+                         if update_existing else "retention_scheduler_installed_not_yet_scheduled_verified"),
         "scope_sha256":sha,"release_id":args.release_id,"provider_writes":False,
         "retirement_authorized":False,"production_release_approved":False}
     retention["immutable_record"](n,record/"installed.json",installed)
@@ -290,7 +301,8 @@ def run_action(args,n,p,code,planner,pending,verify_source,wait_fresh,ops,retent
                  and report.get("native_preflight_required") is True
                  and report.get("owner_exact_approval_required") is True
                  and report.get("status") in ("retention_review_required","retention_review_no_eligible_targets")
-                 and datetime.fromisoformat(report["observed_at"])>=datetime.fromisoformat(activation["observed_at"]),
+                 and (update_existing or datetime.fromisoformat(report["observed_at"])
+                      >=datetime.fromisoformat(activation["observed_at"])),
                  "SCHEDULED_RECEIPT_SCOPE")
             trigger=systemctl("show",TRIGGERS[0],"-p","LastTriggerUSec","--value").decode().strip()
             if trigger and trigger!=activation["previous_timer_trigger"] and (
@@ -301,12 +313,14 @@ def run_action(args,n,p,code,planner,pending,verify_source,wait_fresh,ops,retent
                 with guard.host_release_transaction():
                     need(preserved(guard)==scope["preserved"] and
                          all(snap(k)==after[k] for k in expected_targets),"SCHEDULED_PRESERVED_SCOPE")
-                    final={"status":"scheduled_retention_review_verified","scope_sha256":sha,
-                        "release_id":args.release_id,"review_sha256":digest(report),
+                    final={"status":("retention_native_upgrade_verified" if update_existing
+                                     else "scheduled_retention_review_verified"),
+                        "scope_sha256":sha,"release_id":args.release_id,"review_sha256":digest(report),
                         "review_status":report["status"],"retained":report["retained"],
                         "available_slots":report["available_slots"],
                         "eligible_historical_retirements":report["eligible_historical_retirements"],
                         "timer_trigger":trigger,"provider_writes":False,
+                        "historical_review_reused":update_existing,
                         "retirement_authorized":False,"production_release_approved":False}
                     retention["immutable_record"](n,result_path,final)
                 print(json.dumps(final,sort_keys=True))

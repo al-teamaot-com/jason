@@ -16,6 +16,8 @@ This directory contains governance records below the Constitution. Nothing in th
 
 The current Constitution is `docs/foundation/J-002-Constitution.md`. Its numbered Articles are authoritative for constitutional article identity.
 
+**December 1, 2026 Owner reconciliation:** The ten-article constitutional passage reproduced in the November 3 Governance Handbook came from the earlier `Jason V1.odt` Canon. It is retained as historical constitutional context, **not** a second governing Constitution or a supersession of J-002. This decision was explicitly approved and incorporated through [Foundation Update #2885](https://github.com/al-teamaot-com/jason/issues/2885), [merged PR #2886](https://github.com/al-teamaot-com/jason/pull/2886), and [MIG-DOC-014](../control/DOCUMENTATION-MIGRATION-ISSUES.md). The reason for the November reproduction remains historically unproved; do not invent it. Other Handbook agreements retain their independently applicable requirements, subject to the higher-authority Constitution and later specifically approved policies. A later file date, location, or summary does not by itself amend constitutional authority.
+
 The former file `ARTICLE_VII_PLATFORM_INTEGRITY.md` historically labeled itself an “Approved constitutional article,” but the current Constitution's Article VII is **Knowledge as an Asset**. That historical numbering conflict has been formally reconciled.
 
 Disposition:
