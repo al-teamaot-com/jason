@@ -87,6 +87,19 @@ def fixture(monkeypatch):
     monkeypatch.setattr(obj,"required_owner_oid",lambda:owner)
     return obj,snapshots,records,owner
 
+def test_controller_refresh_does_not_require_retired_engineering_worker_modules():
+    from pathlib import Path
+    reviewed_guard=(Path(__file__).resolve().parents[2]/
+                    "tools/pmv4_e_engineering_manager_guard.py").read_bytes()
+    obj=n.RetiredManagerRefresh("8"*40,{}, {},
+                               {"tools/pmv4_e_engineering_manager_guard.py":reviewed_guard})
+    assert obj.candidate=="8"*40
+    assert obj.refresh_target.parent==obj.refresh_client_target.parent
+    assert "validate_manager_refresh" in obj.g
+    assert not hasattr(obj,"m")
+    assert not hasattr(obj,"t")
+
+
 def test_only_exact_root_host_pin_and_signed_controller_change(monkeypatch):
     obj,fs,records,owner=fixture(monkeypatch)
     scope=obj.inspect_refresh()
