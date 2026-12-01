@@ -116,6 +116,58 @@ COMMAND_TOKEN = re.compile(
 
 METHOD_CALL = re.compile(r"\.([A-Za-z_][A-Za-z0-9_]*)\s*\(")
 
+# Native event-log query, when used as a local, bounded observation only.
+# This is NOT a general exemption for arbitrary native executables.
+_WEVTUTIL_READ_COMMAND = re.compile(r"wevtutil(?:\\.exe)?", re.IGNORECASE)
+_WEVTUTIL_CHANNEL = re.compile(r"[A-Za-z0-9_.\\-/]{1,180}")
+_WEVTUTIL_COUNT = re.compile(r"/c:(\\d{1,3})", re.IGNORECASE)
+_WEVTUTIL_ORDER = re.compile(r"/rd:(?:true|false)", re.IGNORECASE)
+_WEVTUTIL_FORMAT = re.compile(r"/f:(?:text|xml)", re.IGNORECASE)
+_REMOTE_SCOPE_OPTION = re.compile(
+    r"(?i)(?:^|\\s)-(?:credential|cimsession|session|connectionuri|computername|"
+    r"authentication|scriptblock|argumentlist|encodedcommand)\\b"
+)
+_SECURITY_EVENT_LOG = re.compile(
+    r"(?i)(?:-LogName\\s+['\\\"]?Security\\b|LogName\\s*=\\s*['\\\"]Security['\\\"])"
+)
+
+
+def _classify_native_event_query(text: str) -> "PowerShellClassification | None":
+    """Recognize precisely one local bounded wevtutil qe; never native writes."""
+    parts = text.split()
+    if not parts or not _WEVTUTIL_READ_COMMAND.fullmatch(parts[0]):
+        return None
+    if len(parts) < 2 or parts[1].casefold() != "qe":
+        return PowerShellClassification("mutating", ("wevtutil action is not qe",))
+    if len(parts) < 3 or _WEVTUTIL_CHANNEL.fullmatch(parts[2]) is None:
+        return PowerShellClassification("uncertain", ("event log channel is invalid",))
+    seen: set[str] = set()
+    for option in parts[3:]:
+        tag = option.split(":", 1)[0].casefold()
+        if tag in seen:
+            return PowerShellClassification("uncertain", ("duplicate event-log option",))
+        seen.add(tag)
+        if tag == "/c":
+            match = _WEVTUTIL_COUNT.fullmatch(option)
+            if match is None or not 1 <= int(match.group(1)) <= 500:
+                return PowerShellClassification("uncertain", ("event-log count must be 1..500",))
+        elif tag == "/rd":
+            if _WEVTUTIL_ORDER.fullmatch(option) is None:
+                return PowerShellClassification("uncertain", ("unsupported event-log direction",))
+        elif tag == "/f":
+            if _WEVTUTIL_FORMAT.fullmatch(option) is None:
+                return PowerShellClassification("uncertain", ("unsupported event-log format",))
+        else:
+            return PowerShellClassification("uncertain", ("unsupported event-log switch",))
+    if "/c" not in seen:
+        return PowerShellClassification("uncertain", ("bounded /c event count is required",))
+    if parts[2].casefold() == "security":
+        return PowerShellClassification("sensitive", ("Security event channel requires separate disclosure authority",), sensitive=True)
+    return PowerShellClassification("read_only", ("bounded local native event-log query",))
+
+
+
+
 
 @dataclass(frozen=True, slots=True)
 class PowerShellClassification:
@@ -207,6 +259,25 @@ class ReadOnlyPowerShellClassifier:
             return PowerShellClassification(
                 "uncertain",
                 ("command exceeds read-only classifier size bound",),
+            )
+
+        native_event_query = _classify_native_event_query(text)
+        if native_event_query is not None:
+            return native_event_query
+
+        # A diagnostic requested for one bound device may not redirect queries
+        # to another host or use a credential/session escape.
+        remote_scope = _REMOTE_SCOPE_OPTION.search(text)
+        if remote_scope is not None and not (
+            text.casefold().startswith("test-netconnection ")
+            and remote_scope.group(0).strip().casefold() == "-computername"
+        ):
+            return PowerShellClassification(
+                "uncertain", ("remote/session scope requires a separate governed target",)
+            )
+        if _SECURITY_EVENT_LOG.search(text):
+            return PowerShellClassification(
+                "sensitive", ("Security event channel requires separate disclosure authority",), sensitive=True
             )
 
         sensitive_reasons = tuple(
