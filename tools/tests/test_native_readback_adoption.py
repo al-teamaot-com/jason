@@ -167,3 +167,8 @@ def test_native_adoption_exact_lifecycle_and_rollback(monkeypatch,tmp_path,capsy
     assert receipt["scope_sha256"]==preflight["scope_sha256"]
     assert {p.name for p in saved}=={
         "before-reader.py","before-policy.json","approval.json","result.json"}
+
+
+def test_second_exact_adoption_uses_verified_installed_predecessor():
+    assert native.READBACK_ADOPTION_BEFORE_SHA == (
+        "427789c995f71dd72ede5ea5af2a29167711f9a9c23bd12f510a2f7a555fb9b0")

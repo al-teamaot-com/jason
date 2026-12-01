@@ -123,3 +123,49 @@ def test_exact_root_verified_engineering_retirement_only(monkeypatch):
     altered=deepcopy(current);altered["host_release"]="wrong"
     with pytest.raises(r.ComponentReadbackDenied,match="HOST_FINGERPRINT_DRIFT"):
         r.verify_host_fingerprint(legacy,altered,s)
+
+
+@pytest.mark.parametrize("mode",["accepted","receipt_rejected","root_policy_denied","foreign_path"])
+def test_root_isolated_retirement_uses_existing_pinned_native_guard(monkeypatch,mode):
+    """The native Root worker must never import the writable user observer."""
+    import json
+    from pathlib import Path
+    import tools
+    checked=[]
+    def verify_installed():
+        checked.append("verified_pinned_root_closure")
+        if mode=="root_policy_denied":raise PermissionError("native guard denied")
+    proof={"state":"accepted","action":"RETIRE-EXACT-AUTONOMOUS-ENGINEERING-KEEP-WATCHDOG"}
+    if mode=="receipt_rejected":proof["state"]="unsigned"
+    fake=SimpleNamespace(
+        verify_installed_policy=verify_installed,
+        MANAGER_RETIREMENT=Path("/etc/jason-owner-release/pmv4-e/engineering-timer-retirement-accepted.json"),
+        trusted_bytes=lambda p:json.dumps(proof).encode())
+    monkeypatch.setattr(tools,"scoped_backport_coordinated_host",fake,raising=False)
+    monkeypatch.setitem(sys.modules,"tools.scoped_backport_coordinated_host",fake)
+    monkeypatch.setitem(sys.modules,"release_manager_host_runner",None)
+    monkeypatch.setattr(r.os,"geteuid",lambda:0)
+    monkeypatch.setattr(sys,"path",list(sys.path))
+    if mode=="foreign_path":
+        monkeypatch.setattr(r,"__file__","/home/al/untrusted/scoped_backport_component_readback.py")
+    else:
+        # GitHub runners have no Root installation; only the scoped native
+        # custody inspector is mocked, never the Owner or proof validation.
+        monkeypatch.setattr(r,"root_attested_reader_install",lambda:
+                            Path("/usr/local/lib/jason/scoped-backport"))
+    if mode!="accepted":
+        with pytest.raises((r.ComponentReadbackDenied,PermissionError)):
+            r.accepted_retirement_proof()
+    else:
+        verified=r.accepted_retirement_proof()
+        assert verified=={"status":"verified_system_manager",
+                          "engineering_retired":True,"operational_ready":True}
+        assert checked==["verified_pinned_root_closure"]
+        assert "release_manager_host_runner" in sys.modules
+        assert sys.modules["release_manager_host_runner"] is None
+
+
+def test_root_attested_reader_denies_foreign_source_before_loading_modules(monkeypatch):
+    monkeypatch.setattr(r,"__file__","/home/al/untrusted/scoped_backport_component_readback.py")
+    with pytest.raises(r.ComponentReadbackDenied,match="HOST_FINGERPRINT_DRIFT"):
+        r.root_attested_reader_install()

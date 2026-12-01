@@ -69,7 +69,7 @@ READBACK_ADOPTION_SOURCE_FILES = frozenset({
 READBACK_ADOPTION_TARGET = Path(
     "/usr/local/lib/jason/scoped-backport/tools/scoped_backport_component_readback.py")
 READBACK_ADOPTION_LEDGER = Path("/var/lib/jason-owner-release/native-readback-adoption")
-READBACK_ADOPTION_BEFORE_SHA = "290da9c6048ee3023c16664279e8c10522154711f0057f973460de2ddc8af5b6"
+READBACK_ADOPTION_BEFORE_SHA = "427789c995f71dd72ede5ea5af2a29167711f9a9c23bd12f510a2f7a555fb9b0"
 COORDINATED_HOST = Path("/usr/local/lib/jason/scoped-backport/tools/scoped_backport_coordinated_host.py")
 RETIRED_UNITS = (TIMERS[0], SERVICES[0])
 WATCHDOG_UNITS = (TIMERS[1], SERVICES[1])
