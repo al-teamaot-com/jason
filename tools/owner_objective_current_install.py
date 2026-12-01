@@ -1822,6 +1822,42 @@ class InitialAnchorHost(RefreshHost):
                     self._initial_barrier = None
                 self._initial_lock = None
 
+    @staticmethod
+    def _verify_native_component_release(effective, consumers):
+        """Bind a Root-verified coordinated release to both actual consumers.
+
+        The Root initial-anchor source revision is a distinct authorization
+        boundary. A coordinated component release has its own independently
+        signed release ID, anchored to its Runtime projection revision. It
+        cannot be relabeled as the future Root trust source.
+        """
+        required = {"jason-runtime", "jason-mcp-pilot"}
+        need(isinstance(effective, dict)
+             and effective.get("schema_version") == "3.0"
+             and effective.get("status") == "verified_component_release"
+             and isinstance(consumers, dict) and set(consumers) == required
+             and isinstance(effective.get("components"), dict)
+             and set(effective["components"]) ==
+                 {"jason-runtime", "jason-mcp-pilot", "jason-teams-gateway"},
+             "INITIAL_COMPATIBILITY_RELEASE_SCHEMA")
+        runtime = consumers["jason-runtime"]
+        expected = runtime.get("source_sha")
+        need(isinstance(expected, str) and re.fullmatch(r"[0-9a-f]{40}", expected)
+             and effective.get("release_id") == "release-" + expected[:16]
+             and all(re.fullmatch(r"[0-9a-f]{64}", effective.get(k, "")) is not None
+                     for k in ("manifest_sha256", "scope_sha256", "release_policy_sha256")),
+             "INITIAL_COMPATIBILITY_RELEASE_REQUIRED")
+        for name in sorted(required):
+            observed, actual = consumers[name], effective["components"][name]
+            need(isinstance(observed, dict) and isinstance(actual, dict)
+                 and re.fullmatch(r"[0-9a-f]{40}", observed.get("source_sha", "")) is not None
+                 and re.fullmatch(r"[0-9a-f]{64}", observed.get("id", "")) is not None
+                 and re.fullmatch(r"sha256:[0-9a-f]{64}", observed.get("image", "")) is not None
+                 and actual.get("revision") == observed["source_sha"]
+                 and actual.get("container_id") == observed["id"]
+                 and actual.get("image_id") == observed["image"],
+                 "INITIAL_COMPATIBILITY_EXACT_COMPONENT_BINDING")
+
     def native_observation(self):
         observed = json.loads(run("/usr/bin/python3", "-I", "-B", "-c",
             INITIAL_READONLY_NATIVE_PROBE, "null", timeout=120))
@@ -1882,6 +1918,108 @@ class InitialAnchorHost(RefreshHost):
         need(self._container(name)[1] == identity, "INITIAL_CONSUMER_CHANGED_DURING_READBACK")
         return dict(identity, application_pid=proof["process_id"])
 
+    @staticmethod
+    def _follow_verified_rotations(expected, observed, steps, anchor_config):
+        """Accept only a contiguous, uniquely verified Root rotation history.
+
+        Each image must consume the exact previous bytes; a successful
+        enrollment alone cannot authorize unrelated later file changes.
+        """
+        current = dict(expected)
+        remaining = {source: list(rows) for source, rows in steps.items()}
+        scopes = []
+        while current != observed:
+            pins = json.loads(current[anchor_config])
+            candidates = remaining.get(pins["source_sha"], ())
+            need(len(candidates) == 1 and len(scopes) < 32,
+                 "INITIAL_VERIFIED_ROTATION_CHAIN_REQUIRED")
+            plan = candidates[0]
+            need(plan.scope_sha256 not in scopes
+                 and plan.before_source == pins["source_sha"],
+                 "INITIAL_ROTATION_REPLAY_OR_SOURCE")
+            for image in plan.images:
+                need(image.path in current and current[image.path] == image.before,
+                     "INITIAL_ROTATION_BEFORE_IMAGE")
+                current[image.path] = image.after
+            need(json.loads(current[anchor_config])["source_sha"] == plan.candidate_source,
+                 "INITIAL_ROTATION_AFTER_PIN")
+            scopes.append(plan.scope_sha256)
+            remaining.pop(plan.before_source)
+        need(current == observed and scopes, "INITIAL_ROTATION_CURRENT_STATE")
+        return tuple(scopes)
+
+    def _verified_predecessor_rotation(self, selected, observed):
+        """Prove authorized later Root trust rotation from the original ledger.
+
+        The verifier is loaded only after validating its independent Root pin.
+        A mutable checkout, a receipt without the original intent, or a
+        recorded change outside that prior signed rotation never suffices.
+        """
+        import importlib.util
+        import sys
+        entry = Path("/usr/local/lib/jason/root-anchor-rotation/tools/owner_objective_anchor_rotation.py")
+        trust = Path("/etc/jason-owner-release/root-anchor-rotation-trust.json")
+        policy = json.loads(read(trust, 0, 0o400))
+        need(set(policy) == {"schema_version", "action", "entry_sha256",
+                            "anchor", "pins", "ledger", "listener", "worker"}
+             and policy["schema_version"] == "1.0"
+             and policy["action"] == "ROTATE-EXACT-ROOT-ANCHOR-CLOSURE"
+             and policy["anchor"] == str(self.p.ANCHOR)
+             and policy["pins"] == str(self.p.ANCHOR_CONFIG)
+             and policy["ledger"] == "/var/lib/jason-owner-release/root-anchor-rotation"
+             and policy["entry_sha256"] == sha256(read(entry, 0, 0o444)).hexdigest(),
+             "INITIAL_TRUSTED_ROTATION_VERIFIER")
+        spec = importlib.util.spec_from_file_location("_jason_verified_prior_rotation", entry)
+        need(spec is not None and spec.loader is not None, "INITIAL_ROTATION_MODULE")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        module.verify_enrolled_entry()
+        ledger = Path(policy["ledger"])
+        root_dir(ledger)
+        files = sorted(ledger.glob("*.intent.json"))
+        need(0 < len(files) <= 32, "INITIAL_ROTATION_AUDIT_BOUND")
+        steps = {}
+        for intent_path in files:
+            need(re.fullmatch(r"[0-9a-f]{64}\.intent\.json", intent_path.name),
+                 "INITIAL_ROTATION_INTENT_NAME")
+            identity = intent_path.name[:64]
+            row = json.loads(module.root_file(intent_path, mode=0o400, size=16_000_000))
+            scope = row["scope"]
+            images = tuple(module.Image(
+                Path(item["path"]), base64.b64decode(item["before"], validate=True),
+                base64.b64decode(item["after"], validate=True), int(item["mode"], 8))
+                for item in row["images"])
+            plan = module.Plan(scope["source_before"], scope["source_after"],
+                               images, scope["root_anchor_file_count"],
+                               scope["reviewed_main_source"])
+            module.verify_intent(intent_path, identity, allowed_images=images)
+            need(plan.scope_sha256 == identity and plan.scope() == scope
+                 and scope["reviewed_main_source"] == scope["source_after"]
+                 and row["owner_oid"] == self.p.OWNER_OID
+                 and row["source"] == "existing_owner_identity_and_native_source_verifier"
+                 and row["phase"] == "intent_before_any_root_mutation"
+                 and images and images[-1].path == self.p.ANCHOR_CONFIG
+                 and len({image.path for image in images}) == len(images)
+                 and all(image.path in selected
+                         and (image.path == self.p.ANCHOR_CONFIG
+                              or (self.p.ANCHOR in image.path.parents
+                                  and image.path.suffix == ".py"))
+                         and image.mode == (0o400 if image.path == self.p.ANCHOR_CONFIG
+                                            else 0o444)
+                         for image in images),
+                 "INITIAL_ROTATION_ORIGINAL_AUTHORITY_AND_BOUNDARY")
+            result = json.loads(module.root_file(
+                ledger / (identity + ".result.json"), mode=0o400))
+            need(result["scope_sha256"] == identity and result["scope"] == scope
+                 and result["status"] in ("verified", "rolled_back_verified",
+                                          "interrupted_rollback_verified"),
+                 "INITIAL_ROTATION_TERMINAL_PROOF")
+            if result["status"] == "verified":
+                steps.setdefault(plan.before_source, []).append(plan)
+        return self._follow_verified_rotations(
+            selected, observed, steps, self.p.ANCHOR_CONFIG)
+
     def _completed_enrollment(self, observed):
         p = self.p
         matches = []
@@ -1906,7 +2044,8 @@ class InitialAnchorHost(RefreshHost):
             selected = {file.path: file.after for file in old.files if file.path in
                         {p.ANCHOR / name for name in p.ANCHOR_FILES} | {p.ANCHOR_CONFIG, p.EXECUTOR_UNIT}}
             if any(observed[path] != raw for path, raw in selected.items()):
-                continue
+                self._verified_predecessor_rotation(
+                    selected, {path: observed[path] for path in selected})
             marker = json.loads(read(p.LEDGER / (key + ".activation-ready.json"), 0, 0o400))
             need(marker == dict(scope_sha256=key, status="maintenance_enrollment_activation_verified"),
                  "INITIAL_COMPLETED_ENROLLMENT_REQUIRED")
@@ -2024,7 +2163,7 @@ class InitialAnchorHost(RefreshHost):
         expected = json.loads(observed[p.REGISTRATION])
         consumers = {name: self._health(name, expected, healthy=True) for name in p.INITIAL_ANCHOR_CONSUMERS}
         native = self.native_observation()
-        need(native["effective"]["release_id"] == "release-" + self.candidate[:16], "INITIAL_COMPATIBILITY_RELEASE_REQUIRED")
+        self._verify_native_component_release(native["effective"], consumers)
         self._settled(native["retained_plans"])
         evidence = dict(predecessor_scope=predecessor, policy_digest=cfg["policy_digest"],
             unchanged_files=unchanged, native=native, gates=self.gates(), enrollment_scope=enrollment,
