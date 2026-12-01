@@ -736,6 +736,26 @@ def reconcile_failed_retention(native,command,planner,prior_record,manifest):
     return result
 
 
+def restrict_to_required_retirements(plan,names,required_slots):
+    """Reduce a reviewed V2 bounded batch to the exact capacity actually needed."""
+    need(type(required_slots) is int and 1<=required_slots<=6
+         and isinstance(names,list) and names==sorted(set(names))
+         and isinstance(plan,dict) and plan.get("before_names")==names
+         and type(plan.get("maximum")) is int,"HISTORICAL_SUCCESSOR_CAPACITY_SCHEMA")
+    needed=max(0,len(names)+required_slots-plan["maximum"])
+    retirements=plan.get("retirements",[])
+    need(0<needed<=len(retirements),"HISTORICAL_SUCCESSOR_EXACT_REQUIRED_CAPACITY")
+    selected=retirements[:needed]
+    removed={x["target"]["name"] for x in selected}
+    need(len(removed)==needed and removed<=set(names),
+         "HISTORICAL_SUCCESSOR_TARGET_SET")
+    result={**plan,"retirements":selected,
+            "after_names":[name for name in names if name not in removed]}
+    need(len(result["after_names"])+required_slots<=result["maximum"],
+         "HISTORICAL_SUCCESSOR_CAPACITY_CONTRACT")
+    return result
+
+
 def verify_historical_predecessor_archives(native,planner,successors):
     """Revalidate all original terminal predecessor archives before succession.
 
@@ -1124,6 +1144,10 @@ def run_action(args, n, p, code, planner, pending, verify_source, wait_fresh, *,
         plan=planner["choose"](list(rows.values()),inventory=names,
              maximum=desired["max_stopped_rollback_containers"],free_slots=len(manifest["targets"]),
              now=now(),policy=policy,excluded_ids=excluded,**verified_kwargs(host_module,policy))
+        if successor_review is not None:
+            # Existing v2 may select up to three candidates per maintenance
+            # batch. This objective only authorizes freeing required slots.
+            plan=restrict_to_required_retirements(plan,names,len(manifest["targets"]))
         plan["before_ids"]={name:rows[name]["Id"] for name in names}
         plan["prefixes"]=desired["rollback_container_prefixes"]
         archive_destination(n,len(plan["retirements"]),maximum,policy)

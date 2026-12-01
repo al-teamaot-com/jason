@@ -903,3 +903,26 @@ def test_historical_successor_recheck_rejects_additional_live_id_reference(
     (root/"live_dependency.json").write_bytes(n.canonical({"active_container_id":sibling["id"]}))
     with pytest.raises(PermissionError,match="HISTORICAL_SUCCESSOR_REFERENCES_CHANGED"):
         n.verify_historical_successor_references(vars(p),sibling,root/"future-exact-approval",bound)
+
+
+@pytest.mark.parametrize("existing,capacity,requested,expected",[
+    (3,3,1,1), (3,3,2,2), (3,4,2,1), (3,3,3,3)])
+def test_successor_selection_retires_only_needed_slots(existing,capacity,requested,expected):
+    names=[f"rollback-{i:02d}" for i in range(existing)]
+    reviewed={"maximum":capacity,"before_names":names,
+              "retirements":[{"target":{"name":name}} for name in names]}
+    selected=n.restrict_to_required_retirements(reviewed,names,requested)
+    assert len(selected["retirements"])==expected
+    assert selected["after_names"]==names[expected:]
+    assert len(selected["after_names"])+requested<=capacity
+    assert reviewed["retirements"]!=selected["retirements"] or expected==existing
+
+
+@pytest.mark.parametrize("existing,capacity,requested",[
+    (2,3,1), (3,3,0), (3,3,7), (3,3,4)])
+def test_successor_selection_cannot_overdelete_or_overallocate(existing,capacity,requested):
+    names=[f"rollback-{i:02d}" for i in range(existing)]
+    plan={"maximum":capacity,"before_names":names,"retirements":
+          [{"target":{"name":names[0]}}]}
+    with pytest.raises(PermissionError):
+        n.restrict_to_required_retirements(plan,names,requested)
