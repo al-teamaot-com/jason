@@ -24,6 +24,24 @@ on:
       - "implementation/mcp_service/src/jason_mcp/server.py"
       - ".github/workflows/pmv4-independent-preprod-acceptance.yml"
   workflow_dispatch:
+    inputs:
+      mcp_image_build:
+        description: "Produce offline MCP image artifact from an exact reviewed snapshot"
+        type: boolean
+        required: false
+        default: false
+      candidate_sha:
+        description: "Exact 40-character immutable candidate commit"
+        type: string
+        required: false
+      rollback_sha:
+        description: "Exact 40-character baseline commit (must be candidate parent)"
+        type: string
+        required: false
+      patch_sha256:
+        description: "Exact binary Git diff SHA256 of reviewed snapshot"
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -34,6 +52,7 @@ concurrency:
 
 jobs:
   a1-shadow-source-package:
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.mcp_image_build }}
     name: A1 shadow manifest and rollback packet (no production)
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -58,6 +77,7 @@ jobs:
           test ! -e /var/lib/jason/openclaw/autonomy-operational-work.sqlite3
 
   runbook-standalone:
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.mcp_image_build }}
     name: Isolated JSON runbook lifecycle (no production state)
     runs-on: ubuntu-24.04
     timeout-minutes: 12
@@ -72,6 +92,7 @@ jobs:
           python3 tools/pmv4_runbook_lifecycle_acceptance.py --acceptance docker
 
   ticket-core-embedded-bootstrap:
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.mcp_image_build }}
     name: Lock-aware embedded Ticket Core and contender rejection
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -97,3 +118,79 @@ jobs:
           set -euo pipefail
           test "${GITHUB_REPOSITORY}" = "al-teamaot-com/jason"
           test ! -e /var/lib/jason/openclaw/autonomy-operational-work.sqlite3
+
+
+  mcp-immutable-oci-preproduction:
+    name: MCP exact-source artifact (GitHub isolated builder, no production)
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.mcp_image_build }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - name: Validate immutable reviewed snapshot arguments
+        shell: bash
+        env:
+          EXPECTED_CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+          EXPECTED_ROLLBACK_SHA: ${{ inputs.rollback_sha }}
+          EXPECTED_PATCH_SHA256: ${{ inputs.patch_sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_CANDIDATE_SHA" =~ ^[a-f0-9]{40}$ ]]
+          [[ "$EXPECTED_ROLLBACK_SHA" =~ ^[a-f0-9]{40}$ ]]
+          [[ "$EXPECTED_PATCH_SHA256" =~ ^[a-f0-9]{64}$ ]]
+          test "$EXPECTED_CANDIDATE_SHA" != "$EXPECTED_ROLLBACK_SHA"
+          test "$GITHUB_REPOSITORY" = al-teamaot-com/jason
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.candidate_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify candidate lineage and exact binary source patch
+        shell: bash
+        env:
+          EXPECTED_CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+          EXPECTED_ROLLBACK_SHA: ${{ inputs.rollback_sha }}
+          EXPECTED_PATCH_SHA256: ${{ inputs.patch_sha256 }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_CANDIDATE_SHA"
+          test "$(git rev-parse HEAD^)" = "$EXPECTED_ROLLBACK_SHA"
+          git merge-base --is-ancestor "$EXPECTED_ROLLBACK_SHA" "$EXPECTED_CANDIDATE_SHA"
+          test "$(git diff --binary "$EXPECTED_ROLLBACK_SHA" "$EXPECTED_CANDIDATE_SHA" | sha256sum | cut -d' ' -f1)" = "$EXPECTED_PATCH_SHA256"
+          git diff --check "$EXPECTED_ROLLBACK_SHA" "$EXPECTED_CANDIDATE_SHA"
+          test -z "$(git status --porcelain --untracked-files=all)"
+      - name: Build isolated MCP image without production credentials
+        shell: bash
+        env:
+          EXPECTED_CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+        run: |
+          set -euo pipefail
+          tag="jason-mcp:preprod-${EXPECTED_CANDIDATE_SHA:0:12}"
+          # This disposable compatibility build is NOT a claim that the
+          # public Python base equals the installed Root-attested MCP LKG.
+          # Its digest and change in base are explicit in review evidence.
+          docker build --pull             --build-arg BASE_IMAGE=python:3.12.14-slim-bookworm             --label "org.opencontainers.image.revision=$EXPECTED_CANDIDATE_SHA"             --label "com.teamaot.jason.source_revision=$EXPECTED_CANDIDATE_SHA"             --label "com.teamaot.jason.deployment-purpose=isolated-preproduction"             --tag "$tag" --file infrastructure/jason-mcp/Dockerfile .
+          test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$tag")" = "$EXPECTED_CANDIDATE_SHA"
+          docker run --rm --pull never --network none --read-only             --cap-drop ALL --security-opt no-new-privileges             --pids-limit 64 --memory 256m --user 1000:1000             --entrypoint python "$tag" -c 'import jason_mcp.server; import jason_runtime.main'
+          mkdir -p "$RUNNER_TEMP/jason-mcp-oci"
+          docker save --output "$RUNNER_TEMP/jason-mcp-oci/image.docker.tar" "$tag"
+          echo "candidate_sha=$EXPECTED_CANDIDATE_SHA" > "$RUNNER_TEMP/jason-mcp-oci/manifest.txt"
+          echo "image_id=$(docker image inspect --format '{{.Id}}' "$tag")" >> "$RUNNER_TEMP/jason-mcp-oci/manifest.txt"
+          echo "base_requested=python:3.12.14-slim-bookworm" >> "$RUNNER_TEMP/jason-mcp-oci/manifest.txt"
+          echo "base_equivalent_to_live_mcp=UNVERIFIED" >> "$RUNNER_TEMP/jason-mcp-oci/manifest.txt"
+          echo "production_authority=NONE" >> "$RUNNER_TEMP/jason-mcp-oci/manifest.txt"
+          echo "source_archive_sha256=$(sha256sum "$RUNNER_TEMP/jason-mcp-oci/image.docker.tar" | cut -d' ' -f1)" >> "$RUNNER_TEMP/jason-mcp-oci/manifest.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mcp-oci-${{ inputs.candidate_sha }}
+          path: ${{ runner.temp }}/jason-mcp-oci/
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
+      - name: Assert disposable runner has no Jason production access
+        shell: bash
+        run: |
+          set -euo pipefail
+          test ! -e /var/lib/jason/openclaw/release-manager/production-control-state.json
+          test ! -e /var/lib/jason/openclaw/autonomy-operational-work.sqlite3
+          test ! -e /var/lib/jason/authority/scoped-backport-release/owner-approvals
+          test ! -e /run/jason-secrets
