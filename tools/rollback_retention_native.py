@@ -908,15 +908,22 @@ def archive_destination(native, count, maximum, policy):
              "COLD_RESTORE_DOCKER_HEADROOM")
 
 
-def completed_active_offer(host_module, release_id):
-    """Capture a terminal prior offer without removing its pointer or audit."""
+def completed_active_offer(host_module, release_id, *, allow_current_terminal=False):
+    """Bind the sealed active offer, never overwrite its pointer or audit.
+
+    In the exact post-release retained-sibling workflow, the active offer is
+    expected to be the completed release being maintained. Old/predeployment
+    users still reject that identity. A current offer is admitted only with
+    its immutable successful Root outcome and independent live readback.
+    """
     offer = host_module.active_staged_offer()
     if offer is None:
         return None
     manifest = offer["manifest"]
     prior_id = manifest["release_id"]
-    need(prior_id != release_id and re.fullmatch(r"release-[0-9a-f]{16}", prior_id),
-         "ACTIVE_OFFER_EXISTS")
+    is_current = prior_id == release_id
+    need(re.fullmatch(r"release-[0-9a-f]{16}", prior_id)
+         and (not is_current or allow_current_terminal), "ACTIVE_OFFER_EXISTS")
     path = host_module.PRIVATE / "transactions" / (prior_id + ".json")
     need(path.is_file() and not path.is_symlink(), "ACTIVE_OFFER_UNRESOLVED")
     journal = host_module.root_json(path)
@@ -926,6 +933,16 @@ def completed_active_offer(host_module, release_id):
          and journal.get("outcome") in ("production_components_verified", "rollback_verified",
                                         "failed_before_mutation"),
          "ACTIVE_OFFER_UNRESOLVED")
+    if is_current:
+        need(journal.get("status") == "outcome_recorded"
+             and journal.get("outcome") == "production_components_verified"
+             and journal.get("mutation_attempted") is True,
+             "CURRENT_OFFER_NOT_VERIFIED_TERMINAL")
+        actual = host_module.readback.verify_live()
+        need(isinstance(actual, dict)
+             and actual.get("release_id") == release_id
+             and actual == journal.get("proposed_readback"),
+             "CURRENT_OFFER_LIVE_READBACK_CHANGED")
     return {"release_id": prior_id, "offer_sha256": digest(offer),
             "journal_sha256": digest(journal), "outcome": journal["outcome"]}
 
@@ -1224,7 +1241,8 @@ def run_action(args, n, p, code, planner, pending, verify_source, wait_fresh, *,
     def inspect():
         desired,preserved=state(host,manifest,p,n,pending,
             completed_release=successor_mode,host_module=host_module)
-        prior = completed_active_offer(host_module, manifest["release_id"])
+        prior = completed_active_offer(host_module, manifest["release_id"],
+                                       allow_current_terminal=successor_mode)
         if prior is not None:
             preserved["completed_active_offer"] = prior
         names,rows=all_stopped(p["command"],desired["rollback_container_prefixes"])
@@ -1327,7 +1345,8 @@ def run_action(args, n, p, code, planner, pending, verify_source, wait_fresh, *,
         current_source()
         desired,preserved=state(host,manifest,p,n,pending,
             completed_release=successor_mode,host_module=host_module)
-        prior = completed_active_offer(host_module, manifest["release_id"])
+        prior = completed_active_offer(host_module, manifest["release_id"],
+                                       allow_current_terminal=successor_mode)
         if prior is not None:
             preserved["completed_active_offer"] = prior
         need(preserved==scope["preserved"] and desired["rollback_container_prefixes"]==plan["prefixes"]
@@ -1373,7 +1392,8 @@ def run_action(args, n, p, code, planner, pending, verify_source, wait_fresh, *,
              and digest(p["read"](DESIRED,0,0o600))==scope["preserved"]["desired_policy_sha256"]
              and digest(p["read"](n["HOLD"],1000,0o664))==scope["preserved"]["hold_sha256"]
              and digest(p["read"](NORMAL/"deployment.json",0,0o644))==scope["preserved"]["deployment_config_sha256"]
-             and completed_active_offer(host_module, manifest["release_id"])
+             and completed_active_offer(host_module, manifest["release_id"],
+                 allow_current_terminal=successor_mode)
                  == scope["preserved"].get("completed_active_offer")
              and host._frozen(manifest)==host.freeze_before,
              "PROTECTED_PEERS_OR_POLICY_CHANGED")
