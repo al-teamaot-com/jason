@@ -4197,6 +4197,11 @@ def run_native_readback_adoption(args,n,p):
                "image_id")=="sha256:7ddea96b0cbddda434bee81ab504d5f5a73e03aafc55eda248ccba1ca6862413",
              "READBACK_ADOPTION_ROLLBACK_IMAGE_CHANGED")
         scoped={"schema_version":"1.0","action":READBACK_ADOPTION_ACTION,
+                # The installed Owner challenge requires a signed candidate
+                # and rollback lineage in this same exact hashed scope.
+                "policy":{"candidate_sha":args.candidate,
+                          "rollback_sha":json.loads(old_policy[0])["source_sha"]},
+                "installation_targets":[str(reader),str(policy)],
                 "preserved_component_sha256":digest(canon(observed)),
                 "source_sha":args.candidate,"change_targets":[str(reader),str(policy)],
                 "before":{"reader":describe(old_reader),"policy":describe(old_policy)},
@@ -4217,6 +4222,9 @@ def run_native_readback_adoption(args,n,p):
         after=native_readback_adoption_images(before[0],before[1],
                     code["tools/scoped_backport_component_readback.py"])
         scope={"schema_version":"1.0","action":READBACK_ADOPTION_ACTION,
+               "policy":{"candidate_sha":args.candidate,
+                         "rollback_sha":json.loads(original_policy)["source_sha"]},
+               "installation_targets":[str(reader),str(policy)],
                "preserved_component_sha256":approval.get("scope",{}).get(
                   "preserved_component_sha256"),
                "source_sha":args.candidate,"change_targets":[str(reader),str(policy)],

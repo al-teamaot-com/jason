@@ -50,3 +50,46 @@ def test_invalid_source_or_original_custody_fails_closed(monkeypatch,tamper):
     elif tamper=="candidate_empty":source=b""
     with pytest.raises(PermissionError,match="READBACK_ADOPTION"):
         native.native_readback_adoption_images(before,pinned,source)
+
+
+def test_existing_owner_challenge_receives_exact_candidate_and_rollback(monkeypatch,tmp_path,capsys):
+    """Preflight scope must be the same one passed to the installed Owner signer."""
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    before_reader,before_policy,new_reader,_=case(monkeypatch)
+    candidate="c"*40
+    monkeypatch.setattr(native,"READBACK_ADOPTION_LEDGER",tmp_path/"ledger")
+    monkeypatch.setattr(native,"snapshot",lambda target: (
+        before_reader if target==native.READBACK_ADOPTION_TARGET else before_policy))
+    monkeypatch.setattr(native,"source_review",lambda *a,**k: {
+        "tools/scoped_backport_component_readback.py":new_reader})
+    live={"status":"verified_component_release",
+          "release_id":"release-675385a0c0330470",
+          "components":{"jason-mcp-pilot":{
+              "image_id":"sha256:7ddea96b0cbddda434bee81ab504d5f5a73e03aafc55eda248ccba1ca6862413"}}}
+    p={"command":lambda *a,**k:native.canon(live)}
+    n={"locks":lambda:nullcontext()}
+    args=SimpleNamespace(candidate=candidate,recover=False,apply=False,scope_sha=None)
+    native.run_native_readback_adoption(args,n,p)
+    preflight=json.loads(capsys.readouterr().out)
+    assert preflight["status"]=="exact_native_readback_adoption_preflight_passed"
+    scope=preflight["scope"]
+    assert scope["policy"]=={"candidate_sha":candidate,
+                              "rollback_sha":"a"*40}
+    assert scope["installation_targets"]==[
+        str(native.READBACK_ADOPTION_TARGET),str(native.COORDINATED_POLICY)]
+    assert preflight["scope_sha256"]==native.digest(native.canon(scope))
+    class OwnerBoundaryReached(Exception):pass
+    def require_owner_contract(signed):
+        # These are exact keys accessed by the installed Root Owner challenge.
+        assert signed["action"]==native.READBACK_ADOPTION_ACTION
+        assert signed["policy"]["candidate_sha"]==candidate
+        assert signed["policy"]["rollback_sha"]=="a"*40
+        assert signed["installation_targets"]==scope["installation_targets"]
+        assert native.digest(native.canon(signed))==preflight["scope_sha256"]
+        raise OwnerBoundaryReached()
+    n["owner"]=require_owner_contract
+    args.apply=True
+    args.scope_sha=preflight["scope_sha256"]
+    with pytest.raises(OwnerBoundaryReached):
+        native.run_native_readback_adoption(args,n,p)
