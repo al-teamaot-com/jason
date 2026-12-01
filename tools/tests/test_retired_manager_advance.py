@@ -115,9 +115,16 @@ def test_unsafe_or_ambiguous_successor_chain_fails_closed(tmp_path, monkeypatch,
 def test_receipt_validation_denies_mismatched_prior_and_noop_advance():
     parent, raw, first, second, _ = accepted_fixture()
     assert guard.validate_manager_advance(second, first, blob(first), parent, raw) == second
+    # Either controller or its routing client can advance independently.
+    assert guard.validate_manager_advance(
+        dict(second, runner_sha256=first["runner_sha256"]),
+        first, blob(first), parent, raw)["candidate_sha"] == second["candidate_sha"]
+    assert guard.validate_manager_advance(
+        dict(second, client_sha256=first["client_sha256"]),
+        first, blob(first), parent, raw)["candidate_sha"] == second["candidate_sha"]
     for change in (dict(second, predecessor_candidate_sha="9"*40),
-                   dict(second, runner_sha256=first["runner_sha256"]),
-                   dict(second, client_sha256=first["client_sha256"])):
+                   dict(second, runner_sha256=first["runner_sha256"],
+                        client_sha256=first["client_sha256"])):
         with pytest.raises(PermissionError):
             guard.validate_manager_advance(change, first, blob(first), parent, raw)
 
@@ -210,6 +217,25 @@ def test_native_advance_preflight_reuses_exact_accepted_scope(monkeypatch):
     assert row["predecessor_receipt_sha256"] == scope["predecessor_receipt_sha256"]
     assert row["previous_runner_sha256"] == digest(old_runner)
     assert row["runner_sha256"] == digest(obj.code["tools/release_manager_host_runner.py"])
+    # Subsequent controller-only updates must not replace unchanged Root
+    # proof files, dispatcher, or host reconciliation worker.
+    current_proof = obj.code["implementation/kernel/signed_owner_release_v2.py"]
+    obj.code["implementation/kernel/signed_owner_release_v2.py"] = proof_before
+    obj.code["tools/scoped_backport_coordinated_root.py"] = dispatch_before
+    obj.code["tools/release_host_reconcile_worker.py"] = (
+        b'ROOT_OWNER_PROOF_SUCCESSOR_SHA256 = "' + digest(proof_before).encode() + b'"')
+    obj.code["tools/install_release_host_reconciler.py"] = (
+        b'NORMAL_VERIFIER_SHA256 = "' + digest(proof_before).encode() + b'"')
+    obj.code["tools/release_manager_host_runner.py"] = obj.code[
+        "tools/release_manager_host_runner.py"].replace(
+            digest(current_proof).encode(), digest(proof_before).encode())
+    later = obj.inspect_refresh()
+    for path in (native.COORDINATED_NORMAL_OWNER_PROOF,
+                 native.NATIVE_NORMAL_OWNER_PROOF,
+                 native.NATIVE_RELEASE_HOST_RECONCILER,
+                 native.COORDINATED_NATIVE_DISPATCH):
+        assert later["before"][str(path)] == later["after"][str(path)]
+    assert later["before"][str(native.LIB/"release_manager_host_runner.py")] !=            later["after"][str(native.LIB/"release_manager_host_runner.py")]
 
 
 def test_independent_root_host_accepts_only_linear_approved_advance(tmp_path, monkeypatch):

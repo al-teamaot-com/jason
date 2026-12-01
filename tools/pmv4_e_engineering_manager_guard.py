@@ -298,8 +298,8 @@ def validate_manager_advance(row, previous, previous_raw, retirement, retirement
          and all(exact(row.get(k), 64) for k in
                  ("scope_sha256", "approval_sha256", "guard_sha256",
                   "runner_sha256", "client_sha256"))
-         and row["runner_sha256"] != row["previous_runner_sha256"]
-         and row["client_sha256"] != row["previous_client_sha256"]
+         and (row["runner_sha256"] != row["previous_runner_sha256"]
+              or row["client_sha256"] != row["previous_client_sha256"])
          and isinstance(row.get("owner_oid"), str)
          and re.fullmatch(r"[0-9a-f-]{36}", row["owner_oid"]) is not None
          and row.get("rollback_authorized") is True

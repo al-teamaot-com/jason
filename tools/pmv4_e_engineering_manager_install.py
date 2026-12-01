@@ -4130,8 +4130,9 @@ class RetiredManagerRefresh(EngineeringRetirement):
                         self.n["sync_dir"](MANAGER_ADVANCES.parent)
                     self.n["directory"](MANAGER_ADVANCES, 0o755)
                 for path in self.targets():
-                    replace_exact(path,self.before[path],self.after[path],
-                                  self.p["rename_noreplace"])
+                    if self.before[path] != self.after[path]:
+                        replace_exact(path,self.before[path],self.after[path],
+                                      self.p["rename_noreplace"])
                 replace_exact(self.receipt_path,None,
                               image(self.receipt_bytes,0,0o444),
                               self.p["rename_noreplace"])
@@ -4338,9 +4339,8 @@ class RetiredManagerAdvance(RetiredManagerRefresh):
         need(original_reconciler.count(old_pin) == 1
              and reviewed_reconciler.count(new_pin) == 1,
              "RETIRED_MANAGER_ROOT_RECONCILER_FOREIGN_PIN")
-        new_reconciler = original_reconciler.replace(old_pin, new_pin, 1)
-        need(new_reconciler != original_reconciler,
-             "RETIRED_MANAGER_ROOT_RECONCILER_NOOP")
+        new_reconciler = (original_reconciler if old_pin == new_pin
+                          else original_reconciler.replace(old_pin, new_pin, 1))
         need(digest(before[NATIVE_NORMAL_OWNER_PROOF][0]) ==
              digest(before[COORDINATED_NORMAL_OWNER_PROOF][0]),
              "RETIRED_MANAGER_NATIVE_OWNER_PROOF_DRIFT")
@@ -4352,11 +4352,11 @@ class RetiredManagerAdvance(RetiredManagerRefresh):
         expected_policy = {**policy, "file_sha256": dict(policy["file_sha256"])}
         for key, (path, data) in keyed.items():
             old_hash = digest(before[path][0])
-            need(policy["file_sha256"].get(key) == old_hash
-                 and old_hash != digest(data),
+            need(policy["file_sha256"].get(key) == old_hash,
                  "RETIRED_MANAGER_PINNED_CLOSURE_DRIFT:" + key)
             expected_policy["file_sha256"][key] = digest(data)
-        proposed_policy = canon(expected_policy)
+        proposed_policy = (raw_policy if expected_policy == policy
+                           else canon(expected_policy))
         new_policy = json.loads(proposed_policy)
         need(new_policy == expected_policy
              and set(new_policy) == set(policy)
@@ -4376,8 +4376,8 @@ class RetiredManagerAdvance(RetiredManagerRefresh):
              "RETIRED_MANAGER_OWNER_PROOF_PIN_STALE")
         new_client = self.code["tools/" + CLIENT]
         need(digest(new_runner) != required_runner
-             and digest(new_client) != required_client,
-             "RETIRED_MANAGER_RUNNER_OR_CLIENT_SOURCE_IDENTICAL")
+             or digest(new_client) != required_client,
+             "RETIRED_MANAGER_RUNNER_AND_CLIENT_SOURCE_IDENTICAL")
         after = {
             ROOT / "manager_guard.py": image(
                 self.code["tools/pmv4_e_engineering_manager_guard.py"], 0, 0o444),
@@ -4392,7 +4392,9 @@ class RetiredManagerAdvance(RetiredManagerRefresh):
             self.refresh_target: image(new_runner, 0, 0o444),
             self.refresh_client_target: image(new_client, 0, 0o444),
         }
-        need(all(after[path] != before[path] for path in targets),
+        # A future controller-only revision must leave unchanged validated
+        # Root proof, dispatcher, reconciler and policy bytes untouched.
+        need(any(after[path] != before[path] for path in targets),
              "RETIRED_MANAGER_NOOP_OR_TARGET_UNEXPECTED")
         need(snapshot(PAUSE) is not None,
              "RETIRED_MANAGER_OWNER_PAUSE_REQUIRED")

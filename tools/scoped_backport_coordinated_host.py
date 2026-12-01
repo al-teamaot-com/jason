@@ -363,7 +363,7 @@ def verified_manager_artifacts() -> dict:
                                 "scope_sha256","approval_sha256"):
                         require_hash(advance.get(key),"COORDINATED_MANAGER_ADVANCE_"+key)
                     if (advance["runner_sha256"] == previous["runner_sha256"]
-                            or advance["client_sha256"] == previous["client_sha256"]):
+                            and advance["client_sha256"] == previous["client_sha256"]):
                         deny("COORDINATED_MANAGER_ADVANCE_NOT_A_CHANGE")
                     try:
                         accepted = datetime.fromisoformat(advance["accepted_at"])

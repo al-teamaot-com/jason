@@ -126,3 +126,12 @@ release source, rollback, breaker, drift, CCC or Root policy gates.
 
 **Current outcome is implementation/source validation only** until steps 2–5
 are independently proven in the installed environment.
+
+**Repeatable update rule:** Later accepted v2 revisions require a genuine changed
+runner and/or routing client, not a gratuitous rewrite of every Root-pinned
+component. When the already signed proof, native dispatcher, host worker or
+Root policy digest is unchanged, the transaction records the same exact
+before/after image and **does not replace that file**. Only changed, Root-pinned
+bytes are atomically swapped. This distinction is covered by source regressions
+and preserves unrelated installed hardening during future controller-only
+maintenance.
