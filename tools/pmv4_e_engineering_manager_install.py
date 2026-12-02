@@ -62,12 +62,30 @@ RETIRED_MANAGER_ADVANCE_SOURCES = frozenset(RETIRED_MANAGER_REFRESH_SOURCES | {
     "config/production-release-channel-teams-only-candidate.json",
     "implementation/kernel/signed_owner_release_v2.py",
     "tools/scoped_backport_coordinated_root.py",
+    "tools/scoped_backport_coordinated.py",
+    "tools/tests/test_standing_observe_coordinated_release.py",
     "tools/tests/test_retired_manager_advance.py",
     "tools/tests/test_teams_only_release_channel.py",
     "tools/tests/test_release_manager_host_runner.py",
     "tools/release_host_reconcile_worker.py",
     "tools/install_release_host_reconciler.py",
 })
+# The same signed Root installer owns this reviewed, configuration-first update.
+# It cannot write caller-selected paths or create a second Owner-approval issuer.
+RELEASE_CHANNEL_POLICY_ACTION = "ADOPT-EXACT-NORMAL-RELEASE-CHANNEL"
+RELEASE_CHANNEL_POLICY_TARGET = Path(
+    "/etc/jason-owner-release/normal-release-policy/deployment.json")
+RELEASE_CHANNEL_POLICY_SOURCE = "config/production-release-channel-teams-only-candidate.json"
+RELEASE_CHANNEL_POLICY_LEDGER = Path("/var/lib/jason-owner-release/normal-release-channel-adoption")
+RELEASE_CHANNEL_POLICY_SOURCES = frozenset({
+    "tools/pmv4_e_engineering_manager_install.py",
+    "config/jason-owner-authorization-profile.json",
+    RELEASE_CHANNEL_POLICY_SOURCE,
+    "implementation/kernel/signed_owner_release_v2.py",
+    "tools/tests/test_normal_release_channel_activation.py",
+    "docs/operations/Retired-Release-Manager-Native-Refresh-20261201.md",
+})
+
 COORDINATED_NORMAL_OWNER_PROOF = Path(
     "/usr/local/lib/jason/scoped-backport/implementation/kernel/signed_owner_release_v2.py")
 NATIVE_NORMAL_OWNER_PROOF = Path("/usr/local/lib/jason/owner_signed_release_v2.py")
@@ -88,6 +106,7 @@ READBACK_ADOPTION_TARGET = Path(
 READBACK_ADOPTION_LEDGER = Path("/var/lib/jason-owner-release/native-readback-adoption")
 READBACK_ADOPTION_BEFORE_SHA = "427789c995f71dd72ede5ea5af2a29167711f9a9c23bd12f510a2f7a555fb9b0"
 COORDINATED_HOST = Path("/usr/local/lib/jason/scoped-backport/tools/scoped_backport_coordinated_host.py")
+COORDINATED_COORDINATOR = Path("/usr/local/lib/jason/scoped-backport/tools/scoped_backport_coordinated.py")
 RETIRED_UNITS = (TIMERS[0], SERVICES[0])
 WATCHDOG_UNITS = (TIMERS[1], SERVICES[1])
 OWNER_PROFILE_SOURCE = "config/jason-owner-authorization-profile.json"
@@ -609,11 +628,13 @@ def source_review(candidate, p, *, recovery=False, baseline=BASELINE, source_fil
               or (operation_profile == "engineering-retirement-v1" and set(source_files) == RETIRE_SOURCE_FILES)
               or (operation_profile == "retired-manager-refresh-v1" and set(source_files) == RETIRED_MANAGER_REFRESH_SOURCES)
               or (operation_profile == "retired-manager-advance-v2" and set(source_files) == RETIRED_MANAGER_ADVANCE_SOURCES)
-              or (operation_profile == "native-readback-adoption-v1" and set(source_files) == READBACK_ADOPTION_SOURCE_FILES))
+              or (operation_profile == "native-readback-adoption-v1" and set(source_files) == READBACK_ADOPTION_SOURCE_FILES)
+              or (operation_profile == "normal-release-channel-v1" and set(source_files) == RELEASE_CHANNEL_POLICY_SOURCES))
              and not supporting_files
              and (not recovery or operation_profile in ("engineering-retirement-v1",
                                                           "retired-manager-refresh-v1",
-                                                          "native-readback-adoption-v1")),
+                                                          "native-readback-adoption-v1",
+                                                          "normal-release-channel-v1")),
              "RETENTION_SOURCE_PROFILE")
     if not recovery:
         helper_path = p["NATIVE"] / "pmv4_e_ci_refresh.py"
@@ -4241,7 +4262,8 @@ class RetiredManagerAdvance(RetiredManagerRefresh):
         return "retired-manager-advance-v2"
 
     def targets(self):
-        return (*super().targets(), COORDINATED_NORMAL_OWNER_PROOF,
+        return (*super().targets(), COORDINATED_COORDINATOR,
+                COORDINATED_NORMAL_OWNER_PROOF,
                 NATIVE_NORMAL_OWNER_PROOF, NATIVE_RELEASE_HOST_RECONCILER,
                 COORDINATED_NATIVE_DISPATCH)
 
@@ -4295,6 +4317,7 @@ class RetiredManagerAdvance(RetiredManagerRefresh):
         expected = {
             ROOT / "manager_guard.py": (0, 0, 0o444),
             COORDINATED_HOST: (0, 0, 0o444),
+            COORDINATED_COORDINATOR: (0, 0, 0o444),
             COORDINATED_POLICY: (0, 0, 0o600),
             LIB / "release_manager_host_runner.py": (1000, 1000, 0o755),
             LIB / CLIENT: (1000, 1000, 0o600),
@@ -4324,6 +4347,7 @@ class RetiredManagerAdvance(RetiredManagerRefresh):
              "RETIRED_MANAGER_INDEPENDENT_HOST_PIN_DRIFT")
         new_host = self.code["tools/scoped_backport_coordinated_host.py"]
         new_host_pin = digest(new_host)
+        new_coordinator = self.code["tools/scoped_backport_coordinated.py"]
         new_proof = self.code["implementation/kernel/signed_owner_release_v2.py"]
         new_dispatch = self.code["tools/scoped_backport_coordinated_root.py"]
         reviewed_reconciler = self.code["tools/release_host_reconcile_worker.py"]
@@ -4361,6 +4385,7 @@ class RetiredManagerAdvance(RetiredManagerRefresh):
         # The protected Root closure pins the parser, both native channels,
         # and the host adapter together; a partial install cannot run.
         keyed = {"host": (COORDINATED_HOST, new_host),
+                 "coordinator": (COORDINATED_COORDINATOR, new_coordinator),
                  "normal_owner_proof": (COORDINATED_NORMAL_OWNER_PROOF, new_proof),
                  "dispatch": (COORDINATED_NATIVE_DISPATCH, new_dispatch)}
         expected_policy = {**policy, "file_sha256": dict(policy["file_sha256"])}
@@ -4396,6 +4421,7 @@ class RetiredManagerAdvance(RetiredManagerRefresh):
             ROOT / "manager_guard.py": image(
                 self.code["tools/pmv4_e_engineering_manager_guard.py"], 0, 0o444),
             COORDINATED_HOST: image(new_host, 0, 0o444),
+            COORDINATED_COORDINATOR: image(new_coordinator, 0, 0o444),
             COORDINATED_NORMAL_OWNER_PROOF: image(new_proof, 0, 0o444),
             NATIVE_NORMAL_OWNER_PROOF: image(new_proof, 0, 0o644),
             NATIVE_RELEASE_HOST_RECONCILER: image(new_reconciler, 0, 0o755),
@@ -4427,6 +4453,7 @@ class RetiredManagerAdvance(RetiredManagerRefresh):
             "new_runner_sha256": digest(new_runner),
             "new_client_sha256": digest(new_client),
             "new_host_sha256": new_host_pin,
+            "new_coordinator_sha256": digest(new_coordinator),
             "new_normal_owner_proof_sha256": digest(new_proof),
             "new_native_owner_proof_sha256": digest(new_proof),
             "new_native_reconciler_sha256": digest(new_reconciler),
@@ -4690,6 +4717,243 @@ def run_native_readback_adoption(args,n,p):
                           "provider_writes":False,"service_restarts":0},sort_keys=True))
 
 
+
+def normal_release_channel_images(before, source, reader):
+    """Validate a proposed config with the already-installed shared Root parser."""
+    need(before is not None and before[1:] == (0,0,0o644)
+         and 0 < len(before[0]) <= 4096,
+         "NORMAL_CHANNEL_ORIGINAL_CUSTODY")
+    need(isinstance(source, bytes) and 0 < len(source) <= 4096,
+         "NORMAL_CHANNEL_SOURCE_BOUND")
+    current = reader(before[0])
+    candidate = reader(source)
+    need(isinstance(current,dict) and
+         set(current) in ({"schema_version","production_freeze"},
+                          {"schema_version","production_freeze","release_approval_channel"})
+         and candidate == {"schema_version":"1.0","production_freeze":False,
+                            "release_approval_channel":"signed_teams_owner_only"}
+         and current["production_freeze"] is False
+         and current.get("release_approval_channel","legacy_oauth_owner")
+                 == "legacy_oauth_owner"
+         and before[0] != source,
+         "NORMAL_CHANNEL_ONLY_REVIEWED_TRANSITION")
+    return image(source,0,0o644)
+
+
+def normal_release_channel_owner_oid(code):
+    """Only the canonical licensed Owner, never an administrator or caller flag."""
+    policy=json.loads(code[OWNER_PROFILE_SOURCE])
+    need(isinstance(policy,dict) and policy.get("schema_version")=="1.0"
+         and policy.get("enabled") is True
+         and policy.get("policy_id")=="aot-jason-owner-exact-entra-v1"
+         and policy.get("approval_per_exact_action") is True
+         and policy.get("microsoft_admin_jason_owner_authority") is False
+         and re.fullmatch(r"[0-9a-f-]{36}",str(policy.get("jason_owner_object_id","")))
+         and re.fullmatch(r"[0-9a-f-]{36}",str(policy.get("microsoft_admin_object_id","")))
+         and policy["jason_owner_object_id"] != policy["microsoft_admin_object_id"],
+         "NORMAL_CHANNEL_LICENSED_OWNER_POLICY")
+    return policy["jason_owner_object_id"]
+
+
+def normal_release_channel_health(p):
+    """The existing LKG, fresh Root drift and closed breaker are independent gates."""
+    state=json.loads(p["read"](MANAGER/"protected-readback/production-control-state.json",1000,0o600))
+    drift=json.loads(p["read"](MANAGER/"protected-readback/production-drift.json",1000,0o600))
+    when=datetime.fromisoformat(drift["observed_at"].replace("Z","+00:00"))
+    seconds=(datetime.now(timezone.utc)-when).total_seconds()
+    need(state["circuit_breaker"]["state"]=="closed"
+         and state["circuit_breaker"]["revalidated_revision"]==LKG
+         and state["last_known_good"]["manifest"]["revision"]==LKG
+         and drift["status"]=="pass" and drift["problems"]==[]
+         and 0 <= seconds <= 180,
+         "NORMAL_CHANNEL_PROTECTED_HEALTH")
+    return {"lkg":LKG,"breaker":"closed","drift":"pass"}
+
+
+def normal_release_channel_installed_reader(p):
+    """Read the Root-enforced setting; source/test markers cannot prove activation."""
+    script=(
+        "import json,sys;"
+        "sys.path.insert(0,'/usr/local/lib/jason/scoped-backport');"
+        "from implementation.kernel.signed_owner_release_v2 import read_normal_release_approval_channel as c;"
+        "from tools import scoped_backport_coordinated_host as h;"
+        "h.verify_installed_policy();"
+        "print(json.dumps({'channel':c()}))"
+    )
+    state=json.loads(p["command"](["/usr/bin/python3","-I","-B","-c",script],90))
+    need(isinstance(state,dict) and set(state)=={"channel"}
+         and state["channel"] in ("legacy_oauth_owner","signed_teams_owner_only"),
+         "NORMAL_CHANNEL_ROOT_READBACK_INVALID")
+    return state["channel"]
+
+
+def run_normal_release_channel_policy(args,n,p):
+    """One exact registered deployment-JSON transition in the existing native Root path.
+
+    Reuses current protected-main CI, the canonical licensed Entra challenge,
+    the shared host locks, before/after CAS, immutable audit and bounded rollback.
+    No generic Root file writer, new service, provider call or implicit release.
+    """
+    code=source_review(args.candidate,p,recovery=args.recover,
+                       source_files=RELEASE_CHANNEL_POLICY_SOURCES,
+                       operation_profile="normal-release-channel-v1")
+    target=RELEASE_CHANNEL_POLICY_TARGET
+    directory=RELEASE_CHANNEL_POLICY_LEDGER/args.candidate
+    proof=code["implementation/kernel/signed_owner_release_v2.py"]
+    shared=load(proof,REPO/"implementation/kernel/signed_owner_release_v2.py")
+    verified_reader=shared["_configured_deployment"]
+    candidate=code[RELEASE_CHANNEL_POLICY_SOURCE]
+    expected_owner=normal_release_channel_owner_oid(code)
+    if args.recover:
+        approval=json.loads(p["read"](directory/"approval.json",0,0o400))
+        before_raw=p["read"](directory/"before-deployment.json",0,0o400)
+        before=image(before_raw,0,0o644)
+        after=normal_release_channel_images(before,candidate,verified_reader)
+        scope=approval.get("scope")
+        need(isinstance(scope,dict) and scope.get("action")==RELEASE_CHANNEL_POLICY_ACTION
+             and scope.get("policy",{}).get("candidate_sha")==args.candidate
+             and approval.get("owner_oid")==expected_owner
+             and scope.get("target")==str(target)
+             and scope.get("before")==describe(before)
+             and scope.get("after")==describe(after)
+             and approval.get("scope_sha256")==digest(canon(scope))
+             and (args.scope_sha is None or args.scope_sha==approval["scope_sha256"])
+             and not os.path.lexists(directory/"result.json"),
+             "NORMAL_CHANNEL_RECOVERY_AUTHORITY")
+        with n["locks"]():
+            current=snapshot(target)
+            if current==after:
+                replace_exact(target,after,before,p["rename_noreplace"])
+            else:
+                need(current==before,"NORMAL_CHANNEL_RECOVERY_FOREIGN_BYTES")
+            need(snapshot(target)==before,"NORMAL_CHANNEL_RECOVERY_NOT_VERIFIED")
+            need(normal_release_channel_installed_reader(p)=="legacy_oauth_owner",
+                 "NORMAL_CHANNEL_RECOVERY_ROOT_READBACK")
+            n["write"](directory/"result.json",canon({
+                "status":"normal_release_channel_rollback_verified",
+                "scope_sha256":approval["scope_sha256"],
+                "provider_writes":False,"production_release_approved":False}),0o400)
+        print(json.dumps({"status":"normal_release_channel_rollback_verified",
+                          "scope_sha256":approval["scope_sha256"]},sort_keys=True))
+        return
+
+    need(not os.path.lexists(directory),"NORMAL_CHANNEL_ALREADY_ATTEMPTED")
+    def inspect():
+        before=snapshot(target)
+        after=normal_release_channel_images(before,candidate,verified_reader)
+        # Both independent installed native owner verifiers are identical to
+        # the protected reviewed source, not substituted by this transaction.
+        coordinated=snapshot(COORDINATED_NORMAL_OWNER_PROOF)
+        native_proof=snapshot(NATIVE_NORMAL_OWNER_PROOF)
+        policy=snapshot(COORDINATED_POLICY)
+        need(coordinated==image(proof,0,0o444)
+             and native_proof==image(proof,0,0o644)
+             and policy is not None and policy[1:]==(0,0,0o600),
+             "NORMAL_CHANNEL_INSTALLED_PROOF_CHANGED")
+        pins=json.loads(policy[0]).get("file_sha256",{})
+        need(pins.get("normal_owner_proof")==digest(proof),
+             "NORMAL_CHANNEL_ROOT_PROOF_PIN")
+        need(normal_release_channel_installed_reader(p)=="legacy_oauth_owner",
+             "NORMAL_CHANNEL_BASELINE_ROOT_READBACK")
+        health=normal_release_channel_health(p)
+        hold=p["read"](MANAGER/"auto-promotion-incident-hold",1000,0o664)
+        scope={
+            "schema_version":"1.0","action":RELEASE_CHANNEL_POLICY_ACTION,
+            "policy":{"candidate_sha":args.candidate,"rollback_sha":LKG},
+            "target":str(target),"installation_targets":[str(target)],
+            "before":describe(before),"after":describe(after),
+            "owner_policy_sha256":digest(code[OWNER_PROFILE_SOURCE]),
+            "required_owner_oid":expected_owner,
+            "reviewed_source_sha256":{k:digest(v) for k,v in sorted(code.items())},
+            "root_owner_proof_sha256":digest(proof),
+            "coordinated_policy_sha256":digest(policy[0]),
+            "incident_hold_sha256":digest(hold),
+            "protected_health":health,
+            "new_release_approval_channel":"signed_teams_owner_only",
+            "preserve_production_freeze":False,
+            "service_restarts_allowed":False,"provider_writes":False,
+            "production_release_approved":False,"standing_authority":False,
+            "rollback_authorized":True,
+            "rollback":"Restore exact original Root deployment JSON after a bounded failed or interrupted policy activation; preserve release history, Owner evidence and incident hold.",
+        }
+        return scope,before,after
+
+    with n["locks"]():
+        scope,before,after=inspect()
+    scope_sha=digest(canon(scope))
+    if not args.apply:
+        print(json.dumps({"status":"normal_release_channel_exact_preflight_passed",
+                          "scope_sha256":scope_sha,"scope":scope},sort_keys=True))
+        return
+    need(args.scope_sha==scope_sha,"NORMAL_CHANNEL_EXACT_SCOPE_REQUIRED")
+    owner=n["owner"](scope)
+    need(isinstance(owner,str) and owner.lower()==expected_owner.lower(),
+         "NORMAL_CHANNEL_SIGNED_OWNER_MISMATCH")
+    need(source_review(args.candidate,p,source_files=RELEASE_CHANNEL_POLICY_SOURCES,
+         operation_profile="normal-release-channel-v1")==code,
+         "NORMAL_CHANNEL_REVIEWED_SOURCE_CHANGED")
+    with n["locks"]():
+        need(not os.path.lexists(directory),"NORMAL_CHANNEL_ALREADY_ATTEMPTED")
+        need(inspect()==(scope,before,after),"NORMAL_CHANNEL_CHANGED_AFTER_OWNER")
+        root=RELEASE_CHANNEL_POLICY_LEDGER
+        n["directory"](root.parent,0o700)
+        if not os.path.lexists(root):
+            root.mkdir(mode=0o700)
+            n["sync_dir"](root.parent)
+        n["directory"](root,0o700)
+        directory.mkdir(mode=0o700)
+        n["sync_dir"](root)
+        n["directory"](directory,0o700)
+        n["write"](directory/"before-deployment.json",before[0],0o400)
+        n["write"](directory/"approval.json",canon({
+            "scope":scope,"scope_sha256":scope_sha,
+            "owner_oid":owner,"approved_at":stamp()}),0o400)
+        mutation_attempted=False
+        try:
+            # The Root release reader dynamically re-opens this fixed file on
+            # every approval. No service or container restart is necessary.
+            need(normal_release_channel_health(p)==scope["protected_health"],
+                 "NORMAL_CHANNEL_PREMUTATION_HEALTH")
+            need(digest(p["read"](MANAGER/"auto-promotion-incident-hold",1000,0o664))
+                 ==scope["incident_hold_sha256"],
+                 "NORMAL_CHANNEL_INCIDENT_HOLD_CHANGED")
+            cleanup_staged(target,[before,after])
+            mutation_attempted=True
+            replace_exact(target,before,after,p["rename_noreplace"])
+            need(snapshot(target)==after,"NORMAL_CHANNEL_AFTER_IMAGE")
+            need(normal_release_channel_installed_reader(p)=="signed_teams_owner_only",
+                 "NORMAL_CHANNEL_ROOT_NOT_ENFORCING")
+            need(normal_release_channel_health(p)==scope["protected_health"],
+                 "NORMAL_CHANNEL_POSTMUTATION_HEALTH")
+            need(digest(p["read"](MANAGER/"auto-promotion-incident-hold",1000,0o664))
+                 ==scope["incident_hold_sha256"],"NORMAL_CHANNEL_POSTMUTATION_HOLD")
+        except BaseException:
+            if mutation_attempted:
+                current=snapshot(target)
+                if current==after:
+                    replace_exact(target,after,before,p["rename_noreplace"])
+                else:
+                    need(current==before,"NORMAL_CHANNEL_FOREIGN_ROLLBACK_BYTES")
+                need(snapshot(target)==before,"NORMAL_CHANNEL_ROLLBACK_MISMATCH")
+                need(normal_release_channel_installed_reader(p)=="legacy_oauth_owner",
+                     "NORMAL_CHANNEL_ROLLBACK_ROOT_READBACK")
+                n["write"](directory/"result.json",canon({
+                    "status":"normal_release_channel_rollback_verified",
+                    "scope_sha256":scope_sha,
+                    "provider_writes":False,"production_release_approved":False}),0o400)
+            raise
+        n["write"](directory/"result.json",canon({
+            "status":"normal_release_channel_activated_verified",
+            "scope_sha256":scope_sha,"source_sha":args.candidate,
+            "before_sha256":digest(before[0]),"after_sha256":digest(after[0]),
+            "provider_writes":False,"production_release_approved":False,
+            "service_restarts":0}),0o400)
+        print(json.dumps({"status":"normal_release_channel_activated_verified",
+                          "scope_sha256":scope_sha,"source_sha":args.candidate,
+                          "provider_writes":False,"service_restarts":0},sort_keys=True))
+
+
+
 def main():
     cli = argparse.ArgumentParser()
     cli.add_argument("--candidate", required=True)
@@ -4707,6 +4971,7 @@ def main():
     successor.add_argument("--reviewed-worker-successor",action="store_true")
     successor.add_argument("--retired-manager-refresh",action="store_true")
     successor.add_argument("--native-readback-adoption",action="store_true")
+    successor.add_argument("--normal-release-channel",action="store_true")
     successor.add_argument("--rollback-retention",action="store_true")
     successor.add_argument("--rollback-retention-scheduler",action="store_true")
     cli.add_argument("--release-id")
@@ -4741,7 +5006,7 @@ def main():
     need(not a.retained_sibling_successor or (a.rollback_retention
          and a.release_id is not None
          and not (a.reserve_capacity or a.assess_capacity or a.reconcile_capacity_binding
-                  or a.reconcile_failed_retention_source is not None or a.recover)),
+                  or a.recover)),
          "HISTORICAL_SUCCESSOR_EXACT_RETENTION_PROFILE_ONLY")
     need(not (a.retire_production_freeze or a.activate_retirement or a.recover_retirement)
          or a.normal_manager_successor,"NORMAL_RETIREMENT_REQUIRES_NORMAL_SUCCESSOR")
@@ -4759,6 +5024,18 @@ def main():
          or a.activate_retirement or a.recover_retirement or a.restore_failed_activation),
          "FAILED_RETENTION_RECONCILIATION_NO_REMOVAL")
     n,p = native()
+    if a.normal_release_channel:
+        need(not any((a.retire_engineering,a.retire_production_freeze,
+            a.rollback_retention,a.rollback_retention_scheduler,a.retry_retirement,
+            a.retained_sibling_successor,a.retention_resume_source is not None,
+            a.reserve_capacity,a.assess_capacity,a.reconcile_capacity_binding,
+            a.reconcile_failed_retention_source is not None,a.recover_binding_fault,
+            a.release_id is not None,a.reservation_source is not None,
+            a.resume,a.verify_activation,a.activate_retirement,
+            a.recover_retirement,a.restore_failed_activation)),
+            "NORMAL_RELEASE_CHANNEL_MIXED_ACTION")
+        run_normal_release_channel_policy(a,n,p)
+        return
     if a.native_readback_adoption:
         need(not any((a.rollback_retention,a.rollback_retention_scheduler,
                       a.retire_engineering,a.retire_production_freeze,
