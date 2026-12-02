@@ -7,7 +7,7 @@ from copy import deepcopy
 
 import pytest
 
-from tools import pmv4_e_engineering_manager_guard as g
+from tools import pmv4_e_bounded_review_guard as g
 
 
 def canonical(x):
@@ -56,6 +56,7 @@ def fixture():
         'teams_plan_proof_sha256':g.digest(proof),
         'root_policy_sha256':g.digest(policy),
         'worker_sha256':g.digest(worker),
+        'bounded_guard_sha256':g.digest(b'fixed Root bounded guard'),
         'unit_sha256':{key:g.digest(v) for key,v in units.items()},
         'allowed_support_ids':['SUPPORT-OPS-054'],
         'required_scheduled_cycles':2,
@@ -70,6 +71,7 @@ def fixture():
         retirement_raw=retirement,pause_raw=pause,
         retirement_event_raw=event,teams_proof_raw=proof,
         policy_raw=policy,installed_worker_raw=worker,unit_file_raw=units,
+        bounded_guard_raw=b'fixed Root bounded guard',
     )
 
 
@@ -158,6 +160,7 @@ def test_missing_or_forged_mutable_proof_denied(fault):
     elif fault=='scope_mismatch':receipt['scope_sha256']='f'*64
     elif fault=='extra_root_field':receipt['unreviewed_capability']=True
     elif fault=='invalid_owner_time':receipt['accepted_at']='1995-01-01'
+    elif fault=='guard_source_changes':kw['bounded_guard_raw']+=b' changed'
     with pytest.raises((g.Denied,ValueError,TypeError,KeyError)):
         g.verify_bounded_receipt_profile(receipt,**kw)
 
@@ -169,7 +172,9 @@ def test_actual_service_admission_requires_cgroup_and_inert_root_predecessor(mon
         'engineering_retired':True,'operational_ready':True,
     }
     monkeypatch.setattr(g,'status',lambda:previous)
+    monkeypatch.setattr(g,'__file__',str(g.ENTRY))
     monkeypatch.setattr(g.os,'geteuid',lambda:1000)
+    monkeypatch.setattr(g,'__file__',str(g.ENTRY))
     monkeypatch.setattr(g.os,'getegid',lambda:1000)
     observed=[]
     monkeypatch.setattr(g,'root_directory',lambda p:observed.append(('root_dir',str(p))))
@@ -180,6 +185,7 @@ def test_actual_service_admission_requires_cgroup_and_inert_root_predecessor(mon
         g.BOUNDED_REVIEW_PAUSE_RECORD:kw['retirement_event_raw'],
         g.BOUNDED_REVIEW_OWNER_PROOF:kw['teams_proof_raw'],
         g.BOUNDED_REVIEW_POLICY:kw['policy_raw'],
+        g.ENTRY:kw['bounded_guard_raw'],
         Path('/home/al/.local/lib/jason/support_repair_host_worker.py'):kw['installed_worker_raw'],
         **{Path('/etc/systemd/system')/name:raw for name,raw in kw['unit_file_raw'].items()},
     }
@@ -218,6 +224,7 @@ def test_no_receipt_or_wrong_cgroup_may_not_authorize_bounded_service(monkeypatc
         'engineering_retired':True,'operational_ready':True,
     })
     monkeypatch.setattr(g.os,'geteuid',lambda:1000)
+    monkeypatch.setattr(g,'__file__',str(g.ENTRY))
     monkeypatch.setattr(g.os,'getegid',lambda:1000)
     original=Path.read_text
     monkeypatch.setattr(Path,'read_text',lambda p,*args,**kwargs:(

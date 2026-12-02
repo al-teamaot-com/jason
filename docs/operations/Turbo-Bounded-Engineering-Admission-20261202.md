@@ -91,16 +91,19 @@ Its tests do not prove operational autonomous work. Keep issue #1304 open.
 
 ## Additional Root guard source reader (same existing manager, no new issuer)
 
-The existing manager-guard source now has a typed
+The existing manager is preserved byte-for-byte. A SEPARATE
+Root-custodied bounded_review_guard.py source has the typed
 --require-bounded-review read-only admission. Its production use requires
 a new root-custodied
 /etc/jason-owner-release/pmv4-e/bounded-engineering-activation-accepted.json
 issued by a FUTURE approved native transaction, plus a Root-owned original
 Teams-claim proof and the installed Root-owned bounded policy. No such
 receipt or authorized tool path exists in production as of this source
-review. The currently installed Root guard does not recognize the new flag.
+review. The separately accepted Root retirement continues pinning the unchanged
+manager_guard.py. The new optional guard file is uninstalled and does not
+exist at the Root path, so the inert service cannot start.
 
-The proposed guard calls the unchanged accepted Root manager status first.
+The proposed separate guard calls the unchanged accepted Root manager status first.
 It denies wrong service identity or cgroup, a recreated Owner pause, a
 missing/changed receipt or Root receipt directory, mismatched original
 retirement/pause escrow hashes, changed Teams-claim proof, root policy,
@@ -134,3 +137,20 @@ against the actual live SUPPORT-OPS-054 record and current protected main
 validated this path; the original production record stayed blocked.
 This is a real source-read preflight but NOT a scheduled worker cycle,
 production repair, or permission to re-open exhausted AI calls.
+
+
+### Corrected Root trust boundary — immutable manager guard
+
+The Dec 2 continuation independently established that
+manager_guard.py is pinned by the December 1 engineering retirement receipt.
+Changing it directly would invalidate the existing accepted retirement chain
+even for a perfectly well-intentioned read-only flag. The candidate therefore
+restores the original manager_guard.py BYTE FOR BYTE from protected main and
+puts the optional read-only admission under an independently pinned and
+root-installed bounded_review_guard.py. It executes the existing immutable
+Root manager status() first via a fixed absolute Root-installed file, validates
+its own absolute execution entry, and requires its new original-signed-Teams
+activation receipt to pin its own image SHA256. The new bounded systemd
+service must invoke that optional file, not mutate or bypass the old guard.
+The inert image plan explicitly covers its ABSENT before-image and exact
+root:root 0444 after-image. No existing Root receipt is overwritten.

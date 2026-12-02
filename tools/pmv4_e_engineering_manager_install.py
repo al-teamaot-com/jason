@@ -434,7 +434,7 @@ BOUNDED_REVIEW_UNITS = {
 
 def build_inert_bounded_engineering_unit_plan(
     *, postpause_review, bounded_profile, unit_sources, existing_units,
-    worker_before, worker_after,
+    worker_before, worker_after, bounded_guard_source, bounded_guard_before,
 ):
     """Review exact fixed disabled-only unit images; grant NO Root activation.
 
@@ -485,6 +485,13 @@ def build_inert_bounded_engineering_unit_plan(
          and isinstance(worker_after, bytes) and worker_after
          and digest(worker_before) != digest(worker_after),
          "BOUNDED_REVIEW_WORKER_CHANGE_REQUIRED")
+    need(bounded_guard_before is None
+         and isinstance(bounded_guard_source, bytes)
+         and 1000 <= len(bounded_guard_source) <= 20000
+         and b"def require_bounded_review" in bounded_guard_source
+         and b"base=runpy.run_path(str(base_source))" in bounded_guard_source
+         and b'ENTRY = ROOT/"bounded_review_guard.py"' in bounded_guard_source,
+         "BOUNDED_REVIEW_SEPARATE_ROOT_GUARD_NOT_VERIFIED")
     service = unit_sources[BOUNDED_REVIEW_UNITS[
         "jason-bounded-engineering-review.service"]]
     timer = unit_sources[BOUNDED_REVIEW_UNITS[
@@ -493,7 +500,8 @@ def build_inert_bounded_engineering_unit_plan(
              and 10 < len(source) < 16000 for source in (service, timer))
          and service.count(b"ExecStart=") == 1
          and service.count(b"ExecCondition=") == 2
-         and b"manager_guard.py --require-bounded-review" in service
+         and b"bounded_review_guard.py --require-bounded-review" in service
+         and b"manager_guard.py --require-bounded-review" not in service
          and b"--bounded-review" in service
          and b"User=al" in service and b"Group=al" in service
          and b"ProtectSystem=strict" in service
@@ -511,13 +519,17 @@ def build_inert_bounded_engineering_unit_plan(
                  and b"Restart=" not in raw
                  for raw in (service, timer)),
          "BOUNDED_REVIEW_UNIT_DOES_NOT_FAIL_CLOSED")
+    guard_target = str(ROOT / "bounded_review_guard.py")
     before = {
-        str(SYSTEM_UNITS / name): None for name in sorted(existing_units)
+        **{str(SYSTEM_UNITS / name): None
+           for name in sorted(existing_units)},
+        guard_target: None,
     }
     after = {
-        str(SYSTEM_UNITS / name):
-            describe(image(unit_sources[source], 0, 0o644))
-        for name, source in sorted(BOUNDED_REVIEW_UNITS.items())
+        **{str(SYSTEM_UNITS / name):
+           describe(image(unit_sources[source], 0, 0o644))
+           for name, source in sorted(BOUNDED_REVIEW_UNITS.items())},
+        guard_target: describe(image(bounded_guard_source, 0, 0o444)),
     }
     row = {
         "schema_version": "1.0",
@@ -528,6 +540,7 @@ def build_inert_bounded_engineering_unit_plan(
         "profile_sha256": digest(canon(bounded_profile)),
         "worker_before_sha256": digest(worker_before),
         "worker_after_sha256": digest(worker_after),
+        "separate_bounded_guard_sha256": digest(bounded_guard_source),
         "source_unit_sha256": {
             name: digest(unit_sources[source])
             for name, source in sorted(BOUNDED_REVIEW_UNITS.items())
