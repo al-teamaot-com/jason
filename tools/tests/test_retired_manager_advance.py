@@ -142,7 +142,8 @@ def test_native_successor_reuses_original_transaction_surface():
     assert set(original.targets()) < set(obj.targets())
     assert set(obj.targets()) - set(original.targets()) == {
         native.COORDINATED_NORMAL_OWNER_PROOF, native.NATIVE_NORMAL_OWNER_PROOF,
-        native.NATIVE_RELEASE_HOST_RECONCILER, native.COORDINATED_NATIVE_DISPATCH}
+        native.NATIVE_RELEASE_HOST_RECONCILER, native.COORDINATED_NATIVE_DISPATCH,
+        native.COORDINATED_COORDINATOR}
 
 
 def test_native_advance_preflight_reuses_exact_accepted_scope(monkeypatch):
@@ -167,6 +168,10 @@ def test_native_advance_preflight_reuses_exact_accepted_scope(monkeypatch):
     records[historical / native.CLIENT] = old_client
     proof_before = b"previous signed kernel proof"
     dispatch_before = b"previous root coordinated dispatcher"
+    coordinator_before = b"previous pinned root coordinated controller"
+    snapshots[native.COORDINATED_COORDINATOR] = native.image(
+        coordinator_before, 0, 0o444)
+    obj.code["tools/scoped_backport_coordinated.py"] = b"reviewed exact bounded observe root coordinator"
     snapshots[native.COORDINATED_NORMAL_OWNER_PROOF] = native.image(
         proof_before, 0, 0o444)
     snapshots[native.NATIVE_NORMAL_OWNER_PROOF] = native.image(
@@ -190,6 +195,7 @@ def test_native_advance_preflight_reuses_exact_accepted_scope(monkeypatch):
     prior_policy = json.loads(snapshots[native.COORDINATED_POLICY][0])
     prior_policy["file_sha256"]["normal_owner_proof"] = digest(proof_before)
     prior_policy["file_sha256"]["dispatch"] = digest(dispatch_before)
+    prior_policy["file_sha256"]["coordinator"] = digest(coordinator_before)
     snapshots[native.COORDINATED_POLICY] = native.image(blob(prior_policy), 0, 0o600)
     obj.g["accepted_manager_refresh"] = lambda *args: first
     obj.g["validate_manager_advance"] = guard.validate_manager_advance
@@ -210,6 +216,16 @@ def test_native_advance_preflight_reuses_exact_accepted_scope(monkeypatch):
     assert scope["production_authority"] is False
     assert scope["provider_writes"] is False
     assert str(obj.receipt_path) in scope["installation_targets"]
+    assert str(native.COORDINATED_COORDINATOR) in scope["installation_targets"]
+    assert scope["new_coordinator_sha256"] == digest(obj.code["tools/scoped_backport_coordinated.py"])
+    old_coordinator = snapshots[native.COORDINATED_COORDINATOR]
+    assert scope["before"][str(native.COORDINATED_COORDINATOR)] != scope["after"][str(native.COORDINATED_COORDINATOR)]
+    # A foreign coordinator cannot be silently sealed into a new Root receipt.
+    snapshots[native.COORDINATED_COORDINATOR] = native.image(
+        b"foreign root coordinator", 0, 0o444)
+    with pytest.raises(PermissionError, match="PINNED_CLOSURE_DRIFT:coordinator"):
+        obj.inspect_refresh()
+    snapshots[native.COORDINATED_COORDINATOR] = old_coordinator
     obj.approval_bytes = b"original validated owner approval"
     row = json.loads(obj.receipt_from_approval(
         "2026-12-01T00:00:00+00:00", owner, digest(scope)))
@@ -236,6 +252,30 @@ def test_native_advance_preflight_reuses_exact_accepted_scope(monkeypatch):
                  native.COORDINATED_NATIVE_DISPATCH):
         assert later["before"][str(path)] == later["after"][str(path)]
     assert later["before"][str(native.LIB/"release_manager_host_runner.py")] !=            later["after"][str(native.LIB/"release_manager_host_runner.py")]
+
+    # The actual Jason Root reconciler still uses only the legacy v1 proof;
+    # no unrelated Root worker bytes may be replaced or v2 pin injected.
+    legacy_root_worker = (
+        b'ROOT_OWNER_PROOF_VERIFIER = Path("/usr/local/lib/jason/owner_signed_release.py")\n'
+    )
+    snapshots[native.NATIVE_RELEASE_HOST_RECONCILER] = native.image(
+        legacy_root_worker, 0, 0o755)
+    legacy_scope = obj.inspect_refresh()
+    target = str(native.NATIVE_RELEASE_HOST_RECONCILER)
+    assert legacy_scope["before"][target] == legacy_scope["after"][target]
+
+    # A real v2 consumer without its expected verifier pin remains denied.
+    snapshots[native.NATIVE_RELEASE_HOST_RECONCILER] = native.image(
+        legacy_root_worker + b'from owner_signed_release_v2.py import unsafe\n',
+        0, 0o755)
+    with pytest.raises(PermissionError, match="ROOT_RECONCILER_FOREIGN_PIN"):
+        obj.inspect_refresh()
+    # An incorrect v2 pin is also denied rather than treated as legacy.
+    snapshots[native.NATIVE_RELEASE_HOST_RECONCILER] = native.image(
+        legacy_root_worker + b'ROOT_OWNER_PROOF_SUCCESSOR_SHA256 = "' + b'0'*64 + b'"\n',
+        0, 0o755)
+    with pytest.raises(PermissionError, match="ROOT_RECONCILER_FOREIGN_PIN"):
+        obj.inspect_refresh()
 
 
 def test_independent_root_host_accepts_only_linear_approved_advance(tmp_path, monkeypatch):
@@ -298,7 +338,9 @@ def test_independent_root_host_accepts_only_linear_approved_advance(tmp_path, mo
     next_file.write_bytes(blob(advance))
     monkeypatch.setattr(host,"MANAGER_RECEIPT",manager_receipt)
     monkeypatch.setattr(host,"MANAGER_RETIREMENT",retirement_path)
-    monkeypatch.setattr(host,"root_directory",lambda path:None)
+    custody=[]
+    monkeypatch.setattr(host,"root_directory",
+                        lambda path,*,mode=0o700:custody.append((path,mode)))
     refresh_path=manager_receipt.with_name("release-manager-controller-successor-accepted.json")
     saved=host.MANAGER_ROOT/"releases"/retired/"tools"
     legacy_root=host.MANAGER_ROOT/"releases"/old/"tools"
@@ -324,7 +366,40 @@ def test_independent_root_host_accepts_only_linear_approved_advance(tmp_path, mo
     monkeypatch.setattr(host,"run",lambda *a,**kw:SimpleNamespace(stdout=blob(status)))
     assert host.verified_manager_artifacts()["jason_self_heal_watchdog.py"][0] == \
         legacy_root/"jason_self_heal_watchdog.py"
+    # Native controller installer creates this Root-owned immutable history
+    # directory 0755. The Root verifier must enforce that same exact mode.
+    assert (advances,0o755) in custody
     changed=dict(advance, predecessor_receipt_sha256="0"*64)
     data[next_file]=blob(changed)
     with pytest.raises(PermissionError):
         host.verified_manager_artifacts()
+
+
+@pytest.mark.parametrize("owner,mode,allowed", [
+    (0, 0o755, True),
+    (0, 0o700, False),
+    (0, 0o777, False),
+    (1000, 0o755, False),
+])
+def test_accepted_controller_history_directory_requires_exact_root_0755(owner, mode, allowed):
+    """An immutable public receipt history is not a private transaction dir."""
+    import stat
+    from types import SimpleNamespace
+    from tools.scoped_backport_native_host import root_directory
+    from tools.scoped_backport_release import ScopedBackportDenied
+
+    class SyntheticDirectory:
+        def is_symlink(self):
+            return False
+
+        def is_dir(self):
+            return True
+
+        def stat(self):
+            return SimpleNamespace(st_uid=owner, st_mode=stat.S_IFDIR | mode)
+
+    if allowed:
+        assert root_directory(SyntheticDirectory(), mode=0o755) is None
+    else:
+        with pytest.raises(ScopedBackportDenied, match="ROOT_STATE_DIRECTORY_OWNER_MODE"):
+            root_directory(SyntheticDirectory(), mode=0o755)

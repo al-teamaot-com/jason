@@ -120,6 +120,15 @@ def project_images(policy,code,ops):
                  and raw_digest(item[0])==pins[key],"PRIOR_FILE")
         else:need(item is None,"NEW_FILE_EXISTS")
         before[path]=item
+        # An existing verified retention closure already has its native host
+        # and dispatcher. A retention-only maintenance transaction must not
+        # implicitly deploy unrelated controller revisions (and their separately
+        # governed dependency/authority changes). Retain the exact pinned bytes
+        # and include them in the signed before/after scope. First installation
+        # still projects the reviewed host/dispatcher to enable the scheduler.
+        if updating and key in REPLACE:
+            after[path]=item
+            continue
         after[path]=image(code[source],0,0o444)
         updated["file_sha256"][key]=raw_digest(code[source])
     after[POLICY]=image((json.dumps(updated,sort_keys=True,separators=(",",":"))+"\n").encode(),0,0o600)
