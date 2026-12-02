@@ -421,6 +421,130 @@ def build_postpause_resume_review(
     return {**row, "review_sha256": digest(canon(row))}
 
 
+# Distinct from the deliberately retired jason-pmv4-engineering unit pair.
+# This is only an inert source-plan contract until the existing signed Root
+# manager gains and accepts a separate post-retirement activation successor.
+BOUNDED_REVIEW_UNITS = {
+    "jason-bounded-engineering-review.service":
+        "infrastructure/isolated-services/bounded-engineering/jason-bounded-engineering-review.service",
+    "jason-bounded-engineering-review.timer":
+        "infrastructure/isolated-services/bounded-engineering/jason-bounded-engineering-review.timer",
+}
+
+
+def build_inert_bounded_engineering_unit_plan(
+    *, postpause_review, bounded_profile, unit_sources, existing_units,
+    worker_before, worker_after,
+):
+    """Review exact fixed disabled-only unit images; grant NO Root activation.
+
+    The separately signed Root successor must independently re-read real
+    custody/CI, own the transaction and install/enable using pinned before/
+    after images. These source templates are never installation authority.
+    """
+    need(postpause_review.get("status")
+         == "source_only_postpause_review_not_production_eligible"
+         and postpause_review.get("root_engineering_retirement_preserved") is True
+         and postpause_review.get("original_owner_pause_retired") is True
+         and postpause_review.get("native_installation_route_available") is False
+         and postpause_review.get("production_authority") is False
+         and postpause_review.get("provider_writes") is False,
+         "BOUNDED_REVIEW_POSTRETIREMENT_EVIDENCE")
+    need(isinstance(bounded_profile, dict)
+         and set(bounded_profile) == {
+             "schema_version", "mode", "allowed_support_items", "max_active",
+             "allowed_phases", "max_scheduled_cycles",
+             "source_publication_allowed", "source_merge_allowed",
+             "production_release_allowed", "provider_writes_allowed",
+         }
+         and bounded_profile.get("schema_version") == "1.0"
+         and bounded_profile.get("mode") == "diagnosis_only"
+         and isinstance(bounded_profile.get("allowed_support_items"), list)
+         and len(bounded_profile["allowed_support_items"]) == 1
+         and isinstance(bounded_profile["allowed_support_items"][0], str)
+         and re.fullmatch(
+             r"SUPPORT-(?:[A-Z]+-[0-9]+|AUTO-[A-F0-9]{12})",
+             bounded_profile["allowed_support_items"][0]
+         ) is not None
+         and bounded_profile.get("max_active") == 1
+         and type(bounded_profile["max_active"]) is int
+         and bounded_profile.get("allowed_phases") == ["identified", "diagnosing", "bounded_readmission_waiting"]
+         and bounded_profile.get("max_scheduled_cycles") == 2
+         and type(bounded_profile["max_scheduled_cycles"]) is int
+         and all(bounded_profile.get(name) is False for name in (
+             "source_publication_allowed", "source_merge_allowed",
+             "production_release_allowed", "provider_writes_allowed",
+         )), "BOUNDED_REVIEW_SINGLE_ITEM_POLICY")
+    need(isinstance(unit_sources, dict)
+         and set(unit_sources) == set(BOUNDED_REVIEW_UNITS.values())
+         and isinstance(existing_units, dict)
+         and set(existing_units) == set(BOUNDED_REVIEW_UNITS)
+         and all(value is None for value in existing_units.values()),
+         "BOUNDED_REVIEW_NO_EXISTING_UNIT")
+    need(isinstance(worker_before, bytes) and worker_before
+         and isinstance(worker_after, bytes) and worker_after
+         and digest(worker_before) != digest(worker_after),
+         "BOUNDED_REVIEW_WORKER_CHANGE_REQUIRED")
+    service = unit_sources[BOUNDED_REVIEW_UNITS[
+        "jason-bounded-engineering-review.service"]]
+    timer = unit_sources[BOUNDED_REVIEW_UNITS[
+        "jason-bounded-engineering-review.timer"]]
+    need(all(isinstance(source, bytes)
+             and 10 < len(source) < 16000 for source in (service, timer))
+         and service.count(b"ExecStart=") == 1
+         and service.count(b"ExecCondition=") == 2
+         and b"manager_guard.py --require-bounded-review" in service
+         and b"--bounded-review" in service
+         and b"User=al" in service and b"Group=al" in service
+         and b"ProtectSystem=strict" in service
+         and b"ProtectHome=read-only" in service
+         and b"NoNewPrivileges=true" in service
+         and b"DOCKER_HOST=unix:///run/user/1000/docker.sock" in service
+         and b"DOCKER_HOST=unix:///var/run/docker.sock" not in service
+         and b"jason-pmv4-engineering.service" not in service
+         and b"jason-pmv4-engineering.timer" not in timer
+         and b"Persistent=false" in timer
+         and b"jason-bounded-engineering-review.service" in timer
+         and all(b"[Install]" not in raw
+                 and b"ExecStartPre=" not in raw
+                 and b"ExecStopPost=" not in raw
+                 and b"Restart=" not in raw
+                 for raw in (service, timer)),
+         "BOUNDED_REVIEW_UNIT_DOES_NOT_FAIL_CLOSED")
+    before = {
+        str(SYSTEM_UNITS / name): None for name in sorted(existing_units)
+    }
+    after = {
+        str(SYSTEM_UNITS / name):
+            describe(image(unit_sources[source], 0, 0o644))
+        for name, source in sorted(BOUNDED_REVIEW_UNITS.items())
+    }
+    row = {
+        "schema_version": "1.0",
+        "status": "source_only_disabled_unit_plan_not_root_eligible",
+        "stage": "inert_disabled_only",
+        "existing_root_retirement_kept": True,
+        "active_owner_pause_reintroduction_allowed": False,
+        "profile_sha256": digest(canon(bounded_profile)),
+        "worker_before_sha256": digest(worker_before),
+        "worker_after_sha256": digest(worker_after),
+        "source_unit_sha256": {
+            name: digest(unit_sources[source])
+            for name, source in sorted(BOUNDED_REVIEW_UNITS.items())
+        },
+        "before": before,
+        "after": after,
+        "enable_timer": False,
+        "restart_services": False,
+        "provider_writes": False,
+        "production_authority": False,
+        "root_signed_owner_release_required": True,
+        "root_successor_installed": False,
+        "actual_scheduled_cycles_verified": 0,
+    }
+    return {**row, "scope_sha256": digest(canon(row))}
+
+
 def parent_fd(path):
     parent = path.parent
     need(parent.resolve(strict=True) == parent, "PARENT_ALIAS")

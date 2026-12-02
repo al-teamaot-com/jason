@@ -1,0 +1,10 @@
+[Unit]
+Description=Jason exactly bounded support review cadence (not installed or enabled)
+ConditionPathExists=/etc/jason-owner-release/pmv4-e/bounded-engineering-activation-accepted.json
+
+[Timer]
+OnCalendar=*:0/15
+RandomizedDelaySec=0
+Persistent=false
+Unit=jason-bounded-engineering-review.service
+AccuracySec=1min
