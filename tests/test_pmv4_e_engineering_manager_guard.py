@@ -397,7 +397,14 @@ def test_retired_manager_refresh_marker_cannot_be_forged_by_operator(tmp_path,mo
     p=tmp_path/"refresh.json"
     p.write_text(json.dumps(manager_refresh_receipt(retired,raw)))
     monkeypatch.setattr(g,"MANAGER_REFRESH",p)
+    # Keep this forged-receipt test hermetic. The real server may already
+    # contain a Root-owned accepted-controller history directory.
+    advances=tmp_path/"advances"
+    monkeypatch.setattr(g,"MANAGER_ADVANCES",advances)
     with pytest.raises(g.Denied,match="FILE_CUSTODY"):
         g.accepted_manager_refresh(retired,raw)
     p.unlink()
     assert g.accepted_manager_refresh(retired,raw) is None
+    advances.mkdir()
+    with pytest.raises(g.Denied,match="ADVANCE_WITHOUT_PREDECESSOR"):
+        g.accepted_manager_refresh(retired,raw)

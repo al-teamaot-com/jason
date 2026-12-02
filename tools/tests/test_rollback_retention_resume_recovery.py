@@ -22,6 +22,7 @@ def pending(tmp_path,monkeypatch):
     hashes={k:hashlib.sha256(v).hexdigest() for k,v in files.items()}
     manifest_hash='e'*64
     scope={'action':n.ACTION,'release_id':release,'manifest_sha256':manifest_hash,
+           'release_scope_sha256':'9'*64,
            'policy':{'candidate_sha':source},
            'image_or_volume_removal_allowed':False,'provider_writes':False,
            'historical_sibling_successors':{'references_by_target':{target['id']:[{'record':'old'}]}},
@@ -235,3 +236,157 @@ def test_scheduler_uses_manager_profile_difference_not_parallel_runner_state():
     source=inspect.getsource(scheduler.run_action)
     assert 'expected_source_files=set(source_pins)-{' in source
     assert 'manifest_sha256=digest(manifest)' in source
+
+
+def _scheduler_reference(x, monkeypatch):
+    root=x.root/'scheduler';record=root/x.current/x.release;record.mkdir(parents=True)
+    monkeypatch.setattr(n,'SCHEDULER_LEDGER',root)
+    binding=n.pending_exact_retention_recovery(x.p,x.release,x.current,
+        manifest_sha256=x.manifest_hash,expected_source_files=set(x.files))
+    scope={'schema_version':'1.0','action':'INSTALL-EXACT-POST-RELEASE-RETENTION-REVIEW',
+           'release_id':x.release,'policy':{'candidate_sha':x.current},
+           'manifest_sha256':x.manifest_hash,'release_scope_sha256':x.scope['release_scope_sha256'],
+           'approved_inflight_retention':deepcopy(binding),'existing_review_upgrade':True,
+           'rollback_authorized':True,**{k:False for k in (
+               'queue_cutover','production_release_approved','provider_writes',
+               'retirement_authorized','standing_authority','runtime_or_mcp_restart_allowed')}}
+    approval={'scope':scope,'scope_sha256':n.digest(scope),'owner_oid':n.OWNER_OID}
+    path=record/'approval.json';path.write_bytes(n.canonical(approval))
+    return root, path, approval, binding
+
+
+def test_only_exact_verified_recovery_binding_is_nonoperative_metadata(pending,monkeypatch):
+    from tools import rollback_retention_plan as p
+    x=pending;root,path,approval,binding=_scheduler_reference(x,monkeypatch)
+    old=x.path.read_bytes();refresh=path.read_bytes()
+    for candidate in ('1'*40,'2'*40):
+        record=root/candidate/x.release;record.mkdir(parents=True)
+        prior=deepcopy(approval);prior['scope']['policy']['candidate_sha']=candidate
+        prior['scope_sha256']=n.digest(prior['scope']);(record/'approval.json').write_bytes(n.canonical(prior))
+    assert n.scan_references(vars(p),[x.target],roots=(root,),current_record=x.record)=={x.target['id']}
+    assert n.scan_references(vars(p),[x.target],roots=(root,),current_record=x.record,
+                             recovery_binding=binding)==set()
+    assert n.scan_references(vars(p),[x.target],roots=(root,),current_record=None,
+                             recovery_binding=binding)=={x.target['id']}
+    assert x.path.read_bytes()==old and path.read_bytes()==refresh
+    (root/'foreign.json').write_bytes(n.canonical({'container':x.target['id']}))
+    assert n.scan_references(vars(p),[x.target],roots=(root,),current_record=x.record,
+                             recovery_binding=binding)=={x.target['id']}
+
+
+@pytest.mark.parametrize('fault',['wrong_owner','scope_digest','foreign_binding','other_authority',
+    'other_reference','foreign_source','wrong_release','wrong_manifest','wrong_release_scope',
+    'not_upgrade','terminal_original','expired_original','changed_original'])
+def test_recovery_reference_classification_fails_closed(pending,monkeypatch,fault):
+    from tools import rollback_retention_plan as p
+    x=pending;root,path,a,binding=_scheduler_reference(x,monkeypatch);s=a['scope']
+    if fault=='wrong_owner':a['owner_oid']='foreign'
+    elif fault=='foreign_binding':s['approved_inflight_retention']['original_approval_sha256']='f'*64
+    elif fault=='other_authority':s['provider_writes']=True
+    elif fault=='other_reference':s['operative_rollback']=x.target['name']
+    elif fault=='foreign_source':s['policy']['candidate_sha']='f'*40
+    elif fault=='wrong_release':s['release_id']='release-'+'f'*16
+    elif fault=='wrong_manifest':s['manifest_sha256']='f'*64
+    elif fault=='wrong_release_scope':s['release_scope_sha256']='f'*64
+    elif fault=='not_upgrade':s['existing_review_upgrade']=False
+    elif fault=='terminal_original':(x.record/'result.json').write_bytes(b'{}')
+    elif fault=='expired_original':monkeypatch.setattr(n,'now',lambda:datetime.fromisoformat(x.approval['approved_at'])+timedelta(hours=9))
+    elif fault=='changed_original':
+        x.approval['approved_at']=(datetime.now(timezone.utc)-timedelta(seconds=1)).isoformat()
+        x.path.write_bytes(n.canonical(x.approval))
+    a['scope_sha256']='f'*64 if fault=='scope_digest' else n.digest(s)
+    path.write_bytes(n.canonical(a))
+    assert n.scan_references(vars(p),[x.target],roots=(root,),current_record=x.record,
+                             recovery_binding=binding)=={x.target['id']}
+
+
+def _aborted_successor(pending,monkeypatch):
+    x=pending
+    x.scope['installation_targets']=[x.target['name']]
+    x.scope['historical_sibling_successors']={
+        'version':'1.0','mode':'terminal-root-history-replaced-by-exact-cold-archive',
+        'references_by_target':{x.target['id']:[{'record':'historical-predecessor'}]},
+        'original_ids_recreated':False,'root_cold_restore_before_retirement':True,
+        'requires_fresh_owner_scope':True}
+    x.approval['scope_sha256']=n.digest(x.scope)
+    x.path.write_bytes(n.canonical(x.approval))
+    root,path,approval,binding=_scheduler_reference(x,monkeypatch)
+    result={'schema_version':'1.0','scope_sha256':x.approval['scope_sha256'],
+            'release_id':x.release,'status':'historical_rollback_retention_aborted_before_removal',
+            'approval_sha256':n.digest(x.approval),
+            'verified_original_ids_sha256':n.digest(x.scope['plan']['before_ids']),
+            'removed':0,'provider_writes':False,'production_release_approved':False}
+    result_path=x.record/'result.json'
+    result_path.write_bytes(n.canonical(result))
+    monkeypatch.setattr(n,'now',lambda:datetime.fromisoformat(x.approval['approved_at'])+timedelta(hours=9))
+    return x,root,path,approval,binding,result_path,result
+
+
+def test_expired_attempt_terminal_metadata_no_longer_blocks_fresh_exact_successor(pending,monkeypatch):
+    from tools import rollback_retention_plan as p
+    x,root,path,approval,binding,result_path,result=_aborted_successor(pending,monkeypatch)
+    original=x.path.read_bytes(); terminal=result_path.read_bytes(); scheduler=path.read_bytes()
+    roots=(x.ledger,root)
+    assert n.scan_references(vars(p),[x.target],roots=roots)=={x.target['id']}
+    proposal={}
+    assert n.scan_references(vars(p),[x.target],roots=roots,historical_successor_review=proposal)==set()
+    # Aborted records supply no verified retained-sibling predecessor and
+    # cannot authorize retirement; the fresh planner still requires those.
+    assert proposal=={}
+    assert n.pending_exact_retention_recovery(x.p,x.release,x.current,
+        manifest_sha256=x.manifest_hash,expected_source_files=set(x.files)) is None
+    assert x.path.read_bytes()==original and result_path.read_bytes()==terminal and path.read_bytes()==scheduler
+    (root/'foreign.json').write_bytes(n.canonical({'operative_id':x.target['id']}))
+    assert n.scan_references(vars(p),[x.target],roots=roots,historical_successor_review={})=={x.target['id']}
+
+
+@pytest.mark.parametrize('fault',['pending','completed_removal','wrong_owner','wrong_scope_digest',
+    'foreign_binding','foreign_manifest','foreign_release_scope','wrong_source','provider_write',
+    'retirement_authority','other_reference','archive_missing','result_tampered','foreign_proof_value',
+    'foreign_proof_key'])
+def test_terminal_aborted_metadata_classification_fails_closed(pending,monkeypatch,fault):
+    from tools import rollback_retention_plan as p
+    x,root,path,a,binding,result_path,result=_aborted_successor(pending,monkeypatch)
+    s=a['scope']
+    roots=(root,)
+    if fault=='pending':result_path.unlink()
+    elif fault=='completed_removal':
+        result['status']='historical_rollback_capacity_verified'
+        result_path.write_bytes(n.canonical(result))
+    elif fault=='wrong_owner':a['owner_oid']='foreign'
+    elif fault=='foreign_binding':s['approved_inflight_retention']['original_approval_sha256']='f'*64
+    elif fault=='foreign_manifest':s['manifest_sha256']='f'*64
+    elif fault=='foreign_release_scope':s['release_scope_sha256']='f'*64
+    elif fault=='wrong_source':s['policy']['candidate_sha']='f'*40
+    elif fault=='provider_write':s['provider_writes']=True
+    elif fault=='retirement_authority':s['retirement_authorized']=True
+    elif fault=='other_reference':s['operative_rollback']=x.target['name']
+    elif fault=='archive_missing':
+        (x.archive/x.source/x.release/x.target['id']).rmdir()
+    elif fault=='result_tampered':
+        result['removed']=1
+        result_path.write_bytes(n.canonical(result))
+    elif fault in ('foreign_proof_value','foreign_proof_key'):
+        refs=x.scope['historical_sibling_successors']['references_by_target']
+        if fault=='foreign_proof_value':refs[x.target['id']].append({'foreign':x.target['name']})
+        else:refs['foreign-'+x.target['id']]=[{'record':'unrelated'}]
+        x.approval['scope_sha256']=n.digest(x.scope)
+        result['scope_sha256']=x.approval['scope_sha256']
+        result['approval_sha256']=n.digest(x.approval)
+        x.path.write_bytes(n.canonical(x.approval))
+        result_path.write_bytes(n.canonical(result))
+        roots=(x.ledger,)
+    a['scope_sha256']='f'*64 if fault=='wrong_scope_digest' else n.digest(s)
+    path.write_bytes(n.canonical(a))
+    if fault=='result_tampered':
+        with pytest.raises(PermissionError,match='ABORTED_RETENTION_RECEIPT'):
+            n.scan_references(vars(p),[x.target],roots=roots,historical_successor_review={})
+    # The fixture mocks native directory custody; make missing archive fail
+    # as it does through the real private_directory() port.
+    elif fault=='archive_missing':
+        monkeypatch.setattr(n,'private_directory',lambda path,native,**kwargs:
+            n.need(Path(path).is_dir(),'PRIVATE_DIRECTORY_CUSTODY'))
+        with pytest.raises(PermissionError,match='PRIVATE_DIRECTORY_CUSTODY'):
+            n.scan_references(vars(p),[x.target],roots=roots,historical_successor_review={})
+    else:
+        assert n.scan_references(vars(p),[x.target],roots=roots,historical_successor_review={})=={x.target['id']}

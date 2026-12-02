@@ -4741,7 +4741,7 @@ def main():
     need(not a.retained_sibling_successor or (a.rollback_retention
          and a.release_id is not None
          and not (a.reserve_capacity or a.assess_capacity or a.reconcile_capacity_binding
-                  or a.reconcile_failed_retention_source is not None or a.recover)),
+                  or a.recover)),
          "HISTORICAL_SUCCESSOR_EXACT_RETENTION_PROFILE_ONLY")
     need(not (a.retire_production_freeze or a.activate_retirement or a.recover_retirement)
          or a.normal_manager_successor,"NORMAL_RETIREMENT_REQUIRES_NORMAL_SUCCESSOR")
