@@ -338,7 +338,9 @@ def test_independent_root_host_accepts_only_linear_approved_advance(tmp_path, mo
     next_file.write_bytes(blob(advance))
     monkeypatch.setattr(host,"MANAGER_RECEIPT",manager_receipt)
     monkeypatch.setattr(host,"MANAGER_RETIREMENT",retirement_path)
-    monkeypatch.setattr(host,"root_directory",lambda path:None)
+    custody=[]
+    monkeypatch.setattr(host,"root_directory",
+                        lambda path,*,mode=0o700:custody.append((path,mode)))
     refresh_path=manager_receipt.with_name("release-manager-controller-successor-accepted.json")
     saved=host.MANAGER_ROOT/"releases"/retired/"tools"
     legacy_root=host.MANAGER_ROOT/"releases"/old/"tools"
@@ -364,7 +366,40 @@ def test_independent_root_host_accepts_only_linear_approved_advance(tmp_path, mo
     monkeypatch.setattr(host,"run",lambda *a,**kw:SimpleNamespace(stdout=blob(status)))
     assert host.verified_manager_artifacts()["jason_self_heal_watchdog.py"][0] == \
         legacy_root/"jason_self_heal_watchdog.py"
+    # Native controller installer creates this Root-owned immutable history
+    # directory 0755. The Root verifier must enforce that same exact mode.
+    assert (advances,0o755) in custody
     changed=dict(advance, predecessor_receipt_sha256="0"*64)
     data[next_file]=blob(changed)
     with pytest.raises(PermissionError):
         host.verified_manager_artifacts()
+
+
+@pytest.mark.parametrize("owner,mode,allowed", [
+    (0, 0o755, True),
+    (0, 0o700, False),
+    (0, 0o777, False),
+    (1000, 0o755, False),
+])
+def test_accepted_controller_history_directory_requires_exact_root_0755(owner, mode, allowed):
+    """An immutable public receipt history is not a private transaction dir."""
+    import stat
+    from types import SimpleNamespace
+    from tools.scoped_backport_native_host import root_directory
+    from tools.scoped_backport_release import ScopedBackportDenied
+
+    class SyntheticDirectory:
+        def is_symlink(self):
+            return False
+
+        def is_dir(self):
+            return True
+
+        def stat(self):
+            return SimpleNamespace(st_uid=owner, st_mode=stat.S_IFDIR | mode)
+
+    if allowed:
+        assert root_directory(SyntheticDirectory(), mode=0o755) is None
+    else:
+        with pytest.raises(ScopedBackportDenied, match="ROOT_STATE_DIRECTORY_OWNER_MODE"):
+            root_directory(SyntheticDirectory(), mode=0o755)
