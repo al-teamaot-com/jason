@@ -126,9 +126,17 @@ def observed(rows: list[Mapping[str, Any]]) -> dict[str, dict[str, str]]:
 
 
 def inspect_components() -> dict[str, dict[str, str]]:
+    # This installed observer certifies the host's fixed production component
+    # names, not a caller-selected Docker context. A shell's rootless builder
+    # endpoint may be unavailable or reference unrelated containers. Ignore
+    # only Docker endpoint selectors; preserve all other process environment
+    # and the original exact read-only inspect operation.
+    environment = os.environ.copy()
+    environment.pop("DOCKER_HOST", None)
+    environment.pop("DOCKER_CONTEXT", None)
     result = subprocess.run(
         ["/usr/bin/docker", "inspect", "--type", "container", *COMPONENTS],
-        capture_output=True, check=False, timeout=25,
+        capture_output=True, check=False, timeout=25, env=environment,
     )
     need(result.returncode == 0 and len(result.stdout) <= 4 * 1024 * 1024, "INSPECT_FAILED")
     return observed(json.loads(result.stdout))
