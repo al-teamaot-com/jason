@@ -29,3 +29,109 @@ Read-only Root preflight must derive the exact entire scope and confirm the inst
 A separately authenticated **licensed Owner** decision for the resulting exact Root scope is required before calling the native apply operation. Historical Owner approvals, ordinary chat assent and Microsoft administrative identity are not replacement evidence. The installed Root signer must independently bind the actor and scope and run the native rollback/health gates.
 
 Only after Root installation and postflight can the existing updated Release Manager build the three-line MCP canary from the current Root-attested MCP image. The eventual promotion still requires an exact eligible governed release and independent live verification of source, image, API, ticket health, watchdog, drift and rollback readiness.
+
+## December 1 continuation: accepted successor, repeatable versioned controller, Teams-only channel
+
+**Historical correction.** The initial Root-signed controller refresh **was** installed
+and independently accepted on Jason at 2026-12-01T10:38:50Z, receipt
+`/etc/jason-owner-release/pmv4-e/release-manager-controller-successor-accepted.json`,
+source `9f7b36c50de8277ab1a0f2035164acb4db8637b3`. The earlier section
+above describes its original source-only proposal, not its current operational
+state. That one-time receipt remains an immutable historical predecessor: the
+old installer correctly refuses a second first-refresh transaction. The later
+retirement-safe breaker correction was protected-merged in PR #2910 and passed
+its isolated read-only host precheck, but the updated controller bytes were **not**
+installed by that merge. Root's drift watchdog recovered to PASS, and the
+breaker subsequently closed through its existing governed recovery procedure.
+
+### Exact v2 controller successor (source-only until approved)
+
+The existing Root-isolated `--retired-manager-refresh` maintenance operation
+selects a **v2 advance** only after an already accepted first Root receipt.
+It does not create a daemon, queue, approval issuer, recovery mechanism, or
+second controller. It retains all previous Root receipts and appends only a
+Root-owned, 0444 file beneath the bounded
+`/etc/jason-owner-release/pmv4-e/release-manager-controller-advances/`
+revision chain. The current Root manager guard and independent coordinated
+host must both verify the same linear chain, the exact prior receipt digest,
+old/new runner and client identities, immutable retirement anchor, no fork,
+no gap, no replays, Owner identity and non-production authority flags. The
+transaction reuses pinned CI, exact source review, signed licensed Owner
+scope, shared lock, bounded listener pause, full before/after images,
+independent health/readback and compare-and-swap rollback. Foreign rollback
+bytes fail closed. The retired engineering timer is never reinstated.
+
+The v2 signed scope now includes the synchronized Root-pinned proof closure:
+`scoped_backport_coordinated_host.py`, `scoped_backport_coordinated_root.py`,
+Root's installed `implementation/kernel/signed_owner_release_v2.py`, the
+separate native `owner_signed_release_v2.py`, the immutable Root installation
+policy's corresponding three digests, the Root manager guard, the
+operator-owned Release Manager and client, and immutable Root revision copies
+of the runner and client. Both proof copies are *byte-identical*, and the
+operator's independent native verifier pin must match their reviewed digest.
+A partially changed host, proof, dispatcher or legacy manager must fail
+closed rather than offer an alternate release channel.
+
+### One Teams Owner decision, only after explicit policy activation
+
+JES-010 adopts **one signed Microsoft Teams Owner decision per exact bounded
+production release**. The existing Root-native
+`CoordinatedReleaseObjective` already independently validates the original
+signed Teams plan, exact component/source/rollback scope, active licensed Owner,
+nonce/expiry/replay, and reauthorization under the release lock. This is the
+only accepted release transaction when the separately authorized Root setting
+`release_approval_channel` is `signed_teams_owner_only`.
+
+The existing Root-owned 0644 deployment JSON remains the *only* common
+operating setting for the old Release Manager and coordinated Root controller:
+`/etc/jason-owner-release/normal-release-policy/deployment.json`. The parser
+accepts the current schema1.0 `{schema_version, production_freeze}` exactly,
+or the same two keys plus `release_approval_channel` with an enumerated value.
+The reviewed source candidate is
+`config/production-release-channel-teams-only-candidate.json`, **not selected
+or installed**. The current `production_freeze=false` default-retirement policy
+is preserved. An unknown setting or changed file custody fails closed. When
+signed Teams-only is enabled under an exact approved Root policy transaction:
+
+- The legacy/unfrozen Release Manager denies MCP OAuth-only production
+  approvals even if an old signed grant is still present;
+- The native coordinated CLI rejects that old bearer promotion path;
+- The native Root host refuses to journal a non-Teams decision even if an
+  alternate caller reaches the underlying promotion helper;
+- The original Teams-plan claim is independently verified *again* by the
+  Root worker and coordinated host, then consumed exactly once.
+
+This does **not** change the Teams policy for unrelated non-release actions,
+allow a ChatGPT message/processed marker as release authority, or waive
+release source, rollback, breaker, drift, CCC or Root policy gates.
+
+### Operational admission still required
+
+1. Protected-main review and CI, including positive/negative chain, Teams
+   channel, forged claim, expiry/replay, rollback and retained legacy tests.
+2. Read-only current-revision Root/native preflight for the exact **v2** chain
+   and synchronized proof files. No first-refresh replay.
+3. One separately authenticated Owner decision over the full immutable bounded
+   installation scope; install through the **existing** native mechanism, then
+   independently verify Root manager, both proof copies, timed services and
+   rollback. A source merge is not permission to run Root apply.
+4. Adopt `signed_teams_owner_only` through a separately reviewed and authenticated
+   bounded Root configuration transaction using the existing governed
+   publication/release infrastructure. Do **not** directly edit the Root
+   configuration or assume the inert candidate is active.
+5. Complete actual licensed-Owner Teams Approve/Deny, wrong identity, expired
+   card, replay, changed scope, Root admission and application release
+   acceptance. Independently read back `teams_required=true` and one signed
+   release with clean drift and intact rollback.
+
+**Current outcome is implementation/source validation only** until steps 2–5
+are independently proven in the installed environment.
+
+**Repeatable update rule:** Later accepted v2 revisions require a genuine changed
+runner and/or routing client, not a gratuitous rewrite of every Root-pinned
+component. When the already signed proof, native dispatcher, host worker or
+Root policy digest is unchanged, the transaction records the same exact
+before/after image and **does not replace that file**. Only changed, Root-pinned
+bytes are atomically swapped. This distinction is covered by source regressions
+and preserves unrelated installed hardening during future controller-only
+maintenance.

@@ -38,6 +38,7 @@ RESERVATION_CONFIG = "config/operations/rollback-capacity-reservation-v1.json"
 RESERVATION_ACTION = "RESERVE-EXACT-ROLLBACK-CAPACITY"
 RESERVATION_LEDGER = Path("/var/lib/jason-owner-release") / "rollback-capacity-reservations"
 BINDING = Path("/etc/jason-owner-release/scoped-backport-coordinated-installed.json")
+SCHEDULER_LEDGER = Path("/var/lib/jason-owner-release/rollback-retention-scheduler")
 BINDING_ACTION = "RECONCILE-EXACT-ROLLBACK-CAPACITY-BINDING"
 BINDING_LEDGER = Path("/var/lib/jason-owner-release") / "rollback-capacity-bindings"
 OWNER_RECORDS = Path("/var/lib/jason-owner-release")
@@ -245,8 +246,71 @@ def completed_historical_retained_sibling(path, target, fields):
             "fields":sorted(fields),"archived_predecessors":matched}
 
 
+def exact_scheduler_recovery_reference(path, target, fields, current_record, binding):
+    """The verified recovery scope may refer to itself, not to a new dependency.
+
+    Only the two exact identity fields in a Root-custodied, signed maintenance
+    approval that binds this same immutable pending retirement are metadata.
+    Prior unsuccessful maintenance attempts can carry the same binding, but
+    confer no retirement authority. Fresh planning and foreign/operative
+    references are never exempted. The caller separately verifies the current
+    installed executor and original approval under the native release lock.
+    """
+    if (binding is None or current_record is None
+            or sorted(fields) != ["scope.approved_inflight_retention.target_id",
+                                  "scope.approved_inflight_retention.target_name"]
+            or not path.is_relative_to(SCHEDULER_LEDGER)
+            or not current_record.is_relative_to(LEDGER)):
+        return False
+    parts=path.relative_to(SCHEDULER_LEDGER).parts
+    old_parts=current_record.relative_to(LEDGER).parts
+    if (len(parts)!=3 or len(old_parts)!=2 or parts[2]!="approval.json"
+            or not SHA.fullmatch(parts[0]) or not SHA.fullmatch(old_parts[0])
+            or not re.fullmatch(r"release-[0-9a-f]{16}",parts[1])
+            or parts[1]!=old_parts[1] or parts[0]==old_parts[0]
+            or binding.get("original_source_sha")!=old_parts[0]
+            or binding.get("target_id")!=target["id"]
+            or binding.get("target_name")!=target["name"]):
+        return False
+    for directory in (SCHEDULER_LEDGER,path.parent.parent,path.parent,
+                      LEDGER,current_record.parent,current_record):
+        private_directory(directory,{})
+    original=json.loads(read(current_record/"approval.json",private=True))
+    old=original["scope"]
+    old_retirements=old.get("plan",{}).get("retirements",[])
+    if (os.path.lexists(current_record/"result.json")
+            or original.get("owner_oid")!=OWNER_OID
+            or original.get("scope_sha256")!=digest(old)
+            or original["scope_sha256"]!=binding.get("original_scope_sha256")
+            or digest(original)!=binding.get("original_approval_sha256")
+            or old.get("action")!=ACTION or old.get("release_id")!=parts[1]
+            or old.get("policy",{}).get("candidate_sha")!=old_parts[0]
+            or old.get("manifest_sha256")!=binding.get("manifest_sha256")
+            or len(old_retirements)!=1 or old_retirements[0].get("target")!=target
+            or not 0<=(now()-datetime.fromisoformat(original["approved_at"])).total_seconds()<=28800):
+        return False
+    approval=json.loads(read(path,private=True))
+    scope=approval["scope"]
+    return (approval.get("owner_oid")==OWNER_OID
+            and approval.get("scope_sha256")==digest(scope)
+            and scope.get("schema_version")=="1.0"
+            and scope.get("action")=="INSTALL-EXACT-POST-RELEASE-RETENTION-REVIEW"
+            and scope.get("policy",{}).get("candidate_sha")==parts[0]
+            and scope.get("release_id")==parts[1]
+            and scope.get("manifest_sha256")==old["manifest_sha256"]
+            and HEX.fullmatch(old.get("release_scope_sha256", "")) is not None
+            and scope.get("release_scope_sha256")==old["release_scope_sha256"]
+            and scope.get("approved_inflight_retention")==binding
+            and scope.get("existing_review_upgrade") is True
+            and scope.get("rollback_authorized") is True
+            and all(scope.get(flag) is False for flag in (
+                "queue_cutover","production_release_approved","provider_writes",
+                "retirement_authorized","standing_authority","runtime_or_mcp_restart_allowed")))
+
+
 def scan_references(planner, targets, *, roots=REFERENCE_ROOTS, historical_audit_accepted=False,
-                    current_record=None, historical_successor_review=None):
+                    current_record=None, historical_successor_review=None,
+                    recovery_binding=None):
     """Bounded native scan. Optional successor classification needs exact new
     Owner approval and later verified original-image cold archive before removal.
     The default remains fail-closed and preserves every historic reference.
@@ -305,6 +369,8 @@ def scan_references(planner, targets, *, roots=REFERENCE_ROOTS, historical_audit
                 for d in possible:
                     fields = planner["unexpected_references"](value,d,allow_historical_inventory=allowed)
                     if not fields:
+                        continue
+                    if exact_scheduler_recovery_reference(path,d,fields,current_record,recovery_binding):
                         continue
                     if historical_successor_review is not None:
                         proof = completed_historical_retained_sibling(path,d,fields)
@@ -797,7 +863,7 @@ def verify_historical_predecessor_archives(native,planner,successors):
     need(bool(checked),"HISTORICAL_SUCCESSOR_ARCHIVE_PROOF_MISSING")
 
 
-def verify_historical_successor_references(planner, target, record, approved):
+def verify_historical_successor_references(planner, target, record, approved, *, recovery_binding=None):
     """Re-scan every Root reference under a new exact approved continuation.
 
     Missing or newly added records, changed hashes or an unrelated operative
@@ -813,7 +879,8 @@ def verify_historical_successor_references(planner, target, record, approved):
     proposal={}
     blocked=scan_references(planner,[target],roots=REFERENCE_ROOTS,
                             historical_audit_accepted=True,
-                            current_record=record,historical_successor_review=proposal)
+                            current_record=record,historical_successor_review=proposal,
+                            recovery_binding=recovery_binding)
     need(not blocked and proposal.get(target["id"]) is not None
          and sorted(proposal[target["id"]],key=lambda x:x["record"])==approved,
          "HISTORICAL_SUCCESSOR_REFERENCES_CHANGED")
@@ -821,7 +888,7 @@ def verify_historical_successor_references(planner, target, record, approved):
 
 def retire_archived_exact(native, command, planner, policy, record, directory,
                           scope_sha, plan, retirement, current_source, healthy,
-                          verified_reader=None, historical_successors=None):
+                          verified_reader=None, historical_successors=None, recovery_binding=None):
     """The only removal port: sealed exact archive + current approved identity."""
     d=retirement["target"]
     maximum=policy["maximum_archive_bytes_per_container"]
@@ -856,7 +923,8 @@ def retire_archived_exact(native, command, planner, policy, record, directory,
         current_source()
         need(audit_accepted() and healthy(),"PRE_REMOVAL_NATIVE_HEALTH")
         verify_historical_successor_references(planner,d,record,
-            None if historical_successors is None else historical_successors.get(d["id"]))
+            None if historical_successors is None else historical_successors.get(d["id"]),
+            recovery_binding=recovery_binding)
         need(command([DOCKER,"image","inspect","--format","{{.Id}}",d["image"]]).decode().strip()
              ==d["image"],"RETAINED_IMAGE_CHANGED")
         # Re-read the actual inventory and target/siblings immediately
@@ -1156,6 +1224,153 @@ def state(host, manifest, p, n, pending, *, completed_release=False, host_module
     return desired,preserved
 
 
+def pending_exact_retention_recovery(p, release_id, current_source, *, manifest_sha256,
+                                     expected_source_files):
+    """Read and bind one uncompleted exact Owner approval, without changing it.
+
+    Used by the signed native refresh and again at resume. No Source/Owner
+    permission is inferred from a directory name, and every historical source
+    blob is compared to its immutable approved hash before binding. The
+    refresh approval explicitly discloses the prior transaction it will save.
+    """
+    need(re.fullmatch(r"release-[0-9a-f]{16}", release_id or "")
+         and SHA.fullmatch(current_source or "")
+         and HEX.fullmatch(manifest_sha256 or ""),"RECOVERY_IDENTITY")
+    if not os.path.lexists(LEDGER):
+        return None
+    private_directory(LEDGER,{})
+    old=[]
+    directories=sorted(LEDGER.iterdir())
+    need(len(directories)<=1500,"RECOVERY_LEDGER_BOUNDS")
+    for parent in directories:
+        if not SHA.fullmatch(parent.name):
+            continue
+        record=parent/release_id
+        if not os.path.lexists(record):
+            continue
+        private_directory(parent,{})
+        private_directory(record,{})
+        if os.path.lexists(record/"result.json"):
+            continue
+        old.append((parent.name,record))
+    need(len(old)<=1,"RECOVERY_AMBIGUOUS_PENDING_SCOPES")
+    if not old:
+        return None
+    source,record=old[0]
+    need(source!=current_source,"RECOVERY_MUST_USE_ORIGINAL_SCOPE")
+    approval=json.loads(read(record/"approval.json",private=True))
+    scope=approval.get("scope",{})
+    approved_at=datetime.fromisoformat(approval["approved_at"])
+    age=(now()-approved_at).total_seconds()
+    need(approval.get("owner_oid")==OWNER_OID
+         and digest(scope)==approval.get("scope_sha256")
+         and scope.get("action")==ACTION
+         and scope.get("release_id")==release_id
+         and scope.get("manifest_sha256")==manifest_sha256
+         and scope.get("policy",{}).get("candidate_sha")==source
+         and scope.get("image_or_volume_removal_allowed") is False
+         and scope.get("provider_writes") is False
+         and scope.get("retention_policy",{}).get("cold_restore_required") is True
+         and scope.get("cold_restore_rehearsal",{}).get("container_start_allowed") is False
+         and "historical_sibling_successors" in scope
+         and 0<=age<=28800,
+         "RECOVERY_ORIGINAL_APPROVAL_INVALID")
+    retirement=scope.get("plan",{}).get("retirements",[])
+    plan=scope.get("plan",{})
+    maximum=plan.get("maximum")
+    before=plan.get("before_names",[])
+    after=plan.get("after_names",[])
+    need(type(retirement) is list and len(retirement)==1
+         and scope["retention_policy"]["schema_version"]=="2.0"
+         and type(maximum) is int and 1<=maximum<=1000
+         and isinstance(before,list) and isinstance(after,list)
+         and len(before)==maximum and len(after)==maximum-1
+         and len(set(before))==len(before) and len(set(after))==len(after)
+         and set(after)<set(before)
+         and set(before)-set(after)=={retirement[0]["target"]["name"]},
+         "RECOVERY_OLD_SCOPE_NOT_BOUNDED")
+    target=retirement[0]["target"]
+    need(HEX.fullmatch(target.get("id", "")) and isinstance(target.get("name"),str)
+         and scope["plan"].get("before_ids",{}).get(target["name"])==target["id"],
+         "RECOVERY_ORIGINAL_TARGET")
+    hashes=scope.get("source_files_sha256",{})
+    need(type(hashes) is dict and isinstance(expected_source_files,(set,frozenset))
+         and bool(expected_source_files)
+         and set(hashes)==expected_source_files
+         and all(HEX.fullmatch(v) for v in hashes.values()),
+         "RECOVERY_SOURCE_HASH_SCHEMA")
+    # Verify the original exact Git blobs, not a re-materialized caller file.
+    p["command"]([*p["USER"],"/usr/bin/git","-C",str(p["REPO"]),
+                  "merge-base","--is-ancestor",source,current_source])
+    for name,expected in sorted(hashes.items()):
+        actual=p["command"]([*p["USER"],"/usr/bin/git","-C",str(p["REPO"]),
+             "show",source+":"+name])
+        need(digest(actual)==expected,"RECOVERY_HISTORICAL_SOURCE_CHANGED")
+    archive=ARCHIVE/source/release_id
+    if os.path.lexists(archive):
+        private_directory(archive,{})
+        child=archive/target["id"]
+        need(os.path.lexists(child),"RECOVERY_ARCHIVE_TARGET_MISSING")
+        private_directory(child,{})
+        need({x.name for x in archive.iterdir()}=={target["id"]},
+             "RECOVERY_ARCHIVE_UNEXPECTED_TARGET")
+    return {"version":"1.0", "mode":"exact-pending-retention-source-continuation",
+            "original_source_sha":source,
+            "manifest_sha256":manifest_sha256,
+            "original_scope_sha256":approval["scope_sha256"],
+            "original_approval_sha256":digest(approval),
+            "approved_at":approval["approved_at"],
+            "target_id":target["id"],"target_name":target["name"],
+            "archive_target_directory_present":os.path.lexists(archive),
+            "source_files_sha256":hashes,
+            "new_authenticated_approval_required_for_executor_revision":True,
+            "existing_retirement_approval_reused_after_exact_refresh":True}
+
+
+def verify_recovery_refresh(p, native, current_source, release_id, binding, source_hashes):
+    """Require a separately Owner-approved, installed Root executor revision.
+
+    The existing retirement approval remains immutable and authorizes only its
+    original target. The new scheduler approval authorizes code compatibility
+    for the explicitly listed pending scope, not a new retirement decision.
+    """
+    need(binding is not None and binding["original_source_sha"]!=current_source,
+         "RECOVERY_BINDING_NOT_PRESENT")
+    record=SCHEDULER_LEDGER/current_source/release_id
+    for directory in (record.parent.parent,record.parent,record):
+        private_directory(directory,native)
+    approval=json.loads(read(record/"approval.json",private=True))
+    scope=approval.get("scope",{})
+    need(approval.get("owner_oid")==OWNER_OID
+         and digest(scope)==approval.get("scope_sha256")
+         and scope.get("action")=="INSTALL-EXACT-POST-RELEASE-RETENTION-REVIEW"
+         and scope.get("release_id")==release_id
+         and scope.get("policy",{}).get("candidate_sha")==current_source
+         and scope.get("approved_inflight_retention")==binding
+         and scope.get("retirement_authorized") is False
+         and scope.get("provider_writes") is False,
+         "RECOVERY_EXECUTOR_APPROVAL_NOT_BOUND")
+    pins=scope.get("source_files_sha256",{})
+    need(type(pins) is dict and
+         all(pins.get(name)==sha for name,sha in source_hashes.items()),
+         "RECOVERY_EXECUTOR_SOURCE_NOT_APPROVED")
+    installed=json.loads(read(record/"installed.json",private=True))
+    need(installed.get("scope_sha256")==approval["scope_sha256"]
+         and installed.get("release_id")==release_id
+         and installed.get("status") in (
+             "retention_native_upgrade_pending_timer_verification",
+             "retention_native_upgrade_verified"),
+         "RECOVERY_EXECUTOR_NOT_INSTALLED")
+    # Pin readback is independent of the upgrade's potentially delayed timer.
+    from tools import scoped_backport_coordinated_host as installed_host
+    policy=installed_host.verify_installed_policy()
+    module=INSTALL/"tools/rollback_retention_native.py"
+    need(policy["file_sha256"]["retention_review_native"]==source_hashes["tools/rollback_retention_native.py"]
+         and digest(read(module))==source_hashes["tools/rollback_retention_native.py"],
+         "RECOVERY_EXECUTOR_ROOT_PIN_MISMATCH")
+    return approval["scope_sha256"]
+
+
 def run_action(args, n, p, code, planner, pending, verify_source, wait_fresh, *,
                replace_policy=None, cleanup_policy=None, replace_binding=None, cleanup_binding=None,
                recover_native=None, reporter_pins=None):
@@ -1231,13 +1446,43 @@ def run_action(args, n, p, code, planner, pending, verify_source, wait_fresh, *,
                                host,manifest,review_sha,host_module,policy,source_hashes,
                                replace_policy,cleanup_policy,replace_binding=replace_binding,
                                cleanup_binding=cleanup_binding)
-    record=LEDGER/args.candidate/args.release_id
-    destination=ARCHIVE/args.candidate/args.release_id
+    # Source updates are not retroactive action approvals. Resume an older
+    # exact scope only when the separately Owner-approved installed Root refresh
+    # explicitly binds that immutable pending approval and its original blobs.
+    original_source=getattr(args,"retention_resume_source",None)
+    if original_source is not None:
+        need(bool(args.resume) and successor_mode and SHA.fullmatch(original_source)
+             and original_source!=args.candidate
+             and not (args.apply or getattr(args,"reserve_capacity",False)
+                      or getattr(args,"assess_capacity",False)
+                      or getattr(args,"reconcile_capacity_binding",False)),
+             "RECOVERY_EXACT_TYPED_RESUME_ONLY")
+    source_key=original_source or args.candidate
+    record=LEDGER/source_key/args.release_id
+    destination=ARCHIVE/source_key/args.release_id
     maximum=policy["maximum_archive_bytes_per_container"]
     def current_source():
-        need(p["command"]([*p["USER"],"/usr/bin/git","ls-remote",
-                  "https://github.com/al-teamaot-com/jason.git","refs/heads/main"]).decode().split()
-             ==[args.candidate,"refs/heads/main"],"PROTECTED_SOURCE_ADVANCED")
+        # The approved scope remains exact. An unrelated signed descendant
+        # cannot retroactively invalidate an in-flight retirement or recovery.
+        # The shared planner checks *every* intervening changed path.
+        remote=lambda: p["command"]([*p["USER"],"/usr/bin/git","ls-remote",
+             "https://github.com/al-teamaot-com/jason.git","refs/heads/main"]).decode().split()
+        pair=remote()
+        need(len(pair)==2 and pair[1]=="refs/heads/main" and SHA.fullmatch(pair[0]),
+             "PROTECTED_MAIN_UNVERIFIED")
+        def git(*argv):
+            return p["command"]([*p["USER"],"/usr/bin/git","-C",str(p["REPO"]),*argv])
+        def ci(revision):
+            helper=p["native_code"](p["NATIVE"]/"pmv4_e_ci_refresh.py",
+                str(p["NATIVE"]/"pmv4_e_ci_refresh.py"),0,0o444)
+            attestor=helper["load_pinned_attestor"](helper["SOURCE"],production=True)
+            helper["paginate_required_checks"](attestor)
+            return attestor["verify_ci"](revision)
+        def checked():
+            result=remote()
+            return result[0] if len(result)==2 and result[1]=="refs/heads/main" else ""
+        planner["verify_source_continuity"](args.candidate,pair[0],git=git,
+            checked_remote=checked,protected_paths=set(source_hashes),verify_ci=ci)
     def inspect():
         desired,preserved=state(host,manifest,p,n,pending,
             completed_release=successor_mode,host_module=host_module)
@@ -1298,11 +1543,26 @@ def run_action(args, n, p, code, planner, pending, verify_source, wait_fresh, *,
         approval=json.loads(read(record/"approval.json",private=True))
         scope=approval["scope"]
         scope_sha=digest(scope)
+        if original_source is not None:
+            binding=pending_exact_retention_recovery(p,args.release_id,args.candidate,
+                manifest_sha256=digest(manifest),
+                expected_source_files=set(source_hashes))
+            need(binding is not None and binding["original_source_sha"]==original_source
+                 and binding["original_scope_sha256"]==scope_sha
+                 and binding["original_approval_sha256"]==digest(approval),
+                 "RECOVERY_ORIGINAL_APPROVAL_CHANGED")
+            verified_upgrade=verify_recovery_refresh(p,n,args.candidate,args.release_id,
+                binding,source_hashes)
+            need(HEX.fullmatch(verified_upgrade),"RECOVERY_REFRESH_SCOPE_NOT_PINNED")
+            expected_hashes=binding["source_files_sha256"]
+            print("EXACT_EXISTING_OWNER_RETIREMENT_APPROVAL_REUSED="+scope_sha,flush=True)
+        else:
+            expected_hashes=source_hashes
         need(scope_sha==approval["scope_sha256"]==args.scope_sha
              and ("historical_sibling_successors" in scope)==bool(getattr(args,"retained_sibling_successor",False))
-             and scope["source_files_sha256"]==source_hashes and scope["retention_policy"]==policy
+             and scope["source_files_sha256"]==expected_hashes and scope["retention_policy"]==policy
              and scope["release_id"]==args.release_id and scope["manifest_sha256"]==digest(manifest)
-             and scope["action"]==ACTION and scope["policy"]["candidate_sha"]==args.candidate
+             and scope["action"]==ACTION and scope["policy"]["candidate_sha"]==source_key
              and approval["owner_oid"]==OWNER_OID
              and 0<=(now()-datetime.fromisoformat(approval["approved_at"])).total_seconds()<=28800,
              "RESUME_EXACT_AUTHENTICATED_SCOPE")
@@ -1343,6 +1603,11 @@ def run_action(args, n, p, code, planner, pending, verify_source, wait_fresh, *,
     wait_fresh()
     with host.release_lock(manifest):
         current_source()
+        if original_source is not None:
+            need(pending_exact_retention_recovery(p,args.release_id,args.candidate,
+                    manifest_sha256=digest(manifest),
+                    expected_source_files=set(source_hashes))==binding,
+                 "RECOVERY_APPROVED_SCOPE_CHANGED_DURING_LOCK")
         desired,preserved=state(host,manifest,p,n,pending,
             completed_release=successor_mode,host_module=host_module)
         prior = completed_active_offer(host_module, manifest["release_id"],
@@ -1365,7 +1630,8 @@ def run_action(args, n, p, code, planner, pending, verify_source, wait_fresh, *,
                 archive_proof(n,planner,sub,scope_sha,retirement,maximum)
             else:
                 verify_historical_successor_references(planner,d,record,
-                    None if successors is None else successors.get(d["id"]))
+                    None if successors is None else successors.get(d["id"]),
+                    recovery_binding=binding if original_source is not None else None)
                 archive_exact(n,planner,sub,scope_sha,retirement,rows[d["name"]],maximum)
             if policy["schema_version"]=="2.0":
                 if d["name"] in missing:
@@ -1380,7 +1646,8 @@ def run_action(args, n, p, code, planner, pending, verify_source, wait_fresh, *,
                                   host.guard.host_mutation_quiescent,
                                   verified_reader=(lambda:verified_rollback_points(host_module,policy))
                                       if policy["schema_version"]=="2.0" else None,
-                                  historical_successors=successors)
+                                  historical_successors=successors,
+                                  recovery_binding=binding if original_source is not None else None)
         names,rows=all_stopped(p["command"],plan["prefixes"])
         need(names==plan["after_names"],"AFTER_INVENTORY")
         verify_inventory(plan,names,rows,planner,policy)
@@ -1440,9 +1707,24 @@ def run_reservation(args,n,p,code,planner,pending,verify_source,wait_fresh,host,
     need(replace_binding is not None and cleanup_binding is not None,"NATIVE_BINDING_REPLACEMENT_PORT")
     record=RESERVATION_LEDGER/args.candidate/args.release_id
     def current_source():
-        need(p["command"]([*p["USER"],"/usr/bin/git","ls-remote",
+        remote=lambda: p["command"]([*p["USER"],"/usr/bin/git","ls-remote",
              "https://github.com/al-teamaot-com/jason.git","refs/heads/main"]).decode().split()
-             ==[args.candidate,"refs/heads/main"],"PROTECTED_SOURCE_ADVANCED")
+        pair=remote()
+        need(len(pair)==2 and pair[1]=="refs/heads/main" and SHA.fullmatch(pair[0]),
+             "PROTECTED_MAIN_UNVERIFIED")
+        def git(*argv):
+            return p["command"]([*p["USER"],"/usr/bin/git","-C",str(p["REPO"]),*argv])
+        def ci(revision):
+            helper=p["native_code"](p["NATIVE"]/"pmv4_e_ci_refresh.py",
+                str(p["NATIVE"]/"pmv4_e_ci_refresh.py"),0,0o444)
+            attestor=helper["load_pinned_attestor"](helper["SOURCE"],production=True)
+            helper["paginate_required_checks"](attestor)
+            return attestor["verify_ci"](revision)
+        def checked():
+            result=remote()
+            return result[0] if len(result)==2 and result[1]=="refs/heads/main" else ""
+        planner["verify_source_continuity"](args.candidate,pair[0],git=git,
+            checked_remote=checked,protected_paths=set(source_hashes),verify_ci=ci)
     def inspect(before=None,binding_before=None):
         desired,preserved=state(host,manifest,p,n,pending)
         raw=p["read"](DESIRED,0,0o600)

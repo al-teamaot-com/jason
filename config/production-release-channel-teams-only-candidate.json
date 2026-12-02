@@ -1,0 +1,5 @@
+{
+  "schema_version": "1.0",
+  "production_freeze": false,
+  "release_approval_channel": "signed_teams_owner_only"
+}

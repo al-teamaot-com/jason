@@ -94,7 +94,7 @@ class ReleaseManagerError(RuntimeError):
 
 
 NATIVE_NORMAL_OWNER_PROOF = Path("/usr/local/lib/jason/owner_signed_release_v2.py")
-NATIVE_NORMAL_OWNER_PROOF_SHA256 = "1200c5b6aedfeae55ceabd32d038c7cbdd1b9510ef9479c56af2107caeaf01f8"
+NATIVE_NORMAL_OWNER_PROOF_SHA256 = "0836b50929540f335caff1871c0471f0e3afb6ceadf577e9e75149607dbaede8"
 
 
 def _load_native_normal_owner_proof():
@@ -1983,13 +1983,32 @@ def _coordinated_breaker_manifest(state_root: Path, baseline: Mapping[str, Any])
     observed = json.loads(result.stdout)
     fields = ("revision", "host_revision", "host_release", "release_manager_source_revision",
               "desired_state_policy_digest", "mobile_release_approval_policy_digest",
-              "mobile_release_approval_mode", "scheduled_control_units")
+              "mobile_release_approval_mode")
     if (not isinstance(observed, dict) or observed.get("schema_version") != "1.0"
             or observed.get("complete") is not True
             or not re.fullmatch(r"[0-9a-f]{64}", str(observed.get("coordinated_readback_sha256") or ""))
             or any(baseline.get(key) is None or observed.get(key) != baseline[key]
                    for key in fields)):
         raise ReleaseManagerError("coordinated read-only health does not match the protected host fingerprint")
+    prior_units = baseline.get("scheduled_control_units")
+    live_units = observed.get("scheduled_control_units")
+    if prior_units != live_units:
+        # The accepted Root-owned engineering retirement removes exactly one
+        # historical user timer. Never waive any other unit or host drift.
+        retired_timer = "jason-pmv4-engineering.timer"
+        expected = dict(prior_units) if isinstance(prior_units, dict) else {}
+        if (not isinstance(prior_units, dict) or not isinstance(live_units, dict)
+                or expected.pop(retired_timer, None) != "active"
+                or live_units != expected):
+            raise ReleaseManagerError("coordinated scheduled control units differ from protected host")
+        routing = accepted_engineering_manager_routing()
+        if (not isinstance(routing, dict)
+                or routing.get("status") != "verified_system_manager"
+                or routing.get("engineering_retired") is not True
+                or routing.get("operational_ready") is not True):
+            raise ReleaseManagerError("accepted Root engineering retirement proof unavailable")
+    elif prior_units is None:
+        raise ReleaseManagerError("coordinated scheduled control units missing from protected host")
     return observed
 
 
@@ -7305,6 +7324,13 @@ def require_retired_mode_approval(state_root: Path, record: Mapping[str, Any]) -
         raise ReleaseManagerError("unfrozen production requires root-attested retirement policy")
     try:
         require_normal_deployment_enabled(state_root, policy)
+        # Both native and historical Release Managers consume the same
+        # Root-custodied setting. A Teams-only rollout must not leave the
+        # old MCP OAuth release path as a fallback. Signed Teams authority is
+        # independently verified by the existing Root-native objective.
+        if proof_module.read_normal_release_approval_channel() == "signed_teams_owner_only":
+            raise ReleaseManagerError(
+                "production release requires original Root-verified signed Teams Owner plan")
         release_id = str(record.get("release_id") or "")
         candidate = str((record.get("release_candidate") or {}).get("candidate_sha") or "")
         if not SHA.fullmatch(candidate) or release_id != record_id(candidate):

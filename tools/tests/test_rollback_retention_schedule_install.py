@@ -75,14 +75,18 @@ def test_existing_pinned_retention_native_upgrades_only_changed_file_and_its_pin
         values[path]=(old_install[key],0,0,0o444)
         policy['file_sha256'][key]=s.raw_digest(old_install[key])
     values[s.POLICY]=(json.dumps(policy).encode(),0,0,0o600)
-    for key,(path,_) in s.REPLACE.items():
-        code[s.REPLACE[key][1]]=values[path][0]
+    # Main contains unrelated reviewed controller changes; the existing
+    # retention upgrade must not install them or change their native pins.
+    for key,(path,source) in s.REPLACE.items():
+        assert code[source] != values[path][0]
     for key,(path,_) in s.NEW.items():
         if key != 'retention_review_native':
             code[s.NEW[key][1]]=old_install[key]
     before,after=s.project_images(policy,code,ops)
     changed=[k for k in before if before[k]!=after[k]]
     assert set(changed)=={s.NEW['retention_review_native'][0],s.POLICY}
+    for path,_ in s.REPLACE.values():
+        assert before[path] == after[path] == values[path]
     assert json.loads(after[s.POLICY][0])['file_sha256']=={
         **policy['file_sha256'], 'retention_review_native':s.raw_digest(code[s.NEW['retention_review_native'][1]])}
     s.replace_images(before,after,ops,{'rename_noreplace':None})
@@ -107,3 +111,79 @@ def test_existing_pinned_upgrade_fails_closed_for_partial_or_modified_modules():
     with pytest.raises(PermissionError,match='PRIOR_FILE'):
         s.project_images(policy,code,ops)
     assert not calls
+
+
+def test_postowner_transient_readback_recovers_without_second_authentication():
+    failures=["ENGINEERING_MANAGER_INSTALL_PIPELINE_READBACK_NOT_CLEAN",
+              "PMV4_PROTECTED_PRODUCTION_BREAKER_OPEN",
+              "PMV4_PRODUCTION_DRIFT_NOT_CLEAR"]
+    clock=[0.0]
+    attempts=[]
+    sleeps=[]
+    def check():
+        attempts.append(clock[0])
+        if failures:
+            raise PermissionError(failures.pop(0))
+        return {'status':'exact_immutable_owner_receipt_verified'}
+    def sleep(seconds):
+        sleeps.append(seconds)
+        clock[0]+=seconds
+    assert s.continue_once_authenticated_with_healthy_gate(check,
+        clock=lambda:clock[0],sleep=sleep,maximum_seconds=120)=={
+        'status':'exact_immutable_owner_receipt_verified'}
+    assert len(attempts)==4 and len(sleeps)==3 and all(x==10 for x in sleeps)
+
+
+@pytest.mark.parametrize('error',["RETENTION_SCHEDULER_APPROVED_SCOPE_CHANGED",
+    "ENGINEERING_MANAGER_INSTALL_APPROVED_SOURCE_CHANGED",
+    "PMV4_COORDINATED_HOST_ANCHOR_DRIFT",
+    "RETENTION_SCHEDULER_INSTALLED_CODE_CHANGED",
+    "RETENTION_SCHEDULER_TARGET_SET",
+    "ENGINEERING_MANAGER_INSTALL_CURRENT_MAIN_CI_NOT_EXACT",
+    "unexpected unsafe error",
+])
+def test_postowner_never_retries_other_denials(error):
+    times=[]
+    def check():
+        times.append(True)
+        raise PermissionError(error)
+    with pytest.raises(PermissionError,match=error):
+        s.continue_once_authenticated_with_healthy_gate(check,
+            clock=lambda:0,sleep=lambda _:pytest.fail('Unsafe retry'))
+    assert times==[True]
+
+
+def test_postowner_retry_window_exhausts_without_reauth_or_weakened_gate():
+    clock=[0.0]
+    calls=[]
+    def check():
+        calls.append(clock[0])
+        raise PermissionError('ENGINEERING_MANAGER_INSTALL_PIPELINE_READBACK_NOT_CLEAN')
+    def sleep(seconds):
+        clock[0]+=seconds
+    with pytest.raises(PermissionError,match='PIPELINE_READBACK_NOT_CLEAN'):
+        s.continue_once_authenticated_with_healthy_gate(check,
+            clock=lambda:clock[0],sleep=sleep,maximum_seconds=16)
+    assert calls==[0,10,16]
+
+
+def test_postowner_rejects_excessive_windows_and_missing_callback():
+    for span in (0,-1,1201,1.5,None):
+        with pytest.raises(PermissionError,match='POST_OWNER_RETRY_BOUNDS'):
+            s.continue_once_authenticated_with_healthy_gate(lambda:True,maximum_seconds=span)
+    with pytest.raises(PermissionError,match='POST_OWNER_RETRY_BOUNDS'):
+        s.continue_once_authenticated_with_healthy_gate(None)
+
+
+def test_authenticated_retry_is_only_after_exact_owner_proof_and_before_root_receipt():
+    from pathlib import Path
+    source=Path(s.__file__).read_text()
+    before=source.index('actor=n["owner"](scope)')
+    owner=source.index('need(actor==OWNER,"OWNER_IDENTITY")',before)
+    retry=source.index('continue_once_authenticated_with_healthy_gate(finalize_approved_scope_only_when_healthy)',owner)
+    receipt=source.index('retention["immutable_record"](n,record/"approval.json",signed)',owner)
+    assert before<owner<receipt<retry
+    assert 'need(make_scope(guard)==scope,"APPROVED_SCOPE_CHANGED")' in source[owner:retry]
+    assert 'need(verify_source()==code,"APPROVED_SOURCE_CHANGED")' in source[owner:retry]
+    assert 'wait_fresh()' in source[owner:retry]
+    assert source.count('actor=n["owner"](scope)')==1

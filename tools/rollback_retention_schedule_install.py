@@ -37,6 +37,53 @@ def need(ok,reason):
     if not ok:raise PermissionError("RETENTION_SCHEDULER_"+reason)
 
 
+# An Owner who has just completed exact authenticated proof must not have to
+# repeat sign-in because a *transient* independent health result raced the
+# five-minute health cadence. This adds no authority or background worker:
+# each bounded attempt reruns the untouched health, source and Root gates,
+# and no Root approval or installation file is written unless all pass.
+POST_OWNER_RETRYABLE_HEALTH_DENIALS=frozenset({
+    "ENGINEERING_MANAGER_INSTALL_PIPELINE_READBACK_NOT_CLEAN",
+    "ENGINEERING_MANAGER_INSTALL_PIPELINE_FRESH_READBACK_UNAVAILABLE",
+    "ENGINEERING_MANAGER_INSTALL_PIPELINE_NATIVE_CORE_HEALTH:authority_health_unverified",
+    "ENGINEERING_MANAGER_INSTALL_PIPELINE_NATIVE_CORE_HEALTH:full_restore_proof_unverified",
+    "ENGINEERING_MANAGER_INSTALL_PIPELINE_NATIVE_CORE_HEALTH:native_health_evidence_unavailable",
+    "ENGINEERING_MANAGER_INSTALL_PIPELINE_NATIVE_CORE_HEALTH:native_health_changed_during_probe",
+    "RETENTION_SCHEDULER_NATIVE_HEALTH",
+    "PMV4_PROTECTED_PRODUCTION_BREAKER_OPEN",
+    "PMV4_PRODUCTION_DRIFT_NOT_CLEAR",
+    "PMV4_PRODUCTION_DRIFT_NOT_FRESH",
+})
+
+
+def continue_once_authenticated_with_healthy_gate(verified_once, *, clock=time.monotonic,
+                                                  sleep=time.sleep, maximum_seconds=1200):
+    """Retain only the in-memory exact identity proof through transient faults.
+
+    Never replay the Owner identity prompt, never treat a failed health read as
+    PASS, and never retry a changed source, scope, archive, file or target.
+    Continuing the same proof requires the original process to remain alive.
+    """
+    need(callable(verified_once) and type(maximum_seconds) is int
+         and 1 <= maximum_seconds <= 1200,"POST_OWNER_RETRY_BOUNDS")
+    deadline=clock()+maximum_seconds
+    attempts=0
+    while True:
+        try:
+            return verified_once()
+        except PermissionError as error:
+            reason=str(error)
+            if reason not in POST_OWNER_RETRYABLE_HEALTH_DENIALS:
+                raise
+            remaining=deadline-clock()
+            if remaining<=0:
+                raise
+            attempts+=1
+            print("POST_OWNER_AUTHENTICATED_SCOPE_PRESERVED_HEALTH_RETRY="+str(attempts)+
+                  " REASON="+reason,flush=True)
+            sleep(min(10.0,remaining))
+
+
 def raw_digest(raw):
     return hashlib.sha256(raw).hexdigest()
 
@@ -73,6 +120,15 @@ def project_images(policy,code,ops):
                  and raw_digest(item[0])==pins[key],"PRIOR_FILE")
         else:need(item is None,"NEW_FILE_EXISTS")
         before[path]=item
+        # An existing verified retention closure already has its native host
+        # and dispatcher. A retention-only maintenance transaction must not
+        # implicitly deploy unrelated controller revisions (and their separately
+        # governed dependency/authority changes). Retain the exact pinned bytes
+        # and include them in the signed before/after scope. First installation
+        # still projects the reviewed host/dispatcher to enable the scheduler.
+        if updating and key in REPLACE:
+            after[path]=item
+            continue
         after[path]=image(code[source],0,0o444)
         updated["file_sha256"][key]=raw_digest(code[source])
     after[POLICY]=image((json.dumps(updated,sort_keys=True,separators=(",",":"))+"\n").encode(),0,0o600)
@@ -111,9 +167,24 @@ def run_action(args,n,p,code,planner,pending,verify_source,wait_fresh,ops,retent
     expected_targets={POLICY}|{v[0] for v in (*NEW.values(),*REPLACE.values())}
     update_existing=set(NEW)<=set(json.loads(base[0])["file_sha256"])
     def current_source():
-        need(p["command"]([*p["USER"],"/usr/bin/git","ls-remote",
+        remote=lambda: p["command"]([*p["USER"],"/usr/bin/git","ls-remote",
              "https://github.com/al-teamaot-com/jason.git","refs/heads/main"]).decode().split()
-             ==[args.candidate,"refs/heads/main"],"PROTECTED_SOURCE_ADVANCED")
+        pair=remote()
+        need(len(pair)==2 and pair[1]=="refs/heads/main" and re.fullmatch(r"[0-9a-f]{40}",pair[0]),
+             "PROTECTED_MAIN_UNVERIFIED")
+        def git(*argv):
+            return p["command"]([*p["USER"],"/usr/bin/git","-C",str(p["REPO"]),*argv])
+        def ci(revision):
+            helper=p["native_code"](p["NATIVE"]/"pmv4_e_ci_refresh.py",
+                str(p["NATIVE"]/"pmv4_e_ci_refresh.py"),0,0o444)
+            attestor=helper["load_pinned_attestor"](helper["SOURCE"],production=True)
+            helper["paginate_required_checks"](attestor)
+            return attestor["verify_ci"](revision)
+        def checked():
+            result=remote()
+            return result[0] if len(result)==2 and result[1]=="refs/heads/main" else ""
+        planner["verify_source_continuity"](args.candidate,pair[0],git=git,
+            checked_remote=checked,protected_paths=set(source_pins),verify_ci=ci)
     def systemctl(*args):
         return p["command"](["/usr/bin/systemctl",*args],90)
     def triggers_active():
@@ -193,6 +264,12 @@ def run_action(args,n,p,code,planner,pending,verify_source,wait_fresh,ops,retent
             "before":{str(k):ops["describe"](v) for k,v in before.items()},
             "after":{str(k):ops["describe"](v) for k,v in after.items()},
             "existing_review_upgrade":update_existing,
+            "approved_inflight_retention":retention["pending_exact_retention_recovery"](
+                p,args.release_id,args.candidate,manifest_sha256=digest(manifest),
+                expected_source_files=set(source_pins)-{
+                    "tools/rollback_retention_schedule_install.py",
+                    "tools/scoped_backport_coordinated_host.py",
+                    "tools/scoped_backport_coordinated_root.py"}),
             "changed_installed_targets":[str(k) for k in sorted(expected_targets,key=str)
                                          if before[k]!=after[k]],
             "preserved":preserved(guard),"temporarily_paused_triggers":list(TRIGGERS),
@@ -210,15 +287,23 @@ def run_action(args,n,p,code,planner,pending,verify_source,wait_fresh,ops,retent
         need(args.scope_sha==sha,"EXACT_SCOPE_APPROVAL")
         actor=n["owner"](scope)
         need(actor==OWNER,"OWNER_IDENTITY")
-        need(verify_source()==code,"APPROVED_SOURCE_CHANGED")
-        wait_fresh()
-        guard=IndependentHostGuard()
-        with guard.host_release_transaction():
-            need(make_scope(guard)==scope,"APPROVED_SCOPE_CHANGED")
-            for path in (ROOT,record.parent,record):retention["private_directory"](path,n,create=True)
-            approval={"scope":scope,"scope_sha256":sha,"owner_oid":actor,"approved_at":now().isoformat(),
-                       "before_images":ops["encode"](before),"after_images":ops["encode"](after)}
-            retention["immutable_record"](n,record/"approval.json",approval)
+        def finalize_approved_scope_only_when_healthy():
+            # On each retry, revalidate exact source, fresh readback, guard,
+            # and re-derived original scope. A failure writes no Root receipt.
+            nonlocal approval
+            need(verify_source()==code,"APPROVED_SOURCE_CHANGED")
+            wait_fresh()
+            guard=IndependentHostGuard()
+            with guard.host_release_transaction():
+                need(make_scope(guard)==scope,"APPROVED_SCOPE_CHANGED")
+                for path in (ROOT,record.parent,record):
+                    retention["private_directory"](path,n,create=True)
+                signed={"scope":scope,"scope_sha256":sha,"owner_oid":actor,
+                        "approved_at":now().isoformat(),
+                        "before_images":ops["encode"](before),"after_images":ops["encode"](after)}
+                retention["immutable_record"](n,record/"approval.json",signed)
+                approval=signed
+        continue_once_authenticated_with_healthy_gate(finalize_approved_scope_only_when_healthy)
     need(approval is not None and approval["scope_sha256"]==digest(scope)
          and scope["manifest_sha256"]==digest(manifest),"DURABLE_APPROVAL")
     result_path=record/"result.json"
