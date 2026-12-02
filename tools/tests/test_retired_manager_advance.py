@@ -142,7 +142,8 @@ def test_native_successor_reuses_original_transaction_surface():
     assert set(original.targets()) < set(obj.targets())
     assert set(obj.targets()) - set(original.targets()) == {
         native.COORDINATED_NORMAL_OWNER_PROOF, native.NATIVE_NORMAL_OWNER_PROOF,
-        native.NATIVE_RELEASE_HOST_RECONCILER, native.COORDINATED_NATIVE_DISPATCH}
+        native.NATIVE_RELEASE_HOST_RECONCILER, native.COORDINATED_NATIVE_DISPATCH,
+        native.COORDINATED_COORDINATOR}
 
 
 def test_native_advance_preflight_reuses_exact_accepted_scope(monkeypatch):
@@ -167,6 +168,10 @@ def test_native_advance_preflight_reuses_exact_accepted_scope(monkeypatch):
     records[historical / native.CLIENT] = old_client
     proof_before = b"previous signed kernel proof"
     dispatch_before = b"previous root coordinated dispatcher"
+    coordinator_before = b"previous pinned root coordinated controller"
+    snapshots[native.COORDINATED_COORDINATOR] = native.image(
+        coordinator_before, 0, 0o444)
+    obj.code["tools/scoped_backport_coordinated.py"] = b"reviewed exact bounded observe root coordinator"
     snapshots[native.COORDINATED_NORMAL_OWNER_PROOF] = native.image(
         proof_before, 0, 0o444)
     snapshots[native.NATIVE_NORMAL_OWNER_PROOF] = native.image(
@@ -190,6 +195,7 @@ def test_native_advance_preflight_reuses_exact_accepted_scope(monkeypatch):
     prior_policy = json.loads(snapshots[native.COORDINATED_POLICY][0])
     prior_policy["file_sha256"]["normal_owner_proof"] = digest(proof_before)
     prior_policy["file_sha256"]["dispatch"] = digest(dispatch_before)
+    prior_policy["file_sha256"]["coordinator"] = digest(coordinator_before)
     snapshots[native.COORDINATED_POLICY] = native.image(blob(prior_policy), 0, 0o600)
     obj.g["accepted_manager_refresh"] = lambda *args: first
     obj.g["validate_manager_advance"] = guard.validate_manager_advance
@@ -210,6 +216,16 @@ def test_native_advance_preflight_reuses_exact_accepted_scope(monkeypatch):
     assert scope["production_authority"] is False
     assert scope["provider_writes"] is False
     assert str(obj.receipt_path) in scope["installation_targets"]
+    assert str(native.COORDINATED_COORDINATOR) in scope["installation_targets"]
+    assert scope["new_coordinator_sha256"] == digest(obj.code["tools/scoped_backport_coordinated.py"])
+    old_coordinator = snapshots[native.COORDINATED_COORDINATOR]
+    assert scope["before"][str(native.COORDINATED_COORDINATOR)] != scope["after"][str(native.COORDINATED_COORDINATOR)]
+    # A foreign coordinator cannot be silently sealed into a new Root receipt.
+    snapshots[native.COORDINATED_COORDINATOR] = native.image(
+        b"foreign root coordinator", 0, 0o444)
+    with pytest.raises(PermissionError, match="PINNED_CLOSURE_DRIFT:coordinator"):
+        obj.inspect_refresh()
+    snapshots[native.COORDINATED_COORDINATOR] = old_coordinator
     obj.approval_bytes = b"original validated owner approval"
     row = json.loads(obj.receipt_from_approval(
         "2026-12-01T00:00:00+00:00", owner, digest(scope)))

@@ -62,6 +62,8 @@ RETIRED_MANAGER_ADVANCE_SOURCES = frozenset(RETIRED_MANAGER_REFRESH_SOURCES | {
     "config/production-release-channel-teams-only-candidate.json",
     "implementation/kernel/signed_owner_release_v2.py",
     "tools/scoped_backport_coordinated_root.py",
+    "tools/scoped_backport_coordinated.py",
+    "tools/tests/test_standing_observe_coordinated_release.py",
     "tools/tests/test_retired_manager_advance.py",
     "tools/tests/test_teams_only_release_channel.py",
     "tools/tests/test_release_manager_host_runner.py",
@@ -88,6 +90,7 @@ READBACK_ADOPTION_TARGET = Path(
 READBACK_ADOPTION_LEDGER = Path("/var/lib/jason-owner-release/native-readback-adoption")
 READBACK_ADOPTION_BEFORE_SHA = "427789c995f71dd72ede5ea5af2a29167711f9a9c23bd12f510a2f7a555fb9b0"
 COORDINATED_HOST = Path("/usr/local/lib/jason/scoped-backport/tools/scoped_backport_coordinated_host.py")
+COORDINATED_COORDINATOR = Path("/usr/local/lib/jason/scoped-backport/tools/scoped_backport_coordinated.py")
 RETIRED_UNITS = (TIMERS[0], SERVICES[0])
 WATCHDOG_UNITS = (TIMERS[1], SERVICES[1])
 OWNER_PROFILE_SOURCE = "config/jason-owner-authorization-profile.json"
@@ -4241,7 +4244,8 @@ class RetiredManagerAdvance(RetiredManagerRefresh):
         return "retired-manager-advance-v2"
 
     def targets(self):
-        return (*super().targets(), COORDINATED_NORMAL_OWNER_PROOF,
+        return (*super().targets(), COORDINATED_COORDINATOR,
+                COORDINATED_NORMAL_OWNER_PROOF,
                 NATIVE_NORMAL_OWNER_PROOF, NATIVE_RELEASE_HOST_RECONCILER,
                 COORDINATED_NATIVE_DISPATCH)
 
@@ -4295,6 +4299,7 @@ class RetiredManagerAdvance(RetiredManagerRefresh):
         expected = {
             ROOT / "manager_guard.py": (0, 0, 0o444),
             COORDINATED_HOST: (0, 0, 0o444),
+            COORDINATED_COORDINATOR: (0, 0, 0o444),
             COORDINATED_POLICY: (0, 0, 0o600),
             LIB / "release_manager_host_runner.py": (1000, 1000, 0o755),
             LIB / CLIENT: (1000, 1000, 0o600),
@@ -4324,6 +4329,7 @@ class RetiredManagerAdvance(RetiredManagerRefresh):
              "RETIRED_MANAGER_INDEPENDENT_HOST_PIN_DRIFT")
         new_host = self.code["tools/scoped_backport_coordinated_host.py"]
         new_host_pin = digest(new_host)
+        new_coordinator = self.code["tools/scoped_backport_coordinated.py"]
         new_proof = self.code["implementation/kernel/signed_owner_release_v2.py"]
         new_dispatch = self.code["tools/scoped_backport_coordinated_root.py"]
         reviewed_reconciler = self.code["tools/release_host_reconcile_worker.py"]
@@ -4361,6 +4367,7 @@ class RetiredManagerAdvance(RetiredManagerRefresh):
         # The protected Root closure pins the parser, both native channels,
         # and the host adapter together; a partial install cannot run.
         keyed = {"host": (COORDINATED_HOST, new_host),
+                 "coordinator": (COORDINATED_COORDINATOR, new_coordinator),
                  "normal_owner_proof": (COORDINATED_NORMAL_OWNER_PROOF, new_proof),
                  "dispatch": (COORDINATED_NATIVE_DISPATCH, new_dispatch)}
         expected_policy = {**policy, "file_sha256": dict(policy["file_sha256"])}
@@ -4396,6 +4403,7 @@ class RetiredManagerAdvance(RetiredManagerRefresh):
             ROOT / "manager_guard.py": image(
                 self.code["tools/pmv4_e_engineering_manager_guard.py"], 0, 0o444),
             COORDINATED_HOST: image(new_host, 0, 0o444),
+            COORDINATED_COORDINATOR: image(new_coordinator, 0, 0o444),
             COORDINATED_NORMAL_OWNER_PROOF: image(new_proof, 0, 0o444),
             NATIVE_NORMAL_OWNER_PROOF: image(new_proof, 0, 0o644),
             NATIVE_RELEASE_HOST_RECONCILER: image(new_reconciler, 0, 0o755),
@@ -4427,6 +4435,7 @@ class RetiredManagerAdvance(RetiredManagerRefresh):
             "new_runner_sha256": digest(new_runner),
             "new_client_sha256": digest(new_client),
             "new_host_sha256": new_host_pin,
+            "new_coordinator_sha256": digest(new_coordinator),
             "new_normal_owner_proof_sha256": digest(new_proof),
             "new_native_owner_proof_sha256": digest(new_proof),
             "new_native_reconciler_sha256": digest(new_reconciler),
