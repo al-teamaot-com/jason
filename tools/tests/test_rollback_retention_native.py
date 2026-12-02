@@ -1101,3 +1101,16 @@ def test_current_terminal_offer_does_not_waive_foreign_active_offer(tmp_path):
     assert actual["release_id"]==active and actual["outcome"]=="failed_before_mutation"
     with pytest.raises(PermissionError,match="ACTIVE_OFFER_EXISTS"):
         n.completed_active_offer(host,active)
+
+
+def test_terminal_reconcile_cannot_abandon_unexpired_approval(failed_retention_fixture,monkeypatch):
+    from datetime import timedelta
+    native,command,prior,manifest,rows,approval=failed_retention_fixture
+    original=(prior/'approval.json').read_bytes()
+    with pytest.raises(PermissionError,match='FAILED_RETENTION_APPROVAL_NOT_EXPIRED'):
+        n.reconcile_failed_retention(native,command,vars(p),prior,manifest,require_expired=True)
+    assert not (prior/'result.json').exists()
+    monkeypatch.setattr(n,'now',lambda:NOW+timedelta(hours=9))
+    result=n.reconcile_failed_retention(native,command,vars(p),prior,manifest,require_expired=True)
+    assert result['removed']==0 and (prior/'approval.json').read_bytes()==original
+    assert n.reconcile_failed_retention(native,command,vars(p),prior,manifest,require_expired=True)==result
