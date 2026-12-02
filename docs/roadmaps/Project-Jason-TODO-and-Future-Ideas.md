@@ -967,6 +967,20 @@ When complete, document the implementation, tests, capability changes, and remai
 - **Decision owner:** Jason Governance Authority / Finance Owner
 - **Review trigger:** Begin with sandbox authorization-behavior proof before any production credential or financial-data activation.
 
+### TODO-FIN-003 — Retrieve original QuickBooks Online customer invoice PDFs
+
+- **Priority:** P2
+- **Status:** Proposed
+- **Risk level:** Moderate
+- **Idea:** Extend the existing governed QuickBooks Online read integration to retrieve the provider-generated original invoice PDF for an exact authorized customer invoice and return it through an approved document-delivery path. Reuse existing accounting identity, authorization, evidence, and document-handling services; do not build a separate invoice workflow.
+- **Why it matters:** A real customer service-documentation review on 2026-12-02 successfully retrieved structured invoice records, but the current connection did not expose the original invoice PDF for download. An invoice summary or locally reconstructed PDF is not the provider original.
+- **Why not now:** Existing finance integration priorities and governed release controls remain in force. Verify provider support and current permissions before selecting the smallest implementation.
+- **Prerequisites:** TODO-FIN-002 financial authorization; existing QuickBooks integration [#1467](https://github.com/al-teamaot-com/jason/issues/1467); supported provider PDF endpoint, bounded exact-invoice selection, approved binary document handling and retention.
+- **Required behavior:** Resolve the exact invoice using the current authorized requester, company/realm, and customer boundary; retrieve the original provider PDF using the existing service identity and independent permission controls; verify document type, invoice identity, and source provenance; return a safely scoped downloadable file. Deny unauthorized or ambiguous requests and report unavailable provider PDFs explicitly. Never send an invoice, alter billing, broaden permissions, or expose customer financial data in public development records as part of retrieval.
+- **Acceptance test:** Verify successful original PDF retrieval and authorized delivery for a controlled invoice; verify file integrity and matching invoice identity; prove wrong-customer, wrong-realm, unauthorized, and unavailable-PDF requests fail closed. Confirm no accounting mutations and independently verify the deployed governed read path before marking implemented.
+- **Decision owner:** Jason Governance Authority / Finance Owner
+- **Review trigger:** Revisit when governed QuickBooks read/document handling and core finance priorities allow the bounded enhancement.
+
 ---
 
 ## Governance and operational maturity
