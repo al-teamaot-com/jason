@@ -316,6 +316,57 @@ def build_worker_replacement_plan(*, profile, observed, source_sha, source_files
     return {**row, "scope_sha256": digest(canon(row))}
 
 
+def build_retired_engineering_resume_review(
+    *, profile, worker_profile, observed, retirement_image, pause_image,
+    source_sha, source_files,
+):
+    """Reuse the native exact worker planner for a dormant post-retirement review.
+
+    No installed Root dispatcher or mutation route is created. A later signed
+    successor must independently verify Root custody, current source CI,
+    owner identity, release/rollback, and service activation before any write.
+    """
+    from tools import pmv4_e_engineering_manager_guard as guard
+    need(isinstance(retirement_image, tuple)
+         and len(retirement_image) == 4
+         and retirement_image[1:] == (0, 0, 0o444)
+         and isinstance(retirement_image[0], bytes),
+         "RESUME_REVIEW_RETIREMENT_CUSTODY")
+    need(isinstance(pause_image, tuple)
+         and len(pause_image) == 4
+         and pause_image[1:] == (1000, 1000, 0o600)
+         and isinstance(pause_image[0], bytes),
+         "RESUME_REVIEW_PAUSE_CUSTODY")
+    worker_plan = build_worker_replacement_plan(
+        profile=worker_profile, observed=observed, source_sha=source_sha,
+        source_files=source_files,
+    )
+    evidence = guard.review_retired_worker_resume_evidence(
+        profile, predecessor_bytes=observed[RECEIPT][0],
+        retirement_bytes=retirement_image[0],
+        owner_pause_bytes=pause_image[0], worker_plan=worker_plan,
+    )
+    review = {
+        "schema_version": "1.0",
+        "status": "source_review_only_not_production_eligible",
+        "action": "REVIEW-EXACT-RETIRED-ENGINEERING-RESUME",
+        "source_sha": source_sha,
+        "review_policy_sha256": digest(canon(profile)),
+        "worker_plan_sha256": worker_plan["scope_sha256"],
+        "retirement_sha256": evidence["retirement_sha256"],
+        "owner_pause_sha256": evidence["pause_sha256"],
+        "selected_workers": evidence["selected_workers"],
+        "required_scheduled_cycles": evidence["required_scheduled_cycles"],
+        "prior_retirement_remains_accepted": True,
+        "owner_pause_remains_effective": True,
+        "native_installation_route_available": False,
+        "production_authority": False,
+        "provider_writes": False,
+        "apply_authorized": False,
+    }
+    return {**review, "review_sha256": digest(canon(review))}
+
+
 def parent_fd(path):
     parent = path.parent
     need(parent.resolve(strict=True) == parent, "PARENT_ALIAS")
