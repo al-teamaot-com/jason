@@ -26,6 +26,9 @@ def isolate_release_mode(monkeypatch):
     from jason_mcp import release_approval_request as issuer
     monkeypatch.setattr(issuer, "read_retired_release_policy", lambda: None)
     monkeypatch.setattr(issuer, "_coordinated_eligibility", lambda _: None)
+    # No test may query or depend on the *live* Root-mounted release channel.
+    monkeypatch.setattr(issuer, "read_normal_release_approval_channel",
+                        lambda: "legacy_oauth_owner")
 
 
 def _record(root: Path, *, state: str = 'production_eligible', sha: str = SHA):
@@ -394,3 +397,53 @@ def test_signed_owner_envelope_binds_exact_root_declared_standing_scope(tmp_path
     assert record['signed_owner_proof']['payload']['scope_sha256'] == SCOPE
     with pytest.raises(PermissionError, match='PROOF_ALREADY_RECORDED'):
         queue_release_approval_request(**args)
+
+def test_normal_coordinated_oauth_issuer_never_spools_under_signed_teams_only(
+    tmp_path, monkeypatch,
+):
+    from jason_mcp import release_approval_request as issuer
+    policy="9"*64
+    view=dict(schema_version="3.0",release_id=RID,candidate_sha=SHA,
+              rollback_sha=PREV,manifest_sha256="8"*64,
+              scope_sha256=SCOPE,release_policy_sha256=policy,
+              status="native_coordinated_eligible_not_approved",
+              production_mutations=False,provider_writes=False,
+              owner_approval_recorded=False,observed_at="2026-12-02T10:00:00Z")
+    spool=tmp_path/"proofs"
+    spool.mkdir(mode=0o700)
+    monkeypatch.setattr(issuer,"COORDINATED_PROOFS",spool)
+    monkeypatch.setattr(issuer,"_coordinated_eligibility",lambda _:dict(view))
+    monkeypatch.setattr(issuer,"read_retired_release_policy",lambda:policy)
+    args=dict(state_root=tmp_path,release_id=RID,candidate_sha=SHA,
+              approved_by=PRINCIPAL,organization_id="aot",
+              verified_token_claims=CLAIMS,service_signer=KEY)
+    for channel in ("signed_teams_owner_only", "unknown"):
+        monkeypatch.setattr(issuer,"read_normal_release_approval_channel",
+                            lambda channel=channel:channel)
+        with pytest.raises(PermissionError,match="SIGNED_TEAMS_PLAN_REQUIRED"):
+            queue_release_approval_request(**args)
+        assert not list(spool.iterdir())
+        assert not (tmp_path/"owner-approval-requests").exists()
+    def denied():
+        raise PermissionError("OWNER_RELEASE_DEPLOYMENT_CONFIG_CUSTODY")
+    monkeypatch.setattr(issuer,"read_normal_release_approval_channel",denied)
+    with pytest.raises(PermissionError,match="DEPLOYMENT_CONFIG_CUSTODY"):
+        queue_release_approval_request(**args)
+    assert not list(spool.iterdir())
+
+
+def test_legacy_retired_release_request_cannot_override_signed_teams_channel(
+    tmp_path, monkeypatch,
+):
+    from jason_mcp import release_approval_request as issuer
+    _record(tmp_path)
+    (tmp_path/"production-deployment-freeze").unlink()
+    monkeypatch.setattr(issuer,"read_retired_release_policy",lambda:"9"*64)
+    monkeypatch.setattr(issuer,"read_normal_release_approval_channel",
+                        lambda:"signed_teams_owner_only")
+    with pytest.raises(PermissionError,match="SIGNED_TEAMS_PLAN_REQUIRED"):
+        queue_release_approval_request(
+            state_root=tmp_path,release_id=RID,candidate_sha=SHA,
+            approved_by=PRINCIPAL,organization_id="aot",
+            verified_token_claims=CLAIMS,service_signer=KEY)
+    assert not (tmp_path/"owner-approval-requests").exists()
