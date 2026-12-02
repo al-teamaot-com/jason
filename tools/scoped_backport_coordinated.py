@@ -81,6 +81,11 @@ REVIEWED_CHANGED_PATHS = frozenset({
     "tools/aot_technician_diagnostic_read_profile.py",
     "tools/tests/test_aot_technician_diagnostic_release_profile.py",
 })
+MCP_ISSUER_PATH = "implementation/mcp_service/src/jason_mcp/release_approval_request.py"
+REVIEWED_TARGET_PATHS = {
+    "jason-runtime": REVIEWED_CHANGED_PATHS,
+    "jason-mcp-pilot": REVIEWED_CHANGED_PATHS | {MCP_ISSUER_PATH},
+}
 
 
 def require_observe_scope(manifest: Mapping) -> None:
@@ -103,7 +108,8 @@ def require_observe_scope(manifest: Mapping) -> None:
         deny("STANDING_OBSERVE_RELEASE_SCOPE_NOT_APPROVED")
     for target in manifest["targets"]:
         projection = manifest["projections"].get(target.get("projection"))
-        if not isinstance(projection, dict) or set(projection.get("changed_files", ())) != REVIEWED_CHANGED_PATHS:
+        expected = REVIEWED_TARGET_PATHS[target["name"]]
+        if not isinstance(projection, dict) or set(projection.get("changed_files", ())) != expected:
             deny("STANDING_OBSERVE_PROJECTION_NOT_EXACT")
 
 

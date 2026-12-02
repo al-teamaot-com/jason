@@ -39,7 +39,7 @@ Only source profile `aot-standing-endpoint-observe-v1`, normal schema 3, with
 `standing_authority=true` and `provider_writes_allowed=false` may use the
 source-bound standing-OBSERVE exception. The exact two targets are
 `jason-runtime` and `jason-mcp-pilot`. Both projections must carry exactly the
-15 merged diagnostic source paths, including their versioned ON profile and
+bounded diagnostic source paths, including their versioned ON profile and
 classifier/security tests. The source reads the exact ON declaration at
 both projected candidate commits and protected main. The private exact
 manifest, signer, release policy, reviewed source SHA, image digests, rollback
@@ -103,3 +103,20 @@ signed-in actual AOT staff users, representative workstation/server reads,
 recorded Datto terminal stdout/stderr, negative denied requests, audit,
 Ticket Core continuity, Runtime/MCP health, breaker/drift and rollback
 readiness. Do not mark #2904 complete until live acceptance succeeds.
+
+## December 1 — exact MCP issuer closure correction
+
+The original two fifteen-file projections passed their local diagnostic tests,
+but the MCP baseline also requires the coordinated approval issuer's new
+`standing_authority=true` envelope acceptance from the merged native source.
+Retain the original Runtime projection unchanged. Replace only the MCP projection
+with immutable, published source `93956a71cead824da5af062bc4a5f13432c50044`
+under `refs/heads/prep/aot-observe-mcp-issuer-20261201`; it descends from the
+same signed MCP rollback baseline and changes exactly **16** paths. Exact
+binary patch SHA256:
+`b41551dbabe5223d2cfd1ecb29612374cd5e39e1d317b6c20796b9e76af8fd20`.
+The extra MCP source file is exactly
+`implementation/mcp_service/src/jason_mcp/release_approval_request.py`,
+identical by Git blob to merged protected main. The native manifest must prove
+that MCP path is present and is forbidden in the Runtime projection. No new
+provider operation or production activation is implied.

@@ -21,7 +21,7 @@ def reviewed_manifest():
             name: {"candidate_sha": sha if i == 0 else "e" * 40,
                    "rollback_sha": baseline if i == 0 else "f" * 40,
                    "snapshot_ref": "refs/heads/prep/aot-observe-" + name,
-                   "changed_files": sorted(co.REVIEWED_CHANGED_PATHS),
+                   "changed_files": sorted(co.REVIEWED_CHANGED_PATHS | ({co.MCP_ISSUER_PATH} if name == "mcp" else set())),
                    "patch_sha256": "1" * 64}
             for i, name in enumerate(("runtime", "mcp"))
         },
@@ -75,6 +75,8 @@ def test_exact_two_component_source_bound_observe_profile_and_readonly_environme
     lambda m: m["projections"]["runtime"]["changed_files"].append("tools/privileged.py"),
     lambda m: m["projections"]["runtime"]["changed_files"].remove(co.PROFILE_SOURCE),
     lambda m: m["projections"]["runtime"]["changed_files"].remove("implementation/connectors/datto_rmm/readonly_powershell.py"),
+    lambda m: m["projections"]["mcp"]["changed_files"].remove(co.MCP_ISSUER_PATH),
+    lambda m: m["projections"]["runtime"]["changed_files"].append(co.MCP_ISSUER_PATH),
     lambda m: m["projections"].update(extra=deepcopy(m["projections"]["runtime"])),
     lambda m: m.update(schema_version="2.0"),
 ))
