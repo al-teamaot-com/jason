@@ -501,6 +501,101 @@ def review_retired_worker_resume_evidence(
     }
 
 
+def review_retired_owner_pause_escrow(
+    profile, *, original_pause_bytes, retirement_record_bytes,
+    accepted_retirement_bytes, verified_release_bytes,
+    active_pause_observed,
+):
+    """Pure source review of the exact conditional Owner pause retirement.
+
+    No live Root custody or Owner authority is established here. The installed
+    Root successor must independently read and attest the original objects.
+    """
+    required = {
+        "schema_version", "mode", "original_pause_sha256",
+        "pause_retirement_record_sha256", "accepted_retirement_sha256",
+        "verified_release_readback_sha256", "verified_release_id",
+        "active_pause_path", "escrow_original_path", "escrow_record_path",
+        "require_active_pause_absent", "production_authority", "provider_writes",
+    }
+    need(isinstance(profile, dict) and set(profile) == required
+         and profile.get("schema_version") == "1.0"
+         and profile.get("mode") == "retired_owner_pause_review_only"
+         and all(exact(profile.get(key), 64) for key in (
+             "original_pause_sha256", "pause_retirement_record_sha256",
+             "accepted_retirement_sha256", "verified_release_readback_sha256"))
+         and isinstance(profile.get("verified_release_id"), str)
+         and profile["verified_release_id"].startswith("release-")
+         and 16 <= len(profile["verified_release_id"][8:]) <= 40
+         and all(ch in "0123456789abcdef"
+                 for ch in profile["verified_release_id"][8:])
+         and profile.get("require_active_pause_absent") is True
+         and profile.get("production_authority") is False
+         and profile.get("provider_writes") is False
+         and active_pause_observed is None,
+         "POSTPAUSE_REVIEW_POLICY_OR_LIVE_PAUSE")
+    paths = (
+        "active_pause_path", "escrow_original_path", "escrow_record_path"
+    )
+    need(all(isinstance(profile.get(k), str)
+             and profile[k].startswith("/var/lib/jason/openclaw/support-repair/")
+             and ".." not in profile[k].split("/")
+             for k in paths)
+         and profile["active_pause_path"] != profile["escrow_original_path"]
+         and profile["escrow_record_path"]
+             == profile["escrow_original_path"][:-5] + ".retirement-receipt.json",
+         "POSTPAUSE_REVIEW_PATHS")
+    for k, raw in (
+        ("original_pause_sha256", original_pause_bytes),
+        ("pause_retirement_record_sha256", retirement_record_bytes),
+        ("accepted_retirement_sha256", accepted_retirement_bytes),
+        ("verified_release_readback_sha256", verified_release_bytes),
+    ):
+        need(isinstance(raw, bytes) and 0 < len(raw) < 2000000
+             and digest(raw) == profile[k], "POSTPAUSE_REVIEW_IMAGE:" + k)
+    pause = json.loads(original_pause_bytes)
+    receipt = json.loads(retirement_record_bytes)
+    retirement = json.loads(accepted_retirement_bytes)
+    release = json.loads(verified_release_bytes)
+    need(pause.get("schema_version") == "1.0"
+         and pause.get("status") == "paused_by_owner"
+         and pause.get("scope", {}).get("action")
+             == "TEMPORARY_OWNER_ENGINEERING_PAUSE_FOR_TEAMS_RELEASE"
+         and pause.get("scope", {}).get("owner_identity")
+             == "verified_licensed_jason_owner"
+         and pause.get("recovery", "").startswith(
+             "Only the exact matching Owner pause receipt may be removed after coordinated Teams completion"),
+         "POSTPAUSE_REVIEW_ORIGINAL_PAUSE_INVALID")
+    need(retirement.get("state") == "accepted"
+         and receipt.get("action")
+             == "RETIRE_EXACT_OWNER_ENGINEERING_PAUSE_AFTER_VERIFIED_TEAMS_COMPLETION"
+         and receipt.get("original_sha256") == profile["original_pause_sha256"]
+         and receipt.get("pause_scope_sha256") == pause["scope_sha256"]
+         and receipt.get("original_pause_path") == profile["active_pause_path"]
+         and receipt.get("preserved_original_path") == profile["escrow_original_path"]
+         and receipt.get("completion_release_id") == profile["verified_release_id"]
+         and receipt.get("accepted_root_engineering_retirement_sha256")
+             == profile["accepted_retirement_sha256"]
+         and receipt.get("root_release_status") == "verified_component_release"
+         and receipt.get("root_retirement_altered") is False
+         and receipt.get("engineering_services_activated") is False
+         and receipt.get("production_release_performed") is False
+         and release.get("status") == "verified_component_release"
+         and release.get("release_id") == profile["verified_release_id"],
+         "POSTPAUSE_REVIEW_RETIREMENT_OR_RELEASE_INVALID")
+    return {
+        "status": "source_only_retired_pause_evidence_reviewed",
+        "active_pause_observed": False,
+        "historical_pause_sha256": digest(original_pause_bytes),
+        "retirement_record_sha256": digest(retirement_record_bytes),
+        "accepted_root_retirement_sha256": digest(accepted_retirement_bytes),
+        "completed_release_readback_sha256": digest(verified_release_bytes),
+        "requires_live_root_and_owner_admission": True,
+        "production_authority": False,
+        "provider_writes": False,
+    }
+
+
 def properties(name, *, user):
     need(name in UNITS, "UNKNOWN_UNIT")
     cmd = ["/usr/bin/systemctl"]

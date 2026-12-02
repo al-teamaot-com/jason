@@ -367,6 +367,60 @@ def build_retired_engineering_resume_review(
     return {**review, "review_sha256": digest(canon(review))}
 
 
+def build_postpause_resume_review(
+    *, active_review_profile, escrow_review_profile, worker_profile,
+    observed, retirement_image, archived_pause_image, retire_event_image,
+    root_component_image, live_pause_snapshot, source_sha, source_files,
+):
+    """Combine existing Root/worker plan-only review with verified pause escrow.
+
+    Root acceptance, deployment and schedule activation remain unavailable.
+    """
+    from tools import pmv4_e_engineering_manager_guard as guard
+    need(live_pause_snapshot is None, "POSTPAUSE_ACTIVE_PAUSE_STILL_PRESENT")
+    need(isinstance(archived_pause_image, tuple)
+         and archived_pause_image[1:] == (1000,1000,0o600),
+         "POSTPAUSE_ESCROW_CUSTODY")
+    need(isinstance(retire_event_image, tuple)
+         and retire_event_image[1:] == (1000,1000,0o600),
+         "POSTPAUSE_RECORD_CUSTODY")
+    need(isinstance(root_component_image, tuple)
+         and root_component_image[1] == 0
+         and root_component_image[3] & 0o022 == 0,
+         "POSTPAUSE_ROOT_READBACK_CUSTODY")
+    historical = build_retired_engineering_resume_review(
+        profile=active_review_profile, worker_profile=worker_profile,
+        observed=observed, retirement_image=retirement_image,
+        pause_image=archived_pause_image, source_sha=source_sha,
+        source_files=source_files,
+    )
+    retired = guard.review_retired_owner_pause_escrow(
+        escrow_review_profile,
+        original_pause_bytes=archived_pause_image[0],
+        retirement_record_bytes=retire_event_image[0],
+        accepted_retirement_bytes=retirement_image[0],
+        verified_release_bytes=root_component_image[0],
+        active_pause_observed=live_pause_snapshot,
+    )
+    need(historical["status"] == "source_review_only_not_production_eligible"
+         and historical["owner_pause_sha256"] ==
+             retired["historical_pause_sha256"],
+         "POSTPAUSE_HISTORICAL_REVIEW_MISMATCH")
+    row = {
+        "schema_version": "1.0",
+        "status": "source_only_postpause_review_not_production_eligible",
+        "historical_review_sha256": historical["review_sha256"],
+        "postpause_review_sha256": digest(canon(retired)),
+        "original_owner_pause_retired": True,
+        "root_engineering_retirement_preserved": True,
+        "native_installation_route_available": False,
+        "production_authority": False,
+        "provider_writes": False,
+        "apply_authorized": False,
+    }
+    return {**row, "review_sha256": digest(canon(row))}
+
+
 def parent_fd(path):
     parent = path.parent
     need(parent.resolve(strict=True) == parent, "PARENT_ALIAS")
