@@ -58,6 +58,11 @@ MAINTENANCE_ACTION_SCOPES = (
      "title": "Publish a reviewed Root-owned JSON workflow policy",
      "component_id": "coordinated-release", "capability_name": "release.production.native.promote",
      "capability_version": "2.0.0"},
+    {"action_id": "ACTIVATE-EXACT-BOUNDED-POSTRETIREMENT-ENGINEERING-REVIEW",
+     "scope_schema_id": "bounded-engineering-activation-v1",
+     "title": "Activate exact bounded engineering reviewer",
+     "component_id": "coordinated-release", "capability_name": "release.production.native.promote",
+     "capability_version": "2.0.0"},
 )
 ANCHOR_EXTENSION_FILES = (
     "tools/owner_objective_authority_enrollment.py",
@@ -80,6 +85,13 @@ ANCHOR_EXTENSION_FILES = (
     "tools/pmv4_mcp_projection.py",
     "tools/pmv4_ticket_core_exact_projection.py",
     "tools/pmv4_e_ticket_owner_readback.py",
+    "tools/owner_objective_bounded_engineering_release.py",
+    "tools/pmv4_e_engineering_manager_install.py",
+    "tools/pmv4_e_engineering_manager_guard.py",
+    "tools/pmv4_e_bounded_review_guard.py",
+    "tools/support_repair_host_worker.py",
+    "tools/pmv4_e_dispatch_install.py",
+    "tools/parallel_development_install.py",
 )
 
 
@@ -533,6 +545,11 @@ def production_handler(action, schema):
                             "root-json-policy-publication-v1"):
         from tools import owner_objective_root_json_policy as domain
         return domain, domain.review_publication, domain.dispatch_publication_handoff
+    if (action, schema) == (
+            "ACTIVATE-EXACT-BOUNDED-POSTRETIREMENT-ENGINEERING-REVIEW",
+            "bounded-engineering-activation-v1"):
+        from tools import owner_objective_bounded_engineering_release as domain
+        return domain, domain.review_activation, domain.dispatch_activation_handoff
     raise PermissionError("OBJECTIVE_EXACT_PRODUCTION_ACTION_REQUIRED")
 
 def main():

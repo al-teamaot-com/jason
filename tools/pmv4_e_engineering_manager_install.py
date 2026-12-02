@@ -538,6 +538,7 @@ def build_inert_bounded_engineering_unit_plan(
         "existing_root_retirement_kept": True,
         "active_owner_pause_reintroduction_allowed": False,
         "profile_sha256": digest(canon(bounded_profile)),
+        "allowed_support_items": list(bounded_profile["allowed_support_items"]),
         "worker_before_sha256": digest(worker_before),
         "worker_after_sha256": digest(worker_after),
         "separate_bounded_guard_sha256": digest(bounded_guard_source),
@@ -556,6 +557,209 @@ def build_inert_bounded_engineering_unit_plan(
         "actual_scheduled_cycles_verified": 0,
     }
     return {**row, "scope_sha256": digest(canon(row))}
+
+
+BOUNDED_REVIEW_ACTION = (
+    "ACTIVATE-EXACT-BOUNDED-POSTRETIREMENT-ENGINEERING-REVIEW"
+)
+BOUNDED_REVIEW_SCHEMA = "bounded-engineering-activation-v1"
+BOUNDED_REVIEW_GUARD = ROOT / "bounded_review_guard.py"
+BOUNDED_REVIEW_POLICY = Path(
+    "/etc/jason-owner-release/engineering-resume/bounded-admission.json"
+)
+BOUNDED_REVIEW_PROOF = RECEIPT.with_name(
+    "bounded-engineering-original-teams-plan.json"
+)
+BOUNDED_REVIEW_RECEIPT = RECEIPT.with_name(
+    "bounded-engineering-activation-accepted.json"
+)
+BOUNDED_REVIEW_WORKER = LIB / "support_repair_host_worker.py"
+
+
+def build_bounded_root_transaction_scope(
+    *, inert_plan, source_sha, rollback_sha, root_retirement_raw,
+    pause_escrow_raw, pause_retirement_raw, signed_release_policy_raw,
+    observed_worker_before, observed_root_manager_guard_sha256,
+):
+    """Pure bounded transaction envelope for EXISTING signed native Root control.
+
+    Not an installer or an approval. The original signed Teams claim must
+    later bind this exact scope; final proof/receipt bytes are derived only
+    AFTER independent Root verification of that claim under native locks.
+    """
+    sha40=lambda x:isinstance(x,str) and re.fullmatch(r"[0-9a-f]{40}",x)
+    sha64=lambda x:isinstance(x,str) and re.fullmatch(r"[0-9a-f]{64}",x)
+    need(sha40(source_sha) and sha40(rollback_sha)
+         and source_sha!=rollback_sha, "BOUNDED_ROOT_EXACT_SOURCE_REVISIONS")
+    expected_inert={
+        "schema_version", "status", "stage",
+        "existing_root_retirement_kept",
+        "active_owner_pause_reintroduction_allowed",
+        "profile_sha256", "allowed_support_items",
+        "worker_before_sha256", "worker_after_sha256",
+        "separate_bounded_guard_sha256", "source_unit_sha256",
+        "before", "after", "enable_timer", "restart_services",
+        "provider_writes", "production_authority",
+        "root_signed_owner_release_required", "root_successor_installed",
+        "actual_scheduled_cycles_verified", "scope_sha256",
+    }
+    need(isinstance(inert_plan,dict)
+         and set(inert_plan)==expected_inert
+         and inert_plan.get("schema_version")=="1.0"
+         and inert_plan.get("status")
+            == "source_only_disabled_unit_plan_not_root_eligible"
+         and inert_plan.get("stage")=="inert_disabled_only"
+         and inert_plan.get("enable_timer") is False
+         and inert_plan.get("restart_services") is False
+         and inert_plan.get("root_successor_installed") is False
+         and inert_plan.get("root_signed_owner_release_required") is True
+         and inert_plan.get("actual_scheduled_cycles_verified")==0
+         and inert_plan.get("existing_root_retirement_kept") is True
+         and inert_plan.get("active_owner_pause_reintroduction_allowed") is False
+         and sha64(inert_plan.get("profile_sha256"))
+         and sha64(inert_plan.get("worker_before_sha256"))
+         and sha64(inert_plan.get("worker_after_sha256"))
+         and sha64(inert_plan.get("separate_bounded_guard_sha256"))
+         and inert_plan.get("source_unit_sha256")=={
+             name:inert_plan.get("after",{}).get(
+                 str(SYSTEM_UNITS/name),{}).get("sha256")
+             for name in BOUNDED_REVIEW_UNITS
+         }
+         and inert_plan.get("production_authority") is False
+         and inert_plan.get("provider_writes") is False,
+         "BOUNDED_ROOT_REVIEWED_INERT_SCOPE_REQUIRED")
+    item_scope=dict(inert_plan)
+    scope_sha=item_scope.pop("scope_sha256",None)
+    need(sha64(scope_sha) and scope_sha==digest(canon(item_scope)),
+         "BOUNDED_ROOT_INERT_SCOPE_HASH")
+    need(isinstance(observed_worker_before,bytes)
+         and 1000<len(observed_worker_before)<=1000000
+         and digest(observed_worker_before)==inert_plan["worker_before_sha256"]
+         and sha64(observed_root_manager_guard_sha256),
+         "BOUNDED_ROOT_OBSERVED_SOURCE_IMAGE")
+    need(all(isinstance(raw,bytes) and 32<len(raw)<131072
+             for raw in (root_retirement_raw,pause_escrow_raw,
+                         pause_retirement_raw,signed_release_policy_raw)),
+         "BOUNDED_ROOT_EVIDENCE_BYTES")
+    try:
+        retirement=json.loads(root_retirement_raw)
+        pause=json.loads(pause_escrow_raw)
+        event=json.loads(pause_retirement_raw)
+        channel=json.loads(signed_release_policy_raw)
+    except (ValueError,TypeError,UnicodeError,KeyError) as exc:
+        raise PermissionError("BOUNDED_ROOT_EVIDENCE_UNTRUSTED") from exc
+    need(retirement.get("action")==RETIRE_ACTION
+         and retirement.get("state")=="accepted"
+         # The separately accepted later Root manager refresh may have a
+         # DIFFERENT installed guard. Do not rewrite historical retirement.
+         and sha64(retirement.get("guard_sha256"))
+         and pause.get("status")=="paused_by_owner"
+         and pause.get("scope",{}).get("action")
+             =="TEMPORARY_OWNER_ENGINEERING_PAUSE_FOR_TEAMS_RELEASE"
+         and event.get("action")
+             =="RETIRE_EXACT_OWNER_ENGINEERING_PAUSE_AFTER_VERIFIED_TEAMS_COMPLETION"
+         and event.get("original_sha256")==digest(pause_escrow_raw)
+         and event.get("accepted_root_engineering_retirement_sha256")
+             ==digest(root_retirement_raw)
+         and event.get("engineering_services_activated") is False
+         and event.get("root_retirement_altered") is False
+         and event.get("production_release_performed") is False,
+         "BOUNDED_ROOT_ORIGINAL_RETIREMENT_LINKAGE")
+    need(channel.get("release_approval_channel")=="signed_teams_owner_only"
+         and channel.get("production_freeze") is False,
+         "BOUNDED_ROOT_SIGNED_TEAMS_POLICY_REQUIRED")
+    image_targets={
+        str(BOUNDED_REVIEW_WORKER),
+        str(BOUNDED_REVIEW_GUARD),
+        str(BOUNDED_REVIEW_POLICY),
+        str(SYSTEM_UNITS/"jason-bounded-engineering-review.service"),
+        str(SYSTEM_UNITS/"jason-bounded-engineering-review.timer"),
+        str(BOUNDED_REVIEW_RECEIPT),
+        str(BOUNDED_REVIEW_PROOF),
+    }
+    staged=dict(inert_plan["before"])
+    after=dict(inert_plan["after"])
+    need(set(staged)=={
+         str(BOUNDED_REVIEW_GUARD),
+         str(SYSTEM_UNITS/"jason-bounded-engineering-review.service"),
+         str(SYSTEM_UNITS/"jason-bounded-engineering-review.timer"),
+         }
+         and all(value is None for value in staged.values())
+         and set(after)==set(staged)
+         and all(isinstance(value,dict) and sha64(value.get("sha256"))
+                 and value.get("uid")==value.get("gid")==0
+                 for value in after.values())
+         and after.get(str(BOUNDED_REVIEW_GUARD),{}).get("sha256")
+             == inert_plan["separate_bounded_guard_sha256"],
+         "BOUNDED_ROOT_INERT_EXACT_TARGET_SET")
+    before={
+        **staged,
+        str(BOUNDED_REVIEW_WORKER):{
+            "sha256":digest(observed_worker_before),
+            "uid":1000,"gid":1000,"mode":"0o700",
+            "bytes":len(observed_worker_before)},
+        str(BOUNDED_REVIEW_POLICY):None,
+        str(BOUNDED_REVIEW_RECEIPT):None,
+        str(BOUNDED_REVIEW_PROOF):None,
+    }
+    projected={
+        **after,
+        str(BOUNDED_REVIEW_WORKER):{
+            "sha256":inert_plan["worker_after_sha256"],
+            "uid":1000,"gid":1000,"mode":"0o700"},
+        str(BOUNDED_REVIEW_POLICY):{
+            "sha256":inert_plan["profile_sha256"],
+            "uid":0,"gid":0,"mode":"0o444"},
+        # Only the signed original Teams claim produces these two images;
+        # this source envelope does NOT construct or accept arbitrary files.
+        str(BOUNDED_REVIEW_RECEIPT):"DERIVE_FROM_VERIFIED_ORIGINAL_TEAMS_CLAIM",
+        str(BOUNDED_REVIEW_PROOF):"DERIVE_FROM_VERIFIED_ORIGINAL_TEAMS_CLAIM",
+    }
+    need(set(before)==image_targets and set(projected)==image_targets
+         and isinstance(inert_plan.get("allowed_support_items"),list)
+         and len(inert_plan["allowed_support_items"])==1
+         and re.fullmatch(r"SUPPORT-(?:[A-Z]+-[0-9]+|AUTO-[A-F0-9]{12})",
+                          inert_plan["allowed_support_items"][0]) is not None,
+         "BOUNDED_ROOT_NO_EXTRA_TARGETS")
+    row={
+        "schema_version":"1.0",
+        "action":BOUNDED_REVIEW_ACTION,
+        "scope_schema_id":BOUNDED_REVIEW_SCHEMA,
+        "capability":"release.production.native.promote@2.0.0",
+        "component_id":"coordinated-release",
+        "source_sha":source_sha,
+        "rollback_sha":rollback_sha,
+        "target_support_items":list(inert_plan["allowed_support_items"]),
+        "inert_source_scope_sha256":scope_sha,
+        "retirement_sha256":digest(root_retirement_raw),
+        "escrow_pause_sha256":digest(pause_escrow_raw),
+        "pause_retirement_event_sha256":digest(pause_retirement_raw),
+        "production_approval_policy_sha256":digest(signed_release_policy_raw),
+        "original_retirement_guard_sha256":retirement["guard_sha256"],
+        "original_manager_guard_sha256":observed_root_manager_guard_sha256,
+        "installed_target_before":before,
+        "reviewed_target_after":projected,
+        "new_root_policy_directory":{
+            "path":str(BOUNDED_REVIEW_POLICY.parent),
+            "uid":0,"gid":0,"mode":"0o755",
+            "before":"absent","rollback":"remove_only_if_empty",
+        },
+        "requires_original_teams_signed_claim":True,
+        "requires_held_native_root_lock":True,
+        "requires_exact_protected_main_ci":True,
+        "requires_rollback_and_native_revalidation":True,
+        "standing_authority":False,
+        "production_authority":False,
+        "provider_writes":False,
+        "source_merge_allowed":False,
+        "restarts_existing_services":False,
+        "restores_retired_engineering_units":False,
+        "enable_new_timer_before_approval":False,
+        "root_activation_performed":False,
+        "actual_scheduled_cycles_verified":0,
+        "rollback":"restore_exact_before_images_and_retain_original_signed_claim",
+    }
+    return {**row,"scope_sha256":digest(canon(row))}
 
 
 def parent_fd(path):

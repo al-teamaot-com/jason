@@ -48,12 +48,14 @@ Two NEW names, distinct from the separately retired original service:
   jason-bounded-engineering-review.timer
 
 The two templates live under infrastructure/isolated-services/bounded-engineering/
-and are NOT connected to production installation, desired-state inventory,
-recovery scheduler, service manager or GitHub deployment.
+and are NOT installed or enabled in production. They are now *source-connected*
+to an explicitly typed, separately Root-approved native activation transaction,
+which is itself NOT installed or admitted in the live Root catalog.
 They intentionally have no systemd [Install] target. The service requires a
-FUTURE missing Root-owned activation receipt and the existing manager's
-currently unsupported --require-bounded-review admission mode. It also calls
-the existing governed release gate and checks the old pause remains absent.
+FUTURE missing Root-owned activation receipt and the distinct Root sidecar
+bounded_review_guard.py --require-bounded-review mode, which is absent.
+It also calls the existing governed release gate and checks the old pause
+remains absent.
 Directly copying or starting these files must NOT be used to work around Root.
 
 The service runs as UID1000 with strict sandbox and explicit diagnostic
@@ -67,26 +69,67 @@ and different old/new worker images. It returns source-only not Root-eligible,
 enable_timer=false, root_successor_installed=false, no provider or production
 authority, and zero observed scheduled cycles.
 
-## Missing signed successor and live operational acceptance
+## Native signed-Teams transaction SOURCE — still not activated
 
-A NEW post-retirement Root transaction path must still be implemented and
-reviewed. It must reuse existing Root locks, current protected main and CI,
-immutable release history, licensed Owner Teams issuer and signed claim,
-accepted retirement and pause escrow, worker+unit source hashes, observed
-custody and complete exact rollback. It must update Root guard,
-desired-state/health/readback and immutable unit inventory together.
-No old timer may be restored. One original signed Teams Owner decision
-must bind the complete exact fixed install/activation envelope.
+The subsequent Dec 2 engineering source adds an exact typed Root action to
+the EXISTING shared native Teams Objective registry:
 
-The first bound service install must be disabled/inert until that admission
-completes. After independent Root/rollback and breaker checks, enable only
-the fixed bounded schedule; verify two distinct real cycles, one actual
-support diagnostic progression, no duplicate claims, and no unrelated PR,
-provider, container or Ticket Core side effects. An inactive or foreign
-receipt must fail closed.
+- action_id: ACTIVATE-EXACT-BOUNDED-POSTRETIREMENT-ENGINEERING-REVIEW
+- scope_schema_id: bounded-engineering-activation-v1
+- component: coordinated-release
+- capability: release.production.native.promote@2.0.0
 
-This source does not itself implement the authenticated Root successor.
-Its tests do not prove operational autonomous work. Keep issue #1304 open.
+This is reviewed SOURCE ONLY. The installed Root native registration is still
+production@1 and does not admit the new typed v2 action. The live independent
+Root manager and its accepted retirement are NOT modified by source publication.
+
+The added tools/owner_objective_bounded_engineering_release.py adapter uses the
+original licensed Owner service principal, original authenticated signed Teams
+card, original Root objective store, Root generation/action admission, the
+existing transaction locks and the existing native Root source-CI verifier.
+There is no second approval service, database, Root interpreter, scheduler
+controller, or alternate human owner identity. It cannot select a release
+until a separate governed installation of a NEW independently source-pinned
+generation admits this exact action under the current signed Teams policy.
+
+The exact native transaction source binds seven fixed file targets:
+(1) existing support worker with exact original before-image;
+(2) a NEW independent Root bounded admission guard (old manager_guard
+remains untouched);
+(3) new Root-owned bounded policy;
+(4-5) NEW static bounded-review .service and .timer;
+(6) immutable Root original Teams-plan proof;
+(7) immutable accepted Root activation receipt.
+It also explicitly binds creation/rollback of the sole new Root-owned
+policy directory. The source manager is Root-versioned and the support item
+ID is policy-configured, never selected from caller-provided arbitrary paths.
+
+The native Root transaction keeps a durable immutable original signed
+intent with complete before AND after images before the first mutation.
+It installs the exact seven reviewed images, systemd daemon-reloads, verifies
+the new STATIC timer is initially stopped, starts ONLY the new bounded timer,
+and independently verifies protected Runtime, MCP, Teams gateway and Ticket
+Core identities plus the original manager and retirement. A failure at any
+file write/start/readback boundary stops only the new bounded unit names,
+reverts the exact previous image set, removes the new Root directory only
+if empty, and persists a rollback receipt. Interrupted work can read the
+already retained original signed Teams claim and original byte images;
+it must never reissue/replay authorization or treat a rollback as success.
+
+**Still required before real engineering execution:** This source must pass
+real protected-main CI, receive normal source review/authorized merge, and
+be independently admitted through the current installed signed Teams Root
+generation upgrade. The fully disclosed exact Root activation requires its
+original signed licensed Owner Teams decision and independent one-use claim.
+Only after that can the new Root timer be installed and started. After the
+first actual scheduled run, verify a second separate observed cycle and real
+source evidence/diagnostic progression, without duplicate model calls,
+source merges, provider writes, service restarts or Ticket Core regression.
+
+As of this draft source, no original Teams release claim for this action has
+been issued/consumed, no Root install has run, no new unit exists, and the
+production SUPPORT-OPS-054 record remains blocked. Source test success is
+NOT operational acceptance. Keep issue #1304 open.
 
 
 ## Additional Root guard source reader (same existing manager, no new issuer)
@@ -142,12 +185,13 @@ production repair, or permission to re-open exhausted AI calls.
 ### Corrected Root trust boundary — immutable manager guard
 
 The Dec 2 continuation independently established that
-manager_guard.py is pinned by the December 1 engineering retirement receipt.
-Changing it directly would invalidate the existing accepted retirement chain
-even for a perfectly well-intentioned read-only flag. The candidate therefore
-restores the original manager_guard.py BYTE FOR BYTE from protected main and
-puts the optional read-only admission under an independently pinned and
-root-installed bounded_review_guard.py. It executes the existing immutable
+manager_guard.py is pinned by the accepted Root manager receipt lineage.
+Changing it directly would invalidate the current accepted Root manager
+chain even for a perfectly well-intentioned read-only flag. The candidate
+preserves the existing source guard's post-retirement review functions and
+does not root-install or overwrite the actual running manager_guard.py.
+It instead puts the optional read-only admission under an independently pinned
+and separately Root-installed bounded_review_guard.py. It executes the existing immutable
 Root manager status() first via a fixed absolute Root-installed file, validates
 its own absolute execution entry, and requires its new original-signed-Teams
 activation receipt to pin its own image SHA256. The new bounded systemd

@@ -459,6 +459,8 @@ PRODUCTION_ACTION_SCOPES = {
     "ALIGN-EXACT-JSON-REGISTRY-CONSUMERS": "json-registry-consumer-alignment-v1",
     "PUBLISH-EXACT-EXTERNAL-TICKET-JSON-SELECTION": "external-ticket-json-selection-v1",
     "PUBLISH-EXACT-ROOT-JSON-POLICY": "root-json-policy-publication-v1",
+    "ACTIVATE-EXACT-BOUNDED-POSTRETIREMENT-ENGINEERING-REVIEW":
+        "bounded-engineering-activation-v1",
 }
 PRODUCTION_PUBLICATION = (
     "PUBLISH-EXACT-EXTERNAL-TICKET-JSON-SELECTION", "external-ticket-json-selection-v1")
