@@ -140,6 +140,132 @@ def claim_bounded_review_cycle(
     return True
 
 
+def bounded_review_existing_verified_evidence(
+    *, repo: Path, spool: Path, item: Mapping[str, str], record: dict[str, Any],
+    gate: Any, policy: Mapping[str, Any],
+) -> bool:
+    """Resume a previously issued exact evidence request without replaying it.
+
+    The original evidence-starvation recovery already consumed its one retry.
+    A diagnosis-only lane may inspect its immutable successful response and
+    exact current tracked source, but it must never queue a new edit plan.
+    """
+    if (record.get('phase') != 'blocked'
+            or record.get('reason') !=
+                'EvidenceToolError: source evidence turn budget exhausted'):
+        return False
+    rid = str(record.get('evidence_upgrade_recovery_request_id') or '')
+    original_rid = str(record.get('evidence_upgrade_original_request_id') or '')
+    expected_source = str(record.get('evidence_upgrade_source_revision') or '')
+    if (not re.fullmatch(r'[0-9a-f]{64}', rid)
+            or not re.fullmatch(r'[0-9a-f]{64}', original_rid)
+            or not re.fullmatch(r'[0-9a-f]{40}', expected_source)):
+        return False
+
+    def verified_json(path: Path):
+        try:
+            meta = path.lstat()
+            if (not stat.S_ISREG(meta.st_mode) or path.is_symlink()
+                    or meta.st_uid != os.getuid() or meta.st_nlink != 1
+                    or meta.st_mode & 0o022 or not 0 < meta.st_size <= 250000):
+                return None
+            raw = path.read_bytes()
+            if len(raw) != meta.st_size:
+                return None
+            value = json.loads(raw)
+            return (value, hashlib.sha256(raw).hexdigest()) if isinstance(value,dict) else None
+        except (OSError, TypeError, ValueError, json.JSONDecodeError):
+            return None
+
+    req = verified_json(spool/'reasoning'/'requests'/(rid+'.json'))
+    resp = verified_json(spool/'reasoning'/'responses'/(rid+'.json'))
+    if req is None or resp is None:
+        return False
+    request, request_sha = req
+    response, response_sha = resp
+    if (request_id(request) != rid
+            or request.get('request_id') != rid
+            or request.get('kind') != 'edit_plan'
+            or request.get('support_item') != item['id']
+            or response.get('request_id') != rid
+            or response.get('kind') != 'edit_plan'
+            or response.get('status') != 'succeeded'
+            or response.get('support_item') != item['id']
+            or not isinstance(response.get('result'),Mapping)):
+        return False
+    context = request.get('context')
+    ancestry = context.get('evidence_starvation_recovery') if isinstance(context,Mapping) else None
+    result = response['result']
+    if (not isinstance(ancestry,Mapping)
+            or ancestry.get('previous_request_id') != original_rid
+            or ancestry.get('corrected_source_revision') != expected_source
+            or ancestry.get('retry_limit') != 1
+            or result.get('blocked_reason')
+            or result.get('edits')
+            or not isinstance(result.get('evidence_requests'),list)):
+        return False
+    asked = []
+    for value in result['evidence_requests'][:6]:
+        if not isinstance(value,Mapping) or value.get('tool') != 'read_source':
+            continue
+        path = value.get('path')
+        if (not isinstance(path,str)
+                or not re.fullmatch(r'[A-Za-z0-9_./-]{1,220}',path)
+                or path.startswith('/') or '..' in path.split('/')
+                or path in asked or gate.path_denial_reason(path,dict(policy))):
+            continue
+        asked.append(path)
+    if not asked:
+        return False
+    receipts = []
+    for path in asked[:2]:
+        # Read current fetched protected source through Git; do not check out,
+        # write, or alter the historical repair worktree.
+        revision='origin/main:'+path
+        try:
+            size=int(run(['git','cat-file','-s',revision],cwd=repo))
+            if not 0 < size <= 500000:
+                continue
+            result_process = subprocess.run(
+                ['git','show',revision],cwd=str(repo),
+                stdout=subprocess.PIPE,stderr=subprocess.PIPE,
+                timeout=12,check=False,
+            )
+            if result_process.returncode != 0 or len(result_process.stdout) != size:
+                continue
+            receipts.append({
+                'path':path,
+                'current_source_sha256':
+                    hashlib.sha256(result_process.stdout).hexdigest(),
+                'bytes':size,
+            })
+        except (WorkerError,OSError,ValueError,TypeError):
+            continue
+    if not receipts:
+        return False
+    record.update({
+        'phase':'bounded_review_complete',
+        'bounded_review':{
+            'status':'previously_requested_source_evidence_verified',
+            'original_request_id':rid,
+            'request_sha256':request_sha,
+            'response_sha256':response_sha,
+            'historical_response_unchanged':True,
+            'read_source_receipts':receipts,
+            'current_source_count':len(receipts),
+            'diagnosis_only':True,
+            'new_reasoning_requests_issued':0,
+            'source_publication_allowed':False,
+            'source_merge_allowed':False,
+            'provider_writes_allowed':False,
+            'production_release_allowed':False,
+            'at':now(),
+        },
+        'updated_at':now(),
+    })
+    return True
+
+
 def bounded_diagnosis_step(
     *, repo: Path, spool: Path, item: Mapping[str, str],
     record: dict[str, Any], gate: Any, repair_policy: Mapping[str, Any],
@@ -3850,6 +3976,20 @@ def main() -> int:
     state.pop('upstream_deferred', None)
     gate = load_gate(repo)
     policy = gate.load_json(repo / 'config' / 'autonomous-repair-release-policy.json')
+
+    if bounded is not None:
+        item = next((row for row in support
+                     if row['id'] == bounded['allowed_support_items'][0]),None)
+        blocked = state['items'].get(bounded['allowed_support_items'][0])
+        if (item is not None and isinstance(blocked,dict)
+                and bounded_review_existing_verified_evidence(
+                    repo=repo,spool=spool,item=item,record=blocked,
+                    gate=gate,policy=policy)):
+            state['bounded_recovery_cycle']['completed_at']=now()
+            state['updated_at']=now()
+            save_state(state_path,state)
+            print('BOUNDED_PREVIOUSLY_REQUESTED_EVIDENCE_VERIFIED')
+            return 0
 
     if bounded is not None:
         # Only the existing evidence-verified repair can readmit this one ID.

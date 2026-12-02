@@ -87,3 +87,50 @@ receipt must fail closed.
 
 This source does not itself implement the authenticated Root successor.
 Its tests do not prove operational autonomous work. Keep issue #1304 open.
+
+
+## Additional Root guard source reader (same existing manager, no new issuer)
+
+The existing manager-guard source now has a typed
+--require-bounded-review read-only admission. Its production use requires
+a new root-custodied
+/etc/jason-owner-release/pmv4-e/bounded-engineering-activation-accepted.json
+issued by a FUTURE approved native transaction, plus a Root-owned original
+Teams-claim proof and the installed Root-owned bounded policy. No such
+receipt or authorized tool path exists in production as of this source
+review. The currently installed Root guard does not recognize the new flag.
+
+The proposed guard calls the unchanged accepted Root manager status first.
+It denies wrong service identity or cgroup, a recreated Owner pause, a
+missing/changed receipt or Root receipt directory, mismatched original
+retirement/pause escrow hashes, changed Teams-claim proof, root policy,
+installed worker bytes, either fixed unit hash or activation context.
+It requires the bounded service actually be activating within the intended
+systemd unit and the distinct new timer active but STATIC, not enabled
+persistently across reboot. That matches deliberately inert source templates
+with no [Install] target. It cannot grant the normal engineering work queue,
+restore the old timer or start an arbitrary service.
+
+**Critical authorization boundary:** The Root-custodied Teams-claim proof is
+a record created ONLY after a future independently authenticated original
+Teams decision has been cryptographically verified and consumed by Jason's
+existing original signed-Teams approval service and Root-native transaction.
+The guard verifies its exact Root binding and hashes but does not itself
+verify signatures or issue a decision. A mutable JSON file, source test,
+draft PR, terminal prompt or the historically available Entra device-code
+verifier is NOT a substitute for a newly approved original Teams release.
+No Teams enrollment, claim, transaction, Root receipt or service start
+has occurred under this source-only work.
+
+## Existing SUPPORT-OPS-054 evidence and safe pilot-read readiness
+
+A further reusable bounded branch recognizes a *previously consumed*
+evidence-starvation request on the already blocked support record. It
+verifies the exact content-addressed request, corresponding successful
+response, one-time source-upgrade ancestry and current permitted tracked
+source bytes. It does not issue another reasoning request, reset an
+exhausted budget, perform an edit or merge code. A read-only dry run
+against the actual live SUPPORT-OPS-054 record and current protected main
+validated this path; the original production record stayed blocked.
+This is a real source-read preflight but NOT a scheduled worker cycle,
+production repair, or permission to re-open exhausted AI calls.
