@@ -16,6 +16,8 @@ class RootReached(Exception):
         ((), None),
         (("--apply",), "FAILED_RETENTION_RECONCILIATION_NO_REMOVAL"),
         (("--resume",), "FAILED_RETENTION_RECONCILIATION_NO_REMOVAL"),
+        (("--scope-sha", "a" * 64), "FAILED_RETENTION_RECONCILIATION_NO_REMOVAL"),
+        (("--verify-activation",), "FAILED_RETENTION_RECONCILIATION_NO_REMOVAL"),
         (("--reserve-capacity",), "ARGPARSE_EXCLUSIVE"),
         (("--assess-capacity",), "ARGPARSE_EXCLUSIVE"),
         (("--recover",), "HISTORICAL_SUCCESSOR_EXACT_RETENTION_PROFILE_ONLY"),
