@@ -322,6 +322,13 @@ def main() -> int:
     try:
         need(sys.argv[1:] in ([], ["--capture-native-health"]), "CLI_SCOPE")
         if sys.argv[1:]:
+            # Native health capture uses the fixed production component reader
+            # and its pinned legacy host observer, both strictly read-only.
+            # This entrypoint executes in a separate process: do not inherit
+            # an interactive builder's unrelated Docker endpoint into either
+            # the fixed inspect or the nested live_runtime/live_mcp readers.
+            os.environ.pop("DOCKER_HOST", None)
+            os.environ.pop("DOCKER_CONTEXT", None)
             print(json.dumps(capture_native_host(), sort_keys=True))
         else:
             state = verify_live()

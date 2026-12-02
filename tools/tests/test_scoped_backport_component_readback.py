@@ -205,3 +205,31 @@ def test_fixed_docker_observer_still_fails_closed_on_invalid_health(monkeypatch,
     monkeypatch.setattr(r.subprocess, "run", lambda *args, **kwargs: result)
     with pytest.raises(r.ComponentReadbackDenied):
         r.inspect_components()
+
+
+def test_native_capture_cli_does_not_forward_builder_endpoint_to_nested_observer(monkeypatch, capsys):
+    import json
+    monkeypatch.setattr(r.sys, "argv", ["scoped_backport_component_readback.py", "--capture-native-health"])
+    monkeypatch.setenv("DOCKER_HOST", "unix:///run/user/1000/unavailable-builder.sock")
+    monkeypatch.setenv("DOCKER_CONTEXT", "unrelated-builder")
+    monkeypatch.setenv("JASON_UNRELATED_NONSECRET", "preserved")
+    def verified_capture():
+        assert "DOCKER_HOST" not in r.os.environ
+        assert "DOCKER_CONTEXT" not in r.os.environ
+        assert r.os.environ.get("JASON_UNRELATED_NONSECRET") == "preserved"
+        return {"schema_version": "1.0", "complete": True}
+    monkeypatch.setattr(r, "capture_native_host", verified_capture)
+    assert r.main() == 0
+    assert json.loads(capsys.readouterr().out) == {"schema_version": "1.0", "complete": True}
+
+
+def test_ordinary_readback_cli_does_not_mutate_developer_docker_environment(monkeypatch, capsys):
+    import json
+    monkeypatch.setattr(r.sys, "argv", ["scoped_backport_component_readback.py"])
+    monkeypatch.setenv("DOCKER_HOST", "unix:///run/user/1000/unavailable-builder.sock")
+    monkeypatch.setenv("DOCKER_CONTEXT", "unrelated-builder")
+    monkeypatch.setattr(r, "verify_live", lambda: None)
+    assert r.main() == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "legacy"
+    assert r.os.environ["DOCKER_HOST"].endswith("unavailable-builder.sock")
+    assert r.os.environ["DOCKER_CONTEXT"] == "unrelated-builder"
