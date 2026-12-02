@@ -135,3 +135,71 @@ before/after image and **does not replace that file**. Only changed, Root-pinned
 bytes are atomically swapped. This distinction is covered by source regressions
 and preserves unrelated installed hardening during future controller-only
 maintenance.
+
+## December 2 source-only follow-up: registered Root deployment-policy transaction
+
+The existing signed controller revision is installed and independently verified.
+The Owner-approved target `signed_teams_owner_only` remains **inactive** in the
+effective Root-owned `normal-release-policy/deployment.json`. A source JSON
+candidate does not authorize an in-place Root edit. The existing generic
+Root JSON publisher is scoped to a different, initially absent policy
+under `coordinated-readback`; do not redirect it to deployment.json or
+change its security/custody contract implicitly.
+
+This change **reuses the established native engineering-manager install
+entrypoint** with a typed `--normal-release-channel` configuration profile.
+It does not install a second worker, token issuer, scheduler, queue, new
+approval service, arbitrary file writer, or standing provider permission.
+The only permitted target is the existing Root-owned 0644 deployment JSON.
+The exact reviewed before-image must retain `production_freeze=false` and
+the existing legacy release channel. The reviewed source candidate has
+the same schema and freeze value, with the single additional validated
+`release_approval_channel=signed_teams_owner_only` setting.
+
+Read-only preflight binds the **current signed protected-main SHA and CI**,
+canonical licensed Owner profile, both identical installed Root release-proof
+copies, their existing coordinated policy pin, the current Root enforcement
+readback, fresh closed-breaker production health, unchanged incident hold,
+and before/after bytes and custody into one SHA-256 scope. No Owner proof
+is requested for a preflight.
+
+A separately approved **exact authenticated licensed Owner** action
+`ADOPT-EXACT-NORMAL-RELEASE-CHANNEL` may reuse the existing installed
+Entra challenge and shared native Root locks. After rechecking that scope
+and current source, it seals the original policy and Owner approval to
+an immutable Root ledger, performs one atomic compare-and-swap of the
+fixed deployment file, requires independent installed Root proof/host
+readback of the newly selected channel, rechecks drift/breaker/hold,
+then records a terminal result. It performs **zero container or service
+restarts**, no provider write, no new release approval, and no freeze
+or incident-hold change. Failures restore only the exact approved original
+bytes; foreign bytes halt closed. Interrupted attempts can only recover
+to the original policy under the original immutable Owner evidence.
+
+### Operational rollout prerequisites and exclusions
+
+This is **source review only** until a distinct exact-main protected merge,
+native read-only preflight and fresh licensed Owner action are accepted.
+The transaction does not by itself send Teams messages or grant a signed
+Teams release. The existing canonical Teams plan issuer and coordinated
+Root release objective are separate: genuine licensed Owner Approve/Deny,
+wrong identity, expiry, replay, changed scope, exact Root admission,
+outcome/rollback and one actually verified MCP release remain mandatory.
+
+The running MCP container was independently observed on December 2 using
+an older packaged `signed_owner_release_v2.py` without
+`read_normal_release_approval_channel()`. The **installed Root controller**
+has the checked, updated reader and is the production admission boundary.
+The MCP `jason_mcp_status.release_approval_policy.teams_required` field
+currently reflects an older protected-LKG `owner_reviewed` status and must
+not be misrepresented as the new Root channel. Before claiming operational
+activation, verify the actual mounted Root channel, host/dispatcher denial
+of legacy bearer promotion, Teams signed claim admission and MCP-facing
+status alignment in a separately reviewed release.
+
+Finally, the original `release-51ac2fb902ae1346` MCP canary has an
+immutable terminal `rollback_verified` transaction and consumed historical
+Owner proof. It is **not eligible for another first attempt** under the
+same release ID. A fresh governed release offer must have its own exact
+manifest/rollback, checked capacity and newly authenticated Teams decision.
+Do not delete or rewrite the historical transaction to make it eligible.
