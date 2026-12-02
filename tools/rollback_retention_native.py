@@ -1303,6 +1303,35 @@ def verify_terminal_coordinated_release(host, manifest, host_module):
     return actual
 
 
+def validate_unfrozen_release_channel(raw):
+    """Accept only the exact historic or separately signed Teams-only policy.
+
+    This config is a release-mode guard, not authority to archive, modify
+    capacity or promote. Preserve the strict historical no-extra-keys contract
+    and reject integer/other truthiness masquerading as an unfrozen Boolean.
+    """
+    def unique_fields(pairs):
+        result = {}
+        for key, value in pairs:
+            need(key not in result, "FREEZE_POLICY")
+            result[key] = value
+        return result
+    try:
+        doc = json.loads(raw, object_pairs_hook=unique_fields)
+    except (ValueError, TypeError):
+        need(False, "FREEZE_POLICY")
+    base = {"schema_version", "production_freeze"}
+    need(isinstance(doc, dict)
+         and set(doc) in (base, base | {"release_approval_channel"})
+         and doc["schema_version"] == "1.0"
+         and type(doc["production_freeze"]) is bool
+         and doc["production_freeze"] is False
+         and ("release_approval_channel" not in doc
+              or doc["release_approval_channel"] == "signed_teams_owner_only"),
+         "FREEZE_POLICY")
+    return doc
+
+
 def state(host, manifest, p, n, pending, *, completed_release=False, host_module=None):
     if completed_release:
         need(host_module is not None,"TERMINAL_VERIFIER_REQUIRED")
@@ -1335,7 +1364,7 @@ def state(host, manifest, p, n, pending, *, completed_release=False, host_module
     hold=p["read"](n["HOLD"],1000,0o664)
     need(digest(hold)==n["HOLD_HASH"],"INCIDENT_HOLD_CHANGED")
     config=p["read"](NORMAL/"deployment.json",0,0o644)
-    need(json.loads(config)=={"schema_version":"1.0","production_freeze":False},"FREEZE_POLICY")
+    validate_unfrozen_release_channel(config)
     preserved={"desired_policy_sha256":digest(desired_raw),"hold_sha256":digest(hold),
                "deployment_config_sha256":digest(config),"release_policy_sha256":manifest["release_policy_sha256"],
                "components":host.original_components,"protected":host.snapshot_protected(),
