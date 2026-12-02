@@ -1114,3 +1114,52 @@ def test_terminal_reconcile_cannot_abandon_unexpired_approval(failed_retention_f
     result=n.reconcile_failed_retention(native,command,vars(p),prior,manifest,require_expired=True)
     assert result['removed']==0 and (prior/'approval.json').read_bytes()==original
     assert n.reconcile_failed_retention(native,command,vars(p),prior,manifest,require_expired=True)==result
+
+
+@pytest.mark.parametrize("doc", [
+    {"schema_version": "1.0", "production_freeze": False},
+    {"schema_version": "1.0", "production_freeze": False,
+     "release_approval_channel": "signed_teams_owner_only"},
+])
+def test_retention_accepts_only_two_reviewed_unfrozen_release_channel_configs(doc):
+    # Existing historic and new signed Teams channel both remain read-only
+    # release states; neither creates a new promotion or retirement approval.
+    assert n.validate_unfrozen_release_channel(json.dumps(doc).encode()) == doc
+
+
+@pytest.mark.parametrize("invalid", [
+    {"schema_version": "1.0", "production_freeze": True},
+    {"schema_version": "1.0", "production_freeze": True,
+     "release_approval_channel": "signed_teams_owner_only"},
+    {"schema_version": "1.0", "production_freeze": False,
+     "release_approval_channel": "legacy_oauth_owner"},
+    {"schema_version": "1.0", "production_freeze": False,
+     "release_approval_channel": "any_other_channel"},
+    {"schema_version": "1.0", "production_freeze": False,
+     "release_approval_channel": "signed_teams_owner_only", "extra": True},
+    {"schema_version": "2.0", "production_freeze": False,
+     "release_approval_channel": "signed_teams_owner_only"},
+    {"schema_version": "1.0", "production_freeze": 0},
+    {"schema_version": "1.0", "production_freeze": "false"},
+    {"schema_version": "1.0", "release_approval_channel": "signed_teams_owner_only"},
+    {"production_freeze": False},
+    {}, [], True, None,
+])
+def test_retention_denies_foreign_or_mutating_release_channel_config(invalid):
+    with pytest.raises(PermissionError, match="ROLLBACK_RETENTION_NATIVE_FREEZE_POLICY"):
+        n.validate_unfrozen_release_channel(json.dumps(invalid).encode())
+
+
+@pytest.mark.parametrize("bad", [b"", b"{", b"NaN", b"not-json"])
+def test_retention_denies_unparseable_release_policy(bad):
+    with pytest.raises(PermissionError, match="ROLLBACK_RETENTION_NATIVE_FREEZE_POLICY"):
+        n.validate_unfrozen_release_channel(bad)
+
+
+def test_retention_denies_duplicate_signed_channel_keys():
+    for raw in (
+        b'{"schema_version":"1.0","production_freeze":false,"production_freeze":false}',
+        b'{"schema_version":"1.0","production_freeze":false,"release_approval_channel":"signed_teams_owner_only","release_approval_channel":"legacy_oauth_owner"}',
+    ):
+        with pytest.raises(PermissionError, match="ROLLBACK_RETENTION_NATIVE_FREEZE_POLICY"):
+            n.validate_unfrozen_release_channel(raw)
