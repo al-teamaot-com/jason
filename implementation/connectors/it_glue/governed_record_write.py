@@ -204,6 +204,11 @@ class ItGlueGovernedRecordWriter:
             raise ConnectorAuthorizationError("IT_GLUE_CROSS_CLIENT_WRITE_DENIED")
         if attrs.get("restricted") is not False:
             raise ConnectorAuthorizationError("IT_GLUE_RESTRICTED_OR_UNKNOWN_RECORD")
+        # These special-purpose records must not be silently rewritten by
+        # an ordinary documentation plan, even if restricted is false.
+        if (attrs.get("archived") is True or attrs.get("my-glue") is True
+                or attrs.get("public") is True):
+            raise ConnectorAuthorizationError("IT_GLUE_NONROUTINE_RECORD_DENIED")
         revision = attrs.get("updated-at")
         if not isinstance(revision, str) or not revision.strip():
             raise ConnectorAuthorizationError("IT_GLUE_REVISION_UNVERIFIED")
@@ -427,7 +432,9 @@ class ItGlueGovernedRecordWriter:
         if state.method == "POST":
             checks.pop("organization_id", None)
             checks.pop("organization-id", None)
-            checks.pop("is_uploaded", None)
+            # Native documents must be independently observed as editable
+            # before a successful create is reported. Never infer mode from
+            # the request payload or silently accept an uploaded document.
             # Server uses dash-case response keys.
             checks = {k.replace("_", "-"): v for k, v in checks.items()}
         if any(observed.get(k) != v for k, v in checks.items()):

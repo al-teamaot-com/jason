@@ -69,6 +69,7 @@ class Transport:
         self.raise_after_write = False
         self.folder_org = 81
         self.folder_restricted = False
+        self.document_readback_mode = False
         self.existing = {
             "id": "101",
             "type": kind,
@@ -104,6 +105,8 @@ class Transport:
             if self.readback_corrupt and self.writes:
                 data["attributes"]["name"] = "bad readback"
                 data["attributes"]["traits"] = {"domain": "bad readback"}
+            if self.kind == "documents" and self.writes:
+                data["attributes"]["is-uploaded"] = self.document_readback_mode
             return {"data": data}
         assert method in ("POST", "PATCH")
         self.writes += 1
@@ -248,6 +251,35 @@ def test_document_creation_produces_native_editable_document(ready):
     assert result.data["jasonVerification"]["readbackVerified"]
     assert t.existing["attributes"]["is-uploaded"] is False
     assert t.writes == 1
+
+
+@pytest.mark.parametrize("provider_document_mode", [True, None, "unknown"])
+def test_document_create_rejects_wrong_or_unknown_provider_mode(ready, provider_document_mode):
+    writer, t, *_ = harness("documents")
+    t.document_readback_mode = provider_document_mode
+    plan = writer.prepare_governed_execution(request(
+        "it_glue.document.create",
+        name="Verification Needs Editable Document",
+        request_id="approved-native-readback-test-20261203",
+    ))
+    with pytest.raises(RuntimeError, match="READBACK_MISMATCH"):
+        writer.execute_governed_execution(plan)
+    assert t.writes == 1
+    # One claim consumed; never issue a duplicate create on partial success.
+    with pytest.raises(ConnectorAuthorizationError, match="ALREADY_CLAIMED"):
+        writer.execute_governed_execution(plan)
+    assert t.writes == 1
+
+
+@pytest.mark.parametrize("mode", ["archived", "public", "my-glue"])
+def test_nonroutine_records_blocked_before_metadata_changes(ready, mode):
+    writer, transport, *_ = harness("documents")
+    transport.existing["attributes"][mode] = True
+    with pytest.raises(ConnectorAuthorizationError, match="NONROUTINE_RECORD_DENIED"):
+        writer.prepare_governed_execution(request(
+            "it_glue.document.update", resource_id=101, name="Do not touch",
+        ))
+    assert transport.writes == 0
 
 
 def test_document_metadata_update_does_not_change_restriction_or_public(ready):
