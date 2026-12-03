@@ -205,6 +205,37 @@ def test_creates_only_once_with_durable_claim_and_get_readback(ready, cap, kwarg
     assert t.writes == 1
 
 
+def test_native_document_can_be_created_at_root_without_folder(ready):
+    writer, t, *_ = harness("documents")
+    plan = writer.prepare_governed_execution(request(
+        "it_glue.document.create", name="Governed Test Document",
+        request_id="approved-root-document-20261203-0001",
+    ))
+    assert plan.action_method == "POST"
+    assert plan.opaque.desired_attributes == {
+        "organization_id": 81,
+        "name": "Governed Test Document",
+        "public": False,
+        "is_uploaded": False,
+    }
+    assert not any("/relationships/document_folders/" in url
+                   for method, url, _ in t.calls)
+    result = writer.execute_governed_execution(plan)
+    assert result.data["jasonVerification"]["readbackVerified"]
+    assert t.writes == 1
+
+
+@pytest.mark.parametrize("invalid", [None, "", 0, -1, "wrong", False])
+def test_requested_invalid_document_folder_fails_closed(ready, invalid):
+    writer, t, *_ = harness("documents")
+    with pytest.raises(ValueError, match="IT_GLUE_FOLDER_INVALID"):
+        writer.prepare_governed_execution(request(
+            "it_glue.document.create", name="Invalid Folder Test",
+            folder_id=invalid, request_id="approved-root-document-20261203-0002",
+        ))
+    assert t.writes == 0
+
+
 def test_document_creation_produces_native_editable_document(ready):
     writer, t, *_ = harness("documents")
     plan = writer.prepare_governed_execution(request(

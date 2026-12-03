@@ -223,10 +223,14 @@ class ItGlueGovernedRecordWriter:
                          "flexible-asset-type-id": _id(a.get("flexible_asset_type_id"), "TYPE"),
                          "traits": _traits(a.get("traits"))}
             elif cap == "it_glue.document.create":
-                required = {"name", "folder_id", "request_id"}
+                # A root-level native document needs no folder. A supplied
+                # folder must still be independently checked for client scope.
+                required = {"name", "request_id"}
                 attrs = {"organization_id": org, "name": _name(a.get("name")),
-                         "document_folder_id": _id(a.get("folder_id"), "FOLDER"),
                          "public": False, "is_uploaded": False}
+                if "folder_id" in a:
+                    required.add("folder_id")
+                    attrs["document_folder_id"] = _id(a["folder_id"], "FOLDER")
             else:
                 required = {"name", "configuration_type_id", "request_id"}
                 attrs = {"name": _name(a.get("name")),
@@ -288,8 +292,8 @@ class ItGlueGovernedRecordWriter:
             root = self._get("/organizations/" + str(org), headers)
             if root.get("type") != "organizations" or str(root.get("id")) != str(org):
                 raise ConnectorAuthorizationError("IT_GLUE_CLIENT_ORGANIZATION_UNVERIFIED")
-            if cap == "it_glue.document.create":
-                # Folder must be in the same verified client organization.
+            if cap == "it_glue.document.create" and "document_folder_id" in attrs:
+                # A named folder must belong to the same verified client.
                 folder_id = attrs["document_folder_id"]
                 folder = self._get("/organizations/" + str(org) +
                                    "/relationships/document_folders/" + str(folder_id),

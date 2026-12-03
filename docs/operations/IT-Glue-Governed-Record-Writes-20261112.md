@@ -221,3 +221,9 @@ Source-only continuation, isolated from production and other feature work:
 - All production and vendor writes remain OFF; no boundary ledger, OpenBao AppRole, active Jason runtime, release breaker, or unrelated PR was modified.
 
 Acceptance remains gated on a separately authenticated exact release scope with a validated AOT IT Glue boundary, the existing-key dedicated writer AppRole, bounded fresh synthetic test records, provider-backed create/content/readback and deny checks, production service health, rollback and ADR-014 requester/audit controls. This source change does not waive the remaining full CRUD scope.
+
+## December 3, 2026 - native root-level document creation for bounded acceptance
+
+The vendor API documents `document_folder_id` as optional on document creation. The original source unnecessarily required a preexisting folder even for a new native root document. `it_glue.document.create` now accepts either exactly `{name,request_id}` for root creation or `{name,folder_id,request_id}` for a selected folder, rejecting all other keys. A supplied folder ID is still independently read and checked against the exact client organization and unrestricted folder status. Root creation still independently reads/verifies the organization itself, uses `is_uploaded=false` for a native editable document, requires a durable one-shot POST claim, and independently reads back the new document.
+
+Source-only positive tests cover new root creation and provider readback; negative tests cover invalid specified folder types/IDs. This change creates no provider object in production. The Owner-designated AOT 5710249 acceptance remains limited to a newly authorized synthetic record after exact release authorization.
