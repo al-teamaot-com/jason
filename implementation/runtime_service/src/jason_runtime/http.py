@@ -129,6 +129,18 @@ class RuntimeHttpApplication:
                 {"status": "rejected", "error_code": "json_object_required"},
             )
 
+        # Teams carries notifications and signed, structured approval/review card
+        # decisions only. Never forward free-form messages or vendor attachments
+        # to the model-backed conversation or legacy document-extraction path.
+        # The ingress still authenticates and validates every permitted callback.
+        interaction = payload.get("interaction")
+        if (not isinstance(interaction, Mapping)
+                or not isinstance(interaction.get("kind"), str)
+                or not interaction["kind"].strip()):
+            return HttpResponse(400, {
+                "status": "rejected", "error_code": "teams_structured_interaction_only"
+            })
+
         # Application-layer Ed25519 authentication, replay checks, Teams identity
         # evidence validation and all Jason governance occur inside ingress.handle().
         result = dict(self.ingress.handle(payload))
