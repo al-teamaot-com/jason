@@ -312,6 +312,68 @@ class ProductionDriftGuardTests(unittest.TestCase):
             result = guard.evaluate(config())
         self.assertTrue(any(p["kind"] == "failed_user_unit" and p["unit"] == "jason-release-manager.service" for p in result["problems"]))
 
+    def test_breaker_recovery_pair_is_exact_optional_allowlist_not_blanket_exception(self):
+        policy = json.loads(
+            (ROOT / "config" / "production-desired-state.json").read_text(encoding="utf-8")
+        )
+        pair = {
+            "jason-release-breaker-recovery.service",
+            "jason-release-breaker-recovery.timer",
+        }
+        self.assertTrue(pair.issubset(set(policy["allowed_user_units"])))
+        self.assertFalse(pair.intersection(policy["required_user_units"]))
+        self.assertEqual(len(policy["allowed_user_units"]),
+                         len(set(policy["allowed_user_units"])))
+
+        system_units = set(policy["required_system_units"]) | set(policy["allowed_system_units"])
+        core_user_units = (
+            set(policy["required_user_units"]) | set(policy["allowed_user_units"])
+        ) - pair
+        for installed in (set(), pair):
+            for unreviewed in (set(), {"jason-unreviewed-worker.timer"}):
+                with self.subTest(installed=sorted(installed),
+                                  unreviewed=sorted(unreviewed)):
+                    with (
+                        patch.object(guard, "unit_names",
+                                     side_effect=[system_units,
+                                                  core_user_units | installed | unreviewed]),
+                        patch.object(guard, "active_state", return_value="active"),
+                        patch.object(guard, "unit_properties", return_value={
+                            "ExecStart": "/opt/jason/current/tools/approved.py",
+                            "WorkingDirectory": "/opt/jason/current",
+                        }),
+                        patch.object(guard, "running_containers",
+                                     return_value=set(policy["required_containers"])),
+                        patch.object(guard, "stopped_rollback_containers", return_value=[]),
+                    ):
+                        result = guard.evaluate(policy)
+                    unexpected = {item["unit"] for item in result["problems"]
+                                  if item["kind"] == "undeclared_installed_user_unit"}
+                    self.assertEqual(unexpected, unreviewed)
+                    self.assertEqual(result["status"],
+                                     "drift_detected" if unreviewed else "pass")
+                    self.assertFalse(unexpected.intersection(pair))
+
+        with (
+            patch.object(guard, "unit_names",
+                         side_effect=[system_units, core_user_units | pair]),
+            patch.object(guard, "active_state",
+                         side_effect=lambda unit, user:
+                             "failed" if unit == "jason-release-breaker-recovery.timer"
+                             else "active"),
+            patch.object(guard, "unit_properties", return_value={
+                "ExecStart": "/opt/jason/current/tools/approved.py",
+                "WorkingDirectory": "/opt/jason/current",
+            }),
+            patch.object(guard, "running_containers",
+                         return_value=set(policy["required_containers"])),
+            patch.object(guard, "stopped_rollback_containers", return_value=[]),
+        ):
+            failed = guard.evaluate(policy)
+        self.assertEqual(failed["status"], "drift_detected")
+        self.assertIn("failed_user_unit",
+                      {problem["kind"] for problem in failed["problems"]})
+
     def test_openclaw_recovery_bridge_is_allowed_without_global_user_unit_exemption(self):
         policy = json.loads(
             (ROOT / "config" / "production-desired-state.json").read_text(encoding="utf-8")
