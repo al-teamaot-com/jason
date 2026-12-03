@@ -19,8 +19,7 @@ from kernel import signed_owner_release as signing
 from tools import owner_objective_current_install as install
 from tools import owner_objective_current_install_plan as p
 from tools import owner_objective_journal_admission as journal
-from test_owner_objective_current_install import enrollment_fixture
-from test_owner_objective_initial_anchor import initial_args
+from test_owner_objective_initial_anchor import initial_args, v1_enrollment_fixture
 from test_owner_objective_journal_admission import PrivateJournal
 
 
@@ -58,7 +57,7 @@ def initial_host(tmp_path, monkeypatch):
     for name in ("requests", "staging"): (p.SPOOL / name).mkdir(parents=True, mode=0o700)
     owner_raw = (original / "config/jason-owner-authorization-profile.json").read_bytes()
     put(p.OWNER_POLICY, owner_raw, 0o444)
-    old = p.build_enrollment_plan(**enrollment_fixture())
+    old = p.build_enrollment_plan(**v1_enrollment_fixture())
     policy = next(file.after for file in old.activation_files if file.path == p.APPROVAL_POLICY)
     put(p.APPROVAL_POLICY, policy, 0o600, 1000)
     prior = install.EnrollmentHost(p, old.source_sha, old.reviewed_sha)
@@ -108,7 +107,10 @@ def initial_host(tmp_path, monkeypatch):
     old_ticket_owner = disk.ticket_owner
     disk.ticket_owner = lambda:dict(old_ticket_owner(),container_id=expected_tc)
     initial_registry = json.loads(args["observed"][p.REGISTRATION])
-    args["evidence"]["native"].update(effective={"release_id":"release-"+args["source_sha"][:16]},
+    # Keep the complete independently verified per-consumer receipt supplied
+    # by initial_args. Do not replace it with a release-id-only fixture: the
+    # Root's pure plan and host both require the same signed native binding.
+    args["evidence"]["native"].update(
         staged_release="release-"+args["source_sha"][:16],staged_scope="6"*64,
         peers={name:{"image":item["image"],"started_at":item["started_at"],"running":True}
                for name,item in args["evidence"]["consumer_states"].items()})
