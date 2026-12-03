@@ -104,7 +104,7 @@ READBACK_ADOPTION_SOURCE_FILES = frozenset({
 READBACK_ADOPTION_TARGET = Path(
     "/usr/local/lib/jason/scoped-backport/tools/scoped_backport_component_readback.py")
 READBACK_ADOPTION_LEDGER = Path("/var/lib/jason-owner-release/native-readback-adoption")
-READBACK_ADOPTION_BEFORE_SHA = "427789c995f71dd72ede5ea5af2a29167711f9a9c23bd12f510a2f7a555fb9b0"
+READBACK_ADOPTION_BEFORE_SHA = "f0f75ff698bce9c5a82e97b4b9b33f37b90f8c70a1e389b1ad250b9478beb596"
 COORDINATED_HOST = Path("/usr/local/lib/jason/scoped-backport/tools/scoped_backport_coordinated_host.py")
 COORDINATED_COORDINATOR = Path("/usr/local/lib/jason/scoped-backport/tools/scoped_backport_coordinated.py")
 RETIRED_UNITS = (TIMERS[0], SERVICES[0])
@@ -5027,11 +5027,27 @@ def run_native_readback_adoption(args,n,p):
           "import sys,json;sys.path.insert(0,'/usr/local/lib/jason/scoped-backport');"
           "from tools import scoped_backport_coordinated_host as h;"
           "h.verify_installed_policy();print(json.dumps(h.readback.verify_live()))"],90))
+        # The canonical Root-installed host has already verified each fixed
+        # live consumer's image, container identity, source SHA and custody.
+        # A modular MCP-only release may be the current coordinated receipt
+        # while Runtime retains its earlier independently bound revision.
+        components=observed.get("components")
         need(observed.get("status")=="verified_component_release"
-             and observed.get("release_id")=="release-675385a0c0330470"
-             and observed.get("components",{}).get("jason-mcp-pilot",{}).get(
-               "image_id")=="sha256:7ddea96b0cbddda434bee81ab504d5f5a73e03aafc55eda248ccba1ca6862413",
-             "READBACK_ADOPTION_ROLLBACK_IMAGE_CHANGED")
+             and observed.get("schema_version")=="3.0"
+             and isinstance(components,dict)
+             and set(components)=={"jason-runtime","jason-mcp-pilot",
+                                   "jason-teams-gateway"},
+             "READBACK_ADOPTION_ROOT_RECEIPT_CHANGED")
+        release_lineages=set()
+        for name in ("jason-runtime","jason-mcp-pilot"):
+            row=components[name]
+            revision=row.get("revision") if isinstance(row,dict) else None
+            need(isinstance(revision,str)
+                 and re.fullmatch("[0-9a-f]{40}",revision) is not None,
+                 "READBACK_ADOPTION_COMPONENT_REVISION")
+            release_lineages.add("release-"+revision[:16])
+        need(observed.get("release_id") in release_lineages,
+             "READBACK_ADOPTION_RELEASE_NOT_BOUND")
         scoped={"schema_version":"1.0","action":READBACK_ADOPTION_ACTION,
                 # The installed Owner challenge requires a signed candidate
                 # and rollback lineage in this same exact hashed scope.
