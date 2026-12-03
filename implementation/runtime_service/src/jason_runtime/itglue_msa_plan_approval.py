@@ -23,7 +23,7 @@ from orchestrator.contracts import OrchestrationMode
 _MAPPING_CAPABILITY = "documentation.organization.mapping.create"
 _RISK = {"high": 2, "critical": 3}
 _SHA = re.compile(r"[a-f0-9]{64}\Z")
-_APPROVAL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{7,127}\Z")
+_APPROVAL_ID = re.compile(r"planapproval-[A-Za-z0-9][A-Za-z0-9._:-]{7,114}\Z")
 
 
 class ExistingSignedApprovalReceipts(Protocol):
@@ -81,7 +81,7 @@ class CanonicalMsaTeamsPlanApproval:
             if accepted is None or decision is None:
                 return False
             if (accepted.status != "approved"
-                    or accepted.channel != "teams"
+                    or accepted.channel != "microsoft_teams"
                     or accepted.approval_id != approval_reference
                     or accepted.organization_id != self.organization_id
                     or accepted.client_id != str(company_id)

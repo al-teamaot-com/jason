@@ -34,7 +34,7 @@ NOW = datetime(2026, 12, 3, 15, tzinfo=timezone.utc)
 OWNER = "person-entra-exact-owner-test"
 CAP = "documentation.organization.mapping.create"
 HASH = "a" * 64
-APPROVAL_ID = "approval-msa-client-101"
+APPROVAL_ID = "planapproval-msa-client-101"
 EXECUTION_ID = "execution-mapping-101"
 
 
@@ -103,7 +103,7 @@ def fixture(tmp_path, *, company_id=101, org_id=202, scope_hash=HASH, risk="high
     signed = ApprovalResponse(
         approval_id=APPROVAL_ID, organization_id="aot",
         approver_identity_id=OWNER, decision=ApprovalDecision.APPROVE,
-        decided_at=NOW, channel="teams",
+        decided_at=NOW, channel="microsoft_teams",
         channel_response_id="synthetic-teams-message-and-receipt",
         authentication_evidence_hash="b"*64,
     )
@@ -165,6 +165,7 @@ def test_signed_receipt_cannot_outlive_original_approval(tmp_path):
 @pytest.mark.parametrize("field,value", [
     ("status", "denied"),
     ("channel", "chat"),
+    ("channel", "teams"),
     ("authentication_evidence_hash", None),
     ("channel_response_id", ""),
     ("decided_by", "other-principal"),
@@ -208,7 +209,7 @@ def test_missing_canonical_grant_rejected(tmp_path):
 
 
 @pytest.mark.parametrize("raw", [
-    "not-a-reference", "approval/../../../etc",
+    "not-a-reference", "approval/../../../etc", "approval-msa-client-101",
     "approval\nwith-newline", "", "a"*130,
 ])
 def test_bad_reference_never_looks_up_canonical_receipts(tmp_path, raw):
