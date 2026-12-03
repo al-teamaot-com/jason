@@ -130,3 +130,20 @@ def test_authenticated_approval_can_resume_after_partial_delivery_failure(tmp_pa
                          reason_code='approval_delivery_RuntimeError')
     repo.record_progress('approval', state='approved', now=NOW+timedelta(seconds=1))
     assert repo.progress('approval')['state'] == 'approved'
+
+
+def test_exact_stored_plan_scope_readback_for_governed_provider_action(tmp_path):
+    repo, request, scope = fixture(tmp_path)
+    plan = proposal(request, scope)
+    repo.store(plan, (request,), now=NOW)
+    assert repo.require_scope(plan.approval_id) == scope
+    assert plan_fingerprint(repo.steps(plan.approval_id), repo.require_scope(plan.approval_id)) == plan.plan_fingerprint
+
+
+def test_stored_plan_scope_policy_change_denied(tmp_path):
+    repo, request, scope = fixture(tmp_path)
+    plan = proposal(request, scope)
+    repo.store(plan, (request,), now=NOW)
+    changed = PlanRequestRepository(repo.path, current_policy_digest="different-current-policy")
+    with pytest.raises(PermissionError, match="policy changed"):
+        changed.require_scope(plan.approval_id)

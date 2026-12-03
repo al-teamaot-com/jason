@@ -39,7 +39,8 @@ from jason_runtime.itglue_msa_control_http import make_handler
 
 
 class DenyWriteApproval:
-    def approved(self, *, actor, scope_sha256, approval_reference):
+    def approved(self, *, actor, scope_sha256, approval_reference,
+                 company_id, itglue_org_id):
         # A source-only read facade must not invent a parallel approval engine.
         return False
 

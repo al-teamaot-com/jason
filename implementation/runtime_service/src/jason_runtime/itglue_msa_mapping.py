@@ -37,7 +37,8 @@ class MappingAudit(Protocol):
 
 
 class ExactMappingApproval(Protocol):
-    def approved(self, *, actor: str, scope_sha256: str, approval_reference: str) -> bool: ...
+    def approved(self, *, actor: str, scope_sha256: str, approval_reference: str,
+                 company_id: int, itglue_org_id: int) -> bool: ...
 
 
 @dataclass(frozen=True)
@@ -319,7 +320,9 @@ class GovernedMsaMapping:
                 # Missing billing status must never silently count as clear.
                 raise PermissionError("MSA_INDEPENDENT_CREDIT_HOLD_CLEARANCE_REQUIRED")
             if self.approval.approved(actor=actor, scope_sha256=scope_sha256,
-                                      approval_reference=reason) is not True:
+                                      approval_reference=reason,
+                                      company_id=prior.company_id,
+                                      itglue_org_id=prior.itglue_org_id) is not True:
                 raise PermissionError("MSA_EXACT_GOVERNED_APPROVAL_REQUIRED")
             now = self.now()
             boundary = ClientBoundary(

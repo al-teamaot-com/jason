@@ -61,3 +61,33 @@ Before any production install/mapping:
 6. Validate no regression to unrelated dashboard UIDs, protected runtime, ticket processing, Teams approval or other client boundaries. Rollback disables the new mapping control/release profile and preserves audit and canonical existing mappings; never blindly delete mappings.
 
 **Risk:** Mapping confirmation is a sensitive authority write; do not treat Owner access to Grafana alone as sufficient authorization or allow automatic broad matching.
+
+
+## Canonical Teams exact-plan approval adapter (source only)
+
+`jason_runtime.itglue_msa_plan_approval.CanonicalMsaTeamsPlanApproval`
+uses **only existing Jason authority stores**: a canonical signed approval
+decision receipt (authenticated Teams, exact AOT Owner identity, evidence
+hash), the original immutable one-step plan request, and a nonrevoked
+`PlanGrantLedger` scope/fingerprint. Every check is bound to the exact
+Owner Grafana login, requester identity, company ID, IT Glue organization
+ID, current approval expiry, source-derived SHA-256 preview digest, and
+specific `documentation.organization.mapping.create` production capability.
+A browser-supplied approval ID is a lookup key only. Other clients,
+capabilities, issuers, approvals or tampered stored requests are denied.
+
+The existing reviewed mapping `confirm()` checks that signed plan
+**after a fresh provider re-read and exact preview match**, then uses
+the canonical `ClientBoundaryRepository` and independently verifies both
+mapping directions. A second use of the plan cannot create a second active
+mapping because the canonical boundary ledger rejects any existing
+client/organization relationship. This does not constitute a new approval
+engine, Teams callback, or provider identity.
+
+The **currently released read facade remains permanently denied** for
+mapping writes. Enabling a production writing endpoint requires the
+separate trusted runtime provider-write executor, the existing exact
+approval stores under their current root custody, authenticated
+Grafana Owner identity, current production release policy and safe
+rollback. Never expose the authority databases via a generic datasource
+or change the sidecar's read-only boundary mount merely to enable writes.
