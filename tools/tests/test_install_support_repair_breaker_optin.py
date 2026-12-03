@@ -129,3 +129,118 @@ def test_failed_recovery_readback_disables_timer(environment):
         installer.main()
     assert ["systemctl", "--user", "disable", "--now",
             "jason-release-breaker-recovery.timer"] in calls
+
+
+def _installed_recovery_manager(environment):
+    repo, home, _ = environment
+    source = repo / 'tools/release_breaker_recovery_manager.py'
+    installed = home / '.local/lib/jason/release_breaker_recovery_manager.py'
+    installed.parent.mkdir(parents=True, exist_ok=True)
+    installed.write_bytes(source.read_bytes())
+    installed.chmod(0o700)
+    return installed
+
+
+def test_recovery_pair_only_rejects_incomplete_flags_without_writes(environment):
+    _, home, _ = environment
+    for args in (['--recovery-units-only'],
+                 ['--activate', '--recovery-units-only'],
+                 ['--activate-breaker-recovery', '--recovery-units-only']):
+        with pytest.raises(SystemExit):
+            invoke(environment, args)
+    assert not home.exists()
+
+
+def test_recovery_pair_only_preserves_every_other_installed_worker(environment):
+    repo, home, spool = environment
+    _installed_recovery_manager(environment)
+    existing = home / '.local/lib/jason/support_repair_host_worker.py'
+    existing.write_text('preserve-this-installed-worker', encoding='utf-8')
+    commands = [a for a, _ in invoke(
+        environment, ['--activate', '--activate-breaker-recovery', '--recovery-units-only']
+    )]
+    assert existing.read_text(encoding='utf-8') == 'preserve-this-installed-worker'
+    assert not (home / '.local/lib/jason/engineering-worker-source').exists()
+    assert not (home / 'jason-worktrees').exists()
+    assert not spool.exists()
+    unit_root = home / '.config/systemd/user'
+    assert all((unit_root / n).read_bytes() ==
+               (repo / 'infrastructure/openclaw-operations/systemd/user' / n).read_bytes()
+               for n in RECOVERY_UNITS)
+    assert all(not (unit_root / n).exists() for n in BASE_UNITS)
+    assert ['systemctl', '--user', 'daemon-reload'] in commands
+    assert ['systemctl', '--user', 'enable', '--now',
+            'jason-release-breaker-recovery.timer'] in commands
+    assert ['systemctl', '--user', 'is-active', '--quiet',
+            'jason-release-breaker-recovery.timer'] in commands
+    assert all('jason-support-repair-worker.timer' not in a for a in commands)
+
+
+def test_recovery_pair_only_requires_exact_private_installed_manager(environment):
+    repo, home, _ = environment
+    installed = _installed_recovery_manager(environment)
+    for mutation in ('mismatched_bytes', 'unsafe_mode', 'missing'):
+        if mutation == 'mismatched_bytes':
+            installed.write_text('different source', encoding='utf-8')
+            installed.chmod(0o700)
+        elif mutation == 'unsafe_mode':
+            installed.write_bytes((repo / 'tools/release_breaker_recovery_manager.py').read_bytes())
+            installed.chmod(0o744)
+        else:
+            installed.unlink()
+        with pytest.raises(SystemExit):
+            invoke(environment, ['--activate', '--activate-breaker-recovery',
+                                 '--recovery-units-only'])
+        assert not (home / '.config/systemd/user').exists()
+        _installed_recovery_manager(environment)
+
+
+def test_recovery_pair_only_does_not_clobber_existing_unit(environment):
+    _, home, _ = environment
+    _installed_recovery_manager(environment)
+    unit = home / '.config/systemd/user/jason-release-breaker-recovery.timer'
+    unit.parent.mkdir(parents=True, exist_ok=True)
+    unit.write_text('do not overwrite this active unit', encoding='utf-8')
+    with pytest.raises(SystemExit):
+        invoke(environment, ['--activate', '--activate-breaker-recovery',
+                             '--recovery-units-only'])
+    assert unit.read_text(encoding='utf-8') == 'do not overwrite this active unit'
+    assert not (unit.parent / 'jason-release-breaker-recovery.service').exists()
+
+
+def test_recovery_pair_only_requires_both_unit_files_before_writes(environment):
+    repo, home, _ = environment
+    _installed_recovery_manager(environment)
+    (repo / 'infrastructure/openclaw-operations/systemd/user' /
+     'jason-release-breaker-recovery.service').unlink()
+    with pytest.raises(SystemExit):
+        invoke(environment, ['--activate', '--activate-breaker-recovery',
+                             '--recovery-units-only'])
+    assert not (home / '.config/systemd/user').exists()
+
+
+def test_recovery_pair_only_disable_and_remove_only_new_units_on_failure(environment):
+    repo, home, spool = environment
+    _installed_recovery_manager(environment)
+    existing = home / '.local/lib/jason/support_repair_host_worker.py'
+    existing.write_text('preserved', encoding='utf-8')
+    commands = []
+    def systemctl(argv, **kwargs):
+        commands.append(list(argv))
+        if ('is-active' in argv
+                and argv[-1] == 'jason-release-breaker-recovery.timer'):
+            raise subprocess.CalledProcessError(3, argv)
+        return subprocess.CompletedProcess(argv, 0)
+    with patch.object(sys, 'argv', ['installer', '--repo', str(repo),
+                                     '--spool', str(spool), '--activate',
+                                     '--activate-breaker-recovery',
+                                     '--recovery-units-only']), \
+         patch.object(Path, 'home', return_value=home), \
+         patch.object(installer.subprocess, 'run', side_effect=systemctl), \
+         pytest.raises(subprocess.CalledProcessError):
+        installer.main()
+    assert ['systemctl', '--user', 'disable', '--now',
+            'jason-release-breaker-recovery.timer'] in commands
+    assert all(not (home / '.config/systemd/user' / n).exists() for n in RECOVERY_UNITS)
+    assert existing.read_text(encoding='utf-8') == 'preserved'
+    assert not (home / '.local/lib/jason/engineering-worker-source').exists()

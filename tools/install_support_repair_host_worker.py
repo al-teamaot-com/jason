@@ -16,6 +16,62 @@ def _copy(source: Path, destination: Path, mode: int) -> None:
     os.replace(temp, destination)
 
 
+def _install_recovery_pair_only(repo: Path, home: Path, unit_root: Path,
+                                recovery_units: tuple[str, ...]) -> int:
+    """Stage and start only the exact existing recovery pair after native release admission.
+
+    The production Root release manager, not this CLI, supplies the exact
+    signed Owner approval and immutable reviewed source/rollback transaction.
+    This entrypoint must never be used as a substitute for that approval.
+    """
+    installed = home / '.local/lib/jason/release_breaker_recovery_manager.py'
+    reviewed = repo / 'tools/release_breaker_recovery_manager.py'
+    if (not installed.is_file() or installed.is_symlink()
+            or not reviewed.is_file() or reviewed.is_symlink()
+            or installed.stat().st_uid != os.geteuid()
+            or installed.stat().st_mode & 0o077
+            or installed.read_bytes() != reviewed.read_bytes()):
+        raise SystemExit('recovery-only requires the existing matching, private installed manager')
+    user_units = home / '.config/systemd/user'
+    for unit in recovery_units:
+        source = unit_root / unit
+        destination = user_units / unit
+        if (not source.is_file() or source.is_symlink()
+                or destination.exists() or destination.is_symlink()):
+            raise SystemExit('recovery-only requires both exact new, unoccupied recovery unit paths')
+    env = os.environ.copy()
+    uid = os.getuid()
+    env.setdefault('XDG_RUNTIME_DIR', f'/run/user/{uid}')
+    env.setdefault('DBUS_SESSION_BUS_ADDRESS', f'unix:path=/run/user/{uid}/bus')
+    installed_paths: list[Path] = []
+    try:
+        for unit in recovery_units:
+            dest = user_units / unit
+            _copy(unit_root / unit, dest, 0o600)
+            installed_paths.append(dest)
+        subprocess.run(['systemctl', '--user', 'daemon-reload'], check=True, env=env)
+        subprocess.run(
+            ['systemctl', '--user', 'enable', '--now', 'jason-release-breaker-recovery.timer'],
+            check=True, env=env,
+        )
+        subprocess.run(
+            ['systemctl', '--user', 'is-active', '--quiet', 'jason-release-breaker-recovery.timer'],
+            check=True, env=env,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        subprocess.run(
+            ['systemctl', '--user', 'disable', '--now', 'jason-release-breaker-recovery.timer'],
+            check=False, env=env,
+        )
+        for path in reversed(installed_paths):
+            path.unlink(missing_ok=True)
+        subprocess.run(['systemctl', '--user', 'daemon-reload'], check=False, env=env)
+        raise
+    print('RECOVERY_ONLY_SCOPE=two_existing_user_units')
+    print('INDEPENDENT_BREAKER_RECOVERY=activated')
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument('--repo', type=Path, default=Path('/home/al/projects/jason'))
@@ -25,9 +81,15 @@ def main() -> int:
         '--activate-breaker-recovery', action='store_true',
         help='Explicit opt-in to activate the independent, existing guarded recovery timer',
     )
+    parser.add_argument(
+        '--recovery-units-only', action='store_true',
+        help='After separately governed Root release admission, install only the two recovery units',
+    )
     args = parser.parse_args()
     if args.activate_breaker_recovery and not args.activate:
         parser.error('--activate-breaker-recovery requires --activate')
+    if args.recovery_units_only and not (args.activate and args.activate_breaker_recovery):
+        parser.error('--recovery-units-only requires --activate --activate-breaker-recovery')
 
     repo = args.repo.expanduser().resolve()
     spool = args.spool.expanduser().resolve()
@@ -53,6 +115,8 @@ def main() -> int:
     unit_root = repo / 'infrastructure' / 'openclaw-operations' / 'systemd' / 'user'
     units = ('jason-support-repair-worker.service', 'jason-support-repair-worker.timer')
     recovery_units = ('jason-release-breaker-recovery.service', 'jason-release-breaker-recovery.timer')
+    if args.recovery_units_only:
+        return _install_recovery_pair_only(repo, home, unit_root, recovery_units)
     units_to_install = units + recovery_units if args.activate_breaker_recovery else units
     if not runner.is_file():
         raise SystemExit('support repair host worker source is missing')
