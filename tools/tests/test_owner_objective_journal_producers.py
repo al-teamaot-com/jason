@@ -26,6 +26,26 @@ def test_existing_adopted_projection_is_reused_for_every_producer(role):
     assert len(j.producer_configuration(producer(role), role)) == 64
 
 
+@pytest.mark.parametrize("role", tuple(j.consumers.ROLES))
+def test_same_producer_mounts_are_order_independent_but_exact_options_remain_pinned(role):
+    row = producer(role)
+    baseline = j.producer_configuration(row, role)
+    row["Mounts"].reverse()
+    assert j.producer_configuration(row, role) == baseline
+    row["Mounts"].sort(key=lambda mount: mount["Destination"])
+    assert j.producer_configuration(row, role) == baseline
+    # The hash must retain unrelated mounts and all their fields, rather than
+    # dropping them to obtain order invariance.
+    row["Mounts"].append({"Type":"bind", "Source":"/approved/extra",
+                          "Destination":"/app/extra", "RW":False})
+    extra = j.producer_configuration(row, role)
+    assert extra != baseline
+    row["Mounts"][-1]["Source"] = "/changed/extra"
+    assert j.producer_configuration(row, role) != extra
+    row["Mounts"][-1]["RW"] = True
+    assert j.producer_configuration(row, role) != extra
+
+
 @pytest.mark.parametrize("damage", ["alternate_db", "legacy_factory", "duplicate_env", "writable_source",
     "unrelated_source", "missing_control", "wrong_data_mount", "file_override", "mutable_image"])
 def test_bad_producer_configuration_denies_before_factory_or_admission(damage):
