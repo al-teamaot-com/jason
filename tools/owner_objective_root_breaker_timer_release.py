@@ -293,12 +293,17 @@ def validate_reviewed_plan(plan: RecoveryTimerPlan) -> RecoveryTimerPlan:
     need(set(plan.source_sha256) == names and
          all(re.fullmatch(r"[a-f0-9]{64}", value or "") is not None
              for value in plan.source_sha256.values()), "EXACT_REVIEWED_FOUR_FILES")
-    need(isinstance(plan.root_snapshot, dict) and
-         plan.root_snapshot.get("state") == "open" and
-         re.fullmatch(r"[a-f0-9]{64}", plan.root_snapshot.get("breaker_id", "")) and
-         type(plan.root_snapshot.get("attempts")) is int and
-         0 <= plan.root_snapshot["attempts"] <= 2,
-         "CURRENT_OPEN_BREAKER")
+    root = plan.root_snapshot
+    need(isinstance(root, dict) and
+         root.get("state") in ("open", "closed") and
+         re.fullmatch(r"[a-f0-9]{64}", root.get("breaker_id", "")) and
+         type(root.get("attempts")) is int and
+         0 <= root["attempts"] <= 2 and
+         (root["state"] == "open" or (
+             1 <= root["attempts"] <= 2 and
+             root.get("closure_reason") == "root_verified_revalidate" and
+             root.get("revalidated_revision") == plan.rollback_sha)),
+         "EXACT_CURRENT_ROOT_BREAKER_OR_VERIFIED_CLOSEOUT")
     need(isinstance(plan.peer_snapshot, dict) and
          set(plan.peer_snapshot) == set(PEERS) and all(
              isinstance(row, dict) and
@@ -342,12 +347,10 @@ class RootRecoveryTimerHost(release.TicketCoreReleaseHost):
         need(0 <= age <= 180, "FRESH_ROOT_DRIFT")
         breaker = ctl.get("circuit_breaker") or {}
         lkg = (ctl.get("last_known_good") or {}).get("manifest") or {}
-        need(breaker.get("state") == "open" and
-             breaker.get("source") == "production_drift_watchdog" and
-             breaker.get("reason") == "continuous_production_drift_detected" and
-             lkg.get("complete") is True and
-             re.fullmatch(r"[0-9a-f]{40}", lkg.get("revision", "")),
-             "EXACT_RECOVERABLE_BREAKER")
+        need(lkg.get("complete") is True and
+             re.fullmatch(r"[0-9a-f]{40}", lkg.get("revision", "")) and
+             breaker.get("state") in ("open", "closed"),
+             "EXACT_LKG_AND_ROOT_STATE")
         policy = json.loads(install.git(
             "show", lkg["revision"] + ":config/release-breaker-self-recovery-policy.json"))
         need(policy.get("enabled") is True and
@@ -356,14 +359,43 @@ class RootRecoveryTimerHost(release.TicketCoreReleaseHost):
              policy.get("minimum_seconds_between_attempts") >= 300,
              "EXISTING_RECOVERY_POLICY_ONLY")
         from tools import release_breaker_recovery_manager as recovery
-        identity = digest((lkg["revision"] + "|" + str(breaker.get("opened_at", "")) +
-                           "|" + breaker["reason"] + "|" + breaker["source"]).encode())
         tracker_path = Path("/var/lib/jason/openclaw/support-repair/release-breaker-recovery-state.json")
         tracker = json.loads(install.read(tracker_path, USER_UID, 0o600, fixed_read=True))
-        attempts = (tracker.get("attempts", [])
-                    if tracker.get("breaker_id") == identity else [])
+        if breaker["state"] == "open":
+            need(breaker.get("source") == "production_drift_watchdog" and
+                 breaker.get("reason") == "continuous_production_drift_detected" and
+                 isinstance(breaker.get("opened_at"), str),
+                 "EXACT_RECOVERABLE_OPEN_BREAKER")
+            identity = digest((lkg["revision"] + "|" + breaker["opened_at"] +
+                               "|" + breaker["reason"] + "|" + breaker["source"]).encode())
+            attempts = (tracker.get("attempts", [])
+                        if tracker.get("breaker_id") == identity else [])
+            closure = {"closure_reason": None, "revalidated_revision": None}
+        else:
+            # Installing a preventive timer after an independently verified
+            # recovery is valid; it must not reopen the breaker or reset the
+            # original successful attempt. The durable tracker identifies the
+            # same prior breaker even though the CLOSED control omits opened_at.
+            need(breaker.get("reason") == "root_verified_revalidate" and
+                 breaker.get("revalidated_revision") == lkg["revision"] and
+                 tracker.get("status") == "root_verified_closed" and
+                 tracker.get("lkg_revision") == lkg["revision"] and
+                 re.fullmatch(r"[a-f0-9]{64}", tracker.get("breaker_id", "")),
+                 "INDEPENDENT_CURRENT_CLOSED_BREAKER_AND_TRACKER")
+            identity = tracker["breaker_id"]
+            attempts = tracker.get("attempts", [])
+            need(isinstance(attempts, list) and 1 <= len(attempts) <= 2 and
+                 isinstance(attempts[-1], dict) and
+                 attempts[-1].get("result") == "root_verified_closed" and
+                 tracker.get("last_revalidation_attempt") == attempts[-1],
+                 "EXACT_SUCCESSFUL_RECOVERY_ATTEMPT_PRESERVED")
+            closure = {"closure_reason": "root_verified_revalidate",
+                       "revalidated_revision": lkg["revision"]}
         need(isinstance(attempts, list) and len(attempts) <= 2 and
-             all(isinstance(item, dict) for item in attempts),
+             all(isinstance(item, dict) and
+                 item.get("revision") == lkg["revision"] and
+                 isinstance(item.get("requested_at"), str)
+                 for item in attempts),
              "RECOVERY_ATTEMPT_HISTORY")
         if self._held:
             need(self.guard._held is True, "ROOT_NATIVE_OWN_LOCK_REQUIRED")
@@ -373,13 +405,14 @@ class RootRecoveryTimerHost(release.TicketCoreReleaseHost):
                 "RECOVERY_TRANSACTION_BUSY")
         return {
             "breaker_id": identity,
-            "state": "open",
+            "state": breaker["state"],
             "attempts": len(attempts),
+            **closure,
             "lkg_revision": lkg["revision"],
             "drift_status": "pass",
             "drift_problem_count": 0,
             "recovery_policy_sha256": digest(canonical(policy)),
-            "opened_at": breaker["opened_at"],
+            "opened_at": breaker.get("opened_at"),
         }
 
     def _protected_peers(self):
@@ -701,7 +734,11 @@ class RootRecoveryTimerNativeHost(RootRecoveryTimerHost):
         last = (ctl.get("last_known_good") or {}).get("manifest") or {}
         need(last.get("revision") == plan.root_snapshot["lkg_revision"] and
              last.get("complete") is True and
-             root.get("state") in ("open", "closed"), "ROOT_LKG_CHANGED")
+             root.get("state") == plan.root_snapshot["state"],
+             "ROOT_LKG_OR_SIGNED_BREAKER_STATE_CHANGED")
+        drift = json.loads(install.read(DRIFT, 0, 0o600, fixed_read=True))
+        need(drift.get("status") == "pass" and drift.get("problems") == [],
+             "POST_TIMER_PROTECTED_DRIFT_NOT_PASS")
         if root["state"] == "closed":
             need(root.get("reason") == "root_verified_revalidate" and
                  root.get("revalidated_revision") ==

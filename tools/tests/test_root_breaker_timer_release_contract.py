@@ -243,3 +243,91 @@ def test_root_executor_installer_unit_source_has_only_two_reviewed_exceptions():
     assert "ProtectSystem=strict" in unit
     assert "NoNewPrivileges=yes" in unit
     assert "AmbientCapabilities=CAP_SETUID" in unit
+
+
+def test_closed_root_breaker_can_register_preventive_timer_without_retry_reset(monkeypatch):
+    from datetime import datetime, timezone
+    from tools import release_breaker_recovery_manager as recovery
+    lkg = "b" * 40
+    now = datetime.now(timezone.utc).isoformat()
+    attempt = {"requested_at": now, "revision": lkg, "result": "root_verified_closed"}
+    control = {"last_known_good": {"manifest": {"revision": lkg, "complete": True}},
+               "circuit_breaker": {"state": "closed", "reason": "root_verified_revalidate",
+                                   "revalidated_revision": lkg}}
+    drift = {"status": "pass", "problems": [], "observed_at": now}
+    tracker = {"breaker_id": "a" * 64, "status": "root_verified_closed",
+               "lkg_revision": lkg, "attempts": [attempt],
+               "last_revalidation_attempt": attempt}
+    source = {subject.CONTROL: control, subject.DRIFT: drift,
+              subject.Path("/var/lib/jason/openclaw/support-repair/release-breaker-recovery-state.json"): tracker}
+    monkeypatch.setattr(subject.install, "read", lambda path, *args, **kwargs:
+                        json.dumps(source[path]).encode())
+    monkeypatch.setattr(subject.install, "git", lambda *args: json.dumps({
+        "enabled": True, "minimum_distinct_clean_observations": 3,
+        "maximum_authorized_attempts_per_breaker": 2,
+        "minimum_seconds_between_attempts": 300,
+    }).encode())
+    monkeypatch.setattr(recovery, "transaction_busy", lambda *args: False)
+    host = subject.RootRecoveryTimerHost.__new__(subject.RootRecoveryTimerHost)
+    host._held = False
+    expected = host._protected()
+    assert expected["state"] == "closed"
+    assert expected["breaker_id"] == tracker["breaker_id"]
+    assert expected["attempts"] == 1
+    assert expected["closure_reason"] == "root_verified_revalidate"
+    assert expected["revalidated_revision"] == lkg
+    assert expected["opened_at"] is None
+    root_plan = replace(plan(), root_snapshot=expected)
+    from tools import owner_objective_authority_enrollment as owner
+    policy = SimpleNamespace(owner_oid="test-owner", owner_principal="test-subject", tenant="test-tenant")
+    monkeypatch.setattr(owner, "owner_from", lambda raw: policy)
+    assert subject.validate_reviewed_plan(root_plan) == root_plan
+    assert not root_plan.scope()["automatic_attempt_counters_reset"]
+    assert root_plan.scope()["breakers_directly_mutated"] is False
+    assert root_plan.scope()["root_snapshot"]["attempts"] == 1
+
+    for key, value in (("reason", "unverified_clear"),
+                       ("revalidated_revision", "c" * 40)):
+        modified = dict(control["circuit_breaker"], **{key: value})
+        source[subject.CONTROL] = dict(control, circuit_breaker=modified)
+        with pytest.raises(PermissionError):
+            host._protected()
+        source[subject.CONTROL] = control
+
+    for key, value in (("status", "blocked"), ("breaker_id", "bad"),
+                       ("attempts", []),
+                       ("last_revalidation_attempt", {"result": "unknown"})):
+        source[next(path for path in source if path not in (subject.CONTROL, subject.DRIFT))] = dict(
+            tracker, **{key: value})
+        with pytest.raises(PermissionError):
+            host._protected()
+        source[next(path for path in source if path not in (subject.CONTROL, subject.DRIFT))] = tracker
+
+    bad_plan = replace(root_plan, root_snapshot=dict(expected, attempts=0))
+    with pytest.raises(PermissionError):
+        subject.validate_reviewed_plan(bad_plan)
+    bad_plan = replace(root_plan, root_snapshot=dict(expected, closure_reason="manual"))
+    with pytest.raises(PermissionError):
+        subject.validate_reviewed_plan(bad_plan)
+
+
+def test_closed_root_cannot_reopen_during_signed_timer_install(monkeypatch):
+    from tools import owner_objective_root_breaker_timer_release as native
+    sample = plan()
+    root = dict(sample.root_snapshot, state="closed", attempts=1,
+                closure_reason="root_verified_revalidate",
+                revalidated_revision=sample.rollback_sha, lkg_revision=sample.rollback_sha)
+    sample = replace(sample, root_snapshot=root)
+    from tools import owner_objective_authority_enrollment as owner
+    policy = SimpleNamespace(owner_oid="test-owner", owner_principal="test-subject", tenant="test-tenant")
+    monkeypatch.setattr(owner, "owner_from", lambda raw: policy)
+    native.validate_reviewed_plan(sample)
+    host = native.RootRecoveryTimerNativeHost.__new__(native.RootRecoveryTimerNativeHost)
+    host._protected_peers = lambda: sample.peer_snapshot
+    ctl = {"last_known_good": {"manifest": {"revision": sample.rollback_sha, "complete": True}},
+           "circuit_breaker": {"state": "open", "reason": "continuous_production_drift_detected"}}
+    drift = {"status": "pass", "problems": []}
+    monkeypatch.setattr(native.install, "read", lambda path, *args, **kwargs:
+                        json.dumps(ctl if path == native.CONTROL else drift).encode())
+    with pytest.raises(PermissionError, match="SIGNED_BREAKER_STATE_CHANGED"):
+        host._protected_after(sample)
