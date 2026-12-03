@@ -23,7 +23,7 @@ from autonomous_remediation.offline_ticket_augmentation import (
 from jason_runtime.json_offline_context_facts import reduce_offline_context_shadow
 
 ROOT = Path(__file__).resolve().parents[3]
-CANDIDATE = ROOT / "docs/playbooks/json/migration/candidates/offline_ticket_context_augmentation.v1.json"
+CANDIDATE = Path(__file__).parent / "fixtures/offline_context_migration_3.json"
 SCHEMA = ROOT / "docs/playbooks/json/playbook-v1.schema.json"
 NOW = datetime(2026, 11, 19, 16, tzinfo=timezone.utc)
 SITE = "site-uid-101"
@@ -50,14 +50,16 @@ class Provider:
 
     def execute(self, capability, arguments):
         self.calls.append((capability, dict(arguments)))
-        if capability == "service.ticket.read":
-            assert arguments == {"ticket_id": "123"}
-            return {"status": "succeeded", "evidence": {"data": {"item": {
+        if capability == "service.ticket.search":
+            assert arguments == {"resource_id": 123, "page_size": 2}
+            return {"status": "succeeded", "evidence": {"data": {"items": [{
                 "id": 123, "companyID": self.ticket_company,
                 "title": self.title, "description": "Device reported offline",
                 "status": "In Progress",
                 "configurationItemID": 44, "ticketNumber": "T-TEST-123",
-            }}}}
+            }], "pageDetails": {"count": 1, "requestCount": 2},
+                "jasonPagination": {"itemCount": 1, "pagesFetched": 1,
+                    "requestedMaxRecords": 2, "requestedLimitSatisfied": False}}}}
         if capability == "service.configuration.read":
             assert arguments == {"resource_id": 44}
             return {"status": "succeeded", "evidence": {"data": {"item": {
@@ -184,8 +186,8 @@ def test_missing_or_unrelated_trigger_is_no_action(tmp_path):
     original_execute = provider.execute
     def unrelated(capability, arguments):
         value = original_execute(capability, arguments)
-        if capability == "service.ticket.read":
-            value["evidence"]["data"]["item"]["description"] = "Supply order only"
+        if capability == "service.ticket.search":
+            value["evidence"]["data"]["items"][0]["description"] = "Supply order only"
         return value
     provider.execute = unrelated
     runner, state = build(tmp_path, provider)
@@ -223,3 +225,35 @@ def test_source_cannot_invent_approval_or_health_fact(tmp_path):
             },
         )
     state.close()
+
+
+@pytest.mark.parametrize("changed", ["duplicate", "missing_page", "limit_satisfied",
+                                    "next_page", "wrong_count", "foreign_id"])
+def test_exact_existing_ticket_search_evidence_fails_closed(tmp_path, changed):
+    provider = Provider()
+    original = provider.execute
+    def altered(capability, arguments):
+        r = original(capability, arguments)
+        if capability == "service.ticket.search":
+            data = r["evidence"]["data"]
+            if changed == "duplicate":
+                data["items"].append(dict(data["items"][0]))
+            elif changed == "missing_page":
+                del data["pageDetails"]
+            elif changed == "limit_satisfied":
+                data["jasonPagination"]["requestedLimitSatisfied"] = True
+            elif changed == "next_page":
+                data["pageDetails"]["nextPageUrl"] = "https://example.invalid/next"
+            elif changed == "wrong_count":
+                data["jasonPagination"]["itemCount"] = 2
+            elif changed == "foreign_id":
+                data["items"][0]["id"] = 124
+        return r
+    provider.execute = altered
+    runner, state = build(tmp_path, provider)
+    try:
+        assert execute(runner).status == "failed_closed"
+        assert len(provider.calls) == 1
+        assert provider.mutations == []
+    finally:
+        state.close()

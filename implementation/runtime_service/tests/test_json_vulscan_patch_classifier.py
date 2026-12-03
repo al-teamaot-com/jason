@@ -130,3 +130,19 @@ def test_vulscan_json_has_no_patch_execute_and_fails_closed():
         assert instruction.capability==cap
         assert instruction.approval_required
         assert instruction.approval_classification=="modifying"
+
+
+@pytest.mark.parametrize("change", [
+    {"patch_inventory": [
+        {"kb": "KB5129195", "status": "Approved", "approved": True,
+         "installed": False, "superseded": False}, "not a patch"]},
+    {"installed_software": ["not an inventory record"]},
+    {"approved_patch_window_complete": "true"},
+    {"patch_inventory": [{"kb": "KB5129195", "status": "Approved"}]},
+    {"endpoint": {**DEVICE, "reboot_required": "false"}},
+    {"ticket_id": True},
+    {"company_id": True},
+])
+def test_incomplete_vulscan_evidence_never_qualifies_for_patch_decision(change):
+    with pytest.raises(JsonVulscanPatchBoundaryError):
+        assess(**change)

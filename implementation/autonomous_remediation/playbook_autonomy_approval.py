@@ -85,6 +85,10 @@ class SQLitePlaybookAutonomyApprovalStore:
     );
     CREATE INDEX IF NOT EXISTS ix_playbook_autonomy_scope
       ON playbook_autonomy_approvals(playbook_id, playbook_version, policy_id);
+    CREATE TABLE IF NOT EXISTS playbook_autonomy_action_receipts (
+        execution_id TEXT PRIMARY KEY,
+        context_json TEXT NOT NULL
+    );
     """
 
     def __init__(self, path: str | Path) -> None:
@@ -219,6 +223,83 @@ class SQLitePlaybookAutonomyApprovalStore:
                 (payload, approval_id),
             )
         return changed
+
+    def scope_binding(self, *, playbook_id, playbook_version, policy_id):
+        """Exact retained scope, including expired and revoked immutable records."""
+        rows = self._connection.execute(
+            "SELECT payload FROM playbook_autonomy_approvals "
+            "WHERE playbook_id=? AND playbook_version=? AND policy_id=? ORDER BY approval_id",
+            (playbook_id, playbook_version, policy_id)).fetchall()
+        return [json.loads(self._encode(self._decode(str(row["payload"])))) for row in rows]
+
+    def governed_receipt(self, execution_id):
+        row = self._connection.execute(
+            "SELECT context_json FROM playbook_autonomy_action_receipts WHERE execution_id=?",
+            (execution_id,)).fetchone()
+        return None if row is None else json.loads(str(row["context_json"]))
+
+    def apply_governed(self, *, record, expected_record, expected_scope, governed_context, now):
+        """CAS the existing promotion and its signed-plan receipt in one transaction.
+
+        This is a persistence primitive. The registered invoker must independently
+        verify the original signed Owner decision and consumed concrete plan.
+        """
+        from dataclasses import replace
+        from .governed_local_state import canonical, verified_material
+        operation = governed_context.get("operation")
+        actor = record.approved_by if operation == "promote" else record.revoked_by
+        proof = verified_material(governed_context, operation=operation, actor=actor)
+        if operation not in {"promote", "revoke_promotion"} or now.tzinfo is None:
+            raise ValueError("exact governed promotion operation and time required")
+        if operation == "promote":
+            if (expected_record is not None or record.status != "approved"
+                    or record.expires_at is None or not record.approved_at <= now < record.expires_at
+                    or any((record.revoked_by, record.revoked_at, record.revoke_reason))):
+                raise ValueError("new finite exact promotion required")
+        elif (expected_record is None or expected_record.status != "approved"
+                or record.status != "revoked" or not record.revoked_by or not record.revoke_reason
+                or record.revoked_at != now
+                or replace(record, status=expected_record.status,
+                    revoked_by=expected_record.revoked_by, revoked_at=expected_record.revoked_at,
+                    revoke_reason=expected_record.revoke_reason) != expected_record):
+            raise ValueError("revocation must preserve the entire existing approval scope")
+        scope = dict(playbook_id=record.playbook_id,
+            playbook_version=record.playbook_version, policy_id=record.policy_id)
+        self._connection.execute("BEGIN IMMEDIATE")
+        try:
+            if self.governed_receipt(proof["execution_id"]) is not None:
+                raise ValueError("governed promotion execution already recorded")
+            current = self.get(record.approval_id)
+            before_scope = self.scope_binding(**scope)
+            if current != expected_record or canonical(before_scope) != canonical(expected_scope):
+                raise ValueError("playbook promotion changed since the exact approval request")
+            if operation == "promote" and any(
+                    entry["status"] == "approved"
+                    and (entry["expires_at"] is None
+                         or now < datetime.fromisoformat(entry["expires_at"]))
+                    for entry in before_scope):
+                raise ValueError("another active approval already occupies this exact version and policy")
+            payload = self._encode(record)
+            if operation == "promote":
+                self._connection.execute(
+                    "INSERT INTO playbook_autonomy_approvals VALUES (?,?,?,?,?)",
+                    (record.approval_id, record.playbook_id, record.playbook_version, record.policy_id, payload))
+            else:
+                self._connection.execute(
+                    "UPDATE playbook_autonomy_approvals SET payload=? WHERE approval_id=?",
+                    (payload, record.approval_id))
+            context = canonical({"proof": proof,
+                "before": {"record": None if current is None else json.loads(self._encode(current)),
+                           "scope": before_scope},
+                "after": {"record": json.loads(payload), "scope": self.scope_binding(**scope)}})
+            self._connection.execute(
+                "INSERT INTO playbook_autonomy_action_receipts(execution_id,context_json) VALUES (?,?)",
+                (proof["execution_id"], context))
+            self._connection.execute("COMMIT")
+        except BaseException:
+            self._connection.execute("ROLLBACK")
+            raise
+        return record
 
     def close(self) -> None:
         self._connection.close()

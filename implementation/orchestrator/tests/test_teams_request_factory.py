@@ -203,3 +203,23 @@ def test_authenticated_component_imperative_is_exact_run_approval():
         )
         is True
     )
+
+
+def test_composed_canonical_requester_takes_precedence_over_imperative():
+    from dataclasses import replace
+    from orchestrator.teams_conversation_flow import ConversationGuidanceRequiredError
+    service, contexts = authority(approval_required=True, permission=PermissionMode.EXECUTE)
+    capability = SimpleNamespace(metadata={"conversation_authenticated_imperative_is_approval": "true"})
+    captured = []
+    def issue(*, request, identity):
+        captured.append(request)
+        return {"delivered": True, "approval_id": "planapproval-controlled-test"}
+    f = replace(factory(service),
+        capabilities=SimpleNamespace(get_current=lambda **kw: capability),
+        approvals=service.approvals,
+        approval_requester=SimpleNamespace(request_approval=issue))
+    with pytest.raises(ConversationGuidanceRequiredError, match="universal_approval_requested"):
+        f.build(principal=principal(), intent=intent(permission_mode="execute"),
+                identity=identity_evidence(), correlation_id="corr-teams-1")
+    assert len(captured) == 1 and not captured[0].approval_present
+    assert contexts.records == {}

@@ -2,13 +2,16 @@
   "autonomy": {
     "activation": "shadow",
     "allowed_capabilities": [
-      "service.ticket.read",
+      "endpoint.device.read",
+      "service.configuration.search",
       "service.ticket.create",
       "service.ticket.note.create",
       "service.ticket.notes.search",
+      "service.ticket.search",
       "service.ticket.update"
     ],
     "approval_bound_branches": [
+      "claim_source",
       "create_child",
       "create_lineage_note",
       "complete_source"
@@ -24,16 +27,14 @@
     "source_remains_open_until_all_child_readbacks": true
   },
   "migration": {
-    "source_conversion": "source_specific_split_planner_and_single_child_json_intent_not_accepted",
+    "source_conversion": "existing_ticket_split_runtime_governed_durable_source_claim_child_lineage_completion",
     "legacy_source_blob_sha": "72048d28a449e253715f46a69ddc35d65d196113",
     "legacy_registry_version": "1.0.0",
     "source_map": "docs/playbooks/json/migration/source_maps/vulscan_multi_device_split.source-map.json",
     "missing_or_unimplemented_parity": [
-      "JSON v1 interpreter lacks persisted foreach-target orchestration and source-version-aware resume; must REUSE existing TicketSplitExecutor, never implement duplicate engine",
-      "No independently verified Owner-promoted real provider child creation/readback for all nodes in isolated preproduction",
-      "Source ticket claim -> child creates -> note -> completion entire transactional/saga boundary not yet wired end-to-end",
-      "Interrupted or uncertain child create reconciliation must confirm exact marker/provider child before any retry",
-      "Full source lineage and source-completion rollback/partial failure tests not yet accepted"
+      "Existing split executor now orchestrates exact bounded source, per-target diagnostics, durable child claims, source lineage and completion; production dispatcher integration and actual provider-backed acceptance remain open",
+      "Independent exact client/site scope, queue/status/billing and service note creator identity require reviewed live evidence before execution",
+      "Exact current approval and isolated provider test target are mandatory; no production activation or retirement authorized"
     ],
     "accepted_for_execution": false,
     "production_activation_authorized": false
@@ -45,7 +46,7 @@
     "owner": "AOT",
     "source": "docs/playbooks/Jason-VulScan-Multi-Device-Split.md",
     "target_type": "ticket",
-    "version": "1.0.0-migration.2"
+    "version": "1.0.0-migration.3"
   },
   "schema_version": 1,
   "scope": {
@@ -68,20 +69,26 @@
       "child_ticket_id",
       "child_readback_sha",
       "source_note_id",
-      "completed_child_count"
+      "completed_child_count",
+      "source_plan_sha",
+      "operation_key",
+      "exact_intent_sha",
+      "operation_state",
+      "verified_record_id"
     ],
-    "runtime": "existing SQLiteTicketSplitStore + TicketSplitExecutor",
+    "runtime": "existing SQLiteTicketSplitStore + TicketSplitExecutor; governed exact per-target fanout, one durable intent for every source/child operation",
     "no_duplicate_child_creation": true
   },
   "steps": [
     {
       "id": "read_source",
       "type": "diagnostic",
-      "capability": "service.ticket.read",
+      "capability": "service.ticket.search",
       "arguments": {
-        "ticket_id": {
-          "$fact": "target_id"
-        }
+        "resource_id": {
+          "$fact": "ticket_id"
+        },
+        "page_size": 2
       },
       "next": "source_gate"
     },
@@ -91,14 +98,55 @@
       "branches": [
         {
           "when": {
-            "fact": "exact_multi_node_same_company_ticket_and_split_plan",
+            "fact": "exact_multi_node_same_company_ticket",
             "operator": "eq",
             "value": true
           },
-          "next": "target_gate"
+          "next": "read_target_ci"
         }
       ],
       "default": "human_review"
+    },
+    {
+      "id": "read_target_ci",
+      "type": "diagnostic",
+      "capability": "service.configuration.search",
+      "arguments": {
+        "company_id": {
+          "$fact": "company_id"
+        },
+        "name": {
+          "$fact": "target_hostname"
+        },
+        "page_size": 25
+      },
+      "next": "ci_gate"
+    },
+    {
+      "id": "ci_gate",
+      "type": "decision",
+      "branches": [
+        {
+          "when": {
+            "fact": "exact_target_active_same_company_ci",
+            "operator": "eq",
+            "value": true
+          },
+          "next": "read_target_device"
+        }
+      ],
+      "default": "human_review"
+    },
+    {
+      "id": "read_target_device",
+      "type": "diagnostic",
+      "capability": "endpoint.device.read",
+      "arguments": {
+        "resource_id": {
+          "$fact": "target_device_uid"
+        }
+      },
+      "next": "target_gate"
     },
     {
       "id": "target_gate",
@@ -125,6 +173,87 @@
             "operator": "eq",
             "value": true
           },
+          "next": "claim_source"
+        }
+      ],
+      "default": "human_review"
+    },
+    {
+      "id": "claim_source",
+      "type": "remediation",
+      "capability": "service.ticket.update",
+      "arguments": {
+        "$fact": "trusted_exact_source_claim_arguments"
+      },
+      "approval_classification": "modifying",
+      "approval_required": true,
+      "retry": {
+        "max_attempts": 1
+      },
+      "verification_step": "verify_claim"
+    },
+    {
+      "id": "verify_claim",
+      "type": "verification",
+      "capability": "service.ticket.search",
+      "arguments": {
+        "resource_id": {
+          "$fact": "ticket_id"
+        },
+        "page_size": 2
+      },
+      "next": "claim_gate"
+    },
+    {
+      "id": "claim_gate",
+      "type": "decision",
+      "branches": [
+        {
+          "when": {
+            "fact": "exact_source_claim_provider_verified",
+            "operator": "eq",
+            "value": true
+          },
+          "next": "find_existing_child"
+        }
+      ],
+      "default": "human_review"
+    },
+    {
+      "id": "find_existing_child",
+      "type": "diagnostic",
+      "capability": "service.ticket.search",
+      "arguments": {
+        "company_id": {
+          "$fact": "company_id"
+        },
+        "filters": {
+          "title": {
+            "$fact": "child_title"
+          }
+        },
+        "page_size": 25
+      },
+      "next": "existing_child_gate"
+    },
+    {
+      "id": "existing_child_gate",
+      "type": "decision",
+      "branches": [
+        {
+          "when": {
+            "fact": "unique_exact_existing_child",
+            "operator": "eq",
+            "value": true
+          },
+          "next": "verify_child"
+        },
+        {
+          "when": {
+            "fact": "unique_exact_existing_child",
+            "operator": "eq",
+            "value": false
+          },
           "next": "create_child"
         }
       ],
@@ -147,11 +276,12 @@
     {
       "id": "verify_child",
       "type": "verification",
-      "capability": "service.ticket.read",
+      "capability": "service.ticket.search",
       "arguments": {
-        "ticket_id": {
+        "resource_id": {
           "$fact": "created_child_ticket_id"
-        }
+        },
+        "page_size": 2
       },
       "next": "child_gate"
     },
@@ -205,7 +335,7 @@
       "capability": "service.ticket.notes.search",
       "arguments": {
         "ticket_id": {
-          "$fact": "target_id"
+          "$fact": "ticket_id"
         }
       },
       "next": "note_gate"
@@ -242,11 +372,12 @@
     {
       "id": "verify_source",
       "type": "verification",
-      "capability": "service.ticket.read",
+      "capability": "service.ticket.search",
       "arguments": {
-        "ticket_id": {
-          "$fact": "target_id"
-        }
+        "resource_id": {
+          "$fact": "ticket_id"
+        },
+        "page_size": 2
       },
       "next": "source_completion_gate"
     },

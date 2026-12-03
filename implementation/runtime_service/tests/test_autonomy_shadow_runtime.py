@@ -3,6 +3,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from types import SimpleNamespace
 
+import pytest
+
 from jason_runtime.autonomy_shadow_runtime import (
     GovernedAutonomyReadPort,
     ShadowAutonomyMaintenance,
@@ -155,3 +157,60 @@ def test_governed_read_port_can_bind_targeted_read_policy():
     assert result["status"] == "succeeded"
     assert factory.calls[0]["policy_id"] == "autonomous-targeted-read-v1"
     assert factory.calls[0]["capability_name"] == "service.ticket.read"
+
+@pytest.mark.parametrize("changed", [None, "execution_id", "correlation_id",
+                                      "capability_name", "missing_execution_id",
+                                      "missing_correlation_id"])
+def test_client_bound_read_rejects_unrelated_or_unbound_result(changed):
+    class ExactFactory:
+        def build_observe(self, **kwargs):
+            return SimpleNamespace(
+                **kwargs, execution_id="exact-execution",
+                correlation_id="exact-correlation",
+            )
+
+    class ExactOrchestrator:
+        def execute(self, request):
+            result = SimpleNamespace(
+                execution_id=request.execution_id,
+                correlation_id=request.correlation_id,
+                capability_name=request.capability_name,
+                status=SimpleNamespace(value="succeeded"),
+                stage=SimpleNamespace(value="completed"),
+                provider_id="isolated-test", reason_codes=(),
+                error_code=None, output={"verified": True},
+            )
+            if changed is not None:
+                if changed.startswith("missing_"):
+                    delattr(result, changed.removeprefix("missing_"))
+                else:
+                    setattr(result, changed, "foreign-value")
+            return result
+
+    port = GovernedAutonomyReadPort(
+        request_factory=ExactFactory(), orchestrator=ExactOrchestrator(),
+        client_id="isolated-company",
+    )
+    if changed is None:
+        assert port.execute("service.ticket.search", {"resource_id": 123})["evidence"] == {
+            "verified": True}
+    else:
+        with pytest.raises(PermissionError, match="AUTONOMY_READ_RESULT_IDENTITY_CHANGED"):
+            port.execute("service.ticket.search", {"resource_id": 123})
+
+
+def test_client_bound_read_without_request_identity_never_dispatches():
+    class IncompleteFactory:
+        def build_observe(self, **kwargs):
+            return SimpleNamespace(**kwargs)
+
+    class NeverDispatch:
+        def execute(self, request):
+            pytest.fail("Unbound request reached the orchestrator")
+
+    port = GovernedAutonomyReadPort(
+        request_factory=IncompleteFactory(), orchestrator=NeverDispatch(),
+        client_id="isolated-company",
+    )
+    with pytest.raises(PermissionError, match="AUTONOMY_READ_REQUEST_IDENTITY_MISSING"):
+        port.execute("service.ticket.search", {"resource_id": 123})

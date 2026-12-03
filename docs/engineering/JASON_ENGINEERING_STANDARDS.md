@@ -113,6 +113,140 @@ Proceed with work that has already been authorized; do not demand redundant appr
   without a custom script. Retain immutable before/after, audit, and rollback
   evidence. No additional approval engine, scheduler, or broad root executor.
 
+### JSON runbook acceptance — Owner clarification, November 30, 2026
+
+Runbook workflows belong in versioned JSON consumed by the shared runtime.
+For behavior inside an already supported and approved execution envelope,
+editing, validating, selecting and activating JSON must not require a new
+runbook-specific Python implementation, application rebuild or image release.
+First reuse existing configuration, workers, provider adapters and stores.
+A missing reusable mechanism may require a separately reviewed shared-runtime
+change; adding another workflow must not become an automatic software project.
+
+Acceptance must exercise the same running worker with two reviewed JSON
+versions that produce different declared behavior, then restore the original
+version. Verify unchanged executable bytes, exact-version authorization,
+independent results and no duplicate effects. An old version's promotion
+cannot authorize its successor. Private synthetic proof demonstrates the
+source contract only; real-provider execution and production activation still
+require their existing exact approvals and operational evidence. Do not claim
+that all 19 migrations meet this standard from a single supported workflow.
+
+## JES-009 — Canonical licensed Owner and deployment identity proof
+
+- **Owner direction, November 29, 2026:** The normal licensed AOT identity
+  `al@teamaot.com` is the Jason Owner. The Microsoft administration identity
+  `al_admin@teamaot.com` has no Jason Owner authority. The exact binding is
+  declared in `config/jason-owner-authorization-profile.json`, including the
+  immutable tenant, object and Jason principal. A Microsoft administrative
+  role, old `person-al` alias, email address, chat text, or generic AOT
+  membership does not establish Jason ownership.
+- **Required first check:** Before a Jason Owner authorization or diagnosis,
+  inspect the effective deployed gate, not merely protected-main source or an
+  image label. Distinguish unavailable authentication, incorrect account
+  binding, incorrect authorization policy, and a legacy deployed gate.
+  An Owner denial alone is not evidence that the Owner used the wrong account.
+  Do not recommend an account switch or reconnection until independently
+  verified identity evidence establishes an actual authentication defect.
+- **Separate authority:** Provider work uses Jason's governed service identity.
+  Human Owner verification never substitutes for exact scope, current grants,
+  independent production safety checks, signed consent, expiry, audit,
+  rollback, and one-use verification. No automatic authority escalation.
+- **Release acceptance:** For any change claiming an Owner correction, prove
+  the candidate contains the actual gate implementation AND the required
+  effective policy, not merely a Teams canary identity change. Run the real
+  candidate gate with the licensed Owner allowed, Microsoft administrator
+  denied, mismatched/unscoped/revoked identities denied, and inspect the exact
+  deployed component and policy. Complete a real normal-account post-release
+  readback before claiming completion. Historical images are rollback
+  artifacts, not authorization policy for new releases.
+- **Configuration-first (JES-008):** Read the effective Owner identity and
+  activation setting from the existing validated policy JSON at its governed
+  Root-custodied, read-only installation path. Do not add duplicate hardcoded
+  account IDs or an independent Owner allowlist. Reload validated policy for
+  each authorization decision; changing policy inside its approved envelope
+  needs no new code or image. Identity or authority changes outside the
+  approved envelope still require exact reviewed policy authorization.
+- **Enforcement:** Mandatory AGENTS preflight and existing engineering
+  standards CI, source and candidate-image positive/negative checks, and
+  production verification. The standard cannot guarantee compliance merely
+  by existing in source; deployment and live verification are required.
+
+## JES-010 — Every human approval has independently verified exact evidence
+
+- **Prior Owner direction, November 29, 2026:** Every Jason human approval
+  was required to use the existing authenticated Microsoft Teams approval
+  process. That decision is retained here as history; its channel exclusivity
+  is superseded by the following explicit instruction. Existing signed Teams
+  decisions, exact scopes and safety controls remain valid on their own terms.
+- **Successor Owner instruction, November 30, 2026 UTC (November 29 Eastern):** Approvals may be granted
+  through an authenticated Owner session in ChatGPT, provided Jason
+  independently verifies the Owner's identity, records auditable exact-action
+  approval evidence, and enforces existing safety and production controls.
+  Teams approval is not required. This permits a verified existing issuer; it
+  does not make ordinary chat text an approval receipt or approve a particular
+  production action, privileged staging operation or new trust boundary.
+### JES-010 release-channel refinement — Owner-approved December 1, 2026
+
+- **Approval and precedence:** On December 1, 2026, the Owner explicitly approved **authenticated Microsoft Teams as the required human approval channel for production releases**, while retaining the November 30 independently authenticated ChatGPT Owner approval option for other eligible authorized actions. This is a narrower, later release-specific channel rule and does not retroactively invalidate historical approvals. The existing overarching requirements for independently verified identity, scope, signatures, policy, safety and audit remain effective. Source adoption does not mean that this channel restriction is already installed or enforced by production.
+- **Immediate release-specific policy:** A production release shall receive **one** independently authenticated signed Microsoft Teams Owner decision over one fully disclosed immutable, exact release/work-package plan. It must identify the present licensed Owner, source and artifact SHA, exact target and scope, affected clients/providers, risks, manifest and policy digests, rollback, expiry, incident/breaker/health gates, and all bounded authorized retries, recovery and verification. The existing Approval Service, Central Orchestrator and native Root controller independently revalidate the corresponding exact plan and current authority immediately before execution. No Teams notification, render, message send, arbitrary chat statement or accepted card can independently authorize execution. Material revision, scope, target, risk, identity, policy or rollback changes need a fresh exact decision. Other independently required approvals and safety gates remain intact.
+- **Other approvals during phased transition:** For eligible **non-production-release** decisions, authenticated ChatGPT remains allowed *only through the existing independently verified exact-action approval issuer*, with requester/Owner identity, audited scope, expiration, replay prevention and all applicable policy gates. Ordinary chat text is not a signed/accepted authority receipt. A production deployment may **not** use this exception as a fallback around the Teams-only rule. If the required verified Teams route is unavailable after the rule is operationally activated, the production release must remain held.
+- **Long-term Owner target:** The Owner wants **all human approvals** to use Teams eventually. This is an approved **direction for phased migration**, not immediate universal Teams exclusivity. Reuse the existing shared Teams approval service and [work-package effort #2337](https://github.com/al-teamaot-com/jason/issues/2337); sequence non-release classes by risk and verified availability, preserve effective authority until each class is individually reviewed, implemented and provider/readback verified, and retire the ChatGPT channel for that class only after a separate explicit policy decision. Do not create another approval database, issuer or channel-specific policy engine. A desire for eventual consolidation does not itself disable an existing legitimate path.
+- **Adoption and activation gates:** Protected merge of this Owner-approved standard establishes the **governing target**. To enforce it operationally, prepare and separately authorize one exact bounded release through existing [#2337](https://github.com/al-teamaot-com/jason/issues/2337) and [#2878](https://github.com/al-teamaot-com/jason/issues/2878) controls, then verify signed Teams positive/negative receipt, correct licensed Owner binding, wrong tenant/identity denial, changed-plan rejection, expired/replayed card, Root authorization, rollback and post-release convergence. Until verified activation, the effective deployed `owner_reviewed` mode and `teams_required=false` remain observed legacy state, **not** evidence that the new target is live. Preserve the separately retired default global freeze, independent incident hold, breaker, native Root release/CCC/preproduction and all provider/client controls. No production action or provider write is authorized by this source policy amendment.
+
+- An already authorized standing-safe action or subordinate step of an
+  unchanged, valid approved objective does not require another human decision.
+  When a new decision is required, show the complete immutable exact scope,
+  then record authenticated evidence through an existing governed issuer.
+  For an Owner-only decision, independently verify the current regular Owner
+  under JES-009 and the active unscoped human binding. Caller approval flags,
+  email strings, shell
+  confirmations, ordinary Teams messages, historical/admin identities and
+  test-only votes cannot substitute for that verification.
+- Preserve exact identity, scope, risk, source/artifact hashes, expiry, replay
+  prevention, production freeze, current authority, independent admission,
+  audit, rollback and verified outcomes. Approval presentation and the
+  independently established Root execution boundary remain distinct. A
+  signed application receipt cannot install its own trusted verifier or
+  authorize an executor to expand its contract.
+- The one-time initial trust setup permitted on November 29, 2026 remains
+  a separately authenticated consumed enrollment. Its proof, effects and
+  history must be preserved; the successor channel instruction does not renew
+  or replay it. Any new initial trust transition needs its own exact fresh
+  evidence and separately authorized Root staging/invocation under the
+  existing release and safety controls.
+- Reuse the canonical approval service, existing authenticated MCP release
+  issuer, registry, gateway, audit, scheduler and typed native executors as
+  applicable. Do not create a general Root shell, alternate approval database,
+  per-task approval engine, or self-authorizing policy change. An unavailable
+  verified issuer or independent safety gate blocks the affected operation;
+  it never authorizes fabricated evidence or weaker identity checks.
+- Verify the effective deployed entrypoints and exact approved action. Test
+  genuine authenticated approve/deny, independent signature and outcome,
+  wrong identity/scope, expiry, replay, concurrent work and interruption.
+  Repository source, a passing test, or initial native registration alone
+  does not establish production enforcement or operational acceptance.
+- Enforcement: mandatory AI/source preflight and engineering standards CI
+  record this successor instruction. Implementation remains subject to
+  ordinary protected-source review, exact release approval and live outcome
+  verification. No production action is authorized by this source document.
+
+## JES-011 - Parallel development container isolation
+
+- Keep multiple approved development workstreams in independent Git worktrees
+  and admit only nonconflicting source scope through the existing scheduler.
+- Route the four ordinary development/support pipeline stages to the per-user
+  rootless Docker socket, never to production Docker. The independent Root
+  release, engineering supervision, and breaker recovery controls retain
+  their existing authorization and environment.
+- Missing, symlinked, foreign, rootful, or context-overridden local Docker
+  endpoints must fail closed. Use existing GitHub-hosted disposable runners
+  for Docker/systemd tests until a separately approved rootless service exists.
+- Test separate workstreams on distinct disposable runner and Docker identities.
+  Prove no production control, provider grant, or release state was mutated.
+- Source tests and CI do not establish production deployment. Exact reviewed
+  release, immutable rollback, and real post-release acceptance remain required.
+
 ## Conflict and priority
 These standards do not replace existing human-governance, production-freeze, non-disruptive-operation or security requirements. More restrictive safeguards remain in force.
 

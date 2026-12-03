@@ -1,0 +1,405 @@
+"""Bounded, immutable successor-chain contract for the existing Root manager."""
+from datetime import datetime, timezone
+from hashlib import sha256
+import json
+from pathlib import Path
+
+import pytest
+
+from tools import pmv4_e_engineering_manager_guard as guard
+from tools import pmv4_e_engineering_manager_install as native
+
+
+def blob(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+
+
+def digest(value):
+    return sha256(value if isinstance(value, bytes) else blob(value)).hexdigest()
+
+
+def accepted_fixture():
+    parent = {"candidate_sha": "a" * 40, "artifact_sha256": {
+        "release_manager_host_runner.py": digest(b"retired runner"),
+        "pmv4_e_engineering_manager_client.py": digest(b"retired client"),
+    }}
+    raw = blob(parent)
+    first = {
+        "schema_version": "1.0", "action": guard.MANAGER_REFRESH_ACTION,
+        "state": "accepted", "candidate_sha": "1" * 40,
+        "retirement_candidate_sha": parent["candidate_sha"],
+        "retirement_receipt_sha256": digest(raw),
+        "scope_sha256": "b" * 64, "approval_sha256": "c" * 64,
+        "guard_sha256": digest(b"first guard"),
+        "runner_sha256": digest(b"first runner"),
+        "previous_runner_sha256": parent["artifact_sha256"]["release_manager_host_runner.py"],
+        "client_sha256": digest(b"first client"),
+        "previous_client_sha256": parent["artifact_sha256"]["pmv4_e_engineering_manager_client.py"],
+        "owner_oid": "d71192cf-87e3-40ac-b8a5-9006c8126644",
+        "accepted_at": "2026-12-01T00:00:00+00:00",
+        "rollback_authorized": True, "provider_writes": False,
+        "production_authority": False,
+    }
+    second = {
+        **first, "schema_version": "2.0", "candidate_sha": "2" * 40,
+        "predecessor_candidate_sha": first["candidate_sha"],
+        "predecessor_receipt_sha256": digest(first),
+        "previous_runner_sha256": first["runner_sha256"],
+        "previous_client_sha256": first["client_sha256"],
+        "runner_sha256": digest(b"second runner"),
+        "client_sha256": digest(b"second client"),
+        "guard_sha256": digest(b"second guard"),
+    }
+    third = {
+        **second, "candidate_sha": "3" * 40,
+        "predecessor_candidate_sha": second["candidate_sha"],
+        "predecessor_receipt_sha256": digest(second),
+        "previous_runner_sha256": second["runner_sha256"],
+        "previous_client_sha256": second["client_sha256"],
+        "runner_sha256": digest(b"third runner"),
+        "client_sha256": digest(b"third client"),
+        "guard_sha256": digest(b"third guard"),
+    }
+    return parent, raw, first, second, third
+
+
+def read_chain(tmp_path, monkeypatch, entries):
+    parent, raw, first, second, third = accepted_fixture()
+    initial = tmp_path / "accepted.json"
+    directory = tmp_path / "advances"
+    initial.write_bytes(blob(first))
+    if entries is not None:
+        directory.mkdir()
+        for name, value in entries.items():
+            (directory / (name + ".json")).write_bytes(blob(value))
+    monkeypatch.setattr(guard, "MANAGER_REFRESH", initial)
+    monkeypatch.setattr(guard, "MANAGER_ADVANCES", directory)
+    monkeypatch.setattr(guard, "read", lambda path, uid, mode=None: Path(path).read_bytes())
+    monkeypatch.setattr(guard, "root_directory", lambda path: None)
+    return guard.accepted_manager_refresh(parent, raw)
+
+
+def test_first_immutable_accepted_receipt_stays_usable(monkeypatch, tmp_path):
+    assert read_chain(tmp_path, monkeypatch, None)["candidate_sha"] == "1" * 40
+
+
+def test_multiple_independently_accepted_successors_are_linear(monkeypatch, tmp_path):
+    _, _, _, second, third = accepted_fixture()
+    assert read_chain(tmp_path, monkeypatch,
+        {third["candidate_sha"]: third, second["candidate_sha"]: second}) == third
+
+
+@pytest.mark.parametrize("fault", ["bad_predecessor", "fork", "gap", "authority", "wrong_hash", "future", "wrong_path"])
+def test_unsafe_or_ambiguous_successor_chain_fails_closed(tmp_path, monkeypatch, fault):
+    _, _, first, second, third = accepted_fixture()
+    entries = {second["candidate_sha"]: second}
+    if fault == "bad_predecessor":
+        entries = {second["candidate_sha"]: dict(second, predecessor_receipt_sha256="f"*64)}
+    elif fault == "fork":
+        other = dict(second, candidate_sha="4"*40, runner_sha256=digest(b"other runner"), client_sha256=digest(b"other client"))
+        entries[other["candidate_sha"]] = other
+    elif fault == "gap":
+        entries = {third["candidate_sha"]: third}
+    elif fault == "authority":
+        entries = {second["candidate_sha"]: dict(second, production_authority=True)}
+    elif fault == "wrong_hash":
+        entries = {second["candidate_sha"]: dict(second, previous_runner_sha256="e"*64)}
+    elif fault == "future":
+        entries = {second["candidate_sha"]: dict(second, accepted_at="2999-01-01T00:00:00+00:00")}
+    elif fault == "wrong_path":
+        entries = {"9"*40: second}
+    with pytest.raises((PermissionError, ValueError, KeyError)):
+        read_chain(tmp_path, monkeypatch, entries)
+
+
+def test_receipt_validation_denies_mismatched_prior_and_noop_advance():
+    parent, raw, first, second, _ = accepted_fixture()
+    assert guard.validate_manager_advance(second, first, blob(first), parent, raw) == second
+    # Either controller or its routing client can advance independently.
+    assert guard.validate_manager_advance(
+        dict(second, runner_sha256=first["runner_sha256"]),
+        first, blob(first), parent, raw)["candidate_sha"] == second["candidate_sha"]
+    assert guard.validate_manager_advance(
+        dict(second, client_sha256=first["client_sha256"]),
+        first, blob(first), parent, raw)["candidate_sha"] == second["candidate_sha"]
+    for change in (dict(second, predecessor_candidate_sha="9"*40),
+                   dict(second, runner_sha256=first["runner_sha256"],
+                        client_sha256=first["client_sha256"])):
+        with pytest.raises(PermissionError):
+            guard.validate_manager_advance(change, first, blob(first), parent, raw)
+
+
+def test_native_successor_reuses_original_transaction_surface():
+    obj = native.RetiredManagerAdvance("8"*40, {}, {}, {
+        "tools/pmv4_e_engineering_manager_guard.py": Path(
+            native.__file__).with_name("pmv4_e_engineering_manager_guard.py").read_bytes()})
+    assert obj.receipt_path == native.MANAGER_ADVANCES / ("8"*40+".json")
+    assert obj.directory == native.STATE / ("refresh-"+"8"*40)
+    assert obj.LISTENERS == native.RetiredManagerRefresh.LISTENERS
+    original = native.RetiredManagerRefresh("8"*40, {}, {}, {
+        "tools/pmv4_e_engineering_manager_guard.py":Path(native.__file__).with_name(
+            "pmv4_e_engineering_manager_guard.py").read_bytes()})
+    assert set(original.targets()) < set(obj.targets())
+    assert set(obj.targets()) - set(original.targets()) == {
+        native.COORDINATED_NORMAL_OWNER_PROOF, native.NATIVE_NORMAL_OWNER_PROOF,
+        native.NATIVE_RELEASE_HOST_RECONCILER, native.COORDINATED_NATIVE_DISPATCH,
+        native.COORDINATED_COORDINATOR}
+
+
+def test_native_advance_preflight_reuses_exact_accepted_scope(monkeypatch):
+    from test_retired_manager_refresh import fixture as first_fixture
+    initial, snapshots, records, owner = first_fixture(monkeypatch)
+    obj = native.RetiredManagerAdvance.__new__(native.RetiredManagerAdvance)
+    obj.__dict__.update(initial.__dict__)
+    obj.receipt_path = native.MANAGER_ADVANCES / (obj.candidate + ".json")
+    old_guard = records[native.ROOT / "manager_guard.py"]
+    old_runner = snapshots[native.LIB / "release_manager_host_runner.py"][0]
+    old_client = snapshots[native.LIB / native.CLIENT][0]
+    first = {
+        "schema_version": "1.0", "action": guard.MANAGER_REFRESH_ACTION,
+        "state": "accepted", "candidate_sha": "1"*40,
+        "guard_sha256": digest(old_guard),
+        "runner_sha256": digest(old_runner),
+        "client_sha256": digest(old_client),
+    }
+    records[native.RETIRED_MANAGER_REFRESH] = blob(first)
+    historical = native.ROOT / "releases" / first["candidate_sha"] / "tools"
+    records[historical / "release_manager_host_runner.py"] = old_runner
+    records[historical / native.CLIENT] = old_client
+    proof_before = b"previous signed kernel proof"
+    dispatch_before = b"previous root coordinated dispatcher"
+    coordinator_before = b"previous pinned root coordinated controller"
+    snapshots[native.COORDINATED_COORDINATOR] = native.image(
+        coordinator_before, 0, 0o444)
+    obj.code["tools/scoped_backport_coordinated.py"] = b"reviewed exact bounded observe root coordinator"
+    snapshots[native.COORDINATED_NORMAL_OWNER_PROOF] = native.image(
+        proof_before, 0, 0o444)
+    snapshots[native.NATIVE_NORMAL_OWNER_PROOF] = native.image(
+        proof_before, 0, 0o644)
+    snapshots[native.NATIVE_RELEASE_HOST_RECONCILER] = native.image(
+        b'ROOT_OWNER_PROOF_SUCCESSOR_SHA256 = "' +
+        digest(proof_before).encode() + b'"', 0, 0o755)
+    snapshots[native.COORDINATED_NATIVE_DISPATCH] = native.image(
+        dispatch_before, 0, 0o444)
+    obj.code["implementation/kernel/signed_owner_release_v2.py"] = b"new safe shared policy"
+    obj.code["tools/scoped_backport_coordinated_root.py"] = b"new root dispatch"
+    obj.code["tools/release_manager_host_runner.py"] += (
+        b'NATIVE_NORMAL_OWNER_PROOF_SHA256 = "' +
+        digest(obj.code["implementation/kernel/signed_owner_release_v2.py"]).encode() + b'"')
+    obj.code["tools/release_host_reconcile_worker.py"] = (
+        b'ROOT_OWNER_PROOF_SUCCESSOR_SHA256 = "' +
+        digest(obj.code["implementation/kernel/signed_owner_release_v2.py"]).encode() + b'"')
+    obj.code["tools/install_release_host_reconciler.py"] = (
+        b'NORMAL_VERIFIER_SHA256 = "' +
+        digest(obj.code["implementation/kernel/signed_owner_release_v2.py"]).encode() + b'"')
+    prior_policy = json.loads(snapshots[native.COORDINATED_POLICY][0])
+    prior_policy["file_sha256"]["normal_owner_proof"] = digest(proof_before)
+    prior_policy["file_sha256"]["dispatch"] = digest(dispatch_before)
+    prior_policy["file_sha256"]["coordinator"] = digest(coordinator_before)
+    snapshots[native.COORDINATED_POLICY] = native.image(blob(prior_policy), 0, 0o600)
+    obj.g["accepted_manager_refresh"] = lambda *args: first
+    obj.g["validate_manager_advance"] = guard.validate_manager_advance
+    obj.manager_proof = lambda: {
+        "status": "verified_system_manager", "engineering_retired": True,
+        "operational_ready": True, "system_timers": [native.TIMERS[1]],
+        "production_authority": False,
+        "candidate_sha": "c"*40, "controller_successor_sha": first["candidate_sha"],
+        "artifact_sources": {
+            "release_manager_host_runner.py": {"sha256": digest(old_runner)},
+            native.CLIENT: {"sha256": digest(old_client)},
+            "jason_self_heal_watchdog.py": {"sha256": "e"*64},
+        },
+    }
+    scope = obj.inspect_refresh()
+    assert scope["predecessor_candidate_sha"] == first["candidate_sha"]
+    assert scope["predecessor_receipt_sha256"] == digest(blob(first))
+    assert scope["production_authority"] is False
+    assert scope["provider_writes"] is False
+    assert str(obj.receipt_path) in scope["installation_targets"]
+    assert str(native.COORDINATED_COORDINATOR) in scope["installation_targets"]
+    assert scope["new_coordinator_sha256"] == digest(obj.code["tools/scoped_backport_coordinated.py"])
+    old_coordinator = snapshots[native.COORDINATED_COORDINATOR]
+    assert scope["before"][str(native.COORDINATED_COORDINATOR)] != scope["after"][str(native.COORDINATED_COORDINATOR)]
+    # A foreign coordinator cannot be silently sealed into a new Root receipt.
+    snapshots[native.COORDINATED_COORDINATOR] = native.image(
+        b"foreign root coordinator", 0, 0o444)
+    with pytest.raises(PermissionError, match="PINNED_CLOSURE_DRIFT:coordinator"):
+        obj.inspect_refresh()
+    snapshots[native.COORDINATED_COORDINATOR] = old_coordinator
+    obj.approval_bytes = b"original validated owner approval"
+    row = json.loads(obj.receipt_from_approval(
+        "2026-12-01T00:00:00+00:00", owner, digest(scope)))
+    assert row["schema_version"] == "2.0"
+    assert row["predecessor_receipt_sha256"] == scope["predecessor_receipt_sha256"]
+    assert row["previous_runner_sha256"] == digest(old_runner)
+    assert row["runner_sha256"] == digest(obj.code["tools/release_manager_host_runner.py"])
+    # Subsequent controller-only updates must not replace unchanged Root
+    # proof files, dispatcher, or host reconciliation worker.
+    current_proof = obj.code["implementation/kernel/signed_owner_release_v2.py"]
+    obj.code["implementation/kernel/signed_owner_release_v2.py"] = proof_before
+    obj.code["tools/scoped_backport_coordinated_root.py"] = dispatch_before
+    obj.code["tools/release_host_reconcile_worker.py"] = (
+        b'ROOT_OWNER_PROOF_SUCCESSOR_SHA256 = "' + digest(proof_before).encode() + b'"')
+    obj.code["tools/install_release_host_reconciler.py"] = (
+        b'NORMAL_VERIFIER_SHA256 = "' + digest(proof_before).encode() + b'"')
+    obj.code["tools/release_manager_host_runner.py"] = obj.code[
+        "tools/release_manager_host_runner.py"].replace(
+            digest(current_proof).encode(), digest(proof_before).encode())
+    later = obj.inspect_refresh()
+    for path in (native.COORDINATED_NORMAL_OWNER_PROOF,
+                 native.NATIVE_NORMAL_OWNER_PROOF,
+                 native.NATIVE_RELEASE_HOST_RECONCILER,
+                 native.COORDINATED_NATIVE_DISPATCH):
+        assert later["before"][str(path)] == later["after"][str(path)]
+    assert later["before"][str(native.LIB/"release_manager_host_runner.py")] !=            later["after"][str(native.LIB/"release_manager_host_runner.py")]
+
+    # The actual Jason Root reconciler still uses only the legacy v1 proof;
+    # no unrelated Root worker bytes may be replaced or v2 pin injected.
+    legacy_root_worker = (
+        b'ROOT_OWNER_PROOF_VERIFIER = Path("/usr/local/lib/jason/owner_signed_release.py")\n'
+    )
+    snapshots[native.NATIVE_RELEASE_HOST_RECONCILER] = native.image(
+        legacy_root_worker, 0, 0o755)
+    legacy_scope = obj.inspect_refresh()
+    target = str(native.NATIVE_RELEASE_HOST_RECONCILER)
+    assert legacy_scope["before"][target] == legacy_scope["after"][target]
+
+    # A real v2 consumer without its expected verifier pin remains denied.
+    snapshots[native.NATIVE_RELEASE_HOST_RECONCILER] = native.image(
+        legacy_root_worker + b'from owner_signed_release_v2.py import unsafe\n',
+        0, 0o755)
+    with pytest.raises(PermissionError, match="ROOT_RECONCILER_FOREIGN_PIN"):
+        obj.inspect_refresh()
+    # An incorrect v2 pin is also denied rather than treated as legacy.
+    snapshots[native.NATIVE_RELEASE_HOST_RECONCILER] = native.image(
+        legacy_root_worker + b'ROOT_OWNER_PROOF_SUCCESSOR_SHA256 = "' + b'0'*64 + b'"\n',
+        0, 0o755)
+    with pytest.raises(PermissionError, match="ROOT_RECONCILER_FOREIGN_PIN"):
+        obj.inspect_refresh()
+
+
+def test_independent_root_host_accepts_only_linear_approved_advance(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from tools import scoped_backport_coordinated_host as host
+    old = "a"*40
+    retired = "c"*40
+    first = "1"*40
+    second = "2"*40
+    old_watchdog = b"unchanged watchdog"
+    old_worker = b"unchanged worker"
+    legacy = {"candidate_sha":old,"artifact_sha256":{
+        "jason_self_heal_watchdog.py":digest(old_watchdog)}}
+    raw_legacy = blob(legacy)
+    retirement = {"action":"RETIRE-EXACT-AUTONOMOUS-ENGINEERING-KEEP-WATCHDOG",
+        "state":"accepted","candidate_sha":retired,
+        "predecessor_candidate_sha":old,
+        "predecessor_receipt_sha256":digest(raw_legacy),
+        "artifact_sha256":{
+            "jason_self_heal_watchdog.py":digest(old_watchdog),
+            "owner_approved_development_worker.py":digest(old_worker),
+            "release_manager_host_runner.py":digest(b"original runner"),
+        },"guard_sha256":digest(b"original guard")}
+    raw_retired = blob(retirement)
+    refresh = {"schema_version":"1.0",
+        "action":"MAINTAIN-EXACT-RETIRED-PMV4-RELEASE-CONTROLLER",
+        "state":"accepted","candidate_sha":first,
+        "retirement_candidate_sha":retired,
+        "retirement_receipt_sha256":digest(raw_retired),
+        "previous_runner_sha256":digest(b"original runner"),
+        "runner_sha256":digest(b"first runner"),
+        "client_sha256":digest(b"first client"),
+        "guard_sha256":digest(b"first guard"),
+        "rollback_authorized":True,"provider_writes":False,
+        "production_authority":False}
+    raw_refresh = blob(refresh)
+    next_guard = b"second signed guard"
+    next_runner = b"second signed runner"
+    advance = {"schema_version":"2.0","action":refresh["action"],
+        "state":"accepted","candidate_sha":second,
+        "predecessor_candidate_sha":first,
+        "predecessor_receipt_sha256":digest(raw_refresh),
+        "retirement_candidate_sha":retired,
+        "retirement_receipt_sha256":digest(raw_retired),
+        "scope_sha256":"f"*64,"approval_sha256":"e"*64,
+        "guard_sha256":digest(next_guard),
+        "runner_sha256":digest(next_runner),
+        "previous_runner_sha256":refresh["runner_sha256"],
+        "client_sha256":digest(b"second signed client"),
+        "previous_client_sha256":refresh["client_sha256"],
+        "owner_oid":"d71192cf-87e3-40ac-b8a5-9006c8126644",
+        "accepted_at":"2026-12-01T00:00:00+00:00",
+        "rollback_authorized":True,"provider_writes":False,
+        "production_authority":False}
+    manager_receipt=tmp_path/"manager.json"
+    retirement_path=tmp_path/"retirement.json"
+    advances=tmp_path/"release-manager-controller-advances"
+    advances.mkdir()
+    next_file=advances/(second+".json")
+    next_file.write_bytes(blob(advance))
+    monkeypatch.setattr(host,"MANAGER_RECEIPT",manager_receipt)
+    monkeypatch.setattr(host,"MANAGER_RETIREMENT",retirement_path)
+    custody=[]
+    monkeypatch.setattr(host,"root_directory",
+                        lambda path,*,mode=0o700:custody.append((path,mode)))
+    refresh_path=manager_receipt.with_name("release-manager-controller-successor-accepted.json")
+    saved=host.MANAGER_ROOT/"releases"/retired/"tools"
+    legacy_root=host.MANAGER_ROOT/"releases"/old/"tools"
+    data={manager_receipt:raw_legacy, retirement_path:raw_retired,
+        refresh_path:raw_refresh, next_file:blob(advance),
+        host.MANAGER_GUARD:next_guard,
+        saved/"jason_self_heal_watchdog.py":old_watchdog,
+        saved/"owner_approved_development_worker.py":old_worker,
+        legacy_root/"jason_self_heal_watchdog.py":old_watchdog}
+    monkeypatch.setattr(host,"trusted_bytes",lambda path,*a,**kw:data[path])
+    status={"status":"verified_system_manager","candidate_sha":retired,
+        "operational_ready":True,"production_authority":False,
+        "engineering_retired":True,"system_timers":["jason-self-heal-watchdog.timer"],
+        "controller_successor_sha":second,
+        "artifact_sources":{
+            "jason_self_heal_watchdog.py":{
+                "source":str(saved/"jason_self_heal_watchdog.py"),
+                "sha256":digest(old_watchdog)},
+            "owner_approved_development_worker.py":{
+                "source":str(saved/"owner_approved_development_worker.py"),
+                "sha256":digest(old_worker)},
+            "release_manager_host_runner.py":{"sha256":digest(next_runner)}}}
+    monkeypatch.setattr(host,"run",lambda *a,**kw:SimpleNamespace(stdout=blob(status)))
+    assert host.verified_manager_artifacts()["jason_self_heal_watchdog.py"][0] == \
+        legacy_root/"jason_self_heal_watchdog.py"
+    # Native controller installer creates this Root-owned immutable history
+    # directory 0755. The Root verifier must enforce that same exact mode.
+    assert (advances,0o755) in custody
+    changed=dict(advance, predecessor_receipt_sha256="0"*64)
+    data[next_file]=blob(changed)
+    with pytest.raises(PermissionError):
+        host.verified_manager_artifacts()
+
+
+@pytest.mark.parametrize("owner,mode,allowed", [
+    (0, 0o755, True),
+    (0, 0o700, False),
+    (0, 0o777, False),
+    (1000, 0o755, False),
+])
+def test_accepted_controller_history_directory_requires_exact_root_0755(owner, mode, allowed):
+    """An immutable public receipt history is not a private transaction dir."""
+    import stat
+    from types import SimpleNamespace
+    from tools.scoped_backport_native_host import root_directory
+    from tools.scoped_backport_release import ScopedBackportDenied
+
+    class SyntheticDirectory:
+        def is_symlink(self):
+            return False
+
+        def is_dir(self):
+            return True
+
+        def stat(self):
+            return SimpleNamespace(st_uid=owner, st_mode=stat.S_IFDIR | mode)
+
+    if allowed:
+        assert root_directory(SyntheticDirectory(), mode=0o755) is None
+    else:
+        with pytest.raises(ScopedBackportDenied, match="ROOT_STATE_DIRECTORY_OWNER_MODE"):
+            root_directory(SyntheticDirectory(), mode=0o755)

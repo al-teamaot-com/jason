@@ -304,7 +304,83 @@ def live_claim_count(cutoff):
     return {"consumed_since_cutoff":count,"claim_mutations":0}
 
 
+# The existing trigger is reused by exact Owner release scopes. The scope
+# marker distinguishes this transaction from unrelated journal maintenance.
+_SCOPED_BARRIERS = ("audit_journal_maintenance_admission", "audit_journal_maintenance_invoking")
+
+
+def scoped_admission_sql(scope):
+    import re
+    need(isinstance(scope, str) and re.fullmatch(r"[0-9a-f]{64}", scope),
+         "JOURNAL_EXACT_ADMISSION_SCOPE")
+    return ("CREATE TRIGGER audit_journal_maintenance_admission "
+            "BEFORE INSERT ON orchestration_events "
+            "WHEN NEW.event_type = 'orchestration.request.received' "
+            "BEGIN SELECT 'JASON_OWNER_SCOPE:" + scope + "'; "
+            "SELECT RAISE(ABORT,'JASON_AUDIT_JOURNAL_MAINTENANCE'); END")
+
+
+def _scoped_admission_state(db, path):
+    meta = Path(path).lstat()
+    need(not Path(path).is_symlink() and stat.S_ISREG(meta.st_mode) and meta.st_nlink == 1,
+         "JOURNAL_ADMISSION_FILE_IDENTITY")
+    names = ("orchestration_events", "audit_journal_meta", "audit_journal_inflight",
+             "audit_journal_pending_outcomes")
+    schema = dict(db.execute("SELECT name,sql FROM sqlite_master WHERE type='table' "
+                            "AND name IN (?,?,?,?)", names))
+    need(set(schema) == set(names), "JOURNAL_SEGMENTED_ADMISSION_REQUIRED")
+    epochs = list(db.execute("SELECT epoch FROM audit_journal_meta"))
+    need(len(epochs) == 1 and isinstance(epochs[0][0], str) and epochs[0][0],
+         "JOURNAL_ADMISSION_EPOCH")
+    barriers = dict(db.execute("SELECT name,sql FROM sqlite_master WHERE type='trigger' "
+                              "AND name IN (?,?)", _SCOPED_BARRIERS))
+    return dict(pin=dict(file=dict(device=meta.st_dev, inode=meta.st_ino, uid=meta.st_uid,
+                                   gid=meta.st_gid, mode=stat.S_IMODE(meta.st_mode)),
+                         epoch=epochs[0][0],
+                         schema_sha256=sha256(canonical(schema)).hexdigest()),
+                barriers={name: barriers.get(name) for name in _SCOPED_BARRIERS},
+                reservation_count=db.execute("SELECT count(*) FROM audit_journal_inflight").fetchone()[0],
+                pending_outcomes=db.execute("SELECT count(*) FROM audit_journal_pending_outcomes").fetchone()[0])
+
+
+def scoped_admission_state(path):
+    with connection(path) as db:
+        db.execute("BEGIN")
+        return _scoped_admission_state(db, path)
+
+
+def scoped_admission_cas(path, *, pin, scope, enabled):
+    """Only absent <-> this exact scope. Never remove/borrow another barrier.
+
+    The independently pinned Root host supplies the fixed path and retained
+    claim. This SQLite primitive supplies atomic before-image and ownership
+    checks; it is not an authorization entrypoint.
+    """
+    need(type(enabled) is bool, "JOURNAL_ADMISSION_BOOLEAN")
+    owned = {_SCOPED_BARRIERS[0]: scoped_admission_sql(scope), _SCOPED_BARRIERS[1]: None}
+    absent = {name: None for name in _SCOPED_BARRIERS}
+    with connection(path, write=True) as db:
+        db.execute("BEGIN IMMEDIATE")
+        before = _scoped_admission_state(db, path)
+        need(before["pin"] == pin, "JOURNAL_ADMISSION_PIN_CHANGED")
+        need(before["barriers"] == absent or before["barriers"] == owned,
+             "JOURNAL_ADMISSION_FOREIGN_BARRIER")
+        desired = owned if enabled else absent
+        if before["barriers"] != desired:
+            if enabled:
+                db.execute(owned[_SCOPED_BARRIERS[0]])
+            else:
+                db.execute("DROP TRIGGER audit_journal_maintenance_admission")
+        after = _scoped_admission_state(db, path)
+        need(after["pin"] == pin and after["barriers"] == desired,
+             "JOURNAL_ADMISSION_CAS_READBACK")
+        return after
+
+
 def dispatch(operation,args):
+    if operation=="scoped_admission_state":return scoped_admission_state(args["path"])
+    if operation=="scoped_admission_cas":
+        return scoped_admission_cas(args["path"],pin=args["pin"],scope=args["scope"],enabled=args["enabled"])
     if operation=="create_active":
         create_active(args["target"],args["epoch"],args.get("reservations",()));return {"created":True}
     if operation=="checkpoint":checkpoint(args["path"]);return {"checkpointed":True}

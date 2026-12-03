@@ -98,3 +98,31 @@ class ChangeIntegrationGateTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+
+def test_shared_premerge_validation_runs_once_per_pr_and_on_protected_main_push():
+    # Keep all current suites and their required check contexts; remove only
+    # duplicated feature-branch push events once a PR exists.
+    from pathlib import Path
+    import re
+    root = Path(__file__).resolve().parents[2]
+    names = (
+        "validate.yml",
+        "security-regressions.yml",
+        "conversation-experience.yml",
+        "jason-teams-gateway.yml",
+        "jason-licensed-owner-authorization.yml",
+    )
+    for name in names:
+        raw = (root / ".github" / "workflows" / name).read_text()
+        header = raw.split("permissions:", 1)[0]
+        assert re.search(
+            r"(?m)^on:\n  push:\n    branches: \[main\]\n  pull_request:\n",
+            header,
+        ), name
+        assert "pull_request_target:" not in header, name
+        assert "workflow_dispatch:" not in header, name
+    raw = (root / ".github" / "workflows" / "validate.yml").read_text()
+    assert re.search(r"(?m)^  repository-hygiene:\n", raw)
+    assert "Replay full normal-release native preflight before merge" in raw

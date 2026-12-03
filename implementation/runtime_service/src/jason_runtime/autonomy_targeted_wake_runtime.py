@@ -158,6 +158,7 @@ class TargetedWakeMaintenance:
         maximum_per_tick: int = 20,
         event_ingress: AutonomyAttentionEventIngress | None = None,
         now: Callable[[], datetime] | None = None,
+        legacy_ticket_holds=None,
     ) -> None:
         if retry_seconds < 60:
             raise ValueError("retry_seconds must be at least 60")
@@ -171,10 +172,14 @@ class TargetedWakeMaintenance:
         self.maximum_per_tick = maximum_per_tick
         self.event_ingress = event_ingress
         self.now = now or (lambda: datetime.now(timezone.utc))
+        self.legacy_ticket_holds = legacy_ticket_holds
 
     def tick(self) -> bool:
         current = self.now()
-        due = self.store.due(now=current, limit=self.maximum_per_tick)
+        excluded = (frozenset(str(ident) for ident in self.legacy_ticket_holds())
+                    if self.legacy_ticket_holds is not None else frozenset())
+        scope = {"excluded_resource_ids": excluded} if excluded else {}
+        due = self.store.due(now=current, limit=self.maximum_per_tick, **scope)
         if not due:
             return False
 
@@ -251,6 +256,7 @@ class CompositeAutonomyMaintenance:
 
     def __init__(self, *services) -> None:
         self.services = tuple(service for service in services if service is not None)
+        self.last_tick_failed = False
 
     def request_reconcile(self, reason: str) -> None:
         delivered = False
@@ -265,10 +271,12 @@ class CompositeAutonomyMaintenance:
 
     def tick(self) -> bool:
         handled = False
+        self.last_tick_failed = False
         for service in self.services:
             try:
                 handled = bool(service.tick()) or handled
             except Exception:
+                self.last_tick_failed = True
                 # One maintenance surface must fail closed without starving
                 # independent maintenance services later in the same cycle.
                 continue

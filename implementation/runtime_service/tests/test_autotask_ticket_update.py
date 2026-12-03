@@ -21,6 +21,7 @@ from jason_runtime.autotask_ticket_update import (
     AUTOTASK_TICKET_UPDATE_PROVIDER,
     SAFE_TICKET_UPDATE_FIELDS,
     AutotaskTicketUpdateConnector,
+    AutotaskTicketUpdateVerificationError,
     configured_autotask_ticket_update_autonomy_resource_id,
     register_autotask_ticket_update_runtime_foundation,
 )
@@ -722,3 +723,105 @@ def test_autonomy_ticket_update_readback_uses_api_user_without_impersonation(mon
     assert observed == {"id": 12345, "status": 5}
     assert len(seen_headers) == 1
     assert "ImpersonationResourceId" not in seen_headers[0]
+
+@pytest.mark.parametrize('observed,invalid,expected_calls',[
+    ({'id':12345,'companyID':1158,'status':5,'resolution':'before'},False,1),
+    ({'id':12345,'companyID':999,'status':5,'resolution':'before'},False,0),
+    ({'id':12345,'companyID':1158,'status':1,'resolution':'before'},False,0),
+    ({'id':12345,'companyID':1158,'status':5,'resolution':'concurrent change'},False,0),
+    ({'id':12345,'companyID':1158,'status':5,'resolution':'before'},True,0),
+])
+def test_reviewed_expected_before_blocks_stale_or_foreign_ticket_before_write(monkeypatch,observed,invalid,expected_calls):
+    from connectors.core.connector_base import PreparedRequest
+    from dataclasses import replace
+    monkeypatch.setenv(AUTOTASK_MUTATION_ENABLED_ENV,'true')
+    calls=[]
+    connector=AutotaskTicketUpdateConnector(secrets=SimpleNamespace(resolve=lambda *a:{}),
+        transport=SimpleNamespace(request=lambda **kw:(calls.append(kw) or {'id':12345})),
+        audit=SimpleNamespace(record=lambda *a,**k:None),bindings=None)
+    payload={'id':12345,'resolution':'after'}
+    before={'id':12345,'companyID':1158,'status':5,'resolution':'before'}
+    if invalid: before['id']=999
+    req=replace(request(payload),arguments={'payload':payload,'expected_before':before})
+    prepared=PreparedRequest(method='PATCH',url='https://zone.example/atservicesrest/V1.0/Tickets',headers={},params=None,json=payload,audit_operation='/V1.0/Tickets')
+    monkeypatch.setattr(connector,'_resolve_symbolic_payload',lambda r:payload)
+    monkeypatch.setattr(connector,'prepare_request',lambda *a:prepared)
+    values=iter([observed,{'id':12345,'companyID':1158,'resolution':'after'}]); monkeypatch.setattr(connector,'_readback',lambda **kw:next(values))
+    plan=connector.prepare_governed_execution(req)
+    if expected_calls:
+        result=connector.execute_governed_execution(plan)
+        assert result.data['jasonVerification']['readbackVerified'] is True
+        assert calls[0]['json']==payload
+    else:
+        with pytest.raises((ValueError,AutotaskTicketUpdateVerificationError)):
+            connector.execute_governed_execution(plan)
+    assert len(calls)==expected_calls
+
+
+def test_expected_before_cannot_use_unprepared_legacy_execution(monkeypatch):
+    from dataclasses import replace
+    connector=AutotaskTicketUpdateConnector(secrets=None,transport=None,audit=None,bindings=None)
+    payload={'id':12345,'resolution':'after'}
+    monkeypatch.setattr(connector,'_resolve_symbolic_payload',lambda r:payload)
+    with pytest.raises(PermissionError,match='REQUIRES_GOVERNED_PLAN'):
+        connector.execute(replace(request(payload),arguments={'payload':payload,'expected_before':{'id':12345,'resolution':'before'}}))
+
+
+def company_bound_completion_connector(monkeypatch, *, before_company, after_company):
+    from dataclasses import replace
+    from connectors.core.connector_base import PreparedRequest
+
+    monkeypatch.setenv(AUTOTASK_MUTATION_ENABLED_ENV, "true")
+    calls, audit_events, attention = [], [], []
+    # The PATCH response is deliberately not the company proof: only the two
+    # independently read ticket states may establish the reviewed boundary.
+    def transport(**kwargs):
+        calls.append(kwargs)
+        return {"id": 12345, "status": 5, "companyID": 999}
+    connector = AutotaskTicketUpdateConnector(
+        secrets=SimpleNamespace(resolve=lambda *args: {}),
+        transport=SimpleNamespace(request=transport),
+        audit=SimpleNamespace(record=lambda event, *args, **kwargs: audit_events.append(event)),
+        bindings=None, ticket_attention=lambda **event: attention.append(event))
+    payload = {"id": 12345, "status": 5}
+    reviewed = replace(request(payload), arguments={"payload": payload,
+        "expected_before": {"id": 12345, "companyID": 1158}})
+    prepared = PreparedRequest(method="PATCH", url="https://zone.example/atservicesrest/V1.0/Tickets",
+        headers={}, params=None, json=payload, audit_operation="/V1.0/Tickets")
+    monkeypatch.setattr(connector, "_resolve_symbolic_payload", lambda _: payload)
+    monkeypatch.setattr(connector, "prepare_request", lambda *args: prepared)
+    reads = iter([{"id": 12345, "status": 1, "companyID": before_company},
+                  {"id": 12345, "status": 5, "companyID": after_company}])
+    monkeypatch.setattr(connector, "_readback", lambda **kwargs: next(reads))
+    return connector, connector.prepare_governed_execution(reviewed), calls, audit_events, attention
+
+
+def test_ticket_completion_company_pin_blocks_foreign_ticket_before_patch(monkeypatch):
+    connector, prepared, calls, audit_events, attention = company_bound_completion_connector(
+        monkeypatch, before_company=999, after_company=1158)
+    with pytest.raises(AutotaskTicketUpdateVerificationError):
+        connector.execute_governed_execution(prepared)
+    assert not calls and not attention
+    assert "connector.mutation.verified" not in audit_events
+
+
+def test_ticket_completion_company_drift_after_patch_has_no_verified_result(monkeypatch):
+    connector, prepared, calls, audit_events, attention = company_bound_completion_connector(
+        monkeypatch, before_company=1158, after_company=999)
+    with pytest.raises(AutotaskTicketUpdateVerificationError):
+        connector.execute_governed_execution(prepared)
+    assert len(calls) == 1 and calls[0]["method"] == "PATCH"
+    assert "connector.mutation.verification_failed" in audit_events
+    assert "connector.mutation.verified" not in audit_events and not attention
+
+
+def test_ticket_completion_company_proof_comes_from_independent_readback(monkeypatch):
+    connector, prepared, calls, audit_events, attention = company_bound_completion_connector(
+        monkeypatch, before_company=1158, after_company=1158)
+    result = connector.execute_governed_execution(prepared)
+    assert len(calls) == 1 and calls[0]["json"] == {"id": 12345, "status": 5}
+    assert "expected_before" not in calls[0]["json"]
+    assert result.data["jasonVerification"] == {"readbackVerified": True, "ticketId": 12345,
+                                               "verifiedFields": ["status"], "companyId": 1158}
+    assert "connector.mutation.verified" in audit_events
+    assert attention == [{"event": "ticket_changed", "ticket_id": 12345}]

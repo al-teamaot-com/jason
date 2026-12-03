@@ -30,12 +30,13 @@ class ObjectiveRootClient:
     spool: Path
     timeout_seconds: float = 300
     expected_root_uid: int = 0
+    results_directory: Path | None = None
 
     def call(self, operation: str, **payload) -> dict:
-        if operation not in {"stage", "deliver", "delivery", "admit", "execute", "readback", "status"}:
+        if operation not in {"stage", "deliver", "delivery", "admit", "execute", "readback", "status", "review", "receipt", "prepare"}:
             raise PermissionError("unregistered objective Root operation")
         message = {"schema_version": "1.0", "operation": operation, **payload}
-        if operation in {"readback", "status", "execute"}:
+        if operation in {"readback", "status", "execute", "review", "receipt", "prepare"}:
             message["observation_id"] = secrets.token_hex(16)
         raw = encoded(message)
         if len(raw) > 196608:
@@ -66,7 +67,7 @@ class ObjectiveRootClient:
         finally:
             try: staging.unlink()
             except FileNotFoundError: pass
-        result = self.spool / "results" / (identifier + ".json")
+        result = (self.results_directory or self.spool / "results") / (identifier + ".json")
         deadline = time.monotonic() + self.timeout_seconds
         while time.monotonic() < deadline:
             try:

@@ -67,6 +67,50 @@ def host_fixture(monkeypatch,m):
     return h
 
 
+@pytest.mark.parametrize(
+    ("transition", "error"),
+    [
+        ("healthy", None),
+        ("unhealthy", "COORDINATED_TARGET_UNHEALTHY"),
+        ("starting", "COORDINATED_CANDIDATE_READINESS_TIMEOUT"),
+        ("changed_id", "COORDINATED_CANDIDATE_OR_CONFIGURATION_DRIFT"),
+        ("restarted", "COORDINATED_CANDIDATE_RESTARTED_DURING_READINESS"),
+    ],
+)
+def test_candidate_readiness_waits_only_for_exact_starting_container(monkeypatch, transition, error):
+    m = manifest()
+    h = host_fixture(monkeypatch, m)
+    target = m["targets"][0]
+    name = target["name"]
+    revision = m["projections"][target["projection"]]["candidate_sha"]
+    starting = container(name, target["candidate_image"], revision, "candidate")
+    starting["State"]["Health"]["Status"] = "starting"
+    observed = deepcopy(starting)
+    if transition == "changed_id":
+        observed["Id"] = "foreign"
+    elif transition == "restarted":
+        observed["State"]["StartedAt"] = "2026-01-01T00:00:01Z"
+    else:
+        observed["State"]["Health"]["Status"] = transition
+    journal = {
+        "candidate_ids": {name: "candidate"},
+        "original_configs": {name: native.config_fingerprint(starting)},
+    }
+    monkeypatch.setattr(h, "_journal", lambda _: journal)
+    monkeypatch.setattr(native, "required_container", lambda _: observed)
+    ticks = iter([0, 0, 60])
+    monkeypatch.setattr(native.time, "monotonic", lambda: next(ticks))
+    delays = []
+    monkeypatch.setattr(native.time, "sleep", delays.append)
+
+    if error:
+        with pytest.raises(ScopedBackportDenied, match=error):
+            h._wait_candidate_ready(m, target, starting)
+    else:
+        h._wait_candidate_ready(m, target, starting)
+    assert delays == [2]
+
+
 def test_native_helper_has_no_unreviewed_arguments(monkeypatch):
     m=manifest()
     h=host_fixture(monkeypatch,m)
@@ -76,6 +120,22 @@ def test_native_helper_has_no_unreviewed_arguments(monkeypatch):
         assert argv[argv.index("--image")+1]==t["candidate_image"]
         assert "--set-env" not in argv and "--add-readonly-bind" not in argv
         assert argv[-1]==("node" if t["name"]=="jason-teams-gateway" else "python")
+
+
+def test_canary_reissue_preserves_existing_exact_readonly_bind(monkeypatch):
+    m=manifest()
+    h=host_fixture(monkeypatch,m)
+    t=m["targets"][0]
+    item=container(t["name"],t["rollback_image"],t["rollback_revision"],t["rollback_container_id"])
+    h.canary_environment[t["name"]]={"JASON_OWNER_UAT_MODE":"nonexecuting_test_only"}
+    monkeypatch.setattr(native,"required_container",lambda name:item)
+    assert "--add-readonly-bind" in h._args(m,t)
+    kind,src,dest,rw=native.OWNER_UAT_BIND
+    item["Mounts"]=[{"Type":kind,"Source":src,"Destination":dest,"RW":rw}]
+    assert "--add-readonly-bind" not in h._args(m,t)
+    item["Mounts"][0]["RW"]=True
+    with pytest.raises(ScopedBackportDenied,match="OWNER_UAT_MOUNT_CONFLICT"):
+        h._args(m,t)
 
 
 @pytest.mark.parametrize("foreign",[False,True])
@@ -121,6 +181,7 @@ def test_frozen_transaction_preserves_marker(monkeypatch):
     h.freeze_before={"raw":b"immutable"}
     monkeypatch.setattr(h,"_frozen",lambda m:h.freeze_before)
     monkeypatch.setattr(h,"consumed_approvals",lambda:frozenset({"a"}))
+    monkeypatch.setattr(h,"_journal",lambda m:{"approval_id":"a"})
     statuses=[]
     monkeypatch.setattr(h,"_journal_update",lambda m,status,**kw:statuses.append(status))
     with h.frozen_transaction(m,{"approval_id":"a"}):
@@ -436,3 +497,393 @@ def test_effective_reader_command_rejects_other_executable(monkeypatch):
     monkeypatch.setattr(native, "run", lambda *a, **kw: report(argv + ["--foreign"]))
     with pytest.raises(ScopedBackportDenied, match="EFFECTIVE_READER_COMMAND_DRIFT"):
         native.effective_reader_command("jason-release-control-transition.service", user="root", argv=argv)
+
+
+def test_owner_uat_configuration_is_losslessly_bound_to_exact_container_delta(monkeypatch):
+    from datetime import datetime, timezone
+
+    m = {
+        "schema_version": "3.0", "release_id": "release-" + "a" * 16,
+        "targets": [{"name": name} for name in native.OWNER_UAT_COMPONENTS],
+        "projections": {name: {"candidate_sha": digit * 40, "changed_files": [native.OWNER_UAT_SOURCE]}
+                        for name, digit in zip(native.OWNER_UAT_COMPONENTS, ("a", "b"))},
+    }
+    campaign = {
+        "schema_version": "1.0", "purpose": "owner_teams_nonexecuting_uat",
+        "organization_id": "aot", "recipient": "person-entra-bee80bdcffb04c50b453c09d4d411f5f",
+        "capability": "interaction.owner.acceptance.record", "execution_permitted": False,
+        "session_id": "CanaryTest", "expires_at": "2026-11-28T23:00:00+00:00",
+    }
+    monkeypatch.setattr(native.co, "_git", lambda *_: json.dumps(campaign).encode())
+    now = datetime(2026, 11, 27, 20, tzinfo=timezone.utc)
+    env = native.owner_uat_environment(Path("/unused"), m, now=now)
+    assert env["jason-runtime"]["JASON_OWNER_UAT_WORKER_ENABLED"] == "true"
+    assert env["jason-mcp-pilot"]["JASON_OWNER_UAT_WORKER_ENABLED"] == "false"
+    assert all(not any("PROCUREMENT" in key for key in values) for values in env.values())
+
+    original = container("jason-runtime", "a", "b", "c")
+    original["Config"]["Env"].append("JASON_OWNER_UAT_MODE=off")
+    replacement = deepcopy(original)
+    values = dict(x.split("=", 1) for x in replacement["Config"]["Env"])
+    values.update(env["jason-runtime"])
+    replacement["Config"]["Env"] = [k + "=" + v for k, v in values.items()]
+    k, src, dest, rw = native.OWNER_UAT_BIND
+    replacement["Mounts"].append({"Type": k, "Source": src, "Destination": dest, "RW": rw})
+    candidate = native.config_fingerprint(
+        original, environment=env["jason-runtime"], extra_mount=native.OWNER_UAT_BIND)
+    assert candidate == native.config_fingerprint(replacement)
+    assert candidate != native.config_fingerprint(original)
+    assert candidate == native.config_fingerprint(
+        replacement, environment=env["jason-runtime"], extra_mount=native.OWNER_UAT_BIND)
+    assert not native.extra_mount_required([native.OWNER_UAT_BIND], native.OWNER_UAT_BIND)
+    with pytest.raises(ScopedBackportDenied, match="OWNER_UAT_MOUNT_CONFLICT"):
+        native.extra_mount_required([native.OWNER_UAT_BIND, native.OWNER_UAT_BIND], native.OWNER_UAT_BIND)
+    replacement["Mounts"][0]["RW"] = True
+    with pytest.raises(ScopedBackportDenied, match="OWNER_UAT_MOUNT_CONFLICT"):
+        native.config_fingerprint(replacement, environment=env["jason-runtime"], extra_mount=native.OWNER_UAT_BIND)
+    assert candidate != native.config_fingerprint(replacement)
+    campaign["recipient"] = "person-al"
+    with pytest.raises(ScopedBackportDenied, match="OWNER_UAT_CONFIGURATION"):
+        native.owner_uat_environment(Path("/unused"), m, now=now)
+    campaign["recipient"] = native.OWNER_PRINCIPAL
+    campaign["execution_permitted"] = True
+    with pytest.raises(ScopedBackportDenied, match="OWNER_UAT_CONFIGURATION"):
+        native.owner_uat_environment(Path("/unused"), m, now=now)
+    with pytest.raises(ScopedBackportDenied, match="OWNER_UAT_TARGET_SCOPE"):
+        native.owner_uat_environment(Path("/unused"), dict(m, targets=m["targets"][:1]), now=now)
+
+
+def test_retention_schedule_requires_exact_optional_installed_closure():
+    old={"schema_version":"3.0","file_sha256":{k:"a"*64 for k in native.FILES}}
+    assert not native.retention_review_installed(old)
+    new={**old,"file_sha256":{**old["file_sha256"],**{k:"a"*64 for k in native.RETENTION_REVIEW_FILES}}}
+    assert native.retention_review_installed(new)
+    for name in native.RETENTION_REVIEW_FILES:
+        changed=deepcopy(new);changed["file_sha256"].pop(name)
+        with pytest.raises(ScopedBackportDenied,match="INSTALL_CLOSURE"):
+            native.retention_review_installed(changed)
+    with pytest.raises(ScopedBackportDenied,match="INSTALL_CLOSURE"):
+        native.retention_review_installed({**new,"schema_version":"2.0"})
+
+
+@pytest.mark.parametrize("fault", ["terminal_busy", "unresolved_busy", "foreign_scope",
+    "wrong_release", "nonterminal_status", "untrusted_lock", "inside_body_busy"])
+def test_terminal_recovery_lock_contention_is_only_a_read_only_deferral(monkeypatch, fault):
+    from tools.pmv4_host_release_guard import HostGateDenied
+    m = manifest()
+    h = host_fixture(monkeypatch, m)
+    terminal = {"release_id":m["release_id"], "manifest_sha256":digest(m),
+                "scope_sha256":m["scope_sha256"], "status":"outcome_recorded",
+                "outcome":"production_components_verified"}
+    if fault == "unresolved_busy": terminal["outcome"]="recovery_required"
+    if fault == "foreign_scope": terminal["scope_sha256"]="f"*64
+    if fault == "wrong_release": terminal["release_id"]="release-"+"f"*16
+    if fault == "nonterminal_status": terminal["status"]="intent_durable_no_mutation"
+    @contextmanager
+    def lock(_):
+        if fault != "inside_body_busy":
+            raise HostGateDenied("PMV4_HOST_TRANSACTION_LOCK_UNTRUSTED" if
+                                 fault=="untrusted_lock" else "PMV4_HOST_TRANSACTION_BUSY")
+        yield
+    monkeypatch.setattr(h,"release_lock",lock)
+    monkeypatch.setattr(native,"root_json",lambda p:terminal)
+    monkeypatch.setattr(h,"_require_current_staged_scope",lambda:None)
+    monkeypatch.setattr(h,"_journal",lambda _:(_ for _ in ()).throw(
+        HostGateDenied("PMV4_HOST_TRANSACTION_BUSY")))
+    for name in ("open_breaker","restore_exact_target","verify_rollback",
+                 "clear_component_readback","record_outcome"):
+        monkeypatch.setattr(h,name,lambda *a,**k:pytest.fail("unexpected recovery mutation"))
+    if fault=="terminal_busy":
+        assert h.recover(m)=={"status":"coordinated_recovery_deferred_host_transaction_busy",
+            "release_id":m["release_id"],"mutation_attempted":False,
+            "recovery_verified":False,"retry":"next_scheduled_run"}
+    else:
+        with pytest.raises(HostGateDenied):h.recover(m)
+
+
+@pytest.mark.parametrize("fault", ["legacy_live", "teams_live", "initial_intent",
+    "stale", "future", "inactive_worker", "wrong_timeout", "bad_approval",
+    "failed_outcome", "unknown_phase", "foreign_scope", "malformed_timestamp"])
+def test_active_exact_native_recovery_contention_defers_without_mutation(monkeypatch, fault):
+    from datetime import datetime, timedelta, timezone
+    from tools.pmv4_host_release_guard import HostGateDenied
+    m = manifest()
+    h = host_fixture(monkeypatch, m)
+    now = datetime.now(timezone.utc)
+    journal = {"schema_version":"2.0", "release_id":m["release_id"],
+               "manifest_sha256":digest(m), "scope_sha256":m["scope_sha256"],
+               "status":"mutating_" + m["targets"][0]["name"].replace("-", "_"),
+               "approval_id":"owner-mcp-"+"a"*32, "mutation_attempted":True,
+               "created_at":(now-timedelta(seconds=45)).isoformat(),
+               "updated_at":(now-timedelta(seconds=10)).isoformat()}
+    if fault == "teams_live":
+        journal.update(approval_id="planapproval-objective-"+"a"*32,
+            authority_kind="verified_original_teams_plan", teams_claim_consumed=True,
+            teams_claim={"approval_id":"planapproval-objective-"+"a"*32})
+    if fault == "initial_intent":
+        journal.update(status="intent_durable_no_mutation", mutation_attempted=False)
+        journal.pop("updated_at")
+    if fault == "stale":
+        journal["created_at"] = (now-timedelta(hours=2)).isoformat()
+    if fault == "future":
+        journal["updated_at"] = (now+timedelta(seconds=10)).isoformat()
+    if fault == "bad_approval":
+        journal["approval_id"] = "untrusted"
+    if fault == "failed_outcome":
+        journal["outcome"] = "recovery_required"
+    if fault == "unknown_phase":
+        journal["status"] = "unreviewed"
+    if fault == "foreign_scope":
+        journal["scope_sha256"] = "f"*64
+    if fault == "malformed_timestamp":
+        journal["updated_at"] = None
+    @contextmanager
+    def lock(_):
+        raise HostGateDenied("PMV4_HOST_TRANSACTION_BUSY")
+        yield
+    def run(*argv, **kwargs):
+        assert argv[:2] == ("systemctl", "show")
+        worker = ("jason-owner-objective-executor.service" if fault == "teams_live"
+                  else "jason-scoped-backport-requests.service")
+        active = argv[2] == worker and fault != "inactive_worker"
+        return subprocess.CompletedProcess(argv, 0, stdout=(
+            "ActiveState=" + ("activating" if active else "inactive") + "\n"
+            "SubState=" + ("start-post" if active else "dead") + "\n"
+            "TimeoutStartUSec=" + ("infinity" if fault == "wrong_timeout" else "1h") + "\n"
+        ).encode())
+    monkeypatch.setattr(h,"release_lock",lock)
+    monkeypatch.setattr(native,"root_json",lambda p:journal)
+    monkeypatch.setattr(native,"run",run)
+    for name in ("open_breaker","restore_exact_target","verify_rollback",
+                 "clear_component_readback","record_outcome"):
+        monkeypatch.setattr(h,name,lambda *a,**k:pytest.fail("unexpected recovery mutation"))
+    if fault in ("legacy_live","teams_live","initial_intent"):
+        assert h.recover(m)=={"status":"coordinated_recovery_deferred_host_transaction_busy",
+            "release_id":m["release_id"],"mutation_attempted":False,
+            "recovery_verified":False,"retry":"next_scheduled_run"}
+    else:
+        with pytest.raises(HostGateDenied):h.recover(m)
+
+
+def test_manager_retirement_requires_independent_root_bound_receipt_and_watchdog_proof(
+        monkeypatch, tmp_path):
+    from hashlib import sha256
+    from types import SimpleNamespace
+    receipt=tmp_path/"accepted.json"
+    retirement=tmp_path/"retired.json"
+    guard=tmp_path/"guard.py"
+    root=tmp_path/"manager"
+    candidate="b"*40
+    prior="a"*40
+    guard.write_bytes(b"reviewed successor watchdog guard")
+    sha=lambda value:sha256(value).hexdigest()
+    path=root/"releases"/candidate/"tools"
+    path.mkdir(parents=True)
+    names=("jason_self_heal_watchdog.py", "owner_approved_development_worker.py")
+    for name in names:
+        (path/name).write_bytes(("reviewed-"+name).encode())
+    original_path=root/"releases"/prior/"tools"
+    original_path.mkdir(parents=True)
+    original_watchdog=original_path/"jason_self_heal_watchdog.py"
+    original_watchdog.write_bytes((path/"jason_self_heal_watchdog.py").read_bytes())
+    previous={"candidate_sha":prior,"guard_sha256":"c"*64,
+              "artifact_sha256":{name:(sha(original_watchdog.read_bytes())
+                                     if name=="jason_self_heal_watchdog.py"
+                                     else "d"*64) for name in names}}
+    receipt.write_text(json.dumps(previous))
+    successor={"action":"RETIRE-EXACT-AUTONOMOUS-ENGINEERING-KEEP-WATCHDOG",
+               "state":"accepted", "candidate_sha":candidate,
+               "predecessor_candidate_sha":prior,
+               "predecessor_receipt_sha256":sha(receipt.read_bytes()),
+               "guard_sha256":sha(guard.read_bytes()),
+               "artifact_sha256":{name:sha((path/name).read_bytes()) for name in names}}
+    retirement.write_text(json.dumps(successor))
+    monkeypatch.setattr(native,"MANAGER_RECEIPT",receipt)
+    monkeypatch.setattr(native,"MANAGER_RETIREMENT",retirement)
+    monkeypatch.setattr(native,"MANAGER_GUARD",guard)
+    monkeypatch.setattr(native,"MANAGER_ROOT",root)
+    monkeypatch.setattr(native,"trusted_bytes",lambda p,**kw:p.read_bytes())
+    proof={"status":"verified_system_manager","candidate_sha":candidate,
+           "engineering_retired":True,"operational_ready":True,
+           "production_authority":False,
+           "system_timers":["jason-self-heal-watchdog.timer"],
+           "artifact_sources":{name:{"source":str(path/name),
+                                     "sha256":successor["artifact_sha256"][name]}
+                               for name in names}}
+    monkeypatch.setattr(native,"run",lambda *a,**kw:SimpleNamespace(
+        stdout=json.dumps(proof).encode()))
+    result=native.verified_manager_artifacts()
+    assert set(result)==set(names)
+    assert result["jason_self_heal_watchdog.py"][0] == original_watchdog
+    assert result["owner_approved_development_worker.py"][0] == path/"owner_approved_development_worker.py"
+    original_watchdog.write_bytes(b"tampered-immutable-original")
+    with pytest.raises(ScopedBackportDenied,match="IMMUTABLE_WATCHDOG_READER_CHANGED"):
+        native.verified_manager_artifacts()
+    original_watchdog.write_bytes((path/"jason_self_heal_watchdog.py").read_bytes())
+    changed=deepcopy(successor)
+    changed["predecessor_receipt_sha256"]="0"*64
+    retirement.write_text(json.dumps(changed))
+    with pytest.raises(ScopedBackportDenied,match="RETIREMENT_PROOF_DENIED"):
+        native.verified_manager_artifacts()
+    retirement.write_text(json.dumps(successor))
+    proof["system_timers"]=["jason-pmv4-engineering.timer", "jason-self-heal-watchdog.timer"]
+    with pytest.raises(ScopedBackportDenied,match="MANAGER_READBACK_DENIED"):
+        native.verified_manager_artifacts()
+    proof["system_timers"]=["jason-self-heal-watchdog.timer"]
+    guard.write_bytes(b"unreviewed guard")
+    with pytest.raises(ScopedBackportDenied,match="MANAGER_GUARD_DRIFT"):
+        native.verified_manager_artifacts()
+    guard.write_bytes(b"reviewed successor watchdog guard")
+    retirement.unlink()
+    with pytest.raises(ScopedBackportDenied,match="MANAGER_GUARD_DRIFT"):
+        native.verified_manager_artifacts()
+
+
+@pytest.mark.parametrize(
+    ("fault", "denial"),
+    [
+        ("clean", None),
+        ("source_policy_changed", "COORDINATED_NORMAL_POLICY_DRIFT"),
+        ("original_container_changed", "COORDINATED_ORIGINAL_IDENTITY_OR_RETAINED_NAME"),
+        ("image_revision_changed", "COORDINATED_IMAGE_SOURCE_DRIFT"),
+        ("native_preflight_failed", "COORDINATED_NATIVE_PREFLIGHT_FAILED"),
+    ],
+)
+def test_premerge_native_release_full_readonly_stage_replay(monkeypatch, tmp_path, fault, denial):
+    """Execute the real normal-release source/host preflight before a PR merge.
+
+    GitHub's disposable runner has no Jason root receipts, production Docker,
+    Entra credentials or systemd. Replaying *all* read-only preflight methods
+    against explicit component facts catches interface/type/state regressions
+    without presenting fixture success as live deployment authority.
+    """
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from tools.tests.test_scoped_backport_coordinated import normal_manifest, normal_profile
+
+    m = normal_manifest()
+    p = normal_profile(m)
+    h = native.CoordinatedHost()
+    h.active_offer = m
+    h.active_profile = p
+    h.active_review_sha = m["protected_main_sha"]
+    h.policy = {"schema_version": "3.0", "source_sha": m["protected_main_sha"]}
+    h._staging = True
+
+    # Existing authority and transaction guards have independent negative
+    # regressions. This one replays the complete source/host *read* contract.
+    monkeypatch.setattr(h, "_require_root_trust", lambda: None)
+    monkeypatch.setattr(h, "_locked", lambda: None)
+
+    @contextmanager
+    def fake_review_lock(_manifest):
+        yield
+
+    monkeypatch.setattr(h, "release_lock", fake_review_lock)
+    monkeypatch.setattr(h, "ensure_breaker_closed_and_workers_quiescent", lambda: None)
+    monkeypatch.setattr(h, "deny_unresolved_attempt", lambda _manifest: None)
+    monkeypatch.setattr(native, "trusted_directory", lambda _path: None)
+    monkeypatch.setattr(native.readback, "verify_live", lambda: None)
+    # Independently installed component releases need not share one SHA.
+    monkeypatch.setattr(native.readback, "inspect_components", lambda: {
+        "jason-runtime": {"revision": "a" * 40},
+        "jason-mcp-pilot": {"revision": "b" * 40},
+    })
+    monkeypatch.setattr(native, "owner_uat_environment", lambda *a, **kw: {})
+    monkeypatch.setattr(native, "inspect_container", lambda _name: None)
+
+    originals = {
+        t["name"]: container(
+            t["name"], t["rollback_image"],
+            t["rollback_revision"], t["rollback_container_id"],
+        )
+        for t in m["targets"]
+    }
+    if fault == "original_container_changed":
+        originals[m["targets"][0]["name"]]["Id"] = "e" * 64
+    monkeypatch.setattr(native, "required_container", originals.__getitem__)
+
+    approved_policy = None if fault == "source_policy_changed" else m["release_policy_sha256"]
+    monkeypatch.setattr(native, "read_retired_release_policy", lambda: approved_policy)
+    monkeypatch.setattr(native, "require_retired_release_mode", lambda *a, **kw: None)
+    monkeypatch.setattr(native, "require_normal_deployment_enabled", lambda *a, **kw: None)
+
+    # Separate source ancestry/scope tests retain their full original Git
+    # evidence. Only remote responses and the already-reviewed source
+    # admission are provided here, never a forged approval or root receipt.
+    def fake_git(_repo, *args):
+        if args == ("remote", "get-url", "origin"):
+            return b"https://github.com/al-teamaot-com/jason.git"
+        if args == ("rev-parse", "--is-bare-repository"):
+            return b"true"
+        if args == ("ls-remote", "origin", "refs/heads/main"):
+            return (m["protected_main_sha"] + "\trefs/heads/main\n").encode()
+        if args == ("show", m["protected_main_sha"] + ":config/coordinated-scoped-release-review.json"):
+            return json.dumps({
+                "schema_version": m["schema_version"],
+                "manifest_sha256": digest(m),
+                "scope_sha256": m["scope_sha256"],
+                "profile": m["profile"],
+                "candidate_sha": m["candidate_sha"],
+                "production_authority": False,
+            }).encode()
+        raise AssertionError("unexpected Git read: " + repr(args))
+
+    monkeypatch.setattr(co, "_git", fake_git)
+    monkeypatch.setattr(co, "_ancestor", lambda *_: True)
+
+    def admitted(repo, manifest, profile):
+        assert co.validate_manifest(manifest) == m
+        assert co.validate_profile(profile, manifest) == p
+        return {"status": "coordinated_source_admitted_not_production_eligible"}
+
+    monkeypatch.setattr(co, "source_admission", admitted)
+
+    image_revisions = {}
+    for t in m["targets"]:
+        image_revisions[t["candidate_image"]] = m["projections"][t["projection"]]["candidate_sha"]
+        image_revisions[t["rollback_image"]] = t["rollback_revision"]
+    commands = []
+
+    def fake_native(*args, **kw):
+        commands.append(args)
+        if args[:2] == ("/usr/bin/git", "-C"):
+            return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+        if args[:3] == ("docker", "image", "inspect"):
+            image = args[3]
+            revision = image_revisions[image]
+            if fault == "image_revision_changed" and image == m["targets"][0]["candidate_image"]:
+                revision = "f" * 40
+            row = {"Id": image, "Config": {
+                "Labels": {"org.opencontainers.image.revision": revision}}}
+            return SimpleNamespace(returncode=0, stdout=json.dumps([row]).encode(), stderr=b"")
+        if args[0] == "/usr/bin/python3" and args[-1] == "--preflight":
+            if fault == "native_preflight_failed":
+                return SimpleNamespace(returncode=1, stdout=b"PREFLIGHT=DENIED", stderr=b"rejected")
+            return SimpleNamespace(returncode=0, stdout=b"PREFLIGHT=PASS\n", stderr=b"")
+        raise AssertionError("unexpected native read: " + repr(args))
+
+    monkeypatch.setattr(native, "run", fake_native)
+    monkeypatch.setattr(entry, "PRIVATE", tmp_path)
+    recorded, published = [], []
+    monkeypatch.setattr(entry, "atomic_root_json", lambda _path, row: recorded.append(row))
+    monkeypatch.setattr(entry, "publish_normal_eligibility", published.append)
+
+    if denial:
+        with pytest.raises(ScopedBackportDenied, match=denial):
+            entry.stage(h, m)
+        assert not recorded and not published
+    else:
+        row = entry.stage(h, m)
+        assert row == recorded[0] == published[0]
+        assert row["status"] == "native_coordinated_eligible_not_approved"
+        assert row["production_mutations"] is False
+        assert row["owner_approval_recorded"] is False
+        assert set(h.original_configs) == {t["name"] for t in m["targets"]}
+        assert len([c for c in commands if c and c[-1] == "--preflight"]) == len(m["targets"])
+    assert all(
+        not (c and c[0] == "docker" and
+             (len(c) < 2 or c[1] != "image"))
+        for c in commands
+    )
+    assert not (tmp_path / "eligible.json").exists()

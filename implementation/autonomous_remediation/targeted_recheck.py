@@ -248,19 +248,19 @@ class SQLiteTargetedWakeStore:
         *,
         now: datetime | None = None,
         limit: int = 20,
+        excluded_resource_ids: frozenset[str] = frozenset(),
     ) -> tuple[DueWake, ...]:
         if not 1 <= limit <= 100:
             raise ValueError("limit must be between 1 and 100")
         now = now or datetime.now(timezone.utc)
+        excluded = tuple(sorted(excluded_resource_ids))
+        exclusion = (" AND resource_id NOT IN (" + ",".join("?" for _ in excluded) + ")"
+                     if excluded else "")
         rows = self._connection.execute(
-            """
-            SELECT payload,attempt_count
-            FROM autonomy_targeted_wakes
-            WHERE state=? AND due_at IS NOT NULL AND due_at<=?
-            ORDER BY due_at,wake_id
-            LIMIT ?
-            """,
-            (WakeState.PENDING.value, now.isoformat(), limit),
+            "SELECT payload,attempt_count FROM autonomy_targeted_wakes "
+            "WHERE state=? AND due_at IS NOT NULL AND due_at<=?" + exclusion +
+            " ORDER BY due_at,wake_id LIMIT ?",
+            (WakeState.PENDING.value, now.isoformat(), *excluded, limit),
         ).fetchall()
         return tuple(
             DueWake(self._decode(str(row["payload"])), int(row["attempt_count"]))

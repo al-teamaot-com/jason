@@ -68,31 +68,11 @@ def action(name="service.service.create", **kwargs):
 
 
 @pytest.mark.parametrize("capability", sorted(CATALOG_CAPABILITIES))
-def test_exact_four_catalog_grants_are_self_only_and_audited(active, capability):
+def test_catalog_self_grants_cannot_bypass_owner_signed_teams_route(active, capability):
     result = server.grant_exact_authority(**action(capability))
-    assert result["status"] == "succeeded"
-    assert result["subject_id"] == EXPECTED_PRINCIPAL
-    assert result["capability"] == capability
-    assert result["permission"] == "execute"
-    assert result["approval_required"] is True
-    assert result["client_id"] is None
-    grant = active.identity_authority.grants.get(result["grant_id"])
-    assert grant.subject_id == EXPECTED_PRINCIPAL
-    assert grant.permission is PermissionMode.EXECUTE
-    assert grant.approval_required is True
-    assert [entry["event_type"] for entry in active.identity_authority.audit.events] == [
-        "authority.grant.create.requested", "authority.grant.created",
-    ]
-    assert all(entry["principal_id"] == EXPECTED_PRINCIPAL for entry in active.identity_authority.audit.events)
-    assert all("CATALOG_SELF_GRANT_ADMIN" in entry["reason_codes"]
-               for entry in active.identity_authority.audit.events)
-    reread = server.list_exact_authority_grants()
-    assert reread["status"] == "succeeded"
-    assert [g["capability"] for g in reread["grants"]] == [capability]
-    duplicate = server.grant_exact_authority(**action(capability))
-    assert duplicate["status"] == "succeeded"
-    assert duplicate["idempotent"] is True
-    assert len(active.identity_authority.audit.events) == 2
+    assert result == {"status": "rejected", "error_code": "AUTHORITY_GRANT_ADMIN_OWNER_REQUIRED"}
+    assert not active.identity_authority.grants.list_for_subject(EXPECTED_PRINCIPAL)
+    assert not active.identity_authority.audit.events
 
 
 @pytest.mark.parametrize("override", [
@@ -112,7 +92,7 @@ def test_catalog_fallback_denies_any_broader_grant(active, override):
     params.update(override)
     result = server.grant_exact_authority(**params)
     assert result["status"] == "rejected"
-    assert result["error_code"] == "CATALOG_GRANT_ADMIN_SCOPE_DENIED"
+    assert result["error_code"] == "AUTHORITY_GRANT_ADMIN_OWNER_REQUIRED"
     assert active.identity_authority.grants.list_for_subject(EXPECTED_PRINCIPAL) == ()
     assert active.identity_authority.audit.events == []
 
@@ -151,7 +131,7 @@ def test_wrong_identity_token_policy_or_mode_never_writes(active, monkeypatch, i
         "AUTHORITY_GRANT_ADMIN_OWNER_REQUIRED",
         "CATALOG_GRANT_ADMIN_PROFILE_INVALID",
         "CATALOG_GRANT_ADMIN_POLICY_CONFLICT",
-        "CATALOG_GRANT_ADMIN_IDENTITY_DENIED",
+        "AUTHORITY_GRANT_ADMIN_OWNER_REQUIRED",
     }
     assert active.identity_authority.grants.list_for_subject(EXPECTED_PRINCIPAL) == ()
     assert active.identity_authority.audit.events == []
@@ -159,7 +139,7 @@ def test_wrong_identity_token_policy_or_mode_never_writes(active, monkeypatch, i
 
 def test_unverified_missing_access_token_denied(active, monkeypatch):
     monkeypatch.setattr(server, "get_access_token", lambda: None)
-    assert server.grant_exact_authority(**action())["error_code"] == "CATALOG_GRANT_ADMIN_IDENTITY_DENIED"
+    assert server.grant_exact_authority(**action())["error_code"] == "AUTHORITY_GRANT_ADMIN_OWNER_REQUIRED"
     assert active.identity_authority.audit.events == []
 
 
@@ -181,16 +161,14 @@ def test_catalog_listing_never_reveals_other_grants_or_other_subject(active):
     assert active.identity_authority.audit.events == []
 
 
-def test_exact_owned_catalog_grant_can_be_revoked_but_not_other_grants(active):
-    added = server.grant_exact_authority(**action())
-    denied = server.revoke_exact_authority_grant("unrelated-ticket")
-    assert denied["status"] == "rejected"
-    grant = active.identity_authority.grants.get(added["grant_id"])
-    assert grant.status == "active"
-    result = server.revoke_exact_authority_grant(added["grant_id"])
-    assert result["status"] == "succeeded"
-    assert result["status_after"] == "revoked"
-    assert active.identity_authority.grants.get(added["grant_id"]).status == "revoked"
+def test_catalog_owner_cannot_revoke_without_canonical_owner_decision(active):
+    grant = AuthorityGrant("catalog-fixture", EXPECTED_PRINCIPAL, "service.service.create", "aot", None,
+        PermissionMode.EXECUTE, approval_required=True)
+    active.identity_authority.grants.put(grant)
+    for grant_id in (grant.grant_id, "unrelated-ticket"):
+        assert server.revoke_exact_authority_grant(grant_id)["error_code"] == "AUTHORITY_GRANT_ADMIN_OWNER_REQUIRED"
+    assert active.identity_authority.grants.get(grant.grant_id) == grant
+    assert not active.identity_authority.audit.events
 
 
 def test_revoke_rejects_cross_principal_and_non_catalog(active):
@@ -208,16 +186,19 @@ def test_revoke_rejects_cross_principal_and_non_catalog(active):
     ):
         repo.put(grant)
     for grant_id in ("other-owned-catalog", "own-ticket", "own-catalog-noapproval"):
-        assert server.revoke_exact_authority_grant(grant_id)["error_code"] == "CATALOG_GRANT_ADMIN_SCOPE_DENIED"
+        assert server.revoke_exact_authority_grant(grant_id)["error_code"] == "AUTHORITY_GRANT_ADMIN_OWNER_REQUIRED"
         assert repo.get(grant_id).status == "active"
     assert active.identity_authority.audit.events == []
 
 
 def test_disabled_profile_prevents_catalog_list_and_revoke(active, monkeypatch):
-    result = server.grant_exact_authority(**action())
+    grant = AuthorityGrant("catalog-fixture", EXPECTED_PRINCIPAL, "service.service.create", "aot", None,
+        PermissionMode.EXECUTE, approval_required=True)
+    active.identity_authority.grants.put(grant)
     monkeypatch.delenv(PROFILE_ENV)
     assert server.list_exact_authority_grants()["error_code"] == "AUTHORITY_GRANT_ADMIN_OWNER_REQUIRED"
-    assert server.revoke_exact_authority_grant(result["grant_id"])["error_code"] == "AUTHORITY_GRANT_ADMIN_OWNER_REQUIRED"
+    assert server.revoke_exact_authority_grant(grant.grant_id)["error_code"] == "AUTHORITY_GRANT_ADMIN_OWNER_REQUIRED"
+    assert active.identity_authority.grants.get(grant.grant_id) == grant
 
 
 def test_no_global_owner_or_unrelated_admin_rights(active):
@@ -236,7 +217,7 @@ def test_inactive_owner_subject_cannot_use_catalog_grant_admin(active):
     ))
     result = server.grant_exact_authority(**action())
     assert result["status"] == "rejected"
-    assert result["error_code"] == "AUTHORITY_GRANT_ACTIVE_SUBJECT_REQUIRED"
+    assert result["error_code"] == "AUTHORITY_GRANT_ADMIN_OWNER_REQUIRED"
     assert active.identity_authority.grants.list_for_subject(EXPECTED_PRINCIPAL) == ()
 
 
@@ -247,7 +228,7 @@ def test_unregistered_or_disabled_catalog_capability_cannot_be_granted(active):
     )
     result = server.grant_exact_authority(**action())
     assert result["status"] == "rejected"
-    assert result["error_code"] == "AUTHORITY_GRANT_ACTIVE_CAPABILITY_REQUIRED"
+    assert result["error_code"] == "AUTHORITY_GRANT_ADMIN_OWNER_REQUIRED"
     assert active.identity_authority.audit.events == []
     assert active.identity_authority.grants.list_for_subject(EXPECTED_PRINCIPAL) == ()
 
@@ -256,7 +237,7 @@ def test_audit_unavailable_prevents_creating_grant(active):
     active.identity_authority.audit = None
     result = server.grant_exact_authority(**action())
     assert result["status"] == "rejected"
-    assert result["error_code"] == "AUTHORITY_GRANT_AUDIT_UNAVAILABLE"
+    assert result["error_code"] == "AUTHORITY_GRANT_ADMIN_OWNER_REQUIRED"
     assert active.identity_authority.grants.list_for_subject(EXPECTED_PRINCIPAL) == ()
 
 

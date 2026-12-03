@@ -1,11 +1,12 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import {
+import * as conversationRuntime from "openclaw/plugin-sdk/conversation-runtime";
+const {
   detachPluginConversationBinding,
   getCurrentPluginConversationBinding,
   requestPluginConversationBinding,
   resolvePluginConversationBindingApproval,
-} from "openclaw/plugin-sdk/conversation-runtime";
+} = conversationRuntime;
 import { definePluginEntry } from "openclaw/plugin-sdk/plugin-entry";
 import {
   buildConversationEnvelope,
@@ -318,6 +319,20 @@ async function handleJasonCommand(ctx, compatibility) {
   }
   if (!compatibility.pluginRoot) {
     return commandReply("Jason cannot safely manage the Teams binding because its OpenClaw plugin identity is unavailable.");
+  }
+
+  // OpenClaw 2026.9+ stopped exporting the approval-protected manual
+  // conversation-binding SDK. Do not replace it with a direct unapproved
+  // session bind, and do not change any existing binding implicitly.
+  if ([
+    detachPluginConversationBinding,
+    getCurrentPluginConversationBinding,
+    requestPluginConversationBinding,
+  ].some((fn) => typeof fn !== "function")) {
+    return commandReply(
+      "Legacy /jason conversation-binding commands are unavailable on this " +
+      "OpenClaw release; no binding was changed. Governed Teams ingress remains active.",
+    );
   }
 
   const action = (nonBlank(ctx.args) ?? "status").toLowerCase();

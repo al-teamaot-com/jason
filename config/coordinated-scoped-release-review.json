@@ -1,8 +1,8 @@
 {
+  "candidate_sha": "0b7a3a2b2b68c56a28f1e8521b3317d11b0740b5",
+  "manifest_sha256": "6cd909a35340631fb266bc7c0017a81afc3411249a1fd0e0834d8f5cd55ed2a2",
+  "production_authority": false,
+  "profile": "mcp-identity-read-retry",
   "schema_version": "3.0",
-  "profile": "coordinated-core-release",
-  "manifest_sha256": "afcde58be2f023fd043b130a1e58ba35463e95a04584c21a9ab22b23f07b4ed1",
-  "scope_sha256": "bde23989ef88259cdbeda1ce616bd02dead44737d5c32b03cb8f971087b272f2",
-  "candidate_sha": "0f5fbcf4682af0cb6b93e9150a4062aee395509e",
-  "production_authority": false
+  "scope_sha256": "9f0529dfeef2ad8575742fd3039ec204c41312fed7629e210b40b806b6b73ce3"
 }

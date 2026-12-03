@@ -2,19 +2,26 @@
   "autonomy": {
     "activation": "shadow",
     "allowed_capabilities": [
-      "backup.endpoint.asset.search",
-      "endpoint.device.read",
-      "endpoint.device.search",
+      "service.ticket.search",
+      "service.ticket.notes.search",
       "service.configuration.read",
-      "service.ticket.read"
+      "endpoint.device.read",
+      "backup.endpoint.asset.search",
+      "endpoint.device.search",
+      "endpoint.powershell.read",
+      "service.ticket.note.create"
     ],
-    "approval_bound_branches": [],
+    "approval_bound_branches": [
+      "create_note"
+    ],
     "disruptive_branches": []
   },
   "completion": {
-    "terminal_disposition": "read-only diagnostic only; leave original ticket, lifecycle, note, and client untouched"
+    "terminal_disposition": "source ticket remains unchanged; current semantic note or exact appended internal note independently verified"
   },
   "expected_state": {
+    "append_note_title": "Jason - Technical Review",
+    "cannot_infer_site_from_icmp": true,
     "classification_states": [
       "site_confirmed_up",
       "site_likely_up",
@@ -22,23 +29,27 @@
       "partial_or_segment_outage_suspected",
       "site_status_unknown"
     ],
-    "cannot_infer_site_from_icmp": true,
-    "notes_not_implemented_in_this_read_only_projection": true
+    "internal_note_type": 3,
+    "max_active_witness_reads": 1,
+    "max_peer_inventory_records": 1000,
+    "max_peer_records": 20,
+    "note_mode": "append_history",
+    "publish": 2,
+    "unchanged_material_no_write": true
   },
   "migration": {
-    "source_conversion": "partial_readonly_classifier_candidate_not_accepted",
-    "legacy_source_blob_sha": "1af96e8b0cdd22fd24a60bf3841711cf1ab8b8c9",
+    "accepted_for_execution": false,
+    "existing_worker_read_contract": "Exact resource_id and page_size=2; complete unique same-company response; no implicit alternate capability or authority.",
     "legacy_registry_version": "0.1.0",
-    "source_map": "docs/playbooks/json/migration/source_maps/offline_ticket_context_augmentation.source-map.json",
+    "legacy_source_blob_sha": "1af96e8b0cdd22fd24a60bf3841711cf1ab8b8c9",
     "missing_or_unimplemented_parity": [
-      "10-minute source-version conditional recheck and durable augmentation state",
-      "same-site role refresh, active fixed-server read-only Get-NetIPConfiguration witness and complete evidence correlation",
-      "per-company exact DEB asset selection identity and all uncertainty branches",
-      "approved internal note creation, deterministic technical note renderer and no-duplicate provider note readback",
-      "full worker source-to-JSON isolation and live preproduction provider acceptance"
+      "Fresh provider-connected acceptance of exact CI/device/DEB/site peer and active server witness evidence",
+      "Owner-reviewed selection, exact immutable activation, finite promotion and client-scoped grants not deployed for this version",
+      "Live ten-minute/material-change lifecycle, note readback/recovery and source isolation remain unaccepted"
     ],
     "production_activation_authorized": false,
-    "accepted_for_execution": false
+    "source_conversion": "registered_worker_full_offline_context_with_governed_append_readback",
+    "source_map": "docs/playbooks/json/migration/source_maps/offline_ticket_context_augmentation.source-map.json"
   },
   "playbook": {
     "id": "offline_ticket_context_augmentation",
@@ -47,115 +58,135 @@
     "owner": "AOT",
     "source": "docs/playbooks/Jason-Offline-Ticket-Context-Augmentation.md",
     "target_type": "ticket",
-    "version": "0.1.0-migration.2"
+    "version": "0.1.0-migration.4"
   },
   "schema_version": 1,
   "scope": {
+    "cross_client_evidence_forbidden": true,
     "direct_provider_access": false,
-    "read_only_shadow": true,
-    "no_provider_or_ticket_mutation": true,
+    "internal_note_only": true,
     "no_contact_assignment": true,
-    "no_ticket_owner_or_queue_change": true,
-    "cross_client_evidence_forbidden": true
+    "no_endpoint_remediation": true,
+    "no_external_communication": true,
+    "no_ticket_owner_or_queue_change": true
   },
   "state_model": {
+    "cadence_seconds": 600,
     "entry_step": "read_ticket",
+    "max_peer_refresh_reads": 20,
+    "no_replay_after_unknown_write": true,
     "persist": [
       "client_id",
       "ticket_id",
       "configuration_item_id",
       "device_uid",
       "device_hostname",
+      "source_version",
       "classification",
       "assessment_fingerprint",
-      "last_checked_at"
+      "last_checked_at",
+      "original_note_intent",
+      "baseline_note_ids_and_hashes",
+      "verified_note_receipt"
     ],
-    "cadence_seconds": 600,
     "source_version_change_recheck": true
   },
   "steps": [
     {
-      "id": "read_ticket",
-      "type": "diagnostic",
-      "capability": "service.ticket.read",
       "arguments": {
-        "ticket_id": {
-          "$fact": "target_id"
+        "page_size": 2,
+        "resource_id": {
+          "$fact": "ticket_id"
         }
       },
-      "next": "ticket_gate"
+      "capability": "service.ticket.search",
+      "id": "read_ticket",
+      "next": "ticket_gate",
+      "type": "diagnostic"
     },
     {
-      "id": "ticket_gate",
-      "type": "decision",
       "branches": [
         {
+          "next": "ci_presence_gate",
           "when": {
-            "fact": "exact_same_client_offline_ticket",
+            "fact": "offline_trigger_matched",
             "operator": "eq",
             "value": true
-          },
-          "next": "read_ci"
+          }
         }
       ],
-      "default": "unrelated_ticket"
+      "default": "unrelated_ticket",
+      "id": "ticket_gate",
+      "type": "decision"
     },
     {
-      "id": "read_ci",
-      "type": "diagnostic",
-      "capability": "service.configuration.read",
+      "branches": [
+        {
+          "next": "read_ci",
+          "when": {
+            "fact": "configuration_item_available",
+            "operator": "eq",
+            "value": true
+          }
+        }
+      ],
+      "default": "inconclusive",
+      "id": "ci_presence_gate",
+      "type": "decision"
+    },
+    {
       "arguments": {
         "resource_id": {
           "$fact": "configuration_item_id"
         }
       },
-      "next": "ci_gate"
+      "capability": "service.configuration.read",
+      "id": "read_ci",
+      "next": "ci_gate",
+      "type": "diagnostic"
     },
     {
-      "id": "ci_gate",
-      "type": "decision",
       "branches": [
         {
+          "next": "read_target",
           "when": {
             "fact": "exact_active_same_company_ci",
             "operator": "eq",
             "value": true
-          },
-          "next": "read_target"
+          }
         }
       ],
-      "default": "inconclusive"
+      "default": "inconclusive",
+      "id": "ci_gate",
+      "type": "decision"
     },
     {
-      "id": "read_target",
-      "type": "diagnostic",
-      "capability": "endpoint.device.read",
       "arguments": {
         "resource_id": {
           "$fact": "device_uid"
         }
       },
-      "next": "target_gate"
+      "capability": "endpoint.device.read",
+      "id": "read_target",
+      "next": "target_gate",
+      "type": "diagnostic"
     },
     {
-      "id": "target_gate",
-      "type": "decision",
       "branches": [
         {
+          "next": "read_backup",
           "when": {
             "fact": "exact_target_device_identity",
             "operator": "eq",
             "value": true
-          },
-          "next": "read_backup"
+          }
         }
       ],
-      "default": "inconclusive"
+      "default": "inconclusive",
+      "id": "target_gate",
+      "type": "decision"
     },
     {
-      "id": "read_backup",
-      "type": "diagnostic",
-      "capability": "backup.endpoint.asset.search",
       "arguments": {
         "company_id": {
           "$fact": "company_id"
@@ -165,36 +196,705 @@
         },
         "page_size": 100
       },
-      "next": "read_peers"
+      "capability": "backup.endpoint.asset.search",
+      "id": "read_backup",
+      "next": "site_gate",
+      "optional_evidence": true,
+      "type": "diagnostic"
     },
     {
-      "id": "read_peers",
-      "type": "diagnostic",
-      "capability": "endpoint.device.search",
+      "branches": [
+        {
+          "next": "read_peers",
+          "when": {
+            "fact": "exact_site_identity",
+            "operator": "eq",
+            "value": true
+          }
+        }
+      ],
+      "default": "read_notes",
+      "id": "site_gate",
+      "type": "decision"
+    },
+    {
       "arguments": {
         "site": {
           "$fact": "site_name"
         }
       },
-      "next": "peer_gate"
+      "capability": "endpoint.device.search",
+      "id": "read_peers",
+      "next": "peer_1_gate",
+      "optional_evidence": true,
+      "type": "diagnostic"
     },
     {
-      "id": "peer_gate",
-      "type": "decision",
       "branches": [
         {
+          "next": "read_peer_1",
           "when": {
-            "fact": "peer_inventory_scope_verified",
+            "fact": "peer_1_refresh_required",
             "operator": "eq",
             "value": true
-          },
-          "next": "classified"
+          }
         }
       ],
-      "default": "inconclusive"
+      "default": "peer_2_gate",
+      "id": "peer_1_gate",
+      "type": "decision"
     },
     {
-      "id": "classified",
+      "arguments": {
+        "resource_id": {
+          "$fact": "peer_1_uid"
+        }
+      },
+      "capability": "endpoint.device.read",
+      "id": "read_peer_1",
+      "next": "peer_2_gate",
+      "optional_evidence": true,
+      "type": "diagnostic"
+    },
+    {
+      "branches": [
+        {
+          "next": "read_peer_2",
+          "when": {
+            "fact": "peer_2_refresh_required",
+            "operator": "eq",
+            "value": true
+          }
+        }
+      ],
+      "default": "peer_3_gate",
+      "id": "peer_2_gate",
+      "type": "decision"
+    },
+    {
+      "arguments": {
+        "resource_id": {
+          "$fact": "peer_2_uid"
+        }
+      },
+      "capability": "endpoint.device.read",
+      "id": "read_peer_2",
+      "next": "peer_3_gate",
+      "optional_evidence": true,
+      "type": "diagnostic"
+    },
+    {
+      "branches": [
+        {
+          "next": "read_peer_3",
+          "when": {
+            "fact": "peer_3_refresh_required",
+            "operator": "eq",
+            "value": true
+          }
+        }
+      ],
+      "default": "peer_4_gate",
+      "id": "peer_3_gate",
+      "type": "decision"
+    },
+    {
+      "arguments": {
+        "resource_id": {
+          "$fact": "peer_3_uid"
+        }
+      },
+      "capability": "endpoint.device.read",
+      "id": "read_peer_3",
+      "next": "peer_4_gate",
+      "optional_evidence": true,
+      "type": "diagnostic"
+    },
+    {
+      "branches": [
+        {
+          "next": "read_peer_4",
+          "when": {
+            "fact": "peer_4_refresh_required",
+            "operator": "eq",
+            "value": true
+          }
+        }
+      ],
+      "default": "peer_5_gate",
+      "id": "peer_4_gate",
+      "type": "decision"
+    },
+    {
+      "arguments": {
+        "resource_id": {
+          "$fact": "peer_4_uid"
+        }
+      },
+      "capability": "endpoint.device.read",
+      "id": "read_peer_4",
+      "next": "peer_5_gate",
+      "optional_evidence": true,
+      "type": "diagnostic"
+    },
+    {
+      "branches": [
+        {
+          "next": "read_peer_5",
+          "when": {
+            "fact": "peer_5_refresh_required",
+            "operator": "eq",
+            "value": true
+          }
+        }
+      ],
+      "default": "peer_6_gate",
+      "id": "peer_5_gate",
+      "type": "decision"
+    },
+    {
+      "arguments": {
+        "resource_id": {
+          "$fact": "peer_5_uid"
+        }
+      },
+      "capability": "endpoint.device.read",
+      "id": "read_peer_5",
+      "next": "peer_6_gate",
+      "optional_evidence": true,
+      "type": "diagnostic"
+    },
+    {
+      "branches": [
+        {
+          "next": "read_peer_6",
+          "when": {
+            "fact": "peer_6_refresh_required",
+            "operator": "eq",
+            "value": true
+          }
+        }
+      ],
+      "default": "peer_7_gate",
+      "id": "peer_6_gate",
+      "type": "decision"
+    },
+    {
+      "arguments": {
+        "resource_id": {
+          "$fact": "peer_6_uid"
+        }
+      },
+      "capability": "endpoint.device.read",
+      "id": "read_peer_6",
+      "next": "peer_7_gate",
+      "optional_evidence": true,
+      "type": "diagnostic"
+    },
+    {
+      "branches": [
+        {
+          "next": "read_peer_7",
+          "when": {
+            "fact": "peer_7_refresh_required",
+            "operator": "eq",
+            "value": true
+          }
+        }
+      ],
+      "default": "peer_8_gate",
+      "id": "peer_7_gate",
+      "type": "decision"
+    },
+    {
+      "arguments": {
+        "resource_id": {
+          "$fact": "peer_7_uid"
+        }
+      },
+      "capability": "endpoint.device.read",
+      "id": "read_peer_7",
+      "next": "peer_8_gate",
+      "optional_evidence": true,
+      "type": "diagnostic"
+    },
+    {
+      "branches": [
+        {
+          "next": "read_peer_8",
+          "when": {
+            "fact": "peer_8_refresh_required",
+            "operator": "eq",
+            "value": true
+          }
+        }
+      ],
+      "default": "peer_9_gate",
+      "id": "peer_8_gate",
+      "type": "decision"
+    },
+    {
+      "arguments": {
+        "resource_id": {
+          "$fact": "peer_8_uid"
+        }
+      },
+      "capability": "endpoint.device.read",
+      "id": "read_peer_8",
+      "next": "peer_9_gate",
+      "optional_evidence": true,
+      "type": "diagnostic"
+    },
+    {
+      "branches": [
+        {
+          "next": "read_peer_9",
+          "when": {
+            "fact": "peer_9_refresh_required",
+            "operator": "eq",
+            "value": true
+          }
+        }
+      ],
+      "default": "peer_10_gate",
+      "id": "peer_9_gate",
+      "type": "decision"
+    },
+    {
+      "arguments": {
+        "resource_id": {
+          "$fact": "peer_9_uid"
+        }
+      },
+      "capability": "endpoint.device.read",
+      "id": "read_peer_9",
+      "next": "peer_10_gate",
+      "optional_evidence": true,
+      "type": "diagnostic"
+    },
+    {
+      "branches": [
+        {
+          "next": "read_peer_10",
+          "when": {
+            "fact": "peer_10_refresh_required",
+            "operator": "eq",
+            "value": true
+          }
+        }
+      ],
+      "default": "peer_11_gate",
+      "id": "peer_10_gate",
+      "type": "decision"
+    },
+    {
+      "arguments": {
+        "resource_id": {
+          "$fact": "peer_10_uid"
+        }
+      },
+      "capability": "endpoint.device.read",
+      "id": "read_peer_10",
+      "next": "peer_11_gate",
+      "optional_evidence": true,
+      "type": "diagnostic"
+    },
+    {
+      "branches": [
+        {
+          "next": "read_peer_11",
+          "when": {
+            "fact": "peer_11_refresh_required",
+            "operator": "eq",
+            "value": true
+          }
+        }
+      ],
+      "default": "peer_12_gate",
+      "id": "peer_11_gate",
+      "type": "decision"
+    },
+    {
+      "arguments": {
+        "resource_id": {
+          "$fact": "peer_11_uid"
+        }
+      },
+      "capability": "endpoint.device.read",
+      "id": "read_peer_11",
+      "next": "peer_12_gate",
+      "optional_evidence": true,
+      "type": "diagnostic"
+    },
+    {
+      "branches": [
+        {
+          "next": "read_peer_12",
+          "when": {
+            "fact": "peer_12_refresh_required",
+            "operator": "eq",
+            "value": true
+          }
+        }
+      ],
+      "default": "peer_13_gate",
+      "id": "peer_12_gate",
+      "type": "decision"
+    },
+    {
+      "arguments": {
+        "resource_id": {
+          "$fact": "peer_12_uid"
+        }
+      },
+      "capability": "endpoint.device.read",
+      "id": "read_peer_12",
+      "next": "peer_13_gate",
+      "optional_evidence": true,
+      "type": "diagnostic"
+    },
+    {
+      "branches": [
+        {
+          "next": "read_peer_13",
+          "when": {
+            "fact": "peer_13_refresh_required",
+            "operator": "eq",
+            "value": true
+          }
+        }
+      ],
+      "default": "peer_14_gate",
+      "id": "peer_13_gate",
+      "type": "decision"
+    },
+    {
+      "arguments": {
+        "resource_id": {
+          "$fact": "peer_13_uid"
+        }
+      },
+      "capability": "endpoint.device.read",
+      "id": "read_peer_13",
+      "next": "peer_14_gate",
+      "optional_evidence": true,
+      "type": "diagnostic"
+    },
+    {
+      "branches": [
+        {
+          "next": "read_peer_14",
+          "when": {
+            "fact": "peer_14_refresh_required",
+            "operator": "eq",
+            "value": true
+          }
+        }
+      ],
+      "default": "peer_15_gate",
+      "id": "peer_14_gate",
+      "type": "decision"
+    },
+    {
+      "arguments": {
+        "resource_id": {
+          "$fact": "peer_14_uid"
+        }
+      },
+      "capability": "endpoint.device.read",
+      "id": "read_peer_14",
+      "next": "peer_15_gate",
+      "optional_evidence": true,
+      "type": "diagnostic"
+    },
+    {
+      "branches": [
+        {
+          "next": "read_peer_15",
+          "when": {
+            "fact": "peer_15_refresh_required",
+            "operator": "eq",
+            "value": true
+          }
+        }
+      ],
+      "default": "peer_16_gate",
+      "id": "peer_15_gate",
+      "type": "decision"
+    },
+    {
+      "arguments": {
+        "resource_id": {
+          "$fact": "peer_15_uid"
+        }
+      },
+      "capability": "endpoint.device.read",
+      "id": "read_peer_15",
+      "next": "peer_16_gate",
+      "optional_evidence": true,
+      "type": "diagnostic"
+    },
+    {
+      "branches": [
+        {
+          "next": "read_peer_16",
+          "when": {
+            "fact": "peer_16_refresh_required",
+            "operator": "eq",
+            "value": true
+          }
+        }
+      ],
+      "default": "peer_17_gate",
+      "id": "peer_16_gate",
+      "type": "decision"
+    },
+    {
+      "arguments": {
+        "resource_id": {
+          "$fact": "peer_16_uid"
+        }
+      },
+      "capability": "endpoint.device.read",
+      "id": "read_peer_16",
+      "next": "peer_17_gate",
+      "optional_evidence": true,
+      "type": "diagnostic"
+    },
+    {
+      "branches": [
+        {
+          "next": "read_peer_17",
+          "when": {
+            "fact": "peer_17_refresh_required",
+            "operator": "eq",
+            "value": true
+          }
+        }
+      ],
+      "default": "peer_18_gate",
+      "id": "peer_17_gate",
+      "type": "decision"
+    },
+    {
+      "arguments": {
+        "resource_id": {
+          "$fact": "peer_17_uid"
+        }
+      },
+      "capability": "endpoint.device.read",
+      "id": "read_peer_17",
+      "next": "peer_18_gate",
+      "optional_evidence": true,
+      "type": "diagnostic"
+    },
+    {
+      "branches": [
+        {
+          "next": "read_peer_18",
+          "when": {
+            "fact": "peer_18_refresh_required",
+            "operator": "eq",
+            "value": true
+          }
+        }
+      ],
+      "default": "peer_19_gate",
+      "id": "peer_18_gate",
+      "type": "decision"
+    },
+    {
+      "arguments": {
+        "resource_id": {
+          "$fact": "peer_18_uid"
+        }
+      },
+      "capability": "endpoint.device.read",
+      "id": "read_peer_18",
+      "next": "peer_19_gate",
+      "optional_evidence": true,
+      "type": "diagnostic"
+    },
+    {
+      "branches": [
+        {
+          "next": "read_peer_19",
+          "when": {
+            "fact": "peer_19_refresh_required",
+            "operator": "eq",
+            "value": true
+          }
+        }
+      ],
+      "default": "peer_20_gate",
+      "id": "peer_19_gate",
+      "type": "decision"
+    },
+    {
+      "arguments": {
+        "resource_id": {
+          "$fact": "peer_19_uid"
+        }
+      },
+      "capability": "endpoint.device.read",
+      "id": "read_peer_19",
+      "next": "peer_20_gate",
+      "optional_evidence": true,
+      "type": "diagnostic"
+    },
+    {
+      "branches": [
+        {
+          "next": "read_peer_20",
+          "when": {
+            "fact": "peer_20_refresh_required",
+            "operator": "eq",
+            "value": true
+          }
+        }
+      ],
+      "default": "witness_gate",
+      "id": "peer_20_gate",
+      "type": "decision"
+    },
+    {
+      "arguments": {
+        "resource_id": {
+          "$fact": "peer_20_uid"
+        }
+      },
+      "capability": "endpoint.device.read",
+      "id": "read_peer_20",
+      "next": "witness_gate",
+      "optional_evidence": true,
+      "type": "diagnostic"
+    },
+    {
+      "branches": [
+        {
+          "next": "read_witness",
+          "when": {
+            "fact": "active_witness_required",
+            "operator": "eq",
+            "value": true
+          }
+        }
+      ],
+      "default": "read_notes",
+      "id": "witness_gate",
+      "type": "decision"
+    },
+    {
+      "arguments": {
+        "command": {
+          "$fact": "witness_command"
+        },
+        "device_uid": {
+          "$fact": "witness_uid"
+        },
+        "timeout_seconds": 30
+      },
+      "capability": "endpoint.powershell.read",
+      "id": "read_witness",
+      "next": "read_notes",
+      "optional_evidence": true,
+      "type": "diagnostic"
+    },
+    {
+      "arguments": {
+        "ticket_id": {
+          "$fact": "target_id"
+        }
+      },
+      "capability": "service.ticket.notes.search",
+      "id": "read_notes",
+      "next": "append_gate",
+      "type": "diagnostic"
+    },
+    {
+      "branches": [
+        {
+          "next": "current",
+          "when": {
+            "fact": "verified_append_disposition",
+            "operator": "eq",
+            "value": "current"
+          }
+        },
+        {
+          "next": "append_authority_gate",
+          "when": {
+            "fact": "verified_append_disposition",
+            "operator": "eq",
+            "value": "create"
+          }
+        }
+      ],
+      "default": "inconclusive",
+      "id": "append_gate",
+      "type": "decision"
+    },
+    {
+      "branches": [
+        {
+          "next": "create_note",
+          "when": {
+            "fact": "exact_promoted_internal_note_append",
+            "operator": "eq",
+            "value": true
+          }
+        }
+      ],
+      "default": "inconclusive",
+      "id": "append_authority_gate",
+      "type": "decision"
+    },
+    {
+      "approval_classification": "modifying",
+      "approval_required": true,
+      "arguments": {
+        "$fact": "verified_exact_note_mutation_arguments"
+      },
+      "capability": "service.ticket.note.create",
+      "id": "create_note",
+      "retry": {
+        "max_attempts": 1
+      },
+      "type": "remediation",
+      "verification_step": "verify_note"
+    },
+    {
+      "arguments": {
+        "ticket_id": {
+          "$fact": "target_id"
+        }
+      },
+      "capability": "service.ticket.notes.search",
+      "id": "verify_note",
+      "next": "readback_gate",
+      "type": "verification"
+    },
+    {
+      "branches": [
+        {
+          "next": "verified_complete",
+          "when": {
+            "fact": "exact_appended_note_creator_body_and_baseline_readback",
+            "operator": "eq",
+            "value": true
+          }
+        }
+      ],
+      "default": "inconclusive",
+      "id": "readback_gate",
+      "type": "decision"
+    },
+    {
+      "id": "current",
+      "type": "complete"
+    },
+    {
+      "id": "verified_complete",
       "type": "complete"
     },
     {
@@ -207,13 +907,13 @@
     }
   ],
   "trigger": {
-    "provider": "Autotask",
+    "cannot_claim_ticket": true,
     "exact_ticket_only": true,
     "offline_text_or_ci_required": true,
-    "cannot_claim_ticket": true
+    "provider": "Autotask"
   },
   "verification": {
     "authoritative_source": "current Autotask ticket/CI and exact DRMM endpoint/site witnesses; DEB availability when verified",
-    "success_condition": "read-only classification with immutable identity and evidence fingerprint, zero provider mutations"
+    "success_condition": "same-client/site evidence classified; at most one exact internal note appended and independently read back; no lifecycle or endpoint mutation"
   }
 }

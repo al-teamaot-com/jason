@@ -26,22 +26,8 @@ TERMINAL_CLASSIFICATIONS = {
 }
 
 
-def project_windows_time_json_decision(
-    *,
-    result: JsonShadowResult,
-    state: SQLiteWindowsTimeSourceShadowState,
-    at: datetime,
-    audit=None,
-) -> bool | None:
-    """Persist exact verified read-only source classification and audit.
-
-    Returns None when the JSON decision is not a classifiable current alert.
-    Returns False for unchanged evidence; True for a newly observed change.
-    Does not mark an entire scheduled sweep complete: the existing durable
-    cadence state is advanced by the separately governed sweep coordinator.
-    """
-    if not isinstance(at, datetime) or at.tzinfo is None:
-        raise JsonShadowBoundaryError("TIME_SOURCE_PROJECTION_AWARE_CLOCK_REQUIRED")
+def windows_time_decision_from_json(result: JsonShadowResult) -> TimeSourceDecision | None:
+    """Validate the interpreter's terminal evidence for the existing worker."""
     expected_classification = TERMINAL_CLASSIFICATIONS.get(result.step_id)
     if result.status != "completed_readonly" or not expected_classification:
         return None
@@ -117,6 +103,22 @@ def project_windows_time_json_decision(
         reason=material["reason"],
         fingerprint=fingerprint,
     )
+    return decision
+
+
+def project_windows_time_json_decision(
+    *,
+    result: JsonShadowResult,
+    state: SQLiteWindowsTimeSourceShadowState,
+    at: datetime,
+    audit=None,
+) -> bool | None:
+    """Persist exact verified read-only classification and audit."""
+    if not isinstance(at, datetime) or at.tzinfo is None:
+        raise JsonShadowBoundaryError("TIME_SOURCE_PROJECTION_AWARE_CLOCK_REQUIRED")
+    decision = windows_time_decision_from_json(result)
+    if decision is None:
+        return None
     changed = state.put(decision, when=at)
     if audit is not None:
         audit.record(

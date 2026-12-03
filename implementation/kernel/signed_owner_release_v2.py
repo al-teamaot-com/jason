@@ -301,21 +301,33 @@ def require_retired_release_mode(state_root: "Path", policy_sha256: str) -> None
 
 
 
-def _configured_freeze(raw: bytes) -> bool:
-    """A mutable operating setting, not part of immutable component identity."""
+def _configured_deployment(raw: bytes) -> dict:
+    """Validate the existing Root operating configuration, not an approval.
+
+    Optional channel is a separately approved policy setting; absent means
+    historical behavior until the exact Root policy rollout is accepted.
+    """
     try:
         doc = json.loads(raw)
+        keys = {"schema_version", "production_freeze"}
         if (not isinstance(doc, dict)
-                or set(doc) != {"schema_version", "production_freeze"}
+                or set(doc) not in (keys, keys | {"release_approval_channel"})
                 or doc["schema_version"] != "1.0"
-                or type(doc["production_freeze"]) is not bool):
+                or type(doc["production_freeze"]) is not bool
+                or doc.get("release_approval_channel", "legacy_oauth_owner") not in
+                    ("legacy_oauth_owner", "signed_teams_owner_only")):
             raise ValueError("invalid deployment configuration")
-        return doc["production_freeze"]
+        return doc
     except (ValueError, TypeError, KeyError) as exc:
         raise OwnerReleaseProofDenied("OWNER_RELEASE_DEPLOYMENT_CONFIG_INVALID") from exc
 
 
-def read_normal_deployment_freeze() -> bool:
+def _configured_freeze(raw: bytes) -> bool:
+    """Historical strict freeze reader retained for existing callers."""
+    return _configured_deployment(raw)["production_freeze"]
+
+
+def read_normal_deployment_config() -> dict:
     """Read on every new admission. Missing/invalid config is a hard denial.
 
     The independently recorded retirement receipt is immutable. Changing this
@@ -347,9 +359,24 @@ def read_normal_deployment_freeze() -> bool:
                 raise OwnerReleaseProofDenied("OWNER_RELEASE_DEPLOYMENT_CONFIG_CHANGED")
         finally:
             os.close(fd)
-        return _configured_freeze(raw)
+        return _configured_deployment(raw)
     except OSError as exc:
         raise OwnerReleaseProofDenied("OWNER_RELEASE_DEPLOYMENT_CONFIG_UNAVAILABLE") from exc
+
+
+def read_normal_deployment_freeze() -> bool:
+    return read_normal_deployment_config()["production_freeze"]
+
+
+def read_normal_release_approval_channel() -> str:
+    """Root-custodied setting shared by both release controllers.
+
+    The issuer, source, signed Owner identity, expiry and safe-release checks
+    remain independent. This does not convert a message or receipt marker
+    into execution authority.
+    """
+    return read_normal_deployment_config().get(
+        "release_approval_channel", "legacy_oauth_owner")
 
 
 def require_normal_deployment_enabled(state_root: "Path", policy_sha256: str) -> None:

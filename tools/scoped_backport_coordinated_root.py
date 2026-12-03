@@ -27,7 +27,8 @@ from tools import scoped_backport_coordinated as co
 from tools.scoped_backport_coordinated_host import CoordinatedHost, MANIFEST, PROFILE, PRIVATE, trusted_directory, POLICY, RESOLVED, active_staged_offer, validate_staged_offer, verify_installed_policy
 from tools.scoped_backport_native_host import exact_file, root_json, atomic_root_json, root_directory, utcnow
 from tools.scoped_backport_release import digest, deny
-from implementation.kernel.signed_owner_release_v2 import read_normal_deployment_freeze
+from implementation.kernel.signed_owner_release_v2 import (
+    read_normal_deployment_freeze, read_normal_release_approval_channel)
 
 AUTH = Path("/var/lib/jason/authority/scoped-backport-release")
 
@@ -76,6 +77,7 @@ def publish_normal_eligibility(record):
 
 def eligibility_record(m):
     return {
+        **({"standing_authority": True} if m["standing_authority"] is True else {}),
         "schema_version": m["schema_version"], "release_id": m["release_id"],
         "candidate_sha": m["candidate_sha"], "rollback_sha": m["rollback_sha"],
         "manifest_sha256": digest(m), "scope_sha256": m["scope_sha256"],
@@ -177,6 +179,7 @@ def stage(host, m):
             "schema_version":m["schema_version"], "release_id":m["release_id"],
             "candidate_sha":m["candidate_sha"], "rollback_sha":m["rollback_sha"],
             "manifest_sha256":digest(m), "scope_sha256":m["scope_sha256"],
+            **({"standing_authority": True} if m["standing_authority"] is True else {}),
             **co.binding(m),
             "status":"native_coordinated_eligible_not_approved",
             "production_mutations":False,"provider_writes":False,
@@ -197,6 +200,12 @@ def stage(host, m):
 
 
 def promote(host, m, profile):
+    # This historical signed-MCP CLI is not a Teams decision verifier.
+    # A Root-enabled Teams-only release must use the existing signed
+    # CoordinatedReleaseObjective rather than this legacy promotion port.
+    if (m["schema_version"] == "3.0"
+            and read_normal_release_approval_channel() == "signed_teams_owner_only"):
+        deny("COORDINATED_LEGACY_OWNER_CHANNEL_RETIRED")
     if host is not None and getattr(host, "policy", {}).get("schema_version") == "3.0":
         offer = active_staged_offer()
         if offer is None or offer["manifest"] != m or offer["profile"] != profile:
@@ -223,7 +232,7 @@ def promote(host, m, profile):
                                  uid=uid, mode=0o600, max_size=32768))
     if (proof.get("release_id") != m["release_id"] or proof.get("candidate_sha") != m["candidate_sha"]
             or proof.get("manifest_sha256") != digest(m)
-            or proof.get("standing_authority") is not False
+            or proof.get("standing_authority") is not m["standing_authority"]
             or proof.get("provider_mutations_approved") is not False
             or not isinstance(proof.get("signed_owner_proof"), dict)):
         deny("COORDINATED_OWNER_PROOF_ENVELOPE")
@@ -255,6 +264,29 @@ def scheduled_approved(host, m, profile):
     return promote(host, m, profile)
 
 
+def scheduled_retention_review(host,m):
+    # The installed root policy independently pins the entire optional
+    # closure. Legacy installations do not import or run the new assessor.
+    from tools import scoped_backport_coordinated_host as host_module
+    if not host_module.retention_review_installed(host.policy):
+        return {"status":"retention_review_not_installed"}
+    try:
+        from tools import rollback_retention_native as retention
+        from tools import rollback_retention_plan as planner
+        from tools import scoped_backport_component_readback as readback
+        from tools.scoped_backport_native_host import run
+        policy=json.loads(host_module.trusted_bytes(host_module.RETENTION_REVIEW_FILES["retention_review_policy"]))
+        return retention.post_release_review(host,m,policy,vars(planner),host_module,
+            command=lambda args:run(*args,timeout=90).stdout,readback=readback,
+            publish=atomic_root_json,review_root=PRIVATE/"retention-reviews")
+    except Exception as exc:
+        # A failed advisory check must not turn an otherwise successful
+        # native recovery into a deployment failure, close the breaker, or
+        # grant any deletion authority. Reevaluate on the next timer tick.
+        return {"status":"retention_review_deferred","reason":type(exc).__name__,
+                "retirement_authorized":False}
+
+
 def run_scheduled(action):
     # A missing successor policy is not an implicit authorization and must
     # not interfere with the unchanged legacy v1 unit. Any present but
@@ -279,7 +311,13 @@ def run_scheduled(action):
         return scheduled_approved(host,m,profile)
     if not os.path.lexists(host._journal_path(m)):
         return {"status":"no_coordinated_journal"}
-    return host.recover(m)
+    result=host.recover(m)
+    if (m["schema_version"]=="3.0" and
+            result.get("status")=="resolved_prior_attempt_no_action"):
+        journal=root_json(host._journal_path(m))
+        if journal.get("outcome")=="production_components_verified":
+            result={**result,"retention_review":scheduled_retention_review(host,m)}
+    return result
 
 
 def main():

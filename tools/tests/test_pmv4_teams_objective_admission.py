@@ -120,3 +120,79 @@ def test_changed_human_plan_or_origin_never_passes_root_admission(case, fault):
     if fault == "forged_signature": envelope["signature"] = base64.b64encode(b"0" * 64).decode()
     with pytest.raises(a.TeamsObjectiveDenied):
         verify(**options)
+
+
+def registered_case(case, *, component, names, manifest=None):
+    enrolled, envelope, sign, verify = case
+    baseline = enrolled["material"]["requests"][0]
+    args = dict(component_id=component, candidate_sha="c"*40,
+                rollback_sha="d"*40, scope_sha256="e"*64,
+                manifest_sha256=manifest or "f"*64)
+    profile = a.ReviewedNativeProfile(component, "b"*64,
+        "Exact reviewed " + component, "Apply only independently reviewed exact material",
+        "No unregistered mutation or standing authority",
+        tuple({"capability_name":name,"capability_version":"2.0.0","arguments":args}
+              for name in names), maximum_lifetime_seconds=7200)
+    enrolled["material"]["requests"] = [
+        {**deepcopy(baseline), **step, "execution_id":"native-step-"+str(i)}
+        for i,step in enumerate(profile.expected_steps())]
+    enrolled["material"]["scope"]["allowed_capabilities"] = sorted(set(names))
+    enrolled["plan_fingerprint"] = a.plan_digest(enrolled["material"])
+    sign()
+    ports = dict(verify.ports, allowed_components=frozenset({component}),
+                 registered_profiles=(profile,))
+    return enrolled, envelope, sign, profile, ports
+
+
+@pytest.mark.parametrize("component,names",[
+    ("coordinated-release",("release.production.promote","release.production.verify")),
+    ("native-maintenance",("infrastructure.maintenance.apply","infrastructure.maintenance.verify")),
+])
+def test_one_shared_verifier_accepts_distinct_reviewed_native_profiles(case,component,names):
+    enrolled,envelope,_,profile,ports=registered_case(case,component=component,names=names)
+    result=a.verify_original_teams_decision(enrollment=enrolled,signed_envelope=envelope,at=NOW,**ports)
+    assert result.plan_fingerprint==enrolled["plan_fingerprint"]
+    assert len({result.claim_id(i,s) for i,s in enumerate(enrolled["material"]["requests"])})==len(names)
+    assert all(s["arguments"]["native_profile_sha256"]==profile.sha256 for s in enrolled["material"]["requests"])
+    # No implicit opt-in via a valid signature and well-formed step arguments.
+    with pytest.raises(a.TeamsObjectiveDenied):
+        a.verify_original_teams_decision(enrollment=enrolled,signed_envelope=envelope,at=NOW,
+            **{k:v for k,v in ports.items() if k!="registered_profiles"})
+
+
+@pytest.mark.parametrize("fault",["changed_scope","changed_manifest","changed_order","extra_step",
+    "changed_version","changed_profile_presentation","duplicate_profile","empty_registry",
+    "unregistered_component","changed_policy","profile_lifetime","caller_approval"])
+def test_native_registration_binds_full_ordered_contract_and_presentation(case,fault):
+    from dataclasses import replace
+    enrolled,envelope,sign,profile,ports=registered_case(case,component="native-maintenance",
+        names=("infrastructure.maintenance.apply","infrastructure.maintenance.verify"))
+    steps=enrolled["material"]["requests"]
+    if fault=="changed_scope":steps[0]["arguments"]["scope_sha256"]="9"*64
+    elif fault=="changed_manifest":steps[0]["arguments"]["manifest_sha256"]="9"*64
+    elif fault=="changed_order":steps.reverse()
+    elif fault=="extra_step":
+        steps.append(deepcopy(steps[0]));steps[-1]["execution_id"]="native-step-extra"
+    elif fault=="changed_version":steps[0]["capability_version"]="3.0.0"
+    elif fault=="changed_profile_presentation":ports["registered_profiles"]=(replace(profile,impact="Other effect"),)
+    elif fault=="duplicate_profile":ports["registered_profiles"]=(profile,profile)
+    elif fault=="empty_registry":ports["registered_profiles"]=()
+    elif fault=="unregistered_component":ports["allowed_components"]=frozenset({"different"})
+    elif fault=="changed_policy":ports["policy_digest"]="9"*64
+    elif fault=="profile_lifetime":enrolled["material"]["scope"]["expires_at"]=(NOW+timedelta(hours=3)).isoformat()
+    elif fault=="caller_approval":steps[0]["approval_present"]=True
+    enrolled["plan_fingerprint"]=a.plan_digest(enrolled["material"])
+    sign()
+    with pytest.raises(a.TeamsObjectiveDenied):
+        a.verify_original_teams_decision(enrollment=enrolled,signed_envelope=envelope,at=NOW,**ports)
+
+
+@pytest.mark.parametrize("key,value",[("command","shell"),("script_path","/tmp/file"),
+    ("password","secret"),("foreign_sha256","not-a-digest"),("target_id","/etc/path")])
+def test_registered_native_profile_accepts_only_exact_identity_and_artifact_bindings(case,key,value):
+    from dataclasses import replace
+    _,_,_,profile,_=registered_case(case,component="native-maintenance",
+        names=("infrastructure.maintenance.apply",))
+    step=deepcopy(profile.steps[0]);step["arguments"][key]=value
+    with pytest.raises(a.TeamsObjectiveDenied,match="NATIVE_PROFILE_BINDING_FIELD"):
+        replace(profile,steps=(step,)).expected_steps()

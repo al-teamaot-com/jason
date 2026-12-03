@@ -1,0 +1,18 @@
+{
+  "schema_version": "1.0",
+  "policies": [
+    {
+      "policy_id": "teams.workflow",
+      "target": "/etc/jason-owner-release/coordinated-readback/teams-workflow-policy-v1.json",
+      "consumer": "jason-runtime",
+      "validator": "teams.workflow.v1",
+      "maximum_bytes": 131072,
+      "protected_services": [
+        "jason-mcp-pilot",
+        "jason-teams-gateway",
+        "jason-pmv4-ticket-core",
+        "openbao"
+      ]
+    }
+  ]
+}

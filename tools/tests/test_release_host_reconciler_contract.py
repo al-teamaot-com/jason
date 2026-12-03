@@ -957,14 +957,6 @@ def test_current_lkg_root_recovery_retains_open_breaker_path_without_transaction
     assert not w._current_lkg_recovery_authorized(sha)
 
 
-def test_host_reconciler_requires_installed_worker_gate_alignment():
-    shell = (ROOT / 'tools/reconcile_production_host_services.sh').read_text()
-    assert '  pmv3_worker_release_gate.py \
-' in shell
-    assert 'installed worker differs from production source' in shell
-    assert shell.index('step_start protected_root_policy_stage') < shell.index('step_start user_worker_reconciliation')
-
-
 def test_root_verifies_retired_normal_proof_and_rejects_frozen_replay(tmp_path, monkeypatch):
     import importlib.util
     import json

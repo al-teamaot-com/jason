@@ -132,6 +132,12 @@ def validate_playbook_document(
     entry_step = str(state_model.get("entry_step") or "").strip()
     if not _STEP_ID_RE.fullmatch(entry_step):
         errors.append("PLAYBOOK_ENTRY_STEP_INVALID")
+    # Optional scheduling data must have a safe type and finite bounded period.
+    # Workload-specific consumers may enforce a narrower range themselves.
+    if "cadence_seconds" in state_model:
+        cadence = state_model["cadence_seconds"]
+        if type(cadence) is not int or not 60 <= cadence <= 2592000:
+            errors.append("PLAYBOOK_CADENCE_SECONDS_INVALID")
 
     steps = raw.get("steps")
     if not isinstance(steps, list) or not steps:

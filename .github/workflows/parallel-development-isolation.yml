@@ -1,0 +1,131 @@
+name: Verify Parallel Development Docker Isolation
+
+on:
+  pull_request:
+    paths:
+      - "tools/engineering_pipeline.py"
+      - "tools/ci/require_isolated_docker.py"
+      - "tools/tests/test_development_docker_isolation.py"
+      - ".github/workflows/parallel-development-isolation.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  isolated-workstream:
+    name: Isolated ${{ matrix.workstream }} development
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        workstream: [teams, operations]
+    steps:
+      - name: Checkout pinned review source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Prove GitHub disposable runner and isolated Docker
+        env:
+          JASON_WORKSTREAM: ${{ matrix.workstream }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_ACTIONS" = true
+          test "$RUNNER_OS" = Linux
+          test ! -e /opt/jason/current
+          test ! -e /var/lib/jason/openclaw
+          test ! -e /etc/jason-owner-release
+          python3 tools/ci/require_isolated_docker.py --check-only
+          python3 -m unittest -q tools.tests.test_development_docker_isolation
+          python3 -m unittest -q tools.tests.test_engineering_pipeline
+
+      - name: Run a disposable unprivileged container only on this runner
+        shell: bash
+        env:
+          JASON_WORKSTREAM: ${{ matrix.workstream }}
+        run: |
+          set -euo pipefail
+          docker --host unix:///var/run/docker.sock run --pull=missing --rm --network none --read-only             --cap-drop ALL --security-opt no-new-privileges             --user 65534:65534 --memory 96m --cpus 0.5             alpine:3.20 /bin/sh -c 'test "$(id -u)" = 65534 && echo CONTAINER_ISOLATION=PASS'
+          python3 - <<'PY'
+          import json,os,subprocess,pathlib,datetime,hashlib,stat
+          socket=pathlib.Path("/var/run/docker.sock")
+          assert stat.S_ISSOCK(socket.stat().st_mode), "Docker socket is not local Unix socket"
+          assert os.environ.get("DOCKER_HOST", "") in (
+              "", "unix:///var/run/docker.sock", "unix:///run/docker.sock"
+          ), "remote Docker host is forbidden"
+          assert not os.environ.get("DOCKER_CONTEXT"), "custom Docker context is forbidden"
+          context=subprocess.check_output(
+              ["docker","context","inspect","default", "--format",
+               "{{.Endpoints.docker.Host}}"],text=True).strip()
+          assert context in ("unix:///var/run/docker.sock", "unix:///run/docker.sock"), context
+          boot=pathlib.Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+          assert boot, "kernel boot identity is required"
+          data={
+            "schema_version":"2.0",
+            "workstream":os.environ["JASON_WORKSTREAM"],
+            "runner_name":os.environ["RUNNER_NAME"],
+            "runner_os":os.environ["RUNNER_OS"],
+            "runner_boot_id_sha256":hashlib.sha256(boot.encode()).hexdigest(),
+            "docker_endpoint":"unix:///var/run/docker.sock",
+            "local_docker_socket_verified":True,
+            "github_sha":os.environ["GITHUB_SHA"],
+            "docker_id":subprocess.check_output(
+                ["docker","--host","unix:///var/run/docker.sock","info",
+                 "--format","{{.ID}}"],text=True).strip(),
+            "disposable_container_verified":True,
+            "production_host_markers_absent":all(
+                not pathlib.Path(p).exists() for p in
+                ("/opt/jason/current","/var/lib/jason/openclaw","/etc/jason-owner-release")
+            ),
+            "finished_at":datetime.datetime.now(datetime.timezone.utc).isoformat(),
+          }
+          assert data["docker_id"] and data["production_host_markers_absent"]
+          p=pathlib.Path("parallel-"+data["workstream"]+".json")
+          p.write_text(json.dumps(data,indent=2,sort_keys=True)+"\n")
+          print("WORKSTREAM_ISOLATION=PASS",data["workstream"])
+          PY
+
+      - name: Retain immutable workstream evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: parallel-${{ matrix.workstream }}
+          path: parallel-${{ matrix.workstream }}.json
+          retention-days: 14
+          if-no-files-found: error
+
+  verify-independent-backends:
+    name: Independently compare two workstreams
+    needs: isolated-workstream
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - name: Checkout matching verification source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Retrieve two workstream receipts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: parallel-*
+          merge-multiple: true
+
+      - name: Require independent hosted workstream receipts
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json,pathlib
+          from tools.ci.require_isolated_docker import verify_independent_workstream_receipts
+          rows=[json.loads(p.read_text()) for p in pathlib.Path(".").glob("parallel-*.json")]
+          verify_independent_workstream_receipts(
+              rows, expected_workstreams=frozenset({"teams","operations"})
+          )
+          print("PARALLEL_DEVELOPMENT_DOCKER_ISOLATION=PASS")
+          PY

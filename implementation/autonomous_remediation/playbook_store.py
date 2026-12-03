@@ -104,6 +104,16 @@ class SQLitePlaybookRegistry:
         self._connection.execute("PRAGMA journal_mode=WAL")
         self._connection.execute("PRAGMA synchronous=FULL")
         self._connection.executescript(self._SCHEMA)
+        columns = {row[1] for row in self._connection.execute(
+            "PRAGMA table_info(json_playbook_lifecycle_events)")}
+        for name in ("governed_execution_id", "governed_context_json"):
+            if name not in columns:
+                self._connection.execute(
+                    "ALTER TABLE json_playbook_lifecycle_events ADD COLUMN " + name + " TEXT")
+        self._connection.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS ux_json_playbook_governed_execution "
+            "ON json_playbook_lifecycle_events(governed_execution_id) "
+            "WHERE governed_execution_id IS NOT NULL")
         os.chmod(self.path, 0o600)
 
     @contextmanager
@@ -128,18 +138,68 @@ class SQLitePlaybookRegistry:
     def _audit_event(
         self, *, event_type: str, document: PlaybookDocument,
         actor: str, occurred_at: str, previous_generation: int,
+        governed_context: Mapping[str, Any] | None = None,
+        expected_before: Mapping[str, Any] | None = None,
     ) -> None:
+        receipt = None
+        if governed_context is not None:
+            from .governed_local_state import canonical, verified_material
+            operation = {"activated": "activate", "retired": "retire"}[event_type]
+            proof = verified_material(governed_context, operation=operation, actor=actor)
+            receipt = canonical({
+                "proof": proof, "before": expected_before,
+                "after": self.lifecycle_binding(document.playbook_id, document.version),
+            })
         self._connection.execute(
             """
             INSERT INTO json_playbook_lifecycle_events(
                 occurred_at,event_type,playbook_id,version,fingerprint,
-                actor,generation_before,generation_after
-            ) VALUES(?,?,?,?,?,?,?,?)
+                actor,generation_before,generation_after,
+                governed_execution_id,governed_context_json
+            ) VALUES(?,?,?,?,?,?,?,?,?,?)
             """,
             (occurred_at, event_type, document.playbook_id,
              document.version, document.fingerprint, actor,
-             previous_generation, previous_generation + 1),
+             previous_generation, previous_generation + 1,
+             governed_context["execution_id"] if governed_context is not None else None,
+             receipt),
         )
+
+    @staticmethod
+    def _lifecycle_binding(row: StoredPlaybook | None):
+        if row is None:
+            return None
+        return {
+            "version": row.document.version, "fingerprint": row.document.fingerprint,
+            "state": row.state, "activated_by": row.activated_by,
+            "activated_at": row.activated_at,
+        }
+
+    def lifecycle_binding(self, playbook_id: str, version: str) -> dict[str, Any]:
+        return {
+            "target": self._lifecycle_binding(self.get(playbook_id, version)),
+            "active": self._lifecycle_binding(self.active(playbook_id)),
+        }
+
+    def governed_lifecycle_receipt(self, execution_id: str):
+        row = self._connection.execute(
+            "SELECT governed_context_json FROM json_playbook_lifecycle_events "
+            "WHERE governed_execution_id=?", (execution_id,)).fetchone()
+        return None if row is None else json.loads(row["governed_context_json"])
+
+    def _check_governed_lifecycle(self, *, playbook_id, version, operation, actor,
+                                 governed_context, expected_before):
+        if (governed_context is None) != (expected_before is None):
+            raise ValueError("PLAYBOOK_GOVERNED_BINDING_REQUIRED")
+        if governed_context is None:
+            return
+        from .governed_local_state import canonical, verified_material
+        verified_material(governed_context, operation=operation, actor=actor)
+        if self.governed_lifecycle_receipt(governed_context["execution_id"]) is not None:
+            raise ValueError("PLAYBOOK_GOVERNED_EFFECT_ALREADY_RECORDED")
+        current = self.lifecycle_binding(playbook_id, version)
+        if canonical(current) != canonical(expected_before):
+            raise ValueError("PLAYBOOK_GOVERNED_BEFORE_STATE_CHANGED")
 
     def lifecycle_events(self) -> tuple[dict[str, Any], ...]:
         """Read-only durable config-change receipts, independent of PM."""
@@ -209,16 +269,23 @@ class SQLitePlaybookRegistry:
         *,
         actor: str,
         expected_fingerprint: str | None = None,
+        governed_context: Mapping[str, Any] | None = None,
+        expected_before: Mapping[str, Any] | None = None,
     ) -> StoredPlaybook:
         principal = str(actor or "").strip()
         if not principal:
             raise ValueError("PLAYBOOK_ACTIVATE_ACTOR_REQUIRED")
         now = datetime.now(timezone.utc).isoformat()
         with self._atomic_change():
+            self._check_governed_lifecycle(
+                playbook_id=playbook_id, version=version, operation="activate", actor=principal,
+                governed_context=governed_context, expected_before=expected_before)
             current = self.get(playbook_id, version)
             if expected_fingerprint and current.document.fingerprint != expected_fingerprint:
                 raise ValueError("PLAYBOOK_ACTIVATION_FINGERPRINT_MISMATCH")
             if current.state == "active":
+                if governed_context is not None:
+                    raise ValueError("governed activation requires an actual lifecycle change")
                 return current
             previous_generation = self.generation()
             self._connection.execute(
@@ -241,10 +308,13 @@ class SQLitePlaybookRegistry:
             self._audit_event(
                 event_type="activated", document=current.document, actor=principal,
                 occurred_at=now, previous_generation=previous_generation,
+                governed_context=governed_context, expected_before=expected_before,
             )
         return self.get(current.document.playbook_id, current.document.version)
 
-    def retire(self, playbook_id: str, *, actor: str) -> bool:
+    def retire(self, playbook_id: str, *, actor: str,
+               governed_context: Mapping[str, Any] | None = None,
+               expected_before: Mapping[str, Any] | None = None) -> bool:
         principal = str(actor or "").strip()
         if not principal:
             raise ValueError("PLAYBOOK_RETIRE_ACTOR_REQUIRED")
@@ -252,7 +322,13 @@ class SQLitePlaybookRegistry:
         with self._atomic_change():
             current = self.active(playbook_id)
             if current is None:
+                if governed_context is not None:
+                    raise ValueError("PLAYBOOK_GOVERNED_BEFORE_STATE_CHANGED")
                 return False
+            self._check_governed_lifecycle(
+                playbook_id=playbook_id, version=current.document.version,
+                operation="retire", actor=principal, governed_context=governed_context,
+                expected_before=expected_before)
             previous_generation = self.generation()
             cursor = self._connection.execute(
                 """
@@ -268,6 +344,7 @@ class SQLitePlaybookRegistry:
             self._audit_event(
                 event_type="retired", document=current.document, actor=principal,
                 occurred_at=now, previous_generation=previous_generation,
+                governed_context=governed_context, expected_before=expected_before,
             )
         return True
 
@@ -316,6 +393,38 @@ class SQLitePlaybookRegistry:
                     raise RuntimeError("PLAYBOOK_SNAPSHOT_AUDIT_CHAIN_INVALID")
             if len(active) > 200 or len({item.document.playbook_id for item in active}) != len(active):
                 raise RuntimeError("PLAYBOOK_SNAPSHOT_ACTIVE_LIMIT_OR_DUPLICATE")
+            # The lifecycle log is authoritative for the active selection.
+            # A coherent generation count alone does not prove that a row
+            # was activated by the governed registry operation.
+            staged = {}
+            selected = {}
+            for event in events:
+                key = (event["playbook_id"], event["version"])
+                fingerprint = event["fingerprint"]
+                if event["event_type"] == "staged":
+                    if key in staged:
+                        raise RuntimeError("PLAYBOOK_SNAPSHOT_LIFECYCLE_INVALID")
+                    staged[key] = fingerprint
+                elif event["event_type"] == "activated":
+                    if staged.get(key) != fingerprint:
+                        raise RuntimeError("PLAYBOOK_SNAPSHOT_LIFECYCLE_INVALID")
+                    selected[key[0]] = (key[1], fingerprint,
+                                         event["actor"], event["occurred_at"])
+                elif event["event_type"] == "retired":
+                    current = selected.get(key[0])
+                    if current is None or current[:2] != (key[1], fingerprint):
+                        raise RuntimeError("PLAYBOOK_SNAPSHOT_LIFECYCLE_INVALID")
+                    del selected[key[0]]
+                else:
+                    raise RuntimeError("PLAYBOOK_SNAPSHOT_LIFECYCLE_INVALID")
+            observed = {
+                item.document.playbook_id: (
+                    item.document.version, item.document.fingerprint,
+                    item.activated_by, item.activated_at,
+                ) for item in active
+            }
+            if observed != selected:
+                raise RuntimeError("PLAYBOOK_SNAPSHOT_ACTIVE_AUDIT_MISMATCH")
             return generation, active
         finally:
             con.execute("ROLLBACK")

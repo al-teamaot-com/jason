@@ -1,0 +1,15 @@
+{
+  "schema_version": "1.0",
+  "mode": "retired_owner_pause_review_only",
+  "original_pause_sha256": "0a83093af1ee1bd428f1294eeaa7f8e542a891b5bae86c479bdf5be7207f177c",
+  "pause_retirement_record_sha256": "c02ef70ef8e08b7beb15a5993fe6042e8f005fa5836f07039b1bef44f44f1bd6",
+  "accepted_retirement_sha256": "97fd56b490eaf2e3720c8fe18040418768550a4b25a85f40c7221e613b241f5b",
+  "verified_release_readback_sha256": "23a7ea8591b20bc55f9de4d834cc46e6e4228c5b83c947b1de8dea9f00f1ac68",
+  "verified_release_id": "release-0b7a3a2b2b68c56a",
+  "active_pause_path": "/var/lib/jason/openclaw/support-repair/pmv3-engineering-owner-pause.json",
+  "escrow_original_path": "/var/lib/jason/openclaw/support-repair/owner-pause-retired/0a83093af1ee1bd428f1294eeaa7f8e542a891b5bae86c479bdf5be7207f177c.json",
+  "escrow_record_path": "/var/lib/jason/openclaw/support-repair/owner-pause-retired/0a83093af1ee1bd428f1294eeaa7f8e542a891b5bae86c479bdf5be7207f177c.retirement-receipt.json",
+  "require_active_pause_absent": true,
+  "production_authority": false,
+  "provider_writes": false
+}

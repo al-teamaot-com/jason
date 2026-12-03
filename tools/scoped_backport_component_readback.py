@@ -196,6 +196,40 @@ def verify_legacy_anchor(state: Mapping[str, Any], baseline: Mapping[str, Any]) 
          "LEGACY_ANCHOR_DRIFT")
 
 
+def root_attested_reader_install() -> Path:
+    """Resolve only the installed, Root-custodied reader dependency directory."""
+    install = Path("/usr/local/lib/jason/scoped-backport")
+    need(Path(__file__) == install / "tools/scoped_backport_component_readback.py",
+         "HOST_FINGERPRINT_DRIFT")
+    for directory in (install, *install.parents):
+        meta = directory.lstat()
+        need(stat.S_ISDIR(meta.st_mode) and meta.st_uid == 0
+             and not meta.st_mode & 0o022 and not directory.is_symlink(),
+             "HOST_FINGERPRINT_DRIFT")
+    return install
+
+
+def accepted_retirement_proof() -> Mapping[str, Any]:
+    """Use the already-installed, pinned manager authority in each execution identity."""
+    if os.geteuid() == 0:
+        # Isolated Root must not import the al-owned observer or PYTHONPATH.
+        sys.path.insert(0, str(root_attested_reader_install()))
+        from tools import scoped_backport_coordinated_host as host
+        # This existing native controller validates the Root source pins,
+        # signed retirement receipt and live manager/timer guard together.
+        host.verify_installed_policy()
+        receipt = json.loads(host.trusted_bytes(host.MANAGER_RETIREMENT))
+        need(receipt.get("state") == "accepted" and receipt.get("action") ==
+             "RETIRE-EXACT-AUTONOMOUS-ENGINEERING-KEEP-WATCHDOG",
+             "HOST_FINGERPRINT_DRIFT")
+        return {"status":"verified_system_manager", "engineering_retired":True,
+                "operational_ready":True}
+    # The unprivileged host capture already enforces UID 1000; verification
+    # remains pure so disposable non-Root test runners can exercise it.
+    import release_manager_host_runner as runner
+    return runner.accepted_engineering_manager_routing()
+
+
 def verify_host_fingerprint(legacy: Mapping[str, Any],
                             current: Mapping[str, Any],
                             state: Mapping[str, Any]) -> None:
@@ -209,10 +243,32 @@ def verify_host_fingerprint(legacy: Mapping[str, Any],
     need(current.get("complete") is True, "OBSERVATION_INCOMPLETE")
     for key in ("revision", "host_revision", "host_release",
                 "release_manager_source_revision", "desired_state_policy_digest",
-                "mobile_release_approval_policy_digest", "mobile_release_approval_mode",
-                "scheduled_control_units"):
+                "mobile_release_approval_policy_digest", "mobile_release_approval_mode"):
         need(legacy.get(key) is not None and current.get(key) == legacy[key],
              "HOST_FINGERPRINT_DRIFT")
+    prior = legacy.get("scheduled_control_units")
+    live = current.get("scheduled_control_units")
+    if prior != live:
+        # The existing Root-attested PMv4 manager guard independently checks
+        # the exact retirement receipt and current unit topology. Only that
+        # one retired timer may disappear from the immutable host baseline.
+        need(isinstance(prior, dict) and isinstance(live, dict)
+             and prior.get("jason-pmv4-engineering.timer") == "active",
+             "HOST_FINGERPRINT_DRIFT")
+        expected = dict(prior)
+        del expected["jason-pmv4-engineering.timer"]
+        need(live == expected, "HOST_FINGERPRINT_DRIFT")
+        try:
+            proof = accepted_retirement_proof()
+        except Exception:
+            need(False, "HOST_FINGERPRINT_DRIFT")
+        need(isinstance(proof, dict)
+             and proof.get("status") == "verified_system_manager"
+             and proof.get("engineering_retired") is True
+             and proof.get("operational_ready") is True,
+             "HOST_FINGERPRINT_DRIFT")
+    else:
+        need(prior is not None, "HOST_FINGERPRINT_DRIFT")
     for component, prefix in (("jason-runtime", "runtime"), ("jason-mcp-pilot", "mcp")):
         row = state["components"][component]
         need(current.get(prefix+"_revision") == row["revision"]

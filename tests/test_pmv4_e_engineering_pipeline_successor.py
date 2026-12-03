@@ -1239,3 +1239,376 @@ def test_post_retirement_reader_rebind_rejects_unrelated_change(post_retirement_
         before[m.POST_RETIREMENT_POLICY]=m.image(m.canon(policy),0,0o600)
     with pytest.raises(PermissionError):
         a.post_retirement_reader_images(before,after)
+
+
+def worker_replacement_inputs(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+    from tools import pmv4_e_engineering_manager_guard as g
+
+    monkeypatch.setattr(m, "LIB", tmp_path / "workers")
+    m.LIB.mkdir(mode=0o700)
+    old = {name: ("VALUE = 1  # " + name + "\n").encode()
+           for name in sorted(g.WORKER_REPLACEMENT_ARTIFACTS)}
+    source = {"tools/" + name: raw.replace(b"= 1", b"= 2") for name, raw in old.items()}
+    r = {
+        "schema_version": "1.1", "action": g.PIPELINE_ACTION, "status": "accepted",
+        "candidate_sha": "a"*40, "rollback_sha": g.LKG,
+        "predecessor_candidate_sha": g.POST_RETIREMENT_MANAGER_PREDECESSOR,
+        "predecessor_receipt_sha256": "b"*64, "scope_sha256": "c"*64,
+        "approval_sha256": "d"*64, "stage_e_sha256": g.STAGE_E_SHA256,
+        "parallel_result_sha256": g.PARALLEL_RESULT, "effective_policy_sha256": "e"*64,
+        "guard_sha256": "f"*64, "unit_sha256": {n: "1"*64 for n in g.UNITS},
+        "artifact_sha256": {n: pin or "2"*64 for n, pin in g.ARTIFACTS.items()},
+        "pipeline_artifact_sha256": {n: "3"*64 for n in g.CLOSED_LOOP_PIPELINE_ARTIFACTS},
+        "engineering_source_sha": g.PIPELINE_SOURCE_SHA,
+        "accepted_at": datetime.now(timezone.utc).isoformat(),
+    }
+    r["artifact_sha256"]["owner_approved_development_worker.py"] = g.POST_RETIREMENT_OWNER_WORKER_SHA256
+    r["pipeline_artifact_sha256"].update({n: m.digest(raw) for n, raw in old.items()})
+    receipt_raw = m.canon(r)
+    observed = {m.RECEIPT: m.image(receipt_raw, 0, 0o444)}
+    for name, raw in old.items():
+        path = m.LIB / name
+        path.write_bytes(raw)
+        path.chmod(0o700)
+        observed[path] = m.image(raw, 1000, 0o700)
+    profile = {
+        "schema_version": "1.0", "mode": "plan_only", "source_sha": "4"*40,
+        "predecessor_candidate_sha": r["candidate_sha"],
+        "predecessor_receipt_sha256": m.digest(receipt_raw), "required_scheduled_cycles": 2,
+        "workers": {n: {"before_sha256": m.digest(raw),
+                        "after_sha256": m.digest(source["tools/" + n])}
+                    for n, raw in old.items()},
+    }
+    return dict(profile=profile, observed=observed, source_sha=profile["source_sha"], source_files=source)
+
+
+def test_worker_replacement_plan_preserves_existing_receipt_and_has_no_apply_authority(tmp_path, monkeypatch):
+    from copy import deepcopy
+    inputs = worker_replacement_inputs(tmp_path, monkeypatch)
+    unchanged = deepcopy(inputs)
+    result = m.build_worker_replacement_plan(**inputs)
+    assert inputs == unchanged
+    assert result["status"] == "source_only_not_production_eligible"
+    assert result["production_authority"] is False
+    assert result["native_admission_required"] is True
+    assert result["manager_receipt_update_required"] is True
+    assert result["engineering_source_sha"] == json.loads(inputs["observed"][m.RECEIPT][0])["engineering_source_sha"]
+    assert m.decode(result["preserved_images"], {m.RECEIPT})[m.RECEIPT] == inputs["observed"][m.RECEIPT]
+    assert set(result["before_images"]) == set(result["after_images"]) == set(result["changes"])
+    for path, before in inputs["observed"].items():
+        if path != m.RECEIPT:
+            assert path.read_bytes() == before[0]
+    material = {k: v for k, v in result.items() if k != "scope_sha256"}
+    assert m.digest(m.canon(material)) == result["scope_sha256"]
+    native = object.__new__(m.PipelineSuccessor)
+    native.n = {"owner": Mock()}
+    with pytest.raises(PermissionError):
+        native.apply(result, result["scope_sha256"])
+    native.n["owner"].assert_not_called()
+
+
+@pytest.mark.parametrize("key,value", [
+    ("predecessor_candidate_sha", "9"*40),
+    ("predecessor_receipt_sha256", "9"*64),
+    ("source_sha", "not-a-revision"),
+    ("mode", "apply"),
+    ("production_authority", True),
+    ("required_scheduled_cycles", 1),
+    ("required_scheduled_cycles", True),
+])
+def test_worker_replacement_profile_denies_changed_identity_and_authority(tmp_path, monkeypatch, key, value):
+    inputs = worker_replacement_inputs(tmp_path, monkeypatch)
+    inputs["profile"][key] = value
+    with pytest.raises(PermissionError):
+        m.build_worker_replacement_plan(**inputs)
+
+
+@pytest.mark.parametrize("fault", [
+    "extra_target", "missing_target", "extra_source", "source_revision",
+    "source_bytes", "installed_bytes", "installed_mode", "receipt_bytes", "syntax",
+])
+def test_worker_replacement_plan_denies_incomplete_or_drifted_material(tmp_path, monkeypatch, fault):
+    inputs = worker_replacement_inputs(tmp_path, monkeypatch)
+    name = "support_repair_host_worker.py"
+    path = m.LIB / name
+    if fault == "extra_target":
+        inputs["profile"]["workers"]["release_manager_host_runner.py"] = dict(
+            inputs["profile"]["workers"][name])
+    elif fault == "missing_target":
+        del inputs["observed"][path]
+    elif fault == "extra_source":
+        inputs["source_files"]["tools/foreign.py"] = b"VALUE = 2\n"
+    elif fault == "source_revision":
+        inputs["source_sha"] = "5"*40
+    elif fault == "source_bytes":
+        inputs["source_files"]["tools/" + name] += b"# drift\n"
+    elif fault == "installed_bytes":
+        inputs["observed"][path] = m.image(b"VALUE = 99\n", 1000, 0o700)
+    elif fault == "installed_mode":
+        inputs["observed"][path] = m.image(inputs["observed"][path][0], 1000, 0o777)
+    elif fault == "receipt_bytes":
+        raw = inputs["observed"][m.RECEIPT][0] + b"\n"
+        inputs["observed"][m.RECEIPT] = m.image(raw, 0, 0o444)
+    elif fault == "syntax":
+        raw = b"def broken(\n"
+        inputs["source_files"]["tools/" + name] = raw
+        inputs["profile"]["workers"][name]["after_sha256"] = m.digest(raw)
+    with pytest.raises(PermissionError):
+        m.build_worker_replacement_plan(**inputs)
+
+
+def test_worker_replacement_selection_is_configuration_only(tmp_path, monkeypatch):
+    inputs = worker_replacement_inputs(tmp_path, monkeypatch)
+    removed = "engineering_supervisor.py"
+    del inputs["profile"]["workers"][removed]
+    del inputs["observed"][m.LIB / removed]
+    del inputs["source_files"]["tools/" + removed]
+    result = m.build_worker_replacement_plan(**inputs)
+    assert list(result["changes"]) == [str(m.LIB / "support_repair_host_worker.py")]
+
+
+def test_worker_replacement_retained_plan_restores_partial_fixture_write(tmp_path, monkeypatch):
+    inputs = worker_replacement_inputs(tmp_path, monkeypatch)
+    # Persist and reload the actual planned images as a different process would.
+    plan_file = tmp_path / "plan.json"
+    plan_file.write_bytes(m.canon(m.build_worker_replacement_plan(**inputs)))
+    retained = json.loads(plan_file.read_bytes())
+    paths = {Path(p) for p in retained["changes"]}
+    before = m.decode(retained["before_images"], paths)
+    after = m.decode(retained["after_images"], paths)
+    assert m.digest(m.canon(retained["before_images"])) == retained["rollback"]["before_images_sha256"]
+    first = sorted(paths)[0]
+    first.write_bytes(after[first][0])
+    assert first.read_bytes() != before[first][0]
+    # Fixture filesystem only: consume the saved rollback bytes after interruption.
+    attempted = {first}
+    for name in retained["rollback"]["restore_order"]:
+        path = Path(name)
+        if path in attempted:
+            path.write_bytes(before[path][0])
+            path.chmod(before[path][3])
+    assert {p: p.read_bytes() for p in paths} == {p: image[0] for p, image in before.items()}
+    assert retained["preserved_images"] == m.encode({m.RECEIPT: inputs["observed"][m.RECEIPT]})
+
+
+def reviewed_worker_plan():
+    p=plan()
+    p.update(predecessor_candidate_sha=m.REVIEWED_WORKER_BASELINE,
+             temporary_timer_stops=list(m.TIMERS+m.POST_RETIREMENT_TRIGGERS),
+             installation_targets=sorted(map(str,m.POST_RETIREMENT_READER_TARGETS)),
+             post_retirement_reader_targets=sorted(map(str,m.POST_RETIREMENT_READER_TARGETS)),
+             post_retirement_source_baseline=m.POST_RETIREMENT_SOURCE_BASELINE,
+             preserve_retired_freeze_and_components=True,
+             reviewed_worker_source_review={
+                 "baseline":m.REVIEWED_WORKER_BASELINE,
+                 "candidate":p["policy"]["candidate_sha"],
+                 "reviewed_source_paths":sorted(m.REVIEWED_WORKER_SCOPE_FILES),
+                 "excluded_source_paths":["docs/roadmaps/Project-Jason-TODO-and-Future-Ideas.md"],
+             },
+             worker_replacements=sorted(m.REVIEWED_WORKER_WORKERS),
+             required_scheduled_cycles=2,
+             source_integration_policy="independent_source_v1",
+             production_transaction_mutex_preserved=True,
+             exact_native_release_records_unchanged=True,
+             source_merges_not_rolled_back=True,
+             release_gate_retry_budget_seconds=20,
+             quarantine_existing_todo_identity="TODO-OPS-013",
+             conflicted_issues=[1459,1500],
+             preserve_existing_issue_authority=True,
+             engineering_progress_detector_required=True,
+             breaker_policy_source=m.BREAKER_POLICY_SOURCE,
+             protected_health={"effective_policy_sha256":"a"*64})
+    return p
+
+
+def test_reviewed_worker_successor_preserves_exact_bounded_authority():
+    p=reviewed_worker_plan()
+    assert m.pipeline_scope_sha(p)==m.digest(m.canon(p))
+    assert m.REVIEWED_WORKER_WORKERS=={"engineering_pipeline.py"}
+    assert not (set(m.REVIEWED_WORKER_SCOPE_FILES) & set(m.REVIEWED_WORKER_SUPPORTING_FILES))
+    assert m.REVIEWED_WORKER_BASELINE in m.CLOSED_LOOP_BASELINES
+    assert m.REVIEWED_WORKER_BASELINE in m.CUSTODY_BASELINES
+    assert m.REVIEWED_WORKER_BASELINE in m.SUCCESSOR_BASELINES
+
+
+@pytest.mark.parametrize("key,value",[
+    ("worker_replacements",["release_manager_host_runner.py"]),
+    ("required_scheduled_cycles",0),
+    ("provider_writes",True),
+    ("production_authority",True),
+    ("runtime_or_mcp_restart_allowed",True),
+    ("release_gate_retry_budget_seconds",0),
+    ("production_transaction_mutex_preserved",False),
+    ("breaker_policy_source",{}),
+    ("reviewed_worker_source_review",{}),
+])
+def test_reviewed_worker_exact_scope_denies_widened_authority(key,value):
+    p=reviewed_worker_plan()
+    p[key]=value
+    with pytest.raises(PermissionError):
+        m.pipeline_scope_sha(p)
+
+
+def test_reviewed_worker_delta_inventories_unrelated_source_without_installing_it():
+    names=set(m.REVIEWED_WORKER_SCOPE_FILES)|{"docs/roadmaps/Project-Jason-TODO-and-Future-Ideas.md"}
+    def fake_git(*args):
+        if args[0]=="merge-base":
+            assert args[-2:]==(m.REVIEWED_WORKER_BASELINE,"a"*40)
+            return b""
+        assert args[:3]==("diff","--no-renames","--name-only")
+        return ("\n".join(sorted(names))+"\n").encode()
+    result=m.review_reviewed_worker_delta(fake_git,"a"*40)
+    assert result["reviewed_source_paths"]==sorted(m.REVIEWED_WORKER_SCOPE_FILES)
+    assert result["excluded_source_paths"]==["docs/roadmaps/Project-Jason-TODO-and-Future-Ideas.md"]
+    assert "tools/engineering_pipeline.py" not in result["excluded_source_paths"]
+
+
+@pytest.mark.parametrize("foreign", [
+    "tools/pmv4_e_engineering_manager_transaction.py",
+    "tools/pmv4_e_engineering_manager_client.py",
+    "infrastructure/pmv4-e-engineering-manager/systemd/jason-pmv4-engineering.service",
+    "config/release-breaker-self-recovery-policy.json",
+])
+def test_reviewed_worker_source_review_rejects_protected_drift(foreign):
+    names=set(m.REVIEWED_WORKER_SCOPE_FILES)|{foreign}
+    def fake_git(*args):
+        return (("\n".join(sorted(names))+"\n").encode()
+                if args[0]=="diff" else b"")
+    with pytest.raises(PermissionError,match="PROTECTED_SOURCE_DRIFT"):
+        m.review_reviewed_worker_delta(fake_git,"a"*40)
+
+
+def test_reviewed_worker_source_delta_rejects_missing_scope():
+    names=set(m.REVIEWED_WORKER_SCOPE_FILES)-{"tools/engineering_pipeline.py"}
+    def fake_git(*args):
+        return (("\n".join(sorted(names))+"\n").encode()
+                if args[0]=="diff" else b"")
+    with pytest.raises(PermissionError,match="DELTA_INCOMPLETE"):
+        m.review_reviewed_worker_delta(fake_git,"a"*40)
+
+
+def test_reviewed_worker_uses_retired_freeze_component_readback_not_legacy_file():
+    a=object.__new__(m.PipelineSuccessor)
+    a.predecessor=m.REVIEWED_WORKER_BASELINE
+    a.component_aware_protected=lambda: {"health":"component-aware"}
+    assert a.protected()=={"health":"component-aware"}
+    a.n={"FREEZE":object()}
+    assert a.transaction_triggers()==m.TIMERS+m.POST_RETIREMENT_TRIGGERS
+    assert a.transaction_reader_services()==(m.SERVICES[1],)+m.POST_RETIREMENT_SERVICES
+
+
+def test_reviewed_worker_retains_native_reader_rebind_targets():
+    from tools import pmv4_e_engineering_manager_guard as g
+    a=object.__new__(m.PipelineSuccessor)
+    a.predecessor=m.REVIEWED_WORKER_BASELINE
+    a.changed_workers=m.REVIEWED_WORKER_WORKERS
+    a.release=m.ROOT/"releases"/("a"*40)/"tools"
+    a.g={"ARTIFACTS":g.ARTIFACTS,"PIPELINE_ARTIFACTS":g.PIPELINE_ARTIFACTS}
+    targets=a.approved_targets()
+    assert m.POST_RETIREMENT_READER_TARGETS <= targets
+    assert m.POLICY not in targets and m.ENV not in targets
+    assert m.POST_RETIREMENT_CONFIG not in targets
+
+
+@pytest.mark.parametrize("key,value",[
+    ("post_retirement_reader_targets",[]),
+    ("post_retirement_source_baseline","0"*40),
+    ("preserve_retired_freeze_and_components",False),
+    ("temporary_timer_stops",list(m.TIMERS)),
+])
+def test_reviewed_worker_rejects_legacy_freeze_topology_or_reader_skip(key,value):
+    p=reviewed_worker_plan()
+    p[key]=value
+    with pytest.raises(PermissionError):
+        m.pipeline_scope_sha(p)
+
+
+def _retained_offer_probe():
+    """Capture the real reviewed Root reader command; never execute Root code."""
+    a=object.__new__(m.PipelineSuccessor)
+    a.p={}
+    a.retired_control_snapshot=lambda: {}
+    seen=[]
+    def record(argv,timeout=90):
+        seen.append(argv)
+        raise RuntimeError("probe_captured")
+    a.command=record
+    with pytest.raises(RuntimeError,match="probe_captured"):
+        a.component_aware_protected()
+    assert len(seen)==1
+    assert seen[0][:4]==["/usr/bin/python3","-I","-B","-c"]
+    return seen[0][4]
+
+
+@pytest.mark.parametrize("alter",[
+    {},
+    {"journal_status":"pending"},
+    {"journal_outcome":"rollback_complete"},
+    {"journal_manifest":"wrong"},
+    {"journal_scope":"wrong"},
+    {"live_release_id":"release-foreign"},
+    {"unresolved_extra_journal":True},
+])
+def test_retained_release_pointer_requires_exact_completed_readback(monkeypatch,tmp_path,capsys,alter):
+    import sys
+    import tools
+    from types import SimpleNamespace
+    probe=_retained_offer_probe()
+    release_id="release-665d376d1927fa54"
+    directory=tmp_path/"transactions"
+    directory.mkdir()
+    (directory/(release_id+".json")).write_text("{}")
+    if alter.get("unresolved_extra_journal"):
+        (directory/"release-foreign.json").write_text("{}")
+    manifest={"release_id":release_id,"scope_sha256":"expected-scope"}
+    offer={"manifest":manifest}
+    journal={"outcome":alter.get("journal_outcome","production_components_verified"),
+             "status":alter.get("journal_status","outcome_recorded"),
+             "manifest_sha256":alter.get("journal_manifest","expected-manifest"),
+             "scope_sha256":alter.get("journal_scope","expected-scope")}
+    def root_json(path):
+        return journal if path.name==release_id+".json" else {
+            "outcome":"unresolved"
+        }
+    h=SimpleNamespace(
+        verify_installed_policy=lambda: {
+            "source_sha":"source","schema_version":"3.0",
+            "per_release_review_required":True
+        },
+        active_staged_offer=lambda:offer,
+        root_json=root_json,
+        PRIVATE=tmp_path,
+        RESOLVED={"production_components_verified"},
+        digest=lambda _: "expected-manifest",
+    )
+    r=SimpleNamespace(verify_live=lambda:{
+        "schema_version":"3.0",
+        "release_id":alter.get("live_release_id",release_id),
+        "host_revision":"lkg",
+    })
+    monkeypatch.setattr(tools,"scoped_backport_coordinated_host",h,raising=False)
+    monkeypatch.setattr(tools,"scoped_backport_component_readback",r,raising=False)
+    prior=list(sys.path)
+    try:
+        if alter:
+            with pytest.raises((AssertionError,FileNotFoundError,KeyError,ValueError)):
+                exec(probe,{"__name__":"test_readonly_probe"})
+        else:
+            exec(probe,{"__name__":"test_readonly_probe"})
+            assert '"release_id": "release-665d376d1927fa54"' in capsys.readouterr().out
+    finally:
+        sys.path[:]=prior
+
+
+def test_completed_offer_probe_does_not_mutate_root_state():
+    probe=_retained_offer_probe()
+    assert "active_staged_offer()" in probe
+    assert "production_components_verified" in probe
+    assert "outcome_recorded" in probe
+    assert "manifest_sha256" in probe
+    assert "scope_sha256" in probe
+    assert "s['release_id']" in probe
+    assert "all(h.root_json(x).get('outcome') in h.RESOLVED" in probe
+    assert "os.unlink" not in probe
+    assert "atomic_root_json" not in probe

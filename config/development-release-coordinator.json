@@ -44,53 +44,5 @@
       "max_concurrent_releases": 1
     }
   },
-  "active_display_days": 3,
-  "support_autonomy": {
-    "enabled": true,
-    "owner_approved": true,
-    "reconcile_interval_minutes": 5,
-    "max_active_items": 2,
-    "auto_claim": true,
-    "auto_continue_existing_repair_pr": true,
-    "auto_fix_repair_owned_ci_failures": true,
-    "require_production_acceptance_before_close": true,
-    "continue_other_items_when_one_blocked": true,
-    "native_repository_implementation_worker": true,
-    "reasoning_execution_separation": "runtime_reasoning_plus_bounded_host_worker",
-    "host_worker_has_model_credentials": false,
-    "runtime_reasoner_has_shell_or_github_credentials": false,
-    "playbook_path": "docs/playbooks/Jason-Support-List-Autonomous-Repair.md"
-  },
-  "integration_automation": {
-    "enabled": true,
-    "mode": "host_authenticated_native_pr_update",
-    "eligibility_marker": "Integration automation: enabled",
-    "additional_required_checks": [
-      "governed-security-regressions"
-    ],
-    "reconcile_interval_minutes": 5,
-    "max_prs_per_run": 3,
-    "production_deployment_separate": true,
-    "host_service": "jason-pr-integration-reconciler.service",
-    "host_timer": "jason-pr-integration-reconciler.timer",
-    "systemd_scope": "user"
-  },
-  "todo_autonomy": {
-    "enabled": true,
-    "owner_approved": true,
-    "eligibility_statuses": [
-      "Planned",
-      "In progress"
-    ],
-    "max_active_items": 1,
-    "max_open_todo_issues": 3,
-    "intake_worker": "jason-todo-engineering-intake",
-    "development_worker": "jason-owner-approved-development-worker",
-    "release_manager_required": true,
-    "completion_requires_release_state": "closed",
-    "completion_requires_production_verified": true,
-    "protected_core_requires_exact_owner_approval": true,
-    "support_first": true,
-    "playbook_path": "docs/playbooks/Jason-Governed-TODO-Engineering-Intake.md"
-  }
+  "active_display_days": 3
 }

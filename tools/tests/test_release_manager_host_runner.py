@@ -275,6 +275,7 @@ class ReleaseManagerHostRunnerTests(unittest.TestCase):
 
     def test_preprod_mutation_guards_disable_known_write_paths(self):
         self.assertEqual(runner.MUTATION_ENV_OVERRIDES["JASON_AUTOTASK_MUTATION_ENABLED"], "false")
+        self.assertEqual(runner.MUTATION_ENV_OVERRIDES["JASON_AUTOTASK_TICKET_CREATE_MCP_PROFILE"], "")
         self.assertEqual(runner.MUTATION_ENV_OVERRIDES["JASON_AUTONOMY_WORKER_ENABLED"], "false")
         self.assertEqual(runner.MUTATION_ENV_OVERRIDES["JASON_PLAYBOOK_AUTONOMY_REVIEW_ENABLED"], "false")
         self.assertEqual(runner.MUTATION_ENV_OVERRIDES["JASON_SUPPORT_REPAIR_AUTONOMY_ENABLED"], "false")
@@ -2652,7 +2653,7 @@ def test_explicit_promotion_retention_failure_blocks_mutation():
     assert calls == ['unlock']
 
 
-def test_rollback_retention_only_removes_old_exited_named_containers():
+def test_rollback_retention_reports_inventory_without_unarchived_removal():
     from unittest.mock import patch
     names = [f'jason-runtime-rollback-20261011T{i:06d}Z' for i in range(22)]
     rows = '\n'.join(f'2026-10-11 {i:06d}|{name}' for i, name in enumerate(names))
@@ -2661,10 +2662,8 @@ def test_rollback_retention_only_removes_old_exited_named_containers():
         calls.append(args)
         return rows if args[1] == 'ps' else ''
     with patch.object(runner, 'run', side_effect=fake_run):
-        assert runner.reconcile_stopped_rollback_retention() == 16
-    removed = [args[2] for args in calls if args[1] == 'rm']
-    assert removed == list(reversed(names[:6]))
-    assert not any('prune' in args for args in calls)
+        assert runner.reconcile_stopped_rollback_retention() == 22
+    assert calls == [['docker','ps','-a','--filter','status=exited','--format','{{.CreatedAt}}|{{.Names}}']]
 
 
 def test_explicit_prepare_reconciles_retention_before_breaker_revalidation():
@@ -6641,6 +6640,7 @@ def test_retired_mode_exact_mcp_decision_required_before_mutation(tmp_path, monk
     signer=Ed25519PrivateKey.generate()
     monkeypatch.setattr(owner,"read_retired_release_policy",lambda:policy)
     monkeypatch.setattr(owner,"read_normal_deployment_freeze",lambda:False)
+    monkeypatch.setattr(owner,"read_normal_release_approval_channel",lambda:"legacy_oauth_owner")
     monkeypatch.setattr(issuer,"read_retired_release_policy",lambda:policy)
     monkeypatch.setattr(owner,"read_pinned_root_owner_public_key",lambda _:signer.public_key())
     receipt=queue_release_approval_request(
@@ -6654,6 +6654,12 @@ def test_retired_mode_exact_mcp_decision_required_before_mutation(tmp_path, monk
     record["owner_approval"]={"approved":True,"candidate_sha":sha,
         "source":"authenticated_signed_mcp_owner:"+receipt["signed_owner_proof"]["payload"]["approval_id"]}
     runner.require_retired_mode_approval(tmp_path,record)
+    # No historical MCP signature is valid once the same Root setting
+    # requires a signed Teams Owner decision.
+    monkeypatch.setattr(owner,"read_normal_release_approval_channel",lambda:"signed_teams_owner_only")
+    with pytest.raises(runner.ReleaseManagerError,match="Root-verified signed Teams"):
+        runner.require_retired_mode_approval(tmp_path,record)
+    monkeypatch.setattr(owner,"read_normal_release_approval_channel",lambda:"legacy_oauth_owner")
     record["owner_approval"]["source"]="explicit_owner_instruction"
     with pytest.raises(runner.ReleaseManagerError,match="fresh exact Owner"):
         runner.require_retired_mode_approval(tmp_path,record)

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import time
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
@@ -121,10 +122,26 @@ class SQLiteIdentityAuthorityStore:
             )
 
     def get_identity(self, identity_id: str) -> IdentityRecord | None:
-        row = self.connection.execute(
-            "SELECT payload FROM identities WHERE identity_id=?", (identity_id,)
-        ).fetchone()
-        return None if row is None else IdentityRecord(**json.loads(row["payload"]))
+        # A bounded re-read is safe: identity lookup is read-only, and a
+        # temporarily busy shared authority database must never be interpreted
+        # as an absent or unauthorized identity. Permanent contention and all
+        # non-contention database failures still propagate fail-closed.
+        for attempt in range(3):
+            try:
+                row = self.connection.execute(
+                    "SELECT payload FROM identities WHERE identity_id=?", (identity_id,)
+                ).fetchone()
+                return None if row is None else IdentityRecord(**json.loads(row["payload"]))
+            except sqlite3.OperationalError as exc:
+                # Extended SQLite codes share the low eight bits of BUSY/LOCKED.
+                code = getattr(exc, "sqlite_errorcode", None)
+                busy = isinstance(code, int) and (code & 0xff) in (
+                    sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED,
+                )
+                if not busy or attempt == 2:
+                    raise
+                time.sleep((0.1, 0.25)[attempt])
+        raise AssertionError("unreachable identity read retry state")
 
     def put_grant(self, record: AuthorityGrant) -> None:
         with self.connection:
@@ -132,6 +149,71 @@ class SQLiteIdentityAuthorityStore:
                 "INSERT OR REPLACE INTO authority_grants(grant_id,subject_id,payload) VALUES (?,?,?)",
                 (record.grant_id, record.subject_id, _encode(record)),
             )
+
+    def compare_and_set_grant(self, *, expected: AuthorityGrant | None,
+                              record: AuthorityGrant, audit_event: dict) -> bool:
+        """Atomically create/revoke one exact grant and its existing authority audit.
+
+        Never replace or reactivate an existing grant. This storage primitive
+        grants no authority: the caller must validate the signed decision.
+        """
+        from dataclasses import replace
+        if self.connection.execute("PRAGMA query_only").fetchone()[0]:
+            raise PermissionError("read-only authority store cannot mutate grants")
+        if (record.status not in {"active", "revoked"}
+                or (expected is None and record.status != "active")
+                or (expected is not None and (expected.status != "active"
+                    or replace(expected, status="revoked") != record))):
+            raise ValueError("only exact grant creation or revocation is permitted")
+        fields = {"event_type", "correlation_id", "principal_id", "organization_id",
+                  "capability", "outcome", "reason_codes"}
+        if (set(audit_event) != fields or audit_event["outcome"] != "succeeded"
+                or any(not isinstance(audit_event[k], str) or not audit_event[k]
+                       for k in fields - {"reason_codes"})
+                or not isinstance(audit_event["reason_codes"], tuple)
+                or not audit_event["reason_codes"]
+                or any(not isinstance(x, str) or not x for x in audit_event["reason_codes"])):
+            raise ValueError("exact authority audit evidence is required")
+        # A separate short transaction avoids reusing a shared threaded connection.
+        # It uses the same existing DB/schema, never a second grant store.
+        with sqlite3.connect(str(self.path), timeout=10) as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT payload FROM authority_grants WHERE grant_id=?",
+                             (record.grant_id,)).fetchone()
+            current = None if row is None else json.loads(row[0])
+            desired = json.loads(_encode(record))
+            idempotent = current == desired
+            baseline = None if expected is None else json.loads(_encode(expected))
+            prior = db.execute("SELECT reason_codes FROM authority_audit WHERE event_type=? AND correlation_id=? "
+                               "AND principal_id=? AND organization_id=? AND capability=? AND outcome=?",
+                               tuple(audit_event[k] for k in ("event_type", "correlation_id", "principal_id",
+                                     "organization_id", "capability", "outcome"))).fetchall()
+            if any(json.loads(row[0]) == list(audit_event["reason_codes"]) for row in prior):
+                if not idempotent:
+                    raise PermissionError("prior exact grant receipt conflicts with current state")
+                return False
+            if not idempotent and current != baseline:
+                raise PermissionError("exact grant changed, conflicts, or was revoked")
+            if not idempotent and expected is None:
+                db.execute("INSERT INTO authority_grants(grant_id,subject_id,payload) VALUES (?,?,?)",
+                           (record.grant_id, record.subject_id, _encode(record)))
+            elif not idempotent:
+                db.execute("UPDATE authority_grants SET payload=? WHERE grant_id=?",
+                           (_encode(record), record.grant_id))
+            db.execute("INSERT INTO authority_audit(event_type,correlation_id,principal_id,"
+                       "organization_id,capability,outcome,reason_codes) VALUES (?,?,?,?,?,?,?)",
+                       tuple(audit_event[k] for k in ("event_type", "correlation_id", "principal_id",
+                             "organization_id", "capability", "outcome")) +
+                       (json.dumps(audit_event["reason_codes"]),))
+        return not idempotent
+
+    def contains_authority_audit(self, audit_event: dict) -> bool:
+        rows = self.connection.execute(
+            "SELECT reason_codes FROM authority_audit WHERE event_type=? AND correlation_id=? "
+            "AND principal_id=? AND organization_id=? AND capability=? AND outcome=?",
+            tuple(audit_event[k] for k in ("event_type", "correlation_id", "principal_id",
+                  "organization_id", "capability", "outcome"))).fetchall()
+        return any(json.loads(row[0]) == list(audit_event["reason_codes"]) for row in rows)
 
     def list_grants_for_subject(self, subject_id: str) -> tuple[AuthorityGrant, ...]:
         rows = self.connection.execute(
@@ -336,6 +418,12 @@ class SQLiteAuthorityGrantRepository:
         self.store.put_grant(record)
     def revoke(self, grant_id: str) -> AuthorityGrant | None:
         return self.store.revoke_grant(grant_id)
+    def compare_and_set(self, *, expected: AuthorityGrant | None,
+                        record: AuthorityGrant, audit_event: dict) -> bool:
+        return self.store.compare_and_set_grant(expected=expected, record=record,
+                                                audit_event=audit_event)
+    def contains_audit(self, audit_event: dict) -> bool:
+        return self.store.contains_authority_audit(audit_event)
 
 
 @dataclass(frozen=True)

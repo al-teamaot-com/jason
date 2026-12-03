@@ -153,6 +153,22 @@ if [ -z "$REVISION" ]; then
   REVISION="$(docker image inspect "$IMAGE" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')"
 fi
 
+# The single AOT standing diagnostic-read exception is source controlled.
+# Never accept an unreviewed host-only profile, and never carry it into rollback.
+SOURCE_AOT_DIAGNOSTIC_READ_PROFILE="$(python3 "$REPO_ROOT/tools/aot_technician_diagnostic_read_profile.py" \
+  --source "$REPO_ROOT/config/aot-technician-diagnostic-read-profile.json")" || exit 2
+case "$IMAGE" in
+  *:rollback-current) AOT_DIAGNOSTIC_READ_PROFILE="" ;;
+  *)
+    if [ -n "${JASON_AOT_TECHNICIAN_DIAGNOSTIC_READ_PROFILE:-}" ] &&
+       [ "$JASON_AOT_TECHNICIAN_DIAGNOSTIC_READ_PROFILE" != "$SOURCE_AOT_DIAGNOSTIC_READ_PROFILE" ]; then
+      echo "DENIED: unreviewed AOT diagnostic read profile override" >&2
+      exit 2
+    fi
+    AOT_DIAGNOSTIC_READ_PROFILE="$SOURCE_AOT_DIAGNOSTIC_READ_PROFILE"
+    ;;
+esac
+
 # Exact source-bound Microsoft group pilot; rollbacks always disable write access.
 # AppRole credentials are independent, read-only, and mounted ONLY when active.
 if [ "$IMAGE" = "jason-runtime:rollback-current" ]; then
@@ -349,6 +365,31 @@ else
   RELEASE_APPROVAL_MODE="$SOURCE_RELEASE_APPROVAL_MODE"
 fi
 
+# Restore the existing ticket-create profile only from this reviewed source.
+# Preflight and rollback remain default-off; no host-only override can enable it.
+if [ "$IMAGE" = "jason-runtime:rollback-current" ] || [ ${#UAT_PREFLIGHT[@]} -gt 0 ]; then
+  TICKET_CREATE_PROFILE=""
+else
+  TICKET_CREATE_PROFILE="$(python3 - "$REPO_ROOT/config/autotask-ticket-create-profile.json" <<'PY_TICKET_CREATE'
+import json, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+if p.is_symlink() or not p.is_file():
+    raise SystemExit("DENIED: ticket-create source profile missing or symlinked")
+try:
+    d = json.loads(p.read_text(encoding="utf-8"))
+except (OSError, ValueError):
+    raise SystemExit("DENIED: invalid ticket-create source profile")
+if (not isinstance(d, dict)
+        or set(d) != {"schema_version", "profile"}
+        or d.get("schema_version") != "1.0"
+        or d.get("profile") not in ("off", "owner-ticket-create-v1")):
+    raise SystemExit("DENIED: ticket-create profile is not approved")
+print("" if d["profile"] == "off" else d["profile"])
+PY_TICKET_CREATE
+)" || exit 2
+fi
+
 exec python3 "$REPO_ROOT/tools/deploy_live_container.py"   --live jason-runtime   --image "$IMAGE"   --rollback "$ROLLBACK"   --source-revision "$REVISION"   --harden --enforce-no-paid-ai \
   --set-env "JASON_OWNER_UAT_MODE=$OWNER_UAT_MODE" \
   --set-env "JASON_OWNER_UAT_WORKER_ENABLED=$OWNER_UAT_WORKER" \
@@ -356,10 +397,12 @@ exec python3 "$REPO_ROOT/tools/deploy_live_container.py"   --live jason-runtime 
   --set-env "JASON_RELEASE_MOBILE_APPROVAL_MODE=$RELEASE_APPROVAL_MODE" \
   --set-env "JASON_AUTONOMY_COMPLETION_TEAMS_PROFILE=$COMPLETION_TEAMS_PROFILE"   --set-env "JASON_PM_V2_CONTROL_PROFILE=$PM_V2_CONTROL_PROFILE"   --set-env "JASON_PM_V2_SHARED_ROOT=$PM_V2_SHARED_ROOT" \
   --set-env "JASON_M365_GROUP_ADMIN_PROFILE=$M365_GROUP_PROFILE" \
+  --set-env "JASON_AOT_TECHNICIAN_DIAGNOSTIC_READ_PROFILE=$AOT_DIAGNOSTIC_READ_PROFILE" \
   "${M365_GROUP_BIND_ARGS[@]}" \
   --set-env "JASON_QUICKBOOKS_OPENBAO_ROLE_ID_PATH=$QBO_MOUNT_BASE/role_id" \
   --set-env "JASON_QUICKBOOKS_OPENBAO_SECRET_ID_PATH=$QBO_MOUNT_BASE/secret_id" \
   --set-env "JASON_QUICKBOOKS_OAUTH_DB=$QBO_DB" \
+  --set-env "JASON_AUTOTASK_TICKET_CREATE_MCP_PROFILE=$TICKET_CREATE_PROFILE" \
   --set-env "JASON_AOT_STAFF_INTERNAL_NOTE_PROFILE=$STAFF_NOTE_PROFILE" \
   --set-env "JASON_UNIVERSAL_QUERY_ENABLED=$UNIVERSAL_QUERY_ENABLED" \
   --set-env "JASON_PROVIDER_READ_ACTIVATION_PROFILE=$AUTOTASK_READ_PROFILE" \

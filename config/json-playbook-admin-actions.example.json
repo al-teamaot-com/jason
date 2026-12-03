@@ -1,0 +1,11 @@
+{
+  "schema_version": "1.0",
+  "policy_version": "json-playbook-admin-v1",
+  "enabled": false,
+  "organization_id": "aot",
+  "maximum_promotion_seconds": 1800,
+  "allowed_lifecycles": [
+    "pilot",
+    "production"
+  ]
+}

@@ -44,7 +44,6 @@ def test_selfheal_defers_worker_start_while_production_lock_held(
         assert actions == []
         data = json.loads(path.read_text())
         assert data["state"] == "repair_required"
-        assert data["worker_activation"].startswith("deferred_production_transaction")
         fcntl.flock(hold.fileno(), fcntl.LOCK_UN)
 
 
@@ -71,7 +70,6 @@ def test_selfheal_fails_closed_when_production_lock_missing(
         tmp_path, "abcdef1234567890", ["mcp_status_functional_failure"], {}
     )
     assert calls == []
-    assert json.loads(path.read_text())["worker_activation"].startswith("deferred_")
 
 
 def test_selfheal_rejects_untrusted_lock_files_without_side_effects(
@@ -84,18 +82,15 @@ def test_selfheal_rejects_untrusted_lock_files_without_side_effects(
     target.touch(mode=0o600)
     lock.unlink()
     lock.symlink_to(target)
-    assert module.request_engineering_worker().startswith("deferred_")
     assert module.bounded_recovery(["container_down:jason-runtime"]) == []
 
     lock.unlink()
     lock.touch(mode=0o600)
     lock.chmod(0o666)
-    assert module.request_engineering_worker().startswith("deferred_")
     assert module.bounded_recovery(["container_down:jason-runtime"]) == []
 
     lock.unlink()
     os.mkfifo(lock, mode=0o600)
-    assert module.request_engineering_worker().startswith("deferred_")
     assert module.bounded_recovery(["container_down:jason-runtime"]) == []
     assert calls == []
 
@@ -138,7 +133,6 @@ def test_queue_support_repair_persists_stable_auto_support_item(tmp_path, monkey
 
     assert payload["support_item"] == "SUPPORT-AUTO-ABCDEF123456"
     assert payload["state"] == "repair_required"
-    assert calls[-1] == ["systemctl", "--user", "start", "--no-block", "jason-support-repair-worker.service"]
 
 
 def test_escalation_payload_requires_owner_action(tmp_path):
@@ -720,7 +714,6 @@ def test_correlated_incident_persists_verification_and_recurrence_metadata(tmp_p
     assert payload["architectural_correction_required"] is True
     assert payload["requires_owner_action"] is False
     assert payload["verification_contract"]["closure_requires_detector_recheck"] is True
-    assert calls[-1] == ["systemctl", "--user", "start", "--no-block", "jason-support-repair-worker.service"]
 
 
 def test_level2_repair_exhaustion_does_not_escalate_to_owner(tmp_path, monkeypatch):
@@ -794,8 +787,6 @@ def test_production_convergence_detects_scheduled_worker_drift(tmp_path, monkeyp
     source_link.symlink_to(release, target_is_directory=True)
     current_link = installed / "current"
     current_link.symlink_to(release, target_is_directory=True)
-    engineering = installed / "engineering-source"
-    engineering.mkdir()
     runner = installed / "release_manager_host_runner.py"
     timer = installed / "jason-release-manager.timer"
     runner.write_bytes((release / "tools/release_manager_host_runner.py").read_bytes())
@@ -807,7 +798,6 @@ def test_production_convergence_detects_scheduled_worker_drift(tmp_path, monkeyp
 
     monkeypatch.setattr(module, "_container_source_revision", lambda name: revision)
     monkeypatch.setattr(module, "CURRENT_RELEASE_LINK", current_link)
-    monkeypatch.setattr(module, "ENGINEERING_SOURCE_LINK", engineering)
     monkeypatch.setattr(
         module,
         "SCHEDULED_ARTIFACTS",
@@ -831,7 +821,6 @@ def test_production_convergence_detects_scheduled_worker_drift(tmp_path, monkeyp
     )
 
     assert "production_convergence_scheduled_artifact_drift:self_heal_watchdog" in failures
-    assert evidence["engineering_source_revision"] == revision
     assert evidence["current_release"] == str(release.resolve())
 
 
@@ -901,50 +890,12 @@ def test_repeated_docker_probe_timeout_persists_inconclusive_failure(monkeypatch
     monkeypatch.setattr(module, 'run', permitted_run)
     monkeypatch.setattr(sys, 'argv', ['watchdog', '--root', str(tmp_path)])
     assert module.main() == 0
-    assert support_notifications
     data = json.loads((tmp_path / 'state.json').read_text())
     assert data['state'] != 'healthy'
     assert data['state'] != 'recovered'
     assert data['failures'] == ['docker_probe_timeout']
     assert data['last_recovery_actions'] == []
 
-
-def test_engineering_progress_requires_fresh_completed_evidence(tmp_path):
-    root = tmp_path / "self-heal"
-    spool = tmp_path / "support-repair"
-    root.mkdir()
-    spool.mkdir()
-    now_at = datetime(2026, 11, 26, 19, 46, tzinfo=timezone.utc)
-    def write(name, payload):
-        (spool / name).write_text(json.dumps(payload))
-    critical = {"reason": "critical_support_stalled", "blocked_count": 1, "unadmitted_count": 0,
-                "blocked_items": ["SUPPORT-OPS-054"], "unadmitted_items": []}
-    pipeline = {"status": "degraded", "started_at": (now_at - timedelta(minutes=2)).isoformat(),
-                "finished_at": now_at.isoformat(), "critical_support_blocker": critical,
-                "failed_work_stages": []}
-    supervisor = {"status": "degraded", "observed_at": now_at.isoformat(),
-                  "reason": "external_or_governed_gate", "active": 0, "unchanged_cycles": 153,
-                  "support_blocker_routes": {"SUPPORT-OPS-054": {"category": "recoverable_source"}}}
-    write("engineering-pipeline-state.json", pipeline)
-    write("engineering-supervisor-state.json", supervisor)
-    failures, evidence = module.engineering_progress_failures(root, observed_at=now_at)
-    assert failures == ["engineering_progress_critical_support_stalled"]
-    assert evidence["critical_support_ids"] == ["SUPPORT-OPS-054"]
-    (root / "state.json").write_text(json.dumps({"failures": failures}))
-    write("engineering-pipeline-state.json", {"status": "running", "started_at": now_at.isoformat()})
-    assert module.engineering_progress_failures(root, observed_at=now_at)[0] == failures
-    write("engineering-pipeline-state.json", pipeline)
-    supervisor["support_blocker_routes"]["SUPPORT-OPS-054"]["category"] = "human_authority"
-    write("engineering-supervisor-state.json", supervisor)
-    assert module.engineering_progress_failures(root, observed_at=now_at)[0] == []
-    assert module.engineering_progress_failures(root, observed_at=now_at + timedelta(minutes=16))[0] == [
-        "engineering_progress_evidence_unknown"]
-    write("engineering-pipeline-state.json", {"status": "running",
-          "started_at": (now_at - timedelta(minutes=21)).isoformat()})
-    assert module.engineering_progress_failures(root, observed_at=now_at)[0] == [
-        "engineering_progress_evidence_stale"]
-    (spool / "pmv3-engineering-owner-pause.json").write_text("{}")
-    assert module.engineering_progress_failures(root, observed_at=now_at)[0] == failures
 
 def test_exact_git_status_timeout_is_inconclusive_and_nonmutating(monkeypatch,tmp_path):
     import subprocess
@@ -962,20 +913,3 @@ def test_exact_git_status_timeout_is_inconclusive_and_nonmutating(monkeypatch,tm
     assert module.bounded_recovery(failures+["container_down:jason-runtime"])==[]
     assert module.bounded_recovery(["production_convergence_engineering_manager_successor_invalid",
                                      "mcp_status_functional_failure"])==[]
-
-
-def test_git_probe_timeout_retries_and_persists_without_unit_failure(monkeypatch,tmp_path):
-    import subprocess
-    import sys
-    command=["git","-C","/approved/engineering","status","--porcelain"]
-    def timeout(root):
-        raise subprocess.TimeoutExpired(command,10)
-    monkeypatch.setattr(module,"detect",timeout)
-    monkeypatch.setattr(module,"request_engineering_worker",
-                        lambda:"deferred_engineering_manager_successor_invalid")
-    monkeypatch.setattr(sys,"argv",["watchdog","--root",str(tmp_path)])
-    assert module.main()==0
-    state=json.loads((tmp_path/"state.json").read_text())
-    assert state["state"] not in ("healthy","recovered")
-    assert state["last_recovery_actions"]==[]
-    assert state["failures"]==["production_convergence_engineering_source_probe_timeout"]

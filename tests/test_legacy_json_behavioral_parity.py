@@ -3,6 +3,7 @@
 No real provider calls. This covers only two safe branches and is not a
 full legacy-vs-JSON operational acceptance.
 """
+from dataclasses import replace
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -82,12 +83,14 @@ def test_legacy_handoff_and_json_same_fixture_intent(tmp_path, approval, status,
 def test_legacy_internal_note_and_json_same_fixture_write_payload(tmp_path):
     from jason_runtime.unsupported_ticket_triage import render_triage_note
     candidate = ticket(title="Space Issue", queue="Jason")
+    candidate = replace(candidate, resource_id="143305", context={**candidate.context,"id":143305})
     reads = NoteReadStub()
     worker, store, _ = make_worker(tmp_path, [candidate], reads)
+    worker.triage_note_pilot_ticket_ids = frozenset({143305,143272})
     worker.promotion_store = PromotionForTriage()
-    actions = NoteActionStub(reads)
+    actions = NoteActionStub(reads, ticket_id=143305)
     worker.actions = actions
-    evidence = {"company_verified": True, "ticket_id": 200001}
+    evidence = {"company_verified": True, "ticket_id": 143305}
     body = render_triage_note(
         ticket_number=candidate.context["ticketNumber"], state="needs_human_review",
         category="general", evidence=evidence,
@@ -103,21 +106,22 @@ def test_legacy_internal_note_and_json_same_fixture_write_payload(tmp_path):
         legacy_notes = [args for _, cap, args in actions.calls
                         if cap == "service.ticket.note.create"]
         assert len(legacy_notes) == 1
-        inst = fixture_interpreter("unsupported_readonly_triage_note.v1.json").instruction(
-            step_id="pilot_gate",
-            facts={
-                "ticket_id": 200001, "source_version_current": True,
-                "company_identity_verified": True, "assigned_elsewhere": False,
-                "valid_nontransient_note_draft": True,
-                "exact_note_promotion_verified": True,
-                "note_fingerprint_already_verified": False,
-                "existing_managed_note": False, "note_body": body,
-            },
-        )
-        assert inst.step_id == "note_create"
+        from jason_runtime.json_internal_note_projection import plan_managed_internal_note
+        projection = plan_managed_internal_note(ticket_id=143305,
+            title="Jason - Governed Read-Only Investigation", body=body,
+            notes_response={"status":"succeeded","evidence":{"data":{"items":[]}}},
+            creator_resource_id=950,last_owned_sha256=None)
+        engine = JsonPlaybookInterpreter(validate_playbook_document(json.loads(
+            (CANDIDATES/"unsupported_readonly_triage_note.v1.json").read_text())))
+        assert engine.document.payload["trigger"]["exact_ticket_ids"] == [143305,143272]
+        inst = engine.instruction(step_id="projection_gate", facts={
+            "verified_managed_note_disposition":projection.disposition,
+            "verified_exact_note_mutation_arguments":projection.arguments,
+            "exact_promoted_internal_note_create":True})
+        assert inst.step_id == "create_note"
         assert inst.arguments["payload"] == legacy_notes[0]
         assert store.last_note_fingerprint(
-            200001, "unsupported_readonly_triage_note",
+            143305, "unsupported_readonly_triage_note",
             "Jason - Governed Read-Only Investigation")
     finally:
         store.close()

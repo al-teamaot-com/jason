@@ -48,6 +48,7 @@ SHA = re.compile(r"^[0-9a-f]{40}$")
 MUTATION_ENV_OVERRIDES = {
     "JASON_AUTOTASK_MUTATION_ENABLED": "false",
     "JASON_AUTOTASK_TICKET_UPDATE_MCP_PROFILE": "",
+    "JASON_AUTOTASK_TICKET_CREATE_MCP_PROFILE": "",
     "JASON_AUTOTASK_INTERNAL_NOTE_MCP_PROFILE": "",
     "JASON_AOT_STAFF_INTERNAL_NOTE_PROFILE": "",
     "JASON_AOT_ADMIN_APPROVER_PROFILE": "",
@@ -78,7 +79,6 @@ CONTROLLER_SOURCE = Path(__file__).resolve()
 CONTROL_STATE_SCHEMA_VERSION = "1.0"
 USER_CONTROL_TIMERS = (
     "jason-release-manager.timer",
-    "jason-support-repair-worker.timer",
     "jason-self-heal-watchdog.timer",
 )
 SYSTEM_CONTROL_TIMERS = (
@@ -94,7 +94,7 @@ class ReleaseManagerError(RuntimeError):
 
 
 NATIVE_NORMAL_OWNER_PROOF = Path("/usr/local/lib/jason/owner_signed_release_v2.py")
-NATIVE_NORMAL_OWNER_PROOF_SHA256 = "1200c5b6aedfeae55ceabd32d038c7cbdd1b9510ef9479c56af2107caeaf01f8"
+NATIVE_NORMAL_OWNER_PROOF_SHA256 = "0836b50929540f335caff1871c0471f0e3afb6ceadf577e9e75149607dbaede8"
 
 
 def _load_native_normal_owner_proof():
@@ -1455,7 +1455,6 @@ PMV4_E_UNIT_GUARD = Path(
     "/usr/local/lib/jason/pmv4-e-bootstrap/native/tools/pmv4_e_unit_admission.py"
 )
 PMV4_E_USER_TIMERS = (
-    "jason-pmv4-engineering.timer",
     "jason-pmv4-release-approval.timer",
     "jason-pmv4-component-release.timer",
     "jason-self-heal-watchdog.timer",
@@ -1466,9 +1465,9 @@ PMV4_E_ROOT_TRIGGERS = (
     "jason-pmv4-component-reconcile.path",
 )
 PMV4_E_RETIRED_USER = (
-    "jason-support-repair-worker.timer",
     "jason-release-manager.timer",
     "jason-release-approval-only.timer",
+    "jason-support-repair-worker.timer",
 )
 PMV4_E_RETIRED_ROOT = (
     "jason-release-control-transition.timer",
@@ -1539,11 +1538,11 @@ def scheduled_control_alignment() -> dict[str, str]:
                        if mode == "replacement" else SYSTEM_CONTROL_TIMERS)
     routing = accepted_engineering_manager_routing() if mode == "replacement" else None
     if routing is not None:
-        moved = set(routing["system_timers"])
+        moved = set(routing["system_timers"]) - {"jason-pmv4-engineering.timer"}
         if not moved.issubset(user_required):
             raise ReleaseManagerError("PMv4 successor scope differs from original schedule")
         user_required = tuple(n for n in user_required if n not in moved)
-        system_required = tuple(system_required) + tuple(routing["system_timers"])
+        system_required = tuple(system_required) + tuple(n for n in routing["system_timers"] if n in moved)
         for unit in routing["system_timers"]:
             if unit_active(unit, user=True):
                 raise ReleaseManagerError(f"retired user control still active: {unit}")
@@ -1679,7 +1678,8 @@ def controller_identity(repo: Path) -> dict[str, Any]:
                 if (immutable.parent.parent.name != routing["rollback_sha"]
                         or file_digest(installed) != "sha256:" + approved["sha256"]
                         or file_digest(successor) != file_digest(installed)
-                        or successor.parents[1].name != routing["candidate_sha"]):
+                        or successor.parents[1].name != routing.get(
+                            "controller_successor_sha", routing["candidate_sha"])):
                     raise ReleaseManagerError("PMv4 successor controller identity mismatch")
                 immutable = successor
             else:
@@ -1937,6 +1937,81 @@ def open_circuit_breaker(
     save_control_state(state_root, state)
 
 
+COORDINATED_READBACK = Path("/etc/jason-owner-release/coordinated-readback/component.json")
+COORDINATED_DRAFT_READBACK = Path("/etc/jason-owner-release/coordinated-component-readback.json")
+COORDINATED_HEALTH_READER = Path("/usr/local/lib/jason/scoped-backport/tools/scoped_backport_component_readback.py")
+
+
+def _trusted_coordinated_health_reader() -> Path:
+    helper = COORDINATED_HEALTH_READER
+    for path in (helper, *helper.parents):
+        meta = path.lstat()
+        expected = stat.S_ISREG(meta.st_mode) if path == helper else stat.S_ISDIR(meta.st_mode)
+        if (not expected or meta.st_uid != 0 or meta.st_mode & 0o022
+                or path.is_symlink() or (path == helper and meta.st_nlink != 1)):
+            raise ReleaseManagerError("coordinated read-only health helper is untrusted")
+    return helper
+
+
+def _coordinated_breaker_manifest(state_root: Path, baseline: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Read-only component-aware preflight for breaker recovery alone.
+
+    Legacy release admission continues to require common revisions. The
+    installed root-owned component reader independently checks current
+    component images and their original host anchor. The caller still needs
+    the ordinary bounded recovery permit and the native root transition;
+    this observation is neither an approval nor a breaker closure.
+    """
+    if state_root.resolve() != DEFAULT_STATE.resolve():
+        return None
+    if os.path.lexists(COORDINATED_DRAFT_READBACK):
+        raise ReleaseManagerError("unsupported coordinated readback path")
+    if not os.path.lexists(COORDINATED_READBACK):
+        return None
+    revision = exact_sha(str(baseline.get("revision") or ""), "last_known_good")
+    if (os.geteuid() != 1000 or baseline.get("complete") is not True
+            or any(baseline.get(key) != revision for key in
+                   ("host_revision", "runtime_revision", "mcp_revision"))):
+        raise ReleaseManagerError("coordinated revalidation requires the existing legacy host anchor and observer")
+    helper = _trusted_coordinated_health_reader()
+    result = subprocess.run(
+        ["/usr/bin/python3", "-I", "-B", str(helper), "--capture-native-health"],
+        capture_output=True, text=True, timeout=90, check=False,
+    )
+    if result.returncode != 0 or not 0 < len(result.stdout) <= 65536:
+        raise ReleaseManagerError("coordinated read-only health was not verified")
+    observed = json.loads(result.stdout)
+    fields = ("revision", "host_revision", "host_release", "release_manager_source_revision",
+              "desired_state_policy_digest", "mobile_release_approval_policy_digest",
+              "mobile_release_approval_mode")
+    if (not isinstance(observed, dict) or observed.get("schema_version") != "1.0"
+            or observed.get("complete") is not True
+            or not re.fullmatch(r"[0-9a-f]{64}", str(observed.get("coordinated_readback_sha256") or ""))
+            or any(baseline.get(key) is None or observed.get(key) != baseline[key]
+                   for key in fields)):
+        raise ReleaseManagerError("coordinated read-only health does not match the protected host fingerprint")
+    prior_units = baseline.get("scheduled_control_units")
+    live_units = observed.get("scheduled_control_units")
+    if prior_units != live_units:
+        # The accepted Root-owned engineering retirement removes exactly one
+        # historical user timer. Never waive any other unit or host drift.
+        retired_timer = "jason-pmv4-engineering.timer"
+        expected = dict(prior_units) if isinstance(prior_units, dict) else {}
+        if (not isinstance(prior_units, dict) or not isinstance(live_units, dict)
+                or expected.pop(retired_timer, None) != "active"
+                or live_units != expected):
+            raise ReleaseManagerError("coordinated scheduled control units differ from protected host")
+        routing = accepted_engineering_manager_routing()
+        if (not isinstance(routing, dict)
+                or routing.get("status") != "verified_system_manager"
+                or routing.get("engineering_retired") is not True
+                or routing.get("operational_ready") is not True):
+            raise ReleaseManagerError("accepted Root engineering retirement proof unavailable")
+    elif prior_units is None:
+        raise ReleaseManagerError("coordinated scheduled control units missing from protected host")
+    return observed
+
+
 def revalidate_circuit_breaker(state_root: Path) -> dict[str, Any]:
     state = load_control_state(state_root)
     breaker = dict(state.get("circuit_breaker") or {})
@@ -1948,7 +2023,16 @@ def revalidate_circuit_breaker(state_root: Path) -> dict[str, Any]:
     if not SHA.fullmatch(revision):
         raise ReleaseManagerError("production circuit breaker is open and no valid last-known-good manifest exists")
     try:
-        verified = capture_production_manifest(revision)
+        coordinated = _coordinated_breaker_manifest(state_root, manifest)
+        verified = coordinated if coordinated is not None else capture_production_manifest(revision)
+        if coordinated is not None:
+            # Coordinated mode can never fall through to a local state write.
+            path = control_state_path(state_root)
+            info = path.lstat()
+            if (path.is_symlink() or not stat.S_ISREG(info.st_mode)
+                    or info.st_uid != 0 or info.st_nlink != 1
+                    or stat.S_IMODE(info.st_mode) != 0o600 or os.geteuid() != 1000):
+                raise ReleaseManagerError("coordinated breaker requires protected root transition")
     except Exception as exc:
         raise ReleaseManagerError(
             "production circuit breaker is open; authoritative health revalidation failed: " + str(exc)
@@ -1963,6 +2047,8 @@ def revalidate_circuit_breaker(state_root: Path) -> dict[str, Any]:
                 return snapshot
             time.sleep(0.5)
         raise ReleaseManagerError("root-governed breaker transition succeeded but readback did not converge")
+    if coordinated is not None:
+        raise ReleaseManagerError("coordinated breaker root transition unavailable")
     state["circuit_breaker"] = {
         "state": "closed",
         "reason": "authoritative_health_revalidated",
@@ -2556,6 +2642,120 @@ def build_candidate(repo: Path, state_root: Path, candidate_sha: str) -> tuple[s
         remove_worktree(repo, path)
 
 
+COORDINATED_COMPONENT_READBACK = Path(
+    "/etc/jason-owner-release/coordinated-readback/component.json"
+)
+COORDINATED_HOST_CURRENT = Path("/opt/jason/current")
+
+
+def _root_custodied_component_readback() -> dict[str, Any] | None:
+    """Existing Root-authored, public *readback*, never an approval credential."""
+    path = COORDINATED_COMPONENT_READBACK
+    if not path.exists() and not path.is_symlink():
+        return None
+    for p in (path, *path.parents):
+        info = p.lstat()
+        if (info.st_uid != 0 or info.st_gid != 0 or
+                stat.S_IMODE(info.st_mode) & 0o022 or
+                (not stat.S_ISREG(info.st_mode) if p == path
+                 else not stat.S_ISDIR(info.st_mode))):
+            raise ReleaseManagerError("coordinated MCP Root readback custody mismatch")
+    if path.stat().st_size > 16_384:
+        raise ReleaseManagerError("coordinated MCP Root readback exceeds bounded size")
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise ReleaseManagerError("coordinated MCP Root readback is invalid") from exc
+    return value
+
+
+def _verified_scoped_mcp_base(
+    state_root: Path, control: Mapping[str, Any],
+) -> tuple[str, str] | None:
+    """Reuse independent component release authority; never infer one common SHA.
+
+    This is a preproduction *image-tag* operation only. Root's separately
+    installed release controller still owns admission, Owner approval, live
+    container promotion, verification, and rollback.
+    """
+    if Path(state_root) != DEFAULT_STATE:
+        return None
+    receipt = _root_custodied_component_readback()
+    if receipt is None:
+        return None
+    expected = {
+        "schema_version", "status", "host_revision", "release_id",
+        "scope_sha256", "manifest_sha256", "release_policy_sha256",
+        "components",
+    }
+    if not isinstance(receipt, dict) or set(receipt) != expected:
+        raise ReleaseManagerError("coordinated MCP Root readback schema drift")
+    if (receipt["schema_version"] != "3.0"
+            or receipt["status"] != "verified_component_release"
+            or not re.fullmatch(r"release-[0-9a-f]{16}", str(receipt["release_id"]))):
+        raise ReleaseManagerError("coordinated MCP Root release not accepted")
+    for name in ("scope_sha256", "manifest_sha256", "release_policy_sha256"):
+        if not re.fullmatch(r"[0-9a-f]{64}", str(receipt[name])):
+            raise ReleaseManagerError("coordinated MCP signed digest malformed")
+    anchor = str(receipt["host_revision"])
+    last_good = ((control.get("last_known_good") or {}).get("manifest") or {})
+    breaker = control.get("circuit_breaker") or {}
+    if (not SHA.fullmatch(anchor)
+            or COORDINATED_HOST_CURRENT.resolve(strict=True).name != anchor
+            or last_good.get("revision") != anchor
+            or last_good.get("complete") is not True
+            or last_good.get("mobile_release_approval_mode") != "owner_reviewed"
+            or breaker.get("state") != "closed"
+            or breaker.get("revalidated_revision") != anchor):
+        raise ReleaseManagerError(
+            "coordinated MCP base denied by Root breaker or host anchor"
+        )
+    components = receipt["components"]
+    required = ("jason-runtime", "jason-mcp-pilot", "jason-teams-gateway")
+    if not isinstance(components, dict) or set(components) != set(required):
+        raise ReleaseManagerError("coordinated MCP component scope drift")
+    for name in required:
+        accepted = components[name]
+        if not isinstance(accepted, dict) or set(accepted) != {
+            "container_id", "image_id", "revision",
+        }:
+            raise ReleaseManagerError("coordinated MCP component record malformed")
+        if (not SHA.fullmatch(str(accepted["revision"]))
+                or not re.fullmatch(r"sha256:[0-9a-f]{64}", str(accepted["image_id"]))
+                or not re.fullmatch(r"[0-9a-f]{64}", str(accepted["container_id"]))):
+            raise ReleaseManagerError("coordinated MCP component identity malformed")
+        row = json.loads(output(["docker", "inspect", "--type", "container", name]))
+        if len(row) != 1:
+            raise ReleaseManagerError("coordinated MCP live component unavailable")
+        live = row[0]
+        labels = (live.get("Config") or {}).get("Labels") or {}
+        health = ((live.get("State") or {}).get("Health") or {}).get("Status")
+        if (live.get("Id") != accepted["container_id"]
+                or live.get("Image") != accepted["image_id"]
+                or live.get("Name") != "/" + name
+                or (live.get("State") or {}).get("Running") is not True
+                or health not in (None, "healthy")
+                or labels.get("org.opencontainers.image.revision") != accepted["revision"]
+                or labels.get("com.teamaot.jason.source_revision") != accepted["revision"]):
+            raise ReleaseManagerError("coordinated MCP signed component differs from live")
+        if image_id(accepted["image_id"]) != accepted["image_id"]:
+            raise ReleaseManagerError("coordinated MCP pinned image missing")
+    mcp = components["jason-mcp-pilot"]
+    digest = mcp["image_id"]
+    tag = f"jason-mcp:attested-component-{mcp['revision'][:12]}-{digest[7:19]}"
+    try:
+        existing = image_id(tag)
+    except subprocess.CalledProcessError:
+        existing = ""
+    if existing and existing != digest:
+        raise ReleaseManagerError("coordinated MCP builder base tag was substituted")
+    if not existing:
+        run(["docker", "tag", digest, tag])
+    if image_id(tag) != digest:
+        raise ReleaseManagerError("coordinated MCP builder base tag readback mismatch")
+    return tag, digest
+
+
 def verified_mcp_preproduction_base(state_root: Path) -> tuple[str, str]:
     """Prefer pinned historical base; otherwise use root-attested current LKG.
 
@@ -2585,6 +2785,9 @@ def verified_mcp_preproduction_base(state_root: Path) -> tuple[str, str]:
     if (breaker.get("state") != "closed"
             or root_lkg.get("complete") is not True):
         raise ReleaseManagerError("missing MCP builder base and no root-attested V2 recovery base")
+    coordinated = _verified_scoped_mcp_base(state_root, control)
+    if coordinated is not None:
+        return coordinated
 
     # Normal releases after the Teams-free cutover no longer have V2 as the
     # production LKG. Take the *exact digest* and source revision from root's
@@ -5919,6 +6122,12 @@ def _deploy_production_locked(
         # queued. Never call GitHub or the notification system while holding
         # the production transaction/freeze exception. The existing five-minute
         # timer performs these tasks after deployment, with bounded retries.
+        # Advisory observation only; a review failure cannot reverse a
+        # separately verified production release.
+        try:
+            reconcile_stopped_rollback_retention()
+        except Exception as exc:
+            print("ROLLBACK_RETENTION_NATIVE_REVIEW_FAILED="+type(exc).__name__,flush=True)
         return record
     finally:
         remove_worktree(repo, deploy_worktree)
@@ -7115,6 +7324,13 @@ def require_retired_mode_approval(state_root: Path, record: Mapping[str, Any]) -
         raise ReleaseManagerError("unfrozen production requires root-attested retirement policy")
     try:
         require_normal_deployment_enabled(state_root, policy)
+        # Both native and historical Release Managers consume the same
+        # Root-custodied setting. A Teams-only rollout must not leave the
+        # old MCP OAuth release path as a fallback. Signed Teams authority is
+        # independently verified by the existing Root-native objective.
+        if proof_module.read_normal_release_approval_channel() == "signed_teams_owner_only":
+            raise ReleaseManagerError(
+                "production release requires original Root-verified signed Teams Owner plan")
         release_id = str(record.get("release_id") or "")
         candidate = str((record.get("release_candidate") or {}).get("candidate_sha") or "")
         if not SHA.fullmatch(candidate) or release_id != record_id(candidate):
@@ -7665,22 +7881,28 @@ def production_gate_result(repo: Path, record: dict[str, Any]) -> dict[str, Any]
 
 
 def reconcile_stopped_rollback_retention(*, keep: int = 16) -> int:
-    """Reserve room for rollback containers created during a promotion.
+    """Observe rollback inventory; the native archive/approval gate owns removal.
 
-    Only historical exited rollback containers qualify. Image-based rollback
-    authority, live containers, and durable release records are never touched.
+    Retain the compatibility argument for existing callers. An aggregate age
+    cutoff is not a verified per-service floor or authority to delete.
     """
     output = run(['docker', 'ps', '-a', '--filter', 'status=exited',
                   '--format', '{{.CreatedAt}}|{{.Names}}'])
-    eligible = []
+    names = []
     for line in output.splitlines():
         created, sep, name = line.partition('|')
-        if sep and re.fullmatch(r'jason-(?:runtime|mcp-pilot|mcp|teams-gateway)-rollback-[0-9T]+Z', name):
-            eligible.append((created, name))
-    eligible.sort(reverse=True)
-    for _, name in eligible[keep:]:
-        run(['docker', 'rm', name])
-    return len(eligible[:keep])
+        if not sep or not created or not name:
+            raise ReleaseManagerError('rollback inventory malformed')
+        if re.fullmatch(r'jason-[a-z0-9][a-z0-9-]{0,63}-rollback-[A-Za-z0-9][A-Za-z0-9_.-]{0,127}',name):
+            names.append(name)
+    if len(names) != len(set(names)):
+        raise ReleaseManagerError('rollback inventory duplicate')
+    print("ROLLBACK_RETENTION_NATIVE_REVIEW="+json.dumps({
+        "stopped_rollback_containers":len(names),
+        "archive_and_exact_approval_required":True,
+        "production_containers_removed":0,
+    },sort_keys=True),flush=True)
+    return len(names)
 
 
 def authoritative_auto_promotion_head(repo: Path) -> str:

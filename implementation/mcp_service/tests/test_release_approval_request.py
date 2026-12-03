@@ -19,6 +19,15 @@ PRINCIPAL = 'person-entra-bee80bdcffb04c50b453c09d4d411f5f'
 KEY = Ed25519PrivateKey.generate()
 
 
+@pytest.fixture(autouse=True)
+def isolate_release_mode(monkeypatch):
+    # These disposable fixtures describe legacy frozen release records by
+    # default. Never consult the live host's retired policy or eligible offer.
+    from jason_mcp import release_approval_request as issuer
+    monkeypatch.setattr(issuer, "read_retired_release_policy", lambda: None)
+    monkeypatch.setattr(issuer, "_coordinated_eligibility", lambda _: None)
+
+
 def _record(root: Path, *, state: str = 'production_eligible', sha: str = SHA):
     path = root / 'records' / f'{RID}.json'
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -279,4 +288,109 @@ def test_existing_owner_tool_routes_only_exact_normal_coordinated_offer(tmp_path
         queue_release_approval_request(**args)
     _record(tmp_path)
     with pytest.raises(PermissionError,match='AMBIGUOUS_RELEASE_ROUTE'):
+        queue_release_approval_request(**args)
+
+
+def test_shared_release_requests_existing_teams_review_instead_of_signing(monkeypatch):
+    from types import SimpleNamespace
+    from jason_mcp import server
+    from jason_runtime import native_objective_issuance
+    app=SimpleNamespace()
+    calls=[]
+    monkeypatch.setenv("JASON_UNIVERSAL_APPROVAL_MODE","enforced")
+    monkeypatch.setattr(server,"_release_approval_owner",lambda:(PRINCIPAL,"aot"))
+    monkeypatch.setattr(server,"_runtime",lambda:app)
+    monkeypatch.setattr(server,"queue_release_approval_request",
+                        lambda **kw:pytest.fail("legacy signer called"))
+    def request(actual,**kwargs):
+        assert actual is app
+        calls.append(kwargs)
+        return {"status":"awaiting_approval","approval_id":"planapproval-controlled"}
+    monkeypatch.setattr(native_objective_issuance, "requires_native_release_approval", lambda actual: actual is app)
+    monkeypatch.setattr(native_objective_issuance,"request_reviewed",request)
+    result=server.approve_release_candidate(RID,SHA,"Approve this release")
+    assert calls==[{"component":"coordinated-release","candidate":SHA}]
+    assert result["status"]=="awaiting_approval" and result["request_only"]
+    assert result["channel"]=="microsoft_teams" and "approved_by" not in result
+    result=server.approve_release_candidate(RID,PREV)
+    assert result["status"]=="rejected" and len(calls)==1
+
+
+def test_enforced_ordinary_handler_preserves_existing_signed_owner_release(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from jason_mcp import server
+    from jason_runtime import native_objective_issuance
+    from kernel import signed_owner_release
+
+    _record(tmp_path)
+    monkeypatch.setenv("JASON_UNIVERSAL_APPROVAL_MODE", "enforced")
+    monkeypatch.setenv("JASON_RELEASE_MANAGER_STATE_ROOT", str(tmp_path))
+    monkeypatch.setenv("JASON_OWNER_RELEASE_ED25519_KEY_PATH", str(tmp_path / "fixture-key"))
+    monkeypatch.setattr(server, "_release_approval_owner", lambda: (PRINCIPAL, "aot"))
+    monkeypatch.setattr(server, "_runtime", lambda: SimpleNamespace(
+        universal_approval_handler=SimpleNamespace(issuer=SimpleNamespace())))
+    monkeypatch.setattr(server, "get_access_token", lambda: SimpleNamespace(claims=CLAIMS))
+    monkeypatch.setattr(native_objective_issuance, "read_registration", lambda: None)
+    monkeypatch.setattr(native_objective_issuance, "request_reviewed",
+        lambda *args, **kwargs: pytest.fail("unregistered native release route selected"))
+    monkeypatch.setattr(signed_owner_release, "read_service_owner_signing_key", lambda _: KEY)
+    result = server.approve_release_candidate(RID, SHA)
+    assert result["status"] == "succeeded"
+    assert result["approved_by"] == PRINCIPAL
+    receipt = json.loads((tmp_path / "owner-approval-requests" / (RID + ".json")).read_text())
+    assert receipt["signed_owner_proof"]["payload"]["candidate_sha"] == SHA
+    assert result["promotion"] == "separate_release_manager_transaction"
+
+
+def test_broken_registered_release_contract_never_falls_back_to_owner_signing(monkeypatch):
+    from types import SimpleNamespace
+    from jason_mcp import server
+    from jason_runtime import native_objective_issuance
+
+    monkeypatch.setattr(server, "_release_approval_owner", lambda: (PRINCIPAL, "aot"))
+    monkeypatch.setattr(server, "_runtime", lambda: SimpleNamespace())
+    def unavailable(_):
+        raise PermissionError("registered native release approval composition unavailable")
+    monkeypatch.setattr(native_objective_issuance, "requires_native_release_approval", unavailable)
+    monkeypatch.setattr(server, "queue_release_approval_request",
+        lambda **kwargs: pytest.fail("broken native route fell back to Owner signer"))
+    result = server.approve_release_candidate(RID, SHA)
+    assert result["status"] == "rejected"
+    assert result["error_code"] == "registered native release approval composition unavailable"
+
+
+def test_signed_owner_envelope_binds_exact_root_declared_standing_scope(tmp_path, monkeypatch):
+    """Do not collapse a reviewed high-risk active READ into false/no authority."""
+    from jason_mcp import release_approval_request as issuer
+    from kernel import signed_owner_release_v2 as mode
+    monkeypatch.setattr(mode, 'read_normal_deployment_freeze', lambda: False)
+    policy = '9'*64
+    view = dict(schema_version='3.0', release_id=RID, candidate_sha=SHA,
+        rollback_sha=PREV, manifest_sha256='8'*64, scope_sha256=SCOPE,
+        release_policy_sha256=policy,
+        status='native_coordinated_eligible_not_approved',
+        production_mutations=False, provider_writes=False,
+        standing_authority=True, owner_approval_recorded=False,
+        observed_at='2026-12-01T12:00:00Z')
+    spool=tmp_path/'proofs'; spool.mkdir(mode=0o700)
+    monkeypatch.setattr(issuer, 'COORDINATED_PROOFS', spool)
+    monkeypatch.setattr(issuer, '_coordinated_eligibility', lambda release_id: dict(view))
+    monkeypatch.setattr(issuer, 'read_retired_release_policy', lambda: policy)
+    args = dict(state_root=tmp_path, release_id=RID, candidate_sha=SHA,
+        approved_by=PRINCIPAL, organization_id='aot',
+        verified_token_claims=CLAIMS, service_signer=KEY)
+    for invalid in ('true', 1, None):
+        view['standing_authority'] = invalid
+        with pytest.raises(PermissionError, match='STANDING_RISK_FLAG_INVALID'):
+            queue_release_approval_request(**args)
+        assert not list(spool.iterdir())
+    view['standing_authority'] = True
+    result = queue_release_approval_request(**args)
+    record=json.loads((spool/(RID+'.json')).read_text())
+    assert record['standing_authority'] is True
+    assert record['provider_mutations_approved'] is False
+    assert record['manifest_sha256'] == view['manifest_sha256']
+    assert result['standing_authority'] is True
+    assert record['signed_owner_proof']['payload']['scope_sha256'] == SCOPE
+    with pytest.raises(PermissionError, match='PROOF_ALREADY_RECORDED'):
         queue_release_approval_request(**args)

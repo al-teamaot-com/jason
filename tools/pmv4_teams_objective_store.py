@@ -48,14 +48,27 @@ def _atomic_json(path, record):
 
 ROOT = Path("/var/lib/jason-owner-release/objectives")
 ENTRY = Path("/usr/local/lib/jason/owner-objective/trusted/tools/pmv4_teams_objective_store.py")
+ANCHOR_ENTRY = Path("/usr/local/lib/jason/owner-objective/anchor/tools/pmv4_teams_objective_store.py")
+
+
+def require_installed_store(root):
+    entry=Path(__file__).resolve()
+    generation=re.fullmatch(r"/usr/local/lib/jason/owner-objective/anchor-generations/[0-9a-f]{40}-[0-9a-f]{24}/tools/pmv4_teams_objective_store.py",str(entry))
+    need(os.geteuid()==0 and root==ROOT and (entry in (ENTRY,ANCHOR_ENTRY) or generation is not None),
+         "INSTALLED_ROOT_STORE_REQUIRED")
+    if entry!=ENTRY:
+        # The independent copy must pass its complete separately enrolled
+        # root-owned closure verification. A second path alone is not trust.
+        from tools.owner_objective_maintenance_anchor import verify_anchor
+        _,p=verify_anchor()
+        need(entry==p.ANCHOR/"tools/pmv4_teams_objective_store.py","VERIFIED_GENERATION_STORE_REQUIRED")
 _ID = re.compile(r"planapproval-(?:objective-)?[0-9a-f]{32}\Z")
 
 
 class RootObjectiveStore:
     def __init__(self, *, root: Path = ROOT, production: bool = True):
         if production:
-            need(os.geteuid() == 0 and root == ROOT and Path(__file__).resolve() == ENTRY,
-                 "INSTALLED_ROOT_STORE_REQUIRED")
+            require_installed_store(root)
         else:
             need(root.is_absolute() and Path("/tmp") in root.resolve().parents,
                  "DISPOSABLE_STORE_REQUIRED")
@@ -105,9 +118,105 @@ class RootObjectiveStore:
             fcntl.flock(fd, fcntl.LOCK_UN)
             os.close(fd)
 
+    def reviewed_offer(self, component_id):
+        """Read the active exact reviewed profile from existing Root custody."""
+        need(isinstance(component_id, str) and re.fullmatch(
+            r"[a-z][a-z0-9-]{0,79}", component_id) is not None, "REVIEW_COMPONENT")
+        pointer = self.root / ("review-" + component_id + ".json")
+        if not os.path.lexists(pointer):
+            return None
+        ref = self._read(pointer)
+        need(set(ref) == {"component_id", "profile_sha256"}
+             and ref["component_id"] == component_id
+             and re.fullmatch(r"[0-9a-f]{64}", ref["profile_sha256"]) is not None,
+             "REVIEW_POINTER")
+        row = self._read(self.root / ("review-" + component_id + "-"
+                                     + ref["profile_sha256"] + ".json"))
+        need(set(row) == {"component_id", "profile_sha256", "scope", "profile"}
+             and all(row[k] == ref[k] for k in ref)
+             and plan_digest(row["profile"]) == ref["profile_sha256"], "REVIEW_MATERIAL")
+        return row
+
+    def require_review_replaceable(self, prior, *, at):
+        """Retire a review only after its cards and native claims are resolved."""
+        if prior is None:
+            return
+        for path in self.root.iterdir():
+            if not _ID.fullmatch(path.name):
+                continue
+            self._directory(path)
+            enrollment = self._read(path / "enrollment.json")
+            steps = enrollment["material"]["requests"]
+            if not any(step["arguments"].get("native_profile_sha256") ==
+                       prior["profile_sha256"] for step in steps):
+                continue
+            status = self.status(approval_id=path.name)
+            if status["state"] in ("verified_complete", "verified_not_started", "verified_rolled_back"):
+                continue
+            # A retained claim without independent completion is never
+            # made obsolete merely by expiry or replacement of an offer.
+            need(not any(path.glob("claim-*.json")), "REVIEW_UNRESOLVED_NATIVE_CLAIM")
+            need((path / "revoked.json").exists() or
+                 at >= timestamp(enrollment["material"]["scope"]["expires_at"]),
+                 "REVIEW_ACTIVE_APPROVAL")
+
+    def retain_reviewed_offer(self, *, scope, profile, at):
+        """Retain a typed review, not an approval or a grant.
+
+        Called only by the installed worker under its existing serialization
+        lock. Never supersede a live card or an unresolved native claim.
+        """
+        from tools.pmv4_teams_objective_admission import ReviewedNativeProfile
+        from tools.scoped_backport_release import digest
+        need(isinstance(profile, ReviewedNativeProfile) and isinstance(scope, dict),
+             "REVIEW_TYPED_PROFILE")
+        component = profile.component_id
+        material = profile.material()
+        need(all(step["arguments"].get("component_id") == component
+                 and step["arguments"].get("scope_sha256") == digest(scope)
+                 for step in material["steps"]), "REVIEW_EXACT_SCOPE")
+        row = dict(component_id=component, profile_sha256=profile.sha256,
+                   scope=scope, profile=material)
+        prior = self.reviewed_offer(component)
+        if prior == row:
+            return row
+        self.require_review_replaceable(prior, at=at)
+        path = self.root / ("review-" + component + "-" + profile.sha256 + ".json")
+        if os.path.lexists(path):
+            need(self._read(path) == row, "REVIEW_HISTORICAL_SCOPE_CHANGED")
+        else:
+            _atomic_json(path, row)
+        pointer = self.root / ("review-" + component + ".json")
+        ref = {key: row[key] for key in ("component_id", "profile_sha256")}
+        if prior is None:
+            _atomic_json(pointer, ref)
+        else:
+            # The pointer and immutable history share the existing Root store.
+            # Under the worker lock, replace only the verified previous pointer.
+            need(self.reviewed_offer(component) == prior, "REVIEW_POINTER_CHANGED")
+            fd, temp = tempfile.mkstemp(prefix=".review-", dir=self.root)
+            try:
+                with os.fdopen(fd, "wb") as stream:
+                    os.fchmod(stream.fileno(), 0o600)
+                    stream.write(canonical(ref))
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(temp, pointer)
+                directory = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
+            finally:
+                if os.path.lexists(temp):
+                    os.unlink(temp)
+        need(self.reviewed_offer(component) == row, "REVIEW_READBACK")
+        return row
+
     def stage(self, *, approval_id: str, material: dict, at: datetime,
               policy_digest: str, allowed_components: frozenset[str],
-              allowed_requesters: frozenset[str], native_preflight: Callable[[dict], bool]) -> dict:
+              allowed_requesters: frozenset[str], native_preflight: Callable[[dict], bool],
+              registered_profiles=None) -> dict:
         """Preflight and retain exact candidate facts BEFORE presenting a card."""
         need(type(approval_id) is str and _ID.fullmatch(approval_id) is not None,
              "ROOT_PLAN_ID")
@@ -117,7 +226,8 @@ class RootObjectiveStore:
             card_instance_challenge=secrets.token_hex(24), provider_message_id=None,
             staged_at=at.isoformat())
         scope, steps = validate_enrollment(candidate, policy_digest=policy_digest,
-            allowed_components=allowed_components, delivery_required=False)
+            allowed_components=allowed_components, delivery_required=False,
+            registered_profiles=registered_profiles)
         need(all(s["principal_id"] in allowed_requesters for s in steps),
              "REQUESTER_NOT_REGISTERED")
         need(timestamp(candidate["staged_at"]) < timestamp(scope["expires_at"]),
@@ -138,13 +248,15 @@ class RootObjectiveStore:
         return candidate
 
     def record_delivery(self, *, approval_id: str, provider_message_id: str,
-                        policy_digest: str, allowed_components: frozenset[str]) -> None:
+                        policy_digest: str, allowed_components: frozenset[str],
+                        registered_profiles=None) -> None:
         path = self._plan(approval_id)
         with self._locked(path):
             enrollment = self._read(path / "enrollment.json")
             enrollment["provider_message_id"] = provider_message_id
             validate_enrollment(enrollment, policy_digest=policy_digest,
-                                allowed_components=allowed_components)
+                                allowed_components=allowed_components,
+                                registered_profiles=registered_profiles)
             delivery = path / "delivery.json"
             facts = {"provider_message_id": provider_message_id,
                      "plan_fingerprint": enrollment["plan_fingerprint"]}
@@ -153,13 +265,15 @@ class RootObjectiveStore:
                 return
             _atomic_json(delivery, facts)
 
-    def deliver(self, *, approval_id, at, policy_digest, allowed_components, native_delivery):
+    def deliver(self, *, approval_id, at, policy_digest, allowed_components, native_delivery,
+                registered_profiles=None):
         """Root sends its own exact review. A caller cannot attest a delivery."""
         path = self._plan(approval_id)
         with self._locked(path):
             enrollment = self._read(path / "enrollment.json")
             validate_enrollment(enrollment, policy_digest=policy_digest,
-                allowed_components=allowed_components, delivery_required=False)
+                allowed_components=allowed_components, delivery_required=False,
+                registered_profiles=registered_profiles)
             need(at < timestamp(enrollment["material"]["scope"]["expires_at"]), "DELIVERY_PLAN_EXPIRED")
             delivery = path / "delivery.json"
             if delivery.exists():
@@ -171,7 +285,8 @@ class RootObjectiveStore:
             message = native_delivery(enrollment)
             bound = dict(enrollment, provider_message_id=message)
             validate_enrollment(bound, policy_digest=policy_digest,
-                                allowed_components=allowed_components)
+                                allowed_components=allowed_components,
+                                registered_profiles=registered_profiles)
             _atomic_json(delivery, {"provider_message_id": message,
                                    "plan_fingerprint": enrollment["plan_fingerprint"]})
             return message
@@ -227,6 +342,7 @@ class RootObjectiveStore:
             enrollment = self._enrollment(path)
             steps = enrollment["material"]["requests"]
             need(type(step_index) is int and 0 <= step_index < len(steps), "STEP_INDEX")
+            need(not any(path.glob("not-started-*.json")) and not any(path.glob("rolled-back-*.json")), "NATIVE_PLAN_TERMINAL_NO_EFFECT")
             # No claim or verified-decision record is written if native gates fail.
             need(callable(native_preflight) and native_preflight(enrollment, steps[step_index]) is True,
                  "NATIVE_PREFLIGHT")
@@ -254,6 +370,151 @@ class RootObjectiveStore:
             _atomic_json(target, claim)
             return dict(claim, already_verified=False)
 
+    @staticmethod
+    def _validate_outcome(claim, outcome):
+        args = claim["step_material"]["arguments"]
+        need(outcome.get("status") == "verified"
+             and outcome.get("approval_id") == claim["approval_id"]
+             and outcome.get("plan_fingerprint") == claim["plan_fingerprint"]
+             and outcome.get("step_index") == claim["step_index"]
+             and outcome.get("claim_id") == claim["claim_id"]
+             and outcome.get("candidate_sha") == args["candidate_sha"]
+             and outcome.get("scope_sha256") == args["scope_sha256"]
+             and outcome.get("manifest_sha256") == args["manifest_sha256"],
+             "NATIVE_OUTCOME_NOT_VERIFIED")
+        return outcome
+
+    def historical_native_claim(self, *, approval_id, step_index, signed_envelope,
+                                authenticator, allowed_machine_identities):
+        """Read existing Root evidence only. Never grant or create a claim.
+
+        A consumed native action may finish after the plan's deadline (or its
+        Runtime may restart before retaining the verified receipt). Historical
+        evidence is not current execution authority. No new step can use it.
+        """
+        from tools import scoped_backport_coordinated as co
+        path = self._plan(approval_id)
+        with self._locked(path):
+            need(type(step_index) is int and 0 <= step_index < 12, "STEP_INDEX")
+            claim = self._read(path / ("claim-" + str(step_index) + ".json"))
+            step = claim["step_material"]
+            args = {k:v for k,v in step["arguments"].items() if k != "native_profile_sha256"}
+            reference = co.teams_reference(claim, capability=step["capability_name"],
+                                           arguments=args, version=step["capability_version"])
+            need(reference["approval_id"] == approval_id and reference["step_index"] == step_index,
+                 "HISTORICAL_CLAIM_SCOPE")
+            co.retained_teams_claim(reference, read_record=lambda name:self._read(path/name),
+                capability=step["capability_name"], arguments=args, version=step["capability_version"])
+            decision = self._read(path/"verified-decision.json")
+            need(decision["signed_envelope"] == signed_envelope, "ORIGINAL_DECISION_CHANGED")
+            try: machine = authenticator.authenticate(signed_envelope)
+            except Exception as exc: raise TeamsObjectiveDenied("HISTORICAL_GATEWAY_SIGNATURE") from exc
+            need(machine in allowed_machine_identities, "HISTORICAL_GATEWAY_NOT_REGISTERED")
+            target = path / ("outcome-" + str(step_index) + ".json")
+            no_effect = path / ("not-started-" + str(step_index) + ".json")
+            rolled_back = path / ("rolled-back-" + str(step_index) + ".json")
+            need(sum(os.path.lexists(p) for p in (target,no_effect,rolled_back)) <= 1,
+                 "NATIVE_CONFLICTING_TERMINAL_RECEIPTS")
+            if os.path.lexists(rolled_back):
+                outcome = self._validate_rolled_back(claim,self._read(rolled_back),decision)
+            elif os.path.lexists(no_effect):
+                outcome = self._validate_not_started(claim, self._read(no_effect),
+                    self._enrollment(path))
+            else:
+                outcome = self._validate_outcome(claim,self._read(target)) if os.path.lexists(target) else None
+            return claim, outcome
+
+    @staticmethod
+    def _validate_not_started(claim, outcome, enrollment):
+        scope = enrollment["material"]["scope"]
+        args = claim["step_material"]["arguments"]
+        expected = dict(status="verified_not_started",
+            **{k: claim[k] for k in ("approval_id","plan_fingerprint","step_index","claim_id")},
+            **{k: args[k] for k in ("candidate_sha","scope_sha256","manifest_sha256")},
+            scope_expires_at=scope["expires_at"], verified_at=outcome.get("verified_at"))
+        need(outcome == expected and timestamp(outcome["verified_at"]) >= timestamp(scope["expires_at"]),
+             "NATIVE_NO_EFFECT_RECEIPT")
+        return outcome
+
+    @staticmethod
+    def _validate_rolled_back(claim, outcome, decision):
+        args = claim["step_material"]["arguments"]
+        expected = dict(status="verified_rolled_back",
+            **{k: claim[k] for k in ("approval_id","plan_fingerprint","step_index","claim_id")},
+            **{k: args[k] for k in ("candidate_sha","scope_sha256","manifest_sha256")},
+            native_result_sha256=outcome.get("native_result_sha256"),
+            verified_at=outcome.get("verified_at"))
+        need(outcome == expected and isinstance(expected["native_result_sha256"],str)
+             and re.fullmatch(r"[0-9a-f]{64}",expected["native_result_sha256"])
+             and timestamp(outcome["verified_at"]) >= timestamp(decision["verified_at"]),
+             "NATIVE_ROLLBACK_RECEIPT")
+        return outcome
+
+    def complete_verified_rollback(self, *, approval_id, step_index, at, native_proof):
+        """Retain exact independently verified rollback, not a successful action.
+
+        Only the installed typed consumer calls this after authenticating the
+        historical signed claim and restoring its complete before-image.
+        """
+        path = self._plan(approval_id)
+        with self._locked(path):
+            claim = self._read(path / ("claim-" + str(step_index) + ".json"))
+            need(claim["approval_id"] == approval_id and claim["step_index"] == step_index,
+                 "NATIVE_ROLLBACK_CLAIM")
+            target = path / ("rolled-back-" + str(step_index) + ".json")
+            need(not any(os.path.lexists(path / (prefix+str(step_index)+".json"))
+                         for prefix in ("outcome-","not-started-")),
+                 "NATIVE_CONFLICTING_TERMINAL_RECEIPTS")
+            decision = self._read(path/"verified-decision.json")
+            if os.path.lexists(target):
+                return self._validate_rolled_back(claim,self._read(target),decision)
+            digest = native_proof(claim)
+            args = claim["step_material"]["arguments"]
+            record = dict(status="verified_rolled_back",
+                **{k:claim[k] for k in ("approval_id","plan_fingerprint","step_index","claim_id")},
+                **{k:args[k] for k in ("candidate_sha","scope_sha256","manifest_sha256")},
+                native_result_sha256=digest,verified_at=at.isoformat())
+            self._validate_rolled_back(claim,record,decision)
+            _atomic_json(target,record)
+            return record
+
+    def complete_expired_unattempted(self, *, approval_id, step_index, at, native_proof):
+        """Close an expired claim as NOT EXECUTED, never as success.
+
+        This port is reached only after historical original Teams signature
+        verification. The native proof owns the host locks and checks the
+        exact write-ahead boundary and original live state. The expired
+        decision cannot authorize an effect, including after clock rollback.
+        """
+        path = self._plan(approval_id)
+        with self._locked(path):
+            enrollment = self._enrollment(path)
+            if at < timestamp(enrollment["material"]["scope"]["expires_at"]):
+                return None
+            claim = self._read(path / ("claim-" + str(step_index) + ".json"))
+            need(claim["approval_id"] == approval_id and claim["step_index"] == step_index,
+                 "NATIVE_NO_EFFECT_CLAIM")
+            target = path / ("not-started-" + str(step_index) + ".json")
+            success = path / ("outcome-" + str(step_index) + ".json")
+            need(not os.path.lexists(path / ("rolled-back-"+str(step_index)+".json")),
+                 "NATIVE_CONFLICTING_TERMINAL_RECEIPTS")
+            if os.path.lexists(success):
+                need(not os.path.lexists(target), "NATIVE_CONFLICTING_TERMINAL_RECEIPTS")
+                return None
+            if os.path.lexists(target):
+                return self._validate_not_started(claim,self._read(target),enrollment)
+            if native_proof(claim) is not True:
+                return None
+            args = claim["step_material"]["arguments"]
+            record = dict(status="verified_not_started",
+                **{k:claim[k] for k in ("approval_id","plan_fingerprint","step_index","claim_id")},
+                **{k:args[k] for k in ("candidate_sha","scope_sha256","manifest_sha256")},
+                scope_expires_at=enrollment["material"]["scope"]["expires_at"],
+                verified_at=at.isoformat())
+            self._validate_not_started(claim,record,enrollment)
+            _atomic_json(target,record)
+            return record
+
     def complete_from_native_readback(
         self, *, approval_id: str, step_index: int,
         native_readback: Callable[[dict], Mapping[str, Any]],
@@ -262,17 +523,13 @@ class RootObjectiveStore:
         path = self._plan(approval_id)
         with self._locked(path):
             claim = self._read(path / ("claim-" + str(step_index) + ".json"))
+            need(not any(os.path.lexists(path / (prefix+str(step_index)+".json"))
+                         for prefix in ("not-started-","rolled-back-")),
+                 "NATIVE_PLAN_TERMINAL_NO_EFFECT")
             outcome = dict(native_readback(claim))
-            args = claim["step_material"]["arguments"]
-            need(outcome.get("status") == "verified"
-                 and outcome.get("approval_id") == approval_id
-                 and outcome.get("plan_fingerprint") == claim["plan_fingerprint"]
-                 and outcome.get("step_index") == step_index
-                 and outcome.get("claim_id") == claim["claim_id"]
-                 and outcome.get("candidate_sha") == args["candidate_sha"]
-                 and outcome.get("scope_sha256") == args["scope_sha256"]
-                 and outcome.get("manifest_sha256") == args["manifest_sha256"],
-                 "NATIVE_OUTCOME_NOT_VERIFIED")
+            need(claim["approval_id"] == approval_id and claim["step_index"] == step_index,
+                 "NATIVE_OUTCOME_CLAIM_SCOPE")
+            self._validate_outcome(claim,outcome)
             target = path / ("outcome-" + str(step_index) + ".json")
             if target.exists():
                 need(self._read(target) == outcome, "NATIVE_OUTCOME_CHANGED")
@@ -294,11 +551,24 @@ class RootObjectiveStore:
                      "NATIVE_STATUS_CHANGED")
                 completed += 1
             count = len(enrollment["material"]["requests"])
+            no_effect = path / ("not-started-" + str(completed) + ".json")
+            terminal_no_effect = os.path.lexists(no_effect)
+            rollback=path / ("rolled-back-"+str(completed)+".json")
+            terminal_rollback=os.path.lexists(rollback)
+            need(not (terminal_no_effect and terminal_rollback),"NATIVE_CONFLICTING_TERMINAL_RECEIPTS")
+            if terminal_rollback:
+                self._validate_rolled_back(self._read(path / ("claim-"+str(completed)+".json")),
+                    self._read(rollback),self._read(path/"verified-decision.json"))
+            if terminal_no_effect:
+                self._validate_not_started(self._read(path / ("claim-" + str(completed) + ".json")),
+                    self._read(no_effect), enrollment)
             indeterminate = (path / ("claim-" + str(completed) + ".json")).exists()
             return dict(approval_id=approval_id, plan_fingerprint=enrollment["plan_fingerprint"],
                 completed_steps=completed, total_steps=count,
                 state=("revoked" if (path / "revoked.json").exists() else
                        "verified_complete" if completed == count else
+                       "verified_not_started" if terminal_no_effect else
+                       "verified_rolled_back" if terminal_rollback else
                        "indeterminate" if indeterminate else "awaiting_step"))
 
     def revoke_from_root(self, *, approval_id: str, verified_revocation_sha256: str) -> None:

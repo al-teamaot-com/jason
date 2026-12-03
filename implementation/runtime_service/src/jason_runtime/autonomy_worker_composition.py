@@ -63,12 +63,15 @@ def build_autonomy_worker_maintenance(
     targeted_wake_retry_seconds: int = 300,
     audit=None,
     completion_notifier=None,
+    registered_policy_path: Path | None = None,
+    registered_registry_path: Path = Path("/var/lib/jason/openclaw/json-playbooks.sqlite3"),
 ):
     """Build the production worker or return None without side effects."""
 
     if not enabled:
         return None
 
+    from .json_registered_shadow import reviewed_ticket_hold_loader
     promotion_store = SQLitePlaybookAutonomyApprovalStore(promotion_db)
     request_factory = AutonomousRequestFactory(
         principal=AutonomousPrincipal(),
@@ -78,6 +81,9 @@ def build_autonomy_worker_maintenance(
         execution_ledger=execution_ledger,
         promotion_store=promotion_store,
     )
+    legacy_ticket_holds = reviewed_ticket_hold_loader(
+        registered_policy_path, split_store_path=work_db.with_name("ticket-split.sqlite3"),
+        registry_path=registered_registry_path, request_factory=request_factory, orchestrator=orchestrator)
     reads = GovernedAutonomyReadPort(
         request_factory=request_factory,
         orchestrator=orchestrator,
@@ -134,13 +140,41 @@ def build_autonomy_worker_maintenance(
         if os.getenv("JASON_TICKET_CONTACT_CONTEXT_PROFILE", "") == "approved-v1"
         else None
     )
+    work_store = SQLiteOperationalWorkStore(work_db)
+    registered_activity = None
+    registered_vulscan_split = None
+    registered_ticket_dispatcher = None
+    if registered_policy_path is not None:
+        from .json_activity_worker import RegisteredJsonActivityProjection
+        from .json_registered_shadow import ReviewedShadowPolicyFile
+        registered_activity = RegisteredJsonActivityProjection(
+            policy=ReviewedShadowPolicyFile(registered_policy_path),
+            registry_path=registered_registry_path, request_factory=request_factory,
+            orchestrator=orchestrator, promotion_store=promotion_store)
+        from .json_vulscan_worker import RegisteredJsonVulscanSplit
+        registered_vulscan_split = RegisteredJsonVulscanSplit(
+            policy=ReviewedShadowPolicyFile(registered_policy_path),
+            registry_path=registered_registry_path, request_factory=request_factory,
+            orchestrator=orchestrator, promotion_store=promotion_store,
+            split_store=ticket_splitter.store)
+        from .json_registered_ticket_worker import (
+            RegisteredJsonTicketDispatcher, default_registered_ticket_bindings,
+        )
+        registered_ticket_dispatcher = RegisteredJsonTicketDispatcher(
+            policy=ReviewedShadowPolicyFile(registered_policy_path),
+            registry_path=registered_registry_path, request_factory=request_factory,
+            orchestrator=orchestrator, promotion_store=promotion_store,
+            bindings=default_registered_ticket_bindings(),
+            read_policy_bindings=({"service.contact.read": contact_reads.policy_id}
+                                  if contact_reads is not None else {}),
+            delegated_playbook_ids=frozenset({"jason_activity_log", "vulscan_multi_device_split"}))
     worker = OperationalAutonomyMaintenance(
         queue_source=queue_source,
         reads=reads,
         contact_reads=contact_reads,
         vulscan_notification_reads=vulscan_notification_reads,
         actions=actions,
-        store=SQLiteOperationalWorkStore(work_db),
+        store=work_store,
         promotion_store=promotion_store,
         max_active_work_items=max_active_work_items,
         triage_note_pilot_ticket_ids=TRIAGE_NOTE_PILOT_TICKET_IDS,
@@ -148,6 +182,10 @@ def build_autonomy_worker_maintenance(
         audit=audit,
         completion_notifier=completion_notifier,
         ticket_splitter=ticket_splitter,
+        legacy_ticket_holds=legacy_ticket_holds,
+        registered_activity=registered_activity,
+        registered_vulscan_split=registered_vulscan_split,
+        registered_ticket_dispatcher=registered_ticket_dispatcher,
     )
     # No new send authority is created by constructing the worker. A separate
     # exact activation profile plus durable owner-promoted playbook scope are
@@ -177,5 +215,6 @@ def build_autonomy_worker_maintenance(
         reads=targeted_reads,
         queue_attention=worker,
         retry_seconds=targeted_wake_retry_seconds,
+        legacy_ticket_holds=legacy_ticket_holds,
     )
     return CompositeAutonomyMaintenance(targeted, worker)

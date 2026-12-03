@@ -11,7 +11,7 @@ import os
 import re
 import sqlite3
 from dataclasses import asdict
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Callable, Mapping
@@ -99,9 +99,17 @@ class PlanRequestRepository:
                        'approval_id TEXT PRIMARY KEY, state TEXT NOT NULL, progress_json TEXT NOT NULL)')
             db.execute('CREATE TABLE IF NOT EXISTS universal_approval_transport_evidence ('
                        'evidence_hash TEXT PRIMARY KEY, signed_envelope_json TEXT NOT NULL)')
+            # Scheduling pointer only. The signed original is stored in the
+            # existing transport evidence table, never in a new authority store.
+            db.execute('CREATE TABLE IF NOT EXISTS universal_objective_decision_handoffs ('
+                       'approval_id TEXT PRIMARY KEY, evidence_hash TEXT NOT NULL, '
+                       'state TEXT NOT NULL, updated_at TEXT NOT NULL)')
             db.execute('CREATE TABLE IF NOT EXISTS universal_plan_step_results ('
                        'approval_id TEXT NOT NULL, execution_id TEXT NOT NULL, result_json TEXT NOT NULL, '
                        'PRIMARY KEY(approval_id, execution_id))')
+            db.execute('CREATE TABLE IF NOT EXISTS universal_plan_step_closeouts ('
+                       'approval_id TEXT NOT NULL, execution_id TEXT NOT NULL, binding_json TEXT NOT NULL, '
+                       'state TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY(approval_id,execution_id))')
             db.execute('CREATE TABLE IF NOT EXISTS universal_plan_status_deliveries ('
                        'approval_id TEXT NOT NULL, state TEXT NOT NULL, recipient TEXT NOT NULL, '
                        'delivery_status TEXT NOT NULL, receipt TEXT, updated_at TEXT NOT NULL, '
@@ -169,6 +177,34 @@ class PlanRequestRepository:
             raise PermissionError('stored plan material changed after proposal')
 
 
+    def record_closeout(self, approval_id, execution_id, *, binding, state, now):
+        """An idempotent local-effect receipt, never an execution authorization."""
+        if state not in ("pending", "completed"):
+            raise ValueError("invalid plan closeout state")
+        _safe_material(binding)
+        payload = json.dumps(dict(binding), sort_keys=True, separators=(",", ":"), allow_nan=False)
+        with sqlite3.connect(self.path) as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT binding_json,state FROM universal_plan_step_closeouts "
+                             "WHERE approval_id=? AND execution_id=?", (approval_id, execution_id)).fetchone()
+            if row is not None:
+                if row[0] != payload:
+                    raise PermissionError("plan closeout binding changed")
+                if row[1] == "completed" or row[1] == state:
+                    return
+                db.execute("UPDATE universal_plan_step_closeouts SET state=?,updated_at=? "
+                           "WHERE approval_id=? AND execution_id=?",
+                           (state, now.isoformat(), approval_id, execution_id))
+            else:
+                db.execute("INSERT INTO universal_plan_step_closeouts VALUES (?,?,?,?,?)",
+                           (approval_id, execution_id, payload, state, now.isoformat()))
+
+    def closeout(self, approval_id, execution_id):
+        with sqlite3.connect(self.path) as db:
+            row = db.execute("SELECT binding_json,state,updated_at FROM universal_plan_step_closeouts "
+                             "WHERE approval_id=? AND execution_id=?", (approval_id, execution_id)).fetchone()
+        return None if row is None else {"binding": json.loads(row[0]), "state": row[1], "updated_at": row[2]}
+
     def candidate_ids(self, *, limit: int = 32, prefix: str = "",
                       include_indeterminate: bool = False) -> tuple[str, ...]:
         # Receipt presence is scheduling evidence only. The worker independently
@@ -182,6 +218,117 @@ class PlanRequestRepository:
                 "OR (? AND p.state='indeterminate')) AND substr(r.approval_id,1,?)=? "
                 "ORDER BY r.rowid LIMIT ?", (include_indeterminate,len(prefix),prefix,max(1,min(32,limit)),)).fetchall()
         return tuple(row[0] for row in rows)
+
+    def reserve_request_intent(self, *, intent_fingerprint: str, review_fingerprint: str,
+                               requester_namespace: str, request_key: str | None,
+                               now: datetime, terminal_check: Callable[[str], bool],
+                               new_request_check: Callable[[], None] | None = None,
+                               prior_request: OrchestrationRequest | None = None,
+                               no_execution_claims: Callable[[str], bool] | None = None,
+                               retained_review_matches: Callable[[str], bool] | None = None,
+                               ttl_seconds: int = 1800) -> tuple[str, datetime, bool]:
+        """Reserve request provenance once; this creates no approval or authority.
+
+        Reuse the canonical issuance table. Omitted keys retain the latest exact
+        intent; an explicit new operation may follow only proved terminal work.
+        The write lock also serializes simultaneous callers choosing new keys.
+        """
+        if (any(not isinstance(v, str) or re.fullmatch(r'[0-9a-f]{64}', v) is None
+                for v in (intent_fingerprint, review_fingerprint, requester_namespace))
+                or now.tzinfo is None or type(ttl_seconds) is not int or not 60 <= ttl_seconds <= 86400
+                or (request_key is not None and
+                    (not isinstance(request_key, str) or
+                     re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,127}', request_key) is None))):
+            raise ValueError('bounded exact request provenance required')
+        family = 'request-intent-v1:' + intent_fingerprint + ':'
+        template = family + review_fingerprint + ':' + str(ttl_seconds)
+        selector = ('default:' + intent_fingerprint if request_key is None else
+                    'key:' + requester_namespace + ':' + request_key)
+        approval_id = 'planapproval-request-' + hashlib.sha256(selector.encode()).hexdigest()
+        with sqlite3.connect(self.path) as db:
+            db.execute('CREATE TABLE IF NOT EXISTS universal_objective_submissions ('
+                       'approval_id TEXT PRIMARY KEY, template_id TEXT NOT NULL, issued_at TEXT NOT NULL)')
+            db.execute('BEGIN IMMEDIATE')
+            if request_key is not None:
+                prior = db.execute('SELECT approval_id,template_id,issued_at FROM universal_objective_submissions '
+                                   'WHERE approval_id=?', (approval_id,)).fetchone()
+                if prior is not None:
+                    if prior[1] != template:
+                        raise PermissionError('REQUEST_KEY_INTENT_OR_REVIEW_CHANGED')
+                    return prior[0], datetime.fromisoformat(prior[2]), False
+            latest = db.execute('SELECT approval_id,template_id,issued_at FROM universal_objective_submissions '
+                                'WHERE substr(template_id,1,?)=? ORDER BY rowid DESC LIMIT 1',
+                                (len(family), family)).fetchone()
+            if latest is not None:
+                if request_key is None:
+                    if latest[1] != template:
+                        raise PermissionError('REQUEST_REVIEW_CHANGED_RENEWAL_REQUIRED')
+                    return latest[0], datetime.fromisoformat(latest[2]), False
+                if (terminal_check(latest[0]) is not True
+                        and not self._expired_unpublished_request(db, latest, now=now, no_execution_claims=no_execution_claims)):
+                    raise PermissionError('REQUEST_PRIOR_OUTCOME_NOT_TERMINAL')
+            # Adopt matching ordinary plans created before retained intake was
+            # installed. An empty new index is not proof that no old card exists.
+            if prior_request is not None:
+                predecessors=self._matching_request_intents(db,prior_request)
+                if latest is None and request_key is None and predecessors:
+                    if retained_review_matches is None or retained_review_matches(predecessors[0]) is not True:
+                        raise PermissionError('REQUEST_REVIEW_CHANGED_RENEWAL_REQUIRED')
+                    return predecessors[0], now, False
+                for identifier in predecessors:
+                    if terminal_check(identifier) is True:
+                        continue
+                    retained=db.execute('SELECT approval_id,template_id,issued_at FROM universal_objective_submissions '
+                                        'WHERE approval_id=?',(identifier,)).fetchone()
+                    if (retained is None or not retained[1].startswith(family)
+                            or not self._expired_unpublished_request(db,retained,now=now,
+                                no_execution_claims=no_execution_claims)):
+                        raise PermissionError('REQUEST_PRIOR_OUTCOME_NOT_TERMINAL')
+            if new_request_check is not None:
+                new_request_check()
+            db.execute('INSERT INTO universal_objective_submissions VALUES (?,?,?)',
+                       (approval_id, template, now.isoformat()))
+        return approval_id, now, True
+
+    @staticmethod
+    def _matching_request_intents(db, request):
+        # Exact canonical arguments, actor and scope; never a caller-selected
+        # approval id or a match only on a ticket/device identifier.
+        from .governed_execution_ledger import intent_fingerprint
+        fields=('principal_id','organization_id','client_id','capability_name','arguments')
+        expected=intent_fingerprint(**{name:getattr(request,name) for name in fields})
+        matches=[]
+        for identifier,raw in db.execute('SELECT approval_id,material_json FROM universal_plan_requests ORDER BY rowid DESC'):
+            for step in json.loads(raw)['requests']:
+                if (step.get('requester_kind')=='human' and step.get('permission_mode')==request.permission_mode
+                        and intent_fingerprint(**{name:step[name] for name in fields})==expected):
+                    matches.append(identifier)
+                    break
+        return tuple(matches)
+
+    @staticmethod
+    def _expired_unpublished_request(db, prior, *, now, no_execution_claims):
+        # Only an original, durably bound deadline can release an orphan with
+        # no card. A new TTL or stale captured clock never extends that request.
+        identifier,template,issued=prior
+        deadline=datetime.fromisoformat(issued)+timedelta(seconds=int(template.rsplit(':',1)[1]))
+        if now < deadline or no_execution_claims is None or no_execution_claims(identifier) is not True:
+            return False
+        required={'approval_requests','approval_decision_receipts'}
+        tables={r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if not required <= tables:
+            return False
+        for table in ('approval_requests','approval_decision_receipts','universal_plan_step_results','universal_plan_step_closeouts'):
+            if db.execute('SELECT 1 FROM '+table+' WHERE approval_id=?',(identifier,)).fetchone():
+                return False
+        progress=db.execute('SELECT progress_json FROM universal_plan_progress WHERE approval_id=?',(identifier,)).fetchone()
+        if progress is not None:
+            value=json.loads(progress[0])
+            if not (value['state']=='awaiting_approval' or
+                    (value['state']=='blocked' and value.get('reason_code')=='request_expired_before_delivery')):
+                return False
+        material=db.execute('SELECT material_json FROM universal_plan_requests WHERE approval_id=?',(identifier,)).fetchone()
+        return material is None or datetime.fromisoformat(json.loads(material[0])['scope']['expires_at'])==deadline
 
     def objective_submission(self, *, approval_id: str, template_id: str, now: datetime,
                              prefix: str, maximum_active: int, ttl_seconds: int) -> datetime:
@@ -220,7 +367,19 @@ class PlanRequestRepository:
         for identifier,state,progress,material,issued,decision in rows:
             if state in ("completed","denied"):
                 continue
-            reason = json.loads(progress).get("reason_code","") if progress else ""
+            progress_doc = json.loads(progress) if progress else {}
+            reason = progress_doc.get("reason_code","")
+            if state=="blocked" and reason in ("native_expired_verified_not_started","native_verified_rolled_back"):
+                # Only a retained exact terminal step result can release a
+                # scheduling slot. This changes no execution authority.
+                row=db.execute("SELECT result_json FROM universal_plan_step_results "
+                    "WHERE approval_id=? AND execution_id=?",
+                    (identifier,progress_doc.get("current_execution_id"))).fetchone()
+                if row is not None:
+                    result=json.loads(row[0])
+                    if (result.get("execution_id")==progress_doc.get("current_execution_id")
+                            and result.get("status")=="failed" and result.get("stage")=="failed"):
+                        continue
             unstarted = state in (None,"awaiting_approval") or (
                 state=="blocked" and isinstance(reason,str) and reason.startswith("approval_delivery_"))
             if decision is None and unstarted:
@@ -242,7 +401,7 @@ class PlanRequestRepository:
 
     def record_progress(self, approval_id: str, *, state: str, now: datetime,
                         completed_steps: int = 0, current_execution_id: str | None = None,
-                        reason_code: str | None = None) -> None:
+                        reason_code: str | None = None, preserve_completed: bool = False) -> None:
         if state not in {'awaiting_approval','approved','running','completed','denied','blocked','indeterminate'}:
             raise ValueError('invalid approval progress state')
         if now.tzinfo is None:
@@ -252,6 +411,11 @@ class PlanRequestRepository:
             reason_code=reason_code),sort_keys=True)
         with sqlite3.connect(self.path) as db:
             db.execute('BEGIN IMMEDIATE')
+            if preserve_completed:
+                prior = db.execute('SELECT state FROM universal_plan_progress WHERE approval_id=?',
+                                   (approval_id,)).fetchone()
+                if prior is not None and prior[0] == 'completed':
+                    return
             if state == 'approved':
                 prior = db.execute(
                     'SELECT state,progress_json FROM universal_plan_progress WHERE approval_id=?',
@@ -289,6 +453,15 @@ class PlanRequestRepository:
                      completed_at=now.isoformat())
         encoded=json.dumps(payload,sort_keys=True)
         with sqlite3.connect(self.path) as db:
+            db.execute('BEGIN IMMEDIATE')
+            prior = db.execute('SELECT result_json FROM universal_plan_step_results '
+                               'WHERE approval_id=? AND execution_id=?',
+                               (approval_id, result.execution_id)).fetchone()
+            if prior is not None:
+                previous = json.loads(prior[0])
+                if any(previous[key] != payload[key] for key in ('execution_id', 'status', 'stage')):
+                    raise PermissionError('plan step result changed')
+                return
             db.execute('INSERT INTO universal_plan_step_results VALUES (?,?,?)',
                        (approval_id,result.execution_id,encoded))
 
@@ -314,6 +487,61 @@ class PlanRequestRepository:
                     raise PermissionError('immutable signed evidence was changed')
                 return
             db.execute('INSERT INTO universal_approval_transport_evidence VALUES (?,?)',(evidence_hash,encoded))
+
+    def retain_objective_handoff(self, approval_id: str, evidence_hash: str,
+                                 envelope: Mapping, *, now: datetime) -> None:
+        """Persist an original, independently verified callback for handoff.
+
+        This pointer confers no authority. Root admission and the existing
+        canonical approval service must still accept the actual signed evidence.
+        An existing pointer can never be rebound to different evidence.
+        """
+        if (now.tzinfo is None or not self.contains(approval_id)
+                or not isinstance(envelope.get('interaction'), Mapping)
+                or envelope['interaction'].get('approval_id') != approval_id
+                or envelope['interaction'].get('decision') != 'approve'):
+            raise PermissionError('exact original objective callback required')
+        self.store_transport_evidence(evidence_hash, envelope)
+        with sqlite3.connect(self.path) as db:
+            db.execute('BEGIN IMMEDIATE')
+            prior = db.execute(
+                'SELECT evidence_hash,state FROM universal_objective_decision_handoffs '
+                'WHERE approval_id=?', (approval_id,)).fetchone()
+            if prior is not None:
+                if prior != (evidence_hash, 'pending'):
+                    raise PermissionError('objective handoff changed or terminal')
+                return
+            db.execute('INSERT INTO universal_objective_decision_handoffs VALUES (?,?,?,?)',
+                       (approval_id, evidence_hash, 'pending', now.isoformat()))
+
+    def pending_objective_handoffs(self, *, prefix: str, limit: int = 1) -> tuple:
+        if not prefix:
+            raise ValueError('objective prefix required')
+        with sqlite3.connect(self.path) as db:
+            rows = db.execute(
+                "SELECT approval_id,evidence_hash FROM universal_objective_decision_handoffs "
+                "WHERE state='pending' AND substr(approval_id,1,?)=? "
+                "ORDER BY updated_at,approval_id LIMIT ?",
+                (len(prefix), prefix, max(1, min(32, limit)))).fetchall()
+        return tuple((identifier, digest) for identifier, digest in rows)
+
+    def finish_objective_handoff(self, approval_id: str, evidence_hash: str,
+                                  *, state: str, now: datetime) -> None:
+        # Terminal scheduling outcomes do not grant approval, reset claims,
+        # or change the canonical human decision.
+        if state not in {'recorded', 'rejected', 'expired'} or now.tzinfo is None:
+            raise ValueError('invalid objective handoff outcome')
+        with sqlite3.connect(self.path) as db:
+            db.execute('BEGIN IMMEDIATE')
+            prior = db.execute(
+                'SELECT evidence_hash,state FROM universal_objective_decision_handoffs '
+                'WHERE approval_id=?', (approval_id,)).fetchone()
+            if prior == (evidence_hash, state):
+                return
+            if prior != (evidence_hash, 'pending'):
+                raise PermissionError('objective handoff identity or state changed')
+            db.execute('UPDATE universal_objective_decision_handoffs SET state=?,updated_at=? '
+                       'WHERE approval_id=?', (state, now.isoformat(), approval_id))
 
     def transport_evidence(self, evidence_hash: str) -> dict:
         with sqlite3.connect(self.path) as db:

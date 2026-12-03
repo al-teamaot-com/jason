@@ -11,6 +11,7 @@ from __future__ import annotations
 from contextlib import AbstractContextManager
 from datetime import datetime, timezone
 from hashlib import sha256
+import json
 import re
 from pathlib import Path, PurePosixPath
 from typing import Any, Mapping, Protocol
@@ -52,6 +53,76 @@ NORMAL_PROFILE_FIELDS = (PROFILE_FIELDS - {"preserve_freeze"}) | {"preserve_rele
 _REF = re.compile(r"refs/heads/prep/[a-z0-9-]{5,100}\Z")
 _SLUG = re.compile(r"[a-z][a-z0-9-]{2,63}\Z")
 _HEX = re.compile(r"[0-9a-f]{64}\Z")
+
+# Typed, source-bound authority expansion, never a generic new script grant.
+PROFILE = "aot-standing-endpoint-observe-v1"
+ACTIVATION = "bounded-endpoint-observe-v1"
+PROFILE_SOURCE = "config/aot-technician-diagnostic-read-profile.json"
+ENVIRONMENT_KEY = "JASON_AOT_TECHNICIAN_DIAGNOSTIC_READ_PROFILE"
+TARGETS = ("jason-runtime", "jason-mcp-pilot")
+
+# Exact bounded scope from merged #2906 + #2909, as reviewed. Historical
+# projection scripts can retain their baseline-specific unrelated code. These
+# paths cannot become a generic release API or arbitrary host mutation input.
+REVIEWED_CHANGED_PATHS = frozenset({
+    PROFILE_SOURCE,
+    "docs/operations/AOT-Technician-Standing-Read-Access-Policy-20261028.md",
+    "implementation/connectors/datto_rmm/readonly_powershell.py",
+    "implementation/connectors/tests/test_datto_rmm_readonly_powershell.py",
+    "implementation/orchestrator/provider_read_authority.py",
+    "implementation/runtime_service/src/jason_runtime/aot_operational_read_authority.py",
+    "implementation/runtime_service/src/jason_runtime/composition.py",
+    "implementation/runtime_service/src/jason_runtime/datto_component_scope.py",
+    "implementation/runtime_service/tests/test_aot_operational_read_authority.py",
+    "implementation/runtime_service/tests/test_datto_powershell_read.py",
+    "implementation/runtime_service/tests/test_datto_powershell_readonly_classification.py",
+    "infrastructure/jason-runtime/production-deploy.sh",
+    "infrastructure/jason-mcp/production-deploy.sh",
+    "tools/aot_technician_diagnostic_read_profile.py",
+    "tools/tests/test_aot_technician_diagnostic_release_profile.py",
+})
+MCP_ISSUER_PATH = "implementation/mcp_service/src/jason_mcp/release_approval_request.py"
+REVIEWED_TARGET_PATHS = {
+    "jason-runtime": REVIEWED_CHANGED_PATHS,
+    "jason-mcp-pilot": REVIEWED_CHANGED_PATHS | {MCP_ISSUER_PATH},
+}
+
+
+def require_observe_scope(manifest: Mapping) -> None:
+    """Fail closed on every new standing-authority profile except this one.
+
+    Reject identity expansion outside existing AOT authenticated-human OBSERVE,
+    writes, extra services, changed scope paths, or unsolicited grants. The
+    actual Root controller separately verifies private manifest, signed Owner
+    decision, source exactness, candidate images and rollback containers.
+    """
+    if (
+        manifest.get("schema_version") != "3.0"
+        or manifest.get("profile") != PROFILE
+        or manifest.get("standing_authority") is not True
+        or manifest.get("provider_writes_allowed") is not False
+        or tuple(t.get("name") for t in manifest.get("targets", ())) != TARGETS
+        or not isinstance(manifest.get("projections"), dict)
+        or len(manifest["projections"]) != len(TARGETS)
+    ):
+        deny("STANDING_OBSERVE_RELEASE_SCOPE_NOT_APPROVED")
+    for target in manifest["targets"]:
+        projection = manifest["projections"].get(target.get("projection"))
+        expected = REVIEWED_TARGET_PATHS[target["name"]]
+        if not isinstance(projection, dict) or set(projection.get("changed_files", ())) != expected:
+            deny("STANDING_OBSERVE_PROJECTION_NOT_EXACT")
+
+
+def source_activated(doc: Mapping) -> None:
+    if (not isinstance(doc, Mapping) or set(doc) != {"schema_version", "profile"}
+            or doc.get("schema_version") != "1.0" or doc.get("profile") != ACTIVATION):
+        deny("STANDING_OBSERVE_SOURCE_NOT_ACTIVATED")
+
+
+def source_environment(manifest: Mapping) -> dict[str, dict[str, str]]:
+    require_observe_scope(manifest)
+    return {name: {ENVIRONMENT_KEY: ACTIVATION} for name in TARGETS}
+
 
 
 def _exact(obj: Any, fields: set[str], code: str) -> None:
@@ -99,7 +170,7 @@ def validate_manifest(manifest: Mapping[str, Any]) -> dict[str, Any]:
         m["schema_version"] not in ("2.0", "3.0") or m["repository"] != REPO
         or not isinstance(m["profile"], str) or not _SLUG.fullmatch(m["profile"])
         or m["provider_writes_allowed"] is not False
-        or m["standing_authority"] is not False
+        or type(m["standing_authority"]) is not bool
     ):
         deny("COORDINATED_MANIFEST_AUTHORITY")
     for key in ("protected_main_sha", "reviewed_feature_sha", "candidate_sha", "rollback_sha"):
@@ -152,6 +223,10 @@ def validate_manifest(manifest: Mapping[str, Any]) -> dict[str, Any]:
     anchor = projections[m["targets"][0]["projection"]]
     if (m["candidate_sha"], m["rollback_sha"]) != (anchor["candidate_sha"], anchor["rollback_sha"]):
         deny("COORDINATED_SIGNED_ANCHOR")
+    if m["standing_authority"] is True:
+        require_observe_scope(m)
+    elif m["profile"] == PROFILE:
+        deny("STANDING_OBSERVE_PROFILE_REQUIRES_AUTHORITY_DISCLOSURE")
     protected = sorted(set(ALWAYS_PROTECTED) | (set(TARGET_ORDER) - set(names)))
     if m["protected_services"] != protected:
         deny("COORDINATED_PROTECTED_PEER_SCOPE")
@@ -209,6 +284,16 @@ def source_admission(repo: Path, manifest: Mapping[str, Any],
         patch = _git(repo, "diff", "--binary", p["rollback_sha"], p["candidate_sha"])
         if sorted(paths) != p["changed_files"] or sha256(patch).hexdigest() != p["patch_sha256"]:
             deny("COORDINATED_PROJECTION_SCOPE_DRIFT")
+    if m["standing_authority"] is True:
+        # Every projected image must carry the exact reviewed ON declaration;
+        # an arbitrary environment flag is never accepted as source authority.
+        for projection in m["projections"].values():
+            try:
+                doc = json.loads(_git(repo, "show", projection["candidate_sha"] + ":" + PROFILE_SOURCE))
+            except (ValueError, UnicodeError, KeyError):
+                deny("STANDING_OBSERVE_PROJECTED_CONFIG_INVALID")
+            source_activated(doc)
+        source_activated(json.loads(_git(repo, "show", m["protected_main_sha"] + ":" + PROFILE_SOURCE)))
     # Different image labels are valid only when the baseline's actual
     # build-input closure is identical. The only such alternate baseline
     # currently reviewed is the Teams Gateway; arbitrary equivalence is denied.
@@ -228,6 +313,123 @@ def source_admission(repo: Path, manifest: Mapping[str, Any],
         "scope_sha256": m["scope_sha256"], "targets": [t["name"] for t in m["targets"]],
         "production_mutations": False, "owner_approval_recorded": False,
     }
+
+
+TEAMS_RELEASE_CAPABILITY = "release.production.native.promote"
+TEAMS_RELEASE_COMPONENT = "coordinated-release"
+TEAMS_REFERENCE_FIELDS = frozenset({"approval_id", "plan_fingerprint", "step_index",
+                                    "claim_id", "owner_evidence_sha256"})
+
+
+def teams_release_arguments(manifest):
+    m = validate_manifest(manifest)
+    if m["schema_version"] != "3.0":
+        deny("COORDINATED_TEAMS_NORMAL_MODE_REQUIRED")
+    return {"component_id": TEAMS_RELEASE_COMPONENT,
+            "candidate_sha": m["candidate_sha"], "rollback_sha": m["rollback_sha"],
+            "scope_sha256": m["scope_sha256"], "manifest_sha256": digest(m),
+            "release_policy_sha256": m["release_policy_sha256"]}
+
+
+def teams_reference(claim, *, capability, arguments, version="1.0.0"):
+    """Reduce an already verified Root claim, never create a human decision."""
+    if not isinstance(claim, Mapping):
+        deny("COORDINATED_TEAMS_CLAIM")
+    approval_id = claim.get("approval_id")
+    if (type(approval_id) is not str or not re.fullmatch(
+            r"planapproval-(?:objective-)?[0-9a-f]{32}", approval_id)
+            or type(claim.get("step_index")) is not int
+            or not 0 <= claim["step_index"] < 12):
+        deny("COORDINATED_TEAMS_REFERENCE")
+    for key in ("plan_fingerprint", "claim_id", "owner_evidence_sha256"):
+        require_hash(claim.get(key), "COORDINATED_TEAMS_" + key.upper())
+    step = claim.get("step_material")
+    if not isinstance(step, Mapping) or step.get("capability_name") != capability or step.get("capability_version") != version:
+        deny("COORDINATED_TEAMS_CAPABILITY")
+    args = step.get("arguments")
+    if not isinstance(args, Mapping):
+        deny("COORDINATED_TEAMS_ARGUMENTS")
+    require_hash(args.get("native_profile_sha256"), "COORDINATED_TEAMS_PROFILE")
+    if dict(args) != dict(arguments, native_profile_sha256=args["native_profile_sha256"]):
+        deny("COORDINATED_TEAMS_EXACT_ARGUMENTS")
+    return {key: claim[key] for key in TEAMS_REFERENCE_FIELDS}
+
+
+def retained_teams_claim(reference, *, read_record, capability, arguments, version="1.0.0"):
+    """Validate Root-custodied historical claim evidence for native readback/rollback.
+
+    This is not a live authority grant. The Root approval worker independently
+    verified the original gateway signature and exact active plan at claim time.
+    Fresh mutation additionally requires that worker's current reauthorization
+    while the native host holds its transaction lock. Historical readback and
+    rollback must remain possible after the original approval expires.
+    """
+    _exact(reference, TEAMS_REFERENCE_FIELDS, "COORDINATED_TEAMS_REFERENCE_FIELDS")
+    index = reference["step_index"]
+    aid = reference["approval_id"]
+    if (type(index) is not int or not 0 <= index < 12 or type(aid) is not str
+            or not re.fullmatch(r"planapproval-(?:objective-)?[0-9a-f]{32}", aid)):
+        deny("COORDINATED_TEAMS_REFERENCE")
+    claim = read_record("claim-" + str(index) + ".json")
+    if teams_reference(claim, capability=capability, arguments=arguments, version=version) != reference:
+        deny("COORDINATED_TEAMS_RETAINED_CLAIM")
+    enrollment = read_record("enrollment.json")
+    delivery = read_record("delivery.json")
+    decision = read_record("verified-decision.json")
+    material = enrollment.get("material")
+    if not isinstance(material, dict) or set(material) != {"requests", "scope"}:
+        deny("COORDINATED_TEAMS_RETAINED_PLAN")
+    fp = sha256(json.dumps(material, sort_keys=True, separators=(",", ":"),
+                           ensure_ascii=True, allow_nan=False).encode()).hexdigest()
+    steps, scope = material["requests"], material["scope"]
+    if (enrollment.get("approval_id") != aid or fp != reference["plan_fingerprint"]
+            or enrollment.get("plan_fingerprint") != fp
+            or delivery.get("plan_fingerprint") != fp or decision.get("plan_fingerprint") != fp
+            or not isinstance(steps, list) or not index < len(steps) <= 12
+            or steps[index] != claim.get("step_material")
+            or not isinstance(scope, dict) or scope.get("organization_id") != "aot"
+            or scope.get("production_allowed") is not True
+            or scope.get("plan_id") != "plan-" + aid):
+        deny("COORDINATED_TEAMS_RETAINED_PLAN")
+    expected_id = sha256(canonical({"approval_id": aid, "plan_fingerprint": fp,
+                                    "step_index": index, "step_material": steps[index]})).hexdigest()
+    if expected_id != reference["claim_id"]:
+        deny("COORDINATED_TEAMS_RETAINED_CLAIM_ID")
+    signed = decision.get("signed_envelope")
+    if not isinstance(signed, dict) or not isinstance(signed.get("signature"), str) or not signed["signature"]:
+        deny("COORDINATED_TEAMS_ORIGINAL_EVIDENCE")
+    evidence = sha256(canonical({k: v for k, v in signed.items() if k != "signature"})).hexdigest()
+    interaction, identity = signed.get("interaction"), signed.get("transport_identity")
+    from implementation.kernel.signed_owner_release_v2 import TID, OWNER_OID
+    if (evidence != reference["owner_evidence_sha256"] or decision.get("evidence_sha256") != evidence
+            or signed.get("kind") != "conversation.turn" or signed.get("channel") != "msteams"
+            or not isinstance(identity, dict) or identity.get("microsoft_tenant_id") != TID
+            or identity.get("microsoft_object_id") != OWNER_OID
+            or identity.get("authentication_assurance") != "botframework-authenticated"
+            or not isinstance(interaction, dict) or interaction.get("kind") != "approval.submit"
+            or interaction.get("decision") != "approve" or interaction.get("approval_id") != aid
+            or interaction.get("callback_reply_to_id") != delivery.get("provider_message_id")
+            or interaction.get("channel_response_id") != signed.get("message_id")
+            or type(signed.get("message_id")) is not str or not signed["message_id"]
+            or type(delivery.get("provider_message_id")) is not str
+            or not delivery["provider_message_id"]
+            or delivery["provider_message_id"].startswith("accepted:")
+            or not re.fullmatch(r"[0-9a-f]{48}", enrollment.get("card_instance_challenge", ""))
+            or interaction.get("selections") != {"card_challenge": enrollment.get("card_instance_challenge")}):
+        deny("COORDINATED_TEAMS_ORIGINAL_EVIDENCE")
+    try:
+        staged, issued, verified, expires, deadline = (datetime.fromisoformat(x) for x in
+            (enrollment["staged_at"], signed["issued_at"], decision["verified_at"],
+             signed["expires_at"], scope["expires_at"]))
+        if (any(t.tzinfo is None or t.utcoffset() is None for t in
+                (staged, issued, verified, expires, deadline))
+                or not staged <= issued <= verified < min(expires, deadline)
+                or not 0 < (expires - issued).total_seconds() <= 180
+                or not 0 <= (verified - issued).total_seconds() <= 120):
+            deny("COORDINATED_TEAMS_HISTORICAL_TIME")
+    except (KeyError, TypeError, ValueError) as exc:
+        deny("COORDINATED_TEAMS_HISTORICAL_TIME")
+    return dict(reference)
 
 
 class CoordinatedNativeHost(Protocol):
@@ -280,15 +482,9 @@ def governed_promote(manifest: Mapping[str, Any], profile: Mapping[str, Any],
     baseline, every image, capacity, all native control readers and release mode.
     Nothing here grants authority or changes the current v1 release path.
     """
-    m = validate_manifest(manifest)
-    p = validate_profile(profile, m)
-    host.enforce_installed_root_trust(p)
-    with host.release_lock(m):
-        host.freshly_validate_live_scope(m)
-        host.ensure_breaker_closed_and_workers_quiescent()
-        host.deny_unresolved_attempt(m)
+    def authorize(m):
         try:
-            decision = verify_exact_owner_release(
+            return verify_exact_owner_release(
                 signed_owner_proof, public_key=host.owner_public_key(),
                 expected_candidate_sha=m["candidate_sha"],
                 expected_rollback_sha=m["rollback_sha"],
@@ -300,11 +496,49 @@ def governed_promote(manifest: Mapping[str, Any], profile: Mapping[str, Any],
             )
         except OwnerReleaseProofDenied:
             deny("COORDINATED_OWNER_PROOF_REJECTED")
+    return _governed_promote(manifest, profile, host=host, authorize=authorize,
+        consume=lambda m, decision: host.consume_owner_proof(decision["approval_id"]))
+
+
+def governed_promote_teams(manifest, profile, *, host, original_claim, reauthorize):
+    """Typed installed Root-worker route; never issue a legacy bearer proof.
+
+    The original signed decision is reverified by the Root worker under the
+    native lock; the native host also independently reads its durable claim.
+    This route is not exposed by the legacy CLI or request dispatcher.
+    """
+    expected_args = teams_release_arguments(manifest)
+    if original_claim.get("already_verified") is not False:
+        deny("COORDINATED_TEAMS_FRESH_NATIVE_CLAIM_REQUIRED")
+    reference = teams_reference(original_claim, capability=TEAMS_RELEASE_CAPABILITY,
+                                arguments=expected_args)
+    def authorize(m):
+        current = reauthorize()
+        if (current.get("already_verified") is True
+                or teams_reference(current, capability=TEAMS_RELEASE_CAPABILITY,
+                                   arguments=teams_release_arguments(m)) != reference):
+            deny("COORDINATED_TEAMS_CURRENT_CLAIM_CHANGED")
+        host.verify_teams_claim(m, reference)
+        return {"approval_id": reference["approval_id"],
+                "authority_kind": "verified_original_teams_plan", "teams_claim": reference}
+    return _governed_promote(manifest, profile, host=host, authorize=authorize,
+        consume=lambda m, decision: host.consume_teams_claim(m, decision["teams_claim"]))
+
+
+def _governed_promote(manifest, profile, *, host, authorize, consume):
+    m = validate_manifest(manifest)
+    p = validate_profile(profile, m)
+    host.enforce_installed_root_trust(p)
+    with host.release_lock(m):
+        host.freshly_validate_live_scope(m)
+        host.ensure_breaker_closed_and_workers_quiescent()
+        host.deny_unresolved_attempt(m)
+        decision = authorize(m)
         before = host.snapshot_protected()
         if set(before) != set(m["protected_services"]):
             deny("COORDINATED_PROTECTED_SNAPSHOT")
         host.record_intent(m, decision, before)
-        host.consume_owner_proof(decision["approval_id"])
+        consume(m, decision)
         mutation_attempted = False
         rolled_back = False
         try:

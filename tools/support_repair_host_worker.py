@@ -45,8 +45,346 @@ PRIORITY = {'P0': 0, 'P1': 1, 'P2': 2, 'P3': 3}
 logger = logging.getLogger(__name__)
 
 
+def validate_bounded_admission_profile(data: Mapping[str, Any]) -> dict[str, Any]:
+    """Only one exact support diagnosis lane, never a release or broad queue."""
+    allowed = {
+        'schema_version', 'mode', 'allowed_support_items', 'max_active',
+        'allowed_phases', 'max_scheduled_cycles', 'source_publication_allowed',
+        'source_merge_allowed', 'production_release_allowed',
+        'provider_writes_allowed',
+    }
+    if not isinstance(data, Mapping) or set(data) != allowed:
+        raise WorkerError('BOUNDED_ADMISSION_PROFILE_FIELDS')
+    ids = data.get('allowed_support_items')
+    phases = data.get('allowed_phases')
+    if not (
+        data.get('schema_version') == '1.0'
+        and data.get('mode') == 'diagnosis_only'
+        and isinstance(ids, list) and len(ids) == 1
+        and isinstance(ids[0], str)
+        and re.fullmatch(SUPPORT_ID_PATTERN, ids[0]) is not None
+        and type(data.get('max_active')) is int and data['max_active'] == 1
+        and phases == ['identified', 'diagnosing', 'bounded_readmission_waiting']
+        and type(data.get('max_scheduled_cycles')) is int
+        and data['max_scheduled_cycles'] == 2
+        and all(data.get(key) is False for key in (
+            'source_publication_allowed', 'source_merge_allowed',
+            'production_release_allowed', 'provider_writes_allowed'
+        ))
+    ):
+        raise WorkerError('BOUNDED_ADMISSION_POLICY_OUTSIDE_SAFE_ENVELOPE')
+    return dict(data)
+
+
+def load_root_bounded_admission(path: Path) -> dict[str, Any]:
+    """Read an exact Root-owned policy; ordinary repo JSON is never authority."""
+    root = Path('/etc/jason-owner-release/engineering-resume')
+    if not path.is_absolute() or path != root / 'bounded-admission.json':
+        raise WorkerError('BOUNDED_ADMISSION_ROOT_PATH_REQUIRED')
+    try:
+        metadata = path.lstat()
+        if not (stat.S_ISREG(metadata.st_mode) and not path.is_symlink()
+                and metadata.st_uid == 0 and metadata.st_gid == 0
+                and metadata.st_nlink == 1
+                and stat.S_IMODE(metadata.st_mode) == 0o444
+                and 0 < metadata.st_size <= 4000):
+            raise WorkerError('BOUNDED_ADMISSION_ROOT_CUSTODY_INVALID')
+        raw = path.read_bytes()
+        if len(raw) != metadata.st_size:
+            raise WorkerError('BOUNDED_ADMISSION_CHANGED_DURING_READ')
+        return validate_bounded_admission_profile(json.loads(raw))
+    except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+        raise WorkerError('BOUNDED_ADMISSION_ROOT_READ_DENIED') from exc
+
+
+def claim_bounded_review_cycle(
+    state: dict[str, Any], profile: Mapping[str, Any],
+) -> bool:
+    """Atomically persisted by caller before any networking or reasoning.
+
+    A crash consumes a cycle rather than silently reissuing external work.
+    A new profile cannot reset the budget without separate governed migration.
+    """
+    validated = validate_bounded_admission_profile(profile)
+    identity = hashlib.sha256(json.dumps(
+        validated, sort_keys=True, separators=(',', ':'), allow_nan=False,
+    ).encode()).hexdigest()
+    current = state.get('bounded_recovery_cycle')
+    if current is None:
+        current = {'schema_version': '1.0', 'profile_sha256': identity,
+                   'item_id': validated['allowed_support_items'][0],
+                   'claimed': 0}
+    if not (
+        isinstance(current, dict)
+        and set(current) in (
+            {'schema_version', 'profile_sha256', 'item_id', 'claimed'},
+            {'schema_version', 'profile_sha256', 'item_id', 'claimed',
+             'claimed_at', 'completed_at'},
+            {'schema_version', 'profile_sha256', 'item_id', 'claimed',
+             'claimed_at'},
+        )
+        and current.get('schema_version') == '1.0'
+        and current.get('profile_sha256') == identity
+        and current.get('item_id') == validated['allowed_support_items'][0]
+        and type(current.get('claimed')) is int
+        and 0 <= current['claimed'] <= validated['max_scheduled_cycles']
+    ):
+        raise WorkerError('BOUNDED_ADMISSION_CYCLE_LEDGER_INVALID_OR_CHANGED')
+    if current['claimed'] >= validated['max_scheduled_cycles']:
+        state['bounded_recovery_cycle'] = current
+        return False
+    current['claimed'] += 1
+    current['claimed_at'] = now()
+    current.pop('completed_at', None)
+    state['bounded_recovery_cycle'] = current
+    return True
+
+
+def bounded_review_existing_verified_evidence(
+    *, repo: Path, spool: Path, item: Mapping[str, str], record: dict[str, Any],
+    gate: Any, policy: Mapping[str, Any],
+) -> bool:
+    """Resume a previously issued exact evidence request without replaying it.
+
+    The original evidence-starvation recovery already consumed its one retry.
+    A diagnosis-only lane may inspect its immutable successful response and
+    exact current tracked source, but it must never queue a new edit plan.
+    """
+    if (record.get('phase') != 'blocked'
+            or record.get('reason') !=
+                'EvidenceToolError: source evidence turn budget exhausted'):
+        return False
+    rid = str(record.get('evidence_upgrade_recovery_request_id') or '')
+    original_rid = str(record.get('evidence_upgrade_original_request_id') or '')
+    expected_source = str(record.get('evidence_upgrade_source_revision') or '')
+    if (not re.fullmatch(r'[0-9a-f]{64}', rid)
+            or not re.fullmatch(r'[0-9a-f]{64}', original_rid)
+            or not re.fullmatch(r'[0-9a-f]{40}', expected_source)):
+        return False
+
+    def verified_json(path: Path):
+        try:
+            meta = path.lstat()
+            if (not stat.S_ISREG(meta.st_mode) or path.is_symlink()
+                    or meta.st_uid != os.getuid() or meta.st_nlink != 1
+                    or meta.st_mode & 0o022 or not 0 < meta.st_size <= 250000):
+                return None
+            raw = path.read_bytes()
+            if len(raw) != meta.st_size:
+                return None
+            value = json.loads(raw)
+            return (value, hashlib.sha256(raw).hexdigest()) if isinstance(value,dict) else None
+        except (OSError, TypeError, ValueError, json.JSONDecodeError):
+            return None
+
+    req = verified_json(spool/'reasoning'/'requests'/(rid+'.json'))
+    resp = verified_json(spool/'reasoning'/'responses'/(rid+'.json'))
+    if req is None or resp is None:
+        return False
+    request, request_sha = req
+    response, response_sha = resp
+    if (request_id(request) != rid
+            or request.get('request_id') != rid
+            or request.get('kind') != 'edit_plan'
+            or request.get('support_item') != item['id']
+            or response.get('request_id') != rid
+            or response.get('kind') != 'edit_plan'
+            or response.get('status') != 'succeeded'
+            or response.get('support_item') != item['id']
+            or not isinstance(response.get('result'),Mapping)):
+        return False
+    context = request.get('context')
+    ancestry = context.get('evidence_starvation_recovery') if isinstance(context,Mapping) else None
+    result = response['result']
+    if (not isinstance(ancestry,Mapping)
+            or ancestry.get('previous_request_id') != original_rid
+            or ancestry.get('corrected_source_revision') != expected_source
+            or ancestry.get('retry_limit') != 1
+            or result.get('blocked_reason')
+            or result.get('edits')
+            or not isinstance(result.get('evidence_requests'),list)):
+        return False
+    asked = []
+    for value in result['evidence_requests'][:6]:
+        if not isinstance(value,Mapping) or value.get('tool') != 'read_source':
+            continue
+        path = value.get('path')
+        if (not isinstance(path,str)
+                or not re.fullmatch(r'[A-Za-z0-9_./-]{1,220}',path)
+                or path.startswith('/') or '..' in path.split('/')
+                or path in asked or gate.path_denial_reason(path,dict(policy))):
+            continue
+        asked.append(path)
+    if not asked:
+        return False
+    receipts = []
+    for path in asked[:2]:
+        # Read current fetched protected source through Git; do not check out,
+        # write, or alter the historical repair worktree.
+        revision='origin/main:'+path
+        try:
+            size=int(run(['git','cat-file','-s',revision],cwd=repo))
+            if not 0 < size <= 500000:
+                continue
+            result_process = subprocess.run(
+                ['git','show',revision],cwd=str(repo),
+                stdout=subprocess.PIPE,stderr=subprocess.PIPE,
+                timeout=12,check=False,
+            )
+            if result_process.returncode != 0 or len(result_process.stdout) != size:
+                continue
+            receipts.append({
+                'path':path,
+                'current_source_sha256':
+                    hashlib.sha256(result_process.stdout).hexdigest(),
+                'bytes':size,
+            })
+        except (WorkerError,OSError,ValueError,TypeError):
+            continue
+    if not receipts:
+        return False
+    record.update({
+        'phase':'bounded_review_complete',
+        'bounded_review':{
+            'status':'previously_requested_source_evidence_verified',
+            'original_request_id':rid,
+            'request_sha256':request_sha,
+            'response_sha256':response_sha,
+            'historical_response_unchanged':True,
+            'read_source_receipts':receipts,
+            'current_source_count':len(receipts),
+            'diagnosis_only':True,
+            'new_reasoning_requests_issued':0,
+            'source_publication_allowed':False,
+            'source_merge_allowed':False,
+            'provider_writes_allowed':False,
+            'production_release_allowed':False,
+            'at':now(),
+        },
+        'updated_at':now(),
+    })
+    return True
+
+
+def bounded_diagnosis_step(
+    *, repo: Path, spool: Path, item: Mapping[str, str],
+    record: dict[str, Any], gate: Any, repair_policy: Mapping[str, Any],
+) -> None:
+    """Reuse governed source diagnosis but never apply edits, push, or merge."""
+    phase = record.get('phase', 'identified')
+    if phase == 'bounded_readmission_waiting':
+        rid = str(record.get('reasoning_request_id') or '')
+        if (not re.fullmatch(r'[0-9a-f]{64}', rid)
+                or rid != record.get('evidence_upgrade_recovery_request_id')):
+            raise WorkerError('BOUNDED_READMISSION_REQUEST_IDENTITY_CHANGED')
+        response = reasoning_response(spool, rid)
+        if response is None:
+            record['bounded_review'] = {
+                'status': 'awaiting_verified_source_reasoning',
+                'reasoning_request_id': rid, 'at': now(),
+            }
+            return
+        if (response.get('status') != 'succeeded'
+                or response.get('request_id') != rid
+                or response.get('support_item') != item['id']):
+            raise WorkerError('BOUNDED_READMISSION_REASONING_NOT_EXACT')
+        result = response.get('result')
+        if not isinstance(result, Mapping):
+            raise WorkerError('BOUNDED_READMISSION_RESULT_NOT_STRUCTURED')
+        # Never apply any proposed edits, tests, PRs or release instructions.
+        record.update({
+            'phase': 'bounded_review_complete',
+            'bounded_review': {
+                'status': 'verified_readmission_evidence_collected',
+                'reasoning_request_id': rid,
+                'suggested_edit_count': len(result.get('edits') or [])
+                   if isinstance(result.get('edits'), list) else 0,
+                'blocked_reason': str(result.get('blocked_reason') or '')[:700],
+                'source_publication_allowed': False,
+                'source_merge_allowed': False,
+                'production_release_allowed': False,
+                'provider_writes_allowed': False,
+                'at': now(),
+            }, 'updated_at': now(),
+        })
+        return
+    if phase not in {'identified', 'diagnosing'}:
+        record['bounded_review'] = {
+            'status': 'non_diagnostic_phase_held',
+            'phase': str(phase)[:120], 'at': now(),
+        }
+        return
+    worktree = ensure_worktree(repo, item['id'], record.get('branch'))
+    record['branch'] = run(['git', 'branch', '--show-current'], cwd=worktree)
+    request = str(record.get('reasoning_request_id') or '')
+    if phase == 'identified' or not request:
+        request = queue_reasoning(spool, kind='search_plan', item=item, context={
+            'bounded_diagnosis': True,
+            'no_source_merge_or_publication': True,
+            'no_production_release_or_provider_writes': True,
+        })
+        record.update({'phase': 'diagnosing', 'reasoning_request_id': request,
+                       'updated_at': now()})
+        return
+    response = reasoning_response(spool, request)
+    if response is None:
+        record['bounded_review'] = {
+            'status': 'awaiting_governed_reasoning',
+            'reasoning_request_id': request, 'at': now(),
+        }
+        return
+    if response.get('status') != 'succeeded':
+        record.update({
+            'phase': 'blocked',
+            'reason': 'bounded diagnosis reasoning failed: ' +
+                      str(response.get('error') or '')[:700],
+            'updated_at': now(),
+        })
+        return
+    result = response.get('result') or {}
+    if not isinstance(result, Mapping):
+        raise WorkerError('BOUNDED_DIAGNOSIS_REASONING_NOT_STRUCTURED')
+    if result.get('blocked_reason'):
+        record.update({'phase': 'blocked',
+                       'reason': str(result['blocked_reason'])[:800],
+                       'updated_at': now()})
+        return
+    sources = safe_search(
+        worktree, list(result.get('search_terms') or []), gate, repair_policy,
+        failure_identifiers=literal_failure_identifiers(item.get('evidence') or ''),
+    )
+    if not sources:
+        record.update({'phase': 'blocked',
+                       'reason': 'bounded diagnosis found no governed source evidence',
+                       'updated_at': now()})
+        return
+    # Preserve read-only diagnostic findings. An edit request or PR transition
+    # would require a distinct signed Root work-admission profile and source gate.
+    record.update({
+        'bounded_review': {
+            'status': 'source_evidence_identified',
+            'evidence_count': len(sources),
+            'governed_search_request_id': request,
+            'source_publication_allowed': False,
+            'source_merge_allowed': False,
+            'provider_writes_allowed': False,
+            'at': now(),
+        },
+        'phase': 'bounded_review_complete',
+        'updated_at': now(),
+    })
+
+
 class WorkerError(RuntimeError):
     pass
+
+
+class PatchTestFailure(WorkerError):
+    """A reproducible assertion failure, not an environment or authority error."""
+
+    def __init__(self, nodes: list[str]):
+        self.nodes = tuple(nodes)
+        super().__init__('regression test assertion failed: ' + ', '.join(self.nodes))
 
 
 def now() -> str:
@@ -285,12 +623,20 @@ def open_support_issue_records(repo: Path) -> dict[str, dict[str, Any]]:
         numbers = confirmation
 
     grouped: dict[str, list[tuple[int, str]]] = {}
+    records: dict[str, dict[str, Any]] = {}
     for number, title in numbers.items():
         item_id = support_id_from_title(title)
         if item_id:
             grouped.setdefault(item_id, []).append((number, title))
+        elif re.search(r'\bP0\b', title, re.I) and re.search(r'\bSUPPORT-', title, re.I):
+            records[f'SUPPORT-INVALID-ISSUE-{number}'] = {
+                'title': title,
+                'priority': 'P0',
+                'issue_numbers': [number],
+                'issue_count': 1,
+                'invalid_identity_reason': 'Title has no valid canonical SUPPORT ID',
+            }
 
-    records: dict[str, dict[str, Any]] = {}
     for item_id, issues in grouped.items():
         ordered = sorted(issues)
         records[item_id] = {
@@ -310,7 +656,7 @@ def open_support_issue_records(repo: Path) -> dict[str, dict[str, Any]]:
 def open_support_issue_ids(repo: Path) -> set[str]:
     return {
         item_id for item_id, issue in open_support_issue_records(repo).items()
-        if not issue.get('identity_conflict')
+        if not issue.get('identity_conflict') and not issue.get('invalid_identity_reason')
     }
 
 
@@ -329,23 +675,34 @@ def audit_support_admission(issues: Mapping[str, Mapping[str, Any]],
         key: list(value.get('issue_numbers') or [])
         for key, value in issues.items() if value.get('duplicate_issue_records')
     }
+    invalid_identities = {
+        key: {'issue_numbers': list(issue['issue_numbers']),
+              'reason': issue['invalid_identity_reason']}
+        for key, issue in issues.items() if issue.get('invalid_identity_reason')
+    }
     missing = sorted(
         item_id for item_id, issue in issues.items()
         if (issue.get('priority') == 'P0' or priorities.get(item_id) == 'P0')
-        and (item_id not in known or item_id in conflicts)
+        and (item_id not in known or item_id in conflicts or item_id in invalid_identities)
     )
     state['admission_audit'] = {
         'checked_at': now(),
         'open_issue_count': sum(int(value.get('issue_count') or 1)
                                 for value in issues.values()),
-        'logical_work_id_count': len(issues),
+        'logical_work_id_count': len(issues) - len(invalid_identities),
         'identity_conflicts': conflicts,
+        'invalid_issue_identities': invalid_identities,
         'duplicate_issue_records': duplicates,
         'unadmitted_p0': missing,
         'status': 'degraded' if missing or duplicates else 'healthy',
     }
     for item_id in missing:
-        if item_id in conflicts:
+        if item_id in invalid_identities:
+            identity = invalid_identities[item_id]
+            number = identity['issue_numbers'][0]
+            summary = f"GitHub issue #{number} is blocked from admission. {identity['reason']}."
+            owner_action = 'Reconcile the GitHub issue title with its canonical SUPPORT.md row.'
+        elif item_id in conflicts:
             summary = ('Multiple open GitHub issues share one manual SUPPORT ID; '
                        'no issue may be selected or closed by ambiguous ID.')
             owner_action = ('Assign distinct canonical IDs to GitHub issues '
@@ -1252,9 +1609,162 @@ def validate_patch(worktree: Path, test_paths: list[str], gate, policy: Mapping[
     test_env['PYTHONPATH'] = os.pathsep.join(
         [own_tools, previous_path] if previous_path else [own_tools]
     )
-    run([python_cmd, '-m', 'pytest', '-q', *selected],
-        cwd=worktree, env=test_env)
+    completed = subprocess.run(
+        [python_cmd, '-m', 'pytest', '-q', *selected],
+        cwd=worktree, env=test_env, capture_output=True, text=True, check=False,
+    )
+    if completed.returncode:
+        # Send only validated test identifiers, never arbitrary test output or
+        # potentially sensitive fixture values, into a reasoning request.
+        failures = [line for line in completed.stdout.splitlines()
+                    if line.startswith('FAILED ')]
+        nodes = []
+        for failure in failures:
+            match = re.fullmatch(
+                r'FAILED ([A-Za-z0-9_./-]+::[A-Za-z0-9_:.]+)(?:\[[^\]]*\])? - '
+                r'(?:AssertionError(?::.*)?|assert .+|Failed: DID NOT RAISE.*)',
+                failure,
+            )
+            if match and match.group(1).split('::', 1)[0] in selected:
+                nodes.append(match.group(1))
+        if (completed.returncode == 1 and failures and len(nodes) == len(failures)
+                and not any(line.startswith('ERROR ') for line in completed.stdout.splitlines())):
+            raise PatchTestFailure(sorted(set(nodes))[:12])
+        raise WorkerError(f'regression test execution failed (exit {completed.returncode}); '
+                          'not a verified assertion-only failure')
     return selected
+
+
+def validation_candidate(worktree: Path, gate, policy: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Identify an owned, bounded tracked patch without changing its bytes."""
+    if (run(['git', 'rev-parse', '--show-toplevel'], cwd=worktree) != str(worktree.resolve())
+            or run(['git', 'diff', '--cached', '--name-only'], cwd=worktree)
+            or run(['git', 'ls-files', '--others', '--exclude-standard'], cwd=worktree)):
+        return None
+    paths = sorted(changed_files(worktree))
+    if not paths or len(paths) > int(policy.get('max_changed_files', 25)):
+        return None
+    for path in paths:
+        target = worktree / path
+        if (gate.path_denial_reason(path, dict(policy)) or target.is_symlink()
+                or not target.is_file() or worktree.resolve() not in target.resolve().parents):
+            return None
+    stats = run(['git', 'diff', '--numstat', 'HEAD'], cwd=worktree).splitlines()
+    counts = [line.split('\t', 2) for line in stats]
+    if (len(counts) != len(paths)
+            or any(len(row) != 3 or not row[0].isdigit() or not row[1].isdigit()
+                   for row in counts)
+            or sum(int(row[0]) + int(row[1]) for row in counts)
+                   > int(policy.get('max_changed_lines', 800))):
+        return None
+    patch = run(['git', 'diff', '--binary', '--no-ext-diff', 'HEAD'], cwd=worktree)
+    if not patch or len(patch.encode()) > 50000:
+        return None
+    head = run(['git', 'rev-parse', 'HEAD'], cwd=worktree)
+    branch = run(['git', 'branch', '--show-current'], cwd=worktree)
+    if not re.fullmatch(r'[0-9a-f]{40}', head) or not branch:
+        return None
+    return {
+        'head': head, 'branch': branch, 'paths': paths,
+        'patch_sha256': hashlib.sha256(patch.encode()).hexdigest(),
+        'test_paths': [path for path in paths if gate.is_test_path(path, dict(policy))],
+    }
+
+
+def apply_and_validate_candidate(
+    worktree: Path, spool: Path, item: Mapping[str, str], record: dict[str, Any],
+    edits: list[Mapping[str, Any]], test_paths: list[str], gate, policy: Mapping[str, Any],
+    *, phase: str,
+) -> list[str] | None:
+    """Reuse the existing repair queue for a bounded assertion-only correction.
+
+    Never reset a worktree, re-run a denied operation, weaken the regression
+    tests, or retry an unowned or externally modified patch.
+    """
+    retry = record.get('validation_retry_candidate')
+    clean = not run(['git', 'status', '--porcelain', '--untracked-files=all'], cwd=worktree)
+    if retry is not None:
+        if (not isinstance(retry, dict)
+                or retry != validation_candidate(worktree, gate, policy)
+                or retry['branch'] != record.get('branch')):
+            raise WorkerError('validation retry candidate changed; preserve worktree for review')
+        pinned_tests = set(retry['test_paths'])
+        if any(str(edit.get('path') or '').strip() in pinned_tests for edit in edits):
+            raise WorkerError('validation retry cannot modify pinned regression tests')
+        test_paths = sorted(set(test_paths) | pinned_tests)
+    try:
+        apply_edits(worktree, edits, gate, policy)
+    except WorkerError as exc:
+        if (retry is None and phase == 'implementing'
+                and queue_bounded_anchor_correction(
+                    spool, worktree, item, record, edits, test_paths, exc, gate, policy)):
+            return None
+        raise
+    candidate = validation_candidate(worktree, gate, policy) if clean or retry is not None else None
+    if retry is not None and candidate is None:
+        raise WorkerError('validation retry exceeded owned candidate boundary')
+    try:
+        tests = validate_patch(worktree, test_paths, gate, policy)
+    except PatchTestFailure as failure:
+        attempts = int(record.get('proposal_retries') or 0)
+        # Share the existing proposal retry budget, not a second retry loop.
+        limit = min(2, max(0, int(policy.get('max_validation_retries', 2))))
+        if (candidate is None or not candidate['test_paths']
+                or candidate['branch'] != record.get('branch') or attempts >= limit
+                or candidate != validation_candidate(worktree, gate, policy)):
+            raise
+        prior_rid = str(record.get('reasoning_request_id') or '')
+        if not re.fullmatch(r'[0-9a-f]{64}', prior_rid):
+            raise
+        excerpts = source_excerpts_for_paths(
+            worktree, candidate['paths'], gate, policy,
+            terms=[node.split('::')[-1] for node in failure.nodes],
+            limit=8, content_limit=14000,
+        )
+        if not excerpts:
+            raise
+        evidence = {
+            'support_item': item['id'], 'reasoning_request_id': prior_rid,
+            'candidate': candidate, 'failed_tests': list(failure.nodes),
+            'preserved_patch': run(['git', 'diff', '--binary', '--no-ext-diff', 'HEAD'], cwd=worktree),
+        }
+        if hashlib.sha256(evidence['preserved_patch'].encode()).hexdigest() != candidate['patch_sha256']:
+            raise WorkerError('validation candidate changed while recording evidence')
+        evidence_path = spool / 'recovery-evidence' / (prior_rid + '-validation.json')
+        if evidence_path.exists():
+            if json.loads(evidence_path.read_text()) != evidence:
+                raise WorkerError('validation recovery evidence conflicts with original patch')
+        else:
+            atomic_json(evidence_path, evidence)
+        rid = queue_reasoning(
+            spool, kind='edit_plan', item=item,
+            context={
+                'validation_feedback': (
+                    'The candidate failed a regression assertion. Correct the existing source '
+                    'using the supplied current excerpts and failed test identifiers. '
+                    'Do not modify the already changed regression test files, weaken assertions, '
+                    'change authority, or perform deployment. Keep the original acceptance scope.'),
+                'failed_tests': list(failure.nodes),
+                'pinned_regression_tests': candidate['test_paths'],
+                'final_evidence_turn': True,
+                'source_excerpts': excerpts,
+                'prior_candidate_sha256': candidate['patch_sha256'],
+                'retry_number': attempts + 1,
+            },
+        )
+        if rid == prior_rid:
+            raise WorkerError('validation recovery repeated the prior request')
+        record.update({
+            'phase': phase, 'reasoning_request_id': rid,
+            'proposal_retries': attempts + 1, 'validation_retry_candidate': candidate,
+            'reason': str(failure) + '; bounded correction queued',
+            'updated_at': now(),
+        })
+        return None
+    if candidate is not None and candidate != validation_candidate(worktree, gate, policy):
+        raise WorkerError('validation changed candidate bytes; do not publish')
+    record.pop('validation_retry_candidate', None)
+    return tests
 
 
 def pr_body(item: Mapping[str, str], regression_test: str) -> str:
@@ -2484,7 +2994,7 @@ def readmit_missing_support_source_context(
 def readmit_verified_evidence_starvation_after_upgrade(
     state: dict[str, Any], eligible: list[dict[str, str]],
     repo: Path, spool: Path, gate, policy: Mapping[str, Any],
-    *, max_active: int,
+    *, max_active: int, diagnosis_only: bool = False,
 ) -> list[str]:
     """Recover one P0 item only when a verified older tool dropped an explicit read.
 
@@ -2640,7 +3150,8 @@ def readmit_verified_evidence_starvation_after_upgrade(
             if new_id == last_id:
                 continue
             record.update({
-                'phase': 'implementing',
+                'phase': ('bounded_readmission_waiting' if diagnosis_only
+                          else 'implementing'),
                 'branch': branch,
                 'reasoning_request_id': new_id,
                 'evidence_upgrade_recovery_request_id': new_id,
@@ -3364,19 +3875,42 @@ def main() -> int:
     parser.add_argument('--repo', type=Path, default=DEFAULT_REPO)
     parser.add_argument('--spool', type=Path, default=DEFAULT_SPOOL)
     parser.add_argument('--max-active', type=int, default=2)
+    parser.add_argument('--bounded-review', action='store_true')
     args = parser.parse_args()
+    bounded = (load_root_bounded_admission(
+        Path('/etc/jason-owner-release/engineering-resume/bounded-admission.json')
+    ) if args.bounded_review else None)
+    if bounded is not None:
+        if os.getuid() != 1000 or os.geteuid() != 1000:
+            raise WorkerError('BOUNDED_DIAGNOSIS_SERVICE_IDENTITY_DENIED')
+        args.max_active = bounded['max_active']
 
     repo = args.repo.resolve()
     spool = args.spool.resolve()
     state_path = spool / 'state.json'
     state = load_state(state_path)
     state.setdefault('items', {})
+    if bounded is not None:
+        if not claim_bounded_review_cycle(state, bounded):
+            print('BOUNDED_DIAGNOSIS_CYCLE_BUDGET_COMPLETE')
+            return 0
+        # Persist the claim before any GitHub read, reasoning request or
+        # state transition; interruption cannot silently reset the budget.
+        save_state(state_path, state)
 
     run(['git', 'fetch', '--no-tags', 'origin', 'main'], cwd=repo)
     support_text = run(['git', 'show', 'origin/main:SUPPORT.md'], cwd=repo)
     parsed_support = parse_support(support_text)
     auto_incidents = load_self_heal_incidents()
     development_recovery_incidents = load_development_recovery_incidents(spool)
+    if bounded is not None:
+        allowed_id = bounded['allowed_support_items'][0]
+        parsed_support = [x for x in parsed_support if x['id'] == allowed_id]
+        auto_incidents = [x for x in auto_incidents if x['id'] == allowed_id]
+        development_recovery_incidents = [
+            x for x in development_recovery_incidents if x['id'] == allowed_id]
+        if len(parsed_support) + len(auto_incidents) + len(development_recovery_incidents) != 1:
+            raise WorkerError('BOUNDED_ADMISSION_EXACT_SINGLE_CANONICAL_ITEM_REQUIRED')
     for item in auto_incidents:
         ensure_support_issue(repo, item)
     open_issue_records = open_support_issue_records(repo)
@@ -3384,11 +3918,22 @@ def main() -> int:
     # fingerprint duplicates remain one item, with every GitHub ID audited.
     open_issue_ids = {
         item_id for item_id, info in open_issue_records.items()
-        if not info.get('identity_conflict')
+        if not info.get('identity_conflict') and not info.get('invalid_identity_reason')
+        and (bounded is None
+             or item_id == bounded['allowed_support_items'][0])
     }
+    if bounded is not None and not open_issue_ids:
+        raise WorkerError('BOUNDED_ADMISSION_TARGET_NOT_OPEN_AND_UNAMBIGUOUS')
+    audit_state = {} if bounded is not None else state
+    audited_issues = ({key: value for key, value in open_issue_records.items()
+                       if key == bounded['allowed_support_items'][0]}
+                      if bounded is not None else open_issue_records)
     unadmitted_p0 = audit_support_admission(
-        open_issue_records, parsed_support + auto_incidents + development_recovery_incidents, state,
+        audited_issues, parsed_support + auto_incidents + development_recovery_incidents,
+        audit_state,
     )
+    if bounded is not None:
+        state['bounded_admission_audit'] = audit_state['admission_audit']
     support = eligible_support_items(parsed_support, open_issue_ids)
     support.extend(
         item for item in auto_incidents
@@ -3401,15 +3946,17 @@ def main() -> int:
         and item['id'] not in {existing['id'] for existing in support}
     )
     support.sort(key=lambda item: (PRIORITY.get(item['priority'], 99), item['id']))
-    state['support_state_mismatches'] = {
+    mismatch_destination = ('bounded_support_state_mismatches' if bounded is not None
+                            else 'support_state_mismatches')
+    state[mismatch_destination] = {
         'support_open_issue_not_open': sorted(
             item['id'] for item in parsed_support if item['id'] not in open_issue_records
         ),
         'issue_open_missing_support_row': sorted(
             item_id for item_id in open_issue_ids if item_id not in {item['id'] for item in parsed_support}
         ),
-        'identity_conflicts': state['admission_audit']['identity_conflicts'],
-        'duplicate_issue_records': state['admission_audit']['duplicate_issue_records'],
+        'identity_conflicts': audit_state['admission_audit']['identity_conflicts'],
+        'duplicate_issue_records': audit_state['admission_audit']['duplicate_issue_records'],
     }
     try:
         prs = open_prs(repo)
@@ -3430,31 +3977,55 @@ def main() -> int:
     gate = load_gate(repo)
     policy = gate.load_json(repo / 'config' / 'autonomous-repair-release-policy.json')
 
-    readmit_recovered_reasoning(state, support, spool, max_active=args.max_active)
-    readmit_after_verified_transport_recovery(state, support, spool, max_active=args.max_active)
-    readmit_after_verified_local_reasoning(state, support, spool, max_active=args.max_active)
-    readmit_verified_stale_clean_source(
-        state, support, repo, spool, gate, policy, max_active=args.max_active,
-    )
-    readmit_missing_support_source_context(
-        state, support, repo, spool, gate, policy, max_active=args.max_active,
-    )
-    readmit_verified_evidence_starvation_after_upgrade(
-        state, support, repo, spool, gate, policy, max_active=args.max_active,
-    )
-    resume_verified_recovery_interrupted_by_rollback(
-        state, support, repo, spool, gate, policy, max_active=args.max_active,
-    )
-    readmit_verified_malformed_source_symbol_after_upgrade(
-        state, support, repo, spool, gate, policy, max_active=args.max_active,
-    )
-    readmit_verified_legacy_search_shape_after_upgrade(
-        state, support, repo, spool, gate, policy, max_active=args.max_active,
-    )
-    reassess_model_scope_blocks(state, support, spool, args.max_active)
-    readmit_preserved_anchor_failure(
-        state, support, repo, spool, gate, policy, max_active=args.max_active)
+    if bounded is not None:
+        item = next((row for row in support
+                     if row['id'] == bounded['allowed_support_items'][0]),None)
+        blocked = state['items'].get(bounded['allowed_support_items'][0])
+        if (item is not None and isinstance(blocked,dict)
+                and bounded_review_existing_verified_evidence(
+                    repo=repo,spool=spool,item=item,record=blocked,
+                    gate=gate,policy=policy)):
+            state['bounded_recovery_cycle']['completed_at']=now()
+            state['updated_at']=now()
+            save_state(state_path,state)
+            print('BOUNDED_PREVIOUSLY_REQUESTED_EVIDENCE_VERIFIED')
+            return 0
+
+    if bounded is not None:
+        # Only the existing evidence-verified repair can readmit this one ID.
+        readmit_verified_evidence_starvation_after_upgrade(
+            state, support, repo, spool, gate, policy,
+            max_active=args.max_active, diagnosis_only=True,
+        )
+    else:
+        readmit_recovered_reasoning(state, support, spool, max_active=args.max_active)
+        readmit_after_verified_transport_recovery(state, support, spool, max_active=args.max_active)
+        readmit_after_verified_local_reasoning(state, support, spool, max_active=args.max_active)
+        readmit_verified_stale_clean_source(
+            state, support, repo, spool, gate, policy, max_active=args.max_active,
+        )
+        readmit_missing_support_source_context(
+            state, support, repo, spool, gate, policy, max_active=args.max_active,
+        )
+        readmit_verified_evidence_starvation_after_upgrade(
+            state, support, repo, spool, gate, policy, max_active=args.max_active,
+        )
+        resume_verified_recovery_interrupted_by_rollback(
+            state, support, repo, spool, gate, policy, max_active=args.max_active,
+        )
+        readmit_verified_malformed_source_symbol_after_upgrade(
+            state, support, repo, spool, gate, policy, max_active=args.max_active,
+        )
+        readmit_verified_legacy_search_shape_after_upgrade(
+            state, support, repo, spool, gate, policy, max_active=args.max_active,
+        )
+        reassess_model_scope_blocks(state, support, spool, args.max_active)
+        readmit_preserved_anchor_failure(
+            state, support, repo, spool, gate, policy, max_active=args.max_active)
     selected = select_reconcile_ids(state, support, args.max_active)
+    if bounded is not None:
+        selected = [x for x in selected
+                    if x == bounded['allowed_support_items'][0]]
 
     by_id = {item['id']: item for item in support}
     for item_id in selected:
@@ -3466,6 +4037,23 @@ def main() -> int:
             {'phase': 'identified', 'attempts': 0, 'updated_at': now()},
         )
         phase = str(record.get('phase') or 'identified')
+
+        if bounded is not None:
+            try:
+                bounded_diagnosis_step(
+                    repo=repo, spool=spool, item=item, record=record,
+                    gate=gate, repair_policy=policy,
+                )
+            except Exception as exc:
+                record.update({'phase': 'blocked',
+                               'reason': 'bounded diagnosis: ' + type(exc).__name__
+                               + ': ' + str(exc)[:800], 'updated_at': now()})
+            finally:
+                sync_support_lifecycle_notification(
+                    record, item, event_root=spool.parent /
+                    'autonomous-repair' / 'lifecycle-events',
+                )
+            continue
 
         try:
             # Complete a documentation-only closure PR after production acceptance.
@@ -3541,8 +4129,12 @@ def main() -> int:
                     if result.get('blocked_reason'):
                         record.update({'phase': 'blocked', 'reason': str(result['blocked_reason']), 'updated_at': now()})
                         continue
-                    apply_edits(worktree, list(result.get('edits') or []), gate, policy)
-                    validate_patch(worktree, list(result.get('test_paths') or []), gate, policy)
+                    tests = apply_and_validate_candidate(
+                        worktree, spool, item, record, list(result.get('edits') or []),
+                        list(result.get('test_paths') or []), gate, policy, phase='ci_repairing',
+                    )
+                    if tests is None:
+                        continue
                     commit_existing(worktree, item_id)
                     record.update({
                         'phase': 'pr_validating',
@@ -3730,7 +4322,7 @@ def main() -> int:
                 edits = list(result.get('edits') or [])
                 test_paths = list(result.get('test_paths') or [])
                 changed_tests = proposed_test_edits(edits, test_paths, gate, policy)
-                if not changed_tests:
+                if not changed_tests and record.get('validation_retry_candidate') is None:
                     retries = int(record.get('proposal_retries', 0))
                     if retries >= 2:
                         record.update({
@@ -3768,16 +4360,12 @@ def main() -> int:
                         'updated_at': now(),
                     })
                     continue
-                try:
-                    apply_edits(worktree, edits, gate, policy)
-                except WorkerError as exc:
-                    if queue_bounded_anchor_correction(
-                        spool, worktree, item, record, edits, test_paths,
-                        exc, gate, policy,
-                    ):
-                        continue
-                    raise
-                tests = validate_patch(worktree, test_paths, gate, policy)
+                tests = apply_and_validate_candidate(
+                    worktree, spool, item, record, edits, test_paths, gate, policy,
+                    phase='implementing',
+                )
+                if tests is None:
+                    continue
                 number = commit_and_pr(repo, worktree, item, tests[0])
                 record.update({
                     'phase': 'pr_validating',
@@ -3802,6 +4390,8 @@ def main() -> int:
             )
 
     state['updated_at'] = now()
+    if bounded is not None:
+        state['bounded_recovery_cycle']['completed_at'] = now()
     save_state(state_path, state)
     if unadmitted_p0:
         print('SUPPORT_ADMISSION_HEALTH=DEGRADED unmatched_p0=' + ','.join(unadmitted_p0))

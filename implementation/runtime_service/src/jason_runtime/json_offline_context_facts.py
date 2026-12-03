@@ -1,7 +1,7 @@
-"""Exact read-only JSON facts from existing offline-context legacy classifier.
+"""Exact offline-context facts shared by historical read-only and normal workers.
 
-This is a partial conversion proof. Active same-site PowerShell witness,
-10-minute lifecycle and note write/readback are NOT implemented here.
+Pure reducers validate provider evidence and reuse the existing classifier.
+The registered worker owns cadence, governed active witness and note readback.
 """
 from __future__ import annotations
 
@@ -15,6 +15,9 @@ from autonomous_remediation.json_shadow_integration import JsonShadowBoundaryErr
 from autonomous_remediation.offline_ticket_augmentation import (
     SiteContextEvidence, SiteWitness, classify_site_context,
     is_offline_ticket, render_site_context_note,
+)
+from autonomous_remediation.playbook_ticket_evidence import (
+    exact_ticket_search_record, UntrustedTicketEvidence,
 )
 from .autonomy_worker_runtime import OperationalAutonomyMaintenance
 
@@ -52,11 +55,22 @@ def reduce_offline_context_shadow(
     facts: Mapping[str, Any],
     *,
     at: datetime,
+    require_site_identity: bool = True,
 ) -> Mapping[str, Any]:
     if not isinstance(at, datetime) or at.tzinfo is None:
         raise JsonShadowBoundaryError("OFFLINE_AWARE_CLOCK_REQUIRED")
-    if capability == "service.ticket.read":
-        ticket = _one_record(result)
+    if capability in {"service.ticket.read", "service.ticket.search"}:
+        # The historical immutable read-only draft used the single-resource
+        # read. The new declaration explicitly uses the existing worker's
+        # exact-ID search; never translate the capability at runtime.
+        if capability == "service.ticket.search":
+            try:
+                ticket = exact_ticket_search_record(
+                    result, ticket_id=facts["target_id"], client_id=facts["client_id"])
+            except (UntrustedTicketEvidence, KeyError) as exc:
+                raise JsonShadowBoundaryError("OFFLINE_TICKET_SEARCH_EVIDENCE_UNVERIFIED") from exc
+        else:
+            ticket = _one_record(result)
         if _id(ticket.get("id")) != _id(facts.get("target_id")):
             raise JsonShadowBoundaryError("OFFLINE_TICKET_IDENTITY_CHANGED")
         if _id(ticket.get("companyID")) != _id(facts.get("client_id")):
@@ -105,9 +119,12 @@ def reduce_offline_context_shadow(
         if uid != facts.get("device_uid") or hostname.casefold() != str(
             facts.get("device_hostname") or "").casefold():
             raise JsonShadowBoundaryError("OFFLINE_DEVICE_IDENTITY_CONFLICT")
-        site = _id(record.get("site"))
-        site_uid = _id(record.get("siteUid") or record.get("site_uid"))
-        if not site or not site_uid:
+        for key in ("companyID", "company_id"):
+            if record.get(key) is not None and _id(record[key]) != _id(facts.get("client_id")):
+                raise JsonShadowBoundaryError("OFFLINE_DEVICE_CLIENT_CHANGED")
+        site = _id(record.get("site") or record.get("siteName") or record.get("site_name"))
+        site_uid = offline_site_id(record)
+        if require_site_identity and (not site or not site_uid):
             raise JsonShadowBoundaryError("OFFLINE_SITE_IDENTITY_UNVERIFIED")
         state = (
             True if record.get("online") is True else
@@ -116,7 +133,7 @@ def reduce_offline_context_shadow(
         return {
             "exact_target_device_identity": True,
             "target_drmm_online": state,
-            "site_name": site, "site_uid": site_uid,
+            "site_name": site or None, "site_uid": site_uid or None,
         }
     if capability == "backup.endpoint.asset.search":
         data = _provider_data(result)
@@ -137,50 +154,70 @@ def reduce_offline_context_shadow(
         peers = data.get("resource_matches")
         if not isinstance(peers, list) or len(peers) > 20:
             raise JsonShadowBoundaryError("OFFLINE_PEER_INVENTORY_INCOMPLETE")
-        site_uid = str(facts.get("site_uid") or "")
-        target_uid = str(facts.get("device_uid") or "")
-        witnesses = []
-        for raw in peers:
-            if not isinstance(raw, Mapping):
-                raise JsonShadowBoundaryError("OFFLINE_PEER_RECORD_INVALID")
-            uid = _id(raw.get("resource_id") or raw.get("uid") or raw.get("deviceUid"))
-            if not uid or uid == target_uid:
-                continue
-            if _id(raw.get("siteUid") or raw.get("site_uid")) != site_uid:
-                raise JsonShadowBoundaryError("OFFLINE_PEER_SITE_SCOPE_MISMATCH")
-            role, fixed, mobile = OperationalAutonomyMaintenance._offline_augmentation_role(raw)
-            hostname = _id(raw.get("hostname") or raw.get("hostName") or raw.get("name"))
-            if not hostname:
-                raise JsonShadowBoundaryError("OFFLINE_PEER_HOSTNAME_MISSING")
-            online = (
-                True if raw.get("online") is True else
-                False if raw.get("online") is False else None
-            )
-            witnesses.append(SiteWitness(
-                device_uid=uid, hostname=hostname, role=role,
-                online=online, fixed=fixed, mobile=mobile,
-                site_presence_confirmed=fixed and not mobile,
-                live_read_succeeded=False,
-            ))
-        evidence = SiteContextEvidence(
-            target_hostname=str(facts["device_hostname"]),
-            target_drmm_online=facts.get("target_drmm_online"),
-            target_deb_online=facts.get("target_deb_online"),
-            site_name=str(facts.get("site_name") or ""),
-            witnesses=tuple(witnesses),
-        )
-        assessment = classify_site_context(evidence)
-        return {
-            "peer_inventory_scope_verified": True,
-            "classification": assessment.state.value,
-            "assessment_fingerprint": assessment.fingerprint(),
-            "legacy_readonly_note_preview": render_site_context_note(
-                assessment,
-                target_drmm_online=evidence.target_drmm_online,
-                target_deb_online=evidence.target_deb_online,
-                site_name=evidence.site_name,
-            ),
-            "witness_count": len(witnesses),
-            "active_server_witness_attempted": False,
-        }
+        return offline_assessment_facts(facts, offline_site_witnesses(peers, facts))
     raise JsonShadowBoundaryError("OFFLINE_UNDECLARED_READ_CAPABILITY")
+
+
+def offline_site_id(record: Mapping[str, Any]) -> str:
+    """Accept the existing normalized site_id and reject conflicting aliases."""
+    values = {_id(record.get(key)) for key in ("siteUid", "site_uid", "site_id")
+              if record.get(key) not in (None, "")}
+    if len(values) > 1:
+        raise JsonShadowBoundaryError("OFFLINE_SITE_IDENTITY_CONFLICT")
+    return next(iter(values), "")
+
+
+def offline_site_witnesses(peers, facts, *, live_uid: str | None = None):
+    if not isinstance(peers, (list, tuple)) or len(peers) > 20:
+        raise JsonShadowBoundaryError("OFFLINE_PEER_INVENTORY_INCOMPLETE")
+    site_uid = str(facts.get("site_uid") or "")
+    target_uid = str(facts.get("device_uid") or "")
+    witnesses, seen = [], set()
+    for raw in peers:
+        if not isinstance(raw, Mapping):
+            raise JsonShadowBoundaryError("OFFLINE_PEER_RECORD_INVALID")
+        uid = _id(raw.get("resource_id") or raw.get("uid") or raw.get("deviceUid"))
+        if not uid or uid in seen:
+            raise JsonShadowBoundaryError("OFFLINE_PEER_IDENTITY_AMBIGUOUS")
+        seen.add(uid)
+        if not site_uid or offline_site_id(raw) != site_uid:
+            raise JsonShadowBoundaryError("OFFLINE_PEER_SITE_SCOPE_MISMATCH")
+        for key in ("companyID", "company_id"):
+            if raw.get(key) is not None and _id(raw[key]) != _id(facts.get("client_id")):
+                raise JsonShadowBoundaryError("OFFLINE_PEER_CLIENT_CHANGED")
+        if uid == target_uid:
+            continue
+        role, fixed, mobile = OperationalAutonomyMaintenance._offline_augmentation_role(raw)
+        hostname = _id(raw.get("hostname") or raw.get("hostName") or raw.get("name"))
+        if not hostname:
+            raise JsonShadowBoundaryError("OFFLINE_PEER_HOSTNAME_MISSING")
+        online = True if raw.get("online") is True else False if raw.get("online") is False else None
+        live = uid == live_uid
+        if live and not (role == "server" and fixed and not mobile and online is True):
+            raise JsonShadowBoundaryError("OFFLINE_ACTIVE_WITNESS_UNVERIFIED")
+        witnesses.append(SiteWitness(device_uid=uid, hostname=hostname, role=role,
+            online=online, fixed=fixed, mobile=mobile,
+            site_presence_confirmed=fixed and not mobile, live_read_succeeded=live))
+    if live_uid is not None and live_uid not in seen:
+        raise JsonShadowBoundaryError("OFFLINE_ACTIVE_WITNESS_SCOPE_CHANGED")
+    return tuple(witnesses)
+
+
+def offline_assessment_facts(facts, witnesses, *, active_attempted=False):
+    evidence = SiteContextEvidence(
+        target_hostname=str(facts["device_hostname"]),
+        target_drmm_online=facts.get("target_drmm_online"),
+        target_deb_online=facts.get("target_deb_online"),
+        site_name=str(facts.get("site_name") or "") or None,
+        witnesses=tuple(witnesses))
+    assessment = classify_site_context(evidence)
+    return {
+        "peer_inventory_scope_verified": True,
+        "classification": assessment.state.value,
+        "assessment_fingerprint": assessment.fingerprint(),
+        "legacy_readonly_note_preview": render_site_context_note(
+            assessment, target_drmm_online=evidence.target_drmm_online,
+            target_deb_online=evidence.target_deb_online, site_name=evidence.site_name),
+        "witness_count": len(witnesses),
+        "active_server_witness_attempted": active_attempted,
+    }

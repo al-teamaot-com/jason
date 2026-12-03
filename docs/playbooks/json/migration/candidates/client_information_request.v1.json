@@ -24,16 +24,19 @@
     "maximum_send_attempts": 1
   },
   "migration": {
-    "source_conversion": "source_catalog_120_and_intent_planner_not_accepted",
+    "source_conversion": "source_catalog_120_intent_and_json_ledger_binding_not_accepted",
     "legacy_registry_version": "1.0.0",
     "legacy_source_blob_sha": "d073ca8a92f661f0a546e2ca6cc5c9433ea03b82",
     "source_map": "docs/playbooks/json/migration/source_maps/client_information_request.source-map.json",
     "missing_or_unimplemented_parity": [
-      "Exact resumed originating playbook authority from persisted worker state not fully composed with JSON runtime",
-      "Existing SQLiteClientQuestionLedger reservation, uncertain-send reconciliation, reply verifier and 10-day expiration not wired to JSON interpreter",
+      "The actual NotificationHistory contract has no exact TicketNote/message/body correlation or successful-delivery field; templateName and notificationSentTime alone cannot prove this catalog question was delivered, so delivery_correlation_unavailable remains pending even for historical advanced states",
+      "No actual originating JSON diagnostic currently exposes a typed original-run and step continuation; a verified reply remains reply_verified with origin_resume_unavailable, never resumed through a legacy phase callback or by bypassing a legacy hold",
+      "The existing ledger now retains exact JSON version, fingerprint, activation, selection, origin, catalog, body and recipient bindings and performs provider-read-only recovery and bounded aging, but no normal-worker client-information binding is registered",
+      "Except for the existing legacy JQ-001 intake, an actual originating diagnostic must persist and corroborate the exact missing-fact handoff before a JSON worker can request a catalog question; ticket prose is not diagnostic authority",
+      "The actual external Ticket Core worker requires separately reviewed policy consumption, legacy holds and loaded readiness before any ticket-selection publication; Runtime and MCP policy readback alone is insufficient",
       "External notification provider write, independent new same-contact recipient history and note readback not accepted in isolated live preproduction",
       "Server-side immutable catalog body reconstruction and client profile/Owner promotion must be independently verified for source version and exact action",
-      "One send per ticket/question/evidence fingerprint across crashes and duplicates needs full end-to-end acceptance"
+      "One send per exact JSON run, ticket, question and evidence across crashes, original-claim recovery, verified reply and actual originating continuation still needs full end-to-end acceptance"
     ],
     "accepted_for_execution": false,
     "production_activation_authorized": false
@@ -45,7 +48,7 @@
     "owner": "AOT",
     "source": "docs/playbooks/Jason-Client-Information-Requests-Round1.md",
     "target_type": "ticket",
-    "version": "1.0.0-migration.2"
+    "version": "1.0.0-migration.4"
   },
   "schema_version": 1,
   "scope": {
@@ -66,6 +69,11 @@
       "contact_email_fingerprint",
       "question_id",
       "evidence_sha256",
+      "json_binding_json",
+      "recipient_sha256",
+      "catalog_sha256",
+      "body_sha256",
+      "created_at",
       "baseline_notification_id",
       "outbound_note_id",
       "reply_note_id",
@@ -80,8 +88,24 @@
       "delivery_pending",
       "awaiting_reply",
       "reply_verified",
+      "aging_review_required",
       "resumed"
     ],
+    "origin_resume_dependency": {
+      "required": "actual originating JSON binding with exact original run, activation, fingerprint and resume step",
+      "implemented": false,
+      "verified_reply_waiting_reason": "origin_resume_unavailable",
+      "legacy_phase_fallback_allowed": false,
+      "legacy_hold_bypass_allowed": false
+    },
+    "delivery_verification_dependency": {
+      "required": "independent provider proof correlating successful delivery to the exact outbound question and original recipient",
+      "implemented": false,
+      "waiting_reason": "delivery_correlation_unavailable",
+      "same_recipient_history_is_delivery_proof": false,
+      "internal_template_id_is_provider_template_name": false,
+      "provider_contract_reference": "https://www.autotask.net/help/developerhelp/content/apis/REST/Entities/NotificationHistoryEntity.htm"
+    },
     "never_resend_indeterminate": true,
     "aging_review_days": 10
   },

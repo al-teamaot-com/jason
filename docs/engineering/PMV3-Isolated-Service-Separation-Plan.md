@@ -75,7 +75,6 @@ All initial services are deliberately configured `required: false` while the arc
 | `tools/engineering_pipeline.py` (support, TODO, development stages) | PMV3 sequential work dispatcher | Keep existing approved worker authority; split process scheduling into independent workers, retaining support-first and claim/idempotency semantics |
 | `tools/engineering_supervisor.py` and TODO reconciliation stage | PMV3 inline monitoring and retries | Work Reconciliation service; only advisory until exact state parity and bounded retry/claim acceptance are proven |
 | `tools/todo_engineering_intake.py` | Owner-approved TODO admission | Existing TODO authority remains canonical; independent worker must consume this authority, never create a second queue |
-| `tools/pr_integration_source_reconciler.py` and `tools/pmv3_integration_queue.py` | Protected-main integration | Retain PMV3 core integration admission and the protected-main gate |
 | `tools/todo_release_bridge.py` | Release and TODO acceptance reconciliation | Release Evidence and Operational Acceptance services provide facts; PMV3 retains exact-SHA production admission and authoritative closure |
 | `tools/pmv3_engineering_controller.py` | Global pipeline passes and retry loop | Delete redundant looping logic **only after** individual worker supervision proves forward progress, no duplicate claims, and accurate blocker classification |
 | `tools/release_breaker_recovery_manager.py` | Protected release-safety recovery | Remains in trusted Production Manager/release-control path; never moved to an unprivileged advisory worker |
@@ -282,30 +281,6 @@ No production staging has occurred by merely merging this source; deployment
 still requires the full protected-main release-scope review, explicit Owner
 exact-SHA authorization, native rollback checks and ticket-continuity
 verification. Enabling timers is explicitly outside Stage A.
-
-### Source-only engineering-lane admission safety
-
-`tools/independent_governed_lane.py` protects the future support, TODO-intake,
-development, and supervisor services against the earlier monolithic pipeline's
-support-first dependency and single production-transaction requirements.
-The three write-capable engineering lanes use one local nonblocking lock and
-fresh exact-source support receipt, avoiding duplicate concurrent claims while
-preserving each timer's own failure domain. The independent supervisor remains
-unblocked by unrelated worker work. The actual native worker binaries must
-match the pinned managed source, and the wrapper holds the existing
-production-transaction shared lock for the **entire** worker execution.
-Source-only tests exercise missing support, stale/failed support, source drift,
-existing production transactions, concurrent lane locks, and identity
-checks. The helper is not installed; it is not a production workaround for
-unresolved `BLOCKED_SCOPE`, and it does not confer new ticket or provider
-write permission.
-
-A later gated start also requires the **loaded legacy controller systemd
-state** `ActiveState=inactive` and `ConditionResult=no` and the exact persisted
-Owner pause drop-in directive. The presence of a pause receipt alone is not
-sufficient: if native reconciliation removes the drop-in, if systemd sees the
-old controller as active, or if either proof is unavailable, every proposed
-new engineering lane fails closed before executing a native worker.
 
 ## PMv3.2 Stage 1 — Documentation failure isolation (source-only)
 

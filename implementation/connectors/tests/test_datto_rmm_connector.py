@@ -516,8 +516,17 @@ def test_software_inventory_uses_bounded_default_page_size() -> None:
     )
 
     assert path == "/api/v2/audit/device/device-1/software"
-    assert params["page"] == 1
+    assert params["page"] == 0
     assert params["max"] == 50
+
+
+def test_software_inventory_accepts_zero_based_pages() -> None:
+    for requested_page, expected_page in ((0, 0), (1, 1), (3, 3), (-1, 0)):
+        _, params = DattoRmmConnector._resolve_operation(
+            "datto_rmm.device.software.list",
+            {"resource_id": "device-1", "page": requested_page},
+        )
+        assert params["page"] == expected_page
 
 
 def test_software_inventory_caps_requested_page_size() -> None:

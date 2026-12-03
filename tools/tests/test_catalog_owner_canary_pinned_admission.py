@@ -1,4 +1,4 @@
-"""Only one reviewed test-only owner-canary delta may coexist with the sealed catalog image."""
+"""Only individually reviewed test revisions may coexist with the sealed catalog image."""
 import hashlib
 import subprocess
 from pathlib import Path
@@ -13,7 +13,9 @@ def test_reviewed_test_revision_is_protected_and_not_runtime():
     assert '/tests/' in a.OWNER_CANARY_TEST_PATH
     assert a.OWNER_CANARY_TEST_PATH not in (a.SERVER_PATH,)
     current=(ROOT/a.OWNER_CANARY_TEST_PATH).read_bytes()
-    assert hashlib.sha256(current).hexdigest()==a.OWNER_CANARY_REVIEWED_SHA256
+    revisions = dict((digest, commit) for commit, digest in a.OWNER_CANARY_REVIEWED_REVISIONS)
+    commit = revisions[hashlib.sha256(current).hexdigest()]
+    assert a.git(ROOT, "show", commit + ":" + a.OWNER_CANARY_TEST_PATH) == current
 
 def test_approved_test_only_change_requires_exact_pin_and_ancestor(monkeypatch):
     old=b'older sealed catalog test'
@@ -40,3 +42,20 @@ def test_reviewed_commit_blob_must_match(monkeypatch):
 def test_exact_unmodified_test_blob_does_not_need_exception(monkeypatch):
     monkeypatch.setattr(a,'git',lambda *args:pytest.fail('no pinned Git blob read for unchanged source'))
     a.verified_owner_canary_test_only(ROOT,original=b'sealed',protected=b'sealed',current=b'sealed',main_sha='a'*40)
+
+
+def test_original_reviewed_canary_remains_admitted_on_original_protected_main():
+    current = a.git(ROOT, "show", a.OWNER_CANARY_REVIEWED_COMMIT + ":" + a.OWNER_CANARY_TEST_PATH)
+    a.verified_owner_canary_test_only(
+        ROOT, original=b"sealed historical catalog test",
+        protected=b"sealed historical catalog test", current=current,
+        main_sha="2dd451deb3633c112c7b6998e378cb1b179cefa0")
+
+
+def test_signed_owner_successor_cannot_use_prior_main_as_approval():
+    current = (ROOT / a.OWNER_CANARY_TEST_PATH).read_bytes()
+    with pytest.raises(a.CatalogScopeDenied, match="CATALOG_SOURCE_BLOB_CHANGED"):
+        a.verified_owner_canary_test_only(
+            ROOT, original=b"sealed historical catalog test",
+            protected=b"sealed historical catalog test", current=current,
+            main_sha="2dd451deb3633c112c7b6998e378cb1b179cefa0")

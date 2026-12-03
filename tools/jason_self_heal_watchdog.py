@@ -28,7 +28,6 @@ from typing import Any, Mapping
 
 from issue_resolution_engine import acceptance_text, correlate_failures, update_recurrence_memory
 from jason_host_storage_health import storage_capacity_failures
-from engineering_supervisor import critical_support_disposition, ENGINEERING_STALL_CYCLES
 
 DEFAULT_ROOT = Path("/var/lib/jason/openclaw/self-heal")
 HEALTH_URL = "http://127.0.0.1:9467/metrics"
@@ -54,31 +53,21 @@ PMV4_E_MARKER = Path("/etc/jason-owner-release/pmv4-e/replacement-retirement-acc
 PMV4_E_GUARD = Path("/usr/local/lib/jason/pmv4-e-bootstrap/native/tools/pmv4_e_unit_admission.py")
 PMV4_E_TIMERS = (
     "jason-pmv4-component-release.timer",
-    "jason-pmv4-engineering.timer",
     "jason-self-heal-watchdog.timer",
 )
-PMV4_E_ENGINEERING_SERVICE = "jason-pmv4-engineering.service"
 PMV4_E_ROOT_RECONCILE_PATH = "jason-pmv4-component-reconcile.path"
-ENGINEERING_SOURCE_LINK = Path.home() / ".local/lib/jason/engineering-worker-source"
 CURRENT_RELEASE_LINK = Path("/opt/jason/current")
 ROOT_HOST_RECONCILER = Path("/usr/local/lib/jason/release_host_reconcile_worker.py")
 PMV4_E_ROOT_HOST_RECONCILER = Path("/usr/local/lib/jason/pmv4-e-bootstrap/native/tools/release_host_reconcile_worker.py")
 PMV4_E_RELEASES_ROOT = Path("/usr/local/lib/jason/pmv4-e-bootstrap/releases")
 SCHEDULED_ARTIFACTS = (
-    ("support_repair_worker", "tools/support_repair_host_worker.py", Path.home() / ".local/lib/jason/support_repair_host_worker.py"),
-    ("owner_approved_development_worker", "tools/owner_approved_development_worker.py", Path.home() / ".local/lib/jason/owner_approved_development_worker.py"),
-    ("engineering_supervisor", "tools/engineering_supervisor.py", Path.home() / ".local/lib/jason/engineering_supervisor.py"),
     ("release_breaker_recovery_manager", "tools/release_breaker_recovery_manager.py", Path.home() / ".local/lib/jason/release_breaker_recovery_manager.py"),
-    ("engineering_evidence_tools", "tools/engineering_evidence_tools.py", Path.home() / ".local/lib/jason/engineering_evidence_tools.py"),
-    ("todo_engineering_intake", "tools/todo_engineering_intake.py", Path.home() / ".local/lib/jason/todo_engineering_intake.py"),
-    ("todo_release_bridge", "tools/todo_release_bridge.py", Path.home() / ".local/lib/jason/todo_release_bridge.py"),
     ("self_heal_watchdog", "tools/jason_self_heal_watchdog.py", Path.home() / ".local/lib/jason/jason_self_heal_watchdog.py"),
     ("issue_resolution_engine", "tools/issue_resolution_engine.py", Path.home() / ".local/lib/jason/issue_resolution_engine.py"),
     ("root_host_reconciler", "tools/release_host_reconcile_worker.py", ROOT_HOST_RECONCILER),
 )
 REQUIRED_USER_TIMERS = (
     "jason-release-manager.timer",
-    "jason-support-repair-worker.timer",
     "jason-self-heal-watchdog.timer",
 )
 PROVIDER_CANARY_REPORT = Path("/var/lib/jason/provider-health-canaries.json")
@@ -431,30 +420,6 @@ def production_convergence_failures(
         evidence["current_release"] = str(current_release) if current_release else None
         if current_release != baseline_dir.resolve():
             failures.append("production_convergence_current_release_drift")
-
-        try:
-            engineering_source = ENGINEERING_SOURCE_LINK.resolve(strict=True)
-        except (FileNotFoundError, OSError):
-            engineering_source = None
-        evidence["engineering_source"] = str(engineering_source) if engineering_source else None
-        engineering_revision = None
-        if engineering_source is not None:
-            result = run(["git", "-C", str(engineering_source), "rev-parse", "HEAD"], timeout=10)
-            candidate = result.stdout.strip().casefold() if result.returncode == 0 else ""
-            engineering_revision = candidate if SHA_RE.fullmatch(candidate) else None
-        evidence["engineering_source_revision"] = engineering_revision
-        if control_mode=="replacement" and engineering_revision is not None:
-            ancestry=run([
-                "git","-C",str(engineering_source),"merge-base",
-                "--is-ancestor",desired_revision,engineering_revision,
-            ],timeout=10)
-            clean=run(["git","--no-optional-locks","-C",str(engineering_source),"status","--porcelain"],timeout=10)
-            engineering_matches=(ancestry.returncode==0 and clean.returncode==0
-                                 and not clean.stdout.strip())
-        else:
-            engineering_matches=engineering_revision==desired_revision
-        if not engineering_matches:
-            failures.append("production_convergence_engineering_source_drift")
 
         scheduled_artifacts: dict[str, Any] = {}
         for name, relative, installed in SCHEDULED_ARTIFACTS:
@@ -914,89 +879,6 @@ def health_metrics() -> tuple[dict[str, float], str | None]:
     return metrics, None
 
 
-ENGINEERING_EVIDENCE_MAX_AGE = 15 * 60
-ENGINEERING_STAGE_MAX_AGE = 20 * 60
-ENGINEERING_ACTIVE_STALL_CYCLES = 12
-
-
-def engineering_progress_failures(root: Path, *, observed_at: datetime | None = None) -> tuple[list[str], dict[str, Any]]:
-    """Independently inspect engineering outcome evidence, not unit exit codes.
-
-    In-flight work and real pauses are not proof of recovery. Retain an already
-    observed engineering incident until a fresh completed detector readback.
-    No worker state, retry budget, owner authority, or production lock is changed.
-    """
-    now_at = observed_at or datetime.now(timezone.utc)
-    spool = root.parent / "support-repair"
-    pipeline = read_json(spool / "engineering-pipeline-state.json")
-    supervisor = read_json(spool / "engineering-supervisor-state.json")
-    controller = read_json(spool / "pmv3-engineering-controller-state.json")
-    prior = read_json(root / "state.json")
-    prior_failures = prior.get("failures")
-    retained = sorted({s for s in prior_failures
-                       if isinstance(s, str) and s.startswith("engineering_progress_")}) if isinstance(prior_failures, list) else []
-    evidence = {"pipeline_status": pipeline.get("status"),
-                "controller_status": controller.get("status"),
-                "supervisor_status": supervisor.get("status"),
-                "unchanged_cycles": supervisor.get("unchanged_cycles")}
-
-    def age(value):
-        stamp = _parse_iso8601(value)
-        return (now_at - stamp).total_seconds() if stamp else None
-
-    def fresh(value, limit=ENGINEERING_EVIDENCE_MAX_AGE):
-        seconds = age(value)
-        return seconds is not None and 0 <= seconds <= limit
-
-    if ((spool / "pmv3-engineering-owner-pause.json").is_file()
-            or (controller.get("status") == "deferred"
-                and controller.get("reason") == "production_transaction_active"
-                and fresh(controller.get("finished_at")))):
-        return retained, {**evidence, "probe_status": "governed_pause_pending_verification"}
-    if pipeline.get("status") == "running":
-        stages = pipeline.get("stages")
-        times = [pipeline.get("started_at")]
-        if isinstance(stages, Mapping):
-            times.extend(row.get("checked_at") for row in stages.values() if isinstance(row, Mapping))
-        if any(fresh(value, ENGINEERING_STAGE_MAX_AGE) for value in times):
-            return retained, {**evidence, "probe_status": "running_pending_verification"}
-        return ["engineering_progress_evidence_stale"], {**evidence, "probe_status": "running_stale"}
-
-    started = _parse_iso8601(pipeline.get("started_at"))
-    finished = _parse_iso8601(pipeline.get("finished_at"))
-    inspected = _parse_iso8601(supervisor.get("observed_at"))
-    if (pipeline.get("status") not in {"healthy", "degraded"}
-            or not fresh(pipeline.get("finished_at"))
-            or not started or not finished or not inspected
-            or not started <= inspected <= finished):
-        return ["engineering_progress_evidence_unknown"], {**evidence, "probe_status": "unknown"}
-    cycles = supervisor.get("unchanged_cycles")
-    if type(cycles) is not int or cycles < 0:
-        return ["engineering_progress_evidence_unknown"], {**evidence, "probe_status": "unknown"}
-
-    failures = []
-    route = critical_support_disposition(pipeline, supervisor)
-    evidence["critical_support_route"] = route
-    blocker = pipeline.get("critical_support_blocker")
-    ids = blocker.get("blocked_items") if isinstance(blocker, Mapping) else None
-    evidence["critical_support_ids"] = [i for i in ids if isinstance(i, str)][:12] if isinstance(ids, list) else []
-    if (route == "diagnostic_review"
-            or (route == "recoverable"
-                and "engineering_progress_critical_support_stalled" in retained)):
-        failures.append("engineering_progress_critical_support_stalled")
-    if pipeline.get("failed_work_stages") and (
-            cycles >= ENGINEERING_STALL_CYCLES or controller.get("status") == "bounded_stall"):
-        failures.append("engineering_progress_worker_stage_stalled")
-    if (supervisor.get("reason") == "internal_recovery_needed"
-            and cycles >= ENGINEERING_STALL_CYCLES):
-        failures.append("engineering_progress_approved_work_stalled")
-    if (type(supervisor.get("active")) is int and supervisor["active"] > 0
-            and cycles >= ENGINEERING_ACTIVE_STALL_CYCLES):
-        failures.append("engineering_progress_active_work_not_advancing")
-    # A real external gate alone is not an engineering defect or a new grant.
-    return sorted(set(failures)), {**evidence, "probe_status": "completed"}
-
-
 def detect(root: Path = DEFAULT_ROOT) -> tuple[list[str], dict[str, Any]]:
     failures: list[str] = []
     evidence: dict[str, Any] = {}
@@ -1035,10 +917,6 @@ def detect(root: Path = DEFAULT_ROOT) -> tuple[list[str], dict[str, Any]]:
     workflow_failures, workflow_evidence = stale_operational_work_failures()
     evidence["stale_operational_work"] = workflow_evidence
     failures.extend(workflow_failures)
-
-    engineering_failures, engineering_evidence = engineering_progress_failures(root)
-    evidence["engineering_progress"] = engineering_evidence
-    failures.extend(engineering_failures)
 
     admission_failures, admission_evidence = autonomy_admission_failures()
     evidence["autonomy_admission"] = admission_evidence
@@ -1122,33 +1000,6 @@ def non_disruptive_release_guard():
         os.close(fd)
 
 
-def request_engineering_worker() -> str:
-    """Bound watchdog worker activation to the same production mutex."""
-    control_mode=pmv4_e_controlplane_mode()
-    if control_mode=="denied":
-        return "deferred_pmv4_e_root_acceptance_invalid"
-    if control_mode == "replacement":
-        try:
-            routing = accepted_engineering_manager_routing()
-        except (ImportError, OSError, ValueError, TypeError, subprocess.SubprocessError):
-            return "deferred_engineering_manager_successor_invalid"
-        if routing:
-            # Durable incident intake already exists. The normal system timer
-            # consumes it without giving this unprivileged watchdog root start authority.
-            return "queued_for_verified_system_engineering_timer"
-    target=(PMV4_E_ENGINEERING_SERVICE
-            if control_mode=="replacement" else "jason-support-repair-worker.service")
-    with non_disruptive_release_guard() as admitted:
-        if not admitted:
-            return "deferred_production_transaction_or_unavailable_lock"
-        result = run(
-            ["systemctl", "--user", "start", "--no-block",target],
-            timeout=10,
-        )
-        return ("requested" if result.returncode == 0
-                else "systemd_start_failed_rc_" + str(result.returncode))
-
-
 def recovery_evidence_ready(failures: list[str]) -> bool:
     # Missing/invalid manager routing or source evidence is not a verified
     # recoverable container failure. Retain all detected symptoms, but do not
@@ -1195,7 +1046,6 @@ def queue_support_repair(root: Path, fp: str, failures: list[str], evidence: Map
         "state": "repair_required",
     }
     path = root / "incidents" / f"{fp}.json"
-    incident["worker_activation"] = request_engineering_worker()
     atomic_json(path, incident)
     return path
 
@@ -1228,12 +1078,6 @@ def queue_resolution_incident(root: Path, incident: Mapping[str, Any], evidence:
         "state": "repair_required",
     }
     path = root / "incidents" / f"{fp}.json"
-    # Disk capacity is an owner-reviewed host-maintenance decision, not a
-    # grant to the engineering worker to remove caches or rollback artifacts.
-    if str(incident.get("family")) != "host_storage_capacity":
-        payload["worker_activation"] = request_engineering_worker()
-    else:
-        payload["worker_activation"] = "deferred_owner_storage_approval"
     atomic_json(path, payload)
     return path
 
