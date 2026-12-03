@@ -23,6 +23,13 @@ def initial_args():
     anchor = {name: (repo / name).read_bytes() for name in names}
     source = {name: (repo / name).read_bytes() for name in p.TRUSTED_FILES}
     observed = {path: original.get(path) for path in p.initial_anchor_targets(anchor)}
+    # The repository's newer unit template contains the timer paths as a
+    # SOURCE-ONLY proposal. The original installed V1 Root executor has not
+    # adopted them; model that exact pre-first-trust state in this fixture.
+    source_only = b"ReadWritePaths=/home/al/.config/systemd/user /etc/jason/release-readback-recovery\n"
+    unit_before = observed[p.EXECUTOR_UNIT]
+    assert unit_before.count(source_only) == 1
+    observed[p.EXECUTOR_UNIT] = unit_before.replace(source_only, b"", 1)
     config = json.loads(observed[p.CONFIG])
     evidence = dict(predecessor_scope=old.digest, policy_digest=config["policy_digest"],
         unchanged_files={str(p.APPROVAL_POLICY): p.hash_bytes(original[p.APPROVAL_POLICY]),
