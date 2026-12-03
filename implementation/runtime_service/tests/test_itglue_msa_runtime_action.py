@@ -1,0 +1,211 @@
+"""Exact J-102 prepared-plan binding of MSA mapping to existing Teams authority."""
+from dataclasses import replace
+from datetime import timedelta
+from hashlib import sha256
+from types import SimpleNamespace
+
+import pytest
+
+from kernel.capabilities import (
+    CapabilityLifecycle, CapabilityRegistryService, InMemoryCapabilityRegistry,
+)
+from kernel.client_boundaries.repositories import InMemoryClientBoundaryRepository
+from kernel.execution_providers import (
+    ExecutionProviderRegistryService, InMemoryExecutionProviderRegistry,
+)
+from orchestrator.governed_execution_ledger import SQLiteGovernedExecutionLedger
+from jason_runtime.itglue_msa_mapping import GovernedMsaMapping
+from jason_runtime.itglue_msa_runtime_action import (
+    CAPABILITY, PROVIDER, PROFILE_ENV, PROFILE,
+    GovernedMsaBoundaryInvoker, mapping_runtime_enabled,
+    register_msa_mapping_foundation,
+)
+from test_itglue_msa_plan_approval import (
+    fixture as approved_plan, FakeCatalog, POLICY, Audit, NOW,
+    APPROVAL_ID,
+)
+
+
+def source(tmp_path, monkeypatch):
+    monkeypatch.setenv(PROFILE_ENV, PROFILE)
+    catalog, boundaries, audit = FakeCatalog(), InMemoryClientBoundaryRepository(), Audit()
+    catalog.company_row["creditHold"] = None
+    # This separately reviewed provider fact is the only source that may
+    # establish account eligibility in the mapping policy.
+    preliminary = GovernedMsaMapping(
+        inventory=catalog, boundaries=boundaries, audit=audit,
+        approval=SimpleNamespace(approved=lambda **_: False),
+        policy=POLICY, now=lambda: NOW,
+    )
+    _, digest = preliminary.exact_source_scope(
+        actor="admin", company_id=101, itglue_org_id=202)
+    signed, receipts, requests, grants, scope = approved_plan(
+        tmp_path, scope_hash=digest)
+    control = GovernedMsaMapping(
+        inventory=catalog, boundaries=boundaries, audit=audit,
+        approval=signed, policy=POLICY, now=lambda: NOW,
+    )
+    original = requests.steps(APPROVAL_ID)[0]
+    fingerprint = grants.decision_receipt(APPROVAL_ID)["plan_fingerprint"]
+    child_id = "planstep-" + sha256(
+        (APPROVAL_ID + "|" + original.execution_id + "|" + fingerprint).encode()
+    ).hexdigest()
+    ledger = SQLiteGovernedExecutionLedger(
+        str(tmp_path/"execution.sqlite3"), clock=lambda: NOW + timedelta(minutes=1))
+    ledger.initialize()
+    reservation = ledger.reserve_approved_plan_step(
+        approval_id=child_id, parent_approval_id=APPROVAL_ID,
+        plan_fingerprint=fingerprint, request=original,
+        expires_at=scope.expires_at,
+    )
+    request = replace(original, approval_id=child_id,
+        idempotency_key=reservation.idempotency_key,
+        authority_allowed=True, approval_present=True,
+        authority_context_id="synthetic-authenticated-JKD-context")
+    resolution = SimpleNamespace(
+        capability_name=CAPABILITY, selected_provider_id=PROVIDER,
+    )
+    runner = GovernedMsaBoundaryInvoker(control, signed, ledger)
+    return runner, request, resolution, catalog, boundaries, audit
+
+
+def test_default_off_registers_only_dormant_capability(monkeypatch):
+    monkeypatch.delenv(PROFILE_ENV, raising=False)
+    capabilities=CapabilityRegistryService(registry=InMemoryCapabilityRegistry())
+    providers=ExecutionProviderRegistryService(registry=InMemoryExecutionProviderRegistry())
+    assert not register_msa_mapping_foundation(
+        capabilities=capabilities, providers=providers, now=NOW)
+    definition = capabilities.get(capability_name=CAPABILITY, version="1.0")
+    assert definition.lifecycle_status is CapabilityLifecycle.BUILDING
+
+
+def test_enabled_registration_never_mints_approval_or_mapping(monkeypatch):
+    monkeypatch.setenv(PROFILE_ENV, PROFILE)
+    caps=CapabilityRegistryService(registry=InMemoryCapabilityRegistry())
+    providers=ExecutionProviderRegistryService(registry=InMemoryExecutionProviderRegistry())
+    assert register_msa_mapping_foundation(
+        capabilities=caps, providers=providers, now=NOW)
+    definition = caps.get(capability_name=CAPABILITY, version="1.0")
+    assert definition.lifecycle_status is CapabilityLifecycle.ACTIVE
+    assert definition.approval.required
+    assert definition.maximum_attempts == 1
+
+
+@pytest.mark.parametrize("value", ["on","yes","admin","full"])
+def test_other_activation_profiles_are_denied(monkeypatch,value):
+    monkeypatch.setenv(PROFILE_ENV,value)
+    with pytest.raises(PermissionError,match="EXACT_RUNTIME_PROFILE_REQUIRED"):
+        mapping_runtime_enabled()
+
+
+def test_real_signed_teams_exact_j102_plan_prepared_and_provider_readback(tmp_path,monkeypatch):
+    runner, request, resolution, catalog, ledger, audit = source(tmp_path,monkeypatch)
+    first=runner.prepare_execution_plan(request=request,resolution=resolution)
+    next_prepared=runner.prepare_execution_plan(request=request,resolution=resolution)
+    assert first.plan.fingerprint==next_prepared.plan.fingerprint
+    assert first.plan.normalized_payload["company_id"]==101
+    runner.execution_ledger.authorize_execution_plan(request, first.plan)
+    runner.execution_ledger.verify_execution_plan(request,next_prepared.plan)
+    result=runner.invoke_execution_plan(request=request,resolution=resolution,prepared=next_prepared)
+    assert result.output["status"]=="verified"
+    assert result.output["approval_id"]==APPROVAL_ID
+    assert ledger.find_active_for_client(client_id="101",provider="it_glue")
+    assert ledger.find_active_for_external_tenant(provider="it_glue",external_tenant_id="202")
+    assert len(audit.events)==2
+
+
+@pytest.mark.parametrize("change", [
+    ("accountStatus", "Credit Hold"),
+    ("companyNumber","another-tenant"),
+])
+def test_changed_autotask_source_after_approved_plan_denied(tmp_path,monkeypatch,change):
+    runner, request, resolution, catalog, ledger, audit = source(tmp_path,monkeypatch)
+    first=runner.prepare_execution_plan(request=request,resolution=resolution)
+    runner.execution_ledger.authorize_execution_plan(request,first.plan)
+    catalog.company_row[change[0]]=change[1]
+    with pytest.raises((ValueError,PermissionError)):
+        runner.prepare_execution_plan(request=request,resolution=resolution)
+    assert ledger.find_active_for_client(client_id="101",provider="it_glue") is None
+
+
+def test_provider_sync_change_immediately_before_write_denied(tmp_path,monkeypatch):
+    runner, request, resolution, catalog, ledger, audit = source(tmp_path,monkeypatch)
+    first=runner.prepare_execution_plan(request=request,resolution=resolution)
+    runner.execution_ledger.authorize_execution_plan(request,first.plan)
+    catalog.itglue["attributes"]["sync-active"]=False
+    with pytest.raises((ValueError,PermissionError)):
+        runner.invoke_execution_plan(request=request,resolution=resolution,prepared=first)
+    assert ledger.find_active_for_client(client_id="101",provider="it_glue") is None
+
+
+def test_direct_invocation_never_bypasses_j102(tmp_path,monkeypatch):
+    runner,request,resolution,_,ledger,_=source(tmp_path,monkeypatch)
+    with pytest.raises(PermissionError, match="EXECUTION_PLAN_REQUIRED"):
+        runner.invoke(request=request,resolution=resolution)
+    assert ledger.find_active_for_client(client_id="101",provider="it_glue") is None
+
+
+def test_unbound_or_changed_client_and_parent_authority_denied(tmp_path,monkeypatch):
+    runner,request,resolution,_,ledger,_=source(tmp_path,monkeypatch)
+    for modified in (
+        replace(request,client_id="102"),
+        replace(request,principal_id="different-owner"),
+        replace(request,approval_id="planstep-"+"d"*64),
+        replace(request,authority_context_id=None),
+        replace(request,arguments={**request.arguments,"itglue_org_id":204}),
+    ):
+        with pytest.raises((ValueError,PermissionError)):
+            runner.prepare_execution_plan(request=modified,resolution=resolution)
+    assert ledger.find_active_for_client(client_id="101",provider="it_glue") is None
+
+
+
+def test_actual_central_orchestrator_consumes_exact_mapping_j102_once(tmp_path, monkeypatch):
+    from dataclasses import replace as dc_replace
+    from kernel.resolution import (
+        CapabilityResolutionResult, CapabilityResolutionStatus, ResolutionOutcome,
+    )
+    from orchestrator.service import CentralOrchestrator
+    from orchestrator.invokers import CapabilityInvokerRegistry
+
+    runner, request, _, catalog, boundaries, audit = source(tmp_path, monkeypatch)
+
+    class Resolved:
+        def resolve(self, incoming):
+            assert incoming.capability_name == CAPABILITY
+            return CapabilityResolutionResult(
+                execution_id=incoming.execution_id,
+                correlation_id=incoming.correlation_id,
+                capability_name=CAPABILITY, capability_version="1.0",
+                outcome=ResolutionOutcome.RESOLVED,
+                capability_status=CapabilityResolutionStatus.RESOLVED_CURRENT,
+                reason_codes=("resolved",),
+                eligible_provider_ids=(PROVIDER,), selected_provider_id=PROVIDER,
+            )
+
+    class Journal:
+        def __init__(self):
+            self.events = []
+        def append(self, event_type, material):
+            self.events.append((event_type, material))
+
+    registry = CapabilityInvokerRegistry()
+    registry.register(CAPABILITY, runner)
+    journal = Journal()
+    central = CentralOrchestrator(
+        resolution=Resolved(), invoker=registry, audit=journal,
+        governed_execution_ledger=runner.execution_ledger,
+    )
+    first = central.execute(request)
+    assert first.status.value == "succeeded"
+    assert boundaries.find_active_for_client(
+        client_id="101", provider="it_glue")
+    assert boundaries.find_active_for_external_tenant(
+        provider="it_glue", external_tenant_id="202")
+    assert len(audit.events) == 2
+    # One signed Teams decision can cover this one action and its canonical
+    # result replay without a second mapping provider write or new consent.
+    replay = central.execute(request)
+    assert replay.status.value == "succeeded"
+    assert replay.output == first.output
+    assert len(audit.events) == 2

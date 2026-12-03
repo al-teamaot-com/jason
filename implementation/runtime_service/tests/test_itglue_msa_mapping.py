@@ -519,3 +519,25 @@ def test_existing_j102_write_authority_msa_boundary_bridge_when_installed(env):
     catalog.itglue["attributes"]["short-name"] = "WRONG-PSA"
     with pytest.raises(ConnectorAuthorizationError, match="ACTIVE_MSA_AND_PSA"):
         authority.require_authorized(context)
+
+def test_server_side_exact_plan_source_sha_matches_ui_and_rejects_changes(env):
+    control, catalog, *_ = env
+    scope, digest = control.exact_source_scope(
+        actor="admin", company_id=101, itglue_org_id=202)
+    preview = review(control)
+    assert preview["scope_sha256"] == digest
+    assert scope["company_id"] == 101
+    catalog.itglue["attributes"]["sync-active"] = False
+    with pytest.raises(MsaMappingError, match="PSA_LINK_NOT_VERIFIED"):
+        control.exact_source_scope(
+            actor="admin", company_id=101, itglue_org_id=202)
+
+
+def test_server_side_exact_plan_scope_never_mints_ui_preview_token(env):
+    control, *_ = env
+    assert control._previews == {}
+    for _ in range(2):
+        scope, digest = control.exact_source_scope(
+            actor="admin", company_id=101, itglue_org_id=202)
+        assert len(digest) == 64
+    assert control._previews == {}

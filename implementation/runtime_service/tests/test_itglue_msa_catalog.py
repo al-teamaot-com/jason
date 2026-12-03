@@ -135,3 +135,42 @@ def test_incomplete_autotask_page_fails_without_silent_truncation(adapters):
     at.execute = truncated
     with pytest.raises(MsaMappingError, match="PAGINATION_INCOMPLETE"):
         catalog.contracts(101)
+
+def test_shared_runtime_catalog_uses_only_independent_existing_read_approles(tmp_path):
+    from jason_runtime.itglue_msa_catalog import build_existing_itglue_msa_catalog
+    from test_itglue_msa_mapping import POLICY
+    files = [tmp_path / ("credential-" + str(i)) for i in range(4)]
+    for f in files:
+        f.write_text("synthetic")
+    catalog = build_existing_itglue_msa_catalog(
+        openbao_url="http://openbao:8200",
+        transport=object(), audit=object(), policy=POLICY,
+        reader_identity="svc-aot-existing-provider-read",
+        autotask_role=files[0], autotask_secret=files[1],
+        itglue_role=files[2], itglue_secret=files[3],
+    )
+    assert catalog.actor_identity == "svc-aot-existing-provider-read"
+    assert set(catalog.autotask._secrets._mappings) == {"autotask.readonly"}
+    assert set(catalog.itglue._secrets._mappings) == {"it_glue.readonly"}
+
+
+def test_shared_runtime_catalog_denies_missing_or_reused_provider_credentials(tmp_path):
+    from jason_runtime.itglue_msa_catalog import build_existing_itglue_msa_catalog
+    from test_itglue_msa_mapping import POLICY
+    import pytest
+    paths = [tmp_path / ("credential-" + str(i)) for i in range(4)]
+    for f in paths:
+        f.write_text("synthetic")
+    def build(paths):
+        return build_existing_itglue_msa_catalog(
+            openbao_url="http://openbao:8200",
+            transport=object(), audit=object(), policy=POLICY,
+            reader_identity="svc-aot-existing-provider-read",
+            autotask_role=paths[0], autotask_secret=paths[1],
+            itglue_role=paths[2], itglue_secret=paths[3],
+        )
+    with pytest.raises(PermissionError,match="APPROLE_REQUIRED"):
+        build([paths[0], paths[1], paths[0], paths[1]])
+    paths[3].unlink()
+    with pytest.raises(PermissionError,match="APPROLE_REQUIRED"):
+        build(paths)

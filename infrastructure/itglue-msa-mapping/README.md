@@ -91,3 +91,47 @@ approval stores under their current root custody, authenticated
 Grafana Owner identity, current production release policy and safe
 rollback. Never expose the authority databases via a generic datasource
 or change the sidecar's read-only boundary mount merely to enable writes.
+
+
+## Existing-runtime J-102 mapping action (source integration)
+
+The **separate** optional `compose.runtime-msa-mapping.yaml` overlays the
+existing `jason-runtime` container, not Grafana. It registers the default-OFF
+`documentation.organization.mapping.create` high-risk capability under the
+exact reviewed `JASON_ITGLUE_MSA_MAPPING_RUNTIME_PROFILE=teams-exact-boundary-v1`.
+The source uses the existing OpenBao **read** AppRoles, existing provider
+connectors, current managed-contract + Autotask `Status` UDF + PSA association,
+canonical client-boundary SQLite repository, canonical signed Teams + JKD-001
+plan/approval/step stores, and the shared ORCH-001 event journal. No IT Glue
+vendor write key is required for **mapping**; record editing is a separately
+reviewed write profile with its own write AppRole.
+
+The original authenticated Teams Owner decision binds one exact
+`company_id`, `itglue_org_id` and SHA-256 source-review digest. Jason's
+existing one-shot child execution ledger independently resolves the immutable
+parent Teams plan; the source never trusts a browser-provided parent ID or
+reroutes a changed action. The Central Orchestrator re-fetches vendor
+eligibility/PSA details twice, binds an immutable J-102 execution plan, then
+re-fetches again before at most one canonical ledger insertion. Both forward
+and reverse mapping readback must agree. A missing, changed, lapsed,
+unapproved or non-Owner plan fails closed. Any crash or ambiguous write is
+a normal consumed J-102 claim requiring authoritative readback, not an
+authorization to blindly repeat the action.
+
+The production read-only Grafana service **never receives** this action's
+approval storage, idempotency claims, write-enabled boundary ledger or
+root custody. Its preview and table are advisory; the real mapping mutation
+must be a fresh signed, queued plan executed inside the existing runtime.
+Its current `/confirm` endpoint continues to deny all writes. The source
+approval adapter and J-102 runtime invoker **must be enabled only under an
+exact protected release**; a source PR or Docker Compose overlay does not
+grant authority by itself.
+
+**Unresolved acceptance:** the read-only Grafana page still requires
+trusted authenticated user identity; current core data proxy does not
+forward that header. The canonical approval **issuer** must be enrolled
+for the new capability in the current Owner/Teams approval policy. The
+protected production release policy is presently unavailable and the
+exact merge/deploy/rollback and live provider-backed acceptance have not
+been authorized or verified. Do not activate a workaround or expose a
+generic datasource credential as authorization.

@@ -9,9 +9,13 @@ from __future__ import annotations
 import json
 import secrets
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Mapping
 
-from connectors.core.contracts import Connector, ConnectorContext, ConnectorRequest
+from connectors.core.contracts import Connector, ConnectorContext, ConnectorRequest, AuditSink, HttpTransport
+from connectors.core.openbao_secrets import OpenBaoSecretResolver, DEFAULT_FIELDS, DEFAULT_MAPPINGS
+from connectors.autotask.connector import AutotaskConnector
+from connectors.it_glue.connector import ItGlueConnector
 from jason_runtime.itglue_msa_mapping import MsaMappingError, MsaPolicy
 
 
@@ -184,3 +188,44 @@ class ExistingItGlueMsaCatalog:
                         "psa_company_number": attrs.get("short-name"),
                         "psa_integrated": attrs.get("psa-integration") == "enabled"})
         return out
+
+
+
+def build_existing_itglue_msa_catalog(
+    *, openbao_url: str, transport: HttpTransport, audit: AuditSink,
+    policy: MsaPolicy, reader_identity: str,
+    autotask_role: Path = Path("/run/jason-secrets/openbao/autotask/role_id"),
+    autotask_secret: Path = Path("/run/jason-secrets/openbao/autotask/secret_id"),
+    itglue_role: Path = Path("/run/jason-secrets/openbao/it-glue/role_id"),
+    itglue_secret: Path = Path("/run/jason-secrets/openbao/it-glue/secret_id"),
+) -> ExistingItGlueMsaCatalog:
+    """Reuse existing provider READ AppRoles; never the separate writer key."""
+    if (not isinstance(reader_identity, str) or not reader_identity.strip()
+            or reader_identity.startswith("jason-autonomy")
+            or reader_identity == "anonymous"):
+        raise PermissionError("MSA_READER_IDENTITY_REQUIRED")
+    files = (autotask_role, autotask_secret, itglue_role, itglue_secret)
+    if (any(path.is_symlink() or not path.is_file() for path in files)
+            or len({str(path.resolve()) for path in files}) != 4):
+        raise PermissionError("MSA_SEPARATE_EXISTING_READ_APPROLE_REQUIRED")
+    return ExistingItGlueMsaCatalog(
+        autotask=AutotaskConnector(
+            secrets=OpenBaoSecretResolver(
+                base_url=openbao_url,
+                role_id_path=autotask_role, secret_id_path=autotask_secret,
+                mappings={"autotask.readonly": DEFAULT_MAPPINGS["autotask.readonly"]},
+                allowed_fields={"autotask.readonly": DEFAULT_FIELDS["autotask.readonly"]},
+            ),
+            transport=transport, audit=audit,
+        ),
+        itglue=ItGlueConnector(
+            secrets=OpenBaoSecretResolver(
+                base_url=openbao_url,
+                role_id_path=itglue_role, secret_id_path=itglue_secret,
+                mappings={"it_glue.readonly": DEFAULT_MAPPINGS["it_glue.readonly"]},
+                allowed_fields={"it_glue.readonly": DEFAULT_FIELDS["it_glue.readonly"]},
+            ),
+            transport=transport, audit=audit,
+        ),
+        actor_identity=reader_identity, policy=policy,
+    )

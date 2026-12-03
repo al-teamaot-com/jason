@@ -269,6 +269,22 @@ class GovernedMsaMapping:
             "mapping_before": "none",
         }
 
+    def exact_source_scope(self, *, actor: str, company_id: Any,
+                           itglue_org_id: Any) -> tuple[dict[str, Any], str]:
+        """Fresh read-only plan material; never grants or records a mapping.
+
+        This is the same source check used by the Grafana review/confirm
+        path. It does not mint ephemeral UI tokens, approvals or provider
+        authority. The existing J-102 ledger binds its SHA-256 fingerprint
+        over two separate provider reads before a one-shot mutation.
+        """
+        owner = _normalized_name(actor, "ACTOR").casefold()
+        client = _id(company_id, "COMPANY_ID")
+        organization = _id(itglue_org_id, "ITGLUE_ID")
+        with self._lock:
+            scope = self._scope(client, organization, owner)
+            return scope, _canonical_hash(scope)
+
     def preview(self, *, actor: str, company_id: Any,
                 itglue_org_id: Any) -> dict[str, Any]:
         actor = _normalized_name(actor, "ACTOR").casefold()
