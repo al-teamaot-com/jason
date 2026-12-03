@@ -148,6 +148,7 @@ jobs:
           implementation/orchestrator/tests/test_approval_resume.py
           implementation/orchestrator/tests/test_teams_approval_flow.py
           implementation/orchestrator/tests/test_teams_plan_request_repository.py
+          implementation/orchestrator/tests/test_governed_plan_parent_readback.py
           implementation/orchestrator/tests/test_teams_request_factory.py
           implementation/connectors/openclaw/tests/test_conversation_ingress.py
 
