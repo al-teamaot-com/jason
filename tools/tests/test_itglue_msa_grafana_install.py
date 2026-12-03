@@ -240,3 +240,18 @@ def test_grafana_manual_review_exposes_native_psa_identifiers_and_credit_hold_re
     assert {"psa_company_number", "psa_integrated"} <= org_fields
     assert "Autotask PSA Number" in by_id[2]["targets"][0]["columns"][2]["text"]
     assert "IT Glue PSA Number" in [x["text"] for x in organizations]
+
+
+
+def test_isolated_sidecar_docker_build_context_includes_exact_source_only():
+    ignore = (ROOT / ".dockerignore").read_text()
+    for line in (
+        "!infrastructure/itglue-msa-mapping/",
+        "!infrastructure/itglue-msa-mapping/Dockerfile",
+        "!infrastructure/itglue-msa-mapping/server.py",
+        "!infrastructure/itglue-msa-mapping/policy.json",
+    ):
+        assert line in ignore
+    # Explicit exclusion prevents accidental packaging of dashboards,
+    # credential examples or other unreviewed local files in the image.
+    assert "infrastructure/itglue-msa-mapping/*" in ignore
