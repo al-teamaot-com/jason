@@ -21,7 +21,7 @@ from connectors.core.openbao_secrets import (
 from connectors.it_glue.create_claim_store import SQLiteItGlueCreationClaimStore
 from connectors.it_glue.governed_record_write import (
     CAPABILITIES as PROVIDER_CAPABILITIES,
-    PROFILE_ENV, PROFILE_VALUE, ItGlueGovernedRecordWriter,
+    PROFILE_ENV, PROFILE_VALUE, CONTENT_PROFILE_VALUE, ItGlueGovernedRecordWriter,
 )
 from kernel.capabilities import (
     CapabilityLifecycle, CapabilityRegistryService, IdempotencyBehavior,
@@ -49,8 +49,26 @@ CANONICAL_CAPABILITIES = {
     "documentation.flexible.asset.update": "it_glue.flexible_asset.update",
     "documentation.document.create": "it_glue.document.create",
     "documentation.document.update": "it_glue.document.update",
+    "documentation.document.section.create": "it_glue.document.section.create",
+    "documentation.document.section.update": "it_glue.document.section.update",
+    "documentation.document.image.create": "it_glue.document.image.create",
     "documentation.configuration.create": "it_glue.configuration.create",
 }
+BASE_CANONICAL_CAPABILITIES = frozenset({
+    "documentation.flexible.asset.create", "documentation.flexible.asset.update",
+    "documentation.document.create", "documentation.document.update",
+    "documentation.configuration.create",
+})
+
+
+def _enabled_capabilities(profile: str) -> frozenset[str]:
+    if profile == PROFILE_VALUE:
+        return BASE_CANONICAL_CAPABILITIES
+    if profile == CONTENT_PROFILE_VALUE:
+        return frozenset(CANONICAL_CAPABILITIES)
+    raise ItGlueWriteActivationError("IT_GLUE_WRITE_PROFILE_NOT_APPROVED")
+
+
 _ID = re.compile(r"^[1-9][0-9]*$")
 
 
@@ -113,7 +131,11 @@ def _definition(*, now: datetime, name: str):
         capability_name=name,
         display_name="IT Glue: " + name.split(".", 1)[1].replace(".", " ").title(),
         business_purpose="Create or update one explicitly authorized client IT Glue record.",
-        resource_types="documentation_flexible_asset,documentation_document,documentation_configuration",
+        resource_types=(
+            "documentation_document_section" if ".document.section." in name else
+            "documentation_document_image" if ".document.image." in name else
+            "documentation_flexible_asset,documentation_document,documentation_configuration"
+        ),
         operation="create" if create else "update",
         idempotency_behavior=(
             IdempotencyBehavior.NON_IDEMPOTENT
@@ -186,14 +208,13 @@ def register_it_glue_write_foundation(*, capabilities: CapabilityRegistryService
     profile = os.getenv(PROFILE_ENV, "").strip()
     if not profile:
         return ItGlueWriteActivation(False, "", ())
-    if profile != PROFILE_VALUE:
-        raise ItGlueWriteActivationError("IT_GLUE_WRITE_PROFILE_NOT_APPROVED")
+    enabled_names = _enabled_capabilities(profile)
     provider = providers.get(PROVIDER_ID)
     if (provider.lifecycle_status != ProviderLifecycle.PLANNED
             or provider.approval_status != ProviderApproval.PILOT
             or provider.capabilities != frozenset(CANONICAL_CAPABILITIES)):
         raise ItGlueWriteActivationError("IT_GLUE_WRITE_PROVIDER_CONTRACT_DRIFT")
-    for name in CANONICAL_CAPABILITIES:
+    for name in enabled_names:
         current = capabilities.get(capability_name=name, version="1.0")
         if (current.lifecycle_status != CapabilityLifecycle.BUILDING
                 or current.maximum_attempts != 1
@@ -203,7 +224,7 @@ def register_it_glue_write_foundation(*, capabilities: CapabilityRegistryService
             raise ItGlueWriteActivationError("IT_GLUE_WRITE_AUTHORITY_CONTRACT_DRIFT")
     # Exact-release profile is necessary but not sufficient: credentials,
     # validated mapping and exact J-102 approval are checked at invocation.
-    for name in CANONICAL_CAPABILITIES:
+    for name in enabled_names:
         capabilities.set_lifecycle(
             capability_name=name, version="1.0",
             lifecycle_status=CapabilityLifecycle.ACTIVE)
@@ -213,7 +234,7 @@ def register_it_glue_write_foundation(*, capabilities: CapabilityRegistryService
                          health_status=ProviderHealth.HEALTHY)
     providers.set_lifecycle(provider_id=PROVIDER_ID,
                             lifecycle_status=ProviderLifecycle.AVAILABLE)
-    return ItGlueWriteActivation(True, profile, tuple(sorted(CANONICAL_CAPABILITIES)))
+    return ItGlueWriteActivation(True, profile, tuple(sorted(enabled_names)))
 
 
 def build_it_glue_write_invoker(*, openbao_url: str,
@@ -224,7 +245,8 @@ def build_it_glue_write_invoker(*, openbao_url: str,
                                 secret_id_path: Path = WRITE_SECRET_PATH,
                                 claims_path: Path = WRITE_CLAIMS_PATH,
                                 base_url: str = "https://api.itglue.com") -> CapabilityInvoker:
-    if os.getenv(PROFILE_ENV, "") != PROFILE_VALUE:
+    profile = os.getenv(PROFILE_ENV, "").strip()
+    if profile not in {PROFILE_VALUE, CONTENT_PROFILE_VALUE}:
         raise ItGlueWriteActivationError("IT_GLUE_WRITE_PROFILE_DISABLED")
     if bindings is None or boundaries is None:
         raise ItGlueWriteActivationError("IT_GLUE_TRUSTED_IDENTITY_AND_MAPPING_REQUIRED")
@@ -248,11 +270,12 @@ def build_it_glue_write_invoker(*, openbao_url: str,
         provider_capability_map={
             (PROVIDER_ID, canonical): native
             for canonical, native in CANONICAL_CAPABILITIES.items()
+            if canonical in _enabled_capabilities(profile)
         },
     )
 
 
 def register_it_glue_write_invoker(*, invokers: CapabilityInvokerRegistry,
                                    invoker: CapabilityInvoker) -> None:
-    for name in CANONICAL_CAPABILITIES:
+    for name in _enabled_capabilities(os.getenv(PROFILE_ENV, "").strip()):
         invokers.register(name, invoker)

@@ -16,7 +16,8 @@ from kernel.execution_providers import (
     ProviderLifecycle,
 )
 from jason_runtime.it_glue_record_management import (
-    CANONICAL_CAPABILITIES, PROFILE_ENV, PROFILE_VALUE,
+    CANONICAL_CAPABILITIES, BASE_CANONICAL_CAPABILITIES, PROFILE_ENV, PROFILE_VALUE,
+    CONTENT_PROFILE_VALUE,
     ItGlueWriteActivationError, ValidatedClientItGlueWriteAuthority,
     build_it_glue_write_invoker, register_it_glue_write_foundation,
     register_it_glue_write_invoker, PROVIDER_ID,
@@ -99,9 +100,10 @@ def test_exact_profile_only_activates_named_boundaries(monkeypatch):
     state = register_it_glue_write_foundation(
         capabilities=caps, providers=providers, now=datetime.now(timezone.utc))
     assert state.enabled is True
-    assert set(state.capability_names) == set(CANONICAL_CAPABILITIES)
+    assert set(state.capability_names) == set(BASE_CANONICAL_CAPABILITIES)
     for name in CANONICAL_CAPABILITIES:
-        assert caps.get(capability_name=name, version="1.0").lifecycle_status is CapabilityLifecycle.ACTIVE
+        expected = CapabilityLifecycle.ACTIVE if name in BASE_CANONICAL_CAPABILITIES else CapabilityLifecycle.BUILDING
+        assert caps.get(capability_name=name, version="1.0").lifecycle_status is expected
     assert providers.get(PROVIDER_ID).lifecycle_status is ProviderLifecycle.AVAILABLE
 
 
@@ -177,8 +179,8 @@ def test_explicit_write_separate_secret_factory_and_scoped_canonical_map(monkeyp
         bindings=Bindings(), boundaries=Boundaries(),
         role_id_path=role, secret_id_path=secret, claims_path=tmp_path / "claims.db",
     )
-    assert set(delegate.provider_capability_map.values()) == set(
-        CANONICAL_CAPABILITIES.values())
+    assert set(delegate.provider_capability_map.values()) == {
+        CANONICAL_CAPABILITIES[name] for name in BASE_CANONICAL_CAPABILITIES}
     assert set(delegate.connectors) == {PROVIDER_ID}
     connector = delegate.connectors[PROVIDER_ID]
     assert set(connector.capabilities) == set(CANONICAL_CAPABILITIES.values())
@@ -200,5 +202,22 @@ def test_all_canonical_operations_are_explicit_approved_names():
         "documentation.flexible.asset.update": "it_glue.flexible_asset.update",
         "documentation.document.create": "it_glue.document.create",
         "documentation.document.update": "it_glue.document.update",
+        "documentation.document.section.create": "it_glue.document.section.create",
+        "documentation.document.section.update": "it_glue.document.section.update",
+        "documentation.document.image.create": "it_glue.document.image.create",
         "documentation.configuration.create": "it_glue.configuration.create",
     }
+
+
+
+def test_separate_content_profile_requires_new_explicit_trust(monkeypatch):
+    monkeypatch.setenv(PROFILE_ENV, CONTENT_PROFILE_VALUE)
+    caps, providers = registry()
+    state = register_it_glue_write_foundation(
+        capabilities=caps, providers=providers, now=datetime.now(timezone.utc))
+    assert state.enabled and state.profile == CONTENT_PROFILE_VALUE
+    assert set(state.capability_names) == set(CANONICAL_CAPABILITIES)
+    assert all(
+        caps.get(capability_name=name, version="1.0").lifecycle_status
+        is CapabilityLifecycle.ACTIVE for name in CANONICAL_CAPABILITIES
+    )

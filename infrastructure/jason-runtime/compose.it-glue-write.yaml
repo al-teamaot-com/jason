@@ -4,7 +4,7 @@
 services:
   jason-runtime:
     environment:
-      JASON_IT_GLUE_RECORDS_RW_PROFILE: ${JASON_IT_GLUE_RECORDS_RW_PROFILE:?requires reviewed governed-records-v1 enablement}
+      JASON_IT_GLUE_RECORDS_RW_PROFILE: ${JASON_IT_GLUE_RECORDS_RW_PROFILE:?requires exact reviewed governed-records-v1 or governed-records-content-v2 enablement}
     volumes:
       - ${JASON_IT_GLUE_WRITE_OPENBAO_ROLE_ID_HOST_PATH:?missing write role path}:/run/jason-secrets/openbao/it-glue-write/role_id:ro
       - ${JASON_IT_GLUE_WRITE_OPENBAO_SECRET_ID_HOST_PATH:?missing write secret path}:/run/jason-secrets/openbao/it-glue-write/secret_id:ro

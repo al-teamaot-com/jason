@@ -24,6 +24,7 @@ from orchestrator.execution_plan import normalize_provider_relative_path
 WRITE_SECRET = "it_glue.readwrite"
 PROFILE_ENV = "JASON_IT_GLUE_RECORDS_RW_PROFILE"
 PROFILE_VALUE = "governed-records-v1"
+CONTENT_PROFILE_VALUE = "governed-records-content-v2"
 CAPABILITIES = frozenset({
     "it_glue.flexible_asset.create",
     "it_glue.flexible_asset.update",
@@ -127,7 +128,10 @@ class ItGlueGovernedRecordWriter:
     base_url: str = "https://api.itglue.com"
 
     provider_name = "it_glue"
-    capabilities = CAPABILITIES
+    capabilities = CAPABILITIES | frozenset({
+        'it_glue.document.section.create', 'it_glue.document.section.update',
+        'it_glue.document.image.create',
+    })
 
     def __post_init__(self) -> None:
         if self.base_url not in _BASE_URLS:
@@ -137,12 +141,18 @@ class ItGlueGovernedRecordWriter:
         raise ConnectorAuthorizationError("IT_GLUE_J102_PLAN_REQUIRED")
 
     @staticmethod
-    def _profile() -> None:
-        if os.getenv(PROFILE_ENV, "").strip() != PROFILE_VALUE:
+    def _profile() -> str:
+        profile = os.getenv(PROFILE_ENV, "").strip()
+        if profile not in {PROFILE_VALUE, CONTENT_PROFILE_VALUE}:
             raise PermissionError("IT_GLUE_RECORD_WRITES_DISABLED")
+        return profile
 
     def _scope(self, context: ConnectorContext, capability: str) -> int:
-        self._profile()
+        profile = self._profile()
+        if (capability.startswith("it_glue.document.section.")
+                or capability.startswith("it_glue.document.image.")):
+            if profile != CONTENT_PROFILE_VALUE:
+                raise PermissionError("IT_GLUE_DOCUMENT_CONTENT_PROFILE_REQUIRED")
         if (context.capability != capability or context.mode != "execute"
                 or context.organization_id != "aot"
                 or not context.client_id or not context.principal_id.strip()):
@@ -235,6 +245,12 @@ class ItGlueGovernedRecordWriter:
 
     def prepare_governed_execution(self, request: ConnectorRequest) -> ProviderPreparedExecution:
         cap = request.context.capability
+        if cap in {'it_glue.document.section.create', 'it_glue.document.section.update'}:
+            from connectors.it_glue.document_section_write import prepare_section
+            return prepare_section(self, request)
+        if cap == 'it_glue.document.image.create':
+            from connectors.it_glue.document_image_write import prepare_image
+            return prepare_image(self, request)
         org = self._scope(request.context, cap)
         method, kind, path, resource_id, attrs, request_id = self._validated_input(request, org)
         headers = self._headers(request.context)
@@ -311,6 +327,12 @@ class ItGlueGovernedRecordWriter:
         )
 
     def execute_governed_execution(self, plan: ProviderPreparedExecution) -> ConnectorResult:
+        if plan.provider_capability in {'it_glue.document.section.create', 'it_glue.document.section.update'}:
+            from connectors.it_glue.document_section_write import execute_section
+            return execute_section(self, plan)
+        if plan.provider_capability == 'it_glue.document.image.create':
+            from connectors.it_glue.document_image_write import execute_image
+            return execute_image(self, plan)
         state = plan.opaque
         if not isinstance(state, _PreparedRecord):
             raise ConnectorAuthorizationError("IT_GLUE_INVALID_PREPARED_STATE")
