@@ -58,3 +58,58 @@ does not touch the historical status field. This fix does not import,
 reimplement or authorize any of those independent features.
 
 Integration coordination: #2384 #2343 #2333 #2296 #2305 #2427 #2428 #2404 #2395 #2393 #2382 #2373
+
+## December 2, 2026 — release-channel status follows Root, not historical LKG
+
+The accepted protected last-known-good manifest continues to carry its
+historical `mobile_release_approval_mode=owner_reviewed`; that field describes
+its signed release history, **not** the current normal production-release
+approval channel. A separately authenticated, bounded Root transaction was
+verified on December 2 and activated
+`/etc/jason-owner-release/normal-release-policy/deployment.json` with the
+`release_approval_channel=signed_teams_owner_only` setting. The existing Root
+native controller independently reads and enforces it for normal production
+releases, requiring an original, authenticated, one-use Microsoft Teams Owner
+approval over the exact manifest and release scope.
+
+MCP's `jason_mcp_status.release_approval_policy` now reports the effective
+Root-custodied normal release channel using the **same shared, fail-closed**
+`kernel.signed_owner_release_v2.read_normal_release_approval_channel()`
+reader used by the Root controller. This read-only diagnostic also requires
+the current protected LKG and a closed, exactly revalidated breaker. A bad
+channel, unreadable or foreign Root configuration, missing installed reader,
+or unhealthy release lineage reports `status=unknown` and
+`teams_required=null`, never incorrectly `false`. It preserves the historical
+LKG mode separately as `protected_lkg_mode`. For the legacy channel the
+existing `owner_reviewed` compatibility label remains, now paired with the
+actual `release_channel=legacy_oauth_owner`; for the new policy the output
+reports `mode=signed_teams_owner_only`, `teams_required=true`, with the
+source labeled `root_custodied_deployment_policy`.
+
+As defense in depth, the older normal-release MCP Owner-OAuth issuer checks
+that same Root setting before signing or spooling a legacy approval. When
+Teams-only is active or the policy reader is unavailable/foreign, it denies
+with `RELEASE_APPROVAL_SIGNED_TEAMS_PLAN_REQUIRED` (or the precise Root
+custody error). A legacy Owner approval cannot strand a genuine signed Teams
+offer. This is limited to normal/retired releases; independent non-release
+authorization categories are not expanded or modified.
+
+**Deployment boundary:** The source fix is not effective in the running MCP
+container until it is promoted through a separate exact, signed Teams
+release with independent Root verification. The old running MCP image
+`sha256:8b6524c401e6f89cd09aeee2936b33ba22714b40cec7218c678a73ff86b5d2b4`
+still contains a proof reader without the new release-channel function; the
+Root policy remains authoritative despite that stale status. Do not run a
+development test in the production container or edit its mounted Root policy.
+
+A prior real historical original Teams plan and Root release receipt were
+independently matched (`release-665d376d1927fa54`, original signed Teams
+claim consumed, outcome `production_components_verified`); this verifies
+historical integration, **not** one new production release after activating
+the policy. The earlier canary `release-51ac2fb902ae1346` is terminal
+`rollback_verified` and may not be reauthorized or replayed. Finish issue
+#2878 only after a **fresh** release ID, exact source/artifact/rollback scope,
+new genuine original signed Teams decision (including Deny, expiry, wrong
+identity, changed scope and replay negative evidence), Root consumption,
+component readback, canary/nonregression and rollback checks. No source PR
+merge or status update alone establishes operational release completion.
