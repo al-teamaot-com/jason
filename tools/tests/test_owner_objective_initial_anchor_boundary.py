@@ -205,4 +205,3 @@ def test_initial_retired_freeze_binds_root_attested_normal_release_policy(tmp_pa
     current["release_policy_sha256"] = "invalid"
     with pytest.raises(PermissionError, match="INITIAL_RETIRED_NORMAL_POLICY"):
         host._freeze()
-
