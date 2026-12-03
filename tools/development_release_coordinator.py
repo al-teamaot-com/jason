@@ -743,6 +743,7 @@ def collect(api: Api, config: dict[str, Any]) -> dict[str, Any]:
         "development_recommendation": development_recommendation(support, todos),
         "older_open_pr_count": sum(1 for pr in pr_states if not pr.get("recent")),
         "preproduction": config.get("preproduction", {}),
+        "parallel_development_policy": config.get("parallel_development_allowed"),
         "production_policy": config.get("production", {}),
         "autonomous_repair_policy": config.get("production", {}).get("autonomous_repair", {}),
         "support_autonomy_policy": config.get("support_autonomy", {}),
@@ -758,6 +759,8 @@ def render(board: dict[str, Any]) -> str:
     lock_owner = dict(release_control.get("lock_owner") or {})
     active_transactions = list(release_control.get("active_transactions") or [])
     queued_candidates = list(release_control.get("queued_candidates") or [])
+    parallel_flag = board.get("parallel_development_policy")
+    parallel_configured = "yes" if parallel_flag is True else "no" if parallel_flag is False else "unknown"
     lines = [
         "# Jason Development & Release Control Board",
         "",
@@ -924,13 +927,15 @@ def render(board: dict[str, Any]) -> str:
             "",
             "## Release lane",
             "",
-            f"- Parallel development allowed: **yes**.",
-            f"- Production promotion serialized: **{'yes' if board['production_policy'].get('serialized_promotion') else 'no'}**.",
-            f"- Human production approval required for normal releases: **{'yes' if board['production_policy'].get('human_approval_required') else 'no'}**.",
-            f"- Autonomous repair classification enabled: **{'yes' if board['autonomous_repair_policy'].get('classification_enabled') else 'no'}**.",
-            f"- Human approval required for an eligible autonomous repair: **{'yes' if board['autonomous_repair_policy'].get('human_approval_required_when_eligible') else 'no'}**.",
-            f"- Autonomous repair production execution enabled: **{'yes' if board['autonomous_repair_policy'].get('automatic_execution_enabled') else 'no'}**.",
-            f"- Autonomous repair execution blocker: {board['autonomous_repair_policy'].get('execution_blocker', 'none')}.",
+            f"- Configured parallel development (not work admission): **{parallel_configured}**.",
+            "- Effective development concurrency admission: **not verified by this advisory board; current production-health and dependency gates must independently pass**.",
+            f"- Configured production promotion serialized: **{'yes' if board['production_policy'].get('serialized_promotion') else 'no'}**.",
+            "- Effective normal-release approval: **not verified by this advisory board; consult the current native Root policy and exact signed decision before action**.",
+            f"- Legacy coordinator normal-release approval flag (configuration only): **{'yes' if board['production_policy'].get('human_approval_required') else 'no'}**.",
+            f"- Configured autonomous repair classification (not a grant): **{'yes' if board['autonomous_repair_policy'].get('classification_enabled') else 'no'}**.",
+            f"- Legacy autonomous-repair approval flag (configuration only): **{'yes' if board['autonomous_repair_policy'].get('human_approval_required_when_eligible') else 'no'}**.",
+            f"- Configured autonomous repair production execution (not a grant): **{'yes' if board['autonomous_repair_policy'].get('automatic_execution_enabled') else 'no'}**.",
+            f"- Configured autonomous repair blocker (not live Root readback): {board['autonomous_repair_policy'].get('execution_blocker', 'none')}.",
             "- A CI-ready PR is not production-ready when pre-production is not configured.",
             "- Production promotion must use an exact merged main SHA and the governed release preflight.",
         ]
