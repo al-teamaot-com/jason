@@ -125,3 +125,27 @@ def test_live_review_requires_registered_owner_policy(monkeypatch):
 def test_executor_fails_closed_until_signed_native_handler_admitted():
     with pytest.raises(PermissionError, match="EXECUTOR_NOT_ADMITTED"):
         subject.dispatch_activation_handoff({}, {"scope_sha256": "a" * 64, "reference": {"fake": True}})
+
+
+def test_root_executor_user_unit_permission_only_for_narrow_governed_surface():
+    lines = [
+        "User=root",
+        "ProtectHome=read-only",
+        "ProtectSystem=strict",
+        "NoNewPrivileges=yes",
+        "ReadWritePaths=/etc/jason-owner-release /home/al/.config/systemd/user",
+    ]
+    assert subject.reviewed_executor_user_unit_write_scope("\n".join(lines))
+    for item in (
+        "ReadWritePaths=/etc/jason-owner-release",
+        "ReadWritePaths=/etc/jason-owner-release /home",
+        "ReadWritePaths=/etc/jason-owner-release /home/al",
+        "ReadWritePaths=/etc/jason-owner-release /home/al/.config/systemd/user /home",
+        "ReadWritePaths=/etc/jason-owner-release /home/al/.config/systemd/user /home/al/.config/systemd/user",
+    ):
+        assert not subject.reviewed_executor_user_unit_write_scope(
+            "\n".join(lines[:-1] + [item]))
+    assert not subject.reviewed_executor_user_unit_write_scope(
+        "\n".join(lines).replace("NoNewPrivileges=yes", "NoNewPrivileges=no"))
+    assert not subject.reviewed_executor_user_unit_write_scope(
+        "\n".join(lines).replace("User=root", "User=al"))

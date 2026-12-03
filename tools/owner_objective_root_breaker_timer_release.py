@@ -361,6 +361,9 @@ class RootRecoveryTimerHost(release.TicketCoreReleaseHost):
             "show", self.candidate + ":config/production-desired-state.json"))
         need(candidate_desired == json.loads(after), "CANDIDATE_DESIRED_POLICY_DIFFERS")
         scope = self._protected()
+        # A separate exact Root unit change must be enrolled first. Do not
+        # issue an Owner card for an installation the current sandbox denies.
+        scope["root_executor_unit_sha256"] = executor_install_surface()
         need(rollback_sha == scope["lkg_revision"], "EXACT_LKG_ROLLBACK")
         plan = RecoveryTimerPlan(
             self.candidate, self.reviewed, rollback_sha,
@@ -404,3 +407,54 @@ def dispatch_activation_handoff(pins, body):
     handoff; there is no fallback sudo, arbitrary command or direct Root edit.
     """
     raise PermissionError("ROOT_BREAKER_TIMER_SIGNED_NATIVE_EXECUTOR_NOT_ADMITTED")
+
+
+EXECUTOR = "jason-owner-objective-executor.service"
+EXECUTOR_UNIT = Path("/etc/systemd/system") / EXECUTOR
+ROOT_BUNDLES = Path("/etc/jason-owner-release/recovery-timer-bundles")
+
+
+def reviewed_executor_user_unit_write_scope(readback: str) -> bool:
+    """Read-only expected systemd properties, not a grant or a policy writer.
+
+    Root's current unit intentionally lacks this access. The signed transaction
+    MUST reject before claiming a Teams decision until a separately governed
+    exact unit-file change provides the narrow user-unit directory exception.
+    Never switch to a privileged interactive shell or an external transient
+    service in order to escape the existing systemd mount namespace.
+    """
+    if not isinstance(readback, str) or len(readback) > 6000:
+        return False
+    data = {}
+    for line in readback.splitlines():
+        if "=" not in line:
+            return False
+        key, value = line.split("=", 1)
+        if key in data or key not in ("ReadWritePaths", "ProtectHome", "ProtectSystem",
+                                      "NoNewPrivileges", "User"):
+            return False
+        data[key] = value
+    need_keys = ("ReadWritePaths", "ProtectHome", "ProtectSystem",
+                 "NoNewPrivileges", "User")
+    if set(data) != set(need_keys):
+        return False
+    path = str(USER_UNITS)
+    values = data["ReadWritePaths"].split()
+    return (path in values and values.count(path) == 1
+            and not any(value in ("/home", "/home/al", "/") for value in values)
+            and data["ProtectHome"] in ("read-only", "yes")
+            and data["ProtectSystem"] == "strict"
+            and data["NoNewPrivileges"] == "yes"
+            and data["User"] == "root")
+
+
+def executor_install_surface():
+    """Actual installed service unit properties, never caller-supplied flags."""
+    raw = install.run(
+        "/usr/bin/systemctl", "show", EXECUTOR,
+        "-p", "ReadWritePaths", "-p", "ProtectHome",
+        "-p", "ProtectSystem", "-p", "NoNewPrivileges",
+        "-p", "User", timeout=15).decode()
+    need(reviewed_executor_user_unit_write_scope(raw),
+         "OWNER_ROOT_SANDBOX_USER_UNIT_WRITE_NOT_APPROVED")
+    return digest(_root_owned_plain(EXECUTOR_UNIT, expected_mode=0o644, maximum=16384))
