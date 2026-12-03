@@ -9,6 +9,6 @@ COPY implementation/kernel /app/implementation/kernel
 COPY implementation/runtime_service/src/jason_runtime/itglue_msa_*.py /app/implementation/runtime_service/src/jason_runtime/
 COPY infrastructure/itglue-msa-mapping/server.py /app/infrastructure/itglue-msa-mapping/server.py
 COPY infrastructure/itglue-msa-mapping/policy.json /app/infrastructure/itglue-msa-mapping/policy.json
-RUN chmod -R go-w /app && chmod -R a+rX /app
+RUN mkdir -p /var/lib/jason/msa-audit && chown 1000:1000 /var/lib/jason/msa-audit && chmod 0700 /var/lib/jason/msa-audit && chmod -R go-w /app && chmod -R a+rX /app
 USER 1000:1000
 CMD ["python","/app/infrastructure/itglue-msa-mapping/server.py"]

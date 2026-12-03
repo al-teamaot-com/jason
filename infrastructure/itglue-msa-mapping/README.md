@@ -38,7 +38,7 @@ Other clients are not eligible. AOT's own `client-aot-internal` service identity
 - Dashboard: `grafana/jason-itglue-msa-matching.json`, sourced only through Infinity datasource UID `jason-itglue-msa-mapping`.
 - Data facade: `server.py` with explicit Owner allowlist, independent datasource proxy bearer and server-injected authenticated `X-Grafana-User`; no caller-selected identity.
 - Existing separate least-privilege **Autotask read** and **IT Glue read** OpenBao AppRoles; never combine providers under one read identity.
-- Canonical boundary ledger mounted **read-only**; no credential data sent to the browser. HTTP paths: `GET /itglue-msa/clients`, `GET /itglue-msa/organizations`, `POST /itglue-msa/preview`, `POST /itglue-msa/confirm`. The last route is **403 in this package**.
+- Canonical boundary ledger mounted **read-only**. Connector/approved mapping metadata is appended to a **separate durable ORCH-001 event-store volume** using Jason's existing audit format; it never stores raw provider bodies, secrets, client notes, or approval text. If the audit volume is missing or unwritable, provider reads fail closed. No credential data is sent to the browser. HTTP paths: `GET /itglue-msa/clients`, `GET /itglue-msa/organizations`, `POST /itglue-msa/preview`, `POST /itglue-msa/confirm`. The last route is **403 in this package**.
 - New opt-in sidecar `compose.release.yaml` uses a pinned approved image at deployment, private observability network, no published host port, non-root UID, read-only filesystem and dropped capabilities.
 - Source installer `tools/itglue_msa_grafana_install.py --check-only` validates dashboard offline. `--preflight` uses authenticated Grafana read-only APIs to validate plugins, Jason folder and existing UID ownership. `--apply --expected-sha=<exact reviewed commit>` is separately release-approved and **create-only**, and will not overwrite conflicting Grafana resources.
 - Grafana v12.2.1 returned healthy database via anonymous `/api/health` on 2026-12-03; plugin detail requests returned HTTP 401 without service credentials, so **neither required Business Forms/Infinity plugin availability nor authenticated `X-Grafana-User` forwarding is production-verified**.
@@ -51,7 +51,7 @@ Source-only tests: MSA date/category/type/company eligibility, company and organ
 
 Before any production install/mapping:
 1. Verify broader live AOT MSA classification and reliable credit-hold status via authorized provider sources.
-2. Confirm existing Grafana folder/plugin install, datasource service token, exact Owner login, server-side Grafana user header, private network and pinned image.
+2. Confirm existing Grafana folder/plugin install, datasource service token, exact Owner login, server-side Grafana user header, private network, persistent ORCH-001 audit volume with restricted ownership/readback, and pinned image.
 3. Integrate the existing governed exact-action approval verifier, trusted identity, durable audit and read/write canonical boundary repository, **without parallel approval engines** or granting provider API access to Grafana.
 4. Wire active-MSA **runtime read-time enforcement** into PR #2734 writer before any customer mapping can grant IT Glue RW scope.
 5. Obtain exact authenticated production release approval (revision, scope, risk, rollback), then install/read back the dashboard and sidecar, verify unauthorized/negative cases and one approved disposable mapping against both provider APIs.

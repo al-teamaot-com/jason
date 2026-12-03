@@ -6,6 +6,7 @@ storage. Merely holding a Grafana editor session never grants write authority.
 """
 from __future__ import annotations
 
+import hashlib
 import hmac
 import json
 from http.server import BaseHTTPRequestHandler
@@ -57,8 +58,14 @@ def make_handler(*, control: GovernedMsaMapping,
 
         def do_GET(self):
             try:
-                self._actor()
+                actor = self._actor()
                 request = urlsplit(self.path)
+                control.audit.record("client_boundary.mapping.owner_read", {
+                    "actor": actor,
+                    "scope_sha256": hashlib.sha256(
+                        ("GET " + request.path + "?" + request.query).encode()
+                    ).hexdigest(),
+                })
                 query = parse_qs(request.query, keep_blank_values=True)
                 path = request.path
                 if path == "/itglue-msa/healthz":
@@ -125,6 +132,11 @@ def make_handler(*, control: GovernedMsaMapping,
                     if set(payload) != {"company_id", "itglue_org_id"}:
                         raise MsaMappingError("MSA_EXACT_PREVIEW_FIELDS_REQUIRED")
                     result = control.preview(actor=actor, **payload)
+                    control.audit.record("client_boundary.mapping.preview_read", {
+                        "actor": actor, "scope_sha256": result["scope_sha256"],
+                        "company_id": result["company_id"],
+                        "itglue_org_id": result["itglue_org_id"],
+                    })
                     return self._reply(200, result)
                 if not write_enabled:
                     return self._reply(403, {"error": "mapping_activation_not_approved"})

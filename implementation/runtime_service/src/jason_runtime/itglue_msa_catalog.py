@@ -7,6 +7,7 @@ Use only under the authenticated Owner-only mapping control service.
 from __future__ import annotations
 
 import json
+import secrets
 from dataclasses import dataclass
 from typing import Any, Mapping
 
@@ -27,7 +28,8 @@ class ExistingItGlueMsaCatalog:
             raise PermissionError("MSA_TRUSTED_ADMIN_READ_IDENTITY_REQUIRED")
         result = connector.execute(ConnectorRequest(
             context=ConnectorContext(
-                correlation_id="itglue-msa-catalog", principal_id=self.actor_identity,
+                correlation_id="itglue-msa-" + secrets.token_hex(12),
+                principal_id=self.actor_identity,
                 organization_id="aot", client_id=client_id,
                 capability=capability, mode="observe",
             ),

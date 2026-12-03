@@ -32,17 +32,10 @@ from connectors.it_glue.connector import ItGlueConnector
 from kernel.client_boundaries.sqlite import (
     SQLiteClientBoundaryStore, SQLiteClientBoundaryRepository,
 )
+from jason_runtime.itglue_msa_audit import CanonicalMsaAudit
 from jason_runtime.itglue_msa_catalog import ExistingItGlueMsaCatalog
 from jason_runtime.itglue_msa_mapping import GovernedMsaMapping, MsaPolicy
 from jason_runtime.itglue_msa_control_http import make_handler
-
-
-class SafeMetadataAudit:
-    def record(self, event, *args):
-        # No provider response bodies, password material or client contact
-        # data are written. Uses existing Jason metadata-only connector events.
-        if not isinstance(event, str) or len(event) > 128:
-            raise ValueError("Invalid audit event")
 
 
 class DenyWriteApproval:
@@ -115,7 +108,8 @@ def main():
         mappings={"it_glue.readonly": DEFAULT_MAPPINGS["it_glue.readonly"]},
         allowed_fields={"it_glue.readonly": DEFAULT_FIELDS["it_glue.readonly"]},
     )
-    audit = SafeMetadataAudit()
+    audit_path = Path(_required_env("JASON_ITGLUE_MSA_AUDIT_DB"))
+    audit = CanonicalMsaAudit(audit_path)
     transport = UrlLibJsonHttpTransport()
     autotask = AutotaskConnector(secrets=autotask_creds, transport=transport, audit=audit)
     itglue = ItGlueConnector(secrets=itglue_creds, transport=transport, audit=audit)
@@ -156,6 +150,7 @@ def main():
         ThreadingHTTPServer((bind, port), handler).serve_forever()
     finally:
         boundary_store.close()
+        audit.close()
 
 
 if __name__ == "__main__":

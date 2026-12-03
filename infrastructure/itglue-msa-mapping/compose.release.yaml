@@ -10,6 +10,7 @@ services:
     environment:
       JASON_ITGLUE_MSA_POLICY_FILE: /app/infrastructure/itglue-msa-mapping/policy.json
       JASON_ITGLUE_MSA_CANONICAL_BOUNDARY_DB: /run/jason-boundaries/clients.sqlite3
+      JASON_ITGLUE_MSA_AUDIT_DB: /var/lib/jason/msa-audit/orchestration-events.sqlite3
       JASON_ITGLUE_MSA_CONTROL_TOKEN_FILE: /run/jason-secrets/itglue-msa-control/token
       JASON_ITGLUE_MSA_GRAFANA_OWNERS: ${JASON_ITGLUE_MSA_GRAFANA_OWNERS:?required}
       JASON_ITGLUE_MSA_READER_PRINCIPAL_ID: ${JASON_ITGLUE_MSA_READER_PRINCIPAL_ID:?required}
@@ -22,6 +23,7 @@ services:
       JASON_ITGLUE_MSA_CONTROL_PORT: "9586"
     volumes:
       - ${JASON_ITGLUE_MSA_BOUNDARY_DB_HOST:?canonical boundary ledger required}:/run/jason-boundaries/clients.sqlite3:ro
+      - ${JASON_ITGLUE_MSA_AUDIT_HOST_DIR:?durable reviewed audit volume required}:/var/lib/jason/msa-audit:rw
       - ${JASON_ITGLUE_MSA_EXISTING_AUTOTASK_READ_APPROLE_DIR:?existing Autotask read AppRole required}:/run/jason-secrets/openbao/autotask:ro
       - ${JASON_ITGLUE_MSA_EXISTING_ITGLUE_READ_APPROLE_DIR:?existing IT Glue read AppRole required}:/run/jason-secrets/openbao/it-glue:ro
       - ${JASON_ITGLUE_MSA_CONTROL_TOKEN_DIR:?approved datasource proxy secret required}:/run/jason-secrets/itglue-msa-control:ro

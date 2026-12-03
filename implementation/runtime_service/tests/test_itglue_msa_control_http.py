@@ -137,7 +137,12 @@ def test_exact_approval_and_authenticated_owner_required_for_write(running_servi
     assert result["status"] == "verified"
     assert repo.find_active_for_client(client_id="101", provider="it_glue").external_tenant_id == "202"
     assert len(approval.calls) == 1
-    assert len(audit.events) == 2
+    assert len(audit.events) == 3
+    assert [x[0] for x in audit.events] == [
+        "client_boundary.mapping.preview_read",
+        "client_boundary.mapping.requested",
+        "client_boundary.mapping.verified",
+    ]
     assert call(port, "/itglue-msa/confirm", body=body)[0] == 403
 
 
@@ -151,7 +156,7 @@ def test_missing_canonical_action_approval_blocks_mutation(running_service):
         "approval_reference": "owner-action-20261203",
     })
     assert code == 403
-    assert not audit.events
+    assert [x[0] for x in audit.events] == ["client_boundary.mapping.preview_read"]
     assert repo.find_active_for_client(client_id="101", provider="it_glue") is None
 
 
