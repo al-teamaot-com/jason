@@ -91,6 +91,9 @@ jobs:
               tools/tests/test_owner_objective_current_install.py \
               tools/tests/test_owner_objective_initial_anchor.py \
               tools/tests/test_owner_objective_initial_anchor_signed_teams_review.py \
+              tools/tests/test_owner_objective_initial_anchor_teams_intent.py \
+              tools/tests/test_owner_objective_initial_anchor_teams_host.py \
+              tools/tests/test_owner_objective_initial_teams_native_routing.py \
               tools/tests/test_owner_objective_initial_anchor_host.py \
               tools/tests/test_owner_objective_initial_anchor_boundary.py \
               tools/tests/test_owner_objective_initial_anchor_journal.py \
