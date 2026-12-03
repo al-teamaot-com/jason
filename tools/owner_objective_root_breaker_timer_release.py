@@ -102,6 +102,38 @@ def exact_policy_after(before: bytes) -> bytes:
     return result
 
 
+def exact_native_desired_pin_after(native_before: bytes,
+                                   desired_before: bytes,
+                                   desired_after: bytes) -> bytes:
+    """Rebind exactly one pre-existing trusted desired-state SHA pin.
+
+    Uses the established capacity_binding_image byte-substitution contract.
+    No new Root policy writer or caller-provided hash/target is accepted.
+    """
+    need(isinstance(native_before, bytes) and 0 < len(native_before) <= 131072,
+         "NATIVE_BINDING_SOURCE")
+    before_hash, after_hash = digest(desired_before), digest(desired_after)
+    need(before_hash != after_hash, "NATIVE_NO_UNCHANGED_POLICY")
+    try:
+        binding = json.loads(native_before)
+        need(isinstance(binding, dict)
+             and binding.get("schema_version") == "3.0"
+             and binding.get("per_release_review_required") is True
+             and isinstance(binding.get("file_sha256"), dict)
+             and binding["file_sha256"].get("desired_state") == before_hash
+             and native_before.count(before_hash.encode()) == 1,
+             "NATIVE_DEPENDENT_PIN_BEFORE")
+        result = native_before.replace(before_hash.encode(),
+                                       after_hash.encode(), 1)
+        expected = dict(binding, file_sha256=dict(
+            binding["file_sha256"], desired_state=after_hash))
+        need(json.loads(result) == expected,
+             "NATIVE_EXACT_ONE_DESIRED_PIN_ONLY")
+    except (UnicodeError, ValueError, TypeError, KeyError) as exc:
+        raise PermissionError("ROOT_BREAKER_TIMER_NATIVE_BINDING_INVALID") from exc
+    return result
+
+
 def _root_owned_plain(path: Path, *, expected_mode: int, maximum: int = 131072) -> bytes:
     meta = path.lstat()
     need(stat.S_ISREG(meta.st_mode) and not path.is_symlink()
@@ -148,6 +180,8 @@ class RecoveryTimerPlan:
     native_config: bytes
     desired_before: bytes
     desired_after: bytes
+    native_binding_before: bytes
+    native_binding_after: bytes
     source_sha256: dict
     root_snapshot: dict
     peer_snapshot: dict
@@ -166,10 +200,14 @@ class RecoveryTimerPlan:
             "desired_state_path": str(DESIRED_STATE),
             "desired_state_before_sha256": digest(self.desired_before),
             "desired_state_after_sha256": digest(self.desired_after),
+            "native_binding_path": str(p.NATIVE_POLICY),
+            "native_binding_before_sha256": digest(self.native_binding_before),
+            "native_binding_after_sha256": digest(self.native_binding_after),
             "root_snapshot": self.root_snapshot,
             "protected_peer_snapshot": self.peer_snapshot,
             "permitted_effects": [
                 "add-exact-two-optional-user-units-to-desired-state",
+                "rebind-only-existing-native-desired-state-hash-pin",
                 "install-only-exact-existing-recovery-timer-pair",
                 "enable-only-existing-recovery-timer",
             ],
@@ -179,7 +217,7 @@ class RecoveryTimerPlan:
             "provider_mutations_allowed": False,
             "standing_root_authority": False,
             "application_component_replacement": False,
-            "rollback": "disable-only-timer-restore-two-absent-unit-paths-and-original-root-desired-policy",
+            "rollback": "disable-only-timer-restore-two-absent-unit-paths-and-both-exact-original-root-policy-images",
         }
 
     @property
@@ -245,6 +283,9 @@ def validate_reviewed_plan(plan: RecoveryTimerPlan) -> RecoveryTimerPlan:
     need(optional_recovery_delta(plan.desired_before, plan.desired_after) and
          plan.desired_after == exact_policy_after(plan.desired_before),
          "REVIEWED_DESIRED_EXACT_BYTES")
+    need(plan.native_binding_after == exact_native_desired_pin_after(
+        plan.native_binding_before, plan.desired_before, plan.desired_after),
+        "REVIEWED_NATIVE_PIN_EXACT_BYTES")
     names = {INSTALLER, MANAGER, *(UNITS_ROOT + unit for unit in UNITS)}
     need(set(plan.source_sha256) == names and
          all(re.fullmatch(r"[a-f0-9]{64}", value or "") is not None
@@ -321,7 +362,9 @@ class RootRecoveryTimerHost(release.TicketCoreReleaseHost):
         need(isinstance(attempts, list) and len(attempts) <= 2 and
              all(isinstance(item, dict) for item in attempts),
              "RECOVERY_ATTEMPT_HISTORY")
-        if not self._held:
+        if self._held:
+            need(self.guard._held is True, "ROOT_NATIVE_OWN_LOCK_REQUIRED")
+        else:
             need(not recovery.transaction_busy(
                 Path("/var/lib/jason/openclaw/release-manager/production-transaction.lock")),
                 "RECOVERY_TRANSACTION_BUSY")
@@ -367,6 +410,10 @@ class RootRecoveryTimerHost(release.TicketCoreReleaseHost):
             need(not os.path.lexists(target), "OPTIONAL_RECOVERY_UNIT_PRESENT")
         before = install.read(DESIRED_STATE, 0, 0o600, fixed_read=True)
         after = exact_policy_after(before)
+        binding_before = install.read(p.NATIVE_POLICY, 0, 0o600,
+                                      fixed_read=True)
+        binding_after = exact_native_desired_pin_after(
+            binding_before, before, after)
         candidate_desired = json.loads(install.git(
             "show", self.candidate + ":config/production-desired-state.json"))
         need(candidate_desired == json.loads(after), "CANDIDATE_DESIRED_POLICY_DIFFERS")
@@ -379,7 +426,7 @@ class RootRecoveryTimerHost(release.TicketCoreReleaseHost):
             self.candidate, self.reviewed, rollback_sha,
             install.read(p.OWNER_POLICY, 0, 0o444, fixed_read=True),
             install.read(p.CONFIG, 0, 0o600, fixed_read=True),
-            before, after,
+            before, after, binding_before, binding_after,
             {name: digest(raw) for name, raw in source.items()},
             scope, self._protected_peers())
         self.plan = validate_reviewed_plan(plan)
@@ -597,9 +644,15 @@ class RootRecoveryTimerNativeHost(RootRecoveryTimerHost):
         from tools import owner_objective_maintenance_anchor as anchor
         anchor.verify_review_source(p, self.candidate, self.reviewed)
         current = install.read(DESIRED_STATE, 0, 0o600, fixed_read=True)
+        current_native = install.read(p.NATIVE_POLICY, 0, 0o600,
+                                      fixed_read=True)
         need(current == plan.desired_before and
-             exact_policy_after(current) == plan.desired_after,
-             "ROOT_DESIRED_STATE_BEFORE_CHANGED")
+             exact_policy_after(current) == plan.desired_after and
+             current_native == plan.native_binding_before and
+             exact_native_desired_pin_after(current_native, current,
+                                             plan.desired_after)
+             == plan.native_binding_after,
+             "ROOT_DESIRED_STATE_NATIVE_PIN_BEFORE_CHANGED")
         current_root = self._protected()
         current_root["root_executor_unit_sha256"] = executor_install_surface()
         need(current_root == plan.root_snapshot, "SIGNED_ROOT_BREAKER_BEFORE_CHANGED")
@@ -623,6 +676,9 @@ class RootRecoveryTimerNativeHost(RootRecoveryTimerHost):
             "original_signed_teams_claim": reference,
             "desired_before_b64": __import__("base64").b64encode(plan.desired_before).decode(),
             "desired_after_b64": __import__("base64").b64encode(plan.desired_after).decode(),
+            "native_binding_before_b64":
+                __import__("base64").b64encode(plan.native_binding_before).decode(),
+            "native_binding_after_sha256": digest(plan.native_binding_after),
             "source_hashes": plan.source_sha256,
             "reviewed_user_unit_targets": [str(USER_UNITS / name) for name in UNITS],
         }
@@ -662,6 +718,14 @@ class RootRecoveryTimerNativeHost(RootRecoveryTimerHost):
             _remove_unit_if_original(name, source[name])
         _user_systemd("daemon-reload")
         _verified_absent_timer()
+        current_native = install.read(p.NATIVE_POLICY, 0, 0o600,
+                                      fixed_read=True)
+        if current_native == plan.native_binding_after:
+            install.write_root(p.NATIVE_POLICY, plan.native_binding_after,
+                               plan.native_binding_before, 0o600)
+        else:
+            need(current_native == plan.native_binding_before,
+                 "ROOT_NATIVE_PIN_FOREIGN_EDIT_DURING_ROLLBACK")
         current = install.read(DESIRED_STATE, 0, 0o600, fixed_read=True)
         if current == plan.desired_after:
             install.write_root(DESIRED_STATE, plan.desired_after,
@@ -670,13 +734,16 @@ class RootRecoveryTimerNativeHost(RootRecoveryTimerHost):
             need(current == plan.desired_before,
                  "ROOT_DESIRED_POLICY_FOREIGN_EDIT_DURING_ROLLBACK")
         need(install.read(DESIRED_STATE, 0, 0o600, fixed_read=True) ==
-             plan.desired_before, "RESTORED_DESIRED_POLICY_READBACK")
+             plan.desired_before and
+             install.read(p.NATIVE_POLICY, 0, 0o600, fixed_read=True) ==
+             plan.native_binding_before, "RESTORED_ROOT_TWO_POLICY_IMAGES")
         self._protected_after(plan)
         self._record(plan, "rollback", {
             "status": "recovery_timer_exact_rollback_verified",
             "scope_sha256": plan.digest,
             "original_signed_teams_claim": reference,
             "restored_root_desired_sha256": digest(plan.desired_before),
+            "restored_native_pin_sha256": digest(plan.native_binding_before),
             "timer_installed": False,
         })
         return "recovery_timer_exact_rollback_verified"
@@ -690,6 +757,8 @@ class RootRecoveryTimerNativeHost(RootRecoveryTimerHost):
             # The signed intent is durable *before* either user or Root write.
             install.write_root(DESIRED_STATE, plan.desired_before,
                                plan.desired_after, 0o600)
+            install.write_root(p.NATIVE_POLICY, plan.native_binding_before,
+                               plan.native_binding_after, 0o600)
             for name in UNITS:
                 _create_unit(name, source[name])
             _user_systemd("daemon-reload")
@@ -698,7 +767,9 @@ class RootRecoveryTimerNativeHost(RootRecoveryTimerHost):
             need(all(_unit_read(name, source[name]) for name in UNITS),
                  "SOURCE_UNIT_BYTES_NOT_READ_BACK")
             need(install.read(DESIRED_STATE, 0, 0o600, fixed_read=True) ==
-                 plan.desired_after, "POST_ACTIVATION_DESIRED_STATE_CHANGED")
+                 plan.desired_after and
+                 install.read(p.NATIVE_POLICY, 0, 0o600, fixed_read=True) ==
+                 plan.native_binding_after, "POST_ACTIVATION_ROOT_POLICY_PIN_CHANGED")
             after = self._protected_after(plan)
             self._record(plan, "result", {
                 "status": "recovery_timer_activation_verified",
@@ -706,6 +777,7 @@ class RootRecoveryTimerNativeHost(RootRecoveryTimerHost):
                 "original_signed_teams_claim": reference,
                 "timer": status,
                 "root": after,
+                "native_pin_sha256": digest(plan.native_binding_after),
             })
             return "recovery_timer_activation_verified"
         except BaseException:
@@ -750,7 +822,12 @@ class RootRecoveryTimerNativeHost(RootRecoveryTimerHost):
         need(all(_unit_read(name, source[name]) for name in UNITS) and
              _verified_active_timer() == receipt["timer"] and
              install.read(DESIRED_STATE, 0, 0o600, fixed_read=True) ==
-                plan.desired_after, "INDEPENDENT_TIMER_POLICY_READBACK")
+                plan.desired_after and
+             install.read(p.NATIVE_POLICY, 0, 0o600, fixed_read=True) ==
+                plan.native_binding_after and
+             receipt.get("native_pin_sha256") ==
+                digest(plan.native_binding_after),
+             "INDEPENDENT_TIMER_AND_BOTH_POLICY_READBACK")
         self._protected_after(plan)
         return owner.native_receipt(plan, reference)
 
@@ -767,18 +844,30 @@ def retained_original_plan(scope):
          "RETAINED_SIGNED_TIMER_SCOPE")
     before = base64.b64decode(row["desired_before_b64"], validate=True)
     after = base64.b64decode(row["desired_after_b64"], validate=True)
+    binding_before = base64.b64decode(
+        row["native_binding_before_b64"], validate=True)
+    binding_after = exact_native_desired_pin_after(
+        binding_before, before, after)
+    need(digest(binding_before) == scope["native_binding_before_sha256"]
+         and digest(binding_after) == scope["native_binding_after_sha256"]
+         == row["native_binding_after_sha256"],
+         "RETAINED_NATIVE_DESIRED_PIN_BYTES")
     plan = RecoveryTimerPlan(
         scope["source_sha"], scope["reviewed_sha"], scope["rollback_sha"],
         install.read(p.OWNER_POLICY, 0, 0o444, fixed_read=True),
         install.read(p.CONFIG, 0, 0o600, fixed_read=True),
-        before, after, scope["source_sha256"],
+        before, after, binding_before, binding_after, scope["source_sha256"],
         scope["root_snapshot"], scope["protected_peer_snapshot"])
     validate_reviewed_plan(plan)
     need(plan.scope() == scope and row.get("source_hashes") == plan.source_sha256
          and row.get("desired_before_b64") ==
             base64.b64encode(plan.desired_before).decode()
          and row.get("desired_after_b64") ==
-            base64.b64encode(plan.desired_after).decode(),
+            base64.b64encode(plan.desired_after).decode()
+         and row.get("native_binding_before_b64") ==
+            base64.b64encode(plan.native_binding_before).decode()
+         and row.get("native_binding_after_sha256") ==
+            digest(plan.native_binding_after),
          "RETAINED_SIGNED_TIMER_IMAGES_CHANGED")
     return plan
 

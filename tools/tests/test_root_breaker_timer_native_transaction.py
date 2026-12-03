@@ -118,18 +118,19 @@ def test_exact_original_signed_intent_precedes_any_write(monkeypatch):
     reference = {"claim_id": "claim-original"}
     events = []
     fake = _fake_host(candidate, reference, events)
-    desired = {"raw": candidate.desired_before}
+    desired = {native.DESIRED_STATE: candidate.desired_before,
+               native.p.NATIVE_POLICY: candidate.native_binding_before}
 
     def write_root(path, before, after, mode):
-        assert path == native.DESIRED_STATE
-        assert mode == 0o600
-        assert desired["raw"] == before
-        events.append("write-desired-policy")
-        desired["raw"] = after
+        assert path in desired and mode == 0o600
+        assert desired[path] == before
+        events.append("write-" + ("desired" if path == native.DESIRED_STATE
+                                 else "native-pin"))
+        desired[path] = after
 
     def read_root(path, uid, mode, **kwargs):
-        assert path == native.DESIRED_STATE
-        return desired["raw"]
+        assert path in desired
+        return desired[path]
 
     monkeypatch.setattr(native.install, "write_root", write_root)
     monkeypatch.setattr(native.install, "read", read_root)
@@ -147,9 +148,10 @@ def test_exact_original_signed_intent_precedes_any_write(monkeypatch):
     assert outcome == "recovery_timer_activation_verified"
     assert events[0] == "preflight"
     assert events[1][0] == "intent" and events[1][2] == reference
-    assert events[2] == "write-desired-policy"
+    assert events[2:4] == ["write-desired", "write-native-pin"]
     assert events[-1][0] == "result"
-    assert desired["raw"] == candidate.desired_after
+    assert desired[native.DESIRED_STATE] == candidate.desired_after
+    assert desired[native.p.NATIVE_POLICY] == candidate.native_binding_after
 
 
 def test_failed_stage_does_not_claim_success(monkeypatch):

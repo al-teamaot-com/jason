@@ -17,7 +17,21 @@ BEFORE = json.dumps({
 }, sort_keys=True).encode()
 
 
+def native_before():
+    from hashlib import sha256
+    return json.dumps({
+        "schema_version": "3.0",
+        "per_release_review_required": True,
+        "file_sha256": {
+            "desired_state": sha256(BEFORE).hexdigest(),
+            "host": "d"*64,
+        },
+        "source_sha": "e"*40,
+    }, indent=2, sort_keys=True).encode() + b"\n"
+
+
 def plan():
+    source_pin = native_before()
     return subject.RecoveryTimerPlan(
         source_sha="a" * 40,
         reviewed_sha="a" * 40,
@@ -31,6 +45,9 @@ def plan():
         }).encode(),
         desired_before=BEFORE,
         desired_after=subject.exact_policy_after(BEFORE),
+        native_binding_before=source_pin,
+        native_binding_after=subject.exact_native_desired_pin_after(
+            source_pin, BEFORE, subject.exact_policy_after(BEFORE)),
         source_sha256={
             subject.INSTALLER: "1" * 64,
             subject.MANAGER: "2" * 64,
@@ -182,3 +199,39 @@ def test_root_executor_user_unit_permission_only_for_narrow_governed_surface():
         "\n".join(lines).replace("NoNewPrivileges=yes", "NoNewPrivileges=no"))
     assert not subject.reviewed_executor_user_unit_write_scope(
         "\n".join(lines).replace("User=root", "User=al"))
+
+
+def test_only_one_existing_native_root_pin_changes_with_desired_state():
+    from hashlib import sha256
+    from tools import rollback_retention_native as existing
+    prior = native_before()
+    planned = plan()
+    applied = subject.exact_native_desired_pin_after(
+        prior, planned.desired_before, planned.desired_after)
+    assert applied == existing.capacity_binding_image(
+        prior, sha256(BEFORE).hexdigest(),
+        sha256(planned.desired_after).hexdigest())
+    p = json.loads(prior)
+    q = json.loads(applied)
+    assert p["source_sha"] == q["source_sha"]
+    assert p["file_sha256"]["host"] == q["file_sha256"]["host"]
+    assert p["file_sha256"]["desired_state"] != q["file_sha256"]["desired_state"]
+    tampered = replace(planned, native_binding_after=b'{"file_sha256":{}}')
+    with pytest.raises(PermissionError, match="NATIVE_PIN_EXACT_BYTES"):
+        subject.validate_reviewed_plan(tampered)
+
+
+def test_root_executor_installer_unit_source_has_only_two_reviewed_exceptions():
+    from pathlib import Path
+    unit = (Path(__file__).resolve().parents[2] /
+            "infrastructure/jason-owner-objective/current-mode/"
+            "jason-owner-objective-executor.service").read_text()
+    paths = [line.split("=", 1)[1] for line in unit.splitlines()
+             if line.startswith("ReadWritePaths=")]
+    assert len(paths) == 4
+    assert paths[-1].split() == [
+        str(subject.USER_UNITS), str(subject.DESIRED_STATE.parent)]
+    assert "ProtectHome=read-only" in unit
+    assert "ProtectSystem=strict" in unit
+    assert "NoNewPrivileges=yes" in unit
+    assert "AmbientCapabilities=CAP_SETUID" in unit
