@@ -268,13 +268,28 @@ def verify_bundle(candidate, reviewed, *, recovery_scope=None, refresh_review=Fa
         ledger=Path("/etc/jason-owner-release/native-objective-current-install-ledger")
         target = ledger / (recovery_scope + ".intent.json")
         if initial_anchor:
-            need(isinstance(recovery_approval_id, str)
-                 and re.fullmatch(r"owner-mcp-[0-9a-f]{32}", recovery_approval_id), "INITIAL_RECOVERY_APPROVAL_ID")
-            target = ledger / (recovery_approval_id + ".initial-consumed.json")
+            need(isinstance(recovery_approval_id, str),
+                 "INITIAL_RECOVERY_APPROVAL_ID")
+            if re.fullmatch(r"owner-mcp-[0-9a-f]{32}",recovery_approval_id):
+                target=ledger/(recovery_approval_id+".initial-consumed.json")
+                expected_kind="verified_initial_owner_exact_release"
+                claim_key="reference"
+            elif re.fullmatch(r"planapproval-(?:objective-)?[0-9a-f]{32}",
+                              recovery_approval_id):
+                target=ledger/(recovery_approval_id+".initial-teams-consumed.json")
+                expected_kind="verified_original_teams_initial_anchor"
+                claim_key="original_claim"
+            else:
+                raise PermissionError("INITIAL_RECOVERY_APPROVAL_ID")
         row=json.loads(read(target,0,0o400,maximum=16_000_000))
         if initial_anchor:
-            need(row.get("authority_kind") == "verified_initial_owner_exact_release"
-                 and row.get("reference", {}).get("approval_id") == recovery_approval_id,
+            need(row.get("authority_kind")==expected_kind
+                 and row.get(claim_key,{}).get("approval_id")==recovery_approval_id
+                 and (claim_key=="reference" or (
+                     row.get("original_legacy_mcp_proof_reused") is False
+                     and row.get("provider_writes") is False
+                     and row.get("prior_enrollment_changes_allowed") is False
+                     and row.get("standing_authority") is False)),
                  "INITIAL_RECOVERY_SIGNED_AUTHORITY")
         scope=row["scope"]
         need(row["scope_sha256"]==recovery_scope
@@ -2238,7 +2253,12 @@ class InitialAnchorHost(RefreshHost):
             raw = read(path, 0, 0o400, maximum=16_000_000)
             row = json.loads(raw)
             old, reference = self.p.restore_initial_anchor_intent(row)
-            need(path == self._consumed(reference["approval_id"]), "INITIAL_HISTORY_PROOF_ID")
+            # Historical signed-MCP receipts keep their own immutable ID and
+            # reader even if a new initial Teams host shares this transaction.
+            # Dynamic dispatch through TeamsInitialAnchorHost._consumed would
+            # otherwise invalidate legitimate old audit/rollback history.
+            need(path == InitialAnchorHost._consumed(
+                self, reference["approval_id"]), "INITIAL_HISTORY_PROOF_ID")
             self._verify_proof(old, row["signed_owner_proof"],
                                at=datetime.fromisoformat(row["accepted_at"]), consumed_ids=())
             terminal = self._path(old, "result")
@@ -2441,6 +2461,21 @@ class InitialAnchorHost(RefreshHost):
         return "initial_anchor_admission_rollback_verified"
 
     def apply_initial(self, plan, approval_id):
+        """No new MCP Owner release, including if Root policy is absent/drifted.
+
+        Historical receipts remain readable via recover_initial. The original
+        old release transaction is retained below for isolated pre-policy
+        historical tests, NOT registered in the production Root CLI.
+        """
+        raise PermissionError("INITIAL_NEW_MCP_RELEASE_FORBIDDEN_SIGNED_TEAMS")
+
+    def _historical_pre_teams_initial(self, plan, approval_id):
+        """Historical original transaction fixture; no Root CLI registration.
+
+        Only the unmodified legacy test fixture exercises pre-policy accepted
+        source for evidence compatibility. New live admission uses original
+        Teams-signed Root path, never this historical method.
+        """
         with self.lock():
             need(self.inspect() == plan, "INITIAL_LIVE_SCOPE_CHANGED")
             offer_raw = self.p.canonical(self.p.initial_anchor_offer(plan))
@@ -2462,31 +2497,43 @@ class InitialAnchorHost(RefreshHost):
             write_root(self._consumed(proof["approval_id"]), None, self.p.canonical(row), 0o400)
             self._record(self._path(plan, "intent"), row)
             self._initial_row = row
-            self._retire_offer(plan)
-            try:
-                self.pause(plan, forward=True)
-                for directory in plan.directories:
-                    self._retained(plan, forward=True)
-                    self._mutation_fence(plan)
-                    self.create_directory(directory, 0, 0o755)
-                for file in plan.files:
-                    self._retained(plan, forward=True)
-                    self._mutation_fence(plan)
-                    if file.before != file.after:
-                        self.apply_file(file)
-                self._mutation_fence(plan)
-                self.reload_units()
-                self.verify_files(plan, after=True)
-                self.start_consumers(plan, forward=True)
-                loaded = self.verify_consumers(plan, after=True, healthy=False)
+            return self._apply_retained_initial(plan)
+
+    def _apply_retained_initial(self, plan):
+        """One original Root transaction, shared across exact approval formats.
+
+        The caller has already verified a signed original decision, persisted
+        its immutable consumed and per-scope intent, and set _initial_row.
+        Every transition retains the original approval, lock, checked images
+        and existing journal fence. This helper grants no authority itself.
+        """
+        self._locked()
+        self._retained(plan, forward=True)
+        self._retire_offer(plan)
+        try:
+            self.pause(plan, forward=True)
+            for directory in plan.directories:
                 self._retained(plan, forward=True)
-                self._record(self._path(plan, "initial-ready"), dict(scope_sha256=plan.digest,
-                    reference=row["reference"], status="initial_anchor_loaded_verified", consumer_readbacks=loaded))
-            except BaseException:
-                if not self.ready(plan):
-                    self.rollback(plan)
-                raise
-            return self._finish(plan)
+                self._mutation_fence(plan)
+                self.create_directory(directory, 0, 0o755)
+            for file in plan.files:
+                self._retained(plan, forward=True)
+                self._mutation_fence(plan)
+                if file.before != file.after:
+                    self.apply_file(file)
+            self._mutation_fence(plan)
+            self.reload_units()
+            self.verify_files(plan, after=True)
+            self.start_consumers(plan, forward=True)
+            loaded = self.verify_consumers(plan, after=True, healthy=False)
+            self._retained(plan, forward=True)
+            self._record(self._path(plan, "initial-ready"), dict(scope_sha256=plan.digest,
+                reference=self._retained(plan), status="initial_anchor_loaded_verified", consumer_readbacks=loaded))
+        except BaseException:
+            if not self.ready(plan):
+                self.rollback(plan)
+            raise
+        return self._finish(plan)
 
     def _terminal_readback(self, plan, reference, result):
         success = result.get("status") == "initial_anchor_admission_verified"

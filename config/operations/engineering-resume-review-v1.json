@@ -1,0 +1,19 @@
+{
+  "schema_version": "1.0",
+  "mode": "review_only",
+  "source_sha": "cdf1076e32f81ccc897023ff23f4f87affdb9855",
+  "retirement_candidate_sha": "25d8a195ae727494af2c4bd92aae6e0667681b73",
+  "retirement_receipt_sha256": "97fd56b490eaf2e3720c8fe18040418768550a4b25a85f40c7221e613b241f5b",
+  "owner_pause_sha256": "0a83093af1ee1bd428f1294eeaa7f8e542a891b5bae86c479bdf5be7207f177c",
+  "worker_plan_scope_sha256": "3fe3c8b7c8814670e7060573ea666f9cf76cb6529e51ab96c6ee2e0485c01073",
+  "selected_workers": [
+    "engineering_supervisor.py",
+    "support_repair_host_worker.py"
+  ],
+  "required_scheduled_cycles": 2,
+  "restore_retired_units": false,
+  "activate_workers": false,
+  "production_authority": false,
+  "provider_writes": false,
+  "requires_exact_signed_owner_release": true
+}

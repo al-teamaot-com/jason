@@ -272,6 +272,15 @@ def test_independent_coordinated_root_reader_binds_successor_and_preserves_watch
     monkeypatch.setattr(host,"trusted_bytes",trusted)
     monkeypatch.setattr(host,"run",lambda *args,**kwargs:
        SimpleNamespace(stdout=canonical(status)))
+    # This synthetic v1 refresh has NO manager-advance directory. Never let
+    # a unit fixture discover the host's real accepted Root advance receipts:
+    # those belong to the separately covered v2 advance/chain tests.
+    original_lexists = host.os.path.lexists
+    advance_root = host.MANAGER_RECEIPT.with_name(
+        "release-manager-controller-advances")
+    monkeypatch.setattr(host.os.path, "lexists", lambda path:
+        False if type(advance_root)(path) == advance_root
+        else original_lexists(path))
     verified=host.verified_manager_artifacts()
     assert verified["jason_self_heal_watchdog.py"]==(
        legacy/"jason_self_heal_watchdog.py",sha256(original_watchdog).hexdigest())
