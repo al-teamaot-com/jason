@@ -94,6 +94,7 @@ jobs:
               tools/tests/test_owner_objective_initial_anchor_teams_intent.py \
               tools/tests/test_owner_objective_initial_anchor_teams_host.py \
               tools/tests/test_owner_objective_initial_teams_native_routing.py \
+              tools/tests/test_owner_objective_initial_teams_offline_recovery.py \
               tools/tests/test_owner_objective_initial_anchor_host.py \
               tools/tests/test_owner_objective_initial_anchor_boundary.py \
               tools/tests/test_owner_objective_initial_anchor_journal.py \

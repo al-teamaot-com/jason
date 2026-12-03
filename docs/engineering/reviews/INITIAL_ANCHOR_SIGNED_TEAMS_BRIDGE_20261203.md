@@ -81,9 +81,17 @@ an actual Ed25519 original Teams envelope in a disposable RootObjectiveStore,
 uses the real Root stage/delivery/claim/historical verification (not a mocked
 verification method), rejects a modified signed response, records a test-only
 native outcome and proves that its old consumed claim cannot be readmitted.
-They assert the adapter itself performs no staging, claim, send, approval or
-production operation. Surrounding
-original signed-Teams, native initial-anchor and journal regression tests
+They assert that the original signed Teams approval is not minted by
+the handler: the separate, independently verified Owner card/claim is the
+only authority. The new native transaction implementation reuses the
+existing fixed Root installer, original journal and original Root signed
+Teams claim for its prospective *governed* production effect, but nothing
+is installed or activated by this source-only draft. A separate offline
+recovery test suite verifies that only retained consumed Teams claim,
+reviewed source/manifest and exact before/after files can be recovered;
+newer main and another Owner vote are never needed for that recovery.
+Surrounding original signed-Teams, native initial-anchor and journal
+regression tests
 continue to run, including the existing disposable UID0 native suite in the
 Owner Objective Completion workflow.
 
@@ -91,3 +99,27 @@ Owner Objective Completion workflow.
 specific initial upgrade, native Root registration of its distinct action,
 initial v1-to-v2 source transaction, authenticated production release, actual
 support repair progression or timer closure. Issue #2337 and #1304 remain open.
+
+
+## Explicit existing bounded-release source integration — PR #2936
+
+The separate bounded diagnostic native release PR #2936 changes two of these
+same files: the original native action catalog and the Root worker. GitHub's
+concurrent integration gate correctly blocked the first source candidate
+until that overlap was independently reviewed.
+
+A separate, disposable SOURCE-ONLY worktree was created at
+/home/al/jason-worktrees/integration-review-2936-2938-20261203.
+An actual no-commit merge of source PR #2938 with PR #2936 revealed one
+textual conflict in the two literal Root action list entries and their
+respective Root source module lists. Both changes are additive and have
+distinct action IDs, schemas, components and approval scopes. The review
+worktree resolved by preserving BOTH, yielding 11 literal actions and
+43 pinned source files, within the existing 12-action/64-file limits.
+150 integrated original Teams/root/installer/bounded security and rollback
+tests PASSED with no conflicts remaining in this disposable worktree.
+
+THIS IS NOT A MERGE OF EITHER PR. The validated union is an integration
+coordination instruction to carry forward when the two independently
+governed source merges are eventually authorized. Do not drop the other
+workstream or silently override its action registration.
