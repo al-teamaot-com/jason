@@ -1402,6 +1402,9 @@ def test_status_uses_current_owner_reviewed_lkg_instead_of_old_teams_snapshot(
         },
     }
     (readback / "production-control-state.json").write_text(json.dumps(state))
+    from kernel import signed_owner_release_v2 as root_channel
+    monkeypatch.setattr(root_channel,"read_normal_release_approval_channel",
+                        lambda: "legacy_oauth_owner")
     monkeypatch.setenv("JASON_PMV3_ENGINEERING_STATE", str(old))
     monkeypatch.setenv("JASON_RELEASE_MANAGER_STATE_ROOT", str(root))
     monkeypatch.setattr(server, "_active_action_capabilities", lambda: [])
@@ -1419,9 +1422,41 @@ def test_status_uses_current_owner_reviewed_lkg_instead_of_old_teams_snapshot(
     assert result["release_approval_policy"] == {
         "status": "current", "mode": "owner_reviewed",
         "teams_required": False, "revision": sha,
-        "source": "root_protected_last_known_good",
+        "release_channel": "legacy_oauth_owner",
+        "protected_lkg_mode": "owner_reviewed",
+        "source": "root_custodied_deployment_policy",
     }
     assert result["pmv3_engineering"]["finished_at"] == "2026-11-04T12:36:49+00:00"
+
+    # The live Root release channel supersedes this historical LKG label.
+    # Status is diagnostic: it never grants, consumes or issues an approval.
+    monkeypatch.setattr(root_channel,"read_normal_release_approval_channel",
+                        lambda: "signed_teams_owner_only")
+    signed = server.jason_mcp_status()
+    assert signed["release_approval_policy"] == {
+        "status": "current", "mode": "signed_teams_owner_only",
+        "teams_required": True, "revision": sha,
+        "release_channel": "signed_teams_owner_only",
+        "protected_lkg_mode": "owner_reviewed",
+        "source": "root_custodied_deployment_policy",
+    }
+    assert signed["pmv3_engineering"]["teams_only_approval"] is True
+    assert signed["pmv3_engineering"]["historical_teams_only_approval"] is True
+
+    # Missing, foreign or unreadable Root policy cannot advertise Teams-free.
+    for bad in (
+        lambda: "not_a_registered_release_channel",
+        lambda: (_ for _ in ()).throw(PermissionError("ROOT_POLICY_CUSTODY")),
+        lambda: (_ for _ in ()).throw(OSError("Root policy mount absent")),
+    ):
+        monkeypatch.setattr(root_channel,"read_normal_release_approval_channel",bad)
+        unknown = server.jason_mcp_status()
+        assert unknown["release_approval_policy"]["status"] == "unknown"
+        assert unknown["release_approval_policy"]["teams_required"] is None
+        assert unknown["pmv3_engineering"]["teams_only_approval"] is None
+
+    monkeypatch.setattr(root_channel,"read_normal_release_approval_channel",
+                        lambda: "signed_teams_owner_only")
 
     # Changed or open release/breaker evidence must never claim Teams-free.
     state["circuit_breaker"]["state"] = "open"
