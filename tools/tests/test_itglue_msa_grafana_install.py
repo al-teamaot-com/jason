@@ -219,3 +219,24 @@ def test_standalone_cli_apply_denied_before_any_credential_or_provider_access(mo
     )
     with pytest.raises(PermissionError, match="CANONICAL_RELEASE_MANAGER_REQUIRED"):
         inst.main()
+
+
+def test_sidecar_image_includes_canonical_orchestration_event_store():
+    source = (ROOT / "infrastructure/itglue-msa-mapping/Dockerfile").read_text()
+    assert "COPY implementation/orchestrator /app/implementation/orchestrator" in source
+    assert "COPY implementation/kernel /app/implementation/kernel" in source
+    assert "COPY implementation/connectors /app/implementation/connectors" in source
+    assert "USER 1000:1000" in source
+
+
+def test_grafana_manual_review_exposes_native_psa_identifiers_and_credit_hold_review():
+    dashboard = json.loads(DASH.read_text())
+    by_id = {p["id"]: p for p in dashboard["panels"]}
+    clients = by_id[2]["targets"][0]["columns"]
+    organizations = by_id[3]["targets"][0]["columns"]
+    client_fields = {x["selector"] for x in clients}
+    org_fields = {x["selector"] for x in organizations}
+    assert {"psa_company_number", "credit_hold_review"} <= client_fields
+    assert {"psa_company_number", "psa_integrated"} <= org_fields
+    assert "Autotask PSA Number" in by_id[2]["targets"][0]["columns"][2]["text"]
+    assert "IT Glue PSA Number" in [x["text"] for x in organizations]

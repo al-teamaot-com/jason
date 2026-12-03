@@ -70,7 +70,7 @@
       },
       "options": {
         "mode": "markdown",
-        "content": "## IT Glue — MSA Client Matching\nOnly **active Autotask MSA clients** qualify. Eligibility is derived from a current contract, not a name similarity match. Only the authenticated AOT Owner can review matches. **No automatic matching.**\n\n**How to use:** Search by Autotask company name or enter an exact company ID in the top filters (or use the reviewed candidate list). Search for the IT Glue organization by name. Compare the names and exact IDs, enter both in the form below, review the MSA contract, then supply the exact governed approval and confirmation. The server rejects stale/duplicate/cross-client mappings. **Read-only until a separately approved release enables matching.**"
+        "content": "## IT Glue — MSA Client Matching\nOnly **active Autotask MSA clients** qualify. Eligibility is derived from a current contract, not a name similarity match. Only the authenticated AOT Owner can review matches. **No automatic matching.**\n\n**How to use:** Search by Autotask company name or enter an exact company ID in the top filters (or use the reviewed candidate list). Search for the IT Glue organization by name. Compare the Autotask PSA Number against the IT Glue PSA Number as independently sourced identifiers, enter both in the form below, review the MSA contract, then supply the exact governed approval and confirmation. The server rejects stale/duplicate/cross-client mappings. **Read-only until a separately approved release enables matching.**"
       }
     },
     {
@@ -112,6 +112,11 @@
               "type": "string"
             },
             {
+              "selector": "psa_company_number",
+              "text": "Autotask PSA Number",
+              "type": "string"
+            },
+            {
               "selector": "msa_contract_count",
               "text": "Active MSA Contracts",
               "type": "number"
@@ -119,6 +124,11 @@
             {
               "selector": "msa_contract_label",
               "text": "Verified Contract IDs",
+              "type": "string"
+            },
+            {
+              "selector": "credit_hold_review",
+              "text": "Account Hold Check",
               "type": "string"
             },
             {
@@ -182,6 +192,16 @@
               "selector": "name",
               "text": "IT Glue Organization",
               "type": "string"
+            },
+            {
+              "selector": "psa_company_number",
+              "text": "IT Glue PSA Number",
+              "type": "string"
+            },
+            {
+              "selector": "psa_integrated",
+              "text": "PSA Integrated",
+              "type": "boolean"
             }
           ],
           "url_options": {

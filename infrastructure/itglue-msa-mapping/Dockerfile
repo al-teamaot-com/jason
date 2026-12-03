@@ -6,6 +6,7 @@ USER root
 WORKDIR /app
 COPY implementation/connectors /app/implementation/connectors
 COPY implementation/kernel /app/implementation/kernel
+COPY implementation/orchestrator /app/implementation/orchestrator
 COPY implementation/runtime_service/src/jason_runtime/itglue_msa_*.py /app/implementation/runtime_service/src/jason_runtime/
 COPY infrastructure/itglue-msa-mapping/server.py /app/infrastructure/itglue-msa-mapping/server.py
 COPY infrastructure/itglue-msa-mapping/policy.json /app/infrastructure/itglue-msa-mapping/policy.json

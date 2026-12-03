@@ -16,13 +16,14 @@ Other clients are not eligible. AOT's own `client-aot-internal` service identity
 - Configurable `policy.json`: active Autotask company type, current MSA category/type/status, effective dates (optional whole-word MSA name check is **disabled** by default because real qualifying AOT service-plan contract names need not include that word). No hard-coded client IDs or organization IDs.
 - Two independent live read-only Autotask examples were verified with managed-services contract category **11**, type **7**, status **1** and current dates, alongside separate Microsoft 365 contracts in category **10**. One qualifying managed-services contract name does **not** contain the word MSA; a name-required default would wrongly exclude it. This is **not** global certification of AOT's classification policy. No real customer names, company IDs, provider organization IDs or contract identifiers are committed in this public source; tests use fully synthetic IDs and names.
 - This initial category/type policy must be validated against other actual AOT MSA contracts before production activation, then updated through reviewed configuration rather than code.
-- The live Autotask company API did not return a reliable `creditHold` attribute for this sample. The code denies explicitly flagged holds and inactive companies; **absence of a hold field is not verification that no hold exists**. Human review must independently verify the account is not on credit hold before production approval. A true separate hold source should be incorporated under existing authorized provider access.
+- The live Autotask company API does not expose a dependable `creditHold` attribute. The policy rejects known `(Credit Hold)` name markers, explicit holds and non-active Account Status UDF values. An absent hold flag is labelled **requires_independent_review**, never certified clear; **the mapping confirmation fails closed even if an owner approval exists** until authoritative billing clearance is available. A governed independent billing status check is required before a production mapping.
+- Two read-only live provider comparisons showed a native **PSA identity cross-reference**: Autotask `companyNumber` equals IT Glue `short-name`, with `psa-integration=enabled` and `sync-active=true`. The mapping control now requires this exact link even with manual review; it does not trust matching names alone. A mismatch requires a separately governed exception.
 
 ## Owner workflow
 
 1. Open **Jason IT Glue — MSA Client Matching** (dashboard UID `jason-itglue-msa-matching`).
 2. Find the customer by partial name or exact Autotask company ID. Only current MSA customers are returned. Review the qualifying contract ID.
-3. Find the active IT Glue organization by name and select its exact ID. Names are hints, never evidence for automatic matching.
+3. Find the active IT Glue organization by name and select its exact ID. Compare the provider-native Autotask PSA number to IT Glue short-name, and verify IT Glue sync is active. Names alone never establish mapping authority.
 4. Enter both IDs in the form and **Review exact MSA mapping**. Server obtains provider metadata again, checks both IDs and absence of conflicts, and binds the complete state into a short-lived SHA-256 preview.
 5. For an approved change, type `MATCH <Autotask ID> TO <IT Glue ID>`, supply the existing authenticated exact-action approval reference, then confirm. The server must re-fetch eligibility and organization details before the canonical ledger mutation, check the exact scope against the approval, record an audit event, and independently read back both forward and reverse mappings.
 6. A mapping is never a provider write grant. IT Glue create/update capability still requires the separate approved write AppRole, request authority, information release and release profile.
@@ -31,7 +32,7 @@ Other clients are not eligible. AOT's own `client-aot-internal` service identity
 
 ## Runtime MSA enforcement
 
-`MsaEligibleBoundaryReader` rechecks the current managed-services contract on every attempted boundary use. This matters because a once-validated IT Glue mapping must cease authorizing access if the MSA expires or customer becomes inactive. **Integration of this adapter into the existing IT Glue write-authority composition is a mandatory release gate**; merely creating a `VALIDATED` row does not prove ongoing eligibility. The wrapper deliberately rejects the non-MSA `client-aot-internal` case, which needs a separate internal policy.
+`MsaEligibleBoundaryReader` rechecks the current managed-services contract and the live IT Glue PSA synchronization identity on every attempted boundary use. This matters because a once-validated IT Glue mapping must cease authorizing access if the MSA expires or customer becomes inactive. **Integration of this adapter into the existing IT Glue write-authority composition is a mandatory release gate**; merely creating a `VALIDATED` row does not prove ongoing eligibility. The wrapper deliberately rejects the non-MSA `client-aot-internal` case, which needs a separate internal policy.
 
 ## Standalone, additive Grafana package
 

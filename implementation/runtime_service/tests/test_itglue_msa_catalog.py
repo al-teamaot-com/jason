@@ -21,7 +21,11 @@ class ConnectorSpy:
         cap = request.context.capability
         a = request.arguments
         if cap == "autotask.company.get":
-            data = {"item": dict(self.catalog.company_row)}
+            row = dict(self.catalog.company_row)
+            row["userDefinedFields"] = [
+                {"name": "Status", "value": row.pop("accountStatus")}
+            ]
+            data = {"item": row}
         elif cap == "autotask.company.search":
             search = json.loads(a["search"])
             assert search["MaxRecords"] == 25
@@ -40,12 +44,16 @@ class ConnectorSpy:
             data = {"data": {"id": "202", "type": "organizations",
                     "attributes": {"name": "Example Managed Client",
                      "organization-status-name": "Active",
+                     "short-name": "C-9001", "psa-integration": "enabled",
+                     "sync-active": True,
                      "private-api-secret": "NEVER EXPOSE"}}}
         elif cap == "it_glue.entity.query":
             assert a["entity"] == "Organizations"
             data = {"data": [{"id": "202", "type": "organizations",
                               "attributes": {"name": "Example Managed Client",
-                                             "organization-status-name": "Active"}}],
+                                             "organization-status-name": "Active",
+                                             "short-name": "C-9001",
+                                             "psa-integration": "enabled"}}],
                     "meta": {"total-pages": 1}}
         else:
             raise AssertionError(cap)
@@ -68,6 +76,8 @@ def test_existing_connectors_bound_to_observe_and_exact_company(adapters):
     org = catalog.itglue_organization(202)
     assert company["id"] == 101
     assert company["companyType"] == 1
+    assert company["companyNumber"] == "C-9001"
+    assert company["accountStatus"] == "Active"
     assert len(contracts) == 3
     assert set(contracts[0]) == {
         "id", "companyID", "contractName", "contractCategory",
@@ -75,6 +85,8 @@ def test_existing_connectors_bound_to_observe_and_exact_company(adapters):
     }
     assert "SHOULD NEVER LEAK" not in str(contracts)
     assert "NEVER EXPOSE" not in str(org)
+    assert org["attributes"]["short-name"] == "C-9001"
+    assert org["attributes"]["psa-integration"] == "enabled"
     assert [x.context.client_id for x in at.calls] == ["101", "101"]
     assert all(x.context.mode == "observe" for x in (*at.calls, *itg.calls))
     assert all(x.context.principal_id == "owner-jason-identity" for x in (*at.calls, *itg.calls))

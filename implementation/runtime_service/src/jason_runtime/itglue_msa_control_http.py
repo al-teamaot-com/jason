@@ -92,6 +92,10 @@ def make_handler(*, control: GovernedMsaMapping,
                         rows = control.list_eligible(candidate_ids)
                     for row in rows:
                         if "msa_contracts" in row:
+                            row["credit_hold_review"] = (
+                                "verified_clear" if row.get("credit_hold_independently_verified")
+                                else "requires_independent_review"
+                            )
                             row["msa_contract_count"] = len(row["msa_contracts"])
                             row["msa_contract_label"] = ", ".join(
                                 str(c["contract_id"]) for c in row["msa_contracts"])

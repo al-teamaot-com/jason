@@ -101,10 +101,21 @@ class ExistingItGlueMsaCatalog:
             self.autotask, "autotask.company.get", {"company_id": company_id},
             client_id=str(company_id),
         ))
+        status_udfs = raw.get("userDefinedFields")
+        if not isinstance(status_udfs, list):
+            status_udfs = []
+        status_values = [
+            x.get("value") for x in status_udfs
+            if isinstance(x, Mapping) and x.get("name") == "Status"
+        ]
+        if len(status_values) > 1:
+            raise MsaMappingError("MSA_DUPLICATE_COMPANY_STATUS_UDF")
         return {
             "id": raw.get("id"), "companyName": raw.get("companyName"),
             "isActive": raw.get("isActive"), "companyType": raw.get("companyType"),
+            "companyNumber": raw.get("companyNumber"),
             "creditHold": raw.get("creditHold"),
+            "accountStatus": status_values[0] if status_values else None,
         }
 
     def contracts(self, company_id: int) -> list[Mapping[str, Any]]:
@@ -138,6 +149,9 @@ class ExistingItGlueMsaCatalog:
             "attributes": {
                 "name": attrs.get("name"),
                 "organization-status-name": attrs.get("organization-status-name"),
+                "short-name": attrs.get("short-name"),
+                "psa-integration": attrs.get("psa-integration"),
+                "sync-active": attrs.get("sync-active"),
             },
         }
 
@@ -166,5 +180,7 @@ class ExistingItGlueMsaCatalog:
             if str(attrs.get("organization-status-name", "")).casefold() != "active":
                 continue
             out.append({"org_id": str(row.get("id")),
-                        "name": attrs.get("name")})
+                        "name": attrs.get("name"),
+                        "psa_company_number": attrs.get("short-name"),
+                        "psa_integrated": attrs.get("psa-integration") == "enabled"})
         return out

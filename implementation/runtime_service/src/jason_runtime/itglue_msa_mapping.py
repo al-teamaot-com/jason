@@ -135,6 +135,21 @@ class GovernedMsaMapping:
                 or company.get("creditHold") is True):
             raise MsaMappingError("MSA_COMPANY_NOT_ACTIVE_MANAGED_CUSTOMER")
         name = _normalized_name(company.get("companyName"), "COMPANY_NAME")
+        # Autotask's Companies entity exposes no reliable creditHold field.
+        # Detect known encoded holds and explicit Status UDF restrictions; do
+        # NOT infer that missing creditHold proves the account is clear.
+        if re.search(r"\bcredit[ -]?hold\b", name, re.I):
+            raise MsaMappingError("MSA_COMPANY_CREDIT_HOLD")
+        udf_status = company.get("accountStatus")
+        if isinstance(udf_status, str) and udf_status.strip():
+            if udf_status.strip().casefold() != "active":
+                raise MsaMappingError("MSA_COMPANY_STATUS_UDF_NOT_ACTIVE")
+        elif udf_status is not None:
+            raise MsaMappingError("MSA_COMPANY_STATUS_UDF_UNVERIFIED")
+        company_number = company.get("companyNumber")
+        if not isinstance(company_number, str) or not company_number.strip():
+            raise MsaMappingError("MSA_AUTOTASK_PSA_COMPANY_NUMBER_MISSING")
+        company_number = company_number.strip()
         contracts = self.inventory.contracts(company_id)
         if not isinstance(contracts, list) or len(contracts) > self.policy.max_contracts_per_company:
             raise MsaMappingError("MSA_CONTRACT_INVENTORY_INCOMPLETE")
@@ -162,7 +177,9 @@ class GovernedMsaMapping:
             raise MsaMappingError("MSA_NO_CURRENT_ELIGIBLE_CONTRACT")
         return {
             "company_id": company_id, "company_name": name,
+            "psa_company_number": company_number,
             "msa_contracts": sorted(matching, key=lambda c: c["contract_id"]),
+            "credit_hold_independently_verified": company.get("creditHold") is False,
             "eligible": True,
         }
 
@@ -211,6 +228,15 @@ class GovernedMsaMapping:
         name = _normalized_name(attrs.get("name"), "ITGLUE_NAME")
         if str(attrs.get("organization-status-name", "")).casefold() != "active":
             raise MsaMappingError("MSA_ITGLUE_ORGANIZATION_NOT_ACTIVE")
+        # Provider-native PSA synchronization links IT Glue short-name to the
+        # Autotask companyNumber, not the Autotask API's internal company id.
+        # This independent exact identifier check is required even for a
+        # manually reviewed match; names alone are insufficient authority.
+        if (attrs.get("psa-integration") != "enabled"
+                or attrs.get("sync-active") is not True
+                or str(attrs.get("short-name") or "").strip()
+                    != client["psa_company_number"]):
+            raise MsaMappingError("MSA_ITGLUE_PSA_LINK_NOT_VERIFIED")
         if (self.boundaries.find_active_for_client(
                 client_id=str(company_id), provider="it_glue") is not None or
             self.boundaries.find_active_for_external_tenant(
@@ -219,8 +245,12 @@ class GovernedMsaMapping:
         return {
             "provider": "it_glue", "actor": actor,
             "company_id": company_id, "company_name": client["company_name"],
+            "psa_company_number": client["psa_company_number"],
+            "credit_hold_independently_verified":
+                client["credit_hold_independently_verified"],
             "msa_contracts": client["msa_contracts"],
             "itglue_org_id": org_id, "itglue_org_name": name,
+            "itglue_psa_company_number": attrs["short-name"],
             "mapping_before": "none",
         }
 
@@ -239,6 +269,9 @@ class GovernedMsaMapping:
             "expires_at": (stamp + timedelta(seconds=self.policy.preview_lifetime_seconds)).isoformat(),
             "company_id": cid, "company_name": scope["company_name"],
             "itglue_org_id": oid, "itglue_org_name": scope["itglue_org_name"],
+            "psa_company_number": scope["psa_company_number"],
+            "credit_hold_independently_verified":
+                scope["credit_hold_independently_verified"],
             "msa_contracts": scope["msa_contracts"],
             "required_confirmation": f"MATCH {cid} TO {oid}",
             "status": "review_required",
@@ -267,6 +300,10 @@ class GovernedMsaMapping:
             scope = self._scope(prior.company_id, prior.itglue_org_id, actor)
             if _canonical_hash(scope) != scope_sha256:
                 raise MsaMappingError("MSA_SOURCE_CHANGED_REPREVIEW_REQUIRED")
+            if scope["credit_hold_independently_verified"] is not True:
+                # An MSA is necessary but not sufficient for a governed mapping.
+                # Missing billing status must never silently count as clear.
+                raise PermissionError("MSA_INDEPENDENT_CREDIT_HOLD_CLEARANCE_REQUIRED")
             if self.approval.approved(actor=actor, scope_sha256=scope_sha256,
                                       approval_reference=reason) is not True:
                 raise PermissionError("MSA_EXACT_GOVERNED_APPROVAL_REQUIRED")
@@ -322,20 +359,38 @@ class MsaEligibleBoundaryReader:
     boundaries: ClientBoundaryRepository
     eligibility: GovernedMsaMapping
 
-    def _active_msa(self, client_id: str) -> bool:
+    def _current_provider_link(self, boundary: ClientBoundary) -> bool:
         try:
-            self.eligibility.eligibility(_id(client_id, "COMPANY_ID"))
+            company = self.eligibility.eligibility(_id(
+                boundary.client_id, "COMPANY_ID"))
+            if company["credit_hold_independently_verified"] is not True:
+                return False
+            organization = self.eligibility.inventory.itglue_organization(
+                _id(boundary.external_tenant_id, "ITGLUE_ID"))
+            attributes = organization.get("attributes")
+            if (str(organization.get("id")) != boundary.external_tenant_id
+                    or not isinstance(attributes, Mapping)):
+                return False
+            return (
+                str(attributes.get("organization-status-name", "")).casefold()
+                == "active"
+                and attributes.get("psa-integration") == "enabled"
+                and attributes.get("sync-active") is True
+                and str(attributes.get("short-name") or "").strip()
+                == company["psa_company_number"]
+            )
         except (MsaMappingError, ValueError, PermissionError):
             return False
-        return True
 
     def find_active_for_client(self, *, client_id: str, provider: str):
-        if provider != "it_glue" or not self._active_msa(client_id):
+        if provider != "it_glue":
             return None
         value = self.boundaries.find_active_for_client(
             client_id=client_id, provider=provider,
         )
-        return value if value is not None and value.status is BoundaryStatus.VALIDATED else None
+        if value is None or value.status is not BoundaryStatus.VALIDATED:
+            return None
+        return value if self._current_provider_link(value) else None
 
     def find_active_for_external_tenant(self, *, provider: str, external_tenant_id: str):
         if provider != "it_glue":
@@ -345,6 +400,4 @@ class MsaEligibleBoundaryReader:
         )
         if value is None or value.status is not BoundaryStatus.VALIDATED:
             return None
-        if not self._active_msa(value.client_id):
-            return None
-        return value
+        return value if self._current_provider_link(value) else None

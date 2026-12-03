@@ -24,7 +24,8 @@ POLICY = MsaPolicy.from_mapping({
 class FakeCatalog:
     def __init__(self):
         self.company_row = {"id": 101, "companyName": "Example Managed Client",
-                            "isActive": True, "companyType": 1, "creditHold": False}
+                            "isActive": True, "companyType": 1, "creditHold": False,
+                            "companyNumber": "C-9001", "accountStatus": "Active"}
         self.contract_rows = [
             {"id": 90001, "companyID": 101, "contractName": "Example 2025 IT Services",
              "contractCategory": None, "contractType": 7, "status": 1,
@@ -43,6 +44,8 @@ class FakeCatalog:
         self.itglue = {"id": "202", "attributes": {
             "name": "Example Managed Client",
             "organization-status-name": "Active",
+            "short-name": "C-9001", "psa-integration": "enabled",
+            "sync-active": True,
         }}
 
     def company(self, company_id):
@@ -145,6 +148,10 @@ def test_eligibility_uses_only_current_msa_contract_and_explicit_scope(env):
     {"company_row": {"isActive": False}},
     {"company_row": {"companyType": 0}},
     {"company_row": {"creditHold": True}},
+    {"company_row": {"companyName": "(Credit Hold) Example Managed Client"}},
+    {"company_row": {"companyName": "Example Credit-Hold Managed Client"}},
+    {"company_row": {"accountStatus": "On Hold"}},
+    {"company_row": {"companyNumber": None}},
     {"contract_rows": [{"contractCategory": 10}]},
     {"contract_rows": [{"status": 0}]},
     {"contract_rows": [{"endDate": "2026-02-01T00:00:00.000Z"}]},
@@ -169,6 +176,10 @@ def test_ineligible_company_never_proposes_mapping(env, change):
     {"id": "1111"},
     {"attributes": {"organization-status-name": "Inactive"}},
     {"attributes": {"name": ""}},
+    {"attributes": {"short-name": "OTHER-ACCOUNT"}},
+    {"attributes": {"short-name": ""}},
+    {"attributes": {"psa-integration": "disabled"}},
+    {"attributes": {"sync-active": False}},
 ])
 def test_unverified_or_inactive_itglue_denied(env, error):
     control, catalog, *_ = env
@@ -347,3 +358,74 @@ def test_msa_boundary_runtime_gate_rejects_other_provider_and_internal_scope(env
     assert gate.find_active_for_external_tenant(
         provider="other", external_tenant_id="202",
     ) is None
+
+
+def test_missing_credit_hold_provider_field_never_masquerades_as_verified_clear(env):
+    control, catalog, repo, audit, approval, _ = env
+    catalog.company_row["creditHold"] = None
+    result = control.eligibility(101)
+    assert result["eligible"] is True
+    assert result["credit_hold_independently_verified"] is False
+    # Exact matching still uses provider-native PSA identifiers and an
+    # external exact-action approval; missing creditHold isn't an attestation.
+    preview = review(control)
+    assert preview["psa_company_number"] == "C-9001"
+
+
+
+@pytest.mark.parametrize("source_change", [
+    ("company", "companyNumber", "C-9999"),
+    ("company", "accountStatus", "On Hold"),
+    ("company", "creditHold", True),
+    ("organization", "short-name", "C-9999"),
+    ("organization", "psa-integration", "disabled"),
+    ("organization", "sync-active", False),
+    ("organization", "organization-status-name", "Inactive"),
+])
+def test_validated_mapping_invalidated_on_changed_provider_link(env, source_change):
+    control, catalog, repo, audit, approval, _ = env
+    confirm(control, review(control))
+    gate = MsaEligibleBoundaryReader(boundaries=repo, eligibility=control)
+    assert gate.find_active_for_client(client_id="101", provider="it_glue")
+    origin, field, value = source_change
+    if origin == "company":
+        catalog.company_row[field] = value
+    else:
+        catalog.itglue["attributes"][field] = value
+    assert gate.find_active_for_client(client_id="101", provider="it_glue") is None
+    assert gate.find_active_for_external_tenant(
+        provider="it_glue", external_tenant_id="202") is None
+    assert repo.find_active_for_client(
+        client_id="101", provider="it_glue").status is BoundaryStatus.VALIDATED
+
+
+def test_preview_binds_exact_native_provider_match_and_hold_uncertainty(env):
+    control, catalog, *_ = env
+    catalog.company_row["creditHold"] = None
+    review_item = review(control)
+    assert review_item["psa_company_number"] == "C-9001"
+    assert review_item["credit_hold_independently_verified"] is False
+    assert len(review_item["scope_sha256"]) == 64
+
+
+def test_missing_credit_hold_status_denies_even_explicit_owner_approval(env):
+    control, catalog, repo, audit, approval, _ = env
+    catalog.company_row["creditHold"] = None
+    preview_state = review(control)
+    assert preview_state["credit_hold_independently_verified"] is False
+    with pytest.raises(PermissionError, match="INDEPENDENT_CREDIT_HOLD_CLEARANCE_REQUIRED"):
+        confirm(control, preview_state)
+    assert not approval.calls
+    assert repo.find_active_for_client(client_id="101", provider="it_glue") is None
+    assert audit.events == []
+
+
+def test_existing_mapping_is_ineligible_if_live_billing_status_becomes_unknown(env):
+    control, catalog, repo, audit, approval, _ = env
+    confirm(control, review(control))
+    gate = MsaEligibleBoundaryReader(boundaries=repo, eligibility=control)
+    assert gate.find_active_for_client(client_id="101", provider="it_glue")
+    catalog.company_row["creditHold"] = None
+    assert gate.find_active_for_client(client_id="101", provider="it_glue") is None
+    assert gate.find_active_for_external_tenant(
+        provider="it_glue", external_tenant_id="202") is None
