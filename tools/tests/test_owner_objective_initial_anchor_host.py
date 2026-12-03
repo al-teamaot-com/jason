@@ -108,7 +108,10 @@ def initial_host(tmp_path, monkeypatch):
     old_ticket_owner = disk.ticket_owner
     disk.ticket_owner = lambda:dict(old_ticket_owner(),container_id=expected_tc)
     initial_registry = json.loads(args["observed"][p.REGISTRATION])
-    args["evidence"]["native"].update(effective={"release_id":"release-"+args["source_sha"][:16]},
+    # Keep the complete independently verified per-consumer receipt supplied
+    # by initial_args. Do not replace it with a release-id-only fixture: the
+    # Root's pure plan and host both require the same signed native binding.
+    args["evidence"]["native"].update(
         staged_release="release-"+args["source_sha"][:16],staged_scope="6"*64,
         peers={name:{"image":item["image"],"started_at":item["started_at"],"running":True}
                for name,item in args["evidence"]["consumer_states"].items()})
