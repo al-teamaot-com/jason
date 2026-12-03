@@ -13,6 +13,7 @@ BEFORE = json.dumps({
     "allowed_user_units": ["existing-health.timer"],
     "required_user_units": ["required-watchdog.timer"],
     "allowed_system_units": ["existing-root.service"],
+    "required_system_units": [],
 }, sort_keys=True).encode()
 
 
@@ -66,6 +67,36 @@ def test_policy_rejects_other_changes(mutation):
     data = json.loads(subject.exact_policy_after(BEFORE))
     mutation(data)
     assert not subject.optional_recovery_delta(BEFORE, json.dumps(data).encode())
+
+
+def test_after_image_matches_existing_root_policy_migrator_exactly():
+    # An authenticated Teams approval signs bytes, not semantic JSON.
+    # The independently maintained migration writer must emit identical bytes.
+    from hashlib import sha256
+    from tools import protected_root_policy_migration as native_writer
+
+    planned = subject.exact_policy_after(BEFORE)
+    delta = {field: frozenset() for field in native_writer.UNIT_FIELDS}
+    delta["allowed_user_units"] = subject.PAIR
+    actual = native_writer._overlay_policy(json.loads(BEFORE), delta)
+    assert planned == actual
+    assert planned.endswith(b"\n")
+    assert b"\n  " in planned
+    assert sha256(planned).hexdigest() == sha256(actual).hexdigest()
+
+
+def test_scope_rejects_semantically_equivalent_different_policy_bytes():
+    reviewed = plan()
+    same_json_different_bytes = json.dumps(
+        json.loads(reviewed.desired_after), separators=(",", ":"), sort_keys=True,
+    ).encode()
+    assert json.loads(same_json_different_bytes) == json.loads(reviewed.desired_after)
+    assert same_json_different_bytes != reviewed.desired_after
+    assert replace(reviewed, desired_after=same_json_different_bytes).digest != reviewed.digest
+    with pytest.raises(PermissionError, match="EXACT_BYTES"):
+        subject.validate_reviewed_plan(
+            replace(reviewed, desired_after=same_json_different_bytes)
+        )
 
 
 def test_policy_rejects_incomplete_existing_recovery_pair_and_duplicates():

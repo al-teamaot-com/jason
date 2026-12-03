@@ -92,7 +92,12 @@ def exact_policy_after(before: bytes) -> bytes:
          and len(doc["allowed_user_units"]) == len(set(doc["allowed_user_units"])),
          "DESIRED_PAIR_ALREADY_PRESENT_OR_INVALID")
     doc["allowed_user_units"] = sorted([*doc["allowed_user_units"], *UNITS])
-    result = canonical(doc)
+    # The existing protected_root_policy_migration._overlay_policy writer
+    # persists sorted, indented JSON with one trailing newline. The signed
+    # after-image MUST be exactly those bytes, not merely equivalent JSON.
+    # Do not introduce a second Root policy writer or reinterpret an approved
+    # digest after the Owner's one-use Teams decision.
+    result = (json.dumps(doc, indent=2, sort_keys=True) + "\n").encode("utf-8")
     need(optional_recovery_delta(before, result), "UNEXPECTED_POLICY_DELTA")
     return result
 
@@ -238,8 +243,8 @@ def validate_reviewed_plan(plan: RecoveryTimerPlan) -> RecoveryTimerPlan:
          plan.source_sha == plan.reviewed_sha and
          plan.source_sha != plan.rollback_sha, "EXACT_PROTECTED_SOURCE")
     need(optional_recovery_delta(plan.desired_before, plan.desired_after) and
-         json.loads(plan.desired_after) ==
-         json.loads(exact_policy_after(plan.desired_before)), "REVIEWED_DESIRED_DELTA")
+         plan.desired_after == exact_policy_after(plan.desired_before),
+         "REVIEWED_DESIRED_EXACT_BYTES")
     names = {INSTALLER, MANAGER, *(UNITS_ROOT + unit for unit in UNITS)}
     need(set(plan.source_sha256) == names and
          all(re.fullmatch(r"[a-f0-9]{64}", value or "") is not None
