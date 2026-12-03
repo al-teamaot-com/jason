@@ -382,7 +382,6 @@ def test_real_signed_teams_issuer_service_requester_and_owner_approval_end_to_en
     # This exercises the existing *actual* universal plan issuer, signed
     # Ed25519 Teams callback, receipt/plan grant and mapping approval reader.
     # No fake Teams vote, production provider or customer write is involved.
-    from autonomous_remediation.autonomous_principal import AutonomousPrincipal
     from kernel.capabilities import (
         CapabilityRegistryService, InMemoryCapabilityRegistry,
     )
@@ -398,17 +397,12 @@ def test_real_signed_teams_issuer_service_requester_and_owner_approval_end_to_en
     from test_universal_teams_approval_runtime import click, signed, NOW as ISSUER_NOW
 
     monkeypatch.setenv(MSA_PROFILE_ENV, MSA_PROFILE)
-    env, delivery, previous_issuer, prior = service_env(tmp_path)
+    env, delivery, previous_issuer, _ = service_env(tmp_path)
     registry = CapabilityRegistryService(registry=InMemoryCapabilityRegistry())
     providers = ExecutionProviderRegistryService(registry=InMemoryExecutionProviderRegistry())
     assert register_msa_mapping_foundation(
         capabilities=registry, providers=providers, now=NOW)
     payload = {"company_id":101, "itglue_org_id":202, "scope_sha256":HASH}
-    new_request = replace(
-        prior, capability_name=MSA_CAP, client_id="101",
-        requested_mode="deterministic", permission_mode="execute",
-        requester_kind="service", risk="high", arguments=payload,
-    )
     env.grants.put(AuthorityGrant(
         "synthetic-mapping-worker-client-101", "worker", MSA_CAP,
         "org", "101", PermissionMode.EXECUTE, approval_required=True))
@@ -432,22 +426,7 @@ def test_real_signed_teams_issuer_service_requester_and_owner_approval_end_to_en
         approval_id_factory=lambda:"planapproval-msa-approved-synthetic-101")
     env.handler=replace(env.handler,issuer=issuer)
     assert env.provider.calls == []
-    issued=issuer.submit_service_plan(
-        requests=(new_request,),
-        principal=AutonomousPrincipal("worker","org"),
-        title="Exact MSA client mapping",
-        summary="Review native PSA cross reference and one exact customer mapping.",
-        production=True,
-        ttl_seconds=1800,
-    )
-    assert issued["status"]=="awaiting_approval"
-    pending=delivery.requests[0]
-    assert pending.requested_by=="worker" and pending.client_id=="101"
-    assert pending.authorized_approver_ids==("approver-a",)
-    assert env.provider.calls == []
-    proposal=env.handler.proposals.require(issued["approval_id"])
-    assert click(env,signed(env,proposal,approver="approver-a"))["plan_status"]=="queued"
-    assert env.provider.calls == []
+    from jason_runtime.itglue_msa_runtime_action import GovernedMsaPlanRequester
     adapter=CanonicalMsaTeamsPlanApproval(
         approvals=env.handler.service.teams_flow.approval_service.repository,
         requests=env.handler.requests,
@@ -457,6 +436,26 @@ def test_real_signed_teams_issuer_service_requester_and_owner_approval_end_to_en
         owner_grafana_login="admin", organization_id="org",
         now=lambda:ISSUER_NOW+timedelta(seconds=1),
     )
+    class IndependentlyVerifiedSource:
+        def exact_source_scope(self, *, actor, company_id, itglue_org_id):
+            assert actor=="admin" and company_id==101 and itglue_org_id==202
+            return {
+                "company_id":101, "itglue_org_id":202,
+                "credit_hold_independently_verified":True,
+            }, HASH
+    issued=GovernedMsaPlanRequester(
+        IndependentlyVerifiedSource(), adapter, issuer).request_exact_match(
+            company_id=101, itglue_org_id=202)
+    assert issued["status"]=="awaiting_approval"
+    assert issued["scope_sha256"]==HASH
+    assert issued["teams_delivery"] is True
+    pending=delivery.requests[0]
+    assert pending.requested_by=="worker" and pending.client_id=="101"
+    assert pending.authorized_approver_ids==("approver-a",)
+    assert env.provider.calls == []
+    proposal=env.handler.proposals.require(issued["approval_id"])
+    assert click(env,signed(env,proposal,approver="approver-a"))["plan_status"]=="queued"
+    assert env.provider.calls == []
     assert adapter.approved(
         actor="admin", approval_reference=issued["approval_id"],
         scope_sha256=HASH, company_id=101, itglue_org_id=202) is True
