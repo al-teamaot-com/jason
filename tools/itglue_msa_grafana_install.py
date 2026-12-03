@@ -2,9 +2,9 @@
 """Create-only, exact-scoped Grafana provisioning for the MSA mapping page.
 
 No existing dashboard, datasource, credential or Grafana setting may be
-overwritten. Source validation is offline; production API writes are possible
-only with explicit --apply, exact Git SHA, and an approved Grafana token.
-Production release policy and approval remain an external hard gate.
+overwritten. Source validation is offline; direct --apply is denied.
+The existing protected Release Manager must verify production approval before
+any separate privileged executor invokes the create-only install function.
 """
 from __future__ import annotations
 
@@ -12,7 +12,6 @@ import argparse
 import hashlib
 import json
 import os
-import subprocess
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -222,24 +221,21 @@ def main():
     mode.add_argument("--apply", action="store_true")
     p.add_argument("--expected-sha", default="")
     args = p.parse_args()
+    if args.apply:
+        # This source-only tool has no approved production approval-verifier.
+        # A Git SHA and possession of a Grafana token are not authority to
+        # modify production. The existing protected Release Manager must
+        # verify the exact action first and invoke install() from its
+        # governed, audited release path; this CLI never promotes itself.
+        raise PermissionError("MSA_GRAFANA_CANONICAL_RELEASE_MANAGER_REQUIRED")
     metadata = validate_dashboard(root)
     if args.check_only:
         print(json.dumps({"status": "validated", "network_contacted": False, **metadata}, sort_keys=True))
         return
     base = os.getenv("JASON_GRAFANA_URL", "http://127.0.0.1:3000")
     bearer = _required_token(os.environ["JASON_GRAFANA_API_TOKEN_FILE"])
-    if args.apply:
-        actual = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
-        if not args.expected_sha or args.expected_sha != actual:
-            raise PermissionError("MSA_GRAFANA_EXACT_APPROVED_SHA_REQUIRED")
-        # Calling this is a production Grafana write and must be externally
-        # authorized by the current Jason release process, never by the UI.
-    service_bearer = (
-        _required_token(os.environ["JASON_ITGLUE_MSA_CONTROL_TOKEN_FILE"])
-        if args.apply else ""
-    )
-    result = install(base=base, bearer=bearer, service_bearer=service_bearer,
-                     dashboard_path=root / DASHBOARD, apply=args.apply)
+    result = install(base=base, bearer=bearer, service_bearer="",
+                     dashboard_path=root / DASHBOARD, apply=False)
     print(json.dumps(result, sort_keys=True))
 
 

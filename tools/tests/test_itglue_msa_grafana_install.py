@@ -191,3 +191,31 @@ def test_existing_grafana_secret_value_is_never_claimed_verified(monkeypatch):
     assert not result["owner_identity_verified"]
     assert not result["operational_verified"]
     assert all(method == "GET" for method, *_ in fake.calls)
+
+
+def test_standalone_cli_apply_denied_before_any_credential_or_provider_access(monkeypatch):
+    import sys
+
+    monkeypatch.setattr(
+        sys, "argv", [
+            "itglue_msa_grafana_install.py",
+            "--apply",
+            "--expected-sha=" + "a"*40,
+        ],
+    )
+    monkeypatch.setattr(
+        inst, "_required_token",
+        lambda *_: (_ for _ in ()).throw(AssertionError("credential read forbidden")),
+    )
+    monkeypatch.setattr(
+        inst, "_request",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("network write forbidden")
+        ),
+    )
+    monkeypatch.setattr(
+        inst, "validate_dashboard",
+        lambda *_: (_ for _ in ()).throw(AssertionError("apply must reject first")),
+    )
+    with pytest.raises(PermissionError, match="CANONICAL_RELEASE_MANAGER_REQUIRED"):
+        inst.main()
