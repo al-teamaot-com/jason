@@ -17,7 +17,7 @@ from kernel.execution_providers import (
 )
 from jason_runtime.it_glue_record_management import (
     CANONICAL_CAPABILITIES, BASE_CANONICAL_CAPABILITIES, PROFILE_ENV, PROFILE_VALUE,
-    CONTENT_PROFILE_VALUE,
+    CONTENT_PROFILE_VALUE, ATTACHMENT_PROFILE_VALUE, CONTENT_CANONICAL_CAPABILITIES,
     ItGlueWriteActivationError, ValidatedClientItGlueWriteAuthority,
     build_it_glue_write_invoker, register_it_glue_write_foundation,
     register_it_glue_write_invoker, PROVIDER_ID,
@@ -205,6 +205,8 @@ def test_all_canonical_operations_are_explicit_approved_names():
         "documentation.document.section.create": "it_glue.document.section.create",
         "documentation.document.section.update": "it_glue.document.section.update",
         "documentation.document.image.create": "it_glue.document.image.create",
+        "documentation.attachment.create": "it_glue.attachment.create",
+        "documentation.attachment.update": "it_glue.attachment.update",
         "documentation.configuration.create": "it_glue.configuration.create",
     }
 
@@ -216,8 +218,19 @@ def test_separate_content_profile_requires_new_explicit_trust(monkeypatch):
     state = register_it_glue_write_foundation(
         capabilities=caps, providers=providers, now=datetime.now(timezone.utc))
     assert state.enabled and state.profile == CONTENT_PROFILE_VALUE
+    assert set(state.capability_names) == set(CONTENT_CANONICAL_CAPABILITIES)
+    for name in CANONICAL_CAPABILITIES:
+        expected = (CapabilityLifecycle.ACTIVE if name in CONTENT_CANONICAL_CAPABILITIES
+                    else CapabilityLifecycle.BUILDING)
+        assert caps.get(capability_name=name, version="1.0").lifecycle_status is expected
+
+
+def test_attachment_profile_v3_explicitly_registers_all_capabilities(monkeypatch):
+    monkeypatch.setenv(PROFILE_ENV, ATTACHMENT_PROFILE_VALUE)
+    caps, providers = registry()
+    state = register_it_glue_write_foundation(
+        capabilities=caps, providers=providers, now=datetime.now(timezone.utc))
+    assert state.enabled and state.profile == ATTACHMENT_PROFILE_VALUE
     assert set(state.capability_names) == set(CANONICAL_CAPABILITIES)
-    assert all(
-        caps.get(capability_name=name, version="1.0").lifecycle_status
-        is CapabilityLifecycle.ACTIVE for name in CANONICAL_CAPABILITIES
-    )
+    assert all(caps.get(capability_name=name, version="1.0").lifecycle_status
+               is CapabilityLifecycle.ACTIVE for name in CANONICAL_CAPABILITIES)

@@ -25,6 +25,7 @@ WRITE_SECRET = "it_glue.readwrite"
 PROFILE_ENV = "JASON_IT_GLUE_RECORDS_RW_PROFILE"
 PROFILE_VALUE = "governed-records-v1"
 CONTENT_PROFILE_VALUE = "governed-records-content-v2"
+ATTACHMENT_PROFILE_VALUE = "governed-records-attachments-v3"
 CAPABILITIES = frozenset({
     "it_glue.flexible_asset.create",
     "it_glue.flexible_asset.update",
@@ -131,6 +132,7 @@ class ItGlueGovernedRecordWriter:
     capabilities = CAPABILITIES | frozenset({
         'it_glue.document.section.create', 'it_glue.document.section.update',
         'it_glue.document.image.create',
+        'it_glue.attachment.create', 'it_glue.attachment.update',
     })
 
     def __post_init__(self) -> None:
@@ -143,7 +145,7 @@ class ItGlueGovernedRecordWriter:
     @staticmethod
     def _profile() -> str:
         profile = os.getenv(PROFILE_ENV, "").strip()
-        if profile not in {PROFILE_VALUE, CONTENT_PROFILE_VALUE}:
+        if profile not in {PROFILE_VALUE, CONTENT_PROFILE_VALUE, ATTACHMENT_PROFILE_VALUE}:
             raise PermissionError("IT_GLUE_RECORD_WRITES_DISABLED")
         return profile
 
@@ -151,8 +153,10 @@ class ItGlueGovernedRecordWriter:
         profile = self._profile()
         if (capability.startswith("it_glue.document.section.")
                 or capability.startswith("it_glue.document.image.")):
-            if profile != CONTENT_PROFILE_VALUE:
+            if profile not in {CONTENT_PROFILE_VALUE, ATTACHMENT_PROFILE_VALUE}:
                 raise PermissionError("IT_GLUE_DOCUMENT_CONTENT_PROFILE_REQUIRED")
+        if capability.startswith("it_glue.attachment.") and profile != ATTACHMENT_PROFILE_VALUE:
+            raise PermissionError("IT_GLUE_ATTACHMENT_PROFILE_REQUIRED")
         if (context.capability != capability or context.mode != "execute"
                 or context.organization_id != "aot"
                 or not context.client_id or not context.principal_id.strip()):
@@ -251,6 +255,9 @@ class ItGlueGovernedRecordWriter:
         if cap == 'it_glue.document.image.create':
             from connectors.it_glue.document_image_write import prepare_image
             return prepare_image(self, request)
+        if cap in {'it_glue.attachment.create', 'it_glue.attachment.update'}:
+            from connectors.it_glue.governed_attachment_write import prepare_attachment
+            return prepare_attachment(self, request)
         org = self._scope(request.context, cap)
         method, kind, path, resource_id, attrs, request_id = self._validated_input(request, org)
         headers = self._headers(request.context)
@@ -333,6 +340,9 @@ class ItGlueGovernedRecordWriter:
         if plan.provider_capability == 'it_glue.document.image.create':
             from connectors.it_glue.document_image_write import execute_image
             return execute_image(self, plan)
+        if plan.provider_capability in {'it_glue.attachment.create', 'it_glue.attachment.update'}:
+            from connectors.it_glue.governed_attachment_write import execute_attachment
+            return execute_attachment(self, plan)
         state = plan.opaque
         if not isinstance(state, _PreparedRecord):
             raise ConnectorAuthorizationError("IT_GLUE_INVALID_PREPARED_STATE")

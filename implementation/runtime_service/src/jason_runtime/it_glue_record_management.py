@@ -21,7 +21,7 @@ from connectors.core.openbao_secrets import (
 from connectors.it_glue.create_claim_store import SQLiteItGlueCreationClaimStore
 from connectors.it_glue.governed_record_write import (
     CAPABILITIES as PROVIDER_CAPABILITIES,
-    PROFILE_ENV, PROFILE_VALUE, CONTENT_PROFILE_VALUE, ItGlueGovernedRecordWriter,
+    PROFILE_ENV, PROFILE_VALUE, CONTENT_PROFILE_VALUE, ATTACHMENT_PROFILE_VALUE, ItGlueGovernedRecordWriter,
 )
 from kernel.capabilities import (
     CapabilityLifecycle, CapabilityRegistryService, IdempotencyBehavior,
@@ -52,6 +52,8 @@ CANONICAL_CAPABILITIES = {
     "documentation.document.section.create": "it_glue.document.section.create",
     "documentation.document.section.update": "it_glue.document.section.update",
     "documentation.document.image.create": "it_glue.document.image.create",
+    "documentation.attachment.create": "it_glue.attachment.create",
+    "documentation.attachment.update": "it_glue.attachment.update",
     "documentation.configuration.create": "it_glue.configuration.create",
 }
 BASE_CANONICAL_CAPABILITIES = frozenset({
@@ -59,12 +61,17 @@ BASE_CANONICAL_CAPABILITIES = frozenset({
     "documentation.document.create", "documentation.document.update",
     "documentation.configuration.create",
 })
+CONTENT_CANONICAL_CAPABILITIES = frozenset(CANONICAL_CAPABILITIES).difference({
+    "documentation.attachment.create", "documentation.attachment.update",
+})
 
 
 def _enabled_capabilities(profile: str) -> frozenset[str]:
     if profile == PROFILE_VALUE:
         return BASE_CANONICAL_CAPABILITIES
     if profile == CONTENT_PROFILE_VALUE:
+        return CONTENT_CANONICAL_CAPABILITIES
+    if profile == ATTACHMENT_PROFILE_VALUE:
         return frozenset(CANONICAL_CAPABILITIES)
     raise ItGlueWriteActivationError("IT_GLUE_WRITE_PROFILE_NOT_APPROVED")
 
@@ -134,6 +141,7 @@ def _definition(*, now: datetime, name: str):
         resource_types=(
             "documentation_document_section" if ".document.section." in name else
             "documentation_document_image" if ".document.image." in name else
+            "documentation_attachment" if ".attachment." in name else
             "documentation_flexible_asset,documentation_document,documentation_configuration"
         ),
         operation="create" if create else "update",
@@ -246,7 +254,7 @@ def build_it_glue_write_invoker(*, openbao_url: str,
                                 claims_path: Path = WRITE_CLAIMS_PATH,
                                 base_url: str = "https://api.itglue.com") -> CapabilityInvoker:
     profile = os.getenv(PROFILE_ENV, "").strip()
-    if profile not in {PROFILE_VALUE, CONTENT_PROFILE_VALUE}:
+    if profile not in {PROFILE_VALUE, CONTENT_PROFILE_VALUE, ATTACHMENT_PROFILE_VALUE}:
         raise ItGlueWriteActivationError("IT_GLUE_WRITE_PROFILE_DISABLED")
     if bindings is None or boundaries is None:
         raise ItGlueWriteActivationError("IT_GLUE_TRUSTED_IDENTITY_AND_MAPPING_REQUIRED")
