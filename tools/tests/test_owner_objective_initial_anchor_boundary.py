@@ -174,3 +174,20 @@ def test_settled_native_probe_resolves_original_coordinated_claim_verifier():
         "'/usr/local/lib/jason/owner-objective/trusted']"
     ) in install.INITIAL_SETTLED_NATIVE_PROBE
     assert "store.historical_native_claim(" in install.INITIAL_SETTLED_NATIVE_PROBE
+
+
+def test_initial_preflight_binds_signed_teams_policy_without_retired_freeze(monkeypatch, tmp_path):
+    from tools import owner_objective_initial_anchor_teams as signed
+    marker = tmp_path / "retired-production-freeze"
+    monkeypatch.setattr(install, "INITIAL_FREEZE", marker)
+    monkeypatch.setattr(signed, "require_installed_signed_teams_only_channel", lambda: "a" * 64)
+    host = install.InitialAnchorHost.__new__(install.InitialAnchorHost)
+    assert host._freeze() == "a" * 64
+    assert not marker.exists(), "The preflight may not recreate a retired freeze"
+
+    def unsigned_policy_denied():
+        raise PermissionError("INITIAL_ANCHOR_TEAMS_CURRENT_EFFECTIVE_SIGNED_TEAMS_REQUIRED")
+    monkeypatch.setattr(signed, "require_installed_signed_teams_only_channel", unsigned_policy_denied)
+    with pytest.raises(PermissionError, match="CURRENT_EFFECTIVE_SIGNED_TEAMS_REQUIRED"):
+        host._freeze()
+    assert not marker.exists()

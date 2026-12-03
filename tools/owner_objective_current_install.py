@@ -2121,7 +2121,16 @@ class InitialAnchorHost(RefreshHost):
         return records
 
     def _freeze(self):
-        meta = INITIAL_FREEZE.lstat()
+        try:
+            meta = INITIAL_FREEZE.lstat()
+        except FileNotFoundError:
+            # The legacy freeze sentinel was retired when the effective Root
+            # release policy switched to signed Teams Owner-only. Bind the
+            # exact current Root-owned policy instead; never recreate the
+            # sentinel or use its historical MCP authorization as a fallback.
+            from tools.owner_objective_initial_anchor_teams import (
+                require_installed_signed_teams_only_channel)
+            return require_installed_signed_teams_only_channel()
         need(meta.st_uid == meta.st_gid == 0 and stat.S_ISREG(meta.st_mode) and not meta.st_mode & 0o022,
              "INITIAL_FREEZE_CUSTODY")
         return self.p.hash_bytes(read(INITIAL_FREEZE, 0, stat.S_IMODE(meta.st_mode), maximum=65536,
