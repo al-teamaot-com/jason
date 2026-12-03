@@ -149,10 +149,11 @@ grant authority by itself.
 trusted authenticated user identity; current core data proxy does not
 forward that header. The canonical approval **issuer** must be enrolled
 for the new capability in the current Owner/Teams approval policy. The
-protected production release policy is presently unavailable and the
-exact merge/deploy/rollback and live provider-backed acceptance have not
-been authorized or verified. Do not activate a workaround or expose a
-generic datasource credential as authorization.
+root-protected release policy is currently reported as `owner_reviewed`
+(**not an exact release authorization**) and the exact
+merge/deploy/rollback and live provider-backed acceptance have not been
+authorized or verified. Do not activate a workaround or expose a generic
+datasource credential as authorization.
 
 
 ## Jason's configuration-first approval request entrypoint (dormant)
@@ -176,3 +177,27 @@ validation failure or missing exact service approval policy fails closed.
 A signed Owner Teams card must be independently accepted and the child
 J-102 execution consumed before the separate `GovernedMsaBoundaryInvoker`
 can update the canonical client-boundary ledger.
+
+
+## Integration coordination with existing J-102 writer (#2734)
+
+The two existing draft branches were merged **only inside an isolated
+temporary QA worktree** at their reviewed Git SHAs; the combined tests,
+owner-signed Microsoft Teams approval (with distinct Jason service
+requester), original J-102 one-shot child, exact MSA/PSA provider check
+and provider readback passed. The integration overlap in shared
+`composition.py` was reconciled by preserving separate default-OFF
+registration and avoiding changes to unrelated activation paths. This
+work is recorded in the PR body's `Integration coordination: #2734`
+line for Jason's required concurrent-change gate. Neither source
+branch was merged into protected main or deployed.
+
+Current production preflight still shows no validated IT Glue customer
+boundaries, no dedicated general IT Glue WRITE AppRole on the live
+runtime, no deployed MSA matching runtime action and no
+`GF_DATAPROXY_SEND_USER_HEADER` on the live Grafana proxy. The separate
+root-protected release policy currently reports `owner_reviewed`, but
+no exact source/revision/rollback approval exists. Existing PMv4
+ticket-core root-policy test hash drift is an upstream release-control
+issue, not a reason to weaken the root gate. A successful CI check,
+source merge or synthetic test is not operational completion.
