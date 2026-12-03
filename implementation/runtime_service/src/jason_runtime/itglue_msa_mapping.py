@@ -46,7 +46,7 @@ class MsaPolicy:
     contract_types: frozenset[int]
     company_types: frozenset[int]
     active_statuses: frozenset[int]
-    require_msa_name: bool = True
+    require_msa_name: bool = False
     max_contracts_per_company: int = 100
     preview_lifetime_seconds: int = 600
 

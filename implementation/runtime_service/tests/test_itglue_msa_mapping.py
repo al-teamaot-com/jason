@@ -15,7 +15,7 @@ from jason_runtime.itglue_msa_mapping import (
 NOW = datetime(2026, 12, 3, 13, 0, tzinfo=timezone.utc)
 POLICY = MsaPolicy.from_mapping({
     "contract_categories": [11], "contract_types": [7], "company_types": [1],
-    "active_statuses": [1], "require_msa_name": True,
+    "active_statuses": [1], "require_msa_name": False,
     "max_contracts_per_company": 100,
     "preview_lifetime_seconds": 600,
 })
@@ -111,6 +111,26 @@ def test_targeted_name_search_returns_only_eligible_msa_clients(env):
         control.search_eligible("a")
 
 
+def test_msa_category_is_authoritative_even_without_msa_word_in_title(env):
+    control, catalog, *_ = env
+    catalog.contract_rows[1]["contractName"] = "Example Managed Services Secure"
+    result = control.eligibility(101)
+    assert [c["contract_id"] for c in result["msa_contracts"]] == [90002]
+
+
+def test_optional_name_gate_may_be_enabled_by_reviewed_policy(env):
+    control, catalog, repo, audit, approval, clock = env
+    from dataclasses import replace as dataclass_replace
+    stricter = GovernedMsaMapping(
+        inventory=catalog, boundaries=repo, audit=audit, approval=approval,
+        policy=dataclass_replace(POLICY, require_msa_name=True),
+        now=lambda: clock[0],
+    )
+    catalog.contract_rows[1]["contractName"] = "Example Managed Services Secure"
+    with pytest.raises(MsaMappingError, match="NO_CURRENT_ELIGIBLE_CONTRACT"):
+        stricter.eligibility(101)
+
+
 def test_eligibility_uses_only_current_msa_contract_and_explicit_scope(env):
     control, *_ = env
     result = control.eligibility(101)
@@ -128,7 +148,6 @@ def test_eligibility_uses_only_current_msa_contract_and_explicit_scope(env):
     {"contract_rows": [{"contractCategory": 10}]},
     {"contract_rows": [{"status": 0}]},
     {"contract_rows": [{"endDate": "2026-02-01T00:00:00.000Z"}]},
-    {"contract_rows": [{"contractName": "Microsoft and Office 365"}]},
     {"contract_rows": [{"companyID": 440}]},
 ])
 def test_ineligible_company_never_proposes_mapping(env, change):

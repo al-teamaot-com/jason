@@ -16,7 +16,7 @@
     ],
     "max_contracts_per_company": 100,
     "preview_lifetime_seconds": 600,
-    "require_msa_name": true
+    "require_msa_name": false
   },
   "mapping_profile": "manual-msa-reviewed-v1",
   "schema_version": "1.0"
