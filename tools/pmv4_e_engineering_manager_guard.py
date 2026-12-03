@@ -33,6 +33,7 @@ MANAGER_REFRESH_ACTION = "MAINTAIN-EXACT-RETIRED-PMV4-RELEASE-CONTROLLER"
 MANAGER_ADVANCES = RECEIPT.with_name("release-manager-controller-advances")
 RETAINED = (TIMERS[1], SERVICES[1])
 RETIRED = (TIMERS[0], SERVICES[0])
+
 ARTIFACTS = {
     "release_manager_host_runner.py": None,
     "pmv4_e_engineering_manager_client.py": None,
@@ -364,6 +365,8 @@ def accepted_manager_refresh(retirement, retirement_raw):
 
 # A source-only plan may select existing non-privileged support workers.
 # This does not extend validate_receipt(), native installation or any grant.
+RESUME_WORKER_ROOT = Path("/home/al/.local/lib/jason")
+
 WORKER_REPLACEMENT_ARTIFACTS = frozenset({
     "support_repair_host_worker.py", "engineering_supervisor.py",
 })
@@ -400,6 +403,198 @@ def validate_worker_replacement_profile(profile, receipt_raw):
              and row["before_sha256"] != row["after_sha256"],
              "WORKER_PLAN_ARTIFACT")
     return receipt
+
+
+def review_retired_worker_resume_evidence(
+    profile, *, predecessor_bytes, retirement_bytes, owner_pause_bytes, worker_plan
+):
+    """Validate exact historical scope for a future Root-governed recovery.
+
+    This is a pure read-only review. It is NOT approval, unit admission, a
+    successor receipt, or an alternative native installation mechanism.
+    The accepted watchdog-only retirement remains effective.
+    """
+    required = {
+        "schema_version", "mode", "source_sha", "retirement_candidate_sha",
+        "retirement_receipt_sha256", "owner_pause_sha256",
+        "worker_plan_scope_sha256", "selected_workers",
+        "required_scheduled_cycles", "restore_retired_units",
+        "activate_workers", "production_authority", "provider_writes",
+        "requires_exact_signed_owner_release",
+    }
+    need(isinstance(profile, dict) and set(profile) == required
+         and profile.get("schema_version") == "1.0"
+         and profile.get("mode") == "review_only"
+         and exact(profile.get("source_sha"), 40)
+         and exact(profile.get("retirement_candidate_sha"), 40)
+         and exact(profile.get("retirement_receipt_sha256"), 64)
+         and exact(profile.get("owner_pause_sha256"), 64)
+         and exact(profile.get("worker_plan_scope_sha256"), 64)
+         and profile.get("restore_retired_units") is False
+         and profile.get("activate_workers") is False
+         and profile.get("production_authority") is False
+         and profile.get("provider_writes") is False
+         and profile.get("requires_exact_signed_owner_release") is True,
+         "RESUME_REVIEW_POLICY")
+    need(isinstance(predecessor_bytes, bytes)
+         and 0 < len(predecessor_bytes) <= 2000000
+         and isinstance(retirement_bytes, bytes)
+         and 0 < len(retirement_bytes) <= 2000000
+         and isinstance(owner_pause_bytes, bytes)
+         and 0 < len(owner_pause_bytes) <= 16000,
+         "RESUME_REVIEW_EVIDENCE_BYTES")
+    predecessor = validate_receipt(json.loads(predecessor_bytes))
+    retired = validate_retirement_receipt(
+        json.loads(retirement_bytes), predecessor, predecessor_bytes
+    )
+    need(retired["candidate_sha"] == profile["retirement_candidate_sha"]
+         and digest(retirement_bytes) == profile["retirement_receipt_sha256"],
+         "RESUME_REVIEW_RETIREMENT_DRIFT")
+    pause = json.loads(owner_pause_bytes)
+    need(digest(owner_pause_bytes) == profile["owner_pause_sha256"]
+         and isinstance(pause, dict)
+         and pause.get("schema_version") == "1.0"
+         and pause.get("status") == "paused_by_owner"
+         and exact(pause.get("scope_sha256"), 64)
+         and isinstance(pause.get("scope"), dict)
+         and pause["scope"].get("action")
+             == "TEMPORARY_OWNER_ENGINEERING_PAUSE_FOR_TEAMS_RELEASE"
+         and isinstance(pause["scope"].get("preserves_timer"), str)
+         and pause["scope"].get("preserves_timer")
+             == "jason-pmv4-engineering.timer",
+         "RESUME_REVIEW_OWNER_PAUSE_DRIFT")
+    selected = profile["selected_workers"]
+    names = sorted(WORKER_REPLACEMENT_ARTIFACTS)
+    need(isinstance(selected, list) and selected == names
+         and type(profile["required_scheduled_cycles"]) is int
+         and 2 <= profile["required_scheduled_cycles"] <= 5,
+         "RESUME_REVIEW_SELECTED_WORKERS")
+    need(isinstance(worker_plan, dict)
+         and worker_plan.get("status") == "source_only_not_production_eligible"
+         and worker_plan.get("native_admission_required") is True
+         and worker_plan.get("manager_receipt_update_required") is True
+         and worker_plan.get("production_authority") is False
+         and worker_plan.get("provider_writes") is False
+         and worker_plan.get("runtime_or_mcp_restart_allowed") is False
+         and worker_plan.get("queue_cutover") is False
+         and worker_plan.get("source_sha") == profile["source_sha"]
+         and worker_plan.get("scope_sha256") == profile["worker_plan_scope_sha256"]
+         and worker_plan.get("required_scheduled_cycles")
+             == profile["required_scheduled_cycles"]
+         and set(worker_plan.get("changes", {}))
+             == {str(RESUME_WORKER_ROOT / name) for name in selected},
+         "RESUME_REVIEW_WORKER_SCOPE")
+    contents = {k: v for k, v in worker_plan.items() if k != "scope_sha256"}
+    need(digest(json.dumps(
+             contents, sort_keys=True, separators=(",", ":"), allow_nan=False
+         ).encode()) == worker_plan["scope_sha256"],
+         "RESUME_REVIEW_PLAN_DIGEST")
+    return {
+        "retirement_sha256": digest(retirement_bytes),
+        "pause_sha256": digest(owner_pause_bytes),
+        "worker_plan_sha256": worker_plan["scope_sha256"],
+        "selected_workers": selected,
+        "required_scheduled_cycles": profile["required_scheduled_cycles"],
+        "installed_retirement_preserved": True,
+        "owner_pause_preserved": True,
+        "production_authority": False,
+        "provider_writes": False,
+    }
+
+
+def review_retired_owner_pause_escrow(
+    profile, *, original_pause_bytes, retirement_record_bytes,
+    accepted_retirement_bytes, verified_release_bytes,
+    active_pause_observed,
+):
+    """Pure source review of the exact conditional Owner pause retirement.
+
+    No live Root custody or Owner authority is established here. The installed
+    Root successor must independently read and attest the original objects.
+    """
+    required = {
+        "schema_version", "mode", "original_pause_sha256",
+        "pause_retirement_record_sha256", "accepted_retirement_sha256",
+        "verified_release_readback_sha256", "verified_release_id",
+        "active_pause_path", "escrow_original_path", "escrow_record_path",
+        "require_active_pause_absent", "production_authority", "provider_writes",
+    }
+    need(isinstance(profile, dict) and set(profile) == required
+         and profile.get("schema_version") == "1.0"
+         and profile.get("mode") == "retired_owner_pause_review_only"
+         and all(exact(profile.get(key), 64) for key in (
+             "original_pause_sha256", "pause_retirement_record_sha256",
+             "accepted_retirement_sha256", "verified_release_readback_sha256"))
+         and isinstance(profile.get("verified_release_id"), str)
+         and profile["verified_release_id"].startswith("release-")
+         and 16 <= len(profile["verified_release_id"][8:]) <= 40
+         and all(ch in "0123456789abcdef"
+                 for ch in profile["verified_release_id"][8:])
+         and profile.get("require_active_pause_absent") is True
+         and profile.get("production_authority") is False
+         and profile.get("provider_writes") is False
+         and active_pause_observed is None,
+         "POSTPAUSE_REVIEW_POLICY_OR_LIVE_PAUSE")
+    paths = (
+        "active_pause_path", "escrow_original_path", "escrow_record_path"
+    )
+    need(all(isinstance(profile.get(k), str)
+             and profile[k].startswith("/var/lib/jason/openclaw/support-repair/")
+             and ".." not in profile[k].split("/")
+             for k in paths)
+         and profile["active_pause_path"] != profile["escrow_original_path"]
+         and profile["escrow_record_path"]
+             == profile["escrow_original_path"][:-5] + ".retirement-receipt.json",
+         "POSTPAUSE_REVIEW_PATHS")
+    for k, raw in (
+        ("original_pause_sha256", original_pause_bytes),
+        ("pause_retirement_record_sha256", retirement_record_bytes),
+        ("accepted_retirement_sha256", accepted_retirement_bytes),
+        ("verified_release_readback_sha256", verified_release_bytes),
+    ):
+        need(isinstance(raw, bytes) and 0 < len(raw) < 2000000
+             and digest(raw) == profile[k], "POSTPAUSE_REVIEW_IMAGE:" + k)
+    pause = json.loads(original_pause_bytes)
+    receipt = json.loads(retirement_record_bytes)
+    retirement = json.loads(accepted_retirement_bytes)
+    release = json.loads(verified_release_bytes)
+    need(pause.get("schema_version") == "1.0"
+         and pause.get("status") == "paused_by_owner"
+         and pause.get("scope", {}).get("action")
+             == "TEMPORARY_OWNER_ENGINEERING_PAUSE_FOR_TEAMS_RELEASE"
+         and pause.get("scope", {}).get("owner_identity")
+             == "verified_licensed_jason_owner"
+         and pause.get("recovery", "").startswith(
+             "Only the exact matching Owner pause receipt may be removed after coordinated Teams completion"),
+         "POSTPAUSE_REVIEW_ORIGINAL_PAUSE_INVALID")
+    need(retirement.get("state") == "accepted"
+         and receipt.get("action")
+             == "RETIRE_EXACT_OWNER_ENGINEERING_PAUSE_AFTER_VERIFIED_TEAMS_COMPLETION"
+         and receipt.get("original_sha256") == profile["original_pause_sha256"]
+         and receipt.get("pause_scope_sha256") == pause["scope_sha256"]
+         and receipt.get("original_pause_path") == profile["active_pause_path"]
+         and receipt.get("preserved_original_path") == profile["escrow_original_path"]
+         and receipt.get("completion_release_id") == profile["verified_release_id"]
+         and receipt.get("accepted_root_engineering_retirement_sha256")
+             == profile["accepted_retirement_sha256"]
+         and receipt.get("root_release_status") == "verified_component_release"
+         and receipt.get("root_retirement_altered") is False
+         and receipt.get("engineering_services_activated") is False
+         and receipt.get("production_release_performed") is False
+         and release.get("status") == "verified_component_release"
+         and release.get("release_id") == profile["verified_release_id"],
+         "POSTPAUSE_REVIEW_RETIREMENT_OR_RELEASE_INVALID")
+    return {
+        "status": "source_only_retired_pause_evidence_reviewed",
+        "active_pause_observed": False,
+        "historical_pause_sha256": digest(original_pause_bytes),
+        "retirement_record_sha256": digest(retirement_record_bytes),
+        "accepted_root_retirement_sha256": digest(accepted_retirement_bytes),
+        "completed_release_readback_sha256": digest(verified_release_bytes),
+        "requires_live_root_and_owner_admission": True,
+        "production_authority": False,
+        "provider_writes": False,
+    }
 
 
 def properties(name, *, user):

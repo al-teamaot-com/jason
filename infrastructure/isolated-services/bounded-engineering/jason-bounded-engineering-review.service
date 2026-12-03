@@ -1,0 +1,27 @@
+[Unit]
+Description=Jason exactly bounded post-retirement support diagnostic review
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/jason-owner-release/pmv4-e/bounded-engineering-activation-accepted.json
+ConditionPathExists=/etc/jason-owner-release/engineering-resume/bounded-admission.json
+ConditionPathExists=!/var/lib/jason/openclaw/support-repair/pmv3-engineering-owner-pause.json
+
+[Service]
+Type=oneshot
+User=al
+Group=al
+ExecCondition=/usr/bin/python3 -I -B /usr/local/lib/jason/pmv4-e-engineering-manager/bounded_review_guard.py --require-bounded-review
+ExecCondition=/usr/bin/python3 /home/al/.local/lib/jason/pmv3_worker_release_gate.py --retry-contention
+ExecStart=/usr/bin/python3 -I -B /home/al/.local/lib/jason/support_repair_host_worker.py --repo /home/al/.local/lib/jason/engineering-worker-source --spool /var/lib/jason/openclaw/support-repair --bounded-review
+TimeoutStartSec=45min
+WorkingDirectory=/home/al/.local/lib/jason/engineering-worker-source
+Environment=HOME=/home/al
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=DOCKER_HOST=unix:///run/user/1000/docker.sock
+NoNewPrivileges=true
+InaccessiblePaths=/run/docker.sock
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/al/.local/lib/jason/engineering-worker-source/.git /home/al/jason-worktrees/support-repair /var/lib/jason/openclaw/support-repair /var/lib/jason/openclaw/autonomous-repair/lifecycle-events
