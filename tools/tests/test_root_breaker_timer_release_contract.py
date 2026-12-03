@@ -1,6 +1,7 @@
 """Pure contract tests; do not exercise Root, systemd, approvals or provider writes."""
 import json
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
@@ -21,7 +22,12 @@ def plan():
         reviewed_sha="a" * 40,
         rollback_sha="b" * 40,
         owner_policy=b'{"policy":"test"}',
-        native_config=b'{"policy_digest":"' + b"c" * 64 + b'"}',
+        native_config=json.dumps({
+            "policy_digest": "c" * 64, "owner_oid": "test-owner",
+            "owner_identity_id": "test-subject", "tenant_id": "test-tenant",
+            "production_release_contract_version": "2.0.0",
+            "operations": ["coordinated-release"],
+        }).encode(),
         desired_before=BEFORE,
         desired_after=subject.exact_policy_after(BEFORE),
         source_sha256={
@@ -31,7 +37,7 @@ def plan():
                for i, unit in enumerate(subject.UNITS, start=3)},
         },
         root_snapshot={"breaker_id": "d" * 64, "state": "open", "attempts": 0},
-        peer_snapshot={"jason-runtime": {"id": "e" * 64}},
+        peer_snapshot={name: {"id": "e" * 64, "image": "sha256:" + "f" * 64} for name in subject.PEERS},
     )
 
 
@@ -101,3 +107,21 @@ def test_tampered_scope_changes_exact_signed_fingerprint():
 def test_unadmitted_native_generation_denied():
     with pytest.raises(PermissionError):
         subject.admission({"files_sha256": {}})
+
+
+def test_live_review_requires_registered_owner_policy(monkeypatch):
+    from tools import owner_objective_authority_enrollment as owner
+    policy = SimpleNamespace(owner_oid="test-owner", owner_principal="test-subject", tenant="test-tenant")
+    monkeypatch.setattr(owner, "owner_from", lambda raw: policy)
+    assert subject.validate_reviewed_plan(plan()) == plan()
+    altered = replace(plan(), peer_snapshot={"jason-runtime": {"id": "f" * 64}})
+    with pytest.raises(PermissionError):
+        subject.validate_reviewed_plan(altered)
+    altered = replace(plan(), desired_after=b'{"allowed_user_units":["*"]}')
+    with pytest.raises(PermissionError):
+        subject.validate_reviewed_plan(altered)
+
+
+def test_executor_fails_closed_until_signed_native_handler_admitted():
+    with pytest.raises(PermissionError, match="EXECUTOR_NOT_ADMITTED"):
+        subject.dispatch_activation_handoff({}, {"scope_sha256": "a" * 64, "reference": {"fake": True}})

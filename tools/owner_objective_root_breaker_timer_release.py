@@ -211,3 +211,195 @@ class SignedRecoveryTimerDecision(owner.SignedAuthorityEnrollmentDecision):
     _profile = staticmethod(profile)
     _contract = CONTRACT
     _admission = staticmethod(admission)
+
+
+# Root inspection is strictly a candidate review, never authority to change
+# any Root-owned state or issue a Teams approval.
+PEERS = ("jason-runtime", "jason-mcp-pilot", "jason-teams-gateway",
+         "jason-pmv4-ticket-core")
+
+
+def reviewed_source_files(candidate: str) -> dict[str, bytes]:
+    need(isinstance(candidate, str) and re.fullmatch(r"[0-9a-f]{40}", candidate),
+         "CANDIDATE_SHA")
+    names = (INSTALLER, MANAGER, *(UNITS_ROOT + name for name in UNITS))
+    material = {}
+    for name in names:
+        raw = install.git("show", candidate + ":" + name)
+        need(0 < len(raw) <= 300_000, "SOURCE_FILE_BOUND")
+        material[name] = raw
+    return material
+
+
+def validate_reviewed_plan(plan: RecoveryTimerPlan) -> RecoveryTimerPlan:
+    need(type(plan) is RecoveryTimerPlan and
+         all(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}", value)
+             for value in (plan.source_sha, plan.reviewed_sha, plan.rollback_sha)) and
+         plan.source_sha == plan.reviewed_sha and
+         plan.source_sha != plan.rollback_sha, "EXACT_PROTECTED_SOURCE")
+    need(optional_recovery_delta(plan.desired_before, plan.desired_after) and
+         json.loads(plan.desired_after) ==
+         json.loads(exact_policy_after(plan.desired_before)), "REVIEWED_DESIRED_DELTA")
+    names = {INSTALLER, MANAGER, *(UNITS_ROOT + unit for unit in UNITS)}
+    need(set(plan.source_sha256) == names and
+         all(re.fullmatch(r"[a-f0-9]{64}", value or "") is not None
+             for value in plan.source_sha256.values()), "EXACT_REVIEWED_FOUR_FILES")
+    need(isinstance(plan.root_snapshot, dict) and
+         plan.root_snapshot.get("state") == "open" and
+         re.fullmatch(r"[a-f0-9]{64}", plan.root_snapshot.get("breaker_id", "")) and
+         type(plan.root_snapshot.get("attempts")) is int and
+         0 <= plan.root_snapshot["attempts"] <= 2,
+         "CURRENT_OPEN_BREAKER")
+    need(isinstance(plan.peer_snapshot, dict) and
+         set(plan.peer_snapshot) == set(PEERS) and all(
+             isinstance(row, dict) and
+             re.fullmatch(r"[a-f0-9]{64}", row.get("id", "")) and
+             re.fullmatch(r"sha256:[a-f0-9]{64}", row.get("image", ""))
+             for row in plan.peer_snapshot.values()),
+         "EXACT_PROTECTED_PEERS")
+    from tools.owner_objective_authority_enrollment import owner_from
+    policy = owner_from(plan.owner_policy)
+    cfg = json.loads(plan.native_config)
+    need(cfg.get("owner_oid") == policy.owner_oid and
+         cfg.get("owner_identity_id") == policy.owner_principal and
+         cfg.get("tenant_id") == policy.tenant and
+         cfg.get("production_release_contract_version") == "2.0.0" and
+         COMPONENT in cfg.get("operations", []),
+         "EXACT_OWNER_NATIVE_REGISTRATION")
+    return plan
+
+
+class RootRecoveryTimerHost(release.TicketCoreReleaseHost):
+    """Read-only Root review under the existing protected-native anchor."""
+
+    def boundary_pins(self, *, execution=False):
+        from tools import owner_objective_maintenance_anchor as anchor
+        pins, _ = anchor.verify_anchor()
+        admission(pins)
+        need(not anchor.RECOVERY_ONLY, "NATIVE_GENERATION_REQUIRED")
+        if execution:
+            need(anchor.state_is_own_executor(p), "FIXED_ROOT_EXECUTOR_REQUIRED")
+        return pins
+
+    def _protected(self):
+        ctl = json.loads(install.read(CONTROL, 0, 0o600, fixed_read=True))
+        drift = json.loads(install.read(DRIFT, 0, 0o600, fixed_read=True))
+        need(isinstance(ctl, dict) and isinstance(drift, dict) and
+             drift.get("status") == "pass" and drift.get("problems") == [],
+             "EXACT_HEALTHY_DRIFT")
+        observed = datetime.fromisoformat(
+            str(drift.get("observed_at", "")).replace("Z", "+00:00"))
+        age = (datetime.now(timezone.utc) - observed).total_seconds()
+        need(0 <= age <= 180, "FRESH_ROOT_DRIFT")
+        breaker = ctl.get("circuit_breaker") or {}
+        lkg = (ctl.get("last_known_good") or {}).get("manifest") or {}
+        need(breaker.get("state") == "open" and
+             breaker.get("source") == "production_drift_watchdog" and
+             breaker.get("reason") == "continuous_production_drift_detected" and
+             lkg.get("complete") is True and
+             re.fullmatch(r"[0-9a-f]{40}", lkg.get("revision", "")),
+             "EXACT_RECOVERABLE_BREAKER")
+        policy = json.loads(install.git(
+            "show", lkg["revision"] + ":config/release-breaker-self-recovery-policy.json"))
+        need(policy.get("enabled") is True and
+             policy.get("minimum_distinct_clean_observations") == 3 and
+             policy.get("maximum_authorized_attempts_per_breaker") == 2 and
+             policy.get("minimum_seconds_between_attempts") >= 300,
+             "EXISTING_RECOVERY_POLICY_ONLY")
+        from tools import release_breaker_recovery_manager as recovery
+        identity = digest((lkg["revision"] + "|" + str(breaker.get("opened_at", "")) +
+                           "|" + breaker["reason"] + "|" + breaker["source"]).encode())
+        tracker_path = Path("/var/lib/jason/openclaw/support-repair/release-breaker-recovery-state.json")
+        tracker = json.loads(install.read(tracker_path, USER_UID, 0o600, fixed_read=True))
+        attempts = (tracker.get("attempts", [])
+                    if tracker.get("breaker_id") == identity else [])
+        need(isinstance(attempts, list) and len(attempts) <= 2 and
+             all(isinstance(item, dict) for item in attempts),
+             "RECOVERY_ATTEMPT_HISTORY")
+        need(not recovery.transaction_busy(
+            Path("/var/lib/jason/openclaw/release-manager/production-transaction.lock")),
+            "RECOVERY_TRANSACTION_BUSY")
+        return {
+            "breaker_id": identity,
+            "state": "open",
+            "attempts": len(attempts),
+            "lkg_revision": lkg["revision"],
+            "drift_sha256": digest(canonical(drift)),
+            "recovery_policy_sha256": digest(canonical(policy)),
+            "opened_at": breaker["opened_at"],
+        }
+
+    def _protected_peers(self):
+        result = {}
+        for name in PEERS:
+            obj = self._container(name)
+            state = obj["State"]
+            need(state.get("Running") is True and
+                 (state.get("Health") or {}).get("Status")
+                    in (None, "healthy"), "PROTECTED_PEER_UNHEALTHY")
+            result[name] = {"id": obj["Id"], "image": obj["Image"],
+                            "started_at": state["StartedAt"]}
+        return result
+
+    def inspect(self, *, rollback_sha):
+        self.boundary_pins()
+        need(os.geteuid() == 0, "ROOT_READ_ONLY_REVIEW_REQUIRED")
+        channel = json.loads(_root_owned_plain(ROOT_CHANNEL, expected_mode=0o644))
+        need(channel.get("release_approval_channel") == "signed_teams_owner_only" and
+             channel.get("production_freeze") is False, "SIGNED_TEAMS_RELEASE_CHANNEL")
+        source = reviewed_source_files(self.candidate)
+        need(source[INSTALLER].find(b"--recovery-units-only") >= 0,
+             "NARROW_EXISTING_INSTALLER_REQUIRED")
+        _user_manager(source[MANAGER])
+        for name in UNITS:
+            target = USER_UNITS / name
+            need(not os.path.lexists(target), "OPTIONAL_RECOVERY_UNIT_PRESENT")
+        before = install.read(DESIRED_STATE, 0, 0o600, fixed_read=True)
+        after = exact_policy_after(before)
+        candidate_desired = json.loads(install.git(
+            "show", self.candidate + ":config/production-desired-state.json"))
+        need(candidate_desired == json.loads(after), "CANDIDATE_DESIRED_POLICY_DIFFERS")
+        scope = self._protected()
+        need(rollback_sha == scope["lkg_revision"], "EXACT_LKG_ROLLBACK")
+        plan = RecoveryTimerPlan(
+            self.candidate, self.reviewed, rollback_sha,
+            install.read(p.OWNER_POLICY, 0, 0o444, fixed_read=True),
+            install.read(p.CONFIG, 0, 0o600, fixed_read=True),
+            before, after,
+            {name: digest(raw) for name, raw in source.items()},
+            scope, self._protected_peers())
+        self.plan = validate_reviewed_plan(plan)
+        return self.plan
+
+
+def review_activation(candidate: str, reviewed: str, rollback: str):
+    host = RootRecoveryTimerHost(candidate, reviewed)
+    plan = host.inspect(rollback_sha=rollback)
+    identity = profile(plan)
+    return {"scope": plan.scope(), "profile": identity.material(),
+            "profile_sha256": identity.sha256}
+
+
+def exact_before_scope(scope, *, handoff_absent=True):
+    need(type(scope) is dict and
+         scope.get("action") == ACTION and
+         scope.get("scope_schema_id") == SCHEMA, "EXACT_REVIEWED_SCOPE")
+    if os.path.lexists(p.LEDGER / (digest(canonical(scope)) + ".intent.json")):
+        return False
+    if handoff_absent and os.path.lexists(p.ANCHOR_HANDOFF):
+        return False
+    host = RootRecoveryTimerHost(scope["source_sha"], scope["reviewed_sha"])
+    try:
+        return host.inspect(rollback_sha=scope["rollback_sha"]).scope() == scope
+    except (OSError, ValueError, TypeError, KeyError, PermissionError, subprocess.SubprocessError):
+        return False
+
+
+def dispatch_activation_handoff(pins, body):
+    """Execution is disabled until the sandbox+user-systemd path is fully reviewed.
+
+    No signed Teams receipt may be claimed or consumed using this incomplete
+    source-only implementation. Root must reject even an otherwise valid-looking
+    handoff; there is no fallback sudo, arbitrary command or direct Root edit.
+    """
+    raise PermissionError("ROOT_BREAKER_TIMER_SIGNED_NATIVE_EXECUTOR_NOT_ADMITTED")
