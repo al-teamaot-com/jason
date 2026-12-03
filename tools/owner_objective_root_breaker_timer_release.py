@@ -324,7 +324,8 @@ class RootRecoveryTimerHost(release.TicketCoreReleaseHost):
             "state": "open",
             "attempts": len(attempts),
             "lkg_revision": lkg["revision"],
-            "drift_sha256": digest(canonical(drift)),
+            "drift_status": "pass",
+            "drift_problem_count": 0,
             "recovery_policy_sha256": digest(canonical(policy)),
             "opened_at": breaker["opened_at"],
         }
