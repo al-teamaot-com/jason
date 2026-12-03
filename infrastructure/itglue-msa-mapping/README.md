@@ -32,7 +32,7 @@ Other clients are not eligible. AOT's own `client-aot-internal` service identity
 
 ## Runtime MSA enforcement
 
-`MsaEligibleBoundaryReader` rechecks the current managed-services contract and the live IT Glue PSA synchronization identity on every attempted boundary use. This matters because a once-validated IT Glue mapping must cease authorizing access if the MSA expires or customer becomes inactive. **Integration of this adapter into the existing IT Glue write-authority composition is a mandatory release gate**; merely creating a `VALIDATED` row does not prove ongoing eligibility. The wrapper deliberately rejects the non-MSA `client-aot-internal` case, which needs a separate internal policy.
+`MsaEligibleBoundaryReader` rechecks the current managed-services contract and the live IT Glue PSA synchronization identity on every attempted boundary use. This matters because a once-validated IT Glue mapping must cease authorizing access if the MSA expires or customer becomes inactive. The exposed `verified_msa_client(client_id, itglue_org_id)` method is the exact, fail-closed provider-read-backed port for the existing IT Glue J-102 write authority (PR #2734). **Integration of this adapter into the existing IT Glue write-authority composition is a mandatory release gate**; merely creating a `VALIDATED` row does not prove ongoing eligibility. The wrapper deliberately rejects the non-MSA `client-aot-internal` case, which needs a separate internal policy.
 
 ## Standalone, additive Grafana package
 

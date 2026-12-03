@@ -382,6 +382,32 @@ class MsaEligibleBoundaryReader:
         except (MsaMappingError, ValueError, PermissionError):
             return False
 
+    def verified_msa_client(self, *, client_id: str,
+                            itglue_org_id: int) -> bool:
+        """Exact, fresh positive proof for the existing IT Glue J-102 authority.
+
+        This is the same read-time MSA/PSA gate used for the Grafana mapping
+        view, not a new provider adapter or a caller-controllable flag.
+        """
+        if (not isinstance(client_id, str) or not _DIGITS.fullmatch(client_id)
+                or type(itglue_org_id) is not int or itglue_org_id < 1):
+            return False
+        value = self.boundaries.find_active_for_client(
+            client_id=client_id, provider="it_glue",
+        )
+        if (value is None or value.status is not BoundaryStatus.VALIDATED
+                or value.client_id != client_id
+                or value.external_tenant_id != str(itglue_org_id)):
+            return False
+        reverse = self.boundaries.find_active_for_external_tenant(
+            provider="it_glue", external_tenant_id=str(itglue_org_id),
+        )
+        if (reverse is None or reverse.id != value.id
+                or reverse.client_id != client_id
+                or reverse.status is not BoundaryStatus.VALIDATED):
+            return False
+        return self._current_provider_link(value)
+
     def find_active_for_client(self, *, client_id: str, provider: str):
         if provider != "it_glue":
             return None

@@ -429,3 +429,15 @@ def test_existing_mapping_is_ineligible_if_live_billing_status_becomes_unknown(e
     assert gate.find_active_for_client(client_id="101", provider="it_glue") is None
     assert gate.find_active_for_external_tenant(
         provider="it_glue", external_tenant_id="202") is None
+
+
+def test_existing_j102_writer_gate_receives_exact_provider_verified_msa_proof(env):
+    control, catalog, repo, audit, approval, _ = env
+    confirm(control, review(control))
+    verifier = MsaEligibleBoundaryReader(boundaries=repo, eligibility=control)
+    assert verifier.verified_msa_client(client_id="101", itglue_org_id=202)
+    assert not verifier.verified_msa_client(client_id="101", itglue_org_id=203)
+    assert not verifier.verified_msa_client(client_id="102", itglue_org_id=202)
+    assert not verifier.verified_msa_client(client_id="client-aot-internal", itglue_org_id=202)
+    catalog.itglue["attributes"]["sync-active"] = False
+    assert not verifier.verified_msa_client(client_id="101", itglue_org_id=202)
