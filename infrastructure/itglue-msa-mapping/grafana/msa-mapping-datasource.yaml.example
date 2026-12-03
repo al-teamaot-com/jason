@@ -8,6 +8,9 @@ datasources:
     editable: false
     jsonData:
       httpHeaderName1: Authorization
+      allowedHosts:
+        - http://jason-itglue-msa-mapping:9586
+      allowDangerousHTTPMethods: false
       global_queries: []
     secureJsonData:
       httpHeaderValue1: ${JASON_ITGLUE_MSA_CONTROL_AUTH_HEADER}

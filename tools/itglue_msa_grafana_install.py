@@ -23,6 +23,30 @@ DATASOURCE_UID = "jason-itglue-msa-mapping"
 DATASOURCE_URL = "http://jason-itglue-msa-mapping:9586"
 DASHBOARD = Path("infrastructure/itglue-msa-mapping/grafana/jason-itglue-msa-matching.json")
 
+_EXPECTED_HEADER = "Authorization"
+_EXPECTED_HOSTS = [DATASOURCE_URL]
+
+
+def _verified_datasource_metadata(ds: dict) -> bool:
+    """Only opaque secret presence is readable; never infer the token value."""
+    if not isinstance(ds, dict):
+        return False
+    config = ds.get("jsonData")
+    protected = ds.get("secureJsonFields")
+    return (ds.get("uid") == DATASOURCE_UID
+            and ds.get("type") == "yesoreyeram-infinity-datasource"
+            and ds.get("url") == DATASOURCE_URL
+            and ds.get("access") == "proxy"
+            and ds.get("isDefault") is False
+            and isinstance(config, dict)
+            and config.get("httpHeaderName1") == _EXPECTED_HEADER
+            and config.get("allowedHosts") == _EXPECTED_HOSTS
+            and config.get("allowDangerousHTTPMethods") is False
+            and isinstance(protected, dict)
+            and protected.get("httpHeaderValue1") is True)
+
+
+
 
 def validate_dashboard(root: Path) -> dict:
     path = root / DASHBOARD
@@ -101,7 +125,7 @@ def preflight(*, base: str, bearer: str, dashboard_path: Path) -> dict:
         raise RuntimeError("MSA_GRAFANA_HEALTH_UNAVAILABLE")
     for plugin in ("volkovlabs-form-panel", "yesoreyeram-infinity-datasource"):
         code, item = _request(base, bearer, "GET", f"/api/plugins/{plugin}/settings")
-        if code != 200 or not item:
+        if code != 200 or not isinstance(item, dict) or item.get("enabled") is False:
             raise RuntimeError("MSA_GRAFANA_REQUIRED_PLUGIN_MISSING")
     code, folders = _request(base, bearer, "GET", "/api/folders")
     matches = [x for x in folders if x.get("title") == "Jason" and x.get("uid")] if code == 200 and isinstance(folders, list) else []
@@ -111,9 +135,8 @@ def preflight(*, base: str, bearer: str, dashboard_path: Path) -> dict:
     vcode, existing = _request(base, bearer, "GET", f"/api/dashboards/uid/{DASHBOARD_UID}")
     if dcode not in {200, 404} or vcode not in {200, 404}:
         raise RuntimeError("MSA_GRAFANA_LOOKUP_FAILED")
-    if ds is not None:
-        if ds.get("type") != "yesoreyeram-infinity-datasource" or ds.get("url") != DATASOURCE_URL:
-            raise PermissionError("MSA_GRAFANA_DATASOURCE_UID_COLLISION")
+    if ds is not None and not _verified_datasource_metadata(ds):
+        raise PermissionError("MSA_GRAFANA_DATASOURCE_SCOPE_OR_SECRET_UNVERIFIED")
     if existing is not None:
         curr = existing.get("dashboard", {})
         if curr.get("uid") != DASHBOARD_UID:
@@ -139,8 +162,16 @@ def install(*, base: str, bearer: str, service_bearer: str,
     if not apply:
         return state
     if state["datasource_exists"]:
-        return {"status": "already_verified", "changed": False,
-                "dashboard_uid": DASHBOARD_UID, "datasource_uid": DATASOURCE_UID}
+        return {
+            "status": "existing_assets_metadata_verified",
+            "changed": False,
+            "dashboard_uid": DASHBOARD_UID,
+            "datasource_uid": DATASOURCE_UID,
+            "opaque_secret_present": True,
+            "secret_value_verified": False,
+            "owner_identity_verified": False,
+            "operational_verified": False,
+        }
     if len(service_bearer) < 32:
         raise PermissionError("MSA_GRAFANA_PRIVATE_PROXY_TOKEN_REQUIRED")
     payload = {
@@ -148,7 +179,12 @@ def install(*, base: str, bearer: str, service_bearer: str,
         "uid": DATASOURCE_UID,
         "type": "yesoreyeram-infinity-datasource",
         "access": "proxy", "url": DATASOURCE_URL,
-        "jsonData": {"httpHeaderName1": "Authorization", "global_queries": []},
+        "jsonData": {
+            "httpHeaderName1": _EXPECTED_HEADER,
+            "allowedHosts": _EXPECTED_HOSTS,
+            "allowDangerousHTTPMethods": False,
+            "global_queries": [],
+        },
         "secureJsonData": {"httpHeaderValue1": "Bearer " + service_bearer},
         "isDefault": False,
     }
@@ -161,11 +197,20 @@ def install(*, base: str, bearer: str, service_bearer: str,
     })
     _, ds = _request(base, bearer, "GET", f"/api/datasources/uid/{DATASOURCE_UID}")
     _, dash = _request(base, bearer, "GET", f"/api/dashboards/uid/{DASHBOARD_UID}")
-    if (not ds or ds.get("url") != DATASOURCE_URL or not dash
-            or dash.get("dashboard", {}).get("uid") != DASHBOARD_UID):
+    if (not _verified_datasource_metadata(ds) or not dash
+            or dash.get("dashboard", {}).get("uid") != DASHBOARD_UID
+            or dash.get("dashboard", {}).get("panels") != dashboard.get("panels")):
         raise RuntimeError("MSA_GRAFANA_PROVIDER_READBACK_FAILED")
-    return {"status": "verified", "changed": True,
-            "dashboard_uid": DASHBOARD_UID, "datasource_uid": DATASOURCE_UID}
+    return {
+        "status": "assets_created_metadata_readback_verified",
+        "changed": True,
+        "dashboard_uid": DASHBOARD_UID,
+        "datasource_uid": DATASOURCE_UID,
+        "opaque_secret_present": True,
+        "secret_value_verified": False,
+        "owner_identity_verified": False,
+        "operational_verified": False,
+    }
 
 
 def main():

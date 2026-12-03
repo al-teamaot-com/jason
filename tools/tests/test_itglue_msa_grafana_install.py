@@ -13,6 +13,23 @@ GRAFANA_TOKEN = "grafana-admin-test-token-1234567890"
 CONTROL_TOKEN = "owner-only-mapping-proxy-test-token-1234567890"
 
 
+def configured_datasource():
+    return {
+        "uid": inst.DATASOURCE_UID,
+        "type": "yesoreyeram-infinity-datasource",
+        "url": inst.DATASOURCE_URL,
+        "access": "proxy",
+        "isDefault": False,
+        "jsonData": {
+            "httpHeaderName1": "Authorization",
+            "allowedHosts": [inst.DATASOURCE_URL],
+            "allowDangerousHTTPMethods": False,
+            "global_queries": [],
+        },
+        "secureJsonFields": {"httpHeaderValue1": True},
+    }
+
+
 class GrafanaFake:
     def __init__(self, *, ds=None, dashboard=None):
         self.ds = ds
@@ -36,10 +53,9 @@ class GrafanaFake:
         if method == "POST" and path == "/api/datasources":
             assert payload["uid"] == inst.DATASOURCE_UID
             assert payload["secureJsonData"]["httpHeaderValue1"] == "Bearer " + CONTROL_TOKEN
-            self.ds = {
-                "uid": inst.DATASOURCE_UID, "type": "yesoreyeram-infinity-datasource",
-                "url": inst.DATASOURCE_URL,
-            }
+            assert payload["jsonData"]["allowedHosts"] == [inst.DATASOURCE_URL]
+            assert payload["jsonData"]["allowDangerousHTTPMethods"] is False
+            self.ds = configured_datasource()
             return 200, {"id": 18}
         if method == "POST" and path == "/api/dashboards/db":
             assert payload["overwrite"] is False
@@ -80,7 +96,10 @@ def test_apply_creates_only_two_new_uids_and_second_run_is_noop(monkeypatch):
         base="http://grafana:3000", bearer=GRAFANA_TOKEN,
         service_bearer=CONTROL_TOKEN, dashboard_path=DASH, apply=True,
     )
-    assert created["status"] == "verified"
+    assert created["status"] == "assets_created_metadata_readback_verified"
+    assert created["opaque_secret_present"] is True
+    assert created["secret_value_verified"] is False
+    assert created["operational_verified"] is False
     writes = [(method, path) for method, path, _ in fake.calls if method != "GET"]
     assert writes == [
         ("POST", "/api/datasources"),
@@ -91,7 +110,9 @@ def test_apply_creates_only_two_new_uids_and_second_run_is_noop(monkeypatch):
         base="http://grafana:3000", bearer=GRAFANA_TOKEN,
         service_bearer="", dashboard_path=DASH, apply=True,
     )
-    assert existing["status"] == "already_verified"
+    assert existing["status"] == "existing_assets_metadata_verified"
+    assert existing["secret_value_verified"] is False
+    assert existing["owner_identity_verified"] is False
     assert not existing["changed"]
     assert all(method == "GET" for method, *_ in fake.calls)
 
@@ -99,8 +120,7 @@ def test_apply_creates_only_two_new_uids_and_second_run_is_noop(monkeypatch):
 @pytest.mark.parametrize("existing", ["wrong_ds", "wrong_dashboard", "half_installed"])
 def test_name_collision_or_partial_installed_never_overwritten(monkeypatch, existing):
     dashboard = json.loads(DASH.read_text())
-    ds = {"uid": inst.DATASOURCE_UID, "type": "yesoreyeram-infinity-datasource",
-          "url": inst.DATASOURCE_URL}
+    ds = configured_datasource()
     if existing == "wrong_ds":
         ds["url"] = "http://unapproved.example:9586"
         fake = GrafanaFake(ds=ds, dashboard=dashboard)
@@ -137,3 +157,37 @@ def test_wrong_datasource_in_existing_dashboard_is_not_accepted(tmp_path):
     path.write_text(json.dumps(data))
     with pytest.raises(ValueError, match="FOREIGN_DATASOURCE"):
         inst.validate_dashboard(tmp_path)
+
+@pytest.mark.parametrize("tamper", [
+    lambda ds: ds["secureJsonFields"].pop("httpHeaderValue1"),
+    lambda ds: ds["jsonData"].update({"httpHeaderName1": "X-Other"}),
+    lambda ds: ds["jsonData"].update({"allowedHosts": ["http://other.example"]}),
+    lambda ds: ds["jsonData"].update({"allowDangerousHTTPMethods": True}),
+    lambda ds: ds.update({"access": "direct"}),
+    lambda ds: ds.update({"isDefault": True}),
+])
+def test_existing_datasource_missing_secret_or_bounded_host_is_not_verified(monkeypatch, tamper):
+    datasource = configured_datasource()
+    tamper(datasource)
+    fake = GrafanaFake(ds=datasource, dashboard=json.loads(DASH.read_text()))
+    monkeypatch.setattr(inst, "_request", fake.request)
+    with pytest.raises(PermissionError, match="DATASOURCE_SCOPE_OR_SECRET_UNVERIFIED"):
+        inst.install(
+            base="http://grafana:3000", bearer=GRAFANA_TOKEN,
+            service_bearer=CONTROL_TOKEN, dashboard_path=DASH, apply=True,
+        )
+    assert all(method == "GET" for method, *_ in fake.calls)
+
+
+def test_existing_grafana_secret_value_is_never_claimed_verified(monkeypatch):
+    fake = GrafanaFake(ds=configured_datasource(), dashboard=json.loads(DASH.read_text()))
+    monkeypatch.setattr(inst, "_request", fake.request)
+    result = inst.install(
+        base="http://grafana:3000", bearer=GRAFANA_TOKEN,
+        service_bearer="", dashboard_path=DASH, apply=True,
+    )
+    assert result["opaque_secret_present"]
+    assert not result["secret_value_verified"]
+    assert not result["owner_identity_verified"]
+    assert not result["operational_verified"]
+    assert all(method == "GET" for method, *_ in fake.calls)
