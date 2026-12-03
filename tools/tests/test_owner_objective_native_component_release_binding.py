@@ -38,6 +38,20 @@ def fixture():
     return receipt, consumers
 
 
+def test_current_mcp_only_coordinated_release_is_valid_with_old_runtime():
+    receipt, consumers = fixture()
+    receipt["release_id"] = "release-" + MCP[:16]
+    assert receipt["components"]["jason-runtime"]["revision"] != MCP
+    assert InitialAnchorHost._verify_native_component_release(receipt, consumers) is None
+
+
+def test_teams_only_lineage_without_live_consumer_binding_is_rejected():
+    receipt, consumers = fixture()
+    receipt["release_id"] = "release-" + "c" * 16
+    with pytest.raises(PermissionError, match="INITIAL_COMPATIBILITY_RELEASE_REQUIRED"):
+        InitialAnchorHost._verify_native_component_release(receipt, consumers)
+
+
 def test_verified_component_release_uses_actual_signed_runtime_projection():
     receipt, consumers = fixture()
     # A distinct, independently reviewed Root source is intentionally valid.

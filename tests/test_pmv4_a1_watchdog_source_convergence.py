@@ -36,9 +36,23 @@ def test_exact_one_optional_allowance_no_other_change():
     assert NAME not in before["required_containers"]
     assert after["allowed_running_containers"] == (
         before["allowed_running_containers"] + [NAME])
+    # This original A1 shadow-only contract still forbids every unrelated
+    # policy change. The separately reviewed, default-off Root breaker
+    # recovery pair is the sole additional user-unit exception.
+    recovery_pair = {
+        "jason-release-breaker-recovery.service",
+        "jason-release-breaker-recovery.timer",
+    }
+    assert not recovery_pair.intersection(before["allowed_user_units"])
+    assert not recovery_pair.intersection(after["required_user_units"])
+    assert set(after["allowed_user_units"]) - set(before["allowed_user_units"]) == recovery_pair
+    assert [unit for unit in after["allowed_user_units"] if unit not in recovery_pair] == (
+        before["allowed_user_units"])
+    assert len(after["allowed_user_units"]) == len(set(after["allowed_user_units"]))
     assert all(
         after[field] == before[field]
-        for field in before if field != "allowed_running_containers")
+        for field in before
+        if field not in {"allowed_running_containers", "allowed_user_units"})
     assert NAME not in after["required_containers"]
     assert len(after["allowed_running_containers"]) == len(
         set(after["allowed_running_containers"]))
