@@ -38,9 +38,9 @@ class Bindings:
 class Boundaries:
     def __init__(self):
         self.status = BoundaryStatus.VALIDATED
-        self.client = "client-17"
+        self.client = "client-aot-internal"
         self.org = "81"
-        self.reverse_client = "client-17"
+        self.reverse_client = "client-aot-internal"
         self.reverse_id = "binding-1"
         self.validated = True
 
@@ -63,12 +63,50 @@ class Boundaries:
         )
 
 
-def context(principal="technician", client="client-17"):
+def context(principal="technician", client="client-aot-internal"):
     return ConnectorContext(
         correlation_id="test", principal_id=principal,
         organization_id="aot", client_id=client,
         capability="it_glue.document.update", mode="execute",
     )
+
+
+class MsaVerifier:
+    def __init__(self, permitted=True):
+        self.permitted = permitted
+        self.calls = []
+
+    def verified_msa_client(self, *, client_id, itglue_org_id):
+        self.calls.append((client_id, itglue_org_id))
+        return self.permitted
+
+
+def test_managed_client_write_requires_current_msa_and_native_psa_proof():
+    boundaries = Boundaries()
+    boundaries.client = boundaries.reverse_client = "101"
+    no_gate = ValidatedClientItGlueWriteAuthority(Bindings(), boundaries)
+    with pytest.raises(ConnectorAuthorizationError, match="ACTIVE_MSA_AND_PSA"):
+        no_gate.require_authorized(context(client="101"))
+    refused = MsaVerifier(False)
+    with pytest.raises(ConnectorAuthorizationError, match="ACTIVE_MSA_AND_PSA"):
+        ValidatedClientItGlueWriteAuthority(
+            Bindings(), boundaries, refused
+        ).organization_id_for_client(client_id="101")
+    assert refused.calls == [("101", 81)]
+    authorized = MsaVerifier(True)
+    authority = ValidatedClientItGlueWriteAuthority(
+        Bindings(), boundaries, authorized)
+    authority.require_authorized(context(client="101"))
+    assert authority.organization_id_for_client(client_id="101") == 81
+    assert authorized.calls == [("101", 81), ("101", 81)]
+
+
+def test_non_msa_customers_without_approved_internal_exception_rejected():
+    boundaries = Boundaries()
+    boundaries.client = boundaries.reverse_client = "other-client"
+    authority = ValidatedClientItGlueWriteAuthority(Bindings(), boundaries)
+    with pytest.raises(ConnectorAuthorizationError, match="NON_MSA_CLIENT_DENIED"):
+        authority.require_authorized(context(client="other-client"))
 
 
 def registry():
@@ -120,10 +158,10 @@ def test_trusted_mapping_is_reverse_verified_and_not_supplied_by_caller():
     bindings, boundaries = Bindings(), Boundaries()
     authority = ValidatedClientItGlueWriteAuthority(bindings, boundaries)
     authority.require_authorized(context())
-    assert authority.organization_id_for_client(client_id="client-17") == 81
+    assert authority.organization_id_for_client(client_id="client-aot-internal") == 81
     boundaries.reverse_client = "other-client"
     with pytest.raises(ConnectorAuthorizationError, match="CONFLICT"):
-        authority.organization_id_for_client(client_id="client-17")
+        authority.organization_id_for_client(client_id="client-aot-internal")
 
 
 @pytest.mark.parametrize("change,code", [
@@ -249,3 +287,37 @@ def test_configuration_notes_v4_requires_separate_explicit_profile(monkeypatch):
     assert set(state.capability_names) == set(CANONICAL_CAPABILITIES)
     assert all(caps.get(capability_name=name, version="1.0").lifecycle_status
                is CapabilityLifecycle.ACTIVE for name in CANONICAL_CAPABILITIES)
+
+
+def test_builder_connects_exact_existing_msa_gate_without_generic_write_permission(monkeypatch, tmp_path):
+    monkeypatch.setenv(PROFILE_ENV, PROFILE_VALUE)
+    role, secret = tmp_path / "role", tmp_path / "secret"
+    role.write_text("fake-role")
+    secret.write_text("fake-secret")
+    gate = MsaVerifier(True)
+    delegate = build_it_glue_write_invoker(
+        openbao_url="http://openbao:8200", transport=object(), audit=object(),
+        bindings=Bindings(), boundaries=Boundaries(), msa_verifier=gate,
+        role_id_path=role, secret_id_path=secret,
+        claims_path=tmp_path / "claims.sqlite3",
+    )
+    authority = delegate.connectors[PROVIDER_ID].authorization
+    assert authority.msa_verifier is gate
+    authority.require_authorized(context())
+    assert gate.calls == []  # Internal AOT exception is still separately scoped.
+    b = authority.boundaries
+    b.client = b.reverse_client = "101"
+    authority.require_authorized(context(client="101"))
+    assert gate.calls == [("101", 81)]
+
+
+def test_msa_provider_verification_exception_fails_closed():
+    class Unavailable:
+        def verified_msa_client(self, *, client_id, itglue_org_id):
+            raise RuntimeError("provider failed")
+
+    b = Boundaries()
+    b.client = b.reverse_client = "101"
+    authority = ValidatedClientItGlueWriteAuthority(Bindings(), b, Unavailable())
+    with pytest.raises(ConnectorAuthorizationError, match="ACTIVE_MSA_AND_PSA_LINK_REQUIRED"):
+        authority.require_authorized(context(client="101"))

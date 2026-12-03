@@ -11,6 +11,7 @@ import re
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
+from typing import Protocol
 
 from connectors.core.contracts import (
     AuditSink, ConnectorAuthorizationError, ConnectorContext, HttpTransport,
@@ -97,12 +98,24 @@ class ItGlueWriteActivation:
     capability_names: tuple[str, ...]
 
 
+class CurrentMsaClientVerifier(Protocol):
+    """Independently re-check an MSA and native provider PSA identity.
+
+    The implementation is the approved provider-backed MSA gate, not a caller
+    flag or a second mapping database. No verifier => no managed-client write.
+    """
+
+    def verified_msa_client(self, *, client_id: str,
+                            itglue_org_id: int) -> bool: ...
+
+
 @dataclass(frozen=True, slots=True)
 class ValidatedClientItGlueWriteAuthority:
     """Reuse native Jason binding and client boundary; never trust caller org IDs."""
 
     bindings: TrustedPrincipalBindingResolver
     boundaries: ClientBoundaryRepository
+    msa_verifier: CurrentMsaClientVerifier | None = None
 
     def require_authorized(self, context: ConnectorContext) -> None:
         if not context.principal_id or not context.client_id:
@@ -135,7 +148,22 @@ class ValidatedClientItGlueWriteAuthority:
         if (reverse is None or reverse.client_id != client_id
                 or reverse.id != b.id or reverse.status != BoundaryStatus.VALIDATED):
             raise ConnectorAuthorizationError("IT_GLUE_CLIENT_ORGANIZATION_MAPPING_CONFLICT")
-        return int(b.external_tenant_id)
+        org_id = int(b.external_tenant_id)
+        if _ID.fullmatch(client_id):
+            # Autotask customer IDs are numeric. Do not grant a mapped customer
+            # a general IT Glue write after their MSA or provider sync expires.
+            try:
+                verified = (self.msa_verifier is not None
+                    and self.msa_verifier.verified_msa_client(
+                        client_id=client_id, itglue_org_id=org_id) is True)
+            except Exception as exc:
+                raise ConnectorAuthorizationError(
+                    "IT_GLUE_ACTIVE_MSA_AND_PSA_LINK_REQUIRED") from exc
+            if not verified:
+                raise ConnectorAuthorizationError("IT_GLUE_ACTIVE_MSA_AND_PSA_LINK_REQUIRED")
+        elif client_id != "client-aot-internal":
+            raise ConnectorAuthorizationError("IT_GLUE_NON_MSA_CLIENT_DENIED")
+        return org_id
 
 
 def _definition(*, now: datetime, name: str):
@@ -256,6 +284,7 @@ def build_it_glue_write_invoker(*, openbao_url: str,
                                 transport: HttpTransport, audit: AuditSink,
                                 bindings: TrustedPrincipalBindingResolver,
                                 boundaries: ClientBoundaryRepository,
+                                msa_verifier: CurrentMsaClientVerifier | None = None,
                                 role_id_path: Path = WRITE_ROLE_PATH,
                                 secret_id_path: Path = WRITE_SECRET_PATH,
                                 claims_path: Path = WRITE_CLAIMS_PATH,
@@ -275,7 +304,8 @@ def build_it_glue_write_invoker(*, openbao_url: str,
     connector = ItGlueGovernedRecordWriter(
         transport=transport, credentials=secret_resolver,
         authorization=ValidatedClientItGlueWriteAuthority(
-            bindings=bindings, boundaries=boundaries),
+            bindings=bindings, boundaries=boundaries,
+            msa_verifier=msa_verifier),
         audit=audit,
         creation_claims=SQLiteItGlueCreationClaimStore(claims_path),
         base_url=base_url,

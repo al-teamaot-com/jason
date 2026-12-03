@@ -253,3 +253,32 @@ The already tested source-only `ItGlueConfigurationNoteUpdateConnector` is now r
 The new path accepts exactly one configuration ID and bounded `notes` text, requires an unrestricted/unaltered non-public non-archived configuration in the exact validated client organization, binds original notes hash and revision to the J-102 plan, performs at most one PATCH, and independently verifies provider notes readback. Raw notes and keys remain outside the immutable plan and audit. Regional IT Glue API destinations (US/EU/AU) share the main writer's fixed allowlist; arbitrary hosts are rejected. Focused tests prove positive update, v1/v2/v3 denial, restricted/public/archived/MyGlue denial and EU/AU routing.
 
 No new service or provider connector was deployed. General document, image, attachment and notes writes remain disabled in production. The exact protected release, validated organization mapping, separate writer AppRole, synthetic provider write/readback acceptance and ADR-014 sensitive-resource audit limitation remain outstanding.
+
+
+## December 3 — MSA-only customer authority is a mandatory runtime gate
+
+Source-only current draft #2734 now defines `CurrentMsaClientVerifier` as a
+provider-neutral, deny-by-default port in the existing
+`ValidatedClientItGlueWriteAuthority`, and exposes the same gate via
+`build_it_glue_write_invoker(msa_verifier=...)`. When an Autotask customer
+client_id is numeric, **no IT Glue record mutation may proceed without a
+current positive verification of the exact customer-to-organization pairing,
+its active MSA contract, active/clear account state, and the independently
+read native IT Glue PSA sync**. A missing gate, expired agreement, changed
+provider sync, verification error or wrong organization fails closed.
+
+The same project's isolated Grafana MSA mapping draft PR #2944 exposes
+`MsaEligibleBoundaryReader.verified_msa_client(client_id, itglue_org_id)`
+as the concrete read-backed provider gate. The original AOT internal pilot
+`client-aot-internal` remains a distinct, explicitly validated exception
+and is not treated as an MSA customer. Arbitrary nonnumeric client IDs are
+denied.
+
+**Release prerequisite:** The current production composition does **not**
+supply this independent MSA verifier and therefore cannot grant customer
+write access even if another release activates the base IT Glue profile.
+Wire the #2944 verified read-backed gate to this port using the shared
+canonical boundary ledger and properly scoped provider-read credentials
+under an exact governed release, then independently test active, lapsed,
+credit-hold, wrong-PSA and cross-client cases. No source-only tests or
+reviewed mappings constitute production write authority.
