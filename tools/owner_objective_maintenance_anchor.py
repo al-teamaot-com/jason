@@ -69,6 +69,11 @@ MAINTENANCE_ACTION_SCOPES = (
      "title": "Activate exact bounded engineering reviewer",
      "component_id": "coordinated-release", "capability_name": "release.production.native.promote",
      "capability_version": "2.0.0"},
+    {"action_id": "RESTORE-EXACT-ROOT-BREAKER-RECOVERY-TIMER",
+     "scope_schema_id": "root-breaker-recovery-timer-release-v1",
+     "title": "Install exactly the approved Root breaker recovery timer pair",
+     "component_id": "coordinated-release", "capability_name": "release.production.native.promote",
+     "capability_version": "2.0.0"},
 )
 ANCHOR_EXTENSION_FILES = (
     "tools/owner_objective_authority_enrollment.py",
@@ -100,6 +105,8 @@ ANCHOR_EXTENSION_FILES = (
     "tools/support_repair_host_worker.py",
     "tools/pmv4_e_dispatch_install.py",
     "tools/parallel_development_install.py",
+    "tools/install_support_repair_host_worker.py",
+    "tools/owner_objective_root_breaker_timer_release.py",
 )
 
 
@@ -585,6 +592,11 @@ def production_handler(action, schema):
             "ACTIVATE-EXACT-BOUNDED-POSTRETIREMENT-ENGINEERING-REVIEW",
             "bounded-engineering-activation-v1"):
         from tools import owner_objective_bounded_engineering_release as domain
+        return domain, domain.review_activation, domain.dispatch_activation_handoff
+    if (action, schema) == (
+            "RESTORE-EXACT-ROOT-BREAKER-RECOVERY-TIMER",
+            "root-breaker-recovery-timer-release-v1"):
+        from tools import owner_objective_root_breaker_timer_release as domain
         return domain, domain.review_activation, domain.dispatch_activation_handoff
     raise PermissionError("OBJECTIVE_EXACT_PRODUCTION_ACTION_REQUIRED")
 
