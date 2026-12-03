@@ -121,51 +121,36 @@ def test_readonly_profile_cannot_confirm_even_with_approved_callback(running_ser
     assert repo.find_active_for_client(client_id="101", provider="it_glue") is None
 
 
-def test_exact_approval_and_authenticated_owner_required_for_write(running_service):
-    port, repo, approval, audit = running_service(allow_write=True, approved=True)
-    code, review = preview(port)
-    assert code == 200
-    body = {
-        "review_token": review["review_token"],
-        "scope_sha256": review["scope_sha256"],
-        "confirmation": review["required_confirmation"],
-        "approval_reference": "owner-action-20261203",
-    }
-    assert call(port, "/itglue-msa/confirm", body=body, actor="other")[0] == 403
-    code, result = call(port, "/itglue-msa/confirm", body=body)
-    assert code == 200
-    assert result["status"] == "verified"
-    assert repo.find_active_for_client(client_id="101", provider="it_glue").external_tenant_id == "202"
-    assert len(approval.calls) == 1
-    assert len(audit.events) == 3
-    assert [x[0] for x in audit.events] == [
-        "client_boundary.mapping.preview_read",
-        "client_boundary.mapping.requested",
-        "client_boundary.mapping.verified",
-    ]
-    assert call(port, "/itglue-msa/confirm", body=body)[0] == 403
+def test_direct_grafana_write_activation_is_structurally_forbidden(running_service):
+    # There is no "enable direct write" switch even with an approved
+    # callback. The independent J-102 runtime owns all mapping mutations.
+    with pytest.raises(PermissionError, match="READ_FACADE_NEVER_AUTHORIZES_WRITES"):
+        running_service(allow_write=True, approved=True)
+    with pytest.raises(PermissionError, match="READ_FACADE_NEVER_AUTHORIZES_WRITES"):
+        running_service(allow_write=True, approved=False)
 
 
-def test_missing_canonical_action_approval_blocks_mutation(running_service):
-    port, repo, approval, audit = running_service(allow_write=True, approved=False)
-    _, review = preview(port)
-    code, _ = call(port, "/itglue-msa/confirm", body={
-        "review_token": review["review_token"],
-        "scope_sha256": review["scope_sha256"],
-        "confirmation": review["required_confirmation"],
-        "approval_reference": "owner-action-20261203",
-    })
-    assert code == 403
-    assert [x[0] for x in audit.events] == ["client_boundary.mapping.preview_read"]
-    assert repo.find_active_for_client(client_id="101", provider="it_glue") is None
-
-
-def test_extra_fields_cannot_supply_impersonated_actor_or_org_scope(running_service):
-    port, repo, approval, audit = running_service(allow_write=True)
+def test_untrusted_owner_or_payload_cannot_create_any_mapping(running_service):
+    port, repo, approval, audit = running_service(allow_write=False)
     assert call(port, "/itglue-msa/preview", body={
         "company_id": 101, "itglue_org_id": 202, "actor": "admin",
     })[0] == 409
+    code, item = preview(port)
+    assert code == 200
+    proof = {
+        "review_token": item["review_token"],
+        "scope_sha256": item["scope_sha256"],
+        "confirmation": item["required_confirmation"],
+        "approval_reference": "planapproval-strong-governed-owner-proof",
+    }
+    for actor in ("admin", "other", None):
+        assert call(port, "/itglue-msa/confirm", body=proof, actor=actor)[0] == 403
+    assert not approval.calls
     assert repo.find_active_for_client(client_id="101", provider="it_glue") is None
+    assert [e[0] for e in audit.events] == [
+        "client_boundary.mapping.preview_read",
+    ]
+
 
 
 def test_token_validation_requires_separate_service_credential():

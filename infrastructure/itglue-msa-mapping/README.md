@@ -25,8 +25,9 @@ Other clients are not eligible. AOT's own `client-aot-internal` service identity
 2. Find the customer by partial name or exact Autotask company ID. Only current MSA customers are returned. Review the qualifying contract ID.
 3. Find the active IT Glue organization by name and select its exact ID. Compare the provider-native Autotask PSA number to IT Glue short-name, and verify IT Glue sync is active. Names alone never establish mapping authority.
 4. Enter both IDs in the form and **Review exact MSA mapping**. Server obtains provider metadata again, checks both IDs and absence of conflicts, and binds the complete state into a short-lived SHA-256 preview.
-5. For an approved change, type `MATCH <Autotask ID> TO <IT Glue ID>`, supply the existing authenticated exact-action approval reference, then confirm. The server must re-fetch eligibility and organization details before the canonical ledger mutation, check the exact scope against the approval, record an audit event, and independently read back both forward and reverse mappings.
-6. A mapping is never a provider write grant. IT Glue create/update capability still requires the separate approved write AppRole, request authority, information release and release profile.
+5. The Grafana panel is **review-only**. It does not collect a Teams approval reference, cache a browser-side review token, or provide a misleading direct `Apply` button. The currently unactivated internal `GovernedMsaPlanRequester` must request one exact customer/org/SHA approval through Jason's existing service identity. The authenticated Owner approves via Microsoft Teams.
+6. Only the separately governed, activated J-102 runtime can execute the signed, exact plan as Jason's service identity. It rechecks the same source, adds at most one canonical boundary and independently reads back both directions. The read-only Grafana sidecar cannot authorize or perform this step.
+7. A mapping is never a provider write grant. IT Glue create/update capability still requires the separate approved write AppRole, request authority, information release and release profile.
 
 **Important:** the supplied server launcher is explicitly **read-only** (`write_enabled=False`, denied approval verifier, canonical ledger `:ro`). The form can review, but it cannot yet confirm a live match. Turning on writes requires a separate, exact, governed runtime integration with authenticated approval verifier and the canonical boundary writer. Do not change a boolean, mount the DB read/write, or substitute a local approval callback to bypass that process.
 
@@ -39,7 +40,7 @@ Other clients are not eligible. AOT's own `client-aot-internal` service identity
 - Dashboard: `grafana/jason-itglue-msa-matching.json`, sourced only through Infinity datasource UID `jason-itglue-msa-mapping`.
 - Data facade: `server.py` with explicit Owner allowlist, independent datasource proxy bearer and server-injected authenticated `X-Grafana-User`; no caller-selected identity.
 - Existing separate least-privilege **Autotask read** and **IT Glue read** OpenBao AppRoles; never combine providers under one read identity.
-- Canonical boundary ledger mounted **read-only**. Connector/approved mapping metadata is appended to a **separate durable ORCH-001 event-store volume** using Jason's existing audit format; it never stores raw provider bodies, secrets, client notes, or approval text. If the audit volume is missing or unwritable, provider reads fail closed. No credential data is sent to the browser. HTTP paths: `GET /itglue-msa/clients`, `GET /itglue-msa/organizations`, `POST /itglue-msa/preview`, `POST /itglue-msa/confirm`. The last route is **403 in this package**.
+- Canonical boundary ledger mounted **read-only** and handler creation rejects every `write_enabled=True` attempt. Connector/approved mapping metadata is appended to a **separate durable ORCH-001 event-store volume** using Jason's existing audit format; it never stores raw provider bodies, secrets, client notes, or approval text. If the audit volume is missing or unwritable, provider reads fail closed. No credential data is sent to the browser. HTTP paths: `GET /itglue-msa/clients`, `GET /itglue-msa/organizations`, `POST /itglue-msa/preview`, `POST /itglue-msa/confirm`. The last route is **403 in this package**.
 - New opt-in sidecar `compose.release.yaml` uses a pinned approved image at deployment, private observability network, no published host port, non-root UID, read-only filesystem and dropped capabilities.
 - Source installer `tools/itglue_msa_grafana_install.py --check-only` validates dashboard offline. `--preflight` uses authenticated Grafana read-only APIs to validate plugins, Jason folder and existing UID ownership. `--apply` is **intentionally blocked** by the standalone CLI until the protected canonical Release Manager authenticates an exact-scope action and invokes the separately tested create-only `install()` function as part of that release. Neither a SHA nor a Grafana token alone is production authority.
 - **Verified read-only on Jason 2026-12-03:** `jason-grafana` runs Grafana **12.2.1** on the existing `jason-core` and `jason-observability` networks. The installed plugins are **Business Forms 6.2.0** and **Infinity 3.11.1**, matching this source profile. No new plugin installation or change to an existing container is required. The standard Grafana API health check passed; authenticated dashboard/datasource readback remains unavailable without a governed Grafana service credential.
@@ -84,8 +85,8 @@ mapping because the canonical boundary ledger rejects any existing
 client/organization relationship. This does not constitute a new approval
 engine, Teams callback, or provider identity.
 
-The **currently released read facade remains permanently denied** for
-mapping writes. Enabling a production writing endpoint requires the
+The **standalone read facade categorically refuses write activation at construction and contains no direct mapping mutation path**. Its
+mapping write route returns 403 even when supplied with a signed plan reference. Enabling a production writing endpoint requires the
 separate trusted runtime provider-write executor, the existing exact
 approval stores under their current root custody, authenticated
 Grafana Owner identity, current production release policy and safe

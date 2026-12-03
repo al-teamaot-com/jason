@@ -64,13 +64,17 @@ def validate_dashboard(root: Path) -> dict:
         raise ValueError("MSA_GRAFANA_ONE_APPROVED_FORM_REQUIRED")
     js = form[0].get("options", {}).get("initial", {}).get("code", "")
     for marker in (
-        "/itglue-msa/preview", "/itglue-msa/confirm",
-        "itglue_org_id", "scope_sha256", "approval_reference",
+        "/itglue-msa/preview", "itglue_org_id",
+        "company_id",
     ):
         if marker not in js:
             raise ValueError("MSA_GRAFANA_FORM_CONTRACT_INCOMPLETE")
     if "api_key" in js or "x-api-key" in js or "secret_id" in js:
         raise ValueError("MSA_GRAFANA_FORM_MUST_NOT_CONTAIN_PROVIDER_CREDENTIALS")
+    if any(unsafe in js for unsafe in (
+            "/itglue-msa/confirm", "approval_reference",
+            "window.__jasonItGlueMsaReview", "Apply exact approved match")):
+        raise ValueError("MSA_GRAFANA_DIRECT_WRITE_OR_BROWSER_APPROVAL_DENIED")
     for panel in panels:
         for target in panel.get("targets", []):
             if target.get("datasource", {}).get("uid") != DATASOURCE_UID:

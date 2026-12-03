@@ -73,7 +73,10 @@ def test_offline_dashboard_source_contract_is_validated():
     content = json.loads(DASH.read_text())
     assert content["editable"] is False
     assert all(x.get("type") != "volkovlabs-form-panel" or
-               "/itglue-msa/confirm" in x["options"]["initial"]["code"]
+               "/itglue-msa/confirm" not in x["options"]["initial"]["code"]
+               for x in content["panels"])
+    assert all(x.get("type") != "volkovlabs-form-panel" or
+               "approval_reference" not in x["options"]["initial"]["code"]
                for x in content["panels"])
 
 
@@ -255,3 +258,17 @@ def test_isolated_sidecar_docker_build_context_includes_exact_source_only():
     # Explicit exclusion prevents accidental packaging of dashboards,
     # credential examples or other unreviewed local files in the image.
     assert "infrastructure/itglue-msa-mapping/*" in ignore
+
+
+def test_dashboard_cannot_be_changed_to_direct_client_mapping_execution(tmp_path):
+    current = json.loads(DASH.read_text())
+    form = next(x for x in current["panels"]
+                if x.get("type") == "volkovlabs-form-panel")
+    form["options"]["initial"]["code"] += (
+        "\nfetch('/itglue-msa/confirm',{method:'POST'});"
+    )
+    path = tmp_path / inst.DASHBOARD
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(current))
+    with pytest.raises(ValueError, match="DIRECT_WRITE_OR_BROWSER_APPROVAL_DENIED"):
+        inst.validate_dashboard(tmp_path)

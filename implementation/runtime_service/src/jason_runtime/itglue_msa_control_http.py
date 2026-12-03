@@ -22,6 +22,11 @@ def make_handler(*, control: GovernedMsaMapping,
                  candidate_ids: tuple[int, ...] = (),
                  write_enabled: bool = False,
                  organization_search: Callable[[str], list[dict[str, Any]]] | None = None):
+    # This service owns only READ credentials and a READ-ONLY canonical
+    # client-boundary mount. No constructor option, inherited test fixture or
+    # future environment variable may grant it a write-capable role.
+    if write_enabled is not False:
+        raise PermissionError("MSA_GRAFANA_READ_FACADE_NEVER_AUTHORIZES_WRITES")
     if not service_token or len(service_token) < 32:
         raise ValueError("MSA_CONTROL_EXACT_SERVICE_TOKEN_REQUIRED")
     if not allowed_owners or any(not str(x).strip() for x in allowed_owners):
@@ -145,14 +150,11 @@ def make_handler(*, control: GovernedMsaMapping,
                         "itglue_org_id": result["itglue_org_id"],
                     })
                     return self._reply(200, result)
-                if not write_enabled:
-                    return self._reply(403, {"error": "mapping_activation_not_approved"})
-                if set(payload) != {
-                    "review_token", "scope_sha256", "confirmation", "approval_reference"
-                }:
-                    raise MsaMappingError("MSA_EXACT_CONFIRM_FIELDS_REQUIRED")
-                result = control.confirm(actor=actor, **payload)
-                self._reply(200, result)
+                # No direct write path exists in this façade, even if an
+                # authenticated caller supplies a valid signed plan reference.
+                # The existing runtime's canonical J-102 action is the only
+                # permitted place to insert a client-boundary row.
+                return self._reply(403, {"error": "mapping_activation_not_approved"})
             except PermissionError:
                 self._reply(403, {"error": "access_denied"})
             except (MsaMappingError, ValueError, LookupError, json.JSONDecodeError):
