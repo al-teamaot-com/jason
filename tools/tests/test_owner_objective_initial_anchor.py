@@ -13,8 +13,20 @@ from test_owner_objective_current_install import enrollment_fixture
 from test_owner_objective_journal_admission import before_material
 
 
+def v1_enrollment_fixture():
+    # The current repository template includes the later unsigned timer-path
+    # proposal; it was NOT installed in the original V1 Root enrollment.
+    # Use one consistent historical V1 unit and ledger scope in all isolated
+    # first-trust tests, never a source template mistaken for live readback.
+    args = enrollment_fixture()
+    future = b"ReadWritePaths=/home/al/.config/systemd/user /etc/jason/release-readback-recovery\n"
+    assert args["unit_before"].count(future) == 1
+    args["unit_before"] = args["unit_before"].replace(future, b"", 1)
+    return args
+
+
 def initial_args():
-    old = p.build_enrollment_plan(**enrollment_fixture())
+    old = p.build_enrollment_plan(**v1_enrollment_fixture())
     original = {file.path: file.after for file in old.files}
     original.update({file.path: file.after for file in old.activation_files})
     repo = Path(__file__).resolve().parents[2]
@@ -23,13 +35,6 @@ def initial_args():
     anchor = {name: (repo / name).read_bytes() for name in names}
     source = {name: (repo / name).read_bytes() for name in p.TRUSTED_FILES}
     observed = {path: original.get(path) for path in p.initial_anchor_targets(anchor)}
-    # The repository's newer unit template contains the timer paths as a
-    # SOURCE-ONLY proposal. The original installed V1 Root executor has not
-    # adopted them; model that exact pre-first-trust state in this fixture.
-    source_only = b"ReadWritePaths=/home/al/.config/systemd/user /etc/jason/release-readback-recovery\n"
-    unit_before = observed[p.EXECUTOR_UNIT]
-    assert unit_before.count(source_only) == 1
-    observed[p.EXECUTOR_UNIT] = unit_before.replace(source_only, b"", 1)
     config = json.loads(observed[p.CONFIG])
     evidence = dict(predecessor_scope=old.digest, policy_digest=config["policy_digest"],
         unchanged_files={str(p.APPROVAL_POLICY): p.hash_bytes(original[p.APPROVAL_POLICY]),
@@ -56,6 +61,20 @@ def initial_args():
             for name in p.INITIAL_ANCHOR_CONSUMERS})
     return dict(source_sha="f" * 40, reviewed_sha="9" * 40, observed=observed, source=source,
                 anchor_source=anchor, grants=old.refresh.grants + old.new_grants, evidence=evidence)
+
+
+def test_initial_first_trust_fixture_binds_original_enrollment_unit_to_original_ledger():
+    args = initial_args()
+    predecessor = p.build_enrollment_plan(**v1_enrollment_fixture())
+    old_unit = next(file.after for file in predecessor.files if file.path == p.EXECUTOR_UNIT)
+    assert old_unit == args["observed"][p.EXECUTOR_UNIT]
+    assert predecessor.digest == args["evidence"]["enrollment_scope"]
+    assert args["evidence"]["predecessor_scope"] == predecessor.digest
+    selected = {file.path: file.after for file in predecessor.files
+                if file.path in {p.ANCHOR / name for name in p.ANCHOR_FILES}
+                | {p.ANCHOR_CONFIG, p.EXECUTOR_UNIT}}
+    assert {path: args["observed"][path] for path in selected} == selected
+    assert b"ReadWritePaths=/home/al/.config/systemd/user" not in old_unit
 
 
 def test_initial_plan_has_exact_new_trust_and_preserves_existing_authority():
