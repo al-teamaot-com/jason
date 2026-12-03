@@ -2121,6 +2121,29 @@ class InitialAnchorHost(RefreshHost):
         return records
 
     def _freeze(self):
+        if not os.path.lexists(INITIAL_FREEZE):
+            # The approved global-freeze retirement replaced the legacy marker
+            # with a Root-custodied, signed-manager-attested normal release
+            # policy. Bind the existing exact-scope digest to that policy.
+            # Missing or stale retirement evidence is never treated as consent.
+            root_dir(NATIVE)
+            sys.path.insert(0, str(NATIVE))
+            from tools import scoped_backport_component_readback as reader
+            need(Path(reader.__file__) == NATIVE / "tools/scoped_backport_component_readback.py"
+                 and reader.root_attested_reader_install() == NATIVE,
+                 "INITIAL_RETIRED_READER_CUSTODY")
+            retirement = reader.accepted_retirement_proof()
+            need(isinstance(retirement, dict) and
+                 retirement.get("status") == "verified_system_manager" and
+                 retirement.get("engineering_retired") is True and
+                 retirement.get("operational_ready") is True,
+                 "INITIAL_RETIRED_MANAGER_PROOF")
+            observed = reader.verify_live()
+            need(isinstance(observed, dict) and observed.get("schema_version") == "3.0"
+                 and isinstance(observed.get("release_policy_sha256"), str)
+                 and re.fullmatch(r"[0-9a-f]{64}", observed["release_policy_sha256"]),
+                 "INITIAL_RETIRED_NORMAL_POLICY")
+            return observed["release_policy_sha256"]
         meta = INITIAL_FREEZE.lstat()
         need(meta.st_uid == meta.st_gid == 0 and stat.S_ISREG(meta.st_mode) and not meta.st_mode & 0o022,
              "INITIAL_FREEZE_CUSTODY")

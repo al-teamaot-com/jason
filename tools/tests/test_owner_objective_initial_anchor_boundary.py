@@ -174,3 +174,34 @@ def test_settled_native_probe_resolves_original_coordinated_claim_verifier():
         "'/usr/local/lib/jason/owner-objective/trusted']"
     ) in install.INITIAL_SETTLED_NATIVE_PROBE
     assert "store.historical_native_claim(" in install.INITIAL_SETTLED_NATIVE_PROBE
+
+
+def test_initial_retired_freeze_binds_root_attested_normal_release_policy(tmp_path, monkeypatch):
+    from tools import scoped_backport_component_readback as reader
+    monkeypatch.setattr(install, "INITIAL_FREEZE", tmp_path / "retired-marker")
+    monkeypatch.setattr(install, "NATIVE", Path(reader.__file__).parent.parent)
+    monkeypatch.setattr(install, "root_dir", lambda _: None)
+    monkeypatch.setattr(reader, "root_attested_reader_install", lambda: install.NATIVE)
+    monkeypatch.setattr(reader, "accepted_retirement_proof", lambda: {
+        "status": "verified_system_manager", "engineering_retired": True,
+        "operational_ready": True})
+    current = {"schema_version": "3.0", "release_policy_sha256": "a" * 64}
+    monkeypatch.setattr(reader, "verify_live", lambda: current)
+    host = install.InitialAnchorHost(p, "c" * 40, "d" * 40)
+    assert host._freeze() == "a" * 64
+    # A retired marker alone cannot authorize admission without the live
+    # signed-manager proof, and schema-2 legacy readback cannot replace it.
+    monkeypatch.setattr(reader, "accepted_retirement_proof", lambda: {
+        "status": "not_verified", "engineering_retired": True, "operational_ready": True})
+    with pytest.raises(PermissionError, match="INITIAL_RETIRED_MANAGER_PROOF"):
+        host._freeze()
+    monkeypatch.setattr(reader, "accepted_retirement_proof", lambda: {
+        "status": "verified_system_manager", "engineering_retired": True,
+        "operational_ready": True})
+    current["schema_version"] = "2.0"
+    with pytest.raises(PermissionError, match="INITIAL_RETIRED_NORMAL_POLICY"):
+        host._freeze()
+    current["schema_version"] = "3.0"
+    current["release_policy_sha256"] = "invalid"
+    with pytest.raises(PermissionError, match="INITIAL_RETIRED_NORMAL_POLICY"):
+        host._freeze()
