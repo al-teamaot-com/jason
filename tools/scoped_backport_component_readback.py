@@ -126,9 +126,17 @@ def observed(rows: list[Mapping[str, Any]]) -> dict[str, dict[str, str]]:
 
 
 def inspect_components() -> dict[str, dict[str, str]]:
+    # This installed observer certifies the host's fixed production component
+    # names, not a caller-selected Docker context. A shell's rootless builder
+    # endpoint may be unavailable or reference unrelated containers. Ignore
+    # only Docker endpoint selectors; preserve all other process environment
+    # and the original exact read-only inspect operation.
+    environment = os.environ.copy()
+    environment.pop("DOCKER_HOST", None)
+    environment.pop("DOCKER_CONTEXT", None)
     result = subprocess.run(
         ["/usr/bin/docker", "inspect", "--type", "container", *COMPONENTS],
-        capture_output=True, check=False, timeout=25,
+        capture_output=True, check=False, timeout=25, env=environment,
     )
     need(result.returncode == 0 and len(result.stdout) <= 4 * 1024 * 1024, "INSPECT_FAILED")
     return observed(json.loads(result.stdout))
@@ -314,6 +322,13 @@ def main() -> int:
     try:
         need(sys.argv[1:] in ([], ["--capture-native-health"]), "CLI_SCOPE")
         if sys.argv[1:]:
+            # Native health capture uses the fixed production component reader
+            # and its pinned legacy host observer, both strictly read-only.
+            # This entrypoint executes in a separate process: do not inherit
+            # an interactive builder's unrelated Docker endpoint into either
+            # the fixed inspect or the nested live_runtime/live_mcp readers.
+            os.environ.pop("DOCKER_HOST", None)
+            os.environ.pop("DOCKER_CONTEXT", None)
             print(json.dumps(capture_native_host(), sort_keys=True))
         else:
             state = verify_live()
