@@ -13,6 +13,8 @@ import re
 from pathlib import Path
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from decimal import Decimal
+from uuid import uuid4
 
 from kernel.capabilities import (
     CapabilityLifecycle, CapabilityRegistryService, IdempotencyBehavior,
@@ -22,7 +24,9 @@ from kernel.execution_providers import (
     ProviderApproval, ProviderFeatures, ProviderHealth, ProviderLifecycle,
     ProviderLimits, ProviderStewardship, ProviderType,
 )
-from orchestrator.contracts import OrchestrationMode
+from orchestrator.contracts import OrchestrationMode, OrchestrationRequest
+from kernel.execution_policy import DataHandlingPolicy, ExecutionBudget
+from autonomous_remediation.autonomous_principal import AutonomousPrincipal
 from orchestrator.execution_plan import ExecutionPlan, PreparedExecutionPlan
 from orchestrator.governed_execution_ledger import SQLiteGovernedExecutionLedger
 from orchestrator.invokers import CapabilityInvokerRegistry
@@ -333,6 +337,84 @@ def build_msa_mapping_runtime_invoker(
         mapping=mapping, signed_plan=signed_plan,
         execution_ledger=execution_ledger,
     )
+
+
+@dataclass(frozen=True)
+class GovernedMsaPlanRequester:
+    """Submit one provider-reviewed exact action to Jason's existing Teams issuer.
+
+    Only a trusted in-process Jason service actor may hold this object. It is
+    not a Grafana/HTTP handler or a new approval engine. The universal issuer
+    independently verifies active service identity, JKD grants, one-client
+    exact request allowlist, approved capability/risk and Teams approvers.
+    """
+
+    mapping: GovernedMsaMapping
+    signed_plan: CanonicalMsaTeamsPlanApproval
+    issuer: object
+
+    def request_exact_match(self, *, company_id: int,
+                            itglue_org_id: int) -> dict:
+        if not mapping_runtime_enabled():
+            raise PermissionError("MSA_MAPPING_APPROVAL_ISSUANCE_NOT_ACTIVE")
+        scope, digest = self.mapping.exact_source_scope(
+            actor=self.signed_plan.owner_grafana_login,
+            company_id=company_id, itglue_org_id=itglue_org_id,
+        )
+        if scope.get("credit_hold_independently_verified") is not True:
+            raise PermissionError("MSA_MAPPING_LIVE_ACCOUNT_STATUS_NOT_VERIFIED")
+        principal_id = self.signed_plan.requester_service_identity_id
+        organization_id = self.signed_plan.organization_id
+        request = OrchestrationRequest(
+            execution_id="msa-boundary-" + uuid4().hex,
+            correlation_id="msa-plan-" + uuid4().hex,
+            principal_id=principal_id,
+            organization_id=organization_id,
+            capability_name=CAPABILITY,
+            capability_version=None,
+            requested_mode="deterministic",
+            orchestration_mode=OrchestrationMode.EXECUTE,
+            authority_allowed=False,
+            approval_present=False,
+            risk="high",
+            data_handling=DataHandlingPolicy(
+                "internal", False, retention_allowed=True),
+            budget=ExecutionBudget(Decimal("0"), maximum_attempts=1),
+            arguments={
+                "company_id": scope["company_id"],
+                "itglue_org_id": scope["itglue_org_id"],
+                "scope_sha256": digest,
+            },
+            client_id=str(scope["company_id"]),
+            requester_kind="service",
+            permission_mode="execute",
+        )
+        result = self.issuer.submit_service_plan(
+            requests=(request,),
+            principal=AutonomousPrincipal(
+                principal_id, organization_id),
+            title="IT Glue MSA organization mapping — exact Owner review",
+            summary=(
+                "Authorize Jason service identity to link Autotask company "
+                + str(scope["company_id"]) + " to IT Glue organization "
+                + str(scope["itglue_org_id"]) + " only if source status, "
+                "MSA contract and native PSA association still match "
+                + digest + ". One local client-boundary write; no vendor "
+                "record modification or user account privilege change."
+            ),
+            production=True,
+            ttl_seconds=1800,
+        )
+        if not isinstance(result, dict) or result.get("status") != "awaiting_approval":
+            raise RuntimeError("MSA_MAPPING_CANONICAL_TEAMS_APPROVAL_NOT_QUEUED")
+        return {
+            "status": "awaiting_approval",
+            "approval_id": result.get("approval_id"),
+            "company_id": scope["company_id"],
+            "itglue_org_id": scope["itglue_org_id"],
+            "scope_sha256": digest,
+            "teams_delivery": result.get("delivered") is True,
+        }
 
 
 def register_msa_mapping_invoker(*, invokers: CapabilityInvokerRegistry,

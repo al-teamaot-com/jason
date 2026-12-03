@@ -17,7 +17,8 @@ from orchestrator.governed_execution_ledger import SQLiteGovernedExecutionLedger
 from jason_runtime.itglue_msa_mapping import GovernedMsaMapping
 from jason_runtime.itglue_msa_runtime_action import (
     CAPABILITY, PROVIDER, PROFILE_ENV, PROFILE,
-    GovernedMsaBoundaryInvoker, mapping_runtime_enabled,
+    GovernedMsaBoundaryInvoker, GovernedMsaPlanRequester,
+    mapping_runtime_enabled,
     register_msa_mapping_foundation,
 )
 from test_itglue_msa_plan_approval import (
@@ -326,3 +327,87 @@ def test_owner_identity_cannot_impersonate_a_service_writer(monkeypatch,tmp_path
             handler=handler,identities=identities,boundaries=object(),
             execution_ledger=object(),openbao_url="",transport=object(),
             connector_audit=object(),orchestration_events_db=tmp_path/"e.sqlite3")
+
+
+def test_exact_msa_review_request_uses_existing_service_plan_issuer(monkeypatch):
+    from types import SimpleNamespace
+    from jason_runtime.itglue_msa_runtime_action import GovernedMsaPlanRequester
+
+    monkeypatch.setenv(PROFILE_ENV,PROFILE)
+    catalog, boundaries, audit = FakeCatalog(), InMemoryClientBoundaryRepository(), Audit()
+    catalog.company_row["creditHold"] = None
+    mapping = GovernedMsaMapping(
+        inventory=catalog, boundaries=boundaries,
+        audit=audit, approval=SimpleNamespace(approved=lambda **_:False),
+        policy=POLICY, now=lambda:NOW,
+    )
+    signed = SimpleNamespace(
+        owner_grafana_login="admin",
+        requester_service_identity_id="svc-jason-msa",
+        organization_id="aot",
+    )
+    class Issuer:
+        def __init__(self):
+            self.calls = []
+        def submit_service_plan(self,**kwargs):
+            self.calls.append(kwargs)
+            return {"status":"awaiting_approval",
+                    "approval_id":"planapproval-exact-mapping-test",
+                    "delivered":True}
+
+    issuer=Issuer()
+    result=GovernedMsaPlanRequester(mapping,signed,issuer).request_exact_match(
+        company_id=101,itglue_org_id=202)
+    scope,digest=mapping.exact_source_scope(
+        actor="admin",company_id=101,itglue_org_id=202)
+    assert result["status"]=="awaiting_approval"
+    assert result["scope_sha256"]==digest
+    assert result["teams_delivery"] is True
+    assert len(issuer.calls)==1
+    call=issuer.calls[0]
+    assert call["production"] is True
+    assert call["ttl_seconds"] == 1800
+    assert call["principal"].principal_id=="svc-jason-msa"
+    assert call["principal"].authentication_assurance=="workload_identity"
+    request=call["requests"][0]
+    assert request.principal_id=="svc-jason-msa"
+    assert request.organization_id=="aot"
+    assert request.client_id=="101"
+    assert request.requester_kind=="service"
+    assert request.requested_mode=="deterministic"
+    assert request.permission_mode=="execute"
+    assert request.arguments=={
+        "company_id":101,"itglue_org_id":202,"scope_sha256":digest}
+    assert boundaries.find_active_for_client(
+        client_id="101",provider="it_glue") is None
+    assert audit.events == []
+
+
+def test_msa_plan_requester_does_not_issue_without_active_profile_or_source(monkeypatch):
+    from types import SimpleNamespace
+    from jason_runtime.itglue_msa_runtime_action import GovernedMsaPlanRequester
+    catalog, boundaries, audit = FakeCatalog(), InMemoryClientBoundaryRepository(), Audit()
+    mapping=GovernedMsaMapping(
+        inventory=catalog,boundaries=boundaries,audit=audit,
+        approval=SimpleNamespace(approved=lambda **_:False),
+        policy=POLICY, now=lambda:NOW,
+    )
+    class NoIssuer:
+        def submit_service_plan(self, **kwargs):
+            raise AssertionError("must not issue Teams approval")
+    requester=GovernedMsaPlanRequester(
+        mapping=mapping,
+        signed_plan=SimpleNamespace(
+            owner_grafana_login="admin",
+            requester_service_identity_id="svc-jason-msa",
+            organization_id="aot",
+        ),
+        issuer=NoIssuer(),
+    )
+    monkeypatch.delenv(PROFILE_ENV,raising=False)
+    with pytest.raises(PermissionError,match="NOT_ACTIVE"):
+        requester.request_exact_match(company_id=101,itglue_org_id=202)
+    monkeypatch.setenv(PROFILE_ENV,PROFILE)
+    catalog.company_row["accountStatus"]="Credit Hold"
+    with pytest.raises(ValueError,match="ACCOUNT_STATUS_UDF_UNVERIFIED"):
+        requester.request_exact_match(company_id=101,itglue_org_id=202)

@@ -153,3 +153,26 @@ protected production release policy is presently unavailable and the
 exact merge/deploy/rollback and live provider-backed acceptance have not
 been authorized or verified. Do not activate a workaround or expose a
 generic datasource credential as authorization.
+
+
+## Jason's configuration-first approval request entrypoint (dormant)
+
+`GovernedMsaPlanRequester.request_exact_match(company_id, itglue_org_id)`
+is a pure shared runtime component for a **trusted internal Jason
+requester**, not an unauthenticated Grafana form or a second script. It
+reuses the same provider-read-based `exact_source_scope()` as the Owner
+preview and creates the one exact `OrchestrationRequest` with MSA,
+Autotask-account-status, PSA, company and IT Glue IDs hashed into the
+reviewed source scope. It delegates without modification to the existing
+`UniversalPlanIssuer.submit_service_plan()` with the pre-enrolled
+`AutonomousPrincipal` and receives the canonical Teams approval ID and
+delivery result. **It never writes a client boundary or IT Glue document,
+never supplies an approval decision, and never impersonates the Owner.**
+
+It is deliberately not exposed as a public HTTP/MCP/Grafana action until
+a trusted requester ingress and active service-principal/capability
+allowlist/JKD authority have been individually verified. A provider
+validation failure or missing exact service approval policy fails closed.
+A signed Owner Teams card must be independently accepted and the child
+J-102 execution consumed before the separate `GovernedMsaBoundaryInvoker`
+can update the canonical client-boundary ledger.
