@@ -164,3 +164,13 @@ def test_initial_native_observation_uses_existing_readonly_lock_without_creating
     monkeypatch.setattr(install,"run",run)
     result=install.InitialAnchorHost(p,"c"*40,"d"*40).native_observation()
     assert result=={key:value for key,value in observed.items() if key!="own_plan_records"}
+
+
+def test_settled_native_probe_resolves_original_coordinated_claim_verifier():
+    # Historical claim readback imports scoped_backport_coordinated from its
+    # existing root-installed namespace, not from owner-objective/trusted.
+    assert (
+        "sys.path[:0]=['/usr/local/lib/jason/scoped-backport',"
+        "'/usr/local/lib/jason/owner-objective/trusted']"
+    ) in install.INITIAL_SETTLED_NATIVE_PROBE
+    assert "store.historical_native_claim(" in install.INITIAL_SETTLED_NATIVE_PROBE
