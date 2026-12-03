@@ -40,12 +40,12 @@ from jason_runtime.dnsfilter_mcp_mutation import (
     register_dnsfilter_mcp_mutation_invokers,
     register_dnsfilter_mcp_mutation_runtime_foundation,
 )
+from connectors.kyocera_kfs.connector import KyoceraKfsConnector
 from jason_runtime.itglue_msa_runtime_action import (
     register_msa_mapping_foundation,
     register_msa_mapping_invoker,
     build_msa_mapping_runtime_invoker,
 )
-from connectors.kyocera_kfs.connector import KyoceraKfsConnector
 from connectors.backup_net.connector import (
     BACKUP_NET_FULL_ACCESS_SECRET,
     BACKUP_NET_READONLY_SECRET,
@@ -1800,13 +1800,13 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
         integration_broker=integration_broker,
         now=now,
     )
-    msa_mapping_runtime_enabled = register_msa_mapping_foundation(
-        capabilities=capabilities, providers=providers, now=now,
-    )
     autonomous_completion_notifications_enabled = register_autonomous_completion_foundation(
         capabilities=capabilities,
         providers=providers,
         now=now,
+    )
+    msa_mapping_runtime_enabled = register_msa_mapping_foundation(
+        capabilities=capabilities, providers=providers, now=now,
     )
     autonomous_repair_deployment_activation = (
         register_autonomous_repair_deployment_foundation(
