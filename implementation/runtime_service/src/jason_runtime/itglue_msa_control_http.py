@@ -93,8 +93,11 @@ def make_handler(*, control: GovernedMsaMapping,
                     for row in rows:
                         if "msa_contracts" in row:
                             row["credit_hold_review"] = (
-                                "verified_clear" if row.get("credit_hold_independently_verified")
-                                else "requires_independent_review"
+                                "Autotask Status: Active"
+                                if row.get("credit_hold_verification_source")
+                                    == "autotask_company_status_udf"
+                                and row.get("credit_hold_independently_verified") is True
+                                else "Autotask Status: Unverified"
                             )
                             row["msa_contract_count"] = len(row["msa_contracts"])
                             row["msa_contract_label"] = ", ".join(

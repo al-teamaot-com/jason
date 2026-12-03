@@ -46,6 +46,7 @@ class MsaPolicy:
     contract_types: frozenset[int]
     company_types: frozenset[int]
     active_statuses: frozenset[int]
+    eligible_company_udf_statuses: frozenset[str]
     require_msa_name: bool = False
     max_contracts_per_company: int = 100
     preview_lifetime_seconds: int = 600
@@ -54,7 +55,8 @@ class MsaPolicy:
     def from_mapping(cls, data: Mapping[str, Any]) -> "MsaPolicy":
         if set(data) != {
             "contract_categories", "contract_types", "company_types", "active_statuses",
-            "require_msa_name", "max_contracts_per_company", "preview_lifetime_seconds",
+            "eligible_company_udf_statuses", "require_msa_name",
+            "max_contracts_per_company", "preview_lifetime_seconds",
         }:
             raise MsaMappingError("MSA_POLICY_SCHEMA_MISMATCH")
         def ids(field):
@@ -64,6 +66,16 @@ class MsaPolicy:
             if any(type(x) is not int or x < 0 for x in raw):
                 raise MsaMappingError("MSA_POLICY_VALUES_INVALID")
             return frozenset(raw)
+        statuses = data["eligible_company_udf_statuses"]
+        if (not isinstance(statuses, list) or not 1 <= len(statuses) <= 10
+                or any(not isinstance(x, str) or not x.strip()
+                       or len(x) > 60 for x in statuses)):
+            raise MsaMappingError("MSA_POLICY_COMPANY_STATUS_VALUES_INVALID")
+        company_states = frozenset(x.strip().casefold() for x in statuses)
+        if (len(company_states) != len(statuses)
+                or any(x in {"credit hold", "inactive", "on hold", "suspended"}
+                       for x in company_states)):
+            raise MsaMappingError("MSA_POLICY_COMPANY_STATUS_UNSAFE")
         if type(data["require_msa_name"]) is not bool:
             raise MsaMappingError("MSA_POLICY_NAME_RULE_INVALID")
         limit, lifetime = data["max_contracts_per_company"], data["preview_lifetime_seconds"]
@@ -73,7 +85,7 @@ class MsaPolicy:
             raise MsaMappingError("MSA_POLICY_LIFETIME_INVALID")
         return cls(ids("contract_categories"), ids("contract_types"),
                    ids("company_types"), ids("active_statuses"),
-                   data["require_msa_name"], limit, lifetime)
+                   company_states, data["require_msa_name"], limit, lifetime)
 
 
 def _id(value: Any, label: str) -> int:
@@ -135,17 +147,18 @@ class GovernedMsaMapping:
                 or company.get("creditHold") is True):
             raise MsaMappingError("MSA_COMPANY_NOT_ACTIVE_MANAGED_CUSTOMER")
         name = _normalized_name(company.get("companyName"), "COMPANY_NAME")
-        # Autotask's Companies entity exposes no reliable creditHold field.
-        # Detect known encoded holds and explicit Status UDF restrictions; do
-        # NOT infer that missing creditHold proves the account is clear.
+        # Live provider readback confirms AOT's Autotask "Status" UDF
+        # distinguishes "Active" from "Credit Hold" (including C&B). The
+        # top-level creditHold field is absent from the Company API. Treat
+        # only an explicitly allowlisted present Status UDF as a positive
+        # provider-attested status. Missing/unknown/hold always fails closed.
         if re.search(r"\bcredit[ -]?hold\b", name, re.I):
             raise MsaMappingError("MSA_COMPANY_CREDIT_HOLD")
         udf_status = company.get("accountStatus")
-        if isinstance(udf_status, str) and udf_status.strip():
-            if udf_status.strip().casefold() != "active":
-                raise MsaMappingError("MSA_COMPANY_STATUS_UDF_NOT_ACTIVE")
-        elif udf_status is not None:
-            raise MsaMappingError("MSA_COMPANY_STATUS_UDF_UNVERIFIED")
+        if (not isinstance(udf_status, str) or not udf_status.strip()
+                or udf_status.strip().casefold()
+                    not in self.policy.eligible_company_udf_statuses):
+            raise MsaMappingError("MSA_COMPANY_ACCOUNT_STATUS_UDF_UNVERIFIED")
         company_number = company.get("companyNumber")
         if not isinstance(company_number, str) or not company_number.strip():
             raise MsaMappingError("MSA_AUTOTASK_PSA_COMPANY_NUMBER_MISSING")
@@ -179,7 +192,8 @@ class GovernedMsaMapping:
             "company_id": company_id, "company_name": name,
             "psa_company_number": company_number,
             "msa_contracts": sorted(matching, key=lambda c: c["contract_id"]),
-            "credit_hold_independently_verified": company.get("creditHold") is False,
+            "credit_hold_independently_verified": True,
+            "credit_hold_verification_source": "autotask_company_status_udf",
             "eligible": True,
         }
 

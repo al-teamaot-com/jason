@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import json
 from dataclasses import replace
 
 import pytest
@@ -16,6 +17,7 @@ NOW = datetime(2026, 12, 3, 13, 0, tzinfo=timezone.utc)
 POLICY = MsaPolicy.from_mapping({
     "contract_categories": [11], "contract_types": [7], "company_types": [1],
     "active_statuses": [1], "require_msa_name": False,
+    "eligible_company_udf_statuses": ["Active"],
     "max_contracts_per_company": 100,
     "preview_lifetime_seconds": 600,
 })
@@ -151,6 +153,10 @@ def test_eligibility_uses_only_current_msa_contract_and_explicit_scope(env):
     {"company_row": {"companyName": "(Credit Hold) Example Managed Client"}},
     {"company_row": {"companyName": "Example Credit-Hold Managed Client"}},
     {"company_row": {"accountStatus": "On Hold"}},
+    {"company_row": {"accountStatus": "Credit Hold"}},
+    {"company_row": {"accountStatus": None}},
+    {"company_row": {"accountStatus": ""}},
+    {"company_row": {"accountStatus": "Pending"}},
     {"company_row": {"companyNumber": None}},
     {"contract_rows": [{"contractCategory": 10}]},
     {"contract_rows": [{"status": 0}]},
@@ -365,9 +371,10 @@ def test_missing_credit_hold_provider_field_never_masquerades_as_verified_clear(
     catalog.company_row["creditHold"] = None
     result = control.eligibility(101)
     assert result["eligible"] is True
-    assert result["credit_hold_independently_verified"] is False
-    # Exact matching still uses provider-native PSA identifiers and an
-    # external exact-action approval; missing creditHold isn't an attestation.
+    assert result["credit_hold_independently_verified"] is True
+    assert result["credit_hold_verification_source"] == "autotask_company_status_udf"
+    # Live AOT Company Status UDF is explicit, so the nonexistent top-level
+    # creditHold flag is not required to establish a current active status.
     preview = review(control)
     assert preview["psa_company_number"] == "C-9001"
 
@@ -404,28 +411,37 @@ def test_preview_binds_exact_native_provider_match_and_hold_uncertainty(env):
     catalog.company_row["creditHold"] = None
     review_item = review(control)
     assert review_item["psa_company_number"] == "C-9001"
-    assert review_item["credit_hold_independently_verified"] is False
+    assert review_item["credit_hold_independently_verified"] is True
     assert len(review_item["scope_sha256"]) == 64
 
 
-def test_missing_credit_hold_status_denies_even_explicit_owner_approval(env):
+def test_real_provider_status_udf_allows_missing_top_level_credit_hold_field(env):
     control, catalog, repo, audit, approval, _ = env
     catalog.company_row["creditHold"] = None
     preview_state = review(control)
-    assert preview_state["credit_hold_independently_verified"] is False
-    with pytest.raises(PermissionError, match="INDEPENDENT_CREDIT_HOLD_CLEARANCE_REQUIRED"):
-        confirm(control, preview_state)
+    assert preview_state["credit_hold_independently_verified"] is True
+    result = confirm(control, preview_state)
+    assert result["status"] == "verified"
+    assert repo.find_active_for_client(client_id="101", provider="it_glue")
+    assert approval.calls
+
+
+def test_active_company_without_status_udf_denies_even_owner_approval(env):
+    control, catalog, repo, audit, approval, _ = env
+    catalog.company_row["creditHold"] = None
+    catalog.company_row["accountStatus"] = None
+    with pytest.raises(MsaMappingError, match="ACCOUNT_STATUS_UDF_UNVERIFIED"):
+        review(control)
     assert not approval.calls
     assert repo.find_active_for_client(client_id="101", provider="it_glue") is None
-    assert audit.events == []
 
 
-def test_existing_mapping_is_ineligible_if_live_billing_status_becomes_unknown(env):
+def test_existing_mapping_is_ineligible_if_live_billing_udf_becomes_unknown(env):
     control, catalog, repo, audit, approval, _ = env
     confirm(control, review(control))
     gate = MsaEligibleBoundaryReader(boundaries=repo, eligibility=control)
     assert gate.find_active_for_client(client_id="101", provider="it_glue")
-    catalog.company_row["creditHold"] = None
+    catalog.company_row["accountStatus"] = None
     assert gate.find_active_for_client(client_id="101", provider="it_glue") is None
     assert gate.find_active_for_external_tenant(
         provider="it_glue", external_tenant_id="202") is None
@@ -441,3 +457,26 @@ def test_existing_j102_writer_gate_receives_exact_provider_verified_msa_proof(en
     assert not verifier.verified_msa_client(client_id="client-aot-internal", itglue_org_id=202)
     catalog.itglue["attributes"]["sync-active"] = False
     assert not verifier.verified_msa_client(client_id="101", itglue_org_id=202)
+
+
+@pytest.mark.parametrize("status", ["Credit Hold", "Suspended", "Inactive", "Pending", "", None])
+def test_provider_company_status_denies_restricted_customers_without_flags(env, status):
+    control, catalog, repo, audit, approval, _ = env
+    catalog.company_row["creditHold"] = None
+    catalog.company_row["accountStatus"] = status
+    with pytest.raises(MsaMappingError, match="ACCOUNT_STATUS_UDF_UNVERIFIED"):
+        control.eligibility(101)
+    assert not approval.calls
+
+
+def test_approved_status_values_are_configuration_bounded():
+    from dataclasses import replace as dataclass_replace
+    for bad in ([], ["Credit Hold"], ["Active", " active "], ["Suspended"], [None]):
+        current = json.dumps(dict(
+            contract_categories=[11], contract_types=[7], company_types=[1],
+            active_statuses=[1], eligible_company_udf_statuses=bad,
+            require_msa_name=False, max_contracts_per_company=100,
+            preview_lifetime_seconds=600
+        ))
+        with pytest.raises(MsaMappingError):
+            MsaPolicy.from_mapping(json.loads(current))

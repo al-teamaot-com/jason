@@ -128,7 +128,7 @@
             },
             {
               "selector": "credit_hold_review",
-              "text": "Account Hold Check",
+              "text": "Autotask Account Status",
               "type": "string"
             },
             {
