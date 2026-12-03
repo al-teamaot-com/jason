@@ -51,6 +51,27 @@ def canonical(value):
     return json.dumps(value,sort_keys=True,separators=(",",":"),allow_nan=False).encode()
 
 
+def signed_teams_root_release_policy():
+    """Root's actual signed-channel custody is 0:0/0644, not 0600.
+
+    Reuse the existing Root exact reader. A trusted source JSON file or
+    caller-provided policy never substitutes for current installed bytes.
+    The accepted release-channel transition deliberately kept the policy
+    world-readable, but never world-writable.
+    """
+    raw=install.read(manager.RELEASE_CHANNEL_POLICY_TARGET,0,0o644,maximum=4096)
+    row=owner.document(raw,4096)
+    need(type(row) is dict
+         and set(row)=={
+             "schema_version","production_freeze","release_approval_channel",
+         }
+         and row["schema_version"]=="1.0"
+         and row["production_freeze"] is False
+         and row["release_approval_channel"]=="signed_teams_owner_only",
+         "CURRENT_ROOT_SIGNED_TEAMS_CHANNEL_REQUIRED")
+    return raw
+
+
 def digest(raw):
     return sha256(raw).hexdigest()
 
@@ -308,12 +329,7 @@ class ReadOnlyBoundedReviewHost:
         retirement=install.read(manager.RETIRE_RECEIPT,0,0o444)
         archived=install.read(guard.BOUNDED_REVIEW_ARCHIVED_PAUSE,1000,0o600)
         event=install.read(guard.BOUNDED_REVIEW_PAUSE_RECORD,1000,0o600)
-        signed_policy=install.read(manager.RELEASE_CHANNEL_POLICY_TARGET,0,0o600)
-        policy_doc=json.loads(signed_policy)
-        need(policy_doc.get("release_approval_channel")
-             =="signed_teams_owner_only" and
-             policy_doc.get("production_freeze") is False,
-             "SIGNED_OWNER_TEAMS_ONLY")
+        signed_policy=signed_teams_root_release_policy()
         old_pause=manager.snapshot(guard.BOUNDED_REVIEW_ACTIVE_PAUSE)
         need(old_pause is None,"ORIGINAL_OWNER_PAUSE_WAS_RECREATED")
         assert_guard=manager.snapshot(manager.BOUNDED_REVIEW_GUARD)
