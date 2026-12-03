@@ -327,7 +327,10 @@ ANCHOR_ENTRY = Path("/usr/local/lib/jason/owner-objective/anchor/tools/owner_obj
 
 def anchor_call(operation,*args,selection_policy=None):
     import subprocess
-    if operation not in ("review","review-authority","review-action","preflight","authority-admission","maintenance-catalogue","production-admission","review-production","production-preflight"):
+    if operation not in ("review","review-authority","review-action",
+                         "review-initial-teams","preflight-initial-teams",
+                         "preflight","authority-admission","maintenance-catalogue",
+                         "production-admission","review-production","production-preflight"):
         raise PermissionError("OBJECTIVE_MAINTENANCE_ANCHOR_OPERATION")
     payload=None
     if selection_policy is not None:
@@ -392,8 +395,25 @@ class ApprovalInfrastructureObjective:
                 or self.profile.steps[0]["capability_version"]!=version):
             raise PermissionError("OBJECTIVE_MAINTENANCE_EXACT_CONTRACT")
         args=self.profile.steps[0]["arguments"]
+        self._initial_teams_first_root=False
         if version=="1.0.0":
-            if offer["scope"].get("action")!="REFRESH-EXACT-NATIVE-APPROVAL-CLOSURE" or any(
+            pair=(args.get("action_id"),args.get("scope_schema_id"))
+            first=(pair==("ADMIT-EXACT-INITIAL-INDEPENDENT-ANCHOR",
+                          "initial-independent-anchor-admission-v1")
+                   and offer["scope"].get("action")==pair[0]
+                   and offer["scope"].get("scope_schema_id")==pair[1]
+                   and set(args)=={
+                       "component_id","candidate_sha","rollback_sha",
+                       "scope_sha256","manifest_sha256",
+                       "action_id","scope_schema_id"})
+            if first:
+                # The separately reviewed source adds only ONE fixed,
+                # original signed Teams first-trust Root action. Installed
+                # schema1 without this independently pinned source cannot
+                # register or execute it, and the original Root fixed
+                # installer independently re-verifies source and claim.
+                self._initial_teams_first_root=True
+            elif offer["scope"].get("action")!="REFRESH-EXACT-NATIVE-APPROVAL-CLOSURE" or any(
                     key in args for key in ("action_id","scope_schema_id")):
                 raise PermissionError("OBJECTIVE_V1_CLOSURE_ONLY")
         elif (args.get("action_id"),args.get("scope_schema_id")) not in admitted_maintenance_pairs() or (
@@ -418,7 +438,9 @@ class ApprovalInfrastructureObjective:
             # The independent anchor owns recovery. Do not demand the old
             # bytes after a retained native effect crossed the write boundary.
             return True
-        return anchor_call("preflight",self.profile.steps[0]["arguments"]["scope_sha256"])=={"ready":True}
+        operation=("preflight-initial-teams" if self._initial_teams_first_root
+                   else "preflight")
+        return anchor_call(operation,self.profile.steps[0]["arguments"]["scope_sha256"])=={"ready":True}
 
     def execute(self,claim,*,reauthorize):
         from tools.scoped_backport_coordinated import teams_reference
@@ -443,7 +465,9 @@ class ApprovalInfrastructureObjective:
     def prove_unattempted(self,claim):
         # A claim alone is not a native write. A handoff or native intent
         # belongs exclusively to the stable consumer, including recovery.
-        return anchor_call("preflight",self.profile.steps[0]["arguments"]["scope_sha256"])=={"ready":True}
+        operation=("preflight-initial-teams" if self._initial_teams_first_root
+                   else "preflight")
+        return anchor_call(operation,self.profile.steps[0]["arguments"]["scope_sha256"])=={"ready":True}
 
     def readback(self,claim):
         path=PRIVATE/claim["approval_id"]/("outcome-"+str(claim["step_index"])+".json")
@@ -606,9 +630,17 @@ def process(message: dict, config: dict, context) -> dict:
                 raise PermissionError("OBJECTIVE_PREPARE_EXACT_SELECTION_PAYLOAD")
             operation="review"
             if set(message)&prepare_selectors:
-                if version!="2.0.0" or pair not in admitted_maintenance_pairs():
-                    raise PermissionError("OBJECTIVE_PREPARE_EXPLICIT_V2_ACTION_REQUIRED")
-                operation="review-action"
+                if version=="1.0.0" and pair==(
+                        "ADMIT-EXACT-INITIAL-INDEPENDENT-ANCHOR",
+                        "initial-independent-anchor-admission-v1"):
+                    # Only this fixed original signed Teams first trust can
+                    # be reviewed under V1. The independent Root-only
+                    # preflight still controls acceptance of the actual card.
+                    operation="review-initial-teams"
+                elif version=="2.0.0" and pair in admitted_maintenance_pairs():
+                    operation="review-action"
+                else:
+                    raise PermissionError("OBJECTIVE_PREPARE_EXPLICIT_TYPED_ACTION_REQUIRED")
             selector=pair if operation=="review-action" else ()
             extra={"selection_policy":message["selection_policy"]} if publication else {}
             row=anchor_call(operation,*selector,message["candidate_sha"],message["reviewed_sha"],message["rollback_sha"],**extra)

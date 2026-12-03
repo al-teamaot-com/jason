@@ -58,6 +58,12 @@ MAINTENANCE_ACTION_SCOPES = (
      "title": "Publish a reviewed Root-owned JSON workflow policy",
      "component_id": "coordinated-release", "capability_name": "release.production.native.promote",
      "capability_version": "2.0.0"},
+    {"action_id": "ADMIT-EXACT-INITIAL-INDEPENDENT-ANCHOR",
+     "scope_schema_id": "initial-independent-anchor-admission-v1",
+     "title": "Admit the originally signed first independent Root anchor",
+     "component_id": "approval-infrastructure",
+     "capability_name": "release.approval.maintenance.refresh",
+     "capability_version": "1.0.0"},
     {"action_id": "ACTIVATE-EXACT-BOUNDED-POSTRETIREMENT-ENGINEERING-REVIEW",
      "scope_schema_id": "bounded-engineering-activation-v1",
      "title": "Activate exact bounded engineering reviewer",
@@ -85,6 +91,8 @@ ANCHOR_EXTENSION_FILES = (
     "tools/pmv4_mcp_projection.py",
     "tools/pmv4_ticket_core_exact_projection.py",
     "tools/pmv4_e_ticket_owner_readback.py",
+    "tools/owner_objective_initial_anchor_teams.py",
+    "tools/owner_objective_initial_anchor_teams_host.py",
     "tools/owner_objective_bounded_engineering_release.py",
     "tools/pmv4_e_engineering_manager_install.py",
     "tools/pmv4_e_engineering_manager_guard.py",
@@ -340,6 +348,30 @@ def handle_handoff(p,pins):
     body=json.loads(pinned_bytes(p.ANCHOR_HANDOFF,0o400))
     need(set(body)=={"scope_sha256","reference"} and re.fullmatch("[0-9a-f]{64}",body["scope_sha256"]),"HANDOFF")
     ref=body["reference"]
+    if pins.get("schema_version") in ("1.0","3.0"):
+        # Before first trust: only sealed first Root source can admit this
+        # *one* new action after original Teams Owner approval.
+        # After first trust: NEVER start a fresh bootstrap. The same Root
+        # handoff may only finish/revert its already durable exact intent,
+        # with original signed claim and source verified offline.
+        from tools.pmv4_teams_objective_store import RootObjectiveStore
+        offered=RootObjectiveStore().reviewed_offer(p.MAINTENANCE_COMPONENT)
+        if (offered is not None
+                and offered["scope"].get("action")==
+                    "ADMIT-EXACT-INITIAL-INDEPENDENT-ANCHOR"
+                and offered["scope"].get("scope_schema_id")==
+                    "initial-independent-anchor-admission-v1"
+                and p.hash_bytes(p.canonical(offered["scope"]))==
+                    body["scope_sha256"]):
+            from tools.owner_objective_authority_enrollment import reference_fields
+            refid=reference_fields(ref)["approval_id"]
+            retained=p.LEDGER/(refid+".initial-teams-consumed.json")
+            need(pins.get("schema_version")=="1.0"
+                 or os.path.lexists(retained),
+                 "SCHEMA3_ORIGINAL_FIRST_TRUST_RECOVERY_ONLY")
+            from tools.owner_objective_initial_anchor_teams_host import (
+                dispatch_initial_teams_handoff)
+            return dispatch_initial_teams_handoff(p,pins,body)
     if pins.get("schema_version") == "3.0":
         from tools.pmv4_teams_objective_store import RootObjectiveStore
         production = RootObjectiveStore().reviewed_offer("coordinated-release")
@@ -480,6 +512,10 @@ def review_action(p,pins,action,schema,candidate,reviewed,rollback,*,selection_p
         return review_admin(candidate,reviewed,rollback)
     if (action,schema)==("REFRESH-EXACT-NATIVE-APPROVAL-CLOSURE","native-approval-closure-v2"):
         return review(p,pins,candidate,reviewed,rollback)
+    if (action,schema)==("ADMIT-EXACT-INITIAL-INDEPENDENT-ANCHOR",
+                         "initial-independent-anchor-admission-v1"):
+        from tools.owner_objective_initial_anchor_teams_host import review_initial_anchor
+        return review_initial_anchor(candidate,reviewed,rollback)
     if (action,schema)==("ENROLL-EXACT-FINITE-CLIENT-AUTHORITY","authority-enrollment-v1"):
         from tools.owner_objective_authority_enrollment import review_authority
         return review_authority(candidate,reviewed,rollback)
@@ -588,6 +624,22 @@ def main():
             domain.admission(pins)
             ready = domain.exact_before_scope(scope)
         print(json.dumps({"ready": bool(ready)})); return
+    if len(args)==4 and args[0]=="review-initial-teams":
+        need(not RECOVERY_ONLY and pins.get("schema_version")=="1.0",
+             "EXACT_FIRST_TRUST_REVIEW_ONLY")
+        from tools.owner_objective_initial_anchor_teams_host import (
+            review_initial_anchor)
+        print(json.dumps(review_initial_anchor(*args[1:]),
+                         sort_keys=True));return
+    if len(args)==2 and args[0]=="preflight-initial-teams":
+        need(not RECOVERY_ONLY and pins.get("schema_version")=="1.0"
+             and re.fullmatch(r"[0-9a-f]{64}",args[1]),
+             "EXACT_FIRST_TRUST_PREFLIGHT_ONLY")
+        from tools.owner_objective_initial_anchor_teams_host import (
+            initial_anchor_exact_before)
+        print(json.dumps({"ready":bool(
+            initial_anchor_exact_before(p,pins,args[1]))},
+            sort_keys=True));return
     if args==["maintenance-catalogue"]:
         print(json.dumps(maintenance_catalogue(pins),sort_keys=True));return
     if len(args)==6 and args[0]=="review-action":
