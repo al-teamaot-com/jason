@@ -210,3 +210,14 @@ The existing draft's governed write adapter now includes resource-neutral attach
 Local source-only regression covers valid create/rename, immutable J-102 plan tampering, scope and restricted denials, parent changes, stale preimage, no-op updates, invalid file types/contents, one-shot creation and ambiguous provider errors. No provider write, credential change, validated boundary change, merge, deployment, or production activation occurred.
 
 Remaining before full operational RW: source review/CI, provider acceptance on an approved new synthetic record, exact validated AOT client-to-IT Glue mapping, separately governed write AppRole to the *existing* canonical vendor key, exact authenticated release and rollback controls, and unimplemented ADR-014 resource/credential/deletion acceptance. The draft stays OFF by default.
+
+## December 3, 2026 - protected-main sync and provider-contract correction
+
+Source-only continuation, isolated from production and other feature work:
+- Refreshed protected `main` to `3843dbca7182dd81bdbddfdda29ba6b662d870dc` and merged it into this draft worktree with **no conflicts**. The newly merged main scope concerned independent Root component-readback evidence, not this connector; no unrelated work was changed.
+- Independently rechecked IT Glue's current developer API contract. For `PATCH /:resource_type/:resource_id/relationships/attachments/:id`, the JSON object requires `data.attributes.id` as well as `data.attributes.name`. Earlier source lacked the ID; this revision includes it, with a test asserting the complete request body.
+- The original `documentation.document.create` operation unconditionally created `is_uploaded=true`, which is not an editable native document suitable for the new section API. It now creates `is_uploaded=false`. The shared document-section/image preflight refuses existing uploaded documents and those with an unknown `is-uploaded` value, rather than attempting a mismatched section or inline image write.
+- Positive/negative source tests for correct attachment PATCH body, editable document creation, and uploaded/unknown document-section denial were added. Combined focused IT Glue connector, runtime composition, trusted binding, and credential-resolution suites passed on the refreshed branch; the absence of provider-backed acceptance remains explicitly acknowledged.
+- All production and vendor writes remain OFF; no boundary ledger, OpenBao AppRole, active Jason runtime, release breaker, or unrelated PR was modified.
+
+Acceptance remains gated on a separately authenticated exact release scope with a validated AOT IT Glue boundary, the existing-key dedicated writer AppRole, bounded fresh synthetic test records, provider-backed create/content/readback and deny checks, production service health, rollback and ADR-014 requester/audit controls. This source change does not waive the remaining full CRUD scope.

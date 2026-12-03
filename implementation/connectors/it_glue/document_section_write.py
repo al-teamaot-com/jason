@@ -98,6 +98,10 @@ def _parent(writer, document_id: int, organization_id: int, headers):
     )
     if attrs.get("archived") is True or attrs.get("my-glue") is True or attrs.get("public") is True:
         raise ConnectorAuthorizationError("IT_GLUE_SECTION_PARENT_UNSAFE")
+    # Section APIs operate on editable native documents, not uploaded files.
+    # Unknown document mode fails closed rather than corrupting an uploaded file.
+    if attrs.get("is-uploaded") is not False:
+        raise ConnectorAuthorizationError("IT_GLUE_SECTION_PARENT_NOT_EDITABLE")
     return revision, digest
 
 

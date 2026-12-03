@@ -205,6 +205,20 @@ def test_creates_only_once_with_durable_claim_and_get_readback(ready, cap, kwarg
     assert t.writes == 1
 
 
+def test_document_creation_produces_native_editable_document(ready):
+    writer, t, *_ = harness("documents")
+    plan = writer.prepare_governed_execution(request(
+        "it_glue.document.create", name="Editable Procedure",
+        folder_id=32, request_id="approved-document-native-20261203",
+    ))
+    assert plan.action_method == "POST"
+    assert t.writes == 0
+    result = writer.execute_governed_execution(plan)
+    assert result.data["jasonVerification"]["readbackVerified"]
+    assert t.existing["attributes"]["is-uploaded"] is False
+    assert t.writes == 1
+
+
 def test_document_metadata_update_does_not_change_restriction_or_public(ready):
     writer, t, *_ = harness("documents")
     req = request("it_glue.document.update", resource_id=101, name="Renamed SOP")
@@ -394,5 +408,5 @@ def test_document_create_uses_documented_nested_folder_path(ready):
     assert plan.normalized_path == "/organizations/81/relationships/documents"
     assert any(call[1].endswith("/organizations/81/relationships/document_folders/32")
                for call in t.calls)
-    assert plan.opaque.desired_attributes["is_uploaded"] == "true"
+    assert plan.opaque.desired_attributes["is_uploaded"] is False
     assert t.writes == 0

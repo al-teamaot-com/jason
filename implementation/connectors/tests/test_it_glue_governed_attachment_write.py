@@ -106,6 +106,10 @@ class Transport:
         if method == "POST":
             self.attachment["attributes"]["name"] = json["data"]["attributes"]["attachment"]["file_name"]
         else:
+            # Vendor API documents data[attributes][id] as required for PATCH.
+            assert json["data"]["attributes"] == {
+                "id": 45, "name": json["data"]["attributes"]["name"],
+            }
             self.attachment["attributes"]["name"] = json["data"]["attributes"]["name"]
         self.attachment["attributes"]["updated-at"] = "v2"
         if self.ambiguous:
@@ -200,6 +204,11 @@ def test_attachment_rename_is_revision_bound_and_verified(enabled):
     assert t.attachment["attributes"]["name"] == "new procedure.pdf"
     assert t.writes == 1
     assert result.data["jasonVerification"]["readbackVerified"] is True
+    assert [call for call in t.calls if call[0] == "PATCH"][0][2] == {
+        "data": {"type": "attachments", "attributes": {
+            "id": 45, "name": "new procedure.pdf",
+        }},
+    }
 
 
 def test_rename_noop_does_not_modify_provider(enabled):

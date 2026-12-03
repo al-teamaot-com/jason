@@ -69,6 +69,7 @@ class Transport:
             "attributes": {
                 "organization-id": 81, "restricted": False,
                 "my-glue": False, "public": False, "archived": False,
+                "is-uploaded": False,
                 "updated-at": "2026-11-11T01:01:01Z",
             },
         }
@@ -334,3 +335,17 @@ def test_original_v1_profile_cannot_activate_new_content_operations(monkeypatch)
             request_id="approved-section-20261203-v1guard",
         ))
     assert not transport.calls
+
+
+
+@pytest.mark.parametrize("mode", [True, None, "unknown"])
+def test_uploaded_or_unknown_document_is_not_eligible_for_section_writes(env, mode):
+    writer, t, *_ = harness()
+    t.parent["attributes"]["is-uploaded"] = mode
+    with pytest.raises(ConnectorAuthorizationError, match="PARENT_NOT_EDITABLE"):
+        writer.prepare_governed_execution(request(
+            "it_glue.document.section.create", document_id=61,
+            section_type="text", text="New section",
+            request_id="approved-section-editable-guard-0001",
+        ))
+    assert not t.post_count

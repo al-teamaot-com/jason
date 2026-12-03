@@ -85,6 +85,7 @@ class Transport:
                                      "restricted": self.restrict, "organization-id": 81,
                                      "updated-at": self.parent_revision, "archived": False,
                                      "my-glue": False, "public": False,
+                                     "is-uploaded": False,
                                  }}}
             if url.endswith("/document_images/77"):
                 attrs = dict(self.image["attributes"])

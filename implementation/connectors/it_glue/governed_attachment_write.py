@@ -246,7 +246,10 @@ def execute_attachment(writer, plan: ProviderPreparedExecution) -> ConnectorResu
             writer.transport.request(
                 method="PATCH", url=writer.base_url + state.path,
                 headers=state.headers, params=None,
-                json={"data": {"type": "attachments", "attributes": {"name": state.name}}},
+                # IT Glue requires attributes.id even on the nested PATCH route.
+                json={"data": {"type": "attachments", "attributes": {
+                    "id": attachment_id, "name": state.name,
+                }}},
                 timeout_seconds=20.0,
             )
             changed = True

@@ -226,7 +226,7 @@ class ItGlueGovernedRecordWriter:
                 required = {"name", "folder_id", "request_id"}
                 attrs = {"organization_id": org, "name": _name(a.get("name")),
                          "document_folder_id": _id(a.get("folder_id"), "FOLDER"),
-                         "public": False, "is_uploaded": "true"}
+                         "public": False, "is_uploaded": False}
             else:
                 required = {"name", "configuration_type_id", "request_id"}
                 attrs = {"name": _name(a.get("name")),
