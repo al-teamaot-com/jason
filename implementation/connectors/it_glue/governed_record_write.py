@@ -26,6 +26,7 @@ PROFILE_ENV = "JASON_IT_GLUE_RECORDS_RW_PROFILE"
 PROFILE_VALUE = "governed-records-v1"
 CONTENT_PROFILE_VALUE = "governed-records-content-v2"
 ATTACHMENT_PROFILE_VALUE = "governed-records-attachments-v3"
+NOTES_PROFILE_VALUE = "governed-records-notes-v4"
 CAPABILITIES = frozenset({
     "it_glue.flexible_asset.create",
     "it_glue.flexible_asset.update",
@@ -133,6 +134,7 @@ class ItGlueGovernedRecordWriter:
         'it_glue.document.section.create', 'it_glue.document.section.update',
         'it_glue.document.image.create',
         'it_glue.attachment.create', 'it_glue.attachment.update',
+        'it_glue.configuration.update',
     })
 
     def __post_init__(self) -> None:
@@ -145,7 +147,7 @@ class ItGlueGovernedRecordWriter:
     @staticmethod
     def _profile() -> str:
         profile = os.getenv(PROFILE_ENV, "").strip()
-        if profile not in {PROFILE_VALUE, CONTENT_PROFILE_VALUE, ATTACHMENT_PROFILE_VALUE}:
+        if profile not in {PROFILE_VALUE, CONTENT_PROFILE_VALUE, ATTACHMENT_PROFILE_VALUE, NOTES_PROFILE_VALUE}:
             raise PermissionError("IT_GLUE_RECORD_WRITES_DISABLED")
         return profile
 
@@ -153,10 +155,12 @@ class ItGlueGovernedRecordWriter:
         profile = self._profile()
         if (capability.startswith("it_glue.document.section.")
                 or capability.startswith("it_glue.document.image.")):
-            if profile not in {CONTENT_PROFILE_VALUE, ATTACHMENT_PROFILE_VALUE}:
+            if profile not in {CONTENT_PROFILE_VALUE, ATTACHMENT_PROFILE_VALUE, NOTES_PROFILE_VALUE}:
                 raise PermissionError("IT_GLUE_DOCUMENT_CONTENT_PROFILE_REQUIRED")
-        if capability.startswith("it_glue.attachment.") and profile != ATTACHMENT_PROFILE_VALUE:
+        if capability.startswith("it_glue.attachment.") and profile not in {ATTACHMENT_PROFILE_VALUE, NOTES_PROFILE_VALUE}:
             raise PermissionError("IT_GLUE_ATTACHMENT_PROFILE_REQUIRED")
+        if capability == "it_glue.configuration.update" and profile != NOTES_PROFILE_VALUE:
+            raise PermissionError("IT_GLUE_CONFIGURATION_NOTES_PROFILE_REQUIRED")
         if (context.capability != capability or context.mode != "execute"
                 or context.organization_id != "aot"
                 or not context.client_id or not context.principal_id.strip()):
@@ -256,6 +260,16 @@ class ItGlueGovernedRecordWriter:
             raise ValueError("IT_GLUE_RECORD_FIELDS_NOT_APPROVED")
         return verb.upper(), kind, path, record_id, attrs, request_id
 
+    def _notes_adapter(self):
+        # Reuse the existing exact-plan notes-only adapter, identity and
+        # service credential. No direct API or alternate approval path.
+        from connectors.it_glue.configuration_note_update import ItGlueConfigurationNoteUpdateConnector
+        return ItGlueConfigurationNoteUpdateConnector(
+            transport=self.transport, credentials=self.credentials,
+            authorization=self.authorization, audit=self.audit,
+            base_url=self.base_url,
+        )
+
     def prepare_governed_execution(self, request: ConnectorRequest) -> ProviderPreparedExecution:
         cap = request.context.capability
         if cap in {'it_glue.document.section.create', 'it_glue.document.section.update'}:
@@ -267,6 +281,9 @@ class ItGlueGovernedRecordWriter:
         if cap in {'it_glue.attachment.create', 'it_glue.attachment.update'}:
             from connectors.it_glue.governed_attachment_write import prepare_attachment
             return prepare_attachment(self, request)
+        if cap == "it_glue.configuration.update":
+            self._scope(request.context, cap)
+            return self._notes_adapter().prepare_governed_execution(request)
         org = self._scope(request.context, cap)
         method, kind, path, resource_id, attrs, request_id = self._validated_input(request, org)
         headers = self._headers(request.context)
@@ -352,6 +369,12 @@ class ItGlueGovernedRecordWriter:
         if plan.provider_capability in {'it_glue.attachment.create', 'it_glue.attachment.update'}:
             from connectors.it_glue.governed_attachment_write import execute_attachment
             return execute_attachment(self, plan)
+        if plan.provider_capability == "it_glue.configuration.update":
+            from connectors.it_glue.configuration_note_update import _PreparedNote
+            if not isinstance(plan.opaque, _PreparedNote):
+                raise ConnectorAuthorizationError("IT_GLUE_NOTES_PREPARED_STATE_INVALID")
+            self._scope(plan.opaque.context, plan.provider_capability)
+            return self._notes_adapter().execute_governed_execution(plan)
         state = plan.opaque
         if not isinstance(state, _PreparedRecord):
             raise ConnectorAuthorizationError("IT_GLUE_INVALID_PREPARED_STATE")

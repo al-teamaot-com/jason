@@ -21,7 +21,8 @@ from connectors.core.openbao_secrets import (
 from connectors.it_glue.create_claim_store import SQLiteItGlueCreationClaimStore
 from connectors.it_glue.governed_record_write import (
     CAPABILITIES as PROVIDER_CAPABILITIES,
-    PROFILE_ENV, PROFILE_VALUE, CONTENT_PROFILE_VALUE, ATTACHMENT_PROFILE_VALUE, ItGlueGovernedRecordWriter,
+    PROFILE_ENV, PROFILE_VALUE, CONTENT_PROFILE_VALUE,
+    ATTACHMENT_PROFILE_VALUE, NOTES_PROFILE_VALUE, ItGlueGovernedRecordWriter,
 )
 from kernel.capabilities import (
     CapabilityLifecycle, CapabilityRegistryService, IdempotencyBehavior,
@@ -55,13 +56,17 @@ CANONICAL_CAPABILITIES = {
     "documentation.attachment.create": "it_glue.attachment.create",
     "documentation.attachment.update": "it_glue.attachment.update",
     "documentation.configuration.create": "it_glue.configuration.create",
+    "documentation.configuration.update": "it_glue.configuration.update",
 }
 BASE_CANONICAL_CAPABILITIES = frozenset({
     "documentation.flexible.asset.create", "documentation.flexible.asset.update",
     "documentation.document.create", "documentation.document.update",
     "documentation.configuration.create",
 })
-CONTENT_CANONICAL_CAPABILITIES = frozenset(CANONICAL_CAPABILITIES).difference({
+ATTACHMENT_CANONICAL_CAPABILITIES = frozenset(CANONICAL_CAPABILITIES).difference({
+    "documentation.configuration.update",
+})
+CONTENT_CANONICAL_CAPABILITIES = ATTACHMENT_CANONICAL_CAPABILITIES.difference({
     "documentation.attachment.create", "documentation.attachment.update",
 })
 
@@ -72,6 +77,8 @@ def _enabled_capabilities(profile: str) -> frozenset[str]:
     if profile == CONTENT_PROFILE_VALUE:
         return CONTENT_CANONICAL_CAPABILITIES
     if profile == ATTACHMENT_PROFILE_VALUE:
+        return ATTACHMENT_CANONICAL_CAPABILITIES
+    if profile == NOTES_PROFILE_VALUE:
         return frozenset(CANONICAL_CAPABILITIES)
     raise ItGlueWriteActivationError("IT_GLUE_WRITE_PROFILE_NOT_APPROVED")
 
@@ -254,7 +261,7 @@ def build_it_glue_write_invoker(*, openbao_url: str,
                                 claims_path: Path = WRITE_CLAIMS_PATH,
                                 base_url: str = "https://api.itglue.com") -> CapabilityInvoker:
     profile = os.getenv(PROFILE_ENV, "").strip()
-    if profile not in {PROFILE_VALUE, CONTENT_PROFILE_VALUE, ATTACHMENT_PROFILE_VALUE}:
+    if profile not in {PROFILE_VALUE, CONTENT_PROFILE_VALUE, ATTACHMENT_PROFILE_VALUE, NOTES_PROFILE_VALUE}:
         raise ItGlueWriteActivationError("IT_GLUE_WRITE_PROFILE_DISABLED")
     if bindings is None or boundaries is None:
         raise ItGlueWriteActivationError("IT_GLUE_TRUSTED_IDENTITY_AND_MAPPING_REQUIRED")
