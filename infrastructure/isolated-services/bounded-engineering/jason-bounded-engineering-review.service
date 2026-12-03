@@ -20,6 +20,7 @@ Environment=PATH=/usr/local/bin:/usr/bin:/bin
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=DOCKER_HOST=unix:///run/user/1000/docker.sock
 NoNewPrivileges=true
+InaccessiblePaths=/run/docker.sock
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=read-only

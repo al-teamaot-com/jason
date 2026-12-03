@@ -62,6 +62,7 @@ def test_inert_unit_plan_preserves_root_retirement_and_has_no_grant():
     'extra_execstart','command_preexec','worker_unchanged','worker_blank',
     'foreign_resume_evidence','root_approval_expanded','missing_unit',
     'timer_persistent','override_unit_name','prior_guard_exists',
+    'missing_socket_mask','wrong_socket_mask','mask_reset',
     'mutable_guard','bypass_existing_root_manager',
 ])
 def test_inert_plan_rejects_foreign_or_executable_scope(fault):
@@ -119,6 +120,14 @@ def test_inert_plan_rejects_foreign_or_executable_scope(fault):
     elif fault=='override_unit_name':
         kw['unit_sources'][timer]=kw['unit_sources'][timer].replace(
             b'jason-bounded-engineering-review.service',b'jason-pmv4-engineering.service')
+    elif fault=='missing_socket_mask':
+        kw['unit_sources'][service]=kw['unit_sources'][service].replace(
+            b'InaccessiblePaths=/run/docker.sock\n',b'')
+    elif fault=='wrong_socket_mask':
+        kw['unit_sources'][service]=kw['unit_sources'][service].replace(
+            b'InaccessiblePaths=/run/docker.sock',b'InaccessiblePaths=/tmp')
+    elif fault=='mask_reset':
+        kw['unit_sources'][service]+=b'InaccessiblePaths=\n'
     elif fault=='prior_guard_exists':
         kw['bounded_guard_before']=b'foreign'
     elif fault=='mutable_guard':
@@ -129,3 +138,23 @@ def test_inert_plan_rejects_foreign_or_executable_scope(fault):
             b'base={"status":lambda:{"status":"verified_system_manager"}}')
     with pytest.raises((PermissionError,ValueError,TypeError,KeyError)):
         m.build_inert_bounded_engineering_unit_plan(**kw)
+
+
+@pytest.mark.parametrize("socket,mode", [
+    ("/run/docker.sock", "read"),
+    ("/run/docker.sock", "write"),
+    ("/var/run/docker.sock", "read"),
+    ("/var/run/docker.sock", "write"),
+])
+def test_bounded_guard_rejects_effective_production_socket_access(monkeypatch,socket,mode):
+    from tools import pmv4_e_bounded_review_guard as guard
+    import os
+    selected = os.R_OK if mode == "read" else os.W_OK
+    monkeypatch.setattr(guard.os,"access",lambda path, check: path == socket and check == selected)
+    with pytest.raises(PermissionError,match="BOUNDED_PRODUCTION_DOCKER_SOCKET_ACCESS"):
+        guard.require_no_production_docker_socket()
+
+def test_bounded_guard_accepts_unreachable_production_socket(monkeypatch):
+    from tools import pmv4_e_bounded_review_guard as guard
+    monkeypatch.setattr(guard.os,"access",lambda path, check: False)
+    guard.require_no_production_docker_socket()

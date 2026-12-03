@@ -507,6 +507,8 @@ def build_inert_bounded_engineering_unit_plan(
          and b"ProtectSystem=strict" in service
          and b"ProtectHome=read-only" in service
          and b"NoNewPrivileges=true" in service
+         and service.count(b"\nInaccessiblePaths=") == 1
+         and b"\nInaccessiblePaths=/run/docker.sock\n" in service
          and b"DOCKER_HOST=unix:///run/user/1000/docker.sock" in service
          and b"DOCKER_HOST=unix:///var/run/docker.sock" not in service
          and b"jason-pmv4-engineering.service" not in service

@@ -191,6 +191,8 @@ def test_actual_service_admission_requires_cgroup_and_inert_root_predecessor(mon
     }
     monkeypatch.setattr(g,'read',lambda path,*args,**kwargs:image_map[path])
     monkeypatch.setattr(g.os.path,'lexists',lambda path:False)
+    # Simulate the systemd InaccessiblePaths mount, not the privileged host view.
+    monkeypatch.setattr(g.os,'access',lambda path,mode:False)
     original=Path.read_text
     monkeypatch.setattr(Path,'read_text',lambda p,*args,**kwargs:(
         '0::/system.slice/jason-bounded-engineering-review.service\n'
@@ -209,6 +211,10 @@ def test_actual_service_admission_requires_cgroup_and_inert_root_predecessor(mon
         service if name==g.BOUNDED_REVIEW_SERVICE else timer))
     assert g.require_bounded_review()['status']=='accepted_for_exact_bounded_review'
     assert observed
+    monkeypatch.setattr(g.os,'access',lambda path,mode: path=='/run/docker.sock')
+    with pytest.raises(g.Denied,match='PRODUCTION_DOCKER_SOCKET_ACCESS'):
+        g.require_bounded_review()
+    monkeypatch.setattr(g.os,'access',lambda path,mode:False)
     service['ActiveState']='inactive'
     with pytest.raises(g.Denied,match='SERVICE_CONTEXT'):
         g.require_bounded_review()

@@ -199,6 +199,14 @@ def verify_bounded_receipt_profile(row, *, retirement_raw, pause_raw,
     }
 
 
+def require_no_production_docker_socket():
+    """Check actual service namespace permissions, never connect to Docker."""
+    for socket in ("/run/docker.sock", "/var/run/docker.sock"):
+        need(not os.access(socket, os.R_OK)
+             and not os.access(socket, os.W_OK),
+             "BOUNDED_PRODUCTION_DOCKER_SOCKET_ACCESS")
+
+
 def require_bounded_review():
     """Read an installed Root receipt in the exact system service context.
 
@@ -222,6 +230,7 @@ def require_bounded_review():
              if ":" in line]
     need(any(path.endswith(name) and path.startswith("/system.slice/")
              for path in paths), "BOUNDED_GUARD_WRONG_SERVICE_CONTEXT")
+    require_no_production_docker_socket()
     for directory in (
         BOUNDED_REVIEW_RECEIPT.parent, BOUNDED_REVIEW_ROOT,
         Path("/etc/systemd/system"),
