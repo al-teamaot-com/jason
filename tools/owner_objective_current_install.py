@@ -1843,8 +1843,10 @@ class InitialAnchorHost(RefreshHost):
 
         The Root initial-anchor source revision is a distinct authorization
         boundary. A coordinated component release has its own independently
-        signed release ID, anchored to its Runtime projection revision. It
-        cannot be relabeled as the future Root trust source.
+        signed release ID. The most recently released component may be Runtime
+        OR MCP: both live identities must match the same protected native
+        receipt before accepting either release lineage. This does not
+        authorize a future Root trust source or an unrelated release ID.
         """
         required = {"jason-runtime", "jason-mcp-pilot"}
         need(isinstance(effective, dict)
@@ -1855,12 +1857,8 @@ class InitialAnchorHost(RefreshHost):
              and set(effective["components"]) ==
                  {"jason-runtime", "jason-mcp-pilot", "jason-teams-gateway"},
              "INITIAL_COMPATIBILITY_RELEASE_SCHEMA")
-        runtime = consumers["jason-runtime"]
-        expected = runtime.get("source_sha")
-        need(isinstance(expected, str) and re.fullmatch(r"[0-9a-f]{40}", expected)
-             and effective.get("release_id") == "release-" + expected[:16]
-             and all(re.fullmatch(r"[0-9a-f]{64}", effective.get(k, "")) is not None
-                     for k in ("manifest_sha256", "scope_sha256", "release_policy_sha256")),
+        need(all(re.fullmatch(r"[0-9a-f]{64}", effective.get(k, "")) is not None
+                 for k in ("manifest_sha256", "scope_sha256", "release_policy_sha256")),
              "INITIAL_COMPATIBILITY_RELEASE_REQUIRED")
         for name in sorted(required):
             observed, actual = consumers[name], effective["components"][name]
@@ -1872,6 +1870,13 @@ class InitialAnchorHost(RefreshHost):
                  and actual.get("container_id") == observed["id"]
                  and actual.get("image_id") == observed["image"],
                  "INITIAL_COMPATIBILITY_EXACT_COMPONENT_BINDING")
+        # The signed coordinated receipt may describe an MCP-only release
+        # while Runtime retains its earlier independently verified revision.
+        # Never accept a release ID not belonging to a LIVE bound consumer.
+        need(effective.get("release_id") in {
+                 "release-" + consumers[name]["source_sha"][:16]
+                 for name in required},
+             "INITIAL_COMPATIBILITY_RELEASE_REQUIRED")
 
     def native_observation(self):
         observed = json.loads(run("/usr/bin/python3", "-I", "-B", "-c",
