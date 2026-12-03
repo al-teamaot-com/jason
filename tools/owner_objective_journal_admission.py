@@ -236,7 +236,12 @@ def producer_configuration(row, role):
     data = mounts.get(str(JOURNAL.parent), {})
     need(data.get("Type") == "bind" and data.get("Source") == str(JOURNAL.parent)
          and data.get("RW") is True and str(JOURNAL) not in mounts, "CANONICAL_PRODUCER_DATABASE_MOUNT")
-    return _hash(dict(config=cfg, host=host, mounts=row["Mounts"]))
+    # Docker inspect may return the same mount set in different list orders.
+    # Preserve every mount field while canonicalizing by unique Destination:
+    # a real source, permission, option, or target change still changes the
+    # exact producer fingerprint and fails the reviewed before-image check.
+    return _hash(dict(config=cfg, host=host,
+                      mounts=[mounts[target] for target in sorted(mounts)]))
 
 
 _PRODUCER_CODE = r"""
