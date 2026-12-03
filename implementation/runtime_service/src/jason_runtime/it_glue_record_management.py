@@ -214,32 +214,16 @@ def build_current_it_glue_msa_verifier(
         raise ItGlueWriteActivationError("IT_GLUE_MSA_POLICY_NOT_GOVERNED")
     # Lazily import the tested MSA reader, provided by the separately reviewed
     # Grafana mapping source. Missing source in a partial release fails closed.
-    from jason_runtime.itglue_msa_catalog import ExistingItGlueMsaCatalog
+    from jason_runtime.itglue_msa_catalog import build_existing_itglue_msa_catalog
     from jason_runtime.itglue_msa_mapping import (
         GovernedMsaMapping, MsaEligibleBoundaryReader, MsaPolicy,
     )
-    from connectors.autotask.connector import AutotaskConnector
-    from connectors.it_glue.connector import ItGlueConnector
-    from connectors.core.openbao_secrets import DEFAULT_FIELDS, DEFAULT_MAPPINGS
     policy = MsaPolicy.from_mapping(payload["eligible_contract_policy"])
-    autotask_resolver = OpenBaoSecretResolver(
-        base_url=openbao_url, role_id_path=autotask_role,
-        secret_id_path=autotask_secret,
-        mappings={"autotask.readonly": DEFAULT_MAPPINGS["autotask.readonly"]},
-        allowed_fields={"autotask.readonly": DEFAULT_FIELDS["autotask.readonly"]},
-    )
-    itglue_resolver = OpenBaoSecretResolver(
-        base_url=openbao_url, role_id_path=itglue_role,
-        secret_id_path=itglue_secret,
-        mappings={"it_glue.readonly": DEFAULT_MAPPINGS["it_glue.readonly"]},
-        allowed_fields={"it_glue.readonly": DEFAULT_FIELDS["it_glue.readonly"]},
-    )
-    catalog = ExistingItGlueMsaCatalog(
-        autotask=AutotaskConnector(
-            secrets=autotask_resolver, transport=transport, audit=audit),
-        itglue=ItGlueConnector(
-            secrets=itglue_resolver, transport=transport, audit=audit),
-        actor_identity=reader_identity, policy=policy,
+    catalog = build_existing_itglue_msa_catalog(
+        openbao_url=openbao_url, transport=transport, audit=audit,
+        policy=policy, reader_identity=reader_identity,
+        autotask_role=autotask_role, autotask_secret=autotask_secret,
+        itglue_role=itglue_role, itglue_secret=itglue_secret,
     )
 
     class _NoUnapprovedMappingWrites:
