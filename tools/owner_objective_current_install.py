@@ -2461,6 +2461,21 @@ class InitialAnchorHost(RefreshHost):
         return "initial_anchor_admission_rollback_verified"
 
     def apply_initial(self, plan, approval_id):
+        """No new MCP Owner release, including if Root policy is absent/drifted.
+
+        Historical receipts remain readable via recover_initial. The original
+        old release transaction is retained below for isolated pre-policy
+        historical tests, NOT registered in the production Root CLI.
+        """
+        raise PermissionError("INITIAL_NEW_MCP_RELEASE_FORBIDDEN_SIGNED_TEAMS")
+
+    def _historical_pre_teams_initial(self, plan, approval_id):
+        """Historical original transaction fixture; no Root CLI registration.
+
+        Only the unmodified legacy test fixture exercises pre-policy accepted
+        source for evidence compatibility. New live admission uses original
+        Teams-signed Root path, never this historical method.
+        """
         with self.lock():
             need(self.inspect() == plan, "INITIAL_LIVE_SCOPE_CHANGED")
             offer_raw = self.p.canonical(self.p.initial_anchor_offer(plan))

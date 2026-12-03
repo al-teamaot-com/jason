@@ -101,6 +101,27 @@ initial v1-to-v2 source transaction, authenticated production release, actual
 support repair progression or timer closure. Issue #2337 and #1304 remain open.
 
 
+## Permanent forward-only signed Teams admission / historical-MCP isolation
+
+The old initial Root installer exposed a fresh `apply_initial` entrypoint
+which validated the original signed Entra/MCP proof. Under the effective
+`signed_teams_owner_only` production policy, this can no longer issue any
+NEW Root release, even if the policy file is missing, unreadable, replaced
+or reverted. The production-facing `InitialAnchorHost.apply_initial` now
+unconditionally fails closed before taking the Root lock or reading source.
+The former exact old-MCP transaction remains callable only through a
+historical fixture method and is NOT registered by the production Root CLI.
+Existing `recover_initial` and the preserved immutable old-MCP journal
+remain available for original pre-policy receipt and rollback verification.
+
+The original UID0 disposable historical acceptance fixture explicitly
+substitutes the pre-Teams historical transaction so it can test old signed
+receipts, partial failures and precise recovery; that test-only substitution
+is not present in the installed Root CLI. New negative tests assert no
+fresh old-MCP release for present, absent, symlinked, unreadable and legacy
+release policy inputs. These tests are included in the same hosted UID0
+Root security workflow; they do not install or rewrite the live policy.
+
 ## Explicit existing bounded-release source integration — PR #2936
 
 The separate bounded diagnostic native release PR #2936 changes two of these

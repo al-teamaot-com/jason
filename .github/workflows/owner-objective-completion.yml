@@ -93,6 +93,7 @@ jobs:
               tools/tests/test_owner_objective_initial_anchor_signed_teams_review.py \
               tools/tests/test_owner_objective_initial_anchor_teams_intent.py \
               tools/tests/test_owner_objective_initial_anchor_teams_host.py \
+              tools/tests/test_owner_objective_initial_anchor_teams_legacy_denial.py \
               tools/tests/test_owner_objective_initial_teams_native_routing.py \
               tools/tests/test_owner_objective_initial_teams_offline_recovery.py \
               tools/tests/test_owner_objective_initial_anchor_host.py \
