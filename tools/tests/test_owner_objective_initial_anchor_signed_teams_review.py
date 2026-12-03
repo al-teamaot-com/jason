@@ -10,6 +10,10 @@ from tools import owner_objective_initial_anchor_teams as bridge
 from tools.owner_objective_authority_enrollment import owner_from
 from tools.pmv4_teams_objective_store import RootObjectiveStore
 from test_owner_objective_initial_anchor import initial_args
+from test_pmv4_teams_objective_admission import case as gateway_case
+
+
+ORIGINAL_SIGNED_ROOT_HISTORY = RootObjectiveStore.historical_native_claim
 
 
 @pytest.fixture
@@ -167,3 +171,87 @@ def test_unreadable_root_policy_fails_closed_before_claim(case,monkeypatch):
     with pytest.raises(PermissionError,match='FILE_IDENTITY'):
         bridge.retained_original_claim(**options)
     assert seen==[]
+
+
+def test_actual_original_signed_gateway_claim_from_disposable_root_store(
+    case, gateway_case, tmp_path, monkeypatch,
+):
+    """Cryptographic Ed25519 signature, real Root records and exact source."""
+    from datetime import timedelta
+    from test_pmv4_teams_objective_admission import NOW
+    from tools.pmv4_teams_objective_admission import plan_digest, TeamsObjectiveDenied
+    _, profile, _, _, _, options = case
+    signed_original, envelope, sign, gateway_verify = gateway_case
+    row = deepcopy(signed_original['material']['requests'][0])
+    row.update(profile.expected_steps()[0])
+    row['execution_id'] = 'initial-anchor-native-claim'
+    material = deepcopy(signed_original['material'])
+    material['requests'] = [row]
+    material['scope']['policy_digest'] = profile.policy_digest
+    material['scope']['allowed_capabilities'] = [bridge.CONTRACT[0]]
+    material['scope']['expires_at'] = (NOW+timedelta(minutes=4)).isoformat()
+
+    # Earlier unit fixture replaces this method with a contract-level stub.
+    # This test restores the REAL original Root implementation to verify the
+    # full Ed25519/signed-card/retained-ledger evidence path.
+    monkeypatch.setattr(RootObjectiveStore,'historical_native_claim',
+                        ORIGINAL_SIGNED_ROOT_HISTORY)
+    root = tmp_path/'real-signed-store'
+    root.mkdir(mode=0o700)
+    store = RootObjectiveStore(root=root,production=False)
+    staged = store.stage(
+        approval_id=signed_original['approval_id'],material=material,
+        at=NOW-timedelta(seconds=10),policy_digest=profile.policy_digest,
+        allowed_components=frozenset({bridge.COMPONENT}),
+        allowed_requesters=frozenset({row['principal_id']}),
+        registered_profiles=(profile,),native_preflight=lambda _candidate:True)
+    store.record_delivery(
+        approval_id=staged['approval_id'],
+        provider_message_id=signed_original['provider_message_id'],
+        policy_digest=profile.policy_digest,
+        allowed_components=frozenset({bridge.COMPONENT}),
+        registered_profiles=(profile,))
+    envelope['interaction']['selections']['card_challenge']=staged['card_instance_challenge']
+    sign()  # The gateway case signs the real updated envelope with Ed25519.
+    ports=dict(gateway_verify.ports,
+        policy_digest=profile.policy_digest,
+        allowed_components=frozenset({bridge.COMPONENT}),
+        registered_profiles=(profile,))
+    signed_claim=store.claim(
+        approval_id=staged['approval_id'],step_index=0,
+        signed_envelope=envelope,at=NOW,verify_ports=ports,
+        native_preflight=lambda *_: True)
+    assert signed_claim['already_verified'] is False
+    original=bridge.retained_original_claim(**dict(options,store=store,
+        approval_id=staged['approval_id'],signed_envelope=envelope,
+        authenticator=ports['authenticator'],
+        allowed_machine_identities=ports['allowed_machine_identities']))
+    assert original=={k:signed_claim[k] for k in (
+        'approval_id','plan_fingerprint','step_index',
+        'claim_id','owner_evidence_sha256')}
+    assert store.status(approval_id=staged['approval_id'])['state']=='indeterminate'
+
+    corrupt=deepcopy(envelope)
+    corrupt['interaction']['selections']['card_challenge']='0'*48
+    with pytest.raises((TeamsObjectiveDenied,PermissionError)):
+        bridge.retained_original_claim(**dict(options,store=store,
+            approval_id=staged['approval_id'],signed_envelope=corrupt,
+            authenticator=ports['authenticator'],
+            allowed_machine_identities=ports['allowed_machine_identities']))
+    # Now the *real* canonical test ledger has completed the original action;
+    # the original signed claim MUST NOT give another fresh release.
+    def exact_native_readback(claim):
+        args=claim['step_material']['arguments']
+        return dict(status='verified',approval_id=claim['approval_id'],
+            plan_fingerprint=claim['plan_fingerprint'],
+            step_index=claim['step_index'],claim_id=claim['claim_id'],
+            candidate_sha=args['candidate_sha'],scope_sha256=args['scope_sha256'],
+            manifest_sha256=args['manifest_sha256'])
+    store.complete_from_native_readback(
+        approval_id=staged['approval_id'],step_index=0,
+        native_readback=exact_native_readback)
+    with pytest.raises(PermissionError,match='ALREADY_TERMINAL'):
+        bridge.retained_original_claim(**dict(options,store=store,
+            approval_id=staged['approval_id'],signed_envelope=envelope,
+            authenticator=ports['authenticator'],
+            allowed_machine_identities=ports['allowed_machine_identities']))

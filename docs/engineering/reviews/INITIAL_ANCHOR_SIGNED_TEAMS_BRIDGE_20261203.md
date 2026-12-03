@@ -81,8 +81,13 @@ capability name, source merge or signed Teams card is not authority.
 The new tests cover exact single-step profile binding, current licensed Owner,
 recorded original gateway parameters, incorrect old MCP reference, modified
 action/schema/capability/version/scope/manifest, owner-policy hash mismatch,
-missing registration and terminal replay. They assert there is no staging,
-claim, send, approval or production operation in the adapter. Surrounding
+missing registration and terminal replay. The direct integration case signs
+an actual Ed25519 original Teams envelope in a disposable RootObjectiveStore,
+uses the real Root stage/delivery/claim/historical verification (not a mocked
+verification method), rejects a modified signed response, records a test-only
+native outcome and proves that its old consumed claim cannot be readmitted.
+They assert the adapter itself performs no staging, claim, send, approval or
+production operation. Surrounding
 original signed-Teams, native initial-anchor and journal regression tests
 continue to run, including the existing disposable UID0 native suite in the
 Owner Objective Completion workflow.
