@@ -303,8 +303,26 @@ nonexistent top-level `creditHold` field. This must remain under the
 existing Autotask billing-account maintenance rules. It is not a claim
 that an independent accounting provider has cleared an account.
 
-**Unresolved production release controls**: exact candidate approval under
-the protected release manager, root-managed write AppRole custody, the
-Teams-bound canonical matching ledger writer, trusted Grafana Owner
-identity transport, on-site acceptance/rollback and negative client access
-verification. Source tests or a draft PR never grant production permission.
+**Cross-PR integration coordination (reviewed #2944):** The matching source
+now provides the canonical `documentation.organization.mapping.create`
+J-102 invoker, current MSA/PSA reader, and original signed Teams grant
+verification. Owner and provider-writer identities remain distinct: an
+explicitly enrolled Jason service principal requests and executes the exact
+client-bound operation; the Owner approves it through authenticated Teams.
+The two draft branches were merged only into an isolated temporary
+worktree and their combined regression suite, real issuer/card and
+source-level authorization checks passed. Both branches remain separate
+and unmerged; no production containers or credentials were changed.
+`Integration coordination: #2944` is also recorded in this PR's
+metadata for Jason's active-overlap CI gate.
+
+**Unresolved production release controls:** the protected native Release
+Manager reported current policy `owner_reviewed` on December 3, which is
+**not** an exact candidate approval. A separate root-managed IT Glue WRITE
+AppRole is still absent, current runtime write profile remains OFF, the
+customer mapping source is not installed, trusted Grafana Owner identity
+forwarding is OFF, and no live provider mutation/readback or rollback
+acceptance has occurred. An independent root-policy desired-state SHA
+drift in the PMv4 ticket-core CI belongs to the upstream root-policy
+workstream; do not rewrite its expected root hash as an IT Glue shortcut.
+Source tests and a draft PR never confer operational authorization.
