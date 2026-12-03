@@ -27,7 +27,19 @@ def initial_args():
     evidence = dict(predecessor_scope=old.digest, policy_digest=config["policy_digest"],
         unchanged_files={str(p.APPROVAL_POLICY): p.hash_bytes(original[p.APPROVAL_POLICY]),
                          str(p.OWNER_POLICY): "8" * 64},
-        native={"retained_plans": {}, "native_intent_present": False}, gates={"breaker_state": "closed"},
+        native={"retained_plans": {}, "native_intent_present": False,
+                "effective": {"schema_version": "3.0", "status": "verified_component_release",
+                              "manifest_sha256": "1" * 64, "scope_sha256": "2" * 64,
+                              "release_policy_sha256": "3" * 64,
+                              "release_id": "release-" + "f" * 16,
+                              "components": {
+                                  **{name: {"revision": "f" * 40,
+                                            "container_id": ("a" if name == "jason-runtime" else "b") * 64,
+                                            "image_id": "sha256:" + "c" * 64}
+                                     for name in p.INITIAL_ANCHOR_CONSUMERS},
+                                  "jason-teams-gateway": {"revision": "f" * 40,
+                                      "container_id": "d" * 64, "image_id": "sha256:" + "e" * 64}}}},
+        gates={"breaker_state": "closed"},
         enrollment_scope=old.digest, journal_admission=before_material(), freeze_sha256="7" * 64, prior_initial_results={},
         enrollment_records={old.digest + suffix: p.hash_bytes(suffix.encode())
                             for suffix in (".intent.json", ".result.json", ".activation-ready.json")},
@@ -203,4 +215,49 @@ def test_first_trust_fails_closed_on_preexisting_broad_or_duplicate_grant(value)
     args = initial_args()
     args['observed'][p.EXECUTOR_UNIT] += value
     with pytest.raises(PermissionError, match='INITIAL_ANCHOR_FIXED_EXECUTOR'):
+        p.build_initial_anchor_plan(**args)
+
+
+def test_initial_trust_accepts_independently_verified_distinct_runtime_and_mcp_sources():
+    args = initial_args()
+    consumer = args['evidence']['consumer_states']
+    native = args['evidence']['native']['effective']
+    # A new reviewed Root trust candidate may follow a separately verified
+    # Runtime release and a newer MCP-only release without replacing either.
+    consumer['jason-runtime']['source_sha'] = '1' * 40
+    consumer['jason-mcp-pilot']['source_sha'] = '2' * 40
+    native['components']['jason-runtime']['revision'] = '1' * 40
+    native['components']['jason-mcp-pilot']['revision'] = '2' * 40
+    native['release_id'] = 'release-' + '2' * 16
+    plan = p.build_initial_anchor_plan(**args)
+    p.validate_initial_anchor_plan(plan)
+    assert plan.source_sha == args['source_sha'] == 'f' * 40
+    assert plan.evidence['consumer_states'] == consumer
+    assert plan.evidence['native']['effective'] == native
+    assert plan.scope()['production_container_replacement_allowed'] is False
+
+
+@pytest.mark.parametrize('mutation', ['missing_effective', 'wrong_release', 'wrong_image',
+                                      'wrong_container', 'wrong_source', 'missing_mcp',
+                                      'foreign_status', 'invalid_digest'])
+def test_distinct_native_release_receipt_denied_when_not_exactly_bound(mutation):
+    args = initial_args()
+    effective = args['evidence']['native']['effective']
+    if mutation == 'missing_effective':
+        args['evidence']['native'].pop('effective')
+    elif mutation == 'wrong_release':
+        effective['release_id'] = 'release-' + '3' * 16
+    elif mutation == 'wrong_image':
+        effective['components']['jason-mcp-pilot']['image_id'] = 'sha256:' + '9' * 64
+    elif mutation == 'wrong_container':
+        effective['components']['jason-runtime']['container_id'] = '9' * 64
+    elif mutation == 'wrong_source':
+        effective['components']['jason-mcp-pilot']['revision'] = '9' * 40
+    elif mutation == 'missing_mcp':
+        effective['components'].pop('jason-mcp-pilot')
+    elif mutation == 'foreign_status':
+        effective['status'] = 'unverified'
+    elif mutation == 'invalid_digest':
+        effective['manifest_sha256'] = 'bad'
+    with pytest.raises(PermissionError):
         p.build_initial_anchor_plan(**args)

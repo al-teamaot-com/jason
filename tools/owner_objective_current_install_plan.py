@@ -959,16 +959,43 @@ def build_initial_anchor_plan(*, source_sha, reviewed_sha, observed, source, anc
     consumers = evidence["consumer_states"]
     need(isinstance(consumers, dict) and set(consumers) == set(INITIAL_ANCHOR_CONSUMERS),
          "INITIAL_ANCHOR_CONSUMERS")
+    # Each live consumer is independently pinned to its actual coordinated
+    # release receipt. The first Root trust *source* is a separate revision;
+    # an MCP-only release may legitimately differ from Runtime and new Root.
+    # The host first verifies this protected native receipt against live
+    # consumers. The pure plan must retain the same exact evidence binding.
+    native = evidence["native"]
+    effective = native.get("effective") if isinstance(native, dict) else None
+    need(isinstance(effective, dict) and
+         effective.get("schema_version") == "3.0" and
+         effective.get("status") == "verified_component_release" and
+         isinstance(effective.get("components"), dict) and
+         set(effective["components"]) ==
+             {"jason-runtime", "jason-mcp-pilot", "jason-teams-gateway"} and
+         all(re.fullmatch(r"[0-9a-f]{64}", effective.get(key, ""))
+             for key in ("manifest_sha256", "scope_sha256", "release_policy_sha256")),
+         "INITIAL_ANCHOR_CURRENT_NATIVE_RELEASE_PROOF")
+    need(effective.get("release_id") in {
+             "release-" + consumers[name]["source_sha"][:16]
+             for name in INITIAL_ANCHOR_CONSUMERS
+             if isinstance(consumers[name], dict) and
+             re.fullmatch(r"[0-9a-f]{40}", consumers[name].get("source_sha", ""))
+         }, "INITIAL_ANCHOR_LIVE_COORDINATED_RELEASE_ID")
     for name, row in consumers.items():
         need(isinstance(row, dict) and set(row) == {"id", "image", "config_sha256", "source_sha", "running",
                                                     "started_at", "host_pid", "application_pid"}
              and isinstance(row["started_at"], str) and 1 <= len(row["started_at"]) <= 80
              and type(row["host_pid"]) is int and row["host_pid"] > 0
              and type(row["application_pid"]) is int and row["application_pid"] > 0
-             and row["running"] is True and row["source_sha"] == source_sha
+             and row["running"] is True
+             and re.fullmatch(r"[0-9a-f]{40}", row.get("source_sha", ""))
              and all(isinstance(row[key], str) and re.fullmatch(r"[0-9a-f]{64}", row[key])
                      for key in ("id", "config_sha256"))
-             and isinstance(row["image"], str) and re.fullmatch(r"sha256:[0-9a-f]{64}", row["image"]),
+             and isinstance(row["image"], str) and re.fullmatch(r"sha256:[0-9a-f]{64}", row["image"])
+             and isinstance(effective["components"][name], dict)
+             and effective["components"][name].get("revision") == row["source_sha"]
+             and effective["components"][name].get("container_id") == row["id"]
+             and effective["components"][name].get("image_id") == row["image"],
              "INITIAL_ANCHOR_COMPATIBLE_CONSUMER")
     updated = dict(before, source_sha=source_sha,
                    files_sha256={name: hash_bytes(source[name]) for name in TRUSTED_FILES},
