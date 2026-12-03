@@ -237,14 +237,17 @@ def profile(plan):
     return ReviewedNativeProfile(
         COMPONENT, cfg["policy_digest"],
         "Restore exact existing Root breaker recovery timer",
-        "Allow only the two exact optional user units in the protected desired-state "
-        "policy; stage only the exact reviewed unit bytes and enable only its timer. "
-        "Source=" + plan.source_sha + ", scope=" + plan.digest + ". "
+        "One exact Root-signed release adds only two optional recovery units to the "
+        "protected desired-state policy and rebinds only its existing SHA-256 pin "
+        "in the separate coordinated native policy; each is byte-pinned before "
+        "and after. Install only the two reviewed user unit files, then enable "
+        "only the recovery timer. Source=" + plan.source_sha + ", scope=" + plan.digest + ". "
         "The existing recovery manager enforces three distinct fresh clean observations, "
         "at most two automatic attempts per breaker and at least 300 seconds between attempts.",
         "No direct breaker close, retry reset, worker overwrite, service restart, "
         "container replacement, new permission, unrelated systemd unit, or provider mutation. "
-        "On failure disable only the new timer and restore exactly the prior desired policy.",
+        "On failure disable only the new timer, remove only the exact original "
+        "two unit files, and restore BOTH original protected policy byte-images.",
         ({"capability_name": CONTRACT[0], "capability_version": CONTRACT[1],
           "arguments": args},), maximum_lifetime_seconds=900,
     )

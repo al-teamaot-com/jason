@@ -145,6 +145,14 @@ def test_profile_is_exact_signed_teams_one_step_no_generic_root_command():
     assert scope["breakers_directly_mutated"] is False
 
 
+def test_owner_teams_card_discloses_exact_two_protected_policy_images():
+    view = subject.profile(plan()).material()
+    assert "two optional recovery units" in view["impact"]
+    assert "separate coordinated native policy" in view["impact"]
+    assert "SHA-256 pin" in view["impact"]
+    assert "BOTH original protected policy byte-images" in view["exclusions"]
+
+
 def test_tampered_scope_changes_exact_signed_fingerprint():
     original = plan()
     altered = replace(original, desired_after=b'{"allowed_user_units":["*"]}')
