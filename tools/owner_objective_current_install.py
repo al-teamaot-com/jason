@@ -1776,7 +1776,7 @@ INITIAL_READONLY_NATIVE_PROBE = REFRESH_PROBE.replace("store=RootObjectiveStore(
 INITIAL_SETTLED_NATIVE_PROBE = """import sys,json,hashlib,os,fcntl,stat
 from contextlib import contextmanager
 from pathlib import Path
-sys.path[:0]=['/usr/local/lib/jason/owner-objective/trusted']
+sys.path[:0]=['/usr/local/lib/jason/scoped-backport','/usr/local/lib/jason/owner-objective/trusted']
 from tools import owner_objective_root_worker as w
 from tools.pmv4_teams_objective_store import RootObjectiveStore
 cfg=json.loads(w.root_read(w.CONFIG,0o600))
