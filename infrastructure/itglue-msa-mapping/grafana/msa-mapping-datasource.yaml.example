@@ -1,0 +1,13 @@
+apiVersion: 1
+datasources:
+  - name: Jason IT Glue MSA Matching
+    uid: jason-itglue-msa-mapping
+    type: yesoreyeram-infinity-datasource
+    access: proxy
+    url: http://jason-itglue-msa-mapping:9586
+    editable: false
+    jsonData:
+      httpHeaderName1: Authorization
+      global_queries: []
+    secureJsonData:
+      httpHeaderValue1: ${JASON_ITGLUE_MSA_CONTROL_AUTH_HEADER}

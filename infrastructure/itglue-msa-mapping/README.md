@@ -1,0 +1,60 @@
+# IT Glue — MSA Client Matching (Grafana)
+
+**Status:** Source-only. No production installation, client mapping, identity grant, provider write, service restart or Grafana setting change has occurred.
+
+## Goal and scope
+
+Create a dedicated Grafana page where the authenticated AOT Owner can review and manually map an **active Autotask managed services agreement (MSA) customer** to exactly one active IT Glue organization. The mapping is stored only in Jason's existing canonical `client_boundaries` ledger, not a new provider integration or parallel mapping database.
+
+Other clients are not eligible. AOT's own `client-aot-internal` service identity is **not an MSA customer** and requires its own separately reviewed internal mapping, if needed. The existing IT Glue RW draft PR #2734 must not be merged/activated by this task.
+
+## Authoritative inputs and classification
+
+- Existing Autotask read connector: bounded company search or exact company ID, exact company read, and **complete** contract inventory for that company.
+- Existing IT Glue read connector: bounded organization name search or exact organization ID read.
+- Existing Jason canonical `SQLiteClientBoundaryRepository`: existing active mapping and reverse mapping; both enforced one-to-one.
+- Configurable `policy.json`: active Autotask company type, current MSA category/type/status, name containing whole-word MSA, effective dates. No hard-coded client IDs or organization IDs.
+- One live read-only Autotask example was verified with MSA contract category **11**, type **7**, status **1** and current dates, alongside a separate Microsoft 365 contract in category **10**. This is **not** global certification of AOT's classification policy. No real customer names, company IDs, provider organization IDs or contract identifiers are committed in this public source; tests use fully synthetic IDs and names.
+- This initial category/type policy must be validated against other actual AOT MSA contracts before production activation, then updated through reviewed configuration rather than code.
+- The live Autotask company API did not return a reliable `creditHold` attribute for this sample. The code denies explicitly flagged holds and inactive companies; **absence of a hold field is not verification that no hold exists**. Human review must independently verify the account is not on credit hold before production approval. A true separate hold source should be incorporated under existing authorized provider access.
+
+## Owner workflow
+
+1. Open **Jason IT Glue — MSA Client Matching** (dashboard UID `jason-itglue-msa-matching`).
+2. Find the customer by partial name or exact Autotask company ID. Only current MSA customers are returned. Review the qualifying contract ID.
+3. Find the active IT Glue organization by name and select its exact ID. Names are hints, never evidence for automatic matching.
+4. Enter both IDs in the form and **Review exact MSA mapping**. Server obtains provider metadata again, checks both IDs and absence of conflicts, and binds the complete state into a short-lived SHA-256 preview.
+5. For an approved change, type `MATCH <Autotask ID> TO <IT Glue ID>`, supply the existing authenticated exact-action approval reference, then confirm. The server must re-fetch eligibility and organization details before the canonical ledger mutation, check the exact scope against the approval, record an audit event, and independently read back both forward and reverse mappings.
+6. A mapping is never a provider write grant. IT Glue create/update capability still requires the separate approved write AppRole, request authority, information release and release profile.
+
+**Important:** the supplied server launcher is explicitly **read-only** (`write_enabled=False`, denied approval verifier, canonical ledger `:ro`). The form can review, but it cannot yet confirm a live match. Turning on writes requires a separate, exact, governed runtime integration with authenticated approval verifier and the canonical boundary writer. Do not change a boolean, mount the DB read/write, or substitute a local approval callback to bypass that process.
+
+## Runtime MSA enforcement
+
+`MsaEligibleBoundaryReader` rechecks the current managed-services contract on every attempted boundary use. This matters because a once-validated IT Glue mapping must cease authorizing access if the MSA expires or customer becomes inactive. **Integration of this adapter into the existing IT Glue write-authority composition is a mandatory release gate**; merely creating a `VALIDATED` row does not prove ongoing eligibility. The wrapper deliberately rejects the non-MSA `client-aot-internal` case, which needs a separate internal policy.
+
+## Standalone, additive Grafana package
+
+- Dashboard: `grafana/jason-itglue-msa-matching.json`, sourced only through Infinity datasource UID `jason-itglue-msa-mapping`.
+- Data facade: `server.py` with explicit Owner allowlist, independent datasource proxy bearer and server-injected authenticated `X-Grafana-User`; no caller-selected identity.
+- Existing separate least-privilege **Autotask read** and **IT Glue read** OpenBao AppRoles; never combine providers under one read identity.
+- Canonical boundary ledger mounted **read-only**; no credential data sent to the browser. HTTP paths: `GET /itglue-msa/clients`, `GET /itglue-msa/organizations`, `POST /itglue-msa/preview`, `POST /itglue-msa/confirm`. The last route is **403 in this package**.
+- New opt-in sidecar `compose.release.yaml` uses a pinned approved image at deployment, private observability network, no published host port, non-root UID, read-only filesystem and dropped capabilities.
+- Source installer `tools/itglue_msa_grafana_install.py --check-only` validates dashboard offline. `--preflight` uses authenticated Grafana read-only APIs to validate plugins, Jason folder and existing UID ownership. `--apply --expected-sha=<exact reviewed commit>` is separately release-approved and **create-only**, and will not overwrite conflicting Grafana resources.
+- Grafana v12.2.1 returned healthy database via anonymous `/api/health` on 2026-12-03; plugin detail requests returned HTTP 401 without service credentials, so **neither required Business Forms/Infinity plugin availability nor authenticated `X-Grafana-User` forwarding is production-verified**.
+- `GF_DATAPROXY_SEND_USER_HEADER=true` is a production configuration prerequisite; no unauthenticated or arbitrary Grafana Editor write.
+- Keep this new Grafana dashboard **out of the existing global autoprovision manifest** until a separately approved isolated installation; do not disturb PMv4, Teams, Ticket Core or unrelated Grafana dashboards.
+
+## Verification and release gates
+
+Source-only tests: MSA date/category/type/company eligibility, company and organization ID binding, no inferred match, exact preview and expiry, one-to-one conflicts, SQL canonical write/readback, independently verified **continuous** MSA check after contract expiry, HTTP bearer/owner rejection, source metadata sanitization, safe pagination and plugin installer create-only behavior. No vendor or production write acceptance.
+
+Before any production install/mapping:
+1. Verify broader live AOT MSA classification and reliable credit-hold status via authorized provider sources.
+2. Confirm existing Grafana folder/plugin install, datasource service token, exact Owner login, server-side Grafana user header, private network and pinned image.
+3. Integrate the existing governed exact-action approval verifier, trusted identity, durable audit and read/write canonical boundary repository, **without parallel approval engines** or granting provider API access to Grafana.
+4. Wire active-MSA **runtime read-time enforcement** into PR #2734 writer before any customer mapping can grant IT Glue RW scope.
+5. Obtain exact authenticated production release approval (revision, scope, risk, rollback), then install/read back the dashboard and sidecar, verify unauthorized/negative cases and one approved disposable mapping against both provider APIs.
+6. Validate no regression to unrelated dashboard UIDs, protected runtime, ticket processing, Teams approval or other client boundaries. Rollback disables the new mapping control/release profile and preserves audit and canonical existing mappings; never blindly delete mappings.
+
+**Risk:** Mapping confirmation is a sensitive authority write; do not treat Owner access to Grafana alone as sufficient authorization or allow automatic broad matching.

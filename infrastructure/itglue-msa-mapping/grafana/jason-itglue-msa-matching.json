@@ -1,0 +1,306 @@
+{
+  "uid": "jason-itglue-msa-matching",
+  "title": "Jason IT Glue — MSA Client Matching",
+  "schemaVersion": 41,
+  "version": 1,
+  "id": null,
+  "editable": false,
+  "tags": [
+    "jason",
+    "itglue",
+    "msa",
+    "client-boundary",
+    "owner-controlled"
+  ],
+  "refresh": "",
+  "time": {
+    "from": "now-24h",
+    "to": "now"
+  },
+  "templating": {
+    "list": [
+      {
+        "name": "msa_company_name",
+        "label": "Autotask company name (3+ chars, optional)",
+        "type": "textbox",
+        "query": "",
+        "current": {
+          "text": "",
+          "value": ""
+        },
+        "hide": 0,
+        "skipUrlSync": false
+      },
+      {
+        "name": "msa_company_id",
+        "label": "Autotask company ID (blank = scoped list)",
+        "type": "textbox",
+        "query": "",
+        "current": {
+          "text": "",
+          "value": ""
+        },
+        "hide": 0,
+        "skipUrlSync": false
+      },
+      {
+        "name": "itglue_search",
+        "label": "IT Glue organization name (3+ chars)",
+        "type": "textbox",
+        "query": "",
+        "current": {
+          "text": "",
+          "value": ""
+        },
+        "hide": 0,
+        "skipUrlSync": false
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "title": "MSA-only IT Glue organization matching",
+      "type": "text",
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 24,
+        "h": 5
+      },
+      "options": {
+        "mode": "markdown",
+        "content": "## IT Glue — MSA Client Matching\nOnly **active Autotask MSA clients** qualify. Eligibility is derived from a current contract, not a name similarity match. Only the authenticated AOT Owner can review matches. **No automatic matching.**\n\n**How to use:** Search by Autotask company name or enter an exact company ID in the top filters (or use the reviewed candidate list). Search for the IT Glue organization by name. Compare the names and exact IDs, enter both in the form below, review the MSA contract, then supply the exact governed approval and confirmation. The server rejects stale/duplicate/cross-client mappings. **Read-only until a separately approved release enables matching.**"
+      }
+    },
+    {
+      "id": 2,
+      "title": "Eligible MSA clients / mapping status",
+      "type": "table",
+      "gridPos": {
+        "x": 0,
+        "y": 5,
+        "w": 24,
+        "h": 11
+      },
+      "datasource": {
+        "type": "yesoreyeram-infinity-datasource",
+        "uid": "jason-itglue-msa-mapping"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "yesoreyeram-infinity-datasource",
+            "uid": "jason-itglue-msa-mapping"
+          },
+          "type": "json",
+          "source": "url",
+          "format": "table",
+          "parser": "backend",
+          "url": "/itglue-msa/clients?company_id=${msa_company_id:raw}&name=${msa_company_name:raw}",
+          "root_selector": "clients",
+          "columns": [
+            {
+              "selector": "company_id",
+              "text": "Autotask Company ID",
+              "type": "string"
+            },
+            {
+              "selector": "company_name",
+              "text": "Company",
+              "type": "string"
+            },
+            {
+              "selector": "msa_contract_count",
+              "text": "Active MSA Contracts",
+              "type": "number"
+            },
+            {
+              "selector": "msa_contract_label",
+              "text": "Verified Contract IDs",
+              "type": "string"
+            },
+            {
+              "selector": "status",
+              "text": "Mapping Status",
+              "type": "string"
+            },
+            {
+              "selector": "mapped_itglue_id",
+              "text": "Mapped IT Glue ID",
+              "type": "string"
+            }
+          ],
+          "url_options": {
+            "method": "GET",
+            "data": "",
+            "headers": []
+          }
+        }
+      ],
+      "options": {
+        "showHeader": true,
+        "enablePagination": true
+      },
+      "description": "Only manually scoped IDs appear; never a global unrestricted client enumeration."
+    },
+    {
+      "id": 3,
+      "title": "IT Glue organization candidates (name search)",
+      "type": "table",
+      "gridPos": {
+        "x": 0,
+        "y": 16,
+        "w": 24,
+        "h": 11
+      },
+      "datasource": {
+        "type": "yesoreyeram-infinity-datasource",
+        "uid": "jason-itglue-msa-mapping"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "yesoreyeram-infinity-datasource",
+            "uid": "jason-itglue-msa-mapping"
+          },
+          "type": "json",
+          "source": "url",
+          "format": "table",
+          "parser": "backend",
+          "url": "/itglue-msa/organizations?name=${itglue_search:raw}",
+          "root_selector": "organizations",
+          "columns": [
+            {
+              "selector": "org_id",
+              "text": "IT Glue Organization ID",
+              "type": "string"
+            },
+            {
+              "selector": "name",
+              "text": "IT Glue Organization",
+              "type": "string"
+            }
+          ],
+          "url_options": {
+            "method": "GET",
+            "data": "",
+            "headers": []
+          }
+        }
+      ],
+      "options": {
+        "showHeader": true,
+        "enablePagination": true
+      },
+      "description": "Search by full or partial name (3+ characters), then review and copy an exact organization ID."
+    },
+    {
+      "id": 4,
+      "title": "Owner-reviewed one-to-one mapping",
+      "type": "volkovlabs-form-panel",
+      "gridPos": {
+        "x": 0,
+        "y": 27,
+        "w": 24,
+        "h": 21
+      },
+      "datasource": {
+        "type": "yesoreyeram-infinity-datasource",
+        "uid": "jason-itglue-msa-mapping"
+      },
+      "pluginVersion": "6.2.0",
+      "description": "Preview is read-only. Commit requires a separate exact authorization approved by Jason governance.",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "yesoreyeram-infinity-datasource",
+            "uid": "jason-itglue-msa-mapping"
+          },
+          "type": "json",
+          "source": "url",
+          "format": "table",
+          "parser": "backend",
+          "url": "/itglue-msa/clients?company_id=${msa_company_id:raw}&name=${msa_company_name:raw}",
+          "root_selector": "clients",
+          "columns": [
+            {
+              "selector": "company_id",
+              "text": "Autotask Company ID",
+              "type": "string"
+            },
+            {
+              "selector": "company_name",
+              "text": "Company",
+              "type": "string"
+            }
+          ],
+          "url_options": {
+            "method": "GET",
+            "data": "",
+            "headers": []
+          }
+        }
+      ],
+      "options": {
+        "buttonGroup": {
+          "orientation": "center",
+          "size": "md"
+        },
+        "confirmModal": {
+          "body": "Only exact reviewed and approved mappings can be activated.",
+          "cancel": "Cancel",
+          "confirm": "Confirm",
+          "title": "Match IT Glue organization",
+          "elementDisplayMode": "modified"
+        },
+        "elementValueChanged": "",
+        "elements": [],
+        "initial": {
+          "code": "const helper=()=>({showIf:()=>true,disableIf:()=>false,getOptions:()=>[]});\ncontext.panel.onChangeElements([\n {uid:'company_id',id:'company_id',title:'Autotask company ID',type:'string',\n  value:'',labelWidth:22,section:'Manual match',tooltip:'Use the exact ID from the eligible MSA table.',helpers:helper()},\n {uid:'org_id',id:'org_id',title:'IT Glue organization ID',type:'string',\n  value:'',labelWidth:22,section:'Manual match',tooltip:'Copy from the IT Glue organization results. No automatic guessing.',helpers:helper()},\n {uid:'confirmation',id:'confirmation',title:'Exact confirmation',type:'string',\n  value:'',labelWidth:22,section:'Authorization',tooltip:'After preview, type MATCH <Autotask ID> TO <IT Glue ID> exactly.',helpers:helper()},\n {uid:'approval_reference',id:'approval_reference',title:'Approval reference / reason',type:'string',\n  value:'',labelWidth:22,section:'Authorization',tooltip:'A governed exact-action approval reference, not just a comment.',helpers:helper()},\n {uid:'preview',id:'preview',title:'Review',type:'button',\n  buttonLabel:'Review exact MSA mapping',show:'form',size:'md',variant:'secondary',\n  labelWidth:20,section:'Action',helpers:helper(),customCode:`const field=id=>String(context.panel.elements.find(e=>e.id===id)?.value??'').trim();\nconst company_id=field('company_id'),itglue_org_id=field('org_id');\nif(!/^[1-9][0-9]*$/.test(company_id)||!/^[1-9][0-9]*$/.test(itglue_org_id)){\ncontext.grafana.notifyError(['MSA Mapping','Enter exact numeric Autotask and IT Glue IDs']);return;}\nfetch('/api/datasources/proxy/uid/jason-itglue-msa-mapping/itglue-msa/preview',\n{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},\nbody:JSON.stringify({company_id,itglue_org_id})})\n.then(async r=>({ok:r.ok,data:await r.json()}))\n.then(({ok,data})=>{if(!ok)throw Error(data.error||'Not eligible');\nwindow.__jasonItGlueMsaReview={...data};\ncontext.grafana.notifySuccess(['MSA reviewed',data.company_name+' -> '+data.itglue_org_name+\n' | Active MSA contract(s): '+data.msa_contracts.map(x=>x.contract_id).join(', ')+\n' | Type '+data.required_confirmation+' in the confirmation field.']);})\n.catch(e=>context.grafana.notifyError(['MSA Mapping',String(e.message||e)]));`},\n {uid:'confirm',id:'confirm',title:'Confirm',type:'button',\n  buttonLabel:'Apply exact approved match',show:'form',size:'md',variant:'primary',\n  labelWidth:20,section:'Action',helpers:helper(),customCode:`const field=id=>String(context.panel.elements.find(e=>e.id===id)?.value??'').trim();\nconst review=window.__jasonItGlueMsaReview;\nif(!review){context.grafana.notifyError(['MSA Mapping','Review the exact mapping first']);return;}\nconst confirmation=field('confirmation'),approval_reference=field('approval_reference');\nif(confirmation!==review.required_confirmation||approval_reference.length<8){\ncontext.grafana.notifyError(['MSA Mapping','Exact confirmation and approval reference are required']);return;}\nif(!window.confirm('Confirm exact reviewed IT Glue mapping?\\n'+\nreview.company_name+' [Autotask '+review.company_id+']\\nTO\\n'+\nreview.itglue_org_name+' [IT Glue '+review.itglue_org_id+']\\n'+\n'Requires an existing authorized exact-action approval.'))return;\nfetch('/api/datasources/proxy/uid/jason-itglue-msa-mapping/itglue-msa/confirm',\n{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},\nbody:JSON.stringify({review_token:review.review_token,scope_sha256:review.scope_sha256,\nconfirmation,approval_reference})})\n.then(async r=>({ok:r.ok,data:await r.json()}))\n.then(({ok,data})=>{if(!ok)throw Error(data.error||'Governed match denied');\nwindow.__jasonItGlueMsaReview=null;\ncontext.grafana.notifySuccess(['IT Glue Mapping','Exact one-to-one mapping verified.']);\ncontext.grafana.locationService.reload();})\n.catch(e=>context.grafana.notifyError(['MSA Mapping',String(e.message||e)]));`}\n]);",
+          "contentType": "application/json",
+          "getPayload": "return {};",
+          "highlight": false,
+          "highlightColor": "red",
+          "method": "-",
+          "payload": {}
+        },
+        "layout": {
+          "orientation": "vertical",
+          "padding": 10,
+          "sectionVariant": "default",
+          "variant": "single"
+        },
+        "reset": {
+          "text": "Reset",
+          "variant": "hidden"
+        },
+        "resetAction": {
+          "code": "",
+          "confirm": false,
+          "getPayload": "return {};",
+          "mode": "initial",
+          "payload": {}
+        }
+      }
+    },
+    {
+      "id": 5,
+      "title": "Safety and release status",
+      "type": "text",
+      "gridPos": {
+        "x": 0,
+        "y": 48,
+        "w": 24,
+        "h": 5
+      },
+      "options": {
+        "mode": "markdown",
+        "content": "**Safety:** An MSA contract with status 1, configured MSA category and current effective dates is required; inactive or credit-hold accounts are denied. No mappings are inferred from matching names. The source of truth is Jason's canonical client-boundary ledger. Every successful mapping requires exact approval, a fresh source recheck, one-to-one conflict checks and independent ledger readback. **Credential access and IT Glue record writes are not granted by this page.**"
+      }
+    }
+  ]
+}

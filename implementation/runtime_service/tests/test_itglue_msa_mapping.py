@@ -1,0 +1,330 @@
+"""MSA-only IT Glue matching: exact source, identity, approval, and mapping tests."""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from dataclasses import replace
+
+import pytest
+
+from kernel.client_boundaries import BoundaryStatus
+from kernel.client_boundaries.repositories import InMemoryClientBoundaryRepository
+from jason_runtime.itglue_msa_mapping import (
+    GovernedMsaMapping, MsaPolicy, MsaMappingError, MsaEligibleBoundaryReader,
+)
+
+NOW = datetime(2026, 12, 3, 13, 0, tzinfo=timezone.utc)
+POLICY = MsaPolicy.from_mapping({
+    "contract_categories": [11], "contract_types": [7], "company_types": [1],
+    "active_statuses": [1], "require_msa_name": True,
+    "max_contracts_per_company": 100,
+    "preview_lifetime_seconds": 600,
+})
+
+
+class FakeCatalog:
+    def __init__(self):
+        self.company_row = {"id": 101, "companyName": "Example Managed Client",
+                            "isActive": True, "companyType": 1, "creditHold": False}
+        self.contract_rows = [
+            {"id": 90001, "companyID": 101, "contractName": "Example 2025 IT Services",
+             "contractCategory": None, "contractType": 7, "status": 1,
+             "startDate": "2025-01-01T00:00:00.000Z", "endDate": "2026-01-31T00:00:00.000Z"},
+            {"id": 90002, "companyID": 101,
+             "contractName": "Example Managed Client Essentials MSA",
+             "contractCategory": 11, "contractType": 7, "status": 1,
+             "startDate": "2026-02-01T00:00:00.000Z",
+             "endDate": "2027-01-31T00:00:00.000Z"},
+            {"id": 90003, "companyID": 101,
+             "contractName": "Example Managed Client Microsoft 365",
+             "contractCategory": 10, "contractType": 7, "status": 1,
+             "startDate": "2026-02-01T00:00:00.000Z",
+             "endDate": "2027-01-31T00:00:00.000Z"},
+        ]
+        self.itglue = {"id": "202", "attributes": {
+            "name": "Example Managed Client",
+            "organization-status-name": "Active",
+        }}
+
+    def company(self, company_id):
+        return dict(self.company_row)
+
+    def search_companies(self, name):
+        return [101] if name.casefold() in self.company_row["companyName"].casefold() else []
+
+    def contracts(self, company_id):
+        return [dict(x) for x in self.contract_rows]
+
+    def itglue_organization(self, org_id):
+        return {"id": self.itglue["id"], "attributes": dict(self.itglue["attributes"])}
+
+
+class Audit:
+    def __init__(self):
+        self.events = []
+
+    def record(self, event, attrs):
+        self.events.append((event, dict(attrs)))
+
+
+class Approval:
+    def __init__(self, allowed=True):
+        self.allowed = allowed
+        self.calls = []
+
+    def approved(self, **kwargs):
+        self.calls.append(kwargs)
+        return self.allowed
+
+
+@pytest.fixture
+def env():
+    clock = [NOW]
+    catalog, repo, audit, approval = FakeCatalog(), InMemoryClientBoundaryRepository(), Audit(), Approval()
+    controller = GovernedMsaMapping(
+        inventory=catalog, boundaries=repo, audit=audit,
+        approval=approval, policy=POLICY, now=lambda: clock[0],
+    )
+    return controller, catalog, repo, audit, approval, clock
+
+
+def review(controller):
+    return controller.preview(actor="admin", company_id=101, itglue_org_id=202)
+
+
+def confirm(controller, preview, **kwargs):
+    body = {
+        "actor": "admin",
+        "review_token": preview["review_token"],
+        "scope_sha256": preview["scope_sha256"],
+        "confirmation": "MATCH 101 TO 202",
+        "approval_reference": "Owner signed review 2026-12-03",
+    }
+    body.update(kwargs)
+    return controller.confirm(**body)
+
+
+def test_targeted_name_search_returns_only_eligible_msa_clients(env):
+    control, *_ = env
+    assert [c["company_id"] for c in control.search_eligible("Example")] == [101]
+    assert control.search_eligible("nonexistent") == []
+    with pytest.raises(MsaMappingError, match="SEARCH_TERM_INVALID"):
+        control.search_eligible("a")
+
+
+def test_eligibility_uses_only_current_msa_contract_and_explicit_scope(env):
+    control, *_ = env
+    result = control.eligibility(101)
+    assert result["eligible"] is True
+    assert [x["contract_id"] for x in result["msa_contracts"]] == [90002]
+    assert result["company_name"] == "Example Managed Client"
+    assert control.list_eligible() == []
+    assert control.list_eligible((101,))[0]["status"] == "unmapped"
+
+
+@pytest.mark.parametrize("change", [
+    {"company_row": {"isActive": False}},
+    {"company_row": {"companyType": 0}},
+    {"company_row": {"creditHold": True}},
+    {"contract_rows": [{"contractCategory": 10}]},
+    {"contract_rows": [{"status": 0}]},
+    {"contract_rows": [{"endDate": "2026-02-01T00:00:00.000Z"}]},
+    {"contract_rows": [{"contractName": "Microsoft and Office 365"}]},
+    {"contract_rows": [{"companyID": 440}]},
+])
+def test_ineligible_company_never_proposes_mapping(env, change):
+    control, catalog, repo, audit, approval, _ = env
+    if "company_row" in change:
+        catalog.company_row.update(change["company_row"])
+    else:
+        catalog.contract_rows = [
+            {**catalog.contract_rows[1], **change["contract_rows"][0]},
+        ]
+    with pytest.raises(MsaMappingError):
+        review(control)
+    assert repo.find_active_for_client(client_id="101", provider="it_glue") is None
+    assert audit.events == []
+    assert approval.calls == []
+
+
+@pytest.mark.parametrize("error", [
+    {"id": "1111"},
+    {"attributes": {"organization-status-name": "Inactive"}},
+    {"attributes": {"name": ""}},
+])
+def test_unverified_or_inactive_itglue_denied(env, error):
+    control, catalog, *_ = env
+    if "id" in error:
+        catalog.itglue["id"] = error["id"]
+    else:
+        catalog.itglue["attributes"].update(error["attributes"])
+    with pytest.raises(MsaMappingError):
+        review(control)
+
+
+def test_review_preview_does_not_mutate_and_confirm_is_one_to_one(env):
+    control, catalog, repo, audit, approval, _ = env
+    preview = review(control)
+    assert preview["required_confirmation"] == "MATCH 101 TO 202"
+    assert len(preview["scope_sha256"]) == 64
+    assert repo.find_active_for_client(client_id="101", provider="it_glue") is None
+    assert not audit.events
+    result = confirm(control, preview)
+    assert result["status"] == "verified"
+    b = repo.find_active_for_client(client_id="101", provider="it_glue")
+    assert b.status is BoundaryStatus.VALIDATED
+    assert b.external_tenant_id == "202"
+    assert b.consent_transaction_id.startswith("manual-not-oauth-")
+    assert b.consented_at is None
+    assert repo.find_active_for_external_tenant(
+        provider="it_glue", external_tenant_id="202").id == b.id
+    assert len(audit.events) == 2
+    assert len(approval.calls) == 1
+    with pytest.raises(PermissionError, match="PREVIEW_NOT_AUTHORIZED"):
+        confirm(control, preview)
+    with pytest.raises(MsaMappingError, match="MAPPING_ALREADY_EXISTS"):
+        review(control)
+
+
+def test_unapproved_action_cannot_write_to_boundary_repository(env):
+    control, catalog, repo, audit, approval, _ = env
+    approval.allowed = False
+    with pytest.raises(PermissionError, match="EXACT_GOVERNED_APPROVAL_REQUIRED"):
+        confirm(control, review(control))
+    assert repo.find_active_for_client(client_id="101", provider="it_glue") is None
+    assert not audit.events
+
+
+@pytest.mark.parametrize("field,value,error", [
+    ("actor", "other", "PREVIEW_NOT_AUTHORIZED"),
+    ("scope_sha256", "a"*64, "EXACT_SCOPE_CHANGED"),
+    ("confirmation", "MATCH 101 TO 888", "EXPLICIT_MATCH_CONFIRMATION"),
+    ("approval_reference", "no", "APPROVAL_REFERENCE_REQUIRED"),
+])
+def test_wrong_actor_scope_confirmation_or_reference_denied(env, field, value, error):
+    control, catalog, repo, audit, approval, _ = env
+    with pytest.raises((PermissionError, MsaMappingError), match=error):
+        confirm(control, review(control), **{field: value})
+    assert repo.find_active_for_client(client_id="101", provider="it_glue") is None
+
+
+def test_preview_expiry_and_current_msa_expiry_are_enforced(env):
+    control, catalog, repo, audit, approval, clock = env
+    preview = review(control)
+    clock[0] += timedelta(minutes=11)
+    with pytest.raises(MsaMappingError, match="PREVIEW_EXPIRED"):
+        confirm(control, preview)
+    clock[0] = datetime(2027, 2, 2, tzinfo=timezone.utc)
+    with pytest.raises(MsaMappingError, match="NO_CURRENT_ELIGIBLE_CONTRACT"):
+        review(control)
+    assert repo.find_active_for_client(client_id="101", provider="it_glue") is None
+
+
+def test_provider_change_requires_new_review_even_if_ids_match(env):
+    control, catalog, repo, audit, approval, clock = env
+    preview = review(control)
+    catalog.contract_rows[1]["contractName"] = "New MSA after renewal"
+    with pytest.raises(MsaMappingError, match="SOURCE_CHANGED_REPREVIEW"):
+        confirm(control, preview)
+    assert repo.find_active_for_client(client_id="101", provider="it_glue") is None
+
+
+def test_unknown_or_wrong_client_id_fails_closed(env):
+    control, catalog, repo, audit, approval, _ = env
+    for value in (0, -1, True, "foo", None):
+        with pytest.raises(MsaMappingError):
+            control.eligibility(value)
+    catalog.company_row["id"] = 222
+    with pytest.raises(MsaMappingError, match="COMPANY_ID_UNVERIFIED"):
+        control.eligibility(101)
+
+
+def test_policy_accepts_only_explicit_bounded_configuration():
+    with pytest.raises(MsaMappingError):
+        MsaPolicy.from_mapping({"contract_categories": [11]})
+    with pytest.raises(MsaMappingError):
+        MsaPolicy.from_mapping({
+            "contract_categories": [11], "contract_types": [7],
+            "active_statuses": [1], "require_msa_name": True,
+            "max_contracts_per_company": 600, "preview_lifetime_seconds": 600,
+        })
+
+
+def test_real_sqlite_canonical_boundary_round_trip_and_conflicts(tmp_path):
+    from kernel.client_boundaries.sqlite import (
+        SQLiteClientBoundaryStore, SQLiteClientBoundaryRepository,
+    )
+    from kernel.client_boundaries.repositories import BoundaryConflictError
+    from kernel.client_boundaries.contracts import ClientBoundary
+
+    path = tmp_path / "canonical-boundary.sqlite3"
+    mutable = SQLiteClientBoundaryStore(path)
+    try:
+        repo = SQLiteClientBoundaryRepository(mutable)
+        catalog, audit, approval = FakeCatalog(), Audit(), Approval()
+        service = GovernedMsaMapping(
+            inventory=catalog, boundaries=repo, audit=audit,
+            approval=approval, policy=POLICY, now=lambda: NOW,
+        )
+        review_state = review(service)
+        result = confirm(service, review_state)
+        assert result["status"] == "verified"
+        with pytest.raises(BoundaryConflictError):
+            repo.add(replace(
+                repo.find_active_for_client(client_id="101", provider="it_glue"),
+                id="bnd_conflicting_second_client", client_id="444",
+                consent_transaction_id="manual-not-oauth-other",
+            ))
+        assert len(audit.events) == 2
+    finally:
+        mutable.close()
+
+    readonly = SQLiteClientBoundaryStore(path, read_only=True)
+    try:
+        lookup = SQLiteClientBoundaryRepository(readonly)
+        bound = lookup.find_active_for_client(client_id="101", provider="it_glue")
+        reverse = lookup.find_active_for_external_tenant(
+            provider="it_glue", external_tenant_id="202",
+        )
+        assert bound.status is BoundaryStatus.VALIDATED
+        assert bound.external_tenant_id == "202"
+        assert bound.consented_at is None
+        assert bound.consent_transaction_id.startswith("manual-not-oauth-")
+        assert reverse.id == bound.id
+        assert lookup.find_active_for_client(client_id="444", provider="it_glue") is None
+    finally:
+        readonly.close()
+
+
+
+def test_previously_mapped_customer_becomes_unusable_when_msa_expires(env):
+    control, catalog, repo, audit, approval, clock = env
+    confirm(control, review(control))
+    gate = MsaEligibleBoundaryReader(boundaries=repo, eligibility=control)
+    current = gate.find_active_for_client(client_id="101", provider="it_glue")
+    assert current is not None
+    assert gate.find_active_for_external_tenant(
+        provider="it_glue", external_tenant_id="202",
+    ).id == current.id
+    # MSA expiry must take effect on NEXT REQUEST even if ledger remains
+    # validated; no manual daily cleanup dependency can widen permissions.
+    clock[0] = datetime(2027, 2, 2, tzinfo=timezone.utc)
+    assert gate.find_active_for_client(client_id="101", provider="it_glue") is None
+    assert gate.find_active_for_external_tenant(
+        provider="it_glue", external_tenant_id="202",
+    ) is None
+    assert repo.find_active_for_client(
+        client_id="101", provider="it_glue",
+    ).status is BoundaryStatus.VALIDATED
+
+
+def test_msa_boundary_runtime_gate_rejects_other_provider_and_internal_scope(env):
+    control, catalog, repo, audit, approval, clock = env
+    confirm(control, review(control))
+    gate = MsaEligibleBoundaryReader(boundaries=repo, eligibility=control)
+    assert gate.find_active_for_client(client_id="101", provider="other") is None
+    assert gate.find_active_for_client(
+        client_id="client-aot-internal", provider="it_glue",
+    ) is None
+    assert gate.find_active_for_external_tenant(
+        provider="other", external_tenant_id="202",
+    ) is None
