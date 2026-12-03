@@ -92,7 +92,12 @@ def exact_policy_after(before: bytes) -> bytes:
          and len(doc["allowed_user_units"]) == len(set(doc["allowed_user_units"])),
          "DESIRED_PAIR_ALREADY_PRESENT_OR_INVALID")
     doc["allowed_user_units"] = sorted([*doc["allowed_user_units"], *UNITS])
-    result = canonical(doc)
+    # The existing protected_root_policy_migration._overlay_policy writer
+    # persists sorted, indented JSON with one trailing newline. The signed
+    # after-image MUST be exactly those bytes, not merely equivalent JSON.
+    # Do not introduce a second Root policy writer or reinterpret an approved
+    # digest after the Owner's one-use Teams decision.
+    result = (json.dumps(doc, indent=2, sort_keys=True) + "\n").encode("utf-8")
     need(optional_recovery_delta(before, result), "UNEXPECTED_POLICY_DELTA")
     return result
 
@@ -195,7 +200,7 @@ def profile(plan):
         COMPONENT, cfg["policy_digest"],
         "Restore exact existing Root breaker recovery timer",
         "Allow only the two exact optional user units in the protected desired-state "
-        "policy; run the existing two-unit-only installer and enable only its timer. "
+        "policy; stage only the exact reviewed unit bytes and enable only its timer. "
         "Source=" + plan.source_sha + ", scope=" + plan.digest + ". "
         "The existing recovery manager enforces three distinct fresh clean observations, "
         "at most two automatic attempts per breaker and at least 300 seconds between attempts.",
@@ -238,8 +243,8 @@ def validate_reviewed_plan(plan: RecoveryTimerPlan) -> RecoveryTimerPlan:
          plan.source_sha == plan.reviewed_sha and
          plan.source_sha != plan.rollback_sha, "EXACT_PROTECTED_SOURCE")
     need(optional_recovery_delta(plan.desired_before, plan.desired_after) and
-         json.loads(plan.desired_after) ==
-         json.loads(exact_policy_after(plan.desired_before)), "REVIEWED_DESIRED_DELTA")
+         plan.desired_after == exact_policy_after(plan.desired_before),
+         "REVIEWED_DESIRED_EXACT_BYTES")
     names = {INSTALLER, MANAGER, *(UNITS_ROOT + unit for unit in UNITS)}
     need(set(plan.source_sha256) == names and
          all(re.fullmatch(r"[a-f0-9]{64}", value or "") is not None
@@ -316,9 +321,10 @@ class RootRecoveryTimerHost(release.TicketCoreReleaseHost):
         need(isinstance(attempts, list) and len(attempts) <= 2 and
              all(isinstance(item, dict) for item in attempts),
              "RECOVERY_ATTEMPT_HISTORY")
-        need(not recovery.transaction_busy(
-            Path("/var/lib/jason/openclaw/release-manager/production-transaction.lock")),
-            "RECOVERY_TRANSACTION_BUSY")
+        if not self._held:
+            need(not recovery.transaction_busy(
+                Path("/var/lib/jason/openclaw/release-manager/production-transaction.lock")),
+                "RECOVERY_TRANSACTION_BUSY")
         return {
             "breaker_id": identity,
             "state": "open",
@@ -344,6 +350,10 @@ class RootRecoveryTimerHost(release.TicketCoreReleaseHost):
 
     def inspect(self, *, rollback_sha):
         self.boundary_pins()
+        # The original independent Source/CI verifier binds this operation to
+        # reviewed protected main history; a Git object alone is not authority.
+        from tools import owner_objective_maintenance_anchor as anchor
+        anchor.verify_review_source(p, self.candidate, self.reviewed)
         need(os.geteuid() == 0, "ROOT_READ_ONLY_REVIEW_REQUIRED")
         channel = json.loads(_root_owned_plain(ROOT_CHANNEL, expected_mode=0o644))
         need(channel.get("release_approval_channel") == "signed_teams_owner_only" and
@@ -400,13 +410,13 @@ def exact_before_scope(scope, *, handoff_absent=True):
 
 
 def dispatch_activation_handoff(pins, body):
-    """Execution is disabled until the sandbox+user-systemd path is fully reviewed.
+    """Only installed, source-pinned Root generation + original Teams claim.
 
-    No signed Teams receipt may be claimed or consumed using this incomplete
-    source-only implementation. Root must reject even an otherwise valid-looking
-    handoff; there is no fallback sudo, arbitrary command or direct Root edit.
+    Current production has not admitted this action and deliberately lacks the
+    narrow filesystem write exceptions. Both independent gates reject before
+    the first write; source review or a forged handoff does not authorize one.
     """
-    raise PermissionError("ROOT_BREAKER_TIMER_SIGNED_NATIVE_EXECUTOR_NOT_ADMITTED")
+    return dispatch_native_handoff(pins, body)
 
 
 EXECUTOR = "jason-owner-objective-executor.service"
@@ -438,10 +448,11 @@ def reviewed_executor_user_unit_write_scope(readback: str) -> bool:
                  "NoNewPrivileges", "User")
     if set(data) != set(need_keys):
         return False
-    path = str(USER_UNITS)
+    required = (str(USER_UNITS), str(DESIRED_STATE.parent))
     values = data["ReadWritePaths"].split()
-    return (path in values and values.count(path) == 1
-            and not any(value in ("/home", "/home/al", "/") for value in values)
+    return (all(values.count(path) == 1 for path in required)
+            and not any(value in ("/home", "/home/al", "/", "/etc", "/etc/jason")
+                        for value in values)
             and data["ProtectHome"] in ("read-only", "yes")
             and data["ProtectSystem"] == "strict"
             and data["NoNewPrivileges"] == "yes"
@@ -458,3 +469,410 @@ def executor_install_surface():
     need(reviewed_executor_user_unit_write_scope(raw),
          "OWNER_ROOT_SANDBOX_USER_UNIT_WRITE_NOT_APPROVED")
     return digest(_root_owned_plain(EXECUTOR_UNIT, expected_mode=0o644, maximum=16384))
+
+
+def _user_systemd(action: str, *unit_names: str) -> bytes:
+    """Existing manager bus only; never a transient unit or general shell."""
+    need(action in {"daemon-reload", "enable", "disable", "show"}
+         and ((action == "daemon-reload" and not unit_names)
+              or (action != "daemon-reload" and unit_names == (UNITS[1],))),
+         "EXACT_USER_SYSTEMD_OPERATION")
+    params = (("-p", "LoadState", "-p", "ActiveState", "-p", "UnitFileState",
+               "-p", "FragmentPath") if action == "show"
+              else ("--now",) if action in {"enable", "disable"} else ())
+    return install.run(
+        *install.AL, "/usr/bin/env", "-i",
+        "HOME=/home/al", "PATH=/usr/bin:/bin",
+        "XDG_RUNTIME_DIR=/run/user/1000",
+        "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus",
+        "/usr/bin/systemctl", "--user", action, *params, *unit_names, timeout=35,
+    )
+
+
+def _timer_status() -> dict:
+    raw = _user_systemd("show", UNITS[1]).decode()
+    result = {}
+    for line in raw.splitlines():
+        key, sep, value = line.partition("=")
+        need(sep and key not in result and key in
+             {"LoadState", "ActiveState", "UnitFileState", "FragmentPath"},
+             "USER_TIMER_INVALID_STATE")
+        result[key] = value
+    need(set(result) == {"LoadState", "ActiveState", "UnitFileState", "FragmentPath"},
+         "USER_TIMER_INCOMPLETE_READBACK")
+    return result
+
+
+def _unit_bytes(candidate: str) -> dict[str, bytes]:
+    source = reviewed_source_files(candidate)
+    return {unit: source[UNITS_ROOT + unit] for unit in UNITS}
+
+
+def _user_units_parent():
+    meta = USER_UNITS.lstat()
+    need(not USER_UNITS.is_symlink() and stat.S_ISDIR(meta.st_mode) and
+         meta.st_uid == USER_UID and meta.st_gid == USER_GID and
+         stat.S_IMODE(meta.st_mode) == 0o700,
+         "EXACT_USER_UNIT_DIRECTORY")
+
+
+def _unit_read(name: str, expected: bytes) -> bool:
+    need(name in UNITS, "UNREGISTERED_UNIT")
+    path = USER_UNITS / name
+    if not os.path.lexists(path):
+        return False
+    meta = path.lstat()
+    need(not path.is_symlink() and stat.S_ISREG(meta.st_mode) and
+         meta.st_uid == USER_UID and meta.st_gid == USER_GID and
+         stat.S_IMODE(meta.st_mode) == 0o600 and meta.st_nlink == 1 and
+         meta.st_size == len(expected), "EXACT_UNIT_METADATA_CHANGED")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        current = os.fstat(fd)
+        need((current.st_dev, current.st_ino) == (meta.st_dev, meta.st_ino)
+             and os.read(fd, len(expected) + 1) == expected, "EXACT_UNIT_BYTES_CHANGED")
+    finally:
+        os.close(fd)
+    return True
+
+
+def _create_unit(name: str, expected: bytes):
+    need(name in UNITS and 0 < len(expected) <= 16384, "REVIEWED_UNIT_CONTENT")
+    _user_units_parent()
+    path = USER_UNITS / name
+    need(not os.path.lexists(path), "REVIEWED_USER_TARGET_ALREADY_PRESENT")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    fd = os.open(path, flags, 0o600)
+    try:
+        os.fchown(fd, USER_UID, USER_GID)
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb", closefd=False) as dest:
+            dest.write(expected)
+            dest.flush()
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    install.sync(USER_UNITS)
+    need(_unit_read(name, expected), "USER_UNIT_WRITE_READBACK")
+
+
+def _remove_unit_if_original(name: str, expected: bytes):
+    _user_units_parent()
+    if _unit_read(name, expected):
+        (USER_UNITS / name).unlink()
+        install.sync(USER_UNITS)
+
+
+def _verified_active_timer():
+    row = _timer_status()
+    need(row == {"LoadState": "loaded", "ActiveState": "active",
+                 "UnitFileState": "enabled",
+                 "FragmentPath": str(USER_UNITS / UNITS[1])},
+         "TIMER_NOT_ACTIVE_AND_EXACTLY_LOADED")
+    return row
+
+
+def _verified_absent_timer():
+    row = _timer_status()
+    need(row["ActiveState"] != "active" and
+         row["UnitFileState"] in ("", "not-found", "disabled") and
+         row["FragmentPath"] in ("", "n/a"),
+         "TIMER_REMAINS_INSTALLED_OR_ACTIVE")
+    return row
+
+
+class RootRecoveryTimerNativeHost(RootRecoveryTimerHost):
+    """Existing Root-controlled signed transaction, never a second launcher."""
+
+    def _source_verified(self, plan):
+        raw = reviewed_source_files(plan.source_sha)
+        need({name: digest(value) for name, value in raw.items()} ==
+             plan.source_sha256, "SIGNED_SOURCE_FILE_HASHES_CHANGED")
+        _user_manager(raw[MANAGER])
+        return {name: raw[UNITS_ROOT + name] for name in UNITS}
+
+    def exact_held_before(self, plan):
+        need(self._held and self.plan == plan, "ORIGINAL_HOST_LOCK_AND_PLAN_REQUIRED")
+        validate_reviewed_plan(plan)
+        from tools import owner_objective_maintenance_anchor as anchor
+        anchor.verify_review_source(p, self.candidate, self.reviewed)
+        current = install.read(DESIRED_STATE, 0, 0o600, fixed_read=True)
+        need(current == plan.desired_before and
+             exact_policy_after(current) == plan.desired_after,
+             "ROOT_DESIRED_STATE_BEFORE_CHANGED")
+        current_root = self._protected()
+        current_root["root_executor_unit_sha256"] = executor_install_surface()
+        need(current_root == plan.root_snapshot, "SIGNED_ROOT_BREAKER_BEFORE_CHANGED")
+        need(self._protected_peers() == plan.peer_snapshot,
+             "PROTECTED_CONSUMER_IDENTITY_CHANGED")
+        _user_units_parent()
+        source = self._source_verified(plan)
+        need(all(not os.path.lexists(USER_UNITS / name) for name in UNITS),
+             "EXACT_NEW_TIMER_FILES_REQUIRED")
+        need(_timer_status()["ActiveState"] != "active",
+             "UNREVIEWED_TIMER_ACTIVITY")
+        return source
+
+    def _immutable_intent(self, plan, reference):
+        owner.reference_fields(reference)
+        return {
+            "schema_version": "1.0",
+            "action": ACTION,
+            "scope_sha256": plan.digest,
+            "scope": plan.scope(),
+            "original_signed_teams_claim": reference,
+            "desired_before_b64": __import__("base64").b64encode(plan.desired_before).decode(),
+            "desired_after_b64": __import__("base64").b64encode(plan.desired_after).decode(),
+            "source_hashes": plan.source_sha256,
+            "reviewed_user_unit_targets": [str(USER_UNITS / name) for name in UNITS],
+        }
+
+    def _original_intent(self, plan, reference):
+        path = self._path(plan, "intent")
+        actual = owner.document(install.read(path, 0, 0o400, maximum=262144))
+        need(actual == self._immutable_intent(plan, reference),
+             "IMMUTABLE_ORIGINAL_SIGNED_TIMER_INTENT_CHANGED")
+        return actual
+
+    def _protected_after(self, plan):
+        need(self._protected_peers() == plan.peer_snapshot,
+             "POST_ACTIVATION_PEER_CHANGED")
+        ctl = json.loads(install.read(CONTROL, 0, 0o600, fixed_read=True))
+        root = ctl.get("circuit_breaker") or {}
+        last = (ctl.get("last_known_good") or {}).get("manifest") or {}
+        need(last.get("revision") == plan.root_snapshot["lkg_revision"] and
+             last.get("complete") is True and
+             root.get("state") in ("open", "closed"), "ROOT_LKG_CHANGED")
+        if root["state"] == "closed":
+            need(root.get("reason") == "root_verified_revalidate" and
+                 root.get("revalidated_revision") ==
+                    plan.root_snapshot["lkg_revision"],
+                 "ROOT_CLOSED_WITHOUT_NATIVE_PROOF")
+        return {"lkg_revision": last["revision"], "breaker_state": root["state"]}
+
+    def _rollback_exact(self, plan, reference, source):
+        """Only exact files named by the already retained signed intent."""
+        need(self._held and self.plan == plan and
+             self._own_reference == reference, "SIGNED_ROLLBACK_LOCK")
+        self._original_intent(plan, reference)
+        timer = _timer_status()
+        if timer["UnitFileState"] == "enabled" or timer["ActiveState"] == "active":
+            _user_systemd("disable", UNITS[1])
+        for name in reversed(UNITS):
+            _remove_unit_if_original(name, source[name])
+        _user_systemd("daemon-reload")
+        _verified_absent_timer()
+        current = install.read(DESIRED_STATE, 0, 0o600, fixed_read=True)
+        if current == plan.desired_after:
+            install.write_root(DESIRED_STATE, plan.desired_after,
+                               plan.desired_before, 0o600)
+        else:
+            need(current == plan.desired_before,
+                 "ROOT_DESIRED_POLICY_FOREIGN_EDIT_DURING_ROLLBACK")
+        need(install.read(DESIRED_STATE, 0, 0o600, fixed_read=True) ==
+             plan.desired_before, "RESTORED_DESIRED_POLICY_READBACK")
+        self._protected_after(plan)
+        self._record(plan, "rollback", {
+            "status": "recovery_timer_exact_rollback_verified",
+            "scope_sha256": plan.digest,
+            "original_signed_teams_claim": reference,
+            "restored_root_desired_sha256": digest(plan.desired_before),
+            "timer_installed": False,
+        })
+        return "recovery_timer_exact_rollback_verified"
+
+    def activate_signed(self, plan, reference):
+        need(self._held and self.plan == plan and
+             self._own_reference == reference, "SIGNED_ORIGINAL_HOST_TRANSACTION")
+        source = self.exact_held_before(plan)
+        self._record(plan, "intent", self._immutable_intent(plan, reference))
+        try:
+            # The signed intent is durable *before* either user or Root write.
+            install.write_root(DESIRED_STATE, plan.desired_before,
+                               plan.desired_after, 0o600)
+            for name in UNITS:
+                _create_unit(name, source[name])
+            _user_systemd("daemon-reload")
+            _user_systemd("enable", UNITS[1])
+            status = _verified_active_timer()
+            need(all(_unit_read(name, source[name]) for name in UNITS),
+                 "SOURCE_UNIT_BYTES_NOT_READ_BACK")
+            need(install.read(DESIRED_STATE, 0, 0o600, fixed_read=True) ==
+                 plan.desired_after, "POST_ACTIVATION_DESIRED_STATE_CHANGED")
+            after = self._protected_after(plan)
+            self._record(plan, "result", {
+                "status": "recovery_timer_activation_verified",
+                "scope_sha256": plan.digest,
+                "original_signed_teams_claim": reference,
+                "timer": status,
+                "root": after,
+            })
+            return "recovery_timer_activation_verified"
+        except BaseException:
+            # A durable verified result is a commit boundary. If its
+            # publication succeeded before an exception, never undo an
+            # independently committed timer action or replay its claim.
+            if os.path.lexists(self._path(plan, "result")):
+                self.native_readback(plan, reference)
+                return "recovery_timer_activation_verified"
+            # Any undecidable partial effect remains in immutable intent and
+            # fails closed. Never remove an unknown user unit or foreign edit.
+            self._rollback_exact(plan, reference, source)
+            raise
+
+    def recover_signed(self, plan, reference):
+        """Only original retained claim; never retry new effects."""
+        need(self._held and self.plan == plan and
+             self._own_reference == reference, "RETAINED_SIGNED_ORIGINAL_LOCK")
+        self._original_intent(plan, reference)
+        result_path = self._path(plan, "result")
+        if os.path.lexists(result_path):
+            receipt = owner.document(install.read(result_path, 0, 0o400))
+            need(receipt.get("status") == "recovery_timer_activation_verified" and
+                 receipt.get("scope_sha256") == plan.digest and
+                 receipt.get("original_signed_teams_claim") == reference,
+                 "RETAINED_RESULT_CONFLICT")
+            self.native_readback(plan, reference)
+            return "recovery_timer_activation_verified"
+        source = self._source_verified(plan)
+        return self._rollback_exact(plan, reference, source)
+
+    def native_readback(self, plan, reference):
+        need(self._held and self.plan == plan and
+             self._own_reference == reference, "SIGNED_RELEASE_READBACK_LOCK")
+        self._original_intent(plan, reference)
+        receipt = owner.document(install.read(self._path(plan, "result"), 0, 0o400))
+        need(receipt.get("status") == "recovery_timer_activation_verified" and
+             receipt.get("scope_sha256") == plan.digest and
+             receipt.get("original_signed_teams_claim") == reference,
+             "ORIGINAL_VERIFIED_RESULT_REQUIRED")
+        source = self._source_verified(plan)
+        need(all(_unit_read(name, source[name]) for name in UNITS) and
+             _verified_active_timer() == receipt["timer"] and
+             install.read(DESIRED_STATE, 0, 0o600, fixed_read=True) ==
+                plan.desired_after, "INDEPENDENT_TIMER_POLICY_READBACK")
+        self._protected_after(plan)
+        return owner.native_receipt(plan, reference)
+
+
+def retained_original_plan(scope):
+    """Restore only original, durable before-images; no fresh source selection."""
+    import base64
+    need(type(scope) is dict and scope.get("action") == ACTION and
+         scope.get("scope_schema_id") == SCHEMA, "RETAINED_SCOPE_ACTION")
+    file = p.LEDGER / (digest(canonical(scope)) + ".intent.json")
+    row = owner.document(install.read(file, 0, 0o400, maximum=262144))
+    need(row.get("action") == ACTION and row.get("scope") == scope and
+         row.get("scope_sha256") == digest(canonical(scope)),
+         "RETAINED_SIGNED_TIMER_SCOPE")
+    before = base64.b64decode(row["desired_before_b64"], validate=True)
+    after = base64.b64decode(row["desired_after_b64"], validate=True)
+    plan = RecoveryTimerPlan(
+        scope["source_sha"], scope["reviewed_sha"], scope["rollback_sha"],
+        install.read(p.OWNER_POLICY, 0, 0o444, fixed_read=True),
+        install.read(p.CONFIG, 0, 0o600, fixed_read=True),
+        before, after, scope["source_sha256"],
+        scope["root_snapshot"], scope["protected_peer_snapshot"])
+    validate_reviewed_plan(plan)
+    need(plan.scope() == scope and row.get("source_hashes") == plan.source_sha256
+         and row.get("desired_before_b64") ==
+            base64.b64encode(plan.desired_before).decode()
+         and row.get("desired_after_b64") ==
+            base64.b64encode(plan.desired_after).decode(),
+         "RETAINED_SIGNED_TIMER_IMAGES_CHANGED")
+    return plan
+
+
+def dispatch_native_handoff(pins, body):
+    """Root-owned, exactly registered, original Teams claim is sole writer key."""
+    admission(pins)
+    need(type(body) is dict and
+         set(body) == {"scope_sha256", "reference"} and
+         re.fullmatch(r"[a-f0-9]{64}", body.get("scope_sha256", "")),
+         "ORIGINAL_SIGNED_HANDOFF_REQUIRED")
+    reference = owner.reference_fields(body["reference"])
+    from tools import owner_objective_maintenance_anchor as anchor
+    from tools import owner_objective_root_worker as worker
+    from tools.pmv4_teams_objective_store import RootObjectiveStore
+    from tools.scoped_backport_coordinated_host import verify_installed_policy
+    cfg, store, _ = anchor.context(p, pins)
+    offer = store.reviewed_offer(COMPONENT)
+    need(cfg.get("production_release_contract_version") == "2.0.0" and
+         offer is not None and
+         offer["scope"].get("action") == ACTION and
+         offer["scope"].get("scope_schema_id") == SCHEMA and
+         digest(canonical(offer["scope"])) == body["scope_sha256"],
+         "REGISTERED_SIGNED_TIMER_PROFILE_REQUIRED")
+    scope = offer["scope"]
+    host = RootRecoveryTimerNativeHost(scope["source_sha"], scope["reviewed_sha"])
+    retained = os.path.lexists(p.LEDGER / (body["scope_sha256"] + ".intent.json"))
+    plan = retained_original_plan(scope) if retained else host.inspect(
+        rollback_sha=scope["rollback_sha"])
+    host.plan = plan
+    reviewed = profile(plan)
+    need(plan.scope() == scope and
+         reviewed.material() == offer["profile"] and
+         reviewed.sha256 == offer["profile_sha256"],
+         "REVIEWED_TEAMS_SCOPE_CHANGED")
+    worker.TRUSTED = Path(__file__).parents[1]
+    authenticator, machines = worker.gateway_verifier(cfg, pins["files_sha256"])
+    verify_installed_policy()
+    ports = {
+        "authenticator": authenticator,
+        "allowed_machine_identities": machines,
+        "policy_digest": cfg["policy_digest"],
+        "registered_profiles": (reviewed,),
+        "allowed_components": frozenset({COMPONENT}),
+        "current_owner_identity": lambda tenant, oid: worker.active_owner(
+            cfg, tenant, oid, capabilities=tuple(
+                p.CAPABILITIES[op] for op in cfg["operations"])),
+    }
+    envelope = store._read(store._plan(reference["approval_id"]) /
+                           "verified-decision.json")["signed_envelope"]
+    decision = SignedRecoveryTimerDecision(
+        store=RootObjectiveStore(), approval_id=reference["approval_id"],
+        signed_envelope=envelope, verify_ports=ports,
+        clock=lambda: datetime.now(timezone.utc))
+    with host.lock():
+        if retained:
+            original, prior = decision.retained(plan)
+            need(original == reference and
+                 (prior is None or prior.get("status") in
+                  ("verified", "verified_rolled_back")),
+                 "RETAINED_TEAM_CLAIM_CHANGED")
+            host._own_reference = original
+            state = host.recover_signed(plan, original)
+        else:
+            authorized = decision.authorize(
+                plan, boundary_pins=host.boundary_pins(),
+                native_preflight=lambda ref: (
+                    ref == reference and bool(host.exact_held_before(plan))))
+            need(authorized == reference, "ORIGINAL_OWNER_CLAIM_CHANGED")
+            host._own_reference = authorized
+            try:
+                state = host.activate_signed(plan, authorized)
+            except BaseException:
+                rollback_path = host._path(plan, "rollback")
+                if not os.path.lexists(rollback_path):
+                    raise
+                state = host.recover_signed(plan, authorized)
+        if state == "recovery_timer_activation_verified":
+            decision.complete(plan, native_readback=lambda ref:
+                              host.native_readback(plan, ref))
+            outcome = "verified"
+        else:
+            need(state == "recovery_timer_exact_rollback_verified",
+                 "NON_TERMINAL_NATIVE_RECOVERY")
+            rollback_bytes = install.read(host._path(plan, "rollback"), 0, 0o400)
+            proof = digest(rollback_bytes)
+            store.complete_verified_rollback(
+                approval_id=reference["approval_id"], step_index=0,
+                at=datetime.now(timezone.utc),
+                native_proof=lambda claim: proof
+                    if claim.get("claim_id") == reference["claim_id"] else None)
+            outcome = "verified_rolled_back"
+    need(owner.document(install.read(p.ANCHOR_HANDOFF, 0, 0o400)) == body,
+         "RETAINED_ORIGINAL_ROOT_HANDOFF_CHANGED")
+    p.ANCHOR_HANDOFF.unlink()
+    install.sync(p.ANCHOR_HANDOFF.parent)
+    return {"status": outcome, "scope_sha256": plan.digest}
