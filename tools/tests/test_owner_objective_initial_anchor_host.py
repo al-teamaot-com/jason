@@ -189,6 +189,11 @@ def initial_host(tmp_path, monkeypatch):
         return elapsed[0]
     monkeypatch.setattr(install,"time",SimpleNamespace(monotonic=monotonic,sleep=lambda _:None))
     host=install.InitialAnchorHost(p,plan.source_sha,plan.reviewed_sha)
+    # Simulate the accepted original pre-Teams policy ONLY in the disposable
+    # historical transaction tests. Public Root CLI remains permanently
+    # denied for fresh legacy MCP proof even when Root policy is absent.
+    monkeypatch.setattr(install.InitialAnchorHost,"apply_initial",
+                        install.InitialAnchorHost._historical_pre_teams_initial)
     with host.lock():host.publish_offer(plan)
     def issue(*,approval_id="owner-mcp-"+"a"*32,at=None,owner_oid=signing.OWNER_OID):
         offer=p.initial_anchor_offer(plan)

@@ -1311,7 +1311,7 @@ class DattoRmmConnector(ConnectorBase):
             # needed. A very large default page has produced empty provider
             # collections even when software inventory exists.
             return f"/api/v2/audit/device/{device_uid}/software", {
-                "page": max(int(arguments.get("page", 1)), 1),
+                "page": max(int(arguments.get("page", 0)), 0),
                 "max": max(1, min(int(arguments.get("max", 50)), 50)),
             }
 
