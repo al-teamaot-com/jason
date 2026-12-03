@@ -298,6 +298,54 @@ class DevelopmentReleaseCoordinatorTests(unittest.TestCase):
         self.assertIn("Maximum open TODO engineering issues: **1**", rendered)
 
 
+    def test_advisory_board_never_claims_root_release_approval_is_not_required(self):
+        board = {
+            "generated_at": "2026-12-03T15:30:00+00:00",
+            "main_sha": "a" * 40,
+            "production": {"status": "revalidation_required"},
+            "preproduction": {"configured": True},
+            "release_attention": "none",
+            "development_recommendation": "none",
+            "pr_states": [],
+            "older_open_pr_count": 0,
+            "overlaps": [],
+            "support": [],
+            "todos": [],
+            "support_autonomy_policy": {},
+            "todo_autonomy_policy": {},
+            "production_policy": {"human_approval_required": False},
+            "autonomous_repair_policy": {
+                "human_approval_required_when_eligible": False,
+                "automatic_execution_enabled": True,
+                "execution_blocker": "none",
+            },
+        }
+        output = coordinator.render(board)
+        self.assertIn("Effective normal-release approval: **not verified", output)
+        self.assertIn("consult the current native Root policy", output)
+        self.assertIn("Legacy coordinator normal-release approval flag (configuration only): **no**", output)
+        self.assertIn("Legacy autonomous-repair approval flag (configuration only): **no**", output)
+        self.assertIn("Configured autonomous repair production execution (not a grant): **yes**", output)
+        self.assertNotIn("Human production approval required for normal releases: **no**", output)
+        self.assertNotIn("Human approval required for an eligible autonomous repair: **no**", output)
+        self.assertNotIn("Autonomous repair execution blocker: none", output)
+
+    def test_advisory_board_stays_non_authoritative_with_legacy_approval_true(self):
+        board = {
+            "generated_at": "2026-12-03T15:31:00+00:00",
+            "main_sha": "a" * 40, "production": {}, "preproduction": {},
+            "release_attention": "none", "development_recommendation": "none",
+            "pr_states": [], "older_open_pr_count": 0, "overlaps": [],
+            "support": [], "todos": [], "support_autonomy_policy": {},
+            "todo_autonomy_policy": {},
+            "production_policy": {"human_approval_required": True},
+            "autonomous_repair_policy": {"human_approval_required_when_eligible": True},
+        }
+        output = coordinator.render(board)
+        self.assertIn("Effective normal-release approval: **not verified", output)
+        self.assertIn("Legacy coordinator normal-release approval flag (configuration only): **yes**", output)
+        self.assertIn("Legacy autonomous-repair approval flag (configuration only): **yes**", output)
+
     def test_production_health_view_marks_stale_health_for_revalidation(self):
         production = {
             "status": "aligned_and_healthy",
