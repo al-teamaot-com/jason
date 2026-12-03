@@ -1,0 +1,169 @@
+"""Exact read-only Teams first-anchor review; no standalone Root authority."""
+from copy import deepcopy
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from tools import owner_objective_current_install_plan as p
+from tools import owner_objective_initial_anchor_teams as bridge
+from tools.owner_objective_authority_enrollment import owner_from
+from tools.pmv4_teams_objective_store import RootObjectiveStore
+from test_owner_objective_initial_anchor import initial_args
+
+
+@pytest.fixture
+def case(tmp_path,monkeypatch):
+    args=initial_args()
+    raw=(Path(__file__).resolve().parents[2] /
+         'config/jason-owner-authorization-profile.json').read_bytes()
+    args['evidence']['unchanged_files'][str(p.OWNER_POLICY)]=p.hash_bytes(raw)
+    plan=p.build_initial_anchor_plan(**args)
+    profile=bridge.reviewed_profile(plan)
+    assert profile.material()
+    root=tmp_path/'root-store';root.mkdir(mode=0o700)
+    store=RootObjectiveStore(root=root,production=False)
+    # Only the already-verified exact Root file is admitted, never an arbitrary
+    # transient source JSON or a signed release receipt on another channel.
+    monkeypatch.setattr(bridge.installed_reader,"read",lambda path,uid,mode,maximum=0:
+        b'{"schema_version":"1.0","production_freeze":false,"release_approval_channel":"signed_teams_owner_only"}'
+        if (path,uid,mode,maximum)==(bridge.RELEASE_POLICY,0,0o644,4096)
+        else pytest.fail("wrong Root policy file or custody"))
+    step=profile.expected_steps()[0]
+    claim={
+        'approval_id':'planapproval-'+'a'*32,
+        'plan_fingerprint':'a'*64,'step_index':0,
+        'claim_id':'b'*64,'owner_evidence_sha256':'c'*64,
+        'step_material':deepcopy(step),
+    }
+    observed=[]
+    def history(self,**kwargs):
+        observed.append(kwargs)
+        return deepcopy(claim),None
+    monkeypatch.setattr(RootObjectiveStore,'historical_native_claim',history)
+    signer=SimpleNamespace(authenticate=lambda envelope:'licensed-gateway')
+    licensed=owner_from(raw)
+    options=dict(plan=plan,store=store,approval_id=claim['approval_id'],
+         signed_envelope={'uninterpreted_by_this_adapter':True},
+         authenticator=signer,allowed_machine_identities=frozenset({'licensed-gateway'}),
+         owner_policy_bytes=raw,
+         current_owner_identity=lambda tenant,oid:
+            licensed.owner_principal if (tenant,oid)==(licensed.tenant,licensed.owner_oid) else None,
+         registered_profiles=(profile,))
+    return plan,profile,store,claim,observed,options
+
+
+def test_bridge_displays_one_exact_current_v1_original_teams_action(case):
+    plan,profile,store,claim,observed,options=case
+    before=next(file.before for file in plan.files if file.path==p.CONFIG)
+    previous=p.json.loads(before)
+    assert profile.component_id=='approval-infrastructure'
+    assert profile.maximum_lifetime_seconds==900
+    assert profile.policy_digest==previous['policy_digest']
+    assert len(profile.steps)==1
+    assert (profile.steps[0]['capability_name'],profile.steps[0]['capability_version'])==bridge.CONTRACT
+    args=profile.steps[0]['arguments']
+    assert args==dict(component_id='approval-infrastructure',
+        candidate_sha=plan.source_sha,rollback_sha=previous['source_sha'],
+        scope_sha256=plan.digest,
+        manifest_sha256=p.initial_anchor_offer(plan)['manifest_sha256'],
+        action_id=p.INITIAL_ANCHOR_ACTION,scope_schema_id=p.INITIAL_ANCHOR_SCHEMA)
+    assert 'owner-mcp' not in str(profile.material())
+    assert 'grant' not in args and 'provider' not in args
+    assert bridge.reviewed_profile(plan)==profile
+
+
+def test_retained_claim_requires_canonical_root_signed_gateway_and_live_owner(case):
+    _,_,store,claim,seen,options=case
+    ref=bridge.retained_original_claim(**options)
+    assert ref=={k:claim[k] for k in ('approval_id','plan_fingerprint','step_index','claim_id','owner_evidence_sha256')}
+    assert len(seen)==1
+    assert seen[0]['approval_id']==options['approval_id']
+    assert seen[0]['signed_envelope']==options['signed_envelope']
+    assert seen[0]['authenticator'] is options['authenticator']
+    assert seen[0]['allowed_machine_identities']==options['allowed_machine_identities']
+
+
+@pytest.mark.parametrize('fault',[
+    'missing_registered_profile','wrong_policy_profile','wrong_owner',
+    'wrong_hash','wrong_action','wrong_schema','wrong_capability',
+    'wrong_version','wrong_manifest','wrong_scope',
+    'old_mcp_reference','terminal_claim','wrong_signed_gateway',
+])
+def test_original_teams_claim_denies_unbound_or_consumed_authority(case,monkeypatch,fault):
+    plan,profile,store,claim,seen,options=case
+    if fault=='missing_registered_profile':options['registered_profiles']=()
+    elif fault=='wrong_policy_profile':options['registered_profiles']=(SimpleNamespace(policy_digest='0'*64),)
+    elif fault=='wrong_owner':options['current_owner_identity']=lambda *args:'admin'
+    elif fault=='wrong_hash':options['owner_policy_bytes']=options['owner_policy_bytes']+b'\n'
+    elif fault=='wrong_action':claim['step_material']['arguments']['action_id']='SOME-OTHER-ACTION'
+    elif fault=='wrong_schema':claim['step_material']['arguments']['scope_schema_id']='unknown-v1'
+    elif fault=='wrong_capability':claim['step_material']['capability_name']='release.production.native.promote'
+    elif fault=='wrong_version':claim['step_material']['capability_version']='2.0.0'
+    elif fault=='wrong_manifest':claim['step_material']['arguments']['manifest_sha256']='e'*64
+    elif fault=='wrong_scope':claim['step_material']['arguments']['scope_sha256']='e'*64
+    elif fault=='old_mcp_reference':claim['approval_id']='owner-mcp-'+'a'*32
+    elif fault=='terminal_claim':
+        monkeypatch.setattr(RootObjectiveStore,'historical_native_claim',
+            lambda *args,**kwargs:(deepcopy(claim),{'status':'verified'}))
+    elif fault=='wrong_signed_gateway':options['authenticator']=object()
+    with pytest.raises((PermissionError,ValueError,TypeError,KeyError,AttributeError)):
+        bridge.retained_original_claim(**options)
+
+
+def test_no_root_staging_native_claim_issue_or_production_operation(case,monkeypatch):
+    _,_,_,_,_,options=case
+    forbidden=('claim','stage','deliver','admit','complete_from_native_readback',
+               'complete_verified_rollback')
+    for name in forbidden:
+        monkeypatch.setattr(RootObjectiveStore,name,
+            lambda *args,**kwargs:pytest.fail('read-only bridge attempted Root mutation: '+name))
+    assert bridge.retained_original_claim(**options)
+
+
+def test_same_card_cannot_be_repurposed_to_another_initial_target(case):
+    plan,profile,store,claim,seen,options=case
+    changed=deepcopy(plan)
+    changed.evidence['consumer_states']['jason-runtime']['id']='f'*64
+    # Rebuilds exact source scope on each use. A changed before-image invalidates
+    # the registered original card before the canonical Root claim is consulted.
+    with pytest.raises(PermissionError):
+        bridge.retained_original_claim(**dict(options,plan=changed))
+
+
+def test_source_only_adapter_does_not_add_an_installed_native_operation():
+    from tools.owner_objective_root_worker import current_registration
+    from tools import owner_objective_current_install_plan as p
+    # The bridge intentionally defines NO Root registration method or command.
+    assert not hasattr(bridge,'activate')
+    assert not hasattr(bridge,'dispatch')
+    assert not hasattr(bridge,'apply')
+    assert not hasattr(bridge,'issue')
+    assert bridge.COMPONENT=='approval-infrastructure'
+    assert p.INITIAL_ANCHOR_ACTION.startswith('ADMIT-EXACT-')
+
+
+@pytest.mark.parametrize('raw',[
+    b'{"schema_version":"1.0","production_freeze":false,"release_approval_channel":"legacy_oauth_owner"}',
+    b'{"schema_version":"1.0","production_freeze":true,"release_approval_channel":"signed_teams_owner_only"}',
+    b'{"schema_version":"1.0","production_freeze":0,"release_approval_channel":"signed_teams_owner_only"}',
+    b'{"schema_version":"2.0","production_freeze":false,"release_approval_channel":"signed_teams_owner_only"}',
+    b'{"schema_version":"1.0","production_freeze":false,"release_approval_channel":"signed_teams_owner_only","owner_override":true}',
+    b'{"schema_version":"1.0","schema_version":"1.0","production_freeze":false,"release_approval_channel":"signed_teams_owner_only"}',
+    b'not-json',
+])
+def test_live_root_policy_drift_denied_before_original_claim(case,monkeypatch,raw):
+    _,_,_,_,seen,options=case
+    monkeypatch.setattr(bridge.installed_reader,'read',lambda *args,**kwargs:raw)
+    with pytest.raises((PermissionError,ValueError)):
+        bridge.retained_original_claim(**options)
+    assert seen==[]
+
+
+def test_unreadable_root_policy_fails_closed_before_claim(case,monkeypatch):
+    _,_,_,_,seen,options=case
+    monkeypatch.setattr(bridge.installed_reader,'read',lambda *args,**kwargs:
+        (_ for _ in ()).throw(PermissionError('FILE_IDENTITY')))
+    with pytest.raises(PermissionError,match='FILE_IDENTITY'):
+        bridge.retained_original_claim(**options)
+    assert seen==[]
