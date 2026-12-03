@@ -480,3 +480,42 @@ def test_approved_status_values_are_configuration_bounded():
         ))
         with pytest.raises(MsaMappingError):
             MsaPolicy.from_mapping(json.loads(current))
+
+
+
+def test_existing_j102_write_authority_msa_boundary_bridge_when_installed(env):
+    # The existing IT Glue writer is introduced in companion draft PR #2734.
+    # Mapping-only source skips; after both reviewed branches are integrated,
+    # this same test becomes a durable cross-component acceptance gate.
+    pytest.importorskip("jason_runtime.it_glue_record_management")
+    from types import SimpleNamespace
+    from connectors.core.contracts import ConnectorAuthorizationError, ConnectorContext
+    from jason_runtime.it_glue_record_management import ValidatedClientItGlueWriteAuthority
+
+    class BoundRequester:
+        def find_active_by_jason_identity(self, *, jason_identity_id):
+            if jason_identity_id == "synthetic-owner-technician":
+                return SimpleNamespace(email_address="technician@teamaot.com")
+            return None
+
+    control, catalog, repo, audit, approval, _ = env
+    catalog.company_row["creditHold"] = None  # Live Company API format.
+    confirm(control, review(control))
+    gate = MsaEligibleBoundaryReader(boundaries=repo, eligibility=control)
+    authority = ValidatedClientItGlueWriteAuthority(
+        bindings=BoundRequester(), boundaries=repo, msa_verifier=gate)
+    context = ConnectorContext(
+        correlation_id="msa-writer-integration-test",
+        principal_id="synthetic-owner-technician",
+        organization_id="aot", client_id="101",
+        capability="it_glue.document.update", mode="execute",
+    )
+    authority.require_authorized(context)
+    assert authority.organization_id_for_client(client_id="101") == 202
+    catalog.company_row["accountStatus"] = "Credit Hold"
+    with pytest.raises(ConnectorAuthorizationError, match="ACTIVE_MSA_AND_PSA"):
+        authority.require_authorized(context)
+    catalog.company_row["accountStatus"] = "Active"
+    catalog.itglue["attributes"]["short-name"] = "WRONG-PSA"
+    with pytest.raises(ConnectorAuthorizationError, match="ACTIVE_MSA_AND_PSA"):
+        authority.require_authorized(context)
