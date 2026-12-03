@@ -164,3 +164,43 @@ def test_initial_unit_delta_preserves_fixed_executor_and_sandbox(fault):
     args["observed"][p.EXECUTOR_UNIT] = before
     with pytest.raises(PermissionError, match="INITIAL_ANCHOR_FIXED_EXECUTOR"):
         p.build_initial_anchor_plan(**args)
+
+
+def test_first_trust_binds_only_exact_timer_restore_write_directories():
+    args = initial_args()
+    original = args['observed'][p.EXECUTOR_UNIT]
+    plan = p.build_initial_anchor_plan(**args)
+    after = next(file.after for file in plan.files if file.path == p.EXECUTOR_UNIT)
+    addition = b''.join(('ReadWritePaths=' + str(path) + '\n').encode()
+                        for path in (p.INITIAL_ANCHOR_GENERATIONS,
+                                     *p.INITIAL_ANCHOR_TIMER_WRITE_PATHS))
+    retained = ('ReadWritePaths=' + str(p.TRUSTED) + '\n').encode()
+    assert original.count(retained) == 1
+    assert after == original.replace(retained, retained + addition, 1)
+    assert len(p.INITIAL_ANCHOR_TIMER_WRITE_PATHS) == 2
+    assert p.HOST_POLICY.parent in p.INITIAL_ANCHOR_TIMER_WRITE_PATHS
+    assert b'ReadWritePaths=/home\n' not in after
+    assert b'ReadWritePaths=/etc\n' not in after
+    assert b'ProtectHome=read-only\n' in after
+    assert b'ProtectSystem=strict\n' in after
+    assert b'NoNewPrivileges=yes\n' in after
+    assert plan.scope()['files'] != []
+    assert next(file.before for file in plan.files
+                if file.path == p.EXECUTOR_UNIT) == original
+    assert next(file.after for file in plan.files
+                if file.path == p.EXECUTOR_UNIT) == after
+
+
+@pytest.mark.parametrize('value', [
+    b'ReadWritePaths=/home\n',
+    b'ReadWritePaths=/home/al\n',
+    b'ReadWritePaths=/etc\n',
+    b'ReadWritePaths=/\n',
+    b'ReadWritePaths=/home/al/.config/systemd/user\n',
+    b'ReadWritePaths=/etc/jason/release-readback-recovery\n',
+])
+def test_first_trust_fails_closed_on_preexisting_broad_or_duplicate_grant(value):
+    args = initial_args()
+    args['observed'][p.EXECUTOR_UNIT] += value
+    with pytest.raises(PermissionError, match='INITIAL_ANCHOR_FIXED_EXECUTOR'):
+        p.build_initial_anchor_plan(**args)

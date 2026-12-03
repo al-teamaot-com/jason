@@ -773,21 +773,40 @@ INITIAL_ANCHOR_ACTION = "ADMIT-EXACT-INITIAL-INDEPENDENT-ANCHOR"
 INITIAL_ANCHOR_SCHEMA = "initial-independent-anchor-admission-v1"
 INITIAL_ANCHOR_BOOTSTRAP = CONTROL / "owner-objective-maintenance-bootstrap.json"
 INITIAL_ANCHOR_GENERATIONS = BASE / "anchor-generations"
+# The exact user timer and Root desired-policy directories are introduced by
+# the separately signed first-trust release. These paths do not grant Root a
+# general /home or /etc write exception, and an old approval cannot select them.
+INITIAL_ANCHOR_TIMER_WRITE_PATHS = (
+    Path("/home/al/.config/systemd/user"),
+    HOST_POLICY.parent,
+)
 INITIAL_ANCHOR_CONSUMERS = ("jason-runtime", "jason-mcp-pilot")
 INITIAL_ANCHOR_MAX_BYTES = 8_000_000
 
 
 def initial_anchor_unit(before):
-    """Preserve the enrolled fixed launcher; add its sole generation write root."""
+    """One signed exact unit delta: generation and bounded timer write roots.
+
+    This is a *future reviewed after-image*, never a current permission grant.
+    The installed original V1 executor cannot self-authorize this adjustment.
+    """
     expected = ("ExecStart=/usr/bin/python3 -I -B " + str(ANCHOR / ANCHOR_ENTRY) + "\n").encode()
     retained = ("ReadWritePaths=" + str(TRUSTED) + "\n").encode()
-    added = ("ReadWritePaths=" + str(INITIAL_ANCHOR_GENERATIONS) + "\n").encode()
-    need(isinstance(before, bytes) and before.count(expected) == 1
+    permitted = (INITIAL_ANCHOR_GENERATIONS, *INITIAL_ANCHOR_TIMER_WRITE_PATHS)
+    added = b"".join(("ReadWritePaths=" + str(path) + "\n").encode()
+                     for path in permitted)
+    need(isinstance(before, bytes), "INITIAL_ANCHOR_FIXED_EXECUTOR")
+    existing = [line.split(b"=", 1)[1].split()
+                for line in before.splitlines() if line.startswith(b"ReadWritePaths=")]
+    current_paths = [item for row in existing for item in row]
+    need(before.count(expected) == 1
          and before.count(b"ExecStart=") == 1 and before.count(retained) == 1
+         and before.count(b"ProtectHome=read-only\n") == 1
          and before.count(b"ProtectSystem=strict\n") == 1
          and before.count(b"NoNewPrivileges=yes\n") == 1
          and before.count(b"Restart=on-failure\n") == 1
-         and str(INITIAL_ANCHOR_GENERATIONS).encode() not in before,
+         and all(str(path).encode() not in current_paths for path in permitted)
+         and not {b"/", b"/etc", b"/home", b"/home/al"} & set(current_paths),
          "INITIAL_ANCHOR_FIXED_EXECUTOR")
     return before.replace(retained, retained + added, 1)
 
