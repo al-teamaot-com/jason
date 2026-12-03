@@ -274,11 +274,37 @@ as the concrete read-backed provider gate. The original AOT internal pilot
 and is not treated as an MSA customer. Arbitrary nonnumeric client IDs are
 denied.
 
-**Release prerequisite:** The current production composition does **not**
-supply this independent MSA verifier and therefore cannot grant customer
-write access even if another release activates the base IT Glue profile.
-Wire the #2944 verified read-backed gate to this port using the shared
-canonical boundary ledger and properly scoped provider-read credentials
-under an exact governed release, then independently test active, lapsed,
-credit-hold, wrong-PSA and cross-client cases. No source-only tests or
-reviewed mappings constitute production write authority.
+**December 3 — source composition wiring completed (NOT DEPLOYED):** The
+original J-102 runtime composition now calls
+`current_msa_write_gate_from_environment()` only when the exact IT Glue
+write profile is active. Its `active-contract-psa-v1` optional gate resolves
+the separately reviewed MSA policy and provider-backed
+`MsaEligibleBoundaryReader` from mapping PR #2944 and injects that port into
+the existing `ValidatedClientItGlueWriteAuthority`. Only the existing
+Autotask and IT Glue read AppRoles are accepted; the verified native
+provider PSA numbers, status UDF, active MSA dates and reverse mapping must
+agree at **every** customer mutation. The verifier never borrows the write
+credential and cannot write or approve a mapping. The new *optional* Compose
+file `infrastructure/jason-runtime/compose.it-glue-msa-gate.yaml` binds only
+one read-only policy file and explicit reader service identity; no new
+container/service or altered default runtime.
+
+Without the gate, **numeric customer writes are still denied**; the original
+separately authorized `client-aot-internal` pilot remains distinct and
+never becomes a customer MSA exception. With the gate activated, missing
+source, policy, AppRole, provider read, current MSA, active Autotask account
+Status UDF, PSA sync or exact mapping causes a hard denial, not fallback.
+
+Live AOT Autotask Company reads independently confirmed `Status` UDF
+`Active` for active managed clients and `Credit Hold` for an inactive
+on-hold customer; that existing provider-owned field is now configured as a
+positive customer account status attestation rather than relying on the
+nonexistent top-level `creditHold` field. This must remain under the
+existing Autotask billing-account maintenance rules. It is not a claim
+that an independent accounting provider has cleared an account.
+
+**Unresolved production release controls**: exact candidate approval under
+the protected release manager, root-managed write AppRole custody, the
+Teams-bound canonical matching ledger writer, trusted Grafana Owner
+identity transport, on-site acceptance/rollback and negative client access
+verification. Source tests or a draft PR never grant production permission.

@@ -20,7 +20,10 @@ from jason_runtime.it_glue_record_management import (
     CONTENT_PROFILE_VALUE, ATTACHMENT_PROFILE_VALUE, NOTES_PROFILE_VALUE,
     CONTENT_CANONICAL_CAPABILITIES, ATTACHMENT_CANONICAL_CAPABILITIES,
     ItGlueWriteActivationError, ValidatedClientItGlueWriteAuthority,
-    build_it_glue_write_invoker, register_it_glue_write_foundation,
+    build_it_glue_write_invoker, current_msa_write_gate_from_environment,
+    build_current_it_glue_msa_verifier, MSA_GATE_PROFILE_ENV,
+    MSA_GATE_PROFILE, MSA_POLICY_PATH_ENV, MSA_READER_ID_ENV,
+    register_it_glue_write_foundation,
     register_it_glue_write_invoker, PROVIDER_ID,
 )
 
@@ -321,3 +324,60 @@ def test_msa_provider_verification_exception_fails_closed():
     authority = ValidatedClientItGlueWriteAuthority(Bindings(), b, Unavailable())
     with pytest.raises(ConnectorAuthorizationError, match="ACTIVE_MSA_AND_PSA_LINK_REQUIRED"):
         authority.require_authorized(context(client="101"))
+
+
+def test_writer_msa_gate_remains_source_off_and_binds_no_new_credentials(monkeypatch):
+    monkeypatch.delenv(MSA_GATE_PROFILE_ENV, raising=False)
+    assert current_msa_write_gate_from_environment(
+        openbao_url="http://openbao:8200", transport=object(),
+        audit=object(), boundaries=Boundaries()) is None
+
+
+@pytest.mark.parametrize("profile", ["enabled", "MSA", "off", "unbounded"])
+def test_writer_msa_gate_invalid_profiles_fail_closed(monkeypatch, profile):
+    monkeypatch.setenv(MSA_GATE_PROFILE_ENV, profile)
+    with pytest.raises(ItGlueWriteActivationError, match="GATE_PROFILE_INVALID"):
+        current_msa_write_gate_from_environment(
+            openbao_url="http://openbao:8200", transport=object(),
+            audit=object(), boundaries=Boundaries())
+
+
+def test_writer_msa_gate_incomplete_required_config_denied(monkeypatch):
+    monkeypatch.setenv(MSA_GATE_PROFILE_ENV, MSA_GATE_PROFILE)
+    monkeypatch.delenv(MSA_POLICY_PATH_ENV, raising=False)
+    monkeypatch.delenv(MSA_READER_ID_ENV, raising=False)
+    with pytest.raises(ItGlueWriteActivationError, match="EXACT_CONFIG_REQUIRED"):
+        current_msa_write_gate_from_environment(
+            openbao_url="http://openbao:8200", transport=object(),
+            audit=object(), boundaries=Boundaries())
+
+
+def test_writer_msa_gate_no_shared_or_unprovisioned_read_approle(monkeypatch, tmp_path):
+    role = tmp_path / "one-role"
+    secret = tmp_path / "one-secret"
+    role.write_text("synthetic")
+    secret.write_text("synthetic")
+    policy = tmp_path / "source-policy.json"
+    policy.write_text('{"schema_version":"1.0","mapping_profile":"manual-msa-reviewed-v1",'
+                      '"default_write_enabled":false,"eligible_contract_policy":{}}')
+    with pytest.raises(ItGlueWriteActivationError, match="SEPARATE_READ_APPROLE_REQUIRED"):
+        build_current_it_glue_msa_verifier(
+            openbao_url="http://openbao:8200", transport=object(), audit=object(),
+            boundaries=Boundaries(), policy_path=policy, reader_identity="admin",
+            autotask_role=role, autotask_secret=secret,
+            itglue_role=role, itglue_secret=secret,
+        )
+
+
+def test_writer_msa_gate_missing_policy_does_not_fallback_to_allow(tmp_path):
+    role_paths = [tmp_path / f"role-{i}" for i in range(4)]
+    for file in role_paths:
+        file.write_text("synthetic")
+    with pytest.raises(ItGlueWriteActivationError, match="APPROVED_POLICY_REQUIRED"):
+        build_current_it_glue_msa_verifier(
+            openbao_url="http://openbao:8200", transport=object(), audit=object(),
+            boundaries=Boundaries(), policy_path=tmp_path / "absent-policy.json",
+            reader_identity="owner-bound-read",
+            autotask_role=role_paths[0], autotask_secret=role_paths[1],
+            itglue_role=role_paths[2], itglue_secret=role_paths[3],
+        )

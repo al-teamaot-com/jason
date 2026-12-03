@@ -6,6 +6,7 @@ mapping plus trusted Entra/Jason identity are mandatory. Default OFF.
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 from dataclasses import dataclass, replace
@@ -46,6 +47,15 @@ WRITE_ROLE_PATH = Path("/run/jason-secrets/openbao/it-glue-write/role_id")
 WRITE_SECRET_PATH = Path("/run/jason-secrets/openbao/it-glue-write/secret_id")
 WRITE_CLAIMS_PATH = Path("/var/lib/jason/authority/itglue-create-claims.sqlite3")
 MAP_DB_PATH = Path("/var/lib/jason/authority/client-boundaries.sqlite3")
+MSA_AUTOTASK_READ_ROLE = Path("/run/jason-secrets/openbao/autotask/role_id")
+MSA_AUTOTASK_READ_SECRET = Path("/run/jason-secrets/openbao/autotask/secret_id")
+MSA_ITGLUE_READ_ROLE = Path("/run/jason-secrets/openbao/it-glue/role_id")
+MSA_ITGLUE_READ_SECRET = Path("/run/jason-secrets/openbao/it-glue/secret_id")
+MSA_GATE_PROFILE_ENV = "JASON_ITGLUE_MSA_GATE_PROFILE"
+MSA_GATE_PROFILE = "active-contract-psa-v1"
+MSA_POLICY_PATH_ENV = "JASON_ITGLUE_MSA_POLICY_FILE"
+MSA_READER_ID_ENV = "JASON_ITGLUE_MSA_READER_PRINCIPAL_ID"
+
 CANONICAL_CAPABILITIES = {
     "documentation.flexible.asset.create": "it_glue.flexible_asset.create",
     "documentation.flexible.asset.update": "it_glue.flexible_asset.update",
@@ -164,6 +174,108 @@ class ValidatedClientItGlueWriteAuthority:
         elif client_id != "client-aot-internal":
             raise ConnectorAuthorizationError("IT_GLUE_NON_MSA_CLIENT_DENIED")
         return org_id
+
+
+def build_current_it_glue_msa_verifier(
+    *, openbao_url: str, transport: HttpTransport, audit: AuditSink,
+    boundaries: ClientBoundaryRepository, policy_path: Path, reader_identity: str,
+    autotask_role: Path = MSA_AUTOTASK_READ_ROLE,
+    autotask_secret: Path = MSA_AUTOTASK_READ_SECRET,
+    itglue_role: Path = MSA_ITGLUE_READ_ROLE,
+    itglue_secret: Path = MSA_ITGLUE_READ_SECRET,
+) -> CurrentMsaClientVerifier:
+    """Opt-in read-backed MSA gate over existing two provider read AppRoles.
+
+    Never reuse the write AppRole, accept an unauthenticated actor selector or
+    silently replace a missing MSA policy with an unconditional allow.
+    The provider reader reads minimal company/contract/organization metadata;
+    the existing J-102 authority checks requester and client before invoking.
+    """
+    if (not isinstance(reader_identity, str) or not reader_identity.strip()
+            or reader_identity.startswith("jason-autonomy")
+            or reader_identity == "anonymous"):
+        raise ItGlueWriteActivationError("IT_GLUE_MSA_READER_IDENTITY_REQUIRED")
+    sources = (autotask_role, autotask_secret, itglue_role, itglue_secret)
+    if (any(p.is_symlink() or not p.is_file() for p in sources)
+            or len({str(p.resolve()) for p in sources}) != 4):
+        raise ItGlueWriteActivationError("IT_GLUE_MSA_EXISTING_SEPARATE_READ_APPROLE_REQUIRED")
+    if (policy_path.is_symlink() or not policy_path.is_file()
+            or policy_path.stat().st_size > 16384):
+        raise ItGlueWriteActivationError("IT_GLUE_MSA_APPROVED_POLICY_REQUIRED")
+    try:
+        payload = json.loads(policy_path.read_text())
+    except (ValueError, OSError) as exc:
+        raise ItGlueWriteActivationError("IT_GLUE_MSA_POLICY_INVALID") from exc
+    if (not isinstance(payload, dict)
+            or payload.get("mapping_profile") != "manual-msa-reviewed-v1"
+            or payload.get("default_write_enabled") is not False
+            or payload.get("schema_version") != "1.0"
+            or not isinstance(payload.get("eligible_contract_policy"), dict)):
+        raise ItGlueWriteActivationError("IT_GLUE_MSA_POLICY_NOT_GOVERNED")
+    # Lazily import the tested MSA reader, provided by the separately reviewed
+    # Grafana mapping source. Missing source in a partial release fails closed.
+    from jason_runtime.itglue_msa_catalog import ExistingItGlueMsaCatalog
+    from jason_runtime.itglue_msa_mapping import (
+        GovernedMsaMapping, MsaEligibleBoundaryReader, MsaPolicy,
+    )
+    from connectors.autotask.connector import AutotaskConnector
+    from connectors.it_glue.connector import ItGlueConnector
+    from connectors.core.openbao_secrets import DEFAULT_FIELDS, DEFAULT_MAPPINGS
+    policy = MsaPolicy.from_mapping(payload["eligible_contract_policy"])
+    autotask_resolver = OpenBaoSecretResolver(
+        base_url=openbao_url, role_id_path=autotask_role,
+        secret_id_path=autotask_secret,
+        mappings={"autotask.readonly": DEFAULT_MAPPINGS["autotask.readonly"]},
+        allowed_fields={"autotask.readonly": DEFAULT_FIELDS["autotask.readonly"]},
+    )
+    itglue_resolver = OpenBaoSecretResolver(
+        base_url=openbao_url, role_id_path=itglue_role,
+        secret_id_path=itglue_secret,
+        mappings={"it_glue.readonly": DEFAULT_MAPPINGS["it_glue.readonly"]},
+        allowed_fields={"it_glue.readonly": DEFAULT_FIELDS["it_glue.readonly"]},
+    )
+    catalog = ExistingItGlueMsaCatalog(
+        autotask=AutotaskConnector(
+            secrets=autotask_resolver, transport=transport, audit=audit),
+        itglue=ItGlueConnector(
+            secrets=itglue_resolver, transport=transport, audit=audit),
+        actor_identity=reader_identity, policy=policy,
+    )
+
+    class _NoUnapprovedMappingWrites:
+        @staticmethod
+        def approved(**_):
+            return False
+
+    eligibility = GovernedMsaMapping(
+        inventory=catalog, boundaries=boundaries, audit=audit,
+        approval=_NoUnapprovedMappingWrites(), policy=policy,
+    )
+    return MsaEligibleBoundaryReader(boundaries=boundaries, eligibility=eligibility)
+
+
+def current_msa_write_gate_from_environment(
+    *, openbao_url: str, transport: HttpTransport, audit: AuditSink,
+    boundaries: ClientBoundaryRepository,
+) -> CurrentMsaClientVerifier | None:
+    """None keeps only the existing narrowly approved AOT internal pilot.
+
+    A managed customer is still categorically denied unless a separately
+    configured, pinned MSA gate profile and provider readers are present.
+    """
+    profile = os.getenv(MSA_GATE_PROFILE_ENV, "").strip()
+    if not profile:
+        return None
+    if profile != MSA_GATE_PROFILE:
+        raise ItGlueWriteActivationError("IT_GLUE_MSA_GATE_PROFILE_INVALID")
+    path = os.getenv(MSA_POLICY_PATH_ENV, "").strip()
+    actor = os.getenv(MSA_READER_ID_ENV, "").strip()
+    if not path or not actor:
+        raise ItGlueWriteActivationError("IT_GLUE_MSA_GATE_EXACT_CONFIG_REQUIRED")
+    return build_current_it_glue_msa_verifier(
+        openbao_url=openbao_url, transport=transport, audit=audit,
+        boundaries=boundaries, policy_path=Path(path), reader_identity=actor,
+    )
 
 
 def _definition(*, now: datetime, name: str):

@@ -41,6 +41,7 @@ from jason_runtime.dnsfilter_mcp_mutation import (
     register_dnsfilter_mcp_mutation_runtime_foundation,
 )
 from jason_runtime.it_glue_record_management import (
+    current_msa_write_gate_from_environment,
     build_it_glue_write_invoker,
     register_it_glue_write_foundation,
     register_it_glue_write_invoker,
@@ -2391,6 +2392,16 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
 
     provider_boundary_store = SQLiteClientBoundaryStore(microsoft_boundary_db)
     provider_boundaries = SQLiteClientBoundaryRepository(provider_boundary_store)
+    it_glue_msa_verifier = (
+        current_msa_write_gate_from_environment(
+            openbao_url=settings.openbao_url,
+            transport=http_transport,
+            audit=ConnectorEventAudit(orchestration_events),
+            boundaries=provider_boundaries,
+        )
+        if it_glue_write_activation.enabled
+        else None
+    )
     it_glue_write_invoker = (
         build_it_glue_write_invoker(
             openbao_url=settings.openbao_url,
@@ -2398,6 +2409,7 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
             audit=ConnectorEventAudit(orchestration_events),
             bindings=source_authorization_bindings,
             boundaries=provider_boundaries,
+            msa_verifier=it_glue_msa_verifier,
         )
         if it_glue_write_activation.enabled
         else None
