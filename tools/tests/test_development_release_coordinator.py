@@ -346,6 +346,28 @@ class DevelopmentReleaseCoordinatorTests(unittest.TestCase):
         self.assertIn("Legacy coordinator normal-release approval flag (configuration only): **yes**", output)
         self.assertIn("Legacy autonomous-repair approval flag (configuration only): **yes**", output)
 
+    def test_parallel_development_flag_is_never_live_admission_authority(self):
+        board = {
+            "generated_at": "2026-12-03T15:31:00+00:00",
+            "main_sha": "a" * 40, "production": {}, "preproduction": {},
+            "release_attention": "none", "development_recommendation": "none",
+            "pr_states": [], "older_open_pr_count": 0, "overlaps": [],
+            "support": [], "todos": [], "support_autonomy_policy": {},
+            "todo_autonomy_policy": {}, "production_policy": {},
+            "autonomous_repair_policy": {},
+        }
+        for setting, expected in ((True, "yes"), (False, "no"), (None, "unknown")):
+            board["parallel_development_policy"] = setting
+            output = coordinator.render(board)
+            self.assertIn(
+                "Configured parallel development (not work admission): **"
+                + expected + "**", output,
+            )
+            self.assertIn(
+                "Effective development concurrency admission: **not verified", output,
+            )
+            self.assertNotIn("Parallel development allowed: **yes**", output)
+
     def test_production_health_view_marks_stale_health_for_revalidation(self):
         production = {
             "status": "aligned_and_healthy",
