@@ -485,6 +485,8 @@ PRODUCTION_ACTION_SCOPES = {
     "PUBLISH-EXACT-ROOT-JSON-POLICY": "root-json-policy-publication-v1",
     "ACTIVATE-EXACT-BOUNDED-POSTRETIREMENT-ENGINEERING-REVIEW":
         "bounded-engineering-activation-v1",
+    "RESTORE-EXACT-ROOT-BREAKER-RECOVERY-TIMER":
+        "root-breaker-recovery-timer-release-v1",
 }
 PRODUCTION_PUBLICATION = (
     "PUBLISH-EXACT-EXTERNAL-TICKET-JSON-SELECTION", "external-ticket-json-selection-v1")
