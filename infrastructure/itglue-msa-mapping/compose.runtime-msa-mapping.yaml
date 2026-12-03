@@ -8,6 +8,7 @@ services:
       JASON_ITGLUE_MSA_MAPPING_RUNTIME_PROFILE: teams-exact-boundary-v1
       JASON_ITGLUE_MSA_POLICY_FILE: /run/jason-config/itglue-msa-policy.json
       JASON_ITGLUE_MSA_OWNER_IDENTITY_ID: ${JASON_ITGLUE_MSA_OWNER_IDENTITY_ID:?exact approved AOT Owner Entra identity required}
+      JASON_ITGLUE_MSA_REQUESTER_SERVICE_IDENTITY_ID: ${JASON_ITGLUE_MSA_REQUESTER_SERVICE_IDENTITY_ID:?separate enrolled Jason service requester required}
       JASON_ITGLUE_MSA_OWNER_GRAFANA_LOGIN: ${JASON_ITGLUE_MSA_OWNER_GRAFANA_LOGIN:?trusted server Grafana login required}
       JASON_ITGLUE_MSA_READER_PRINCIPAL_ID: ${JASON_ITGLUE_MSA_READER_PRINCIPAL_ID:?approved provider-read service identity required}
     volumes:

@@ -34,8 +34,11 @@ class ExistingSignedApprovalReceipts(Protocol):
 class CanonicalMsaTeamsPlanApproval:
     """Existing signed Teams plan: not a browser approval or second engine.
 
-    `owner_identity_id` must come from an authenticated, fixed, governed
-    Microsoft-to-Jason identity binding. `owner_grafana_login` must be
+    `owner_identity_id` approves using Microsoft Teams and never becomes
+    the provider-write requester. `requester_service_identity_id` is Jason's
+    separate enrolled workload executing the exact client-scoped action.
+    This preserves the Owner's existing Microsoft identity client boundary,
+    which must never be expanded to customer IDs. `owner_grafana_login` is
     server-verified Grafana login (not the user's POST body). This does not
     establish that Grafana currently forwards trusted identity in production.
     """
@@ -44,6 +47,7 @@ class CanonicalMsaTeamsPlanApproval:
     requests: PlanRequestRepository
     grants: PlanGrantLedger
     owner_identity_id: str
+    requester_service_identity_id: str
     owner_grafana_login: str
     organization_id: str = "aot"
     now: Callable[[], datetime] = field(
@@ -53,6 +57,8 @@ class CanonicalMsaTeamsPlanApproval:
 
     def __post_init__(self):
         if (not self.owner_identity_id.strip()
+                or not self.requester_service_identity_id.strip()
+                or self.owner_identity_id == self.requester_service_identity_id
                 or not self.organization_id.strip()
                 or not self.owner_grafana_login.strip()
                 or self.owner_grafana_login != self.owner_grafana_login.casefold()):
@@ -85,7 +91,7 @@ class CanonicalMsaTeamsPlanApproval:
                     or accepted.approval_id != approval_reference
                     or accepted.organization_id != self.organization_id
                     or accepted.client_id != str(company_id)
-                    or accepted.requested_by != self.owner_identity_id
+                    or accepted.requested_by != self.requester_service_identity_id
                     or accepted.decided_by != self.owner_identity_id
                     or accepted.decided_by != decision["approver_identity_id"]
                     or accepted.authentication_evidence_hash is None
@@ -110,15 +116,15 @@ class CanonicalMsaTeamsPlanApproval:
             }
             if (step.arguments != expected_arguments
                     or step.execution_id != accepted.request_id
-                    or step.principal_id != self.owner_identity_id
+                    or step.principal_id != self.requester_service_identity_id
                     or step.organization_id != self.organization_id
                     or step.client_id != str(company_id)
                     or step.capability_name != _MAPPING_CAPABILITY
                     or accepted.capability != _MAPPING_CAPABILITY
                     or step.orchestration_mode is not OrchestrationMode.EXECUTE
-                    or step.requested_mode != "execute"
-                    or step.permission_mode not in {"execute", "administer"}
-                    or step.requester_kind != "human"
+                    or step.requested_mode != "deterministic"
+                    or step.permission_mode != "execute"
+                    or step.requester_kind != "service"
                     or step.risk not in _RISK):
                 return False
             scope = self.requests.require_scope(approval_reference)
@@ -134,7 +140,7 @@ class CanonicalMsaTeamsPlanApproval:
                 approval_id=approval_reference,
                 organization_id=self.organization_id,
                 client_id=str(company_id),
-                requester_id=self.owner_identity_id,
+                requester_id=self.requester_service_identity_id,
                 capability=_MAPPING_CAPABILITY,
                 plan_fingerprint=decision["plan_fingerprint"],
                 scope=scope,

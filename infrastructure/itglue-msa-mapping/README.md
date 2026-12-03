@@ -106,11 +106,29 @@ plan/approval/step stores, and the shared ORCH-001 event journal. No IT Glue
 vendor write key is required for **mapping**; record editing is a separately
 reviewed write profile with its own write AppRole.
 
+**Requester/approver separation is mandatory.** Read-only live Jason
+identity-store inspection showed the AOT Owner's current Microsoft-to-Jason
+binding has `client_id=None`. The existing universal human issuer rightly
+rejects requests whose `client_id` differs from that binding; a direct human
+request scoped to customer Autotask IDs therefore **cannot be issued** by
+pretending the Owner has those client identities. Instead, this release
+requires a separate **active Jason service identity**
+(`JASON_ITGLUE_MSA_REQUESTER_SERVICE_IDENTITY_ID`) to issue the **one exact
+customer-scoped plan** through `UniversalPlanIssuer.submit_service_plan()`
+under a reviewed `service_requesters`/client/capability/arguments allowlist,
+live JKD grant and authenticated `AutonomousPrincipal`. That service
+identity, not the Owner's login, performs the subsequent canonical ledger
+mutation. The authenticated Owner alone approves the submitted request
+through the original signed Microsoft Teams flow. Neither the Owner's
+Entra binding nor any unrelated service principal receives a new client
+scope.
+
 The original authenticated Teams Owner decision binds one exact
-`company_id`, `itglue_org_id` and SHA-256 source-review digest. Jason's
-existing one-shot child execution ledger independently resolves the immutable
-parent Teams plan; the source never trusts a browser-provided parent ID or
-reroutes a changed action. The Central Orchestrator re-fetches vendor
+`company_id`, `itglue_org_id` and SHA-256 source-review digest **and the
+distinct requesting service identity**. Jason's existing one-shot child
+execution ledger independently resolves the immutable parent Teams plan;
+the source never trusts a browser-provided parent ID or reroutes a changed
+action. The Central Orchestrator re-fetches vendor
 eligibility/PSA details twice, binds an immutable J-102 execution plan, then
 re-fetches again before at most one canonical ledger insertion. Both forward
 and reverse mapping readback must agree. A missing, changed, lapsed,

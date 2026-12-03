@@ -32,6 +32,7 @@ from test_itglue_msa_mapping import FakeCatalog, POLICY, Audit
 
 NOW = datetime(2026, 12, 3, 15, tzinfo=timezone.utc)
 OWNER = "person-entra-exact-owner-test"
+SERVICE = "svc-jason-msa-mapping-exact-test"
 CAP = "documentation.organization.mapping.create"
 HASH = "a" * 64
 APPROVAL_ID = "planapproval-msa-client-101"
@@ -61,8 +62,8 @@ def fixture(tmp_path, *, company_id=101, org_id=202, scope_hash=HASH, risk="high
     approval_service = ApprovalRequestService(approval_store, TrustAuthority())
     request = OrchestrationRequest(
         execution_id=EXECUTION_ID, correlation_id="synthetic-correlation",
-        principal_id=OWNER, organization_id="aot", capability_name=CAP,
-        capability_version=None, requested_mode="execute",
+        principal_id=SERVICE, organization_id="aot", capability_name=CAP,
+        capability_version=None, requested_mode="deterministic",
         orchestration_mode=OrchestrationMode.EXECUTE,
         authority_allowed=False, approval_present=False,
         risk=risk, data_handling=DataHandlingPolicy(
@@ -70,8 +71,8 @@ def fixture(tmp_path, *, company_id=101, org_id=202, scope_hash=HASH, risk="high
         budget=ExecutionBudget(Decimal("0")),
         arguments={"company_id": company_id, "itglue_org_id": org_id,
                    "scope_sha256": scope_hash},
-        client_id=str(company_id), requester_kind="human",
-        permission_mode="administer",
+        client_id=str(company_id), requester_kind="service",
+        permission_mode="execute",
     )
     policy = "policy-exact-synthetic-v1"
     scope = ApprovedPlanScope(
@@ -85,7 +86,7 @@ def fixture(tmp_path, *, company_id=101, org_id=202, scope_hash=HASH, risk="high
     fingerprint = plan_fingerprint((request,), scope)
     proposal = ServerOwnedPlanProposal(
         approval_id=APPROVAL_ID, organization_id="aot",
-        client_id=str(company_id), requester_id=OWNER,
+        client_id=str(company_id), requester_id=SERVICE,
         capability=CAP, plan_fingerprint=fingerprint, scope=scope,
     )
     requests = PlanRequestRepository(
@@ -95,7 +96,7 @@ def fixture(tmp_path, *, company_id=101, org_id=202, scope_hash=HASH, risk="high
         approval_id=APPROVAL_ID, request_id=EXECUTION_ID,
         correlation_id=request.correlation_id,
         organization_id="aot", client_id=str(company_id),
-        requested_by=OWNER, capability=CAP, requested_mode="execute",
+        requested_by=SERVICE, capability=CAP, requested_mode="execute",
         requested_at=NOW - timedelta(minutes=1),
         expires_at=scope.expires_at, authorized_approver_ids=(OWNER,),
         metadata={"scope_sha256": scope_hash},
@@ -117,7 +118,8 @@ def fixture(tmp_path, *, company_id=101, org_id=202, scope_hash=HASH, risk="high
     receipts = SyntheticSignedReceipts(approval_store)
     verifier = CanonicalMsaTeamsPlanApproval(
         approvals=receipts, requests=requests, grants=grants,
-        owner_identity_id=OWNER, owner_grafana_login="admin",
+        owner_identity_id=OWNER, requester_service_identity_id=SERVICE,
+        owner_grafana_login="admin",
         now=lambda: NOW + timedelta(minutes=1),
     )
     return verifier, receipts, requests, grants, scope
@@ -299,3 +301,171 @@ def test_canonical_scope_expiration_must_not_exceed_signed_receipt(tmp_path):
     receipts.transform = lambda signed: replace(
         signed, expires_at=NOW + timedelta(minutes=30))
     assert not verify(verifier)
+
+
+def test_owner_must_not_become_service_provider_writer(tmp_path):
+    verifier, receipts, requests, grants, scope = fixture(tmp_path)
+    from dataclasses import replace as dataclass_replace
+    with pytest.raises(ValueError, match="TRUSTED_IDENTITY_CONFIG_REQUIRED"):
+        dataclass_replace(verifier, requester_service_identity_id=OWNER)
+    receipts.transform = lambda signed: dataclass_replace(signed,requested_by=OWNER)
+    assert not verify(verifier)
+
+
+def test_exact_mapping_plan_denies_human_cross_client_sender(tmp_path):
+    verifier, receipts, requests, *_ = fixture(tmp_path)
+    with sqlite3.connect(requests.path) as db:
+        row = db.execute(
+            "SELECT material_json FROM universal_plan_requests WHERE approval_id=?",
+            (APPROVAL_ID,)).fetchone()
+        document = json.loads(row[0])
+        document["requests"][0]["requester_kind"] = "human"
+        db.execute("UPDATE universal_plan_requests SET material_json=? "
+                   "WHERE approval_id=?", (json.dumps(document), APPROVAL_ID))
+    assert not verify(verifier)
+
+
+def test_real_universal_issuer_requires_service_for_cross_client_mapping(tmp_path):
+    # This is a request-issuance contract test, not a fabricated signed plan:
+    # a current Owner's own Microsoft binding is not a customer 101 binding.
+    from types import SimpleNamespace
+    from autonomous_remediation.autonomous_principal import AutonomousPrincipal
+    from kernel.identity_authority import AuthorityGrant, PermissionMode
+    from test_universal_service_plan_issuance import service_env
+
+    env, delivery, issuer, original = service_env(tmp_path)
+    request = replace(original, client_id="101")
+    env.grants.put(AuthorityGrant(
+        "service-customer-101-synthetic", "worker",
+        request.capability_name, "org", "101",
+        PermissionMode.EXECUTE, approval_required=True,
+    ))
+    env.grants.put(AuthorityGrant(
+        "owner-review-customer-101-synthetic", "approver-a",
+        request.capability_name, "org", "101",
+        PermissionMode.EXECUTE, approval_required=False,
+    ))
+    approval_policy = json.loads(env.policy.read_text())
+    approval_policy["organizations"]["org"]["request_allowlist"][0]["client_id"] = "101"
+    env.policy.write_text(json.dumps(approval_policy))
+
+    human = replace(request, principal_id="requester-a", requester_kind="human")
+    identity = SimpleNamespace(
+        microsoft_tenant_id="tenant",
+        microsoft_object_id="object-requester-a",
+        authentication_assurance="entra-oauth-bearer",
+    )
+    with pytest.raises(PermissionError, match="identity or client binding"):
+        issuer.submit_plan(
+            requests=(human,), identity=identity,
+            title="Unapproved customer operation",
+            summary="Owner binding cannot be broadened to another customer.",
+            production=False,
+        )
+    assert not delivery.requests
+
+    issued = issuer.submit_service_plan(
+        requests=(request,), principal=AutonomousPrincipal("worker", "org"),
+        title="One bounded customer mapping review",
+        summary="Existing service identity requests a client-specific Teams approval.",
+        production=False,
+    )
+    assert issued["status"] == "awaiting_approval"
+    assert len(delivery.requests) == 1
+    assert delivery.requests[0].requested_by == "worker"
+    assert delivery.requests[0].client_id == "101"
+    assert all(z != "requester-a" for z in [delivery.requests[0].requested_by])
+
+
+def test_real_signed_teams_issuer_service_requester_and_owner_approval_end_to_end(
+        tmp_path, monkeypatch):
+    # This exercises the existing *actual* universal plan issuer, signed
+    # Ed25519 Teams callback, receipt/plan grant and mapping approval reader.
+    # No fake Teams vote, production provider or customer write is involved.
+    from autonomous_remediation.autonomous_principal import AutonomousPrincipal
+    from kernel.capabilities import (
+        CapabilityRegistryService, InMemoryCapabilityRegistry,
+    )
+    from kernel.execution_providers import (
+        ExecutionProviderRegistryService, InMemoryExecutionProviderRegistry,
+    )
+    from kernel.identity_authority import AuthorityGrant, PermissionMode
+    from jason_runtime.itglue_msa_runtime_action import (
+        CAPABILITY as MSA_CAP, PROFILE_ENV as MSA_PROFILE_ENV,
+        PROFILE as MSA_PROFILE, register_msa_mapping_foundation,
+    )
+    from test_universal_service_plan_issuance import service_env
+    from test_universal_teams_approval_runtime import click, signed, NOW as ISSUER_NOW
+
+    monkeypatch.setenv(MSA_PROFILE_ENV, MSA_PROFILE)
+    env, delivery, previous_issuer, prior = service_env(tmp_path)
+    registry = CapabilityRegistryService(registry=InMemoryCapabilityRegistry())
+    providers = ExecutionProviderRegistryService(registry=InMemoryExecutionProviderRegistry())
+    assert register_msa_mapping_foundation(
+        capabilities=registry, providers=providers, now=NOW)
+    payload = {"company_id":101, "itglue_org_id":202, "scope_sha256":HASH}
+    new_request = replace(
+        prior, capability_name=MSA_CAP, client_id="101",
+        requested_mode="deterministic", permission_mode="execute",
+        requester_kind="service", risk="high", arguments=payload,
+    )
+    env.grants.put(AuthorityGrant(
+        "synthetic-mapping-worker-client-101", "worker", MSA_CAP,
+        "org", "101", PermissionMode.EXECUTE, approval_required=True))
+    env.grants.put(AuthorityGrant(
+        "synthetic-mapping-reviewer-client-101", "approver-a", MSA_CAP,
+        "org", "101", PermissionMode.EXECUTE))
+    doc=json.loads(env.policy.read_text())
+    org=doc["organizations"]["org"]
+    org["capability_roles"][MSA_CAP]=["reviewer"]
+    org["max_risk"]=2
+    org["production_allowed"]=True
+    org["request_allowlist"]=[{
+        "principal_id":"worker", "capability":MSA_CAP,
+        "permission_mode":"execute", "client_id":"101",
+        "arguments_sha256":__import__("hashlib").sha256(
+            json.dumps(payload,sort_keys=True,separators=(",",":")).encode()
+        ).hexdigest(),
+    }]
+    env.policy.write_text(json.dumps(doc))
+    issuer=replace(previous_issuer,capabilities=registry,
+        approval_id_factory=lambda:"planapproval-msa-approved-synthetic-101")
+    env.handler=replace(env.handler,issuer=issuer)
+    assert env.provider.calls == []
+    issued=issuer.submit_service_plan(
+        requests=(new_request,),
+        principal=AutonomousPrincipal("worker","org"),
+        title="Exact MSA client mapping",
+        summary="Review native PSA cross reference and one exact customer mapping.",
+        production=True,
+        ttl_seconds=1800,
+    )
+    assert issued["status"]=="awaiting_approval"
+    pending=delivery.requests[0]
+    assert pending.requested_by=="worker" and pending.client_id=="101"
+    assert pending.authorized_approver_ids==("approver-a",)
+    assert env.provider.calls == []
+    proposal=env.handler.proposals.require(issued["approval_id"])
+    assert click(env,signed(env,proposal,approver="approver-a"))["plan_status"]=="queued"
+    assert env.provider.calls == []
+    adapter=CanonicalMsaTeamsPlanApproval(
+        approvals=env.handler.service.teams_flow.approval_service.repository,
+        requests=env.handler.requests,
+        grants=env.handler.service.ledger,
+        owner_identity_id="approver-a",
+        requester_service_identity_id="worker",
+        owner_grafana_login="admin", organization_id="org",
+        now=lambda:ISSUER_NOW+timedelta(seconds=1),
+    )
+    assert adapter.approved(
+        actor="admin", approval_reference=issued["approval_id"],
+        scope_sha256=HASH, company_id=101, itglue_org_id=202) is True
+    assert not adapter.approved(
+        actor="other", approval_reference=issued["approval_id"],
+        scope_sha256=HASH, company_id=101, itglue_org_id=202)
+    assert not adapter.approved(
+        actor="admin", approval_reference=issued["approval_id"],
+        scope_sha256=HASH, company_id=101, itglue_org_id=203)
+    assert env.handler.plan_runner.tick()
+    assert len(env.provider.calls)==1
+    assert env.handler.requests.progress(issued["approval_id"])["state"]=="completed"

@@ -217,6 +217,7 @@ def test_optional_runtime_builder_reuses_real_canonical_teams_stores_and_current
 
     monkeypatch.setenv(PROFILE_ENV, PROFILE)
     monkeypatch.setenv("JASON_ITGLUE_MSA_OWNER_IDENTITY_ID", "synthetic-owner")
+    monkeypatch.setenv("JASON_ITGLUE_MSA_REQUESTER_SERVICE_IDENTITY_ID", "synthetic-msa-service")
     monkeypatch.setenv("JASON_ITGLUE_MSA_OWNER_GRAFANA_LOGIN", "admin")
     monkeypatch.setenv("JASON_ITGLUE_MSA_READER_PRINCIPAL_ID", "synthetic-msa-reader")
     monkeypatch.setenv("JASON_ITGLUE_MSA_POLICY_FILE",
@@ -231,7 +232,9 @@ def test_optional_runtime_builder_reuses_real_canonical_teams_stores_and_current
         evidence_verifier=None, proposals=None, requests=requests,
     )
     identities = SimpleNamespace(get=lambda identity: SimpleNamespace(
-        identity_id=identity,status="active",identity_type="human",organization_id="aot"))
+        identity_id=identity,status="active",
+        identity_type="human" if identity=="synthetic-owner" else "service",
+        organization_id="aot"))
     from test_itglue_msa_mapping import FakeCatalog
     called = []
     def fake_provider(**kwargs):
@@ -248,6 +251,8 @@ def test_optional_runtime_builder_reuses_real_canonical_teams_stores_and_current
         transport=object(), connector_audit=object(),
         orchestration_events_db=tmp_path/"events.sqlite3",now=lambda:NOW)
     assert isinstance(action,GovernedMsaBoundaryInvoker)
+    assert action.signed_plan.owner_identity_id=="synthetic-owner"
+    assert action.signed_plan.requester_service_identity_id=="synthetic-msa-service"
     assert action.signed_plan.approvals is approvals
     assert action.signed_plan.requests is requests
     assert action.signed_plan.grants is grants
@@ -273,6 +278,7 @@ def test_optional_runtime_builder_requires_current_owner_and_existing_verified_t
 
     monkeypatch.setenv(PROFILE_ENV,PROFILE)
     monkeypatch.setenv("JASON_ITGLUE_MSA_OWNER_IDENTITY_ID","synthetic-owner")
+    monkeypatch.setenv("JASON_ITGLUE_MSA_REQUESTER_SERVICE_IDENTITY_ID","synthetic-msa-service")
     monkeypatch.setenv("JASON_ITGLUE_MSA_OWNER_GRAFANA_LOGIN","admin")
     monkeypatch.setenv("JASON_ITGLUE_MSA_READER_PRINCIPAL_ID","synthetic-provider")
     monkeypatch.setenv("JASON_ITGLUE_MSA_POLICY_FILE",
@@ -295,3 +301,28 @@ def test_optional_runtime_builder_requires_current_owner_and_existing_verified_t
             identities=wrong,boundaries=object(),execution_ledger=object(),
             openbao_url="",transport=object(),connector_audit=object(),
             orchestration_events_db=tmp_path/"e.sqlite3")
+
+
+def test_owner_identity_cannot_impersonate_a_service_writer(monkeypatch,tmp_path):
+    from types import SimpleNamespace
+    from jason_runtime import itglue_msa_runtime_action as module
+    from jason_runtime.universal_teams_approval import UniversalTeamsApprovalInteractionFlow
+    monkeypatch.setenv(PROFILE_ENV,PROFILE)
+    monkeypatch.setenv("JASON_ITGLUE_MSA_OWNER_IDENTITY_ID","synthetic-owner")
+    monkeypatch.setenv("JASON_ITGLUE_MSA_REQUESTER_SERVICE_IDENTITY_ID","synthetic-owner")
+    monkeypatch.setenv("JASON_ITGLUE_MSA_OWNER_GRAFANA_LOGIN","admin")
+    monkeypatch.setenv("JASON_ITGLUE_MSA_READER_PRINCIPAL_ID","synthetic-reader")
+    monkeypatch.setenv("JASON_ITGLUE_MSA_POLICY_FILE",
+        str(__import__("pathlib").Path("infrastructure/itglue-msa-mapping/policy.json").resolve()))
+    handler=UniversalTeamsApprovalInteractionFlow(
+        service=SimpleNamespace(
+            teams_flow=SimpleNamespace(approval_service=SimpleNamespace(repository=object())),
+            ledger=object()),
+        evidence_verifier=None,proposals=None,requests=object())
+    identities=SimpleNamespace(get=lambda _:SimpleNamespace(
+        identity_type="human",status="active",organization_id="aot"))
+    with pytest.raises(PermissionError,match="SEPARATE_SERVICE_IDENTITY_UNVERIFIED"):
+        module.build_msa_mapping_runtime_invoker(
+            handler=handler,identities=identities,boundaries=object(),
+            execution_ledger=object(),openbao_url="",transport=object(),
+            connector_audit=object(),orchestration_events_db=tmp_path/"e.sqlite3")

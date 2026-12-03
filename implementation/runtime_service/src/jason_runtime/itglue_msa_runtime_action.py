@@ -78,6 +78,9 @@ def register_msa_mapping_foundation(*, capabilities: CapabilityRegistryService,
         "activation_state": "source_only_disabled_by_default",
         "requires_canonical_signed_teams_plan": "true",
         "single_client_exact_scope": "true",
+        "pilot_provider": PROVIDER,
+        "provider_native_impersonation_required": "false",
+        "requester_provider_profile_is_maximum_authority": "false",
     })
     definition = replace(original, metadata=metadata)
     capabilities.register(definition)
@@ -150,12 +153,12 @@ class GovernedMsaBoundaryInvoker:
                 or resolution.capability_name != CAPABILITY
                 or resolution.selected_provider_id != PROVIDER
                 or request.organization_id != self.signed_plan.organization_id
-                or request.principal_id != self.signed_plan.owner_identity_id
+                or request.principal_id != self.signed_plan.requester_service_identity_id
                 or request.client_id is None
-                or request.requester_kind != "human"
+                or request.requester_kind != "service"
                 or request.orchestration_mode is not OrchestrationMode.EXECUTE
-                or request.requested_mode != "execute"
-                or request.permission_mode not in {"execute", "administer"}
+                or request.requested_mode != "deterministic"
+                or request.permission_mode != "execute"
                 or request.authority_allowed is not True
                 or request.approval_present is not True
                 or not request.authority_context_id
@@ -274,16 +277,23 @@ def build_msa_mapping_runtime_invoker(
     if not isinstance(handler, UniversalTeamsApprovalInteractionFlow):
         raise PermissionError("MSA_MAPPING_EXISTING_VERIFIED_TEAMS_HANDLER_REQUIRED")
     principal_id = os.getenv("JASON_ITGLUE_MSA_OWNER_IDENTITY_ID", "").strip()
+    requester_id = os.getenv("JASON_ITGLUE_MSA_REQUESTER_SERVICE_IDENTITY_ID", "").strip()
     login = os.getenv("JASON_ITGLUE_MSA_OWNER_GRAFANA_LOGIN", "").strip()
     reader_identity = os.getenv("JASON_ITGLUE_MSA_READER_PRINCIPAL_ID", "").strip()
     policy_file = os.getenv("JASON_ITGLUE_MSA_POLICY_FILE", "").strip()
-    if not all((principal_id, login, reader_identity, policy_file)):
+    if not all((principal_id, requester_id, login, reader_identity, policy_file)):
         raise PermissionError("MSA_MAPPING_EXACT_RELEASE_IDENTITY_CONFIG_REQUIRED")
     owner = identities.get(principal_id)
     if (owner is None or getattr(owner, "status", None) != "active"
             or getattr(owner, "identity_type", None) != "human"
             or getattr(owner, "organization_id", None) != "aot"):
         raise PermissionError("MSA_MAPPING_CURRENT_OWNER_IDENTITY_UNVERIFIED")
+    workload = identities.get(requester_id)
+    if (workload is None or getattr(workload, "status", None) != "active"
+            or getattr(workload, "identity_type", None) != "service"
+            or getattr(workload, "organization_id", None) != "aot"
+            or requester_id == principal_id):
+        raise PermissionError("MSA_MAPPING_SEPARATE_SERVICE_IDENTITY_UNVERIFIED")
     path = Path(policy_file)
     if (not path.is_absolute() or path.is_symlink() or not path.is_file()
             or path.stat().st_size > 16384):
@@ -309,6 +319,7 @@ def build_msa_mapping_runtime_invoker(
         approvals=receipts, requests=handler.requests,
         grants=handler.service.ledger,
         owner_identity_id=principal_id,
+        requester_service_identity_id=requester_id,
         owner_grafana_login=login,
         now=now if now is not None else lambda: datetime.now(timezone.utc),
     )
