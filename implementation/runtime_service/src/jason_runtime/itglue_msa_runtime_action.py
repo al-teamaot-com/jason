@@ -29,7 +29,7 @@ from orchestrator.invokers import CapabilityInvokerRegistry
 from orchestrator.provider_mutation_capability_catalog import _mutation_capability
 from orchestrator.service import InvocationResult
 
-from .itglue_msa_mapping import GovernedMsaMapping, MsaMappingError, MsaPolicy
+from .itglue_msa_mapping import GovernedMsaMapping, MsaPolicy
 from .itglue_msa_catalog import build_existing_itglue_msa_catalog
 from .itglue_msa_audit import CanonicalMsaAudit
 from .itglue_msa_plan_approval import CanonicalMsaTeamsPlanApproval
@@ -38,7 +38,6 @@ CAPABILITY = "documentation.organization.mapping.create"
 PROVIDER = "jason_itglue_msa_boundary"
 PROFILE_ENV = "JASON_ITGLUE_MSA_MAPPING_RUNTIME_PROFILE"
 PROFILE = "teams-exact-boundary-v1"
-_INTEGER = re.compile(r"^[1-9][0-9]{0,14}\Z")
 _DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 
 

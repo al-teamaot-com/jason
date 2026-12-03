@@ -161,7 +161,6 @@ def test_unbound_or_changed_client_and_parent_authority_denied(tmp_path,monkeypa
 
 
 def test_actual_central_orchestrator_consumes_exact_mapping_j102_once(tmp_path, monkeypatch):
-    from dataclasses import replace as dc_replace
     from kernel.resolution import (
         CapabilityResolutionResult, CapabilityResolutionStatus, ResolutionOutcome,
     )
@@ -209,3 +208,90 @@ def test_actual_central_orchestrator_consumes_exact_mapping_j102_once(tmp_path, 
     assert replay.status.value == "succeeded"
     assert replay.output == first.output
     assert len(audit.events) == 2
+
+
+def test_optional_runtime_builder_reuses_real_canonical_teams_stores_and_current_owner(monkeypatch,tmp_path):
+    from types import SimpleNamespace
+    from jason_runtime import itglue_msa_runtime_action as module
+    from jason_runtime.universal_teams_approval import UniversalTeamsApprovalInteractionFlow
+
+    monkeypatch.setenv(PROFILE_ENV, PROFILE)
+    monkeypatch.setenv("JASON_ITGLUE_MSA_OWNER_IDENTITY_ID", "synthetic-owner")
+    monkeypatch.setenv("JASON_ITGLUE_MSA_OWNER_GRAFANA_LOGIN", "admin")
+    monkeypatch.setenv("JASON_ITGLUE_MSA_READER_PRINCIPAL_ID", "synthetic-msa-reader")
+    monkeypatch.setenv("JASON_ITGLUE_MSA_POLICY_FILE",
+        str(__import__("pathlib").Path("infrastructure/itglue-msa-mapping/policy.json").resolve()))
+    approvals = SimpleNamespace(accepted_decision=lambda _id: None)
+    requests = SimpleNamespace(steps=lambda _id: ())
+    grants = SimpleNamespace(decision_receipt=lambda _id: None)
+    handler = UniversalTeamsApprovalInteractionFlow(
+        service=SimpleNamespace(
+            teams_flow=SimpleNamespace(approval_service=SimpleNamespace(repository=approvals)),
+            ledger=grants),
+        evidence_verifier=None, proposals=None, requests=requests,
+    )
+    identities = SimpleNamespace(get=lambda identity: SimpleNamespace(
+        identity_id=identity,status="active",identity_type="human",organization_id="aot"))
+    from test_itglue_msa_mapping import FakeCatalog
+    called = []
+    def fake_provider(**kwargs):
+        called.append(kwargs)
+        return FakeCatalog()
+    monkeypatch.setattr(module, "build_existing_itglue_msa_catalog", fake_provider)
+    boundary_ledger=InMemoryClientBoundaryRepository()
+    execution=SQLiteGovernedExecutionLedger(
+        str(tmp_path/"execution.sqlite3"),clock=lambda:NOW)
+    execution.initialize()
+    action=module.build_msa_mapping_runtime_invoker(
+        handler=handler, identities=identities, boundaries=boundary_ledger,
+        execution_ledger=execution, openbao_url="http://openbao:8200",
+        transport=object(), connector_audit=object(),
+        orchestration_events_db=tmp_path/"events.sqlite3",now=lambda:NOW)
+    assert isinstance(action,GovernedMsaBoundaryInvoker)
+    assert action.signed_plan.approvals is approvals
+    assert action.signed_plan.requests is requests
+    assert action.signed_plan.grants is grants
+    assert action.mapping.boundaries is boundary_ledger
+    assert called[0]["reader_identity"]=="synthetic-msa-reader"
+    assert set(called[0])=={"openbao_url","transport","audit","policy","reader_identity"}
+    action.mapping.audit.close()
+
+
+def test_optional_runtime_builder_disabled_does_not_load_secret_or_policy(monkeypatch):
+    from jason_runtime import itglue_msa_runtime_action as module
+    monkeypatch.delenv(PROFILE_ENV,raising=False)
+    assert module.build_msa_mapping_runtime_invoker(
+        handler=None,identities=None,boundaries=None,
+        execution_ledger=None,openbao_url="",transport=None,
+        connector_audit=None,orchestration_events_db=None) is None
+
+
+def test_optional_runtime_builder_requires_current_owner_and_existing_verified_teams(monkeypatch,tmp_path):
+    from types import SimpleNamespace
+    from jason_runtime import itglue_msa_runtime_action as module
+    from jason_runtime.universal_teams_approval import UniversalTeamsApprovalInteractionFlow
+
+    monkeypatch.setenv(PROFILE_ENV,PROFILE)
+    monkeypatch.setenv("JASON_ITGLUE_MSA_OWNER_IDENTITY_ID","synthetic-owner")
+    monkeypatch.setenv("JASON_ITGLUE_MSA_OWNER_GRAFANA_LOGIN","admin")
+    monkeypatch.setenv("JASON_ITGLUE_MSA_READER_PRINCIPAL_ID","synthetic-provider")
+    monkeypatch.setenv("JASON_ITGLUE_MSA_POLICY_FILE",
+        str(__import__("pathlib").Path("infrastructure/itglue-msa-mapping/policy.json").resolve()))
+    handler=UniversalTeamsApprovalInteractionFlow(
+        service=SimpleNamespace(
+            teams_flow=SimpleNamespace(approval_service=SimpleNamespace(repository=object())),
+            ledger=object()),
+        evidence_verifier=None,proposals=None,requests=object())
+    wrong=SimpleNamespace(get=lambda _:SimpleNamespace(
+        identity_type="service",status="active",organization_id="aot"))
+    with pytest.raises(PermissionError,match="CURRENT_OWNER_IDENTITY_UNVERIFIED"):
+        module.build_msa_mapping_runtime_invoker(
+            handler=handler,identities=wrong,boundaries=object(),
+            execution_ledger=object(),openbao_url="",transport=object(),
+            connector_audit=object(),orchestration_events_db=tmp_path/"e.sqlite3")
+    with pytest.raises(PermissionError,match="EXISTING_VERIFIED_TEAMS_HANDLER_REQUIRED"):
+        module.build_msa_mapping_runtime_invoker(
+            handler=SimpleNamespace(service=handler.service,requests=object()),
+            identities=wrong,boundaries=object(),execution_ledger=object(),
+            openbao_url="",transport=object(),connector_audit=object(),
+            orchestration_events_db=tmp_path/"e.sqlite3")
