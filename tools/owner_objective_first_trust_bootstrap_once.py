@@ -252,8 +252,19 @@ def execute(runtime, candidate, scope_sha256, approval_id, *, owner_auth):
     again = original_claim(runtime, candidate=candidate,
                            scope_sha256=scope_sha256, approval_id=approval_id)
     need(again[3] == body, "ORIGINAL_TEAMS_CLAIM_CHANGED")
+    # The fixed original launcher needs the COMPLETE verified Root pin
+    # inventory to authenticate the existing Teams signer and Root store.
+    # A schema marker alone is not an independent Root trust document.
+    root_pins, installed_plan = anchor.verify_anchor()
+    need(type(root_pins) is dict and root_pins.get("schema_version") == "1.0"
+         and isinstance(root_pins.get("files_sha256"), dict)
+         and installed_plan.ANCHOR == p.ANCHOR,
+         "ORIGINAL_ROOT_PINNED_CLOSURE_REQUIRED")
     install = runtime[0]
     with anchor.exclusive(p):
+        current_pins, checked_plan = anchor.verify_anchor()
+        need(current_pins == root_pins and checked_plan.ANCHOR == p.ANCHOR,
+             "ORIGINAL_ROOT_PINS_CHANGED")
         # The existing fixed Root transaction owns all release writes, journal
         # pause/restart, rollback and terminal receipt. This code adds only the
         # one-use signed handoff to its original channel, no generic executor.
@@ -264,8 +275,7 @@ def execute(runtime, candidate, scope_sha256, approval_id, *, owner_auth):
                  "FOREIGN_OR_CHANGED_ROOT_HANDOFF")
         else:
             install.write_root(p.ANCHOR_HANDOFF, None, p.canonical(body), 0o400)
-        return host.dispatch_initial_teams_handoff(p, {"schema_version":"1.0"},
-                                                   body)
+        return host.dispatch_initial_teams_handoff(p, current_pins, body)
 
 
 

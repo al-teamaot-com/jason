@@ -87,14 +87,18 @@ def test_apply_requires_interactive_owner_even_after_signed_claim(monkeypatch):
 
 def ready(monkeypatch):
     events = []
-    original = SimpleNamespace(ANCHOR_HANDOFF=Path("/unused/root/handoff"),
+    original = SimpleNamespace(ANCHOR=Path("/unused/root/anchor"),
+                               ANCHOR_HANDOFF=Path("/unused/root/handoff"),
                                canonical=lambda row: b"same-original-teams-claim")
     install = SimpleNamespace(
         write_root=lambda *args: events.append(("write", args)),
         read=lambda *args: b"same-original-teams-claim")
-    anchor = SimpleNamespace(exclusive=lambda p: nullcontext())
+    pins = {"schema_version": "1.0",
+            "files_sha256": {"tools/owner_objective_root_worker.py": "b"*64}}
+    anchor = SimpleNamespace(exclusive=lambda p: nullcontext(),
+                             verify_anchor=lambda: (pins, original))
     host = SimpleNamespace(dispatch_initial_teams_handoff=lambda p,pins,body:
-        events.append(("dispatch",body)) or
+        events.append(("dispatch",body,pins)) or
         {"status":"initial_anchor_admission_verified","original_teams":True})
     runtime = (install, original, anchor, object(), host, object())
     monkeypatch.setattr(once, "original_claim",
@@ -115,6 +119,24 @@ def test_one_approved_owner_and_signed_teams_handoff_uses_existing_root_transact
     assert events[1][1] == (runtime[1].ANCHOR_HANDOFF,
                             None, b"same-original-teams-claim", 0o400)
     assert events[2][1] == BODY
+    assert events[2][2]["files_sha256"] == {
+        "tools/owner_objective_root_worker.py": "b"*64}
+
+
+def test_changed_root_pins_after_original_claim_fail_closed(monkeypatch):
+    runtime, events = ready(monkeypatch)
+    hits = [0]
+    def changed():
+        hits[0] += 1
+        return ({"schema_version":"1.0",
+                 "files_sha256":{"tools/owner_objective_root_worker.py":
+                                 ("b"*64 if hits[0] == 1 else "a"*64)}},
+                runtime[1])
+    runtime[2].verify_anchor = changed
+    with pytest.raises(PermissionError, match="ORIGINAL_ROOT_PINS_CHANGED"):
+        once.execute(runtime, CANDIDATE, SCOPE, APPROVAL,
+                     owner_auth=lambda:events.append("owner"))
+    assert events == ["owner"]
 
 
 def test_existing_owner_authentication_failure_blocks_root_write(monkeypatch):
