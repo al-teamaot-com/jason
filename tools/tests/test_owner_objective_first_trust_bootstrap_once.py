@@ -486,6 +486,8 @@ def test_sealed_initial_teams_review_cli_returns_only_exact_original_profile(
     plan=SimpleNamespace(files=[dummy],digest="d"*64,scope=lambda:scope,
                          source_sha=candidate)
     host=SimpleNamespace(lock=lambda:nullcontext(),inspect=lambda:plan)
+    # CI has no installed Jason native directory; use a real Root-owned fixture.
+    monkeypatch.setattr(installed,"NATIVE",Path("/usr"))
     monkeypatch.setattr(installed,"verify_bundle",lambda *args,**kwargs:p)
     monkeypatch.setattr(installed,"InitialAnchorHost",lambda *args:host)
     monkeypatch.setattr(bridge,"reviewed_profile",lambda plan:profile)
@@ -539,6 +541,8 @@ def test_signed_root_preflight_requires_original_store_profile_and_intent_absent
         if path.name=="review-approval-infrastructure-"+profile.sha256+".json":
             return p.canonical(review)
         raise AssertionError("unexpected original Root file "+str(path))
+    # CI has no installed Jason native directory; use a real Root-owned fixture.
+    monkeypatch.setattr(installed,"NATIVE",Path("/usr"))
     monkeypatch.setattr(installed,"verify_bundle",lambda *args,**kwargs:p)
     monkeypatch.setattr(installed,"InitialAnchorHost",lambda *args:host)
     monkeypatch.setattr(installed,"read",exact_read)
