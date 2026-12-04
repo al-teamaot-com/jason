@@ -89,7 +89,9 @@ def ready(monkeypatch):
     events = []
     original = SimpleNamespace(ANCHOR_HANDOFF=Path("/unused/root/handoff"),
                                canonical=lambda row: b"same-original-teams-claim")
-    install = SimpleNamespace(write_root=lambda *args: events.append(("write", args)))
+    install = SimpleNamespace(
+        write_root=lambda *args: events.append(("write", args)),
+        read=lambda *args: b"same-original-teams-claim")
     anchor = SimpleNamespace(exclusive=lambda p: nullcontext())
     host = SimpleNamespace(dispatch_initial_teams_handoff=lambda p,pins,body:
         events.append(("dispatch",body)) or
@@ -140,13 +142,24 @@ def test_live_scope_drift_after_owner_auth_blocks_root_write(monkeypatch):
     assert events == ["owner"]
 
 
-def test_existing_handoff_blocks_double_submission(monkeypatch):
+def test_foreign_handoff_blocks_double_submission(monkeypatch):
     runtime, events = ready(monkeypatch)
     monkeypatch.setattr(once.os.path, "lexists", lambda path: True)
-    with pytest.raises(PermissionError, match="EXISTING_ROOT_HANDOFF_IN_PROGRESS"):
+    runtime[0].read=lambda *args: b"foreign-handoff"
+    with pytest.raises(PermissionError, match="FOREIGN_OR_CHANGED_ROOT_HANDOFF"):
         once.execute(runtime, CANDIDATE, SCOPE, APPROVAL,
                      owner_auth=lambda:events.append("owner"))
     assert events == ["owner"]
+
+
+def test_exact_existing_handoff_resumes_without_new_write(monkeypatch):
+    runtime, events = ready(monkeypatch)
+    monkeypatch.setattr(once.os.path, "lexists", lambda path: True)
+    result=once.execute(runtime, CANDIDATE, SCOPE, APPROVAL,
+                        owner_auth=lambda:events.append("owner"))
+    assert result["original_teams"] is True
+    assert [e[0] if isinstance(e,tuple) else e for e in events] == [
+        "owner", "dispatch"]
 
 
 def test_terminal_failure_never_claims_completion_or_issues_new_vote(monkeypatch):
@@ -183,3 +196,57 @@ def test_current_protected_main_acceptance_is_read_only(monkeypatch):
     assert observed == [["/usr/bin/git", "ls-remote",
                          "https://github.com/al-teamaot-com/jason.git",
                          "refs/heads/main"]]
+
+
+def recovery_fixture(tmp_path):
+    events = []
+    p = SimpleNamespace(
+        LEDGER=tmp_path, ANCHOR=Path("/root/original"),
+        ANCHOR_HANDOFF=tmp_path/"handoff.json")
+    original_plan = SimpleNamespace(source_sha=CANDIDATE,
+                                    reviewed_sha=CANDIDATE,digest=SCOPE)
+    install = SimpleNamespace(read=lambda path,*args,**kwargs:
+        b"{}" if path.name.endswith(".initial-teams-consumed.json")
+        else __import__("json").dumps(BODY).encode())
+    signed = SimpleNamespace(
+        restore_teams_initial_anchor_intent=lambda raw: (original_plan,BODY["reference"]),
+        sealed_initial_source_recovery=lambda **kw:
+            events.append(("verify_original_signed_recovery",kw)))
+    anchor = SimpleNamespace(exclusive=lambda p: nullcontext(),
+                             verify_anchor=lambda:({"schema_version":"1.0"},
+                                                   SimpleNamespace(ANCHOR=p.ANCHOR)))
+    host = SimpleNamespace(dispatch_initial_teams_handoff=lambda p,pins,body:
+        events.append(("recover",body)) or {"status":"initial_anchor_admission_rollback_verified",
+                                           "original_teams":True})
+    ref_fields=lambda ref: ref
+    return (install,p,anchor,signed,host,ref_fields),events,original_plan
+
+
+def test_original_signed_root_intent_can_recover_without_new_owner_vote(tmp_path):
+    runtime,events,_=recovery_fixture(tmp_path)
+    result=once.recover(runtime,CANDIDATE,SCOPE,APPROVAL)
+    assert result["status"]=="initial_anchor_admission_rollback_verified"
+    assert [e[0] for e in events]==["verify_original_signed_recovery","recover"]
+    assert events[0][1]=={
+        "candidate_sha":CANDIDATE,"reviewed_sha":CANDIDATE,
+        "scope_sha256":SCOPE,"approval_id":APPROVAL}
+
+
+@pytest.mark.parametrize("alter",["source","scope","approval","handoff","root_pins"])
+def test_recovery_never_uses_foreign_or_unconsumed_original_claim(tmp_path,alter):
+    runtime,events,original_plan=recovery_fixture(tmp_path)
+    install,p,anchor,signed,host,ref_fields=runtime
+    candidate,scope,approval=CANDIDATE,SCOPE,APPROVAL
+    if alter=="source":candidate="f"*40
+    elif alter=="scope":scope="f"*64
+    elif alter=="approval":approval="owner-mcp-"+"f"*32
+    elif alter=="handoff":
+        install.read=lambda path,*args,**kwargs:(
+            b"{}" if path.name.endswith(".initial-teams-consumed.json")
+            else b"{\"scope_sha256\":\"f\"}")
+    else:
+        anchor.verify_anchor=lambda:({"schema_version":"2.0"},
+                                      SimpleNamespace(ANCHOR=p.ANCHOR))
+    with pytest.raises((PermissionError,ValueError)):
+        once.recover(runtime,candidate,scope,approval)
+    assert not any(e[0]=="recover" for e in events)

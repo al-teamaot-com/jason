@@ -87,14 +87,15 @@ def require_protected_main(candidate):
          "PROTECTED_MAIN_CHANGED_OR_UNAVAILABLE")
 
 
-def root_source(candidate):
+def root_source(candidate, *, recovery=False):
     """Check the complete independently staged closure before importing it."""
     need(os.getuid() == os.geteuid() == 0
          and sys.flags.isolated and sys.dont_write_bytecode,
          "ISOLATED_ROOT_ONLY")
     need(Path(__file__) == ROOT_ENTRY
          and Path(__file__).resolve() == ROOT_ENTRY, "FIXED_ROOT_ENTRY")
-    require_protected_main(candidate)
+    if not recovery:
+        require_protected_main(candidate)
     guarded_parent(ROOT_ENTRY.parent)
     need(guarded_file(ROOT_ENTRY) == git_blob(candidate, SOURCE_NAME),
          "ENTRY_NOT_PROTECTED_SOURCE")
@@ -130,9 +131,11 @@ def root_source(candidate):
     anchor = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(anchor)
     original_pins, _ = anchor.verify_anchor()
-    need(original_pins.get("schema_version") == "1.0",
-         "ORIGINAL_V1_ANCHOR_REQUIRED")
-    installer.verify_bundle(candidate, candidate, initial_anchor=True)
+    need(original_pins.get("schema_version") in
+         (("1.0", "3.0") if recovery else ("1.0",)),
+         "ORIGINAL_ROOT_ANCHOR_REQUIRED")
+    if not recovery:
+        installer.verify_bundle(candidate, candidate, initial_anchor=True)
     return installer, plan, anchor, signed, host, reference_fields
 
 
@@ -207,12 +210,44 @@ def execute(runtime, candidate, scope_sha256, approval_id, *, owner_auth):
         # The existing fixed Root transaction owns all release writes, journal
         # pause/restart, rollback and terminal receipt. This code adds only the
         # one-use signed handoff to its original channel, no generic executor.
-        need(not os.path.lexists(p.ANCHOR_HANDOFF),
-             "EXISTING_ROOT_HANDOFF_IN_PROGRESS")
-        install.write_root(p.ANCHOR_HANDOFF, None, p.canonical(body), 0o400)
+        if os.path.lexists(p.ANCHOR_HANDOFF):
+            # A lost response before the original intent is retained may
+            # resume only the byte-identical first handoff, never a new vote.
+            need(install.read(p.ANCHOR_HANDOFF, 0, 0o400) == p.canonical(body),
+                 "FOREIGN_OR_CHANGED_ROOT_HANDOFF")
+        else:
+            install.write_root(p.ANCHOR_HANDOFF, None, p.canonical(body), 0o400)
         return host.dispatch_initial_teams_handoff(p, {"schema_version":"1.0"},
                                                    body)
 
+
+
+def recover(runtime, candidate, scope_sha256, approval_id):
+    """Recover ONLY an already durably consumed original Teams Root intent."""
+    install, p, anchor, signed, host, reference_fields = runtime
+    need(APPROVAL.fullmatch(approval_id) is not None
+         and HEX64.fullmatch(scope_sha256) is not None,
+         "EXACT_RECOVERY_ARGUMENTS")
+    path = p.LEDGER / (approval_id + ".initial-teams-consumed.json")
+    row = json.loads(install.read(path, 0, 0o400, maximum=16_000_000))
+    prior, reference = signed.restore_teams_initial_anchor_intent(row)
+    need(prior.source_sha == prior.reviewed_sha == candidate
+         and prior.digest == scope_sha256
+         and reference_fields(reference)["approval_id"] == approval_id,
+         "ORIGINAL_CONSUMED_SIGNED_INTENT_CHANGED")
+    signed.sealed_initial_source_recovery(
+        candidate_sha=candidate, reviewed_sha=candidate,
+        scope_sha256=scope_sha256, approval_id=approval_id)
+    with anchor.exclusive(p):
+        pins, original = anchor.verify_anchor()
+        need(pins.get("schema_version") in ("1.0", "3.0")
+             and original.ANCHOR == p.ANCHOR,
+             "ORIGINAL_ROOT_RECOVERY_ANCHOR_CHANGED")
+        body = json.loads(install.read(p.ANCHOR_HANDOFF, 0, 0o400))
+        need(body == {"scope_sha256":scope_sha256,
+                      "reference":reference},
+             "ORIGINAL_ROOT_HANDOFF_CHANGED")
+        return host.dispatch_initial_teams_handoff(p, pins, body)
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
@@ -222,14 +257,19 @@ def main(argv=None):
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--inspect", action="store_true")
     mode.add_argument("--apply", action="store_true")
+    mode.add_argument("--recover", action="store_true")
     args = parser.parse_args(argv)
     need(HEX40.fullmatch(args.candidate) is not None
          and HEX64.fullmatch(args.scope) is not None, "EXACT_SOURCE_AND_SCOPE")
-    if args.apply:
+    if args.apply or args.recover:
         need(args.approval_id is not None, "ORIGINAL_TEAMS_APPROVAL_REQUIRED")
     else:
         need(args.approval_id is None, "INSPECT_NEVER_USES_APPROVAL")
-    runtime = root_source(args.candidate)
+    runtime = root_source(args.candidate, recovery=args.recover)
+    if args.recover:
+        outcome = recover(runtime, args.candidate, args.scope, args.approval_id)
+        print(json.dumps(outcome, sort_keys=True))
+        return
     if args.inspect:
         install, p, anchor, signed, _, _ = runtime
         sealed = install.verify_bundle(args.candidate, args.candidate,
