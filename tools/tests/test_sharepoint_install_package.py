@@ -244,7 +244,9 @@ def test_http_decision_and_separate_process_revocation_readback(tmp_path):
     token = "synthetic-test-service-token-32-characters-only"
     handler = make_handler(administration=service, service_token=token,
                            allowed_grafana_owners=frozenset({"owner-fixture"}),
-                           approval_verifier=lambda actor, site, enabled: actor == "owner-fixture")
+                           approval_verifier=lambda actor, site, enabled, revision, reference: (
+                               actor == "owner-fixture" and site == package.SITE
+                               and reference == "synthetic-exact-test"))
     server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
