@@ -1,8 +1,8 @@
 {
-  "candidate_sha": "0b7a3a2b2b68c56a28f1e8521b3317d11b0740b5",
-  "manifest_sha256": "6cd909a35340631fb266bc7c0017a81afc3411249a1fd0e0834d8f5cd55ed2a2",
+  "candidate_sha": "3458c4a2695800765be09184bf7e3bf5a3475d3e",
+  "manifest_sha256": "8477879225d4e251a2c9a9bcef63c519013028d2e4a3d9db30f35b1cd49b3c69",
   "production_authority": false,
-  "profile": "mcp-identity-read-retry",
+  "profile": "native-firsttrust-consumer-realignment-v1",
   "schema_version": "3.0",
-  "scope_sha256": "9f0529dfeef2ad8575742fd3039ec204c41312fed7629e210b40b806b6b73ce3"
+  "scope_sha256": "1ffb4a0fb432248bfdd4357beff08a763f785ce73ac478912b63a47491dc3045"
 }
