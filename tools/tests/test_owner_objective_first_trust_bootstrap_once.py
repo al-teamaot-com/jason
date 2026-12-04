@@ -467,8 +467,35 @@ def test_first_trust_v1_cli_selects_only_registered_literal_and_not_generic_shel
     assert emitted==[]
 
 
+@pytest.fixture
+def simulated_root_native_directory(tmp_path, monkeypatch):
+    """Exercise the review path in CI without assuming installed host services.
+
+    The unit test supplies Root-custody metadata only to the selected
+    caller. Actual UID0/production closure checks remain in the native tests.
+    """
+    from tools import owner_objective_current_install as installed
+    target=tmp_path/"installed-native"
+    target.mkdir()
+    class NativePath:
+        uid=0
+        gid=0
+        mode=0o040755
+
+        def lstat(self):
+            return SimpleNamespace(st_uid=self.uid, st_gid=self.gid,
+                                   st_mode=self.mode)
+
+        def __str__(self):
+            return str(target)
+    native=NativePath()
+    monkeypatch.setattr(installed,"NATIVE",native)
+    monkeypatch.setattr(sys,"path",list(sys.path))
+    return native
+
+
 def test_sealed_initial_teams_review_cli_returns_only_exact_original_profile(
-    monkeypatch,capsys
+    monkeypatch,capsys,simulated_root_native_directory
 ):
     from tools import owner_objective_current_install as installed
     from tools import owner_objective_current_install_plan as p
@@ -510,7 +537,7 @@ def test_sealed_initial_teams_review_cli_returns_only_exact_original_profile(
 
 
 def test_signed_root_preflight_requires_original_store_profile_and_intent_absent(
-    monkeypatch,capsys
+    monkeypatch,capsys,simulated_root_native_directory
 ):
     from tools import owner_objective_current_install as installed
     from tools import owner_objective_current_install_plan as p
@@ -559,6 +586,29 @@ def test_signed_root_preflight_requires_original_store_profile_and_intent_absent
                         else exact_read(path,*args,**kwargs))
     with pytest.raises(PermissionError,match="REGISTERED_REVIEW"):
         installed.main()
+
+
+@pytest.mark.parametrize("uid,gid,mode",[
+    (1000,0,0o040755),
+    (0,1000,0o040755),
+    (0,0,0o040775),
+    (0,0,0o100444),
+])
+def test_review_refuses_foreign_or_writable_native_source_before_inspection(
+    monkeypatch,simulated_root_native_directory,uid,gid,mode
+):
+    from tools import owner_objective_current_install as installer
+    simulated_root_native_directory.uid=uid
+    simulated_root_native_directory.gid=gid
+    simulated_root_native_directory.mode=mode
+    monkeypatch.setattr(installer,"verify_bundle",lambda *args,**kwargs:object())
+    monkeypatch.setattr(installer,"InitialAnchorHost",lambda *args,**kwargs:
+                        pytest.fail("unsafe native directory reached live inspection"))
+    monkeypatch.setattr(sys,"argv",[
+        "current_install","--candidate","a"*40,"--reviewed","a"*40,
+        "--review-initial-teams","--rollback","b"*40])
+    with pytest.raises(PermissionError,match="INITIAL_TEAMS_SHARED_SOURCE_CUSTODY"):
+        installer.main()
 
 
 def test_root_git_blob_disables_untrusted_replace_refs_and_interactive_prompts(monkeypatch):
