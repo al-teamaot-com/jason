@@ -36,6 +36,50 @@ def before_material():
     return j.validate_before(before)
 
 
+def test_fixed_root_journal_lock_needs_no_write_access(monkeypatch, tmp_path):
+    """Retain exact exclusive serialization inside a read-only Root service."""
+    import stat
+    from types import SimpleNamespace
+    existing = tmp_path / "maintenance.lock"
+    existing.write_bytes(b"fixed existing lock")
+    monkeypatch.setattr(j, "PRIVATE", tmp_path)
+    monkeypatch.setattr(j.install, "root_dir", lambda path: None)
+    monkeypatch.setattr(j, "sys", SimpleNamespace(
+        flags=SimpleNamespace(isolated=True), dont_write_bytecode=True))
+    opens = []
+    def read_only_open(path, flags):
+        assert path == existing
+        # Model ProtectSystem=strict: any attempt to open for writing fails.
+        assert flags & os.O_ACCMODE == os.O_RDONLY
+        opens.append(flags)
+        return os.open(path, flags)
+    def metadata(fd):
+        original = os.fstat(fd)
+        return SimpleNamespace(st_mode=stat.S_IFREG | 0o400,
+                               st_nlink=original.st_nlink, st_uid=0, st_gid=0)
+    monkeypatch.setattr(j, "os", SimpleNamespace(
+        geteuid=lambda: 0, open=read_only_open, fstat=metadata, close=os.close,
+        O_RDONLY=os.O_RDONLY, O_NOFOLLOW=os.O_NOFOLLOW, O_NONBLOCK=os.O_NONBLOCK))
+    host = j._JournalHost()
+    host.acquire()
+    try:
+        assert opens and host.lock_fd is not None
+        probe = os.open(existing, os.O_RDONLY)
+        try:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(probe)
+    finally:
+        host.close()
+    verifier = os.open(existing, os.O_RDONLY)
+    try:
+        fcntl.flock(verifier, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(verifier, fcntl.LOCK_UN)
+    finally:
+        os.close(verifier)
+
+
 class PrivateJournal:
     """Real journal/state/serialization, private filesystem instead of Root ports."""
     def __init__(self, root):
