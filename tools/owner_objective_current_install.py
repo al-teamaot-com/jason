@@ -1827,10 +1827,29 @@ class InitialAnchorHost(RefreshHost):
     """
     def __init__(self, p, candidate, reviewed):
         super().__init__(p, candidate, reviewed)
+        self._native_teams_review = False
         self._initial_lock = None
         self._initial_row = None
         self._initial_barrier = None
         self._initial_recovery = False
+
+    def _review_executor_ready(self):
+        if state(self.p.UNITS[1]) != "active":
+            return False
+        executor = state(self.p.UNITS[0])
+        if executor == "inactive":
+            return True
+        # A one-shot service is "activating" while it dispatches its own
+        # non-mutating signed-Teams review/preflight. No installer mode receives
+        # this allowance, and an unrelated active executor is never accepted.
+        if (not self._native_teams_review or self._initial_lock is None
+                or os.geteuid() != 0 or executor not in ("activating", "active")):
+            return False
+        try:
+            return ("0::/system.slice/" + self.p.UNITS[0]) in (
+                Path("/proc/self/cgroup").read_text().splitlines())
+        except OSError:
+            return False
 
     @contextmanager
     def lock(self):
@@ -2217,8 +2236,7 @@ class InitialAnchorHost(RefreshHost):
         from tools import owner_objective_journal_admission as journal
         p = self.p
         verify_refresh_review(self.candidate, p)
-        need(state(p.UNITS[1]) == "active" and state(p.UNITS[0]) == "inactive",
-             "INITIAL_EXISTING_EXECUTOR_IDLE")
+        need(self._review_executor_ready(), "INITIAL_EXISTING_EXECUTOR_IDLE")
         need(not os.path.lexists(p.INITIAL_ANCHOR_BOOTSTRAP)
              and not os.path.lexists(p.INITIAL_ANCHOR_GENERATIONS), "INITIAL_ALREADY_ADMITTED")
         entry = git("show", self.candidate + ":" + p.ANCHOR_ENTRY)
@@ -2707,6 +2725,8 @@ def main():
                  "INITIAL_TEAMS_SHARED_SOURCE_CUSTODY")
             sys.path.append(str(NATIVE))
         host = InitialAnchorHost(p, args.candidate, args.reviewed)
+        if args.review_initial_teams or args.preflight_initial_teams:
+            host._native_teams_review = True
         if args.recover_initial_anchor:
             result = host.recover_initial(args.approval_id)
             print(json.dumps(dict(status=result, scope_sha256=args.scope)), flush=True)
