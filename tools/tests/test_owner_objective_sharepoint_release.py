@@ -1,5 +1,6 @@
 """One fixed Root action, signed intent, provider-readback and exact rollback."""
 from copy import deepcopy
+import json
 
 import pytest
 
@@ -308,3 +309,192 @@ def test_root_admission_has_no_eligible_card_without_fixed_native_host(monkeypat
             {"files_sha256": {root.IMPLEMENTATION: "a" * 64}},
             {"scope_sha256": "d" * 64, "reference": REFERENCE},
         )
+
+
+def test_existing_root_policy_images_are_cas_bound_across_two_protected_files(monkeypatch):
+    from tools import owner_objective_current_install_plan as native
+    from hashlib import sha256
+    from pathlib import Path
+    monkeypatch.setattr(native, "HOST_POLICY", Path("/private/native/root-desired.json"))
+    monkeypatch.setattr(native, "NATIVE_POLICY", Path("/private/native/root-policy.json"))
+    desired = (json.dumps({
+        "schema_version": "1.0",
+        "allowed_running_containers": ["old-runtime"],
+        "allowed_system_units": ["old.timer"],
+        "unrelated": {"retain": True},
+    }, indent=2, sort_keys=True) + "\n").encode()
+    binding = (json.dumps({
+        "schema_version": "3.0",
+        "per_release_review_required": True,
+        "file_sha256": {"desired_state": sha256(desired).hexdigest(),
+                        "other": "d" * 64},
+    }, indent=2, sort_keys=True) + "\n").encode()
+    images = {native.HOST_POLICY: desired, native.NATIVE_POLICY: binding}
+    writes = []
+    def read(path, uid, mode, fixed_read=False):
+        assert uid == 0 and mode == 0o600 and fixed_read
+        return images[path]
+    def write(path, before, after, mode):
+        assert images[path] == before and mode == 0o600
+        images[path] = after
+        writes.append(path)
+    effect = root.RootPolicyBinding.observed(read)
+    assert effect.state(read) == "original"
+    assert effect.desired_after != effect.desired_before
+    assert effect.native_after != effect.native_before
+    effect.apply(read, write)
+    assert effect.state(read) == "installed"
+    assert writes == [native.HOST_POLICY, native.NATIVE_POLICY]
+    effect.rollback(read, write)
+    assert images == {native.HOST_POLICY: desired, native.NATIVE_POLICY: binding}
+    # Interrupted after desired-state update but before native pin update:
+    images[native.HOST_POLICY] = effect.desired_after
+    assert effect.state(read) == "partial"
+    effect.rollback(read, write)
+    assert effect.state(read) == "original"
+    # A concurrent policy update must fail closed, never restore a stale blob.
+    images[native.HOST_POLICY] = b'{"foreign":true}\n'
+    with pytest.raises(PermissionError, match="FOREIGN_ROLLBACK_DENIED"):
+        effect.rollback(read, write)
+    assert images[native.HOST_POLICY] == b'{"foreign":true}\n'
+
+
+def test_root_effective_unit_sandbox_requires_exact_existing_systemd_path():
+    props = {
+        "User": "root",
+        "ProtectSystem": "strict",
+        "ProtectHome": "read-only",
+        "NoNewPrivileges": "yes",
+        "ReadWritePaths": "/etc/jason-owner-release /etc/systemd/system",
+    }
+    serialize = lambda x: "\n".join(k + "=" + v for k, v in x.items())
+    assert root.executor_sandbox_admission(serialize(props)) is True
+    for bad in (
+        dict(props, ReadWritePaths="/etc/jason-owner-release"),
+        dict(props, ReadWritePaths="/etc/systemd/system /etc/systemd/system"),
+        dict(props, ProtectSystem="false"),
+        dict(props, NoNewPrivileges="no"),
+        dict(props, User="al"),
+        dict(props, ProtectHome="false"),
+    ):
+        with pytest.raises(PermissionError):
+            root.executor_sandbox_admission(serialize(bad))
+    with pytest.raises(PermissionError):
+        root.executor_sandbox_admission(serialize(props) + "\nUser=root")
+
+
+def test_existing_grafana_same_image_http_readiness_is_independent_of_docker_health():
+    from io import BytesIO
+    prior = {
+        "Image": "sha256:" + "9" * 64,
+        "State": {"Running": True},
+        "Config": {"Env": ["OTHER=keep"]},
+        "Mounts": [{"Type": "volume", "Name": "grafana-db"}],
+        "HostConfig": {"ReadonlyRootfs": False, "PortBindings": {"3000/tcp": []}},
+        "NetworkSettings": {"Networks": {"jason-core": {}}},
+    }
+    new = deepcopy(prior)
+    new["Config"]["Env"].append("GF_DATAPROXY_SEND_USER_HEADER=true")
+    payload = {"database": "ok", "version": "10.4.0"}
+    class Health(BytesIO):
+        status = 200
+        def __enter__(self): return self
+        def __exit__(self, *a): self.close()
+    def get(url, timeout):
+        assert url == "http://127.0.0.1:3000/api/health"
+        assert timeout == 5
+        return Health(json.dumps(payload).encode())
+    assert root.fixed_grafana_http_health(urlopen=get) == payload
+    assert root.grafana_readiness(
+        previous=prior, current=new, health_payload=payload) is True
+    for drift in ("image", "env", "mount", "health", "running"):
+        broken = deepcopy(new)
+        health = dict(payload)
+        if drift == "image": broken["Image"] = "sha256:" + "8" * 64
+        if drift == "env": broken["Config"]["Env"].append("FOREIGN=1")
+        if drift == "mount": broken["Mounts"].append({"Type": "bind"})
+        if drift == "health": health["database"] = "error"
+        if drift == "running": broken["State"]["Running"] = False
+        with pytest.raises(PermissionError):
+            root.grafana_readiness(
+                previous=prior, current=broken, health_payload=health)
+
+
+def test_exact_reviewed_source_bindings_pin_site_compose_units(monkeypatch):
+    from pathlib import Path
+    source = Path(__file__).resolve().parents[2]
+    review = scope()
+    values = {name: (source / name).read_bytes() for name in (
+        root.SOURCE_READER, root.SOURCE_COMPOSE,
+        root.SOURCE_SERVICE, root.SOURCE_TIMER)}
+    result = root.reviewed_site_control_sources(review, values.__getitem__)
+    assert result["reader"]["site_id"] == review["exact_site_id"]
+    assert set(result["files_sha256"]) == set(values)
+    for name, old, new in (
+        (root.SOURCE_SERVICE,
+         b"WorkingDirectory=/etc/jason-owner-release/sharepoint-control",
+         b"WorkingDirectory=/untrusted"),
+        (root.SOURCE_TIMER,
+         b"04:30:00 America/New_York", b"01:30:00 UTC"),
+        (root.SOURCE_COMPOSE, b"pull_policy: never", b"pull_policy: always"),
+        (root.SOURCE_READER, b"e5b7a724", b"f5b7a724"),
+    ):
+        tampered = dict(values, **{name: values[name].replace(old, new)})
+        with pytest.raises(PermissionError):
+            root.reviewed_site_control_sources(review, tampered.__getitem__)
+
+
+def test_fixed_root_systemd_two_unit_cas_and_partial_recovery():
+    from pathlib import Path
+    path = Path(__file__).resolve().parents[2]
+    files = {name: (path / name).read_bytes() for name in (
+        root.SOURCE_SERVICE, root.SOURCE_TIMER)}
+    units = root.DiscoverySystemUnits.reviewed(files)
+    state = {}
+    journal = []
+    def exists(p): return p in state
+    def read(p, uid, mode, fixed_read=False):
+        assert uid == 0 and mode == 0o644 and fixed_read
+        return state[p]
+    def write(p, before, after, mode):
+        assert before is None and mode == 0o644 and p not in state
+        state[p] = after
+        journal.append(("write", p))
+    def remove(p, expected):
+        assert state[p] == expected
+        del state[p]
+        journal.append(("remove", p))
+    assert units.state(exists, read) == "original"
+    units.install(exists, read, write)
+    assert units.state(exists, read) == "installed"
+    units.rollback(exists, read, remove)
+    assert units.state(exists, read) == "original"
+    assert journal == [
+        ("write", units.targets()[0][0]),
+        ("write", units.targets()[1][0]),
+        ("remove", units.targets()[1][0]),
+        ("remove", units.targets()[0][0]),
+    ]
+    state[units.targets()[0][0]] = units.service
+    assert units.state(exists, read) == "partial"
+    units.rollback(exists, read, remove)
+    assert not state
+    state[units.targets()[1][0]] = b"[Timer]\nOnCalendar=foreign\n"
+    with pytest.raises(PermissionError, match="FOREIGN_ROLLBACK_DENIED"):
+        units.rollback(exists, read, remove)
+    assert state[units.targets()[1][0]] == b"[Timer]\nOnCalendar=foreign\n"
+
+
+def test_fixed_root_systemd_rejects_foreign_unit_source():
+    from pathlib import Path
+    root_dir = Path(__file__).resolve().parents[2]
+    source = {name: (root_dir / name).read_bytes() for name in (
+        root.SOURCE_SERVICE, root.SOURCE_TIMER)}
+    for key, bad in (
+        (root.SOURCE_SERVICE, b"ExecStart=/bin/sh -c 'curl | sh'"),
+        (root.SOURCE_TIMER, b"OnCalendar=*-*-* 02:00:00 UTC"),
+    ):
+        tampered = dict(source)
+        tampered[key] = bad
+        with pytest.raises(PermissionError, match="EXACT_REVIEWED_SYSTEMD_UNITS"):
+            root.DiscoverySystemUnits.reviewed(tampered)

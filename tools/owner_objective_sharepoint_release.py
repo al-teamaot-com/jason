@@ -228,6 +228,303 @@ def admission(pins):
         pins, ACTION, SCHEMA, contract=CONTRACT, component_id=COMPONENT)
 
 
+# The actual protected desired-state bytes are NOT the JSON review package.
+# Reuse the existing signed Root desired-state dependency pin writer.
+ROOT_SYSTEM_UNITS = (
+    "jason-sharepoint-discovery.service",
+    "jason-sharepoint-discovery.timer",
+)
+ROOT_POLICY_CONTAINER = "jason-sharepoint-site-control"
+ROOT_SYSTEM_UNIT_PARENT = "/etc/systemd/system"
+
+
+def executor_sandbox_admission(readback):
+    """Exactly the existing unit's effective systemd protections, read-only.
+
+    Deny before Owner card delivery if either fixed systemd target cannot be
+    created inside the currently installed Root executor mount namespace.
+    No general-purpose override, sudo path, or relaxed host protection.
+    """
+    need(isinstance(readback, str) and 0 < len(readback) <= 8192,
+         "ROOT_SANDBOX_READBACK")
+    fields = {}
+    for line in readback.splitlines():
+        key, sep, value = line.partition("=")
+        need(sep and key in ("ReadWritePaths", "ProtectSystem",
+                            "ProtectHome", "NoNewPrivileges", "User")
+             and key not in fields, "ROOT_SANDBOX_PROPERTIES")
+        fields[key] = value
+    need(set(fields) == {"ReadWritePaths", "ProtectSystem",
+                         "ProtectHome", "NoNewPrivileges", "User"},
+         "ROOT_SANDBOX_PROPERTIES")
+    paths = fields["ReadWritePaths"].split()
+    need(ROOT_SYSTEM_UNIT_PARENT in paths
+         and paths.count(ROOT_SYSTEM_UNIT_PARENT) == 1
+         and fields["ProtectSystem"] == "strict"
+         and fields["NoNewPrivileges"] == "yes"
+         and fields["User"] == "root"
+         and fields["ProtectHome"] in ("yes", "read-only", "true"),
+         "EXACT_ROOT_SYSTEMD_UNIT_WRITE_PATH_NOT_ADMITTED")
+    return True
+
+
+@dataclass(frozen=True)
+class RootPolicyBinding:
+    """Two existing Root-protected files, exact before/after and interrupted rollback."""
+    desired_before: bytes
+    desired_after: bytes
+    native_before: bytes
+    native_after: bytes
+
+    @classmethod
+    def observed(cls, read):
+        from tools import owner_objective_current_install_plan as p
+        from tools.owner_objective_root_breaker_timer_release import exact_native_desired_pin_after
+        from tools import owner_objective_current_install as install
+        desired_before = read(p.HOST_POLICY, 0, 0o600, fixed_read=True)
+        native_before = read(p.NATIVE_POLICY, 0, 0o600, fixed_read=True)
+        doc = json.loads(desired_before)
+        need(isinstance(doc, dict) and doc.get("schema_version") == "1.0",
+             "ROOT_POLICY_SCHEMA")
+        for key, required in (
+            ("allowed_running_containers", (ROOT_POLICY_CONTAINER,)),
+            ("allowed_system_units", ROOT_SYSTEM_UNITS),
+        ):
+            old = doc.get(key)
+            need(isinstance(old, list) and all(isinstance(x, str) for x in old)
+                 and len(set(old)) == len(old)
+                 and not set(old) & set(required),
+                 "ROOT_POLICY_TARGET_ALREADY_PRESENT")
+            doc[key] = sorted([*old, *required])
+        desired_after = (json.dumps(doc, indent=2, sort_keys=True) + "\n").encode()
+        native_after = exact_native_desired_pin_after(
+            native_before, desired_before, desired_after)
+        return cls(desired_before, desired_after, native_before, native_after)
+
+    def state(self, read):
+        from tools import owner_objective_current_install_plan as p
+        desired = read(p.HOST_POLICY, 0, 0o600, fixed_read=True)
+        native = read(p.NATIVE_POLICY, 0, 0o600, fixed_read=True)
+        is_desired = desired == self.desired_after
+        is_native = native == self.native_after
+        if desired not in (self.desired_before, self.desired_after):
+            return "foreign"
+        if native not in (self.native_before, self.native_after):
+            return "foreign"
+        if is_desired and is_native:
+            return "installed"
+        if not is_desired and not is_native:
+            return "original"
+        return "partial"
+
+    def apply(self, read, write):
+        from tools import owner_objective_current_install_plan as p
+        need(self.state(read) == "original", "ROOT_POLICY_NOT_ORIGINAL")
+        write(p.HOST_POLICY, self.desired_before, self.desired_after, 0o600)
+        write(p.NATIVE_POLICY, self.native_before, self.native_after, 0o600)
+        need(self.state(read) == "installed", "ROOT_POLICY_READBACK_MISSING")
+
+    def rollback(self, read, write):
+        from tools import owner_objective_current_install_plan as p
+        need(self.state(read) in ("original", "partial", "installed"),
+             "ROOT_POLICY_FOREIGN_ROLLBACK_DENIED")
+        # Existing writer has a compare-and-swap and atomic fsync contract.
+        for path, before, after in (
+            (p.NATIVE_POLICY, self.native_before, self.native_after),
+            (p.HOST_POLICY, self.desired_before, self.desired_after),
+        ):
+            actual = read(path, 0, 0o600, fixed_read=True)
+            if actual == after:
+                write(path, after, before, 0o600)
+            else:
+                need(actual == before, "ROOT_POLICY_FOREIGN_ROLLBACK_DENIED")
+        need(self.state(read) == "original",
+             "ROOT_POLICY_ORIGINAL_READBACK_MISSING")
+
+
+SOURCE_READER = "infrastructure/sharepoint-site-control/accounting-reader.json"
+SOURCE_COMPOSE = "infrastructure/sharepoint-site-control/compose.release.yaml"
+SOURCE_SERVICE = "infrastructure/sharepoint-site-control/jason-sharepoint-discovery.service"
+SOURCE_TIMER = "infrastructure/sharepoint-site-control/jason-sharepoint-discovery.timer"
+
+
+def reviewed_site_control_sources(scope, read_git_blob):
+    """Independently inspect the four exact reviewed Git blobs, never exec them.
+
+    The native Root host invokes this only AFTER its protected-Main/CI verifier.
+    A plan cannot swap site ID, discovery schedule, systemd unit paths or an
+    arbitrary Compose declaration after the signed Owner release is issued.
+    """
+    validate_scope(scope)
+    raw = {}
+    for path in (SOURCE_READER, SOURCE_COMPOSE, SOURCE_SERVICE, SOURCE_TIMER):
+        value = read_git_blob(path)
+        need(type(value) is bytes and 0 < len(value) <= 131072
+             and b"\x00" not in value, "EXACT_REVIEW_SOURCE")
+        raw[path] = value
+    reader = json.loads(raw[SOURCE_READER])
+    need(type(reader) is dict
+         and set(reader) == {"tenant_id", "application_id", "service_principal_id",
+                             "site_id", "site_url", "allowed_hosts",
+                             "activation_profile", "client_id"}
+         and reader["site_id"] == scope["exact_site_id"]
+         and reader["site_url"] == scope["exact_site_url"]
+         and reader["client_id"] == "client-aot-internal"
+         and reader["activation_profile"] == "aot-sharepoint-read-v1"
+         and isinstance(reader["allowed_hosts"], list)
+         and len(reader["allowed_hosts"]) == len(set(reader["allowed_hosts"]))
+         and reader["site_id"].split(",", 1)[0] in reader["allowed_hosts"],
+         "REVIEWED_AOT_SITE_CONFIG")
+    service = raw[SOURCE_SERVICE].decode("utf-8")
+    timer = raw[SOURCE_TIMER].decode("utf-8")
+    need("WorkingDirectory=/etc/jason-owner-release/sharepoint-control\n" in service
+         and "EnvironmentFile=/etc/jason-owner-release/sharepoint-control/site-control.env\n" in service
+         and "ExecStart=/usr/bin/docker compose -f compose.release.yaml run --pull never --rm --no-deps sharepoint-site-control python /app/tools/sharepoint_site_access_service.py discover\n" in service
+         and "NoNewPrivileges=yes\n" in service
+         and "OnCalendar=*-*-* 04:30:00 America/New_York\n" in timer
+         and "Unit=jason-sharepoint-discovery.service\n" in timer
+         and scope["discovery_timer"] == "*-*-* 04:30:00 America/New_York",
+         "EXACT_REVIEWED_DISCOVERY_UNITS")
+    # Docker Compose resolves the actual YAML and mounts, and the fixed native
+    # host independently checks the JSON shape before even staging a plan.
+    need(b"jason-sharepoint-site-control" in raw[SOURCE_COMPOSE]
+         and b"pull_policy: never" in raw[SOURCE_COMPOSE]
+         and b"read_only: true" in raw[SOURCE_COMPOSE],
+         "EXACT_REVIEWED_COMPOSE_SHAPE")
+    return dict(reader=reader, files_sha256={
+        path: digest(value) for path, value in raw.items()
+    })
+
+
+@dataclass(frozen=True)
+class DiscoverySystemUnits:
+    """Exact, reversible systemd files using the existing atomic Root writer."""
+    service: bytes
+    timer: bytes
+
+    @classmethod
+    def reviewed(cls, files):
+        need(type(files) is dict
+             and set(files) == {SOURCE_SERVICE, SOURCE_TIMER},
+             "EXACT_TWO_DISCOVERY_UNITS")
+        service, timer = files[SOURCE_SERVICE], files[SOURCE_TIMER]
+        need(type(service) is bytes and type(timer) is bytes
+             and 0 < len(service) <= 16384
+             and 0 < len(timer) <= 16384,
+             "DISCOVERY_UNIT_SOURCE_BOUNDS")
+        # Literal reviewed names and schedule; never accept a new command or
+        # a wildcard timer from this signed installation action.
+        must = (
+            b"WorkingDirectory=/etc/jason-owner-release/sharepoint-control",
+            b"EnvironmentFile=/etc/jason-owner-release/sharepoint-control/site-control.env",
+            b"ExecStart=/usr/bin/docker compose -f compose.release.yaml run --pull never --rm --no-deps sharepoint-site-control python /app/tools/sharepoint_site_access_service.py discover",
+            b"NoNewPrivileges=yes",
+        )
+        need(all(value in service.splitlines() for value in must)
+             and b"OnCalendar=*-*-* 04:30:00 America/New_York" in timer.splitlines()
+             and b"Unit=jason-sharepoint-discovery.service" in timer.splitlines()
+             and b"Persistent=true" in timer.splitlines(),
+             "EXACT_REVIEWED_SYSTEMD_UNITS")
+        return cls(service, timer)
+
+    def targets(self):
+        from pathlib import Path
+        base = Path(ROOT_SYSTEM_UNIT_PARENT)
+        return ((base / ROOT_SYSTEM_UNITS[0], self.service),
+                (base / ROOT_SYSTEM_UNITS[1], self.timer))
+
+    def state(self, exists, read):
+        states = []
+        for target, payload in self.targets():
+            if not exists(target):
+                states.append("original")
+            else:
+                current = read(target, 0, 0o644, fixed_read=True)
+                states.append("installed" if current == payload else "foreign")
+        if "foreign" in states:
+            return "foreign"
+        if states == ["installed", "installed"]:
+            return "installed"
+        if states == ["original", "original"]:
+            return "original"
+        return "partial"
+
+    def install(self, exists, read, write):
+        need(self.state(exists, read) == "original",
+             "SYSTEMD_UNITS_NOT_ABSENT")
+        for target, payload in self.targets():
+            write(target, None, payload, 0o644)
+        need(self.state(exists, read) == "installed",
+             "SYSTEMD_UNIT_ACTUAL_READBACK_MISSING")
+
+    def rollback(self, exists, read, remove_exact):
+        need(self.state(exists, read) != "foreign",
+             "SYSTEMD_UNITS_FOREIGN_ROLLBACK_DENIED")
+        for target, payload in reversed(self.targets()):
+            if exists(target):
+                need(read(target, 0, 0o644, fixed_read=True) == payload,
+                     "SYSTEMD_UNITS_FOREIGN_ROLLBACK_DENIED")
+                # Existing fixed Root writer removes ONLY if same signed bytes.
+                remove_exact(target, payload)
+        need(self.state(exists, read) == "original",
+             "SYSTEMD_UNIT_ROLLBACK_READBACK_MISSING")
+
+
+def grafana_readiness(*, previous, current, health_payload):
+    """Existing Grafana image; authenticated UI deployment, no Docker HEALTHCHECK.
+
+    Caller must also verify the exact HTTP 200 response from the *fixed*
+    localhost Grafana /api/health endpoint after the native replacement.
+    """
+    need(isinstance(previous, dict) and isinstance(current, dict)
+         and isinstance(health_payload, dict)
+         and health_payload.get("database") == "ok"
+         and isinstance(health_payload.get("version"), str)
+         and health_payload["version"], "GRAFANA_HTTP_HEALTH")
+    need(current.get("Image") == previous.get("Image")
+         and current.get("State", {}).get("Running") is True,
+         "GRAFANA_EXACT_IMAGE_AND_RUNNING")
+    old_config, new_config = previous.get("Config"), current.get("Config")
+    need(isinstance(old_config, dict) and isinstance(new_config, dict),
+         "GRAFANA_CONFIG")
+    def env(config):
+        result = {}
+        for value in config.get("Env") or []:
+            key, sep, val = value.partition("=")
+            need(sep and key not in result, "GRAFANA_DUPLICATE_ENV")
+            result[key] = val
+        return result
+    old, new = env(old_config), env(new_config)
+    need(old.get("GF_DATAPROXY_SEND_USER_HEADER") in (None, "false", "true")
+         and new.get("GF_DATAPROXY_SEND_USER_HEADER") == "true"
+         and all(new.get(k) == v for k, v in old.items()
+                 if k != "GF_DATAPROXY_SEND_USER_HEADER")
+         and set(new) == set(old) | {"GF_DATAPROXY_SEND_USER_HEADER"},
+         "GRAFANA_FOREIGN_ENV_CHANGE")
+    need(previous.get("Mounts") == current.get("Mounts")
+         and previous.get("HostConfig") == current.get("HostConfig")
+         and previous.get("NetworkSettings", {}).get("Networks", {}).keys()
+         == current.get("NetworkSettings", {}).get("Networks", {}).keys(),
+         "GRAFANA_FOREIGN_RUNTIME_CONFIGURATION")
+    return True
+
+
+def fixed_grafana_http_health(urlopen=None):
+    import urllib.request
+    opener = urllib.request.urlopen if urlopen is None else urlopen
+    # No user-provided address, redirects or credentials accepted.
+    with opener("http://127.0.0.1:3000/api/health", timeout=5) as response:
+        need(response.status == 200, "GRAFANA_HTTP_STATUS")
+        data = response.read(4097)
+        need(len(data) <= 4096, "GRAFANA_HEALTH_RESPONSE_BOUND")
+    payload = json.loads(data)
+    need(isinstance(payload, dict), "GRAFANA_HEALTH_SCHEMA")
+    need(payload.get("database") == "ok"
+         and isinstance(payload.get("version"), str),
+         "GRAFANA_HTTP_HEALTH")
+    return payload
+
+
 def signed_reference(reference):
     """No boolean approval, chat confirmation or unbound Teams signature."""
     return owner.reference_fields(reference)
@@ -267,9 +564,9 @@ def rollback_exact(scope, reference, *, io, completed_steps):
         # A foreign concurrent change is not permission to restore a stale
         # whole-file snapshot or force-replace somebody else's container.
         observed = io.inspect_exact(step)
-        need(observed in ("original", "installed"),
+        need(observed in ("original", "installed", "partial"),
              "FOREIGN_CHANGE_REQUIRES_ESCALATION")
-        if observed == "installed":
+        if observed in ("installed", "partial"):
             io.undo_exact(step, scope)
             need(io.inspect_exact(step) == "original",
                  "INDEPENDENT_ROLLBACK_READBACK_MISSING")
@@ -321,9 +618,9 @@ def transact_exact(scope, reference, *, io):
         if len(completed) < len(STEPS):
             pending = STEPS[len(completed)]
             observed = io.inspect_exact(pending)
-            need(observed in ("original", "installed"),
+            need(observed in ("original", "installed", "partial"),
                  "INDETERMINATE_HOST_EFFECT_HUMAN_ESCALATION")
-            if observed == "installed":
+            if observed in ("installed", "partial"):
                 completed.append(pending)
         rollback_exact(scope, reference, io=io,
                        completed_steps=tuple(completed))
@@ -341,10 +638,10 @@ def recover_exact(scope, reference, *, io):
     need(io.original_intent() == plan, "RETAINED_ORIGINAL_INTENT_REQUIRED")
     io.check_original_root_generation()
     observed = tuple(io.inspect_exact(step) for step in STEPS)
-    need(all(state in ("original", "installed") for state in observed),
+    need(all(state in ("original", "installed", "partial") for state in observed),
          "RECOVERY_UNKNOWN_OR_FOREIGN_STATE")
     completed = tuple(step for step, state in zip(STEPS, observed)
-                      if state == "installed")
+                      if state in ("installed", "partial"))
     need(completed == STEPS[:len(completed)],
          "RECOVERY_PARTIAL_EFFECTS_NOT_FORWARD_PREFIX")
     if len(completed) == len(STEPS):

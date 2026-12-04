@@ -349,3 +349,43 @@ def test_named_volume_reuses_docker_name(monkeypatch, tmp_path):
     del mount["Name"]
     with pytest.raises(ValueError, match="volume name"):
         deploy._build_create_command(**args)
+
+
+def test_trusted_named_volume_is_existing_local_and_cas_bound(monkeypatch, tmp_path):
+    existing = tmp_path / "existing"
+    existing.write_text("existing")
+    monkeypatch.setattr(deploy, "_inspect", lambda name: _live(existing))
+    inspections = []
+    def read_existing(command):
+        inspections.append(command)
+        return '[{"Name":"jason-sharepoint-site-state","Driver":"local",' \
+               '"Scope":"local","Options":null}]'
+    monkeypatch.setattr(deploy, "_output", read_existing)
+    args = dict(live="jason-runtime", image="image:exact", harden=True,
+                source_revision="d" * 40)
+    volume = ("jason-sharepoint-site-state", "/var/lib/jason/sharepoint", False)
+    command, _, _, _ = deploy._build_create_command(
+        **args, trusted_named_volumes=(volume,))
+    assert inspections == [["docker", "volume", "inspect", volume[0]]]
+    assert "type=volume,src=jason-sharepoint-site-state,dst=/var/lib/jason/sharepoint" in command
+    for invalid in (
+        (volume, volume),
+        (("other", "/run/existing", False),),
+        (("bad/slash", "/var/lib/jason/sharepoint", False),),
+        (("jason-sharepoint-site-state", "relative/path", False),),
+        (("jason-sharepoint-site-state", "/../escape", False),),
+    ):
+        with pytest.raises(ValueError):
+            deploy._build_create_command(**args, trusted_named_volumes=invalid)
+    def wrong_driver(command):
+        return '[{"Name":"jason-sharepoint-site-state","Driver":"nfs",' \
+               '"Scope":"local","Options":{}}]'
+    monkeypatch.setattr(deploy, "_output", wrong_driver)
+    with pytest.raises(ValueError, match="existing local volume"):
+        deploy._build_create_command(**args, trusted_named_volumes=(volume,))
+
+
+def test_named_volume_cannot_be_selected_from_cli_without_native_retained_lifecycle():
+    with pytest.raises(PermissionError, match="native retained release"):
+        deploy.main(["--help"], trusted_named_volumes=(
+            ("jason-sharepoint-site-state", "/var/lib/jason/sharepoint", False),))
