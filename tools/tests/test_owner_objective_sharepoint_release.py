@@ -690,3 +690,88 @@ def test_fixed_sharepoint_sidecar_resolves_one_immutable_isolated_compose_and_ex
     with pytest.raises(PermissionError, match="FOREIGN_ROLLBACK"):
         sidecar.rollback(inspect=inspect, run=run)
     assert observed["Id"] == "8" * 64
+
+
+def test_fixed_runtime_sharepoint_adds_only_reviewed_volume_env_and_exact_rollback_slot():
+    from tools import deploy_live_container as native
+    img = "sha256:" + "d" * 64
+    source = "c" * 40
+    scope_hash = "a" * 64
+    plan = root.FixedSharePointRuntime(img, source, scope_hash)
+    args = plan.reviewed_arguments()
+    assert args[:6] == [
+        "--live", "jason-runtime", "--image", img,
+        "--rollback", "jason-runtime-rollback-objective-" + scope_hash[:16]]
+    assert "--preserve-exact-process" in args
+    assert "--health-runtime" in args
+    assert "--add-readonly-bind" in args
+    assert "--release-scope-sha256" in args
+    calls = []
+    lifecycle = native.DeploymentLifecycle(
+        before_original_stop=lambda:None, after_candidate_start=lambda:None,
+        before_rollback_stop=lambda:None,
+        after_original_restore=lambda:None,
+        caller_owns_rollback=True, caller_owns_readiness=True)
+    def fake_deploy(options, *, lifecycle, trusted_named_volumes):
+        calls.append((options, trusted_named_volumes))
+        assert trusted_named_volumes == ((
+            "jason-sharepoint-site-state", "/var/lib/jason/sharepoint", False),)
+        return 0
+    def image_inspect(value):
+        assert value == img
+        return {"Id": img, "Config": {"Labels": {
+            "org.opencontainers.image.revision": source}}}
+    assert plan.clone_with_existing_native_lifecycle(
+        deploy=fake_deploy, lifecycle=lifecycle,
+        image_inspect=image_inspect) == 0
+    assert calls[0][0] == args
+    with pytest.raises(PermissionError, match="SOURCE_PINNED_RUNTIME"):
+        plan.clone_with_existing_native_lifecycle(
+            deploy=fake_deploy, lifecycle=lifecycle,
+            image_inspect=lambda value: {
+                "Id": img, "Config":{"Labels":{
+                    "org.opencontainers.image.revision":"f"*40}}})
+    assert len(calls) == 1
+    unsafe_lifecycle = native.DeploymentLifecycle(
+        lambda:None,lambda:None,lambda:None,lambda:None)
+    with pytest.raises(PermissionError, match="EXACT_NATIVE_RETAINED"):
+        plan.clone_with_existing_native_lifecycle(
+            deploy=fake_deploy, lifecycle=unsafe_lifecycle,
+            image_inspect=image_inspect)
+
+
+def test_grafana_native_same_image_retained_clone_requires_actual_image_and_readback():
+    from tools import deploy_live_container as native
+    original_image = "sha256:" + "7" * 64
+    m = root.FixedSharePointGrafana(original_image, "c"*40, "f"*64)
+    args = m.reviewed_arguments()
+    assert args[:6] == [
+        "--live", "jason-grafana", "--image", original_image,
+        "--rollback", "jason-grafana-rollback-objective-" + "f"*16]
+    assert ("GF_DATAPROXY_SEND_USER_HEADER=true" in args
+            and args.count("--set-env") == 1)
+    assert "--preserve-exact-process" in args
+    lc = native.DeploymentLifecycle(
+        lambda:None,lambda:None,lambda:None,lambda:None,
+        caller_owns_rollback=True,caller_owns_readiness=True)
+    record = {"Image": original_image, "State":{"Running":True}}
+    seen = []
+    def deploy(args, lifecycle):
+        seen.append(list(args))
+        assert lifecycle is lc
+        return 0
+    assert m.clone_with_existing_native_lifecycle(
+        deploy=deploy,lifecycle=lc,
+        current_inspect=lambda name:record,
+        local_image_inspect=lambda image:{"Id":original_image}) is record
+    assert seen == [args]
+    for changed in (
+        {"Image":"sha256:"+"8"*64, "State":{"Running":True}},
+        {"Image":original_image, "State":{"Running":False}},
+    ):
+        with pytest.raises(PermissionError, match="GRAFANA_ORIGINAL_IMAGE_CHANGED"):
+            m.clone_with_existing_native_lifecycle(
+                deploy=deploy,lifecycle=lc,
+                current_inspect=lambda name:changed,
+                local_image_inspect=lambda image:{"Id":original_image})
+    assert seen == [args]

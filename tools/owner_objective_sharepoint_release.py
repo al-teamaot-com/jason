@@ -502,6 +502,116 @@ class DiscoverySystemUnits:
 
 
 @dataclass(frozen=True)
+class FixedSharePointGrafana:
+    """Exact same-image Grafana setting via already installed native clone."""
+    existing_image: str
+    source_sha: str
+    scope_sha256: str
+
+    def __post_init__(self):
+        need(IMAGE.fullmatch(self.existing_image or "")
+             and SHA40.fullmatch(self.source_sha or "")
+             and SHA64.fullmatch(self.scope_sha256 or ""),
+             "EXACT_GRAFANA_RELEASE_IDENTIFIERS")
+
+    def reviewed_arguments(self):
+        return [
+            "--live", "jason-grafana",
+            "--image", self.existing_image,
+            "--rollback", "jason-grafana-rollback-objective-" +
+                          self.scope_sha256[:16],
+            "--source-revision", self.source_sha,
+            "--preserve-exact-process",
+            "--release-scope-sha256", self.scope_sha256,
+            "--health-url", "http://127.0.0.1:3000/api/health",
+            "--set-env", "GF_DATAPROXY_SEND_USER_HEADER=true",
+        ]
+
+    def clone_with_existing_native_lifecycle(self, *, deploy, lifecycle,
+                                             current_inspect, local_image_inspect):
+        from tools import deploy_live_container as existing
+        need(type(lifecycle) is existing.DeploymentLifecycle
+             and lifecycle.caller_owns_rollback is True
+             and lifecycle.caller_owns_readiness is True,
+             "EXACT_NATIVE_RETAINED_LIFECYCLE")
+        original = current_inspect("jason-grafana")
+        image = local_image_inspect(self.existing_image)
+        need(isinstance(original, dict) and original.get("Image") == self.existing_image
+             and original.get("State", {}).get("Running") is True
+             and isinstance(image, dict) and image.get("Id") == self.existing_image,
+             "GRAFANA_ORIGINAL_IMAGE_CHANGED")
+        need(deploy(self.reviewed_arguments(), lifecycle=lifecycle) == 0,
+             "EXISTING_GRAFANA_DEPLOYER_FAILED")
+        return original
+        # The caller retains its before-image/lock, checks actual candidate
+        # config + fixed /api/health and owns exact rollback on failed readback.
+
+
+@dataclass(frozen=True)
+class FixedSharePointRuntime:
+    """Existing named-volume-aware clone helper; one exact Runtime replacement."""
+    candidate_image: str
+    source_sha: str
+    scope_sha256: str
+
+    def __post_init__(self):
+        need(IMAGE.fullmatch(self.candidate_image or "")
+             and SHA40.fullmatch(self.source_sha or "")
+             and SHA64.fullmatch(self.scope_sha256 or ""),
+             "EXACT_RUNTIME_RELEASE_IDENTIFIERS")
+
+    def reviewed_arguments(self):
+        from tools import sharepoint_install_package as package
+        need(package.MOUNTS == [
+            {"Type": "bind", "Source": package.ROLE_DIR,
+             "Target": "/run/jason-secrets/openbao/sharepoint", "ReadOnly": True},
+            {"Type": "volume", "Source": "jason-sharepoint-site-state",
+             "Target": "/var/lib/jason/sharepoint", "ReadOnly": False}],
+            "FIXED_RUNTIME_MOUNT_PROJECTION")
+        need(set(package.ENV) == {
+            "JASON_SHAREPOINT_READER_PROFILE", "JASON_SHAREPOINT_AOT_TENANT_ID",
+            "JASON_SHAREPOINT_BOUNDARY_DB", "JASON_SHAREPOINT_SITE_ACCESS_DB",
+            "JASON_SHAREPOINT_OPENBAO_ROLE_ID_PATH",
+            "JASON_SHAREPOINT_OPENBAO_SECRET_ID_PATH"},
+            "FIXED_RUNTIME_ENVIRONMENT")
+        return [
+            "--live", "jason-runtime",
+            "--image", self.candidate_image,
+            "--rollback", "jason-runtime-rollback-objective-" +
+                          self.scope_sha256[:16],
+            "--source-revision", self.source_sha,
+            "--preserve-exact-process",
+            "--release-scope-sha256", self.scope_sha256,
+            "--health-url", "docker-health://configured",
+            "--health-runtime", "docker",
+            "--add-readonly-bind",
+            package.ROLE_DIR + ":/run/jason-secrets/openbao/sharepoint",
+            *(item for name, value in sorted(package.ENV.items())
+              for item in ("--set-env", name + "=" + value)),
+        ]
+
+    def clone_with_existing_native_lifecycle(self, *, deploy, lifecycle, image_inspect):
+        from tools import deploy_live_container as existing
+        need(type(lifecycle) is existing.DeploymentLifecycle
+             and lifecycle.caller_owns_rollback is True
+             and lifecycle.caller_owns_readiness is True,
+             "EXACT_NATIVE_RETAINED_LIFECYCLE")
+        raw = image_inspect(self.candidate_image)
+        need(isinstance(raw, dict) and raw.get("Id") == self.candidate_image
+             and (raw.get("Config", {}).get("Labels") or {}).get(
+                 "org.opencontainers.image.revision") == self.source_sha,
+             "SOURCE_PINNED_RUNTIME_IMAGE_REQUIRED")
+        result = deploy(self.reviewed_arguments(), lifecycle=lifecycle,
+                        trusted_named_volumes=((
+                            "jason-sharepoint-site-state",
+                            "/var/lib/jason/sharepoint", False),))
+        need(result == 0, "EXISTING_RUNTIME_DEPLOYER_FAILED")
+        # Retained native host must independently check image/config and
+        # readiness before the original signed claim can be marked complete.
+        return result
+
+
+@dataclass(frozen=True)
 class FixedSharePointSidecar:
     """Existing Docker Compose; no new release service, runner, or dynamic CLI."""
     image_id: str
