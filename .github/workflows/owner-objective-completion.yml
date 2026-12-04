@@ -90,6 +90,7 @@ jobs:
               tools/tests/test_owner_objective_install_scope.py \
               tools/tests/test_owner_objective_current_install.py \
               tools/tests/test_owner_objective_initial_anchor.py \
+              tools/tests/test_owner_objective_initial_anchor_rotation_history.py \
               tools/tests/test_owner_objective_initial_anchor_signed_teams_review.py \
               tools/tests/test_owner_objective_first_trust_bootstrap_once.py \
               tools/tests/test_owner_objective_initial_anchor_teams_intent.py \
