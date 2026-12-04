@@ -255,3 +255,92 @@ def test_actual_original_signed_gateway_claim_from_disposable_root_store(
             approval_id=staged['approval_id'],signed_envelope=envelope,
             authenticator=ports['authenticator'],
             allowed_machine_identities=ports['allowed_machine_identities']))
+
+
+def test_read_only_first_trust_review_ignores_only_its_exact_immutable_prepare(tmp_path, monkeypatch):
+    """The original V1 worker retains the current packet until review returns."""
+    import hashlib
+    import json
+    import sqlite3
+    from types import SimpleNamespace
+    from tools import owner_objective_current_install as install
+
+    inbox = tmp_path / "inbox"
+    requests = inbox / "requests"
+    staging = inbox / "staging"
+    requests.mkdir(parents=True)
+    staging.mkdir()
+    database = tmp_path / "approvals.sqlite3"
+    with sqlite3.connect(database) as db:
+        db.execute("CREATE TABLE universal_plan_requests(approval_id TEXT, material_json TEXT)")
+        db.execute("CREATE TABLE universal_plan_progress(approval_id TEXT, state TEXT, progress_json TEXT)")
+        db.execute("CREATE TABLE plan_proposals(approval_id TEXT, proposal_json TEXT)")
+
+    candidate = "d" * 40
+    rollback = "c" * 40
+    host = object.__new__(install.InitialAnchorHost)
+    host.p = SimpleNamespace(
+        SPOOL=inbox, APPROVAL_DB=database, CAPABILITIES={"other":"release.test.capability"},
+        INITIAL_ANCHOR_ACTION="ADMIT-EXACT-INITIAL-INDEPENDENT-ANCHOR",
+        INITIAL_ANCHOR_SCHEMA="initial-independent-anchor-admission-v1")
+    host.candidate = host.reviewed = candidate
+    host._initial_review_rollback = rollback
+    monkeypatch.setattr(install, "run", lambda *args, **kw: b"{}")
+
+    def guarded_read(path, uid, mode, **kw):
+        assert uid == 1000 and mode == 0o600
+        assert kw == {"maximum": 196608, "fixed_read": True}
+        return path.read_bytes()
+    monkeypatch.setattr(install, "read", guarded_read)
+
+    payload = dict(schema_version="1.0", operation="prepare",
+                   component_id="approval-infrastructure", candidate_sha=candidate,
+                   reviewed_sha=candidate, rollback_sha=rollback,
+                   action_id=host.p.INITIAL_ANCHOR_ACTION,
+                   scope_schema_id=host.p.INITIAL_ANCHOR_SCHEMA,
+                   observation_id="a" * 32)
+    def place(data, *, wrong_name=False):
+        raw=json.dumps(data, sort_keys=True).encode()
+        digest=hashlib.sha256(raw).hexdigest()
+        file=requests/(("f" * 64 if wrong_name else digest)+".json")
+        file.write_bytes(raw)
+        return file
+
+    # Before the correction, this exact current worker request was always
+    # rejected by INITIAL_NATIVE_QUEUE_BUSY.
+    own = place(payload)
+    assert host._settled({}) == {}
+    del host._initial_review_rollback
+    with pytest.raises(PermissionError, match="INITIAL_NATIVE_QUEUE_BUSY"):
+        host._settled({})
+    host._initial_review_rollback = rollback
+
+    own.unlink()
+    for corrupted in (
+        dict(payload,action_id="OTHER-ACTION"),
+        dict(payload,rollback_sha="a" * 40),
+        dict(payload,component_id="coordinated-release"),
+        dict(payload,observation_id="incorrect"),
+        dict(payload,extra_field=True),
+    ):
+        bad=place(corrupted)
+        with pytest.raises(PermissionError, match="INITIAL_NATIVE_QUEUE_BUSY"):
+            host._settled({})
+        bad.unlink()
+    bad=place(payload, wrong_name=True)
+    with pytest.raises(PermissionError, match="INITIAL_NATIVE_QUEUE_BUSY"):
+        host._settled({})
+    bad.unlink()
+
+    own=place(payload)
+    extra=place(dict(payload,observation_id="b" * 32))
+    with pytest.raises(PermissionError, match="INITIAL_NATIVE_QUEUE_BUSY"):
+        host._settled({})
+    extra.unlink()
+    (staging / "unrelated.json").write_text("{}")
+    with pytest.raises(PermissionError, match="INITIAL_NATIVE_QUEUE_BUSY"):
+        host._settled({})
+    (staging / "unrelated.json").unlink()
+    assert host._settled({}) == {}
+    own.unlink()
+    assert host._settled({}) == {}

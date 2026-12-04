@@ -2131,8 +2131,35 @@ class InitialAnchorHost(RefreshHost):
 
     def _settled(self, expected):
         p = self.p
-        need(not any((p.SPOOL / "requests").iterdir()) and not any((p.SPOOL / "staging").iterdir()),
-             "INITIAL_NATIVE_QUEUE_BUSY")
+        pending = tuple((p.SPOOL / "requests").iterdir())
+        need(not any((p.SPOOL / "staging").iterdir()), "INITIAL_NATIVE_QUEUE_BUSY")
+        if pending:
+            # The canonical V1 worker keeps its own prepare packet in this
+            # queue until the read-only review returns. Admit only that exact
+            # immutable first-trust packet; admission/activation still requires
+            # an entirely drained queue and a fresh signed Teams claim.
+            need(len(pending) == 1 and getattr(self, "_initial_review_rollback", None),
+                 "INITIAL_NATIVE_QUEUE_BUSY")
+            packet = pending[0]
+            need(re.fullmatch(r"[0-9a-f]{64}\.json", packet.name) is not None,
+                 "INITIAL_NATIVE_QUEUE_BUSY")
+            raw = read(packet, 1000, 0o600, maximum=196608, fixed_read=True)
+            need(sha256(raw).hexdigest() == packet.stem, "INITIAL_NATIVE_QUEUE_BUSY")
+            request = json.loads(raw)
+            need(isinstance(request, dict) and set(request) == {
+                "schema_version", "operation", "component_id", "candidate_sha",
+                "reviewed_sha", "rollback_sha", "action_id", "scope_schema_id",
+                "observation_id"} and request["schema_version"] == "1.0"
+                and request["operation"] == "prepare"
+                and request["component_id"] == "approval-infrastructure"
+                and request["candidate_sha"] == self.candidate
+                and request["reviewed_sha"] == self.reviewed
+                and request["rollback_sha"] == self._initial_review_rollback
+                and request["action_id"] == p.INITIAL_ANCHOR_ACTION
+                and request["scope_schema_id"] == p.INITIAL_ANCHOR_SCHEMA
+                and isinstance(request["observation_id"], str)
+                and re.fullmatch(r"[0-9a-f]{32}", request["observation_id"]) is not None,
+                "INITIAL_NATIVE_QUEUE_BUSY")
         records = json.loads(run("/usr/bin/python3", "-I", "-B", "-c", INITIAL_SETTLED_NATIVE_PROBE, timeout=120))
         need(records == expected, "INITIAL_NATIVE_CLAIM_OR_OUTCOME_CHANGED")
         native_names = set(p.CAPABILITIES.values())
@@ -2713,6 +2740,8 @@ def main():
             return
         if args.review_initial_teams or args.preflight_initial_teams:
             from tools.owner_objective_initial_anchor_teams import reviewed_profile
+            if args.review_initial_teams:
+                host._initial_review_rollback = args.rollback
             with host.lock():
                 plan=host.inspect()
                 profile=reviewed_profile(plan)
