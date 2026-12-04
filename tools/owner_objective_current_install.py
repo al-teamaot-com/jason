@@ -2652,9 +2652,14 @@ def main():
             print(json.dumps(dict(status=result, scope_sha256=args.scope)), flush=True)
             return
         if args.review_initial_teams or args.preflight_initial_teams:
-            from tools.owner_objective_initial_anchor_teams import reviewed_profile
             with host.lock():
                 plan=host.inspect()
+                # The live inspection independently pins the existing native
+                # Root closure. Make only that canonical native module visible
+                # as a FALLBACK to the sealed 51-file first-trust source.
+                if str(p.NATIVE) not in sys.path:
+                    sys.path.append(str(p.NATIVE))
+                from tools.owner_objective_initial_anchor_teams import reviewed_profile
                 profile=reviewed_profile(plan)
                 raw=read(p.INITIAL_ANCHOR_OFFER,0,0o444,
                          maximum=p.INITIAL_ANCHOR_OFFER_MAX_BYTES)

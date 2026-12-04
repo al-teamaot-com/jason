@@ -468,7 +468,7 @@ def test_first_trust_v1_cli_selects_only_registered_literal_and_not_generic_shel
 
 
 def test_sealed_initial_teams_review_cli_returns_only_exact_original_profile(
-    monkeypatch,capsys
+    monkeypatch,capsys,tmp_path
 ):
     from tools import owner_objective_current_install as installed
     from tools import owner_objective_current_install_plan as p
@@ -486,6 +486,11 @@ def test_sealed_initial_teams_review_cli_returns_only_exact_original_profile(
     plan=SimpleNamespace(files=[dummy],digest="d"*64,scope=lambda:scope,
                          source_sha=candidate)
     host=SimpleNamespace(lock=lambda:nullcontext(),inspect=lambda:plan)
+    native=tmp_path/"installed-native"
+    native.mkdir()
+    monkeypatch.setattr(p,"NATIVE",native)
+    monkeypatch.setattr(sys,"path",list(sys.path))
+    assert str(native) not in sys.path
     monkeypatch.setattr(installed,"verify_bundle",lambda *args,**kwargs:p)
     monkeypatch.setattr(installed,"InitialAnchorHost",lambda *args:host)
     monkeypatch.setattr(bridge,"reviewed_profile",lambda plan:profile)
@@ -500,6 +505,9 @@ def test_sealed_initial_teams_review_cli_returns_only_exact_original_profile(
     installed.main()
     result=json.loads(capsys.readouterr().out)
     assert result==dict(scope=scope,profile=material,profile_sha256=profile.sha256)
+    # The already inspected Root native tree is an import fallback, never a
+    # replacement for the sealed candidate's precedence on sys.path.
+    assert str(native) in sys.path and sys.path.index(str(native))>0
     assert reads==[p.INITIAL_ANCHOR_OFFER]
     monkeypatch.setattr(sys,"argv",["current_install","--candidate",candidate,
                         "--reviewed",candidate,"--review-initial-teams",
