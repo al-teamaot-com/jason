@@ -55,6 +55,7 @@ FIXED_FILES = (
     "tools/sharepoint_site_access_service.py",
     "tools/sharepoint_grafana_install.py",
     "tools/tests/test_sharepoint_install_package.py",
+    "tools/tests/test_sharepoint_site_access_service_authorization.py",
     "implementation/connectors/core/openbao_secrets.py",
     "implementation/kernel/client_boundaries/sqlite.py",
     "implementation/kernel/tests/test_client_boundaries_sqlite.py",
