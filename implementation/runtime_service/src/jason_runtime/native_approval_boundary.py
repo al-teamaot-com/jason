@@ -116,9 +116,13 @@ EXTERNAL_JSON_SELECTION_PUBLICATION = (
     "PUBLISH-EXACT-EXTERNAL-TICKET-JSON-SELECTION", "external-ticket-json-selection-v1")
 ROOT_JSON_POLICY_PUBLICATION = (
     "PUBLISH-EXACT-ROOT-JSON-POLICY", "root-json-policy-publication-v1")
+BOUNDED_ENGINEERING_ACTIVATION = (
+    "ACTIVATE-EXACT-BOUNDED-POSTRETIREMENT-ENGINEERING-REVIEW",
+    "bounded-engineering-activation-v1")
 PRODUCTION_V2_SCOPES = dict((
     TICKET_CORE_PRODUCTION_RELEASE, JSON_REGISTRY_ALIGNMENT,
-    EXTERNAL_JSON_SELECTION_PUBLICATION, ROOT_JSON_POLICY_PUBLICATION))
+    EXTERNAL_JSON_SELECTION_PUBLICATION, ROOT_JSON_POLICY_PUBLICATION,
+    BOUNDED_ENGINEERING_ACTIVATION))
 PRODUCTION_SAME_SOURCE_ACTIONS = frozenset({
     JSON_REGISTRY_ALIGNMENT[0], EXTERNAL_JSON_SELECTION_PUBLICATION[0],
     ROOT_JSON_POLICY_PUBLICATION[0]})
@@ -178,6 +182,28 @@ def validate_reviewed_contract_arguments(contract, arguments):
             raise PermissionError("exact independently admitted production action and scope required")
         return
     if contract != MAINTENANCE_V2:
+        # Exact one-use first-trust V1 registration only. This is NOT a
+        # generic v1 action or authority expansion: the independently sealed
+        # Root first-trust source supplies the profile and original signed
+        # Teams decision. Every other typed V1 action still fails closed.
+        if (contract == CONTRACTS["approval-infrastructure"]
+                and isinstance(arguments, dict)
+                and (arguments.get("action_id"), arguments.get("scope_schema_id")) ==
+                    ("ADMIT-EXACT-INITIAL-INDEPENDENT-ANCHOR",
+                     "initial-independent-anchor-admission-v1")):
+            fields = {"component_id", "candidate_sha", "rollback_sha",
+                      "scope_sha256", "manifest_sha256",
+                      "action_id", "scope_schema_id"}
+            if (set(arguments) != fields
+                    or arguments["component_id"] != "approval-infrastructure"
+                    or any(not isinstance(arguments[k], str) for k in fields)
+                    or any(re.fullmatch(r"[0-9a-f]{40}",arguments[k]) is None
+                           for k in ("candidate_sha", "rollback_sha"))
+                    or arguments["candidate_sha"] == arguments["rollback_sha"]
+                    or any(re.fullmatch(r"[0-9a-f]{64}",arguments[k]) is None
+                           for k in ("scope_sha256", "manifest_sha256"))):
+                raise PermissionError("exact original signed Teams first-trust V1 scope required")
+            return
         if any(key in arguments for key in ("action_id", "scope_schema_id",
                                             "selection_policy", "selection_policy_sha256")):
             raise PermissionError("versioned maintenance scope requires independent v2 admission")
