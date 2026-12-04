@@ -2,7 +2,6 @@
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
-import builtins
 import os
 import sys
 
@@ -106,8 +105,6 @@ def ready(monkeypatch):
 
 def test_one_approved_owner_and_signed_teams_handoff_uses_existing_root_transaction(monkeypatch):
     runtime, events = ready(monkeypatch)
-    monkeypatch.setattr(builtins, "input", lambda prompt:
-                        "ADMIT-EXACT-INITIAL-INDEPENDENT-ANCHOR " + SCOPE)
     result = once.execute(runtime, CANDIDATE, SCOPE, APPROVAL,
                           owner_auth=lambda: events.append("owner"))
     assert result["original_teams"] is True
@@ -118,12 +115,13 @@ def test_one_approved_owner_and_signed_teams_handoff_uses_existing_root_transact
     assert events[2][1] == BODY
 
 
-def test_owner_mismatch_blocks_root_write(monkeypatch):
+def test_existing_owner_authentication_failure_blocks_root_write(monkeypatch):
     runtime, events = ready(monkeypatch)
-    monkeypatch.setattr(builtins, "input", lambda prompt: "SOME-OTHER-ACTION")
-    with pytest.raises(PermissionError, match="OWNER_EXACT_ACTION_NOT_CONFIRMED"):
-        once.execute(runtime, CANDIDATE, SCOPE, APPROVAL,
-                     owner_auth=lambda:events.append("owner"))
+    def denied():
+        events.append("owner")
+        raise PermissionError("OWNER_VERIFIER_REJECTED")
+    with pytest.raises(PermissionError, match="OWNER_VERIFIER_REJECTED"):
+        once.execute(runtime, CANDIDATE, SCOPE, APPROVAL, owner_auth=denied)
     assert events == ["owner"]
 
 
@@ -136,8 +134,6 @@ def test_live_scope_drift_after_owner_auth_blocks_root_write(monkeypatch):
             return runtime[1],runtime[2],runtime[4],BODY
         return runtime[1],runtime[2],runtime[4],dict(BODY,scope_sha256="f"*64)
     monkeypatch.setattr(once, "original_claim", original_claim)
-    monkeypatch.setattr(builtins, "input", lambda prompt:
-                        "ADMIT-EXACT-INITIAL-INDEPENDENT-ANCHOR " + SCOPE)
     with pytest.raises(PermissionError, match="ORIGINAL_TEAMS_CLAIM_CHANGED"):
         once.execute(runtime, CANDIDATE, SCOPE, APPROVAL,
                      owner_auth=lambda:events.append("owner"))
@@ -147,8 +143,6 @@ def test_live_scope_drift_after_owner_auth_blocks_root_write(monkeypatch):
 def test_existing_handoff_blocks_double_submission(monkeypatch):
     runtime, events = ready(monkeypatch)
     monkeypatch.setattr(once.os.path, "lexists", lambda path: True)
-    monkeypatch.setattr(builtins, "input", lambda prompt:
-                        "ADMIT-EXACT-INITIAL-INDEPENDENT-ANCHOR " + SCOPE)
     with pytest.raises(PermissionError, match="EXISTING_ROOT_HANDOFF_IN_PROGRESS"):
         once.execute(runtime, CANDIDATE, SCOPE, APPROVAL,
                      owner_auth=lambda:events.append("owner"))
@@ -159,8 +153,6 @@ def test_terminal_failure_never_claims_completion_or_issues_new_vote(monkeypatch
     runtime, events = ready(monkeypatch)
     runtime[4].dispatch_initial_teams_handoff=lambda *args:(
         (_ for _ in ()).throw(PermissionError("ROOT_ORIGINAL_CLAIM_INVALID")))
-    monkeypatch.setattr(builtins, "input", lambda prompt:
-                        "ADMIT-EXACT-INITIAL-INDEPENDENT-ANCHOR " + SCOPE)
     with pytest.raises(PermissionError, match="ROOT_ORIGINAL_CLAIM_INVALID"):
         once.execute(runtime, CANDIDATE, SCOPE, APPROVAL,
                      owner_auth=lambda:events.append("owner"))

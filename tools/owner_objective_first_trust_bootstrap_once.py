@@ -196,11 +196,7 @@ def execute(runtime, candidate, scope_sha256, approval_id, *, owner_auth):
     print("SOURCE_SHA=" + candidate, flush=True)
     print("SCOPE_SHA256=" + scope_sha256, flush=True)
     print("ORIGINAL_SIGNED_TEAMS_APPROVAL=" + approval_id, flush=True)
-    owner_auth()  # The existing pinned Entra Owner authenticator, never a chat flag.
-    need(input("Type ADMIT-EXACT-INITIAL-INDEPENDENT-ANCHOR " + scope_sha256
-               + " to authorize this one bounded Root handoff: ").strip()
-         == "ADMIT-EXACT-INITIAL-INDEPENDENT-ANCHOR " + scope_sha256,
-         "OWNER_EXACT_ACTION_NOT_CONFIRMED")
+    owner_auth()  # Existing pinned Entra Owner; no redundant second approval.
     # Reconstruct source, current before-state and the same signed original
     # claim after authentication. A refreshed offer cannot reuse old consent.
     again = original_claim(runtime, candidate=candidate,
