@@ -205,3 +205,53 @@ def test_initial_retired_freeze_binds_root_attested_normal_release_policy(tmp_pa
     current["release_policy_sha256"] = "invalid"
     with pytest.raises(PermissionError, match="INITIAL_RETIRED_NORMAL_POLICY"):
         host._freeze()
+
+
+@pytest.mark.parametrize(
+    ("native_review", "executor_state", "listener_state", "self_cgroup", "locked", "uid", "allowed"),
+    [
+        (False, "inactive", "active", False, False, 1000, True),
+        (False, "activating", "active", True, True, 0, False),
+        (True, "activating", "active", True, True, 0, True),
+        (True, "active", "active", True, True, 0, True),
+        (True, "activating", "active", False, True, 0, False),
+        (True, "activating", "active", True, False, 0, False),
+        (True, "activating", "active", True, True, 1000, False),
+        (True, "failed", "active", True, True, 0, False),
+        (True, "activating", "inactive", True, True, 0, False),
+    ],
+)
+def test_initial_executor_self_review_only_allows_its_own_root_service(
+    monkeypatch, native_review, executor_state, listener_state,
+    self_cgroup, locked, uid, allowed,
+):
+    host = install.InitialAnchorHost(p, "c"*40, "d"*40)
+    host._native_teams_review = native_review
+    if locked:
+        host._initial_lock = object()
+    states = {p.UNITS[0]: executor_state, p.UNITS[1]: listener_state}
+    monkeypatch.setattr(install, "state", states.__getitem__)
+    monkeypatch.setattr(install.os, "geteuid", lambda: uid)
+    original = Path.read_text
+    text = ("0::/system.slice/" + p.UNITS[0] + "\n") if self_cgroup else (
+        "0::/user.slice/user-1000.slice/session-1.scope\n")
+    monkeypatch.setattr(Path, "read_text",
+                        lambda self, *args, **kwargs: text if str(self) == "/proc/self/cgroup"
+                        else original(self, *args, **kwargs))
+    assert host._review_executor_ready() is allowed
+
+
+def test_initial_executor_self_review_unreadable_kernel_cgroup_denies(monkeypatch):
+    host = install.InitialAnchorHost(p, "c"*40, "d"*40)
+    host._native_teams_review = True
+    host._initial_lock = object()
+    monkeypatch.setattr(install, "state",
+                        lambda unit: "active" if unit == p.UNITS[1] else "activating")
+    monkeypatch.setattr(install.os, "geteuid", lambda: 0)
+    original = Path.read_text
+    def read_text(self, *args, **kwargs):
+        if str(self) == "/proc/self/cgroup":
+            raise PermissionError("unavailable")
+        return original(self, *args, **kwargs)
+    monkeypatch.setattr(Path, "read_text", read_text)
+    assert host._review_executor_ready() is False
