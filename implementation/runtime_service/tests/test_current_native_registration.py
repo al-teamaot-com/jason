@@ -506,3 +506,45 @@ def test_request_reviewed_preserves_independently_admitted_production_v2(monkeyp
     with pytest.raises(PermissionError):
         issuance.request_reviewed(app, component=component, candidate="a"*40)
     assert len(calls) == 1
+
+
+def test_original_v1_signed_first_trust_requires_distinct_protected_source_sha():
+    """Keep the existing V1 anti-replay source identity; never add same-SHA bypass."""
+    from tools.pmv4_teams_objective_admission import (
+        ReviewedNativeProfile, TeamsObjectiveDenied,
+    )
+    from jason_runtime.native_approval_boundary import (
+        validate_reviewed_contract_arguments,
+    )
+    contract = CONTRACTS["approval-infrastructure"]
+    args = dict(
+        component_id="approval-infrastructure",
+        candidate_sha="b" * 40, rollback_sha="a" * 40,
+        scope_sha256="c" * 64, manifest_sha256="d" * 64,
+        action_id="ADMIT-EXACT-INITIAL-INDEPENDENT-ANCHOR",
+        scope_schema_id="initial-independent-anchor-admission-v1",
+    )
+
+    def profile(values):
+        return ReviewedNativeProfile(
+            "approval-infrastructure", "e" * 64,
+            "Original signed Teams first trust",
+            "Exact sealed Root installation only",
+            "No new grant, no standing authority or arbitrary execution",
+            (dict(capability_name=contract[0], capability_version=contract[1],
+                  arguments=values),),
+            maximum_lifetime_seconds=900,
+        )
+
+    assert profile(args).material()["steps"][0]["arguments"] == args
+    assert validate_reviewed_contract_arguments(contract, args) is None
+
+    same_source = dict(args, rollback_sha=args["candidate_sha"])
+    with pytest.raises(TeamsObjectiveDenied, match="NATIVE_PROFILE_ARTIFACTS"):
+        profile(same_source).material()
+    with pytest.raises(PermissionError, match="first-trust V1 scope"):
+        validate_reviewed_contract_arguments(contract, same_source)
+
+    foreign_action = dict(args, action_id="UNREGISTERED-ROOT-MUTATION")
+    with pytest.raises(PermissionError):
+        validate_reviewed_contract_arguments(contract, foreign_action)
