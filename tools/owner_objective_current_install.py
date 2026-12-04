@@ -1812,6 +1812,13 @@ def initial_owner_verifier():
     return module, module.read_pinned_root_owner_public_key(INITIAL_OWNER_KEY, require_root_owned=True)
 
 
+# The single, already-executed Owner-authorized recovery; not a general
+# exception policy or evidence of a new signed Teams approval.
+EXACT_UNIT_BEFORE_SHA256 = "5546ad27ac59340bb051ee2e53d438eabbda09960ad0cd12c6c5ba173667002f"
+EXACT_UNIT_AFTER_SHA256 = "0b19812d9d9a11629458750e0b0738c43803ca97dbbc852c34fc6169741a5916"
+EXACT_UNIT_RECEIPT_SHA256 = "8dec7f4d523f86f573c8fb2d55bce2d2a6c4f45d65801d3d20703ed667ef2a23"
+
+
 class InitialAnchorHost(RefreshHost):
     """Existing sealed installer, a new exact scope and one fresh original proof.
 
@@ -1968,6 +1975,49 @@ class InitialAnchorHost(RefreshHost):
         need(current == observed and scopes, "INITIAL_ROTATION_CURRENT_STATE")
         return tuple(scopes)
 
+    @staticmethod
+    def _reconcile_exact_prior_executor_exception(selected, observed):
+        """Recognize only the one audited WAL-path repair; never bypass rotation.
+
+        The emergency receipt is NOT a signed Owner release. This comparison
+        only restores the signed enrollment's original unit image for historical
+        rotation validation. A new, independent signed Teams decision is still
+        required before Root admission or any production activation.
+        """
+        unit = Path("/etc/systemd/system/jason-owner-objective-executor.service")
+        if unit not in selected or unit not in observed or selected[unit] == observed[unit]:
+            return observed
+        need(set(selected) == set(observed), "INITIAL_EXACT_UNIT_EXCEPTION_BOUNDARY")
+        before, after = selected[unit], observed[unit]
+        marker = b"ReadWritePaths=/run/docker.sock /var/run/docker.sock\n"
+        added = b"ReadWritePaths=/var/lib/jason/governed-ticket-shared\n"
+        need(isinstance(before, bytes) and isinstance(after, bytes)
+             and sha256(before).hexdigest() == EXACT_UNIT_BEFORE_SHA256
+             and sha256(after).hexdigest() == EXACT_UNIT_AFTER_SHA256
+             and before.count(marker) == 1 and added not in before
+             and after == before.replace(marker, added + marker, 1),
+             "INITIAL_EXACT_UNIT_EXCEPTION_IMAGE")
+        evidence = Path("/run/jason-root-unit-exception-20261204")
+        need(read(evidence / "before.service", 0, 0o600, maximum=8192) == before,
+             "INITIAL_EXACT_UNIT_EXCEPTION_BACKUP")
+        receipt = read(evidence / "readback.json", 0, 0o600, maximum=8192)
+        need(sha256(receipt).hexdigest() == EXACT_UNIT_RECEIPT_SHA256,
+             "INITIAL_EXACT_UNIT_EXCEPTION_RECEIPT_DIGEST")
+        row = json.loads(receipt)
+        need(set(row) == {"action", "after_sha256", "authorization_note",
+                          "before_sha256", "effect", "no_service_restart",
+                          "status", "time_utc"}
+             and row["action"] == "EXACT_ONE_TIME_OWNER_EXCEPTION_ROOT_JOURNAL_PATH"
+             and row["before_sha256"] == EXACT_UNIT_BEFORE_SHA256
+             and row["after_sha256"] == EXACT_UNIT_AFTER_SHA256
+             and row["effect"] == "unit_replacement_and_daemon_reload_only"
+             and row["no_service_restart"] is True
+             and row["status"] == "unit_and_effective_systemd_readback_verified",
+             "INITIAL_EXACT_UNIT_EXCEPTION_RECEIPT_SCOPE")
+        # All anchor source/code changes remain subject to the original signed
+        # contiguous rotation chain; only this exact prior unit image is masked.
+        return {**observed, unit: before}
+
     def _verified_predecessor_rotation(self, selected, observed):
         """Prove authorized later Root trust rotation from the original ledger.
 
@@ -2038,7 +2088,8 @@ class InitialAnchorHost(RefreshHost):
             if result["status"] == "verified":
                 steps.setdefault(plan.before_source, []).append(plan)
         return self._follow_verified_rotations(
-            selected, observed, steps, self.p.ANCHOR_CONFIG)
+            selected, self._reconcile_exact_prior_executor_exception(selected, observed),
+            steps, self.p.ANCHOR_CONFIG)
 
     def _completed_enrollment(self, observed):
         p = self.p
