@@ -80,6 +80,14 @@ def test_native_release_scope_is_inert_and_exact():
     assert result["before_sha256"]["grafana"] != result["after_sha256"]["grafana"]
     assert result["before_sha256"]["root_policy_canonical"] != result["after_sha256"]["root_policy_canonical"]
     assert "Env" not in result and "HostConfig" not in result
+    assert "SECRET_FIXTURE" not in json.dumps(result)
+    assert result == package.native_release_review_scope(
+        source_sha="c" * 40, baseline=base,
+        runtime_before=before_runtime, grafana_before=before_grafana,
+        root_policy_before=before_policy,
+        candidate_runtime_image="sha256:" + "d" * 64,
+        candidate_sidecar_image="sha256:" + "e" * 64,
+    )
 
 
 @pytest.mark.parametrize("change", (
