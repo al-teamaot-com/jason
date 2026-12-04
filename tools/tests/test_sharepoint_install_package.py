@@ -322,7 +322,8 @@ def test_native_release_scope_is_inert_and_exact():
                 "root_source_and_image_attestation_required",
                 "native_rollback_required",
                 "timer_enabled_only_after_acceptance",
-                "new_sites_disabled_by_default"):
+                "new_sites_disabled_by_default",
+                "root_raw_before_image_pinned_independently"):
         assert result[key] is True
     for key in ("production_ready", "production_changes_performed",
                 "native_release_admitted", "site_approval_applied",
@@ -330,7 +331,7 @@ def test_native_release_scope_is_inert_and_exact():
         assert result[key] is False
     assert result["before_sha256"]["runtime"] != result["after_sha256"]["runtime"]
     assert result["before_sha256"]["grafana"] != result["after_sha256"]["grafana"]
-    assert result["before_sha256"]["root_policy"] != result["after_sha256"]["root_policy"]
+    assert result["before_sha256"]["root_policy_canonical"] != result["after_sha256"]["root_policy_canonical"]
     assert "Env" not in result and "HostConfig" not in result
 
 
