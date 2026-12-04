@@ -27,6 +27,8 @@ from .native_approval_boundary import (
 
 PREFIX = "planapproval-objective-"
 TTL = 600
+FIRST_TRUST_V1 = ("ADMIT-EXACT-INITIAL-INDEPENDENT-ANCHOR",
+                  "initial-independent-anchor-admission-v1")
 
 
 def requires_native_release_approval(app):
@@ -232,7 +234,10 @@ def prepare_review(app, *, component, candidate, reviewed, rollback, action_id=N
         allowed = ((contract == MAINTENANCE_V2 and isinstance(action_id, str)
                     and MAINTENANCE_V2_SCOPES.get(action_id) == scope_schema_id)
                    or (contract == PRODUCTION_V2 and isinstance(action_id, str)
-                       and PRODUCTION_V2_SCOPES.get(action_id) == scope_schema_id))
+                       and PRODUCTION_V2_SCOPES.get(action_id) == scope_schema_id)
+                   or (contract == CONTRACTS["approval-infrastructure"]
+                       and component == "approval-infrastructure"
+                       and (action_id, scope_schema_id) == FIRST_TRUST_V1))
         if not allowed or not isinstance(action_id, str) or not isinstance(scope_schema_id, str):
             raise PermissionError("independently admitted exact native review selector required")
         selectors = {"action_id": action_id, "scope_schema_id": scope_schema_id}
@@ -369,7 +374,8 @@ def main():
     parser.add_argument("--candidate-sha")
     parser.add_argument("--reviewed-sha")
     parser.add_argument("--rollback-sha")
-    named_scopes = {**MAINTENANCE_V2_SCOPES, **PRODUCTION_V2_SCOPES}
+    named_scopes = {**MAINTENANCE_V2_SCOPES, **PRODUCTION_V2_SCOPES,
+                    FIRST_TRUST_V1[0]: FIRST_TRUST_V1[1]}
     parser.add_argument("--action-id", choices=tuple(named_scopes))
     parser.add_argument("--scope-schema-id", choices=tuple(named_scopes.values()))
     parser.add_argument("--selection-policy-stdin", action="store_true",
@@ -381,7 +387,9 @@ def main():
                 or bool(args.action_id) != bool(args.scope_schema_id)):
             parser.error("review requires candidate, reviewed and rollback SHA only")
         if args.action_id is not None:
-            component_scopes = (MAINTENANCE_V2_SCOPES if args.component == "approval-infrastructure"
+            component_scopes = ({**MAINTENANCE_V2_SCOPES,
+                                 FIRST_TRUST_V1[0]: FIRST_TRUST_V1[1]}
+                                if args.component == "approval-infrastructure"
                                 else PRODUCTION_V2_SCOPES if args.component == "coordinated-release" else {})
             if component_scopes.get(args.action_id) != args.scope_schema_id:
                 parser.error("review action and schema must belong to the exact component")
