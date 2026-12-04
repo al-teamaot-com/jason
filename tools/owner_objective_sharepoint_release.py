@@ -501,6 +501,111 @@ class DiscoverySystemUnits:
              "SYSTEMD_UNIT_ROLLBACK_READBACK_MISSING")
 
 
+@dataclass(frozen=True)
+class FixedSharePointSidecar:
+    """Existing Docker Compose; no new release service, runner, or dynamic CLI."""
+    image_id: str
+    source_sha: str
+
+    def __post_init__(self):
+        need(isinstance(self.image_id, str) and IMAGE.fullmatch(self.image_id)
+             and isinstance(self.source_sha, str) and SHA40.fullmatch(self.source_sha),
+             "EXACT_SIDECAR_SOURCE_AND_IMAGE")
+
+    def image_attested(self, image_inspect):
+        # Immutable image ID and a build label tied to the exact candidate
+        # source. This cannot be provided by the review package or caller
+        # instead of a real local Docker image inspect.
+        image = image_inspect(self.image_id)
+        need(isinstance(image, dict)
+             and image.get("Id") == self.image_id
+             and (image.get("Config", {}).get("Labels") or {}).get(
+                "org.opencontainers.image.revision") == self.source_sha,
+             "IMMUTABLE_SIDECAR_IMAGE_SOURCE_NOT_ATTESTED")
+        return True
+
+    @staticmethod
+    def compose_args():
+        return (
+            "/usr/bin/docker", "compose",
+            "--project-name", "jason-sharepoint-site-control",
+            "--file", ROOT_SYSTEM_UNIT_PARENT + "/compose.release.yaml",
+        )
+
+    def resolve(self, compose_config):
+        need(isinstance(compose_config, dict)
+             and set(compose_config.get("services", {})) == {"sharepoint-site-control"},
+             "SIDECAR_RESOLVED_COMPOSE_SINGLE_SERVICE")
+        target = compose_config["services"]["sharepoint-site-control"]
+        need(target.get("image") == self.image_id
+             and target.get("container_name") == "jason-sharepoint-site-control"
+             and target.get("read_only") is True
+             and target.get("user") == "1000:1000"
+             and target.get("privileged") is not True
+             and not target.get("ports")
+             and not target.get("build")
+             and not target.get("depends_on")
+             and target.get("pull_policy", "never") == "never"
+             and "ALL" in target.get("cap_drop", [])
+             and "no-new-privileges:true" in target.get("security_opt", []),
+             "SIDECAR_RESOLVED_COMPOSE_UNSAFE")
+        networks = compose_config.get("networks", {})
+        need(set(net.get("name") for net in networks.values()) ==
+             {"jason-core", "jason-observability"}
+             and all(net.get("external") is True for net in networks.values()),
+             "SIDECAR_NETWORKS_CHANGED")
+        mounted = target.get("volumes") or []
+        expected = {
+            "/run/jason-boundaries/clients.sqlite3": True,
+            "/run/jason-secrets/openbao/sharepoint": True,
+            "/run/jason-secrets/sharepoint-control": True,
+            "/var/lib/jason/sharepoint": False,
+        }
+        need(len(mounted) == len(expected)
+             and {m["target"]: bool(m.get("read_only")) for m in mounted} == expected
+             and all(m.get("type") in ("bind", "volume") for m in mounted),
+             "SIDECAR_MOUNTS_CHANGED")
+        return True
+
+    def state(self, inspect):
+        item = inspect("jason-sharepoint-site-control")
+        if item is None:
+            return "original"
+        if (item.get("Name") != "/jason-sharepoint-site-control"
+                or item.get("Image") != self.image_id
+                or (item.get("Config", {}).get("Labels") or {}).get(
+                    "com.docker.compose.project") != "jason-sharepoint-site-control"
+                or (item.get("Config", {}).get("Labels") or {}).get(
+                    "com.docker.compose.service") != "sharepoint-site-control"):
+            return "foreign"
+        return "installed" if item.get("State", {}).get("Running") is True else "partial"
+
+    def install(self, *, inspect, run, compose_config, image_inspect):
+        self.resolve(compose_config)
+        self.image_attested(image_inspect)
+        need(self.state(inspect) == "original",
+             "EXACT_SIDECAR_ALREADY_PRESENT")
+        run(*(self.compose_args() + (
+            "up", "-d", "--no-deps", "--pull", "never", "sharepoint-site-control")))
+        need(self.state(inspect) == "installed",
+             "EXACT_SIDECAR_LIVE_IDENTITY_READBACK")
+
+    def rollback(self, *, inspect, run):
+        status = self.state(inspect)
+        need(status in ("original", "installed", "partial"),
+             "EXACT_SIDECAR_FOREIGN_ROLLBACK_DENIED")
+        if status != "original":
+            item = inspect("jason-sharepoint-site-control")
+            need(isinstance(item, dict)
+                 and SHA64.fullmatch(item.get("Id", ""))
+                 and item.get("Image") == self.image_id,
+                 "EXACT_SIDECAR_ID_CHANGED")
+            run("/usr/bin/docker", "rm", "-f", item["Id"])
+        need(self.state(inspect) == "original",
+             "EXACT_SIDECAR_ROLLBACK_READBACK_MISSING")
+        # Retain the named site-state volume, audit, and credential references.
+
+
 class FixedLinkedDiscoverySystemd:
     """Existing systemd manager API, only two signed linked units, no unit overrides."""
 

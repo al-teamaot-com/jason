@@ -596,3 +596,97 @@ def test_existing_systemd_manager_links_only_exact_source_units_then_timer_last(
     with pytest.raises(PermissionError, match="FOREIGN_SYSTEMD_UNIT"):
         host.disable_and_unlink_exact()
     assert [v for v in actions[n:] if v[0] != "show"] == []
+
+
+def test_fixed_sharepoint_sidecar_resolves_one_immutable_isolated_compose_and_exact_rollback():
+    image = "sha256:" + "9" * 64
+    source = "c" * 40
+    sidecar = root.FixedSharePointSidecar(image, source)
+    resolved = {
+        "services": {"sharepoint-site-control": {
+            "image": image,
+            "container_name": "jason-sharepoint-site-control",
+            "user": "1000:1000",
+            "read_only": True, "pull_policy": "never",
+            "privileged": False, "ports": [], "cap_drop": ["ALL"],
+            "security_opt": ["no-new-privileges:true"],
+            "volumes": [
+                {"type": "bind", "source": "/protected/boundary.sqlite3",
+                 "target": "/run/jason-boundaries/clients.sqlite3", "read_only": True},
+                {"type": "bind", "source": "/protected/approle",
+                 "target": "/run/jason-secrets/openbao/sharepoint", "read_only": True},
+                {"type": "bind", "source": "/protected/control-token",
+                 "target": "/run/jason-secrets/sharepoint-control", "read_only": True},
+                {"type": "volume", "source": "jason-sharepoint-site-state",
+                 "target": "/var/lib/jason/sharepoint", "read_only": False},
+            ],
+        }},
+        "networks": {
+            "core": {"external": True, "name": "jason-core"},
+            "observability": {"external": True, "name": "jason-observability"},
+        },
+    }
+    observed = {}
+    calls = []
+    def inspect(name):
+        assert name == "jason-sharepoint-site-control"
+        return deepcopy(observed) if observed else None
+    def run(*command):
+        calls.append(command)
+        if "compose" in command:
+            assert command[:6] == sidecar.compose_args()
+            assert command[-5:] == ("up", "-d", "--no-deps", "--pull", "never", "sharepoint-site-control")[-5:]
+            observed.update({
+                "Name": "/jason-sharepoint-site-control",
+                "Id": "8" * 64, "Image": image,
+                "Config": {"Labels": {
+                    "com.docker.compose.project": "jason-sharepoint-site-control",
+                    "com.docker.compose.service": "sharepoint-site-control"}},
+                "State": {"Running": True},
+            })
+        else:
+            assert command == ("/usr/bin/docker", "rm", "-f", "8" * 64)
+            observed.clear()
+    assert sidecar.resolve(resolved)
+    assert sidecar.state(inspect) == "original"
+    assert sidecar.image_attested(lambda name: {
+        "Id": image, "Config": {"Labels": {
+            "org.opencontainers.image.revision": source,
+        }}}) is True
+    with pytest.raises(PermissionError, match="IMAGE_SOURCE_NOT_ATTESTED"):
+        sidecar.image_attested(lambda name: {
+            "Id": image, "Config": {"Labels": {
+                "org.opencontainers.image.revision": "f" * 40,
+            }}})
+    sidecar.install(inspect=inspect, run=run, compose_config=resolved,
+                    image_inspect=lambda name: {
+                        "Id": image, "Config": {"Labels": {
+                            "org.opencontainers.image.revision": source}}})
+    assert sidecar.state(inspect) == "installed"
+    sidecar.rollback(inspect=inspect, run=run)
+    assert sidecar.state(inspect) == "original"
+    assert len(calls) == 2
+    for mutation in ("image", "security_opt", "volumes", "networks", "ports"):
+        candidate = deepcopy(resolved)
+        if mutation == "image":
+            candidate["services"]["sharepoint-site-control"]["image"] = "sha256:" + "7" * 64
+        elif mutation == "security_opt":
+            candidate["services"]["sharepoint-site-control"]["security_opt"] = []
+        elif mutation == "volumes":
+            candidate["services"]["sharepoint-site-control"]["volumes"].append({
+                "type":"bind", "source":"/foreign", "target":"/foreign"})
+        elif mutation == "networks":
+            candidate["networks"]["other"] = {"external": True, "name": "foreign"}
+        else:
+            candidate["services"]["sharepoint-site-control"]["ports"] = ["9582:9582"]
+        with pytest.raises(PermissionError):
+            sidecar.resolve(candidate)
+    observed.update({
+        "Name": "/jason-sharepoint-site-control",
+        "Id": "8" * 64, "Image": "sha256:" + "7" * 64,
+        "Config": {"Labels": {}},
+        "State": {"Running": True},
+    })
+    with pytest.raises(PermissionError, match="FOREIGN_ROLLBACK"):
+        sidecar.rollback(inspect=inspect, run=run)
+    assert observed["Id"] == "8" * 64
