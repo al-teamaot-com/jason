@@ -354,8 +354,10 @@ class _JournalHost:
         if self.lock_fd is not None:
             return
         install.root_dir(PRIVATE)
-        # Existing maintenance creates this file. Do not create a parallel lock.
-        fd = os.open(PRIVATE / "maintenance.lock", os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
+        # Existing maintenance creates this file. A read-only descriptor still
+        # takes the same exclusive flock, including under Root's read-only
+        # service sandbox; never require write access just to inspect state.
+        fd = os.open(PRIVATE / "maintenance.lock", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         try:
             meta = os.fstat(fd)
             need(stat.S_ISREG(meta.st_mode) and meta.st_nlink == 1
