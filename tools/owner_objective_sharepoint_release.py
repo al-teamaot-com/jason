@@ -235,15 +235,16 @@ ROOT_SYSTEM_UNITS = (
     "jason-sharepoint-discovery.timer",
 )
 ROOT_POLICY_CONTAINER = "jason-sharepoint-site-control"
-ROOT_SYSTEM_UNIT_PARENT = "/etc/systemd/system"
+ROOT_SYSTEM_UNIT_PARENT = "/etc/jason-owner-release/sharepoint-control"
 
 
 def executor_sandbox_admission(readback):
     """Exactly the existing unit's effective systemd protections, read-only.
 
-    Deny before Owner card delivery if either fixed systemd target cannot be
-    created inside the currently installed Root executor mount namespace.
-    No general-purpose override, sudo path, or relaxed host protection.
+    Systemd links the two exact source files from the EXISTING Root-owned
+    configuration directory. No direct /etc/systemd/system write path, sudo
+    bypass, transient runner, or relaxed mount protection is required.
+    A later signed release must still verify systemd's real link/readback.
     """
     need(isinstance(readback, str) and 0 < len(readback) <= 8192,
          "ROOT_SANDBOX_READBACK")
@@ -258,13 +259,14 @@ def executor_sandbox_admission(readback):
                          "ProtectHome", "NoNewPrivileges", "User"},
          "ROOT_SANDBOX_PROPERTIES")
     paths = fields["ReadWritePaths"].split()
-    need(ROOT_SYSTEM_UNIT_PARENT in paths
-         and paths.count(ROOT_SYSTEM_UNIT_PARENT) == 1
+    need("/etc/jason-owner-release" in paths
+         and paths.count("/etc/jason-owner-release") == 1
+         and "/etc/systemd/system" not in paths
          and fields["ProtectSystem"] == "strict"
          and fields["NoNewPrivileges"] == "yes"
          and fields["User"] == "root"
          and fields["ProtectHome"] in ("yes", "read-only", "true"),
-         "EXACT_ROOT_SYSTEMD_UNIT_WRITE_PATH_NOT_ADMITTED")
+         "EXACT_ROOT_CONFIG_AND_SYSTEMD_LINK_SANDBOX_NOT_ADMITTED")
     return True
 
 
@@ -295,11 +297,40 @@ class RootPolicyBinding:
                  and len(set(old)) == len(old)
                  and not set(old) & set(required),
                  "ROOT_POLICY_TARGET_ALREADY_PRESENT")
-            doc[key] = sorted([*old, *required])
+            doc[key] = [*old, *required]
         desired_after = (json.dumps(doc, indent=2, sort_keys=True) + "\n").encode()
         native_after = exact_native_desired_pin_after(
             native_before, desired_before, desired_after)
         return cls(desired_before, desired_after, native_before, native_after)
+
+    def signed_policy_matches(self, reviewed_scope):
+        """Pin actual protected bytes to the pure review projections.
+
+        The pure review uses normalized canonical JSON with one newline, not
+        the Root-owned indented policy file's raw SHA. Both must match, and
+        raw before/after hashes remain separately bound by the native plan.
+        """
+        validate_scope(reviewed_scope)
+        def review_digest(raw):
+            parsed = json.loads(raw)
+            review_raw = (json.dumps(parsed, sort_keys=True, separators=(",", ":"),
+                                     ensure_ascii=False, allow_nan=False) + "\n").encode()
+            return digest(review_raw)
+        need(review_digest(self.desired_before) ==
+             reviewed_scope["before_sha256"]["root_policy_canonical"]
+             and review_digest(self.desired_after) ==
+             reviewed_scope["after_sha256"]["root_policy_canonical"],
+             "PROTECTED_ROOT_BYTES_DO_NOT_MATCH_REVIEWED_SCOPE")
+        old, new = json.loads(self.desired_before), json.loads(self.desired_after)
+        need(set(old) == set(new)
+             and set(new["allowed_system_units"]) ==
+             set(old["allowed_system_units"]) | set(ROOT_SYSTEM_UNITS)
+             and set(new["allowed_running_containers"]) ==
+             set(old["allowed_running_containers"]) | {ROOT_POLICY_CONTAINER}
+             and all(old[key] == new[key] for key in old if key not in (
+                 "allowed_system_units", "allowed_running_containers")),
+             "PROTECTED_ROOT_POLICY_EXCEEDS_SIGNED_ADDITIONS")
+        return True
 
     def state(self, read):
         from tools import owner_objective_current_install_plan as p
@@ -468,6 +499,79 @@ class DiscoverySystemUnits:
                 remove_exact(target, payload)
         need(self.state(exists, read) == "original",
              "SYSTEMD_UNIT_ROLLBACK_READBACK_MISSING")
+
+
+class FixedLinkedDiscoverySystemd:
+    """Existing systemd manager API, only two signed linked units, no unit overrides."""
+
+    def __init__(self, units, systemctl):
+        need(type(units) is DiscoverySystemUnits and callable(systemctl),
+             "EXACT_SYSTEMD_NATIVE_PORT")
+        self.units, self.systemctl = units, systemctl
+
+    def status(self, unit):
+        need(unit in ROOT_SYSTEM_UNITS, "UNREGISTERED_SYSTEMD_UNIT")
+        data = self.systemctl("show", unit, "-p", "LoadState",
+                              "-p", "ActiveState", "-p", "UnitFileState",
+                              "-p", "FragmentPath", "--no-pager")
+        need(type(data) is bytes and len(data) <= 4096, "SYSTEMD_READBACK_BOUNDS")
+        fields = {}
+        for line in data.decode().splitlines():
+            key, sep, value = line.partition("=")
+            need(sep and key in ("LoadState", "ActiveState",
+                                 "UnitFileState", "FragmentPath")
+                 and key not in fields, "SYSTEMD_READBACK_FIELDS")
+            fields[key] = value
+        need(set(fields) == {"LoadState", "ActiveState",
+                             "UnitFileState", "FragmentPath"},
+             "SYSTEMD_READBACK_FIELDS")
+        return fields
+
+    def absent(self):
+        return all(
+            (s := self.status(unit))["LoadState"] == "not-found"
+            and s["ActiveState"] != "active"
+            and s["FragmentPath"] in ("", "n/a")
+            and s["UnitFileState"] in ("", "disabled", "not-found")
+            for unit in ROOT_SYSTEM_UNITS
+        )
+
+    def linked(self):
+        for name, (path, _) in zip(ROOT_SYSTEM_UNITS, self.units.targets()):
+            s = self.status(name)
+            if (s["LoadState"] != "loaded"
+                    or s["FragmentPath"] != str(path)
+                    or s["UnitFileState"] not in ("linked", "enabled")):
+                return False
+        return True
+
+    def link_only(self):
+        need(self.absent(), "DISCOVERY_UNITS_ALREADY_REGISTERED")
+        self.systemctl("link", *(str(path) for path, _ in self.units.targets()))
+        need(self.linked(), "DISCOVERY_EXACT_SYSTEMD_LINK_READBACK")
+
+    def enable_timer_last(self):
+        need(self.linked(), "DISCOVERY_UNITS_NOT_LINKED")
+        timer = self.status(ROOT_SYSTEM_UNITS[1])
+        need(timer["ActiveState"] != "active"
+             and timer["UnitFileState"] == "linked",
+             "DISCOVERY_TIMER_ALREADY_ENABLED")
+        self.systemctl("enable", "--now", ROOT_SYSTEM_UNITS[1])
+        active = self.status(ROOT_SYSTEM_UNITS[1])
+        need(self.linked() and active["ActiveState"] == "active"
+             and active["UnitFileState"] == "enabled",
+             "DISCOVERY_SCHEDULE_NOT_VERIFIED")
+
+    def disable_and_unlink_exact(self):
+        # Retained signed rollback only; first prove no foreign UnitFiles.
+        for name, (path, _) in zip(ROOT_SYSTEM_UNITS, self.units.targets()):
+            actual = self.status(name)
+            need(actual["FragmentPath"] in ("", "n/a", str(path)),
+                 "DISCOVERY_FOREIGN_SYSTEMD_UNIT")
+        self.systemctl("disable", "--now", ROOT_SYSTEM_UNITS[1])
+        self.systemctl("disable", ROOT_SYSTEM_UNITS[0])
+        self.systemctl("daemon-reload")
+        need(self.absent(), "DISCOVERY_UNIT_LINK_ROLLBACK_NOT_VERIFIED")
 
 
 def grafana_readiness(*, previous, current, health_payload):

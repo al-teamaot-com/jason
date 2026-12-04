@@ -365,13 +365,14 @@ def test_root_effective_unit_sandbox_requires_exact_existing_systemd_path():
         "ProtectSystem": "strict",
         "ProtectHome": "read-only",
         "NoNewPrivileges": "yes",
-        "ReadWritePaths": "/etc/jason-owner-release /etc/systemd/system",
+        "ReadWritePaths": "/etc/jason-owner-release",
     }
     serialize = lambda x: "\n".join(k + "=" + v for k, v in x.items())
     assert root.executor_sandbox_admission(serialize(props)) is True
     for bad in (
-        dict(props, ReadWritePaths="/etc/jason-owner-release"),
-        dict(props, ReadWritePaths="/etc/systemd/system /etc/systemd/system"),
+        dict(props, ReadWritePaths="/etc/systemd/system"),
+        dict(props, ReadWritePaths="/etc/jason-owner-release /etc/jason-owner-release"),
+        dict(props, ReadWritePaths="/etc/jason-owner-release /etc/systemd/system"),
         dict(props, ProtectSystem="false"),
         dict(props, NoNewPrivileges="no"),
         dict(props, User="al"),
@@ -498,3 +499,100 @@ def test_fixed_root_systemd_rejects_foreign_unit_source():
         tampered[key] = bad
         with pytest.raises(PermissionError, match="EXACT_REVIEWED_SYSTEMD_UNITS"):
             root.DiscoverySystemUnits.reviewed(tampered)
+
+
+def test_exact_root_policy_physical_bytes_match_signed_review_projection():
+    from hashlib import sha256
+    prior = {
+        "schema_version": "1.0",
+        "allowed_running_containers": ["prior"],
+        "allowed_system_units": ["prior.timer"],
+    }
+    raw = (json.dumps(prior, indent=2, sort_keys=True) + "\n").encode()
+    native = (json.dumps({
+        "schema_version": "3.0",
+        "per_release_review_required": True,
+        "file_sha256": {"desired_state": sha256(raw).hexdigest()}
+    }, indent=2, sort_keys=True) + "\n").encode()
+    images = {"/desired": raw, "/native": native}
+    from tools import owner_objective_current_install_plan as p
+    original_paths = p.HOST_POLICY, p.NATIVE_POLICY
+    # Patch the two path constants only inside this private source test.
+    from unittest.mock import patch
+    with patch.object(p, "HOST_POLICY", "/desired"), patch.object(p, "NATIVE_POLICY", "/native"):
+        binding = root.RootPolicyBinding.observed(
+            lambda path, uid, mode, fixed_read=False: images[path])
+    reviewed = package.native_release_review_scope(
+        source_sha="c" * 40, baseline=baseline(),
+        runtime_before=container(), grafana_before=container(),
+        root_policy_before=prior,
+        candidate_runtime_image="sha256:" + "d" * 64,
+        candidate_sidecar_image="sha256:" + "e" * 64)
+    assert binding.signed_policy_matches(reviewed) is True
+    bad = deepcopy(reviewed)
+    bad["before_sha256"]["root_policy_canonical"] = "0" * 64
+    with pytest.raises(PermissionError, match="ROOT_BYTES_DO_NOT_MATCH"):
+        binding.signed_policy_matches(bad)
+    assert original_paths[0] != original_paths[1]
+
+
+def test_existing_systemd_manager_links_only_exact_source_units_then_timer_last():
+    from pathlib import Path
+    source = Path(__file__).resolve().parents[2]
+    files = {name: (source / name).read_bytes() for name in (
+        root.SOURCE_SERVICE, root.SOURCE_TIMER)}
+    units = root.DiscoverySystemUnits.reviewed(files)
+    names = root.ROOT_SYSTEM_UNITS
+    installed = {}
+    actions = []
+    def status(name):
+        if name not in installed:
+            return {"LoadState": "not-found", "ActiveState": "inactive",
+                    "UnitFileState": "", "FragmentPath": ""}
+        return {"LoadState": "loaded", "ActiveState": installed[name]["active"],
+                "UnitFileState": installed[name]["state"],
+                "FragmentPath": installed[name]["path"]}
+    def systemctl(*args):
+        actions.append(args)
+        verb = args[0]
+        if verb == "show":
+            assert args[1] in names
+            value = status(args[1])
+            return "\n".join(k + "=" + v for k, v in value.items()).encode()
+        if verb == "link":
+            assert args[1:] == tuple(str(p) for p, _ in units.targets())
+            assert not installed
+            for name, (path, _) in zip(names, units.targets()):
+                installed[name] = dict(path=str(path), state="linked", active="inactive")
+        elif verb == "enable":
+            assert args == ("enable", "--now", names[1])
+            installed[names[1]].update(state="enabled", active="active")
+        elif verb == "disable":
+            assert args in (("disable", "--now", names[1]), ("disable", names[0]))
+            installed.pop(args[-1], None)
+        elif verb == "daemon-reload":
+            assert args == ("daemon-reload",)
+        else: raise AssertionError(args)
+        return b""
+    host = root.FixedLinkedDiscoverySystemd(units, systemctl)
+    assert host.absent()
+    host.link_only()
+    assert host.linked()
+    host.enable_timer_last()
+    assert host.status(names[1])["ActiveState"] == "active"
+    host.disable_and_unlink_exact()
+    assert host.absent()
+    writes = [args for args in actions if args[0] != "show"]
+    assert writes == [
+        ("link", *(str(p) for p, _ in units.targets())),
+        ("enable", "--now", names[1]),
+        ("disable", "--now", names[1]),
+        ("disable", names[0]),
+        ("daemon-reload",),
+    ]
+    # A foreign systemd unit cannot be disabled or unlinked by this release.
+    installed[names[0]] = dict(path="/foreign", state="enabled", active="active")
+    n = len(actions)
+    with pytest.raises(PermissionError, match="FOREIGN_SYSTEMD_UNIT"):
+        host.disable_and_unlink_exact()
+    assert [v for v in actions[n:] if v[0] != "show"] == []
