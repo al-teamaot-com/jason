@@ -288,3 +288,98 @@ def test_shared_boundary_store_is_pinned_in_sidecar_and_package():
     assert "implementation/kernel/tests/test_client_boundaries_sqlite.py" in package.FIXED_FILES
     recipe = (root / "infrastructure/sharepoint-site-control/Dockerfile").read_text()
     assert f"COPY --chown=0:1000 {module} /app/{module}" in recipe
+
+def test_native_release_scope_is_inert_and_exact():
+    before_runtime = container()
+    before_grafana = container()
+    before_policy = {
+        "schema_version": "1.0",
+        "allowed_running_containers": ["existing-container"],
+        "allowed_system_units": ["existing.timer"],
+        "unrelated": {"preserve": True},
+    }
+    old = deepcopy((before_runtime, before_grafana, before_policy))
+    base = baseline()
+    result = package.native_release_review_scope(
+        source_sha="c" * 40,
+        baseline=base,
+        runtime_before=before_runtime,
+        grafana_before=before_grafana,
+        root_policy_before=before_policy,
+        candidate_runtime_image="sha256:" + "d" * 64,
+        candidate_sidecar_image="sha256:" + "e" * 64,
+    )
+    assert (before_runtime, before_grafana, before_policy) == old
+    assert result["source_sha"] == "c" * 40
+    assert result["rollback_sha"] == base["runtime_source"]
+    assert result["exact_site_id"] == package.SITE
+    assert result["root_policy_additions"] == {
+        "allowed_running_containers": [package.CONTAINER],
+        "allowed_system_units": [package.SERVICE, package.TIMER],
+    }
+    for key in ("owner_signed_exact_action_required",
+                "private_before_images_and_journal_required",
+                "root_source_and_image_attestation_required",
+                "native_rollback_required",
+                "timer_enabled_only_after_acceptance",
+                "new_sites_disabled_by_default"):
+        assert result[key] is True
+    for key in ("production_ready", "production_changes_performed",
+                "native_release_admitted", "site_approval_applied",
+                "provider_financial_writes", "standing_authority"):
+        assert result[key] is False
+    assert result["before_sha256"]["runtime"] != result["after_sha256"]["runtime"]
+    assert result["before_sha256"]["grafana"] != result["after_sha256"]["grafana"]
+    assert result["before_sha256"]["root_policy"] != result["after_sha256"]["root_policy"]
+    assert "Env" not in result and "HostConfig" not in result
+
+
+@pytest.mark.parametrize("change", (
+    "same_source", "non_immutable_runtime", "non_immutable_sidecar",
+    "same_image", "foreign_reader_profile", "foreign_mount",
+    "root_container_already_allowed", "root_timer_already_allowed",
+    "unrelated_live_runtime_image",
+))
+def test_native_review_scope_denies_conflicts_before_release(change):
+    base = baseline()
+    runtime = container()
+    grafana = container()
+    policy = {
+        "schema_version": "1.0",
+        "allowed_running_containers": ["existing-container"],
+        "allowed_system_units": ["existing.timer"],
+    }
+    kwargs = {
+        "source_sha": "c" * 40,
+        "baseline": base,
+        "runtime_before": runtime,
+        "grafana_before": grafana,
+        "root_policy_before": policy,
+        "candidate_runtime_image": "sha256:" + "d" * 64,
+        "candidate_sidecar_image": "sha256:" + "e" * 64,
+    }
+    if change == "same_source":
+        kwargs["source_sha"] = base["runtime_source"]
+    elif change == "non_immutable_runtime":
+        kwargs["candidate_runtime_image"] = "jason:latest"
+    elif change == "non_immutable_sidecar":
+        kwargs["candidate_sidecar_image"] = "jason:latest"
+    elif change == "same_image":
+        kwargs["candidate_sidecar_image"] = kwargs["candidate_runtime_image"]
+    elif change == "foreign_reader_profile":
+        runtime["Env"].append("JASON_SHAREPOINT_READER_PROFILE=foreign")
+    elif change == "foreign_mount":
+        runtime["HostConfig"]["Mounts"].append({
+            "Type": "bind", "Source": "/foreign",
+            "Target": package.MOUNTS[0]["Target"], "ReadOnly": True,
+        })
+    elif change == "root_container_already_allowed":
+        policy["allowed_running_containers"].append(package.CONTAINER)
+    elif change == "root_timer_already_allowed":
+        policy["allowed_system_units"].append(package.TIMER)
+    elif change == "unrelated_live_runtime_image":
+        runtime["Image"] = "sha256:" + "f" * 64
+    before = deepcopy(kwargs)
+    with pytest.raises(package.PackageDenied):
+        package.native_release_review_scope(**kwargs)
+    assert kwargs == before
