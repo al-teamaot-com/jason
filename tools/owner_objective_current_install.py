@@ -1825,9 +1825,9 @@ class InitialAnchorHost(RefreshHost):
     Independent Root staging/invocation is still required. No legacy native
     action, terminal confirmation or application setting can invoke this mode.
     """
-    def __init__(self, p, candidate, reviewed, *, native_teams_review=False):
+    def __init__(self, p, candidate, reviewed):
         super().__init__(p, candidate, reviewed)
-        self._native_teams_review = native_teams_review
+        self._native_teams_review = False
         self._initial_lock = None
         self._initial_row = None
         self._initial_barrier = None
@@ -2724,9 +2724,9 @@ def main():
                  and not native_meta.st_mode & 0o022,
                  "INITIAL_TEAMS_SHARED_SOURCE_CUSTODY")
             sys.path.append(str(NATIVE))
-        host = InitialAnchorHost(p, args.candidate, args.reviewed,
-                                 native_teams_review=(args.review_initial_teams or
-                                                      args.preflight_initial_teams))
+        host = InitialAnchorHost(p, args.candidate, args.reviewed)
+        if args.review_initial_teams or args.preflight_initial_teams:
+            host._native_teams_review = True
         if args.recover_initial_anchor:
             result = host.recover_initial(args.approval_id)
             print(json.dumps(dict(status=result, scope_sha256=args.scope)), flush=True)

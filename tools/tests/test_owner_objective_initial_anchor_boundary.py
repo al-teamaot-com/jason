@@ -225,8 +225,8 @@ def test_initial_executor_self_review_only_allows_its_own_root_service(
     monkeypatch, native_review, executor_state, listener_state,
     self_cgroup, locked, uid, allowed,
 ):
-    host = install.InitialAnchorHost(p, "c"*40, "d"*40,
-                                     native_teams_review=native_review)
+    host = install.InitialAnchorHost(p, "c"*40, "d"*40)
+    host._native_teams_review = native_review
     if locked:
         host._initial_lock = object()
     states = {p.UNITS[0]: executor_state, p.UNITS[1]: listener_state}
@@ -242,8 +242,8 @@ def test_initial_executor_self_review_only_allows_its_own_root_service(
 
 
 def test_initial_executor_self_review_unreadable_kernel_cgroup_denies(monkeypatch):
-    host = install.InitialAnchorHost(p, "c"*40, "d"*40,
-                                     native_teams_review=True)
+    host = install.InitialAnchorHost(p, "c"*40, "d"*40)
+    host._native_teams_review = True
     host._initial_lock = object()
     monkeypatch.setattr(install, "state",
                         lambda unit: "active" if unit == p.UNITS[1] else "activating")
