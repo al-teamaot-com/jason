@@ -2646,6 +2646,15 @@ def main():
                     refresh_review=args.inspect_refresh or args.apply_refresh or enrolling or rebinding,
                     initial_anchor=initial_anchor, recovery_approval_id=args.approval_id if args.recover_initial_anchor else None)
     if initial_anchor:
+        # The separately sealed first-trust review uses the already installed
+        # Root-owned coordinated-release binding; isolated Python does not
+        # inherit PYTHONPATH. Keep the reviewed bundle ahead of that namespace.
+        if args.review_initial_teams or args.preflight_initial_teams:
+            native_meta = NATIVE.lstat()
+            need(stat.S_ISDIR(native_meta.st_mode) and native_meta.st_uid == native_meta.st_gid == 0
+                 and not native_meta.st_mode & 0o022,
+                 "INITIAL_TEAMS_SHARED_SOURCE_CUSTODY")
+            sys.path.append(str(NATIVE))
         host = InitialAnchorHost(p, args.candidate, args.reviewed)
         if args.recover_initial_anchor:
             result = host.recover_initial(args.approval_id)
