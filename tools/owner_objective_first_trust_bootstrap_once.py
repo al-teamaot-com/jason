@@ -67,7 +67,8 @@ def git_blob(revision, name):
          "-C", str(SOURCE_REPO), "cat-file", "blob", revision + ":" + name],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20,
         env={"PATH": "/usr/bin:/bin", "GIT_CONFIG_GLOBAL": "/dev/null",
-             "GIT_CONFIG_NOSYSTEM": "1"}, check=False)
+             "GIT_CONFIG_NOSYSTEM": "1", "GIT_NO_REPLACE_OBJECTS": "1",
+             "GIT_TERMINAL_PROMPT": "0"}, check=False)
     need(result.returncode == 0 and len(result.stdout) <= 1_000_000,
          "PROTECTED_SOURCE_BLOB")
     return result.stdout
@@ -86,6 +87,48 @@ def require_protected_main(candidate):
          and remote.stdout == (candidate + "\trefs/heads/main\n").encode(),
          "PROTECTED_MAIN_CHANGED_OR_UNAVAILABLE")
 
+
+
+def pin_original_approval_modules(pins):
+    """Load only exact Root-pinned V1 approval authority, never staged copies."""
+    import tools
+    members = (
+        "pmv4_teams_objective_admission",
+        "pmv4_teams_objective_store",
+        "owner_objective_root_worker",
+    )
+    expected = pins.get("files_sha256")
+    need(type(expected) is dict, "ORIGINAL_ROOT_PINS")
+    for name in members:
+        rel = "tools/" + name + ".py"
+        path = INSTALLED_ANCHOR.parent / (name + ".py")
+        need(type(expected.get(rel)) is str
+             and HEX64.fullmatch(expected[rel]) is not None,
+             "ORIGINAL_ROOT_APPROVAL_MEMBER_UNPINNED")
+        need(__import__("hashlib").sha256(guarded_file(path)).hexdigest()
+             == expected[rel], "ORIGINAL_ROOT_APPROVAL_MEMBER_CHANGED")
+        fullname = "tools." + name
+        # Existing stage imports must never be silently reused. Their source
+        # has no independent live authority until after first trust.
+        prior = sys.modules.get(fullname)
+        need(prior is None or Path(prior.__file__) == path,
+             "STAGED_APPROVAL_MODULE_ALREADY_LOADED")
+        spec = importlib.util.spec_from_file_location(fullname, path)
+        need(spec is not None and spec.loader is not None,
+             "ORIGINAL_APPROVAL_LOADER")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[fullname] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            if prior is None:
+                sys.modules.pop(fullname, None)
+            else:
+                sys.modules[fullname] = prior
+            raise
+        setattr(tools, name, module)
+        need(Path(module.__file__) == path,
+             "ORIGINAL_ROOT_APPROVAL_PROVENANCE")
 
 def root_source(candidate, *, recovery=False):
     """Check the complete independently staged closure before importing it."""
@@ -117,12 +160,9 @@ def root_source(candidate, *, recovery=False):
     sys.path.insert(0, str(stage))
     from tools import owner_objective_current_install as installer
     from tools import owner_objective_current_install_plan as plan
-    from tools import owner_objective_initial_anchor_teams as signed
-    from tools import owner_objective_initial_anchor_teams_host as host
-    from tools.owner_objective_authority_enrollment import reference_fields
-    # Load only the original independently installed, Root-owned V1 anchor.
-    # The newer staged anchor is the target of this trust transition, never
-    # itself the trust anchor for a first installation.
+    # Prove the ORIGINAL installed V1 trust root before importing any approval
+    # store, worker or signer. The staged Root store is uninstalled and must
+    # never become approval authority by virtue of its Git source hash alone.
     guarded_parent(INSTALLED_ANCHOR.parent)
     guarded_file(INSTALLED_ANCHOR)
     spec = importlib.util.spec_from_file_location(
@@ -134,8 +174,15 @@ def root_source(candidate, *, recovery=False):
     need(original_pins.get("schema_version") in
          (("1.0", "3.0") if recovery else ("1.0",)),
          "ORIGINAL_ROOT_ANCHOR_REQUIRED")
+    pin_original_approval_modules(original_pins)
     if not recovery:
         installer.verify_bundle(candidate, candidate, initial_anchor=True)
+    # These imports must bind to the original independently pinned approval
+    # store, signer and worker. The reviewed stage provides only the exact
+    # new first-trust plan/host, not a substitute Root authority.
+    from tools import owner_objective_initial_anchor_teams as signed
+    from tools import owner_objective_initial_anchor_teams_host as host
+    from tools.owner_objective_authority_enrollment import reference_fields
     return installer, plan, anchor, signed, host, reference_fields
 
 

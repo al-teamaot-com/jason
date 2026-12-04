@@ -2624,9 +2624,12 @@ def main():
     ap.add_argument("--enrollment-scope")
     ap.add_argument("--runtime-release-id")
     mode.add_argument("--inspect-initial-anchor", action="store_true")
+    mode.add_argument("--review-initial-teams", action="store_true")
+    mode.add_argument("--preflight-initial-teams", action="store_true")
     mode.add_argument("--prepare-initial-anchor", action="store_true")
     mode.add_argument("--apply-initial-anchor", action="store_true")
     mode.add_argument("--recover-initial-anchor", action="store_true")
+    ap.add_argument("--rollback")
     ap.add_argument("--approval-id")
     mode.add_argument("--inspect-breaker",action="store_true")
     mode.add_argument("--revalidate-breaker",action="store_true")
@@ -2634,7 +2637,9 @@ def main():
     args=ap.parse_args()
     rebinding=args.inspect_maintenance_runtime_rebind or args.apply_maintenance_runtime_rebind or args.recover_maintenance_runtime_rebind
     enrolling=args.inspect_maintenance_enrollment or args.apply_maintenance_enrollment
-    initial_anchor = args.inspect_initial_anchor or args.prepare_initial_anchor or args.apply_initial_anchor or args.recover_initial_anchor
+    initial_anchor = (args.inspect_initial_anchor or args.review_initial_teams or
+                      args.preflight_initial_teams or args.prepare_initial_anchor or
+                      args.apply_initial_anchor or args.recover_initial_anchor)
     recovering=args.recover or args.recover_successor or args.recover_refresh or args.resume_maintenance_enrollment or args.recover_maintenance_runtime_rebind or args.recover_initial_anchor
     need(not recovering or args.scope is not None,"RECOVERY_SCOPE")
     p=verify_bundle(args.candidate,args.reviewed,recovery_scope=args.scope if recovering else None,
@@ -2645,6 +2650,42 @@ def main():
         if args.recover_initial_anchor:
             result = host.recover_initial(args.approval_id)
             print(json.dumps(dict(status=result, scope_sha256=args.scope)), flush=True)
+            return
+        if args.review_initial_teams or args.preflight_initial_teams:
+            from tools.owner_objective_initial_anchor_teams import reviewed_profile
+            with host.lock():
+                plan=host.inspect()
+                profile=reviewed_profile(plan)
+                raw=read(p.INITIAL_ANCHOR_OFFER,0,0o444,
+                         maximum=p.INITIAL_ANCHOR_OFFER_MAX_BYTES)
+                need(raw==p.canonical(p.initial_anchor_offer(plan)),
+                     "INITIAL_SIGNED_TEAMS_ORIGINAL_OFFER")
+                if args.review_initial_teams:
+                    config=json.loads(next(f.before for f in plan.files
+                                           if f.path==p.CONFIG))
+                    need(args.rollback==config["source_sha"],
+                         "INITIAL_SIGNED_TEAMS_ROLLBACK")
+                    print(json.dumps(dict(scope=plan.scope(),profile=profile.material(),
+                        profile_sha256=profile.sha256),sort_keys=True),flush=True)
+                    return
+                need(args.scope==plan.digest and args.rollback is None,
+                     "INITIAL_SIGNED_TEAMS_EXACT_PREFLIGHT")
+                # Pure readback of the already installed canonical Root store.
+                # The existing registered native worker alone stages, delivers,
+                # and consumes an original signed Owner Teams claim.
+                component="approval-infrastructure"
+                base=p.PRIVATE
+                ptr=json.loads(read(base/("review-"+component+".json"),0,0o600))
+                need(ptr==dict(component_id=component,profile_sha256=profile.sha256),
+                     "INITIAL_SIGNED_TEAMS_REGISTERED_REVIEW")
+                row=json.loads(read(base/("review-"+component+"-"+profile.sha256+".json"),
+                                    0,0o600))
+                need(row==dict(component_id=component,profile_sha256=profile.sha256,
+                               scope=plan.scope(),profile=profile.material()),
+                     "INITIAL_SIGNED_TEAMS_EXACT_REGISTERED_PROFILE")
+                need(not os.path.lexists(host._path(plan,"intent")),
+                     "INITIAL_SIGNED_TEAMS_ALREADY_CONSUMED")
+                print(json.dumps({"ready":True}),flush=True)
             return
         if args.inspect_initial_anchor or args.prepare_initial_anchor:
             with host.lock():
