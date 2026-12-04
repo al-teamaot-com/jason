@@ -55,6 +55,7 @@ FIXED_FILES = (
     "tools/sharepoint_site_access_service.py",
     "tools/sharepoint_grafana_install.py",
     "tools/tests/test_sharepoint_install_package.py",
+    "tools/tests/test_sharepoint_site_access_service_authorization.py",
     "implementation/connectors/core/openbao_secrets.py",
     "implementation/kernel/client_boundaries/sqlite.py",
     "implementation/kernel/tests/test_client_boundaries_sqlite.py",
@@ -266,6 +267,66 @@ def native_release_review_scope(*, source_sha, baseline, runtime_before,
         "native_release_admitted": False,
         "site_approval_applied": False,
         "production_ready": False,
+        "production_changes_performed": False,
+    }
+
+
+def native_release_rollback_review(*, signed_scope, baseline,
+                                   runtime_before, grafana_before,
+                                   root_policy_before, runtime_current,
+                                   grafana_current, root_policy_current,
+                                   candidate_runtime_image,
+                                   candidate_sidecar_image):
+    """CAS-bound inverse of one exact signed review scope, never an installer.
+
+    The installed native Root handler must separately check its original
+    signed Owner claim and durable intent, disable its exact timer first,
+    verify retained original containers and source-linked images, and perform
+    only the reviewed effects. This function changes no live state or stores.
+    """
+    reviewed = native_release_review_scope(
+        source_sha=signed_scope["source_sha"], baseline=baseline,
+        runtime_before=runtime_before, grafana_before=grafana_before,
+        root_policy_before=root_policy_before,
+        candidate_runtime_image=candidate_runtime_image,
+        candidate_sidecar_image=candidate_sidecar_image,
+    )
+    need(reviewed == signed_scope, "ORIGINAL_SIGNED_SCOPE_CHANGED")
+    projected_runtime = container_projection(
+        runtime_before, role="jason-runtime",
+        candidate_image=candidate_runtime_image,
+    )
+    projected_grafana = container_projection(
+        grafana_before, role="jason-grafana",
+    )
+    projected_policy = policy_changes(root_policy_before)["after"]
+    need(runtime_current == projected_runtime, "RUNTIME_FOREIGN_CHANGE")
+    need(grafana_current == projected_grafana, "GRAFANA_FOREIGN_CHANGE")
+    need(root_policy_current == projected_policy, "ROOT_POLICY_FOREIGN_CHANGE")
+    return {
+        "schema_version": "1.0",
+        "action": signed_scope["action"],
+        "scope_schema_id": signed_scope["scope_schema_id"],
+        "source_sha": signed_scope["source_sha"],
+        "scope_sha256": digest(canonical(signed_scope)),
+        "disable_exact_discovery_timer_first": TIMER,
+        "runtime_original": rollback_container(
+            runtime_current, runtime_before, projected_runtime,
+        ),
+        "grafana_original": rollback_container(
+            grafana_current, grafana_before, projected_grafana,
+        ),
+        "root_policy_original": rollback_policy(
+            root_policy_current, policy_changes(root_policy_before),
+        ),
+        "remove_only_transaction_owned_sidecar": CONTAINER,
+        "remove_only_transaction_created_grafana_uids": [
+            "jason-sharepoint-control", "jason-sharepoint-site-access"
+        ],
+        "retain_site_registry_and_audit": True,
+        "retain_client_boundary_database": True,
+        "retain_private_credential_material": True,
+        "foreign_changes_require_escalation": True,
         "production_changes_performed": False,
     }
 

@@ -30,9 +30,15 @@ class OwnerSiteAuthority:
 
     def can_change_site_access(self, *, authenticated_principal, tenant_id,
                                site_id, desired_enabled, approval_reference):
-        return bool(authenticated_principal in self.owners
-                    and isinstance(site_id, str) and site_id
-                    and isinstance(approval_reference, str) and approval_reference.strip())
+        # Grafana identity alone cannot authorize a financial site toggle.
+        # No signed per-site Owner decision is connected to this sidecar yet.
+        # Keep the existing read/list path usable; deny all site mutations.
+        return False
+
+    def verify_signed_site_change(self, actor, site_id, enabled,
+                                  expected_revision, approval_reference):
+        # Never treat an HTTP reason field as a cryptographic approval.
+        return False
 
 
 def main() -> int:
@@ -84,9 +90,7 @@ def main() -> int:
     handler = make_handler(
         administration=administration, service_token=token,
         allowed_grafana_owners=owners,
-        approval_verifier=lambda actor, site, enabled: (
-            actor in owners and bool(site.strip()) and type(enabled) is bool
-        ),
+        approval_verifier=authority.verify_signed_site_change,
     )
     bind = os.environ.get("JASON_SHAREPOINT_CONTROL_BIND", "127.0.0.1")
     port = int(os.environ.get("JASON_SHAREPOINT_CONTROL_PORT", "9582"))

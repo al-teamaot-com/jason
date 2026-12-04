@@ -244,7 +244,9 @@ def test_http_decision_and_separate_process_revocation_readback(tmp_path):
     token = "synthetic-test-service-token-32-characters-only"
     handler = make_handler(administration=service, service_token=token,
                            allowed_grafana_owners=frozenset({"owner-fixture"}),
-                           approval_verifier=lambda actor, site, enabled: actor == "owner-fixture")
+                           approval_verifier=lambda actor, site, enabled, revision, reference: (
+                               actor == "owner-fixture" and site == package.SITE
+                               and reference == "synthetic-exact-test"))
     server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -393,3 +395,64 @@ def test_shared_boundary_store_is_pinned_in_sidecar_and_package():
     assert "implementation/kernel/tests/test_client_boundaries_sqlite.py" in package.FIXED_FILES
     recipe = (root / "infrastructure/sharepoint-site-control/Dockerfile").read_text()
     assert f"COPY --chown=0:1000 {module} /app/{module}" in recipe
+
+
+
+@pytest.mark.parametrize("tamper", (
+    "none", "runtime", "grafana", "policy", "scope", "image"
+))
+def test_exact_signed_native_rollback_review_denies_foreign_changes(tamper):
+    original_runtime = container()
+    original_grafana = container()
+    root_policy = {
+        "schema_version": "1.0",
+        "allowed_running_containers": ["old"],
+        "allowed_system_units": ["old.timer"],
+    }
+    base = baseline()
+    runtime_image = "sha256:" + "d" * 64
+    sidecar_image = "sha256:" + "e" * 64
+    scope = package.native_release_review_scope(
+        source_sha="c" * 40, baseline=base,
+        runtime_before=original_runtime, grafana_before=original_grafana,
+        root_policy_before=root_policy,
+        candidate_runtime_image=runtime_image,
+        candidate_sidecar_image=sidecar_image)
+    now_runtime = package.container_projection(
+        original_runtime, role="jason-runtime", candidate_image=runtime_image)
+    now_grafana = package.container_projection(
+        original_grafana, role="jason-grafana")
+    now_policy = package.policy_changes(root_policy)["after"]
+    if tamper == "runtime":
+        now_runtime["Cmd"] = ["foreign"]
+    elif tamper == "grafana":
+        now_grafana["Env"].append("EXTRA=foreign")
+    elif tamper == "policy":
+        now_policy["allowed_system_units"].append("foreign.timer")
+    elif tamper == "scope":
+        scope["exact_site_url"] = "https://foreign.sharepoint.com"
+    elif tamper == "image":
+        runtime_image = "sha256:" + "f" * 64
+    original = deepcopy((original_runtime, original_grafana, root_policy))
+    kwargs = dict(signed_scope=scope, baseline=base,
+        runtime_before=original_runtime, grafana_before=original_grafana,
+        root_policy_before=root_policy, runtime_current=now_runtime,
+        grafana_current=now_grafana, root_policy_current=now_policy,
+        candidate_runtime_image=runtime_image,
+        candidate_sidecar_image=sidecar_image)
+    if tamper != "none":
+        with pytest.raises(package.PackageDenied):
+            package.native_release_rollback_review(**kwargs)
+        assert (original_runtime, original_grafana, root_policy) == original
+        return
+    rollback = package.native_release_rollback_review(**kwargs)
+    assert rollback["runtime_original"] == original_runtime
+    assert rollback["grafana_original"] == original_grafana
+    assert rollback["root_policy_original"] == root_policy
+    assert rollback["disable_exact_discovery_timer_first"] == package.TIMER
+    assert rollback["retain_site_registry_and_audit"] is True
+    assert rollback["retain_client_boundary_database"] is True
+    assert rollback["retain_private_credential_material"] is True
+    assert rollback["production_changes_performed"] is False
+    assert rollback["scope_sha256"] == package.digest(package.canonical(scope))
+    assert (original_runtime, original_grafana, root_policy) == original

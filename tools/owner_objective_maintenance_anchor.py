@@ -74,6 +74,11 @@ MAINTENANCE_ACTION_SCOPES = (
      "title": "Install exactly the approved Root breaker recovery timer pair",
      "component_id": "coordinated-release", "capability_name": "release.production.native.promote",
      "capability_version": "2.0.0"},
+    {"action_id": "INSTALL-EXACT-SHAREPOINT-READER",
+     "scope_schema_id": "sharepoint-reader-native-release-v1",
+     "title": "Install exact AOT SharePoint site reader",
+     "component_id": "coordinated-release", "capability_name": "release.production.native.promote",
+     "capability_version": "2.0.0"},
 )
 ANCHOR_EXTENSION_FILES = (
     "tools/owner_objective_authority_enrollment.py",
@@ -107,6 +112,7 @@ ANCHOR_EXTENSION_FILES = (
     "tools/parallel_development_install.py",
     "tools/install_support_repair_host_worker.py",
     "tools/owner_objective_root_breaker_timer_release.py",
+    "tools/owner_objective_sharepoint_release.py",
 )
 
 
@@ -597,6 +603,11 @@ def production_handler(action, schema):
             "RESTORE-EXACT-ROOT-BREAKER-RECOVERY-TIMER",
             "root-breaker-recovery-timer-release-v1"):
         from tools import owner_objective_root_breaker_timer_release as domain
+        return domain, domain.review_activation, domain.dispatch_activation_handoff
+    if (action, schema) == (
+            "INSTALL-EXACT-SHAREPOINT-READER",
+            "sharepoint-reader-native-release-v1"):
+        from tools import owner_objective_sharepoint_release as domain
         return domain, domain.review_activation, domain.dispatch_activation_handoff
     raise PermissionError("OBJECTIVE_EXACT_PRODUCTION_ACTION_REQUIRED")
 

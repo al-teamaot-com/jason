@@ -2,6 +2,8 @@
 # Jason runtime base digest at build time; never pull floating production tags.
 ARG JASON_RUNTIME_BASE_IMAGE=python:3.12-slim
 FROM ${JASON_RUNTIME_BASE_IMAGE}
+ARG JASON_SOURCE_REVISION
+LABEL org.opencontainers.image.revision=${JASON_SOURCE_REVISION}
 USER root
 COPY implementation/connectors/microsoft_graph /app/implementation/connectors/microsoft_graph
 COPY implementation/connectors/core/openbao_secrets.py /app/implementation/connectors/core/openbao_secrets.py

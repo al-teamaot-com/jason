@@ -28,7 +28,9 @@ def server(tmp_path):
     handler = make_handler(
         administration=admin, service_token=TOKEN,
         allowed_grafana_owners=frozenset({"owner@example.com"}),
-        approval_verifier=lambda actor, site, enabled: actor == "owner@example.com" and site == "site-1",
+        approval_verifier=lambda actor, site, enabled, revision, approval: (
+            actor == "owner@example.com" and site == "site-1"
+            and approval == "signed-acceptance-claim"),
     )
     httpd = HTTPServer(("127.0.0.1", 0), handler)
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
@@ -62,7 +64,7 @@ def test_authentication_is_fail_closed(server):
 def test_owner_toggles_without_deployment_and_gets_live_readback(server):
     base, registry = server
     payload = {"site_id": "site-1", "enabled": True,
-               "expected_revision": 1, "reason": "Grafana approval"}
+               "expected_revision": 1, "reason": "signed-acceptance-claim"}
     status, body = call(base, "/sharepoint-control/site-access", payload=payload)
     assert status == 200 and body["site"]["enabled"] == 1
     assert registry.sites()[0]["enabled"] == 1

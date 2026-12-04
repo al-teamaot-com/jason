@@ -72,6 +72,21 @@ replacement production runtime image.
    Create only datasource `jason-sharepoint-control` and dashboard
    `jason-sharepoint-site-access`. Existing conflicting UIDs deny admission.
    Never overwrite an existing secure datasource token that cannot be recovered.
+The two discovery unit file sources are staged under the existing sealed
+Root-writable /etc/jason-owner-release/sharepoint-control directory and
+registered via systemd's existing link operation. Do not add unrestricted
+write access to /etc/systemd/system, use transient privileged units, or
+install arbitrary service files. Independently read back both exact linked
+FragmentPath values; enable only the timer after all acceptance gates pass.
+Reverse the exact links and retained file images under the original signed
+Root transaction on rollback. The local sidecar build must label its
+immutable image with the exact reviewed source commit; live admission checks
+that label against the actual Docker image ID, not only a package description.
+Runtime uses the existing retained native clone helper with a fixed,
+pre-existing local named volume. Grafana retains its exact image and must
+pass the fixed host-local /api/health response plus signed configuration
+readback; it has no Docker HEALTHCHECK and none is invented.
+
 8. Prove live MCP reads, Owner Grafana round trip, immediate revoke, forbidden
    site/tenant denials, unchanged Ticket Core and protected peers, logging and
    native drift. Install the exact daily **04:30 America/New_York** units and

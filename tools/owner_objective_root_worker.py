@@ -585,6 +585,8 @@ PRODUCTION_ACTION_SCOPES = {
         "bounded-engineering-activation-v1",
     "RESTORE-EXACT-ROOT-BREAKER-RECOVERY-TIMER":
         "root-breaker-recovery-timer-release-v1",
+    "INSTALL-EXACT-SHAREPOINT-READER":
+        "sharepoint-reader-native-release-v1",
 }
 PRODUCTION_PUBLICATION = (
     "PUBLISH-EXACT-EXTERNAL-TICKET-JSON-SELECTION", "external-ticket-json-selection-v1")
