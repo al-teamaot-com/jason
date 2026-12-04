@@ -652,3 +652,50 @@ def test_v1_stage_preimport_verification_never_executes_unreviewed_missing_files
     with pytest.raises(PermissionError,match="INITIAL_(ROOT_STAGE_DIRECTORY|FIXED_STAGE_INVENTORY)"):
         worker.verified_first_trust_review_stage(candidate)
     assert len(called)==2
+
+
+def test_original_first_trust_teams_claim_never_enters_legacy_maintenance_handoff(
+    tmp_path, monkeypatch
+):
+    """The signed claim is retained by Root; the independent installer owns its effect."""
+    from tools import owner_objective_root_worker as worker
+    from tools.pmv4_teams_objective_admission import ReviewedNativeProfile
+    from tools.scoped_backport_release import digest
+    from tools import scoped_backport_coordinated
+    component="approval-infrastructure"
+    action="ADMIT-EXACT-INITIAL-INDEPENDENT-ANCHOR"
+    schema="initial-independent-anchor-admission-v1"
+    scope=dict(action=action,scope_schema_id=schema,
+               source_sha="a"*40,reviewed_sha="a"*40)
+    profile=ReviewedNativeProfile(
+        component_id=component,policy_digest="b"*64,
+        title="One first-trust install",impact="Exact sealed Root handoff",
+        exclusions="No generic maintenance transition",
+        maximum_lifetime_seconds=900,
+        steps=(dict(capability_name="release.approval.maintenance.refresh",
+                    capability_version="1.0.0",
+                    arguments=dict(component_id=component,candidate_sha="a"*40,
+                        rollback_sha="d"*40,scope_sha256=digest(scope),
+                        manifest_sha256="e"*64,action_id=action,
+                        scope_schema_id=schema)),))
+    reviewed=dict(scope=scope,profile=profile.material(),profile_sha256=profile.sha256)
+    obj=worker.ApprovalInfrastructureObjective(reviewed,{"policy_digest":"b"*64,
+                                                  "maintenance_contract_version":"1.0.0"})
+    assert obj._initial_teams_first_root is True
+    monkeypatch.setattr(worker,"PRIVATE",tmp_path)
+    monkeypatch.setattr(worker,"open_directory_no_links",
+                        lambda *_:pytest.fail("first trust invoked V1 maintenance"))
+    monkeypatch.setattr(worker,"put_at",
+                        lambda *_,**__:pytest.fail("first trust wrote maintenance handoff"))
+    monkeypatch.setattr(scoped_backport_coordinated,"teams_reference",
+                        lambda approval,**_:dict(claim_id=approval["claim_id"]))
+    accepted=[]
+    claim={"claim_id":"f"*64}
+    with pytest.raises(PermissionError,match="INITIAL_SIGNED_TEAMS_ROOT_PENDING"):
+        obj.execute(claim,reauthorize=lambda:accepted.append(claim) or claim)
+    assert accepted==[claim]
+    assert not list(tmp_path.iterdir())
+    bad=dict(claim,claim_id="0"*64)
+    with pytest.raises(PermissionError,match="MAINTENANCE_CLAIM_CHANGED"):
+        obj.execute(claim,reauthorize=lambda:bad)
+    assert not list(tmp_path.iterdir())

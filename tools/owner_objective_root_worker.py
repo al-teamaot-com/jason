@@ -537,6 +537,16 @@ class ApprovalInfrastructureObjective:
                             version=self.profile.steps[0]["capability_version"],arguments=args)
         if ref["claim_id"]!=claim["claim_id"]:
             raise PermissionError("OBJECTIVE_MAINTENANCE_CLAIM_CHANGED")
+        if self._initial_teams_first_root:
+            # The signed Teams decision and exact immutable native claim are
+            # retained by the ORIGINAL Root store above. No ordinary V1
+            # maintenance handoff may be created for first trust: the pinned
+            # V1 anchor only accepts refresh scopes, and its automatic
+            # consumer would otherwise fail/retry on this unrelated action.
+            # The independently authenticated, one-use Root bootstrap alone
+            # writes the exact first-trust handoff under its own lock after
+            # rechecking the original signed claim and current before-state.
+            raise PermissionError("OBJECTIVE_INITIAL_SIGNED_TEAMS_ROOT_PENDING")
         handoff=PRIVATE/"maintenance-handoff.json"
         body={"scope_sha256":args["scope_sha256"],"reference":ref}
         # Immutable, exact handoff in the existing private Root store. The
