@@ -169,6 +169,30 @@ class PlanRequestRepository:
             raise PermissionError('approval policy changed')
         return tuple(_restore(m) for m in payload['requests'])
 
+    def require_scope(self, approval_id: str) -> ApprovedPlanScope:
+        """Read back the immutable current-policy plan scope.
+
+        Callers must still verify the canonical plan fingerprint, approved
+        decision, revocation and fresh execution authority independently.
+        """
+        payload = self._payload(approval_id)
+        raw = payload['scope']
+        if raw['policy_digest'] != self.current_policy_digest:
+            raise PermissionError('approval policy changed')
+        scope = ApprovedPlanScope(
+            plan_id=raw['plan_id'],
+            organization_id=raw['organization_id'],
+            policy_digest=raw['policy_digest'],
+            allowed_capabilities=frozenset(raw['allowed_capabilities']),
+            allowed_clients=frozenset(raw['allowed_clients']),
+            max_risk=raw['max_risk'],
+            production_allowed=raw['production_allowed'],
+            expires_at=datetime.fromisoformat(raw['expires_at']),
+        )
+        if scope_material(scope) != raw:
+            raise PermissionError('stored plan scope changed after proposal')
+        return scope
+
     def verify_proposal(self, proposal: ServerOwnedPlanProposal) -> None:
         payload = self._payload(proposal.approval_id)
         requests = self.steps(proposal.approval_id)

@@ -135,6 +135,10 @@ jobs:
         run: python -m compileall -q implementation/runtime_service/src implementation/runtime_service/tests
       - name: Test governed runtime composition
         run: python -m pytest implementation/runtime_service/tests -q
+      - name: Validate IT Glue MSA Grafana mapping source (offline)
+        run: |
+          python -m pytest -q tools/tests/test_itglue_msa_grafana_install.py
+          python tools/itglue_msa_grafana_install.py --check-only
       - name: Test universal approval trust and persistence boundaries
         run: >-
           python -m pytest -q
@@ -144,6 +148,7 @@ jobs:
           implementation/orchestrator/tests/test_approval_resume.py
           implementation/orchestrator/tests/test_teams_approval_flow.py
           implementation/orchestrator/tests/test_teams_plan_request_repository.py
+          implementation/orchestrator/tests/test_governed_plan_parent_readback.py
           implementation/orchestrator/tests/test_teams_request_factory.py
           implementation/connectors/openclaw/tests/test_conversation_ingress.py
 
