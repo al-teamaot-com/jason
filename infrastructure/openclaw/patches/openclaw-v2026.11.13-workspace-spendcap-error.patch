@@ -1,0 +1,22 @@
+--- a/extensions/openai/failover-code.ts
++++ b/extensions/openai/failover-code.ts
+@@ -10,6 +10,8 @@
+     case "PROJECT_SPEND_LIMIT_EXCEEDED":
+     case "WORKSPACE_OWNER_CREDITS_DEPLETED":
+     case "WORKSPACE_MEMBER_CREDITS_DEPLETED":
++    case "WORKSPACE_OWNER_USAGE_LIMIT_REACHED":
++    case "WORKSPACE_MEMBER_USAGE_LIMIT_REACHED":
+       return "billing" as const;
+     case "USAGE_LIMIT_REACHED":
+       return "rate_limit" as const;
+--- a/extensions/openai/test-support/provider-failover.test-support.ts
++++ b/extensions/openai/test-support/provider-failover.test-support.ts
+@@ -22,6 +22,8 @@
+         ["PROJECT_SPEND_LIMIT_EXCEEDED", "billing"],
+         ["WORKSPACE_OWNER_CREDITS_DEPLETED", "billing"],
+         ["WORKSPACE_MEMBER_CREDITS_DEPLETED", "billing"],
++        ["WORKSPACE_OWNER_USAGE_LIMIT_REACHED", "billing"],
++        ["WORKSPACE_MEMBER_USAGE_LIMIT_REACHED", "billing"],
+       ]) {
+         expect(
+           provider.classifyFailoverReason?.({
