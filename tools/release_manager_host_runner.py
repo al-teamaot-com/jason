@@ -3051,6 +3051,269 @@ def prepare_isolated_mcp_artifact(
         remove_worktree(repo, path)
 
 
+
+# A reviewed release intent is a private, immutable input to the *existing*
+# rootless image builder and Root coordinated stage. It grants no production
+# authority: only the separate signed Teams Root objective can promote.
+COORDINATED_OFFER_DIRECTORY = Path(
+    "/var/lib/jason/authority/scoped-backport-release/offers"
+)
+
+
+def _coordinated_digest(payload: Mapping[str, Any]) -> str:
+    return hashlib.sha256(json.dumps(
+        dict(payload), sort_keys=True, separators=(",", ":"),
+        allow_nan=False, ensure_ascii=False,
+    ).encode("utf-8")).hexdigest()
+
+
+def _review_mcp_offer_source(
+    repo: Path, manifest: dict[str, Any], profile: dict[str, Any],
+) -> dict[str, Any]:
+    """Use the already installed, Root-pinned coordinated source verifier."""
+    code = (
+        "import json,sys;from pathlib import Path;"
+        "sys.path.insert(0,'/usr/local/lib/jason/scoped-backport');"
+        "from tools.scoped_backport_coordinated import source_admission;"
+        "d=json.load(sys.stdin);"
+        "print(json.dumps(source_admission(Path(sys.argv[1]),"
+        "d['manifest'],d['profile']),sort_keys=True))"
+    )
+    result = subprocess.run(
+        ["/usr/bin/python3", "-I", "-B", "-c", code, str(repo)],
+        input=json.dumps({"manifest": manifest, "profile": profile}),
+        text=True, capture_output=True, timeout=120, check=False,
+    )
+    if result.returncode:
+        raise ReleaseManagerError(
+            "reviewed MCP offer failed installed coordinated source admission"
+        )
+    try:
+        admission = json.loads(result.stdout)
+    except (ValueError, TypeError) as exc:
+        raise ReleaseManagerError("native MCP source readback invalid") from exc
+    if (admission.get("status") != "coordinated_source_admitted_not_production_eligible"
+            or admission.get("scope_sha256") != manifest["scope_sha256"]
+            or admission.get("manifest_sha256") != _coordinated_digest(manifest)):
+        raise ReleaseManagerError("reviewed MCP source evidence was not exact")
+    return admission
+
+
+def _hydrated_mcp_offer(
+    template: Mapping[str, Any], profile: Mapping[str, Any], image: str,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Fill only the digest fields that cannot exist before an image build."""
+    if (not re.fullmatch(r"sha256:[0-9a-f]{64}", image)
+            or not isinstance(template, Mapping)
+            or not isinstance(profile, Mapping)):
+        raise ReleaseManagerError("reviewed MCP image/template invalid")
+    m = json.loads(json.dumps(template))
+    p = json.loads(json.dumps(profile))
+    targets = m.get("targets")
+    if (set(m) != {
+            "candidate_sha", "profile", "projections", "protected_main_sha",
+            "protected_services", "provider_writes_allowed", "release_id",
+            "release_policy_sha256", "repository", "reviewed_feature_sha",
+            "rollback_sha", "schema_version", "scope_sha256",
+            "standing_authority", "targets",
+        } or m.get("schema_version") != "3.0"
+            or m.get("provider_writes_allowed") is not False
+            or m.get("standing_authority") is not False
+            or not isinstance(targets, list) or len(targets) != 1
+            or targets[0].get("name") != "jason-mcp-pilot"
+            or not (m["scope_sha256"] is None
+                    and targets[0].get("candidate_image") is None)
+            or set(p) != {
+                "allowed_targets", "manifest_sha256", "preserve_release_policy",
+                "profile", "root_signed_approval_required", "schema_version",
+            } or p.get("manifest_sha256") is not None
+            or p.get("allowed_targets") != ["jason-mcp-pilot"]
+            or p.get("preserve_release_policy") is not True
+            or p.get("root_signed_approval_required") is not True
+            or p.get("schema_version") != "3.0"
+            or p.get("profile") != m.get("profile")):
+        raise ReleaseManagerError("MCP-only reviewed intent scope invalid")
+    targets[0]["candidate_image"] = image
+    m["scope_sha256"] = _coordinated_digest({
+        k: v for k, v in m.items() if k != "scope_sha256"
+    })
+    p["manifest_sha256"] = _coordinated_digest(m)
+    return m, p
+
+
+def _private_mcp_offer(path: Path, *, expected_fields: set[str]) -> dict[str, Any]:
+    base = COORDINATED_OFFER_DIRECTORY
+    try:
+        b, f = base.lstat(), path.lstat()
+    except OSError as exc:
+        raise ReleaseManagerError("MCP reviewed intent/offer absent") from exc
+    if (base.is_symlink() or path.is_symlink()
+            or not stat.S_ISDIR(b.st_mode) or not stat.S_ISREG(f.st_mode)
+            or b.st_uid != os.getuid() or f.st_uid != os.getuid()
+            or stat.S_IMODE(b.st_mode) != 0o700
+            or stat.S_IMODE(f.st_mode) != 0o600
+            or f.st_size > 65536):
+        raise ReleaseManagerError("MCP reviewed offer custody invalid")
+    value = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(value, dict) or set(value) != expected_fields:
+        raise ReleaseManagerError("MCP reviewed offer schema invalid")
+    return value
+
+
+def _publish_exact_mcp_offer(path: Path, payload: dict[str, Any]) -> None:
+    base = COORDINATED_OFFER_DIRECTORY
+    b = base.lstat()
+    if (base.is_symlink() or not stat.S_ISDIR(b.st_mode)
+            or b.st_uid != os.getuid() or stat.S_IMODE(b.st_mode) != 0o700):
+        raise ReleaseManagerError("MCP reviewed offer directory custody invalid")
+    raw = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode()
+    if len(raw) > 65536:
+        raise ReleaseManagerError("MCP reviewed offer exceeds size limit")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(raw)
+            handle.flush()
+            os.fsync(handle.fileno())
+        dir_fd = os.open(base, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+
+
+def _coordinated_current_mcp() -> dict[str, str]:
+    # Explicit production read-only host selection; the ambient Docker
+    # context on Jason can point to an unavailable rootless socket.
+    items = json.loads(run([
+        "docker", "--host", PRODUCTION_DOCKER_HOST,
+        "inspect", "jason-mcp-pilot",
+    ], timeout=45))
+    if not isinstance(items, list) or len(items) != 1:
+        raise ReleaseManagerError("native MCP live baseline missing")
+    value = items[0]
+    labels = (value.get("Config") or {}).get("Labels") or {}
+    revision = labels.get("com.teamaot.jason.source_revision")
+    if (not re.fullmatch(r"[0-9a-f]{40}", str(revision))
+            or value.get("State", {}).get("Status") != "running"
+            or not re.fullmatch(r"[0-9a-f]{64}", str(value.get("Id") or ""))
+            or not re.fullmatch(r"sha256:[0-9a-f]{64}", str(value.get("Image") or ""))):
+        raise ReleaseManagerError("native MCP live identity invalid")
+    return {"revision": revision, "image_id": value["Image"],
+            "container_id": value["Id"]}
+
+
+def stage_reviewed_mcp_intent(
+    repo: Path, state_root: Path, release_id: str, builder_host: str,
+) -> dict[str, Any]:
+    """One prepared review -> existing builder -> Root stage -> original Teams issuer."""
+    if (os.geteuid() == 0 or not re.fullmatch(r"release-[0-9a-f]{16}", release_id)):
+        raise ReleaseManagerError("exact unprivileged MCP release ID required")
+    intent = _private_mcp_offer(
+        COORDINATED_OFFER_DIRECTORY / (release_id + ".intent.json"),
+        expected_fields={"schema_version", "manifest", "profile", "review_source_sha", "builder_host"},
+    )
+    if (intent["schema_version"] != "1.0"
+            or not re.fullmatch(r"[0-9a-f]{40}", str(intent["review_source_sha"]))
+            or not isinstance(intent["builder_host"], str)
+            or not intent["builder_host"].startswith("unix:///")
+            or (builder_host and builder_host != intent["builder_host"])
+            or not isinstance(intent["manifest"], dict)
+            or not isinstance(intent["profile"], dict)):
+        raise ReleaseManagerError("MCP reviewed source intent malformed")
+    builder_host = intent["builder_host"]
+    template = intent["manifest"]
+    if template.get("release_id") != release_id:
+        raise ReleaseManagerError("MCP reviewed source identity changed")
+    # Source checks are completed BEFORE any image export, build or cache change.
+    placeholder = "sha256:" + "0" * 64
+    projected, review_profile = _hydrated_mcp_offer(
+        template, intent["profile"], placeholder,
+    )
+    _review_mcp_offer_source(repo, projected, review_profile)
+    target = template["targets"][0]
+    live = _coordinated_current_mcp()
+    if (live["revision"] != target["rollback_revision"]
+            or live["image_id"] != target["rollback_image"]
+            or live["container_id"] != target["rollback_container_id"]):
+        raise ReleaseManagerError("MCP source intent rollback baseline is stale")
+    offer_path = COORDINATED_OFFER_DIRECTORY / (release_id + ".json")
+    if offer_path.exists() or offer_path.is_symlink():
+        offer = _private_mcp_offer(
+            offer_path,
+            expected_fields={"schema_version", "manifest", "profile", "review_source_sha"},
+        )
+        manifest = offer["manifest"]
+        profile = offer["profile"]
+        if (offer["schema_version"] != "3.0"
+                or offer["review_source_sha"] != intent["review_source_sha"]
+                or {k: v for k, v in manifest.items() if k not in ("targets", "scope_sha256")}
+                   != {k: v for k, v in projected.items() if k not in ("targets", "scope_sha256")}
+                or len(manifest.get("targets", [])) != 1
+                or {k: v for k, v in manifest["targets"][0].items() if k != "candidate_image"}
+                   != {k: v for k, v in projected["targets"][0].items() if k != "candidate_image"}):
+            raise ReleaseManagerError("historical MCP offer conflicts with exact source intent")
+        digest = manifest["targets"][0]["candidate_image"]
+        m, p = _hydrated_mcp_offer(template, intent["profile"], digest)
+        if manifest != m or profile != p:
+            raise ReleaseManagerError("historical MCP offer immutable digest mismatch")
+        _review_mcp_offer_source(repo, m, p)
+    else:
+        host = _checked_isolated_mcp_builder(builder_host)
+        candidate = prepare_isolated_mcp_artifact(
+            repo, state_root, template["candidate_sha"], host,
+        )
+        digest = candidate["candidate_image_digest"]
+        m, p = _hydrated_mcp_offer(template, intent["profile"], digest)
+        _review_mcp_offer_source(repo, m, p)
+        _publish_exact_mcp_offer(offer_path, {
+            "schema_version": "3.0", "manifest": m, "profile": p,
+            "review_source_sha": intent["review_source_sha"],
+        })
+    # Only the already-installed Root handler decides eligibility.
+    native = json.loads(run([
+        "/usr/bin/sudo", "-n", "-u", "jason-admin", "/usr/bin/sudo",
+        "-n", "/usr/bin/python3", "-I", "-B",
+        "/usr/local/lib/jason/scoped-backport/tools/scoped_backport_coordinated_root.py",
+        "stage", "--release-id", release_id,
+    ], timeout=300))
+    if (native.get("status") != "native_coordinated_eligible_not_approved"
+            or native.get("scope_sha256") != m["scope_sha256"]
+            or native.get("candidate_sha") != m["candidate_sha"]
+            or native.get("owner_approval_recorded") is not False):
+        raise ReleaseManagerError("Root did not stage exact MCP source intent")
+    # This original issuer enforces Root's private offer, identity, signed
+    # approval policy, exact plan, owner channel and one-use proof.
+    rid = hashlib.sha256(("mcp-reviewed-intent:" + m["scope_sha256"]).encode()).hexdigest()[:32]
+    issued = json.loads(run([
+        "docker", "--host", PRODUCTION_DOCKER_HOST,
+        "exec", "jason-runtime", "python", "-B", "-m",
+        "jason_runtime.native_objective_issuance",
+        "--component", "coordinated-release",
+        "--scope-sha256", m["scope_sha256"],
+        "--request-id", rid,
+    ], timeout=150))
+    if (issued.get("approval_id") != "planapproval-objective-" + rid
+            or issued.get("status") not in ("awaiting_approval", "completed")
+            or issued.get("delivered") is not True):
+        raise ReleaseManagerError("original signed Teams issuer did not confirm MCP card")
+    return {
+        "status": "root_staged_waiting_for_original_signed_teams",
+        "release_id": release_id, "candidate_sha": m["candidate_sha"],
+        "candidate_image_digest": digest,
+        "scope_sha256": m["scope_sha256"],
+        "approval_id": issued["approval_id"],
+        "production_container_modified": False,
+        "provider_writes": False,
+        "host_image_cache_staged": True,
+        "owner_approval_recorded": False,
+    }
+
+
+
 def user_systemd_env() -> dict[str, str]:
     env = os.environ.copy()
     uid = os.getuid()
@@ -9230,6 +9493,10 @@ def main() -> int:
     isolated.add_argument("--candidate-sha", required=True)
     isolated.add_argument("--builder-host", default=None,
                           help="Rootless unix socket (or configure JASON_MCP_BUILDER_DOCKER_HOST)")
+    reviewed = sub.add_parser("mcp-reviewed-stage")
+    reviewed.add_argument("--release-id", required=True)
+    reviewed.add_argument("--builder-host",
+                          help="Existing rootless Docker socket, or JASON_MCP_BUILDER_DOCKER_HOST")
     preprod = sub.add_parser("preprod")
     preprod.add_argument("--release-id", required=True)
 
@@ -9406,6 +9673,12 @@ def main() -> int:
         host = args.builder_host or os.environ.get("JASON_MCP_BUILDER_DOCKER_HOST", "")
         print(json.dumps(prepare_isolated_mcp_artifact(
             repo, state_root, args.candidate_sha, host,
+        ), sort_keys=True))
+        return 0
+    if args.command == "mcp-reviewed-stage":
+        host = args.builder_host or os.environ.get("JASON_MCP_BUILDER_DOCKER_HOST", "")
+        print(json.dumps(stage_reviewed_mcp_intent(
+            repo, state_root, args.release_id, host,
         ), sort_keys=True))
         return 0
     if args.command == "create":

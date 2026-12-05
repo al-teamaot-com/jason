@@ -187,3 +187,236 @@ def test_existing_release_manager_mcp_build_reuses_configured_isolated_handoff()
     assert result == (TAG, IMAGE, BASE)
     prepare.assert_called_once_with(repo, state, SHA, SOCK)
     legacy.assert_not_called()
+
+
+# Native v3 scoped Root/Teams handoff; all provider and Docker calls below are
+# mocked. The live Root authority remains installed and separately governed.
+RELEASE = "release-" + SHA[:16]
+OLD_MCP_SHA = "b" * 40
+OLD_MCP_ID = "c" * 64
+
+
+def _reviewed_mcp_intent():
+    return {
+        "schema_version": "1.0",
+        "builder_host": SOCK,
+        "review_source_sha": "d" * 40,
+        "manifest": {
+            "schema_version": "3.0",
+            "profile": "mcp-routine-review-v1",
+            "repository": "al-teamaot-com/jason",
+            "protected_main_sha": "d" * 40,
+            "reviewed_feature_sha": SHA,
+            "candidate_sha": SHA,
+            "rollback_sha": OLD_MCP_SHA,
+            "release_id": RELEASE,
+            "release_policy_sha256": "f" * 64,
+            "projections": {
+                "mcp-routine": {
+                    "candidate_sha": SHA,
+                    "rollback_sha": OLD_MCP_SHA,
+                    "snapshot_ref": "refs/heads/prep/mcp-verified-review-20261205",
+                    "changed_files": [
+                        "implementation/mcp_service/src/jason_mcp/server.py",
+                    ],
+                    "patch_sha256": "e" * 64,
+                },
+            },
+            "targets": [{
+                "name": "jason-mcp-pilot",
+                "projection": "mcp-routine",
+                "candidate_image": None,
+                "rollback_image": BASE,
+                "rollback_revision": OLD_MCP_SHA,
+                "rollback_container_id": OLD_MCP_ID,
+            }],
+            "standing_authority": False,
+            "provider_writes_allowed": False,
+            "protected_services": [
+                "jason-pmv4-shadow-gateway", "jason-pmv4-ticket-core",
+                "jason-runtime", "jason-teams-gateway", "openbao",
+            ],
+            "scope_sha256": None,
+        },
+        "profile": {
+            "schema_version": "3.0",
+            "profile": "mcp-routine-review-v1",
+            "allowed_targets": ["jason-mcp-pilot"],
+            "root_signed_approval_required": True,
+            "preserve_release_policy": True,
+            "manifest_sha256": None,
+        },
+    }
+
+
+def _private_intent_dir(tmp_path, monkeypatch, spec=None):
+    base = tmp_path / "offers"
+    base.mkdir(mode=0o700)
+    base.chmod(0o700)
+    spec = spec or _reviewed_mcp_intent()
+    file = base / (RELEASE + ".intent.json")
+    file.write_text(json.dumps(spec))
+    file.chmod(0o600)
+    monkeypatch.setattr(m, "COORDINATED_OFFER_DIRECTORY", base)
+    return base, file
+
+
+def _verified_live_mcp():
+    return {"revision": OLD_MCP_SHA, "image_id": BASE,
+            "container_id": OLD_MCP_ID}
+
+
+def _review_accepted(_repo, manifest, _profile):
+    return {"status": "coordinated_source_admitted_not_production_eligible",
+            "scope_sha256": manifest["scope_sha256"],
+            "manifest_sha256": m._coordinated_digest(manifest)}
+
+
+def _root_and_issuer(args, **_):
+    if args[:2] == ["/usr/bin/sudo", "-n"]:
+        offer = json.loads((m.COORDINATED_OFFER_DIRECTORY / (RELEASE + ".json")).read_text())
+        manifest = offer["manifest"]
+        return json.dumps({
+            "status": "native_coordinated_eligible_not_approved",
+            "scope_sha256": manifest["scope_sha256"],
+            "candidate_sha": SHA,
+            "owner_approval_recorded": False,
+        })
+    if args[:3] == ["docker", "--host", m.PRODUCTION_DOCKER_HOST]:
+        approval = args[args.index("--request-id") + 1]
+        return json.dumps({
+            "approval_id": "planapproval-objective-" + approval,
+            "status": "awaiting_approval", "delivered": True,
+        })
+    raise AssertionError("unexpected native action: " + repr(args))
+
+
+def test_existing_native_root_offer_handoff_from_reviewed_intent(tmp_path, monkeypatch):
+    base, file = _private_intent_dir(tmp_path, monkeypatch)
+    with patch.object(m.os, "geteuid", return_value=1000), \
+         patch.object(m, "_review_mcp_offer_source", side_effect=_review_accepted) as review, \
+         patch.object(m, "_coordinated_current_mcp", return_value=_verified_live_mcp()), \
+         patch.object(m, "_checked_isolated_mcp_builder", return_value=SOCK), \
+         patch.object(m, "prepare_isolated_mcp_artifact", return_value={
+             "candidate_image_digest": IMAGE,
+         }) as build, \
+         patch.object(m, "run", side_effect=_root_and_issuer) as actions:
+        result = m.stage_reviewed_mcp_intent(Path("/tmp/repo"), tmp_path, RELEASE, SOCK)
+        assert result["status"] == "root_staged_waiting_for_original_signed_teams"
+        assert result["candidate_image_digest"] == IMAGE
+        assert result["production_container_modified"] is False
+        assert result["provider_writes"] is False
+        assert result["host_image_cache_staged"] is True
+        assert result["owner_approval_recorded"] is False
+        assert result["approval_id"].startswith("planapproval-objective-")
+        assert build.call_count == 1
+        assert review.call_count == 2  # before build and before Root stage
+        offerfile = base / (RELEASE + ".json")
+        assert offerfile.is_file()
+        assert stat.S_IMODE(offerfile.stat().st_mode) == 0o600
+        offer = json.loads(offerfile.read_text())
+        assert offer["manifest"]["targets"][0]["candidate_image"] == IMAGE
+        assert offer["profile"]["manifest_sha256"] == m._coordinated_digest(offer["manifest"])
+        assert result["scope_sha256"] == offer["manifest"]["scope_sha256"]
+        # Re-invoking is idempotent for build: the immutable offer is used,
+        # original Teams issuer sees the same deterministic request ID.
+        again = m.stage_reviewed_mcp_intent(Path("/tmp/repo"), tmp_path, RELEASE, SOCK)
+        assert again == result
+        assert build.call_count == 1
+        assert actions.call_count == 4
+
+
+@pytest.mark.parametrize("mutation,error", [
+    ("source", "MCP reviewed source identity changed"),
+    ("target", "MCP-only reviewed intent scope invalid"),
+    ("profile", "MCP-only reviewed intent scope invalid"),
+    ("writes", "MCP-only reviewed intent scope invalid"),
+    ("premature_digest", "MCP-only reviewed intent scope invalid"),
+])
+def test_mcp_intent_invalid_scope_denied_before_any_builder(
+    tmp_path, monkeypatch, mutation, error,
+):
+    spec = _reviewed_mcp_intent()
+    if mutation == "source":
+        spec["manifest"]["release_id"] = "release-" + "0" * 16
+    elif mutation == "target":
+        spec["manifest"]["targets"][0]["name"] = "jason-runtime"
+    elif mutation == "profile":
+        spec["profile"]["root_signed_approval_required"] = False
+    elif mutation == "writes":
+        spec["manifest"]["provider_writes_allowed"] = True
+    else:
+        spec["manifest"]["targets"][0]["candidate_image"] = IMAGE
+    _private_intent_dir(tmp_path, monkeypatch, spec)
+    with patch.object(m.os, "geteuid", return_value=1000), \
+         patch.object(m, "_review_mcp_offer_source") as review, \
+         patch.object(m, "prepare_isolated_mcp_artifact") as build, \
+         patch.object(m, "run") as actions:
+        with pytest.raises(m.ReleaseManagerError, match=error):
+            m.stage_reviewed_mcp_intent(Path("/tmp/repo"), tmp_path, RELEASE, SOCK)
+    review.assert_not_called()
+    build.assert_not_called()
+    actions.assert_not_called()
+
+
+def test_mcp_intent_source_rejected_before_builder_cache_or_root(tmp_path, monkeypatch):
+    _private_intent_dir(tmp_path, monkeypatch)
+    with patch.object(m.os, "geteuid", return_value=1000), \
+         patch.object(m, "_review_mcp_offer_source",
+                      side_effect=m.ReleaseManagerError("source not reviewed")), \
+         patch.object(m, "prepare_isolated_mcp_artifact") as build, \
+         patch.object(m, "run") as actions:
+        with pytest.raises(m.ReleaseManagerError, match="source not reviewed"):
+            m.stage_reviewed_mcp_intent(Path("/tmp/repo"), tmp_path, RELEASE, SOCK)
+    build.assert_not_called()
+    actions.assert_not_called()
+
+
+def test_mcp_intent_stale_baseline_denied_before_build(tmp_path, monkeypatch):
+    _private_intent_dir(tmp_path, monkeypatch)
+    stale = _verified_live_mcp()
+    stale["revision"] = SHA
+    with patch.object(m.os, "geteuid", return_value=1000), \
+         patch.object(m, "_review_mcp_offer_source", side_effect=_review_accepted), \
+         patch.object(m, "_coordinated_current_mcp", return_value=stale), \
+         patch.object(m, "prepare_isolated_mcp_artifact") as build, \
+         patch.object(m, "run") as actions:
+        with pytest.raises(m.ReleaseManagerError, match="rollback baseline"):
+            m.stage_reviewed_mcp_intent(Path("/tmp/repo"), tmp_path, RELEASE, SOCK)
+    build.assert_not_called()
+    actions.assert_not_called()
+
+
+def test_mcp_reviewed_intent_custody_refuses_symlinks(tmp_path, monkeypatch):
+    base, file = _private_intent_dir(tmp_path, monkeypatch)
+    file.rename(base / "original.json")
+    file.symlink_to(base / "original.json")
+    with patch.object(m.os, "geteuid", return_value=1000), \
+         patch.object(m, "prepare_isolated_mcp_artifact") as build:
+        with pytest.raises(m.ReleaseManagerError, match="custody"):
+            m.stage_reviewed_mcp_intent(Path("/tmp/repo"), tmp_path, RELEASE, SOCK)
+    build.assert_not_called()
+
+
+@pytest.mark.parametrize("kind", ["root_wrong_scope", "issuer_denied"])
+def test_mcp_root_or_original_teams_decision_failure_never_claims_complete(
+    tmp_path, monkeypatch, kind,
+):
+    _private_intent_dir(tmp_path, monkeypatch)
+    def fail(args, **kwargs):
+        value = json.loads(_root_and_issuer(args, **kwargs))
+        if kind == "root_wrong_scope" and args[0] == "/usr/bin/sudo":
+            value["scope_sha256"] = "0" * 64
+        if kind == "issuer_denied" and args[0] == "docker":
+            value["delivered"] = False
+        return json.dumps(value)
+    with patch.object(m.os, "geteuid", return_value=1000), \
+         patch.object(m, "_review_mcp_offer_source", side_effect=_review_accepted), \
+         patch.object(m, "_coordinated_current_mcp", return_value=_verified_live_mcp()), \
+         patch.object(m, "_checked_isolated_mcp_builder", return_value=SOCK), \
+         patch.object(m, "prepare_isolated_mcp_artifact",
+                      return_value={"candidate_image_digest": IMAGE}), \
+         patch.object(m, "run", side_effect=fail):
+        with pytest.raises(m.ReleaseManagerError, match=(
+            "Root did not stage|original signed Teams issuer")):
+            m.stage_reviewed_mcp_intent(Path("/tmp/repo"), tmp_path, RELEASE, SOCK)
