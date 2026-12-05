@@ -13,7 +13,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from kernel.signed_owner_release_v2 import (
     EXACT_OWNER_OAUTH_SUBJECTS, issue_exact_owner_release,
     verify_exact_owner_release, read_retired_release_policy,
-    require_normal_deployment_enabled,
+    require_normal_deployment_enabled, read_normal_release_approval_channel,
 )
 from pathlib import Path
 
@@ -173,6 +173,11 @@ def queue_release_approval_request(
     record_path = state_root / 'records' / f'{release_id}.json'
     coordinated = _coordinated_eligibility(release_id)
     if coordinated is not None:
+        # Release Owner OAuth is no longer an admissible Teams-only approval.
+        # Deny before signing/spooling a one-use receipt that Root would
+        # reject and that could strand the exact active Teams offer.
+        if read_normal_release_approval_channel() != "legacy_oauth_owner":
+            raise PermissionError("RELEASE_APPROVAL_SIGNED_TEAMS_PLAN_REQUIRED")
         if record_path.exists() or record_path.is_symlink():
             raise PermissionError("RELEASE_APPROVAL_AMBIGUOUS_RELEASE_ROUTE")
         return _queue_coordinated(state_root=state_root,view=coordinated,
@@ -191,6 +196,8 @@ def queue_release_approval_request(
         raise ValueError('RELEASE_APPROVAL_RECORD_SHA_MISMATCH')
     retired_policy = read_retired_release_policy()
     if retired_policy is not None:
+        if read_normal_release_approval_channel() != "legacy_oauth_owner":
+            raise PermissionError("RELEASE_APPROVAL_SIGNED_TEAMS_PLAN_REQUIRED")
         require_normal_deployment_enabled(state_root, retired_policy)
     existing = record.get('owner_approval')
     if isinstance(existing, dict) and existing.get('approved') is True:

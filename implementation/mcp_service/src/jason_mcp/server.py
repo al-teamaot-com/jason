@@ -6554,12 +6554,15 @@ def _production_commitment_snapshot() -> dict[str, object]:
 
 
 def _current_release_approval_policy_snapshot() -> dict[str, object]:
-    """Read the protected production LKG, never infer approval from PMV3 history.
+    """Report the Root-enforced normal production release channel, not PMv3.
 
-    Legacy PMV3 records permanently describe their historical Teams-only
-    engineering train. A current approval mode is stated only when root's
-    last-known-good revision agrees with the closed, revalidated breaker.
-    Unknown or mismatched evidence is UNKNOWN rather than a false all-clear.
+    The accepted LKG and revalidated breaker establish the running release
+    lineage. The separate Root-custodied deployment setting is the actual
+    normal-release approval gate. Never assume that the historic LKG's
+    owner_reviewed mobile mode means Teams is optional today.
+
+    This is a read-only status surface, not a release authorization issuer.
+    Invalid/missing/foreign Root evidence must return UNKNOWN, not Teams-free.
     """
     root = Path(os.environ.get(
         "JASON_RELEASE_MANAGER_STATE_ROOT",
@@ -6590,20 +6593,33 @@ def _current_release_approval_policy_snapshot() -> dict[str, object]:
                 "revision": revision,
                 "source": "root_protected_last_known_good",
             }
+
+        # The same source-reviewed Root-custody and schema-enforcing reader
+        # used by the installed native release controller. No parallel parser,
+        # environment-controlled Root path or caller-provided policy is trusted.
+        from kernel.signed_owner_release_v2 import (
+            read_normal_release_approval_channel,
+        )
+        channel = read_normal_release_approval_channel()
+        if channel not in ("legacy_oauth_owner", "signed_teams_owner_only"):
+            raise ValueError("normal release channel is unrecognized")
         return {
             "status": "current",
-            "mode": mode,
-            "teams_required": False,
+            "mode": ("signed_teams_owner_only" if channel == "signed_teams_owner_only"
+                     else mode),
+            "teams_required": channel == "signed_teams_owner_only",
+            "release_channel": channel,
+            "protected_lkg_mode": mode,
             "revision": revision,
-            "source": "root_protected_last_known_good",
+            "source": "root_custodied_deployment_policy",
         }
-    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+    except (OSError, ValueError, PermissionError, TypeError, KeyError, AttributeError):
         return {
             "status": "unknown",
             "reason": "protected_production_approval_evidence_unavailable_or_mismatched",
             "mode": None,
             "teams_required": None,
-            "source": "root_protected_last_known_good",
+            "source": "root_custodied_deployment_policy",
         }
 
 
