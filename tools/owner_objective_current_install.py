@@ -1775,6 +1775,7 @@ INITIAL_READONLY_NATIVE_PROBE = REFRESH_PROBE.replace("store=RootObjectiveStore(
 
 INITIAL_SETTLED_NATIVE_PROBE = """import sys,json,hashlib,os,fcntl,stat
 from contextlib import contextmanager
+from datetime import datetime,timezone
 from pathlib import Path
 sys.path[:0]=['/usr/local/lib/jason/scoped-backport','/usr/local/lib/jason/owner-objective/trusted']
 from tools import owner_objective_root_worker as w
@@ -1787,7 +1788,15 @@ for directory in sorted(store.root.iterdir()):
  if not directory.name.startswith('planapproval-'):continue
  store._plan(directory.name);enrollment=store._enrollment(directory)
  status=store.status(approval_id=directory.name)
- assert status['state'] in ('verified_complete','verified_not_started','verified_rolled_back')
+ expires=enrollment['material']['scope']['expires_at']
+ # Only a time-expired, delivered, never-approved and never-claimed plan can
+ # be excluded. Signed, executing, unexpired or foreign plans stay blocked.
+ expired_unsigned=(status['state']=='awaiting_step' and isinstance(expires,str)
+  and datetime.fromisoformat(expires).tzinfo is not None
+  and datetime.now(timezone.utc)>=datetime.fromisoformat(expires)
+  and {f.name for f in directory.iterdir()} ==
+    {'root-plan.lock','enrollment.json','delivery-claim.json','delivery.json'})
+ assert status['state'] in ('verified_complete','verified_not_started','verified_rolled_back') or expired_unsigned
  for index,step in enumerate(enrollment['material']['requests']):
   if not os.path.lexists(directory/('claim-'+str(index)+'.json')):continue
   signed=store._read(directory/'verified-decision.json')['signed_envelope']
@@ -2214,6 +2223,25 @@ class InitialAnchorHost(RefreshHost):
                      set(proposal.get("scope", {}).get("allowed_capabilities", ())) == request_names
                      and request_names <= native_names, "INITIAL_VERIFIED_NATIVE_IDENTITIES")
                 seen.add(approval_id)
+                if records[approval_id]["status"] == "awaiting_step":
+                    # Retain the original expired plan verbatim. No consent,
+                    # native claim, mutation, or synthetic denial is inferred.
+                    original = json.loads(read(p.PRIVATE / approval_id / "enrollment.json", 0, 0o600))
+                    expiry = original["material"]["scope"]["expires_at"]
+                    cutoff = datetime.fromisoformat(expiry)
+                    need(phase == "awaiting_approval"
+                         and expiry == proposal["scope"]["expires_at"]
+                         and cutoff.tzinfo is not None and datetime.now(timezone.utc) >= cutoff
+                         and set(records[approval_id]["records"]) ==
+                             {"enrollment.json", "delivery-claim.json", "delivery.json"},
+                         "INITIAL_ORIGINAL_APPROVAL_STILL_ACTIVE")
+                    for table in ("approval_decision_receipts", "plan_grants",
+                                  "approval_continuation_claims", "universal_plan_step_results"):
+                        need(db.execute("SELECT 1 FROM " + table +
+                                        " WHERE approval_id=? LIMIT 1",
+                                        (approval_id,)).fetchone() is None,
+                             "INITIAL_ORIGINAL_APPROVAL_STILL_ACTIVE")
+                    continue
                 if phase in ("completed", "denied"):
                     continue
                 need(phase == "blocked" and json.loads(progress).get("reason_code") == "native_expired_verified_not_started"

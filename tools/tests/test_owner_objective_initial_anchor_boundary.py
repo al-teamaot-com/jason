@@ -255,3 +255,146 @@ def test_initial_executor_self_review_unreadable_kernel_cgroup_denies(monkeypatc
         return original(self, *args, **kwargs)
     monkeypatch.setattr(Path, "read_text", read_text)
     assert host._review_executor_ready() is False
+
+
+@pytest.mark.parametrize(
+    ("hours_from_now", "extra_record", "store_state", "accepted"),
+    [
+        (-3, None, "awaiting_step", True),
+        (+3, None, "awaiting_step", False),
+        (-3, "verified-decision.json", "awaiting_step", False),
+        (-3, "claim-0.json", "indeterminate", False),
+        (-3, "not-started-0.json", "verified_not_started", True),
+    ],
+)
+def test_first_trust_settled_probe_expired_unsigned_admission(
+    tmp_path, monkeypatch, capsys, hours_from_now, extra_record, store_state, accepted
+):
+    """Execute the actual sealed read-only probe; no Root authority is simulated."""
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+    import types
+    import tools
+
+    directory = tmp_path / ("planapproval-" + "a" * 32)
+    directory.mkdir()
+    expiry = (datetime.now(timezone.utc) + timedelta(hours=hours_from_now)).isoformat()
+    (directory / "enrollment.json").write_text(json.dumps({
+        "material": {"scope": {"expires_at": expiry}, "requests": []}
+    }))
+    for name in ("delivery-claim.json", "delivery.json", "root-plan.lock"):
+        (directory / name).write_text("{}")
+    if extra_record is not None:
+        (directory / extra_record).write_text("{}")
+    class RootStoreFake:
+        def __init__(self):
+            self.root = tmp_path
+        def _plan(self, approval_id):
+            assert approval_id == directory.name
+            return directory
+        def _enrollment(self, path):
+            return json.loads((path / "enrollment.json").read_text())
+        def status(self, *, approval_id):
+            return {"state": store_state}
+    worker = SimpleNamespace(
+        CONFIG=tmp_path / "config.json",
+        root_read=lambda f, *a, **k: b'{}' if f == tmp_path / "config.json" else f.read_bytes(),
+        verify_code_closure=lambda cfg: {},
+        gateway_verifier=lambda cfg, files: (None, None),
+    )
+    monkeypatch.setattr(tools, "owner_objective_root_worker", worker, raising=False)
+    monkeypatch.setitem(sys.modules, "tools.owner_objective_root_worker", worker)
+    store_module = types.ModuleType("tools.pmv4_teams_objective_store")
+    store_module.RootObjectiveStore = RootStoreFake
+    monkeypatch.setitem(sys.modules, store_module.__name__, store_module)
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    compile(install.INITIAL_SETTLED_NATIVE_PROBE, "<root-readonly-probe>", "exec")
+    if not accepted:
+        with pytest.raises((AssertionError, KeyError, FileNotFoundError)):
+            exec(compile(install.INITIAL_SETTLED_NATIVE_PROBE, "<root-readonly-probe>", "exec"), {})
+        return
+    exec(compile(install.INITIAL_SETTLED_NATIVE_PROBE, "<root-readonly-probe>", "exec"), {})
+    out = json.loads(capsys.readouterr().out)
+    assert out[directory.name]["status"] == store_state
+    assert set(out[directory.name]["records"]) >= {"enrollment.json", "delivery.json"}
+
+
+@pytest.mark.parametrize(
+    ("hours_from_now", "receipt_table", "phase", "proposal_drift", "accepted"),
+    [
+        (-3, False, "awaiting_approval", False, True),
+        (+3, False, "awaiting_approval", False, False),
+        (-3, "approval_decision_receipts", "awaiting_approval", False, False),
+        (-3, "plan_grants", "awaiting_approval", False, False),
+        (-3, "approval_continuation_claims", "awaiting_approval", False, False),
+        (-3, "universal_plan_step_results", "awaiting_approval", False, False),
+        (-3, None, "approved", False, False),
+        (-3, None, "completed", False, False),
+        (-3, None, "awaiting_approval", True, False),
+    ],
+)
+def test_first_trust_settled_canonical_unsigned_plan(
+    tmp_path, monkeypatch, hours_from_now, receipt_table, phase, proposal_drift, accepted
+):
+    """Old unsigned delivery cannot be interpreted as an approved plan."""
+    from datetime import datetime, timedelta, timezone
+
+    approval_id = "planapproval-" + "b" * 32
+    expires = (datetime.now(timezone.utc) + timedelta(hours=hours_from_now)).isoformat()
+    root = tmp_path / "objectives"
+    plan_dir = root / approval_id
+    plan_dir.mkdir(parents=True)
+    (plan_dir / "enrollment.json").write_text(json.dumps({
+        "material": {"scope": {"expires_at": expires}}
+    }))
+    spool = tmp_path / "spool"
+    for sub in ("requests", "staging"):
+        (spool / sub).mkdir(parents=True, exist_ok=True)
+    approval_db = tmp_path / "approvals.sqlite3"
+    with __import__("sqlite3").connect(approval_db) as db:
+        db.executescript("""
+            CREATE TABLE universal_plan_requests(approval_id TEXT,material_json TEXT);
+            CREATE TABLE universal_plan_progress(approval_id TEXT,state TEXT,progress_json TEXT);
+            CREATE TABLE plan_proposals(approval_id TEXT,proposal_json TEXT);
+            CREATE TABLE approval_decision_receipts(approval_id TEXT);
+            CREATE TABLE plan_grants(approval_id TEXT);
+            CREATE TABLE approval_continuation_claims(approval_id TEXT);
+            CREATE TABLE universal_plan_step_results(approval_id TEXT);
+        """)
+        steps = [{"capability_name": "release.production.native.promote", "arguments": {}}]
+        db.execute("INSERT INTO universal_plan_requests VALUES(?,?)",
+                   (approval_id, json.dumps({"requests": steps})))
+        db.execute("INSERT INTO universal_plan_progress VALUES(?,?,?)",
+                   (approval_id, phase, "{}"))
+        proposal_expiry = (datetime.now(timezone.utc) + timedelta(days=5)).isoformat() if proposal_drift else expires
+        db.execute("INSERT INTO plan_proposals VALUES(?,?)", (approval_id, json.dumps({
+            "approval_id": approval_id, "scope": {
+                "allowed_capabilities": ["release.production.native.promote"],
+                "expires_at": proposal_expiry,
+            },
+        })))
+        if receipt_table:
+            db.execute("INSERT INTO " + receipt_table + " VALUES(?)", (approval_id,))
+    monkeypatch.setattr(p, "SPOOL", spool)
+    monkeypatch.setattr(p, "PRIVATE", root)
+    monkeypatch.setattr(p, "APPROVAL_DB", approval_db)
+    monkeypatch.setattr(p, "CAPABILITIES", {"release": "release.production.native.promote"})
+    monkeypatch.setattr(install, "read", lambda path, *a, **kw: Path(path).read_bytes())
+    records = {approval_id: {
+        "status": "awaiting_step",
+        "records": {
+            "enrollment.json": "0" * 64,
+            "delivery-claim.json": "1" * 64,
+            "delivery.json": "2" * 64,
+        },
+    }}
+    def run(*args, **kwargs):
+        assert args[-1] == install.INITIAL_SETTLED_NATIVE_PROBE
+        return json.dumps(records).encode()
+    monkeypatch.setattr(install, "run", run)
+    host = install.InitialAnchorHost(p, "c" * 40, "c" * 40)
+    if accepted:
+        assert host._settled(records) == records
+    else:
+        with pytest.raises(PermissionError, match="INITIAL_ORIGINAL_APPROVAL_STILL_ACTIVE"):
+            host._settled(records)
