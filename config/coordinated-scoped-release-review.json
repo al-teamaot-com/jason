@@ -1,8 +1,8 @@
 {
-  "candidate_sha": "0ecedcb5515b130273f7d8f67da8f4b725f6ef8e",
-  "manifest_sha256": "57b6d53a8661012924e819852ded786224422b270fb87b3a4dc3904add16952c",
+  "candidate_sha": "3432bb8579da7f1ff5de0693a30f369f187f4e25",
+  "manifest_sha256": "25036ae63ba2a18e7bd703e4049a14534f68f8d6df5e9459691923cef2c9603c",
   "production_authority": false,
-  "profile": "native-firsttrust-consumer-realignment-v1",
+  "profile": "mcp-signed-teams-policy-report-v1",
   "schema_version": "3.0",
-  "scope_sha256": "25f6b2e89d2c6b5ff54a64b9dacdf22a37ca285cd7b3be8ce0233e598ba90343"
+  "scope_sha256": "9aad695d5de6fc8fb0369b4821aad98a97ebecd65a7c8aef3000ec4d404a4989"
 }

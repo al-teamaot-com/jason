@@ -285,6 +285,7 @@ def test_read_only_first_trust_review_ignores_only_its_exact_immutable_prepare(t
         INITIAL_ANCHOR_SCHEMA="initial-independent-anchor-admission-v1")
     host.candidate = host.reviewed = candidate
     host._initial_review_rollback = rollback
+    host._native_teams_review = True
     monkeypatch.setattr(install, "run", lambda *args, **kw: b"{}")
 
     def guarded_read(path, uid, mode, **kw):
@@ -344,3 +345,31 @@ def test_read_only_first_trust_review_ignores_only_its_exact_immutable_prepare(t
     assert host._settled({}) == {}
     own.unlink()
     assert host._settled({}) == {}
+
+    # Its own read-only profile lookup may be pending in the canonical queue.
+    # No modifying request, second packet or ordinary installer may pass.
+    host._initial_review_rollback = None
+    host._native_teams_review = True
+    lookup = dict(schema_version="1.0", operation="review",
+                  component_id="approval-infrastructure", observation_id="a" * 32)
+    own = place(lookup)
+    assert host._settled({}) == {}
+    host._native_teams_review = False
+    with pytest.raises(PermissionError, match="INITIAL_NATIVE_QUEUE_BUSY"):
+        host._settled({})
+    host._native_teams_review = True
+    own.unlink()
+    for altered in (dict(lookup,operation="execute"),
+                    dict(lookup,component_id="coordinated-release"),
+                    dict(lookup,extra=True),
+                    dict(lookup,observation_id="invalid")):
+        bad = place(altered)
+        with pytest.raises(PermissionError, match="INITIAL_NATIVE_QUEUE_BUSY"):
+            host._settled({})
+        bad.unlink()
+    own = place(lookup)
+    extra = place(dict(lookup,observation_id="b" * 32))
+    with pytest.raises(PermissionError, match="INITIAL_NATIVE_QUEUE_BUSY"):
+        host._settled({})
+    extra.unlink()
+    own.unlink()
