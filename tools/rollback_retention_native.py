@@ -1649,9 +1649,11 @@ def run_action(args, n, p, code, planner, pending, verify_source, wait_fresh, *,
         plan=planner["choose"](list(rows.values()),inventory=names,
              maximum=desired["max_stopped_rollback_containers"],free_slots=len(manifest["targets"]),
              now=now(),policy=policy,excluded_ids=excluded,**verified_kwargs(host_module,policy))
-        if successor_review is not None:
-            # Existing v2 may select up to three candidates per maintenance
-            # batch. This objective only authorizes freeing required slots.
+        if (successor_review is not None or
+                (policy["schema_version"] == "2.0" and
+                 len(names) + len(manifest["targets"]) > desired["max_stopped_rollback_containers"])):
+            # A capacity-blocked v2 release retires exactly its missing slots.
+            # Preserve existing proactive review where capacity is sufficient.
             plan=restrict_to_required_retirements(plan,names,len(manifest["targets"]))
         plan["before_ids"]={name:rows[name]["Id"] for name in names}
         plan["prefixes"]=desired["rollback_container_prefixes"]
