@@ -59,6 +59,9 @@ RETIRED_MANAGER_REFRESH_SOURCES = frozenset({
     "docs/operations/Retired-Release-Manager-Native-Refresh-20261201.md",
 })
 RETIRED_MANAGER_ADVANCE_SOURCES = frozenset(RETIRED_MANAGER_REFRESH_SOURCES | {
+    # Existing reviewed immutable escrow proves the active Owner pause was
+    # legitimately retired; absence alone never authorizes controller work.
+    "config/operations/engineering-postpause-review-v1.json",
     "config/production-release-channel-teams-only-candidate.json",
     "implementation/kernel/signed_owner_release_v2.py",
     "tools/scoped_backport_coordinated_root.py",
@@ -3716,7 +3719,59 @@ class EngineeringRetirement(NativeAdapter):
         return json.loads(self.command(
             ["/usr/bin/python3","-I","-B","-c",script],130))
 
-    def retirement_control_bytes(self):
+    def verified_retired_pause_escrow(self):
+        # A separately accepted Owner retirement removed this active pause.
+        # Use its already reviewed, hash-pinned escrow and signed Root lineage,
+        # not an inferred absence or a recreated historical control.
+        raw = self.code["config/operations/engineering-postpause-review-v1.json"]
+        profile = json.loads(raw)
+        escrow = Path(profile["escrow_original_path"])
+        receipt_path = Path(profile["escrow_record_path"])
+        need(profile.get("schema_version") == "1.0"
+             and profile.get("mode") == "retired_owner_pause_review_only"
+             and profile.get("require_active_pause_absent") is True
+             and profile.get("active_pause_path") == str(PAUSE)
+             and not os.path.lexists(PAUSE)
+             and escrow.parent == PAUSE.parent / "owner-pause-retired"
+             and receipt_path == escrow.with_suffix(".retirement-receipt.json")
+             and escrow.name == profile.get("original_pause_sha256", "") + ".json"
+             and profile.get("production_authority") is False
+             and profile.get("provider_writes") is False,
+             "RETIRED_MANAGER_PAUSE_ESCROW_PROFILE_OR_LIVE_STATE")
+        original = self.p["read"](escrow, 1000, 0o600)
+        record = self.p["read"](receipt_path, 1000, 0o600)
+        retirement_raw = self.p["read"](RETIRE_RECEIPT, 0, 0o444)
+        need(digest(original) == profile["original_pause_sha256"]
+             and digest(record) == profile["pause_retirement_record_sha256"]
+             and digest(retirement_raw) == profile["accepted_retirement_sha256"],
+             "RETIRED_MANAGER_PAUSE_ESCROW_HASH_OR_ROOT_RETIREMENT")
+        pause = json.loads(original)
+        receipt = json.loads(record)
+        retirement = json.loads(retirement_raw)
+        need(retirement.get("state") == "accepted"
+             and pause.get("schema_version") == "1.0"
+             and pause.get("status") == "paused_by_owner"
+             and pause.get("scope", {}).get("action")
+                == "TEMPORARY_OWNER_ENGINEERING_PAUSE_FOR_TEAMS_RELEASE"
+             and pause.get("scope", {}).get("owner_identity")
+                == "verified_licensed_jason_owner"
+             and receipt.get("action")
+                == "RETIRE_EXACT_OWNER_ENGINEERING_PAUSE_AFTER_VERIFIED_TEAMS_COMPLETION"
+             and receipt.get("original_sha256") == digest(original)
+             and receipt.get("pause_scope_sha256") == pause.get("scope_sha256")
+             and receipt.get("original_pause_path") == str(PAUSE)
+             and receipt.get("preserved_original_path") == str(escrow)
+             and receipt.get("accepted_root_engineering_retirement_sha256")
+                == digest(retirement_raw)
+             and receipt.get("root_release_status") == "verified_component_release"
+             and receipt.get("completion_release_id") == profile["verified_release_id"]
+             and receipt.get("root_retirement_altered") is False
+             and receipt.get("engineering_services_activated") is False
+             and receipt.get("production_release_performed") is False,
+             "RETIRED_MANAGER_PAUSE_ESCROW_RECEIPT_INVALID")
+        return True
+
+    def retirement_control_bytes(self, *, signed_retired_watchdog_only=False):
         # Historical freeze files are no longer mandatory after the signed
         # normal-release retirement. Missing is an exact state, not an approval.
         # The live coordinated release controller independently verifies the
@@ -3724,9 +3779,12 @@ class EngineeringRetirement(NativeAdapter):
         values={}
         for path,(uid,mode,_) in self.p["CONTROLS"].items():
             if not os.path.lexists(path):
-                need(path.name=="production-deployment-freeze",
-                     "RETIREMENT_REQUIRED_CONTROL_MISSING:"+path.name)
-                values[str(path)]="absent"
+                if path == PAUSE and signed_retired_watchdog_only:
+                    self.verified_retired_pause_escrow()
+                else:
+                    need(path.name == "production-deployment-freeze",
+                         "RETIREMENT_REQUIRED_CONTROL_MISSING:"+path.name)
+                values[str(path)] = "absent"
                 continue
             need(not path.is_symlink(),
                  "RETIREMENT_CONTROL_ALIAS:"+path.name)
@@ -3785,9 +3843,13 @@ class EngineeringRetirement(NativeAdapter):
         need(result.get("revision")==LKG
              and re.fullmatch(r"[0-9a-f]{64}",str(result.get("coordinated_readback_sha256",""))) is not None,
              "RETIREMENT_NATIVE_COORDINATED_HEALTH_DENIED")
-        controls=self.retirement_control_bytes()
+        controls=self.retirement_control_bytes(
+            signed_retired_watchdog_only=signed_retired_watchdog_only)
         pause=snapshot(PAUSE)
-        need(pause is not None and controls.get(str(PAUSE))==digest(pause[0]),
+        need((pause is not None and
+              controls.get(str(PAUSE)) == digest(pause[0]))
+             or (signed_retired_watchdog_only and pause is None and
+                 controls.get(str(PAUSE)) == "absent"),
              "RETIREMENT_PAUSE_CONTROL_UNPINNED")
         native=Path('/opt/jason/current/tools/production_drift_guard.py')
         need(digest(self.p["read"](native,0))==self.p["PINNED"][str(native)],
@@ -4884,7 +4946,7 @@ class RetiredManagerAdvance(RetiredManagerRefresh):
         # Root proof, dispatcher, reconciler and policy bytes untouched.
         need(any(after[path] != before[path] for path in targets),
              "RETIRED_MANAGER_NOOP_OR_TARGET_UNEXPECTED")
-        need(snapshot(PAUSE) is not None,
+        need(snapshot(PAUSE) is not None or self.verified_retired_pause_escrow(),
              "RETIRED_MANAGER_OWNER_PAUSE_REQUIRED")
         scope = {
             "schema_version": "1.0",
