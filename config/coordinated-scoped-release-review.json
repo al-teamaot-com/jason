@@ -1,8 +1,8 @@
 {
-  "candidate_sha": "8d97a7d24418a4c7f578e27b1510f18516ef7328",
-  "manifest_sha256": "dad038c82fce3c41930676495816b600d48c72a8098787cafaf84bfeac74a29b",
+  "candidate_sha": "29b9116d8054a31e87f86c43215936a589be8238",
+  "manifest_sha256": "0824159efaa5b10544d9f190bce921c4fd5046d1da699f4e2e9ad00b1499a987",
   "production_authority": false,
-  "profile": "json-validator-onefile-v1",
+  "profile": "json-registry-parser-onefile-v1",
   "schema_version": "3.0",
-  "scope_sha256": "27986926679f5b986ab769a66d02b6756d1a8b146e55496c4460430755df0f9e"
+  "scope_sha256": "f2f7cc92ce751aeaf98197ac3d25c5648af9e89a82301bfd5d67d14b5361510b"
 }
