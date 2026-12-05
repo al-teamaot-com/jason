@@ -19,6 +19,16 @@ def case(monkeypatch):
     return previous,pinned,candidate,policy
 
 
+def verified_live(release_component="jason-mcp-pilot"):
+    revisions={"jason-runtime":"a"*40,"jason-mcp-pilot":"b"*40,
+               "jason-teams-gateway":"c"*40}
+    return {"schema_version":"3.0","status":"verified_component_release",
+            "release_id":"release-"+revisions[release_component][:16],
+            "components":{name:{"revision":revision,
+                      "image_id":"sha256:"+"d"*64,"container_id":"e"*64}
+                      for name,revision in revisions.items()}}
+
+
 def test_exact_two_file_adoption_preserves_every_unrelated_policy_field(monkeypatch):
     before,pinned,source,policy=case(monkeypatch)
     new_reader,new_policy=native.native_readback_adoption_images(before,pinned,source)
@@ -63,10 +73,7 @@ def test_existing_owner_challenge_receives_exact_candidate_and_rollback(monkeypa
         before_reader if target==native.READBACK_ADOPTION_TARGET else before_policy))
     monkeypatch.setattr(native,"source_review",lambda *a,**k: {
         "tools/scoped_backport_component_readback.py":new_reader})
-    live={"status":"verified_component_release",
-          "release_id":"release-675385a0c0330470",
-          "components":{"jason-mcp-pilot":{
-              "image_id":"sha256:7ddea96b0cbddda434bee81ab504d5f5a73e03aafc55eda248ccba1ca6862413"}}}
+    live=verified_live()
     p={"command":lambda *a,**k:native.canon(live)}
     n={"locks":lambda:nullcontext()}
     args=SimpleNamespace(candidate=candidate,recover=False,apply=False,scope_sha=None)
@@ -118,10 +125,7 @@ def test_native_adoption_exact_lifecycle_and_rollback(monkeypatch,tmp_path,capsy
     monkeypatch.setattr(native,"cleanup_staged",lambda *a:None)
     monkeypatch.setattr(native,"source_review",lambda *a,**k: {
         "tools/scoped_backport_component_readback.py":new_reader})
-    live={"status":"verified_component_release",
-          "release_id":"release-675385a0c0330470",
-          "components":{"jason-mcp-pilot":{
-              "image_id":"sha256:7ddea96b0cbddda434bee81ab504d5f5a73e03aafc55eda248ccba1ca6862413"}}}
+    live=verified_live()
     def command(argv,timeout):
         # The first command verifies source policy and current live readback.
         if "print(json.dumps" in argv[-1]:return native.canon(live)
@@ -171,4 +175,59 @@ def test_native_adoption_exact_lifecycle_and_rollback(monkeypatch,tmp_path,capsy
 
 def test_second_exact_adoption_uses_verified_installed_predecessor():
     assert native.READBACK_ADOPTION_BEFORE_SHA == (
-        "427789c995f71dd72ede5ea5af2a29167711f9a9c23bd12f510a2f7a555fb9b0")
+        "f0f75ff698bce9c5a82e97b4b9b33f37b90f8c70a1e389b1ad250b9478beb596")
+
+@pytest.mark.parametrize("lineage",["jason-runtime","jason-mcp-pilot"])
+def test_current_root_bound_component_lineages_admitted(monkeypatch,tmp_path,capsys,lineage):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    before,pinned,source,_=case(monkeypatch)
+    monkeypatch.setattr(native,"READBACK_ADOPTION_LEDGER",tmp_path/"ledger")
+    monkeypatch.setattr(native,"snapshot",lambda target: (
+        before if target==native.READBACK_ADOPTION_TARGET else pinned))
+    monkeypatch.setattr(native,"source_review",lambda *a,**k: {
+        "tools/scoped_backport_component_readback.py":source})
+    live=verified_live(lineage)
+    def invoke(argv,*a):
+        assert "h.verify_installed_policy()" in argv[-1]
+        assert "h.readback.verify_live()" in argv[-1]
+        return native.canon(live)
+    native.run_native_readback_adoption(
+        SimpleNamespace(candidate="c"*40,recover=False,apply=False,scope_sha=None),
+        {"locks":lambda:nullcontext()},{"command":invoke})
+    result=json.loads(capsys.readouterr().out)
+    assert result["status"]=="exact_native_readback_adoption_preflight_passed"
+    assert result["scope"]["preserved_component_sha256"]==native.digest(native.canon(live))
+
+
+@pytest.mark.parametrize("tamper",[
+    "unbound_release","teams_release","missing_component","invalid_revision",
+    "foreign_status","missing_schema"])
+def test_native_adoption_denies_unbound_or_invalid_component_receipt(
+        monkeypatch,tmp_path,tamper):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    before,pinned,source,_=case(monkeypatch)
+    monkeypatch.setattr(native,"READBACK_ADOPTION_LEDGER",tmp_path/"ledger")
+    monkeypatch.setattr(native,"snapshot",lambda target: (
+        before if target==native.READBACK_ADOPTION_TARGET else pinned))
+    monkeypatch.setattr(native,"source_review",lambda *a,**k: {
+        "tools/scoped_backport_component_readback.py":source})
+    live=verified_live()
+    if tamper=="unbound_release":
+        live["release_id"]="release-"+"f"*16
+    elif tamper=="teams_release":
+        live["release_id"]="release-"+live["components"]["jason-teams-gateway"]["revision"][:16]
+    elif tamper=="missing_component":
+        del live["components"]["jason-runtime"]
+    elif tamper=="invalid_revision":
+        live["components"]["jason-mcp-pilot"]["revision"]="not-a-sha"
+    elif tamper=="foreign_status":
+        live["status"]="unverified_component_release"
+    elif tamper=="missing_schema":
+        live.pop("schema_version")
+    with pytest.raises(PermissionError,match="READBACK_ADOPTION"):
+        native.run_native_readback_adoption(
+            SimpleNamespace(candidate="c"*40,recover=False,apply=False,scope_sha=None),
+            {"locks":lambda:nullcontext()},
+            {"command":lambda *a,**k:native.canon(live)})

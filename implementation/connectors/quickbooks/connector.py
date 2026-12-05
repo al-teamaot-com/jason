@@ -32,6 +32,14 @@ QUICKBOOKS_VENDOR_SEARCH = "quickbooks.vendor.search"
 QUICKBOOKS_CUSTOMER_SEARCH = "quickbooks.customer.search"
 QUICKBOOKS_INVOICE_SEARCH = "quickbooks.invoice.search"
 QUICKBOOKS_BILL_SEARCH = "quickbooks.bill.search"
+QUICKBOOKS_PAYMENT_SEARCH = "quickbooks.payment.search"
+QUICKBOOKS_BILL_PAYMENT_SEARCH = "quickbooks.billpayment.search"
+QUICKBOOKS_DEPOSIT_SEARCH = "quickbooks.deposit.search"
+QUICKBOOKS_PURCHASE_SEARCH = "quickbooks.purchase.search"
+QUICKBOOKS_TRANSFER_SEARCH = "quickbooks.transfer.search"
+QUICKBOOKS_CREDIT_MEMO_SEARCH = "quickbooks.creditmemo.search"
+QUICKBOOKS_VENDOR_CREDIT_SEARCH = "quickbooks.vendorcredit.search"
+QUICKBOOKS_JOURNAL_ENTRY_SEARCH = "quickbooks.journalentry.search"
 QUICKBOOKS_PROFIT_LOSS_READ = "quickbooks.report.profit_loss.read"
 QUICKBOOKS_BALANCE_SHEET_READ = "quickbooks.report.balance_sheet.read"
 
@@ -42,6 +50,14 @@ _CAPABILITY_OPERATIONS = {
     QUICKBOOKS_CUSTOMER_SEARCH: ("query", "Customer"),
     QUICKBOOKS_INVOICE_SEARCH: ("query", "Invoice"),
     QUICKBOOKS_BILL_SEARCH: ("query", "Bill"),
+    QUICKBOOKS_PAYMENT_SEARCH: ("query", "Payment"),
+    QUICKBOOKS_BILL_PAYMENT_SEARCH: ("query", "BillPayment"),
+    QUICKBOOKS_DEPOSIT_SEARCH: ("query", "Deposit"),
+    QUICKBOOKS_PURCHASE_SEARCH: ("query", "Purchase"),
+    QUICKBOOKS_TRANSFER_SEARCH: ("query", "Transfer"),
+    QUICKBOOKS_CREDIT_MEMO_SEARCH: ("query", "CreditMemo"),
+    QUICKBOOKS_VENDOR_CREDIT_SEARCH: ("query", "VendorCredit"),
+    QUICKBOOKS_JOURNAL_ENTRY_SEARCH: ("query", "JournalEntry"),
     QUICKBOOKS_PROFIT_LOSS_READ: ("report", "ProfitAndLoss"),
     QUICKBOOKS_BALANCE_SHEET_READ: ("report", "BalanceSheet"),
 }

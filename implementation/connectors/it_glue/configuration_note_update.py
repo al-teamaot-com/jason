@@ -46,7 +46,13 @@ def _digest(value: str) -> str:
 
 
 def _profile_enabled() -> bool:
-    return os.getenv(PROFILE_ENV, "").strip().casefold() == PROFILE_VALUE
+    # Preserve the independently approved legacy notes-only profile.
+    # The consolidated governed writer has a separate exact v4 gate.
+    from connectors.it_glue.governed_record_write import (
+        PROFILE_ENV as RECORDS_PROFILE_ENV, NOTES_PROFILE_VALUE,
+    )
+    return (os.getenv(PROFILE_ENV, "").strip().casefold() == PROFILE_VALUE
+            or os.getenv(RECORDS_PROFILE_ENV, "").strip() == NOTES_PROFILE_VALUE)
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,6 +72,12 @@ class ItGlueConfigurationNoteUpdateConnector:
     credentials: SecretResolver
     authorization: TrustedItGlueWriteAuthority
     audit: AuditSink
+    base_url: str = BASE_URL
+
+    def __post_init__(self) -> None:
+        from connectors.it_glue.governed_record_write import _BASE_URLS
+        if self.base_url not in _BASE_URLS:
+            raise ValueError("IT_GLUE_NOTES_PROVIDER_URL_NOT_ALLOWLISTED")
 
     provider_name = "it_glue"
     capabilities = frozenset({CAPABILITY})
@@ -110,7 +122,7 @@ class ItGlueConfigurationNoteUpdateConnector:
     def _read(self, config_id: int, org_id: int, headers: Mapping[str, str]) -> tuple[str, str]:
         response = self.transport.request(
             method="GET",
-            url=f"{BASE_URL}/configurations/{config_id}",
+            url=f"{self.base_url}/configurations/{config_id}",
             headers=headers,
             params=None, json=None, timeout_seconds=20.0,
         )
@@ -131,6 +143,9 @@ class ItGlueConfigurationNoteUpdateConnector:
         # Restricted records need separate positive per-object access evidence.
         if attributes.get("restricted") is not False:
             raise ConnectorAuthorizationError("IT_GLUE_RESTRICTED_CONFIGURATION_UNPROVEN")
+        if (attributes.get("archived") is True or attributes.get("my-glue") is True
+                or attributes.get("public") is True):
+            raise ConnectorAuthorizationError("IT_GLUE_NONROUTINE_CONFIGURATION_DENIED")
         if "notes" not in attributes:
             raise ConnectorAuthorizationError("IT_GLUE_CONFIGURATION_NOTES_NOT_RETURNED")
         current = attributes["notes"]
@@ -221,7 +236,7 @@ class ItGlueConfigurationNoteUpdateConnector:
                 "organization_id": expected_org,
             })
             self.transport.request(
-                method="PATCH", url=f"{BASE_URL}{expected_path}",
+                method="PATCH", url=f"{self.base_url}{expected_path}",
                 headers=opaque.headers, params=None,
                 json={"data": {"type": "configurations",
                                "attributes": {"notes": opaque.desired_notes}}},

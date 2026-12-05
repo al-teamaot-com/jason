@@ -323,11 +323,71 @@ def runtime(config, *, recover_interrupted=True):
 
 
 ANCHOR_ENTRY = Path("/usr/local/lib/jason/owner-objective/anchor/tools/owner_objective_maintenance_anchor.py")
+INITIAL_SOURCE_REPO = Path("/var/lib/jason-scoped-backport/coordinated/source.git")
+
+
+def verified_first_trust_review_stage(candidate):
+    """Installed, pinned V1 worker attests candidate bytes BEFORE running any stage.
+
+    A Git SHA alone is not an execution permission. Only protected main at
+    the exact immutable SHA, 51 Root-owned read-only source files and no
+    unreviewed modules may run as the isolated Root reviewer.
+    """
+    import subprocess
+    if not isinstance(candidate,str) or re.fullmatch(r"[0-9a-f]{40}",candidate) is None:
+        raise PermissionError("OBJECTIVE_INITIAL_CANDIDATE_SHA")
+    stage=TRUSTED.parent/("first-trust-stage-"+candidate[:12])
+    env=dict(PATH="/usr/bin:/bin",GIT_CONFIG_GLOBAL="/dev/null",
+             GIT_CONFIG_NOSYSTEM="1",GIT_NO_REPLACE_OBJECTS="1",
+             GIT_TERMINAL_PROMPT="0")
+    def git(*args):
+        result=subprocess.run(
+            ["/usr/bin/git","-C",str(INITIAL_SOURCE_REPO),*args],
+            cwd="/",capture_output=True,env=env,timeout=30)
+        if result.returncode!=0 or len(result.stdout)>1_000_000:
+            raise PermissionError("OBJECTIVE_INITIAL_VERIFIED_GIT_SOURCE")
+        return result.stdout
+    if git("remote","get-url","origin").strip()!=b"https://github.com/al-teamaot-com/jason.git":
+        raise PermissionError("OBJECTIVE_INITIAL_ORIGIN_CHANGED")
+    if git("ls-remote","origin","refs/heads/main")!=(
+            candidate+"\trefs/heads/main\n").encode():
+        raise PermissionError("OBJECTIVE_INITIAL_PROTECTED_MAIN_CHANGED")
+    for directory in (stage,*stage.parents):
+        if directory==Path("/"):
+            break
+        meta=directory.lstat()
+        if (not stat.S_ISDIR(meta.st_mode) or meta.st_uid!=0
+                or meta.st_gid!=0 or meta.st_mode & 0o022):
+            raise PermissionError("OBJECTIVE_INITIAL_ROOT_STAGE_DIRECTORY")
+    nodes=tuple(stage.rglob("*"))
+    if any(path.is_symlink() or not (path.is_file() or path.is_dir()) for path in nodes):
+        raise PermissionError("OBJECTIVE_INITIAL_STAGE_NODE")
+    selected=sorted(path for path in nodes if path.is_file())
+    if (len(selected)!=51 or
+            sum(path.relative_to(stage).parts[0]=="tools" for path in selected)!=45 or
+            sum(path.relative_to(stage).parts[0]=="implementation" for path in selected)!=6 or
+            any(path.suffix!=".py" or "__init__.py" in path.parts
+                or not all(part not in ("..",".") for part in path.relative_to(stage).parts)
+                for path in selected)):
+        raise PermissionError("OBJECTIVE_INITIAL_FIXED_STAGE_INVENTORY")
+    for directory in (node for node in nodes if node.is_dir()):
+        meta=directory.lstat()
+        if (meta.st_uid!=0 or meta.st_gid!=0 or
+                stat.S_IMODE(meta.st_mode) & 0o022):
+            raise PermissionError("OBJECTIVE_INITIAL_STAGE_SUBDIRECTORY")
+    for file in selected:
+        name=file.relative_to(stage).as_posix()
+        if root_read(file,0o444,1_000_000)!=git("cat-file","blob",candidate+":"+name):
+            raise PermissionError("OBJECTIVE_INITIAL_STAGE_BLOB_CHANGED")
+    return stage/"tools/owner_objective_current_install.py"
 
 
 def anchor_call(operation,*args,selection_policy=None):
     import subprocess
-    if operation not in ("review","review-authority","review-action","preflight","authority-admission","maintenance-catalogue","production-admission","review-production","production-preflight"):
+    if operation not in ("review","review-authority","review-action",
+                         "review-initial-teams","preflight-initial-teams",
+                         "preflight","authority-admission","maintenance-catalogue",
+                         "production-admission","review-production","production-preflight"):
         raise PermissionError("OBJECTIVE_MAINTENANCE_ANCHOR_OPERATION")
     payload=None
     if selection_policy is not None:
@@ -341,8 +401,39 @@ def anchor_call(operation,*args,selection_policy=None):
             raise PermissionError("OBJECTIVE_TYPED_SELECTION_PAYLOAD")
         payload=json.dumps(selection_policy,sort_keys=True,separators=(",",":"),ensure_ascii=False,allow_nan=False).encode()
         if not 0<len(payload)<=131072:raise PermissionError("OBJECTIVE_SELECTION_PAYLOAD_BOUND")
-    result=subprocess.run(["/usr/bin/python3","-I","-B",str(ANCHOR_ENTRY),operation,*args],
-                          cwd="/",capture_output=True,timeout=180,input=payload)
+    argv=["/usr/bin/python3","-I","-B",str(ANCHOR_ENTRY),operation,*args]
+    if operation in ("review-initial-teams","preflight-initial-teams"):
+        # A schema-1 Root anchor cannot admit this first-trust action. The
+        # signed V1 trusted worker may only *review* its separately sealed
+        # candidate, never execute the uninstalled anchor or grant privileges.
+        if operation=="review-initial-teams":
+            if len(args)!=3 or any(re.fullmatch(r"[0-9a-f]{40}",v) is None for v in args):
+                raise PermissionError("OBJECTIVE_INITIAL_EXACT_REVIEW_SOURCE")
+            candidate,reviewed,rollback=args
+            verified=verified_first_trust_review_stage(candidate)
+            argv=["/usr/bin/python3","-I","-B",str(verified),
+                  "--candidate",candidate,"--reviewed",reviewed,
+                  "--review-initial-teams","--rollback",rollback]
+        else:
+            from tools.pmv4_teams_objective_store import RootObjectiveStore
+            from tools.scoped_backport_release import digest
+            if len(args)!=1 or re.fullmatch(r"[0-9a-f]{64}",args[0]) is None:
+                raise PermissionError("OBJECTIVE_INITIAL_EXACT_PREFLIGHT_SCOPE")
+            row=RootObjectiveStore().reviewed_offer("approval-infrastructure")
+            if (not isinstance(row,dict) or
+                    row["scope"].get("action")!="ADMIT-EXACT-INITIAL-INDEPENDENT-ANCHOR" or
+                    row["scope"].get("scope_schema_id")!="initial-independent-anchor-admission-v1" or
+                    digest(row["scope"])!=args[0]):
+                raise PermissionError("OBJECTIVE_INITIAL_EXACT_ROOT_REVIEW")
+            candidate,reviewed=(row["scope"][k] for k in ("source_sha","reviewed_sha"))
+            if any(re.fullmatch(r"[0-9a-f]{40}",v) is None
+                   for v in (candidate,reviewed)):
+                raise PermissionError("OBJECTIVE_INITIAL_SOURCE_REF_CHANGED")
+            verified=verified_first_trust_review_stage(candidate)
+            argv=["/usr/bin/python3","-I","-B",str(verified),
+                  "--candidate",candidate,"--reviewed",reviewed,
+                  "--preflight-initial-teams","--scope",args[0]]
+    result=subprocess.run(argv,cwd="/",capture_output=True,timeout=180,input=payload)
     if result.returncode!=0 or len(result.stdout)>196608:
         raise PermissionError("OBJECTIVE_MAINTENANCE_ANCHOR_DENIED")
     return json.loads(result.stdout)
@@ -392,8 +483,25 @@ class ApprovalInfrastructureObjective:
                 or self.profile.steps[0]["capability_version"]!=version):
             raise PermissionError("OBJECTIVE_MAINTENANCE_EXACT_CONTRACT")
         args=self.profile.steps[0]["arguments"]
+        self._initial_teams_first_root=False
         if version=="1.0.0":
-            if offer["scope"].get("action")!="REFRESH-EXACT-NATIVE-APPROVAL-CLOSURE" or any(
+            pair=(args.get("action_id"),args.get("scope_schema_id"))
+            first=(pair==("ADMIT-EXACT-INITIAL-INDEPENDENT-ANCHOR",
+                          "initial-independent-anchor-admission-v1")
+                   and offer["scope"].get("action")==pair[0]
+                   and offer["scope"].get("scope_schema_id")==pair[1]
+                   and set(args)=={
+                       "component_id","candidate_sha","rollback_sha",
+                       "scope_sha256","manifest_sha256",
+                       "action_id","scope_schema_id"})
+            if first:
+                # The separately reviewed source adds only ONE fixed,
+                # original signed Teams first-trust Root action. Installed
+                # schema1 without this independently pinned source cannot
+                # register or execute it, and the original Root fixed
+                # installer independently re-verifies source and claim.
+                self._initial_teams_first_root=True
+            elif offer["scope"].get("action")!="REFRESH-EXACT-NATIVE-APPROVAL-CLOSURE" or any(
                     key in args for key in ("action_id","scope_schema_id")):
                 raise PermissionError("OBJECTIVE_V1_CLOSURE_ONLY")
         elif (args.get("action_id"),args.get("scope_schema_id")) not in admitted_maintenance_pairs() or (
@@ -418,7 +526,9 @@ class ApprovalInfrastructureObjective:
             # The independent anchor owns recovery. Do not demand the old
             # bytes after a retained native effect crossed the write boundary.
             return True
-        return anchor_call("preflight",self.profile.steps[0]["arguments"]["scope_sha256"])=={"ready":True}
+        operation=("preflight-initial-teams" if self._initial_teams_first_root
+                   else "preflight")
+        return anchor_call(operation,self.profile.steps[0]["arguments"]["scope_sha256"])=={"ready":True}
 
     def execute(self,claim,*,reauthorize):
         from tools.scoped_backport_coordinated import teams_reference
@@ -427,6 +537,16 @@ class ApprovalInfrastructureObjective:
                             version=self.profile.steps[0]["capability_version"],arguments=args)
         if ref["claim_id"]!=claim["claim_id"]:
             raise PermissionError("OBJECTIVE_MAINTENANCE_CLAIM_CHANGED")
+        if self._initial_teams_first_root:
+            # The signed Teams decision and exact immutable native claim are
+            # retained by the ORIGINAL Root store above. No ordinary V1
+            # maintenance handoff may be created for first trust: the pinned
+            # V1 anchor only accepts refresh scopes, and its automatic
+            # consumer would otherwise fail/retry on this unrelated action.
+            # The independently authenticated, one-use Root bootstrap alone
+            # writes the exact first-trust handoff under its own lock after
+            # rechecking the original signed claim and current before-state.
+            raise PermissionError("OBJECTIVE_INITIAL_SIGNED_TEAMS_ROOT_PENDING")
         handoff=PRIVATE/"maintenance-handoff.json"
         body={"scope_sha256":args["scope_sha256"],"reference":ref}
         # Immutable, exact handoff in the existing private Root store. The
@@ -443,7 +563,9 @@ class ApprovalInfrastructureObjective:
     def prove_unattempted(self,claim):
         # A claim alone is not a native write. A handoff or native intent
         # belongs exclusively to the stable consumer, including recovery.
-        return anchor_call("preflight",self.profile.steps[0]["arguments"]["scope_sha256"])=={"ready":True}
+        operation=("preflight-initial-teams" if self._initial_teams_first_root
+                   else "preflight")
+        return anchor_call(operation,self.profile.steps[0]["arguments"]["scope_sha256"])=={"ready":True}
 
     def readback(self,claim):
         path=PRIVATE/claim["approval_id"]/("outcome-"+str(claim["step_index"])+".json")
@@ -459,6 +581,10 @@ PRODUCTION_ACTION_SCOPES = {
     "ALIGN-EXACT-JSON-REGISTRY-CONSUMERS": "json-registry-consumer-alignment-v1",
     "PUBLISH-EXACT-EXTERNAL-TICKET-JSON-SELECTION": "external-ticket-json-selection-v1",
     "PUBLISH-EXACT-ROOT-JSON-POLICY": "root-json-policy-publication-v1",
+    "ACTIVATE-EXACT-BOUNDED-POSTRETIREMENT-ENGINEERING-REVIEW":
+        "bounded-engineering-activation-v1",
+    "RESTORE-EXACT-ROOT-BREAKER-RECOVERY-TIMER":
+        "root-breaker-recovery-timer-release-v1",
 }
 PRODUCTION_PUBLICATION = (
     "PUBLISH-EXACT-EXTERNAL-TICKET-JSON-SELECTION", "external-ticket-json-selection-v1")
@@ -604,9 +730,17 @@ def process(message: dict, config: dict, context) -> dict:
                 raise PermissionError("OBJECTIVE_PREPARE_EXACT_SELECTION_PAYLOAD")
             operation="review"
             if set(message)&prepare_selectors:
-                if version!="2.0.0" or pair not in admitted_maintenance_pairs():
-                    raise PermissionError("OBJECTIVE_PREPARE_EXPLICIT_V2_ACTION_REQUIRED")
-                operation="review-action"
+                if version=="1.0.0" and pair==(
+                        "ADMIT-EXACT-INITIAL-INDEPENDENT-ANCHOR",
+                        "initial-independent-anchor-admission-v1"):
+                    # Only this fixed original signed Teams first trust can
+                    # be reviewed under V1. The independent Root-only
+                    # preflight still controls acceptance of the actual card.
+                    operation="review-initial-teams"
+                elif version=="2.0.0" and pair in admitted_maintenance_pairs():
+                    operation="review-action"
+                else:
+                    raise PermissionError("OBJECTIVE_PREPARE_EXPLICIT_TYPED_ACTION_REQUIRED")
             selector=pair if operation=="review-action" else ()
             extra={"selection_policy":message["selection_policy"]} if publication else {}
             row=anchor_call(operation,*selector,message["candidate_sha"],message["reviewed_sha"],message["rollback_sha"],**extra)

@@ -104,7 +104,7 @@ READBACK_ADOPTION_SOURCE_FILES = frozenset({
 READBACK_ADOPTION_TARGET = Path(
     "/usr/local/lib/jason/scoped-backport/tools/scoped_backport_component_readback.py")
 READBACK_ADOPTION_LEDGER = Path("/var/lib/jason-owner-release/native-readback-adoption")
-READBACK_ADOPTION_BEFORE_SHA = "427789c995f71dd72ede5ea5af2a29167711f9a9c23bd12f510a2f7a555fb9b0"
+READBACK_ADOPTION_BEFORE_SHA = "f0f75ff698bce9c5a82e97b4b9b33f37b90f8c70a1e389b1ad250b9478beb596"
 COORDINATED_HOST = Path("/usr/local/lib/jason/scoped-backport/tools/scoped_backport_coordinated_host.py")
 COORDINATED_COORDINATOR = Path("/usr/local/lib/jason/scoped-backport/tools/scoped_backport_coordinated.py")
 RETIRED_UNITS = (TIMERS[0], SERVICES[0])
@@ -314,6 +314,454 @@ def build_worker_replacement_plan(*, profile, observed, source_sha, source_files
         "queue_cutover": False,
     }
     return {**row, "scope_sha256": digest(canon(row))}
+
+
+def build_retired_engineering_resume_review(
+    *, profile, worker_profile, observed, retirement_image, pause_image,
+    source_sha, source_files,
+):
+    """Reuse the native exact worker planner for a dormant post-retirement review.
+
+    No installed Root dispatcher or mutation route is created. A later signed
+    successor must independently verify Root custody, current source CI,
+    owner identity, release/rollback, and service activation before any write.
+    """
+    from tools import pmv4_e_engineering_manager_guard as guard
+    need(isinstance(retirement_image, tuple)
+         and len(retirement_image) == 4
+         and retirement_image[1:] == (0, 0, 0o444)
+         and isinstance(retirement_image[0], bytes),
+         "RESUME_REVIEW_RETIREMENT_CUSTODY")
+    need(isinstance(pause_image, tuple)
+         and len(pause_image) == 4
+         and pause_image[1:] == (1000, 1000, 0o600)
+         and isinstance(pause_image[0], bytes),
+         "RESUME_REVIEW_PAUSE_CUSTODY")
+    worker_plan = build_worker_replacement_plan(
+        profile=worker_profile, observed=observed, source_sha=source_sha,
+        source_files=source_files,
+    )
+    evidence = guard.review_retired_worker_resume_evidence(
+        profile, predecessor_bytes=observed[RECEIPT][0],
+        retirement_bytes=retirement_image[0],
+        owner_pause_bytes=pause_image[0], worker_plan=worker_plan,
+    )
+    review = {
+        "schema_version": "1.0",
+        "status": "source_review_only_not_production_eligible",
+        "action": "REVIEW-EXACT-RETIRED-ENGINEERING-RESUME",
+        "source_sha": source_sha,
+        "review_policy_sha256": digest(canon(profile)),
+        "worker_plan_sha256": worker_plan["scope_sha256"],
+        "retirement_sha256": evidence["retirement_sha256"],
+        "owner_pause_sha256": evidence["pause_sha256"],
+        "selected_workers": evidence["selected_workers"],
+        "required_scheduled_cycles": evidence["required_scheduled_cycles"],
+        "prior_retirement_remains_accepted": True,
+        "owner_pause_remains_effective": True,
+        "native_installation_route_available": False,
+        "production_authority": False,
+        "provider_writes": False,
+        "apply_authorized": False,
+    }
+    return {**review, "review_sha256": digest(canon(review))}
+
+
+def build_postpause_resume_review(
+    *, active_review_profile, escrow_review_profile, worker_profile,
+    observed, retirement_image, archived_pause_image, retire_event_image,
+    root_component_image, live_pause_snapshot, source_sha, source_files,
+):
+    """Combine existing Root/worker plan-only review with verified pause escrow.
+
+    Root acceptance, deployment and schedule activation remain unavailable.
+    """
+    from tools import pmv4_e_engineering_manager_guard as guard
+    need(live_pause_snapshot is None, "POSTPAUSE_ACTIVE_PAUSE_STILL_PRESENT")
+    need(isinstance(archived_pause_image, tuple)
+         and archived_pause_image[1:] == (1000,1000,0o600),
+         "POSTPAUSE_ESCROW_CUSTODY")
+    need(isinstance(retire_event_image, tuple)
+         and retire_event_image[1:] == (1000,1000,0o600),
+         "POSTPAUSE_RECORD_CUSTODY")
+    need(isinstance(root_component_image, tuple)
+         and root_component_image[1] == 0
+         and root_component_image[3] & 0o022 == 0,
+         "POSTPAUSE_ROOT_READBACK_CUSTODY")
+    historical = build_retired_engineering_resume_review(
+        profile=active_review_profile, worker_profile=worker_profile,
+        observed=observed, retirement_image=retirement_image,
+        pause_image=archived_pause_image, source_sha=source_sha,
+        source_files=source_files,
+    )
+    retired = guard.review_retired_owner_pause_escrow(
+        escrow_review_profile,
+        original_pause_bytes=archived_pause_image[0],
+        retirement_record_bytes=retire_event_image[0],
+        accepted_retirement_bytes=retirement_image[0],
+        verified_release_bytes=root_component_image[0],
+        active_pause_observed=live_pause_snapshot,
+    )
+    need(historical["status"] == "source_review_only_not_production_eligible"
+         and historical["owner_pause_sha256"] ==
+             retired["historical_pause_sha256"],
+         "POSTPAUSE_HISTORICAL_REVIEW_MISMATCH")
+    row = {
+        "schema_version": "1.0",
+        "status": "source_only_postpause_review_not_production_eligible",
+        "historical_review_sha256": historical["review_sha256"],
+        "postpause_review_sha256": digest(canon(retired)),
+        "original_owner_pause_retired": True,
+        "root_engineering_retirement_preserved": True,
+        "native_installation_route_available": False,
+        "production_authority": False,
+        "provider_writes": False,
+        "apply_authorized": False,
+    }
+    return {**row, "review_sha256": digest(canon(row))}
+
+
+# Distinct from the deliberately retired jason-pmv4-engineering unit pair.
+# This is only an inert source-plan contract until the existing signed Root
+# manager gains and accepts a separate post-retirement activation successor.
+BOUNDED_REVIEW_UNITS = {
+    "jason-bounded-engineering-review.service":
+        "infrastructure/isolated-services/bounded-engineering/jason-bounded-engineering-review.service",
+    "jason-bounded-engineering-review.timer":
+        "infrastructure/isolated-services/bounded-engineering/jason-bounded-engineering-review.timer",
+}
+
+
+def build_inert_bounded_engineering_unit_plan(
+    *, postpause_review, bounded_profile, unit_sources, existing_units,
+    worker_before, worker_after, bounded_guard_source, bounded_guard_before,
+):
+    """Review exact fixed disabled-only unit images; grant NO Root activation.
+
+    The separately signed Root successor must independently re-read real
+    custody/CI, own the transaction and install/enable using pinned before/
+    after images. These source templates are never installation authority.
+    """
+    need(postpause_review.get("status")
+         == "source_only_postpause_review_not_production_eligible"
+         and postpause_review.get("root_engineering_retirement_preserved") is True
+         and postpause_review.get("original_owner_pause_retired") is True
+         and postpause_review.get("native_installation_route_available") is False
+         and postpause_review.get("production_authority") is False
+         and postpause_review.get("provider_writes") is False,
+         "BOUNDED_REVIEW_POSTRETIREMENT_EVIDENCE")
+    need(isinstance(bounded_profile, dict)
+         and set(bounded_profile) == {
+             "schema_version", "mode", "allowed_support_items", "max_active",
+             "allowed_phases", "max_scheduled_cycles",
+             "source_publication_allowed", "source_merge_allowed",
+             "production_release_allowed", "provider_writes_allowed",
+         }
+         and bounded_profile.get("schema_version") == "1.0"
+         and bounded_profile.get("mode") == "diagnosis_only"
+         and isinstance(bounded_profile.get("allowed_support_items"), list)
+         and len(bounded_profile["allowed_support_items"]) == 1
+         and isinstance(bounded_profile["allowed_support_items"][0], str)
+         and re.fullmatch(
+             r"SUPPORT-(?:[A-Z]+-[0-9]+|AUTO-[A-F0-9]{12})",
+             bounded_profile["allowed_support_items"][0]
+         ) is not None
+         and bounded_profile.get("max_active") == 1
+         and type(bounded_profile["max_active"]) is int
+         and bounded_profile.get("allowed_phases") == ["identified", "diagnosing", "bounded_readmission_waiting"]
+         and bounded_profile.get("max_scheduled_cycles") == 2
+         and type(bounded_profile["max_scheduled_cycles"]) is int
+         and all(bounded_profile.get(name) is False for name in (
+             "source_publication_allowed", "source_merge_allowed",
+             "production_release_allowed", "provider_writes_allowed",
+         )), "BOUNDED_REVIEW_SINGLE_ITEM_POLICY")
+    need(isinstance(unit_sources, dict)
+         and set(unit_sources) == set(BOUNDED_REVIEW_UNITS.values())
+         and isinstance(existing_units, dict)
+         and set(existing_units) == set(BOUNDED_REVIEW_UNITS)
+         and all(value is None for value in existing_units.values()),
+         "BOUNDED_REVIEW_NO_EXISTING_UNIT")
+    need(isinstance(worker_before, bytes) and worker_before
+         and isinstance(worker_after, bytes) and worker_after
+         and digest(worker_before) != digest(worker_after),
+         "BOUNDED_REVIEW_WORKER_CHANGE_REQUIRED")
+    need(bounded_guard_before is None
+         and isinstance(bounded_guard_source, bytes)
+         and 1000 <= len(bounded_guard_source) <= 20000
+         and b"def require_bounded_review" in bounded_guard_source
+         and b"base=runpy.run_path(str(base_source))" in bounded_guard_source
+         and b'ENTRY = ROOT/"bounded_review_guard.py"' in bounded_guard_source,
+         "BOUNDED_REVIEW_SEPARATE_ROOT_GUARD_NOT_VERIFIED")
+    service = unit_sources[BOUNDED_REVIEW_UNITS[
+        "jason-bounded-engineering-review.service"]]
+    timer = unit_sources[BOUNDED_REVIEW_UNITS[
+        "jason-bounded-engineering-review.timer"]]
+    need(all(isinstance(source, bytes)
+             and 10 < len(source) < 16000 for source in (service, timer))
+         and service.count(b"ExecStart=") == 1
+         and service.count(b"ExecCondition=") == 2
+         and b"bounded_review_guard.py --require-bounded-review" in service
+         and b"manager_guard.py --require-bounded-review" not in service
+         and b"--bounded-review" in service
+         and b"User=al" in service and b"Group=al" in service
+         and b"ProtectSystem=strict" in service
+         and b"ProtectHome=read-only" in service
+         and b"NoNewPrivileges=true" in service
+         and service.count(b"\nInaccessiblePaths=") == 1
+         and b"\nInaccessiblePaths=/run/docker.sock\n" in service
+         and b"DOCKER_HOST=unix:///run/user/1000/docker.sock" in service
+         and b"DOCKER_HOST=unix:///var/run/docker.sock" not in service
+         and b"jason-pmv4-engineering.service" not in service
+         and b"jason-pmv4-engineering.timer" not in timer
+         and b"Persistent=false" in timer
+         and b"jason-bounded-engineering-review.service" in timer
+         and all(b"[Install]" not in raw
+                 and b"ExecStartPre=" not in raw
+                 and b"ExecStopPost=" not in raw
+                 and b"Restart=" not in raw
+                 for raw in (service, timer)),
+         "BOUNDED_REVIEW_UNIT_DOES_NOT_FAIL_CLOSED")
+    guard_target = str(ROOT / "bounded_review_guard.py")
+    before = {
+        **{str(SYSTEM_UNITS / name): None
+           for name in sorted(existing_units)},
+        guard_target: None,
+    }
+    after = {
+        **{str(SYSTEM_UNITS / name):
+           describe(image(unit_sources[source], 0, 0o644))
+           for name, source in sorted(BOUNDED_REVIEW_UNITS.items())},
+        guard_target: describe(image(bounded_guard_source, 0, 0o444)),
+    }
+    row = {
+        "schema_version": "1.0",
+        "status": "source_only_disabled_unit_plan_not_root_eligible",
+        "stage": "inert_disabled_only",
+        "existing_root_retirement_kept": True,
+        "active_owner_pause_reintroduction_allowed": False,
+        "profile_sha256": digest(canon(bounded_profile)),
+        "allowed_support_items": list(bounded_profile["allowed_support_items"]),
+        "worker_before_sha256": digest(worker_before),
+        "worker_after_sha256": digest(worker_after),
+        "separate_bounded_guard_sha256": digest(bounded_guard_source),
+        "source_unit_sha256": {
+            name: digest(unit_sources[source])
+            for name, source in sorted(BOUNDED_REVIEW_UNITS.items())
+        },
+        "before": before,
+        "after": after,
+        "enable_timer": False,
+        "restart_services": False,
+        "provider_writes": False,
+        "production_authority": False,
+        "root_signed_owner_release_required": True,
+        "root_successor_installed": False,
+        "actual_scheduled_cycles_verified": 0,
+    }
+    return {**row, "scope_sha256": digest(canon(row))}
+
+
+BOUNDED_REVIEW_ACTION = (
+    "ACTIVATE-EXACT-BOUNDED-POSTRETIREMENT-ENGINEERING-REVIEW"
+)
+BOUNDED_REVIEW_SCHEMA = "bounded-engineering-activation-v1"
+BOUNDED_REVIEW_GUARD = ROOT / "bounded_review_guard.py"
+BOUNDED_REVIEW_POLICY = Path(
+    "/etc/jason-owner-release/engineering-resume/bounded-admission.json"
+)
+BOUNDED_REVIEW_PROOF = RECEIPT.with_name(
+    "bounded-engineering-original-teams-plan.json"
+)
+BOUNDED_REVIEW_RECEIPT = RECEIPT.with_name(
+    "bounded-engineering-activation-accepted.json"
+)
+BOUNDED_REVIEW_WORKER = LIB / "support_repair_host_worker.py"
+
+
+def build_bounded_root_transaction_scope(
+    *, inert_plan, source_sha, rollback_sha, root_retirement_raw,
+    pause_escrow_raw, pause_retirement_raw, signed_release_policy_raw,
+    observed_worker_before, observed_root_manager_guard_sha256,
+):
+    """Pure bounded transaction envelope for EXISTING signed native Root control.
+
+    Not an installer or an approval. The original signed Teams claim must
+    later bind this exact scope; final proof/receipt bytes are derived only
+    AFTER independent Root verification of that claim under native locks.
+    """
+    sha40=lambda x:isinstance(x,str) and re.fullmatch(r"[0-9a-f]{40}",x)
+    sha64=lambda x:isinstance(x,str) and re.fullmatch(r"[0-9a-f]{64}",x)
+    need(sha40(source_sha) and sha40(rollback_sha)
+         and source_sha!=rollback_sha, "BOUNDED_ROOT_EXACT_SOURCE_REVISIONS")
+    expected_inert={
+        "schema_version", "status", "stage",
+        "existing_root_retirement_kept",
+        "active_owner_pause_reintroduction_allowed",
+        "profile_sha256", "allowed_support_items",
+        "worker_before_sha256", "worker_after_sha256",
+        "separate_bounded_guard_sha256", "source_unit_sha256",
+        "before", "after", "enable_timer", "restart_services",
+        "provider_writes", "production_authority",
+        "root_signed_owner_release_required", "root_successor_installed",
+        "actual_scheduled_cycles_verified", "scope_sha256",
+    }
+    need(isinstance(inert_plan,dict)
+         and set(inert_plan)==expected_inert
+         and inert_plan.get("schema_version")=="1.0"
+         and inert_plan.get("status")
+            == "source_only_disabled_unit_plan_not_root_eligible"
+         and inert_plan.get("stage")=="inert_disabled_only"
+         and inert_plan.get("enable_timer") is False
+         and inert_plan.get("restart_services") is False
+         and inert_plan.get("root_successor_installed") is False
+         and inert_plan.get("root_signed_owner_release_required") is True
+         and inert_plan.get("actual_scheduled_cycles_verified")==0
+         and inert_plan.get("existing_root_retirement_kept") is True
+         and inert_plan.get("active_owner_pause_reintroduction_allowed") is False
+         and sha64(inert_plan.get("profile_sha256"))
+         and sha64(inert_plan.get("worker_before_sha256"))
+         and sha64(inert_plan.get("worker_after_sha256"))
+         and sha64(inert_plan.get("separate_bounded_guard_sha256"))
+         and inert_plan.get("source_unit_sha256")=={
+             name:inert_plan.get("after",{}).get(
+                 str(SYSTEM_UNITS/name),{}).get("sha256")
+             for name in BOUNDED_REVIEW_UNITS
+         }
+         and inert_plan.get("production_authority") is False
+         and inert_plan.get("provider_writes") is False,
+         "BOUNDED_ROOT_REVIEWED_INERT_SCOPE_REQUIRED")
+    item_scope=dict(inert_plan)
+    scope_sha=item_scope.pop("scope_sha256",None)
+    need(sha64(scope_sha) and scope_sha==digest(canon(item_scope)),
+         "BOUNDED_ROOT_INERT_SCOPE_HASH")
+    need(isinstance(observed_worker_before,bytes)
+         and 1000<len(observed_worker_before)<=1000000
+         and digest(observed_worker_before)==inert_plan["worker_before_sha256"]
+         and sha64(observed_root_manager_guard_sha256),
+         "BOUNDED_ROOT_OBSERVED_SOURCE_IMAGE")
+    need(all(isinstance(raw,bytes) and 32<len(raw)<131072
+             for raw in (root_retirement_raw,pause_escrow_raw,
+                         pause_retirement_raw,signed_release_policy_raw)),
+         "BOUNDED_ROOT_EVIDENCE_BYTES")
+    try:
+        retirement=json.loads(root_retirement_raw)
+        pause=json.loads(pause_escrow_raw)
+        event=json.loads(pause_retirement_raw)
+        channel=json.loads(signed_release_policy_raw)
+    except (ValueError,TypeError,UnicodeError,KeyError) as exc:
+        raise PermissionError("BOUNDED_ROOT_EVIDENCE_UNTRUSTED") from exc
+    need(retirement.get("action")==RETIRE_ACTION
+         and retirement.get("state")=="accepted"
+         # The separately accepted later Root manager refresh may have a
+         # DIFFERENT installed guard. Do not rewrite historical retirement.
+         and sha64(retirement.get("guard_sha256"))
+         and pause.get("status")=="paused_by_owner"
+         and pause.get("scope",{}).get("action")
+             =="TEMPORARY_OWNER_ENGINEERING_PAUSE_FOR_TEAMS_RELEASE"
+         and event.get("action")
+             =="RETIRE_EXACT_OWNER_ENGINEERING_PAUSE_AFTER_VERIFIED_TEAMS_COMPLETION"
+         and event.get("original_sha256")==digest(pause_escrow_raw)
+         and event.get("accepted_root_engineering_retirement_sha256")
+             ==digest(root_retirement_raw)
+         and event.get("engineering_services_activated") is False
+         and event.get("root_retirement_altered") is False
+         and event.get("production_release_performed") is False,
+         "BOUNDED_ROOT_ORIGINAL_RETIREMENT_LINKAGE")
+    need(channel.get("release_approval_channel")=="signed_teams_owner_only"
+         and channel.get("production_freeze") is False,
+         "BOUNDED_ROOT_SIGNED_TEAMS_POLICY_REQUIRED")
+    image_targets={
+        str(BOUNDED_REVIEW_WORKER),
+        str(BOUNDED_REVIEW_GUARD),
+        str(BOUNDED_REVIEW_POLICY),
+        str(SYSTEM_UNITS/"jason-bounded-engineering-review.service"),
+        str(SYSTEM_UNITS/"jason-bounded-engineering-review.timer"),
+        str(BOUNDED_REVIEW_RECEIPT),
+        str(BOUNDED_REVIEW_PROOF),
+    }
+    staged=dict(inert_plan["before"])
+    after=dict(inert_plan["after"])
+    need(set(staged)=={
+         str(BOUNDED_REVIEW_GUARD),
+         str(SYSTEM_UNITS/"jason-bounded-engineering-review.service"),
+         str(SYSTEM_UNITS/"jason-bounded-engineering-review.timer"),
+         }
+         and all(value is None for value in staged.values())
+         and set(after)==set(staged)
+         and all(isinstance(value,dict) and sha64(value.get("sha256"))
+                 and value.get("uid")==value.get("gid")==0
+                 for value in after.values())
+         and after.get(str(BOUNDED_REVIEW_GUARD),{}).get("sha256")
+             == inert_plan["separate_bounded_guard_sha256"],
+         "BOUNDED_ROOT_INERT_EXACT_TARGET_SET")
+    before={
+        **staged,
+        str(BOUNDED_REVIEW_WORKER):{
+            "sha256":digest(observed_worker_before),
+            "uid":1000,"gid":1000,"mode":"0o700",
+            "bytes":len(observed_worker_before)},
+        str(BOUNDED_REVIEW_POLICY):None,
+        str(BOUNDED_REVIEW_RECEIPT):None,
+        str(BOUNDED_REVIEW_PROOF):None,
+    }
+    projected={
+        **after,
+        str(BOUNDED_REVIEW_WORKER):{
+            "sha256":inert_plan["worker_after_sha256"],
+            "uid":1000,"gid":1000,"mode":"0o700"},
+        str(BOUNDED_REVIEW_POLICY):{
+            "sha256":inert_plan["profile_sha256"],
+            "uid":0,"gid":0,"mode":"0o444"},
+        # Only the signed original Teams claim produces these two images;
+        # this source envelope does NOT construct or accept arbitrary files.
+        str(BOUNDED_REVIEW_RECEIPT):"DERIVE_FROM_VERIFIED_ORIGINAL_TEAMS_CLAIM",
+        str(BOUNDED_REVIEW_PROOF):"DERIVE_FROM_VERIFIED_ORIGINAL_TEAMS_CLAIM",
+    }
+    need(set(before)==image_targets and set(projected)==image_targets
+         and isinstance(inert_plan.get("allowed_support_items"),list)
+         and len(inert_plan["allowed_support_items"])==1
+         and re.fullmatch(r"SUPPORT-(?:[A-Z]+-[0-9]+|AUTO-[A-F0-9]{12})",
+                          inert_plan["allowed_support_items"][0]) is not None,
+         "BOUNDED_ROOT_NO_EXTRA_TARGETS")
+    row={
+        "schema_version":"1.0",
+        "action":BOUNDED_REVIEW_ACTION,
+        "scope_schema_id":BOUNDED_REVIEW_SCHEMA,
+        "capability":"release.production.native.promote@2.0.0",
+        "component_id":"coordinated-release",
+        "source_sha":source_sha,
+        "rollback_sha":rollback_sha,
+        "target_support_items":list(inert_plan["allowed_support_items"]),
+        "inert_source_scope_sha256":scope_sha,
+        "retirement_sha256":digest(root_retirement_raw),
+        "escrow_pause_sha256":digest(pause_escrow_raw),
+        "pause_retirement_event_sha256":digest(pause_retirement_raw),
+        "production_approval_policy_sha256":digest(signed_release_policy_raw),
+        "original_retirement_guard_sha256":retirement["guard_sha256"],
+        "original_manager_guard_sha256":observed_root_manager_guard_sha256,
+        "installed_target_before":before,
+        "reviewed_target_after":projected,
+        "new_root_policy_directory":{
+            "path":str(BOUNDED_REVIEW_POLICY.parent),
+            "uid":0,"gid":0,"mode":"0o755",
+            "before":"absent","rollback":"remove_only_if_empty",
+        },
+        "requires_original_teams_signed_claim":True,
+        "requires_held_native_root_lock":True,
+        "requires_exact_protected_main_ci":True,
+        "requires_rollback_and_native_revalidation":True,
+        "standing_authority":False,
+        "production_authority":False,
+        "provider_writes":False,
+        "source_merge_allowed":False,
+        "restarts_existing_services":False,
+        "restores_retired_engineering_units":False,
+        "enable_new_timer_before_approval":False,
+        "root_activation_performed":False,
+        "actual_scheduled_cycles_verified":0,
+        "rollback":"restore_exact_before_images_and_retain_original_signed_claim",
+    }
+    return {**row,"scope_sha256":digest(canon(row))}
 
 
 def parent_fd(path):
@@ -4579,11 +5027,27 @@ def run_native_readback_adoption(args,n,p):
           "import sys,json;sys.path.insert(0,'/usr/local/lib/jason/scoped-backport');"
           "from tools import scoped_backport_coordinated_host as h;"
           "h.verify_installed_policy();print(json.dumps(h.readback.verify_live()))"],90))
+        # The canonical Root-installed host has already verified each fixed
+        # live consumer's image, container identity, source SHA and custody.
+        # A modular MCP-only release may be the current coordinated receipt
+        # while Runtime retains its earlier independently bound revision.
+        components=observed.get("components")
         need(observed.get("status")=="verified_component_release"
-             and observed.get("release_id")=="release-675385a0c0330470"
-             and observed.get("components",{}).get("jason-mcp-pilot",{}).get(
-               "image_id")=="sha256:7ddea96b0cbddda434bee81ab504d5f5a73e03aafc55eda248ccba1ca6862413",
-             "READBACK_ADOPTION_ROLLBACK_IMAGE_CHANGED")
+             and observed.get("schema_version")=="3.0"
+             and isinstance(components,dict)
+             and set(components)=={"jason-runtime","jason-mcp-pilot",
+                                   "jason-teams-gateway"},
+             "READBACK_ADOPTION_ROOT_RECEIPT_CHANGED")
+        release_lineages=set()
+        for name in ("jason-runtime","jason-mcp-pilot"):
+            row=components[name]
+            revision=row.get("revision") if isinstance(row,dict) else None
+            need(isinstance(revision,str)
+                 and re.fullmatch("[0-9a-f]{40}",revision) is not None,
+                 "READBACK_ADOPTION_COMPONENT_REVISION")
+            release_lineages.add("release-"+revision[:16])
+        need(observed.get("release_id") in release_lineages,
+             "READBACK_ADOPTION_RELEASE_NOT_BOUND")
         scoped={"schema_version":"1.0","action":READBACK_ADOPTION_ACTION,
                 # The installed Owner challenge requires a signed candidate
                 # and rollback lineage in this same exact hashed scope.

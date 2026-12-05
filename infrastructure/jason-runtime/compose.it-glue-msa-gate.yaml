@@ -1,0 +1,11 @@
+# Optional customer-only MSA/PSA write-authority prerequisite.
+# Combine with the existing reviewed IT Glue J-102 write overlay, never alone.
+# Protected release authorization and read-only credentials remain separate.
+services:
+  jason-runtime:
+    environment:
+      JASON_ITGLUE_MSA_GATE_PROFILE: active-contract-psa-v1
+      JASON_ITGLUE_MSA_POLICY_FILE: /run/jason-config/itglue-msa-policy.json
+      JASON_ITGLUE_MSA_READER_PRINCIPAL_ID: ${JASON_ITGLUE_MSA_READER_PRINCIPAL_ID:?approved provider-read identity required}
+    volumes:
+      - ${JASON_ITGLUE_MSA_POLICY_HOST_FILE:?approved exact MSA policy JSON required}:/run/jason-config/itglue-msa-policy.json:ro

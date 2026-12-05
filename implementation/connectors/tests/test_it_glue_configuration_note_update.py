@@ -66,6 +66,7 @@ class FakeTransport:
             }
             if self.include_notes:
                 attributes["notes"] = self.notes
+            attributes.update(getattr(self, "extra_fields", {}))
             if self.stale_readback and self.patches:
                 attributes["notes"] = "not actually updated"
             return {
@@ -73,7 +74,7 @@ class FakeTransport:
                          "attributes": attributes}
             }
         assert method == "PATCH"
-        assert url == "https://api.itglue.com/configurations/101"
+        assert url == getattr(self, "base_url", "https://api.itglue.com") + "/configurations/101"
         if self.forbidden_patch:
             raise ConnectorTransportError("Unauthorized", status_code=403)
         assert json["data"]["type"] == "configurations"
@@ -267,6 +268,105 @@ def test_direct_execute_api_never_runs_provider_write(env):
     with pytest.raises(ConnectorAuthorizationError, match="GOVERNED_PLAN_REQUIRED"):
         connector.execute(req())
     assert t.calls == []
+
+
+def test_consolidated_writer_v4_reuses_notes_adapter_without_raw_plan(monkeypatch):
+    from connectors.it_glue.governed_record_write import (
+        ItGlueGovernedRecordWriter, NOTES_PROFILE_VALUE,
+        PROFILE_ENV as RECORDS_PROFILE_ENV,
+    )
+    monkeypatch.delenv(PROFILE_ENV, raising=False)
+    monkeypatch.setenv(RECORDS_PROFILE_ENV, NOTES_PROFILE_VALUE)
+    _, t, scope, secrets, audit = harness()
+    writer = ItGlueGovernedRecordWriter(
+        transport=t, credentials=secrets,
+        authorization=scope, audit=audit,
+    )
+    plan = writer.prepare_governed_execution(req())
+    assert plan.provider_capability == CAPABILITY
+    assert plan.action_method == "PATCH"
+    assert plan.resource_type == "documentation_configuration"
+    assert plan.normalized_path == "/configurations/101"
+    assert "approved updated notes" not in repr(plan)
+    assert "supersecret-private-write-key" not in repr(plan)
+    assert t.patches == 0
+    result = writer.execute_governed_execution(plan)
+    assert result.data["configuration_id"] == 101
+    assert result.data["jasonVerification"]["readbackVerified"]
+    assert t.patches == 1
+    assert secrets.resolved == [WRITE_SECRET]
+    assert "approved updated notes" not in str(audit.events)
+
+
+@pytest.mark.parametrize("profile", [
+    "governed-records-v1", "governed-records-content-v2",
+    "governed-records-attachments-v3",
+])
+def test_prior_profiles_cannot_expand_to_notes_update(monkeypatch, profile):
+    from connectors.it_glue.governed_record_write import (
+        ItGlueGovernedRecordWriter, PROFILE_ENV as RECORDS_PROFILE_ENV,
+    )
+    monkeypatch.delenv(PROFILE_ENV, raising=False)
+    monkeypatch.setenv(RECORDS_PROFILE_ENV, profile)
+    _, t, scope, secrets, audit = harness()
+    writer = ItGlueGovernedRecordWriter(
+        transport=t, credentials=secrets, authorization=scope, audit=audit,
+    )
+    with pytest.raises(PermissionError, match="CONFIGURATION_NOTES_PROFILE_REQUIRED"):
+        writer.prepare_governed_execution(req())
+    assert t.patches == 0
+    assert t.calls == []
+    assert secrets.resolved == []
+
+
+@pytest.mark.parametrize("field", ["archived", "public", "my-glue"])
+def test_nonroutine_configuration_notes_disallowed(monkeypatch, field):
+    from connectors.it_glue.governed_record_write import (
+        ItGlueGovernedRecordWriter, NOTES_PROFILE_VALUE,
+        PROFILE_ENV as RECORDS_PROFILE_ENV,
+    )
+    monkeypatch.delenv(PROFILE_ENV, raising=False)
+    monkeypatch.setenv(RECORDS_PROFILE_ENV, NOTES_PROFILE_VALUE)
+    _, t, scope, secrets, audit = harness()
+    t.extra_fields = {field: True}
+    writer = ItGlueGovernedRecordWriter(
+        transport=t, credentials=secrets, authorization=scope, audit=audit,
+    )
+    with pytest.raises(ConnectorAuthorizationError, match="NONROUTINE_CONFIGURATION_DENIED"):
+        writer.prepare_governed_execution(req())
+    assert t.patches == 0
+
+
+@pytest.mark.parametrize("api_base", [
+    "https://api.eu.itglue.com",
+    "https://api.au.itglue.com",
+])
+def test_consolidated_notes_writer_retains_validated_regional_api(monkeypatch, api_base):
+    from connectors.it_glue.governed_record_write import (
+        ItGlueGovernedRecordWriter, NOTES_PROFILE_VALUE,
+        PROFILE_ENV as RECORDS_PROFILE_ENV,
+    )
+    monkeypatch.delenv(PROFILE_ENV, raising=False)
+    monkeypatch.setenv(RECORDS_PROFILE_ENV, NOTES_PROFILE_VALUE)
+    _, t, scope, secrets, audit = harness()
+    t.base_url = api_base
+    writer = ItGlueGovernedRecordWriter(
+        transport=t, credentials=secrets, authorization=scope,
+        audit=audit, base_url=api_base,
+    )
+    plan = writer.prepare_governed_execution(req())
+    result = writer.execute_governed_execution(plan)
+    assert result.data["jasonVerification"]["readbackVerified"]
+    assert all(call[1].startswith(api_base + "/") for call in t.calls)
+
+
+def test_notes_adapter_rejects_unapproved_api_destination():
+    connector, t, scope, secrets, audit = harness()
+    with pytest.raises(ValueError, match="URL_NOT_ALLOWLISTED"):
+        ItGlueConfigurationNoteUpdateConnector(
+            transport=t, credentials=secrets, authorization=scope,
+            audit=audit, base_url="https://untrusted.example",
+        )
 
 
 def test_disabled_by_default(env, monkeypatch):

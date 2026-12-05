@@ -268,13 +268,28 @@ def verify_bundle(candidate, reviewed, *, recovery_scope=None, refresh_review=Fa
         ledger=Path("/etc/jason-owner-release/native-objective-current-install-ledger")
         target = ledger / (recovery_scope + ".intent.json")
         if initial_anchor:
-            need(isinstance(recovery_approval_id, str)
-                 and re.fullmatch(r"owner-mcp-[0-9a-f]{32}", recovery_approval_id), "INITIAL_RECOVERY_APPROVAL_ID")
-            target = ledger / (recovery_approval_id + ".initial-consumed.json")
+            need(isinstance(recovery_approval_id, str),
+                 "INITIAL_RECOVERY_APPROVAL_ID")
+            if re.fullmatch(r"owner-mcp-[0-9a-f]{32}",recovery_approval_id):
+                target=ledger/(recovery_approval_id+".initial-consumed.json")
+                expected_kind="verified_initial_owner_exact_release"
+                claim_key="reference"
+            elif re.fullmatch(r"planapproval-(?:objective-)?[0-9a-f]{32}",
+                              recovery_approval_id):
+                target=ledger/(recovery_approval_id+".initial-teams-consumed.json")
+                expected_kind="verified_original_teams_initial_anchor"
+                claim_key="original_claim"
+            else:
+                raise PermissionError("INITIAL_RECOVERY_APPROVAL_ID")
         row=json.loads(read(target,0,0o400,maximum=16_000_000))
         if initial_anchor:
-            need(row.get("authority_kind") == "verified_initial_owner_exact_release"
-                 and row.get("reference", {}).get("approval_id") == recovery_approval_id,
+            need(row.get("authority_kind")==expected_kind
+                 and row.get(claim_key,{}).get("approval_id")==recovery_approval_id
+                 and (claim_key=="reference" or (
+                     row.get("original_legacy_mcp_proof_reused") is False
+                     and row.get("provider_writes") is False
+                     and row.get("prior_enrollment_changes_allowed") is False
+                     and row.get("standing_authority") is False)),
                  "INITIAL_RECOVERY_SIGNED_AUTHORITY")
         scope=row["scope"]
         need(row["scope_sha256"]==recovery_scope
@@ -1761,7 +1776,7 @@ INITIAL_READONLY_NATIVE_PROBE = REFRESH_PROBE.replace("store=RootObjectiveStore(
 INITIAL_SETTLED_NATIVE_PROBE = """import sys,json,hashlib,os,fcntl,stat
 from contextlib import contextmanager
 from pathlib import Path
-sys.path[:0]=['/usr/local/lib/jason/owner-objective/trusted']
+sys.path[:0]=['/usr/local/lib/jason/scoped-backport','/usr/local/lib/jason/owner-objective/trusted']
 from tools import owner_objective_root_worker as w
 from tools.pmv4_teams_objective_store import RootObjectiveStore
 cfg=json.loads(w.root_read(w.CONFIG,0o600))
@@ -1797,6 +1812,13 @@ def initial_owner_verifier():
     return module, module.read_pinned_root_owner_public_key(INITIAL_OWNER_KEY, require_root_owned=True)
 
 
+# The single, already-executed Owner-authorized recovery; not a general
+# exception policy or evidence of a new signed Teams approval.
+EXACT_UNIT_BEFORE_SHA256 = "5546ad27ac59340bb051ee2e53d438eabbda09960ad0cd12c6c5ba173667002f"
+EXACT_UNIT_AFTER_SHA256 = "0b19812d9d9a11629458750e0b0738c43803ca97dbbc852c34fc6169741a5916"
+EXACT_UNIT_RECEIPT_SHA256 = "8dec7f4d523f86f573c8fb2d55bce2d2a6c4f45d65801d3d20703ed667ef2a23"
+
+
 class InitialAnchorHost(RefreshHost):
     """Existing sealed installer, a new exact scope and one fresh original proof.
 
@@ -1805,10 +1827,29 @@ class InitialAnchorHost(RefreshHost):
     """
     def __init__(self, p, candidate, reviewed):
         super().__init__(p, candidate, reviewed)
+        self._native_teams_review = False
         self._initial_lock = None
         self._initial_row = None
         self._initial_barrier = None
         self._initial_recovery = False
+
+    def _review_executor_ready(self):
+        if state(self.p.UNITS[1]) != "active":
+            return False
+        executor = state(self.p.UNITS[0])
+        if executor == "inactive":
+            return True
+        # A one-shot service is "activating" while it dispatches its own
+        # non-mutating signed-Teams review/preflight. No installer mode receives
+        # this allowance, and an unrelated active executor is never accepted.
+        if (not self._native_teams_review or self._initial_lock is None
+                or os.geteuid() != 0 or executor not in ("activating", "active")):
+            return False
+        try:
+            return ("0::/system.slice/" + self.p.UNITS[0]) in (
+                Path("/proc/self/cgroup").read_text().splitlines())
+        except OSError:
+            return False
 
     @contextmanager
     def lock(self):
@@ -1828,8 +1869,10 @@ class InitialAnchorHost(RefreshHost):
 
         The Root initial-anchor source revision is a distinct authorization
         boundary. A coordinated component release has its own independently
-        signed release ID, anchored to its Runtime projection revision. It
-        cannot be relabeled as the future Root trust source.
+        signed release ID. The most recently released component may be Runtime
+        OR MCP: both live identities must match the same protected native
+        receipt before accepting either release lineage. This does not
+        authorize a future Root trust source or an unrelated release ID.
         """
         required = {"jason-runtime", "jason-mcp-pilot"}
         need(isinstance(effective, dict)
@@ -1840,12 +1883,8 @@ class InitialAnchorHost(RefreshHost):
              and set(effective["components"]) ==
                  {"jason-runtime", "jason-mcp-pilot", "jason-teams-gateway"},
              "INITIAL_COMPATIBILITY_RELEASE_SCHEMA")
-        runtime = consumers["jason-runtime"]
-        expected = runtime.get("source_sha")
-        need(isinstance(expected, str) and re.fullmatch(r"[0-9a-f]{40}", expected)
-             and effective.get("release_id") == "release-" + expected[:16]
-             and all(re.fullmatch(r"[0-9a-f]{64}", effective.get(k, "")) is not None
-                     for k in ("manifest_sha256", "scope_sha256", "release_policy_sha256")),
+        need(all(re.fullmatch(r"[0-9a-f]{64}", effective.get(k, "")) is not None
+                 for k in ("manifest_sha256", "scope_sha256", "release_policy_sha256")),
              "INITIAL_COMPATIBILITY_RELEASE_REQUIRED")
         for name in sorted(required):
             observed, actual = consumers[name], effective["components"][name]
@@ -1857,6 +1896,13 @@ class InitialAnchorHost(RefreshHost):
                  and actual.get("container_id") == observed["id"]
                  and actual.get("image_id") == observed["image"],
                  "INITIAL_COMPATIBILITY_EXACT_COMPONENT_BINDING")
+        # The signed coordinated receipt may describe an MCP-only release
+        # while Runtime retains its earlier independently verified revision.
+        # Never accept a release ID not belonging to a LIVE bound consumer.
+        need(effective.get("release_id") in {
+                 "release-" + consumers[name]["source_sha"][:16]
+                 for name in required},
+             "INITIAL_COMPATIBILITY_RELEASE_REQUIRED")
 
     def native_observation(self):
         observed = json.loads(run("/usr/bin/python3", "-I", "-B", "-c",
@@ -1948,6 +1994,49 @@ class InitialAnchorHost(RefreshHost):
         need(current == observed and scopes, "INITIAL_ROTATION_CURRENT_STATE")
         return tuple(scopes)
 
+    @staticmethod
+    def _reconcile_exact_prior_executor_exception(selected, observed):
+        """Recognize only the one audited WAL-path repair; never bypass rotation.
+
+        The emergency receipt is NOT a signed Owner release. This comparison
+        only restores the signed enrollment's original unit image for historical
+        rotation validation. A new, independent signed Teams decision is still
+        required before Root admission or any production activation.
+        """
+        unit = Path("/etc/systemd/system/jason-owner-objective-executor.service")
+        if unit not in selected or unit not in observed or selected[unit] == observed[unit]:
+            return observed
+        need(set(selected) == set(observed), "INITIAL_EXACT_UNIT_EXCEPTION_BOUNDARY")
+        before, after = selected[unit], observed[unit]
+        marker = b"ReadWritePaths=/run/docker.sock /var/run/docker.sock\n"
+        added = b"ReadWritePaths=/var/lib/jason/governed-ticket-shared\n"
+        need(isinstance(before, bytes) and isinstance(after, bytes)
+             and sha256(before).hexdigest() == EXACT_UNIT_BEFORE_SHA256
+             and sha256(after).hexdigest() == EXACT_UNIT_AFTER_SHA256
+             and before.count(marker) == 1 and added not in before
+             and after == before.replace(marker, added + marker, 1),
+             "INITIAL_EXACT_UNIT_EXCEPTION_IMAGE")
+        evidence = Path("/run/jason-root-unit-exception-20261204")
+        need(read(evidence / "before.service", 0, 0o600, maximum=8192) == before,
+             "INITIAL_EXACT_UNIT_EXCEPTION_BACKUP")
+        receipt = read(evidence / "readback.json", 0, 0o600, maximum=8192)
+        need(sha256(receipt).hexdigest() == EXACT_UNIT_RECEIPT_SHA256,
+             "INITIAL_EXACT_UNIT_EXCEPTION_RECEIPT_DIGEST")
+        row = json.loads(receipt)
+        need(set(row) == {"action", "after_sha256", "authorization_note",
+                          "before_sha256", "effect", "no_service_restart",
+                          "status", "time_utc"}
+             and row["action"] == "EXACT_ONE_TIME_OWNER_EXCEPTION_ROOT_JOURNAL_PATH"
+             and row["before_sha256"] == EXACT_UNIT_BEFORE_SHA256
+             and row["after_sha256"] == EXACT_UNIT_AFTER_SHA256
+             and row["effect"] == "unit_replacement_and_daemon_reload_only"
+             and row["no_service_restart"] is True
+             and row["status"] == "unit_and_effective_systemd_readback_verified",
+             "INITIAL_EXACT_UNIT_EXCEPTION_RECEIPT_SCOPE")
+        # All anchor source/code changes remain subject to the original signed
+        # contiguous rotation chain; only this exact prior unit image is masked.
+        return {**observed, unit: before}
+
     def _verified_predecessor_rotation(self, selected, observed):
         """Prove authorized later Root trust rotation from the original ledger.
 
@@ -2018,7 +2107,8 @@ class InitialAnchorHost(RefreshHost):
             if result["status"] == "verified":
                 steps.setdefault(plan.before_source, []).append(plan)
         return self._follow_verified_rotations(
-            selected, observed, steps, self.p.ANCHOR_CONFIG)
+            selected, self._reconcile_exact_prior_executor_exception(selected, observed),
+            steps, self.p.ANCHOR_CONFIG)
 
     def _completed_enrollment(self, observed):
         p = self.p
@@ -2060,8 +2150,35 @@ class InitialAnchorHost(RefreshHost):
 
     def _settled(self, expected):
         p = self.p
-        need(not any((p.SPOOL / "requests").iterdir()) and not any((p.SPOOL / "staging").iterdir()),
-             "INITIAL_NATIVE_QUEUE_BUSY")
+        pending = tuple((p.SPOOL / "requests").iterdir())
+        need(not any((p.SPOOL / "staging").iterdir()), "INITIAL_NATIVE_QUEUE_BUSY")
+        if pending:
+            # The canonical V1 worker keeps its own prepare packet in this
+            # queue until the read-only review returns. Admit only that exact
+            # immutable first-trust packet; admission/activation still requires
+            # an entirely drained queue and a fresh signed Teams claim.
+            need(len(pending) == 1 and getattr(self, "_initial_review_rollback", None),
+                 "INITIAL_NATIVE_QUEUE_BUSY")
+            packet = pending[0]
+            need(re.fullmatch(r"[0-9a-f]{64}\.json", packet.name) is not None,
+                 "INITIAL_NATIVE_QUEUE_BUSY")
+            raw = read(packet, 1000, 0o600, maximum=196608, fixed_read=True)
+            need(sha256(raw).hexdigest() == packet.stem, "INITIAL_NATIVE_QUEUE_BUSY")
+            request = json.loads(raw)
+            need(isinstance(request, dict) and set(request) == {
+                "schema_version", "operation", "component_id", "candidate_sha",
+                "reviewed_sha", "rollback_sha", "action_id", "scope_schema_id",
+                "observation_id"} and request["schema_version"] == "1.0"
+                and request["operation"] == "prepare"
+                and request["component_id"] == "approval-infrastructure"
+                and request["candidate_sha"] == self.candidate
+                and request["reviewed_sha"] == self.reviewed
+                and request["rollback_sha"] == self._initial_review_rollback
+                and request["action_id"] == p.INITIAL_ANCHOR_ACTION
+                and request["scope_schema_id"] == p.INITIAL_ANCHOR_SCHEMA
+                and isinstance(request["observation_id"], str)
+                and re.fullmatch(r"[0-9a-f]{32}", request["observation_id"]) is not None,
+                "INITIAL_NATIVE_QUEUE_BUSY")
         records = json.loads(run("/usr/bin/python3", "-I", "-B", "-c", INITIAL_SETTLED_NATIVE_PROBE, timeout=120))
         need(records == expected, "INITIAL_NATIVE_CLAIM_OR_OUTCOME_CHANGED")
         native_names = set(p.CAPABILITIES.values())
@@ -2101,6 +2218,29 @@ class InitialAnchorHost(RefreshHost):
         return records
 
     def _freeze(self):
+        if not os.path.lexists(INITIAL_FREEZE):
+            # The approved global-freeze retirement replaced the legacy marker
+            # with a Root-custodied, signed-manager-attested normal release
+            # policy. Bind the existing exact-scope digest to that policy.
+            # Missing or stale retirement evidence is never treated as consent.
+            root_dir(NATIVE)
+            sys.path.insert(0, str(NATIVE))
+            from tools import scoped_backport_component_readback as reader
+            need(Path(reader.__file__) == NATIVE / "tools/scoped_backport_component_readback.py"
+                 and reader.root_attested_reader_install() == NATIVE,
+                 "INITIAL_RETIRED_READER_CUSTODY")
+            retirement = reader.accepted_retirement_proof()
+            need(isinstance(retirement, dict) and
+                 retirement.get("status") == "verified_system_manager" and
+                 retirement.get("engineering_retired") is True and
+                 retirement.get("operational_ready") is True,
+                 "INITIAL_RETIRED_MANAGER_PROOF")
+            observed = reader.verify_live()
+            need(isinstance(observed, dict) and observed.get("schema_version") == "3.0"
+                 and isinstance(observed.get("release_policy_sha256"), str)
+                 and re.fullmatch(r"[0-9a-f]{64}", observed["release_policy_sha256"]),
+                 "INITIAL_RETIRED_NORMAL_POLICY")
+            return observed["release_policy_sha256"]
         meta = INITIAL_FREEZE.lstat()
         need(meta.st_uid == meta.st_gid == 0 and stat.S_ISREG(meta.st_mode) and not meta.st_mode & 0o022,
              "INITIAL_FREEZE_CUSTODY")
@@ -2123,8 +2263,7 @@ class InitialAnchorHost(RefreshHost):
         from tools import owner_objective_journal_admission as journal
         p = self.p
         verify_refresh_review(self.candidate, p)
-        need(state(p.UNITS[1]) == "active" and state(p.UNITS[0]) == "inactive",
-             "INITIAL_EXISTING_EXECUTOR_IDLE")
+        need(self._review_executor_ready(), "INITIAL_EXISTING_EXECUTOR_IDLE")
         need(not os.path.lexists(p.INITIAL_ANCHOR_BOOTSTRAP)
              and not os.path.lexists(p.INITIAL_ANCHOR_GENERATIONS), "INITIAL_ALREADY_ADMITTED")
         entry = git("show", self.candidate + ":" + p.ANCHOR_ENTRY)
@@ -2238,7 +2377,12 @@ class InitialAnchorHost(RefreshHost):
             raw = read(path, 0, 0o400, maximum=16_000_000)
             row = json.loads(raw)
             old, reference = self.p.restore_initial_anchor_intent(row)
-            need(path == self._consumed(reference["approval_id"]), "INITIAL_HISTORY_PROOF_ID")
+            # Historical signed-MCP receipts keep their own immutable ID and
+            # reader even if a new initial Teams host shares this transaction.
+            # Dynamic dispatch through TeamsInitialAnchorHost._consumed would
+            # otherwise invalidate legitimate old audit/rollback history.
+            need(path == InitialAnchorHost._consumed(
+                self, reference["approval_id"]), "INITIAL_HISTORY_PROOF_ID")
             self._verify_proof(old, row["signed_owner_proof"],
                                at=datetime.fromisoformat(row["accepted_at"]), consumed_ids=())
             terminal = self._path(old, "result")
@@ -2441,6 +2585,21 @@ class InitialAnchorHost(RefreshHost):
         return "initial_anchor_admission_rollback_verified"
 
     def apply_initial(self, plan, approval_id):
+        """No new MCP Owner release, including if Root policy is absent/drifted.
+
+        Historical receipts remain readable via recover_initial. The original
+        old release transaction is retained below for isolated pre-policy
+        historical tests, NOT registered in the production Root CLI.
+        """
+        raise PermissionError("INITIAL_NEW_MCP_RELEASE_FORBIDDEN_SIGNED_TEAMS")
+
+    def _historical_pre_teams_initial(self, plan, approval_id):
+        """Historical original transaction fixture; no Root CLI registration.
+
+        Only the unmodified legacy test fixture exercises pre-policy accepted
+        source for evidence compatibility. New live admission uses original
+        Teams-signed Root path, never this historical method.
+        """
         with self.lock():
             need(self.inspect() == plan, "INITIAL_LIVE_SCOPE_CHANGED")
             offer_raw = self.p.canonical(self.p.initial_anchor_offer(plan))
@@ -2462,31 +2621,43 @@ class InitialAnchorHost(RefreshHost):
             write_root(self._consumed(proof["approval_id"]), None, self.p.canonical(row), 0o400)
             self._record(self._path(plan, "intent"), row)
             self._initial_row = row
-            self._retire_offer(plan)
-            try:
-                self.pause(plan, forward=True)
-                for directory in plan.directories:
-                    self._retained(plan, forward=True)
-                    self._mutation_fence(plan)
-                    self.create_directory(directory, 0, 0o755)
-                for file in plan.files:
-                    self._retained(plan, forward=True)
-                    self._mutation_fence(plan)
-                    if file.before != file.after:
-                        self.apply_file(file)
-                self._mutation_fence(plan)
-                self.reload_units()
-                self.verify_files(plan, after=True)
-                self.start_consumers(plan, forward=True)
-                loaded = self.verify_consumers(plan, after=True, healthy=False)
+            return self._apply_retained_initial(plan)
+
+    def _apply_retained_initial(self, plan):
+        """One original Root transaction, shared across exact approval formats.
+
+        The caller has already verified a signed original decision, persisted
+        its immutable consumed and per-scope intent, and set _initial_row.
+        Every transition retains the original approval, lock, checked images
+        and existing journal fence. This helper grants no authority itself.
+        """
+        self._locked()
+        self._retained(plan, forward=True)
+        self._retire_offer(plan)
+        try:
+            self.pause(plan, forward=True)
+            for directory in plan.directories:
                 self._retained(plan, forward=True)
-                self._record(self._path(plan, "initial-ready"), dict(scope_sha256=plan.digest,
-                    reference=row["reference"], status="initial_anchor_loaded_verified", consumer_readbacks=loaded))
-            except BaseException:
-                if not self.ready(plan):
-                    self.rollback(plan)
-                raise
-            return self._finish(plan)
+                self._mutation_fence(plan)
+                self.create_directory(directory, 0, 0o755)
+            for file in plan.files:
+                self._retained(plan, forward=True)
+                self._mutation_fence(plan)
+                if file.before != file.after:
+                    self.apply_file(file)
+            self._mutation_fence(plan)
+            self.reload_units()
+            self.verify_files(plan, after=True)
+            self.start_consumers(plan, forward=True)
+            loaded = self.verify_consumers(plan, after=True, healthy=False)
+            self._retained(plan, forward=True)
+            self._record(self._path(plan, "initial-ready"), dict(scope_sha256=plan.digest,
+                reference=self._retained(plan), status="initial_anchor_loaded_verified", consumer_readbacks=loaded))
+        except BaseException:
+            if not self.ready(plan):
+                self.rollback(plan)
+            raise
+        return self._finish(plan)
 
     def _terminal_readback(self, plan, reference, result):
         success = result.get("status") == "initial_anchor_admission_verified"
@@ -2549,9 +2720,12 @@ def main():
     ap.add_argument("--enrollment-scope")
     ap.add_argument("--runtime-release-id")
     mode.add_argument("--inspect-initial-anchor", action="store_true")
+    mode.add_argument("--review-initial-teams", action="store_true")
+    mode.add_argument("--preflight-initial-teams", action="store_true")
     mode.add_argument("--prepare-initial-anchor", action="store_true")
     mode.add_argument("--apply-initial-anchor", action="store_true")
     mode.add_argument("--recover-initial-anchor", action="store_true")
+    ap.add_argument("--rollback")
     ap.add_argument("--approval-id")
     mode.add_argument("--inspect-breaker",action="store_true")
     mode.add_argument("--revalidate-breaker",action="store_true")
@@ -2559,17 +2733,68 @@ def main():
     args=ap.parse_args()
     rebinding=args.inspect_maintenance_runtime_rebind or args.apply_maintenance_runtime_rebind or args.recover_maintenance_runtime_rebind
     enrolling=args.inspect_maintenance_enrollment or args.apply_maintenance_enrollment
-    initial_anchor = args.inspect_initial_anchor or args.prepare_initial_anchor or args.apply_initial_anchor or args.recover_initial_anchor
+    initial_anchor = (args.inspect_initial_anchor or args.review_initial_teams or
+                      args.preflight_initial_teams or args.prepare_initial_anchor or
+                      args.apply_initial_anchor or args.recover_initial_anchor)
     recovering=args.recover or args.recover_successor or args.recover_refresh or args.resume_maintenance_enrollment or args.recover_maintenance_runtime_rebind or args.recover_initial_anchor
     need(not recovering or args.scope is not None,"RECOVERY_SCOPE")
     p=verify_bundle(args.candidate,args.reviewed,recovery_scope=args.scope if recovering else None,
                     refresh_review=args.inspect_refresh or args.apply_refresh or enrolling or rebinding,
                     initial_anchor=initial_anchor, recovery_approval_id=args.approval_id if args.recover_initial_anchor else None)
     if initial_anchor:
+        # The separately sealed first-trust review uses the already installed
+        # Root-owned coordinated-release binding; isolated Python does not
+        # inherit PYTHONPATH. Keep the reviewed bundle ahead of that namespace.
+        if args.review_initial_teams or args.preflight_initial_teams:
+            native_meta = NATIVE.lstat()
+            need(stat.S_ISDIR(native_meta.st_mode) and native_meta.st_uid == native_meta.st_gid == 0
+                 and not native_meta.st_mode & 0o022,
+                 "INITIAL_TEAMS_SHARED_SOURCE_CUSTODY")
+            sys.path.append(str(NATIVE))
         host = InitialAnchorHost(p, args.candidate, args.reviewed)
+        if args.review_initial_teams or args.preflight_initial_teams:
+            host._native_teams_review = True
         if args.recover_initial_anchor:
             result = host.recover_initial(args.approval_id)
             print(json.dumps(dict(status=result, scope_sha256=args.scope)), flush=True)
+            return
+        if args.review_initial_teams or args.preflight_initial_teams:
+            from tools.owner_objective_initial_anchor_teams import reviewed_profile
+            if args.review_initial_teams:
+                host._initial_review_rollback = args.rollback
+            with host.lock():
+                plan=host.inspect()
+                profile=reviewed_profile(plan)
+                raw=read(p.INITIAL_ANCHOR_OFFER,0,0o444,
+                         maximum=p.INITIAL_ANCHOR_OFFER_MAX_BYTES)
+                need(raw==p.canonical(p.initial_anchor_offer(plan)),
+                     "INITIAL_SIGNED_TEAMS_ORIGINAL_OFFER")
+                if args.review_initial_teams:
+                    config=json.loads(next(f.before for f in plan.files
+                                           if f.path==p.CONFIG))
+                    need(args.rollback==config["source_sha"],
+                         "INITIAL_SIGNED_TEAMS_ROLLBACK")
+                    print(json.dumps(dict(scope=plan.scope(),profile=profile.material(),
+                        profile_sha256=profile.sha256),sort_keys=True),flush=True)
+                    return
+                need(args.scope==plan.digest and args.rollback is None,
+                     "INITIAL_SIGNED_TEAMS_EXACT_PREFLIGHT")
+                # Pure readback of the already installed canonical Root store.
+                # The existing registered native worker alone stages, delivers,
+                # and consumes an original signed Owner Teams claim.
+                component="approval-infrastructure"
+                base=p.PRIVATE
+                ptr=json.loads(read(base/("review-"+component+".json"),0,0o600))
+                need(ptr==dict(component_id=component,profile_sha256=profile.sha256),
+                     "INITIAL_SIGNED_TEAMS_REGISTERED_REVIEW")
+                row=json.loads(read(base/("review-"+component+"-"+profile.sha256+".json"),
+                                    0,0o600))
+                need(row==dict(component_id=component,profile_sha256=profile.sha256,
+                               scope=plan.scope(),profile=profile.material()),
+                     "INITIAL_SIGNED_TEAMS_EXACT_REGISTERED_PROFILE")
+                need(not os.path.lexists(host._path(plan,"intent")),
+                     "INITIAL_SIGNED_TEAMS_ALREADY_CONSUMED")
+                print(json.dumps({"ready":True}),flush=True)
             return
         if args.inspect_initial_anchor or args.prepare_initial_anchor:
             with host.lock():

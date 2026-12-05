@@ -32,6 +32,14 @@ ACCOUNTING_VENDOR_SEARCH = "accounting.vendor.search"
 ACCOUNTING_CUSTOMER_SEARCH = "accounting.customer.search"
 ACCOUNTING_INVOICE_SEARCH = "accounting.invoice.search"
 ACCOUNTING_BILL_SEARCH = "accounting.bill.search"
+ACCOUNTING_PAYMENT_SEARCH = "accounting.payment.search"
+ACCOUNTING_BILL_PAYMENT_SEARCH = "accounting.billpayment.search"
+ACCOUNTING_DEPOSIT_SEARCH = "accounting.deposit.search"
+ACCOUNTING_PURCHASE_SEARCH = "accounting.purchase.search"
+ACCOUNTING_TRANSFER_SEARCH = "accounting.transfer.search"
+ACCOUNTING_CREDIT_MEMO_SEARCH = "accounting.creditmemo.search"
+ACCOUNTING_VENDOR_CREDIT_SEARCH = "accounting.vendorcredit.search"
+ACCOUNTING_JOURNAL_ENTRY_SEARCH = "accounting.journalentry.search"
 ACCOUNTING_PROFIT_LOSS_READ = "accounting.report.profitloss.read"
 ACCOUNTING_BALANCE_SHEET_READ = "accounting.report.balancesheet.read"
 
@@ -43,6 +51,14 @@ QUICKBOOKS_CAPABILITIES = frozenset(
         ACCOUNTING_CUSTOMER_SEARCH,
         ACCOUNTING_INVOICE_SEARCH,
         ACCOUNTING_BILL_SEARCH,
+        ACCOUNTING_PAYMENT_SEARCH,
+        ACCOUNTING_BILL_PAYMENT_SEARCH,
+        ACCOUNTING_DEPOSIT_SEARCH,
+        ACCOUNTING_PURCHASE_SEARCH,
+        ACCOUNTING_TRANSFER_SEARCH,
+        ACCOUNTING_CREDIT_MEMO_SEARCH,
+        ACCOUNTING_VENDOR_CREDIT_SEARCH,
+        ACCOUNTING_JOURNAL_ENTRY_SEARCH,
         ACCOUNTING_PROFIT_LOSS_READ,
         ACCOUNTING_BALANCE_SHEET_READ,
     }
@@ -188,6 +204,86 @@ def quickbooks_capabilities(now: datetime) -> tuple[CapabilityDefinition, ...]:
             operation="search",
             selector_keys="start_position,max_results",
             fact_hints="bill payable vendor expense due balance",
+        ),
+        _read_capability(
+            now=now,
+            name=ACCOUNTING_PAYMENT_SEARCH,
+            display_name="Search Accounting Payment",
+            purpose="Read paginated Payment transactions for bank and card reconciliation evidence.",
+            resource_types="accounting_transaction",
+            operation="search",
+            selector_keys="start_position,max_results",
+            fact_hints="QuickBooks Payment bank credit card ledger transaction reconciliation",
+        ),
+        _read_capability(
+            now=now,
+            name=ACCOUNTING_BILL_PAYMENT_SEARCH,
+            display_name="Search Accounting BillPayment",
+            purpose="Read paginated BillPayment transactions for bank and card reconciliation evidence.",
+            resource_types="accounting_transaction",
+            operation="search",
+            selector_keys="start_position,max_results",
+            fact_hints="QuickBooks BillPayment bank credit card ledger transaction reconciliation",
+        ),
+        _read_capability(
+            now=now,
+            name=ACCOUNTING_DEPOSIT_SEARCH,
+            display_name="Search Accounting Deposit",
+            purpose="Read paginated Deposit transactions for bank and card reconciliation evidence.",
+            resource_types="accounting_transaction",
+            operation="search",
+            selector_keys="start_position,max_results",
+            fact_hints="QuickBooks Deposit bank credit card ledger transaction reconciliation",
+        ),
+        _read_capability(
+            now=now,
+            name=ACCOUNTING_PURCHASE_SEARCH,
+            display_name="Search Accounting Purchase",
+            purpose="Read paginated Purchase transactions for bank and card reconciliation evidence.",
+            resource_types="accounting_transaction",
+            operation="search",
+            selector_keys="start_position,max_results",
+            fact_hints="QuickBooks Purchase bank credit card ledger transaction reconciliation",
+        ),
+        _read_capability(
+            now=now,
+            name=ACCOUNTING_TRANSFER_SEARCH,
+            display_name="Search Accounting Transfer",
+            purpose="Read paginated Transfer transactions for bank and card reconciliation evidence.",
+            resource_types="accounting_transaction",
+            operation="search",
+            selector_keys="start_position,max_results",
+            fact_hints="QuickBooks Transfer bank credit card ledger transaction reconciliation",
+        ),
+        _read_capability(
+            now=now,
+            name=ACCOUNTING_CREDIT_MEMO_SEARCH,
+            display_name="Search Accounting CreditMemo",
+            purpose="Read paginated CreditMemo transactions for bank and card reconciliation evidence.",
+            resource_types="accounting_transaction",
+            operation="search",
+            selector_keys="start_position,max_results",
+            fact_hints="QuickBooks CreditMemo bank credit card ledger transaction reconciliation",
+        ),
+        _read_capability(
+            now=now,
+            name=ACCOUNTING_VENDOR_CREDIT_SEARCH,
+            display_name="Search Accounting VendorCredit",
+            purpose="Read paginated VendorCredit transactions for bank and card reconciliation evidence.",
+            resource_types="accounting_transaction",
+            operation="search",
+            selector_keys="start_position,max_results",
+            fact_hints="QuickBooks VendorCredit bank credit card ledger transaction reconciliation",
+        ),
+        _read_capability(
+            now=now,
+            name=ACCOUNTING_JOURNAL_ENTRY_SEARCH,
+            display_name="Search Accounting JournalEntry",
+            purpose="Read paginated JournalEntry transactions for bank and card reconciliation evidence.",
+            resource_types="accounting_transaction",
+            operation="search",
+            selector_keys="start_position,max_results",
+            fact_hints="QuickBooks JournalEntry bank credit card ledger transaction reconciliation",
         ),
         _read_capability(
             now=now,

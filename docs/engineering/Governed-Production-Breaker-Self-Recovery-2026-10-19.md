@@ -126,6 +126,18 @@ readback fails, it attempts to disable the unverified recovery timer
 and reports failure. No new scheduler, signer, policy store, release
 engine, or provider-write authority is introduced.
 
+**Pair-only scoped install (source-only candidate):** The existing installer
+also accepts `--activate --activate-breaker-recovery --recovery-units-only`
+when invoked **after** an independently authenticated, exact-source Root
+release admission. This narrowly stages just the existing recovery service and
+timer, checks that the preinstalled recovery manager is private and byte-equal
+to the reviewed source, rejects occupied unit targets, and confirms timer
+activation. It leaves the support-repair worker files, source symlink, and
+timer unchanged. Failed activation disables the recovery timer and removes
+only newly staged recovery unit files. The mode does not itself issue an
+approval or satisfy the production manager's immutable proof and rollback
+requirements; it must not be invoked directly to bypass native governance.
+
 **Authority boundary:** This flag is an installation mechanism, **not**
 production approval. Do not invoke it on Jason's live host merely
 because the code is merged or because the breaker is currently open.

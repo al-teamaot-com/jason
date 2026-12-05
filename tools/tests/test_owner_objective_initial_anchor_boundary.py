@@ -164,3 +164,94 @@ def test_initial_native_observation_uses_existing_readonly_lock_without_creating
     monkeypatch.setattr(install,"run",run)
     result=install.InitialAnchorHost(p,"c"*40,"d"*40).native_observation()
     assert result=={key:value for key,value in observed.items() if key!="own_plan_records"}
+
+
+def test_settled_native_probe_resolves_original_coordinated_claim_verifier():
+    # Historical claim readback imports scoped_backport_coordinated from its
+    # existing root-installed namespace, not from owner-objective/trusted.
+    assert (
+        "sys.path[:0]=['/usr/local/lib/jason/scoped-backport',"
+        "'/usr/local/lib/jason/owner-objective/trusted']"
+    ) in install.INITIAL_SETTLED_NATIVE_PROBE
+    assert "store.historical_native_claim(" in install.INITIAL_SETTLED_NATIVE_PROBE
+
+
+def test_initial_retired_freeze_binds_root_attested_normal_release_policy(tmp_path, monkeypatch):
+    from tools import scoped_backport_component_readback as reader
+    monkeypatch.setattr(install, "INITIAL_FREEZE", tmp_path / "retired-marker")
+    monkeypatch.setattr(install, "NATIVE", Path(reader.__file__).parent.parent)
+    monkeypatch.setattr(install, "root_dir", lambda _: None)
+    monkeypatch.setattr(reader, "root_attested_reader_install", lambda: install.NATIVE)
+    monkeypatch.setattr(reader, "accepted_retirement_proof", lambda: {
+        "status": "verified_system_manager", "engineering_retired": True,
+        "operational_ready": True})
+    current = {"schema_version": "3.0", "release_policy_sha256": "a" * 64}
+    monkeypatch.setattr(reader, "verify_live", lambda: current)
+    host = install.InitialAnchorHost(p, "c" * 40, "d" * 40)
+    assert host._freeze() == "a" * 64
+    # A retired marker alone cannot authorize admission without the live
+    # signed-manager proof, and schema-2 legacy readback cannot replace it.
+    monkeypatch.setattr(reader, "accepted_retirement_proof", lambda: {
+        "status": "not_verified", "engineering_retired": True, "operational_ready": True})
+    with pytest.raises(PermissionError, match="INITIAL_RETIRED_MANAGER_PROOF"):
+        host._freeze()
+    monkeypatch.setattr(reader, "accepted_retirement_proof", lambda: {
+        "status": "verified_system_manager", "engineering_retired": True,
+        "operational_ready": True})
+    current["schema_version"] = "2.0"
+    with pytest.raises(PermissionError, match="INITIAL_RETIRED_NORMAL_POLICY"):
+        host._freeze()
+    current["schema_version"] = "3.0"
+    current["release_policy_sha256"] = "invalid"
+    with pytest.raises(PermissionError, match="INITIAL_RETIRED_NORMAL_POLICY"):
+        host._freeze()
+
+
+@pytest.mark.parametrize(
+    ("native_review", "executor_state", "listener_state", "self_cgroup", "locked", "uid", "allowed"),
+    [
+        (False, "inactive", "active", False, False, 1000, True),
+        (False, "activating", "active", True, True, 0, False),
+        (True, "activating", "active", True, True, 0, True),
+        (True, "active", "active", True, True, 0, True),
+        (True, "activating", "active", False, True, 0, False),
+        (True, "activating", "active", True, False, 0, False),
+        (True, "activating", "active", True, True, 1000, False),
+        (True, "failed", "active", True, True, 0, False),
+        (True, "activating", "inactive", True, True, 0, False),
+    ],
+)
+def test_initial_executor_self_review_only_allows_its_own_root_service(
+    monkeypatch, native_review, executor_state, listener_state,
+    self_cgroup, locked, uid, allowed,
+):
+    host = install.InitialAnchorHost(p, "c"*40, "d"*40)
+    host._native_teams_review = native_review
+    if locked:
+        host._initial_lock = object()
+    states = {p.UNITS[0]: executor_state, p.UNITS[1]: listener_state}
+    monkeypatch.setattr(install, "state", states.__getitem__)
+    monkeypatch.setattr(install.os, "geteuid", lambda: uid)
+    original = Path.read_text
+    text = ("0::/system.slice/" + p.UNITS[0] + "\n") if self_cgroup else (
+        "0::/user.slice/user-1000.slice/session-1.scope\n")
+    monkeypatch.setattr(Path, "read_text",
+                        lambda self, *args, **kwargs: text if str(self) == "/proc/self/cgroup"
+                        else original(self, *args, **kwargs))
+    assert host._review_executor_ready() is allowed
+
+
+def test_initial_executor_self_review_unreadable_kernel_cgroup_denies(monkeypatch):
+    host = install.InitialAnchorHost(p, "c"*40, "d"*40)
+    host._native_teams_review = True
+    host._initial_lock = object()
+    monkeypatch.setattr(install, "state",
+                        lambda unit: "active" if unit == p.UNITS[1] else "activating")
+    monkeypatch.setattr(install.os, "geteuid", lambda: 0)
+    original = Path.read_text
+    def read_text(self, *args, **kwargs):
+        if str(self) == "/proc/self/cgroup":
+            raise PermissionError("unavailable")
+        return original(self, *args, **kwargs)
+    monkeypatch.setattr(Path, "read_text", read_text)
+    assert host._review_executor_ready() is False

@@ -146,6 +146,42 @@ class DockerBoundaryTests(unittest.TestCase):
         with self.assertRaises(isolation.IsolationError):
             isolation.verify_backend(ci, uid=1001, marker_test=True, runner=fake)
 
+    def test_independent_hosted_runners_may_share_cloned_docker_id(self):
+        def receipt(workstream, runner, boot):
+            return {
+                "schema_version": "2.0", "workstream": workstream,
+                "runner_name": runner, "runner_boot_id_sha256": boot * 64,
+                "runner_os": "Linux", "docker_endpoint": "unix:///var/run/docker.sock",
+                "local_docker_socket_verified": True,
+                "production_host_markers_absent": True,
+                "disposable_container_verified": True,
+                "docker_id": "same-image-cloned-daemon-id",
+                "github_sha": "a" * 40,
+            }
+        rows = [receipt("teams", "hosted-a", "1"),
+                receipt("operations", "hosted-b", "2")]
+        expected = frozenset({"teams", "operations"})
+        # A fixed VM image can carry the same Docker ID on different hosts.
+        self.assertIsNone(isolation.verify_independent_workstream_receipts(
+            rows, expected_workstreams=expected))
+        from copy import deepcopy
+        for change in (
+            {"schema_version": "1.0"},
+            {"runner_name": "hosted-a"},
+            {"runner_boot_id_sha256": "1" * 64},
+            {"docker_endpoint": "tcp://remote:2375"},
+            {"local_docker_socket_verified": False},
+            {"production_host_markers_absent": False},
+            {"disposable_container_verified": False},
+            {"docker_id": ""},
+            {"github_sha": "b" * 40},
+        ):
+            forged = deepcopy(rows)
+            forged[1].update(change)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                isolation.verify_independent_workstream_receipts(
+                    forged, expected_workstreams=expected)
+
     def test_stage_scoping_preserves_independent_root_control(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
