@@ -2863,6 +2863,13 @@ def build_mcp_candidate(
     state_root: Path,
     candidate_sha: str,
 ) -> tuple[str, str, str]:
+    # The existing release path can opt into the same isolated artifact
+    # handoff. When not configured, preserve its historical behavior.
+    isolated = os.environ.get("JASON_MCP_BUILDER_DOCKER_HOST", "")
+    if isolated:
+        ready = prepare_isolated_mcp_artifact(repo, state_root, candidate_sha, isolated)
+        return (ready["candidate_image_tag"], ready["candidate_image_digest"],
+                ready["base_image_digest"])
     path = worktree(repo, state_root, candidate_sha)
     # Match runtime build isolation so MCP retries cannot retag accepted evidence.
     tag = f"jason-mcp:release-{candidate_sha[:12]}-{secrets.token_hex(6)}"

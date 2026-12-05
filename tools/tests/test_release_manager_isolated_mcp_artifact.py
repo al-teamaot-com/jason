@@ -169,3 +169,21 @@ def test_foreign_ambient_docker_host_fails_before_checkout_or_transfer():
             m.prepare_isolated_mcp_artifact(Path("/tmp/repo"), m.DEFAULT_STATE, SHA, SOCK)
     checkout.assert_not_called()
     transfer.assert_not_called()
+
+
+
+def test_existing_release_manager_mcp_build_reuses_configured_isolated_handoff():
+    repo = Path("/tmp/reviewed-repo")
+    state = m.DEFAULT_STATE
+    ready = {
+        "candidate_image_tag": TAG,
+        "candidate_image_digest": IMAGE,
+        "base_image_digest": BASE,
+    }
+    with patch.dict(m.os.environ, {"JASON_MCP_BUILDER_DOCKER_HOST": SOCK}), \
+         patch.object(m, "prepare_isolated_mcp_artifact", return_value=ready) as prepare, \
+         patch.object(m, "worktree") as legacy:
+        result = m.build_mcp_candidate(repo, state, SHA)
+    assert result == (TAG, IMAGE, BASE)
+    prepare.assert_called_once_with(repo, state, SHA, SOCK)
+    legacy.assert_not_called()
