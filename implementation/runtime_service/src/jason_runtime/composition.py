@@ -610,6 +610,7 @@ class RuntimeSettings:
         "/var/lib/jason/openclaw/windows-time-source-shadow.sqlite3"
     )
     windows_time_source_shadow_cadence_minutes: int = 15
+    registered_json_shadow_registry: Path = Path("/var/lib/jason/openclaw/json-playbooks.sqlite3")
     autonomy_review_enabled: bool = False
     # The HTTP process must accept authenticated approval responses even
     # when scheduled review generation runs only in the maintenance child.
@@ -1105,6 +1106,8 @@ class RuntimeSettings:
             windows_time_source_shadow_cadence_minutes=int(
                 os.getenv("JASON_WINDOWS_TIME_SOURCE_SHADOW_CADENCE_MINUTES", "15")
             ),
+            registered_json_shadow_registry=Path(os.getenv(
+                "JASON_JSON_PLAYBOOK_DB", "/var/lib/jason/openclaw/json-playbooks.sqlite3")),
             autonomy_review_enabled=os.getenv(
                 "JASON_PLAYBOOK_AUTONOMY_REVIEW_ENABLED", "false"
             ).strip().casefold() in {"1", "true", "yes", "on"},
