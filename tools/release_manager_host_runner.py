@@ -2863,6 +2863,13 @@ def build_mcp_candidate(
     state_root: Path,
     candidate_sha: str,
 ) -> tuple[str, str, str]:
+    # The existing release path can opt into the same isolated artifact
+    # handoff. When not configured, preserve its historical behavior.
+    isolated = os.environ.get("JASON_MCP_BUILDER_DOCKER_HOST", "")
+    if isolated:
+        ready = prepare_isolated_mcp_artifact(repo, state_root, candidate_sha, isolated)
+        return (ready["candidate_image_tag"], ready["candidate_image_digest"],
+                ready["base_image_digest"])
     path = worktree(repo, state_root, candidate_sha)
     # Match runtime build isolation so MCP retries cannot retag accepted evidence.
     tag = f"jason-mcp:release-{candidate_sha[:12]}-{secrets.token_hex(6)}"
@@ -2883,6 +2890,163 @@ def build_mcp_candidate(
             ]
         )
         return tag, image_id(tag), base_id
+    finally:
+        remove_worktree(repo, path)
+
+
+# This optional, explicitly selected artifact preparation runs only on the
+# already connected rootless builder. It never grants Root stage or Owner
+# promotion authority, and leaves the normal production runner unchanged.
+PRODUCTION_DOCKER_HOST = "unix:///var/run/docker.sock"
+
+
+def _checked_isolated_mcp_builder(host: str) -> str:
+    if os.geteuid() == 0 or not host.startswith("unix:///"):
+        raise ReleaseManagerError("MCP isolated builder requires an unprivileged local socket")
+    path = Path(host[len("unix://"):])
+    parent = Path(f"/run/user/{os.getuid()}")
+    if path.parent != parent or path.is_symlink() or not path.name:
+        raise ReleaseManagerError("MCP builder socket must reside directly in the user runtime")
+    try:
+        info = path.lstat()
+        directory = parent.lstat()
+    except OSError as exc:
+        raise ReleaseManagerError("MCP isolated builder socket is unavailable") from exc
+    if (not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid()
+            or not stat.S_ISDIR(directory.st_mode)
+            or directory.st_uid != os.getuid() or directory.st_mode & 0o077):
+        raise ReleaseManagerError("MCP isolated builder socket custody invalid")
+    try:
+        daemon = json.loads(run(
+            ["docker", "--host", host, "info", "--format", "{{json .}}"],
+            timeout=30,
+        ))
+    except (ValueError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        raise ReleaseManagerError("MCP isolated builder daemon attestation failed") from exc
+    root = daemon.get("DockerRootDir")
+    if (not isinstance(root, str) or not Path(root).is_absolute()
+            or not Path(root).resolve().is_relative_to(Path.home().resolve())
+            or "name=rootless" not in daemon.get("SecurityOptions", [])):
+        raise ReleaseManagerError("MCP isolated builder is not a verified rootless daemon")
+    return host
+
+
+def _docker_image_digest(host: str, image: str) -> str:
+    return run([
+        "docker", "--host", host, "image", "inspect", image,
+        "--format", "{{.Id}}",
+    ], timeout=45)
+
+
+def _transfer_verified_mcp_image(
+    source_host: str, target_host: str, image: str, digest: str,
+) -> None:
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+        raise ReleaseManagerError("MCP transfer requires exact image digest")
+    if _docker_image_digest(source_host, image) != digest:
+        raise ReleaseManagerError("MCP transfer source image identity mismatch")
+    try:
+        observed = _docker_image_digest(target_host, image)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        observed = ""
+    if observed and observed != digest:
+        raise ReleaseManagerError("MCP destination tag was already occupied")
+    if not observed:
+        # Stream directly, without temporary image files or shell pipelines.
+        # Source uses only docker save; destination only docker load.
+        with tempfile.TemporaryFile() as errors:
+            producer = subprocess.Popen(
+                ["docker", "--host", source_host, "image", "save", image],
+                stdout=subprocess.PIPE, stderr=errors,
+            )
+            try:
+                consumer = subprocess.Popen(
+                    ["docker", "--host", target_host, "image", "load"],
+                    stdin=producer.stdout, stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                )
+                assert producer.stdout is not None
+                producer.stdout.close()
+                try:
+                    consumer.communicate(timeout=1200)
+                    producer.wait(timeout=60)
+                except subprocess.TimeoutExpired as exc:
+                    consumer.kill()
+                    producer.kill()
+                    consumer.communicate()
+                    producer.wait()
+                    raise ReleaseManagerError("MCP image transfer timed out") from exc
+                if consumer.returncode or producer.returncode:
+                    raise ReleaseManagerError("MCP image transfer was not successful")
+            except BaseException:
+                if producer.poll() is None:
+                    producer.kill()
+                    producer.wait()
+                raise
+    if _docker_image_digest(target_host, image) != digest:
+        raise ReleaseManagerError("MCP transferred image digest does not match")
+
+
+def prepare_isolated_mcp_artifact(
+    repo: Path, state_root: Path, candidate_sha: str, builder_host: str,
+) -> dict[str, Any]:
+    """Prepare an exact MCP image; Root review, stage and Teams approval stay separate."""
+    candidate_sha = exact_sha(candidate_sha, "candidate_sha")
+    host = _checked_isolated_mcp_builder(builder_host)
+    # The existing Root-attested MCP baseline must be read from the accepted
+    # production daemon, never from an ambient DOCKER_HOST or a mutable tag.
+    if os.environ.get("DOCKER_HOST", PRODUCTION_DOCKER_HOST) != PRODUCTION_DOCKER_HOST:
+        raise ReleaseManagerError("ambient Docker daemon cannot select the MCP baseline")
+    path = worktree(repo, state_root, candidate_sha)
+    tag = f"jason-mcp:release-{candidate_sha[:12]}-{secrets.token_hex(6)}"
+    try:
+        base, base_digest = verified_mcp_preproduction_base(state_root)
+        _transfer_verified_mcp_image(PRODUCTION_DOCKER_HOST, host, base, base_digest)
+        try:
+            _docker_image_digest(host, tag)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            pass
+        else:
+            raise ReleaseManagerError("MCP isolated candidate tag already exists")
+        run([
+            "docker", "--host", host, "build", "--pull=false",
+            "--network", "host", "--build-arg", f"BASE_IMAGE={base}",
+            "--label", f"org.opencontainers.image.revision={candidate_sha}",
+            "--label", f"com.teamaot.jason.source_revision={candidate_sha}",
+            "-t", tag, "-f",
+            str(path / "infrastructure" / "jason-mcp" / "Dockerfile"),
+            str(path),
+        ], timeout=1800)
+        digest = _docker_image_digest(host, tag)
+        if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+            raise ReleaseManagerError("MCP isolated image digest invalid")
+        run([
+            "docker", "--host", host, "run", "--rm", "--pull", "never",
+            "--network", "none", "--read-only", "--cap-drop", "ALL",
+            "--security-opt", "no-new-privileges", "--pids-limit", "64",
+            "--user", "1000:1000", "--entrypoint", "python", tag, "-B",
+            "-c", "import jason_mcp.server, jason_mcp.release_approval_request",
+        ], timeout=90)
+        labels = json.loads(run([
+            "docker", "--host", host, "image", "inspect", tag,
+            "--format", "{{json .Config.Labels}}",
+        ], timeout=45))
+        if any(labels.get(field) != candidate_sha for field in (
+            "org.opencontainers.image.revision",
+            "com.teamaot.jason.source_revision",
+        )):
+            raise ReleaseManagerError("MCP isolated source labels mismatch")
+        _transfer_verified_mcp_image(host, PRODUCTION_DOCKER_HOST, tag, digest)
+        return {
+            "status": "isolated_mcp_artifact_staged_not_release_eligible",
+            "candidate_sha": candidate_sha,
+            "base_image_digest": base_digest,
+            "candidate_image_digest": digest,
+            "candidate_image_tag": tag,
+            "root_stage_required": True,
+            "signed_teams_approval_required": True,
+            "production_container_modified": False,
+        }
     finally:
         remove_worktree(repo, path)
 
@@ -9062,6 +9226,10 @@ def main() -> int:
     prepare.add_argument("--owner-approved", action="store_true")
     prepare.add_argument("--reissue-rolled-back", action="store_true")
 
+    isolated = sub.add_parser("isolated-mcp-artifact")
+    isolated.add_argument("--candidate-sha", required=True)
+    isolated.add_argument("--builder-host", default=None,
+                          help="Rootless unix socket (or configure JASON_MCP_BUILDER_DOCKER_HOST)")
     preprod = sub.add_parser("preprod")
     preprod.add_argument("--release-id", required=True)
 
@@ -9234,6 +9402,12 @@ def main() -> int:
         return 0
     state_root.mkdir(parents=True, exist_ok=True, mode=0o700)
 
+    if args.command == "isolated-mcp-artifact":
+        host = args.builder_host or os.environ.get("JASON_MCP_BUILDER_DOCKER_HOST", "")
+        print(json.dumps(prepare_isolated_mcp_artifact(
+            repo, state_root, args.candidate_sha, host,
+        ), sort_keys=True))
+        return 0
     if args.command == "create":
         record = create_record(
             repo=repo,
