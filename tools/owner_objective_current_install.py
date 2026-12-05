@@ -2157,7 +2157,7 @@ class InitialAnchorHost(RefreshHost):
             # queue until the read-only review returns. Admit only that exact
             # immutable first-trust packet; admission/activation still requires
             # an entirely drained queue and a fresh signed Teams claim.
-            need(len(pending) == 1 and getattr(self, "_initial_review_rollback", None),
+            need(len(pending) == 1 and self._native_teams_review,
                  "INITIAL_NATIVE_QUEUE_BUSY")
             packet = pending[0]
             need(re.fullmatch(r"[0-9a-f]{64}\.json", packet.name) is not None,
@@ -2165,20 +2165,28 @@ class InitialAnchorHost(RefreshHost):
             raw = read(packet, 1000, 0o600, maximum=196608, fixed_read=True)
             need(sha256(raw).hexdigest() == packet.stem, "INITIAL_NATIVE_QUEUE_BUSY")
             request = json.loads(raw)
-            need(isinstance(request, dict) and set(request) == {
-                "schema_version", "operation", "component_id", "candidate_sha",
-                "reviewed_sha", "rollback_sha", "action_id", "scope_schema_id",
-                "observation_id"} and request["schema_version"] == "1.0"
-                and request["operation"] == "prepare"
-                and request["component_id"] == "approval-infrastructure"
-                and request["candidate_sha"] == self.candidate
-                and request["reviewed_sha"] == self.reviewed
-                and request["rollback_sha"] == self._initial_review_rollback
-                and request["action_id"] == p.INITIAL_ANCHOR_ACTION
-                and request["scope_schema_id"] == p.INITIAL_ANCHOR_SCHEMA
-                and isinstance(request["observation_id"], str)
+            need(isinstance(request, dict) and request.get("schema_version") == "1.0"
+                and request.get("component_id") == "approval-infrastructure"
+                and isinstance(request.get("observation_id"), str)
                 and re.fullmatch(r"[0-9a-f]{32}", request["observation_id"]) is not None,
                 "INITIAL_NATIVE_QUEUE_BUSY")
+            if getattr(self, "_initial_review_rollback", None) is None:
+                # Only the V1 worker's own immutable, read-only profile lookup.
+                # Activation still requires the entire queue to be drained.
+                need(set(request) == {"schema_version", "operation", "component_id",
+                     "observation_id"} and request["operation"] == "review",
+                     "INITIAL_NATIVE_QUEUE_BUSY")
+            else:
+                need(set(request) == {"schema_version", "operation", "component_id",
+                     "candidate_sha", "reviewed_sha", "rollback_sha", "action_id",
+                     "scope_schema_id", "observation_id"}
+                     and request["operation"] == "prepare"
+                     and request["candidate_sha"] == self.candidate
+                     and request["reviewed_sha"] == self.reviewed
+                     and request["rollback_sha"] == self._initial_review_rollback
+                     and request["action_id"] == p.INITIAL_ANCHOR_ACTION
+                     and request["scope_schema_id"] == p.INITIAL_ANCHOR_SCHEMA,
+                     "INITIAL_NATIVE_QUEUE_BUSY")
         records = json.loads(run("/usr/bin/python3", "-I", "-B", "-c", INITIAL_SETTLED_NATIVE_PROBE, timeout=120))
         need(records == expected, "INITIAL_NATIVE_CLAIM_OR_OUTCOME_CHANGED")
         native_names = set(p.CAPABILITIES.values())
