@@ -425,3 +425,124 @@ def test_root_host_fingerprint_only_projects_signed_retired_timer(monkeypatch):
     monkeypatch.setattr(obj,"manager_proof",lambda:{"engineering_retired":False})
     with pytest.raises(PermissionError,match="SIGNED_MANAGER_REQUIRED"):
         obj.retirement_protected_health(signed_retired_watchdog_only=True)
+
+
+def _retired_pause_preflight_fixture(monkeypatch):
+    """Reviewed profile binds an absent pause to unchanged Root/Owner evidence."""
+    from pathlib import Path
+    pause = canonical({
+        "schema_version": "1.0", "status": "paused_by_owner",
+        "scope": {"action": "TEMPORARY_OWNER_ENGINEERING_PAUSE_FOR_TEAMS_RELEASE",
+                  "owner_identity": "verified_licensed_jason_owner"},
+        "scope_sha256": "a" * 64,
+        "recovery": "Only the exact matching Owner pause receipt may be removed after coordinated Teams completion",
+    })
+    root = canonical({"state": "accepted"})
+    digest_pause = sha256(pause).hexdigest()
+    escrow = n.PAUSE.parent / "owner-pause-retired" / (digest_pause + ".json")
+    retirement_path = escrow.with_suffix(".retirement-receipt.json")
+    release = "release-0b7a3a2b2b68c56a"
+    receipt = {
+        "action": "RETIRE_EXACT_OWNER_ENGINEERING_PAUSE_AFTER_VERIFIED_TEAMS_COMPLETION",
+        "original_sha256": digest_pause, "pause_scope_sha256": "a" * 64,
+        "original_pause_path": str(n.PAUSE),
+        "preserved_original_path": str(escrow),
+        "accepted_root_engineering_retirement_sha256": sha256(root).hexdigest(),
+        "root_release_status": "verified_component_release",
+        "completion_release_id": release,
+        "root_retirement_altered": False, "engineering_services_activated": False,
+        "production_release_performed": False,
+    }
+    receipt_bytes = canonical(receipt)
+    profile = {
+        "schema_version": "1.0", "mode": "retired_owner_pause_review_only",
+        "original_pause_sha256": digest_pause,
+        "pause_retirement_record_sha256": sha256(receipt_bytes).hexdigest(),
+        "accepted_retirement_sha256": sha256(root).hexdigest(),
+        "verified_release_id": release,
+        "active_pause_path": str(n.PAUSE),
+        "escrow_original_path": str(escrow),
+        "escrow_record_path": str(retirement_path),
+        "require_active_pause_absent": True,
+        "production_authority": False, "provider_writes": False,
+    }
+    unrelated = n.PAUSE.parent / "unrelated-immutable-control.json"
+    rows = {escrow: pause, retirement_path: receipt_bytes,
+            n.RETIRE_RECEIPT: root, unrelated: b"unchanged"}
+    ownership = {escrow: (1000, 0o600), retirement_path: (1000, 0o600),
+                 n.RETIRE_RECEIPT: (0, 0o444), unrelated: (0, 0o600)}
+    def read(path, uid, mode):
+        assert (uid,mode) == ownership[path]
+        return rows[path]
+    obj = n.EngineeringRetirement.__new__(n.EngineeringRetirement)
+    obj.code = {"config/operations/engineering-postpause-review-v1.json": canonical(profile)}
+    obj.p = {"read": read, "CONTROLS": {
+        n.PAUSE: (1000, 0o600, "a"*64),
+        unrelated: (0, 0o600, sha256(b"unchanged").hexdigest())}}
+    monkeypatch.setattr(n.os.path, "lexists", lambda path: path != n.PAUSE)
+    monkeypatch.setattr(Path, "is_symlink", lambda path: False)
+    return obj, rows, profile, receipt, escrow, retirement_path, unrelated
+
+
+def test_signed_retired_controller_only_recognizes_verified_archived_owner_pause(monkeypatch):
+    obj,rows,profile,receipt,escrow,retirement_path,other = (
+        _retired_pause_preflight_fixture(monkeypatch))
+    assert obj.verified_retired_pause_escrow() is True
+    controls = obj.retirement_control_bytes(signed_retired_watchdog_only=True)
+    assert controls == {str(n.PAUSE): "absent",
+                        str(other): sha256(b"unchanged").hexdigest()}
+    with pytest.raises(PermissionError, match="RETIREMENT_REQUIRED_CONTROL_MISSING"):
+        obj.retirement_control_bytes()
+
+
+@pytest.mark.parametrize("mutation,expected", [
+    ("archive", "HASH_OR_ROOT_RETIREMENT"),
+    ("record", "HASH_OR_ROOT_RETIREMENT"),
+    ("root", "HASH_OR_ROOT_RETIREMENT"),
+    ("foreign_receipt", "RECEIPT_INVALID"),
+    ("foreign_owner", "HASH_OR_ROOT_RETIREMENT"),
+    ("foreign_path", "PROFILE_OR_LIVE_STATE"),
+    ("foreign_live_pause", "PROFILE_OR_LIVE_STATE"),
+    ("foreign_control", "RETIREMENT_REQUIRED_CONTROL_MISSING"),
+])
+def test_retired_pause_escrow_foreign_or_missing_evidence_fails_closed(
+    monkeypatch,mutation,expected,
+):
+    obj,rows,profile,receipt,escrow,retirement_path,other = (
+        _retired_pause_preflight_fixture(monkeypatch))
+    if mutation == "archive":
+        rows[escrow] += b"tampered"
+    elif mutation == "record":
+        rows[retirement_path] += b"tampered"
+    elif mutation == "root":
+        rows[n.RETIRE_RECEIPT] += b"tampered"
+    elif mutation == "foreign_receipt":
+        receipt["engineering_services_activated"] = True
+        rows[retirement_path] = canonical(receipt)
+        profile["pause_retirement_record_sha256"] = sha256(rows[retirement_path]).hexdigest()
+        obj.code["config/operations/engineering-postpause-review-v1.json"] = canonical(profile)
+    elif mutation == "foreign_owner":
+        pause = json.loads(rows[escrow])
+        pause["scope"]["owner_identity"] = "unverified"
+        rows[escrow] = canonical(pause)
+        # Source-reviewed profile intentionally not rewritten.
+    elif mutation == "foreign_path":
+        profile["escrow_original_path"] = "/tmp/retired-owner-pause.json"
+        obj.code["config/operations/engineering-postpause-review-v1.json"] = canonical(profile)
+    elif mutation == "foreign_live_pause":
+        monkeypatch.setattr(n.os.path, "lexists", lambda path: True)
+    elif mutation == "foreign_control":
+        monkeypatch.setattr(n.os.path, "lexists", lambda path: False)
+    with pytest.raises((PermissionError, KeyError), match=expected):
+        if mutation == "foreign_live_pause":
+            obj.verified_retired_pause_escrow()
+        else:
+            obj.retirement_control_bytes(signed_retired_watchdog_only=True)
+
+
+def test_retired_pause_archive_missing_denied_even_with_valid_profile(monkeypatch):
+    obj,rows,profile,receipt,escrow,retirement_path,other = (
+        _retired_pause_preflight_fixture(monkeypatch))
+    del rows[retirement_path]
+    with pytest.raises(KeyError):
+        obj.retirement_control_bytes(signed_retired_watchdog_only=True)
