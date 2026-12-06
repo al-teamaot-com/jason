@@ -373,3 +373,120 @@ def test_read_only_first_trust_review_ignores_only_its_exact_immutable_prepare(t
         host._settled({})
     extra.unlink()
     own.unlink()
+
+
+def test_first_trust_stage_and_delivery_preflight_only_for_current_unsigned_offer(tmp_path, monkeypatch):
+    """The V1 worker may inspect its own exact staging/delivery, never another plan."""
+    import hashlib
+    import json
+    import sqlite3
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+    from tools import owner_objective_current_install as install
+
+    inbox = tmp_path / "inbox"
+    requests = inbox / "requests"
+    requests.mkdir(parents=True)
+    (inbox / "staging").mkdir()
+    private = tmp_path / "private"
+    private.mkdir()
+    offer_path = tmp_path / "first-trust-offer.json"
+    database = tmp_path / "approvals.sqlite3"
+    candidate, rollback = "d" * 40, "c" * 40
+    scope_digest, manifest_digest, profile_digest = "f" * 64, "e" * 64, "a" * 64
+    action = "ADMIT-EXACT-INITIAL-INDEPENDENT-ANCHOR"
+    schema = "initial-independent-anchor-admission-v1"
+    approval_id = "planapproval-objective-" + "b" * 32
+    offer_path.write_text(json.dumps(dict(
+        action_id=action, scope_schema_id=schema, candidate_sha=candidate,
+        reviewed_sha=candidate, rollback_sha=rollback, scope_sha256=scope_digest,
+        manifest_sha256=manifest_digest)))
+    (private / "review-approval-infrastructure.json").write_text(json.dumps({
+        "component_id": "approval-infrastructure", "profile_sha256": profile_digest}))
+    expiry = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat()
+    args = dict(action_id=action, scope_schema_id=schema,
+                component_id="approval-infrastructure", candidate_sha=candidate,
+                rollback_sha=rollback, scope_sha256=scope_digest,
+                manifest_sha256=manifest_digest, native_profile_sha256=profile_digest)
+    material = dict(
+        requests=[dict(capability_name="release.approval.maintenance.refresh",
+                       capability_version="1.0.0", arguments=args)],
+        scope=dict(plan_id="plan-" + approval_id,
+                   allowed_capabilities=["release.approval.maintenance.refresh"],
+                   expires_at=expiry))
+    host = object.__new__(install.InitialAnchorHost)
+    host.p = SimpleNamespace(
+        SPOOL=inbox, PRIVATE=private, APPROVAL_DB=database,
+        INITIAL_ANCHOR_OFFER=offer_path, INITIAL_ANCHOR_OFFER_MAX_BYTES=262144,
+        INITIAL_ANCHOR_ACTION=action, INITIAL_ANCHOR_SCHEMA=schema,
+        CAPABILITIES={"maintenance": "release.approval.maintenance.refresh"})
+    host.candidate = host.reviewed = candidate
+    host._native_teams_review = True
+    snapshots = {}
+    monkeypatch.setattr(install, "run", lambda *a, **kw: json.dumps(snapshots).encode())
+    monkeypatch.setattr(install, "read", lambda path, *a, **kw: Path(path).read_bytes())
+    with sqlite3.connect(database) as db:
+        db.executescript("""
+            CREATE TABLE universal_plan_requests(approval_id TEXT,material_json TEXT);
+            CREATE TABLE universal_plan_progress(approval_id TEXT,state TEXT,progress_json TEXT);
+            CREATE TABLE plan_proposals(approval_id TEXT,proposal_json TEXT);
+            CREATE TABLE approval_decision_receipts(approval_id TEXT);
+            CREATE TABLE plan_grants(approval_id TEXT);
+            CREATE TABLE approval_continuation_claims(approval_id TEXT);
+            CREATE TABLE universal_plan_step_results(approval_id TEXT);
+        """)
+
+    def place(packet):
+        raw = json.dumps(packet, sort_keys=True).encode()
+        path = requests / (hashlib.sha256(raw).hexdigest() + ".json")
+        path.write_bytes(raw)
+        return path
+
+    stage = dict(schema_version="1.0", operation="stage",
+                 approval_id=approval_id, material=material)
+    own = place(stage)
+    assert host._settled({}) == {}
+    own.unlink()
+    for changed in (
+        dict(stage, extra=True),
+        dict(stage, material={**material, "requests": [
+            {**material["requests"][0], "arguments": {**args, "scope_sha256": "0" * 64}}]}),
+        dict(stage, approval_id="not-an-original-plan"),
+    ):
+        bad = place(changed)
+        with pytest.raises(PermissionError, match="INITIAL_NATIVE_QUEUE_BUSY"):
+            host._settled({})
+        bad.unlink()
+
+    plan_dir = private / approval_id
+    plan_dir.mkdir()
+    (plan_dir / "enrollment.json").write_text(json.dumps({
+        "approval_id": approval_id, "material": material}))
+    with sqlite3.connect(database) as db:
+        db.execute("INSERT INTO universal_plan_requests VALUES(?,?)",
+                   (approval_id, json.dumps(material)))
+        db.execute("INSERT INTO universal_plan_progress VALUES(?,?,?)",
+                   (approval_id, "awaiting_approval", "{}"))
+        db.execute("INSERT INTO plan_proposals VALUES(?,?)",
+                   (approval_id, json.dumps({"approval_id": approval_id, "scope": {
+                       "allowed_capabilities": ["release.approval.maintenance.refresh"],
+                       "expires_at": expiry}})))
+    snapshots[approval_id] = {"status": "awaiting_step",
+                              "records": {"enrollment.json": "0" * 64}}
+    deliver = dict(schema_version="1.0", operation="deliver", approval_id=approval_id)
+    own = place(deliver)
+    assert host._settled(snapshots) == snapshots
+    with sqlite3.connect(database) as db:
+        db.execute("INSERT INTO approval_decision_receipts VALUES(?)", (approval_id,))
+    with pytest.raises(PermissionError, match="INITIAL_ORIGINAL_APPROVAL_STILL_ACTIVE"):
+        host._settled(snapshots)
+    with sqlite3.connect(database) as db:
+        db.execute("DELETE FROM approval_decision_receipts")
+    snapshots[approval_id]["records"]["delivery.json"] = "1" * 64
+    with pytest.raises(PermissionError, match="INITIAL_ORIGINAL_APPROVAL_STILL_ACTIVE"):
+        host._settled(snapshots)
+    snapshots[approval_id]["records"].pop("delivery.json")
+    host._native_teams_review = False
+    with pytest.raises(PermissionError, match="INITIAL_NATIVE_QUEUE_BUSY"):
+        host._settled(snapshots)
+    own.unlink()
