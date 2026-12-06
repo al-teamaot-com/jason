@@ -2159,6 +2159,7 @@ class InitialAnchorHost(RefreshHost):
 
     def _settled(self, expected):
         p = self.p
+        own_delivery_id = None
         pending = tuple((p.SPOOL / "requests").iterdir())
         need(not any((p.SPOOL / "staging").iterdir()), "INITIAL_NATIVE_QUEUE_BUSY")
         if pending:
@@ -2174,28 +2175,78 @@ class InitialAnchorHost(RefreshHost):
             raw = read(packet, 1000, 0o600, maximum=196608, fixed_read=True)
             need(sha256(raw).hexdigest() == packet.stem, "INITIAL_NATIVE_QUEUE_BUSY")
             request = json.loads(raw)
-            need(isinstance(request, dict) and request.get("schema_version") == "1.0"
-                and request.get("component_id") == "approval-infrastructure"
-                and isinstance(request.get("observation_id"), str)
-                and re.fullmatch(r"[0-9a-f]{32}", request["observation_id"]) is not None,
-                "INITIAL_NATIVE_QUEUE_BUSY")
-            if getattr(self, "_initial_review_rollback", None) is None:
-                # Only the V1 worker's own immutable, read-only profile lookup.
-                # Activation still requires the entire queue to be drained.
-                need(set(request) == {"schema_version", "operation", "component_id",
-                     "observation_id"} and request["operation"] == "review",
+            need(isinstance(request, dict) and request.get("schema_version") == "1.0",
+                 "INITIAL_NATIVE_QUEUE_BUSY")
+            kind = request.get("operation")
+            if (kind in ("stage", "deliver")
+                    and getattr(self, "_initial_review_rollback", None) is None):
+                # The original V1 worker still holds its own packet when it
+                # performs read-only preflight. Admit no other packet, release,
+                # or signed/claimed action; actual installation still requires
+                # an empty queue and an independently signed Owner decision.
+                approval_id = request.get("approval_id")
+                need(isinstance(approval_id, str) and
+                     re.fullmatch(r"planapproval-(?:objective-)?[0-9a-f]{32}", approval_id),
                      "INITIAL_NATIVE_QUEUE_BUSY")
+                if kind == "stage":
+                    need(set(request) == {"schema_version", "operation", "approval_id", "material"},
+                         "INITIAL_NATIVE_QUEUE_BUSY")
+                    material = request["material"]
+                else:
+                    need(set(request) == {"schema_version", "operation", "approval_id"},
+                         "INITIAL_NATIVE_QUEUE_BUSY")
+                    enrolled = json.loads(read(p.PRIVATE / approval_id / "enrollment.json", 0, 0o600))
+                    need(enrolled.get("approval_id") == approval_id, "INITIAL_NATIVE_QUEUE_BUSY")
+                    material = enrolled.get("material")
+                offer = json.loads(read(p.INITIAL_ANCHOR_OFFER, 0, 0o444,
+                                        maximum=p.INITIAL_ANCHOR_OFFER_MAX_BYTES))
+                pointer = json.loads(read(p.PRIVATE / "review-approval-infrastructure.json",
+                                          0, 0o600))
+                steps = material.get("requests") if isinstance(material, dict) else None
+                scope = material.get("scope") if isinstance(material, dict) else None
+                step = steps[0] if isinstance(steps, list) and len(steps) == 1 else None
+                args = step.get("arguments") if isinstance(step, dict) else None
+                need(isinstance(args, dict) and isinstance(scope, dict)
+                     and scope.get("plan_id") == "plan-" + approval_id
+                     and scope.get("allowed_capabilities") == ["release.approval.maintenance.refresh"]
+                     and step.get("capability_name") == "release.approval.maintenance.refresh"
+                     and step.get("capability_version") == "1.0.0"
+                     and offer.get("action_id") == p.INITIAL_ANCHOR_ACTION
+                     and offer.get("scope_schema_id") == p.INITIAL_ANCHOR_SCHEMA
+                     and offer.get("candidate_sha") == self.candidate
+                     and offer.get("reviewed_sha") == self.reviewed
+                     and args.get("action_id") == p.INITIAL_ANCHOR_ACTION
+                     and args.get("scope_schema_id") == p.INITIAL_ANCHOR_SCHEMA
+                     and args.get("component_id") == "approval-infrastructure"
+                     and args.get("candidate_sha") == self.candidate
+                     and args.get("rollback_sha") == offer.get("rollback_sha")
+                     and args.get("scope_sha256") == offer.get("scope_sha256")
+                     and args.get("manifest_sha256") == offer.get("manifest_sha256")
+                     and pointer == {"component_id": "approval-infrastructure",
+                                     "profile_sha256": args.get("native_profile_sha256")},
+                     "INITIAL_NATIVE_QUEUE_BUSY")
+                if kind == "deliver":
+                    own_delivery_id = approval_id
             else:
-                need(set(request) == {"schema_version", "operation", "component_id",
-                     "candidate_sha", "reviewed_sha", "rollback_sha", "action_id",
-                     "scope_schema_id", "observation_id"}
-                     and request["operation"] == "prepare"
-                     and request["candidate_sha"] == self.candidate
-                     and request["reviewed_sha"] == self.reviewed
-                     and request["rollback_sha"] == self._initial_review_rollback
-                     and request["action_id"] == p.INITIAL_ANCHOR_ACTION
-                     and request["scope_schema_id"] == p.INITIAL_ANCHOR_SCHEMA,
+                need(request.get("component_id") == "approval-infrastructure"
+                     and isinstance(request.get("observation_id"), str)
+                     and re.fullmatch(r"[0-9a-f]{32}", request["observation_id"]) is not None,
                      "INITIAL_NATIVE_QUEUE_BUSY")
+                if getattr(self, "_initial_review_rollback", None) is None:
+                    need(set(request) == {"schema_version", "operation", "component_id",
+                         "observation_id"} and kind == "review",
+                         "INITIAL_NATIVE_QUEUE_BUSY")
+                else:
+                    need(set(request) == {"schema_version", "operation", "component_id",
+                         "candidate_sha", "reviewed_sha", "rollback_sha", "action_id",
+                         "scope_schema_id", "observation_id"}
+                         and kind == "prepare"
+                         and request["candidate_sha"] == self.candidate
+                         and request["reviewed_sha"] == self.reviewed
+                         and request["rollback_sha"] == self._initial_review_rollback
+                         and request["action_id"] == p.INITIAL_ANCHOR_ACTION
+                         and request["scope_schema_id"] == p.INITIAL_ANCHOR_SCHEMA,
+                         "INITIAL_NATIVE_QUEUE_BUSY")
         records = json.loads(run("/usr/bin/python3", "-I", "-B", "-c", INITIAL_SETTLED_NATIVE_PROBE, timeout=120))
         need(records == expected, "INITIAL_NATIVE_CLAIM_OR_OUTCOME_CHANGED")
         native_names = set(p.CAPABILITIES.values())
@@ -2229,11 +2280,20 @@ class InitialAnchorHost(RefreshHost):
                     original = json.loads(read(p.PRIVATE / approval_id / "enrollment.json", 0, 0o600))
                     expiry = original["material"]["scope"]["expires_at"]
                     cutoff = datetime.fromisoformat(expiry)
+                    # A freshly staged, still unsigned plan may pass only
+                    # its own exact in-flight Teams delivery preflight. The
+                    # original expired unsigned exception remains unchanged.
+                    now = datetime.now(timezone.utc)
+                    expired_unsigned = (now >= cutoff and
+                        set(records[approval_id]["records"]) ==
+                        {"enrollment.json", "delivery-claim.json", "delivery.json"})
+                    own_unsigned_delivery = (own_delivery_id == approval_id and
+                        now < cutoff and set(records[approval_id]["records"]) ==
+                        {"enrollment.json"})
                     need(phase == "awaiting_approval"
                          and expiry == proposal["scope"]["expires_at"]
-                         and cutoff.tzinfo is not None and datetime.now(timezone.utc) >= cutoff
-                         and set(records[approval_id]["records"]) ==
-                             {"enrollment.json", "delivery-claim.json", "delivery.json"},
+                         and cutoff.tzinfo is not None
+                         and (expired_unsigned or own_unsigned_delivery),
                          "INITIAL_ORIGINAL_APPROVAL_STILL_ACTIVE")
                     for table in ("approval_decision_receipts", "plan_grants",
                                   "approval_continuation_claims", "universal_plan_step_results"):
