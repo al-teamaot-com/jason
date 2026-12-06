@@ -2237,8 +2237,9 @@ class InitialAnchorHost(RefreshHost):
             need(self._native_teams_review and len(pending) in (1, 2),
                  "INITIAL_NATIVE_QUEUE_BUSY")
             if len(pending) == 2:
-                need(getattr(self, "_initial_review_rollback", None) is None,
-                     "INITIAL_NATIVE_QUEUE_BUSY")
+                # The exact original prepare review also runs while its own
+                # packet remains queued. Its rollback and action are checked
+                # below, and the other receipt is independently verified.
                 others = []
                 for candidate in pending:
                     need(re.fullmatch(r"[0-9a-f]{64}\.json", candidate.name) is not None,
