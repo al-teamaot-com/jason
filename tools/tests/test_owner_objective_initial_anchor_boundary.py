@@ -294,6 +294,8 @@ def test_first_trust_settled_probe_expired_unsigned_admission(
             return directory
         def _enrollment(self, path):
             return json.loads((path / "enrollment.json").read_text())
+        def _read(self, path):
+            return json.loads(path.read_text())
         def status(self, *, approval_id):
             return {"state": store_state}
     worker = SimpleNamespace(
@@ -530,3 +532,197 @@ def test_expired_undelivered_original_plan_only_unblocks_without_a_claim(
         with pytest.raises(PermissionError,
                            match="INITIAL_ORIGINAL_APPROVAL_STILL_ACTIVE"):
             host._settled(records)
+
+
+@pytest.mark.parametrize("change,accepted", [
+    ("valid", True), ("unexpired", False), ("native_claim", False),
+    ("wrong_signature", False), ("wrong_owner", False),
+    ("wrong_challenge", False), ("wrong_evidence", False),
+])
+def test_original_signed_unclaimed_expiry_requires_verified_gateway_and_no_claim(
+    tmp_path, monkeypatch, capsys, change, accepted
+):
+    """The actual isolated probe treats only an expired signed, unclaimed card as history."""
+    import hashlib
+    import types
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+    import tools
+    from tools.pmv4_teams_objective_admission import canonical
+
+    approval_id = "planapproval-objective-" + "b" * 32
+    folder = tmp_path / approval_id
+    folder.mkdir()
+    now = datetime.now(timezone.utc)
+    expiry = now + timedelta(minutes=5) if change == "unexpired" else now - timedelta(minutes=5)
+    issued = expiry - timedelta(minutes=6)
+    verified = issued + timedelta(seconds=10)
+    enrolled = {
+        "approval_id": approval_id, "plan_fingerprint": "a" * 64,
+        "staged_at": (issued - timedelta(minutes=1)).isoformat(),
+        "card_instance_challenge": "challenge", "provider_message_id": "provider-msg",
+        "material": {"scope": {"expires_at": expiry.isoformat()}, "requests": []},
+    }
+    signed = {
+        "kind": "conversation.turn", "channel": "msteams",
+        "issued_at": issued.isoformat(), "expires_at": (issued + timedelta(minutes=2)).isoformat(),
+        "message_id": "response-msg", "signature": "sig",
+        "transport_identity": {"microsoft_tenant_id": "tenant",
+                               "microsoft_object_id": "owner" if change != "wrong_owner" else "foreign",
+                               "authentication_assurance": "botframework-authenticated"},
+        "interaction": {"kind": "approval.submit", "decision": "approve",
+                        "approval_id": approval_id, "channel_response_id": "response-msg",
+                        "callback_reply_to_id": "provider-msg",
+                        "selections": {"card_challenge": "challenge" if change != "wrong_challenge" else "wrong"}},
+    }
+    if change == "wrong_signature":
+        signed["signature"] = "tampered"
+    evidence = hashlib.sha256(canonical({k: v for k, v in signed.items()
+                                          if k != "signature"})).hexdigest()
+    if change == "wrong_evidence":
+        evidence = "0" * 64
+    for name, obj in {
+        "enrollment.json": enrolled, "delivery.json": {},
+        "delivery-claim.json": {}, "verified-decision.json": {
+            "signed_envelope": signed, "plan_fingerprint": enrolled["plan_fingerprint"],
+            "evidence_sha256": evidence, "verified_at": verified.isoformat()},
+    }.items():
+        (folder / name).write_text(json.dumps(obj))
+    (folder / "root-plan.lock").write_text("")
+    if change == "native_claim":
+        (folder / "claim-0.json").write_text("{}")
+
+    class FakeStore:
+        def __init__(self):
+            self.root = tmp_path
+        def _plan(self, value):
+            assert value == approval_id
+            return folder
+        def _enrollment(self, path):
+            return json.loads((path / "enrollment.json").read_text())
+        def _read(self, path):
+            return json.loads(path.read_text())
+        def status(self, *, approval_id):
+            return {"state": "awaiting_step"}
+    def authenticate(envelope):
+        if envelope.get("signature") != "sig":
+            raise ValueError("invalid signed gateway")
+        return "original-gateway"
+    config = {"tenant_id": "tenant", "owner_oid": "owner"}
+    worker = SimpleNamespace(
+        CONFIG=tmp_path / "worker-config.json",
+        root_read=lambda path, *args, **kwargs: (
+            json.dumps(config).encode() if path == tmp_path / "worker-config.json"
+            else Path(path).read_bytes()),
+        verify_code_closure=lambda cfg: {},
+        gateway_verifier=lambda cfg, files: (
+            SimpleNamespace(authenticate=authenticate), frozenset({"original-gateway"})),
+    )
+    monkeypatch.setattr(tools, "owner_objective_root_worker", worker, raising=False)
+    monkeypatch.setitem(sys.modules, "tools.owner_objective_root_worker", worker)
+    store_module = types.ModuleType("tools.pmv4_teams_objective_store")
+    store_module.RootObjectiveStore = FakeStore
+    monkeypatch.setitem(sys.modules, store_module.__name__, store_module)
+    probe = compile(install.INITIAL_SETTLED_NATIVE_PROBE, "<signed-root-probe>", "exec")
+    if accepted:
+        exec(probe, {})
+        got = json.loads(capsys.readouterr().out)
+        assert got[approval_id]["status"] == "awaiting_step"
+        assert "verified-decision.json" in got[approval_id]["records"]
+        return
+    with pytest.raises((AssertionError, ValueError)):
+        exec(probe, {})
+
+
+@pytest.mark.parametrize("change,accepted", [
+    ("valid", True), ("missing_receipt", False), ("wrong_receipt_hash", False),
+    ("wrong_grant_scope", False), ("missing_grant", False),
+    ("native_claim", False), ("native_result", False),
+    ("unexpired", False), ("wrong_phase", False), ("wrong_reason", False),
+])
+def test_expired_signed_unclaimed_plan_matches_original_canonical_decision_only(
+    tmp_path, monkeypatch, change, accepted
+):
+    """A stale signed vote is preserved but never converted to authority or a native result."""
+    import sqlite3
+    from datetime import datetime, timedelta, timezone
+
+    aid = "planapproval-objective-" + "c" * 32
+    now = datetime.now(timezone.utc)
+    cutoff = now + timedelta(minutes=8) if change == "unexpired" else now - timedelta(minutes=8)
+    signed_at = cutoff - timedelta(minutes=3)
+    scope = {"expires_at": cutoff.isoformat(),
+             "allowed_capabilities": ["release.approval.maintenance.refresh"]}
+    signed_proof = {"evidence_sha256": "e" * 64, "plan_fingerprint": "f" * 64,
+                    "signed_envelope": {"message_id": "signed-original"}}
+    root = tmp_path / "root"
+    folder = root / aid
+    folder.mkdir(parents=True)
+    (folder / "enrollment.json").write_text(json.dumps({
+        "approval_id": aid, "plan_fingerprint": "f" * 64,
+        "material": {"scope": scope}}))
+    (folder / "verified-decision.json").write_text(json.dumps(signed_proof))
+    for name in ("delivery.json", "delivery-claim.json"):
+        (folder / name).write_text("{}")
+
+    spool = tmp_path / "spool"
+    for sub in ("requests", "staging"):
+        (spool / sub).mkdir(parents=True)
+    database = tmp_path / "approvals.sqlite3"
+    with sqlite3.connect(database) as db:
+        db.executescript("""
+            CREATE TABLE universal_plan_requests(approval_id TEXT,material_json TEXT);
+            CREATE TABLE universal_plan_progress(approval_id TEXT,state TEXT,progress_json TEXT);
+            CREATE TABLE plan_proposals(approval_id TEXT,proposal_json TEXT);
+            CREATE TABLE approval_decision_receipts(approval_id TEXT,response_json TEXT);
+            CREATE TABLE plan_grants(plan_id TEXT,approval_id TEXT,approver TEXT,
+                                     fingerprint TEXT,scope_json TEXT,decided_at TEXT);
+            CREATE TABLE approval_continuation_claims(approval_id TEXT);
+            CREATE TABLE universal_plan_step_results(approval_id TEXT);
+        """)
+        material = {"requests": [{"capability_name": "release.approval.maintenance.refresh",
+                                  "arguments": {}}]}
+        db.execute("INSERT INTO universal_plan_requests VALUES(?,?)",
+                   (aid, json.dumps(material)))
+        db.execute("INSERT INTO universal_plan_progress VALUES(?,?,?)",
+                   (aid, "blocked" if change == "wrong_phase" else "indeterminate",
+                    json.dumps({"reason_code": "foreign" if change == "wrong_reason"
+                                else "native_verified_receipt_pending"})))
+        db.execute("INSERT INTO plan_proposals VALUES(?,?)",
+                   (aid, json.dumps({"approval_id": aid, "scope": scope})))
+        receipt = {"approval_id": aid, "decision": "approve", "channel": "microsoft_teams",
+                   "authentication_evidence_hash": (
+                       "0" * 64 if change == "wrong_receipt_hash" else "e" * 64),
+                   "channel_response_id": "signed-original", "approver_identity_id": "owner",
+                   "decided_at": signed_at.isoformat()}
+        if change != "missing_receipt":
+            db.execute("INSERT INTO approval_decision_receipts VALUES(?,?)",
+                       (aid, json.dumps(receipt)))
+        if change != "missing_grant":
+            chosen = {**scope, "expires_at": (cutoff + timedelta(days=1)).isoformat()
+                      } if change == "wrong_grant_scope" else scope
+            db.execute("INSERT INTO plan_grants VALUES(?,?,?,?,?,?)",
+                       ("plan-" + aid, aid, "owner", "f" * 64,
+                        json.dumps(chosen), signed_at.isoformat()))
+        if change == "native_claim":
+            db.execute("INSERT INTO approval_continuation_claims VALUES(?)", (aid,))
+        if change == "native_result":
+            db.execute("INSERT INTO universal_plan_step_results VALUES(?)", (aid,))
+    monkeypatch.setattr(p, "SPOOL", spool)
+    monkeypatch.setattr(p, "PRIVATE", root)
+    monkeypatch.setattr(p, "APPROVAL_DB", database)
+    monkeypatch.setattr(p, "CAPABILITIES", {
+        "maintenance": "release.approval.maintenance.refresh"})
+    monkeypatch.setattr(install, "read",
+                        lambda path, *args, **kwargs: Path(path).read_bytes())
+    recorded = {aid: {"status": "awaiting_step",
+                      "records": {name: "a" * 64 for name in (
+                          "enrollment.json", "delivery-claim.json",
+                          "delivery.json", "verified-decision.json")}}}
+    monkeypatch.setattr(install, "run", lambda *a, **kw: json.dumps(recorded).encode())
+    host = install.InitialAnchorHost(p, "d" * 40, "d" * 40)
+    if accepted:
+        assert host._settled(recorded) == recorded
+        return
+    with pytest.raises(PermissionError, match="INITIAL_ORIGINAL_APPROVAL_STILL_ACTIVE|INITIAL_EXPIRED_SIGNED_UNCLAIMED_PROOF"):
+        host._settled(recorded)
