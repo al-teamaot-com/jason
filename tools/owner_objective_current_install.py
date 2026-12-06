@@ -1768,10 +1768,41 @@ INITIAL_READONLY_ROOT_STORE_CLASS = """class ReadOnlyStore(RootObjectiveStore):
   finally:os.close(fd)
 """
 
+INITIAL_UNDELIVERED_PLAN_PROBE = """def initial_undelivered_plan(store,directory):
+ # Before first delivery, only the original Root enrollment may exist.
+ # The original status reader can also have created its owned plan lock.
+ names={f.name for f in directory.iterdir()}
+ if names not in ({'enrollment.json'},{'enrollment.json','root-plan.lock'}):return None
+ if 'root-plan.lock' in names:
+  m=(directory/'root-plan.lock').lstat()
+  assert stat.S_ISREG(m.st_mode) and m.st_uid==m.st_gid==os.geteuid()
+  assert m.st_nlink==1 and stat.S_IMODE(m.st_mode)==0o600
+ row=store._read(directory/'enrollment.json')
+ steps=row['material']['requests']
+ assert isinstance(steps,list) and len(steps)==1
+ args=steps[0]['arguments']
+ assert row['approval_id']==directory.name and row.get('provider_message_id') is None
+ assert row['material']['scope']['allowed_capabilities']==['release.approval.maintenance.refresh']
+ assert steps[0]['capability_name']=='release.approval.maintenance.refresh'
+ assert args.get('action_id')=='ADMIT-EXACT-INITIAL-INDEPENDENT-ANCHOR'
+ assert args.get('scope_schema_id')=='initial-independent-anchor-admission-v1'
+ assert args.get('component_id')=='approval-infrastructure'
+ file=directory/'enrollment.json'
+ return {'status':'awaiting_step','records':{
+  file.name:hashlib.sha256(w.root_read(file,0o600,maximum=196608)).hexdigest()}}
+"""
+
 need(REFRESH_PROBE.count("store=RootObjectiveStore()") == 1, "INITIAL_FIXED_READBACK_PROBE")
 INITIAL_READONLY_NATIVE_PROBE = REFRESH_PROBE.replace("store=RootObjectiveStore()",
     "import fcntl,stat\nfrom contextlib import contextmanager\n" +
-    INITIAL_READONLY_ROOT_STORE_CLASS + "store=ReadOnlyStore()", 1)
+    INITIAL_READONLY_ROOT_STORE_CLASS + INITIAL_UNDELIVERED_PLAN_PROBE +
+    "store=ReadOnlyStore()", 1).replace(
+    "    enrollment=store._enrollment(directory)\n",
+    "    undelivered=initial_undelivered_plan(store,directory)\n"
+    "    if undelivered is not None:\n"
+    "        records[directory.name]=undelivered\n"
+    "        continue\n"
+    "    enrollment=store._enrollment(directory)\n", 1)
 
 INITIAL_SETTLED_NATIVE_PROBE = """import sys,json,hashlib,os,fcntl,stat
 from contextlib import contextmanager
@@ -1783,10 +1814,15 @@ from tools.pmv4_teams_objective_store import RootObjectiveStore
 cfg=json.loads(w.root_read(w.CONFIG,0o600))
 files=w.verify_code_closure(cfg)
 auth,machines=w.gateway_verifier(cfg,files)
-""" + INITIAL_READONLY_ROOT_STORE_CLASS + """store=ReadOnlyStore();records={}
+""" + INITIAL_READONLY_ROOT_STORE_CLASS + INITIAL_UNDELIVERED_PLAN_PROBE + """store=ReadOnlyStore();records={}
 for directory in sorted(store.root.iterdir()):
  if not directory.name.startswith('planapproval-'):continue
- store._plan(directory.name);enrollment=store._enrollment(directory)
+ store._plan(directory.name)
+ undelivered=initial_undelivered_plan(store,directory)
+ if undelivered is not None:
+  records[directory.name]=undelivered
+  continue
+ enrollment=store._enrollment(directory)
  status=store.status(approval_id=directory.name)
  expires=enrollment['material']['scope']['expires_at']
  # Only a time-expired, delivered, never-approved and never-claimed plan can
@@ -2280,20 +2316,24 @@ class InitialAnchorHost(RefreshHost):
                     original = json.loads(read(p.PRIVATE / approval_id / "enrollment.json", 0, 0o600))
                     expiry = original["material"]["scope"]["expires_at"]
                     cutoff = datetime.fromisoformat(expiry)
-                    # A freshly staged, still unsigned plan may pass only
-                    # its own exact in-flight Teams delivery preflight. The
-                    # original expired unsigned exception remains unchanged.
+                    # The original first delivery creates its Root receipt
+                    # after preflight. A failed, never-delivered original plan
+                    # remains immutable and becomes nonblocking only on expiry.
                     now = datetime.now(timezone.utc)
-                    expired_unsigned = (now >= cutoff and
-                        set(records[approval_id]["records"]) ==
+                    names = set(records[approval_id]["records"])
+                    expired_unsigned = (phase == "awaiting_approval" and
+                        now >= cutoff and names ==
                         {"enrollment.json", "delivery-claim.json", "delivery.json"})
-                    own_unsigned_delivery = (own_delivery_id == approval_id and
-                        now < cutoff and set(records[approval_id]["records"]) ==
-                        {"enrollment.json"})
-                    need(phase == "awaiting_approval"
-                         and expiry == proposal["scope"]["expires_at"]
+                    own_unsigned_delivery = (phase == "awaiting_approval" and
+                        own_delivery_id == approval_id and now < cutoff and
+                        names == {"enrollment.json"})
+                    expired_undelivered = (phase == "blocked" and now >= cutoff
+                        and names == {"enrollment.json"} and progress is not None
+                        and json.loads(progress).get("reason_code") ==
+                            "approval_delivery_ObjectiveRootRequestDenied")
+                    need(expiry == proposal["scope"]["expires_at"]
                          and cutoff.tzinfo is not None
-                         and (expired_unsigned or own_unsigned_delivery),
+                         and (expired_unsigned or own_unsigned_delivery or expired_undelivered),
                          "INITIAL_ORIGINAL_APPROVAL_STILL_ACTIVE")
                     for table in ("approval_decision_receipts", "plan_grants",
                                   "approval_continuation_claims", "universal_plan_step_results"):

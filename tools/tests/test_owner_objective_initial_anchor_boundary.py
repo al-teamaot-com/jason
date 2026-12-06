@@ -398,3 +398,135 @@ def test_first_trust_settled_canonical_unsigned_plan(
     else:
         with pytest.raises(PermissionError, match="INITIAL_ORIGINAL_APPROVAL_STILL_ACTIVE"):
             host._settled(records)
+
+
+def test_original_undelivered_probe_requires_only_exact_first_trust_enrollment(tmp_path):
+    """Never manufacture delivery, approval, or a Root claim for an unsigned plan."""
+    import hashlib
+    import stat
+    from types import SimpleNamespace
+
+    ns = {
+        "hashlib": hashlib, "stat": stat, "os": os,
+        "w": SimpleNamespace(root_read=lambda file, mode, maximum:
+                             file.read_bytes()),
+    }
+    exec(compile(install.INITIAL_UNDELIVERED_PLAN_PROBE,
+                 "<undelivered-first-trust-read-only>", "exec"), ns)
+    probe = ns["initial_undelivered_plan"]
+    plan = tmp_path / ("planapproval-objective-" + "b" * 32)
+    plan.mkdir()
+    entry = plan / "enrollment.json"
+    record = {
+        "approval_id": plan.name,
+        "provider_message_id": None,
+        "material": {
+            "scope": {"allowed_capabilities": ["release.approval.maintenance.refresh"]},
+            "requests": [{"capability_name": "release.approval.maintenance.refresh",
+                          "arguments": {
+                              "action_id": "ADMIT-EXACT-INITIAL-INDEPENDENT-ANCHOR",
+                              "scope_schema_id": "initial-independent-anchor-admission-v1",
+                              "component_id": "approval-infrastructure"}}],
+        },
+    }
+    store = SimpleNamespace(_read=lambda file: json.loads(file.read_bytes()))
+    entry.write_text(json.dumps(record))
+    expected = {
+        "status": "awaiting_step",
+        "records": {"enrollment.json": hashlib.sha256(entry.read_bytes()).hexdigest()}}
+    assert probe(store, plan) == expected
+    lock = plan / "root-plan.lock"
+    lock.touch(mode=0o600)
+    lock.chmod(0o600)
+    assert probe(store, plan) == expected
+    lock.chmod(0o644)
+    with pytest.raises(AssertionError):
+        probe(store, plan)
+    lock.unlink()
+    for update in (
+        {"provider_message_id": "already-delivered"},
+        {"material": {**record["material"], "requests": [
+            {**record["material"]["requests"][0], "arguments": {
+                **record["material"]["requests"][0]["arguments"], "action_id": "FOREIGN"}}]}},
+    ):
+        entry.write_text(json.dumps({**record, **update}))
+        with pytest.raises(AssertionError):
+            probe(store, plan)
+    entry.write_text(json.dumps(record))
+    (plan / "claim-0.json").write_text("{}")
+    assert probe(store, plan) is None
+    for code in (install.INITIAL_READONLY_NATIVE_PROBE,
+                 install.INITIAL_SETTLED_NATIVE_PROBE):
+        compile(code, "<original-read-only-root-probe>", "exec")
+        assert code.count("undelivered=initial_undelivered_plan(store,directory)") == 1
+
+
+@pytest.mark.parametrize(("expiry_hours", "reason", "receipt", "allowed"), [
+    (-3, "approval_delivery_ObjectiveRootRequestDenied", False, True),
+    (+3, "approval_delivery_ObjectiveRootRequestDenied", False, False),
+    (-3, "unrelated_error", False, False),
+    (-3, "approval_delivery_ObjectiveRootRequestDenied", True, False),
+])
+def test_expired_undelivered_original_plan_only_unblocks_without_a_claim(
+    tmp_path, monkeypatch, expiry_hours, reason, receipt, allowed
+):
+    """Retain a failed first delivery byte-identically; never infer Owner consent."""
+    import sqlite3
+    from datetime import datetime, timedelta, timezone
+
+    approval_id = "planapproval-objective-" + "c" * 32
+    expiry = (datetime.now(timezone.utc) +
+              timedelta(hours=expiry_hours)).isoformat()
+    root = tmp_path / "objectives"
+    folder = root / approval_id
+    folder.mkdir(parents=True)
+    (folder / "enrollment.json").write_text(json.dumps({
+        "approval_id": approval_id,
+        "material": {"scope": {"expires_at": expiry}}}))
+    inbox = tmp_path / "inbox"
+    for sub in ("requests", "staging"):
+        (inbox / sub).mkdir(parents=True, exist_ok=True)
+    database = tmp_path / "approvals.sqlite3"
+    with sqlite3.connect(database) as db:
+        db.executescript("""
+            CREATE TABLE universal_plan_requests(approval_id TEXT,material_json TEXT);
+            CREATE TABLE universal_plan_progress(approval_id TEXT,state TEXT,progress_json TEXT);
+            CREATE TABLE plan_proposals(approval_id TEXT,proposal_json TEXT);
+            CREATE TABLE approval_decision_receipts(approval_id TEXT);
+            CREATE TABLE plan_grants(approval_id TEXT);
+            CREATE TABLE approval_continuation_claims(approval_id TEXT);
+            CREATE TABLE universal_plan_step_results(approval_id TEXT);
+        """)
+        steps = [{"capability_name": "release.approval.maintenance.refresh",
+                  "arguments": {"native_profile_sha256": "a" * 64}}]
+        db.execute("INSERT INTO universal_plan_requests VALUES(?,?)",
+                   (approval_id, json.dumps({"requests": steps})))
+        db.execute("INSERT INTO universal_plan_progress VALUES(?,?,?)",
+                   (approval_id, "blocked", json.dumps({"reason_code": reason})))
+        db.execute("INSERT INTO plan_proposals VALUES(?,?)",
+                   (approval_id, json.dumps({
+                       "approval_id": approval_id, "scope": {
+                           "allowed_capabilities": ["release.approval.maintenance.refresh"],
+                           "expires_at": expiry}})))
+        if receipt:
+            db.execute("INSERT INTO approval_decision_receipts VALUES(?)",
+                       (approval_id,))
+    monkeypatch.setattr(p, "SPOOL", inbox)
+    monkeypatch.setattr(p, "PRIVATE", root)
+    monkeypatch.setattr(p, "APPROVAL_DB", database)
+    monkeypatch.setattr(p, "CAPABILITIES", {
+        "maintenance": "release.approval.maintenance.refresh"})
+    monkeypatch.setattr(install, "read",
+                        lambda file, *a, **kw: Path(file).read_bytes())
+    records = {approval_id: {
+        "status": "awaiting_step",
+        "records": {"enrollment.json": "0" * 64}}}
+    monkeypatch.setattr(install, "run",
+                        lambda *a, **kw: json.dumps(records).encode())
+    host = install.InitialAnchorHost(p, "d" * 40, "d" * 40)
+    if allowed:
+        assert host._settled(records) == records
+    else:
+        with pytest.raises(PermissionError,
+                           match="INITIAL_ORIGINAL_APPROVAL_STILL_ACTIVE"):
+            host._settled(records)
