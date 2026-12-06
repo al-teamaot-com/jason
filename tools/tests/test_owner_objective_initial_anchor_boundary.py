@@ -639,6 +639,10 @@ def test_original_signed_unclaimed_expiry_requires_verified_gateway_and_no_claim
     ("wrong_grant_scope", False), ("missing_grant", False),
     ("native_claim", False), ("native_result", False),
     ("unexpired", False), ("wrong_phase", False), ("wrong_reason", False),
+    ("valid_receipt", True), ("receipt_wrong_envelope", False),
+    ("receipt_foreign_id", False), ("receipt_extra_field", False),
+    ("receipt_wrong_step", False), ("receipt_third_packet", False),
+    ("receipt_unexpired", False), ("receipt_native_claim", False),
 ])
 def test_expired_signed_unclaimed_plan_matches_original_canonical_decision_only(
     tmp_path, monkeypatch, change, accepted
@@ -649,7 +653,7 @@ def test_expired_signed_unclaimed_plan_matches_original_canonical_decision_only(
 
     aid = "planapproval-objective-" + "c" * 32
     now = datetime.now(timezone.utc)
-    cutoff = now + timedelta(minutes=8) if change == "unexpired" else now - timedelta(minutes=8)
+    cutoff = now + timedelta(minutes=8) if change in ("unexpired", "receipt_unexpired") else now - timedelta(minutes=8)
     signed_at = cutoff - timedelta(minutes=3)
     scope = {"expires_at": cutoff.isoformat(),
              "allowed_capabilities": ["release.approval.maintenance.refresh"]}
@@ -704,7 +708,7 @@ def test_expired_signed_unclaimed_plan_matches_original_canonical_decision_only(
             db.execute("INSERT INTO plan_grants VALUES(?,?,?,?,?,?)",
                        ("plan-" + aid, aid, "owner", "f" * 64,
                         json.dumps(chosen), signed_at.isoformat()))
-        if change == "native_claim":
+        if change in ("native_claim", "receipt_native_claim"):
             db.execute("INSERT INTO approval_continuation_claims VALUES(?)", (aid,))
         if change == "native_result":
             db.execute("INSERT INTO universal_plan_step_results VALUES(?)", (aid,))
@@ -721,8 +725,36 @@ def test_expired_signed_unclaimed_plan_matches_original_canonical_decision_only(
                           "delivery.json", "verified-decision.json")}}}
     monkeypatch.setattr(install, "run", lambda *a, **kw: json.dumps(recorded).encode())
     host = install.InitialAnchorHost(p, "d" * 40, "d" * 40)
+    if change == "valid_receipt" or change.startswith("receipt_"):
+        import hashlib
+        host._native_teams_review = True
+        host._initial_review_rollback = None
+        def queued(msg):
+            raw = json.dumps(msg, sort_keys=True).encode()
+            path = spool / "requests" / (hashlib.sha256(raw).hexdigest() + ".json")
+            path.write_bytes(raw)
+        queued({"schema_version": "1.0", "operation": "review",
+                "component_id": "approval-infrastructure",
+                "observation_id": "a" * 32})
+        older = {"schema_version": "1.0", "operation": "receipt",
+                 "approval_id": aid, "step_index": 0,
+                 "signed_envelope": signed_proof["signed_envelope"],
+                 "observation_id": "b" * 32}
+        if change == "receipt_wrong_envelope":
+            older["signed_envelope"] = {"message_id": "foreign"}
+        if change == "receipt_foreign_id":
+            older["approval_id"] = "planapproval-objective-" + "d" * 32
+        if change == "receipt_extra_field":
+            older["unauthorized"] = True
+        if change == "receipt_wrong_step":
+            older["step_index"] = 1
+        queued(older)
+        if change == "receipt_third_packet":
+            queued({"schema_version": "1.0", "operation": "review",
+                    "component_id": "approval-infrastructure",
+                    "observation_id": "c" * 32})
     if accepted:
         assert host._settled(recorded) == recorded
         return
-    with pytest.raises(PermissionError, match="INITIAL_ORIGINAL_APPROVAL_STILL_ACTIVE|INITIAL_EXPIRED_SIGNED_UNCLAIMED_PROOF"):
+    with pytest.raises(PermissionError, match="INITIAL_NATIVE_QUEUE_BUSY|INITIAL_ORIGINAL_APPROVAL_STILL_ACTIVE|INITIAL_EXPIRED_SIGNED_UNCLAIMED_PROOF"):
         host._settled(recorded)

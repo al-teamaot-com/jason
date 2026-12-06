@@ -2225,16 +2225,50 @@ class InitialAnchorHost(RefreshHost):
         p = self.p
         self._initial_own_delivery_id = None
         own_delivery_id = None
+        benign_receipt = None
+        benign_receipt_verified = False
         pending = tuple((p.SPOOL / "requests").iterdir())
         need(not any((p.SPOOL / "staging").iterdir()), "INITIAL_NATIVE_QUEUE_BUSY")
         if pending:
-            # The canonical V1 worker keeps its own prepare packet in this
-            # queue until the read-only review returns. Admit only that exact
-            # immutable first-trust packet; admission/activation still requires
-            # an entirely drained queue and a fresh signed Teams claim.
-            need(len(pending) == 1 and self._native_teams_review,
+            # Only the in-flight exact original request is normally admitted.
+            # One concurrent historical receipt may be present if an expired,
+            # signed, *unclaimed* plan is being polled. Prove that exception
+            # against the already verified Root/canonical history below.
+            need(self._native_teams_review and len(pending) in (1, 2),
                  "INITIAL_NATIVE_QUEUE_BUSY")
-            packet = pending[0]
+            if len(pending) == 2:
+                need(getattr(self, "_initial_review_rollback", None) is None,
+                     "INITIAL_NATIVE_QUEUE_BUSY")
+                others = []
+                for candidate in pending:
+                    need(re.fullmatch(r"[0-9a-f]{64}\.json", candidate.name) is not None,
+                         "INITIAL_NATIVE_QUEUE_BUSY")
+                    raw = read(candidate, 1000, 0o600, maximum=196608, fixed_read=True)
+                    need(sha256(raw).hexdigest() == candidate.stem, "INITIAL_NATIVE_QUEUE_BUSY")
+                    item = json.loads(raw)
+                    if isinstance(item, dict) and item.get("operation") == "receipt":
+                        need(benign_receipt is None
+                             and set(item) == {"schema_version", "operation",
+                                               "approval_id", "step_index",
+                                               "signed_envelope", "observation_id"}
+                             and item["schema_version"] == "1.0"
+                             and isinstance(item["approval_id"], str)
+                             and re.fullmatch(r"planapproval-objective-[0-9a-f]{32}",
+                                              item["approval_id"]) is not None
+                             and type(item["step_index"]) is int and item["step_index"] == 0
+                             and isinstance(item["signed_envelope"], dict)
+                             and isinstance(item["observation_id"], str)
+                             and re.fullmatch(r"[0-9a-f]{32}",
+                                              item["observation_id"]) is not None,
+                             "INITIAL_NATIVE_QUEUE_BUSY")
+                        benign_receipt = item
+                    else:
+                        others.append(candidate)
+                need(benign_receipt is not None and len(others) == 1,
+                     "INITIAL_NATIVE_QUEUE_BUSY")
+                packet = others[0]
+            else:
+                packet = pending[0]
             need(re.fullmatch(r"[0-9a-f]{64}\.json", packet.name) is not None,
                  "INITIAL_NATIVE_QUEUE_BUSY")
             raw = read(packet, 1000, 0o600, maximum=196608, fixed_read=True)
@@ -2397,6 +2431,10 @@ class InitialAnchorHost(RefreshHost):
                              and datetime.fromisoformat(grant[4]) <= cutoff
                              and datetime.fromisoformat(original_receipt["decided_at"]) <= cutoff,
                              "INITIAL_EXPIRED_SIGNED_UNCLAIMED_PROOF")
+                        if benign_receipt is not None and benign_receipt["approval_id"] == approval_id:
+                            need(benign_receipt["signed_envelope"] == retained["signed_envelope"],
+                                 "INITIAL_NATIVE_QUEUE_BUSY")
+                            benign_receipt_verified = True
                         for table in ("approval_continuation_claims", "universal_plan_step_results"):
                             need(db.execute("SELECT 1 FROM " + table +
                                             " WHERE approval_id=? LIMIT 1",
@@ -2423,6 +2461,8 @@ class InitialAnchorHost(RefreshHost):
             orphan = db.execute("SELECT g.approval_id FROM universal_plan_progress g LEFT JOIN "
                 "universal_plan_requests q ON q.approval_id=g.approval_id WHERE q.approval_id IS NULL").fetchall()
             need(not orphan, "INITIAL_CANONICAL_PROGRESS_WITHOUT_MATERIAL")
+        need(benign_receipt is None or benign_receipt_verified,
+             "INITIAL_NATIVE_QUEUE_BUSY")
         # The original worker's exact unsigned delivery packet and its
         # canonical zero-decision state have now been checked against ALL
         # live Root records. Only this one self-record may be left out of
