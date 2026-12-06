@@ -446,6 +446,7 @@ def test_first_trust_stage_and_delivery_preflight_only_for_current_unsigned_offe
                  approval_id=approval_id, material=material)
     own = place(stage)
     assert host._settled({}) == {}
+    assert host._initial_own_delivery_id is None
     own.unlink()
     for changed in (
         dict(stage, extra=True),
@@ -476,6 +477,7 @@ def test_first_trust_stage_and_delivery_preflight_only_for_current_unsigned_offe
     deliver = dict(schema_version="1.0", operation="deliver", approval_id=approval_id)
     own = place(deliver)
     assert host._settled(snapshots) == snapshots
+    assert host._initial_own_delivery_id == approval_id
     with sqlite3.connect(database) as db:
         db.execute("INSERT INTO approval_decision_receipts VALUES(?)", (approval_id,))
     with pytest.raises(PermissionError, match="INITIAL_ORIGINAL_APPROVAL_STILL_ACTIVE"):
@@ -490,3 +492,57 @@ def test_first_trust_stage_and_delivery_preflight_only_for_current_unsigned_offe
     with pytest.raises(PermissionError, match="INITIAL_NATIVE_QUEUE_BUSY"):
         host._settled(snapshots)
     own.unlink()
+
+
+def test_exact_unsigned_self_delivery_does_not_change_published_before_state():
+    """Validate the live self-plan first; exclude only its frozen-scope echo."""
+    from copy import deepcopy
+    from tools import owner_objective_current_install as install
+
+    own = "planapproval-objective-" + "b" * 32
+    predecessor = "planapproval-objective-" + "a" * 32
+    current = {"effective": {"release_id": "release-prior"},
+               "retained_plans": {
+                   predecessor: {"status": "verified_complete",
+                                 "records": {"outcome-0.json": "f" * 64}},
+                   own: {"status": "awaiting_step",
+                         "records": {"enrollment.json": "e" * 64}}}}
+    original = deepcopy(current)
+    host = object.__new__(install.InitialAnchorHost)
+    host._native_teams_review = True
+    host._initial_lock = object()
+    host._initial_review_rollback = None
+    host._initial_own_delivery_id = None
+    assert host._native_before_own_delivery(current) is current
+    host._initial_own_delivery_id = own
+    frozen = host._native_before_own_delivery(current)
+    assert frozen == {"effective": current["effective"],
+                      "retained_plans": {predecessor: current["retained_plans"][predecessor]}}
+    assert current == original
+    assert frozen is not current and frozen["retained_plans"] is not current["retained_plans"]
+    for replacement in (
+        {"status": "indeterminate", "records": {"enrollment.json": "e" * 64}},
+        {"status": "verified_complete", "records": {"enrollment.json": "e" * 64}},
+        {"status": "awaiting_step", "records": {"enrollment.json": "e" * 64,
+                                              "delivery.json": "f" * 64}},
+        {"status": "awaiting_step", "records": {"verified-decision.json": "f" * 64}},
+    ):
+        changed = deepcopy(current)
+        changed["retained_plans"][own] = replacement
+        with pytest.raises(PermissionError, match="INITIAL_OWN_UNSIGNED_SCOPE"):
+            host._native_before_own_delivery(changed)
+    missing = deepcopy(current)
+    del missing["retained_plans"][own]
+    with pytest.raises(PermissionError, match="INITIAL_OWN_UNSIGNED_SCOPE"):
+        host._native_before_own_delivery(missing)
+    for attr, value in (
+        ("_native_teams_review", False),
+        ("_initial_lock", None),
+        ("_initial_review_rollback", "c" * 40),
+    ):
+        setattr(host, attr, value)
+        with pytest.raises(PermissionError, match="INITIAL_OWN_DELIVERY_READ_ONLY"):
+            host._native_before_own_delivery(current)
+        setattr(host, attr, { "_native_teams_review": True,
+                              "_initial_lock": object(),
+                              "_initial_review_rollback": None}[attr])
