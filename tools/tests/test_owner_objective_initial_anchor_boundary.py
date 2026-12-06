@@ -403,10 +403,11 @@ def test_first_trust_settled_canonical_unsigned_plan(
 def test_original_undelivered_probe_requires_only_exact_first_trust_enrollment(tmp_path):
     """Never manufacture delivery, approval, or a Root claim for an unsigned plan."""
     import hashlib
+    import stat
     from types import SimpleNamespace
 
     ns = {
-        "hashlib": hashlib,
+        "hashlib": hashlib, "stat": stat, "os": os,
         "w": SimpleNamespace(root_read=lambda file, mode, maximum:
                              file.read_bytes()),
     }
@@ -430,9 +431,18 @@ def test_original_undelivered_probe_requires_only_exact_first_trust_enrollment(t
     }
     store = SimpleNamespace(_read=lambda file: json.loads(file.read_bytes()))
     entry.write_text(json.dumps(record))
-    assert probe(store, plan) == {
+    expected = {
         "status": "awaiting_step",
         "records": {"enrollment.json": hashlib.sha256(entry.read_bytes()).hexdigest()}}
+    assert probe(store, plan) == expected
+    lock = plan / "root-plan.lock"
+    lock.touch(mode=0o600)
+    lock.chmod(0o600)
+    assert probe(store, plan) == expected
+    lock.chmod(0o644)
+    with pytest.raises(AssertionError):
+        probe(store, plan)
+    lock.unlink()
     for update in (
         {"provider_message_id": "already-delivered"},
         {"material": {**record["material"], "requests": [

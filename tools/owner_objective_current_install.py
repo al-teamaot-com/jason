@@ -1769,12 +1769,18 @@ INITIAL_READONLY_ROOT_STORE_CLASS = """class ReadOnlyStore(RootObjectiveStore):
 """
 
 INITIAL_UNDELIVERED_PLAN_PROBE = """def initial_undelivered_plan(store,directory):
- # An original first-trust stage has only its Root-owned enrollment: the
- # provider delivery receipt and plan lock do not exist until delivery.
- if {f.name for f in directory.iterdir()} != {'enrollment.json'}:return None
+ # Before first delivery, only the original Root enrollment may exist.
+ # The original status reader can also have created its owned plan lock.
+ names={f.name for f in directory.iterdir()}
+ if names not in ({'enrollment.json'},{'enrollment.json','root-plan.lock'}):return None
+ if 'root-plan.lock' in names:
+  m=(directory/'root-plan.lock').lstat()
+  assert stat.S_ISREG(m.st_mode) and m.st_uid==m.st_gid==os.geteuid()
+  assert m.st_nlink==1 and stat.S_IMODE(m.st_mode)==0o600
  row=store._read(directory/'enrollment.json')
  steps=row['material']['requests']
- args=steps[0]['arguments'] if len(steps)==1 else {}
+ assert isinstance(steps,list) and len(steps)==1
+ args=steps[0]['arguments']
  assert row['approval_id']==directory.name and row.get('provider_message_id') is None
  assert row['material']['scope']['allowed_capabilities']==['release.approval.maintenance.refresh']
  assert steps[0]['capability_name']=='release.approval.maintenance.refresh'
