@@ -1825,14 +1825,42 @@ for directory in sorted(store.root.iterdir()):
  enrollment=store._enrollment(directory)
  status=store.status(approval_id=directory.name)
  expires=enrollment['material']['scope']['expires_at']
- # Only a time-expired, delivered, never-approved and never-claimed plan can
- # be excluded. Signed, executing, unexpired or foreign plans stay blocked.
- expired_unsigned=(status['state']=='awaiting_step' and isinstance(expires,str)
-  and datetime.fromisoformat(expires).tzinfo is not None
-  and datetime.now(timezone.utc)>=datetime.fromisoformat(expires)
-  and {f.name for f in directory.iterdir()} ==
+ # An expired unsigned card or a genuinely signed but never-claimed
+ # card is historical evidence, not new execution authority. Any native
+ # claim, missing Root signature, active card or foreign record stays denied.
+ names={f.name for f in directory.iterdir()}
+ expired=(isinstance(expires,str) and datetime.fromisoformat(expires).tzinfo is not None
+  and datetime.now(timezone.utc)>=datetime.fromisoformat(expires))
+ expired_unsigned=(status['state']=='awaiting_step' and expired and names ==
     {'root-plan.lock','enrollment.json','delivery-claim.json','delivery.json'})
- assert status['state'] in ('verified_complete','verified_not_started','verified_rolled_back') or expired_unsigned
+ expired_signed=(status['state']=='awaiting_step' and expired and names ==
+    {'root-plan.lock','enrollment.json','delivery-claim.json','delivery.json','verified-decision.json'})
+ if expired_signed:
+  from tools.pmv4_teams_objective_admission import canonical
+  proof=store._read(directory/'verified-decision.json')
+  signed=proof['signed_envelope']
+  choice=signed.get('interaction',{})
+  identity=signed.get('transport_identity',{})
+  verified=datetime.fromisoformat(proof['verified_at'])
+  issued=datetime.fromisoformat(signed['issued_at'])
+  signed_expiry=datetime.fromisoformat(signed['expires_at'])
+  assert all(t.tzinfo is not None for t in (verified,issued,signed_expiry))
+  assert datetime.fromisoformat(enrollment['staged_at'])<=issued<=verified<signed_expiry
+  assert verified<=datetime.fromisoformat(expires)
+  assert auth.authenticate(signed) in machines
+  assert signed.get('kind')=='conversation.turn' and signed.get('channel')=='msteams'
+  assert identity.get('microsoft_tenant_id')==cfg['tenant_id']
+  assert identity.get('microsoft_object_id')==cfg['owner_oid']
+  assert identity.get('authentication_assurance')=='botframework-authenticated'
+  assert choice.get('kind')=='approval.submit' and choice.get('decision')=='approve'
+  assert choice.get('approval_id')==directory.name
+  assert choice.get('selections')=={'card_challenge':enrollment['card_instance_challenge']}
+  assert choice.get('callback_reply_to_id')==enrollment['provider_message_id']
+  assert choice.get('channel_response_id')==signed.get('message_id')
+  assert proof['plan_fingerprint']==enrollment['plan_fingerprint']
+  assert proof['evidence_sha256']==hashlib.sha256(canonical(
+    {k:v for k,v in signed.items() if k!='signature'})).hexdigest()
+ assert status['state'] in ('verified_complete','verified_not_started','verified_rolled_back') or expired_unsigned or expired_signed
  for index,step in enumerate(enrollment['material']['requests']):
   if not os.path.lexists(directory/('claim-'+str(index)+'.json')):continue
   signed=store._read(directory/'verified-decision.json')['signed_envelope']
@@ -2332,6 +2360,49 @@ class InitialAnchorHost(RefreshHost):
                         and names == {"enrollment.json"} and progress is not None
                         and json.loads(progress).get("reason_code") ==
                             "approval_delivery_ObjectiveRootRequestDenied")
+                    expired_signed_unclaimed = (phase == "indeterminate"
+                        and now >= cutoff and progress is not None
+                        and json.loads(progress).get("reason_code") ==
+                            "native_verified_receipt_pending"
+                        and names == {"enrollment.json", "delivery-claim.json",
+                                     "delivery.json", "verified-decision.json"})
+                    if expired_signed_unclaimed:
+                        # Root's isolated probe verified the original Ed25519
+                        # signature and exact no-claim file closure above.
+                        # Match its immutable human decision against the
+                        # canonical receipt and grant; expiry grants no write.
+                        retained = json.loads(read(p.PRIVATE / approval_id /
+                                                  "verified-decision.json", 0, 0o600))
+                        receipt = db.execute("SELECT response_json FROM approval_decision_receipts "
+                                             "WHERE approval_id=?", (approval_id,)).fetchall()
+                        grants = db.execute("SELECT plan_id,approver,fingerprint,scope_json,decided_at "
+                                            "FROM plan_grants WHERE approval_id=?",
+                                            (approval_id,)).fetchall()
+                        original_receipt = json.loads(receipt[0][0]) if len(receipt) == 1 else {}
+                        grant = grants[0] if len(grants) == 1 else ()
+                        need(cutoff.tzinfo is not None
+                             and expiry == proposal["scope"]["expires_at"]
+                             and original_receipt.get("approval_id") == approval_id
+                             and original_receipt.get("decision") == "approve"
+                             and original_receipt.get("channel") == "microsoft_teams"
+                             and original_receipt.get("authentication_evidence_hash") ==
+                                 retained["evidence_sha256"]
+                             and original_receipt.get("channel_response_id") ==
+                                 retained["signed_envelope"]["message_id"]
+                             and retained["plan_fingerprint"] == original["plan_fingerprint"]
+                             and len(grant) == 5 and grant[0] == "plan-" + approval_id
+                             and grant[1] == original_receipt.get("approver_identity_id")
+                             and grant[2] == retained["plan_fingerprint"]
+                             and json.loads(grant[3]) == proposal["scope"]
+                             and datetime.fromisoformat(grant[4]) <= cutoff
+                             and datetime.fromisoformat(original_receipt["decided_at"]) <= cutoff,
+                             "INITIAL_EXPIRED_SIGNED_UNCLAIMED_PROOF")
+                        for table in ("approval_continuation_claims", "universal_plan_step_results"):
+                            need(db.execute("SELECT 1 FROM " + table +
+                                            " WHERE approval_id=? LIMIT 1",
+                                            (approval_id,)).fetchone() is None,
+                                 "INITIAL_EXPIRED_SIGNED_UNCLAIMED_PROOF")
+                        continue
                     need(expiry == proposal["scope"]["expires_at"]
                          and cutoff.tzinfo is not None
                          and (expired_unsigned or own_unsigned_delivery or expired_undelivered),
