@@ -643,6 +643,8 @@ def test_original_signed_unclaimed_expiry_requires_verified_gateway_and_no_claim
     ("receipt_foreign_id", False), ("receipt_extra_field", False),
     ("receipt_wrong_step", False), ("receipt_third_packet", False),
     ("receipt_unexpired", False), ("receipt_native_claim", False),
+    ("valid_prepare_receipt", True), ("prepare_wrong_rollback", False),
+    ("prepare_third_packet", False),
 ])
 def test_expired_signed_unclaimed_plan_matches_original_canonical_decision_only(
     tmp_path, monkeypatch, change, accepted
@@ -725,17 +727,29 @@ def test_expired_signed_unclaimed_plan_matches_original_canonical_decision_only(
                           "delivery.json", "verified-decision.json")}}}
     monkeypatch.setattr(install, "run", lambda *a, **kw: json.dumps(recorded).encode())
     host = install.InitialAnchorHost(p, "d" * 40, "d" * 40)
-    if change == "valid_receipt" or change.startswith("receipt_"):
+    if change in ("valid_receipt", "valid_prepare_receipt",
+                  "prepare_wrong_rollback", "prepare_third_packet") or change.startswith("receipt_"):
         import hashlib
         host._native_teams_review = True
-        host._initial_review_rollback = None
+        preparing = change in ("valid_prepare_receipt", "prepare_wrong_rollback",
+                               "prepare_third_packet")
+        host._initial_review_rollback = "b" * 40 if preparing else None
         def queued(msg):
             raw = json.dumps(msg, sort_keys=True).encode()
             path = spool / "requests" / (hashlib.sha256(raw).hexdigest() + ".json")
             path.write_bytes(raw)
-        queued({"schema_version": "1.0", "operation": "review",
-                "component_id": "approval-infrastructure",
-                "observation_id": "a" * 32})
+        if preparing:
+            queued({"schema_version": "1.0", "operation": "prepare",
+                    "component_id": "approval-infrastructure",
+                    "candidate_sha": "d" * 40, "reviewed_sha": "d" * 40,
+                    "rollback_sha": "a" * 40 if change == "prepare_wrong_rollback" else "b" * 40,
+                    "action_id": p.INITIAL_ANCHOR_ACTION,
+                    "scope_schema_id": p.INITIAL_ANCHOR_SCHEMA,
+                    "observation_id": "a" * 32})
+        else:
+            queued({"schema_version": "1.0", "operation": "review",
+                    "component_id": "approval-infrastructure",
+                    "observation_id": "a" * 32})
         older = {"schema_version": "1.0", "operation": "receipt",
                  "approval_id": aid, "step_index": 0,
                  "signed_envelope": signed_proof["signed_envelope"],
@@ -749,7 +763,7 @@ def test_expired_signed_unclaimed_plan_matches_original_canonical_decision_only(
         if change == "receipt_wrong_step":
             older["step_index"] = 1
         queued(older)
-        if change == "receipt_third_packet":
+        if change in ("receipt_third_packet", "prepare_third_packet"):
             queued({"schema_version": "1.0", "operation": "review",
                     "component_id": "approval-infrastructure",
                     "observation_id": "c" * 32})
