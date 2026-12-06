@@ -2195,6 +2195,7 @@ class InitialAnchorHost(RefreshHost):
 
     def _settled(self, expected):
         p = self.p
+        self._initial_own_delivery_id = None
         own_delivery_id = None
         pending = tuple((p.SPOOL / "requests").iterdir())
         need(not any((p.SPOOL / "staging").iterdir()), "INITIAL_NATIVE_QUEUE_BUSY")
@@ -2351,7 +2352,31 @@ class InitialAnchorHost(RefreshHost):
             orphan = db.execute("SELECT g.approval_id FROM universal_plan_progress g LEFT JOIN "
                 "universal_plan_requests q ON q.approval_id=g.approval_id WHERE q.approval_id IS NULL").fetchall()
             need(not orphan, "INITIAL_CANONICAL_PROGRESS_WITHOUT_MATERIAL")
+        # The original worker's exact unsigned delivery packet and its
+        # canonical zero-decision state have now been checked against ALL
+        # live Root records. Only this one self-record may be left out of
+        # the already-published before-state used to derive the offer scope.
+        self._initial_own_delivery_id = own_delivery_id
         return records
+
+    def _native_before_own_delivery(self, observed):
+        own = getattr(self, "_initial_own_delivery_id", None)
+        if own is None:
+            return observed
+        need(self._native_teams_review and self._initial_lock is not None
+             and getattr(self, "_initial_review_rollback", None) is None,
+             "INITIAL_OWN_DELIVERY_READ_ONLY")
+        records = observed.get("retained_plans")
+        row = records.get(own) if isinstance(records, dict) else None
+        need(isinstance(row, dict) and row.get("status") == "awaiting_step"
+             and isinstance(row.get("records"), dict)
+             and set(row["records"]) == {"enrollment.json"},
+             "INITIAL_OWN_UNSIGNED_SCOPE")
+        # Preserve the full verified live snapshot above. The in-flight
+        # enrollment did not exist when this Root-owned offer was published.
+        # Do not let a request change the before-state authorizing itself.
+        return {**observed, "retained_plans": {
+            key: value for key, value in records.items() if key != own}}
 
     def _freeze(self):
         if not os.path.lexists(INITIAL_FREEZE):
@@ -2440,6 +2465,7 @@ class InitialAnchorHost(RefreshHost):
         native = self.native_observation()
         self._verify_native_component_release(native["effective"], consumers)
         self._settled(native["retained_plans"])
+        native = self._native_before_own_delivery(native)
         evidence = dict(predecessor_scope=predecessor, policy_digest=cfg["policy_digest"],
             unchanged_files=unchanged, native=native, gates=self.gates(), enrollment_scope=enrollment,
             enrollment_records=records, consumer_states=consumers, journal_admission=journal.inspect_before(),
