@@ -2712,7 +2712,8 @@ class InitialAnchorHost(RefreshHost):
                     need(approval_id not in records and proposal_raw is not None
                          and phase=="indeterminate" and progress is not None
                          and json.loads(progress).get("reason_code") in
-                             ("native_readback_required","native_verified_receipt_pending")
+                             ("native_readback_required","native_verified_receipt_pending",
+                              "native_readback_ProviderOutcomeIndeterminate")
                          and isinstance(material,dict) and len(requests)==1
                          and requests[0]["arguments"].get("scope_sha256")==
                              own_claim["scope_sha256"]
