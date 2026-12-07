@@ -9077,7 +9077,7 @@ def execute_governed_capability(
             # updates. Do not enlarge the legacy Owner allowlist or bypass
             # the independent capability grant and per-action approval.
             try:
-                verified_owner, _, _ = _authority_admin_or_catalog_self(_runtime())
+                verified_owner, _ = _licensed_jason_owner()
                 owner_authorized = verified_owner == principal
             except (PermissionError, ValueError, RuntimeError):
                 owner_authorized = False
