@@ -149,7 +149,7 @@ def test_reservation_is_minimum_delta_and_preserves_every_other_setting():
     assert before["max_stopped_rollback_containers"]==27
     assert p.reserve_capacity(before,inventory_count=26,free_slots=2,policy=RESERVATION)["max_stopped_rollback_containers"]==28
 
-@pytest.mark.parametrize("limit,count,slots",[(37,37,1),(36,36,2),(35,35,3),(33,33,4,(27,27,3),(27,25,2),(27,28,1),(27,27,True),(27,-1,2)])
+@pytest.mark.parametrize("limit,count,slots",[(37,37,1),(36,36,2),(35,35,3),(33,33,4),(27,27,3),(27,25,2),(27,28,1),(27,27,True),(27,-1,2)])
 def test_reservation_cannot_exceed_ceiling_or_reserve_unnecessary_slots(limit,count,slots):
     with pytest.raises(PermissionError):
         p.reserve_capacity({"max_stopped_rollback_containers":limit},inventory_count=count,free_slots=slots,policy=RESERVATION)
