@@ -195,6 +195,11 @@ def test_reviewed_capacity_ceiling_only_allows_existing_37_plus_one_after_owner_
     proposal = p.reserve_capacity(before, inventory_count=37, free_slots=1,
                                   policy=RESERVATION)
     assert proposal == {**before, "max_stopped_rollback_containers": 38}
+    # Existing two-slot per-transaction limit is preserved, but no
+    # transaction may take the live effective capacity beyond 38.
+    from_36 = {**before, "max_stopped_rollback_containers": 36}
+    assert p.reserve_capacity(from_36, inventory_count=36, free_slots=2,
+                              policy=RESERVATION) == {**from_36, "max_stopped_rollback_containers": 38}
     assert before == original
     assert p.validate_reservation_policy(RESERVATION)["maximum_stopped_rollback_containers"] == 38
     assert RESERVATION["exact_authenticated_owner_approval_required"] is True
