@@ -149,7 +149,7 @@ def test_reservation_is_minimum_delta_and_preserves_every_other_setting():
     assert before["max_stopped_rollback_containers"]==27
     assert p.reserve_capacity(before,inventory_count=26,free_slots=2,policy=RESERVATION)["max_stopped_rollback_containers"]==28
 
-@pytest.mark.parametrize("limit,count,slots",[(36,36,1),(35,35,2),(33,33,4),(27,27,3),(27,25,2),(27,28,1),(27,27,True),(27,-1,2)])
+@pytest.mark.parametrize("limit,count,slots",[(37,37,1),(36,36,2),(35,35,3),(33,33,4,(27,27,3),(27,25,2),(27,28,1),(27,27,True),(27,-1,2)])
 def test_reservation_cannot_exceed_ceiling_or_reserve_unnecessary_slots(limit,count,slots):
     with pytest.raises(PermissionError):
         p.reserve_capacity({"max_stopped_rollback_containers":limit},inventory_count=count,free_slots=slots,policy=RESERVATION)
@@ -157,7 +157,7 @@ def test_reservation_cannot_exceed_ceiling_or_reserve_unnecessary_slots(limit,co
 def test_configured_canary_one_slot_maintains_native_limit_until_separate_exact_owner_approval():
     # The reviewed configuration is a ceiling, not a change to Root's live
     # desired policy, an Owner consent, or permission to remove a container.
-    assert RESERVATION["maximum_stopped_rollback_containers"] == 36
+    assert RESERVATION["maximum_stopped_rollback_containers"] == 37
     assert RESERVATION["maximum_increase_per_transaction"] == 2
     assert p.reserve_capacity({"max_stopped_rollback_containers":33},inventory_count=33,free_slots=2,policy=RESERVATION)["max_stopped_rollback_containers"] == 35
     assert RESERVATION["exact_authenticated_owner_approval_required"] is True
@@ -175,6 +175,11 @@ def test_configured_canary_one_slot_maintains_native_limit_until_separate_exact_
     assert p.reserve_capacity(current, inventory_count=35, free_slots=1,
                               policy=RESERVATION) == {**current, "max_stopped_rollback_containers": 36}
     assert current["max_stopped_rollback_containers"] == 35
+    # The separately approved MCP-only release permits one more slot, never more.
+    current_36 = {**live, "max_stopped_rollback_containers": 36}
+    assert p.reserve_capacity(current_36, inventory_count=36, free_slots=1,
+                              policy=RESERVATION) == {**current_36, "max_stopped_rollback_containers": 37}
+    assert current_36["max_stopped_rollback_containers"] == 36
     with pytest.raises(PermissionError, match="RESERVATION_CEILING_OR_UNNEEDED"):
         p.reserve_capacity(live, inventory_count=34, free_slots=3,
                            policy=RESERVATION)
