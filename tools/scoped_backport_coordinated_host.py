@@ -344,7 +344,31 @@ def verified_manager_artifacts() -> dict:
                               "client_sha256","previous_client_sha256","owner_oid",
                               "accepted_at","rollback_authorized","provider_writes",
                               "production_authority"}
-                    if (set(advance) != fields or advance.get("schema_version") != "2.0"
+                    # Match the native manager guard's reviewed, signed
+                    # pinned-controller-only receipt. Historical runner/client
+                    # advances retain their unchanged exact schema. Never
+                    # accept a no-op or a mixed/extended receipt.
+                    controller_fields = {
+                        "advance_kind", "previous_host_sha256", "host_sha256",
+                        "previous_coordinator_sha256", "coordinator_sha256",
+                    }
+                    routing_changed = (
+                        advance.get("runner_sha256") != advance.get("previous_runner_sha256")
+                        or advance.get("client_sha256") != advance.get("previous_client_sha256")
+                    )
+                    controller_only = (
+                        set(advance) == fields | controller_fields
+                        and advance.get("advance_kind") == "pinned_controller_only"
+                        and all(
+                            isinstance(advance.get(k), str)
+                            and re.fullmatch(r"[0-9a-f]{64}", advance[k])
+                            for k in controller_fields - {"advance_kind"}
+                        )
+                        and advance["previous_host_sha256"] != advance["host_sha256"]
+                        and advance["previous_coordinator_sha256"] != advance["coordinator_sha256"]
+                    )
+                    if ((set(advance) != fields if routing_changed else not controller_only)
+                            or advance.get("schema_version") != "2.0"
                             or advance.get("action") !=
                                 "MAINTAIN-EXACT-RETIRED-PMV4-RELEASE-CONTROLLER"
                             or advance.get("state") != "accepted"
@@ -367,8 +391,7 @@ def verified_manager_artifacts() -> dict:
                     for key in ("guard_sha256","runner_sha256","client_sha256",
                                 "scope_sha256","approval_sha256"):
                         require_hash(advance.get(key),"COORDINATED_MANAGER_ADVANCE_"+key)
-                    if (advance["runner_sha256"] == previous["runner_sha256"]
-                            and advance["client_sha256"] == previous["client_sha256"]):
+                    if not (routing_changed or controller_only):
                         deny("COORDINATED_MANAGER_ADVANCE_NOT_A_CHANGE")
                     try:
                         accepted = datetime.fromisoformat(advance["accepted_at"])
