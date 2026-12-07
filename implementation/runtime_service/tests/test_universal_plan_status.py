@@ -1,5 +1,6 @@
 import sqlite3
 from dataclasses import replace
+import pytest
 from test_universal_teams_approval_runtime import setup,seed,signed,click,NOW
 from jason_runtime.universal_plan_status import UniversalPlanStatusMaintenance
 
@@ -146,3 +147,31 @@ def test_service_plan_uncertain_terminal_send_does_not_retry_provider_or_message
             'SELECT DISTINCT delivery_status FROM universal_plan_status_deliveries'
         ).fetchall() == [('indeterminate',)]
     Sender.fail=False
+
+
+
+def test_native_original_root_terminal_uses_only_admitted_status_readback():
+    from types import SimpleNamespace
+    from jason_runtime.universal_teams_approval import UniversalTeamsApprovalInteractionFlow
+    aid='planapproval-objective-'+'a'*32
+    calls=[];recorded=[]
+    def readback(operation, **payload):
+        calls.append((operation,payload))
+        return {'state':'revoked','approval_id':aid}
+    repo=SimpleNamespace(reconcile_original_root_revocation=lambda approval_id,**kw:
+                         recorded.append((approval_id,kw)) or {'state':'revoked'})
+    boundary=SimpleNamespace(client=SimpleNamespace(call=readback))
+    flow=UniversalTeamsApprovalInteractionFlow(None,None,None,repo,
+        native_boundary=boundary,clock=lambda:NOW)
+    assert flow.reconcile_original_root_terminal(aid)=={'state':'revoked'}
+    assert calls==[('status',{'approval_id':aid})]
+    assert recorded==[(aid,{'native_status':{'state':'revoked','approval_id':aid},'now':NOW})]
+    # A bogus status is denied by the canonical store, not reinterpreted.
+    def refuse(*_args,**_kwargs):raise PermissionError('foreign native evidence')
+    repo.reconcile_original_root_revocation=refuse
+    with pytest.raises(PermissionError,match='foreign native evidence'):
+        flow.reconcile_original_root_terminal(aid)
+    with pytest.raises(PermissionError,match='admitted client'):
+        UniversalTeamsApprovalInteractionFlow(None,None,None,repo).reconcile_original_root_terminal(aid)
+    with pytest.raises(PermissionError,match='admitted client'):
+        flow.reconcile_original_root_terminal('other-approval')

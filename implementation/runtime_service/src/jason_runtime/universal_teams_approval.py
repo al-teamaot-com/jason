@@ -139,6 +139,20 @@ class UniversalTeamsApprovalInteractionFlow:
                 "approval_status": "approved", "executed": False,
                 "reply": {"text": "The original decision was recorded. Jason will verify continuation."}}
 
+    def reconcile_original_root_terminal(self, approval_id: str) -> dict:
+        """One native event-driven readback after exact signed Root recovery.
+
+        No poll, issuer, standing grant, worker, or provider retry. Composition
+        admits this port only with an independently enrolled Root client, and
+        the canonical store checks the original one-step approved plan.
+        """
+        if (self.native_boundary is None or not isinstance(approval_id,str)
+                or re.fullmatch(r"planapproval-objective-[0-9a-f]{32}",approval_id) is None):
+            raise PermissionError('original native Root terminal requires admitted client')
+        terminal=self.native_boundary.client.call("status",approval_id=approval_id)
+        return self.requests.reconcile_original_root_revocation(
+            approval_id,native_status=terminal,now=self.clock())
+
     def recover_native_handoffs(self):
         """One bounded recovery pass from the existing maintenance worker."""
         if self.native_boundary is None:

@@ -130,3 +130,87 @@ def test_authenticated_approval_can_resume_after_partial_delivery_failure(tmp_pa
                          reason_code='approval_delivery_RuntimeError')
     repo.record_progress('approval', state='approved', now=NOW+timedelta(seconds=1))
     assert repo.progress('approval')['state'] == 'approved'
+
+
+def original_first_trust_revocation_case(tmp_path):
+    """A disposable original signed-plan state; no real Root authority."""
+    repo, request, scope = fixture(tmp_path)
+    name='release.approval.maintenance.refresh'
+    request=replace(request,capability_name=name,client_id=None,
+                    arguments={'component_id':'approval-infrastructure',
+                               'action_id':'ADMIT-EXACT-INITIAL-INDEPENDENT-ANCHOR',
+                               'scope_schema_id':'initial-independent-anchor-admission-v1',
+                               'scope_sha256':'f'*64})
+    scope=replace(scope,allowed_capabilities=frozenset({name}),
+                  allowed_clients=frozenset(),production_allowed=True)
+    aid='planapproval-objective-'+'a'*32
+    plan=ServerOwnedPlanProposal(aid,'org',None,'requester',name,
+                                 plan_fingerprint((request,),scope),scope)
+    repo.store(plan,(request,),now=NOW)
+    with sqlite3.connect(repo.path) as db:
+        db.execute('CREATE TABLE IF NOT EXISTS approval_decision_receipts '
+                   '(approval_id TEXT PRIMARY KEY)')
+    repo.objective_submission(approval_id=aid,template_id='approval-infrastructure',
+                              now=NOW,prefix='planapproval-objective-',maximum_active=2,
+                              ttl_seconds=1800)
+    repo.record_progress(aid,state='indeterminate',now=NOW+timedelta(minutes=1),
+                         reason_code='native_verified_receipt_pending')
+    with sqlite3.connect(repo.path) as db:
+        db.execute('INSERT INTO approval_decision_receipts VALUES (?)',(aid,))
+    status=dict(approval_id=aid,plan_fingerprint=plan.plan_fingerprint,
+                completed_steps=0,total_steps=1,state='revoked',
+                verified_revocation_sha256='5'*64)
+    return repo,plan,status
+
+
+def test_native_root_terminal_releases_one_exact_original_slot_without_false_deny(tmp_path):
+    repo,plan,status=original_first_trust_revocation_case(tmp_path)
+    now=NOW+timedelta(hours=2)
+    before=repo.objective_submission_ids(prefix='planapproval-objective-',now=now,ttl_seconds=1800)
+    assert before==(plan.approval_id,)
+    proof=repo.reconcile_original_root_revocation(plan.approval_id,native_status=status,now=now)
+    assert proof['state']=='revoked' and proof['root_revocation_sha256']=='5'*64
+    assert proof['reason_code']=='native_root_verified_unclaimed_revocation'
+    assert repo.objective_submission_ids(prefix='planapproval-objective-',now=now,ttl_seconds=1800)==()
+    assert repo.reconcile_original_root_revocation(plan.approval_id,native_status=status,now=now)==proof
+    # A late acknowledgement or failed continuation cannot resurrect authority.
+    for later in ('approved','blocked','indeterminate'):
+        repo.record_progress(plan.approval_id,state=later,now=now+timedelta(seconds=1))
+        assert repo.progress(plan.approval_id)==proof
+    assert repo.candidate_ids(include_indeterminate=True)==()
+
+
+@pytest.mark.parametrize('fault',[
+    'wrong_id','wrong_fingerprint','wrong_status','wrong_proof','claimed_count',
+    'wrong_step_count','future_time','missing_decision','existing_step_result',
+    'changed_original_action','original_not_indeterminate',
+])
+def test_root_terminal_canonical_readback_rejects_unsupported_or_changed_evidence(tmp_path,fault):
+    repo,plan,status=original_first_trust_revocation_case(tmp_path)
+    now=NOW+timedelta(hours=2)
+    if fault=='wrong_id':status['approval_id']='planapproval-objective-'+'b'*32
+    elif fault=='wrong_fingerprint':status['plan_fingerprint']='b'*64
+    elif fault=='wrong_status':status['state']='awaiting_step'
+    elif fault=='wrong_proof':status['verified_revocation_sha256']='not-digest'
+    elif fault=='claimed_count':status['completed_steps']=1
+    elif fault=='wrong_step_count':status['total_steps']=2
+    elif fault=='future_time':now=NOW
+    elif fault=='missing_decision':
+        with sqlite3.connect(repo.path) as db:
+            db.execute('DELETE FROM approval_decision_receipts WHERE approval_id=?',(plan.approval_id,))
+    elif fault=='existing_step_result':
+        with sqlite3.connect(repo.path) as db:
+            db.execute('INSERT INTO universal_plan_step_results VALUES (?,?,?)',
+                       (plan.approval_id,'execution','{}'))
+    elif fault=='changed_original_action':
+        with sqlite3.connect(repo.path) as db:
+            material=json.loads(db.execute('SELECT material_json FROM universal_plan_requests '
+                        'WHERE approval_id=?',(plan.approval_id,)).fetchone()[0])
+            material['requests'][0]['arguments']['action_id']='OTHER-ACTION'
+            db.execute('UPDATE universal_plan_requests SET material_json=? WHERE approval_id=?',
+                       (json.dumps(material),plan.approval_id))
+    elif fault=='original_not_indeterminate':
+        repo.record_progress(plan.approval_id,state='completed',now=NOW+timedelta(seconds=2))
+    with pytest.raises(PermissionError):
+        repo.reconcile_original_root_revocation(plan.approval_id,native_status=status,now=now)
+    assert repo.progress(plan.approval_id)['state']!='revoked'

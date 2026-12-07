@@ -214,7 +214,7 @@ class PlanRequestRepository:
                 "SELECT r.approval_id FROM universal_plan_requests r "
                 "JOIN approval_decision_receipts d ON d.approval_id=r.approval_id "
                 "LEFT JOIN universal_plan_progress p ON p.approval_id=r.approval_id "
-                "WHERE (p.state IS NULL OR p.state NOT IN ('completed','denied','blocked','indeterminate') "
+                "WHERE (p.state IS NULL OR p.state NOT IN ('completed','denied','blocked','indeterminate','revoked') "
                 "OR (? AND p.state='indeterminate')) AND substr(r.approval_id,1,?)=? "
                 "ORDER BY r.rowid LIMIT ?", (include_indeterminate,len(prefix),prefix,max(1,min(32,limit)),)).fetchall()
         return tuple(row[0] for row in rows)
@@ -365,7 +365,7 @@ class PlanRequestRepository:
             "WHERE substr(x.approval_id,1,?)=? ORDER BY x.approval_id", (len(prefix),prefix)).fetchall()
         active = []
         for identifier,state,progress,material,issued,decision in rows:
-            if state in ("completed","denied"):
+            if state in ("completed","denied","revoked"):
                 continue
             progress_doc = json.loads(progress) if progress else {}
             reason = progress_doc.get("reason_code","")
@@ -411,11 +411,14 @@ class PlanRequestRepository:
             reason_code=reason_code),sort_keys=True)
         with sqlite3.connect(self.path) as db:
             db.execute('BEGIN IMMEDIATE')
-            if preserve_completed:
-                prior = db.execute('SELECT state FROM universal_plan_progress WHERE approval_id=?',
-                                   (approval_id,)).fetchone()
-                if prior is not None and prior[0] == 'completed':
-                    return
+            prior = db.execute('SELECT state FROM universal_plan_progress WHERE approval_id=?',
+                               (approval_id,)).fetchone()
+            # A verified Root terminal cannot be reset by a late Teams callback
+            # or the normal continuation error path after it is recorded.
+            if prior is not None and prior[0] == 'revoked':
+                return
+            if preserve_completed and prior is not None and prior[0] == 'completed':
+                return
             if state == 'approved':
                 prior = db.execute(
                     'SELECT state,progress_json FROM universal_plan_progress WHERE approval_id=?',
@@ -435,6 +438,74 @@ class PlanRequestRepository:
             db.execute('INSERT INTO universal_plan_progress VALUES (?,?,?) '
                        'ON CONFLICT(approval_id) DO UPDATE SET state=excluded.state,progress_json=excluded.progress_json',
                        (approval_id,state,payload))
+
+    def reconcile_original_root_revocation(self, approval_id: str, *,
+                                           native_status: Mapping, now: datetime) -> dict:
+        """Record an original Root-terminal one-step first-trust plan, not a Deny.
+
+        The caller MUST be the installed native approval consumer and obtain
+        `native_status` from the authenticated existing Root `status` port.
+        This method never produces an original Root revocation or approval.
+        """
+        if (now.tzinfo is None or not isinstance(native_status, Mapping)
+                or set(native_status)!={"approval_id","plan_fingerprint", "completed_steps",
+                    "total_steps", "state", "verified_revocation_sha256"}
+                or native_status["approval_id"]!=approval_id
+                or native_status["state"]!="revoked"
+                or type(native_status["completed_steps"]) is not int
+                or native_status["completed_steps"]!=0
+                or type(native_status["total_steps"]) is not int
+                or native_status["total_steps"]!=1
+                or not isinstance(native_status["verified_revocation_sha256"],str)
+                or re.fullmatch(r"[0-9a-f]{64}",native_status["verified_revocation_sha256"]) is None
+                or not isinstance(approval_id,str)
+                or re.fullmatch(r"planapproval-objective-[0-9a-f]{32}",approval_id) is None):
+            raise PermissionError('original Root terminal requires exact native readback')
+        with sqlite3.connect(self.path) as db:
+            db.execute('BEGIN IMMEDIATE')
+            row=db.execute('SELECT material_json FROM universal_plan_requests WHERE approval_id=?',
+                           (approval_id,)).fetchone()
+            decision=db.execute('SELECT 1 FROM approval_decision_receipts WHERE approval_id=?',
+                                (approval_id,)).fetchone()
+            prior=db.execute('SELECT state,progress_json FROM universal_plan_progress WHERE approval_id=?',
+                             (approval_id,)).fetchone()
+            if row is None or decision is None or prior is None:
+                raise PermissionError('original signed canonical plan not retained')
+            material=json.loads(row[0]); steps=material['requests']
+            args=steps[0].get('arguments',{}) if len(steps)==1 else {}
+            original_fingerprint=hashlib.sha256(json.dumps(
+                material,sort_keys=True,separators=(',',':'),allow_nan=False).encode()).hexdigest()
+            if (original_fingerprint != native_status['plan_fingerprint']
+                    or len(steps)!=1
+                    or steps[0].get('capability_name')!='release.approval.maintenance.refresh'
+                    or args.get('component_id')!='approval-infrastructure'
+                    or args.get('action_id')!='ADMIT-EXACT-INITIAL-INDEPENDENT-ANCHOR'
+                    or args.get('scope_schema_id')!='initial-independent-anchor-admission-v1'
+                    or material['scope'].get('production_allowed') is not True
+                    or now < datetime.fromisoformat(material['scope']['expires_at'])
+                    or db.execute('SELECT 1 FROM universal_plan_step_results WHERE approval_id=?',
+                                  (approval_id,)).fetchone()
+                    or ('universal_plan_step_closeouts' in {r[0] for r in db.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'")}
+                        and db.execute('SELECT 1 FROM universal_plan_step_closeouts WHERE approval_id=?',
+                                       (approval_id,)).fetchone())):
+                raise PermissionError('original Root terminal disagrees with canonical signed plan')
+            existing=json.loads(prior[1])
+            if prior[0]=='revoked':
+                if (existing.get('reason_code')!='native_root_verified_unclaimed_revocation'
+                        or existing.get('root_revocation_sha256')!=native_status['verified_revocation_sha256']
+                        or existing.get('plan_fingerprint')!=original_fingerprint):
+                    raise PermissionError('original Root terminal reconciliation changed')
+                return existing
+            if prior[0] not in ('blocked','indeterminate'):
+                raise PermissionError('nonterminal approved plan cannot be cancelled by readback')
+            new=dict(state='revoked',updated_at=now.isoformat(),completed_steps=0,
+                     current_execution_id=None,reason_code='native_root_verified_unclaimed_revocation',
+                     root_revocation_sha256=native_status['verified_revocation_sha256'],
+                     plan_fingerprint=original_fingerprint)
+            db.execute('UPDATE universal_plan_progress SET state=?,progress_json=? WHERE approval_id=?',
+                       ('revoked',json.dumps(new,sort_keys=True),approval_id))
+            return new
 
     def progress(self, approval_id: str) -> dict | None:
         with sqlite3.connect(self.path) as db:

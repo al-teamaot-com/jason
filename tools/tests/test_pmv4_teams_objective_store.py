@@ -133,7 +133,9 @@ def test_expired_signed_but_never_claimed_root_plan_reconciles_once(store_case):
     before = (store.root / staged["approval_id"] / "verified-decision.json").read_bytes()
     first = store.revoke_expired_unclaimed(**args)
     assert first["status"] == "revoked"
-    assert store.status(approval_id=staged["approval_id"])["state"] == "revoked"
+    terminal = store.status(approval_id=staged["approval_id"])
+    assert terminal["state"] == "revoked"
+    assert terminal["verified_revocation_sha256"] == "5" * 64
     assert store.revoke_expired_unclaimed(**args) == first
     # Retained terminal readback must not require a NEW no-effect probe.
     # A replay with a DIFFERENT proof remains rejected separately.

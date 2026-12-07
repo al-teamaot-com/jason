@@ -563,9 +563,19 @@ class RootObjectiveStore:
                 self._validate_not_started(self._read(path / ("claim-" + str(completed) + ".json")),
                     self._read(no_effect), enrollment)
             indeterminate = (path / ("claim-" + str(completed) + ".json")).exists()
+            revoked = path / "revoked.json"
+            terminal = self._read(revoked) if os.path.lexists(revoked) else None
+            if terminal is not None:
+                need(set(terminal)=={"approval_id", "verified_revocation_sha256"}
+                     and terminal["approval_id"]==approval_id
+                     and type(terminal["verified_revocation_sha256"]) is str
+                     and re.fullmatch(r"[0-9a-f]{64}",terminal["verified_revocation_sha256"]) is not None,
+                     "ROOT_REVOCATION_TERMINAL_CHANGED")
             return dict(approval_id=approval_id, plan_fingerprint=enrollment["plan_fingerprint"],
                 completed_steps=completed, total_steps=count,
-                state=("revoked" if (path / "revoked.json").exists() else
+                **({"verified_revocation_sha256": terminal["verified_revocation_sha256"]}
+                   if terminal is not None else {}),
+                state=("revoked" if terminal is not None else
                        "verified_complete" if completed == count else
                        "verified_not_started" if terminal_no_effect else
                        "verified_rolled_back" if terminal_rollback else
