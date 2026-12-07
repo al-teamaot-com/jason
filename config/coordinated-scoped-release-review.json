@@ -1,8 +1,8 @@
 {
-  "candidate_sha": "8e5c56c90a24c8e7e63d4847b792850aaac6891c",
-  "manifest_sha256": "19ca2a1c95ad12cc8ffc5376dae8132a173809e730d43c02b185533bbf10ceec",
-  "production_authority": false,
-  "profile": "aot-autotask-service-metadata-v1",
   "schema_version": "3.0",
-  "scope_sha256": "157d08acb61c5c13cb4b289302622d0ab921aefd1bf8457254fc968303fcb293"
+  "profile": "aot-autotask-service-metadata-v1",
+  "candidate_sha": "f83bf13e04520e251e262d90d347ebc292013a39",
+  "manifest_sha256": "c5b9af1ff12e1ee0f778a9efba55ca2d76853cc4fa8de4c1261cead2cba82e21",
+  "scope_sha256": "d1abae39b4a5383c9a19630a34bc45f85a265fd46e045583ad541b580ca7f874",
+  "production_authority": false
 }
