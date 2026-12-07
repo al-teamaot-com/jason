@@ -38,6 +38,7 @@ from orchestrator.provider_mutation_capability_catalog import (
     SERVICE_PRODUCT_VENDOR_CREATE, SERVICE_PRODUCT_VENDOR_UPDATE,
     SERVICE_SERVICE_CREATE, SERVICE_SERVICE_UPDATE,
     SERVICE_SERVICE_BUNDLE_CREATE, SERVICE_SERVICE_BUNDLE_UPDATE,
+    SERVICE_SERVICE_BUNDLE_MEMBERSHIP_CREATE, SERVICE_SERVICE_BUNDLE_MEMBERSHIP_DELETE,
     SERVICE_OPPORTUNITY_CREATE, SERVICE_QUOTE_LOCATION_CREATE,
     SERVICE_QUOTE_CREATE, SERVICE_QUOTE_ITEM_CREATE,
     SERVICE_PURCHASE_ORDER_CREATE, SERVICE_PURCHASE_ORDER_UPDATE,
@@ -53,6 +54,8 @@ AUTOTASK_CATALOG_AUTH_MODE_ENV = "JASON_AUTOTASK_CATALOG_AUTH_MODE"
 CATALOG_MUTATION_OPERATIONS = frozenset({
     "autotask.service.create", "autotask.service.update",
     "autotask.service.bundle.create", "autotask.service.bundle.update",
+    "autotask.service.bundle.membership.create",
+    "autotask.service.bundle.membership.delete",
 })
 
 
@@ -76,6 +79,7 @@ PROCUREMENT_CAPABILITIES = frozenset({
     SERVICE_PRODUCT_VENDOR_CREATE, SERVICE_PRODUCT_VENDOR_UPDATE,
     SERVICE_SERVICE_CREATE, SERVICE_SERVICE_UPDATE,
     SERVICE_SERVICE_BUNDLE_CREATE, SERVICE_SERVICE_BUNDLE_UPDATE,
+    SERVICE_SERVICE_BUNDLE_MEMBERSHIP_CREATE, SERVICE_SERVICE_BUNDLE_MEMBERSHIP_DELETE,
     SERVICE_OPPORTUNITY_CREATE, SERVICE_QUOTE_LOCATION_CREATE,
     SERVICE_QUOTE_CREATE, SERVICE_QUOTE_ITEM_CREATE,
     SERVICE_PURCHASE_ORDER_CREATE, SERVICE_PURCHASE_ORDER_UPDATE,
@@ -94,6 +98,8 @@ PROVIDER_MAP = {
     (AUTOTASK_PROCUREMENT_PROVIDER, SERVICE_SERVICE_UPDATE): "autotask.service.update",
     (AUTOTASK_PROCUREMENT_PROVIDER, SERVICE_SERVICE_BUNDLE_CREATE): "autotask.service.bundle.create",
     (AUTOTASK_PROCUREMENT_PROVIDER, SERVICE_SERVICE_BUNDLE_UPDATE): "autotask.service.bundle.update",
+    (AUTOTASK_PROCUREMENT_PROVIDER, SERVICE_SERVICE_BUNDLE_MEMBERSHIP_CREATE): "autotask.service.bundle.membership.create",
+    (AUTOTASK_PROCUREMENT_PROVIDER, SERVICE_SERVICE_BUNDLE_MEMBERSHIP_DELETE): "autotask.service.bundle.membership.delete",
     (AUTOTASK_PROCUREMENT_PROVIDER, SERVICE_OPPORTUNITY_CREATE): "autotask.opportunity.create",
     (AUTOTASK_PROCUREMENT_PROVIDER, SERVICE_QUOTE_LOCATION_CREATE): "autotask.quote.location.create",
     (AUTOTASK_PROCUREMENT_PROVIDER, SERVICE_QUOTE_CREATE): "autotask.quote.create",
@@ -116,6 +122,8 @@ PROVIDER_ENTITY = {
     "autotask.service.update": "Services",
     "autotask.service.bundle.create": "ServiceBundles",
     "autotask.service.bundle.update": "ServiceBundles",
+    "autotask.service.bundle.membership.create": "ServiceBundleServices",
+    "autotask.service.bundle.membership.delete": "ServiceBundleServices",
     "autotask.opportunity.create": "Opportunities",
     "autotask.quote.location.create": "QuoteLocations",
     "autotask.quote.create": "Quotes",
@@ -362,6 +370,68 @@ class AutotaskProductionProcurementConnector(AutotaskProcurementMutationConnecto
         item = observed.get("item")
         return item if isinstance(item, Mapping) else observed
 
+    def _membership_rows(
+        self, prepared: PreparedRequest, bundle_id: int
+    ) -> list[Mapping[str, Any]]:
+        """Read the bounded complete native child set before changing one link."""
+        parts = urlsplit(prepared.url)
+        root = parts.path.split("/V1.0/", 1)[0].rstrip("/")
+        query = {"filter": [{"op": "eq", "field": "serviceBundleID", "value": bundle_id}]}
+        result = self._transport.request(
+            method="GET",
+            url=f"{parts.scheme}://{parts.netloc}{root}/V1.0/ServiceBundleServices/query",
+            headers=prepared.headers,
+            params={"search": json.dumps(query, sort_keys=True)},
+            json=None,
+            timeout_seconds=prepared.timeout_seconds,
+        )
+        if not isinstance(result, Mapping) or not isinstance(result.get("items"), list):
+            raise PermissionError("AUTOTASK_BUNDLE_LINK_QUERY_INCOMPLETE")
+        rows = result["items"]
+        page = result.get("pageDetails")
+        if (not isinstance(page, Mapping)
+                or bool(page.get("nextPageUrl"))
+                or len(rows) >= 100
+                or any(not isinstance(x, Mapping) for x in rows)
+                or any(int(x.get("serviceBundleID", 0)) != bundle_id for x in rows)):
+            raise PermissionError("AUTOTASK_BUNDLE_LINK_QUERY_INCOMPLETE")
+        return rows
+
+    def _membership_preflight(
+        self,
+        prepared: PreparedRequest,
+        payload: Mapping[str, Any],
+        operation: str,
+    ) -> dict[str, Any]:
+        """Bind exact parent, child and current links to the approval plan."""
+        bundle_id = int(payload["serviceBundleID"])
+        service_id = int(payload["serviceID"])
+        bundle = self._readback(prepared, "ServiceBundles", bundle_id)
+        if int(bundle.get("id", 0)) != bundle_id or bundle.get("unitPrice") is None:
+            raise PermissionError("AUTOTASK_BUNDLE_PARENT_UNVERIFIED")
+        service = self._readback(prepared, "Services", service_id)
+        if int(service.get("id", 0)) != service_id:
+            raise PermissionError("AUTOTASK_BUNDLE_COMPONENT_UNVERIFIED")
+        if operation.endswith(".create") and service.get("isActive") is not True:
+            raise PermissionError("AUTOTASK_BUNDLE_COMPONENT_NOT_ACTIVE")
+        rows = self._membership_rows(prepared, bundle_id)
+        matches = [x for x in rows if int(x.get("serviceID", 0)) == service_id]
+        if operation.endswith(".create") and matches:
+            raise PermissionError("AUTOTASK_BUNDLE_DUPLICATE_COMPONENT")
+        if operation.endswith(".delete"):
+            exact = [x for x in matches if int(x.get("id", 0)) == int(payload["id"])]
+            if len(exact) != 1:
+                raise PermissionError("AUTOTASK_BUNDLE_LINK_ID_MISMATCH")
+            if len(rows) <= 1:
+                raise PermissionError("AUTOTASK_BUNDLE_LAST_COMPONENT_DELETE_DENIED")
+        return {
+            "bundleID": bundle_id,
+            "serviceID": service_id,
+            "unitPrice": str(bundle["unitPrice"]),
+            "parentLastModified": bundle.get("lastModifiedDate"),
+            "existingLinkIDs": sorted(int(x["id"]) for x in rows),
+        }
+
     def _normalized_request(self, request: ConnectorRequest) -> ConnectorRequest:
         if request.context.capability not in self.capabilities:
             raise ConnectorAuthorizationError(
@@ -372,6 +442,8 @@ class AutotaskProductionProcurementConnector(AutotaskProcurementMutationConnecto
             request.arguments.get("payload"),
         )
         arguments = {**dict(request.arguments), "payload": payload}
+        if request.context.capability == "autotask.service.bundle.membership.delete":
+            arguments["membership_id"] = payload["id"]
         if request.context.capability == "autotask.quote.item.create":
             raw_quote_id = request.arguments.get("quoteID") or request.arguments.get("quote_id")
             if isinstance(raw_quote_id, bool) or not str(raw_quote_id or "").isdigit() or int(raw_quote_id) < 1:
@@ -424,7 +496,16 @@ class AutotaskProductionProcurementConnector(AutotaskProcurementMutationConnecto
             )
         entity = PROVIDER_ENTITY[operation]
         payload = dict(normalized.arguments.get("payload") or {})
-        resource_id = int(payload["id"]) if operation.endswith(".update") else None
+        resource_id = (
+            int(payload["id"])
+            if operation.endswith((".update", ".membership.delete"))
+            else None
+        )
+        membership_before = None
+        if operation.startswith("autotask.service.bundle.membership."):
+            membership_before = self._membership_preflight(
+                prepared, payload, operation
+            )
         relative_path = prepared.audit_operation or urlsplit(prepared.url).path
         route_parameters = {}
         if operation.startswith("autotask.ticket.charge."):
@@ -444,6 +525,7 @@ class AutotaskProductionProcurementConnector(AutotaskProcurementMutationConnecto
                 "entity": entity,
                 "operation": operation,
                 **self._catalog_identity_parameters(operation, prepared),
+                **({"membership_before": membership_before} if membership_before is not None else {}),
                 **route_parameters,
                 **dict(prepared.params or {}),
             },
@@ -492,6 +574,10 @@ class AutotaskProductionProcurementConnector(AutotaskProcurementMutationConnecto
             expected_parameters["quoteID"] = int(request.arguments["quoteID"])
         identity_parameters = self._catalog_identity_parameters(operation, prepared)
         expected_parameters.update(identity_parameters)
+        if operation.startswith("autotask.service.bundle.membership."):
+            expected_parameters["membership_before"] = self._membership_preflight(
+                prepared, payload, operation
+            )
         expected_parameters.update(dict(prepared.params or {}))
         if expected_parameters != dict(prepared_execution.parameters):
             raise PermissionError("prepared Autotask procurement parameters changed")
@@ -523,15 +609,39 @@ class AutotaskProductionProcurementConnector(AutotaskProcurementMutationConnecto
             data=provider_data,
         )
 
-        resource_id = (
-            self._id(result.data)
-            if operation.endswith(".create")
-            else int(payload["id"])
-        )
-        observed = self._readback(prepared, opaque.entity, resource_id)
-        if int(observed.get("id", 0)) != resource_id:
-            raise ValueError("AUTOTASK_PROCUREMENT_READBACK_ID_MISMATCH")
-        data = dict(result.data)
+        if operation == "autotask.service.bundle.membership.delete":
+            resource_id = int(payload["id"])
+            remaining = self._membership_rows(prepared, int(payload["serviceBundleID"]))
+            expected_ids = set(prepared_execution.parameters["membership_before"]["existingLinkIDs"])
+            expected_ids.discard(resource_id)
+            if {int(row.get("id", 0)) for row in remaining} != expected_ids:
+                raise ValueError("AUTOTASK_MEMBERSHIP_DELETE_READBACK_FAILED")
+        else:
+            resource_id = (
+                self._id(result.data)
+                if operation.endswith(".create")
+                else int(payload["id"])
+            )
+            observed = self._readback(prepared, opaque.entity, resource_id)
+            if int(observed.get("id", 0)) != resource_id:
+                raise ValueError("AUTOTASK_PROCUREMENT_READBACK_ID_MISMATCH")
+            if operation == "autotask.service.bundle.membership.create":
+                if (int(observed.get("serviceBundleID", 0)) != int(payload["serviceBundleID"])
+                        or int(observed.get("serviceID", 0)) != int(payload["serviceID"])):
+                    raise ValueError("AUTOTASK_MEMBERSHIP_CREATE_READBACK_MISMATCH")
+                links = self._membership_rows(prepared, int(payload["serviceBundleID"]))
+                expected_ids = set(prepared_execution.parameters["membership_before"]["existingLinkIDs"])
+                expected_ids.add(resource_id)
+                if {int(link.get("id", 0)) for link in links} != expected_ids:
+                    raise ValueError("AUTOTASK_MEMBERSHIP_CREATE_READBACK_MISMATCH")
+        if operation.startswith("autotask.service.bundle.membership."):
+            parent = self._readback(prepared, "ServiceBundles", int(payload["serviceBundleID"]))
+            expected_price = prepared_execution.parameters["membership_before"]["unitPrice"]
+            from decimal import Decimal
+            if (parent.get("unitPrice") is None
+                    or Decimal(str(parent["unitPrice"])) != Decimal(str(expected_price))):
+                raise ValueError("AUTOTASK_MEMBERSHIP_BUNDLE_PRICE_CHANGED")
+        data = dict(result.data or {})
         data["jasonVerification"] = {
             "readbackVerified": True,
             "resourceId": resource_id,

@@ -113,6 +113,8 @@ def test_registry_matches_connector_capabilities_and_dormant_mutations() -> None
         "autotask.service.update",
         "autotask.service.bundle.create",
         "autotask.service.bundle.update",
+        "autotask.service.bundle.membership.create",
+        "autotask.service.bundle.membership.delete",
         "autotask.opportunity.create",
         "autotask.quote.location.create",
         "autotask.quote.create",

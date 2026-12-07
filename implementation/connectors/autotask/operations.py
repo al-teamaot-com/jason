@@ -237,6 +237,16 @@ AUTOTASK_OPERATIONS: Mapping[str, OperationDefinition] = {
         json_argument="payload",
         require_positive_body_id=True,
     ),
+    "autotask.service.bundle.membership.create": OperationDefinition(
+        method="POST",
+        path_template="/V1.0/ServiceBundleServices",
+        json_argument="payload",
+    ),
+    "autotask.service.bundle.membership.delete": OperationDefinition(
+        method="DELETE",
+        path_template="/V1.0/ServiceBundleServices/{membership_id}",
+        path_arguments=("membership_id",),
+    ),
     "autotask.opportunity.create": OperationDefinition(
         method="POST",
         path_template="/V1.0/Opportunities",
