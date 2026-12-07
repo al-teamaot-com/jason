@@ -129,6 +129,49 @@ def test_receipt_validation_denies_mismatched_prior_and_noop_advance():
             guard.validate_manager_advance(change, first, blob(first), parent, raw)
 
 
+def test_controller_only_advance_has_exact_new_pins_without_routing_change():
+    parent, raw, first, second, _ = accepted_fixture()
+    unchanged = dict(second,
+        runner_sha256=first["runner_sha256"],
+        client_sha256=first["client_sha256"],
+        advance_kind="pinned_controller_only",
+        previous_host_sha256="a"*64,
+        host_sha256="b"*64,
+        previous_coordinator_sha256="c"*64,
+        coordinator_sha256="d"*64)
+    assert guard.validate_manager_advance(unchanged, first, blob(first), parent, raw) == unchanged
+    for mutation in ("same_host", "same_coordinator", "bad_hash",
+                     "remove_field", "arbitrary", "route_change"):
+        altered = dict(unchanged)
+        if mutation == "same_host":
+            altered["host_sha256"] = altered["previous_host_sha256"]
+        if mutation == "same_coordinator":
+            altered["coordinator_sha256"] = altered["previous_coordinator_sha256"]
+        if mutation == "bad_hash":
+            altered["coordinator_sha256"] = "0"
+        if mutation == "remove_field":
+            del altered["previous_host_sha256"]
+        if mutation == "arbitrary":
+            altered["provider_writes"] = True
+        if mutation == "route_change":
+            altered["client_sha256"] = "1"*64
+        with pytest.raises(PermissionError, match="RETIRED_MANAGER_ADVANCE_SCOPE"):
+            guard.validate_manager_advance(altered, first, blob(first), parent, raw)
+
+
+def test_legacy_advance_receipt_schema_is_not_extended():
+    parent, raw, first, second, _ = accepted_fixture()
+    assert guard.validate_manager_advance(second, first, blob(first), parent, raw) == second
+    for mutation in ("kind", "foreign_pin"):
+        altered=dict(second)
+        if mutation == "kind":
+            altered["advance_kind"] = "pinned_controller_only"
+        else:
+            altered["host_sha256"] = "b"*64
+        with pytest.raises(PermissionError, match="RETIRED_MANAGER_ADVANCE_SCOPE"):
+            guard.validate_manager_advance(altered, first, blob(first), parent, raw)
+
+
 def test_native_successor_reuses_original_transaction_surface():
     obj = native.RetiredManagerAdvance("8"*40, {}, {}, {
         "tools/pmv4_e_engineering_manager_guard.py": Path(
@@ -252,6 +295,48 @@ def test_native_advance_preflight_reuses_exact_accepted_scope(monkeypatch):
                  native.COORDINATED_NATIVE_DISPATCH):
         assert later["before"][str(path)] == later["after"][str(path)]
     assert later["before"][str(native.LIB/"release_manager_host_runner.py")] !=            later["after"][str(native.LIB/"release_manager_host_runner.py")]
+
+    # Rehearse a host+coordinator-only advance in this existing native
+    # transaction: the accepted release runner and client are byte-identical
+    # to source. The signed receipt must bind the independent controller pins.
+    old_runner = obj.code["tools/release_manager_host_runner.py"]
+    old_client = obj.code["tools/" + native.CLIENT]
+    snapshots[native.LIB / "release_manager_host_runner.py"] = native.image(
+        old_runner, 1000, 0o755)
+    snapshots[native.LIB / native.CLIENT] = native.image(old_client, 1000, 0o600)
+    records[historical / "release_manager_host_runner.py"] = old_runner
+    records[historical / native.CLIENT] = old_client
+    first["runner_sha256"] = digest(old_runner)
+    first["client_sha256"] = digest(old_client)
+    records[native.RETIRED_MANAGER_REFRESH] = blob(first)
+    mail_scope = obj.inspect_refresh()
+    assert mail_scope["advance_kind"] == "pinned_controller_only"
+    assert mail_scope["old_runner_sha256"] == mail_scope["new_runner_sha256"]
+    assert mail_scope["old_client_sha256"] == mail_scope["new_client_sha256"]
+    for path in (native.LIB / "release_manager_host_runner.py",
+                 native.LIB / native.CLIENT,
+                 native.COORDINATED_NORMAL_OWNER_PROOF,
+                 native.COORDINATED_NATIVE_DISPATCH,
+                 native.NATIVE_RELEASE_HOST_RECONCILER):
+        assert mail_scope["before"][str(path)] == mail_scope["after"][str(path)]
+    obj.approval_bytes = b"exact signed controller-only owner approval"
+    receipt = json.loads(obj.receipt_from_approval(
+        "2026-12-07T00:00:00+00:00", owner, digest(mail_scope)))
+    assert receipt["advance_kind"] == "pinned_controller_only"
+    assert receipt["host_sha256"] == mail_scope["new_host_sha256"]
+    assert receipt["coordinator_sha256"] == mail_scope["new_coordinator_sha256"]
+    assert receipt["previous_host_sha256"] == mail_scope["old_host_sha256"]
+    assert receipt["previous_coordinator_sha256"] == mail_scope["old_coordinator_sha256"]
+    old_reviewed_coordinator = obj.code["tools/scoped_backport_coordinated.py"]
+    obj.code["tools/scoped_backport_coordinated.py"] = coordinator_before
+    with pytest.raises(PermissionError, match="RETIRED_MANAGER_CONTROLLER_ONLY_SCOPE"):
+        obj.inspect_refresh()
+    obj.code["tools/scoped_backport_coordinated.py"] = old_reviewed_coordinator
+    old_reviewed_host = obj.code["tools/scoped_backport_coordinated_host.py"]
+    obj.code["tools/scoped_backport_coordinated_host.py"] = snapshots[native.COORDINATED_HOST][0]
+    with pytest.raises(PermissionError, match="RETIRED_MANAGER_CONTROLLER_ONLY_SCOPE"):
+        obj.inspect_refresh()
+    obj.code["tools/scoped_backport_coordinated_host.py"] = old_reviewed_host
 
     # The actual Jason Root reconciler still uses only the legacy v1 proof;
     # no unrelated Root worker bytes may be replaced or v2 pin injected.
