@@ -610,3 +610,97 @@ def test_retired_controller_cutover_does_not_accept_inactive_nonzero_pid(monkeyp
     ))
     with pytest.raises(PermissionError,match="RETIRED_MANAGER_RELEASE_SERVICE_BUSY_DURING_CUTOVER"):
         inst.wait_quiescent_readers()
+
+def test_signed_controller_rechecks_exact_scope_after_scheduled_recovery_tick(monkeypatch):
+    """Natural idle must lead back to the SAME signed scope, not skip a gate."""
+    from tools import pmv4_e_engineering_manager_install as native
+    obj=object.__new__(native.RetiredManagerAdvance)
+    scope={"advance_kind":"pinned_controller_only","scope_sha256":"f"*64}
+    states=[
+        {"LoadState":"loaded","UnitFileState":"static","ActiveState":"active","MainPID":"931"},
+        {"LoadState":"loaded","UnitFileState":"static","ActiveState":"deactivating","MainPID":"931"},
+    ]
+    def confirm():
+        nonlocal checks
+        checks+=1
+        if checks<=2:
+            raise PermissionError(
+                "ENGINEERING_MANAGER_INSTALL_RETIRED_MANAGER_RELEASE_TRANSACTION_BUSY:"
+                "jason-scoped-backport-recovery.service"
+            )
+        return scope
+    checks=0
+    monkeypatch.setattr(obj,"properties",lambda name,user:(
+        states.pop(0) if name=="jason-scoped-backport-recovery.service" and not user
+        else pytest.fail("Unexpected Root service access")
+    ))
+    sleeps=[]
+    monkeypatch.setattr(native.time,"sleep",lambda s:sleeps.append(s))
+    monkeypatch.setattr(native.time,"monotonic",lambda:100.0)
+    assert obj.wait_signed_controller_service_idle(confirm) is scope
+    assert checks==3 and sleeps==[2,2]
+
+
+def test_signed_controller_busy_retry_denies_unsafe_states_and_scope_changes(monkeypatch):
+    from tools import pmv4_e_engineering_manager_install as native
+    obj=object.__new__(native.RetiredManagerAdvance)
+    name="jason-scoped-backport-recovery.service"
+    busy_error="ENGINEERING_MANAGER_INSTALL_RETIRED_MANAGER_RELEASE_TRANSACTION_BUSY:"+name
+    active={"LoadState":"loaded","UnitFileState":"static","ActiveState":"active","MainPID":"931"}
+    monkeypatch.setattr(native.time,"sleep",lambda s:None)
+    for bad, clocks in (
+        ({**active,"UnitFileState":"enabled"},iter([10.0, 11.0])),
+        ({**active,"LoadState":"masked"},iter([10.0, 11.0])),
+        ({**active,"ActiveState":"failed"},iter([10.0, 11.0])),
+        (active,iter([10.0, 120.0])),
+    ):
+        monkeypatch.setattr(native.time,"monotonic",lambda:next(clocks))
+        monkeypatch.setattr(obj,"properties",lambda unit,user:(
+            bad if unit==name and not user else pytest.fail("unexpected unit")
+        ))
+        with pytest.raises(PermissionError):
+            obj.wait_signed_controller_service_idle(lambda:(
+                (_ for _ in ()).throw(PermissionError(busy_error))
+            ))
+    monkeypatch.setattr(native.time,"monotonic",lambda:10.0)
+    monkeypatch.setattr(obj,"properties",lambda unit,user:(
+        pytest.fail("unexpected unit access")
+    ))
+    for unexpected in (
+        "ENGINEERING_MANAGER_INSTALL_SCOPE_CHANGED_AFTER_OWNER_APPROVAL",
+        "ENGINEERING_MANAGER_INSTALL_RETIRED_MANAGER_RELEASE_TRANSACTION_BUSY:"
+            "jason-teams-gateway.service",
+    ):
+        with pytest.raises(PermissionError,match=unexpected):
+            obj.wait_signed_controller_service_idle(lambda msg=unexpected:(
+                (_ for _ in ()).throw(PermissionError(msg))
+            ))
+
+
+def test_signed_controller_resume_rechecks_unchanged_unit_health(monkeypatch):
+    from tools import pmv4_e_engineering_manager_install as native
+    obj=object.__new__(native.RetiredManagerAdvance)
+    obj.scope={"advance_kind":"pinned_controller_only"}
+    obj.LISTENERS=("jason-scoped-backport-requests.path",)
+    operations=[]
+    monkeypatch.setattr(obj,"systemctl",lambda args:operations.append(tuple(args)))
+    healthy_calls=[]
+    def check():
+        healthy_calls.append(True)
+        if len(healthy_calls)==1:
+            raise PermissionError(
+                "ENGINEERING_MANAGER_INSTALL_RETIRED_MANAGER_RELEASE_TRANSACTION_BUSY:"
+                "jason-scoped-backport-recovery.service"
+            )
+    monkeypatch.setattr(obj,"control_timers",check)
+    monkeypatch.setattr(obj,"properties",lambda name,user:(
+        {"LoadState":"loaded","UnitFileState":"static","ActiveState":"deactivating"}
+    ))
+    monkeypatch.setattr(native.time,"sleep",lambda s:None)
+    monkeypatch.setattr(native.time,"monotonic",lambda:10.0)
+    obj.resume_timers()
+    assert operations==[
+        ("start","jason-scoped-backport-requests.path"),
+        ("start",native.TIMERS[1])
+    ]
+    assert len(healthy_calls)==2
