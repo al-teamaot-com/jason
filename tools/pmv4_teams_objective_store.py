@@ -571,6 +571,59 @@ class RootObjectiveStore:
                        "verified_rolled_back" if terminal_rollback else
                        "indeterminate" if indeterminate else "awaiting_step"))
 
+    def revoke_expired_unclaimed(
+        self, *, approval_id: str, at: datetime,
+        expected_plan_fingerprint: str, expected_owner_evidence_sha256: str,
+        verified_revocation_sha256: str,
+        independent_no_effect: Callable[[dict, dict], bool],
+    ) -> dict:
+        """Atomic Root terminal port for an *independently authorized* cancel.
+
+        The caller MUST be the existing pinned Root/Owner action. Its native
+        callback verifies the original execution/intent boundary under its
+        own transaction lock. This store method does NOT authenticate an Owner,
+        issue an approval or create a missing execution claim. The same plan
+        lock serializes this final check with future native claims.
+        """
+        need(type(verified_revocation_sha256) is str and
+             re.fullmatch(r"[0-9a-f]{64}", verified_revocation_sha256) is not None,
+             "ROOT_EXACT_REVOCATION_PROOF")
+        need(type(expected_plan_fingerprint) is str and
+             re.fullmatch(r"[0-9a-f]{64}", expected_plan_fingerprint) is not None and
+             type(expected_owner_evidence_sha256) is str and
+             re.fullmatch(r"[0-9a-f]{64}", expected_owner_evidence_sha256) is not None,
+             "ROOT_EXACT_ORIGINAL_EVIDENCE")
+        need(isinstance(at, datetime) and at.tzinfo is not None,
+             "ROOT_REVOKE_TIME")
+        need(callable(independent_no_effect), "ROOT_INDEPENDENT_NO_EFFECT_PORT")
+        path = self._plan(approval_id)
+        with self._locked(path):
+            enrollment = self._enrollment(path)
+            requests = enrollment["material"]["requests"]
+            need(0 < len(requests) <= 12 and
+                 enrollment["plan_fingerprint"] == expected_plan_fingerprint and
+                 at >= timestamp(enrollment["material"]["scope"]["expires_at"]),
+                 "ROOT_EXPIRED_EXACT_UNCLAIMED_PLAN")
+            original = self._read(path / "verified-decision.json")
+            need(original["plan_fingerprint"] == expected_plan_fingerprint and
+                 original["evidence_sha256"] == expected_owner_evidence_sha256,
+                 "ROOT_ORIGINAL_SIGNED_DECISION_CHANGED")
+            # Inspect *all* indexed files, not only step zero. A foreign,
+            # interrupted or partially applied action must stay indeterminate.
+            need(not any(list(path.glob(prefix + "*.json")) for prefix in
+                         ("claim-", "outcome-", "not-started-", "rolled-back-")),
+                 "ROOT_NATIVE_STEP_OR_EFFECT_EXISTS")
+            need(independent_no_effect(enrollment, original) is True,
+                 "ROOT_NATIVE_NO_EFFECT_UNPROVEN")
+            record = {"approval_id": approval_id,
+                      "verified_revocation_sha256": verified_revocation_sha256}
+            target = path / "revoked.json"
+            if os.path.lexists(target):
+                need(self._read(target) == record, "ROOT_REVOCATION_CHANGED")
+            else:
+                _atomic_json(target, record)
+            return dict(status="revoked", **record)
+
     def revoke_from_root(self, *, approval_id: str, verified_revocation_sha256: str) -> None:
         """Only the installed authenticated revocation handler may invoke this."""
         need(type(verified_revocation_sha256) is str

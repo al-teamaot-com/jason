@@ -112,6 +112,107 @@ def test_current_root_revocation_blocks_next_step_without_new_human_decision(sto
     assert store.status(approval_id=staged["approval_id"])["state"] == "revoked"
 
 
+def _original_no_claim_review(store_case):
+    store, staged, envelope, ports = store_case
+    store.admit(approval_id=staged["approval_id"], signed_envelope=envelope,
+                at=NOW, verify_ports=ports)
+    from json import loads
+    root = store.root / staged["approval_id"]
+    signed = loads((root / "verified-decision.json").read_text())
+    return dict(approval_id=staged["approval_id"],
+                at=NOW + timedelta(hours=2),
+                expected_plan_fingerprint=staged["plan_fingerprint"],
+                expected_owner_evidence_sha256=signed["evidence_sha256"],
+                verified_revocation_sha256="5" * 64,
+                independent_no_effect=lambda enrollment, decision: True)
+
+
+def test_expired_signed_but_never_claimed_root_plan_reconciles_once(store_case):
+    store, staged, _, _ = store_case
+    args = _original_no_claim_review(store_case)
+    before = (store.root / staged["approval_id"] / "verified-decision.json").read_bytes()
+    first = store.revoke_expired_unclaimed(**args)
+    assert first["status"] == "revoked"
+    assert store.status(approval_id=staged["approval_id"])["state"] == "revoked"
+    assert store.revoke_expired_unclaimed(**args) == first
+    with pytest.raises(TeamsObjectiveDenied, match="ROOT_PLAN_REVOKED"):
+        claim(store_case, 0)
+    assert not list((store.root / staged["approval_id"]).glob("claim-*.json"))
+    assert (store.root / staged["approval_id"] / "verified-decision.json").read_bytes() == before
+
+
+@pytest.mark.parametrize("fault", ["early", "wrong_plan", "wrong_owner_evidence", "wrong_digest",
+                                  "native_unproven", "claim_present", "foreign_step", "no_decision"])
+def test_no_claim_reconciliation_fails_closed_on_foreign_or_uncertain_evidence(store_case, fault):
+    store, staged, _, _ = store_case
+    args = _original_no_claim_review(store_case)
+    p = store.root / staged["approval_id"]
+    if fault == "early":
+        args["at"] = NOW
+    elif fault == "wrong_plan":
+        args["expected_plan_fingerprint"] = "f" * 64
+    elif fault == "wrong_owner_evidence":
+        args["expected_owner_evidence_sha256"] = "f" * 64
+    elif fault == "wrong_digest":
+        args["verified_revocation_sha256"] = "not-a-digest"
+    elif fault == "native_unproven":
+        args["independent_no_effect"] = lambda *_: False
+    elif fault == "claim_present":
+        from json import dumps
+        (p / "claim-0.json").write_text(dumps({"foreign": True}))
+    elif fault == "foreign_step":
+        (p / "outcome-1.json").write_text("{}")
+    elif fault == "no_decision":
+        (p / "verified-decision.json").unlink()
+    with pytest.raises((TeamsObjectiveDenied, FileNotFoundError)):
+        store.revoke_expired_unclaimed(**args)
+    assert not (p / "revoked.json").exists()
+
+
+def test_expired_no_claim_reconciliation_rejects_changed_original_receipt(store_case):
+    store, staged, _, _ = store_case
+    args = _original_no_claim_review(store_case)
+    path = store.root / staged["approval_id"] / "verified-decision.json"
+    from json import loads, dumps
+    item = loads(path.read_text());item["plan_fingerprint"] = "f" * 64
+    path.write_text(dumps(item));path.chmod(0o600)
+    with pytest.raises(TeamsObjectiveDenied, match="ROOT_ORIGINAL_SIGNED_DECISION_CHANGED"):
+        store.revoke_expired_unclaimed(**args)
+
+def test_root_revocation_and_native_claim_serialize_under_same_plan_lock(store_case):
+    store, staged, _, _ = store_case
+    args = _original_no_claim_review(store_case)
+    def revoke():
+        try:
+            store.revoke_expired_unclaimed(**args)
+            return "revoked"
+        except TeamsObjectiveDenied:
+            return "denied"
+    def attempt_claim():
+        try:
+            claim(store_case, 0)
+            return "claimed"
+        except TeamsObjectiveDenied:
+            return "denied"
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = (pool.submit(revoke), pool.submit(attempt_claim))
+        result = [future.result() for future in futures]
+    assert sorted(result) in (["denied", "claimed"], ["denied", "revoked"])
+    if "revoked" in result:
+        assert not list((store.root / staged["approval_id"]).glob("claim-*.json"))
+    else:
+        assert not (store.root / staged["approval_id"] / "revoked.json").exists()
+
+
+def test_no_claim_reconciliation_refuses_rebinding_existing_revocation(store_case):
+    store, staged, _, _ = store_case
+    original = _original_no_claim_review(store_case)
+    store.revoke_expired_unclaimed(**original)
+    changed = dict(original, verified_revocation_sha256="6" * 64)
+    with pytest.raises(TeamsObjectiveDenied, match="ROOT_REVOCATION_CHANGED"):
+        store.revoke_expired_unclaimed(**changed)
+    assert store.status(approval_id=staged["approval_id"])["state"] == "revoked"
+
 def test_native_preflight_failure_writes_no_decision_or_claim(store_case):
     store, staged, envelope, ports = store_case
     with pytest.raises(TeamsObjectiveDenied, match="NATIVE_PREFLIGHT"):
