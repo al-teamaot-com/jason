@@ -60,7 +60,8 @@ def need(ok, name):
 
 
 def canon(obj):
-    return json.dumps(obj, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=False, allow_nan=False).encode()
 
 
 
@@ -220,7 +221,7 @@ def audit_plan(store, ports, cfg, db, approval_id, *, accept_revoked=False):
                     scope_sha256=bound["scope"], candidate_sha=bound["candidate"],
                     enrollment_sha256=sha256(canon(enrolled)).hexdigest(),
                     signed_evidence_sha256=decision["evidence_sha256"],
-                    owner_id=cfg["owner_identity_id"], original_decided_at=rec["decided_at"])
+                    owner_id=cfg["owner_identity_id"])
     digest = sha256(canon(evidence)).hexdigest()
     if status["state"] == "revoked":
         need(store._read(path / "revoked.json") == {
