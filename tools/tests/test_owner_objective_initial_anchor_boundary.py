@@ -1194,7 +1194,7 @@ def test_original_inflight_signed_root_packet_selector_is_narrow_and_readonly(
         path.write_bytes(data)
         path.chmod(0o600)
         if os.geteuid() == 0:
-            path.chown(1000, 1000)
+            os.chown(path, 1000, 1000)
         return path
 
     if mutation == "empty":
