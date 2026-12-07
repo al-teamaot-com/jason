@@ -210,6 +210,35 @@ def test_root_revocation_and_native_claim_serialize_under_same_plan_lock(store_c
         assert not (store.root / staged["approval_id"] / "revoked.json").exists()
 
 
+@pytest.mark.parametrize("tamper", (
+    "other_approval", "invalid_digest", "foreign_field", "unsafe_mode", "hardlink",
+))
+def test_native_status_rejects_changed_original_root_revocation_receipt(store_case, tamper):
+    store, staged, _, _ = store_case
+    args = _original_no_claim_review(store_case)
+    store.revoke_expired_unclaimed(**args)
+    path = store.root / staged["approval_id"] / "revoked.json"
+    from json import dumps, loads
+    if tamper == "other_approval":
+        value = loads(path.read_text())
+        value["approval_id"] = "planapproval-objective-" + "f" * 32
+        path.write_text(dumps(value))
+    elif tamper == "invalid_digest":
+        value = loads(path.read_text())
+        value["verified_revocation_sha256"] = "invalid"
+        path.write_text(dumps(value))
+    elif tamper == "foreign_field":
+        value = loads(path.read_text())
+        value["unverified"] = True
+        path.write_text(dumps(value))
+    elif tamper == "unsafe_mode":
+        path.chmod(0o644)
+    elif tamper == "hardlink":
+        os.link(path, store.root / "foreign-terminal-link")
+    with pytest.raises(TeamsObjectiveDenied, match="ROOT_(REVOCATION_TERMINAL_CHANGED|FILE_IDENTITY)"):
+        store.status(approval_id=staged["approval_id"])
+
+
 def test_no_claim_reconciliation_refuses_rebinding_existing_revocation(store_case):
     store, staged, _, _ = store_case
     original = _original_no_claim_review(store_case)
