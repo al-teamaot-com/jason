@@ -1,8 +1,8 @@
 {
   "candidate_sha": "8e5c56c90a24c8e7e63d4847b792850aaac6891c",
-  "manifest_sha256": "906c355ca677a49e96f4fa04d770f28f51716ba69a8a11fc68d0ccf0b68e768e",
+  "manifest_sha256": "19ca2a1c95ad12cc8ffc5376dae8132a173809e730d43c02b185533bbf10ceec",
   "production_authority": false,
   "profile": "aot-autotask-service-metadata-v1",
   "schema_version": "3.0",
-  "scope_sha256": "bcda1cc1a0c2e629ba65dd1328125d1653843730e9522c823d8446962a7a3882"
+  "scope_sha256": "157d08acb61c5c13cb4b289302622d0ab921aefd1bf8457254fc968303fcb293"
 }
