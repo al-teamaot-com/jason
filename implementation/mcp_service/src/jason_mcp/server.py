@@ -8535,7 +8535,17 @@ def execute_governed_capability(
     }
     if capability_name in procurement_raw_mutations:
         principal, _, _, _ = _authenticated_write_identity()
-        if principal not in approval_owner_identities():
+        owner_authorized = principal in approval_owner_identities()
+        if not owner_authorized and capability_name == "service.product.update":
+            # Use the existing exact Entra Owner verifier only for Product
+            # updates. Do not enlarge the legacy Owner allowlist or bypass
+            # the independent capability grant and per-action approval.
+            try:
+                verified_owner, _ = _licensed_jason_owner()
+                owner_authorized = verified_owner == principal
+            except (PermissionError, ValueError, RuntimeError):
+                owner_authorized = False
+        if not owner_authorized:
             return {
                 "status": "rejected",
                 "capability": capability_name,

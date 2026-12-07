@@ -129,3 +129,65 @@ def test_submit_helper_is_not_mcp_exposed():
     source = Path(server.__file__).read_text(encoding="utf-8")
     assert "@mcp.tool()\ndef submit_procurement_draft(" not in source
     assert "@mcp.tool()\ndef process_procurement_invoice(" in source
+
+def test_exact_licensed_owner_product_update_keeps_governed_execution(monkeypatch):
+    owner = "person-entra-bee80bdcffb04c50b453c09d4d411f5f"
+    monkeypatch.setattr(server, "_authenticated_write_identity",
+                        lambda: (owner, "aot", "entra-oauth-bearer", None))
+    monkeypatch.setattr(server, "approval_owner_identities", lambda: frozenset({"person-al"}))
+    monkeypatch.setattr(server, "_licensed_jason_owner", lambda: (owner, "aot"))
+    monkeypatch.setattr(server, "_discoverable_capability",
+                        lambda capability: {"read_only": False, "action_enabled": True})
+    calls = []
+    def governed_execute(**kwargs):
+        calls.append(kwargs)
+        return {"status": "approval_required", "capability": kwargs["capability_name"]}
+    monkeypatch.setattr(server, "_governed_execute", governed_execute)
+
+    result = server.execute_governed_capability(
+        capability="service.product.update",
+        arguments={"payload": {"id": 29686385, "name": "Datto - AP440 - Wireless Access Point"}},
+    )
+    assert result["status"] == "approval_required"
+    assert len(calls) == 1
+    assert calls[0]["explicit_approval"] is False
+    assert calls[0]["arguments"]["payload"]["id"] == 29686385
+
+
+def test_product_owner_exception_rejects_mismatched_identity(monkeypatch):
+    monkeypatch.setattr(server, "_authenticated_write_identity",
+                        lambda: ("person-arnold", "aot", "entra-oauth-bearer", None))
+    monkeypatch.setattr(server, "approval_owner_identities", lambda: frozenset({"person-al"}))
+    monkeypatch.setattr(server, "_licensed_jason_owner",
+                        lambda: ("person-entra-bee80bdcffb04c50b453c09d4d411f5f", "aot"))
+    result = server.execute_governed_capability(
+        capability="service.product.update", arguments={"payload": {"id": 29686385}})
+    assert result["status"] == "rejected"
+    assert result["error_code"] == "procurement_canonical_workflow_required"
+
+
+def test_product_owner_exception_does_not_authorize_other_procurement(monkeypatch):
+    owner = "person-entra-bee80bdcffb04c50b453c09d4d411f5f"
+    monkeypatch.setattr(server, "_authenticated_write_identity",
+                        lambda: (owner, "aot", "entra-oauth-bearer", None))
+    monkeypatch.setattr(server, "approval_owner_identities", lambda: frozenset({"person-al"}))
+    def forbidden(*args, **kwargs):
+        raise AssertionError("No Owner exception for other procurement capabilities")
+    monkeypatch.setattr(server, "_licensed_jason_owner", forbidden)
+    result = server.execute_governed_capability(
+        capability="service.purchase.order.create", arguments={"vendor_id": 759})
+    assert result["error_code"] == "procurement_canonical_workflow_required"
+
+
+def test_product_owner_exception_fails_closed_on_verification_denial(monkeypatch):
+    owner = "person-entra-bee80bdcffb04c50b453c09d4d411f5f"
+    monkeypatch.setattr(server, "_authenticated_write_identity",
+                        lambda: (owner, "aot", "entra-oauth-bearer", None))
+    monkeypatch.setattr(server, "approval_owner_identities", lambda: frozenset({"person-al"}))
+    def deny_owner():
+        raise PermissionError("JASON_LICENSED_OWNER_REQUIRED")
+    monkeypatch.setattr(server, "_licensed_jason_owner", deny_owner)
+    result = server.execute_governed_capability(
+        capability="service.product.update", arguments={"payload": {"id": 29686385}})
+    assert result["status"] == "rejected"
+    assert result["error_code"] == "procurement_canonical_workflow_required"
