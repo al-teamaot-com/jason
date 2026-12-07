@@ -136,9 +136,7 @@ def test_exact_licensed_owner_product_update_keeps_governed_execution(monkeypatc
     monkeypatch.setattr(server, "_authenticated_write_identity",
                         lambda: (owner, "aot", "entra-oauth-bearer", None))
     monkeypatch.setattr(server, "approval_owner_identities", lambda: frozenset({"person-al"}))
-    monkeypatch.setattr(server, "_runtime", lambda: object())
-    monkeypatch.setattr(server, "_authority_admin_or_catalog_self",
-                        lambda app: (owner, "aot", True))
+    monkeypatch.setattr(server, "_licensed_jason_owner", lambda: (owner, "aot"))
     monkeypatch.setattr(server, "_discoverable_capability",
                         lambda capability: {"read_only": False, "action_enabled": True})
     calls = []
@@ -161,9 +159,8 @@ def test_product_owner_exception_rejects_mismatched_identity(monkeypatch):
     monkeypatch.setattr(server, "_authenticated_write_identity",
                         lambda: ("person-arnold", "aot", "entra-oauth-bearer", None))
     monkeypatch.setattr(server, "approval_owner_identities", lambda: frozenset({"person-al"}))
-    monkeypatch.setattr(server, "_runtime", lambda: object())
-    monkeypatch.setattr(server, "_authority_admin_or_catalog_self",
-                        lambda app: ("person-entra-bee80bdcffb04c50b453c09d4d411f5f", "aot", True))
+    monkeypatch.setattr(server, "_licensed_jason_owner",
+                        lambda: ("person-entra-bee80bdcffb04c50b453c09d4d411f5f", "aot"))
     result = server.execute_governed_capability(
         capability="service.product.update", arguments={"payload": {"id": 29686385}})
     assert result["status"] == "rejected"
@@ -177,7 +174,7 @@ def test_product_owner_exception_does_not_authorize_other_procurement(monkeypatc
     monkeypatch.setattr(server, "approval_owner_identities", lambda: frozenset({"person-al"}))
     def forbidden(*args, **kwargs):
         raise AssertionError("No Owner exception for other procurement capabilities")
-    monkeypatch.setattr(server, "_authority_admin_or_catalog_self", forbidden)
+    monkeypatch.setattr(server, "_licensed_jason_owner", forbidden)
     result = server.execute_governed_capability(
         capability="service.purchase.order.create", arguments={"vendor_id": 759})
     assert result["error_code"] == "procurement_canonical_workflow_required"
@@ -188,10 +185,9 @@ def test_product_owner_exception_fails_closed_on_verification_denial(monkeypatch
     monkeypatch.setattr(server, "_authenticated_write_identity",
                         lambda: (owner, "aot", "entra-oauth-bearer", None))
     monkeypatch.setattr(server, "approval_owner_identities", lambda: frozenset({"person-al"}))
-    monkeypatch.setattr(server, "_runtime", lambda: object())
-    def deny_owner(app):
+    def deny_owner():
         raise PermissionError("JASON_LICENSED_OWNER_REQUIRED")
-    monkeypatch.setattr(server, "_authority_admin_or_catalog_self", deny_owner)
+    monkeypatch.setattr(server, "_licensed_jason_owner", deny_owner)
     result = server.execute_governed_capability(
         capability="service.product.update", arguments={"payload": {"id": 29686385}})
     assert result["status"] == "rejected"
