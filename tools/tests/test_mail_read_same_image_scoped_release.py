@@ -157,3 +157,20 @@ def test_native_config_fingerprint_binds_two_mounts():
         duplicate, environment=co.source_environment(m,p)["jason-runtime"],
         extra_mounts=co.mail_readonly_bindings(m),
     )==expected
+
+
+def test_existing_conflicting_mail_credential_mount_fails_closed(monkeypatch):
+    m,p=sample()
+    instance=object.__new__(host.CoordinatedHost)
+    instance.canary_environment=co.source_environment(m,p)
+    monkeypatch.setattr(instance,"_target",lambda m,t: None)
+    monkeypatch.setattr(instance,"_rollback_name",
+                        lambda name,m: "jason-runtime-rollback-example")
+    monkeypatch.setattr(host,"required_container", lambda name: {
+        "Mounts":[{
+            "Type":"bind", "Source":"/tmp/foreign-secret",
+            "Destination":co.MAIL_MOUNTS[0][2], "RW":False,
+        }]
+    })
+    with pytest.raises(ScopedBackportDenied, match="COORDINATED_MAIL_READ_MOUNT_CONFLICT"):
+        instance._args(m,m["targets"][0])

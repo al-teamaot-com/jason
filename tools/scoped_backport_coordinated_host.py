@@ -561,13 +561,13 @@ def required_container(name: str) -> dict:
     return item
 
 
-def extra_mount_required(mounts: list[tuple], expected: tuple) -> bool:
+def extra_mount_required(mounts: list[tuple], expected: tuple, *, error: str = "COORDINATED_OWNER_UAT_MOUNT_CONFLICT") -> bool:
     """Preserve a pre-existing exact read-only bind; deny any conflict or duplicate."""
     matches = [mount for mount in mounts if mount[2] == expected[2]]
     if not matches:
         return True
     if matches != [expected]:
-        deny("COORDINATED_OWNER_UAT_MOUNT_CONFLICT")
+        deny(error)
     return False
 
 
@@ -589,7 +589,7 @@ def config_fingerprint(item: Mapping, *, environment: Mapping | None = None,
     if extra_mount is not None and extra_mount_required(mounts, extra_mount):
         mounts.append(extra_mount)
     for binding in extra_mounts:
-        if extra_mount_required(mounts, binding):
+        if extra_mount_required(mounts, binding, error="COORDINATED_MAIL_READ_MOUNT_CONFLICT"):
             mounts.append(binding)
     # Retain the prior security settings, identities, networks and all mounts.
     return digest({
@@ -831,7 +831,7 @@ class CoordinatedHost(NativeScopedBackportHost):
             mounts = [(row["Type"], row["Source"], row["Destination"], row["RW"])
                       for row in required_container(name).get("Mounts", [])]
             for binding in co.mail_readonly_bindings(m):
-                if extra_mount_required(mounts, binding):
+                if extra_mount_required(mounts, binding, error="COORDINATED_MAIL_READ_MOUNT_CONFLICT"):
                     args.extend(("--add-readonly-bind", binding[1] + ":" + binding[2]))
         return args
 
