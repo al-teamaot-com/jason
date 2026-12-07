@@ -228,3 +228,42 @@ def test_recovery_native_repository_fail_closed(monkeypatch):
                         lambda *args,**kwargs:SimpleNamespace(returncode=1,stdout="",stderr="failed"))
     with pytest.raises(PermissionError,match="NATIVE_RECONCILIATION_FAILED"):
         recovery.reconcile_canonical(recovery.IDS,"policy")
+
+
+def test_partial_root_revocation_recovers_using_same_exact_evidence(prepared, monkeypatch):
+    first = next(iter(recovery.IDS))
+    proof = audit(prepared, first)
+    prepared.store.revoke_from_root(
+        approval_id=first, verified_revocation_sha256=proof["receipt_digest"])
+    monkeypatch.setattr(recovery, "worker_lock", lambda: nullcontext())
+    monkeypatch.setattr(recovery, "verify_worker_queue", lambda store: None)
+
+    calls = []
+    original = prepared.store.revoke_from_root
+    def record(**kwargs):
+        calls.append(kwargs["approval_id"])
+        return original(**kwargs)
+    prepared.store.revoke_from_root = record
+    def reconcile(ids, policy_digest):
+        with sqlite3.connect(prepared.db) as db:
+            for aid in ids:
+                assert prepared.store.status(approval_id=aid)["state"] == "revoked"
+                db.execute("UPDATE universal_plan_progress SET state=?,progress_json=? "
+                           "WHERE approval_id=?",
+                           ("denied", json.dumps({"reason_code": recovery.DENIAL}), aid))
+        return "terminal"
+    monkeypatch.setattr(recovery, "reconcile_canonical", reconcile)
+    prepared.ports["policy_digest"] = "test"
+    result = recovery.apply(prepared.store, prepared.ports, prepared.cfg,
+                            prepared.cfg["owner_oid"])
+    assert calls == [list(recovery.IDS)[1]]
+    assert len(result) == 2 and all(item["root_state"] == "revoked"
+                                    and item["canonical_state"] == "denied" for item in result)
+
+
+def test_changed_existing_revocation_receipt_denied(prepared):
+    aid = next(iter(recovery.IDS))
+    write(prepared.root / aid / "revoked.json", {
+        "approval_id": aid, "verified_revocation_sha256": "0" * 64})
+    with pytest.raises(PermissionError, match="REVOCATION_RECEIPT_CHANGED"):
+        audit(prepared, aid)
