@@ -546,7 +546,9 @@ def attest_service_metadata_scope(
         "schema_version", "profile", "repository", "reviewed_feature_sha",
         "snapshot_sha", "rollback_sha", "snapshot_ref", "changed_files",
         "scope_sha256", "production_approval_required",
-        "provider_write_approval_required",
+        "provider_write_approval_required", "preserve_host_revision",
+        "preserve_mcp_revision", "preserve_mcp_image_id",
+        "rollback_runtime_image_id",
     }
     if not isinstance(m, dict) or set(m) != fields:
         fail("SERVICE_METADATA_MANIFEST_SCHEMA_INVALID")
@@ -562,6 +564,10 @@ def attest_service_metadata_scope(
     reviewed = exact_revision(m["reviewed_feature_sha"])
     candidate = exact_revision(m["snapshot_sha"])
     rollback = exact_revision(m["rollback_sha"])
+    preserved_host = exact_revision(m["preserve_host_revision"])
+    preserved_mcp = exact_revision(m["preserve_mcp_revision"])
+    preserved_mcp_image = exact_image(m["preserve_mcp_image_id"])
+    rollback_runtime_image = exact_image(m["rollback_runtime_image_id"])
     if candidate == rollback:
         fail("SERVICE_METADATA_EMPTY_SNAPSHOT")
     if not isinstance(m["scope_sha256"], str) or not HEX.fullmatch(m["scope_sha256"]):
@@ -608,6 +614,10 @@ def attest_service_metadata_scope(
         "reviewed_source_sha": reviewed,
         "candidate_sha": candidate,
         "rollback_sha": rollback,
+        "preserve_host_revision": preserved_host,
+        "preserve_mcp_revision": preserved_mcp,
+        "preserve_mcp_image_id": preserved_mcp_image,
+        "rollback_runtime_image_id": rollback_runtime_image,
         "changed_files": list(SERVICE_METADATA_PATHS),
         "scope_sha256": m["scope_sha256"],
         "production_approval_required": True,
