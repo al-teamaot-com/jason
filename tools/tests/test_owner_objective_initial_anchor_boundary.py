@@ -829,3 +829,179 @@ def test_expired_signed_unclaimed_plan_matches_original_canonical_decision_only(
         return
     with pytest.raises(PermissionError, match="INITIAL_NATIVE_QUEUE_BUSY|INITIAL_ORIGINAL_APPROVAL_STILL_ACTIVE|INITIAL_EXPIRED_SIGNED_UNCLAIMED_PROOF"):
         host._settled(recorded)
+
+
+@pytest.mark.parametrize("change,allowed", [
+    ("valid", True), ("missing_receipt", False), ("wrong_receipt_hash", False),
+    ("wrong_grant", False), ("already_completed", False),
+    ("wrong_state", False), ("foreign_queue", False),
+])
+def test_bootstrap_original_claim_requires_exact_signed_canonical_counterpart(
+    tmp_path, monkeypatch, change, allowed
+):
+    """Even after Root claim, only the already signed and uncompleted original is isolated."""
+    import sqlite3
+    from datetime import datetime, timedelta, timezone
+
+    now = datetime.now(timezone.utc)
+    expiration = (now + timedelta(minutes=5)).isoformat()
+    approved = (now - timedelta(minutes=1)).isoformat()
+    aid = "planapproval-objective-" + "7" * 32
+    scope_digest = "a" * 64
+    manifest_digest = "b" * 64
+    req = {"capability_name": "release.approval.maintenance.refresh",
+           "arguments": {"scope_sha256": scope_digest,
+                         "manifest_sha256": manifest_digest}}
+    root = tmp_path / "root"
+    folder = root / aid
+    folder.mkdir(parents=True)
+    retained = {"evidence_sha256": "e" * 64,
+                "plan_fingerprint": "f" * 64,
+                "signed_envelope": {"message_id": "signed"}}
+    (folder / "verified-decision.json").write_text(json.dumps(retained))
+    spool = tmp_path / "spool"
+    for part in ("requests", "staging"):
+        (spool / part).mkdir(parents=True)
+    if change == "foreign_queue":
+        (spool / "requests" / "foreign.json").write_text("{}")
+    dbpath = tmp_path / "canonical.sqlite3"
+    policy_scope = {"expires_at": expiration,
+                    "allowed_capabilities": ["release.approval.maintenance.refresh"]}
+    with sqlite3.connect(dbpath) as db:
+        db.executescript("""
+            CREATE TABLE universal_plan_requests(approval_id TEXT,material_json TEXT);
+            CREATE TABLE universal_plan_progress(approval_id TEXT,state TEXT,progress_json TEXT);
+            CREATE TABLE plan_proposals(approval_id TEXT,proposal_json TEXT);
+            CREATE TABLE approval_decision_receipts(approval_id TEXT,response_json TEXT);
+            CREATE TABLE plan_grants(plan_id TEXT,approval_id TEXT,approver TEXT,
+                                     fingerprint TEXT,scope_json TEXT,decided_at TEXT);
+            CREATE TABLE approval_continuation_claims(approval_id TEXT);
+            CREATE TABLE universal_plan_step_results(approval_id TEXT);
+        """)
+        db.execute("INSERT INTO universal_plan_requests VALUES(?,?)",
+                   (aid,json.dumps({"requests": [req]})))
+        db.execute("INSERT INTO universal_plan_progress VALUES(?,?,?)",
+                   (aid, "blocked" if change == "wrong_state" else "indeterminate",
+                    json.dumps({"reason_code": "native_readback_required"})))
+        db.execute("INSERT INTO plan_proposals VALUES(?,?)",
+                   (aid,json.dumps({"approval_id":aid,"scope":policy_scope})))
+        receipt = {"approval_id":aid,"decision":"approve","channel":"microsoft_teams",
+                   "authentication_evidence_hash":
+                       ("0" * 64 if change == "wrong_receipt_hash" else "e" * 64),
+                   "channel_response_id":"signed","approver_identity_id":"owner",
+                   "decided_at":approved}
+        if change != "missing_receipt":
+            db.execute("INSERT INTO approval_decision_receipts VALUES(?,?)",
+                       (aid,json.dumps(receipt)))
+        db.execute("INSERT INTO plan_grants VALUES(?,?,?,?,?,?)",
+                   ("plan-"+aid,aid,"owner","f"*64,
+                    json.dumps({**policy_scope,
+                                "expires_at": (now + timedelta(days=1)).isoformat()}
+                               if change == "wrong_grant" else policy_scope),
+                    approved))
+        if change == "already_completed":
+            db.execute("INSERT INTO universal_plan_step_results VALUES(?)",(aid,))
+    monkeypatch.setattr(p,"PRIVATE",root)
+    monkeypatch.setattr(p,"APPROVAL_DB",dbpath)
+    monkeypatch.setattr(p,"SPOOL",spool)
+    monkeypatch.setattr(p,"CAPABILITIES",{
+        "maintenance":"release.approval.maintenance.refresh"})
+    monkeypatch.setattr(install,"read",
+                        lambda path,*args,**kwargs:Path(path).read_bytes())
+    monkeypatch.setattr(install,"run",lambda *args,**kwargs:b"{}")
+    host=install.InitialAnchorHost(p,"d"*40,"d"*40)
+    host._initial_root_claim={
+        "reference":{"approval_id":aid},
+        "scope_sha256":scope_digest,"manifest_sha256":manifest_digest}
+    host._initial_root_claim_record={
+        "status":"indeterminate",
+        "records":{key:"f"*64 for key in
+                   ("enrollment.json","delivery-claim.json","delivery.json",
+                    "verified-decision.json","claim-0.json")}}
+    if allowed:
+        assert host._settled({}) == {}
+    else:
+        with pytest.raises((PermissionError,FileNotFoundError)):
+            host._settled({})
+
+
+@pytest.mark.parametrize("change,allowed", [
+    ("valid",True),("wrong_manifest",False),
+    ("wrong_ref",False),("terminal",False),("no_claim",False),
+    ("wrong_phase",False),
+])
+def test_bootstrap_readonly_probe_excludes_only_authenticated_original_claim(
+    tmp_path, monkeypatch, capsys, change, allowed
+):
+    """The independently pinned claim verifier runs before excluding one original Root plan."""
+    import types
+    from types import SimpleNamespace
+    from datetime import datetime, timedelta, timezone
+    import tools
+
+    aid="planapproval-objective-"+"8"*32
+    scope="a"*64
+    manifest="b"*64
+    ref={"approval_id":aid,"claim_id":"c"*64}
+    original={"reference":ref,"scope_sha256":scope,"manifest_sha256":manifest}
+    folder=tmp_path/aid
+    folder.mkdir()
+    enrollment={"material":{"requests":[{"capability_name":"release.approval.maintenance.refresh",
+        "capability_version":"1.0.0","arguments":{
+            "scope_sha256":scope,"manifest_sha256":manifest,
+            "action_id":"ADMIT-EXACT-INITIAL-INDEPENDENT-ANCHOR",
+            "scope_schema_id":"initial-independent-anchor-admission-v1"}}]}}
+    (folder/"enrollment.json").write_text(json.dumps(enrollment))
+    (folder/"verified-decision.json").write_text(
+        json.dumps({"signed_envelope":{"message_id":"signed"}}))
+    for name in ("delivery.json","delivery-claim.json","claim-0.json"):
+        (folder/name).write_text("{}")
+    (folder/"root-plan.lock").write_text("")
+    class FakeStore:
+        def __init__(self):
+            self.root=tmp_path
+        def _plan(self,name):
+            assert name==aid
+            return folder
+        def _enrollment(self,path):
+            return enrollment
+        def status(self,*,approval_id):
+            assert approval_id==aid
+            return {"state":"blocked" if change=="wrong_phase" else "indeterminate"}
+        def _read(self,path):
+            return json.loads(path.read_text())
+        def historical_native_claim(self,**kw):
+            assert kw["approval_id"]==aid
+            if change=="no_claim":
+                raise FileNotFoundError("Root claim absent")
+            args=dict(enrollment["material"]["requests"][0]["arguments"])
+            if change=="wrong_manifest":
+                args["manifest_sha256"]="0"*64
+            claim={"step_material":{
+                "capability_name":"release.approval.maintenance.refresh",
+                "capability_version":"1.0.0","arguments":args}}
+            return claim, ({"status":"verified"} if change=="terminal" else None)
+    worker=SimpleNamespace(
+        CONFIG=tmp_path/"cfg.json",
+        root_read=lambda path,*args,**kwargs:(
+            json.dumps({"scope":"fixed"}).encode() if path==tmp_path/"cfg.json"
+            else Path(path).read_bytes()),
+        verify_code_closure=lambda cfg:{},
+        gateway_verifier=lambda cfg,files:(object(),frozenset({"root-signer"})))
+    monkeypatch.setattr(tools,"owner_objective_root_worker",worker,raising=False)
+    monkeypatch.setitem(sys.modules,"tools.owner_objective_root_worker",worker)
+    store_module=types.ModuleType("tools.pmv4_teams_objective_store")
+    store_module.RootObjectiveStore=FakeStore
+    monkeypatch.setitem(sys.modules,store_module.__name__,store_module)
+    from tools import scoped_backport_coordinated as co
+    monkeypatch.setattr(co,"teams_reference",
+                        lambda *a,**kw:(
+                            dict(ref,claim_id="foreign") if change=="wrong_ref" else ref))
+    monkeypatch.setattr(sys,"argv",["probe",json.dumps(original)])
+    code=compile(install.INITIAL_SETTLED_NATIVE_PROBE,"<signed-root-probe>","exec")
+    if allowed:
+        exec(code,{})
+        assert json.loads(capsys.readouterr().out)=={}
+    else:
+        with pytest.raises((AssertionError,FileNotFoundError)):
+            exec(code,{})

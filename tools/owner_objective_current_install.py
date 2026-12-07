@@ -1803,6 +1803,18 @@ INITIAL_READONLY_NATIVE_PROBE = REFRESH_PROBE.replace("store=RootObjectiveStore(
     "        records[directory.name]=undelivered\n"
     "        continue\n"
     "    enrollment=store._enrollment(directory)\n", 1)
+# The existing coordinated read-only probe binds scope==manifest for its own
+# release, whereas the initial anchor has a distinct manifest hash.
+_own_scope_test = "assert args['scope_sha256']==args['manifest_sha256']==own['scope_sha256']"
+need(INITIAL_READONLY_NATIVE_PROBE.count(_own_scope_test) == 1,
+     "INITIAL_OWN_CLAIM_PROBE_IDENTITY")
+INITIAL_READONLY_NATIVE_PROBE = INITIAL_READONLY_NATIVE_PROBE.replace(
+    _own_scope_test,
+    "assert args['scope_sha256']==own['scope_sha256'] and "
+    "args['manifest_sha256']==own['manifest_sha256'] and "
+    "args['action_id']=='ADMIT-EXACT-INITIAL-INDEPENDENT-ANCHOR' and "
+    "args['scope_schema_id']=='initial-independent-anchor-admission-v1'",
+    1)
 
 INITIAL_SETTLED_NATIVE_PROBE = """import sys,json,hashlib,os,fcntl,stat
 from contextlib import contextmanager
@@ -1815,6 +1827,8 @@ cfg=json.loads(w.root_read(w.CONFIG,0o600))
 files=w.verify_code_closure(cfg)
 auth,machines=w.gateway_verifier(cfg,files)
 """ + INITIAL_READONLY_ROOT_STORE_CLASS + INITIAL_UNDELIVERED_PLAN_PROBE + """store=ReadOnlyStore();records={}
+own=(json.loads(sys.argv[1]) if len(sys.argv)==2 and
+     (sys.argv[1]=='null' or sys.argv[1].startswith('{')) else None)
 for directory in sorted(store.root.iterdir()):
  if not directory.name.startswith('planapproval-'):continue
  store._plan(directory.name)
@@ -1824,6 +1838,27 @@ for directory in sorted(store.root.iterdir()):
   continue
  enrollment=store._enrollment(directory)
  status=store.status(approval_id=directory.name)
+ if own is not None and directory.name==own['reference']['approval_id']:
+  assert status['state']=='indeterminate'
+  assert {f.name for f in directory.iterdir()}=={
+    'root-plan.lock','enrollment.json','delivery-claim.json',
+    'delivery.json','verified-decision.json','claim-0.json'}
+  signed=store._read(directory/'verified-decision.json')['signed_envelope']
+  claim,outcome=store.historical_native_claim(
+    approval_id=directory.name,step_index=0,signed_envelope=signed,
+    authenticator=auth,allowed_machine_identities=machines)
+  args=claim['step_material']['arguments']
+  step=claim['step_material']
+  from tools import scoped_backport_coordinated as co
+  assert outcome is None
+  assert args['scope_sha256']==own['scope_sha256']
+  assert args['manifest_sha256']==own['manifest_sha256']
+  assert args['action_id']=='ADMIT-EXACT-INITIAL-INDEPENDENT-ANCHOR'
+  assert args['scope_schema_id']=='initial-independent-anchor-admission-v1'
+  assert co.teams_reference(claim,capability=step['capability_name'],
+     version=step['capability_version'],
+     arguments={k:v for k,v in args.items() if k!='native_profile_sha256'})==own['reference']
+  continue
  expires=enrollment['material']['scope']['expires_at']
  # An expired unsigned card or a genuinely signed but never-claimed
  # card is historical evidence, not new execution authority. Any native
@@ -1978,9 +2013,20 @@ class InitialAnchorHost(RefreshHost):
              "INITIAL_COMPATIBILITY_RELEASE_REQUIRED")
 
     def native_observation(self):
+        own = getattr(self, "_initial_root_claim", None)
         observed = json.loads(run("/usr/bin/python3", "-I", "-B", "-c",
-            INITIAL_READONLY_NATIVE_PROBE, "null", timeout=120))
-        need(observed.pop("own_plan_records") is None, "INITIAL_UNEXPECTED_NATIVE_OWN_PLAN")
+            INITIAL_READONLY_NATIVE_PROBE, json.dumps(own, sort_keys=True), timeout=120))
+        own_records = observed.pop("own_plan_records")
+        if own is None:
+            need(own_records is None, "INITIAL_UNEXPECTED_NATIVE_OWN_PLAN")
+        else:
+            need(isinstance(own_records, dict)
+                 and own_records.get("status") == "indeterminate"
+                 and set(own_records.get("records", {})) ==
+                    {"enrollment.json", "delivery-claim.json", "delivery.json",
+                     "verified-decision.json", "claim-0.json"},
+                 "INITIAL_EXACT_SIGNED_ROOT_CLAIM")
+            self._initial_root_claim_record = own_records
         return observed
 
     @staticmethod
@@ -2225,11 +2271,18 @@ class InitialAnchorHost(RefreshHost):
         p = self.p
         self._initial_own_delivery_id = None
         self._initial_own_signed_id = None
+        own_claim = getattr(self, "_initial_root_claim", None)
+        need(own_claim is None or (
+             isinstance(own_claim, dict)
+             and set(own_claim) == {"reference", "scope_sha256", "manifest_sha256"}
+             and isinstance(getattr(self, "_initial_root_claim_record", None), dict)),
+             "INITIAL_EXACT_SIGNED_ROOT_CLAIM")
         own_delivery_id = None
         own_signed_id = None
         benign_receipt = None
         benign_receipt_verified = False
         pending = tuple((p.SPOOL / "requests").iterdir())
+        need(not own_claim or not pending, "INITIAL_BOOTSTRAP_QUEUE_BUSY")
         need(not any((p.SPOOL / "staging").iterdir()), "INITIAL_NATIVE_QUEUE_BUSY")
         if pending:
             # Only the in-flight exact original request is normally admitted.
@@ -2394,7 +2447,11 @@ class InitialAnchorHost(RefreshHost):
                          and request["action_id"] == p.INITIAL_ANCHOR_ACTION
                          and request["scope_schema_id"] == p.INITIAL_ANCHOR_SCHEMA,
                          "INITIAL_NATIVE_QUEUE_BUSY")
-        records = json.loads(run("/usr/bin/python3", "-I", "-B", "-c", INITIAL_SETTLED_NATIVE_PROBE, timeout=120))
+        command = ("/usr/bin/python3", "-I", "-B", "-c",
+                   INITIAL_SETTLED_NATIVE_PROBE)
+        if own_claim is not None:
+            command += (json.dumps(own_claim, sort_keys=True),)
+        records = json.loads(run(*command, timeout=120))
         need(records == expected, "INITIAL_NATIVE_CLAIM_OR_OUTCOME_CHANGED")
         native_names = set(p.CAPABILITIES.values())
         with sqlite3.connect("file:" + str(p.APPROVAL_DB) + "?mode=ro", uri=True, timeout=3) as db:
@@ -2414,6 +2471,48 @@ class InitialAnchorHost(RefreshHost):
                     "native_profile_sha256" in step["arguments"] for step in requests)
                 if not native:
                     # Ordinary business approvals keep their own original lifecycle.
+                    continue
+                if own_claim is not None and approval_id == own_claim["reference"]["approval_id"]:
+                    # The separate original Root probe already authenticated
+                    # the exact signed, claimed, uncompleted action. It is not
+                    # a new executable permission or an unrelated native plan.
+                    need(approval_id not in records and proposal_raw is not None
+                         and phase == "indeterminate" and progress is not None
+                         and json.loads(progress).get("reason_code") in
+                             ("native_readback_required", "native_verified_receipt_pending")
+                         and isinstance(material, dict) and len(requests) == 1
+                         and requests[0]["arguments"].get("scope_sha256") ==
+                             own_claim["scope_sha256"]
+                         and requests[0]["arguments"].get("manifest_sha256") ==
+                             own_claim["manifest_sha256"]
+                         and db.execute("SELECT 1 FROM universal_plan_step_results "
+                                        "WHERE approval_id=? LIMIT 1",
+                                        (approval_id,)).fetchone() is None,
+                         "INITIAL_EXACT_SIGNED_ROOT_CLAIM")
+                    retained = json.loads(read(p.PRIVATE / approval_id /
+                                               "verified-decision.json", 0, 0o600))
+                    receipts = db.execute("SELECT response_json FROM approval_decision_receipts "
+                                          "WHERE approval_id=?", (approval_id,)).fetchall()
+                    grants = db.execute("SELECT plan_id,approver,fingerprint,scope_json,decided_at "
+                                        "FROM plan_grants WHERE approval_id=?", (approval_id,)).fetchall()
+                    rec = json.loads(receipts[0][0]) if len(receipts) == 1 else {}
+                    grant = grants[0] if len(grants) == 1 else ()
+                    proposal = json.loads(proposal_raw)
+                    cutoff = datetime.fromisoformat(proposal["scope"]["expires_at"])
+                    need(len(grant) == 5 and cutoff.tzinfo is not None
+                         and rec.get("approval_id") == approval_id
+                         and rec.get("decision") == "approve"
+                         and rec.get("channel") == "microsoft_teams"
+                         and rec.get("authentication_evidence_hash") == retained["evidence_sha256"]
+                         and rec.get("channel_response_id") == retained["signed_envelope"]["message_id"]
+                         and grant[0] == "plan-" + approval_id
+                         and grant[1] == rec.get("approver_identity_id")
+                         and grant[2] == retained["plan_fingerprint"]
+                         and json.loads(grant[3]) == proposal["scope"]
+                         and datetime.fromisoformat(grant[4]) <= cutoff
+                         and datetime.fromisoformat(rec["decided_at"]) <= cutoff,
+                         "INITIAL_EXACT_SIGNED_ROOT_CLAIM")
+                    seen.add(approval_id)
                     continue
                 need(approval_id in records and proposal_raw is not None, "INITIAL_NATIVE_ROOT_COUNTERPART_REQUIRED")
                 proposal = json.loads(proposal_raw)

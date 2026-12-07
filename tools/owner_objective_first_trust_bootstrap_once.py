@@ -198,7 +198,66 @@ def original_claim(runtime, *, candidate, scope_sha256, approval_id):
     need(rooted.ANCHOR == p.ANCHOR, "ORIGINAL_ROOT_ANCHOR")
     source_plan = install.verify_bundle(candidate, candidate,
                                         initial_anchor=True)
+    cfg, store, ports = anchor.context(p, pins)
+    need("approval-infrastructure" in cfg["operations"],
+         "ORIGINAL_APPROVAL_COMPONENT")
+    reviewed = store.reviewed_offer(signed.COMPONENT)
+    need(isinstance(reviewed, dict)
+         and isinstance(reviewed.get("scope"), dict)
+         and reviewed["scope"].get("source_sha") == candidate
+         and reviewed["scope"].get("reviewed_sha") == candidate
+         and p.hash_bytes(p.canonical(reviewed["scope"])) == scope_sha256,
+         "ORIGINAL_REGISTERED_TEAMS_REVIEW")
+    published = json.loads(install.read(
+        p.INITIAL_ANCHOR_OFFER, 0, 0o444,
+        maximum=p.INITIAL_ANCHOR_OFFER_MAX_BYTES))
+    need(published.get("scope") == reviewed["scope"]
+         and published.get("scope_sha256") == scope_sha256
+         and published.get("action_id") == p.INITIAL_ANCHOR_ACTION
+         and published.get("scope_schema_id") == p.INITIAL_ANCHOR_SCHEMA
+         and published.get("candidate_sha") == candidate
+         and published.get("reviewed_sha") == candidate,
+         "ORIGINAL_IMMUTABLE_ROOT_OFFER")
+    # The original Root worker has already retained an exact native claim.
+    # Authenticate that signed claim BEFORE inspecting the before-state; it
+    # is the sole new plan that cannot authorize a change to its own scope.
+    path = store._plan(approval_id) / "verified-decision.json"
+    retained = store._read(path)
+    need(type(retained.get("signed_envelope")) is dict,
+         "ORIGINAL_SIGNED_GATEWAY_MISSING")
+    original, outcome = store.historical_native_claim(
+        approval_id=approval_id, step_index=0,
+        signed_envelope=retained["signed_envelope"],
+        authenticator=ports["authenticator"],
+        allowed_machine_identities=ports["allowed_machine_identities"])
+    need(outcome is None and isinstance(original, dict)
+         and isinstance(original.get("step_material"), dict),
+         "ORIGINAL_ROOT_CLAIM_ALREADY_TERMINAL")
+    step = original["step_material"]
+    args = step.get("arguments")
+    need(isinstance(args, dict)
+         and step.get("capability_name") == signed.CONTRACT[0]
+         and step.get("capability_version") == signed.CONTRACT[1]
+         and args.get("component_id") == signed.COMPONENT
+         and args.get("candidate_sha") == candidate
+         and args.get("scope_sha256") == scope_sha256
+         and args.get("manifest_sha256") == published.get("manifest_sha256")
+         and args.get("rollback_sha") == published.get("rollback_sha")
+         and args.get("action_id") == p.INITIAL_ANCHOR_ACTION
+         and args.get("scope_schema_id") == p.INITIAL_ANCHOR_SCHEMA,
+         "ORIGINAL_EXACT_SIGNED_CLAIM_SCOPE")
+    from tools.scoped_backport_coordinated import teams_reference
+    pinned_reference = reference_fields(teams_reference(
+        original, capability=step["capability_name"],
+        version=step["capability_version"],
+        arguments={k: v for k, v in args.items()
+                   if k != "native_profile_sha256"}))
+    need(pinned_reference["approval_id"] == approval_id,
+         "ORIGINAL_APPROVAL_NOT_BOUND")
     operator = install.InitialAnchorHost(source_plan, candidate, candidate)
+    operator._initial_root_claim = dict(
+        reference=pinned_reference, scope_sha256=scope_sha256,
+        manifest_sha256=args["manifest_sha256"])
     with operator.lock():
         current = operator.inspect()
     need(current.digest == scope_sha256, "CURRENT_SCOPE_CHANGED")
@@ -206,20 +265,11 @@ def original_claim(runtime, *, candidate, scope_sha256, approval_id):
     need(install.read(p.INITIAL_ANCHOR_OFFER, 0, 0o444,
                       maximum=p.INITIAL_ANCHOR_OFFER_MAX_BYTES)
          == p.canonical(offer), "ORIGINAL_IMMUTABLE_ROOT_OFFER")
-    cfg, store, ports = anchor.context(p, pins)
-    need("approval-infrastructure" in cfg["operations"],
-         "ORIGINAL_APPROVAL_COMPONENT")
-    reviewed = store.reviewed_offer(signed.COMPONENT)
     profile = signed.reviewed_profile(current)
-    need(isinstance(reviewed, dict)
-         and reviewed.get("scope") == current.scope()
+    need(reviewed.get("scope") == current.scope()
          and reviewed.get("profile") == profile.material()
          and reviewed.get("profile_sha256") == profile.sha256,
          "ORIGINAL_REGISTERED_TEAMS_REVIEW")
-    path = store._plan(approval_id) / "verified-decision.json"
-    retained = store._read(path)
-    need(type(retained.get("signed_envelope")) is dict,
-         "ORIGINAL_SIGNED_GATEWAY_MISSING")
     ports = dict(ports, registered_profiles=(profile,),
                  allowed_components=frozenset({signed.COMPONENT}))
     claim = signed.retained_original_claim(
