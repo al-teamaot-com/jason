@@ -2869,6 +2869,84 @@ class InitialAnchorHost(RefreshHost):
                 need(phase == "blocked" and json.loads(progress).get("reason_code") == "native_expired_verified_not_started"
                      and records[approval_id]["status"] == "verified_not_started",
                      "INITIAL_ORIGINAL_APPROVAL_STILL_ACTIVE")
+            # A card delivered by the ORIGINAL Root worker can be retained
+            # even if the canonical issuer never committed its plan. Once
+            # expired, such a card is inert ONLY when both stores prove that
+            # it has no signed decision, claim, grant, or execution record.
+            # Keep the immutable Root evidence; never reconstruct authority.
+            for approval_id in set(records) - seen:
+                snapshot = records[approval_id]
+                names = {"enrollment.json", "delivery-claim.json", "delivery.json"}
+                directory = p.PRIVATE / approval_id
+                need(snapshot["status"] == "awaiting_step"
+                     and set(snapshot["records"]) == names
+                     and {item.name for item in directory.iterdir()} ==
+                         names | {"root-plan.lock"}, "INITIAL_ORPHAN_NATIVE_EFFECT")
+                raw = {name: read(directory / name, 0, 0o600) for name in names}
+                need(all(p.hash_bytes(raw[name]) == snapshot["records"][name]
+                         for name in names), "INITIAL_ORPHAN_ROOT_BYTES_CHANGED")
+                enrollment, claimed, delivered = (
+                    json.loads(raw[name]) for name in
+                    ("enrollment.json", "delivery-claim.json", "delivery.json"))
+                scope = enrollment["material"]["scope"]
+                steps = enrollment["material"]["requests"]
+                from tools.pmv4_teams_objective_admission import plan_digest
+                need(set(enrollment) == {
+                    "schema_version", "approval_id", "plan_fingerprint",
+                    "material", "card_instance_challenge",
+                    "provider_message_id", "staged_at"}
+                    and enrollment["schema_version"] == "1.0"
+                    and enrollment["approval_id"] == approval_id
+                    and enrollment["provider_message_id"] is None
+                    and enrollment["plan_fingerprint"] ==
+                        plan_digest(enrollment["material"])
+                    and isinstance(steps, list) and len(steps) == 1,
+                    "INITIAL_ORPHAN_ORIGINAL_ENROLLMENT")
+                step = steps[0]
+                need(scope.get("plan_id") == "plan-" + approval_id
+                     and scope.get("organization_id") == "aot"
+                     and scope.get("allowed_clients") == []
+                     and scope.get("production_allowed") is True
+                     and scope.get("policy_digest") ==
+                         json.loads(read(p.CONFIG, 0, 0o600))["policy_digest"]
+                     and scope.get("allowed_capabilities") ==
+                         [step.get("capability_name")]
+                     and step.get("capability_name") in native_names
+                     and step.get("principal_id") == p.SERVICE
+                     and step.get("organization_id") == "aot"
+                     and step.get("requester_kind") == "service"
+                     and step.get("client_id") is None
+                     and step.get("approval_present") is False
+                     and step.get("authority_allowed") is False,
+                     "INITIAL_ORPHAN_EXACT_NATIVE_SERVICE")
+                staged = datetime.fromisoformat(enrollment["staged_at"])
+                delivered_at = datetime.fromisoformat(claimed["claimed_at"])
+                expired_at = datetime.fromisoformat(scope["expires_at"])
+                need(all(t.tzinfo is not None for t in
+                         (staged, delivered_at, expired_at))
+                     and staged <= delivered_at <= expired_at <=
+                         datetime.now(timezone.utc)
+                     and set(claimed) == {"claimed_at", "plan_fingerprint"}
+                     and set(delivered) == {"provider_message_id", "plan_fingerprint"}
+                     and claimed["plan_fingerprint"] ==
+                         delivered["plan_fingerprint"] == enrollment["plan_fingerprint"]
+                     and isinstance(delivered["provider_message_id"], str)
+                     and bool(delivered["provider_message_id"]),
+                     "INITIAL_ORPHAN_EXPIRED_DELIVERY")
+                for table in (
+                    "approval_audit_events", "approval_continuation_claims",
+                    "approval_decision_receipts", "approval_requests",
+                    "plan_grants", "plan_proposals",
+                    "universal_objective_decision_handoffs",
+                    "universal_objective_submissions", "universal_plan_progress",
+                    "universal_plan_requests", "universal_plan_status_deliveries",
+                    "universal_plan_step_results",
+                ):
+                    need(db.execute("SELECT 1 FROM " + table +
+                                    " WHERE approval_id=? LIMIT 1",
+                                    (approval_id,)).fetchone() is None,
+                         "INITIAL_ORPHAN_CANONICAL_AUTHORITY_PRESENT")
+                seen.add(approval_id)
             need(set(records) <= seen, "INITIAL_NATIVE_CANONICAL_COUNTERPART_REQUIRED")
             orphan = db.execute("SELECT g.approval_id FROM universal_plan_progress g LEFT JOIN "
                 "universal_plan_requests q ON q.approval_id=g.approval_id WHERE q.approval_id IS NULL").fetchall()
