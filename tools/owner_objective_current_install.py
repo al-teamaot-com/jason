@@ -2818,9 +2818,8 @@ class InitialAnchorHost(RefreshHost):
                     expired_signed_unclaimed = (
                         now >= cutoff and progress is not None
                         and ((phase == "indeterminate" and
-                              json.loads(progress).get("reason_code") in
-                              ("native_verified_receipt_pending",
-                                  "native_readback_ObjectiveRootRequestDenied")) or
+                              json.loads(progress).get("reason_code") ==
+                              "native_verified_receipt_pending") or
                              (phase == "blocked" and
                               json.loads(progress).get("reason_code") ==
                               "decision_validation_OperationalError"))

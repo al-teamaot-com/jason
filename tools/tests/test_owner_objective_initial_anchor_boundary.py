@@ -655,9 +655,6 @@ def test_original_signed_unclaimed_expiry_requires_verified_gateway_and_no_claim
     ("native_claim", False), ("native_result", False),
     ("unexpired", False), ("wrong_phase", False), ("wrong_reason", False),
     ("blocked_signed_validation_error", True),
-    ("root_denied_after_expiry", True),
-    ("root_denied_unexpired", False),
-    ("root_denied_with_claim", False),
     ("blocked_wrong_validation_reason", False),
     ("blocked_missing_receipt", False), ("blocked_native_claim", False),
     ("valid_receipt", True), ("receipt_wrong_envelope", False),
@@ -683,8 +680,7 @@ def test_expired_signed_unclaimed_plan_matches_original_canonical_decision_only(
     aid = "planapproval-objective-" + "c" * 32
     now = datetime.now(timezone.utc)
     own_case = change.startswith("own_active")
-    cutoff = now + timedelta(minutes=8) if change in (
-        "unexpired", "receipt_unexpired", "root_denied_unexpired") or (
+    cutoff = now + timedelta(minutes=8) if change in ("unexpired", "receipt_unexpired") or (
         own_case and change != "own_active_expired") else now - timedelta(minutes=8)
     signed_at = min(now-timedelta(minutes=1),cutoff-timedelta(minutes=3))
     scope = {"expires_at": cutoff.isoformat(),
@@ -735,8 +731,6 @@ def test_expired_signed_unclaimed_plan_matches_original_canonical_decision_only(
                                       "blocked_native_claim")
                         else "foreign" if change in ("wrong_reason",
                                                       "blocked_wrong_validation_reason")
-                        else "native_readback_ObjectiveRootRequestDenied"
-                        if change.startswith("root_denied")
                         else "native_verified_receipt_pending"})))
         db.execute("INSERT INTO plan_proposals VALUES(?,?)",
                    (aid, json.dumps({"approval_id": aid, "scope": scope})))
@@ -755,7 +749,7 @@ def test_expired_signed_unclaimed_plan_matches_original_canonical_decision_only(
                        ("plan-" + aid, aid, "owner", "f" * 64,
                         json.dumps(chosen), signed_at.isoformat()))
         if change in ("native_claim", "receipt_native_claim", "blocked_native_claim",
-                      "own_active_claim", "root_denied_with_claim"):
+                      "own_active_claim"):
             db.execute("INSERT INTO approval_continuation_claims VALUES(?)", (aid,))
         if change == "native_result":
             db.execute("INSERT INTO universal_plan_step_results VALUES(?)", (aid,))
