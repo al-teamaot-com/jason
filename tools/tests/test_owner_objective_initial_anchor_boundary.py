@@ -1051,3 +1051,114 @@ def test_existing_immutable_bootstrap_discovers_only_original_root_claim(
         assert calls == ["verified-pinned-root-claim"]
     else:
         assert calls == []
+
+
+@pytest.mark.parametrize("change,allowed", (
+    ("expired_unsigned", True),
+    ("not_expired", False),
+    ("wrong_original_service", False),
+    ("wrong_delivery_fingerprint", False),
+    ("missing_delivery_message", False),
+    ("signed_claim_present", False),
+    ("canonical_decision_present", False),
+    ("canonical_proposal_present", False),
+    ("wrong_original_policy", False),
+))
+def test_expired_root_delivery_without_canonical_record_is_inert_only(
+    tmp_path, monkeypatch, change, allowed
+):
+    """No Root/canonical record is deleted or inferred as Owner authorization."""
+    import hashlib
+    import sqlite3
+    from datetime import datetime, timedelta, timezone
+    from tools.pmv4_teams_objective_admission import plan_digest
+
+    approval_id = "planapproval-objective-" + "d" * 32
+    folder = tmp_path / "root" / approval_id
+    folder.mkdir(parents=True)
+    now = datetime.now(timezone.utc)
+    staged = now - timedelta(minutes=15)
+    expiry = now + timedelta(minutes=5) if change == "not_expired" else now - timedelta(minutes=5)
+    digest = "f" * 64
+    scope = dict(plan_id="plan-" + approval_id, organization_id="aot",
+                 allowed_clients=[], production_allowed=True,
+                 policy_digest=digest, expires_at=expiry.isoformat(),
+                 allowed_capabilities=["release.production.native.promote"])
+    step = dict(capability_name="release.production.native.promote",
+                principal_id=p.SERVICE, organization_id="aot",
+                requester_kind="service", client_id=None,
+                approval_present=False, authority_allowed=False, arguments={})
+    if change == "wrong_original_service":
+        step["principal_id"] = "unauthorized-service"
+    if change == "wrong_original_policy":
+        scope["policy_digest"] = "0" * 64
+    material = dict(scope=scope, requests=[step])
+    enrollment = dict(schema_version="1.0", approval_id=approval_id,
+                      plan_fingerprint=plan_digest(material),
+                      card_instance_challenge="a" * 48,
+                      provider_message_id=None, staged_at=staged.isoformat(),
+                      material=material)
+    claim = dict(plan_fingerprint=enrollment["plan_fingerprint"],
+                 claimed_at=(staged + timedelta(minutes=1)).isoformat())
+    delivery = dict(plan_fingerprint=enrollment["plan_fingerprint"],
+                    provider_message_id="original-teams-delivery")
+    if change == "wrong_delivery_fingerprint":
+        delivery["plan_fingerprint"] = "0" * 64
+    if change == "missing_delivery_message":
+        delivery["provider_message_id"] = ""
+    original = {
+        "enrollment.json": enrollment,
+        "delivery-claim.json": claim,
+        "delivery.json": delivery,
+    }
+    for name, value in original.items():
+        (folder / name).write_text(json.dumps(value, sort_keys=True))
+    (folder / "root-plan.lock").write_text("")
+    if change == "signed_claim_present":
+        (folder / "claim-0.json").write_text("{}")
+    snapshot = {approval_id: dict(status="awaiting_step", records={
+        name: hashlib.sha256((folder / name).read_bytes()).hexdigest()
+        for name in original})}
+
+    dbpath = tmp_path / "canonical.sqlite3"
+    with sqlite3.connect(dbpath) as db:
+        db.executescript("""
+            CREATE TABLE universal_plan_requests(approval_id TEXT, material_json TEXT);
+            CREATE TABLE universal_plan_progress(approval_id TEXT, state TEXT, progress_json TEXT);
+            CREATE TABLE plan_proposals(approval_id TEXT, proposal_json TEXT);
+            CREATE TABLE approval_audit_events(approval_id TEXT);
+            CREATE TABLE approval_continuation_claims(approval_id TEXT);
+            CREATE TABLE approval_decision_receipts(approval_id TEXT);
+            CREATE TABLE approval_requests(approval_id TEXT);
+            CREATE TABLE plan_grants(approval_id TEXT);
+            CREATE TABLE universal_objective_decision_handoffs(approval_id TEXT);
+            CREATE TABLE universal_objective_submissions(approval_id TEXT);
+            CREATE TABLE universal_plan_status_deliveries(approval_id TEXT);
+            CREATE TABLE universal_plan_step_results(approval_id TEXT);
+        """)
+        if change == "canonical_decision_present":
+            db.execute("INSERT INTO approval_decision_receipts VALUES (?)", (approval_id,))
+        if change == "canonical_proposal_present":
+            db.execute("INSERT INTO plan_proposals VALUES (?,?)", (approval_id, "{}"))
+
+    spool = tmp_path / "spool"
+    (spool / "requests").mkdir(parents=True)
+    (spool / "staging").mkdir()
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({"policy_digest": digest}))
+    monkeypatch.setattr(p, "SPOOL", spool)
+    monkeypatch.setattr(p, "PRIVATE", folder.parent)
+    monkeypatch.setattr(p, "APPROVAL_DB", dbpath)
+    monkeypatch.setattr(p, "CONFIG", config)
+    monkeypatch.setattr(install, "read",
+                        lambda path, *a, **kw: Path(path).read_bytes())
+    monkeypatch.setattr(install, "run",
+                        lambda *a, **kw: json.dumps(snapshot).encode())
+    before = {file.name: file.read_bytes() for file in folder.iterdir()}
+    host = install.InitialAnchorHost(p, "e" * 40, "e" * 40)
+    if allowed:
+        assert host._settled(snapshot) == snapshot
+    else:
+        with pytest.raises(PermissionError):
+            host._settled(snapshot)
+    assert {file.name: file.read_bytes() for file in folder.iterdir()} == before
