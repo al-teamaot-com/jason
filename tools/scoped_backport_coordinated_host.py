@@ -60,6 +60,12 @@ OWNER_UAT_SOURCE = "config/communications/owner-uat-coordinated-canary.json"
 OWNER_UAT_COMPONENTS = ("jason-runtime", "jason-mcp-pilot")
 OWNER_UAT_READBACK_DIRECTORY = "/etc/jason-owner-release/coordinated-readback"
 OWNER_UAT_BIND = ("bind", OWNER_UAT_READBACK_DIRECTORY, OWNER_UAT_READBACK_DIRECTORY, False)
+IT_GLUE_WRITE_SOURCE = "config/integrations/it-glue-governed-write-activation.json"
+IT_GLUE_WRITE_HOST = Path("/run/jason-runtime-credentials/openbao/it-glue-write")
+IT_GLUE_WRITE_DEST = "/run/jason-secrets/openbao/it-glue-write"
+IT_GLUE_WRITE_BINDS = tuple(("bind", str(IT_GLUE_WRITE_HOST / key),
+                              IT_GLUE_WRITE_DEST + "/" + key, False)
+                             for key in ("role_id", "secret_id"))
 
 
 # These exact paths are part of the independently reviewed installation.
@@ -561,18 +567,19 @@ def required_container(name: str) -> dict:
     return item
 
 
-def extra_mount_required(mounts: list[tuple], expected: tuple) -> bool:
+def extra_mount_required(mounts: list[tuple], expected: tuple, *, error: str = "COORDINATED_OWNER_UAT_MOUNT_CONFLICT") -> bool:
     """Preserve a pre-existing exact read-only bind; deny any conflict or duplicate."""
     matches = [mount for mount in mounts if mount[2] == expected[2]]
     if not matches:
         return True
     if matches != [expected]:
-        deny("COORDINATED_OWNER_UAT_MOUNT_CONFLICT")
+        deny(error)
     return False
 
 
 def config_fingerprint(item: Mapping, *, environment: Mapping | None = None,
-                       extra_mount: tuple | None = None) -> str:
+                       extra_mount: tuple | None = None,
+                       extra_mounts: tuple[tuple, ...] = ()) -> str:
     """Compare configuration without writing environment secrets to receipts."""
     c, h = item["Config"], item["HostConfig"]
     values = {}
@@ -587,6 +594,9 @@ def config_fingerprint(item: Mapping, *, environment: Mapping | None = None,
               for m in item.get("Mounts") or []]
     if extra_mount is not None and extra_mount_required(mounts, extra_mount):
         mounts.append(extra_mount)
+    for mount in extra_mounts:
+        if extra_mount_required(mounts, mount, error="COORDINATED_IT_GLUE_WRITER_MOUNT_CONFLICT"):
+            mounts.append(mount)
     # Retain the prior security settings, identities, networks and all mounts.
     return digest({
         "environment": values,
@@ -641,6 +651,51 @@ def owner_uat_environment(repo: Path, manifest: Mapping, *, now: datetime) -> di
         } for name in targets
     }
 
+
+
+
+def it_glue_release_bindings(repo: Path, manifest: Mapping) -> tuple[dict, dict]:
+    """Bind one source-reviewed writer profile to two exact read-only AppRole files."""
+    projections = manifest["projections"]
+    selected = [p for p in projections.values()
+                if IT_GLUE_WRITE_SOURCE in p["changed_files"]]
+    if not selected:
+        return {}, {}
+    if (manifest["schema_version"] != "3.0"
+            or manifest["standing_authority"] is not False
+            or manifest["provider_writes_allowed"] is not False
+            or tuple(t["name"] for t in manifest["targets"]) != ("jason-runtime",)
+            or len(projections) != 1 or len(selected) != 1):
+        deny("COORDINATED_IT_GLUE_WRITER_RELEASE_SCOPE")
+    raw = co._git(repo, "show", selected[0]["candidate_sha"] + ":" + IT_GLUE_WRITE_SOURCE)
+    if not 0 < len(raw) <= 4096:
+        deny("COORDINATED_IT_GLUE_WRITER_CONFIG_SIZE")
+    def unique_pairs(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                deny("COORDINATED_IT_GLUE_WRITER_CONFIG_DUPLICATE_KEY")
+            obj[key] = value
+        return obj
+
+    try:
+        obj = json.loads(raw, object_pairs_hook=unique_pairs)
+    except (ValueError, TypeError):
+        deny("COORDINATED_IT_GLUE_WRITER_CONFIG_INVALID")
+    if (type(obj) is not dict or set(obj) != {"schema_version", "provider", "profile", "enabled"}
+            or obj != {"schema_version": "1.0", "provider": "it_glue_write",
+                       "profile": "governed-records-notes-v4", "enabled": True}):
+        deny("COORDINATED_IT_GLUE_WRITER_CONFIG_DENIED")
+    # No credential values enter environment variables, receipts, or logs.
+    for _, host, _, _ in IT_GLUE_WRITE_BINDS:
+        trusted_directory(Path(host).parent)
+        info = Path(host).lstat()
+        if (Path(host).is_symlink() or not stat.S_ISREG(info.st_mode)
+                or info.st_nlink != 1 or info.st_uid not in (0, 1000)
+                or info.st_mode & 0o077):
+            deny("COORDINATED_IT_GLUE_WRITER_CREDENTIAL_CUSTODY")
+    return ({"jason-runtime": {"JASON_IT_GLUE_RECORDS_RW_PROFILE": obj["profile"]}},
+            {"jason-runtime": IT_GLUE_WRITE_BINDS})
 
 
 def exact_original(item: Mapping, target: Mapping) -> bool:
@@ -725,6 +780,7 @@ class CoordinatedHost(NativeScopedBackportHost):
         self.active_review_sha = None
         self._staging = False
         self.canary_environment: dict[str, dict[str, str]] = {}
+        self.activation_mounts: dict[str, tuple[tuple, ...]] = {}
         self.candidate_configs: dict[str, str] = {}
 
     def enforce_installed_root_trust(self, profile: Mapping) -> None:
@@ -818,11 +874,14 @@ class CoordinatedHost(NativeScopedBackportHost):
         if environment:
             for key, value in sorted(environment.items()):
                 args.extend(("--set-env", key + "=" + value))
+            mounts = [(row["Type"], row["Source"], row["Destination"], row["RW"])
+                      for row in required_container(name).get("Mounts", [])]
             if "JASON_OWNER_UAT_MODE" in environment:
-                mounts = [(row["Type"], row["Source"], row["Destination"], row["RW"])
-                          for row in required_container(name).get("Mounts", [])]
                 if extra_mount_required(mounts, OWNER_UAT_BIND):
                     args.extend(("--add-readonly-bind", OWNER_UAT_READBACK_DIRECTORY + ":" + OWNER_UAT_READBACK_DIRECTORY))
+            for mount in self.activation_mounts.get(name, ()):
+                if extra_mount_required(mounts, mount, error="COORDINATED_IT_GLUE_WRITER_MOUNT_CONFLICT"):
+                    args.extend(("--add-readonly-bind", mount[1] + ":" + mount[2]))
         return args
 
     def _frozen(self, manifest: Mapping) -> dict:
@@ -895,6 +954,11 @@ class CoordinatedHost(NativeScopedBackportHost):
             self.canary_environment = owner_uat_environment(self.repo, manifest, now=datetime.now(timezone.utc))
             if self.canary_environment:
                 trusted_directory(Path(OWNER_UAT_READBACK_DIRECTORY))
+        writer_env, self.activation_mounts = it_glue_release_bindings(self.repo, manifest)
+        if writer_env:
+            if self.canary_environment:
+                deny("COORDINATED_IT_GLUE_WRITER_OTHER_ACTIVATION")
+            self.canary_environment = writer_env
         for t in manifest["targets"]:
             name = t["name"]
             item = required_container(name)
@@ -905,7 +969,8 @@ class CoordinatedHost(NativeScopedBackportHost):
             environment = self.canary_environment.get(name)
             self.candidate_configs[name] = config_fingerprint(
                 item, environment=environment,
-                extra_mount=OWNER_UAT_BIND if environment and "JASON_OWNER_UAT_MODE" in environment else None)
+                extra_mount=OWNER_UAT_BIND if environment and "JASON_OWNER_UAT_MODE" in environment else None,
+                extra_mounts=self.activation_mounts.get(name, ()))
             for key, rev in (("candidate_image", manifest["projections"][t["projection"]]["candidate_sha"]),
                              ("rollback_image", t["rollback_revision"])):
                 image = json.loads(run("docker", "image", "inspect", t[key], timeout=15).stdout)
