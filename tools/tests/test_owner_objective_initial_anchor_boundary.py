@@ -654,6 +654,7 @@ def test_original_signed_unclaimed_expiry_requires_verified_gateway_and_no_claim
     ("receipt_unexpired", False), ("receipt_native_claim", False),
     ("own_active", True), ("own_active_no_marker", False),
     ("own_active_bad_scope", False), ("own_active_wrong_envelope", False),
+    ("own_active_extra_field", False),
     ("own_active_claim", False), ("own_active_missing_grant", False),
     ("own_active_foreign_packet", False), ("own_active_expired", False),
     ("own_active_wrong_state", False),
@@ -769,6 +770,8 @@ def test_expired_signed_unclaimed_plan_matches_original_canonical_decision_only(
             packet["signed_envelope"]={"message_id":"forged"}
         if change=="own_active_foreign_packet":
             packet["approval_id"]="planapproval-objective-"+"d"*32
+        if change=="own_active_extra_field":
+            packet["unreviewed_argument"]="not_authorized"
         raw=json.dumps(packet,sort_keys=True).encode()
         (spool/"requests"/(hashlib.sha256(raw).hexdigest()+".json")).write_bytes(raw)
     if change in ("valid_receipt", "valid_prepare_receipt",
