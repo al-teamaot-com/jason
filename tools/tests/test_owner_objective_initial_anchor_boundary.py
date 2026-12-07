@@ -538,6 +538,7 @@ def test_expired_undelivered_original_plan_only_unblocks_without_a_claim(
     ("valid", True), ("unexpired", False), ("native_claim", False),
     ("wrong_signature", False), ("wrong_owner", False),
     ("wrong_challenge", False), ("wrong_evidence", False),
+    ("delivery_reply_changed", False), ("delivery_fingerprint_changed", False),
     ("own_active", True), ("own_active_wrong_marker", False),
     ("own_active_bad_signature", False), ("own_active_claim", False),
 ])
@@ -562,7 +563,7 @@ def test_original_signed_unclaimed_expiry_requires_verified_gateway_and_no_claim
     enrolled = {
         "approval_id": approval_id, "plan_fingerprint": "a" * 64,
         "staged_at": (issued - timedelta(minutes=1)).isoformat(),
-        "card_instance_challenge": "challenge", "provider_message_id": "provider-msg",
+        "card_instance_challenge": "challenge", "provider_message_id": None,
         "material": {"scope": {"expires_at": expiry.isoformat()}, "requests": []},
     }
     signed = {
@@ -583,12 +584,20 @@ def test_original_signed_unclaimed_expiry_requires_verified_gateway_and_no_claim
                                           if k != "signature"})).hexdigest()
     if change == "wrong_evidence":
         evidence = "0" * 64
-    for name, obj in {
-        "enrollment.json": enrolled, "delivery.json": {},
-        "delivery-claim.json": {}, "verified-decision.json": {
+    originals = {
+        "enrollment.json": enrolled,
+        "delivery.json": {"plan_fingerprint": enrolled["plan_fingerprint"],
+                          "provider_message_id": "provider-msg"},
+        "delivery-claim.json": {"plan_fingerprint": enrolled["plan_fingerprint"]},
+        "verified-decision.json": {
             "signed_envelope": signed, "plan_fingerprint": enrolled["plan_fingerprint"],
             "evidence_sha256": evidence, "verified_at": verified.isoformat()},
-    }.items():
+    }
+    if change == "delivery_reply_changed":
+        originals["delivery.json"]["provider_message_id"] = "foreign-delivery"
+    elif change == "delivery_fingerprint_changed":
+        originals["delivery.json"]["plan_fingerprint"] = "foreign-plan"
+    for name, obj in originals.items():
         (folder / name).write_text(json.dumps(obj))
     (folder / "root-plan.lock").write_text("")
     if change in ("native_claim","own_active_claim"):

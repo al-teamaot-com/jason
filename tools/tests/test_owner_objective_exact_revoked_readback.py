@@ -30,7 +30,7 @@ def revoked(tmp_path, request):
                       "component_id": "approval-infrastructure"}}
     enrollment = {
         "approval_id": aid, "staged_at": (now - timedelta(hours=2)).isoformat(),
-        "provider_message_id": "delivery-message",
+        "provider_message_id": None,
         "card_instance_challenge": "card-challenge",
         "plan_fingerprint": "plan-fingerprint",
         "material": {"scope": scope, "requests": [request]}}
@@ -63,8 +63,9 @@ def revoked(tmp_path, request):
               "verified_revocation_sha256": hashlib.sha256(canonical(evidence)).hexdigest()}
     for name,obj in (
         ("enrollment.json", enrollment), ("verified-decision.json", proof),
-        ("revoked.json", marker), ("delivery-claim.json", {}),
-        ("delivery.json", {}), ("root-plan.lock", {})):
+        ("revoked.json", marker), ("delivery-claim.json", {"plan_fingerprint": "plan-fingerprint"}),
+        ("delivery.json", {"plan_fingerprint": "plan-fingerprint",
+                           "provider_message_id": "delivery-message"}), ("root-plan.lock", {})):
         (root / name).write_text(json.dumps(obj))
     namespace = {"hashlib": hashlib, "json": json}
     exec(installer.INITIAL_EXACT_REVOKED_PROBE, namespace)
@@ -86,6 +87,15 @@ def revoked(tmp_path, request):
         "proof":namespace["verified_exact_two_revoked"]}
 
 
+def test_original_signed_native_probe_requires_separate_retained_delivery_binding():
+    # Real enrollment.provider_message_id is intentionally null before delivery.
+    # Signed approval binds to the independently retained Root delivery receipt.
+    source=installer.INITIAL_SETTLED_NATIVE_PROBE
+    assert "delivery=store._read(directory/'delivery.json')" in source
+    assert "choice.get('callback_reply_to_id')==delivery['provider_message_id']" in source
+    assert "choice.get('callback_reply_to_id')==enrollment['provider_message_id']" not in source
+
+
 def test_exact_root_revoked_proof_passes(revoked):
     v = revoked
     assert v["proof"](v["store"],v["root"],{"state":"revoked"},
@@ -97,7 +107,7 @@ def test_exact_root_revoked_proof_passes(revoked):
 @pytest.mark.parametrize("change", (
     "third_plan", "marker_forged", "signed_forged", "owner_forged",
     "scope_changed", "candidate_changed", "unexpected_claim", "unexpired",
-    "extra_file", "missing_signature_proof",
+    "extra_file", "missing_signature_proof", "delivery_message_changed", "delivery_fingerprint_changed",
 ))
 def test_exact_root_revoked_proof_fails_closed(revoked,change):
     v=revoked; root=v["root"]
@@ -133,6 +143,10 @@ def test_exact_root_revoked_proof_fails_closed(revoked,change):
     elif change=="missing_signature_proof":
         rewrite("verified-decision.json",
                 lambda x:x.update(evidence_sha256="0"*64))
+    elif change=="delivery_message_changed":
+        rewrite("delivery.json",lambda x:x.update(provider_message_id="foreign-delivery"))
+    elif change=="delivery_fingerprint_changed":
+        rewrite("delivery.json",lambda x:x.update(plan_fingerprint="foreign-plan"))
     with pytest.raises((AssertionError,PermissionError,KeyError)):
         v["proof"](v["store"],v["root"],{"state":"revoked"},
                    v["auth"],v["machines"],v["cfg"])
