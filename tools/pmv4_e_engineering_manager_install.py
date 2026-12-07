@@ -4924,9 +4924,21 @@ class RetiredManagerAdvance(RetiredManagerRefresh):
                   digest(new_proof).encode() + b'"') in updated_installer,
              "RETIRED_MANAGER_OWNER_PROOF_PIN_STALE")
         new_client = self.code["tools/" + CLIENT]
-        need(digest(new_runner) != required_runner
-             or digest(new_client) != required_client,
-             "RETIRED_MANAGER_RUNNER_AND_CLIENT_SOURCE_IDENTICAL")
+        # The already signed Root transaction may advance the pinned
+        # coordinator and host without manufacturing an unrelated runner/
+        # client change. Keep verifier, dispatch, reconciler and routing
+        # bytes exactly unchanged in this tightly bounded case.
+        controller_only = (digest(new_runner) == required_runner
+                           and digest(new_client) == required_client)
+        if controller_only:
+            need(new_host_pin != pin
+                 and digest(new_coordinator) != digest(before[COORDINATED_COORDINATOR][0])
+                 and new_proof == before[COORDINATED_NORMAL_OWNER_PROOF][0]
+                 and new_dispatch == before[COORDINATED_NATIVE_DISPATCH][0]
+                 and new_reconciler == original_reconciler
+                 and new_runner == before[LIB / "release_manager_host_runner.py"][0]
+                 and new_client == before[LIB / CLIENT][0],
+                 "RETIRED_MANAGER_CONTROLLER_ONLY_SCOPE")
         after = {
             ROOT / "manager_guard.py": image(
                 self.code["tools/pmv4_e_engineering_manager_guard.py"], 0, 0o444),
@@ -4969,6 +4981,8 @@ class RetiredManagerAdvance(RetiredManagerRefresh):
             "new_native_reconciler_sha256": digest(new_reconciler),
             "new_native_dispatch_sha256": digest(new_dispatch),
             "old_host_sha256": pin,
+            **({"old_coordinator_sha256": digest(before[COORDINATED_COORDINATOR][0]),
+                "advance_kind": "pinned_controller_only"} if controller_only else {}),
             "root_policy_before_sha256": digest(raw_policy),
             "root_policy_after_sha256": digest(proposed_policy),
             "required_owner_oid": self.required_owner_oid(),
@@ -5029,6 +5043,14 @@ class RetiredManagerAdvance(RetiredManagerRefresh):
             "rollback_authorized": True, "provider_writes": False,
             "production_authority": False,
         }
+        if self.scope.get("advance_kind") == "pinned_controller_only":
+            row.update(
+                advance_kind="pinned_controller_only",
+                previous_host_sha256=self.scope["old_host_sha256"],
+                host_sha256=self.scope["new_host_sha256"],
+                previous_coordinator_sha256=self.scope["old_coordinator_sha256"],
+                coordinator_sha256=self.scope["new_coordinator_sha256"],
+            )
         self.g["validate_manager_advance"](row, previous, previous_raw,
                                            retirement, retirement_raw)
         return canon(row)
