@@ -149,7 +149,7 @@ def test_reservation_is_minimum_delta_and_preserves_every_other_setting():
     assert before["max_stopped_rollback_containers"]==27
     assert p.reserve_capacity(before,inventory_count=26,free_slots=2,policy=RESERVATION)["max_stopped_rollback_containers"]==28
 
-@pytest.mark.parametrize("limit,count,slots",[(37,37,1),(36,36,2),(35,35,3),(33,33,4),(27,27,3),(27,25,2),(27,28,1),(27,27,True),(27,-1,2)])
+@pytest.mark.parametrize("limit,count,slots",[(38,38,1),(37,37,2),(36,36,3),(35,35,3),(33,33,4),(27,27,3),(27,25,2),(27,28,1),(27,27,True),(27,-1,2)])
 def test_reservation_cannot_exceed_ceiling_or_reserve_unnecessary_slots(limit,count,slots):
     with pytest.raises(PermissionError):
         p.reserve_capacity({"max_stopped_rollback_containers":limit},inventory_count=count,free_slots=slots,policy=RESERVATION)
@@ -157,7 +157,7 @@ def test_reservation_cannot_exceed_ceiling_or_reserve_unnecessary_slots(limit,co
 def test_configured_canary_one_slot_maintains_native_limit_until_separate_exact_owner_approval():
     # The reviewed configuration is a ceiling, not a change to Root's live
     # desired policy, an Owner consent, or permission to remove a container.
-    assert RESERVATION["maximum_stopped_rollback_containers"] == 37
+    assert RESERVATION["maximum_stopped_rollback_containers"] == 38
     assert RESERVATION["maximum_increase_per_transaction"] == 2
     assert p.reserve_capacity({"max_stopped_rollback_containers":33},inventory_count=33,free_slots=2,policy=RESERVATION)["max_stopped_rollback_containers"] == 35
     assert RESERVATION["exact_authenticated_owner_approval_required"] is True
@@ -183,6 +183,29 @@ def test_configured_canary_one_slot_maintains_native_limit_until_separate_exact_
     with pytest.raises(PermissionError, match="RESERVATION_CEILING_OR_UNNEEDED"):
         p.reserve_capacity(live, inventory_count=34, free_slots=3,
                            policy=RESERVATION)
+
+
+def test_reviewed_capacity_ceiling_only_allows_existing_37_plus_one_after_owner_approval():
+    # Source configuration bounds the separately signed native Root
+    # reservation. It changes no live desired state or Docker identity.
+    before = {"schema_version": "1.0", "max_stopped_rollback_containers": 37,
+              "rollback_container_prefixes": ["jason-runtime-rollback-"],
+              "unrelated": {"preserved": True}}
+    original = json.loads(json.dumps(before))
+    proposal = p.reserve_capacity(before, inventory_count=37, free_slots=1,
+                                  policy=RESERVATION)
+    assert proposal == {**before, "max_stopped_rollback_containers": 38}
+    assert before == original
+    assert p.validate_reservation_policy(RESERVATION)["maximum_stopped_rollback_containers"] == 38
+    assert RESERVATION["exact_authenticated_owner_approval_required"] is True
+    assert RESERVATION["preserve_all_containers_images_volumes"] is True
+    assert RESERVATION["prefer_existing_duplicate_archival"] is True
+    with pytest.raises(PermissionError, match="RESERVATION_CEILING_OR_UNNEEDED"):
+        p.reserve_capacity(before, inventory_count=37, free_slots=2,
+                           policy=RESERVATION)
+    with pytest.raises(PermissionError, match="RESERVATION_CEILING_OR_UNNEEDED"):
+        p.reserve_capacity({**before, "max_stopped_rollback_containers": 38},
+                           inventory_count=38, free_slots=1, policy=RESERVATION)
 
 
 @pytest.mark.parametrize("key,value",[("preserve_all_containers_images_volumes",False),
