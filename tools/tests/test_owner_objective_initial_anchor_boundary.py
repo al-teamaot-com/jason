@@ -914,6 +914,10 @@ def test_original_signed_self_readonly_lock_never_bypasses_foreign_or_outside_se
     [
         ("original_signed_claim", True),
         ("native_readback_indeterminate", True),
+        ("pending_reason_missing_claim", False),
+        ("pending_reason_foreign_scope", False),
+        ("pending_reason_wrong_state", False),
+        ("pending_reason_wrong_execution", "guard"),
         ("missing_claim", False),
         ("foreign_scope", False),
         ("not_indeterminate", False),
@@ -951,7 +955,8 @@ def test_existing_immutable_bootstrap_discovers_only_original_root_claim(
     directory = root / aid
     directory.mkdir(parents=True)
     arguments = {
-        "scope_sha256": ("x" * 64 if case == "foreign_scope" else scope_sha),
+        "scope_sha256": ("x" * 64 if case in ("foreign_scope", "pending_reason_foreign_scope")
+                          else scope_sha),
         "manifest_sha256": offer["manifest_sha256"],
         "candidate_sha": source,
         "rollback_sha": offer["rollback_sha"],
@@ -969,18 +974,23 @@ def test_existing_immutable_bootstrap_discovers_only_original_root_claim(
     (directory / "verified-decision.json").write_text(json.dumps({
         "signed_envelope": {"message_id": "signed-original"},
     }))
-    if case != "missing_claim":
+    if case not in ("missing_claim", "pending_reason_missing_claim"):
         (directory / "claim-0.json").write_text('{"signed":true}')
 
     dbfile = tmp_path / "approval.sqlite3"
     with sqlite3.connect(dbfile) as db:
         db.execute("CREATE TABLE universal_plan_progress(approval_id TEXT,state TEXT,progress_json TEXT)")
         db.execute("INSERT INTO universal_plan_progress VALUES(?,?,?)", (
-            aid, "running" if case == "not_indeterminate" else "indeterminate",
+            aid, "running" if case in ("not_indeterminate", "pending_reason_wrong_state")
+                 else "indeterminate",
             json.dumps({"reason_code": ("native_readback_ProviderOutcomeIndeterminate"
-                                         if case == "native_readback_indeterminate"
+                                         if case.startswith("pending_reason_")
+                                         or case == "native_readback_indeterminate"
                                          else "native_verified_receipt_pending"),
-                        "completed_steps": 0, "current_execution_id": aid + "-0"})))
+                        "completed_steps": 0,
+                        "current_execution_id": (aid + "-other"
+                                                 if case == "pending_reason_wrong_execution"
+                                                 else aid + "-0")})))
 
     calls = []
     trusted_auth = object()
@@ -1038,6 +1048,10 @@ def test_existing_immutable_bootstrap_discovers_only_original_root_claim(
     host.p = fake_p
     host.candidate = source
     host.reviewed = source
+    if expected == "guard":
+        with pytest.raises(PermissionError, match="INITIAL_FIXED_BOOTSTRAP_CANONICAL"):
+            host._detect_fixed_bootstrap_claim(verified_pins)
+        return
     if expected is None:
         with pytest.raises(PermissionError, match="ORIGINAL_GATEWAY_DENIED"):
             host._detect_fixed_bootstrap_claim(verified_pins)
