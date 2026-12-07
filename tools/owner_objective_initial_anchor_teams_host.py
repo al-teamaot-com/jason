@@ -239,6 +239,40 @@ def initial_anchor_exact_before(p, pins, requested_scope):
                                 initial_anchor=True)
     host=old.InitialAnchorHost(root_plan,offer["scope"]["source_sha"],
                               offer["scope"]["reviewed_sha"])
+    # The live V1 worker may be evaluating its OWN just-approved execute
+    # packet. Select that one original signed plan from Root custody and
+    # canonical running state; this is not a new claim or execution authority.
+    import sqlite3
+    pending=[]
+    with sqlite3.connect("file:"+str(p.APPROVAL_DB)+"?mode=ro",uri=True,timeout=3) as db:
+        for directory in store.root.iterdir():
+            aid=directory.name
+            if (re.fullmatch(r"planapproval-objective-[0-9a-f]{32}",aid) is None
+                    or not (directory/"verified-decision.json").is_file()
+                    or (directory/"claim-0.json").exists()):
+                continue
+            original=store._read(directory/"enrollment.json")
+            requests=original.get("material",{}).get("requests")
+            if not isinstance(requests,list) or len(requests)!=1:
+                continue
+            args=requests[0].get("arguments",{})
+            if (args.get("scope_sha256")!=requested_scope
+                    or args.get("action_id")!=p.INITIAL_ANCHOR_ACTION
+                    or args.get("scope_schema_id")!=p.INITIAL_ANCHOR_SCHEMA
+                    or args.get("native_profile_sha256")!=offer["profile_sha256"]):
+                continue
+            progress=db.execute("SELECT state,progress_json FROM universal_plan_progress "
+                                "WHERE approval_id=?",(aid,)).fetchone()
+            if progress and progress[0]=="running":
+                details=json.loads(progress[1])
+                need(details.get("completed_steps")==0 and
+                     details.get("current_execution_id")==aid+"-0",
+                     "ORIGINAL_SIGNED_PREFLIGHT_STATE")
+                pending.append(aid)
+    need(len(pending)<=1,"ORIGINAL_SIGNED_PREFLIGHT_AMBIGUOUS")
+    host._native_teams_review=True
+    host._initial_preflight_own_id=pending[0] if pending else None
+    host._initial_preflight_scope=requested_scope
     with host.lock():
         plan=host.inspect()
         profile=signed.reviewed_profile(plan)

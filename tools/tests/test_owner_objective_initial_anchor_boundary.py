@@ -538,6 +538,8 @@ def test_expired_undelivered_original_plan_only_unblocks_without_a_claim(
     ("valid", True), ("unexpired", False), ("native_claim", False),
     ("wrong_signature", False), ("wrong_owner", False),
     ("wrong_challenge", False), ("wrong_evidence", False),
+    ("own_active", True), ("own_active_wrong_marker", False),
+    ("own_active_bad_signature", False), ("own_active_claim", False),
 ])
 def test_original_signed_unclaimed_expiry_requires_verified_gateway_and_no_claim(
     tmp_path, monkeypatch, capsys, change, accepted
@@ -554,7 +556,7 @@ def test_original_signed_unclaimed_expiry_requires_verified_gateway_and_no_claim
     folder = tmp_path / approval_id
     folder.mkdir()
     now = datetime.now(timezone.utc)
-    expiry = now + timedelta(minutes=5) if change == "unexpired" else now - timedelta(minutes=5)
+    expiry = now + timedelta(minutes=5) if change == "unexpired" or change.startswith("own_active") else now - timedelta(minutes=5)
     issued = expiry - timedelta(minutes=6)
     verified = issued + timedelta(seconds=10)
     enrolled = {
@@ -575,7 +577,7 @@ def test_original_signed_unclaimed_expiry_requires_verified_gateway_and_no_claim
                         "callback_reply_to_id": "provider-msg",
                         "selections": {"card_challenge": "challenge" if change != "wrong_challenge" else "wrong"}},
     }
-    if change == "wrong_signature":
+    if change in ("wrong_signature","own_active_bad_signature"):
         signed["signature"] = "tampered"
     evidence = hashlib.sha256(canonical({k: v for k, v in signed.items()
                                           if k != "signature"})).hexdigest()
@@ -589,7 +591,7 @@ def test_original_signed_unclaimed_expiry_requires_verified_gateway_and_no_claim
     }.items():
         (folder / name).write_text(json.dumps(obj))
     (folder / "root-plan.lock").write_text("")
-    if change == "native_claim":
+    if change in ("native_claim","own_active_claim"):
         (folder / "claim-0.json").write_text("{}")
 
     class FakeStore:
@@ -624,6 +626,10 @@ def test_original_signed_unclaimed_expiry_requires_verified_gateway_and_no_claim
     store_module.RootObjectiveStore = FakeStore
     monkeypatch.setitem(sys.modules, store_module.__name__, store_module)
     probe = compile(install.INITIAL_SETTLED_NATIVE_PROBE, "<signed-root-probe>", "exec")
+    if change.startswith("own_active"):
+        monkeypatch.setattr(sys,"argv",["firsttrust-probe",
+            "native-own:"+(approval_id if change!="own_active_wrong_marker"
+                else "planapproval-objective-"+"c"*32)])
     if accepted:
         exec(probe, {})
         got = json.loads(capsys.readouterr().out)
@@ -646,6 +652,12 @@ def test_original_signed_unclaimed_expiry_requires_verified_gateway_and_no_claim
     ("receipt_foreign_id", False), ("receipt_extra_field", False),
     ("receipt_wrong_step", False), ("receipt_third_packet", False),
     ("receipt_unexpired", False), ("receipt_native_claim", False),
+    ("own_active", True), ("own_active_no_marker", False),
+    ("own_active_bad_scope", False), ("own_active_wrong_envelope", False),
+    ("own_active_extra_field", False),
+    ("own_active_claim", False), ("own_active_missing_grant", False),
+    ("own_active_foreign_packet", False), ("own_active_expired", False),
+    ("own_active_wrong_state", False),
     ("valid_prepare_receipt", True), ("prepare_wrong_rollback", False),
     ("prepare_third_packet", False),
 ])
@@ -658,8 +670,10 @@ def test_expired_signed_unclaimed_plan_matches_original_canonical_decision_only(
 
     aid = "planapproval-objective-" + "c" * 32
     now = datetime.now(timezone.utc)
-    cutoff = now + timedelta(minutes=8) if change in ("unexpired", "receipt_unexpired") else now - timedelta(minutes=8)
-    signed_at = cutoff - timedelta(minutes=3)
+    own_case = change.startswith("own_active")
+    cutoff = now + timedelta(minutes=8) if change in ("unexpired", "receipt_unexpired") or (
+        own_case and change != "own_active_expired") else now - timedelta(minutes=8)
+    signed_at = min(now-timedelta(minutes=1),cutoff-timedelta(minutes=3))
     scope = {"expires_at": cutoff.isoformat(),
              "allowed_capabilities": ["release.approval.maintenance.refresh"]}
     signed_proof = {"evidence_sha256": "e" * 64, "plan_fingerprint": "f" * 64,
@@ -667,9 +681,13 @@ def test_expired_signed_unclaimed_plan_matches_original_canonical_decision_only(
     root = tmp_path / "root"
     folder = root / aid
     folder.mkdir(parents=True)
+    args = ({"scope_sha256":"s"*64,"action_id":p.INITIAL_ANCHOR_ACTION,
+             "scope_schema_id":p.INITIAL_ANCHOR_SCHEMA} if own_case else {})
+    steps = [{"capability_name":"release.approval.maintenance.refresh",
+              "arguments":args}]
     (folder / "enrollment.json").write_text(json.dumps({
         "approval_id": aid, "plan_fingerprint": "f" * 64,
-        "material": {"scope": scope}}))
+        "material": {"scope": scope,"requests":steps}}))
     (folder / "verified-decision.json").write_text(json.dumps(signed_proof))
     for name in ("delivery.json", "delivery-claim.json"):
         (folder / name).write_text("{}")
@@ -689,14 +707,15 @@ def test_expired_signed_unclaimed_plan_matches_original_canonical_decision_only(
             CREATE TABLE approval_continuation_claims(approval_id TEXT);
             CREATE TABLE universal_plan_step_results(approval_id TEXT);
         """)
-        material = {"requests": [{"capability_name": "release.approval.maintenance.refresh",
-                                  "arguments": {}}]}
+        material = {"requests": steps}
         db.execute("INSERT INTO universal_plan_requests VALUES(?,?)",
                    (aid, json.dumps(material)))
         db.execute("INSERT INTO universal_plan_progress VALUES(?,?,?)",
-                   (aid, "blocked" if change == "wrong_phase" or
+                   (aid, "running" if own_case and change != "own_active_wrong_state"
+                         else "blocked" if change == "wrong_phase" or
                          change.startswith("blocked_") else "indeterminate",
-                    json.dumps({"reason_code":
+                    json.dumps({**({"completed_steps":0,"current_execution_id":aid+"-0"}
+                                  if own_case else {}), "reason_code":
                         "decision_validation_OperationalError"
                         if change in ("blocked_signed_validation_error",
                                       "blocked_missing_receipt",
@@ -714,13 +733,14 @@ def test_expired_signed_unclaimed_plan_matches_original_canonical_decision_only(
         if change not in ("missing_receipt", "blocked_missing_receipt"):
             db.execute("INSERT INTO approval_decision_receipts VALUES(?,?)",
                        (aid, json.dumps(receipt)))
-        if change != "missing_grant":
+        if change not in ("missing_grant","own_active_missing_grant"):
             chosen = {**scope, "expires_at": (cutoff + timedelta(days=1)).isoformat()
                       } if change == "wrong_grant_scope" else scope
             db.execute("INSERT INTO plan_grants VALUES(?,?,?,?,?,?)",
                        ("plan-" + aid, aid, "owner", "f" * 64,
                         json.dumps(chosen), signed_at.isoformat()))
-        if change in ("native_claim", "receipt_native_claim", "blocked_native_claim"):
+        if change in ("native_claim", "receipt_native_claim", "blocked_native_claim",
+                      "own_active_claim"):
             db.execute("INSERT INTO approval_continuation_claims VALUES(?)", (aid,))
         if change == "native_result":
             db.execute("INSERT INTO universal_plan_step_results VALUES(?)", (aid,))
@@ -737,6 +757,23 @@ def test_expired_signed_unclaimed_plan_matches_original_canonical_decision_only(
                           "delivery.json", "verified-decision.json")}}}
     monkeypatch.setattr(install, "run", lambda *a, **kw: json.dumps(recorded).encode())
     host = install.InitialAnchorHost(p, "d" * 40, "d" * 40)
+    if own_case:
+        import hashlib
+        host._native_teams_review=True
+        host._initial_lock=object()
+        host._initial_preflight_own_id=(None if change=="own_active_no_marker" else aid)
+        host._initial_preflight_scope=("wrong" if change=="own_active_bad_scope" else "s"*64)
+        packet={"schema_version":"1.0","operation":"execute","approval_id":aid,
+                "step_index":0,"signed_envelope":signed_proof["signed_envelope"],
+                "observation_id":"a"*32}
+        if change=="own_active_wrong_envelope":
+            packet["signed_envelope"]={"message_id":"forged"}
+        if change=="own_active_foreign_packet":
+            packet["approval_id"]="planapproval-objective-"+"d"*32
+        if change=="own_active_extra_field":
+            packet["unreviewed_argument"]="not_authorized"
+        raw=json.dumps(packet,sort_keys=True).encode()
+        (spool/"requests"/(hashlib.sha256(raw).hexdigest()+".json")).write_bytes(raw)
     if change in ("valid_receipt", "valid_prepare_receipt",
                   "prepare_wrong_rollback", "prepare_third_packet") or change.startswith("receipt_"):
         import hashlib
@@ -779,6 +816,229 @@ def test_expired_signed_unclaimed_plan_matches_original_canonical_decision_only(
                     "observation_id": "c" * 32})
     if accepted:
         assert host._settled(recorded) == recorded
+        if own_case:
+            assert host._native_before_own_delivery(
+                {"retained_plans":recorded})["retained_plans"] == {}
         return
-    with pytest.raises(PermissionError, match="INITIAL_NATIVE_QUEUE_BUSY|INITIAL_ORIGINAL_APPROVAL_STILL_ACTIVE|INITIAL_EXPIRED_SIGNED_UNCLAIMED_PROOF"):
+    with pytest.raises(PermissionError, match="INITIAL_NATIVE_QUEUE_BUSY|INITIAL_ORIGINAL_APPROVAL_STILL_ACTIVE|INITIAL_EXPIRED_SIGNED_UNCLAIMED_PROOF|INITIAL_OWN_SIGNED_EXACT_SCOPE"):
         host._settled(recorded)
+
+
+@pytest.mark.parametrize(
+    "own,cgroup,expected",
+    [
+        (True, True, True),
+        (False, True, False),
+        (True, False, False),
+    ],
+)
+def test_original_signed_self_readonly_lock_never_bypasses_foreign_or_outside_service(
+    tmp_path, monkeypatch, own, cgroup, expected
+):
+    """Only the exact own plan under the original systemd Root executor may
+    read signed metadata when the parent already holds its exclusive lock.
+    No file is created or modified."""
+    import fcntl
+    import stat
+    import types
+    import sys
+    from pathlib import Path
+    from contextlib import contextmanager
+    from tools.pmv4_teams_objective_store import RootObjectiveStore
+
+    own_id = "planapproval-objective-" + "a" * 32
+    other_id = "planapproval-objective-" + "b" * 32
+    selected = own_id if own else other_id
+    directory = tmp_path / selected
+    directory.mkdir()
+    lock = directory / "root-plan.lock"
+    lock.touch(mode=0o600)
+    before = lock.stat()
+    real_open = os.open
+    real_fstat = os.fstat
+
+    def pinned_fstat(fd):
+        info = real_fstat(fd)
+        return types.SimpleNamespace(st_mode=info.st_mode, st_uid=0,
+                                     st_gid=0, st_nlink=1)
+
+    def busy_lock(fd, flags):
+        assert flags == fcntl.LOCK_SH | fcntl.LOCK_NB
+        raise BlockingIOError("parent retains original plan lock")
+
+    fake_os = types.SimpleNamespace(
+        open=real_open, close=os.close, fdopen=os.fdopen, fstat=pinned_fstat,
+        O_RDONLY=os.O_RDONLY, O_NOFOLLOW=os.O_NOFOLLOW,
+        O_NONBLOCK=os.O_NONBLOCK, geteuid=lambda: 0)
+    fake_fcntl = types.SimpleNamespace(
+        flock=busy_lock, LOCK_SH=fcntl.LOCK_SH, LOCK_NB=fcntl.LOCK_NB)
+    cls_source = install.INITIAL_READONLY_ROOT_STORE_CLASS
+
+    class FakePath:
+        def __init__(self, value):
+            assert value == "/proc/self/cgroup"
+        def read_text(self):
+            return ("0::/system.slice/jason-owner-objective-executor.service"
+                    if cgroup else "0::/system.slice/unrelated.service")
+
+    name = "native-own:" + own_id
+    monkeypatch.setattr(sys, "argv", ["-c", name])
+    namespace = dict(RootObjectiveStore=RootObjectiveStore,
+                     os=fake_os, fcntl=fake_fcntl, stat=stat,
+                     Path=FakePath, contextmanager=contextmanager)
+    exec(compile(cls_source, "root-readonly-locked-self", "exec"), namespace)
+    store = object.__new__(namespace["ReadOnlyStore"])
+    if expected:
+        with store._locked(directory):
+            assert lock.exists()
+    else:
+        with pytest.raises((BlockingIOError, AssertionError)):
+            with store._locked(directory):
+                pass
+    after = lock.stat()
+    assert (before.st_size, before.st_mtime_ns, before.st_ino) == (
+        after.st_size, after.st_mtime_ns, after.st_ino)
+
+
+@pytest.mark.parametrize(
+    "case,expected",
+    [
+        ("original_signed_claim", True),
+        ("missing_claim", False),
+        ("foreign_scope", False),
+        ("not_indeterminate", False),
+        ("rejected_signed_claim", None),
+    ],
+)
+def test_existing_immutable_bootstrap_discovers_only_original_root_claim(
+    tmp_path, monkeypatch, case, expected
+):
+    """The unmodified pinned bootstrap needs no new entrypoint. It may only
+    discover a signed, already-claimed exact first-trust plan for readback."""
+    import importlib.util
+    import sqlite3
+    import sys
+    from types import SimpleNamespace
+    from tools import scoped_backport_coordinated as coordinated
+    from tools import owner_objective_authority_enrollment as authority
+
+    aid = "planapproval-objective-" + "a" * 32
+    source = "d" * 40
+    scope_sha = "s" * 64
+    offer = {
+        "action_id": p.INITIAL_ANCHOR_ACTION,
+        "scope_schema_id": p.INITIAL_ANCHOR_SCHEMA,
+        "candidate_sha": source, "reviewed_sha": source,
+        "scope_sha256": scope_sha,
+        "manifest_sha256": "m" * 64,
+        "rollback_sha": "b" * 40,
+        "profile_sha256": "f" * 64,
+        "scope": {"source_sha": source, "reviewed_sha": source},
+    }
+    offer_path = tmp_path / "offer.json"
+    offer_path.write_text(json.dumps(offer))
+    root = tmp_path / "root"
+    directory = root / aid
+    directory.mkdir(parents=True)
+    arguments = {
+        "scope_sha256": ("x" * 64 if case == "foreign_scope" else scope_sha),
+        "manifest_sha256": offer["manifest_sha256"],
+        "candidate_sha": source,
+        "rollback_sha": offer["rollback_sha"],
+        "native_profile_sha256": offer["profile_sha256"],
+        "action_id": p.INITIAL_ANCHOR_ACTION,
+        "scope_schema_id": p.INITIAL_ANCHOR_SCHEMA,
+        "component_id": "approval-infrastructure",
+    }
+    step = {"capability_name": "release.approval.maintenance.refresh",
+            "capability_version": "1.0.0", "arguments": arguments}
+    (directory / "enrollment.json").write_text(json.dumps({
+        "approval_id": aid,
+        "material": {"scope": offer["scope"], "requests": [step]},
+    }))
+    (directory / "verified-decision.json").write_text(json.dumps({
+        "signed_envelope": {"message_id": "signed-original"},
+    }))
+    if case != "missing_claim":
+        (directory / "claim-0.json").write_text('{"signed":true}')
+
+    dbfile = tmp_path / "approval.sqlite3"
+    with sqlite3.connect(dbfile) as db:
+        db.execute("CREATE TABLE universal_plan_progress(approval_id TEXT,state TEXT,progress_json TEXT)")
+        db.execute("INSERT INTO universal_plan_progress VALUES(?,?,?)", (
+            aid, "running" if case == "not_indeterminate" else "indeterminate",
+            json.dumps({"reason_code": "native_verified_receipt_pending",
+                        "completed_steps": 0, "current_execution_id": aid + "-0"})))
+
+    calls = []
+    trusted_auth = object()
+
+    class FakeStore:
+        def __init__(self):
+            self.root = root
+        def reviewed_offer(self, component):
+            assert component == "approval-infrastructure"
+            return {"scope": offer["scope"], "profile_sha256": offer["profile_sha256"]}
+        def _read(self, path):
+            return json.loads(path.read_text())
+        def historical_native_claim(self, **kwargs):
+            calls.append("verified-pinned-root-claim")
+            assert kwargs["signed_envelope"] == {"message_id": "signed-original"}
+            assert kwargs["authenticator"] is trusted_auth
+            assert kwargs["allowed_machine_identities"] == frozenset({"original"})
+            if case == "rejected_signed_claim":
+                raise PermissionError("ORIGINAL_GATEWAY_DENIED")
+            return ({"approval_id": aid, "step_index": 0,
+                     "step_material": step}, None)
+
+    fake_store = FakeStore()
+    fake_p = SimpleNamespace(
+        INITIAL_ANCHOR_OFFER=offer_path,
+        INITIAL_ANCHOR_OFFER_MAX_BYTES=10000,
+        INITIAL_ANCHOR_ACTION=p.INITIAL_ANCHOR_ACTION,
+        INITIAL_ANCHOR_SCHEMA=p.INITIAL_ANCHOR_SCHEMA,
+        ANCHOR=tmp_path / "pinned-original-anchor",
+        APPROVAL_DB=dbfile,
+    )
+    verified_pins = {"source_sha": "z" * 40}
+    anchor = SimpleNamespace(
+        verify_anchor=lambda: (verified_pins, SimpleNamespace(ANCHOR=fake_p.ANCHOR)),
+        context=lambda actual, pins:
+            (None, fake_store, {"authenticator": trusted_auth,
+                               "allowed_machine_identities": frozenset({"original"})}),
+    )
+    importlib_spec = SimpleNamespace(loader=SimpleNamespace(
+        exec_module=lambda module: module.__dict__.update(anchor.__dict__)))
+    monkeypatch.setattr(importlib.util, "spec_from_file_location",
+                        lambda *a, **kw: importlib_spec)
+    monkeypatch.setattr(importlib.util, "module_from_spec",
+                        lambda spec: SimpleNamespace())
+    monkeypatch.setattr(sys, "argv", [
+        "/usr/local/lib/jason/owner-objective/first-trust-bootstrap-once.py"])
+    monkeypatch.setattr(install.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(install, "read", lambda path, *a, **kw:
+                        Path(path).read_bytes())
+    monkeypatch.setattr(coordinated, "teams_reference", lambda *a, **kw:
+                        {"approval_id": aid, "claim_id": "c" * 64})
+    monkeypatch.setattr(authority, "reference_fields", lambda data: data)
+
+    host = object.__new__(install.InitialAnchorHost)
+    host.p = fake_p
+    host.candidate = source
+    host.reviewed = source
+    if expected is None:
+        with pytest.raises(PermissionError, match="ORIGINAL_GATEWAY_DENIED"):
+            host._detect_fixed_bootstrap_claim(verified_pins)
+        return
+    host._detect_fixed_bootstrap_claim(verified_pins)
+    discovered = getattr(host, "_initial_root_claim", None)
+    assert bool(discovered) is expected
+    if expected:
+        assert discovered == {
+            "reference": {"approval_id": aid, "claim_id": "c" * 64},
+            "scope_sha256": scope_sha,
+            "manifest_sha256": offer["manifest_sha256"],
+        }
+        assert calls == ["verified-pinned-root-claim"]
+    else:
+        assert calls == []

@@ -1756,14 +1756,33 @@ print(json.dumps(dict(effective=effective,staged_release=m['release_id'],staged_
 """
 
 
-INITIAL_READONLY_ROOT_STORE_CLASS = """class ReadOnlyStore(RootObjectiveStore):
+INITIAL_READONLY_ROOT_STORE_CLASS = """import sys
+# Only a proven self-held original V1 execute packet may be read while its
+# parent holds the exclusive plan lock. All unrelated plans retain flock.
+lock_arg=sys.argv[-1] if len(sys.argv)>1 else ''
+OWN_LOCKED_SELF=(lock_arg[len('native-own:'):] if
+ lock_arg.startswith('native-own:') else None)
+if OWN_LOCKED_SELF=='null':OWN_LOCKED_SELF=None
+assert OWN_LOCKED_SELF is None or (
+ isinstance(OWN_LOCKED_SELF,str) and len(OWN_LOCKED_SELF)==55
+ and OWN_LOCKED_SELF.startswith('planapproval-objective-')
+ and all(c in '0123456789abcdef' for c in OWN_LOCKED_SELF[-32:]))
+class ReadOnlyStore(RootObjectiveStore):
  @contextmanager
  def _locked(self,path):
   fd=os.open(path/'root-plan.lock',os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
   try:
    m=os.fstat(fd)
    assert stat.S_ISREG(m.st_mode) and m.st_uid==m.st_gid==0 and m.st_nlink==1 and stat.S_IMODE(m.st_mode)==0o600
-   fcntl.flock(fd,fcntl.LOCK_SH)
+   if path.name==OWN_LOCKED_SELF:
+    try: fcntl.flock(fd,fcntl.LOCK_SH|fcntl.LOCK_NB)
+    except BlockingIOError:
+     # This is a read-only child of the original fixed Root worker. The
+     # caller independently checks signed scope and exact worker cgroup.
+     assert os.geteuid()==0 and (
+      '0::/system.slice/jason-owner-objective-executor.service'
+      in Path('/proc/self/cgroup').read_text().splitlines())
+   else: fcntl.flock(fd,fcntl.LOCK_SH|fcntl.LOCK_NB)
    yield
   finally:os.close(fd)
 """
@@ -1803,8 +1822,21 @@ INITIAL_READONLY_NATIVE_PROBE = REFRESH_PROBE.replace("store=RootObjectiveStore(
     "        records[directory.name]=undelivered\n"
     "        continue\n"
     "    enrollment=store._enrollment(directory)\n", 1)
+# The coordinated readback probe assumes its original production scope and
+# manifest hashes match. Original signed first trust is a separate target with
+# independently hashed scope and manifest; both must be checked distinctly.
+_own_scope_test="assert args['scope_sha256']==args['manifest_sha256']==own['scope_sha256']"
+need(INITIAL_READONLY_NATIVE_PROBE.count(_own_scope_test)==1,
+     "INITIAL_OWN_CLAIM_PROBE_IDENTITY")
+INITIAL_READONLY_NATIVE_PROBE = INITIAL_READONLY_NATIVE_PROBE.replace(
+    _own_scope_test,
+    "assert args['scope_sha256']==own['scope_sha256'] and "
+    "args['manifest_sha256']==own['manifest_sha256'] and "
+    "args['action_id']=='ADMIT-EXACT-INITIAL-INDEPENDENT-ANCHOR' and "
+    "args['scope_schema_id']=='initial-independent-anchor-admission-v1'",
+    1)
 
-INITIAL_SETTLED_NATIVE_PROBE = """import sys,json,hashlib,os,fcntl,stat
+INITIAL_SETTLED_NATIVE_PROBE = """import sys,json,hashlib,os,fcntl,stat,re
 from contextlib import contextmanager
 from datetime import datetime,timezone
 from pathlib import Path
@@ -1815,6 +1847,9 @@ cfg=json.loads(w.root_read(w.CONFIG,0o600))
 files=w.verify_code_closure(cfg)
 auth,machines=w.gateway_verifier(cfg,files)
 """ + INITIAL_READONLY_ROOT_STORE_CLASS + INITIAL_UNDELIVERED_PLAN_PROBE + """store=ReadOnlyStore();records={}
+own=OWN_LOCKED_SELF
+own_claim=(json.loads(sys.argv[1]) if len(sys.argv)==2
+           and sys.argv[1].startswith('{') else None)
 for directory in sorted(store.root.iterdir()):
  if not directory.name.startswith('planapproval-'):continue
  store._plan(directory.name)
@@ -1824,6 +1859,27 @@ for directory in sorted(store.root.iterdir()):
   continue
  enrollment=store._enrollment(directory)
  status=store.status(approval_id=directory.name)
+ if own_claim is not None and directory.name==own_claim['reference']['approval_id']:
+  assert status['state']=='indeterminate'
+  assert {f.name for f in directory.iterdir()}=={
+    'root-plan.lock','enrollment.json','delivery-claim.json',
+    'delivery.json','verified-decision.json','claim-0.json'}
+  signed=store._read(directory/'verified-decision.json')['signed_envelope']
+  claim,outcome=store.historical_native_claim(
+    approval_id=directory.name,step_index=0,signed_envelope=signed,
+    authenticator=auth,allowed_machine_identities=machines)
+  args=claim['step_material']['arguments']
+  step=claim['step_material']
+  from tools import scoped_backport_coordinated as co
+  assert outcome is None
+  assert args['scope_sha256']==own_claim['scope_sha256']
+  assert args['manifest_sha256']==own_claim['manifest_sha256']
+  assert args['action_id']=='ADMIT-EXACT-INITIAL-INDEPENDENT-ANCHOR'
+  assert args['scope_schema_id']=='initial-independent-anchor-admission-v1'
+  assert co.teams_reference(claim,capability=step['capability_name'],
+     version=step['capability_version'],
+     arguments={k:v for k,v in args.items() if k!='native_profile_sha256'})==own_claim['reference']
+  continue
  expires=enrollment['material']['scope']['expires_at']
  # An expired unsigned card or a genuinely signed but never-claimed
  # card is historical evidence, not new execution authority. Any native
@@ -1835,7 +1891,10 @@ for directory in sorted(store.root.iterdir()):
     {'root-plan.lock','enrollment.json','delivery-claim.json','delivery.json'})
  expired_signed=(status['state']=='awaiting_step' and expired and names ==
     {'root-plan.lock','enrollment.json','delivery-claim.json','delivery.json','verified-decision.json'})
- if expired_signed:
+ active_signed=(status['state']=='awaiting_step' and directory.name==own
+  and not expired and names ==
+    {'root-plan.lock','enrollment.json','delivery-claim.json','delivery.json','verified-decision.json'})
+ if expired_signed or active_signed:
   from tools.pmv4_teams_objective_admission import canonical
   proof=store._read(directory/'verified-decision.json')
   signed=proof['signed_envelope']
@@ -1860,7 +1919,7 @@ for directory in sorted(store.root.iterdir()):
   assert proof['plan_fingerprint']==enrollment['plan_fingerprint']
   assert proof['evidence_sha256']==hashlib.sha256(canonical(
     {k:v for k,v in signed.items() if k!='signature'})).hexdigest()
- assert status['state'] in ('verified_complete','verified_not_started','verified_rolled_back') or expired_unsigned or expired_signed
+ assert status['state'] in ('verified_complete','verified_not_started','verified_rolled_back') or expired_unsigned or expired_signed or active_signed
  for index,step in enumerate(enrollment['material']['requests']):
   if not os.path.lexists(directory/('claim-'+str(index)+'.json')):continue
   signed=store._read(directory/'verified-decision.json')['signed_envelope']
@@ -1977,10 +2036,121 @@ class InitialAnchorHost(RefreshHost):
                  for name in required},
              "INITIAL_COMPATIBILITY_RELEASE_REQUIRED")
 
+    def _detect_fixed_bootstrap_claim(self, pins):
+        # The installed one-use Root bootstrap is independently pinned and
+        # byte-identical to protected main. It does not pass an own-plan marker.
+        # Only that FIXED existing entrypoint may select its one original
+        # signed, already-claimed (but uncompleted) Root plan for read-only
+        # pre-card observation; it never issues or reissues authority.
+        if Path(sys.argv[0]) != Path(
+                "/usr/local/lib/jason/owner-objective/first-trust-bootstrap-once.py"):
+            return
+        need(os.geteuid()==0,"INITIAL_ROOT_BOOTSTRAP_IDENTITY")
+        from importlib.util import spec_from_file_location, module_from_spec
+        from tools.scoped_backport_coordinated import teams_reference
+        from tools.owner_objective_authority_enrollment import reference_fields
+        if not os.path.lexists(self.p.INITIAL_ANCHOR_OFFER):
+            return
+        offer=json.loads(read(self.p.INITIAL_ANCHOR_OFFER,0,0o444,
+                              maximum=self.p.INITIAL_ANCHOR_OFFER_MAX_BYTES))
+        need(offer.get("candidate_sha")==self.candidate
+             and offer.get("reviewed_sha")==self.reviewed
+             and offer.get("action_id")==self.p.INITIAL_ANCHOR_ACTION
+             and offer.get("scope_schema_id")==self.p.INITIAL_ANCHOR_SCHEMA,
+             "INITIAL_FIXED_BOOTSTRAP_OFFER")
+        # Reuse the independently pinned ORIGINAL Root authorization and
+        # signer context already used by the immutable bootstrap. No staged
+        # Root authority or second signer is introduced.
+        original=self.p.ANCHOR/"tools/owner_objective_maintenance_anchor.py"
+        spec=spec_from_file_location("original_root_firsttrust_inspector",original)
+        need(spec is not None and spec.loader is not None,
+             "INITIAL_FIXED_BOOTSTRAP_PINNED_LOADER")
+        anchor=module_from_spec(spec)
+        spec.loader.exec_module(anchor)
+        verified,old_plan=anchor.verify_anchor()
+        need(verified==pins and old_plan.ANCHOR==self.p.ANCHOR,
+             "INITIAL_FIXED_BOOTSTRAP_PINNED_CLOSURE")
+        _,store,ports=anchor.context(self.p,pins)
+        auth=ports["authenticator"]
+        machines=ports["allowed_machine_identities"]
+        reviewed=store.reviewed_offer("approval-infrastructure")
+        need(isinstance(reviewed,dict)
+             and reviewed.get("scope")==offer.get("scope")
+             and reviewed.get("profile_sha256") is not None
+             and reviewed.get("scope",{}).get("source_sha")==self.candidate,
+             "INITIAL_FIXED_BOOTSTRAP_REVIEW")
+        matched=[]
+        with sqlite3.connect("file:"+str(self.p.APPROVAL_DB)+"?mode=ro",
+                             uri=True,timeout=3) as db:
+            for directory in store.root.iterdir():
+                aid=directory.name
+                if (re.fullmatch(r"planapproval-objective-[0-9a-f]{32}",aid)
+                        is None or not (directory/"verified-decision.json").is_file()
+                        or not (directory/"claim-0.json").is_file()
+                        or (directory/"outcome-0.json").exists()):
+                    continue
+                enrolled=store._read(directory/"enrollment.json")
+                steps=enrolled.get("material",{}).get("requests")
+                if not isinstance(steps,list) or len(steps)!=1:
+                    continue
+                args=steps[0].get("arguments",{})
+                if (args.get("scope_sha256")!=offer.get("scope_sha256")
+                        or args.get("manifest_sha256")!=offer.get("manifest_sha256")
+                        or args.get("candidate_sha")!=self.candidate
+                        or args.get("rollback_sha")!=offer.get("rollback_sha")
+                        or args.get("native_profile_sha256")!=reviewed["profile_sha256"]
+                        or args.get("action_id")!=self.p.INITIAL_ANCHOR_ACTION
+                        or args.get("scope_schema_id")!=self.p.INITIAL_ANCHOR_SCHEMA
+                        or args.get("component_id")!="approval-infrastructure"
+                        or enrolled["material"]["scope"]!=reviewed["scope"]):
+                    continue
+                progress=db.execute(
+                    "SELECT state,progress_json FROM universal_plan_progress WHERE approval_id=?",
+                    (aid,)).fetchone()
+                if progress is None or progress[0]!="indeterminate":
+                    continue
+                detail=json.loads(progress[1])
+                need(detail.get("reason_code") in
+                     ("native_readback_required","native_verified_receipt_pending")
+                     and detail.get("completed_steps")==0
+                     and detail.get("current_execution_id")==aid+"-0",
+                     "INITIAL_FIXED_BOOTSTRAP_CANONICAL")
+                signed=store._read(directory/"verified-decision.json")["signed_envelope"]
+                claim,outcome=store.historical_native_claim(
+                    approval_id=aid,step_index=0,signed_envelope=signed,
+                    authenticator=auth,allowed_machine_identities=machines)
+                need(outcome is None and claim["step_material"]==steps[0],
+                     "INITIAL_FIXED_BOOTSTRAP_SIGNED_CLAIM")
+                reference=reference_fields(teams_reference(
+                    claim,capability=steps[0]["capability_name"],
+                    version=steps[0]["capability_version"],
+                    arguments={k:v for k,v in args.items()
+                               if k!="native_profile_sha256"}))
+                matched.append({"reference":reference,
+                                "scope_sha256":args["scope_sha256"],
+                                "manifest_sha256":args["manifest_sha256"]})
+        need(len(matched)<=1,"INITIAL_FIXED_BOOTSTRAP_AMBIGUOUS")
+        if matched:
+            self._initial_root_claim=matched[0]
+
     def native_observation(self):
-        observed = json.loads(run("/usr/bin/python3", "-I", "-B", "-c",
-            INITIAL_READONLY_NATIVE_PROBE, "null", timeout=120))
-        need(observed.pop("own_plan_records") is None, "INITIAL_UNEXPECTED_NATIVE_OWN_PLAN")
+        own_signed=getattr(self,"_initial_preflight_own_id",None)
+        own_claim=getattr(self,"_initial_root_claim",None)
+        argv=["/usr/bin/python3","-I","-B","-c",INITIAL_READONLY_NATIVE_PROBE,
+              json.dumps(own_claim,sort_keys=True)]
+        if own_signed is not None: argv.append("native-own:"+own_signed)
+        observed=json.loads(run(*argv,timeout=120))
+        original_records=observed.pop("own_plan_records")
+        if own_claim is None:
+            need(original_records is None,"INITIAL_UNEXPECTED_NATIVE_OWN_PLAN")
+        else:
+            need(isinstance(original_records,dict)
+                 and original_records.get("status")=="indeterminate"
+                 and set(original_records.get("records",{}))==
+                    {"enrollment.json","delivery-claim.json","delivery.json",
+                     "verified-decision.json","claim-0.json"},
+                 "INITIAL_EXACT_SIGNED_ROOT_CLAIM")
+            self._initial_root_claim_record=original_records
         return observed
 
     @staticmethod
@@ -2225,9 +2395,22 @@ class InitialAnchorHost(RefreshHost):
         p = self.p
         self._initial_own_delivery_id = None
         own_delivery_id = None
+        own_signed = getattr(self,"_initial_preflight_own_id",None)
+        own_claim=getattr(self,"_initial_root_claim",None)
+        need(own_claim is None or (
+             isinstance(own_claim,dict)
+             and set(own_claim)=={"reference","scope_sha256","manifest_sha256"}
+             and isinstance(getattr(self,"_initial_root_claim_record",None),dict)),
+             "INITIAL_EXACT_SIGNED_ROOT_CLAIM")
+        if own_signed is not None:
+            need(self._native_teams_review and self._initial_lock is not None
+                 and getattr(self,"_initial_review_rollback",None) is None
+                 and re.fullmatch(r"planapproval-objective-[0-9a-f]{32}",own_signed),
+                 "INITIAL_OWN_SIGNED_PREFLIGHT_BOUNDARY")
         benign_receipt = None
         benign_receipt_verified = False
         pending = tuple((p.SPOOL / "requests").iterdir())
+        need(own_claim is None or not pending,"INITIAL_BOOTSTRAP_QUEUE_BUSY")
         need(not any((p.SPOOL / "staging").iterdir()), "INITIAL_NATIVE_QUEUE_BUSY")
         if pending:
             # Only the in-flight exact original request is normally admitted.
@@ -2327,6 +2510,20 @@ class InitialAnchorHost(RefreshHost):
                      "INITIAL_NATIVE_QUEUE_BUSY")
                 if kind == "deliver":
                     own_delivery_id = approval_id
+            elif (own_signed is not None and kind in ("execute","readback")):
+                need(set(request) == {"schema_version","operation","approval_id",
+                     "step_index","signed_envelope","observation_id"}
+                     and request["approval_id"] == own_signed
+                     and type(request["step_index"]) is int
+                     and request["step_index"] == 0
+                     and isinstance(request["signed_envelope"],dict)
+                     and isinstance(request.get("observation_id"),str)
+                     and re.fullmatch(r"[0-9a-f]{32}",request["observation_id"]),
+                     "INITIAL_NATIVE_QUEUE_BUSY")
+                original_signed = json.loads(read(p.PRIVATE / own_signed /
+                    "verified-decision.json",0,0o600))
+                need(request["signed_envelope"] == original_signed["signed_envelope"],
+                     "INITIAL_NATIVE_QUEUE_BUSY")
             else:
                 need(request.get("component_id") == "approval-infrastructure"
                      and isinstance(request.get("observation_id"), str)
@@ -2347,7 +2544,10 @@ class InitialAnchorHost(RefreshHost):
                          and request["action_id"] == p.INITIAL_ANCHOR_ACTION
                          and request["scope_schema_id"] == p.INITIAL_ANCHOR_SCHEMA,
                          "INITIAL_NATIVE_QUEUE_BUSY")
-        records = json.loads(run("/usr/bin/python3", "-I", "-B", "-c", INITIAL_SETTLED_NATIVE_PROBE, timeout=120))
+        argv=["/usr/bin/python3", "-I", "-B", "-c", INITIAL_SETTLED_NATIVE_PROBE]
+        if own_claim is not None: argv.append(json.dumps(own_claim,sort_keys=True))
+        elif own_signed is not None: argv.append("native-own:"+own_signed)
+        records = json.loads(run(*argv, timeout=120))
         need(records == expected, "INITIAL_NATIVE_CLAIM_OR_OUTCOME_CHANGED")
         native_names = set(p.CAPABILITIES.values())
         with sqlite3.connect("file:" + str(p.APPROVAL_DB) + "?mode=ro", uri=True, timeout=3) as db:
@@ -2367,6 +2567,49 @@ class InitialAnchorHost(RefreshHost):
                     "native_profile_sha256" in step["arguments"] for step in requests)
                 if not native:
                     # Ordinary business approvals keep their own original lifecycle.
+                    continue
+                if own_claim is not None and approval_id==own_claim["reference"]["approval_id"]:
+                    # The original Root probe verified the exact signed claim,
+                    # with no outcome, and excluded only this immutable self
+                    # record. Canonical approval, grant and step must agree.
+                    need(approval_id not in records and proposal_raw is not None
+                         and phase=="indeterminate" and progress is not None
+                         and json.loads(progress).get("reason_code") in
+                             ("native_readback_required","native_verified_receipt_pending")
+                         and isinstance(material,dict) and len(requests)==1
+                         and requests[0]["arguments"].get("scope_sha256")==
+                             own_claim["scope_sha256"]
+                         and requests[0]["arguments"].get("manifest_sha256")==
+                             own_claim["manifest_sha256"]
+                         and db.execute("SELECT 1 FROM universal_plan_step_results "
+                                        "WHERE approval_id=? LIMIT 1",
+                                        (approval_id,)).fetchone() is None,
+                         "INITIAL_EXACT_SIGNED_ROOT_CLAIM")
+                    retained=json.loads(read(p.PRIVATE / approval_id /
+                                             "verified-decision.json",0,0o600))
+                    receipts=db.execute("SELECT response_json FROM approval_decision_receipts "
+                                        "WHERE approval_id=?",(approval_id,)).fetchall()
+                    grants=db.execute("SELECT plan_id,approver,fingerprint,scope_json,decided_at "
+                                      "FROM plan_grants WHERE approval_id=?",
+                                      (approval_id,)).fetchall()
+                    rec=json.loads(receipts[0][0]) if len(receipts)==1 else {}
+                    grant=grants[0] if len(grants)==1 else ()
+                    proposal=json.loads(proposal_raw)
+                    cutoff=datetime.fromisoformat(proposal["scope"]["expires_at"])
+                    need(len(grant)==5 and cutoff.tzinfo is not None
+                         and rec.get("approval_id")==approval_id
+                         and rec.get("decision")=="approve"
+                         and rec.get("channel")=="microsoft_teams"
+                         and rec.get("authentication_evidence_hash")==retained["evidence_sha256"]
+                         and rec.get("channel_response_id")==retained["signed_envelope"]["message_id"]
+                         and grant[0]=="plan-"+approval_id
+                         and grant[1]==rec.get("approver_identity_id")
+                         and grant[2]==retained["plan_fingerprint"]
+                         and json.loads(grant[3])==proposal["scope"]
+                         and datetime.fromisoformat(grant[4])<=cutoff
+                         and datetime.fromisoformat(rec["decided_at"])<=cutoff,
+                         "INITIAL_EXACT_SIGNED_ROOT_CLAIM")
+                    seen.add(approval_id)
                     continue
                 need(approval_id in records and proposal_raw is not None, "INITIAL_NATIVE_ROOT_COUNTERPART_REQUIRED")
                 proposal = json.loads(proposal_raw)
@@ -2405,7 +2648,18 @@ class InitialAnchorHost(RefreshHost):
                               "decision_validation_OperationalError"))
                         and names == {"enrollment.json", "delivery-claim.json",
                                      "delivery.json", "verified-decision.json"})
-                    if expired_signed_unclaimed:
+                    active_signed_unclaimed = (
+                        own_signed == approval_id and now < cutoff
+                        and phase == "running" and progress is not None
+                        and names == {"enrollment.json","delivery-claim.json",
+                                     "delivery.json","verified-decision.json"}
+                        and json.loads(progress).get("completed_steps") == 0
+                        and json.loads(progress).get("current_execution_id") ==
+                            approval_id + "-0"
+                        and requests[0]["arguments"].get("scope_sha256") ==
+                            getattr(self,"_initial_preflight_scope",None)
+                        and original["material"]["requests"] == requests)
+                    if expired_signed_unclaimed or active_signed_unclaimed:
                         # Root's isolated probe verified the original Ed25519
                         # signature and exact no-claim file closure above.
                         # Match its immutable human decision against the
@@ -2436,6 +2690,16 @@ class InitialAnchorHost(RefreshHost):
                              and datetime.fromisoformat(grant[4]) <= cutoff
                              and datetime.fromisoformat(original_receipt["decided_at"]) <= cutoff,
                              "INITIAL_EXPIRED_SIGNED_UNCLAIMED_PROOF")
+                        if active_signed_unclaimed:
+                            need(original["material"]["scope"] == proposal["scope"]
+                                 and original["material"]["requests"] == requests
+                                 and requests[0]["arguments"]["action_id"] ==
+                                     p.INITIAL_ANCHOR_ACTION
+                                 and requests[0]["arguments"]["scope_schema_id"] ==
+                                     p.INITIAL_ANCHOR_SCHEMA
+                                 and receipt[0] is not None
+                                 and grant[4] is not None,
+                                 "INITIAL_OWN_SIGNED_EXACT_SCOPE")
                         if benign_receipt is not None and benign_receipt["approval_id"] == approval_id:
                             need(benign_receipt["signed_envelope"] == retained["signed_envelope"],
                                  "INITIAL_NATIVE_QUEUE_BUSY")
@@ -2476,7 +2740,8 @@ class InitialAnchorHost(RefreshHost):
         return records
 
     def _native_before_own_delivery(self, observed):
-        own = getattr(self, "_initial_own_delivery_id", None)
+        own_signed = getattr(self,"_initial_preflight_own_id",None)
+        own = own_signed or getattr(self, "_initial_own_delivery_id", None)
         if own is None:
             return observed
         need(self._native_teams_review and self._initial_lock is not None
@@ -2484,10 +2749,13 @@ class InitialAnchorHost(RefreshHost):
              "INITIAL_OWN_DELIVERY_READ_ONLY")
         records = observed.get("retained_plans")
         row = records.get(own) if isinstance(records, dict) else None
+        allowed = ({"enrollment.json","delivery-claim.json",
+                    "delivery.json","verified-decision.json"}
+                   if own_signed is not None else {"enrollment.json"})
         need(isinstance(row, dict) and row.get("status") == "awaiting_step"
              and isinstance(row.get("records"), dict)
-             and set(row["records"]) == {"enrollment.json"},
-             "INITIAL_OWN_UNSIGNED_SCOPE")
+             and set(row["records"]) == allowed,
+             "INITIAL_OWN_SIGNED_SCOPE" if own_signed else "INITIAL_OWN_UNSIGNED_SCOPE")
         # Preserve the full verified live snapshot above. The in-flight
         # enrollment did not exist when this Root-owned offer was published.
         # Do not let a request change the before-state authorizing itself.
@@ -2578,6 +2846,7 @@ class InitialAnchorHost(RefreshHost):
         enrollment, records = self._completed_enrollment(observed)
         expected = json.loads(observed[p.REGISTRATION])
         consumers = {name: self._health(name, expected, healthy=True) for name in p.INITIAL_ANCHOR_CONSUMERS}
+        self._detect_fixed_bootstrap_claim(pins)
         native = self.native_observation()
         self._verify_native_component_release(native["effective"], consumers)
         self._settled(native["retained_plans"])
