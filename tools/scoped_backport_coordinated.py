@@ -50,6 +50,25 @@ PROFILE_FIELDS = {
 }
 NORMAL_MANIFEST_FIELDS = (MANIFEST_FIELDS - {"freeze_sha256"}) | {"release_policy_sha256"}
 NORMAL_PROFILE_FIELDS = (PROFILE_FIELDS - {"preserve_freeze"}) | {"preserve_release_policy"}
+
+# One typed, source-reviewed AOT mail-read configuration-only activation.
+# The mailbox addresses stay in the root-private profile; public Git stores
+# only their canonical SHA-256. All other profiles still require distinct images.
+MAIL_PROFILE = "aot-mail-read-config-only-v1"
+MAIL_SOURCE = "config/aot-mail-read-activation.json"
+MAIL_TENANT = "f7054323-d52b-4863-8c2f-1898f0b6077c"
+MAIL_APPLICATION = "e2d95e8d-ff6b-4d51-b2f0-290cdbc42864"
+MAIL_ENV_KEY = "JASON_MICROSOFT_MAIL_APPROVED_MAILBOXES"
+MAIL_MANIFEST_FIELDS = NORMAL_MANIFEST_FIELDS | {"mailbox_allowlist_sha256"}
+MAIL_PROFILE_FIELDS = NORMAL_PROFILE_FIELDS | {"approved_mailboxes"}
+MAIL_MOUNTS = (
+    ("bind",
+     "/opt/jason/bootstrap/secrets/openbao/microsoft-graph-mail-read-approle/role-id",
+     "/run/jason-secrets/openbao/microsoft-mail/role_id", False),
+    ("bind",
+     "/opt/jason/bootstrap/secrets/openbao/microsoft-graph-mail-read-approle/secret-id",
+     "/run/jason-secrets/openbao/microsoft-mail/secret_id", False),
+)
 _REF = re.compile(r"refs/heads/prep/[a-z0-9-]{5,100}\Z")
 _SLUG = re.compile(r"[a-z][a-z0-9-]{2,63}\Z")
 _HEX = re.compile(r"[0-9a-f]{64}\Z")
@@ -119,7 +138,55 @@ def source_activated(doc: Mapping) -> None:
         deny("STANDING_OBSERVE_SOURCE_NOT_ACTIVATED")
 
 
-def source_environment(manifest: Mapping) -> dict[str, dict[str, str]]:
+def _mail_scope(manifest: Mapping) -> None:
+    if (manifest.get("schema_version") != "3.0"
+            or manifest.get("profile") != MAIL_PROFILE
+            or manifest.get("standing_authority") is not False
+            or manifest.get("provider_writes_allowed") is not False
+            or len(manifest.get("targets", ())) != 1
+            or manifest["targets"][0].get("name") != "jason-runtime"
+            or len(manifest.get("projections", {})) != 1):
+        deny("MAIL_READ_TARGET_SCOPE")
+    target = manifest["targets"][0]
+    projection = manifest["projections"].get(target.get("projection"))
+    if (not isinstance(projection, Mapping)
+            or projection.get("changed_files") != [MAIL_SOURCE]
+            or target.get("candidate_image") != target.get("rollback_image")
+            or target.get("rollback_revision") != projection.get("rollback_sha")
+            or not re.fullmatch(r"[0-9a-f]{64}", str(manifest.get("mailbox_allowlist_sha256", "")))):
+        deny("MAIL_READ_EXACT_IMAGE_OR_SOURCE_SCOPE")
+
+
+def _mailbox_addresses(profile: Mapping) -> list[str]:
+    addresses = profile.get("approved_mailboxes")
+    if (not isinstance(addresses, list) or not 1 <= len(addresses) <= 100
+            or any(not isinstance(x, str) or not x
+                   or x != x.strip().lower() or x.count("@") != 1
+                   or any(ch in x for ch in ("\r", "\n", ",", " ", "\x00"))
+                   or not x.split("@")[0] or "." not in x.split("@")[1]
+                   for x in addresses)
+            or addresses != sorted(set(addresses))):
+        deny("MAIL_READ_APPROVED_MAILBOX_LIST")
+    return addresses
+
+
+def mail_readonly_bindings(manifest: Mapping) -> tuple[tuple, ...]:
+    _mail_scope(manifest)
+    return MAIL_MOUNTS
+
+
+def expected_target_revision(manifest: Mapping, target: Mapping) -> str:
+    if manifest.get("profile") == MAIL_PROFILE:
+        _mail_scope(manifest)
+        return target["rollback_revision"]
+    return manifest["projections"][target["projection"]]["candidate_sha"]
+
+
+def source_environment(manifest: Mapping,
+                       profile: Mapping | None = None) -> dict[str, dict[str, str]]:
+    if manifest.get("profile") == MAIL_PROFILE:
+        validate_profile(profile, manifest)
+        return {"jason-runtime": {MAIL_ENV_KEY: ",".join(_mailbox_addresses(profile))}}
     require_observe_scope(manifest)
     return {name: {ENVIRONMENT_KEY: ACTIVATION} for name in TARGETS}
 
@@ -149,7 +216,9 @@ def proof_binding(m: Mapping[str, Any]) -> dict[str, str]:
 
 
 def _scope(m: Mapping[str, Any]) -> dict[str, Any]:
-    fields = NORMAL_MANIFEST_FIELDS if m.get("schema_version") == "3.0" else MANIFEST_FIELDS
+    fields = (MAIL_MANIFEST_FIELDS if m.get("profile") == MAIL_PROFILE
+              else NORMAL_MANIFEST_FIELDS if m.get("schema_version") == "3.0"
+              else MANIFEST_FIELDS)
     return {k: m[k] for k in fields - {"scope_sha256"}}
 
 
@@ -163,7 +232,9 @@ def _names(names: Any) -> tuple[str, ...]:
 
 
 def validate_manifest(manifest: Mapping[str, Any]) -> dict[str, Any]:
-    fields = NORMAL_MANIFEST_FIELDS if isinstance(manifest, Mapping) and manifest.get("schema_version") == "3.0" else MANIFEST_FIELDS
+    fields = (MAIL_MANIFEST_FIELDS if isinstance(manifest, Mapping) and manifest.get("profile") == MAIL_PROFILE
+              else NORMAL_MANIFEST_FIELDS if isinstance(manifest, Mapping) and manifest.get("schema_version") == "3.0"
+              else MANIFEST_FIELDS)
     _exact(manifest, fields, "COORDINATED_MANIFEST_SCHEMA")
     m = dict(manifest)
     if (
@@ -213,7 +284,7 @@ def validate_manifest(manifest: Mapping[str, Any]) -> dict[str, Any]:
         require_image(t["candidate_image"], "CANDIDATE")
         require_image(t["rollback_image"], "ROLLBACK")
         require_sha(t["rollback_revision"], "TARGET_ROLLBACK")
-        if (t["candidate_image"] == t["rollback_image"]
+        if ((t["candidate_image"] == t["rollback_image"] and m["profile"] != MAIL_PROFILE)
                 or not isinstance(t["rollback_container_id"], str)
                 or not _HEX.fullmatch(t["rollback_container_id"])):
             deny("COORDINATED_ROLLBACK_IDENTITY")
@@ -223,7 +294,9 @@ def validate_manifest(manifest: Mapping[str, Any]) -> dict[str, Any]:
     anchor = projections[m["targets"][0]["projection"]]
     if (m["candidate_sha"], m["rollback_sha"]) != (anchor["candidate_sha"], anchor["rollback_sha"]):
         deny("COORDINATED_SIGNED_ANCHOR")
-    if m["standing_authority"] is True:
+    if m["profile"] == MAIL_PROFILE:
+        _mail_scope(m)
+    elif m["standing_authority"] is True:
         require_observe_scope(m)
     elif m["profile"] == PROFILE:
         deny("STANDING_OBSERVE_PROFILE_REQUIRES_AUTHORITY_DISCLOSURE")
@@ -239,7 +312,9 @@ def validate_profile(profile: Mapping[str, Any], manifest: Mapping[str, Any]) ->
     """Profile is independently root-pinned, never sourced from a request."""
     m = validate_manifest(manifest)
     normal = m["schema_version"] == "3.0"
-    _exact(profile, NORMAL_PROFILE_FIELDS if normal else PROFILE_FIELDS, "COORDINATED_PROFILE_SCHEMA")
+    _exact(profile, MAIL_PROFILE_FIELDS if m["profile"] == MAIL_PROFILE
+           else NORMAL_PROFILE_FIELDS if normal else PROFILE_FIELDS,
+           "COORDINATED_PROFILE_SCHEMA")
     p = dict(profile)
     if (p["schema_version"] != m["schema_version"] or p["profile"] != m["profile"]
             or _names(p["allowed_targets"]) != tuple(t["name"] for t in m["targets"])
@@ -247,6 +322,11 @@ def validate_profile(profile: Mapping[str, Any], manifest: Mapping[str, Any]) ->
             or p["preserve_release_policy" if normal else "preserve_freeze"] is not True
             or p["manifest_sha256"] != digest(m)):
         deny("COORDINATED_ROOT_PROFILE_SCOPE")
+    if m["profile"] == MAIL_PROFILE:
+        _mail_scope(m)
+        values = _mailbox_addresses(p)
+        if sha256("\n".join(values).encode("utf-8")).hexdigest() != m["mailbox_allowlist_sha256"]:
+            deny("MAIL_READ_APPROVED_LIST_HASH_DRIFT")
     return p
 
 
@@ -284,6 +364,24 @@ def source_admission(repo: Path, manifest: Mapping[str, Any],
         patch = _git(repo, "diff", "--binary", p["rollback_sha"], p["candidate_sha"])
         if sorted(paths) != p["changed_files"] or sha256(patch).hexdigest() != p["patch_sha256"]:
             deny("COORDINATED_PROJECTION_SCOPE_DRIFT")
+    if m["profile"] == MAIL_PROFILE:
+        # The root-private mailbox list is bound to the exact immutable
+        # approved source hash. Never embed addresses in the public review.
+        expected = {
+            "schema_version": "1.0", "profile": MAIL_PROFILE,
+            "tenant_id": MAIL_TENANT, "application_id": MAIL_APPLICATION,
+            "approved_mailboxes_sha256": m["mailbox_allowlist_sha256"],
+            "mailbox_count": len(profile["approved_mailboxes"]),
+        }
+        versions = [m["protected_main_sha"], m["reviewed_feature_sha"]]
+        versions += [p["candidate_sha"] for p in m["projections"].values()]
+        for revision in versions:
+            try:
+                doc = json.loads(_git(repo, "show", revision + ":" + MAIL_SOURCE))
+            except (ValueError, UnicodeError):
+                deny("MAIL_READ_PUBLIC_DECLARATION_MISSING")
+            if doc != expected:
+                deny("MAIL_READ_PUBLIC_DECLARATION_DRIFT")
     if m["standing_authority"] is True:
         # Every projected image must carry the exact reviewed ON declaration;
         # an arbitrary environment flag is never accepted as source authority.

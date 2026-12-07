@@ -561,18 +561,19 @@ def required_container(name: str) -> dict:
     return item
 
 
-def extra_mount_required(mounts: list[tuple], expected: tuple) -> bool:
+def extra_mount_required(mounts: list[tuple], expected: tuple, *, error: str = "COORDINATED_OWNER_UAT_MOUNT_CONFLICT") -> bool:
     """Preserve a pre-existing exact read-only bind; deny any conflict or duplicate."""
     matches = [mount for mount in mounts if mount[2] == expected[2]]
     if not matches:
         return True
     if matches != [expected]:
-        deny("COORDINATED_OWNER_UAT_MOUNT_CONFLICT")
+        deny(error)
     return False
 
 
 def config_fingerprint(item: Mapping, *, environment: Mapping | None = None,
-                       extra_mount: tuple | None = None) -> str:
+                       extra_mount: tuple | None = None,
+                       extra_mounts: tuple[tuple, ...] = ()) -> str:
     """Compare configuration without writing environment secrets to receipts."""
     c, h = item["Config"], item["HostConfig"]
     values = {}
@@ -587,6 +588,9 @@ def config_fingerprint(item: Mapping, *, environment: Mapping | None = None,
               for m in item.get("Mounts") or []]
     if extra_mount is not None and extra_mount_required(mounts, extra_mount):
         mounts.append(extra_mount)
+    for binding in extra_mounts:
+        if extra_mount_required(mounts, binding, error="COORDINATED_MAIL_READ_MOUNT_CONFLICT"):
+            mounts.append(binding)
     # Retain the prior security settings, identities, networks and all mounts.
     return digest({
         "environment": values,
@@ -812,7 +816,7 @@ class CoordinatedHost(NativeScopedBackportHost):
         args = ["/usr/bin/python3", "-I", "-B", "-c", bootstrap, "--live", name,
                 "--image", t["candidate_image"],
                 "--rollback", self._rollback_name(name, m),
-                "--source-revision", m["projections"][t["projection"]]["candidate_sha"],
+                "--source-revision", co.expected_target_revision(m, t),
                 "--health-url", f"http://127.0.0.1:{port}/healthz", "--health-runtime", runtime]
         environment = self.canary_environment.get(name)
         if environment:
@@ -823,6 +827,12 @@ class CoordinatedHost(NativeScopedBackportHost):
                           for row in required_container(name).get("Mounts", [])]
                 if extra_mount_required(mounts, OWNER_UAT_BIND):
                     args.extend(("--add-readonly-bind", OWNER_UAT_READBACK_DIRECTORY + ":" + OWNER_UAT_READBACK_DIRECTORY))
+        if m["profile"] == co.MAIL_PROFILE:
+            mounts = [(row["Type"], row["Source"], row["Destination"], row["RW"])
+                      for row in required_container(name).get("Mounts", [])]
+            for binding in co.mail_readonly_bindings(m):
+                if extra_mount_required(mounts, binding, error="COORDINATED_MAIL_READ_MOUNT_CONFLICT"):
+                    args.extend(("--add-readonly-bind", binding[1] + ":" + binding[2]))
         return args
 
     def _frozen(self, manifest: Mapping) -> dict:
@@ -889,7 +899,16 @@ class CoordinatedHost(NativeScopedBackportHost):
         # Source-bound standing OBSERVE activation changes only one reviewed
         # environment variable in the exact Runtime/MCP pair. The existing
         # owner UAT path remains separate and may not add an unapproved mount.
-        if manifest["standing_authority"] is True:
+        if manifest["profile"] == co.MAIL_PROFILE:
+            self.canary_environment = co.source_environment(manifest, profile=profile)
+            for binding in co.mail_readonly_bindings(manifest):
+                path = Path(binding[1])
+                info = path.lstat()
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0
+                        or info.st_gid != 1000 or stat.S_IMODE(info.st_mode) != 0o640
+                        or info.st_nlink != 1 or not 0 < info.st_size <= 8192):
+                    deny("MAIL_READ_OPENBAO_CREDENTIAL_CUSTODY")
+        elif manifest["standing_authority"] is True:
             self.canary_environment = co.source_environment(manifest)
         else:
             self.canary_environment = owner_uat_environment(self.repo, manifest, now=datetime.now(timezone.utc))
@@ -905,8 +924,10 @@ class CoordinatedHost(NativeScopedBackportHost):
             environment = self.canary_environment.get(name)
             self.candidate_configs[name] = config_fingerprint(
                 item, environment=environment,
-                extra_mount=OWNER_UAT_BIND if environment and "JASON_OWNER_UAT_MODE" in environment else None)
-            for key, rev in (("candidate_image", manifest["projections"][t["projection"]]["candidate_sha"]),
+                extra_mount=OWNER_UAT_BIND if environment and "JASON_OWNER_UAT_MODE" in environment else None,
+                extra_mounts=(co.mail_readonly_bindings(manifest)
+                              if manifest["profile"] == co.MAIL_PROFILE else ()))
+            for key, rev in (("candidate_image", co.expected_target_revision(manifest, t)),
                              ("rollback_image", t["rollback_revision"])):
                 image = json.loads(run("docker", "image", "inspect", t[key], timeout=15).stdout)
                 if (len(image) != 1 or image[0]["Id"] != t[key]
@@ -1140,7 +1161,7 @@ class CoordinatedHost(NativeScopedBackportHost):
         retained = required_container(self._rollback_name(t["name"], m))
         if not exact_original(retained, t):
             deny("COORDINATED_RETAINED_ORIGINAL_DRIFT")
-        if item["Image"] != t["candidate_image"] or source(item) != m["projections"][t["projection"]]["candidate_sha"]:
+        if item["Image"] != t["candidate_image"] or source(item) != co.expected_target_revision(m, t):
             deny("COORDINATED_REPLACEMENT_IDENTITY_NOT_EXACT")
         ids = dict(self._journal(m).get("candidate_ids", {}))
         ids[t["name"]] = item["Id"]
@@ -1153,7 +1174,7 @@ class CoordinatedHost(NativeScopedBackportHost):
         journal = self._journal(m)
         if (item["Id"] != journal["candidate_ids"].get(name)
                 or item["Image"] != t["candidate_image"]
-                or source(item) != m["projections"][t["projection"]]["candidate_sha"]
+                or source(item) != co.expected_target_revision(m, t)
                 or config_fingerprint(item) != journal.get("candidate_configs", journal["original_configs"])[name]):
             deny("COORDINATED_CANDIDATE_OR_CONFIGURATION_DRIFT")
 
@@ -1236,7 +1257,7 @@ class CoordinatedHost(NativeScopedBackportHost):
             deny("COORDINATED_ROLLBACK_ORIGINAL_NOT_EXACT")
         if current is not None:
             if (current["Image"] != t["candidate_image"]
-                    or source(current) != m["projections"][t["projection"]]["candidate_sha"]):
+                    or source(current) != co.expected_target_revision(m, t)):
                 deny("COORDINATED_FOREIGN_CONTAINER_NO_ROLLBACK_MUTATION")
             journal = self._journal(m)
             expected_id = journal.get("candidate_ids", {}).get(name)
