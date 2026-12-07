@@ -2048,6 +2048,40 @@ EXACT_UNIT_AFTER_SHA256 = "0b19812d9d9a11629458750e0b0738c43803ca97dbbc852c34fc6
 EXACT_UNIT_RECEIPT_SHA256 = "8dec7f4d523f86f573c8fb2d55bce2d2a6c4f45d65801d3d20703ed667ef2a23"
 
 
+def original_inflight_initial_signed_id(p):
+    """Select the one original Root execute packet; no Owner claim or write.
+
+    Original native/canonical receipt and cgroup validation stays in _settled.
+    Without this exact self-binding, a signed plan is misread as foreign while
+    the Root worker itself still holds the original plan lock.
+    """
+    selected = []
+    for packet in (p.SPOOL / "requests").iterdir():
+        need(packet.name.endswith(".json"), "INITIAL_SIGNED_PACKET_NAME")
+        raw = read(packet, 1000, 0o600, maximum=196608, fixed_read=True)
+        need(packet.name == sha256(raw).hexdigest() + ".json",
+             "INITIAL_SIGNED_PACKET_BYTES")
+        message = json.loads(raw)
+        need(isinstance(message, dict), "INITIAL_SIGNED_PACKET_OBJECT")
+        if message.get("operation") != "execute":
+            continue
+        aid = message.get("approval_id")
+        need(set(message) == {
+            "schema_version", "operation", "approval_id", "step_index",
+            "signed_envelope", "observation_id"}
+            and message["schema_version"] == "1.0"
+            and type(message["step_index"]) is int and message["step_index"] == 0
+            and isinstance(aid, str)
+            and re.fullmatch(r"planapproval-objective-[0-9a-f]{32}", aid)
+            and isinstance(message["signed_envelope"], dict)
+            and isinstance(message["observation_id"], str)
+            and re.fullmatch(r"[0-9a-f]{32}", message["observation_id"]),
+            "INITIAL_SIGNED_PACKET_SHAPE")
+        selected.append(aid)
+    need(len(selected) <= 1, "INITIAL_SIGNED_PACKET_AMBIGUOUS")
+    return selected[0] if selected else None
+
+
 class InitialAnchorHost(RefreshHost):
     """Existing sealed installer, a new exact scope and one fresh original proof.
 
@@ -3522,6 +3556,12 @@ def main():
         host = InitialAnchorHost(p, args.candidate, args.reviewed)
         if args.review_initial_teams or args.preflight_initial_teams:
             host._native_teams_review = True
+        if args.preflight_initial_teams:
+            need(isinstance(args.scope,str) and
+                 re.fullmatch(r"[0-9a-f]{64}",args.scope),
+                 "INITIAL_SIGNED_TEAMS_EXACT_PREFLIGHT")
+            host._initial_preflight_scope = args.scope
+            host._initial_preflight_own_id = original_inflight_initial_signed_id(p)
         if args.recover_initial_anchor:
             result = host.recover_initial(args.approval_id)
             print(json.dumps(dict(status=result, scope_sha256=args.scope)), flush=True)
