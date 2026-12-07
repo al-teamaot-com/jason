@@ -1870,7 +1870,10 @@ def verified_exact_two_revoked(store,directory,status,auth,machines,cfg):
  assert choice['kind']=='approval.submit' and choice['decision']=='approve'
  assert choice['approval_id']==directory.name
  assert choice['selections']=={'card_challenge':original['card_instance_challenge']}
- assert choice['callback_reply_to_id']==original['provider_message_id']
+ delivery=store._read(directory/'delivery.json')
+ assert delivery['plan_fingerprint']==original['plan_fingerprint']
+ assert isinstance(delivery.get('provider_message_id'),str) and bool(delivery['provider_message_id'])
+ assert choice['callback_reply_to_id']==delivery['provider_message_id']
  assert choice['channel_response_id']==signed['message_id']
  assert proof['plan_fingerprint']==original['plan_fingerprint']
  assert proof['evidence_sha256']==hashlib.sha256(canonical(
@@ -2005,7 +2008,10 @@ for directory in sorted(store.root.iterdir()):
   assert choice.get('kind')=='approval.submit' and choice.get('decision')=='approve'
   assert choice.get('approval_id')==directory.name
   assert choice.get('selections')=={'card_challenge':enrollment['card_instance_challenge']}
-  assert choice.get('callback_reply_to_id')==enrollment['provider_message_id']
+  delivery=store._read(directory/'delivery.json')
+  assert delivery['plan_fingerprint']==enrollment['plan_fingerprint']
+  assert isinstance(delivery.get('provider_message_id'),str) and bool(delivery['provider_message_id'])
+  assert choice.get('callback_reply_to_id')==delivery['provider_message_id']
   assert choice.get('channel_response_id')==signed.get('message_id')
   assert proof['plan_fingerprint']==enrollment['plan_fingerprint']
   assert proof['evidence_sha256']==hashlib.sha256(canonical(
