@@ -639,6 +639,9 @@ def test_original_signed_unclaimed_expiry_requires_verified_gateway_and_no_claim
     ("wrong_grant_scope", False), ("missing_grant", False),
     ("native_claim", False), ("native_result", False),
     ("unexpired", False), ("wrong_phase", False), ("wrong_reason", False),
+    ("blocked_signed_validation_error", True),
+    ("blocked_wrong_validation_reason", False),
+    ("blocked_missing_receipt", False), ("blocked_native_claim", False),
     ("valid_receipt", True), ("receipt_wrong_envelope", False),
     ("receipt_foreign_id", False), ("receipt_extra_field", False),
     ("receipt_wrong_step", False), ("receipt_third_packet", False),
@@ -691,9 +694,16 @@ def test_expired_signed_unclaimed_plan_matches_original_canonical_decision_only(
         db.execute("INSERT INTO universal_plan_requests VALUES(?,?)",
                    (aid, json.dumps(material)))
         db.execute("INSERT INTO universal_plan_progress VALUES(?,?,?)",
-                   (aid, "blocked" if change == "wrong_phase" else "indeterminate",
-                    json.dumps({"reason_code": "foreign" if change == "wrong_reason"
-                                else "native_verified_receipt_pending"})))
+                   (aid, "blocked" if change == "wrong_phase" or
+                         change.startswith("blocked_") else "indeterminate",
+                    json.dumps({"reason_code":
+                        "decision_validation_OperationalError"
+                        if change in ("blocked_signed_validation_error",
+                                      "blocked_missing_receipt",
+                                      "blocked_native_claim")
+                        else "foreign" if change in ("wrong_reason",
+                                                      "blocked_wrong_validation_reason")
+                        else "native_verified_receipt_pending"})))
         db.execute("INSERT INTO plan_proposals VALUES(?,?)",
                    (aid, json.dumps({"approval_id": aid, "scope": scope})))
         receipt = {"approval_id": aid, "decision": "approve", "channel": "microsoft_teams",
@@ -701,7 +711,7 @@ def test_expired_signed_unclaimed_plan_matches_original_canonical_decision_only(
                        "0" * 64 if change == "wrong_receipt_hash" else "e" * 64),
                    "channel_response_id": "signed-original", "approver_identity_id": "owner",
                    "decided_at": signed_at.isoformat()}
-        if change != "missing_receipt":
+        if change not in ("missing_receipt", "blocked_missing_receipt"):
             db.execute("INSERT INTO approval_decision_receipts VALUES(?,?)",
                        (aid, json.dumps(receipt)))
         if change != "missing_grant":
@@ -710,7 +720,7 @@ def test_expired_signed_unclaimed_plan_matches_original_canonical_decision_only(
             db.execute("INSERT INTO plan_grants VALUES(?,?,?,?,?,?)",
                        ("plan-" + aid, aid, "owner", "f" * 64,
                         json.dumps(chosen), signed_at.isoformat()))
-        if change in ("native_claim", "receipt_native_claim"):
+        if change in ("native_claim", "receipt_native_claim", "blocked_native_claim"):
             db.execute("INSERT INTO approval_continuation_claims VALUES(?)", (aid,))
         if change == "native_result":
             db.execute("INSERT INTO universal_plan_step_results VALUES(?)", (aid,))
