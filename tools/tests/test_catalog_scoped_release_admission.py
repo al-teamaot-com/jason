@@ -419,3 +419,90 @@ def test_root_attestation_uses_exact_hash_pinned_helper_instead_of_live_copy(mon
     r=a.attest_source_scope(Path("/tmp/nonexistent"),native_ci_checks=lambda sha:{"passed":True},preflight_script=pinned)
     assert fake_state["path"]==pinned
     assert r["receipt_sha256"]!="0"*64
+
+
+@pytest.fixture
+def service_metadata_source(monkeypatch):
+    """Synthetic Git/provider-independent source proof; never contacts production."""
+    m = json.loads((ROOT / a.SERVICE_METADATA_MANIFEST).read_text())
+    m["scope_sha256"] = sha256(b"synthetic-metadata-diff").hexdigest()
+    old = b"before\n" + a._SERVICE_METADATA_ORIGINAL * 2 + b"after\n"
+    new = old.replace(a._SERVICE_METADATA_ORIGINAL, a._SERVICE_METADATA_EXTENDED)
+    state = {
+        "manifest": m,
+        "old": old,
+        "new": new,
+        "remote_main": m["reviewed_feature_sha"],
+        "remote_snapshot": m["snapshot_sha"],
+        "actual_files": list(a.SERVICE_METADATA_PATHS),
+        "diff": b"synthetic-metadata-diff",
+        "source_override": {},
+    }
+
+    def fake_git(repo, *args):
+        if args == ("remote", "get-url", "origin"):
+            return b"https://github.com/al-teamaot-com/jason.git"
+        if args == ("ls-remote", "origin", "refs/heads/main"):
+            return (state["remote_main"] + "\trefs/heads/main\n").encode()
+        if args == ("rev-parse", "refs/remotes/origin/main"):
+            return (m["reviewed_feature_sha"] + "\n").encode()
+        if args == ("ls-remote", "origin", m["snapshot_ref"]):
+            return (state["remote_snapshot"] + "\t" + m["snapshot_ref"] + "\n").encode()
+        if args[:3] == ("diff", "--no-renames", "--name-only"):
+            return ("\n".join(state["actual_files"]) + "\n").encode()
+        if args[:2] == ("diff", "--binary"):
+            return state["diff"]
+        if args[0] == "show":
+            commit, path = args[1].split(":", 1)
+            if path == a.SERVICE_METADATA_MANIFEST:
+                return json.dumps(m).encode()
+            if path == a.SERVICE_METADATA_PATHS[0]:
+                return state["source_override"].get(commit, (
+                    state["old"] if commit == m["rollback_sha"] else state["new"]
+                ))
+            if path == a.SERVICE_METADATA_PATHS[1]:
+                return b"reviewed-identical-test-blob"
+        raise AssertionError(f"unexpected Git read: {args}")
+
+    monkeypatch.setattr(a, "git", fake_git)
+    monkeypatch.setattr(a.subprocess, "run", lambda *args, **kwargs: SimpleNamespace(returncode=0))
+    return state
+
+
+def test_exact_service_metadata_source_admission_is_read_only(service_metadata_source):
+    m = service_metadata_source["manifest"]
+    result = a.attest_service_metadata_scope(
+        Path("/tmp/fixture"), trusted_main_sha=m["reviewed_feature_sha"],
+    )
+    assert result["status"] == "source_attested_preproduction_only"
+    assert result["candidate_sha"] == m["snapshot_sha"]
+    assert result["rollback_sha"] == m["rollback_sha"]
+    assert result["root_release_admitted"] is False
+    assert result["provider_writes"] is False
+
+
+@pytest.mark.parametrize("fault", [
+    "invalid_profile", "extra_file", "changed_diff", "moved_ref",
+    "stale_main", "changed_snapshot_blob", "unreviewed_delta",
+])
+def test_exact_service_metadata_rejects_drift(service_metadata_source, fault):
+    state = service_metadata_source
+    m = state["manifest"]
+    if fault == "invalid_profile":
+        m["profile"] = "unrestricted"
+    elif fault == "extra_file":
+        m["changed_files"].append("implementation/orchestrator/authority.py")
+    elif fault == "changed_diff":
+        state["diff"] = b"another-binary-diff"
+    elif fault == "moved_ref":
+        state["remote_snapshot"] = "1" * 40
+    elif fault == "stale_main":
+        state["remote_main"] = "2" * 40
+    elif fault == "changed_snapshot_blob":
+        state["source_override"][m["snapshot_sha"]] = state["new"] + b"\nmalicious\n"
+    elif fault == "unreviewed_delta":
+        state["old"] = state["old"] + b"\nextra-old-line\n"
+    with pytest.raises(a.CatalogScopeDenied):
+        a.attest_service_metadata_scope(
+            Path("/tmp/fixture"), trusted_main_sha=m["reviewed_feature_sha"],
+        )
