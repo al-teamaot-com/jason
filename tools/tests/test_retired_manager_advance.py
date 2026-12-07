@@ -488,3 +488,67 @@ def test_accepted_controller_history_directory_requires_exact_root_0755(owner, m
     else:
         with pytest.raises(ScopedBackportDenied, match="ROOT_STATE_DIRECTORY_OWNER_MODE"):
             root_directory(SyntheticDirectory(), mode=0o755)
+
+def test_retired_controller_cutover_waits_for_existing_request_to_exit(monkeypatch):
+    """No restart, no request cancellation: wait only for in-flight Root work."""
+    from tools import pmv4_e_engineering_manager_install as native
+    inst=object.__new__(native.RetiredManagerAdvance)
+    states={
+        native.SERVICES[1]: [
+            {"LoadState":"loaded","UnitFileState":"static","ActiveState":"inactive","MainPID":"0"}
+        ],
+        "jason-scoped-backport-requests.service":[
+            {"LoadState":"loaded","UnitFileState":"static","ActiveState":"active","MainPID":"345"},
+            {"LoadState":"loaded","UnitFileState":"static","ActiveState":"deactivating","MainPID":"345"},
+            {"LoadState":"loaded","UnitFileState":"static","ActiveState":"inactive","MainPID":"0"},
+        ],
+        "jason-scoped-backport-recovery.service":[
+            {"LoadState":"loaded","UnitFileState":"static","ActiveState":"inactive","MainPID":"0"}
+        ],
+    }
+    observed=[]
+    def read(name, _user):
+        observed.append(name)
+        return states[name].pop(0)
+    monkeypatch.setattr(inst,"properties",read)
+    sleeps=[]
+    monkeypatch.setattr(native.time,"sleep",lambda seconds:sleeps.append(seconds))
+    monkeypatch.setattr(native.time,"monotonic",lambda:100.0)
+    inst.wait_quiescent_readers()
+    assert sleeps==[2,2]
+    assert observed.count("jason-scoped-backport-requests.service")==3
+    assert observed[-1]=="jason-scoped-backport-recovery.service"
+
+
+def test_retired_controller_cutover_rejects_persistent_or_foreign_worker(monkeypatch):
+    from tools import pmv4_e_engineering_manager_install as native
+    inst=object.__new__(native.RetiredManagerAdvance)
+    inactive={"LoadState":"loaded","UnitFileState":"static","ActiveState":"inactive","MainPID":"0"}
+    busy={"LoadState":"loaded","UnitFileState":"static","ActiveState":"active","MainPID":"345"}
+    monkeypatch.setattr(native.time,"sleep",lambda seconds:None)
+    for state, times in [
+        (busy,iter([100.0, 110.0, 200.0])),
+        ({**busy,"UnitFileState":"enabled"},iter([100.0,110.0])),
+        ({**busy,"LoadState":"masked"},iter([100.0,110.0]))
+    ]:
+        monkeypatch.setattr(native.time,"monotonic",lambda:next(times))
+        monkeypatch.setattr(inst,"properties",lambda name,_user:(
+            inactive if name==native.SERVICES[1]
+            else state if name=="jason-scoped-backport-requests.service"
+            else inactive
+        ))
+        with pytest.raises(PermissionError,match="RETIRED_MANAGER_RELEASE_SERVICE_BUSY_DURING_CUTOVER"):
+            inst.wait_quiescent_readers()
+
+
+def test_retired_controller_cutover_does_not_accept_inactive_nonzero_pid(monkeypatch):
+    from tools import pmv4_e_engineering_manager_install as native
+    inst=object.__new__(native.RetiredManagerAdvance)
+    inactive={"LoadState":"loaded","UnitFileState":"static","ActiveState":"inactive","MainPID":"0"}
+    stale={**inactive,"MainPID":"345"}
+    monkeypatch.setattr(native.time,"monotonic",lambda:100.0)
+    monkeypatch.setattr(inst,"properties",lambda name,_user:(
+        inactive if name==native.SERVICES[1] else stale
+    ))
+    with pytest.raises(PermissionError,match="RETIRED_MANAGER_RELEASE_SERVICE_BUSY_DURING_CUTOVER"):
+        inst.wait_quiescent_readers()
