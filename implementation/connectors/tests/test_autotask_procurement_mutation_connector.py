@@ -196,7 +196,7 @@ def test_quote_item_create_fails_closed_without_discount_and_type_controls() -> 
 
 @pytest.mark.parametrize("operation", ["autotask.service.create", "autotask.service.update"])
 def test_service_native_manufacturer_and_url_are_permitted(operation: str) -> None:
-    payload = {"name": "Synthetic DNS service"} if operation.endswith(".create") else {"id": 50}
+    payload = {"name": "Synthetic DNS service", "billingCodeID": 1, "periodType": 2, "unitPrice": 2.30} if operation.endswith(".create") else {"id": 50}
     payload.update({
         "manufacturerServiceProvider": "DNSFilter",
         "url": "https://www.dnsfilter.com/product/dnsfilter",
@@ -210,7 +210,7 @@ def test_service_native_manufacturer_and_url_are_permitted(operation: str) -> No
 
 @pytest.mark.parametrize("operation", ["autotask.service.create", "autotask.service.update"])
 def test_service_metadata_extension_does_not_allow_unapproved_fields(operation: str) -> None:
-    payload = {"name": "Synthetic DNS service"} if operation.endswith(".create") else {"id": 50}
+    payload = {"name": "Synthetic DNS service", "billingCodeID": 1, "periodType": 2, "unitPrice": 2.30} if operation.endswith(".create") else {"id": 50}
     payload["serviceLevelAgreementID"] = 1
     with pytest.raises(PermissionError, match="AUTOTASK_PROCUREMENT_FIELD_NOT_ALLOWED"):
         AutotaskProcurementMutationConnector._validated_payload(operation, payload)
