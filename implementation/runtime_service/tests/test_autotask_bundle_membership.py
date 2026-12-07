@@ -299,3 +299,29 @@ def test_create_executes_once_and_verifies_added_link(monkeypatch):
     assert result.data["jasonVerification"]["resourceId"] == 55
     assert len(obj._transport.rows) == 3
     assert sum(c["method"] == "POST" for c in obj._transport.calls) == 1
+
+def test_membership_write_requires_jason_service_identity_before_secret_lookup(monkeypatch):
+    from connectors.core.contracts import ConnectorContext, ConnectorRequest
+
+    monkeypatch.setenv("JASON_AUTOTASK_MUTATION_ENABLED", "true")
+    monkeypatch.delenv("JASON_AUTOTASK_CATALOG_AUTH_MODE", raising=False)
+    obj, _ = connector_with()
+
+    class NeverResolveSecret:
+        def resolve(self, *args, **kwargs):
+            raise AssertionError("Must fail before secret lookup")
+    obj._secrets = NeverResolveSecret()
+    request = ConnectorRequest(
+        context=ConnectorContext(
+            correlation_id="test-no-impersonation",
+            principal_id="person-al",
+            organization_id="aot",
+            client_id=None,
+            capability=CREATE,
+            mode="execute",
+        ),
+        arguments={"payload": {"serviceBundleID": 1, "serviceID": 129}},
+    )
+    with pytest.raises(PermissionError, match="SERVICE_IDENTITY_REQUIRED"):
+        obj.prepare_governed_execution(request)
+    assert obj._transport.calls == []

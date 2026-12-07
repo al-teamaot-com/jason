@@ -472,6 +472,9 @@ class AutotaskProductionProcurementConnector(AutotaskProcurementMutationConnecto
             raise PermissionError("AUTOTASK_MUTATION_EXECUTION_DISABLED")
 
         mode = catalog_authorization_mode(normalized.context.capability)
+        if (normalized.context.capability.startswith("autotask.service.bundle.membership.")
+                and mode != "jason_managed"):
+            raise PermissionError("AUTOTASK_BUNDLE_MEMBERSHIP_SERVICE_IDENTITY_REQUIRED")
         credentials = self._secrets.resolve(self.logical_secret, normalized.context)
         prepared = self._prepare_execution_identity(normalized, credentials, mode=mode)
         operation = normalized.context.capability
