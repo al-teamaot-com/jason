@@ -496,3 +496,132 @@ def attest_source_scope(repo: Path, *, native_ci_checks: Any, preflight_script: 
         fail("PROTECTED_MAIN_CHANGED_DURING_PREFLIGHT")
     verify_live_image_evidence(manifest, host_readback(manifest))
     return evidence
+
+
+# One exact Autotask Service metadata backport. This read-only gate extends the
+# existing catalog source admission without changing any existing release,
+# approval, production root, runtime configuration, or provider write path.
+SERVICE_METADATA_MANIFEST = "config/autotask-service-metadata-scoped-release.json"
+SERVICE_METADATA_PROFILE = "autotask-service-metadata-scoped-v1"
+SERVICE_METADATA_PATHS = (
+    "implementation/connectors/autotask/procurement_mutation_connector.py",
+    "implementation/connectors/tests/test_autotask_procurement_mutation_connector.py",
+)
+_SERVICE_METADATA_ORIGINAL = b'        "vendorCompanyID", "catalogNumberPartNumber",\n'
+_SERVICE_METADATA_EXTENDED = (
+    _SERVICE_METADATA_ORIGINAL
+    + b'        "manufacturerServiceProvider", "url",\n'
+)
+
+
+def attest_service_metadata_scope(
+    repo: Path, *, trusted_main_sha: str,
+) -> dict[str, Any]:
+    """Validate the exact reviewed LKG-descendant Service patch, read-only.
+
+    This is NOT native/root release admission, approval, or permission to deploy.
+    The separately protected release manager must validate current root health,
+    actual runtime/rollback images, signed Teams Owner decision and rollback.
+    """
+    main = exact_revision(trusted_main_sha)
+    origin = git(repo, "remote", "get-url", "origin").decode().strip().lower()
+    if origin not in {
+        "https://github.com/al-teamaot-com/jason.git",
+        "https://github.com/al-teamaot-com/jason",
+        "git@github.com:al-teamaot-com/jason.git",
+        "ssh://git@github.com/al-teamaot-com/jason.git",
+    }:
+        fail("SERVICE_METADATA_ORIGIN_INVALID")
+    remote = git(repo, "ls-remote", "origin", "refs/heads/main").decode().strip().split()
+    if remote != [main, "refs/heads/main"]:
+        fail("SERVICE_METADATA_MAIN_DRIFT")
+    if git(repo, "rev-parse", "refs/remotes/origin/main").decode().strip() != main:
+        fail("SERVICE_METADATA_MAIN_REF_STALE")
+
+    try:
+        m = json.loads(git(repo, "show", f"{main}:{SERVICE_METADATA_MANIFEST}"))
+    except (ValueError, UnicodeError) as exc:
+        raise CatalogScopeDenied("SERVICE_METADATA_MANIFEST_INVALID") from exc
+    fields = {
+        "schema_version", "profile", "repository", "reviewed_feature_sha",
+        "snapshot_sha", "rollback_sha", "snapshot_ref", "changed_files",
+        "scope_sha256", "production_approval_required",
+        "provider_write_approval_required", "preserve_host_revision",
+        "preserve_mcp_revision", "preserve_mcp_image_id",
+        "rollback_runtime_image_id",
+    }
+    if not isinstance(m, dict) or set(m) != fields:
+        fail("SERVICE_METADATA_MANIFEST_SCHEMA_INVALID")
+    if (
+        m["schema_version"] != "1.0"
+        or m["profile"] != SERVICE_METADATA_PROFILE
+        or m["repository"] != "al-teamaot-com/jason"
+        or m["production_approval_required"] is not True
+        or m["provider_write_approval_required"] is not True
+        or m["changed_files"] != list(SERVICE_METADATA_PATHS)
+    ):
+        fail("SERVICE_METADATA_SCOPE_INVALID")
+    reviewed = exact_revision(m["reviewed_feature_sha"])
+    candidate = exact_revision(m["snapshot_sha"])
+    rollback = exact_revision(m["rollback_sha"])
+    preserved_host = exact_revision(m["preserve_host_revision"])
+    preserved_mcp = exact_revision(m["preserve_mcp_revision"])
+    preserved_mcp_image = exact_image(m["preserve_mcp_image_id"])
+    rollback_runtime_image = exact_image(m["rollback_runtime_image_id"])
+    if candidate == rollback:
+        fail("SERVICE_METADATA_EMPTY_SNAPSHOT")
+    if not isinstance(m["scope_sha256"], str) or not HEX.fullmatch(m["scope_sha256"]):
+        fail("SERVICE_METADATA_DIGEST_INVALID")
+    ref = m["snapshot_ref"]
+    if not isinstance(ref, str) or not re.fullmatch(
+        r"refs/heads/prep/autotask-service-metadata-[a-z0-9-]{8,90}", ref
+    ):
+        fail("SERVICE_METADATA_SNAPSHOT_REF_INVALID")
+    if git(repo, "ls-remote", "origin", ref).decode().strip().split() != [candidate, ref]:
+        fail("SERVICE_METADATA_SNAPSHOT_MOVED")
+
+    def ancestor(base: str, head: str) -> bool:
+        result = subprocess.run(
+            ["git", "-c", f"safe.directory={repo}", "-C", str(repo),
+             "merge-base", "--is-ancestor", base, head],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=20, check=False,
+        )
+        return result.returncode == 0
+
+    if not ancestor(reviewed, main) or not ancestor(rollback, candidate):
+        fail("SERVICE_METADATA_LINEAGE_INVALID")
+    files = git(repo, "diff", "--no-renames", "--name-only", rollback, candidate)
+    if files.decode().splitlines() != list(SERVICE_METADATA_PATHS):
+        fail("SERVICE_METADATA_FILES_CHANGED")
+    diff = git(repo, "diff", "--binary", rollback, candidate)
+    if sha256(diff).hexdigest() != m["scope_sha256"]:
+        fail("SERVICE_METADATA_PATCH_CHANGED")
+
+    for path in SERVICE_METADATA_PATHS:
+        source = git(repo, "show", f"{candidate}:{path}")
+        if (source != git(repo, "show", f"{reviewed}:{path}")
+                or source != git(repo, "show", f"{main}:{path}")):
+            fail("SERVICE_METADATA_REVIEWED_SOURCE_MISMATCH")
+    old = git(repo, "show", f"{rollback}:{SERVICE_METADATA_PATHS[0]}")
+    new = git(repo, "show", f"{candidate}:{SERVICE_METADATA_PATHS[0]}")
+    if old.count(_SERVICE_METADATA_ORIGINAL) != 2 or (
+        new != old.replace(_SERVICE_METADATA_ORIGINAL, _SERVICE_METADATA_EXTENDED)
+    ):
+        fail("SERVICE_METADATA_UNREVIEWED_CONNECTOR_DELTA")
+    return {
+        "status": "source_attested_preproduction_only",
+        "reviewed_source_sha": reviewed,
+        "candidate_sha": candidate,
+        "rollback_sha": rollback,
+        "preserve_host_revision": preserved_host,
+        "preserve_mcp_revision": preserved_mcp,
+        "preserve_mcp_image_id": preserved_mcp_image,
+        "rollback_runtime_image_id": rollback_runtime_image,
+        "changed_files": list(SERVICE_METADATA_PATHS),
+        "scope_sha256": m["scope_sha256"],
+        "production_approval_required": True,
+        "provider_write_approval_required": True,
+        "root_release_admitted": False,
+        "provider_writes": False,
+    }
