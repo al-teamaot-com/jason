@@ -181,3 +181,18 @@ def test_product_owner_exception_does_not_authorize_other_procurement(monkeypatc
     result = server.execute_governed_capability(
         capability="service.purchase.order.create", arguments={"vendor_id": 759})
     assert result["error_code"] == "procurement_canonical_workflow_required"
+
+
+def test_product_owner_exception_fails_closed_on_verification_denial(monkeypatch):
+    owner = "person-entra-bee80bdcffb04c50b453c09d4d411f5f"
+    monkeypatch.setattr(server, "_authenticated_write_identity",
+                        lambda: (owner, "aot", "entra-oauth-bearer", None))
+    monkeypatch.setattr(server, "approval_owner_identities", lambda: frozenset({"person-al"}))
+    monkeypatch.setattr(server, "_runtime", lambda: object())
+    def deny_owner(app):
+        raise PermissionError("JASON_LICENSED_OWNER_REQUIRED")
+    monkeypatch.setattr(server, "_authority_admin_or_catalog_self", deny_owner)
+    result = server.execute_governed_capability(
+        capability="service.product.update", arguments={"payload": {"id": 29686385}})
+    assert result["status"] == "rejected"
+    assert result["error_code"] == "procurement_canonical_workflow_required"
