@@ -2241,8 +2241,14 @@ class InitialAnchorHost(RefreshHost):
                 if progress is None or progress[0]!="indeterminate":
                     continue
                 detail=json.loads(progress[1])
+                # The original V1 first-trust handler intentionally leaves
+                # its signed Root claim pending for the authenticated bootstrap.
+                # Canonical readback may classify that exact pending claim as
+                # ProviderOutcomeIndeterminate; the immutable claim, signer,
+                # before-state and scope are independently checked below.
                 need(detail.get("reason_code") in
-                     ("native_readback_required","native_verified_receipt_pending")
+                     ("native_readback_required","native_verified_receipt_pending",
+                      "native_readback_ProviderOutcomeIndeterminate")
                      and detail.get("completed_steps")==0
                      and detail.get("current_execution_id")==aid+"-0",
                      "INITIAL_FIXED_BOOTSTRAP_CANONICAL")
