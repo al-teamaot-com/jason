@@ -2036,6 +2036,103 @@ class InitialAnchorHost(RefreshHost):
                  for name in required},
              "INITIAL_COMPATIBILITY_RELEASE_REQUIRED")
 
+    def _detect_fixed_bootstrap_claim(self, pins):
+        # The installed one-use Root bootstrap is independently pinned and
+        # byte-identical to protected main. It does not pass an own-plan marker.
+        # Only that FIXED existing entrypoint may select its one original
+        # signed, already-claimed (but uncompleted) Root plan for read-only
+        # pre-card observation; it never issues or reissues authority.
+        if Path(sys.argv[0]) != Path(
+                "/usr/local/lib/jason/owner-objective/first-trust-bootstrap-once.py"):
+            return
+        need(os.geteuid()==0,"INITIAL_ROOT_BOOTSTRAP_IDENTITY")
+        from importlib.util import spec_from_file_location, module_from_spec
+        from tools.scoped_backport_coordinated import teams_reference
+        from tools.owner_objective_authority_enrollment import reference_fields
+        if not os.path.lexists(self.p.INITIAL_ANCHOR_OFFER):
+            return
+        offer=json.loads(read(self.p.INITIAL_ANCHOR_OFFER,0,0o444,
+                              maximum=self.p.INITIAL_ANCHOR_OFFER_MAX_BYTES))
+        need(offer.get("candidate_sha")==self.candidate
+             and offer.get("reviewed_sha")==self.reviewed
+             and offer.get("action_id")==self.p.INITIAL_ANCHOR_ACTION
+             and offer.get("scope_schema_id")==self.p.INITIAL_ANCHOR_SCHEMA,
+             "INITIAL_FIXED_BOOTSTRAP_OFFER")
+        # Reuse the independently pinned ORIGINAL Root authorization and
+        # signer context already used by the immutable bootstrap. No staged
+        # Root authority or second signer is introduced.
+        original=self.p.ANCHOR/"tools/owner_objective_maintenance_anchor.py"
+        spec=spec_from_file_location("original_root_firsttrust_inspector",original)
+        need(spec is not None and spec.loader is not None,
+             "INITIAL_FIXED_BOOTSTRAP_PINNED_LOADER")
+        anchor=module_from_spec(spec)
+        spec.loader.exec_module(anchor)
+        verified,old_plan=anchor.verify_anchor()
+        need(verified==pins and old_plan.ANCHOR==self.p.ANCHOR,
+             "INITIAL_FIXED_BOOTSTRAP_PINNED_CLOSURE")
+        _,store,ports=anchor.context(self.p,pins)
+        auth=ports["authenticator"]
+        machines=ports["allowed_machine_identities"]
+        reviewed=store.reviewed_offer("approval-infrastructure")
+        need(isinstance(reviewed,dict)
+             and reviewed.get("scope")==offer.get("scope")
+             and reviewed.get("profile_sha256") is not None
+             and reviewed.get("scope",{}).get("source_sha")==self.candidate,
+             "INITIAL_FIXED_BOOTSTRAP_REVIEW")
+        matched=[]
+        with sqlite3.connect("file:"+str(self.p.APPROVAL_DB)+"?mode=ro",
+                             uri=True,timeout=3) as db:
+            for directory in store.root.iterdir():
+                aid=directory.name
+                if (re.fullmatch(r"planapproval-objective-[0-9a-f]{32}",aid)
+                        is None or not (directory/"verified-decision.json").is_file()
+                        or not (directory/"claim-0.json").is_file()
+                        or (directory/"outcome-0.json").exists()):
+                    continue
+                enrolled=store._read(directory/"enrollment.json")
+                steps=enrolled.get("material",{}).get("requests")
+                if not isinstance(steps,list) or len(steps)!=1:
+                    continue
+                args=steps[0].get("arguments",{})
+                if (args.get("scope_sha256")!=offer.get("scope_sha256")
+                        or args.get("manifest_sha256")!=offer.get("manifest_sha256")
+                        or args.get("candidate_sha")!=self.candidate
+                        or args.get("rollback_sha")!=offer.get("rollback_sha")
+                        or args.get("native_profile_sha256")!=reviewed["profile_sha256"]
+                        or args.get("action_id")!=self.p.INITIAL_ANCHOR_ACTION
+                        or args.get("scope_schema_id")!=self.p.INITIAL_ANCHOR_SCHEMA
+                        or args.get("component_id")!="approval-infrastructure"
+                        or enrolled["material"]["scope"]!=reviewed["scope"]):
+                    continue
+                progress=db.execute(
+                    "SELECT state,progress_json FROM universal_plan_progress WHERE approval_id=?",
+                    (aid,)).fetchone()
+                if progress is None or progress[0]!="indeterminate":
+                    continue
+                detail=json.loads(progress[1])
+                need(detail.get("reason_code") in
+                     ("native_readback_required","native_verified_receipt_pending")
+                     and detail.get("completed_steps")==0
+                     and detail.get("current_execution_id")==aid+"-0",
+                     "INITIAL_FIXED_BOOTSTRAP_CANONICAL")
+                signed=store._read(directory/"verified-decision.json")["signed_envelope"]
+                claim,outcome=store.historical_native_claim(
+                    approval_id=aid,step_index=0,signed_envelope=signed,
+                    authenticator=auth,allowed_machine_identities=machines)
+                need(outcome is None and claim["step_material"]==steps[0],
+                     "INITIAL_FIXED_BOOTSTRAP_SIGNED_CLAIM")
+                reference=reference_fields(teams_reference(
+                    claim,capability=steps[0]["capability_name"],
+                    version=steps[0]["capability_version"],
+                    arguments={k:v for k,v in args.items()
+                               if k!="native_profile_sha256"}))
+                matched.append({"reference":reference,
+                                "scope_sha256":args["scope_sha256"],
+                                "manifest_sha256":args["manifest_sha256"]})
+        need(len(matched)<=1,"INITIAL_FIXED_BOOTSTRAP_AMBIGUOUS")
+        if matched:
+            self._initial_root_claim=matched[0]
+
     def native_observation(self):
         own_signed=getattr(self,"_initial_preflight_own_id",None)
         own_claim=getattr(self,"_initial_root_claim",None)
@@ -2749,6 +2846,7 @@ class InitialAnchorHost(RefreshHost):
         enrollment, records = self._completed_enrollment(observed)
         expected = json.loads(observed[p.REGISTRATION])
         consumers = {name: self._health(name, expected, healthy=True) for name in p.INITIAL_ANCHOR_CONSUMERS}
+        self._detect_fixed_bootstrap_claim(pins)
         native = self.native_observation()
         self._verify_native_component_release(native["effective"], consumers)
         self._settled(native["retained_plans"])

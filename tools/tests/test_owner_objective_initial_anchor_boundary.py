@@ -898,3 +898,147 @@ def test_original_signed_self_readonly_lock_never_bypasses_foreign_or_outside_se
     after = lock.stat()
     assert (before.st_size, before.st_mtime_ns, before.st_ino) == (
         after.st_size, after.st_mtime_ns, after.st_ino)
+
+
+@pytest.mark.parametrize(
+    "case,expected",
+    [
+        ("original_signed_claim", True),
+        ("missing_claim", False),
+        ("foreign_scope", False),
+        ("not_indeterminate", False),
+        ("rejected_signed_claim", None),
+    ],
+)
+def test_existing_immutable_bootstrap_discovers_only_original_root_claim(
+    tmp_path, monkeypatch, case, expected
+):
+    """The unmodified pinned bootstrap needs no new entrypoint. It may only
+    discover a signed, already-claimed exact first-trust plan for readback."""
+    import importlib.util
+    import sqlite3
+    import sys
+    from types import SimpleNamespace
+    from tools import scoped_backport_coordinated as coordinated
+    from tools import owner_objective_authority_enrollment as authority
+
+    aid = "planapproval-objective-" + "a" * 32
+    source = "d" * 40
+    scope_sha = "s" * 64
+    offer = {
+        "action_id": p.INITIAL_ANCHOR_ACTION,
+        "scope_schema_id": p.INITIAL_ANCHOR_SCHEMA,
+        "candidate_sha": source, "reviewed_sha": source,
+        "scope_sha256": scope_sha,
+        "manifest_sha256": "m" * 64,
+        "rollback_sha": "b" * 40,
+        "profile_sha256": "f" * 64,
+        "scope": {"source_sha": source, "reviewed_sha": source},
+    }
+    offer_path = tmp_path / "offer.json"
+    offer_path.write_text(json.dumps(offer))
+    root = tmp_path / "root"
+    directory = root / aid
+    directory.mkdir(parents=True)
+    arguments = {
+        "scope_sha256": ("x" * 64 if case == "foreign_scope" else scope_sha),
+        "manifest_sha256": offer["manifest_sha256"],
+        "candidate_sha": source,
+        "rollback_sha": offer["rollback_sha"],
+        "native_profile_sha256": offer["profile_sha256"],
+        "action_id": p.INITIAL_ANCHOR_ACTION,
+        "scope_schema_id": p.INITIAL_ANCHOR_SCHEMA,
+        "component_id": "approval-infrastructure",
+    }
+    step = {"capability_name": "release.approval.maintenance.refresh",
+            "capability_version": "1.0.0", "arguments": arguments}
+    (directory / "enrollment.json").write_text(json.dumps({
+        "approval_id": aid,
+        "material": {"scope": offer["scope"], "requests": [step]},
+    }))
+    (directory / "verified-decision.json").write_text(json.dumps({
+        "signed_envelope": {"message_id": "signed-original"},
+    }))
+    if case != "missing_claim":
+        (directory / "claim-0.json").write_text('{"signed":true}')
+
+    dbfile = tmp_path / "approval.sqlite3"
+    with sqlite3.connect(dbfile) as db:
+        db.execute("CREATE TABLE universal_plan_progress(approval_id TEXT,state TEXT,progress_json TEXT)")
+        db.execute("INSERT INTO universal_plan_progress VALUES(?,?,?)", (
+            aid, "running" if case == "not_indeterminate" else "indeterminate",
+            json.dumps({"reason_code": "native_verified_receipt_pending",
+                        "completed_steps": 0, "current_execution_id": aid + "-0"})))
+
+    calls = []
+    trusted_auth = object()
+
+    class FakeStore:
+        def __init__(self):
+            self.root = root
+        def reviewed_offer(self, component):
+            assert component == "approval-infrastructure"
+            return {"scope": offer["scope"], "profile_sha256": offer["profile_sha256"]}
+        def _read(self, path):
+            return json.loads(path.read_text())
+        def historical_native_claim(self, **kwargs):
+            calls.append("verified-pinned-root-claim")
+            assert kwargs["signed_envelope"] == {"message_id": "signed-original"}
+            assert kwargs["authenticator"] is trusted_auth
+            assert kwargs["allowed_machine_identities"] == frozenset({"original"})
+            if case == "rejected_signed_claim":
+                raise PermissionError("ORIGINAL_GATEWAY_DENIED")
+            return ({"approval_id": aid, "step_index": 0,
+                     "step_material": step}, None)
+
+    fake_store = FakeStore()
+    fake_p = SimpleNamespace(
+        INITIAL_ANCHOR_OFFER=offer_path,
+        INITIAL_ANCHOR_OFFER_MAX_BYTES=10000,
+        INITIAL_ANCHOR_ACTION=p.INITIAL_ANCHOR_ACTION,
+        INITIAL_ANCHOR_SCHEMA=p.INITIAL_ANCHOR_SCHEMA,
+        ANCHOR=tmp_path / "pinned-original-anchor",
+        APPROVAL_DB=dbfile,
+    )
+    verified_pins = {"source_sha": "z" * 40}
+    anchor = SimpleNamespace(
+        verify_anchor=lambda: (verified_pins, SimpleNamespace(ANCHOR=fake_p.ANCHOR)),
+        context=lambda actual, pins:
+            (None, fake_store, {"authenticator": trusted_auth,
+                               "allowed_machine_identities": frozenset({"original"})}),
+    )
+    importlib_spec = SimpleNamespace(loader=SimpleNamespace(
+        exec_module=lambda module: module.__dict__.update(anchor.__dict__)))
+    monkeypatch.setattr(importlib.util, "spec_from_file_location",
+                        lambda *a, **kw: importlib_spec)
+    monkeypatch.setattr(importlib.util, "module_from_spec",
+                        lambda spec: SimpleNamespace())
+    monkeypatch.setattr(sys, "argv", [
+        "/usr/local/lib/jason/owner-objective/first-trust-bootstrap-once.py"])
+    monkeypatch.setattr(install.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(install, "read", lambda path, *a, **kw:
+                        Path(path).read_bytes())
+    monkeypatch.setattr(coordinated, "teams_reference", lambda *a, **kw:
+                        {"approval_id": aid, "claim_id": "c" * 64})
+    monkeypatch.setattr(authority, "reference_fields", lambda data: data)
+
+    host = object.__new__(install.InitialAnchorHost)
+    host.p = fake_p
+    host.candidate = source
+    host.reviewed = source
+    if expected is None:
+        with pytest.raises(PermissionError, match="ORIGINAL_GATEWAY_DENIED"):
+            host._detect_fixed_bootstrap_claim(verified_pins)
+        return
+    host._detect_fixed_bootstrap_claim(verified_pins)
+    discovered = getattr(host, "_initial_root_claim", None)
+    assert bool(discovered) is expected
+    if expected:
+        assert discovered == {
+            "reference": {"approval_id": aid, "claim_id": "c" * 64},
+            "scope_sha256": scope_sha,
+            "manifest_sha256": offer["manifest_sha256"],
+        }
+        assert calls == ["verified-pinned-root-claim"]
+    else:
+        assert calls == []
