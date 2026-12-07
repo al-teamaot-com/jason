@@ -135,6 +135,10 @@ def test_expired_signed_but_never_claimed_root_plan_reconciles_once(store_case):
     assert first["status"] == "revoked"
     assert store.status(approval_id=staged["approval_id"])["state"] == "revoked"
     assert store.revoke_expired_unclaimed(**args) == first
+    # Retained terminal readback must not require a NEW no-effect probe.
+    # A replay with a DIFFERENT proof remains rejected separately.
+    same = dict(args, independent_no_effect=lambda *_: False)
+    assert store.revoke_expired_unclaimed(**same) == first
     with pytest.raises(TeamsObjectiveDenied, match="ROOT_PLAN_REVOKED"):
         claim(store_case, 0)
     assert not list((store.root / staged["approval_id"]).glob("claim-*.json"))

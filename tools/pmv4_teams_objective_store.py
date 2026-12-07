@@ -613,14 +613,16 @@ class RootObjectiveStore:
             need(not any(list(path.glob(prefix + "*.json")) for prefix in
                          ("claim-", "outcome-", "not-started-", "rolled-back-")),
                  "ROOT_NATIVE_STEP_OR_EFFECT_EXISTS")
-            need(independent_no_effect(enrollment, original) is True,
-                 "ROOT_NATIVE_NO_EFFECT_UNPROVEN")
             record = {"approval_id": approval_id,
                       "verified_revocation_sha256": verified_revocation_sha256}
             target = path / "revoked.json"
             if os.path.lexists(target):
+                # An already verified immutable Root terminal must remain
+                # readable even when unrelated host state later changes.
                 need(self._read(target) == record, "ROOT_REVOCATION_CHANGED")
             else:
+                need(independent_no_effect(enrollment, original) is True,
+                     "ROOT_NATIVE_NO_EFFECT_UNPROVEN")
                 _atomic_json(target, record)
             return dict(status="revoked", **record)
 
