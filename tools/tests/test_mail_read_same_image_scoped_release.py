@@ -174,3 +174,56 @@ def test_existing_conflicting_mail_credential_mount_fails_closed(monkeypatch):
     })
     with pytest.raises(ScopedBackportDenied, match="COORDINATED_MAIL_READ_MOUNT_CONFLICT"):
         instance._args(m,m["targets"][0])
+
+
+@pytest.mark.parametrize("mismatch", [None, "tenant", "application", "count", "digest"])
+def test_signed_mail_source_declaration_is_exact(monkeypatch, mismatch):
+    """Native source admission must bind public source to the private signature."""
+    import json
+    from pathlib import Path
+
+    m, p = sample()
+    proof_diff = b"reviewed exact AOT mail declaration"
+    m["projections"]["mail"]["patch_sha256"] = hashlib.sha256(proof_diff).hexdigest()
+    resign(m, p)
+    doc = {
+        "schema_version": "1.0",
+        "profile": co.MAIL_PROFILE,
+        "tenant_id": co.MAIL_TENANT,
+        "application_id": co.MAIL_APPLICATION,
+        "approved_mailboxes_sha256": m["mailbox_allowlist_sha256"],
+        "mailbox_count": len(p["approved_mailboxes"]),
+    }
+    if mismatch == "tenant":
+        doc["tenant_id"] = "11111111-1111-1111-1111-111111111111"
+    elif mismatch == "application":
+        doc["application_id"] = "11111111-1111-1111-1111-111111111111"
+    elif mismatch == "count":
+        doc["mailbox_count"] = 18
+    elif mismatch == "digest":
+        doc["approved_mailboxes_sha256"] = "f" * 64
+
+    def fake_git(_repo, *args):
+        if args == ("remote", "get-url", "origin"):
+            return b"https://github.com/al-teamaot-com/jason.git\n"
+        if args == ("ls-remote", "origin", "refs/heads/main"):
+            return (m["protected_main_sha"] + "\trefs/heads/main\n").encode()
+        if args == ("ls-remote", "origin", "refs/heads/prep/aot-mail-read-activation-20261207"):
+            return (m["candidate_sha"] + "\trefs/heads/prep/aot-mail-read-activation-20261207\n").encode()
+        if args[:3] == ("diff", "--no-renames", "--name-only"):
+            return (co.MAIL_SOURCE + "\n").encode()
+        if args[:2] == ("diff", "--binary"):
+            return proof_diff
+        if len(args) == 2 and args[0] == "show" and args[1].endswith(":" + co.MAIL_SOURCE):
+            return json.dumps(doc).encode()
+        raise AssertionError("Unexpected read-only Git query: " + str(args))
+
+    monkeypatch.setattr(co, "_git", fake_git)
+    monkeypatch.setattr(co, "_ancestor", lambda *_args: True)
+    if mismatch is None:
+        assert co.source_admission(Path("."), m, p)["status"] == (
+            "coordinated_source_admitted_not_production_eligible"
+        )
+    else:
+        with pytest.raises(ScopedBackportDenied, match="MAIL_READ_PUBLIC_DECLARATION_DRIFT"):
+            co.source_admission(Path("."), m, p)
