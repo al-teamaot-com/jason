@@ -476,6 +476,11 @@ def test_independent_root_host_accepts_only_linear_approved_advance(tmp_path, mo
     status["artifact_sources"]["release_manager_host_runner.py"]["sha256"] = refresh["runner_sha256"]
     data[next_file] = blob(pinned)
     data[host.MANAGER_GUARD] = next_guard
+    # Both independently pinned readers must agree on the SAME one-use
+    # signed receipt; a future one-sided change must fail these regressions.
+    assert guard.validate_manager_advance(
+        pinned, refresh, raw_refresh, retirement, raw_retired
+    ) == pinned
     assert host.verified_manager_artifacts()["jason_self_heal_watchdog.py"][0] == \
         legacy_root/"jason_self_heal_watchdog.py"
 
@@ -497,6 +502,10 @@ def test_independent_root_host_accepts_only_linear_approved_advance(tmp_path, mo
         elif mutation == "mixed_routing":
             tampered["client_sha256"] = digest(b"unauthorized new client")
         data[next_file] = blob(tampered)
+        with pytest.raises(PermissionError):
+            guard.validate_manager_advance(
+                tampered, refresh, raw_refresh, retirement, raw_retired
+            )
         with pytest.raises(PermissionError):
             host.verified_manager_artifacts()
     data[next_file] = blob(pinned)
