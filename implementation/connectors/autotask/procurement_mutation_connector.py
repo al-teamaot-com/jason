@@ -97,11 +97,13 @@ SAFE_FIELDS = {
         "billingCodeID", "name", "periodType", "unitPrice", "unitCost",
         "description", "invoiceDescription", "isActive", "sku",
         "vendorCompanyID", "catalogNumberPartNumber",
+        "manufacturerServiceProvider", "url",
     }),
     "autotask.service.update": frozenset({
         "id", "billingCodeID", "name", "unitPrice", "unitCost",
         "description", "invoiceDescription", "isActive", "sku",
         "vendorCompanyID", "catalogNumberPartNumber",
+        "manufacturerServiceProvider", "url",
     }),
     "autotask.service.bundle.create": frozenset({
         "billingCodeID", "name", "unitPrice", "description",
