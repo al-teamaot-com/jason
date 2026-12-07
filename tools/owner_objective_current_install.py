@@ -1811,17 +1811,102 @@ INITIAL_UNDELIVERED_PLAN_PROBE = """def initial_undelivered_plan(store,directory
   file.name:hashlib.sha256(w.root_read(file,0o600,maximum=196608)).hexdigest()}}
 """
 
+# Exactly the two earlier authenticated Root plans that the bounded recovery
+# can permanently revoke. No other revoked plan relaxes initial trust.
+INITIAL_EXACT_REVOKED = {
+    "planapproval-objective-628ee65648664fd9d562948d941c745c": (
+        "628ee65648664fd9d562948d941c745c6cf2456b24aa392b914bdc18ac7f00c1",
+        "93e4673eff3d780fbf44340994c7f421f61909dd"),
+    "planapproval-objective-dfed6f08a83b93c6bcc7fc13d2660131": (
+        "dfed6f08a83b93c6bcc7fc13d26601311cd4645efe852a6ff36ee664f214e7c8",
+        "14acd22172fee71f084b9cce49fe1677f03c3e0b"),
+}
+INITIAL_EXACT_REVOKED_PROBE = """from datetime import datetime,timezone
+from tools.pmv4_teams_objective_admission import canonical
+
+def verified_exact_two_revoked(store,directory,status,auth,machines,cfg):
+ if status['state']!='revoked':return False
+ pinned={
+  'planapproval-objective-628ee65648664fd9d562948d941c745c':(
+   '628ee65648664fd9d562948d941c745c6cf2456b24aa392b914bdc18ac7f00c1',
+   '93e4673eff3d780fbf44340994c7f421f61909dd'),
+  'planapproval-objective-dfed6f08a83b93c6bcc7fc13d2660131':(
+   'dfed6f08a83b93c6bcc7fc13d26601311cd4645efe852a6ff36ee664f214e7c8',
+   '14acd22172fee71f084b9cce49fe1677f03c3e0b')}
+ assert directory.name in pinned
+ names={f.name for f in directory.iterdir()}
+ assert names=={'root-plan.lock','enrollment.json','verified-decision.json',
+                'delivery-claim.json','delivery.json','revoked.json'}
+ original=store._read(directory/'enrollment.json')
+ proof=store._read(directory/'verified-decision.json')
+ marker=store._read(directory/'revoked.json')
+ scope=original['material']['scope']
+ steps=original['material']['requests']
+ assert len(steps)==1 and original['approval_id']==directory.name
+ args=steps[0]['arguments']
+ assert (args['scope_sha256'],args['candidate_sha'])==pinned[directory.name]
+ assert args['component_id']=='approval-infrastructure'
+ assert args['action_id']=='ADMIT-EXACT-INITIAL-INDEPENDENT-ANCHOR'
+ assert args['scope_schema_id']=='initial-independent-anchor-admission-v1'
+ assert steps[0]['capability_name']=='release.approval.maintenance.refresh'
+ assert scope['plan_id']=='plan-'+directory.name
+ assert scope['organization_id']=='aot' and scope['allowed_clients']==[]
+ assert scope['allowed_capabilities']==['release.approval.maintenance.refresh']
+ assert scope['production_allowed'] is True
+ cutoff=datetime.fromisoformat(scope['expires_at'])
+ assert cutoff.tzinfo is not None and datetime.now(timezone.utc)>=cutoff
+ signed=proof['signed_envelope']
+ issued=datetime.fromisoformat(signed['issued_at'])
+ expires=datetime.fromisoformat(signed['expires_at'])
+ verified=datetime.fromisoformat(proof['verified_at'])
+ assert all(t.tzinfo is not None for t in (issued,expires,verified))
+ assert datetime.fromisoformat(original['staged_at'])<=issued<=verified<expires
+ assert verified<=cutoff and auth.authenticate(signed) in machines
+ identity=signed['transport_identity'];choice=signed['interaction']
+ assert signed['kind']=='conversation.turn' and signed['channel']=='msteams'
+ assert identity['microsoft_tenant_id']==cfg['tenant_id']
+ assert identity['microsoft_object_id']==cfg['owner_oid']
+ assert identity['authentication_assurance']=='botframework-authenticated'
+ assert choice['kind']=='approval.submit' and choice['decision']=='approve'
+ assert choice['approval_id']==directory.name
+ assert choice['selections']=={'card_challenge':original['card_instance_challenge']}
+ assert choice['callback_reply_to_id']==original['provider_message_id']
+ assert choice['channel_response_id']==signed['message_id']
+ assert proof['plan_fingerprint']==original['plan_fingerprint']
+ assert proof['evidence_sha256']==hashlib.sha256(canonical(
+   {k:v for k,v in signed.items() if k!='signature'})).hexdigest()
+ evidence={'schema':'root-expired-two-exact-cancel-v1','approval_id':directory.name,
+     'scope_sha256':args['scope_sha256'],'candidate_sha':args['candidate_sha'],
+     'enrollment_sha256':hashlib.sha256(canonical(original)).hexdigest(),
+     'signed_evidence_sha256':proof['evidence_sha256'],
+     'owner_id':cfg['owner_identity_id']}
+ digest=hashlib.sha256(canonical(evidence)).hexdigest()
+ assert marker=={'approval_id':directory.name,'verified_revocation_sha256':digest}
+ return True
+"""
+
 need(REFRESH_PROBE.count("store=RootObjectiveStore()") == 1, "INITIAL_FIXED_READBACK_PROBE")
 INITIAL_READONLY_NATIVE_PROBE = REFRESH_PROBE.replace("store=RootObjectiveStore()",
     "import fcntl,stat\nfrom contextlib import contextmanager\n" +
     INITIAL_READONLY_ROOT_STORE_CLASS + INITIAL_UNDELIVERED_PLAN_PROBE +
-    "store=ReadOnlyStore()", 1).replace(
+    INITIAL_EXACT_REVOKED_PROBE + "store=ReadOnlyStore()", 1).replace(
     "    enrollment=store._enrollment(directory)\n",
     "    undelivered=initial_undelivered_plan(store,directory)\n"
     "    if undelivered is not None:\n"
     "        records[directory.name]=undelivered\n"
     "        continue\n"
     "    enrollment=store._enrollment(directory)\n", 1)
+# Require the original signed revocation marker to verify before a historical
+# plan can appear as revoked in the initial Root scope snapshot.
+_probe_status="    plan_status=store.status(approval_id=directory.name)\n"
+need(INITIAL_READONLY_NATIVE_PROBE.count(_probe_status)==1,
+     "INITIAL_EXACT_REVOKED_READONLY_PROBE")
+INITIAL_READONLY_NATIVE_PROBE=INITIAL_READONLY_NATIVE_PROBE.replace(
+    _probe_status,
+    _probe_status+"    if plan_status['state']=='revoked':\n"
+        "        assert verified_exact_two_revoked(store,directory,plan_status,auth,machines,cfg)\n",
+    1)
+
 # The coordinated readback probe assumes its original production scope and
 # manifest hashes match. Original signed first trust is a separate target with
 # independently hashed scope and manifest; both must be checked distinctly.
@@ -1846,7 +1931,7 @@ from tools.pmv4_teams_objective_store import RootObjectiveStore
 cfg=json.loads(w.root_read(w.CONFIG,0o600))
 files=w.verify_code_closure(cfg)
 auth,machines=w.gateway_verifier(cfg,files)
-""" + INITIAL_READONLY_ROOT_STORE_CLASS + INITIAL_UNDELIVERED_PLAN_PROBE + """store=ReadOnlyStore();records={}
+""" + INITIAL_READONLY_ROOT_STORE_CLASS + INITIAL_UNDELIVERED_PLAN_PROBE + INITIAL_EXACT_REVOKED_PROBE + """store=ReadOnlyStore();records={}
 own=OWN_LOCKED_SELF
 own_claim=(json.loads(sys.argv[1]) if len(sys.argv)==2
            and sys.argv[1].startswith('{') else None)
@@ -1859,6 +1944,12 @@ for directory in sorted(store.root.iterdir()):
   continue
  enrollment=store._enrollment(directory)
  status=store.status(approval_id=directory.name)
+ if status['state']=='revoked':
+  assert verified_exact_two_revoked(store,directory,status,auth,machines,cfg)
+  records[directory.name]={'status':'revoked','records':{
+   file.name:hashlib.sha256(w.root_read(file,0o600,maximum=196608)).hexdigest()
+   for file in sorted(directory.glob('*.json'))}}
+  continue
  if own_claim is not None and directory.name==own_claim['reference']['approval_id']:
   assert status['state']=='indeterminate'
   assert {f.name for f in directory.iterdir()}=={
@@ -2617,6 +2708,52 @@ class InitialAnchorHost(RefreshHost):
                      set(proposal.get("scope", {}).get("allowed_capabilities", ())) == request_names
                      and request_names <= native_names, "INITIAL_VERIFIED_NATIVE_IDENTITIES")
                 seen.add(approval_id)
+                if records[approval_id]["status"] == "revoked":
+                    pinned = INITIAL_EXACT_REVOKED.get(approval_id)
+                    root_plan = json.loads(read(p.PRIVATE / approval_id /
+                                               "enrollment.json", 0, 0o600))
+                    progress_doc = json.loads(progress) if progress else {}
+                    retained = json.loads(read(p.PRIVATE / approval_id /
+                                               "verified-decision.json", 0, 0o600))
+                    receipts = db.execute("SELECT response_json FROM approval_decision_receipts "
+                                          "WHERE approval_id=?", (approval_id,)).fetchall()
+                    grants = db.execute("SELECT plan_id,approver,fingerprint,scope_json,decided_at "
+                                        "FROM plan_grants WHERE approval_id=?", (approval_id,)).fetchall()
+                    receipt = json.loads(receipts[0][0]) if len(receipts) == 1 else {}
+                    grant = grants[0] if len(grants) == 1 else ()
+                    expiry = datetime.fromisoformat(proposal["scope"]["expires_at"])
+                    need(pinned is not None and phase == "denied"
+                         and progress_doc.get("reason_code") ==
+                             "owner_revoked_exact_expired_unclaimed"
+                         and progress_doc.get("completed_steps") == 0
+                         and root_plan.get("material") == material
+                         and len(requests) == 1
+                         and (requests[0]["arguments"].get("scope_sha256"),
+                              requests[0]["arguments"].get("candidate_sha")) == pinned
+                         and len(grant) == 5 and expiry.tzinfo is not None
+                         and receipt.get("approval_id") == approval_id
+                         and receipt.get("decision") == "approve"
+                         and receipt.get("channel") == "microsoft_teams"
+                         and receipt.get("authentication_evidence_hash") ==
+                             retained["evidence_sha256"]
+                         and receipt.get("channel_response_id") ==
+                             retained["signed_envelope"]["message_id"]
+                         and grant[0] == "plan-" + approval_id
+                         and grant[1] == receipt.get("approver_identity_id")
+                         and grant[2] == retained["plan_fingerprint"]
+                         and json.loads(grant[3]) == proposal["scope"]
+                         and datetime.fromisoformat(grant[4]) <= expiry
+                         and datetime.fromisoformat(receipt["decided_at"]) <= expiry
+                         and set(records[approval_id]["records"]) ==
+                             {"enrollment.json", "verified-decision.json",
+                              "delivery-claim.json", "delivery.json", "revoked.json"}
+                         and all(db.execute("SELECT 1 FROM " + table +
+                                            " WHERE approval_id=? LIMIT 1",
+                                            (approval_id,)).fetchone() is None
+                                 for table in ("approval_continuation_claims",
+                                               "universal_plan_step_results")),
+                         "INITIAL_EXACT_REVOKED_CANONICAL_TERMINAL")
+                    continue
                 if records[approval_id]["status"] == "awaiting_step":
                     # Retain the original expired plan verbatim. No consent,
                     # native claim, mutation, or synthetic denial is inferred.
