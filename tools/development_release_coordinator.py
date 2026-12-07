@@ -275,6 +275,12 @@ def release_control_view(state_root: Path | None = None) -> dict[str, Any]:
             latest_complete_manifest.get("revision") if latest_complete_manifest else None
         ),
         "control_state_updated_at": control.get("updated_at"),
+        # A bounded, non-secret summary of the existing Root revalidation.
+        # Never used for deploy/approval authority from the GitHub board.
+        "last_revalidation": {
+            key: (control.get("last_revalidation") or {}).get(key)
+            for key in ("complete", "revision", "host_revision", "host_release", "observed_at")
+        } if control.get("schema_version") == "1.0" else {},
         "desired_state_drift_status": drift.get("status", "unknown"),
         "desired_state_drift_problem_count": len(drift.get("problems") or []) if drift else None,
         "desired_state_drift_observed_at": drift.get("observed_at"),
@@ -288,6 +294,7 @@ def release_control_view(state_root: Path | None = None) -> dict[str, Any]:
 HOST_PRODUCTION_REPORT_MARKER = "<!-- jason-host-production-report:v1 -->"
 PRODUCTION_HEADER_FIELDS = (
     "Production revision",
+    "Production revision basis",
     "Production health",
     "Production evidence observed",
     "Production evidence freshness",
@@ -320,6 +327,52 @@ def _observation_time(value: str) -> datetime | None:
     if observed.tzinfo is None:
         return None
     return observed.astimezone(timezone.utc)
+
+
+def native_production_advisory(
+    documented: dict[str, Any],
+    control: dict[str, Any],
+    *,
+    now: datetime,
+    max_age_minutes: int,
+) -> dict[str, Any]:
+    """Prefer a later native Root revalidation over historical repository docs.
+
+    Read-only presentation only. A last-known-good revision is NOT current
+    operational fitness unless the revalidation, breaker, and drift are fresh.
+    The GitHub-only workflow has no host readback and keeps its stale label.
+    """
+    rv = control.get("last_revalidation") or {}
+    sha = str(rv.get("revision") or "")
+    observed = _observation_time(str(rv.get("observed_at") or ""))
+    doc_observed = _observation_time(str(documented.get("observed_at") or ""))
+    if (rv.get("complete") is not True or not re.fullmatch(r"[0-9a-f]{40}", sha)
+            or rv.get("host_revision") != sha
+            or Path(str(rv.get("host_release") or "")).name != sha
+            or control.get("last_known_good_revision") != sha
+            or observed is None or observed > now + timedelta(minutes=2)
+            or (doc_observed is not None and doc_observed > observed)):
+        return documented
+    age = max(0.0, (now - observed).total_seconds() / 60)
+    drift_observed = _observation_time(str(control.get("desired_state_drift_observed_at") or ""))
+    drift_age = ((now - drift_observed).total_seconds() / 60
+                 if drift_observed is not None else float("inf"))
+    breaker = control.get("circuit_breaker") or {}
+    healthy = (age <= max_age_minutes
+               and 0 <= drift_age <= max_age_minutes
+               and breaker.get("state") == "closed"
+               and breaker.get("revalidated_revision") == sha
+               and control.get("desired_state_drift_status") == "pass"
+               and control.get("desired_state_drift_problem_count") == 0)
+    return {
+        **documented,
+        "revision": sha,
+        "observed_at": observed.isoformat(),
+        "status": "aligned_and_healthy" if healthy else "revalidation_required",
+        "freshness": "fresh" if healthy else "stale_or_unverified",
+        "evidence_age_minutes": round(age, 1),
+        "source": "native_host_revalidation_advisory",
+    }
 
 
 def preserve_newer_host_board_observation(
@@ -714,6 +767,11 @@ def collect(api: Api, config: dict[str, Any]) -> dict[str, Any]:
         ),
         now=now,
     )
+    release_view = release_control_view()
+    production_view = native_production_advisory(
+        production_view, release_view, now=now,
+        max_age_minutes=int(config.get("production", {}).get("health_evidence_max_age_minutes", 30)),
+    )
     roadmap = load_json(ROADMAP_STATUS)
     support = parse_support(SUPPORT.read_text(encoding="utf-8"))
     repair_prs = support_repair_prs(pulls)
@@ -731,7 +789,7 @@ def collect(api: Api, config: dict[str, Any]) -> dict[str, Any]:
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "main_sha": main_sha,
         "production": production_view,
-        "release_control": release_control_view(),
+        "release_control": release_view,
         "development_admission": development_admission_view(now=now),
         "validated_source": production.get("validated_source", {}),
         "pr_states": pr_states,
@@ -769,7 +827,9 @@ def render(board: dict[str, Any]) -> str:
         f"**Generated:** {board['generated_at']}  ",
         f"**Current main:** `{board['main_sha']}`  ",
         f"**Production revision:** `{prod.get('revision', 'unknown')}`  ",
-        "**Production revision basis:** last recorded observation, not a fresh live host check  ",
+        ("**Production revision basis:** native Root-protected last revalidation "
+         "(advisory, subject to freshness)  " if prod.get("source") == "native_host_revalidation_advisory"
+         else "**Production revision basis:** last recorded observation, not a fresh live host check  "),
         f"**Production health:** {prod.get('status', 'unknown')}  ",
         f"**Production evidence observed:** {prod.get('observed_at', 'unknown')}  ",
         f"**Production evidence freshness:** {prod.get('freshness', 'unknown')}"
@@ -940,7 +1000,10 @@ def render(board: dict[str, Any]) -> str:
             "- Production promotion must use an exact merged main SHA and the governed release preflight.",
         ]
     )
-    return "\n".join(lines).rstrip() + "\n"
+    body = "\n".join(lines).rstrip() + "\n"
+    if prod.get("source") == "native_host_revalidation_advisory":
+        body += "\n" + HOST_PRODUCTION_REPORT_MARKER + "\n"
+    return body
 
 
 def publish(
@@ -973,11 +1036,8 @@ def main() -> int:
     parser.add_argument("--repository", default=os.environ.get("GITHUB_REPOSITORY", ""))
     parser.add_argument("--token", default=os.environ.get("GITHUB_TOKEN", ""))
     parser.add_argument("--publish", action="store_true")
-    parser.add_argument("--host-production-report", action="store_true")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
-    if args.host_production_report and not args.publish:
-        parser.error("--host-production-report requires --publish")
 
     if not args.repository:
         raise SystemExit("ERROR: repository is required via --repository or GITHUB_REPOSITORY")
@@ -986,16 +1046,6 @@ def main() -> int:
     api = Api(args.repository, args.token)
     board = collect(api, config)
     body = render(board)
-    if args.host_production_report:
-        # The existing host production-closeout probe must have just verified
-        # the aligned deployment. Never label a stale repository snapshot as
-        # a host observation or grant release authority from this advisory.
-        production = board.get("production") or {}
-        if (production.get("status") != "aligned_and_healthy"
-                or production.get("freshness") != "fresh"):
-            raise SystemExit("ERROR: host production publication requires fresh verified evidence")
-        body = body.rstrip() + "\n\n" + HOST_PRODUCTION_REPORT_MARKER + "\n"
-
     if args.output:
         args.output.write_text(body, encoding="utf-8")
     else:

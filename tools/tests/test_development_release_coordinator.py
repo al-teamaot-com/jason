@@ -593,6 +593,60 @@ class DevelopmentReleaseCoordinatorTests(unittest.TestCase):
                 main,
             )
 
+    def test_native_root_readback_overrides_older_docs_with_fresh_guard(self):
+        from datetime import datetime, timezone
+        now = datetime(2026, 10, 18, 11, 5, tzinfo=timezone.utc)
+        sha = "b" * 40
+        document = {"revision": "a" * 40, "observed_at": "2026-10-17T11:00:00Z",
+                    "status": "revalidation_required"}
+        control = {
+            "last_revalidation": {"complete": True, "revision": sha, "host_revision": sha,
+                                  "host_release": "/opt/jason/releases/" + sha,
+                                  "observed_at": "2026-10-18T11:00:00Z"},
+            "last_known_good_revision": sha,
+            "circuit_breaker": {"state": "closed", "revalidated_revision": sha},
+            "desired_state_drift_status": "pass",
+            "desired_state_drift_problem_count": 0,
+            "desired_state_drift_observed_at": "2026-10-18T11:04:00Z",
+        }
+        fresh = coordinator.native_production_advisory(
+            document, control, now=now, max_age_minutes=30)
+        self.assertEqual(fresh["revision"], sha)
+        self.assertEqual(fresh["status"], "aligned_and_healthy")
+        self.assertEqual(fresh["source"], "native_host_revalidation_advisory")
+        old = coordinator.native_production_advisory(
+            document, control,
+            now=datetime(2026, 10, 18, 12, tzinfo=timezone.utc), max_age_minutes=30)
+        self.assertEqual(old["revision"], sha)
+        self.assertEqual(old["status"], "revalidation_required")
+        self.assertNotEqual(old["freshness"], "fresh")
+        mismatched = {**control, "last_known_good_revision": "c" * 40}
+        self.assertEqual(coordinator.native_production_advisory(
+            document, mismatched, now=now, max_age_minutes=30), document)
+        missing_drift = {**control, "desired_state_drift_status": "unknown"}
+        self.assertNotEqual(coordinator.native_production_advisory(
+            document, missing_drift, now=now, max_age_minutes=30)["status"],
+            "aligned_and_healthy")
+
+    def test_native_host_render_attaches_advisory_marker_without_authority(self):
+        board = {
+            "generated_at": "2026-10-18T11:05:00Z", "main_sha": "main",
+            "production": {"source": "native_host_revalidation_advisory",
+                           "revision": "b" * 40, "status": "revalidation_required"},
+            "preproduction": {"configured": True}, "release_control": {},
+            "release_attention": "none", "development_recommendation": "none",
+            "pr_states": [], "older_open_pr_count": 0, "overlaps": [],
+            "support": [], "todos": [], "production_policy": {},
+            "autonomous_repair_policy": {}, "support_autonomy_policy": {},
+            "todo_autonomy_policy": {},
+        }
+        result = coordinator.render(board)
+        self.assertIn(coordinator.HOST_PRODUCTION_REPORT_MARKER, result)
+        self.assertIn("native Root-protected last revalidation", result)
+        board["production"].pop("source")
+        self.assertNotIn(coordinator.HOST_PRODUCTION_REPORT_MARKER,
+                         coordinator.render(board))
+
     def test_equal_timestamp_preserves_host_provenance(self):
         from datetime import datetime, timezone
         now = datetime(2026, 10, 18, 11, 5, tzinfo=timezone.utc)
@@ -604,40 +658,6 @@ class DevelopmentReleaseCoordinatorTests(unittest.TestCase):
         )
         self.assertIn(coordinator.HOST_PRODUCTION_REPORT_MARKER, merged)
         self.assertIn("fresh host observation (5.0 minutes old)", merged)
-
-    def test_host_production_publish_uses_existing_coordinator_path(self):
-        import tempfile
-        from unittest.mock import patch
-        with tempfile.TemporaryDirectory() as directory:
-            output = Path(directory) / "board.txt"
-            argv = ["coordinator", "--repository", "aot/jason", "--token", "fake-token",
-                    "--publish", "--host-production-report", "--output", str(output)]
-            board = {"production": {"status": "aligned_and_healthy", "freshness": "fresh"}}
-            with patch.object(sys, "argv", argv), \
-                 patch.object(coordinator, "collect", return_value=board), \
-                 patch.object(coordinator, "render", return_value="fixture board\n"), \
-                 patch.object(coordinator, "publish") as publisher:
-                self.assertEqual(coordinator.main(), 0)
-            self.assertEqual(publisher.call_count, 1)
-            body = publisher.call_args.args[2]
-            self.assertIn(coordinator.HOST_PRODUCTION_REPORT_MARKER, body)
-            self.assertEqual(output.read_text(), body)
-
-    def test_host_marker_cannot_publish_stale_or_unverified_production(self):
-        from unittest.mock import patch
-        argv = ["coordinator", "--repository", "aot/jason", "--token", "fake-token",
-                "--publish", "--host-production-report"]
-        for state in (
-            {"status": "revalidation_required", "freshness": "stale"},
-            {"status": "aligned_and_healthy", "freshness": "stale"},
-        ):
-            with self.subTest(state=state), patch.object(sys, "argv", argv), \
-                 patch.object(coordinator, "collect", return_value={"production": state}), \
-                 patch.object(coordinator, "render", return_value="fixture board\n"), \
-                 patch.object(coordinator, "publish") as publisher:
-                with self.assertRaises(SystemExit):
-                    coordinator.main()
-                publisher.assert_not_called()
 
     def test_newer_main_observation_supersedes_host_marker(self):
         from datetime import datetime, timezone

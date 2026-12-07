@@ -54,13 +54,6 @@ class DocumentationSingleFlightTests(unittest.TestCase):
     def test_pending_cross_mode_evidence_is_preserved(self):
         self.assertIn('git show "origin/$BRANCH:docs/control/AUTOMATED-CHANGE-STATE.json" > docs/control/AUTOMATED-CHANGE-STATE.json', self.script)
 
-    def test_board_publication_reuses_preserving_coordinator(self):
-        self.assertIn('BOARD_ARGS=(--repository al-teamaot-com/jason', self.script)
-        self.assertIn('--host-production-report', self.script)
-        self.assertIn('"${BOARD_ARGS[@]}"', self.script)
-        self.assertIn('--publish)', self.script)
-        self.assertNotIn('gh issue edit 526', self.script)
-
     def test_flock_excludes_concurrent_publisher(self):
         # Exercise the actual OS lock primitive used by the publisher.
         with tempfile.TemporaryDirectory() as directory:

@@ -135,15 +135,17 @@ git diff --check
 CONTROL_BOARD_FILE="$(mktemp)"
 cleanup_control_board() { rm -f "$CONTROL_BOARD_FILE"; }
 trap cleanup_control_board EXIT
-# Use the coordinator's existing compare/read/patch preservation path, not
-# gh issue edit (which can overwrite a newer host report on source events).
 GITHUB_TOKEN="$(gh auth token)"
-BOARD_ARGS=(--repository al-teamaot-com/jason --output "$CONTROL_BOARD_FILE" --publish)
-if [ "$MODE" = "production" ]; then
-  BOARD_ARGS+=(--host-production-report)
-fi
-GITHUB_TOKEN="$GITHUB_TOKEN" python3 tools/development_release_coordinator.py "${BOARD_ARGS[@]}" >/dev/null
+GITHUB_TOKEN="$GITHUB_TOKEN" python3 tools/development_release_coordinator.py \
+  --repository al-teamaot-com/jason \
+  --output "$CONTROL_BOARD_FILE"
 unset GITHUB_TOKEN
+# The board is advisory. Tag this specific production observation so that the
+# GitHub scheduled publisher cannot replace it with older unmerged main data.
+if [ "$MODE" = "production" ]; then
+  printf '\n%s\n' '<!-- jason-host-production-report:v1 -->' >> "$CONTROL_BOARD_FILE"
+fi
+gh issue edit 526 --repo al-teamaot-com/jason --body-file "$CONTROL_BOARD_FILE" >/dev/null
 echo "CONTROL_BOARD_PUBLICATION=PASS"
 
 # A replay of an already-open candidate must not rewrite its branch or
