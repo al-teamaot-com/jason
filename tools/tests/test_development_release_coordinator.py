@@ -593,6 +593,52 @@ class DevelopmentReleaseCoordinatorTests(unittest.TestCase):
                 main,
             )
 
+    def test_equal_timestamp_preserves_host_provenance(self):
+        from datetime import datetime, timezone
+        now = datetime(2026, 10, 18, 11, 5, tzinfo=timezone.utc)
+        observed = "2026-10-18T11:00:00+00:00"
+        host = self._board_observation("b" * 40, observed, host=True)
+        later_source_event = self._board_observation("b" * 40, observed)
+        merged = coordinator.preserve_newer_host_board_observation(
+            later_source_event, host, now=now,
+        )
+        self.assertIn(coordinator.HOST_PRODUCTION_REPORT_MARKER, merged)
+        self.assertIn("fresh host observation (5.0 minutes old)", merged)
+
+    def test_host_production_publish_uses_existing_coordinator_path(self):
+        import tempfile
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "board.txt"
+            argv = ["coordinator", "--repository", "aot/jason", "--token", "fake-token",
+                    "--publish", "--host-production-report", "--output", str(output)]
+            board = {"production": {"status": "aligned_and_healthy", "freshness": "fresh"}}
+            with patch.object(sys, "argv", argv), \
+                 patch.object(coordinator, "collect", return_value=board), \
+                 patch.object(coordinator, "render", return_value="fixture board\n"), \
+                 patch.object(coordinator, "publish") as publisher:
+                self.assertEqual(coordinator.main(), 0)
+            self.assertEqual(publisher.call_count, 1)
+            body = publisher.call_args.args[2]
+            self.assertIn(coordinator.HOST_PRODUCTION_REPORT_MARKER, body)
+            self.assertEqual(output.read_text(), body)
+
+    def test_host_marker_cannot_publish_stale_or_unverified_production(self):
+        from unittest.mock import patch
+        argv = ["coordinator", "--repository", "aot/jason", "--token", "fake-token",
+                "--publish", "--host-production-report"]
+        for state in (
+            {"status": "revalidation_required", "freshness": "stale"},
+            {"status": "aligned_and_healthy", "freshness": "stale"},
+        ):
+            with self.subTest(state=state), patch.object(sys, "argv", argv), \
+                 patch.object(coordinator, "collect", return_value={"production": state}), \
+                 patch.object(coordinator, "render", return_value="fixture board\n"), \
+                 patch.object(coordinator, "publish") as publisher:
+                with self.assertRaises(SystemExit):
+                    coordinator.main()
+                publisher.assert_not_called()
+
     def test_newer_main_observation_supersedes_host_marker(self):
         from datetime import datetime, timezone
         now = datetime(2026, 10, 18, 11, 15, tzinfo=timezone.utc)
@@ -626,6 +672,38 @@ class DevelopmentReleaseCoordinatorTests(unittest.TestCase):
         self.assertEqual(len(api.writes), 1)
         self.assertEqual(api.writes[0][0], "/issues/526")
         self.assertIn("Production revision:** `" + "b" * 40 + "`", api.writes[0][1]["body"])
+
+    def test_real_publication_sequence_preserves_then_expires_host_evidence(self):
+        from datetime import datetime, timezone
+        class FakeApi:
+            token = "test-token"
+            def __init__(self, body):
+                self.body = body
+                self.writes = 0
+            def request(self, path, method="GET", payload=None):
+                if method == "GET":
+                    return {"body": self.body}
+                self.body = payload["body"]
+                self.writes += 1
+                return {}
+        at = "2026-10-18T11:00:00+00:00"
+        host = self._board_observation("b" * 40, at, host=True)
+        same_source = self._board_observation("b" * 40, at)
+        stale_main = self._board_observation("a" * 40, "2026-10-17T11:00:00+00:00")
+        api = FakeApi(host)
+        coordinator.publish(api, 526, same_source,
+                            now=datetime(2026, 10, 18, 11, 5, tzinfo=timezone.utc))
+        self.assertIn(coordinator.HOST_PRODUCTION_REPORT_MARKER, api.body)
+        coordinator.publish(api, 526, stale_main,
+                            now=datetime(2026, 10, 18, 11, 15, tzinfo=timezone.utc))
+        self.assertIn("Production revision:** `" + "b" * 40 + "`", api.body)
+        self.assertIn("fresh host observation (15.0 minutes old)", api.body)
+        coordinator.publish(api, 526, stale_main,
+                            now=datetime(2026, 10, 18, 12, 0, tzinfo=timezone.utc))
+        self.assertIn("Production revision:** `" + "b" * 40 + "`", api.body)
+        self.assertIn("Production health:** revalidation_required", api.body)
+        self.assertIn("Production circuit breaker:** unknown (host evidence stale)", api.body)
+        self.assertEqual(api.writes, 3)
 
     def test_sensitive_overlap_paths(self):
         self.assertTrue(coordinator.sensitive("implementation/runtime/app.py"))

@@ -84,6 +84,13 @@ protected-readback snapshots** for advisory status. Missing, invalid, or
 unreadable evidence remains explicitly unknown; the board never uses these
 snapshots to grant an owner approval, close the breaker, or deploy anything.
 
+The existing host documentation publisher uses this coordinator's
+read/compare/PATCH publication path for both source and verified production
+events. It marks only a fresh, validated production closeout as a host report,
+retains equally timed host evidence through a later source event, and lets
+GitHub-only refreshes expire stale breaker/drift assertions without changing
+Root policy. No new publisher service or production authority is introduced.
+
 Production documentation closeout is an accepted release gate. Failure to
 publish is not a reason to bypass that gate: the release must fail closed,
 preserve its rollback evidence, and report a separately remediable publication

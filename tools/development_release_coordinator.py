@@ -346,7 +346,7 @@ def preserve_newer_host_board_observation(
     now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     if prior is None or prior > now + timedelta(minutes=2):
         return new_body
-    if current is not None and prior <= current:
+    if current is not None and prior < current:
         return new_body
 
     age_minutes = max(0.0, (now - prior).total_seconds() / 60.0)
@@ -973,8 +973,11 @@ def main() -> int:
     parser.add_argument("--repository", default=os.environ.get("GITHUB_REPOSITORY", ""))
     parser.add_argument("--token", default=os.environ.get("GITHUB_TOKEN", ""))
     parser.add_argument("--publish", action="store_true")
+    parser.add_argument("--host-production-report", action="store_true")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
+    if args.host_production_report and not args.publish:
+        parser.error("--host-production-report requires --publish")
 
     if not args.repository:
         raise SystemExit("ERROR: repository is required via --repository or GITHUB_REPOSITORY")
@@ -983,6 +986,15 @@ def main() -> int:
     api = Api(args.repository, args.token)
     board = collect(api, config)
     body = render(board)
+    if args.host_production_report:
+        # The existing host production-closeout probe must have just verified
+        # the aligned deployment. Never label a stale repository snapshot as
+        # a host observation or grant release authority from this advisory.
+        production = board.get("production") or {}
+        if (production.get("status") != "aligned_and_healthy"
+                or production.get("freshness") != "fresh"):
+            raise SystemExit("ERROR: host production publication requires fresh verified evidence")
+        body = body.rstrip() + "\n\n" + HOST_PRODUCTION_REPORT_MARKER + "\n"
 
     if args.output:
         args.output.write_text(body, encoding="utf-8")
