@@ -1,8 +1,8 @@
 {
-  "candidate_sha": "3432bb8579da7f1ff5de0693a30f369f187f4e25",
-  "manifest_sha256": "25036ae63ba2a18e7bd703e4049a14534f68f8d6df5e9459691923cef2c9603c",
+  "candidate_sha": "8e5c56c90a24c8e7e63d4847b792850aaac6891c",
+  "manifest_sha256": "906c355ca677a49e96f4fa04d770f28f51716ba69a8a11fc68d0ccf0b68e768e",
   "production_authority": false,
-  "profile": "mcp-signed-teams-policy-report-v1",
+  "profile": "aot-autotask-service-metadata-v1",
   "schema_version": "3.0",
-  "scope_sha256": "9aad695d5de6fc8fb0369b4821aad98a97ebecd65a7c8aef3000ec4d404a4989"
+  "scope_sha256": "bcda1cc1a0c2e629ba65dd1328125d1653843730e9522c823d8446962a7a3882"
 }
