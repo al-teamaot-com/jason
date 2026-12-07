@@ -3,14 +3,18 @@
   "profile": "autotask-service-metadata-scoped-v1",
   "repository": "al-teamaot-com/jason",
   "reviewed_feature_sha": "5e8d2bc5a5f055b5c111fbd451d3b1ff90ed591a",
-  "snapshot_sha": "1024ef3e5f0475b41592a840b26ff503e5a10bc3",
-  "rollback_sha": "d1b8c196dadd4b672ec8ba47075f27bb61c98d63",
-  "snapshot_ref": "refs/heads/prep/autotask-service-metadata-exact-20261207",
+  "snapshot_sha": "8e5c56c90a24c8e7e63d4847b792850aaac6891c",
+  "rollback_sha": "29b9116d8054a31e87f86c43215936a589be8238",
+  "snapshot_ref": "refs/heads/prep/autotask-service-metadata-runtime-20261207",
   "changed_files": [
     "implementation/connectors/autotask/procurement_mutation_connector.py",
     "implementation/connectors/tests/test_autotask_procurement_mutation_connector.py"
   ],
   "scope_sha256": "ffd0cb8e504b1be57120e8cafb1ca3b24b9adf8dd2a959a985fa54b60f49804b",
   "production_approval_required": true,
-  "provider_write_approval_required": true
+  "provider_write_approval_required": true,
+  "preserve_host_revision": "d1b8c196dadd4b672ec8ba47075f27bb61c98d63",
+  "preserve_mcp_revision": "3432bb8579da7f1ff5de0693a30f369f187f4e25",
+  "preserve_mcp_image_id": "sha256:315e59d6884ba694d8efca7cfa59d493958b896fc68c2ddd83c274c25341aba0",
+  "rollback_runtime_image_id": "sha256:035d208c7a62250b61b985d5fd19bfac1621e65b035f4ff4306d9609321841b3"
 }
