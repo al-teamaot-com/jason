@@ -4558,7 +4558,10 @@ class RetiredManagerRefresh(EngineeringRetirement):
              and routing["artifact_sources"]["jason_self_heal_watchdog.py"]["sha256"]
                  == self.scope["protected_health_watchdog_digest"],
              "RETIRED_MANAGER_POSTFLIGHT_SIGNED_ROUTING")
-        self.control_timers()
+        if (self.scope or {}).get("advance_kind") == "pinned_controller_only":
+            self.wait_signed_controller_service_idle(self.control_timers)
+        else:
+            self.control_timers()
         result=self.coordinated_release_proof()
         need(result.get("schema_version")=="3.0"
              and result.get("source_sha")==self.scope["coordinated_source_sha"],
@@ -4589,10 +4592,41 @@ class RetiredManagerRefresh(EngineeringRetirement):
              and not os.path.lexists(self.receipt_path),
              "RETIRED_MANAGER_ROLLBACK_READBACK_FAILED")
 
+    def wait_signed_controller_service_idle(self, proof):
+        """Retry *only* a naturally finishing, known Root release worker.
+
+        The ordinary preflight still denies busy services. After the Owner has
+        signed the *exact* scope, an every-minute recovery invocation can begin
+        while re-attesting live state. Do not restart/cancel it or waive any
+        other preflight or receipt check. Strictly bound the wait to 90 seconds.
+        """
+        deadline = time.monotonic() + 90
+        prefix = "ENGINEERING_MANAGER_INSTALL_RETIRED_MANAGER_RELEASE_TRANSACTION_BUSY:"
+        while True:
+            try:
+                return proof()
+            except PermissionError as exc:
+                reason = str(exc)
+                if not reason.startswith(prefix):
+                    raise
+                name = reason[len(prefix):]
+                if name not in self.SERVICES_TO_DRAIN:
+                    raise
+                row = self.properties(name, False)
+                need(row.get("LoadState") == "loaded"
+                     and row.get("UnitFileState") == "static"
+                     and row.get("ActiveState") in ("active", "activating", "deactivating")
+                     and time.monotonic() < deadline,
+                     "RETIRED_MANAGER_RELEASE_TRANSACTION_BUSY_NOT_TRANSIENT:" + name)
+                time.sleep(2)
+
     def resume_timers(self):
         self.systemctl(["start", *self.LISTENERS])
         self.systemctl(["start", TIMERS[1]])
-        self.control_timers()
+        if (self.scope or {}).get("advance_kind") == "pinned_controller_only":
+            self.wait_signed_controller_service_idle(self.control_timers)
+        else:
+            self.control_timers()
 
     def wait_quiescent_readers(self):
         deadline=time.monotonic()+90
@@ -4637,7 +4671,13 @@ class RetiredManagerRefresh(EngineeringRetirement):
                                source_files=self.reviewed_source_files(),
                                operation_profile=self.source_profile())==self.code,
                  "RETIRED_MANAGER_SOURCE_CHANGED_AFTER_OWNER_APPROVAL")
-            need(self.inspect_refresh()==plan,
+            # A scheduled recovery tick may overlap this post-OAuth
+            # re-attestation. Wait for the exact known static worker to exit
+            # naturally; never accept a changed signed scope or unknown state.
+            observed = (self.wait_signed_controller_service_idle(self.inspect_refresh)
+                        if plan.get("advance_kind") == "pinned_controller_only"
+                        else self.inspect_refresh())
+            need(observed==plan,
                  "RETIRED_MANAGER_SCOPE_CHANGED_AFTER_OWNER_APPROVAL")
             self.n["directory"](STATE,0o700)
             self.directory.mkdir(mode=0o700)
