@@ -192,3 +192,25 @@ def test_quote_item_create_fails_closed_without_discount_and_type_controls() -> 
                 "quoteItemType": 1,
             },
         )
+
+
+@pytest.mark.parametrize("operation", ["autotask.service.create", "autotask.service.update"])
+def test_service_native_manufacturer_and_url_are_permitted(operation: str) -> None:
+    payload = {"name": "Synthetic DNS service"} if operation.endswith(".create") else {"id": 50}
+    payload.update({
+        "manufacturerServiceProvider": "DNSFilter",
+        "url": "https://www.dnsfilter.com/product/dnsfilter",
+    })
+    result = AutotaskProcurementMutationConnector._validated_payload(operation, payload)
+    assert result["manufacturerServiceProvider"] == "DNSFilter"
+    assert result["url"] == "https://www.dnsfilter.com/product/dnsfilter"
+    if operation.endswith(".update"):
+        assert result["id"] == 50
+
+
+@pytest.mark.parametrize("operation", ["autotask.service.create", "autotask.service.update"])
+def test_service_metadata_extension_does_not_allow_unapproved_fields(operation: str) -> None:
+    payload = {"name": "Synthetic DNS service"} if operation.endswith(".create") else {"id": 50}
+    payload["serviceLevelAgreementID"] = 1
+    with pytest.raises(PermissionError, match="AUTOTASK_PROCUREMENT_FIELD_NOT_ALLOWED"):
+        AutotaskProcurementMutationConnector._validated_payload(operation, payload)
