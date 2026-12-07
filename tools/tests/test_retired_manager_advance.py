@@ -459,6 +459,55 @@ def test_independent_root_host_accepts_only_linear_approved_advance(tmp_path, mo
     with pytest.raises(PermissionError):
         host.verified_manager_artifacts()
 
+    # The Root advance installer and manager guard already accept this exact
+    # signed controller-only receipt. The independent coordinated host must
+    # accept the *same* immutable lineage, or its post-install Python proof
+    # exits nonzero and rolls back the otherwise valid native transaction.
+    pinned = dict(
+        advance,
+        runner_sha256=refresh["runner_sha256"],
+        client_sha256=refresh["client_sha256"],
+        advance_kind="pinned_controller_only",
+        previous_host_sha256="a" * 64,
+        host_sha256="b" * 64,
+        previous_coordinator_sha256="c" * 64,
+        coordinator_sha256="d" * 64,
+    )
+    status["artifact_sources"]["release_manager_host_runner.py"]["sha256"] = refresh["runner_sha256"]
+    data[next_file] = blob(pinned)
+    data[host.MANAGER_GUARD] = next_guard
+    assert host.verified_manager_artifacts()["jason_self_heal_watchdog.py"][0] == \
+        legacy_root/"jason_self_heal_watchdog.py"
+
+    for mutation in (
+        "unchanged_host", "unchanged_coordinator", "malformed_pin",
+        "missing_pin", "foreign_key", "mixed_routing",
+    ):
+        tampered = dict(pinned)
+        if mutation == "unchanged_host":
+            tampered["host_sha256"] = tampered["previous_host_sha256"]
+        elif mutation == "unchanged_coordinator":
+            tampered["coordinator_sha256"] = tampered["previous_coordinator_sha256"]
+        elif mutation == "malformed_pin":
+            tampered["host_sha256"] = "bad"
+        elif mutation == "missing_pin":
+            del tampered["previous_coordinator_sha256"]
+        elif mutation == "foreign_key":
+            tampered["unreviewed_role"] = "Mail.Send"
+        elif mutation == "mixed_routing":
+            tampered["client_sha256"] = digest(b"unauthorized new client")
+        data[next_file] = blob(tampered)
+        with pytest.raises(PermissionError):
+            host.verified_manager_artifacts()
+    data[next_file] = blob(pinned)
+    # Retain the historical exact receipt contract; arbitrary new fields
+    # cannot be attached to a genuine runner/client successor.
+    historical_extra = dict(advance, host_sha256="b" * 64)
+    data[next_file] = blob(historical_extra)
+    status["artifact_sources"]["release_manager_host_runner.py"]["sha256"] = digest(next_runner)
+    with pytest.raises(PermissionError):
+        host.verified_manager_artifacts()
+
 
 @pytest.mark.parametrize("owner,mode,allowed", [
     (0, 0o755, True),
