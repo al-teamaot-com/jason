@@ -1,0 +1,16 @@
+{
+  "schema_version": "1.0",
+  "profile": "autotask-service-metadata-scoped-v1",
+  "repository": "al-teamaot-com/jason",
+  "reviewed_feature_sha": "5e8d2bc5a5f055b5c111fbd451d3b1ff90ed591a",
+  "snapshot_sha": "1024ef3e5f0475b41592a840b26ff503e5a10bc3",
+  "rollback_sha": "d1b8c196dadd4b672ec8ba47075f27bb61c98d63",
+  "snapshot_ref": "refs/heads/prep/autotask-service-metadata-exact-20261207",
+  "changed_files": [
+    "implementation/connectors/autotask/procurement_mutation_connector.py",
+    "implementation/connectors/tests/test_autotask_procurement_mutation_connector.py"
+  ],
+  "scope_sha256": "ffd0cb8e504b1be57120e8cafb1ca3b24b9adf8dd2a959a985fa54b60f49804b",
+  "production_approval_required": true,
+  "provider_write_approval_required": true
+}
