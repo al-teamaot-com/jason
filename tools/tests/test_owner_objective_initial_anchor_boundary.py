@@ -1162,3 +1162,82 @@ def test_expired_root_delivery_without_canonical_record_is_inert_only(
         with pytest.raises(PermissionError):
             host._settled(snapshot)
     assert {file.name: file.read_bytes() for file in folder.iterdir()} == before
+
+
+@pytest.mark.parametrize(("mutation", "expected"), [
+    ("valid", "selected"),
+    ("empty", "none"),
+    ("readback", "none"),
+    ("extra_field", "deny"),
+    ("foreign_step", "deny"),
+    ("invalid_id", "deny"),
+    ("bad_filename", "deny"),
+    ("double_execute", "deny"),
+    ("symlink", "deny"),
+])
+def test_original_inflight_signed_root_packet_selector_is_narrow_and_readonly(
+    tmp_path, monkeypatch, mutation, expected
+):
+    """The fixed original executor supplies its own signed packet identity only."""
+    import hashlib
+
+    spool = tmp_path / "native"
+    requests = spool / "requests"
+    requests.mkdir(parents=True)
+    monkeypatch.setattr(p, "SPOOL", spool)
+    aid = "planapproval-objective-" + "c" * 32
+
+    def write_packet(value, *, bad_name=False):
+        data = json.dumps(value, sort_keys=True).encode()
+        filename = ("0" * 64 if bad_name else hashlib.sha256(data).hexdigest()) + ".json"
+        path = requests / filename
+        path.write_bytes(data)
+        path.chmod(0o600)
+        if os.geteuid() == 0:
+            os.chown(path, 1000, 1000)
+        return path
+
+    if mutation == "empty":
+        assert install.original_inflight_initial_signed_id(p) is None
+        return
+    record = {
+        "schema_version": "1.0", "operation": "execute",
+        "approval_id": aid, "step_index": 0,
+        "signed_envelope": {"message_id": "original-signed-gateway-message"},
+        "observation_id": "a" * 32,
+    }
+    if mutation == "readback":
+        record["operation"] = "readback"
+    if mutation == "extra_field":
+        record["unreviewed_argument"] = True
+    if mutation == "foreign_step":
+        record["step_index"] = 1
+    if mutation == "invalid_id":
+        record["approval_id"] = "untrusted-id"
+    original = write_packet(record, bad_name=mutation == "bad_filename")
+    if mutation == "double_execute":
+        write_packet({**record, "observation_id": "b" * 32})
+    if mutation == "symlink":
+        original.unlink()
+        original.symlink_to(requests / "nonexistent")
+    original_bytes = {
+        x.name: (x.read_bytes() if not x.is_symlink() else None)
+        for x in requests.iterdir()
+    }
+    if expected == "deny":
+        with pytest.raises((PermissionError, OSError)):
+            install.original_inflight_initial_signed_id(p)
+    else:
+        assert install.original_inflight_initial_signed_id(p) == (
+            aid if expected == "selected" else None)
+    assert {
+        x.name: (x.read_bytes() if not x.is_symlink() else None)
+        for x in requests.iterdir()
+    } == original_bytes
+
+
+def test_original_signed_native_cli_wires_exact_root_packet_identity():
+    import inspect
+    source = inspect.getsource(install.main)
+    assert "host._initial_preflight_own_id = original_inflight_initial_signed_id(p)" in source
+    assert "host._initial_preflight_scope = args.scope" in source
