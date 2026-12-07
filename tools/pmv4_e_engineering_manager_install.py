@@ -4605,11 +4605,23 @@ class RetiredManagerRefresh(EngineeringRetirement):
                  and time.monotonic()<deadline,
                  "RETIRED_MANAGER_WATCHDOG_DID_NOT_EXIT_NATURALLY")
             time.sleep(2)
+        # Stopping the listener prevents *new* jobs, but it does not
+        # synchronously terminate a request worker already running when
+        # cutover began. Give only these two known static Root services the
+        # remaining bounded quiescence window to finish naturally. Never
+        # force-stop them or extend the original watchdog deadline.
         for name in self.SERVICES_TO_DRAIN:
-            row=self.properties(name,False)
-            need(row.get("ActiveState")=="inactive"
-                 and row.get("MainPID","0") in ("","0"),
-                 "RETIRED_MANAGER_RELEASE_SERVICE_BUSY_DURING_CUTOVER")
+            while True:
+                row=self.properties(name,False)
+                if (row.get("ActiveState")=="inactive"
+                        and row.get("MainPID","0") in ("","0")):
+                    break
+                need(row.get("LoadState")=="loaded"
+                     and row.get("UnitFileState")=="static"
+                     and row.get("ActiveState") in ("active","activating","deactivating")
+                     and time.monotonic()<deadline,
+                     "RETIRED_MANAGER_RELEASE_SERVICE_BUSY_DURING_CUTOVER")
+                time.sleep(2)
 
     def apply_refresh(self, plan, scope_sha):
         need(scope_sha==digest(canon(plan)),
