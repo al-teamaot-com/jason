@@ -648,6 +648,11 @@ def test_original_signed_unclaimed_expiry_requires_verified_gateway_and_no_claim
     ("receipt_unexpired", False), ("receipt_native_claim", False),
     ("valid_prepare_receipt", True), ("prepare_wrong_rollback", False),
     ("prepare_third_packet", False),
+    ("own_signed_execute", True), ("own_signed_wrong_envelope", False),
+    ("own_signed_wrong_scope", False), ("own_signed_extra_field", False),
+    ("own_signed_missing_receipt", False), ("own_signed_native_claim", False),
+    ("own_signed_wrong_phase", False), ("own_signed_expired", False),
+    ("own_signed_no_packet", False),
 ])
 def test_expired_signed_unclaimed_plan_matches_original_canonical_decision_only(
     tmp_path, monkeypatch, change, accepted
@@ -658,18 +663,29 @@ def test_expired_signed_unclaimed_plan_matches_original_canonical_decision_only(
 
     aid = "planapproval-objective-" + "c" * 32
     now = datetime.now(timezone.utc)
-    cutoff = now + timedelta(minutes=8) if change in ("unexpired", "receipt_unexpired") else now - timedelta(minutes=8)
+    own_signed = change.startswith("own_signed_")
+    cutoff = (now + timedelta(minutes=8) if change in ("unexpired", "receipt_unexpired")
+              or own_signed and change != "own_signed_expired"
+              else now - timedelta(minutes=8))
     signed_at = cutoff - timedelta(minutes=3)
     scope = {"expires_at": cutoff.isoformat(),
              "allowed_capabilities": ["release.approval.maintenance.refresh"]}
     signed_proof = {"evidence_sha256": "e" * 64, "plan_fingerprint": "f" * 64,
                     "signed_envelope": {"message_id": "signed-original"}}
+    arguments = ({"action_id": p.INITIAL_ANCHOR_ACTION,
+                  "scope_schema_id": p.INITIAL_ANCHOR_SCHEMA,
+                  "component_id": "approval-infrastructure",
+                  "candidate_sha": "d" * 40, "rollback_sha": "b" * 40,
+                  "scope_sha256": ("0" if change == "own_signed_wrong_scope" else "a") * 64,
+                  "manifest_sha256": "e" * 64} if own_signed else {})
+    material = {"requests": [{"capability_name": "release.approval.maintenance.refresh",
+                              "capability_version": "1.0.0", "arguments": arguments}]}
     root = tmp_path / "root"
     folder = root / aid
     folder.mkdir(parents=True)
     (folder / "enrollment.json").write_text(json.dumps({
         "approval_id": aid, "plan_fingerprint": "f" * 64,
-        "material": {"scope": scope}}))
+        "material": {**material, "scope": scope}}))
     (folder / "verified-decision.json").write_text(json.dumps(signed_proof))
     for name in ("delivery.json", "delivery-claim.json"):
         (folder / name).write_text("{}")
@@ -689,14 +705,14 @@ def test_expired_signed_unclaimed_plan_matches_original_canonical_decision_only(
             CREATE TABLE approval_continuation_claims(approval_id TEXT);
             CREATE TABLE universal_plan_step_results(approval_id TEXT);
         """)
-        material = {"requests": [{"capability_name": "release.approval.maintenance.refresh",
-                                  "arguments": {}}]}
         db.execute("INSERT INTO universal_plan_requests VALUES(?,?)",
                    (aid, json.dumps(material)))
         db.execute("INSERT INTO universal_plan_progress VALUES(?,?,?)",
-                   (aid, "blocked" if change == "wrong_phase" or
+                   (aid, "running" if own_signed and change != "own_signed_wrong_phase"
+                         else "blocked" if change == "wrong_phase" or
                          change.startswith("blocked_") else "indeterminate",
                     json.dumps({"reason_code":
+                        None if own_signed else
                         "decision_validation_OperationalError"
                         if change in ("blocked_signed_validation_error",
                                       "blocked_missing_receipt",
@@ -711,7 +727,8 @@ def test_expired_signed_unclaimed_plan_matches_original_canonical_decision_only(
                        "0" * 64 if change == "wrong_receipt_hash" else "e" * 64),
                    "channel_response_id": "signed-original", "approver_identity_id": "owner",
                    "decided_at": signed_at.isoformat()}
-        if change not in ("missing_receipt", "blocked_missing_receipt"):
+        if change not in ("missing_receipt", "blocked_missing_receipt",
+                          "own_signed_missing_receipt"):
             db.execute("INSERT INTO approval_decision_receipts VALUES(?,?)",
                        (aid, json.dumps(receipt)))
         if change != "missing_grant":
@@ -720,7 +737,8 @@ def test_expired_signed_unclaimed_plan_matches_original_canonical_decision_only(
             db.execute("INSERT INTO plan_grants VALUES(?,?,?,?,?,?)",
                        ("plan-" + aid, aid, "owner", "f" * 64,
                         json.dumps(chosen), signed_at.isoformat()))
-        if change in ("native_claim", "receipt_native_claim", "blocked_native_claim"):
+        if change in ("native_claim", "receipt_native_claim", "blocked_native_claim",
+                      "own_signed_native_claim"):
             db.execute("INSERT INTO approval_continuation_claims VALUES(?)", (aid,))
         if change == "native_result":
             db.execute("INSERT INTO universal_plan_step_results VALUES(?)", (aid,))
@@ -737,6 +755,29 @@ def test_expired_signed_unclaimed_plan_matches_original_canonical_decision_only(
                           "delivery.json", "verified-decision.json")}}}
     monkeypatch.setattr(install, "run", lambda *a, **kw: json.dumps(recorded).encode())
     host = install.InitialAnchorHost(p, "d" * 40, "d" * 40)
+    if own_signed:
+        review_offer = tmp_path / "initial-offer.json"
+        review_offer.write_text(json.dumps({
+            "action_id": p.INITIAL_ANCHOR_ACTION,
+            "scope_schema_id": p.INITIAL_ANCHOR_SCHEMA,
+            "candidate_sha": "d" * 40, "reviewed_sha": "d" * 40,
+            "rollback_sha": "b" * 40, "scope_sha256": "a" * 64,
+            "manifest_sha256": "e" * 64}))
+        monkeypatch.setattr(p, "INITIAL_ANCHOR_OFFER", review_offer)
+        host._native_teams_review = True
+        host._initial_lock = object()
+        if change != "own_signed_no_packet":
+            import hashlib
+            packet = {"schema_version": "1.0", "operation": "execute",
+                      "approval_id": aid, "step_index": 0,
+                      "signed_envelope": ({"message_id": "altered"}
+                          if change == "own_signed_wrong_envelope"
+                          else signed_proof["signed_envelope"]),
+                      "observation_id": "e" * 32}
+            if change == "own_signed_extra_field":
+                packet["foreign"] = True
+            raw = json.dumps(packet, sort_keys=True).encode()
+            (spool / "requests" / (hashlib.sha256(raw).hexdigest() + ".json")).write_bytes(raw)
     if change in ("valid_receipt", "valid_prepare_receipt",
                   "prepare_wrong_rollback", "prepare_third_packet") or change.startswith("receipt_"):
         import hashlib
@@ -779,6 +820,12 @@ def test_expired_signed_unclaimed_plan_matches_original_canonical_decision_only(
                     "observation_id": "c" * 32})
     if accepted:
         assert host._settled(recorded) == recorded
+        if own_signed:
+            other = {"status": "verified", "records": {"original.json": "a" * 64}}
+            result = host._native_before_own_delivery({
+                "retained_plans": {**recorded, "independent": other}})
+            assert result["retained_plans"] == {"independent": other}
+            assert host._initial_own_signed_id == aid
         return
     with pytest.raises(PermissionError, match="INITIAL_NATIVE_QUEUE_BUSY|INITIAL_ORIGINAL_APPROVAL_STILL_ACTIVE|INITIAL_EXPIRED_SIGNED_UNCLAIMED_PROOF"):
         host._settled(recorded)

@@ -2224,7 +2224,9 @@ class InitialAnchorHost(RefreshHost):
     def _settled(self, expected):
         p = self.p
         self._initial_own_delivery_id = None
+        self._initial_own_signed_id = None
         own_delivery_id = None
+        own_signed_id = None
         benign_receipt = None
         benign_receipt_verified = False
         pending = tuple((p.SPOOL / "requests").iterdir())
@@ -2327,6 +2329,51 @@ class InitialAnchorHost(RefreshHost):
                      "INITIAL_NATIVE_QUEUE_BUSY")
                 if kind == "deliver":
                     own_delivery_id = approval_id
+            elif (kind in ("execute", "readback") and self._native_teams_review
+                  and getattr(self, "_initial_review_rollback", None) is None):
+                # The original worker retains its own signed packet while
+                # performing the first-trust preflight. Only that exact
+                # delivered, signed and still-unclaimed Root plan can be
+                # excluded from its already-published before-state.
+                need(set(request) == {"schema_version", "operation", "approval_id",
+                                      "step_index", "signed_envelope", "observation_id"}
+                     and type(request.get("step_index")) is int
+                     and request["step_index"] == 0
+                     and isinstance(request.get("approval_id"), str)
+                     and re.fullmatch(r"planapproval-objective-[0-9a-f]{32}",
+                                      request["approval_id"]) is not None
+                     and isinstance(request.get("signed_envelope"), dict)
+                     and isinstance(request.get("observation_id"), str)
+                     and re.fullmatch(r"[0-9a-f]{32}", request["observation_id"]) is not None,
+                     "INITIAL_NATIVE_QUEUE_BUSY")
+                own_signed_id = request["approval_id"]
+                enrolled = json.loads(read(p.PRIVATE / own_signed_id / "enrollment.json",
+                                           0, 0o600))
+                verified = json.loads(read(p.PRIVATE / own_signed_id / "verified-decision.json",
+                                           0, 0o600))
+                offer = json.loads(read(p.INITIAL_ANCHOR_OFFER, 0, 0o444,
+                                        maximum=p.INITIAL_ANCHOR_OFFER_MAX_BYTES))
+                material = enrolled.get("material", {})
+                steps = material.get("requests") if isinstance(material, dict) else None
+                step = steps[0] if isinstance(steps, list) and len(steps) == 1 else None
+                args = step.get("arguments") if isinstance(step, dict) else None
+                need(enrolled.get("approval_id") == own_signed_id
+                     and verified.get("signed_envelope") == request["signed_envelope"]
+                     and isinstance(args, dict)
+                     and step.get("capability_name") == "release.approval.maintenance.refresh"
+                     and step.get("capability_version") == "1.0.0"
+                     and offer.get("action_id") == p.INITIAL_ANCHOR_ACTION
+                     and offer.get("scope_schema_id") == p.INITIAL_ANCHOR_SCHEMA
+                     and offer.get("candidate_sha") == self.candidate
+                     and offer.get("reviewed_sha") == self.reviewed
+                     and args.get("action_id") == p.INITIAL_ANCHOR_ACTION
+                     and args.get("scope_schema_id") == p.INITIAL_ANCHOR_SCHEMA
+                     and args.get("component_id") == "approval-infrastructure"
+                     and args.get("candidate_sha") == self.candidate
+                     and args.get("rollback_sha") == offer.get("rollback_sha")
+                     and args.get("scope_sha256") == offer.get("scope_sha256")
+                     and args.get("manifest_sha256") == offer.get("manifest_sha256"),
+                     "INITIAL_NATIVE_QUEUE_BUSY")
             else:
                 need(request.get("component_id") == "approval-infrastructure"
                      and isinstance(request.get("observation_id"), str)
@@ -2405,7 +2452,13 @@ class InitialAnchorHost(RefreshHost):
                               "decision_validation_OperationalError"))
                         and names == {"enrollment.json", "delivery-claim.json",
                                      "delivery.json", "verified-decision.json"})
-                    if expired_signed_unclaimed:
+                    own_signed_unclaimed = (
+                        own_signed_id == approval_id and now < cutoff
+                        and phase == "running" and progress is not None
+                        and json.loads(progress).get("reason_code") is None
+                        and names == {"enrollment.json", "delivery-claim.json",
+                                     "delivery.json", "verified-decision.json"})
+                    if expired_signed_unclaimed or own_signed_unclaimed:
                         # Root's isolated probe verified the original Ed25519
                         # signature and exact no-claim file closure above.
                         # Match its immutable human decision against the
@@ -2445,6 +2498,9 @@ class InitialAnchorHost(RefreshHost):
                                             " WHERE approval_id=? LIMIT 1",
                                             (approval_id,)).fetchone() is None,
                                  "INITIAL_EXPIRED_SIGNED_UNCLAIMED_PROOF")
+                        if own_signed_unclaimed:
+                            own_delivery_id = approval_id
+                            self._initial_own_signed_id = approval_id
                         continue
                     need(expiry == proposal["scope"]["expires_at"]
                          and cutoff.tzinfo is not None
@@ -2484,9 +2540,13 @@ class InitialAnchorHost(RefreshHost):
              "INITIAL_OWN_DELIVERY_READ_ONLY")
         records = observed.get("retained_plans")
         row = records.get(own) if isinstance(records, dict) else None
+        signed_own = getattr(self, "_initial_own_signed_id", None) == own
+        expected_names = ({"enrollment.json", "delivery-claim.json",
+                           "delivery.json", "verified-decision.json"} if signed_own
+                          else {"enrollment.json"})
         need(isinstance(row, dict) and row.get("status") == "awaiting_step"
              and isinstance(row.get("records"), dict)
-             and set(row["records"]) == {"enrollment.json"},
+             and set(row["records"]) == expected_names,
              "INITIAL_OWN_UNSIGNED_SCOPE")
         # Preserve the full verified live snapshot above. The in-flight
         # enrollment did not exist when this Root-owned offer was published.
