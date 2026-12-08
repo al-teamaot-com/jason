@@ -567,6 +567,10 @@ def test_signed_root_preflight_requires_original_store_profile_and_intent_absent
             return p.canonical(review)
         raise AssertionError("unexpected original Root file "+str(path))
     monkeypatch.setattr(installed,"verify_bundle",lambda *args,**kwargs:p)
+    # The fixture is the idle original Root queue, not a native execute.
+    # Separate security tests validate the real queued packet custody/shape.
+    monkeypatch.setattr(installed,"original_inflight_initial_signed_id",
+                        lambda plan:None)
     monkeypatch.setattr(installed,"InitialAnchorHost",lambda *args:host)
     monkeypatch.setattr(installed,"read",exact_read)
     monkeypatch.setattr(p,"initial_anchor_offer",lambda plan:offer)

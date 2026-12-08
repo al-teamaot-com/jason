@@ -129,6 +129,49 @@ def test_receipt_validation_denies_mismatched_prior_and_noop_advance():
             guard.validate_manager_advance(change, first, blob(first), parent, raw)
 
 
+def test_controller_only_advance_has_exact_new_pins_without_routing_change():
+    parent, raw, first, second, _ = accepted_fixture()
+    unchanged = dict(second,
+        runner_sha256=first["runner_sha256"],
+        client_sha256=first["client_sha256"],
+        advance_kind="pinned_controller_only",
+        previous_host_sha256="a"*64,
+        host_sha256="b"*64,
+        previous_coordinator_sha256="c"*64,
+        coordinator_sha256="d"*64)
+    assert guard.validate_manager_advance(unchanged, first, blob(first), parent, raw) == unchanged
+    for mutation in ("same_host", "same_coordinator", "bad_hash",
+                     "remove_field", "arbitrary", "route_change"):
+        altered = dict(unchanged)
+        if mutation == "same_host":
+            altered["host_sha256"] = altered["previous_host_sha256"]
+        if mutation == "same_coordinator":
+            altered["coordinator_sha256"] = altered["previous_coordinator_sha256"]
+        if mutation == "bad_hash":
+            altered["coordinator_sha256"] = "0"
+        if mutation == "remove_field":
+            del altered["previous_host_sha256"]
+        if mutation == "arbitrary":
+            altered["provider_writes"] = True
+        if mutation == "route_change":
+            altered["client_sha256"] = "1"*64
+        with pytest.raises(PermissionError, match="RETIRED_MANAGER_ADVANCE_SCOPE"):
+            guard.validate_manager_advance(altered, first, blob(first), parent, raw)
+
+
+def test_legacy_advance_receipt_schema_is_not_extended():
+    parent, raw, first, second, _ = accepted_fixture()
+    assert guard.validate_manager_advance(second, first, blob(first), parent, raw) == second
+    for mutation in ("kind", "foreign_pin"):
+        altered=dict(second)
+        if mutation == "kind":
+            altered["advance_kind"] = "pinned_controller_only"
+        else:
+            altered["host_sha256"] = "b"*64
+        with pytest.raises(PermissionError, match="RETIRED_MANAGER_ADVANCE_SCOPE"):
+            guard.validate_manager_advance(altered, first, blob(first), parent, raw)
+
+
 def test_native_successor_reuses_original_transaction_surface():
     obj = native.RetiredManagerAdvance("8"*40, {}, {}, {
         "tools/pmv4_e_engineering_manager_guard.py": Path(
@@ -253,6 +296,48 @@ def test_native_advance_preflight_reuses_exact_accepted_scope(monkeypatch):
         assert later["before"][str(path)] == later["after"][str(path)]
     assert later["before"][str(native.LIB/"release_manager_host_runner.py")] !=            later["after"][str(native.LIB/"release_manager_host_runner.py")]
 
+    # Rehearse a host+coordinator-only advance in this existing native
+    # transaction: the accepted release runner and client are byte-identical
+    # to source. The signed receipt must bind the independent controller pins.
+    old_runner = obj.code["tools/release_manager_host_runner.py"]
+    old_client = obj.code["tools/" + native.CLIENT]
+    snapshots[native.LIB / "release_manager_host_runner.py"] = native.image(
+        old_runner, 1000, 0o755)
+    snapshots[native.LIB / native.CLIENT] = native.image(old_client, 1000, 0o600)
+    records[historical / "release_manager_host_runner.py"] = old_runner
+    records[historical / native.CLIENT] = old_client
+    first["runner_sha256"] = digest(old_runner)
+    first["client_sha256"] = digest(old_client)
+    records[native.RETIRED_MANAGER_REFRESH] = blob(first)
+    mail_scope = obj.inspect_refresh()
+    assert mail_scope["advance_kind"] == "pinned_controller_only"
+    assert mail_scope["old_runner_sha256"] == mail_scope["new_runner_sha256"]
+    assert mail_scope["old_client_sha256"] == mail_scope["new_client_sha256"]
+    for path in (native.LIB / "release_manager_host_runner.py",
+                 native.LIB / native.CLIENT,
+                 native.COORDINATED_NORMAL_OWNER_PROOF,
+                 native.COORDINATED_NATIVE_DISPATCH,
+                 native.NATIVE_RELEASE_HOST_RECONCILER):
+        assert mail_scope["before"][str(path)] == mail_scope["after"][str(path)]
+    obj.approval_bytes = b"exact signed controller-only owner approval"
+    receipt = json.loads(obj.receipt_from_approval(
+        "2026-12-07T00:00:00+00:00", owner, digest(mail_scope)))
+    assert receipt["advance_kind"] == "pinned_controller_only"
+    assert receipt["host_sha256"] == mail_scope["new_host_sha256"]
+    assert receipt["coordinator_sha256"] == mail_scope["new_coordinator_sha256"]
+    assert receipt["previous_host_sha256"] == mail_scope["old_host_sha256"]
+    assert receipt["previous_coordinator_sha256"] == mail_scope["old_coordinator_sha256"]
+    old_reviewed_coordinator = obj.code["tools/scoped_backport_coordinated.py"]
+    obj.code["tools/scoped_backport_coordinated.py"] = coordinator_before
+    with pytest.raises(PermissionError, match="RETIRED_MANAGER_CONTROLLER_ONLY_SCOPE"):
+        obj.inspect_refresh()
+    obj.code["tools/scoped_backport_coordinated.py"] = old_reviewed_coordinator
+    old_reviewed_host = obj.code["tools/scoped_backport_coordinated_host.py"]
+    obj.code["tools/scoped_backport_coordinated_host.py"] = snapshots[native.COORDINATED_HOST][0]
+    with pytest.raises(PermissionError, match="RETIRED_MANAGER_CONTROLLER_ONLY_SCOPE"):
+        obj.inspect_refresh()
+    obj.code["tools/scoped_backport_coordinated_host.py"] = old_reviewed_host
+
     # The actual Jason Root reconciler still uses only the legacy v1 proof;
     # no unrelated Root worker bytes may be replaced or v2 pin injected.
     legacy_root_worker = (
@@ -374,6 +459,64 @@ def test_independent_root_host_accepts_only_linear_approved_advance(tmp_path, mo
     with pytest.raises(PermissionError):
         host.verified_manager_artifacts()
 
+    # The Root advance installer and manager guard already accept this exact
+    # signed controller-only receipt. The independent coordinated host must
+    # accept the *same* immutable lineage, or its post-install Python proof
+    # exits nonzero and rolls back the otherwise valid native transaction.
+    pinned = dict(
+        advance,
+        runner_sha256=refresh["runner_sha256"],
+        client_sha256=refresh["client_sha256"],
+        advance_kind="pinned_controller_only",
+        previous_host_sha256="a" * 64,
+        host_sha256="b" * 64,
+        previous_coordinator_sha256="c" * 64,
+        coordinator_sha256="d" * 64,
+    )
+    status["artifact_sources"]["release_manager_host_runner.py"]["sha256"] = refresh["runner_sha256"]
+    data[next_file] = blob(pinned)
+    data[host.MANAGER_GUARD] = next_guard
+    # Both independently pinned readers must agree on the SAME one-use
+    # signed receipt; a future one-sided change must fail these regressions.
+    assert guard.validate_manager_advance(
+        pinned, refresh, raw_refresh, retirement, raw_retired
+    ) == pinned
+    assert host.verified_manager_artifacts()["jason_self_heal_watchdog.py"][0] == \
+        legacy_root/"jason_self_heal_watchdog.py"
+
+    for mutation in (
+        "unchanged_host", "unchanged_coordinator", "malformed_pin",
+        "missing_pin", "foreign_key", "mixed_routing",
+    ):
+        tampered = dict(pinned)
+        if mutation == "unchanged_host":
+            tampered["host_sha256"] = tampered["previous_host_sha256"]
+        elif mutation == "unchanged_coordinator":
+            tampered["coordinator_sha256"] = tampered["previous_coordinator_sha256"]
+        elif mutation == "malformed_pin":
+            tampered["host_sha256"] = "bad"
+        elif mutation == "missing_pin":
+            del tampered["previous_coordinator_sha256"]
+        elif mutation == "foreign_key":
+            tampered["unreviewed_role"] = "Mail.Send"
+        elif mutation == "mixed_routing":
+            tampered["client_sha256"] = digest(b"unauthorized new client")
+        data[next_file] = blob(tampered)
+        with pytest.raises(PermissionError):
+            guard.validate_manager_advance(
+                tampered, refresh, raw_refresh, retirement, raw_retired
+            )
+        with pytest.raises(PermissionError):
+            host.verified_manager_artifacts()
+    data[next_file] = blob(pinned)
+    # Retain the historical exact receipt contract; arbitrary new fields
+    # cannot be attached to a genuine runner/client successor.
+    historical_extra = dict(advance, host_sha256="b" * 64)
+    data[next_file] = blob(historical_extra)
+    status["artifact_sources"]["release_manager_host_runner.py"]["sha256"] = digest(next_runner)
+    with pytest.raises(PermissionError):
+        host.verified_manager_artifacts()
+
 
 @pytest.mark.parametrize("owner,mode,allowed", [
     (0, 0o755, True),
@@ -403,3 +546,161 @@ def test_accepted_controller_history_directory_requires_exact_root_0755(owner, m
     else:
         with pytest.raises(ScopedBackportDenied, match="ROOT_STATE_DIRECTORY_OWNER_MODE"):
             root_directory(SyntheticDirectory(), mode=0o755)
+
+def test_retired_controller_cutover_waits_for_existing_request_to_exit(monkeypatch):
+    """No restart, no request cancellation: wait only for in-flight Root work."""
+    from tools import pmv4_e_engineering_manager_install as native
+    inst=object.__new__(native.RetiredManagerAdvance)
+    states={
+        native.SERVICES[1]: [
+            {"LoadState":"loaded","UnitFileState":"static","ActiveState":"inactive","MainPID":"0"}
+        ],
+        "jason-scoped-backport-requests.service":[
+            {"LoadState":"loaded","UnitFileState":"static","ActiveState":"active","MainPID":"345"},
+            {"LoadState":"loaded","UnitFileState":"static","ActiveState":"deactivating","MainPID":"345"},
+            {"LoadState":"loaded","UnitFileState":"static","ActiveState":"inactive","MainPID":"0"},
+        ],
+        "jason-scoped-backport-recovery.service":[
+            {"LoadState":"loaded","UnitFileState":"static","ActiveState":"inactive","MainPID":"0"}
+        ],
+    }
+    observed=[]
+    def read(name, _user):
+        observed.append(name)
+        return states[name].pop(0)
+    monkeypatch.setattr(inst,"properties",read)
+    sleeps=[]
+    monkeypatch.setattr(native.time,"sleep",lambda seconds:sleeps.append(seconds))
+    monkeypatch.setattr(native.time,"monotonic",lambda:100.0)
+    inst.wait_quiescent_readers()
+    assert sleeps==[2,2]
+    assert observed.count("jason-scoped-backport-requests.service")==3
+    assert observed[-1]=="jason-scoped-backport-recovery.service"
+
+
+def test_retired_controller_cutover_rejects_persistent_or_foreign_worker(monkeypatch):
+    from tools import pmv4_e_engineering_manager_install as native
+    inst=object.__new__(native.RetiredManagerAdvance)
+    inactive={"LoadState":"loaded","UnitFileState":"static","ActiveState":"inactive","MainPID":"0"}
+    busy={"LoadState":"loaded","UnitFileState":"static","ActiveState":"active","MainPID":"345"}
+    monkeypatch.setattr(native.time,"sleep",lambda seconds:None)
+    for state, times in [
+        (busy,iter([100.0, 110.0, 200.0])),
+        ({**busy,"UnitFileState":"enabled"},iter([100.0,110.0])),
+        ({**busy,"LoadState":"masked"},iter([100.0,110.0]))
+    ]:
+        monkeypatch.setattr(native.time,"monotonic",lambda:next(times))
+        monkeypatch.setattr(inst,"properties",lambda name,_user:(
+            inactive if name==native.SERVICES[1]
+            else state if name=="jason-scoped-backport-requests.service"
+            else inactive
+        ))
+        with pytest.raises(PermissionError,match="RETIRED_MANAGER_RELEASE_SERVICE_BUSY_DURING_CUTOVER"):
+            inst.wait_quiescent_readers()
+
+
+def test_retired_controller_cutover_does_not_accept_inactive_nonzero_pid(monkeypatch):
+    from tools import pmv4_e_engineering_manager_install as native
+    inst=object.__new__(native.RetiredManagerAdvance)
+    inactive={"LoadState":"loaded","UnitFileState":"static","ActiveState":"inactive","MainPID":"0"}
+    stale={**inactive,"MainPID":"345"}
+    monkeypatch.setattr(native.time,"monotonic",lambda:100.0)
+    monkeypatch.setattr(inst,"properties",lambda name,_user:(
+        inactive if name==native.SERVICES[1] else stale
+    ))
+    with pytest.raises(PermissionError,match="RETIRED_MANAGER_RELEASE_SERVICE_BUSY_DURING_CUTOVER"):
+        inst.wait_quiescent_readers()
+
+def test_signed_controller_rechecks_exact_scope_after_scheduled_recovery_tick(monkeypatch):
+    """Natural idle must lead back to the SAME signed scope, not skip a gate."""
+    from tools import pmv4_e_engineering_manager_install as native
+    obj=object.__new__(native.RetiredManagerAdvance)
+    scope={"advance_kind":"pinned_controller_only","scope_sha256":"f"*64}
+    states=[
+        {"LoadState":"loaded","UnitFileState":"static","ActiveState":"active","MainPID":"931"},
+        {"LoadState":"loaded","UnitFileState":"static","ActiveState":"deactivating","MainPID":"931"},
+    ]
+    def confirm():
+        nonlocal checks
+        checks+=1
+        if checks<=2:
+            raise PermissionError(
+                "ENGINEERING_MANAGER_INSTALL_RETIRED_MANAGER_RELEASE_TRANSACTION_BUSY:"
+                "jason-scoped-backport-recovery.service"
+            )
+        return scope
+    checks=0
+    monkeypatch.setattr(obj,"properties",lambda name,user:(
+        states.pop(0) if name=="jason-scoped-backport-recovery.service" and not user
+        else pytest.fail("Unexpected Root service access")
+    ))
+    sleeps=[]
+    monkeypatch.setattr(native.time,"sleep",lambda s:sleeps.append(s))
+    monkeypatch.setattr(native.time,"monotonic",lambda:100.0)
+    assert obj.wait_signed_controller_service_idle(confirm) is scope
+    assert checks==3 and sleeps==[2,2]
+
+
+def test_signed_controller_busy_retry_denies_unsafe_states_and_scope_changes(monkeypatch):
+    from tools import pmv4_e_engineering_manager_install as native
+    obj=object.__new__(native.RetiredManagerAdvance)
+    name="jason-scoped-backport-recovery.service"
+    busy_error="ENGINEERING_MANAGER_INSTALL_RETIRED_MANAGER_RELEASE_TRANSACTION_BUSY:"+name
+    active={"LoadState":"loaded","UnitFileState":"static","ActiveState":"active","MainPID":"931"}
+    monkeypatch.setattr(native.time,"sleep",lambda s:None)
+    for bad, clocks in (
+        ({**active,"UnitFileState":"enabled"},iter([10.0, 11.0])),
+        ({**active,"LoadState":"masked"},iter([10.0, 11.0])),
+        ({**active,"ActiveState":"failed"},iter([10.0, 11.0])),
+        (active,iter([10.0, 120.0])),
+    ):
+        monkeypatch.setattr(native.time,"monotonic",lambda:next(clocks))
+        monkeypatch.setattr(obj,"properties",lambda unit,user:(
+            bad if unit==name and not user else pytest.fail("unexpected unit")
+        ))
+        with pytest.raises(PermissionError):
+            obj.wait_signed_controller_service_idle(lambda:(
+                (_ for _ in ()).throw(PermissionError(busy_error))
+            ))
+    monkeypatch.setattr(native.time,"monotonic",lambda:10.0)
+    monkeypatch.setattr(obj,"properties",lambda unit,user:(
+        pytest.fail("unexpected unit access")
+    ))
+    for unexpected in (
+        "ENGINEERING_MANAGER_INSTALL_SCOPE_CHANGED_AFTER_OWNER_APPROVAL",
+        "ENGINEERING_MANAGER_INSTALL_RETIRED_MANAGER_RELEASE_TRANSACTION_BUSY:"
+            "jason-teams-gateway.service",
+    ):
+        with pytest.raises(PermissionError,match=unexpected):
+            obj.wait_signed_controller_service_idle(lambda msg=unexpected:(
+                (_ for _ in ()).throw(PermissionError(msg))
+            ))
+
+
+def test_signed_controller_resume_rechecks_unchanged_unit_health(monkeypatch):
+    from tools import pmv4_e_engineering_manager_install as native
+    obj=object.__new__(native.RetiredManagerAdvance)
+    obj.scope={"advance_kind":"pinned_controller_only"}
+    obj.LISTENERS=("jason-scoped-backport-requests.path",)
+    operations=[]
+    monkeypatch.setattr(obj,"systemctl",lambda args:operations.append(tuple(args)))
+    healthy_calls=[]
+    def check():
+        healthy_calls.append(True)
+        if len(healthy_calls)==1:
+            raise PermissionError(
+                "ENGINEERING_MANAGER_INSTALL_RETIRED_MANAGER_RELEASE_TRANSACTION_BUSY:"
+                "jason-scoped-backport-recovery.service"
+            )
+    monkeypatch.setattr(obj,"control_timers",check)
+    monkeypatch.setattr(obj,"properties",lambda name,user:(
+        {"LoadState":"loaded","UnitFileState":"static","ActiveState":"deactivating"}
+    ))
+    monkeypatch.setattr(native.time,"sleep",lambda s:None)
+    monkeypatch.setattr(native.time,"monotonic",lambda:10.0)
+    obj.resume_timers()
+    assert operations==[
+        ("start","jason-scoped-backport-requests.path"),
+        ("start",native.TIMERS[1])
+    ]
+    assert len(healthy_calls)==2

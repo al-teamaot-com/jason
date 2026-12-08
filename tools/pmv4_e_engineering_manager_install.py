@@ -4558,7 +4558,10 @@ class RetiredManagerRefresh(EngineeringRetirement):
              and routing["artifact_sources"]["jason_self_heal_watchdog.py"]["sha256"]
                  == self.scope["protected_health_watchdog_digest"],
              "RETIRED_MANAGER_POSTFLIGHT_SIGNED_ROUTING")
-        self.control_timers()
+        if (self.scope or {}).get("advance_kind") == "pinned_controller_only":
+            self.wait_signed_controller_service_idle(self.control_timers)
+        else:
+            self.control_timers()
         result=self.coordinated_release_proof()
         need(result.get("schema_version")=="3.0"
              and result.get("source_sha")==self.scope["coordinated_source_sha"],
@@ -4589,10 +4592,41 @@ class RetiredManagerRefresh(EngineeringRetirement):
              and not os.path.lexists(self.receipt_path),
              "RETIRED_MANAGER_ROLLBACK_READBACK_FAILED")
 
+    def wait_signed_controller_service_idle(self, proof):
+        """Retry *only* a naturally finishing, known Root release worker.
+
+        The ordinary preflight still denies busy services. After the Owner has
+        signed the *exact* scope, an every-minute recovery invocation can begin
+        while re-attesting live state. Do not restart/cancel it or waive any
+        other preflight or receipt check. Strictly bound the wait to 90 seconds.
+        """
+        deadline = time.monotonic() + 90
+        prefix = "ENGINEERING_MANAGER_INSTALL_RETIRED_MANAGER_RELEASE_TRANSACTION_BUSY:"
+        while True:
+            try:
+                return proof()
+            except PermissionError as exc:
+                reason = str(exc)
+                if not reason.startswith(prefix):
+                    raise
+                name = reason[len(prefix):]
+                if name not in self.SERVICES_TO_DRAIN:
+                    raise
+                row = self.properties(name, False)
+                need(row.get("LoadState") == "loaded"
+                     and row.get("UnitFileState") == "static"
+                     and row.get("ActiveState") in ("active", "activating", "deactivating")
+                     and time.monotonic() < deadline,
+                     "RETIRED_MANAGER_RELEASE_TRANSACTION_BUSY_NOT_TRANSIENT:" + name)
+                time.sleep(2)
+
     def resume_timers(self):
         self.systemctl(["start", *self.LISTENERS])
         self.systemctl(["start", TIMERS[1]])
-        self.control_timers()
+        if (self.scope or {}).get("advance_kind") == "pinned_controller_only":
+            self.wait_signed_controller_service_idle(self.control_timers)
+        else:
+            self.control_timers()
 
     def wait_quiescent_readers(self):
         deadline=time.monotonic()+90
@@ -4605,11 +4639,23 @@ class RetiredManagerRefresh(EngineeringRetirement):
                  and time.monotonic()<deadline,
                  "RETIRED_MANAGER_WATCHDOG_DID_NOT_EXIT_NATURALLY")
             time.sleep(2)
+        # Stopping the listener prevents *new* jobs, but it does not
+        # synchronously terminate a request worker already running when
+        # cutover began. Give only these two known static Root services the
+        # remaining bounded quiescence window to finish naturally. Never
+        # force-stop them or extend the original watchdog deadline.
         for name in self.SERVICES_TO_DRAIN:
-            row=self.properties(name,False)
-            need(row.get("ActiveState")=="inactive"
-                 and row.get("MainPID","0") in ("","0"),
-                 "RETIRED_MANAGER_RELEASE_SERVICE_BUSY_DURING_CUTOVER")
+            while True:
+                row=self.properties(name,False)
+                if (row.get("ActiveState")=="inactive"
+                        and row.get("MainPID","0") in ("","0")):
+                    break
+                need(row.get("LoadState")=="loaded"
+                     and row.get("UnitFileState")=="static"
+                     and row.get("ActiveState") in ("active","activating","deactivating")
+                     and time.monotonic()<deadline,
+                     "RETIRED_MANAGER_RELEASE_SERVICE_BUSY_DURING_CUTOVER")
+                time.sleep(2)
 
     def apply_refresh(self, plan, scope_sha):
         need(scope_sha==digest(canon(plan)),
@@ -4625,7 +4671,13 @@ class RetiredManagerRefresh(EngineeringRetirement):
                                source_files=self.reviewed_source_files(),
                                operation_profile=self.source_profile())==self.code,
                  "RETIRED_MANAGER_SOURCE_CHANGED_AFTER_OWNER_APPROVAL")
-            need(self.inspect_refresh()==plan,
+            # A scheduled recovery tick may overlap this post-OAuth
+            # re-attestation. Wait for the exact known static worker to exit
+            # naturally; never accept a changed signed scope or unknown state.
+            observed = (self.wait_signed_controller_service_idle(self.inspect_refresh)
+                        if plan.get("advance_kind") == "pinned_controller_only"
+                        else self.inspect_refresh())
+            need(observed==plan,
                  "RETIRED_MANAGER_SCOPE_CHANGED_AFTER_OWNER_APPROVAL")
             self.n["directory"](STATE,0o700)
             self.directory.mkdir(mode=0o700)
@@ -4924,9 +4976,21 @@ class RetiredManagerAdvance(RetiredManagerRefresh):
                   digest(new_proof).encode() + b'"') in updated_installer,
              "RETIRED_MANAGER_OWNER_PROOF_PIN_STALE")
         new_client = self.code["tools/" + CLIENT]
-        need(digest(new_runner) != required_runner
-             or digest(new_client) != required_client,
-             "RETIRED_MANAGER_RUNNER_AND_CLIENT_SOURCE_IDENTICAL")
+        # The already signed Root transaction may advance the pinned
+        # coordinator and host without manufacturing an unrelated runner/
+        # client change. Keep verifier, dispatch, reconciler and routing
+        # bytes exactly unchanged in this tightly bounded case.
+        controller_only = (digest(new_runner) == required_runner
+                           and digest(new_client) == required_client)
+        if controller_only:
+            need(new_host_pin != pin
+                 and digest(new_coordinator) != digest(before[COORDINATED_COORDINATOR][0])
+                 and new_proof == before[COORDINATED_NORMAL_OWNER_PROOF][0]
+                 and new_dispatch == before[COORDINATED_NATIVE_DISPATCH][0]
+                 and new_reconciler == original_reconciler
+                 and new_runner == before[LIB / "release_manager_host_runner.py"][0]
+                 and new_client == before[LIB / CLIENT][0],
+                 "RETIRED_MANAGER_CONTROLLER_ONLY_SCOPE")
         after = {
             ROOT / "manager_guard.py": image(
                 self.code["tools/pmv4_e_engineering_manager_guard.py"], 0, 0o444),
@@ -4969,6 +5033,8 @@ class RetiredManagerAdvance(RetiredManagerRefresh):
             "new_native_reconciler_sha256": digest(new_reconciler),
             "new_native_dispatch_sha256": digest(new_dispatch),
             "old_host_sha256": pin,
+            **({"old_coordinator_sha256": digest(before[COORDINATED_COORDINATOR][0]),
+                "advance_kind": "pinned_controller_only"} if controller_only else {}),
             "root_policy_before_sha256": digest(raw_policy),
             "root_policy_after_sha256": digest(proposed_policy),
             "required_owner_oid": self.required_owner_oid(),
@@ -5029,6 +5095,14 @@ class RetiredManagerAdvance(RetiredManagerRefresh):
             "rollback_authorized": True, "provider_writes": False,
             "production_authority": False,
         }
+        if self.scope.get("advance_kind") == "pinned_controller_only":
+            row.update(
+                advance_kind="pinned_controller_only",
+                previous_host_sha256=self.scope["old_host_sha256"],
+                host_sha256=self.scope["new_host_sha256"],
+                previous_coordinator_sha256=self.scope["old_coordinator_sha256"],
+                coordinator_sha256=self.scope["new_coordinator_sha256"],
+            )
         self.g["validate_manager_advance"](row, previous, previous_raw,
                                            retirement, retirement_raw)
         return canon(row)

@@ -1,8 +1,8 @@
 {
+  "candidate_sha": "b0ab062ffb14d20547a84c10f253f97c2bc5f73c",
+  "manifest_sha256": "0918e5edb27fcd5fe795f52cc99b6b7807be8532c70c4066f1426493d9917c47",
+  "production_authority": false,
+  "profile": "aot-autotask-product-owner-v1",
   "schema_version": "3.0",
-  "profile": "aot-autotask-service-metadata-v1",
-  "candidate_sha": "f83bf13e04520e251e262d90d347ebc292013a39",
-  "manifest_sha256": "c5b9af1ff12e1ee0f778a9efba55ca2d76853cc4fa8de4c1261cead2cba82e21",
-  "scope_sha256": "d1abae39b4a5383c9a19630a34bc45f85a265fd46e045583ad541b580ca7f874",
-  "production_authority": false
+  "scope_sha256": "091ab2973dccca94e77701c55074232c4b6e580b94a0277faf0a2ae69701983c"
 }
