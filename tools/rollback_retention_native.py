@@ -2671,8 +2671,13 @@ def run_independent_rollback_maintenance(args, n, p, code, planner):
             proof = cold_restore_proof(n, planner, sub, args.scope_sha, retirement,
                          config["maximum_archive_bytes_per_container"],
                          maximum_layers=normal.get("maximum_image_layers", 128))
-            need(json.loads(read(record / "approval.json", private=True))["scope"] == scope,
-                 "MAINTENANCE_APPROVAL_CHANGED")
+            approved = json.loads(read(record / "approval.json", private=True))
+            need(approved["scope"] == scope
+                 and approved["owner_oid"] == OWNER_OID
+                 and approved["scope_sha256"] == args.scope_sha == digest(scope)
+                 and 0 <= (now() - datetime.fromisoformat(
+                     approved["approved_at"])).total_seconds() <= 28800,
+                 "MAINTENANCE_EXACT_APPROVAL_EXPIRED_OR_CHANGED")
             p["command"]([DOCKER, "rm", d["id"]])
             remaining = p["command"]([DOCKER, "ps", "-a", "--format", "{{.Names}}"]).decode().splitlines()
             need(d["name"] not in remaining, "MAINTENANCE_RETIREMENT_NOT_VERIFIED")
