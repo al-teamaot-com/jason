@@ -1198,7 +1198,7 @@ def _capability_definitions(now: datetime) -> tuple[CapabilityDefinition, ...]:
             business_purpose="Search bounded messages in one explicitly approved AOT mailbox for operational evidence.",
             resource_types="communication_mail_message,email_message,mailbox_message",
             operation="search",
-            selector_keys="mailbox,sender,received_after,received_before,page_size",
+            selector_keys="mailbox,sender,received_after,received_before,page_size,search_text,page_cursor",
             fact_hints="mailbox,email,message,vendor order,ETA,shipping,tracking,backorder,invoice,delivery",
             authoritative_change_sources=ms,
             collection_fact="mail messages",
