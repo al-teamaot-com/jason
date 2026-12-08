@@ -169,14 +169,17 @@ class MissingAccountingDocumentNotice:
                 raise ValueError("mail result must indicate verified evidence and completeness")
         except (PermissionError, ConnectionError, TimeoutError):
             mail = SourceReview(complete=False, verified=frozenset(), detail="Email could not be checked")
+        # If approved mail cannot be fully checked, a missing-document
+        # assertion is not established and no request is sent.
+        if not mail.complete:
+            return {"status": "blocked_email_incomplete", "sent": 0,
+                    "email_checked": False}
         found = sharepoint.verified | mail.verified
         missing = [x for x in rows if x.key not in found]
         if not missing:
             return {"status": "nothing_missing", "sent": 0, "missing": 0,
-                    "email_checked": mail.complete}
-        # Notices do not assert a document is absent from mailboxes not accessible.
-        mail_note = ("Checked approved email as well." if mail.complete
-                     else "Approved email was not fully available; please check your mailbox.")
+                    "email_checked": True}
+        mail_note = "Checked approved email as well."
         outcomes = []
         for recipient in self.recipients:
             fresh = self._claim_new(recipient, missing, current)

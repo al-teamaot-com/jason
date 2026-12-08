@@ -23,9 +23,9 @@ Please upload the PDFs to AOT Accounting SharePoint or reply with their
 location. No action is needed for documents already on file.
 
 AOT's approved mail folders are searched before preparing requests. If the
-mail check cannot complete, the message explicitly says so and does not claim
-the documents are missing from those mailboxes. A filename or email subject
-alone does not prove a statement was received.
+mail check cannot complete, **no notification is sent**; the run reports a
+blocked mail check so staff are not asked for documents they may already have.
+A filename or email subject alone does not prove a statement was received.
 
 ## Configuration and receipt controls
 

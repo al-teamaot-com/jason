@@ -104,7 +104,8 @@ def test_unavailable_mail_does_not_claim_it_was_checked(tmp_path):
     outcome = flow.request(expected=accounts(), sharepoint=SourceReview(True, frozenset()),
                            approved_mail_search=blocked, now=WHEN)
     assert outcome["email_checked"] is False
-    assert "not fully available" in sent[0][1].lower()
+    assert outcome["status"] == "blocked_email_incomplete"
+    assert not sent
 
 
 def test_unknown_delivery_is_not_blindly_retried(tmp_path):
@@ -191,3 +192,15 @@ def test_unapproved_account_rejected_before_email_lookup(tmp_path):
         flow.request(expected=(unknown,), sharepoint=SourceReview(True, frozenset()),
                      approved_mail_search=lambda: looked_up.append(True), now=WHEN)
     assert not sent and not looked_up
+
+
+def test_partial_mail_search_does_not_trigger_missing_document_request(tmp_path):
+    sent = []
+    flow, _ = make(tmp_path, sent)
+    outcome = flow.request(expected=accounts(),
+        sharepoint=SourceReview(True, frozenset()),
+        approved_mail_search=lambda: SourceReview(False, frozenset()),
+        now=WHEN)
+    assert outcome["status"] == "blocked_email_incomplete"
+    assert outcome["sent"] == 0
+    assert not sent
