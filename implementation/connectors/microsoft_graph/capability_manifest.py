@@ -73,7 +73,7 @@ def build_microsoft_graph_manifest() -> IntegrationManifest:
                     SelectorDefinition("page_cursor", "Provider continuation restricted to the same approved mailbox and original query."),
                 ),
                 operations=(
-                    IntegrationOperation(operation_id="communication.mail.message.search",kind=OperationKind.SEARCH,capability_name=COMMUNICATION_MAIL_MESSAGE_SEARCH,description="Search bounded messages in an approved mailbox.",read_only=True,selector_names=("mailbox","sender","received_after","received_before","page_size","search_text","page_cursor"),collection_supported=True),
+                    IntegrationOperation(operation_id="communication.mail.message.search",kind=OperationKind.SEARCH,capability_name=COMMUNICATION_MAIL_MESSAGE_SEARCH,description="Search indexed sender, subject, and message-body content with governed continuation.",read_only=True,selector_names=("mailbox","sender","received_after","received_before","page_size","search_text","page_cursor"),collection_supported=True),
                     IntegrationOperation(operation_id="communication.mail.message.read",kind=OperationKind.READ,capability_name=COMMUNICATION_MAIL_MESSAGE_READ,description="Read one exact approved mailbox message.",read_only=True,selector_names=("mailbox","message_id")),
                     IntegrationOperation(operation_id="communication.mail.attachment.search",kind=OperationKind.SEARCH,capability_name=COMMUNICATION_MAIL_ATTACHMENT_SEARCH,description="Read attachment metadata without attachment content.",read_only=True,selector_names=("mailbox","message_id","page_size"),collection_supported=True),
                 ),
