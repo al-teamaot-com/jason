@@ -172,6 +172,13 @@ def test_signed_first_trust_can_prove_original_before_from_verified_later_rotati
     assert worker.original_initial_no_effect(claim, offer_row) is True
     Path(rows[2]["path"]).write_bytes(b"unauthorized-foreign-file")
     assert worker.original_initial_no_effect(claim, offer_row) is False
+    Path(rows[2]["path"]).write_bytes(b"original-02")
+    assert worker.original_initial_no_effect(claim, offer_row) is True
+    original_intent = (worker._INITIAL_FIRST_TRUST_LEDGER /
+        (claim["step_material"]["arguments"]["scope_sha256"] + ".intent.json"))
+    original_intent.write_text("native-write-ahead-intent")
+    # A later verified rotation never excuses a prior native effect.
+    assert worker.original_initial_no_effect(claim, offer_row) is False
 
 
 @pytest.mark.parametrize("tamper", [
