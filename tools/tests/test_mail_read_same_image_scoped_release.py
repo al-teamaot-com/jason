@@ -65,6 +65,103 @@ def test_exact_same_image_mail_release_uses_existing_typed_contract():
     assert all(x[2].startswith("/run/jason-secrets/openbao/microsoft-mail/") for x in mounts)
 
 
+def test_existing_mcp_container_can_receive_only_exact_same_image_mail_configuration(monkeypatch):
+    # The MCP process handles ChatGPT reads independently of jason-runtime.
+    # Reuse the existing one-target, same-image mail profile; do not extend
+    # grants, alter protected peers, or introduce a second deployment path.
+    m, p = sample()
+    target = m["targets"][0]
+    target["name"] = "jason-mcp-pilot"
+    # Use the actual MCP image source revision as the immutable projection
+    # rollback. This retains the original target/source-baseline equality.
+    target["rollback_revision"] = "f" * 40
+    m["rollback_sha"] = "f" * 40
+    m["projections"]["mail"]["rollback_sha"] = "f" * 40
+    target["candidate_image"] = "sha256:" + "5" * 64
+    target["rollback_image"] = target["candidate_image"]
+    m["protected_services"] = sorted(
+        set(co.ALWAYS_PROTECTED)
+        | (set(co.TARGET_ORDER) - {"jason-mcp-pilot"})
+    )
+    p["allowed_targets"] = ["jason-mcp-pilot"]
+    resign(m, p)
+
+    assert co.validate_manifest(m) == m
+    assert co.validate_profile(p, m) == p
+    assert co.source_environment(m, p) == {
+        "jason-mcp-pilot": {
+            co.MAIL_ENV_KEY: ",".join(p["approved_mailboxes"])
+        }
+    }
+    assert co.expected_target_revision(m, target) == "f" * 40
+    assert co.mail_readonly_bindings(m) == co.MAIL_MOUNTS
+    assert len(co.MAIL_MOUNTS) == 2
+    assert all(row[0] == "bind" and row[-1] is False for row in co.MAIL_MOUNTS)
+
+    instance = object.__new__(host.CoordinatedHost)
+    instance.canary_environment = co.source_environment(m, p)
+    instance._target = lambda m, t: None
+    instance._rollback_name = lambda name, m: "jason-mcp-pilot-rollback-test"
+    monkeypatch.setattr(host, "required_container", lambda name: {"Mounts": []})
+    args = instance._args(m, target)
+    assert args.count("--set-env") == 1
+    assert args.count("--add-readonly-bind") == 2
+    assert args[args.index("--source-revision") + 1] == "f" * 40
+    assert args[args.index("--image") + 1] == target["rollback_image"]
+    assert "JASON_AUTOTASK_MUTATION_ENABLED=true" not in args
+
+
+def test_mail_profile_cannot_expand_runtime_and_mcp_in_one_scope():
+    m, p = sample()
+    extra = deepcopy(m["targets"][0])
+    extra["name"] = "jason-mcp-pilot"
+    m["targets"].append(extra)
+    m["protected_services"] = sorted(set(co.ALWAYS_PROTECTED)
+                                    | (set(co.TARGET_ORDER) - {
+                                        "jason-runtime", "jason-mcp-pilot"
+                                    }))
+    p["allowed_targets"] = ["jason-runtime", "jason-mcp-pilot"]
+    resign(m, p)
+    with pytest.raises(ScopedBackportDenied, match="MAIL_READ_TARGET_SCOPE"):
+        co.validate_manifest(m)
+
+
+def test_mcp_mail_target_preserves_original_source_baseline_rule():
+    m, p = sample()
+    m["targets"][0]["name"] = "jason-mcp-pilot"
+    m["targets"][0]["rollback_revision"] = "f" * 40
+    m["protected_services"] = sorted(
+        set(co.ALWAYS_PROTECTED)
+        | (set(co.TARGET_ORDER) - {"jason-mcp-pilot"})
+    )
+    p["allowed_targets"] = ["jason-mcp-pilot"]
+    resign(m, p)
+    # The MCP image label must match its own Git projection rollback;
+    # a different but otherwise valid image label is not source evidence.
+    with pytest.raises(ScopedBackportDenied, match="MAIL_READ_EXACT_IMAGE_OR_SOURCE_SCOPE"):
+        co.validate_manifest(m)
+
+
+def test_mcp_mail_target_rejects_changed_image_or_unapproved_profile():
+    m, p = sample()
+    target = m["targets"][0]
+    target["name"] = "jason-mcp-pilot"
+    target["rollback_revision"] = "f" * 40
+    m["rollback_sha"] = "f" * 40
+    m["projections"]["mail"]["rollback_sha"] = "f" * 40
+    m["protected_services"] = sorted(
+        set(co.ALWAYS_PROTECTED)
+        | (set(co.TARGET_ORDER) - {"jason-mcp-pilot"})
+    )
+    p["allowed_targets"] = ["jason-mcp-pilot"]
+    resign(m, p)
+    assert co.validate_profile(p, m) == p
+    target["candidate_image"] = "sha256:" + "a" * 64
+    resign(m, p)
+    with pytest.raises(ScopedBackportDenied, match="MAIL_READ_EXACT_IMAGE"):
+        co.validate_manifest(m)
+
+
 @pytest.mark.parametrize("mutation", [
     "duplicate", "uppercase", "foreign", "missing", "empty", "expanded",
 ])

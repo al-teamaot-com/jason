@@ -144,7 +144,8 @@ def _mail_scope(manifest: Mapping) -> None:
             or manifest.get("standing_authority") is not False
             or manifest.get("provider_writes_allowed") is not False
             or len(manifest.get("targets", ())) != 1
-            or manifest["targets"][0].get("name") != "jason-runtime"
+            or manifest["targets"][0].get("name")
+                not in ("jason-runtime", "jason-mcp-pilot")
             or len(manifest.get("projections", {})) != 1):
         deny("MAIL_READ_TARGET_SCOPE")
     target = manifest["targets"][0]
@@ -186,7 +187,8 @@ def source_environment(manifest: Mapping,
                        profile: Mapping | None = None) -> dict[str, dict[str, str]]:
     if manifest.get("profile") == MAIL_PROFILE:
         validate_profile(profile, manifest)
-        return {"jason-runtime": {MAIL_ENV_KEY: ",".join(_mailbox_addresses(profile))}}
+        return {manifest["targets"][0]["name"]:
+                {MAIL_ENV_KEY: ",".join(_mailbox_addresses(profile))}}
     require_observe_scope(manifest)
     return {name: {ENVIRONMENT_KEY: ACTIVATION} for name in TARGETS}
 
