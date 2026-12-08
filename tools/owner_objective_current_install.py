@@ -1000,9 +1000,22 @@ own_records=None
 for directory in sorted(store.root.iterdir()):
     if not directory.name.startswith('planapproval-'):continue
     store._plan(directory.name)
+    is_own=own is not None and directory.name==own['reference']['approval_id']
+    names={f.name for f in directory.iterdir()}
+    if 'delivery.json' not in names:
+        # An undelivered enrollment is not an attempted Root action. Retain
+        # its exact evidence digest; never ignore a claim or partial delivery.
+        assert not is_own and names=={'enrollment.json','root-plan.lock'}
+        staged=store._read(directory/'enrollment.json')
+        assert (staged.get('schema_version')=='1.0' and
+                staged.get('approval_id')==directory.name and
+                staged.get('provider_message_id') is None)
+        records[directory.name]={'status':'awaiting_step','records':{
+            'enrollment.json':hashlib.sha256(
+                w.root_read(directory/'enrollment.json',0o600,maximum=196608)).hexdigest()}}
+        continue
     enrollment=store._enrollment(directory)
     plan_status=store.status(approval_id=directory.name)
-    is_own=own is not None and directory.name==own['reference']['approval_id']
     if is_own:
         assert len(enrollment['material']['requests'])==1
         assert plan_status['state']=='indeterminate'
@@ -2241,8 +2254,14 @@ class InitialAnchorHost(RefreshHost):
                 if progress is None or progress[0]!="indeterminate":
                     continue
                 detail=json.loads(progress[1])
+                # The original V1 first-trust handler intentionally leaves
+                # its signed Root claim pending for the authenticated bootstrap.
+                # Canonical readback may classify that exact pending claim as
+                # ProviderOutcomeIndeterminate; the immutable claim, signer,
+                # before-state and scope are independently checked below.
                 need(detail.get("reason_code") in
-                     ("native_readback_required","native_verified_receipt_pending")
+                     ("native_readback_required","native_verified_receipt_pending",
+                      "native_readback_ProviderOutcomeIndeterminate")
                      and detail.get("completed_steps")==0
                      and detail.get("current_execution_id")==aid+"-0",
                      "INITIAL_FIXED_BOOTSTRAP_CANONICAL")
@@ -2706,7 +2725,8 @@ class InitialAnchorHost(RefreshHost):
                     need(approval_id not in records and proposal_raw is not None
                          and phase=="indeterminate" and progress is not None
                          and json.loads(progress).get("reason_code") in
-                             ("native_readback_required","native_verified_receipt_pending")
+                             ("native_readback_required","native_verified_receipt_pending",
+                              "native_readback_ProviderOutcomeIndeterminate")
                          and isinstance(material,dict) and len(requests)==1
                          and requests[0]["arguments"].get("scope_sha256")==
                              own_claim["scope_sha256"]

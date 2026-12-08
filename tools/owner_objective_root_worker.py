@@ -462,6 +462,77 @@ def admitted_maintenance_pairs():
     return frozenset(pairs)
 
 
+# Historical V1 first-trust no-effect proof. This is a readback of the
+# existing signed, Root-owned scope, not a second execution/release route.
+_INITIAL_FIRST_TRUST_OFFER = Path(
+    "/etc/jason-owner-release/coordinated-readback/initial-independent-anchor-offer.json")
+_INITIAL_FIRST_TRUST_LEDGER = Path(
+    "/etc/jason-owner-release/native-objective-current-install-ledger")
+
+
+def original_initial_no_effect(claim, offer):
+    """Return True only for the original first-trust scope with no native effect."""
+    args = offer["profile"]["steps"][0]["arguments"]
+    signed_args = claim.get("step_material", {}).get("arguments", {})
+    if (claim.get("step_index") != 0 or type(signed_args) is not dict
+            or signed_args.get("native_profile_sha256") != offer["profile_sha256"]
+            or {key: value for key, value in signed_args.items()
+                if key != "native_profile_sha256"} != args):
+        return False
+    retained = json.loads(root_read(_INITIAL_FIRST_TRUST_OFFER, 0o444, maximum=16_000_000))
+    scope = offer["scope"]
+    digest = sha256(json.dumps(scope, sort_keys=True, separators=(",", ":"),
+                               allow_nan=False).encode()).hexdigest()
+    if (retained.get("scope") != scope or retained.get("scope_sha256") != digest
+            or args.get("scope_sha256") != digest
+            or args.get("action_id") != "ADMIT-EXACT-INITIAL-INDEPENDENT-ANCHOR"
+            or args.get("scope_schema_id") != "initial-independent-anchor-admission-v1"
+            or args.get("candidate_sha") != retained.get("candidate_sha")
+            or args.get("rollback_sha") != retained.get("rollback_sha")
+            or args.get("manifest_sha256") != retained.get("manifest_sha256")):
+        return False
+    files = scope.get("files")
+    directories = scope.get("directories")
+    # The already signed initial V1 scope contained 28 retained files, 32
+    # absent target files and three absent target directories. Fail closed
+    # for any different scope instead of expanding this recovery authority.
+    if (not isinstance(files, list) or len(files) != 60 or
+            sum(row.get("before_sha256") is None for row in files) != 32 or
+            not isinstance(directories, list) or len(directories) != 3 or
+            len({row.get("path") for row in files}) != 60):
+        return False
+    if any(os.path.lexists(path) for path in (
+            PRIVATE / "maintenance-handoff.json",
+            *(_INITIAL_FIRST_TRUST_LEDGER / (digest + ext) for ext in
+              (".intent.json", ".result.json", ".initial-ready.json")))):
+        return False
+    for row in files:
+        if set(row) != {"path", "uid", "mode", "before_sha256", "after_sha256"}:
+            return False
+        path = Path(row["path"])
+        if (not path.is_absolute() or ".." in path.parts or
+                row["uid"] != 0 or row["mode"] not in
+                ("0o400", "0o444", "0o600", "0o644")):
+            return False
+        if row["before_sha256"] is None:
+            if os.path.lexists(path):
+                return False
+        else:
+            if (not os.path.lexists(path) or
+                    path.resolve(strict=True) != path or
+                    sha256(root_read(path, int(row["mode"], 8),
+                                     maximum=16_000_000)).hexdigest() !=
+                    row["before_sha256"]):
+                return False
+    for row in directories:
+        if (set(row) != {"path", "uid", "mode"} or
+                row["uid"] != 0 or row["mode"] != "0o755" or
+                not Path(row["path"]).is_absolute() or
+                os.path.lexists(row["path"])):
+            return False
+    return True
+
+
 class ApprovalInfrastructureObjective:
     """The existing worker only reviews/claims; the fixed launcher executes.
 
@@ -563,9 +634,10 @@ class ApprovalInfrastructureObjective:
     def prove_unattempted(self,claim):
         # A claim alone is not a native write. A handoff or native intent
         # belongs exclusively to the stable consumer, including recovery.
-        operation=("preflight-initial-teams" if self._initial_teams_first_root
-                   else "preflight")
-        return anchor_call(operation,self.profile.steps[0]["arguments"]["scope_sha256"])=={"ready":True}
+        if self._initial_teams_first_root:
+            return original_initial_no_effect(claim, self.offer)
+        return anchor_call("preflight",
+                           self.profile.steps[0]["arguments"]["scope_sha256"])=={"ready":True}
 
     def readback(self,claim):
         path=PRIVATE/claim["approval_id"]/("outcome-"+str(claim["step_index"])+".json")

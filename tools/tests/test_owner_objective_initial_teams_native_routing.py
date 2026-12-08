@@ -1,5 +1,6 @@
 """Only the exact initial signed-Teams upgrade under original V1 native worker."""
 from copy import deepcopy
+from pathlib import Path
 from types import SimpleNamespace
 import pytest
 
@@ -30,11 +31,85 @@ def test_existing_v1_native_worker_only_selects_exact_initial_bootstrap(
     monkeypatch.setattr(worker,"anchor_call",lambda operation,*args:
         calls.append((operation,args)) or {"ready":True})
     assert typed.preflight(step_index=0,after_attempt=False) is True
+    monkeypatch.setattr(worker, "original_initial_no_effect",
+                        lambda claim, row: claim["claim_id"] == "e"*64 and row is typed.offer)
     assert typed.prove_unattempted({"claim_id":"e"*64}) is True
-    assert calls==[
-        ("preflight-initial-teams",(plan.digest,)),
-        ("preflight-initial-teams",(plan.digest,)),
-    ]
+    assert calls==[("preflight-initial-teams",(plan.digest,))]
+
+
+@pytest.fixture
+def original_no_effect_fixture(tmp_path, monkeypatch):
+    from hashlib import sha256
+    import json
+
+    rows = []
+    for i in range(60):
+        path = tmp_path / ("file-%02d" % i)
+        original = ("original-%02d" % i).encode() if i < 28 else None
+        if original is not None:
+            path.write_bytes(original)
+        rows.append(dict(path=str(path), uid=0, mode="0o444",
+                         before_sha256=sha256(original).hexdigest()
+                         if original is not None else None,
+                         after_sha256=sha256(b"candidate").hexdigest()))
+    dirs = [dict(path=str(tmp_path / ("new-dir-%s" % i)), uid=0, mode="0o755")
+            for i in range(3)]
+    scope = dict(action="ADMIT-EXACT-INITIAL-INDEPENDENT-ANCHOR",
+                 scope_schema_id="initial-independent-anchor-admission-v1",
+                 files=rows, directories=dirs)
+    digest = sha256(json.dumps(scope, sort_keys=True, separators=(",", ":"),
+                               allow_nan=False).encode()).hexdigest()
+    args = dict(action_id=scope["action"], scope_schema_id=scope["scope_schema_id"],
+                candidate_sha="c"*40, rollback_sha="a"*40,
+                scope_sha256=digest, manifest_sha256="b"*64)
+    offer = dict(scope=scope, profile_sha256="d"*64,
+                 profile=dict(steps=[dict(arguments=args)]))
+    retained = dict(scope=scope, scope_sha256=digest,
+                    candidate_sha=args["candidate_sha"], rollback_sha=args["rollback_sha"],
+                    manifest_sha256=args["manifest_sha256"])
+    claim = dict(step_index=0, step_material=dict(
+        arguments={**args, "native_profile_sha256": offer["profile_sha256"]}))
+    monkeypatch.setattr(worker, "_INITIAL_FIRST_TRUST_OFFER", tmp_path / "offer.json")
+    monkeypatch.setattr(worker, "_INITIAL_FIRST_TRUST_LEDGER", tmp_path / "ledger")
+    monkeypatch.setattr(worker, "PRIVATE", tmp_path / "private")
+    (tmp_path / "ledger").mkdir()
+    (tmp_path / "private").mkdir()
+
+    def read_file(path, mode=0o444, maximum=2000000, uid=0, **kwargs):
+        if Path(path) == worker._INITIAL_FIRST_TRUST_OFFER:
+            return json.dumps(retained).encode()
+        return Path(path).read_bytes()
+    monkeypatch.setattr(worker, "root_read", read_file)
+    return claim, offer, rows, retained, tmp_path
+
+
+def test_original_signed_first_trust_no_effect_fails_closed(original_no_effect_fixture):
+    claim, offer, rows, retained, tmp = original_no_effect_fixture
+    assert worker.original_initial_no_effect(claim, offer) is True
+    Path(rows[28]["path"]).write_bytes(b"unexpected-new-root-file")
+    assert worker.original_initial_no_effect(claim, offer) is False
+    Path(rows[28]["path"]).unlink()
+    Path(rows[0]["path"]).write_bytes(b"tampered-original-root-file")
+    assert worker.original_initial_no_effect(claim, offer) is False
+    Path(rows[0]["path"]).write_bytes(b"original-00")
+    assert worker.original_initial_no_effect(claim, offer) is True
+    (tmp / "ledger" / (claim["step_material"]["arguments"]["scope_sha256"]
+                       + ".intent.json")).write_text("intent")
+    assert worker.original_initial_no_effect(claim, offer) is False
+
+
+def test_original_signed_first_trust_rejects_foreign_claim_or_handoff(
+        original_no_effect_fixture):
+    from copy import deepcopy
+    claim, offer, rows, retained, tmp = original_no_effect_fixture
+    wrong = deepcopy(claim)
+    wrong["step_material"]["arguments"]["candidate_sha"] = "f"*40
+    assert worker.original_initial_no_effect(wrong, offer) is False
+    retained["scope_sha256"] = "f"*64
+    assert worker.original_initial_no_effect(claim, offer) is False
+    retained["scope_sha256"] = claim["step_material"]["arguments"]["scope_sha256"]
+    (tmp / "private" / "maintenance-handoff.json").write_text("handoff")
+    assert worker.original_initial_no_effect(claim, offer) is False
 
 
 @pytest.mark.parametrize("mutation",[
