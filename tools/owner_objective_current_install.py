@@ -1824,8 +1824,8 @@ INITIAL_UNDELIVERED_PLAN_PROBE = """def initial_undelivered_plan(store,directory
   file.name:hashlib.sha256(w.root_read(file,0o600,maximum=196608)).hexdigest()}}
 """
 
-# Exactly the two earlier authenticated Root plans that the bounded recovery
-# can permanently revoke. No other revoked plan relaxes initial trust.
+# Two retained terminal revocations plus one exact separately authenticated
+# expired unclaimed follow-up. No other revoked plan relaxes initial trust.
 INITIAL_EXACT_REVOKED = {
     "planapproval-objective-628ee65648664fd9d562948d941c745c": (
         "628ee65648664fd9d562948d941c745c6cf2456b24aa392b914bdc18ac7f00c1",
@@ -1833,6 +1833,9 @@ INITIAL_EXACT_REVOKED = {
     "planapproval-objective-dfed6f08a83b93c6bcc7fc13d2660131": (
         "dfed6f08a83b93c6bcc7fc13d26601311cd4645efe852a6ff36ee664f214e7c8",
         "14acd22172fee71f084b9cce49fe1677f03c3e0b"),
+    "planapproval-objective-6e265f2aaee489d981c9534b7213b7dc": (
+        "6e265f2aaee489d981c9534b7213b7dcd17ab70b5056c838bea577dbc73b74fc",
+        "449fc18de4eff15ce31a144a615ed9630e197f90"),
 }
 INITIAL_EXACT_REVOKED_PROBE = """from datetime import datetime,timezone
 from tools.pmv4_teams_objective_admission import canonical
@@ -1845,7 +1848,10 @@ def verified_exact_two_revoked(store,directory,status,auth,machines,cfg):
    '93e4673eff3d780fbf44340994c7f421f61909dd'),
   'planapproval-objective-dfed6f08a83b93c6bcc7fc13d2660131':(
    'dfed6f08a83b93c6bcc7fc13d26601311cd4645efe852a6ff36ee664f214e7c8',
-   '14acd22172fee71f084b9cce49fe1677f03c3e0b')}
+   '14acd22172fee71f084b9cce49fe1677f03c3e0b'),
+  'planapproval-objective-6e265f2aaee489d981c9534b7213b7dc':(
+   '6e265f2aaee489d981c9534b7213b7dcd17ab70b5056c838bea577dbc73b74fc',
+   '449fc18de4eff15ce31a144a615ed9630e197f90')}
  assert directory.name in pinned
  names={f.name for f in directory.iterdir()}
  assert names=={'root-plan.lock','enrollment.json','verified-decision.json',
@@ -1891,7 +1897,8 @@ def verified_exact_two_revoked(store,directory,status,auth,machines,cfg):
  assert proof['plan_fingerprint']==original['plan_fingerprint']
  assert proof['evidence_sha256']==hashlib.sha256(canonical(
    {k:v for k,v in signed.items() if k!='signature'})).hexdigest()
- evidence={'schema':'root-expired-two-exact-cancel-v1','approval_id':directory.name,
+ evidence={'schema':('root-expired-one-followup-v1' if directory.name=='planapproval-objective-6e265f2aaee489d981c9534b7213b7dc' else 'root-expired-two-exact-cancel-v1'),
+     'approval_id':directory.name,
      'scope_sha256':args['scope_sha256'],'candidate_sha':args['candidate_sha'],
      'enrollment_sha256':hashlib.sha256(canonical(original)).hexdigest(),
      'signed_evidence_sha256':proof['evidence_sha256'],

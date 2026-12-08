@@ -53,7 +53,7 @@ def revoked(tmp_path, request):
              "evidence_sha256": hashlib.sha256(canonical(
                  {k:v for k,v in signed.items() if k != "signature"})).hexdigest(),
              "signed_envelope": signed}
-    evidence = {"schema": "root-expired-two-exact-cancel-v1",
+    evidence = {"schema": candidate.get("evidence_schema","root-expired-two-exact-cancel-v1"),
                 "approval_id": aid, "scope_sha256": candidate["scope"],
                 "candidate_sha": candidate["candidate"],
                 "enrollment_sha256": hashlib.sha256(canonical(enrollment)).hexdigest(),
