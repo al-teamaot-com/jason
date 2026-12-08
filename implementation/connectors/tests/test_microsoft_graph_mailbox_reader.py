@@ -343,3 +343,21 @@ def test_orchestrator_preserves_full_text_and_page_cursor_arguments():
     assert adapted["page_cursor"] == supplied["page_cursor"]
     assert adapted["page_size"] == 20
     assert adapted["received_after"] == supplied["received_after"]
+
+
+def test_manifest_declares_all_full_text_search_selectors():
+    from connectors.microsoft_graph.capability_manifest import (
+        build_microsoft_graph_manifest,
+    )
+    manifest = build_microsoft_graph_manifest()
+    mail = next(
+        r for r in manifest.resources
+        if r.resource_type == "communication_mail_message"
+    )
+    selectors = {selector.name for selector in mail.selectors}
+    search = next(
+        operation for operation in mail.operations
+        if operation.operation_id == "communication.mail.message.search"
+    )
+    assert set(search.selector_names) <= selectors
+    assert {"search_text", "page_cursor"} <= selectors

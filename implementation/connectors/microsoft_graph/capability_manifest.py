@@ -69,6 +69,8 @@ def build_microsoft_graph_manifest() -> IntegrationManifest:
                     SelectorDefinition("received_before", "Optional upper received-time bound."),
                     SelectorDefinition("message_id", "Durable Microsoft Graph message identifier.", verified_identity_required=True),
                     SelectorDefinition("page_size", "Maximum bounded records."),
+                    SelectorDefinition("search_text", "Optional full-text query over sender, subject, and body."),
+                    SelectorDefinition("page_cursor", "Provider continuation restricted to the same approved mailbox and original query."),
                 ),
                 operations=(
                     IntegrationOperation(operation_id="communication.mail.message.search",kind=OperationKind.SEARCH,capability_name=COMMUNICATION_MAIL_MESSAGE_SEARCH,description="Search bounded messages in an approved mailbox.",read_only=True,selector_names=("mailbox","sender","received_after","received_before","page_size","search_text","page_cursor"),collection_supported=True),
