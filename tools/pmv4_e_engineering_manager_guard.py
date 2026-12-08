@@ -284,9 +284,9 @@ def validate_manager_advance(row, previous, previous_raw, retirement, retirement
         "production_authority",
     }
     # Historical runner/client successors retain the original exact schema.
-    # A controller-only successor must separately attest BOTH changed, pinned
-    # Root controller modules, or it is not an advance. These fields are
-    # sealed into the exact Owner-approved scope and immutable Root receipt.
+    # A controller-only successor must attest an actual coordinator change.
+    # The independently pinned host may remain byte-identical; its before
+    # and after digests are still sealed into the exact signed Root receipt.
     controller_fields = {
         "advance_kind", "previous_host_sha256", "host_sha256",
         "previous_coordinator_sha256", "coordinator_sha256",
@@ -300,7 +300,6 @@ def validate_manager_advance(row, previous, previous_raw, retirement, retirement
         and set(row) == fields | controller_fields
         and row.get("advance_kind") == "pinned_controller_only"
         and all(exact(row.get(k), 64) for k in controller_fields - {"advance_kind"})
-        and row["previous_host_sha256"] != row["host_sha256"]
         and row["previous_coordinator_sha256"] != row["coordinator_sha256"]
     )
     need(isinstance(row, dict)
