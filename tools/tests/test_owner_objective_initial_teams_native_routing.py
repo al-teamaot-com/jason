@@ -67,7 +67,8 @@ def original_no_effect_fixture(tmp_path, monkeypatch):
     retained = dict(scope=scope, scope_sha256=digest,
                     candidate_sha=args["candidate_sha"], rollback_sha=args["rollback_sha"],
                     manifest_sha256=args["manifest_sha256"])
-    claim = dict(step_index=0, step_material=dict(
+    claim = dict(approval_id="planapproval-objective-" + "e"*32,
+                 step_index=0, step_material=dict(
         arguments={**args, "native_profile_sha256": offer["profile_sha256"]}))
     monkeypatch.setattr(worker, "_INITIAL_FIRST_TRUST_OFFER", tmp_path / "offer.json")
     monkeypatch.setattr(worker, "_INITIAL_FIRST_TRUST_LEDGER", tmp_path / "ledger")
@@ -96,6 +97,135 @@ def test_original_signed_first_trust_no_effect_fails_closed(original_no_effect_f
     (tmp / "ledger" / (claim["step_material"]["arguments"]["scope_sha256"]
                        + ".intent.json")).write_text("intent")
     assert worker.original_initial_no_effect(claim, offer) is False
+
+
+
+@pytest.fixture
+def verified_later_rotation_fixture(original_no_effect_fixture, monkeypatch):
+    """A genuine later Root rotator kept original bytes before changing files."""
+    import base64
+    import hashlib
+    import json
+
+    claim, offer_row, rows, retained, tmp = original_no_effect_fixture
+    previous_read = worker.root_read
+
+    def reads(path, mode=0o444, maximum=2000000, uid=0, **kwargs):
+        if Path(path) == worker.CONFIG:
+            return b'{"owner_oid":"expected-owner"}'
+        if Path(path).name == "enrollment.json":
+            return b'{"material":{"scope":{"expires_at":"2026-12-07T19:16:49+00:00"}}}'
+        return previous_read(path, mode, maximum, uid=uid, **kwargs)
+
+    monkeypatch.setattr(worker, "root_read", reads)
+    images, targets, changed = [], [], {}
+    for row in rows[:2]:
+        path = Path(row["path"])
+        before = path.read_bytes()
+        after = b"verified-new-source-" + before
+        path.write_bytes(after)
+        changed[str(path)] = (row["before_sha256"],
+                              hashlib.sha256(after).hexdigest(), row["mode"])
+        images.append({"path": str(path),
+                       "before": base64.b64encode(before).decode(),
+                       "after": base64.b64encode(after).decode(),
+                       "mode": row["mode"]})
+        targets.append({"path": str(path),
+                        "before_sha256": hashlib.sha256(before).hexdigest(),
+                        "after_sha256": hashlib.sha256(after).hexdigest(),
+                        "uid": 0, "gid": 0, "mode": row["mode"]})
+    scope = {
+        "action": "ROTATE-EXACT-ROOT-ANCHOR-CLOSURE",
+        "effects": "rotate-only-current-pinned-anchor-closure",
+        "source_before": "a" * 40, "source_after": "b" * 40,
+        "reviewed_main_source": "b" * 40, "root_anchor_file_count": 14,
+        "new_files_allowed": False, "standing_authority": False,
+        "breaker_mutations_allowed": False,
+        "production_application_mutations_allowed": False,
+        "new_capabilities_or_grants_allowed": False,
+        "automatic_retry_budget_reset_allowed": False,
+        "root_targets": targets,
+    }
+    digest = hashlib.sha256(json.dumps(scope, sort_keys=True,
+        separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+    intent = {
+        "authenticated_at": "2026-12-08T14:27:00+00:00",
+        "images": images, "listener_before": "active",
+        "owner_oid": "expected-owner",
+        "phase": "intent_before_any_root_mutation",
+        "scope": scope, "scope_sha256": digest,
+        "source": "existing_owner_identity_and_native_source_verifier",
+    }
+    terminal = {"at": "2026-12-08T14:28:00+00:00", "detail": "",
+                "scope": scope, "scope_sha256": digest, "status": "verified"}
+    return claim, offer_row, rows, changed, intent, terminal
+
+
+def test_signed_first_trust_can_prove_original_before_from_verified_later_rotation(
+        verified_later_rotation_fixture, monkeypatch):
+    claim, offer_row, rows, changed, intent, terminal = verified_later_rotation_fixture
+    expiry = "2026-12-07T19:16:49+00:00"
+    assert worker._verified_later_root_rotation(changed, intent, terminal, expiry)
+    monkeypatch.setattr(worker, "_later_rotation_preserves_original_before",
+                        lambda actual, signed_claim: worker._verified_later_root_rotation(
+                            actual, intent, terminal, expiry))
+    assert worker.original_initial_no_effect(claim, offer_row) is True
+    Path(rows[2]["path"]).write_bytes(b"unauthorized-foreign-file")
+    assert worker.original_initial_no_effect(claim, offer_row) is False
+
+
+@pytest.mark.parametrize("tamper", [
+    "different_original_before", "changed_image_after", "wrong_owner",
+    "wrong_action", "forged_scope", "not_verified", "early_terminal",
+    "wrong_signed_target", "additional_image", "altered_current_file",
+    "unapproved_grant", "before_original_expiry",
+])
+def test_signed_first_trust_rotation_proof_rejects_foreign_or_incomplete_evidence(
+        verified_later_rotation_fixture, tamper):
+    import copy
+
+    claim, offer_row, rows, changed, original_intent, original_terminal = (
+        verified_later_rotation_fixture)
+    intent = copy.deepcopy(original_intent)
+    terminal = copy.deepcopy(original_terminal)
+    changes = dict(changed)
+    if tamper == "different_original_before":
+        changes[str(Path(rows[0]["path"]))] = ("e" * 64,
+            changes[str(Path(rows[0]["path"]))][1],
+            changes[str(Path(rows[0]["path"]))][2])
+    elif tamper == "changed_image_after":
+        intent["images"][0]["after"] = "aGVsbG8="
+    elif tamper == "wrong_owner":
+        intent["owner_oid"] = "someone-else"
+    elif tamper == "wrong_action":
+        intent["scope"]["action"] = "UNREVIEWED-ROOT-WRITE"
+    elif tamper == "forged_scope":
+        intent["scope_sha256"] = "0" * 64
+    elif tamper == "not_verified":
+        terminal["status"] = "rollback_unverified"
+    elif tamper == "early_terminal":
+        terminal["at"] = "2026-12-08T14:26:00+00:00"
+    elif tamper == "wrong_signed_target":
+        intent["scope"]["root_targets"][0]["before_sha256"] = "0" * 64
+    elif tamper == "additional_image":
+        intent["images"].append(copy.deepcopy(intent["images"][0]))
+    elif tamper == "altered_current_file":
+        Path(rows[1]["path"]).write_bytes(b"foreign-unreviewed-change")
+    elif tamper == "unapproved_grant":
+        intent["scope"]["new_capabilities_or_grants_allowed"] = True
+    expiry = ("2026-12-08T14:30:00+00:00" if
+              tamper == "before_original_expiry" else "2026-12-07T19:16:49+00:00")
+    assert not worker._verified_later_root_rotation(changes, intent, terminal, expiry)
+
+
+def test_signed_first_trust_untrusted_rotation_ledger_fails_closed(
+        verified_later_rotation_fixture, tmp_path, monkeypatch):
+    claim, offer_row, rows, changed, intent, terminal = verified_later_rotation_fixture
+    owned_by_test = tmp_path / "untrusted-ledger"
+    owned_by_test.mkdir()
+    monkeypatch.setattr(worker, "_INITIAL_ROTATION_LEDGER", owned_by_test)
+    assert worker._later_rotation_preserves_original_before(changed, claim) is False
+    assert worker.original_initial_no_effect(claim, offer_row) is False
 
 
 def test_original_signed_first_trust_rejects_foreign_claim_or_handoff(
