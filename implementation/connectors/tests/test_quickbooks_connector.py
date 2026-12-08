@@ -277,3 +277,48 @@ def test_production_connector_cannot_refresh_sandbox_token(tmp_path, monkeypatch
     assert transport.calls == []
     assert secrets.calls == ["quickbooks.production.oauth_client"]
     assert store.get_token()["refresh_token"] == "sandbox-refresh"
+
+
+
+@pytest.mark.parametrize(
+    ("capability", "entity"),
+    [
+        (quickbooks_connector.QUICKBOOKS_PAYMENT_SEARCH, "Payment"),
+        (quickbooks_connector.QUICKBOOKS_BILL_PAYMENT_SEARCH, "BillPayment"),
+        (quickbooks_connector.QUICKBOOKS_DEPOSIT_SEARCH, "Deposit"),
+        (quickbooks_connector.QUICKBOOKS_PURCHASE_SEARCH, "Purchase"),
+        (quickbooks_connector.QUICKBOOKS_TRANSFER_SEARCH, "Transfer"),
+        (quickbooks_connector.QUICKBOOKS_CREDIT_MEMO_SEARCH, "CreditMemo"),
+        (quickbooks_connector.QUICKBOOKS_VENDOR_CREDIT_SEARCH, "VendorCredit"),
+        (quickbooks_connector.QUICKBOOKS_JOURNAL_ENTRY_SEARCH, "JournalEntry"),
+    ],
+)
+def test_reconciliation_transaction_search_uses_fixed_read_only_query(tmp_path, capability, entity):
+    connector, _, transport, audit = _build(tmp_path)
+    connector.execute(
+        ConnectorRequest(_context(capability), {"start_position": 6, "max_results": 15})
+    )
+    call = transport.calls[-1]
+    assert call["method"] == "GET"
+    assert call["params"] == {
+        "query": f"select * from {entity} startposition 6 maxresults 15"
+    }
+    assert audit.events[-1][0] == "connector.completed"
+
+
+@pytest.mark.parametrize("capability", [
+    quickbooks_connector.QUICKBOOKS_PAYMENT_SEARCH,
+    quickbooks_connector.QUICKBOOKS_BILL_PAYMENT_SEARCH,
+    quickbooks_connector.QUICKBOOKS_DEPOSIT_SEARCH,
+    quickbooks_connector.QUICKBOOKS_PURCHASE_SEARCH,
+    quickbooks_connector.QUICKBOOKS_TRANSFER_SEARCH,
+    quickbooks_connector.QUICKBOOKS_CREDIT_MEMO_SEARCH,
+    quickbooks_connector.QUICKBOOKS_VENDOR_CREDIT_SEARCH,
+    quickbooks_connector.QUICKBOOKS_JOURNAL_ENTRY_SEARCH,
+ ])
+def test_reconciliation_transaction_search_does_not_accept_custom_query(tmp_path, capability):
+    connector, secrets, transport, _ = _build(tmp_path)
+    with pytest.raises(ConnectorAuthorizationError, match="server-derived"):
+        connector.execute(ConnectorRequest(_context(capability), {"query": "select * from CompanyInfo"}))
+    assert secrets.calls == []
+    assert transport.calls == []
