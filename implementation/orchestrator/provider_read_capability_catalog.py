@@ -1202,7 +1202,7 @@ def _capability_definitions(now: datetime) -> tuple[CapabilityDefinition, ...]:
             fact_hints="mailbox,email,message,vendor order,ETA,shipping,tracking,backorder,invoice,delivery",
             authoritative_change_sources=ms,
             collection_fact="mail messages",
-            canonical_facts="id,subject,sender,received_at,has_attachments,internet_message_id,conversation_id",
+            canonical_facts="id,subject,sender,received_at,has_attachments,internet_message_id,conversation_id,folder_id",
         ),
         _read_capability(
             now=now,
@@ -1214,7 +1214,7 @@ def _capability_definitions(now: datetime) -> tuple[CapabilityDefinition, ...]:
             selector_keys="mailbox,message_id",
             fact_hints="email body,message body,vendor update,order confirmation,ETA,shipping,tracking,invoice",
             authoritative_change_sources=ms,
-            canonical_facts="id,subject,sender,received_at,body_type,body,body_preview",
+            canonical_facts="id,subject,sender,received_at,body_type,body,body_preview,folder_id,folder_name",
         ),
         _read_capability(
             now=now,
