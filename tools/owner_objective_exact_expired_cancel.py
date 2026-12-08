@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""One-use, exact two-plan Root revocation and canonical terminal readback.
+"""Root verified one-plan follow-up after two retained historical revocations.
 
-An Owner-authenticated recovery of two signed, expired, *unclaimed* original
-Root approvals. Reuses the installed Root store and Runtime plan repository.
+Owner-authenticated recovery of one additional signed, expired, unclaimed plan.
+Both previously revoked plans remain immutable and independently verified.
+Reuses the installed Root store and Runtime plan repository.
 No new approval service, no general release authority, no service restart.
 """
 from __future__ import annotations
@@ -34,6 +35,13 @@ IDS = {
         "state": "blocked",
         "reason": "decision_validation_OperationalError",
     },
+    "planapproval-objective-6e265f2aaee489d981c9534b7213b7dc": {
+        "scope": "6e265f2aaee489d981c9534b7213b7dcd17ab70b5056c838bea577dbc73b74fc",
+        "candidate": "449fc18de4eff15ce31a144a615ed9630e197f90",
+        "state": "blocked",
+        "reason": "decision_validation_OperationalError",
+        "evidence_schema": "root-expired-one-followup-v1",
+    },
 }
 ROOT_DIR = Path("/var/lib/jason-owner-release/objectives")
 ROOT_TRUST = Path("/usr/local/lib/jason/owner-objective/trusted")
@@ -46,7 +54,7 @@ LOGIN_SHA = "703af40ff7761c7c7d7c8257c62c70f9c4486b9f0880b478031d3b45125bbbdc"
 ROOT_WORKER = ROOT_TRUST / "tools/owner_objective_root_worker.py"
 WORKER_SHA = "3556bdecb8d088f39ee516dba1cfcef7eb73aa7aa59d9077262f1bfa237e09fb"
 DENIAL = "owner_revoked_exact_expired_unclaimed"
-ACTION = "CANCEL-EXACT-TWO-EXPIRED-UNCLAIMED-ROOT-PLANS"
+ACTION = "CANCEL-EXACT-ONE-EXPIRED-UNCLAIMED-ROOT-PLAN"
 REPO = Path("/var/lib/jason-scoped-backport/coordinated/source.git")
 STAGE_ROOT = Path("/run/jason-expired-cancel")
 CANDIDATE_PATH = "tools/owner_objective_exact_expired_cancel.py"
@@ -217,7 +225,8 @@ def audit_plan(store, ports, cfg, db, approval_id, *, accept_revoked=False):
         need(db.execute("SELECT 1 FROM " + table + " WHERE approval_id=? LIMIT 1",
                         (approval_id,)).fetchone() is None,
              "ORIGINAL_EXECUTION_OR_STEP_RESULT")
-    evidence = dict(schema="root-expired-two-exact-cancel-v1", approval_id=approval_id,
+    evidence = dict(schema=bound.get("evidence_schema","root-expired-two-exact-cancel-v1"),
+                    approval_id=approval_id,
                     scope_sha256=bound["scope"], candidate_sha=bound["candidate"],
                     enrollment_sha256=sha256(canon(enrolled)).hexdigest(),
                     signed_evidence_sha256=decision["evidence_sha256"],
@@ -243,10 +252,26 @@ def verify_worker_queue(store):
     need(not any(directory.iterdir()), "ROOT_QUEUE_NONEMPTY")
 
 
+def require_one_new_only(rows):
+    """Prior two must be terminal; only the new expired plan may change."""
+    indexed = {row["approval_id"]: row for row in rows}
+    prior = tuple(IDS)[:2]
+    target = tuple(IDS)[2]
+    need(set(indexed) == set(IDS) and len(rows) == 3
+         and all(indexed[aid]["root_state"] == "revoked"
+                 and indexed[aid]["canonical_state"] == "denied"
+                 for aid in prior)
+         and (indexed[target]["root_state"], indexed[target]["canonical_state"])
+            in (("awaiting_step", "blocked"), ("revoked", "blocked"),
+                ("revoked", "denied")),
+         "EXACT_TWO_PRIOR_TERMINAL_ONE_FOLLOWUP_UNCLAIMED")
+
+
 def inspect(store, ports, cfg):
     with read_canonical() as db:
         result = [audit_plan(store, ports, cfg, db, aid, accept_revoked=True)
                   for aid in IDS]
+    require_one_new_only(result)
     return result
 
 
@@ -288,6 +313,7 @@ def apply(store, ports, cfg, owner):
         with read_canonical() as db:
             before = [audit_plan(store, ports, cfg, db, aid, accept_revoked=True)
                       for aid in IDS]
+        require_one_new_only(before)
         for item in before:
             if item["root_state"] == "revoked":
                 continue
@@ -316,7 +342,7 @@ def main():
     need(options.inspect != options.apply, "EXACT_MODE_REQUIRED")
     worker, store, ports, cfg = root_modules()
     current = inspect(store, ports, cfg)
-    print("EXACT_TWO_PLAN_READBACK=" + json.dumps(current, sort_keys=True), flush=True)
+    print("EXACT_ONE_NEW_PLAN_WITH_TWO_RETAINED_TERMINAL=" + json.dumps(current, sort_keys=True), flush=True)
     if options.inspect:
         return
     verify_exact_main_stage(options.reviewed_sha)
@@ -331,7 +357,7 @@ def main():
     spec.loader.exec_module(helper)
     owner = helper.owner_sign_in()
     need(owner == cfg["owner_oid"], "OWNER_AUTHENTICATION_FAILED")
-    prompt = input("Type " + ACTION + " to confirm exact two-plan terminal cancellation: ")
+    prompt = input("Type " + ACTION + " to confirm one new expired plan after two verified historical revocations: ")
     need(prompt.strip() == ACTION, "OWNER_EXACT_SCOPE_NOT_CONFIRMED")
     verify_exact_main_stage(options.reviewed_sha)
     results = apply(store, ports, cfg, owner)
