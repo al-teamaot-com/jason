@@ -473,8 +473,11 @@ _INITIAL_FIRST_TRUST_LEDGER = Path(
 def original_initial_no_effect(claim, offer):
     """Return True only for the original first-trust scope with no native effect."""
     args = offer["profile"]["steps"][0]["arguments"]
-    if (claim.get("step_index") != 0 or
-            claim.get("step_material", {}).get("arguments") != args):
+    signed_args = claim.get("step_material", {}).get("arguments", {})
+    if (claim.get("step_index") != 0 or type(signed_args) is not dict
+            or signed_args.get("native_profile_sha256") != offer["profile_sha256"]
+            or {key: value for key, value in signed_args.items()
+                if key != "native_profile_sha256"} != args):
         return False
     retained = json.loads(root_read(_INITIAL_FIRST_TRUST_OFFER, 0o444, maximum=16_000_000))
     scope = offer["scope"]

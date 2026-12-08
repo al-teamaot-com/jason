@@ -62,11 +62,13 @@ def original_no_effect_fixture(tmp_path, monkeypatch):
     args = dict(action_id=scope["action"], scope_schema_id=scope["scope_schema_id"],
                 candidate_sha="c"*40, rollback_sha="a"*40,
                 scope_sha256=digest, manifest_sha256="b"*64)
-    offer = dict(scope=scope, profile=dict(steps=[dict(arguments=args)]))
+    offer = dict(scope=scope, profile_sha256="d"*64,
+                 profile=dict(steps=[dict(arguments=args)]))
     retained = dict(scope=scope, scope_sha256=digest,
                     candidate_sha=args["candidate_sha"], rollback_sha=args["rollback_sha"],
                     manifest_sha256=args["manifest_sha256"])
-    claim = dict(step_index=0, step_material=dict(arguments=args.copy()))
+    claim = dict(step_index=0, step_material=dict(
+        arguments={**args, "native_profile_sha256": offer["profile_sha256"]}))
     monkeypatch.setattr(worker, "_INITIAL_FIRST_TRUST_OFFER", tmp_path / "offer.json")
     monkeypatch.setattr(worker, "_INITIAL_FIRST_TRUST_LEDGER", tmp_path / "ledger")
     monkeypatch.setattr(worker, "PRIVATE", tmp_path / "private")
