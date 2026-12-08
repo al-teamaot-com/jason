@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from jason_runtime.accounting_missing_documents import (
-    MissingAccountingDocumentNotice, RequiredStatement, SourceReview,
+    MissingAccountingDocumentNotice, MissingDocumentSettings, RequiredStatement, SourceReview,
 )
 from jason_runtime.financial_statement_maintenance import SQLiteFinancialStatementState
 from jason_runtime.teams_workflow_configuration import TeamsWorkflowConfiguration
@@ -23,9 +23,9 @@ def policy():
 
 def accounts():
     return (
-        RequiredStatement("PNC Bank", "Checking", "5842", "2026-11"),
-        RequiredStatement("Fulton Bank", "Checking", "7313", "2026-11"),
-        RequiredStatement("American Express", "Business Gold", "1003", "2026-11"),
+        RequiredStatement("PNC Bank", "Checking 5842", "5842", "2026-11"),
+        RequiredStatement("Fulton Bank", "Checking 7313", "7313", "2026-11"),
+        RequiredStatement("American Express", "Business Gold 41003", "1003", "2026-11"),
     )
 
 
@@ -34,9 +34,13 @@ def make(tmp_path, sent, verify=lambda *_: True, recipients=("lori@teamaot.com",
     def send(recipient, body, ref):
         sent.append((recipient, body, ref))
         return {"message_id": str(len(sent))}
+    from dataclasses import replace
+    settings = replace(MissingDocumentSettings.from_file(
+        ROOT / "config/communications/accounting-missing-documents-v1.json"),
+        enabled=True, recipients=recipients)
     flow = MissingAccountingDocumentNotice(
         state=state, send_via_existing_teams=send,
-        verify_teams_readback=verify, event_policy=policy(), recipients=recipients)
+        verify_teams_readback=verify, event_policy=policy(), settings=settings)
     return flow, state
 
 
@@ -163,3 +167,27 @@ def test_account_list_and_recipients_are_configuration_not_code():
     assert cfg.requirements("2026-11")[0].period == "2026-11"
     assert cfg.recipients == ("lori@teamaot.com", "arnold@teamaot.com", "al@teamaot.com")
     assert cfg.approved_mailboxes == ("lori@teamaot.com", "arnold@teamaot.com")
+
+
+def test_disabled_accounting_settings_block_send_and_email_lookup(tmp_path):
+    from dataclasses import replace
+    sent = []
+    flow, _ = make(tmp_path, sent)
+    flow.settings = replace(flow.settings, enabled=False)
+    looked_up = []
+    result = flow.request(expected=accounts(),
+                          sharepoint=SourceReview(True, frozenset()),
+                          approved_mail_search=lambda: looked_up.append(True), now=WHEN)
+    assert result["status"] == "disabled" and result["sent"] == 0
+    assert not sent and not looked_up
+
+
+def test_unapproved_account_rejected_before_email_lookup(tmp_path):
+    sent = []
+    flow, _ = make(tmp_path, sent)
+    unknown = RequiredStatement("Unmapped Bank", "Checking", "9999", "2026-11")
+    looked_up = []
+    with pytest.raises(PermissionError, match="unapproved account"):
+        flow.request(expected=(unknown,), sharepoint=SourceReview(True, frozenset()),
+                     approved_mail_search=lambda: looked_up.append(True), now=WHEN)
+    assert not sent and not looked_up

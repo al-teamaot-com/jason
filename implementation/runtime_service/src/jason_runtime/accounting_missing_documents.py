@@ -101,11 +101,15 @@ class MissingAccountingDocumentNotice:
     def __init__(self, *, state: SQLiteFinancialStatementState,
                  send_via_existing_teams: Callable[[str, str, str], Mapping[str, str]],
                  verify_teams_readback: Callable[[str, str, str], bool],
-                 event_policy, recipients: tuple[str, ...]):
+                 event_policy, settings: MissingDocumentSettings):
+        if not isinstance(settings, MissingDocumentSettings):
+            raise ValueError("reviewed accounting settings required")
+        recipients = settings.recipients
         if not recipients or len(recipients) > 8 or len(set(recipients)) != len(recipients):
             raise ValueError("explicit unique recipients required")
         if any(not _EMAIL.fullmatch(email) for email in recipients):
             raise ValueError("recipients must be exact approved email addresses")
+        self.settings = settings
         self.state = state
         self.send = send_via_existing_teams
         self.verify = verify_teams_readback
@@ -141,6 +145,12 @@ class MissingAccountingDocumentNotice:
         current = now or datetime.now(timezone.utc)
         if current.tzinfo is None:
             raise ValueError("aware timestamp required")
+        # A disabled accounting policy must not be bypassed merely because
+        # some other Teams workflow has an enabled shared event policy.
+        if not self.settings.enabled:
+            return {"status": "disabled", "sent": 0}
+        if not isinstance(sharepoint, SourceReview):
+            raise ValueError("verified SharePoint scan required")
         # The shared Teams event registry is the presentation source of truth.
         event = self.policy.event(_EVENT)
         if not sharepoint.complete:
@@ -148,6 +158,11 @@ class MissingAccountingDocumentNotice:
         rows = sorted(expected, key=lambda x: x.key)
         if len(rows) > 40 or len({x.key for x in rows}) != len(rows):
             raise ValueError("bounded unique statement requirements expected")
+        configured = {(institution.casefold().strip(), name, last4)
+                      for institution, name, last4 in self.settings.accounts}
+        if any((x.institution.casefold().strip(), x.account_name, x.last4)
+               not in configured for x in rows):
+            raise PermissionError("unapproved account in accounting notice")
         try:
             mail = approved_mail_search()
             if not isinstance(mail, SourceReview):
