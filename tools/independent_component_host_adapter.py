@@ -22,7 +22,7 @@ from typing import Any, Callable, Mapping
 
 from tools.independent_component_release import (
     ComponentReleaseDenied, PROTECTED, PMV3_FREEZE, TRUSTED_SOURCE,
-    digest, trusted_dir, trusted_file,
+    digest, trusted_dir, trusted_file, NORMAL_POLICY, normal_release_policy_bytes,
 )
 
 INSTALLED_ADAPTER = Path(
@@ -270,23 +270,39 @@ class IndependentComponentHost:
 
     @contextmanager
     def freeze_transaction(self, expected: str):
-        # A signed exact-action Owner approval is the *sole* one-transaction
-        # exception. Keep the legacy marker byte-identical, rather than
-        # globally unfreezing or writing another standing approval marker.
-        raw = trusted_file(
-            PMV3_FREEZE if self.production else self.profile_path.parent / "production-deployment-freeze",
-            production=self.production, max_bytes=4096,
-            allow_owner_write=True, allowed_uid=(1000 if self.production else 0),
-        )
-        if digest(raw) != expected or json.loads(raw).get("status") != "active":
-            raise ComponentReleaseDenied("COMPONENT_HOST_FREEZE_DRIFT")
+        # One existing transaction lock serves both historical active-freeze
+        # releases and current retired-freeze releases. The latter requires
+        # the *actual* Root policy and the separately verified Teams claim.
+        # Never recreate the retired freeze marker or infer an approval here.
+        normal_path = (NORMAL_POLICY if self.production else
+                       self.profile_path.parent.parent / "control" / "normal-release-policy.json")
+        normal = normal_path.exists() or normal_path.is_symlink()
+        if normal:
+            root = self.profile_path.parent.parent
+            raw = normal_release_policy_bytes(production=self.production, root=root)
+            if digest(raw) != expected:
+                raise ComponentReleaseDenied("COMPONENT_HOST_RELEASE_POLICY_DRIFT")
+        else:
+            target = (PMV3_FREEZE if self.production else
+                      self.profile_path.parent / "production-deployment-freeze")
+            raw = trusted_file(
+                target, production=self.production, max_bytes=4096,
+                allow_owner_write=True, allowed_uid=(1000 if self.production else 0),
+            )
+            if digest(raw) != expected or json.loads(raw).get("status") != "active":
+                raise ComponentReleaseDenied("COMPONENT_HOST_FREEZE_DRIFT")
         try:
             yield
         finally:
-            target = PMV3_FREEZE if self.production else self.profile_path.parent / "production-deployment-freeze"
-            current = trusted_file(target, production=self.production, max_bytes=4096, allow_owner_write=True, allowed_uid=(1000 if self.production else 0))
+            if normal:
+                current = normal_release_policy_bytes(production=self.production, root=root)
+            else:
+                current = trusted_file(
+                    target, production=self.production, max_bytes=4096,
+                    allow_owner_write=True, allowed_uid=(1000 if self.production else 0))
             if current != raw:
-                raise ComponentReleaseDenied("COMPONENT_HOST_FREEZE_CHANGED")
+                raise ComponentReleaseDenied("COMPONENT_HOST_RELEASE_POLICY_CHANGED" if normal
+                                             else "COMPONENT_HOST_FREEZE_CHANGED")
 
     def protected(self):
         observed = {}

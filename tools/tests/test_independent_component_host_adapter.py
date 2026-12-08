@@ -264,3 +264,21 @@ def test_profile_rejects_shared_credential_directory(tmp_path):
             production=False, runner=FakeRunner(), host_guard=Guard(),
             profile_path=p, ci_path=tmp_path / "ci.json",
         )
+
+
+def test_current_signed_teams_policy_transaction_preserves_policy_and_no_freeze(tmp_path):
+    fake = FakeRunner()
+    h = host(tmp_path, fake)
+    # The native release source owns this normal-mode policy; it is not a
+    # request-provided fallback to a retired marker.
+    normal_path = h.profile_path.parent.parent / "control" / "normal-release-policy.json"
+    normal_path.parent.mkdir(exist_ok=True)
+    normal = b'{"production_freeze":false,"release_approval_channel":"signed_teams_owner_only","schema_version":"1.0"}'
+    normal_path.write_bytes(normal)
+    from hashlib import sha256
+    with h.freeze_transaction(sha256(normal).hexdigest()):
+        assert normal_path.read_bytes() == normal
+    assert normal_path.read_bytes() == normal
+    with pytest.raises(ComponentReleaseDenied, match="RELEASE_POLICY_CHANGED"):
+        with h.freeze_transaction(sha256(normal).hexdigest()):
+            normal_path.write_bytes(normal + b" ")
