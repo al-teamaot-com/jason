@@ -44,7 +44,7 @@ approval for the exact production action remains separately required.
 
 At source review, the local suite exercised the accounting notice,
 statement classifier and scheduler, existing Teams communication,
-existing mailbox reader, and read-only reconciliation (116 tests
+existing mailbox reader, and read-only reconciliation (119 tests
 passed). Protected CI must pass on the FINAL source SHA after any
 changes. Reviews include current-main reconciliation and active
 overlaps #3012 (classifier) and #2541 (Teams policy).
@@ -57,29 +57,32 @@ overlaps #3012 (classifier) and #2541 (Teams policy).
 2. Independently verify current production source, deployed finance
    component/image, Root policy, release breaker, exact client/site,
    provider credentials, release lane lock, and known-good rollback.
-3. Verify the already-approved finance SharePoint scanner is
+3. An incomplete or failed approved mailbox search must block the
+   missing-document request. An uncertain Teams send remains claimed
+   for manual readback rather than risking repeat requests.
+4. Verify the already-approved finance SharePoint scanner is
    operational and its provider readback is complete. If not, do NOT
    install a second scheduler as a shortcut.
-4. Wire the notice callback inside the authorized existing runtime to
+5. Wire the notice callback inside the authorized existing runtime to
    the approved Exchange mailbox reader and canonical governed Teams
    service. This source packet deliberately does NOT add credentials
    or transport code to the independent finance component.
-5. Verify exact mailbox grants for Lori and Arnold through the SERVICE
+6. Verify exact mailbox grants for Lori and Arnold through the SERVICE
    identity, not merely the interactive ChatGPT user. Positively
    identify statement PDFs by issuer, account ending, and statement
    period. A subject-line match alone is not proof.
-6. Confirm registered recipients have active Microsoft Teams bindings
+7. Confirm registered recipients have active Microsoft Teams bindings
    and exact route/authority for internal financial notices. Do not
    assume a Group Chat created by the interactive admin is the
    canonical channel.
-7. Confirm all active bank/credit-card/LOC account mappings and
+8. Confirm all active bank/credit-card/LOC account mappings and
    statement closing cycles. Do not request statements not yet due.
-8. Run shadow/no-send first. Compare sources and list exact missing
+9. Run shadow/no-send first. Compare sources and list exact missing
    items; identify every recipient and rendered text before promotion.
-9. Obtain ONE authenticated signed Teams Owner decision for the
+10. Obtain ONE authenticated signed Teams Owner decision for the
    resulting exact, bounded SHA, manifest, activation, rollback and
    permitted verification. No self-approval or chat-only substitute.
-10. Activate only the approved scope through native locked release
+11. Activate only the approved scope through native locked release
     controls, preserving Ticket Core, PMv4 and live accounting
     processing. Verify actual Teams sender and recipient readback,
     exactly one request per account/month/recipient, zero second-run
