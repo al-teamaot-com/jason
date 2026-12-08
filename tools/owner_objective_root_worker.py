@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from hashlib import sha256
 import importlib.util
+import base64
+import binascii
 import json
 import os
 from pathlib import Path
@@ -468,6 +470,116 @@ _INITIAL_FIRST_TRUST_OFFER = Path(
     "/etc/jason-owner-release/coordinated-readback/initial-independent-anchor-offer.json")
 _INITIAL_FIRST_TRUST_LEDGER = Path(
     "/etc/jason-owner-release/native-objective-current-install-ledger")
+_INITIAL_ROTATION_LEDGER = Path("/var/lib/jason-owner-release/root-anchor-rotation")
+
+
+
+def _verified_later_root_rotation(changed, intent, terminal, signed_expires_at):
+    """Only the sealed before-images of a verified, later Root rotation count.
+
+    This is historical evidence, not authority to execute the expired claim.
+    Its native intent was committed before any Root trust mutation.
+    """
+    try:
+        scope = intent["scope"]
+        source = "existing_owner_identity_and_native_source_verifier"
+        owner = json.loads(root_read(CONFIG, 0o600))["owner_oid"]
+        if (intent.get("owner_oid") != owner or
+                intent.get("source") != source or
+                intent.get("phase") != "intent_before_any_root_mutation" or
+                intent.get("listener_before") != "active" or
+                scope.get("action") != "ROTATE-EXACT-ROOT-ANCHOR-CLOSURE" or
+                scope.get("effects") != "rotate-only-current-pinned-anchor-closure" or
+                any(scope.get(key) is not False for key in (
+                    "new_files_allowed", "standing_authority",
+                    "breaker_mutations_allowed",
+                    "production_application_mutations_allowed",
+                    "new_capabilities_or_grants_allowed",
+                    "automatic_retry_budget_reset_allowed"))):
+            return False
+        scope_sha = sha256(json.dumps(scope, sort_keys=True,
+            separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+        if (intent.get("scope_sha256") != scope_sha or
+                terminal.get("scope_sha256") != scope_sha or
+                terminal.get("scope") != scope or
+                terminal.get("status") != "verified" or
+                datetime.fromisoformat(intent["authenticated_at"]) <
+                    datetime.fromisoformat(signed_expires_at) or
+                datetime.fromisoformat(terminal["at"]) <
+                    datetime.fromisoformat(intent["authenticated_at"])):
+            return False
+        images, targets = intent["images"], scope["root_targets"]
+        if (type(images) is not list or type(targets) is not list or
+                len(images) != len(targets) or
+                len(images) != len(changed) or not 1 <= len(changed) <= 16):
+            return False
+        actual_paths = set()
+        for item, target in zip(images, targets):
+            path = item["path"]
+            if (path in actual_paths or path not in changed or
+                    set(item) != {"path", "before", "after", "mode"} or
+                    set(target) != {"path", "before_sha256", "after_sha256",
+                                     "uid", "gid", "mode"} or
+                    target["path"] != path or target["uid"] != 0 or
+                    target["gid"] != 0 or
+                    target["mode"] != item["mode"]):
+                return False
+            original_sha, current_sha, original_mode = changed[path]
+            if item["mode"] != original_mode:
+                return False
+            before = base64.b64decode(item["before"], validate=True)
+            after = base64.b64decode(item["after"], validate=True)
+            if (sha256(before).hexdigest() != original_sha or
+                    sha256(after).hexdigest() != current_sha or
+                    sha256(before).hexdigest() != target["before_sha256"] or
+                    sha256(after).hexdigest() != target["after_sha256"]):
+                return False
+            if root_read(Path(path), int(original_mode, 8),
+                         maximum=16_000_000) != after:
+                return False
+            actual_paths.add(path)
+        return actual_paths == set(changed)
+    except (KeyError, TypeError, ValueError, OSError, binascii.Error):
+        return False
+
+
+def _later_rotation_preserves_original_before(changed, claim):
+    """Fail closed unless one already-verified Root-owned transaction matches."""
+    try:
+        # The later maintenance must have been authenticated after the
+        # original signed claim's expiry, not merely at some arbitrary time.
+        enrolled = json.loads(root_read(
+            PRIVATE / claim["approval_id"] / "enrollment.json", 0o600))
+        signed_expires_at = enrolled["material"]["scope"]["expires_at"]
+        meta = _INITIAL_ROTATION_LEDGER.lstat()
+        if (_INITIAL_ROTATION_LEDGER.is_symlink() or
+                not stat.S_ISDIR(meta.st_mode) or
+                meta.st_uid != 0 or meta.st_gid != 0 or
+                stat.S_IMODE(meta.st_mode) != 0o700):
+            return False
+        results = sorted(_INITIAL_ROTATION_LEDGER.glob("*.result.json"))
+        if not 1 <= len(results) <= 32:
+            return False
+        matches = 0
+        for result in results:
+            identifier = result.name[:-len(".result.json")]
+            if not _ID.fullmatch(identifier):
+                return False
+            raw = root_read(result, 0o400, maximum=65536)
+            terminal = json.loads(raw)
+            if terminal.get("status") != "verified":
+                continue
+            intent_path = _INITIAL_ROTATION_LEDGER / (identifier + ".intent.json")
+            intent = json.loads(root_read(intent_path, 0o400,
+                                          maximum=2_000_000))
+            if (intent.get("scope_sha256") != identifier or
+                    terminal.get("scope_sha256") != identifier):
+                return False
+            if _verified_later_root_rotation(changed, intent, terminal, signed_expires_at):
+                matches += 1
+        return matches == 1
+    except (KeyError, TypeError, ValueError, OSError, binascii.Error):
+        return False
 
 
 def original_initial_no_effect(claim, offer):
@@ -506,6 +618,7 @@ def original_initial_no_effect(claim, offer):
             *(_INITIAL_FIRST_TRUST_LEDGER / (digest + ext) for ext in
               (".intent.json", ".result.json", ".initial-ready.json")))):
         return False
+    changed = {}
     for row in files:
         if set(row) != {"path", "uid", "mode", "before_sha256", "after_sha256"}:
             return False
@@ -518,19 +631,19 @@ def original_initial_no_effect(claim, offer):
             if os.path.lexists(path):
                 return False
         else:
-            if (not os.path.lexists(path) or
-                    path.resolve(strict=True) != path or
-                    sha256(root_read(path, int(row["mode"], 8),
-                                     maximum=16_000_000)).hexdigest() !=
-                    row["before_sha256"]):
+            if not os.path.lexists(path) or path.resolve(strict=True) != path:
                 return False
+            current = sha256(root_read(path, int(row["mode"], 8),
+                                       maximum=16_000_000)).hexdigest()
+            if current != row["before_sha256"]:
+                changed[str(path)] = (row["before_sha256"], current, row["mode"])
     for row in directories:
         if (set(row) != {"path", "uid", "mode"} or
                 row["uid"] != 0 or row["mode"] != "0o755" or
                 not Path(row["path"]).is_absolute() or
                 os.path.lexists(row["path"])):
             return False
-    return True
+    return not changed or _later_rotation_preserves_original_before(changed, claim)
 
 
 class ApprovalInfrastructureObjective:
