@@ -1000,9 +1000,22 @@ own_records=None
 for directory in sorted(store.root.iterdir()):
     if not directory.name.startswith('planapproval-'):continue
     store._plan(directory.name)
+    is_own=own is not None and directory.name==own['reference']['approval_id']
+    names={f.name for f in directory.iterdir()}
+    if 'delivery.json' not in names:
+        # An undelivered enrollment is not an attempted Root action. Retain
+        # its exact evidence digest; never ignore a claim or partial delivery.
+        assert not is_own and names=={'enrollment.json','root-plan.lock'}
+        staged=store._read(directory/'enrollment.json')
+        assert (staged.get('schema_version')=='1.0' and
+                staged.get('approval_id')==directory.name and
+                staged.get('provider_message_id') is None)
+        records[directory.name]={'status':'awaiting_step','records':{
+            'enrollment.json':hashlib.sha256(
+                w.root_read(directory/'enrollment.json',0o600,maximum=196608)).hexdigest()}}
+        continue
     enrollment=store._enrollment(directory)
     plan_status=store.status(approval_id=directory.name)
-    is_own=own is not None and directory.name==own['reference']['approval_id']
     if is_own:
         assert len(enrollment['material']['requests'])==1
         assert plan_status['state']=='indeterminate'
