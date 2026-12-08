@@ -36,19 +36,10 @@ PRODUCTION_ROOT = Path("/var/lib/jason/independent-component-release")
 TRUSTED_SOURCE = Path("/opt/jason/independent-component-release/trusted/tools/independent_component_release.py")
 OWNER_TRUST = Path("/etc/jason-owner-release/verified-owner-public-key.json")
 PMV3_FREEZE = Path("/var/lib/jason/openclaw/release-manager/production-deployment-freeze")
-NORMAL_POLICY = Path("/etc/jason-owner-release/normal-release-policy/deployment.json")
-RETIREMENT_PROOF = Path("/etc/jason-owner-release/normal-release-policy/production-freeze-retirement.json")
-TEAMS_REFERENCE_FIELDS = frozenset({
-    "approval_id", "plan_fingerprint", "step_index",
-    "claim_id", "owner_evidence_sha256",
-})
 PROTECTED = (
     "jason-mcp-pilot", "jason-pmv4-shadow-gateway",
     "jason-runtime", "jason-teams-gateway", "openbao",
 )
-# The existing independent PMv4 shadow is not an always-on production
-# dependency. It remains protected by exact before/after state equality.
-OPTIONAL_STOPPED_PEERS = frozenset({"jason-pmv4-shadow-gateway"})
 RELEASE_FIELDS = {
     "schema_version", "release_mode", "repository", "component_id",
     "compose_project", "compose_service", "candidate_sha", "rollback_sha",
@@ -56,7 +47,6 @@ RELEASE_FIELDS = {
     "scope_sha256", "freeze_sha256", "provider_scope", "protected_services",
     "rollback_mode",
 }
-NORMAL_RELEASE_FIELDS = (RELEASE_FIELDS - {"freeze_sha256"}) | {"release_policy_sha256"}
 SCOPE_FIELDS = RELEASE_FIELDS - {"release_mode", "repository", "scope_sha256", "freeze_sha256"}
 PROVIDER_FIELDS = {"provider", "profile", "tenant_id", "scope_id", "application_id", "client_id"}
 DENIED_PROJECTS = {
@@ -66,28 +56,6 @@ DENIED_PROJECTS = {
 
 class ComponentReleaseDenied(PermissionError):
     """An exact-scoped release is not admissible."""
-
-
-def normal_release_policy_bytes(*, production: bool, root: Path) -> bytes:
-    """Read the installed Root policy, never recreate the retired freeze."""
-    path = NORMAL_POLICY if production else root / "control" / "normal-release-policy.json"
-    raw = trusted_file(path, production=production, max_bytes=4096)
-    policy = _load_json(raw)
-    if (set(policy) != {"schema_version", "production_freeze", "release_approval_channel"}
-            or policy["schema_version"] != "1.0"
-            or policy["production_freeze"] is not False
-            or policy["release_approval_channel"] != "signed_teams_owner_only"):
-        raise ComponentReleaseDenied("COMPONENT_SIGNED_TEAMS_ROOT_POLICY_REQUIRED")
-    if production:
-        retirement = _load_json(trusted_file(RETIREMENT_PROOF, production=True, max_bytes=4096))
-        if (retirement.get("schema_version") != "1.0"
-                or retirement.get("authorization") != "retire_global_production_freeze_only"
-                or retirement.get("exact_release_approval_required") is not True
-                or retirement.get("standing_authority") is not False
-                or not _digest(retirement.get("original_freeze_sha256"))
-                or PMV3_FREEZE.exists() or PMV3_FREEZE.is_symlink()):
-            raise ComponentReleaseDenied("COMPONENT_ROOT_RETIREMENT_NOT_VERIFIED")
-    return raw
 
 
 def digest(blob: bytes) -> str:
@@ -130,11 +98,9 @@ def _provider(value: Any) -> None:
 
 
 def validate_manifest(m: Mapping[str, Any]) -> None:
-    normal = m.get("schema_version") == "2.0"
-    _exact_fields(m, NORMAL_RELEASE_FIELDS if normal else RELEASE_FIELDS,
-                  "COMPONENT_MANIFEST_SCHEMA")
+    _exact_fields(m, RELEASE_FIELDS, "COMPONENT_MANIFEST_SCHEMA")
     if (
-        m["schema_version"] not in ("1.0", "2.0")
+        m["schema_version"] != "1.0"
         or m["release_mode"] != "owner-signed-independent-compose"
         or m["repository"] != "al-teamaot-com/jason"
         or not _slug(m["component_id"])
@@ -149,7 +115,7 @@ def validate_manifest(m: Mapping[str, Any]) -> None:
         or IMAGE.fullmatch(m["image_digest"]) is None
         or not all(_digest(m[key]) for key in (
             "compose_sha256", "config_sha256", "boundary_sha256",
-            "scope_sha256", ("release_policy_sha256" if normal else "freeze_sha256"),
+            "scope_sha256", "freeze_sha256",
         ))
         or m["protected_services"] != list(PROTECTED)
         or m["rollback_mode"] != (
@@ -358,7 +324,6 @@ class ComponentReleaseController:
         verify_component: Callable[[Path | None, Mapping[str, Any]], bool],
         production: bool = True,
         trusted_public_key: Any = None,
-        native_teams_authority: Callable[..., Mapping[str, Any]] | None = None,
     ) -> None:
         if production and (
             os.geteuid() != 0
@@ -386,25 +351,6 @@ class ComponentReleaseController:
         self.restore_component = restore_component
         self.verify_component = verify_component
         self._test_key = trusted_public_key
-        # Never synthesize an Owner decision. This callback must be the
-        # independently pinned Root native Teams claim verifier/reauthorizer.
-        self.native_teams_authority = native_teams_authority
-
-    def _teams_claim(self, manifest, reference, *, historical):
-        if (self.native_teams_authority is None
-                or not isinstance(reference, dict)
-                or set(reference) != TEAMS_REFERENCE_FIELDS):
-            raise ComponentReleaseDenied("COMPONENT_SIGNED_TEAMS_ADMISSION_REQUIRED")
-        verified = self.native_teams_authority(manifest, reference, historical=historical)
-        if (verified != reference or type(reference["approval_id"]) is not str
-                or not re.fullmatch(r"planapproval-(?:objective-)?[0-9a-f]{32}",
-                                    reference["approval_id"])
-                or type(reference["step_index"]) is not int
-                or not 0 <= reference["step_index"] < 12
-                or any(not _digest(reference[k]) for k in
-                       ("plan_fingerprint", "claim_id", "owner_evidence_sha256"))):
-            raise ComponentReleaseDenied("COMPONENT_SIGNED_TEAMS_CLAIM_MISMATCH")
-        return reference
 
     def _paths(self) -> tuple[Path, Path, Path, Path]:
         trusted_dir(self.root, production=self.production)
@@ -440,11 +386,6 @@ class ComponentReleaseController:
         return bundle
 
     def _freeze_bytes(self, m: Mapping[str, Any]) -> bytes:
-        if m["schema_version"] == "2.0":
-            raw = normal_release_policy_bytes(production=self.production, root=self.root)
-            if digest(raw) != m["release_policy_sha256"]:
-                raise ComponentReleaseDenied("COMPONENT_RELEASE_POLICY_CHANGED")
-            return raw
         raw = trusted_file(PMV3_FREEZE if self.production else self.root / "control" / "production-deployment-freeze", production=self.production, max_bytes=4096, allow_owner_write=True, allowed_uid=(1000 if self.production else 0))
         record = _load_json(raw)
         if record.get("status") != "active" or digest(raw) != m["freeze_sha256"]:
@@ -467,25 +408,17 @@ class ComponentReleaseController:
         observed = self.verify_protected()
         if not isinstance(observed, Mapping) or set(observed) != set(PROTECTED):
             raise ComponentReleaseDenied("COMPONENT_PROTECTED_HEALTH_UNVERIFIED")
-        for name, entry in observed.items():
-            if (not isinstance(entry, Mapping)
-                    or type(entry.get("running")) is not bool
-                    or entry.get("health") not in ("healthy", "unhealthy", "none", None)
-                    or any(not isinstance(entry.get(k), str) or not entry.get(k)
-                           for k in ("id", "image", "started_at"))
-                    or (name not in OPTIONAL_STOPPED_PEERS
-                        and (entry["running"] is not True
-                             or entry["health"] not in ("healthy", "none", None)))
-                    or (name in OPTIONAL_STOPPED_PEERS and entry["running"] is True
-                        and entry["health"] not in ("healthy", "none", None))):
+        for entry in observed.values():
+            if not isinstance(entry, Mapping) or entry.get("running") is not True or (
+                entry.get("health") not in ("healthy", "none", None)
+            ) or any(not isinstance(entry.get(k), str) or not entry.get(k) for k in ("id", "image", "started_at")):
                 raise ComponentReleaseDenied("COMPONENT_PROTECTED_HEALTH_UNVERIFIED")
         return observed
 
     @staticmethod
     def _same_protected(a: Mapping[str, Mapping[str, Any]], b: Mapping[str, Mapping[str, Any]]) -> bool:
         return all(
-            all(a[n][k] == b[n][k] for k in
-                ("id", "image", "started_at", "running", "health"))
+            all(a[n][k] == b[n][k] for k in ("id", "image", "started_at"))
             for n in PROTECTED
         )
 
@@ -533,28 +466,22 @@ class ComponentReleaseController:
         baseline = self._verify_protected_snapshot()
         self._freeze_bytes(manifest)
         consumed = self._check_pending(receipts)
-        if manifest["schema_version"] == "2.0":
-            reference = self._teams_claim(manifest, signed_approval, historical=False)
-            release = {"approval_id": reference["approval_id"]}
+        if self.production:
+            key = read_pinned_root_owner_public_key(OWNER_TRUST)
         else:
-            if self.production:
-                key = read_pinned_root_owner_public_key(OWNER_TRUST)
-            else:
-                key = self._test_key
-            release = verify_exact_owner_release(
-                signed_approval,
-                public_key=key,
-                expected_release_id=release_id(manifest["candidate_sha"]),
-                expected_candidate_sha=manifest["candidate_sha"],
-                expected_rollback_sha=rollback,
-                expected_scope_sha256=manifest["scope_sha256"],
-                expected_manifest_sha256=digest(canonical(manifest)),
-                expected_freeze_sha256=manifest["freeze_sha256"],
-                at=at or datetime.now(timezone.utc),
-                consumed_ids=consumed,
-            )
-        if release["approval_id"] in consumed:
-            raise ComponentReleaseDenied("COMPONENT_OWNER_APPROVAL_REPLAY")
+            key = self._test_key
+        release = verify_exact_owner_release(
+            signed_approval,
+            public_key=key,
+            expected_release_id=release_id(manifest["candidate_sha"]),
+            expected_candidate_sha=manifest["candidate_sha"],
+            expected_rollback_sha=rollback,
+            expected_scope_sha256=manifest["scope_sha256"],
+            expected_manifest_sha256=digest(canonical(manifest)),
+            expected_freeze_sha256=manifest["freeze_sha256"],
+            at=at or datetime.now(timezone.utc),
+            consumed_ids=consumed,
+        )
         return (
             VerifiedRelease(
                 component_id, manifest["candidate_sha"], rollback,
@@ -585,20 +512,14 @@ class ComponentReleaseController:
                     "rollback_sha": verified.rollback_sha,
                     "manifest_sha256": verified.manifest_sha256,
                     "scope_sha256": verified.scope_sha256,
-                    **({"release_policy_sha256": manifest["release_policy_sha256"],
-                        "authority_kind": "verified_original_teams_plan",
-                        "teams_claim": dict(signed_approval)}
-                        if manifest["schema_version"] == "2.0" else {
-                            "freeze_sha256": manifest["freeze_sha256"],
-                            "signed_owner_proof": dict(signed_approval)}),
+                    "freeze_sha256": manifest["freeze_sha256"],
                     "started_at": datetime.now(timezone.utc).isoformat(),
                     "protected_before": dict(baseline),
+                    "signed_owner_proof": dict(signed_approval),
                 }
                 _atomic_json(receipt, journal)
                 try:
-                    with self.freeze_transaction(
-                            manifest["release_policy_sha256"] if manifest["schema_version"] == "2.0"
-                            else manifest["freeze_sha256"]):
+                    with self.freeze_transaction(manifest["freeze_sha256"]):
                         try:
                             self.activate_component(bundle, manifest)
                             if self.observe_component(manifest["compose_project"]) != verified.candidate_sha:
@@ -703,41 +624,29 @@ class ComponentReleaseController:
                     or journal.get("release_id") != release_id(candidate)
                     or journal.get("manifest_sha256") != digest(canonical(manifest))
                     or journal.get("scope_sha256") != manifest["scope_sha256"]
-                    or journal.get("authority_kind") != (
-                        "verified_original_teams_plan" if manifest["schema_version"] == "2.0" else None)
-                    or journal.get("release_policy_sha256" if manifest["schema_version"] == "2.0"
-                                   else "freeze_sha256") != manifest[
-                                       "release_policy_sha256" if manifest["schema_version"] == "2.0"
-                                       else "freeze_sha256"]
+                    or journal.get("freeze_sha256") != manifest["freeze_sha256"]
                 ):
                     raise ComponentReleaseDenied("COMPONENT_RECOVERY_SCOPE_INVALID")
                 self._bundle(manifest)
+                if self.production:
+                    key = read_pinned_root_owner_public_key(OWNER_TRUST)
+                else:
+                    key = self._test_key
                 try:
                     started = datetime.fromisoformat(journal["started_at"])
                 except (KeyError, TypeError, ValueError) as exc:
                     raise ComponentReleaseDenied("COMPONENT_RECOVERY_START_TIME_INVALID") from exc
-                if manifest["schema_version"] == "2.0":
-                    reference = self._teams_claim(manifest, journal.get("teams_claim"),
-                                                  historical=True)
-                    approval = {"approval_id": reference["approval_id"]}
-                    if "signed_owner_proof" in journal or "freeze_sha256" in journal:
-                        raise ComponentReleaseDenied("COMPONENT_RECOVERY_LEGACY_AUTHORITY_DENIED")
-                else:
-                    if self.production:
-                        key = read_pinned_root_owner_public_key(OWNER_TRUST)
-                    else:
-                        key = self._test_key
-                    approval = verify_exact_owner_release(
-                        journal.get("signed_owner_proof"),
-                        public_key=key,
-                        expected_release_id=release_id(candidate),
-                        expected_candidate_sha=candidate,
-                        expected_rollback_sha=rollback,
-                        expected_scope_sha256=manifest["scope_sha256"],
-                        expected_manifest_sha256=digest(canonical(manifest)),
-                        expected_freeze_sha256=manifest["freeze_sha256"],
-                        at=started,
-                    )
+                approval = verify_exact_owner_release(
+                    journal.get("signed_owner_proof"),
+                    public_key=key,
+                    expected_release_id=release_id(candidate),
+                    expected_candidate_sha=candidate,
+                    expected_rollback_sha=rollback,
+                    expected_scope_sha256=manifest["scope_sha256"],
+                    expected_manifest_sha256=digest(canonical(manifest)),
+                    expected_freeze_sha256=manifest["freeze_sha256"],
+                    at=started,
+                )
                 if approval["approval_id"] != journal.get("approval_id"):
                     raise ComponentReleaseDenied("COMPONENT_RECOVERY_APPROVAL_MISMATCH")
                 before = journal.get("protected_before")
@@ -763,9 +672,7 @@ class ComponentReleaseController:
                         raise ComponentReleaseDenied("COMPONENT_RECOVERY_PRIOR_INVALID")
                     self._bundle(prior)
                 self._freeze_bytes(manifest)
-                with self.freeze_transaction(
-                        manifest["release_policy_sha256"] if manifest["schema_version"] == "2.0"
-                        else manifest["freeze_sha256"]):
+                with self.freeze_transaction(manifest["freeze_sha256"]):
                     self.restore_component(previous, manifest)
                     if self.observe_component(manifest["compose_project"]) != (
                         None if rollback == ZERO else rollback
