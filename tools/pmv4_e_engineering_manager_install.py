@@ -4981,15 +4981,14 @@ class RetiredManagerAdvance(RetiredManagerRefresh):
                   digest(new_proof).encode() + b'"') in updated_installer,
              "RETIRED_MANAGER_OWNER_PROOF_PIN_STALE")
         new_client = self.code["tools/" + CLIENT]
-        # The already signed Root transaction may advance the pinned
-        # coordinator and host without manufacturing an unrelated runner/
-        # client change. Keep verifier, dispatch, reconciler and routing
-        # bytes exactly unchanged in this tightly bounded case.
+        # The signed Root controller transaction may advance the pinned
+        # coordinator while preserving an already-correct host. Neither case
+        # manufactures a runner/client change: verifier, dispatch, reconciler
+        # and routing remain byte-identical and hash-bound to the signed scope.
         controller_only = (digest(new_runner) == required_runner
                            and digest(new_client) == required_client)
         if controller_only:
-            need(new_host_pin != pin
-                 and digest(new_coordinator) != digest(before[COORDINATED_COORDINATOR][0])
+            need(digest(new_coordinator) != digest(before[COORDINATED_COORDINATOR][0])
                  and new_proof == before[COORDINATED_NORMAL_OWNER_PROOF][0]
                  and new_dispatch == before[COORDINATED_NATIVE_DISPATCH][0]
                  and new_reconciler == original_reconciler
