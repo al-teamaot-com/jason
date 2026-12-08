@@ -1051,6 +1051,10 @@ RETENTION_SCHEDULER_SOURCE_FILES = frozenset(RETENTION_SOURCE_FILES | {
     "tools/scoped_backport_coordinated_root.py",
 })
 
+RETENTION_MAINTENANCE_SOURCE_FILES = frozenset(RETENTION_SOURCE_FILES | {
+    "config/operations/rollback-retention-maintenance-v1.json",
+})
+
 
 def source_review(candidate, p, *, recovery=False, baseline=BASELINE, source_files=SOURCE_FILES,
                   supporting_files=frozenset(), operation_profile=None,
@@ -1076,6 +1080,7 @@ def source_review(candidate, p, *, recovery=False, baseline=BASELINE, source_fil
         # hash-bound source, configuration and authenticated execution scope.
         need(((operation_profile == "rollback-retention-v1" and set(source_files) == RETENTION_SOURCE_FILES)
               or (operation_profile == "rollback-retention-scheduler-v1" and set(source_files) == RETENTION_SCHEDULER_SOURCE_FILES)
+              or (operation_profile == "rollback-retention-maintenance-v1" and set(source_files) == RETENTION_MAINTENANCE_SOURCE_FILES)
               or (operation_profile == "engineering-retirement-v1" and set(source_files) == RETIRE_SOURCE_FILES)
               or (operation_profile == "retired-manager-refresh-v1" and set(source_files) == RETIRED_MANAGER_REFRESH_SOURCES)
               or (operation_profile == "retired-manager-advance-v2" and set(source_files) == RETIRED_MANAGER_ADVANCE_SOURCES)
@@ -4976,15 +4981,14 @@ class RetiredManagerAdvance(RetiredManagerRefresh):
                   digest(new_proof).encode() + b'"') in updated_installer,
              "RETIRED_MANAGER_OWNER_PROOF_PIN_STALE")
         new_client = self.code["tools/" + CLIENT]
-        # The already signed Root transaction may advance the pinned
-        # coordinator and host without manufacturing an unrelated runner/
-        # client change. Keep verifier, dispatch, reconciler and routing
-        # bytes exactly unchanged in this tightly bounded case.
+        # The signed Root controller transaction may advance the pinned
+        # coordinator while preserving an already-correct host. Neither case
+        # manufactures a runner/client change: verifier, dispatch, reconciler
+        # and routing remain byte-identical and hash-bound to the signed scope.
         controller_only = (digest(new_runner) == required_runner
                            and digest(new_client) == required_client)
         if controller_only:
-            need(new_host_pin != pin
-                 and digest(new_coordinator) != digest(before[COORDINATED_COORDINATOR][0])
+            need(digest(new_coordinator) != digest(before[COORDINATED_COORDINATOR][0])
                  and new_proof == before[COORDINATED_NORMAL_OWNER_PROOF][0]
                  and new_dispatch == before[COORDINATED_NATIVE_DISPATCH][0]
                  and new_reconciler == original_reconciler
@@ -5574,6 +5578,7 @@ def main():
     successor.add_argument("--normal-release-channel",action="store_true")
     successor.add_argument("--rollback-retention",action="store_true")
     successor.add_argument("--rollback-retention-scheduler",action="store_true")
+    successor.add_argument("--rollback-retention-maintenance",action="store_true")
     cli.add_argument("--release-id")
     cli.add_argument("--retained-sibling-successor",action="store_true")
     cli.add_argument("--retention-resume-source")
@@ -5624,6 +5629,24 @@ def main():
          or a.activate_retirement or a.recover_retirement or a.restore_failed_activation),
          "FAILED_RETENTION_RECONCILIATION_NO_REMOVAL")
     n,p = native()
+    if a.rollback_retention_maintenance:
+        need(a.release_id is None and not any((
+             a.retained_sibling_successor, a.retention_resume_source is not None,
+             a.reserve_capacity, a.assess_capacity, a.reconcile_capacity_binding,
+             a.reconcile_failed_retention_source is not None, a.recover_binding_fault,
+             a.retire_production_freeze, a.retry_retirement, a.recover,
+             a.verify_activation, a.activate_retirement, a.recover_retirement,
+             a.restore_failed_activation, a.reservation_source is not None
+        )) and bool(a.scope_sha) == bool(a.apply or a.resume),
+             "ROLLBACK_MAINTENANCE_EXACT_ACTION_ONLY")
+        code = source_review(a.candidate, p, source_files=RETENTION_MAINTENANCE_SOURCE_FILES,
+                             operation_profile="rollback-retention-maintenance-v1")
+        planner = load(code["tools/rollback_retention_plan.py"],
+                       REPO/"tools/rollback_retention_plan.py")
+        runner = load(code["tools/rollback_retention_native.py"],
+                      REPO/"tools/rollback_retention_native.py")
+        runner["run_independent_rollback_maintenance"](a,n,p,code,planner)
+        return
     if a.normal_release_channel:
         need(not any((a.retire_engineering,a.retire_production_freeze,
             a.rollback_retention,a.rollback_retention_scheduler,a.retry_retirement,

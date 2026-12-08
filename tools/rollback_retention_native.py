@@ -2337,3 +2337,368 @@ def verify_binding_fault(n,p,h,guard,anchor,*,repaired,reporter_pins):
         keys=("LoadState","ActiveState","MainPID","Result","ExecMainCode","ExecMainStatus")
         need(unit_properties(p,DRIFT_REPORTER_UNIT,keys)=={"LoadState":"loaded","ActiveState":"failed","MainPID":"0","Result":"exit-code","ExecMainCode":"1","ExecMainStatus":"2"},"BINDING_RECOVERY_REPORTER_STATE")
     need(not list((MANAGER/"protected-transitions/requests").glob("*.json")),"BINDING_RECOVERY_PENDING_TRANSITION")
+
+
+# Isolated Owner-approved maintenance of historical rollback *containers*.
+# The normal release-scoped retention selector and its installed policy remain
+# unchanged. This maintenance path reuses the same Root archive/restore ports,
+# immutable receipts, existing Entra Owner verifier and dual host locks.
+MAINT_ACTION = "RETIRE-EXACT-OLDER-ROLLBACKS-KEEP-TWO"
+MAINT_CONFIG = "config/operations/rollback-retention-maintenance-v1.json"
+MAINT_LEDGER = Path("/var/lib/jason-owner-release/rollback-two-maintenance")
+MAINT_ARCHIVE = ARCHIVE / "rollback-two-maintenance"
+MAINT_NAME = re.compile(r"(jason-[a-z0-9][a-z0-9-]{0,62})-rollback-[A-Za-z0-9_.-]+\Z")
+
+
+def maintenance_configuration(code, normal):
+    policy = json.loads(code[MAINT_CONFIG])
+    need(set(policy) == {
+        "schema_version", "retain_newest_per_category", "exact_removals",
+        "minimum_stopped_age_days", "maximum_archive_bytes_per_container",
+        "archive_and_cold_restore_required", "exact_authenticated_owner_approval_required",
+        "preserve_images_and_volumes", "original_container_id_recreation_supported"
+    } and policy["schema_version"] == "1.0"
+         and policy["retain_newest_per_category"] == 2
+         and policy["exact_removals"] == 29
+         and policy["minimum_stopped_age_days"] == 0
+         and type(policy["maximum_archive_bytes_per_container"]) is int
+         and 536870912 <= policy["maximum_archive_bytes_per_container"] <= 1073741824
+         and policy["archive_and_cold_restore_required"] is True
+         and policy["exact_authenticated_owner_approval_required"] is True
+         and policy["preserve_images_and_volumes"] is True
+         and policy["original_container_id_recreation_supported"] is False,
+         "MAINTENANCE_EXACT_CONFIGURATION")
+    need(normal["schema_version"] == "2.0"
+         and normal["exact_authenticated_owner_approval_required"] is True
+         and normal["archive_and_readback_before_removal_required"] is True
+         and normal["cold_restore_required"] is True
+         and normal["preserve_native_capacity_limit"] is True,
+         "MAINTENANCE_INSTALLED_POLICY_SAFETY")
+    return policy
+
+
+def maintenance_inventory(command, planner, config):
+    all_names = command([DOCKER, "ps", "-a", "--format", "{{.Names}}"]).decode().splitlines()
+    need(len(all_names) == len(set(all_names))
+         and all(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name) for name in all_names),
+         "MAINTENANCE_DOCKER_INVENTORY")
+    names = sorted(x for x in all_names if "-rollback" in x)
+    need(names and all(MAINT_NAME.fullmatch(n) for n in names), "MAINTENANCE_ROLLBACK_NAME")
+    rows = json.loads(command([DOCKER, "inspect", "--type", "container", "--size", *names]))
+    need(sorted(r["Name"][1:] for r in rows) == names
+         and len({r["Id"] for r in rows}) == len(names),
+         "MAINTENANCE_EXACT_INVENTORY")
+    grouped = {}
+    by_name = {}
+    for row in rows:
+        name = row["Name"][1:]
+        role = MAINT_NAME.fullmatch(name)[1]
+        state = row["State"]
+        need(HEX.fullmatch(row["Id"]) and row["Image"].startswith("sha256:")
+             and HEX.fullmatch(row["Image"][7:])
+             and state["Running"] is False and state["Status"] in ("exited", "created")
+             and not row["HostConfig"]["AutoRemove"]
+             and isinstance(row["Mounts"], list)
+             and all(m["Type"] == "bind" for m in row["Mounts"])
+             and type(row["SizeRootFs"]) is int and 0 < row["SizeRootFs"]
+             and type(row["SizeRw"]) is int and row["SizeRw"] >= 0,
+             "MAINTENANCE_CONTAINER_NOT_COLD")
+        d = {"name": name, "role": role, "id": row["Id"], "image": row["Image"],
+             "metadata_sha256": digest(planner["normalize_inspect"](row)),
+             "created_at": row["Created"], "state": state["Status"],
+             "rootfs_bytes": row["SizeRootFs"], "writable_bytes": row["SizeRw"]}
+        by_name[name] = (d, row)
+        grouped.setdefault(role, []).append(d)
+    keep = []
+    remove = []
+    categories = {}
+    for role, members in sorted(grouped.items()):
+        members.sort(key=lambda d: (d["created_at"], d["id"]), reverse=True)
+        retained = members[:config["retain_newest_per_category"]]
+        targets = members[config["retain_newest_per_category"]:]
+        need(all(d["state"] == "exited"
+                 and d["rootfs_bytes"] < config["maximum_archive_bytes_per_container"]
+                 and d["writable_bytes"] < config["maximum_archive_bytes_per_container"]
+                 for d in targets), "MAINTENANCE_TARGET_NOT_ELIGIBLE")
+        keep.extend(retained)
+        remove.extend({"target": d, "retained_siblings": retained,
+                       "cold_restore_required": True} for d in targets)
+        categories[role] = {"before": len(members), "keep": len(retained),
+                            "remove": len(targets)}
+    need(len(remove) == config["exact_removals"]
+         and len(keep) == len(names) - len(remove)
+         and not {x["target"]["id"] for x in remove} & {x["id"] for x in keep},
+         "MAINTENANCE_EXACT_TWO_PER_CATEGORY")
+    remove.sort(key=lambda r: (r["target"]["created_at"], r["target"]["id"]))
+    return {"before_names": names, "after_names": sorted(d["name"] for d in keep),
+            "retirements": remove, "keepers": sorted(keep, key=lambda d: d["name"]),
+            "categories": categories}, by_name
+
+
+def maintenance_reference_fingerprints(retirements):
+    targets = [r["target"] for r in retirements]
+    fingerprints = {}
+    for root in REFERENCE_ROOTS:
+        if not root.exists():
+            continue
+        need(not root.is_symlink() and root.is_dir(), "MAINTENANCE_REFERENCE_ROOT")
+        for directory, dirs, files in os.walk(root, followlinks=False):
+            if Path(directory).is_relative_to(MAINT_LEDGER):
+                dirs[:] = []
+                continue
+            dirs[:] = [n for n in dirs
+                       if n not in ("source", "trusted", "native", "secrets", "keys", "__pycache__")]
+            need(not any((Path(directory) / n).is_symlink() for n in dirs),
+                 "MAINTENANCE_REFERENCE_SYMLINK")
+            for name in files:
+                if not name.endswith(".json") or any(
+                    part in name.lower() for part in ("credential", "secret", "private-key", "token")
+                ):
+                    continue
+                path = Path(directory) / name
+                raw = read(path)
+                if any(any(s.encode() in raw for s in (
+                    d["name"], d["id"], d["id"][:12])) for d in targets):
+                    fingerprints[str(path)] = digest(raw)
+    return fingerprints
+
+
+def maintenance_health(h, guard, command):
+    need(guard.host_mutation_quiescent() and audit_accepted(),
+         "MAINTENANCE_BREAKER_OR_AUDIT")
+    h.verify_installed_policy()
+    active = h.active_staged_offer()
+    if active is not None:
+        m = active["manifest"]
+        journal = h.root_json(h.PRIVATE / "transactions" / (m["release_id"] + ".json"))
+        need(journal.get("status") == "outcome_recorded"
+             and journal.get("outcome") == "production_components_verified"
+             and journal.get("manifest_sha256") == digest(m),
+             "MAINTENANCE_ACTIVE_RELEASE_NOT_TERMINAL")
+    for folder in (h.PRIVATE / "transactions", h.ROOT_STATE / "transactions"):
+        for path in folder.glob("release-*.json"):
+            prior = h.root_json(path)
+            need(prior.get("outcome") in h.RESOLVED | {"production_pair_verified"},
+                 "MAINTENANCE_UNRESOLVED_RELEASE")
+    need(not any((Path("/var/lib/jason/authority/scoped-backport-release") / "requests").glob("*.json")),
+         "MAINTENANCE_PENDING_REQUEST")
+    actual = h.readback.inspect_components()
+    need(bool(actual) and h.readback.verify_live() is not None,
+         "MAINTENANCE_COMPONENT_READBACK")
+    running = command([DOCKER, "ps", "--format", "{{.Names}}|{{.ID}}|{{.Image}}"]).decode().splitlines()
+    return {"components": actual, "running": sorted(
+        item for item in running if item.startswith(("jason-", "openbao|"))
+    )}
+
+
+def maintenance_verify_present(command, planner, plan, completed, source):
+    names = command([DOCKER, "ps", "-a", "--format", "{{.Names}}"]).decode().splitlines()
+    expected = set(plan["before_names"]) - set(completed)
+    need(set(n for n in names if "-rollback" in n) == expected,
+         "MAINTENANCE_INVENTORY_CHANGED")
+    if not expected:
+        return
+    rows = json.loads(command([DOCKER, "inspect", "--type", "container", "--size", *sorted(expected)]))
+    expected_d = {d["name"]: d for d in plan["keepers"]}
+    expected_d.update({r["target"]["name"]: r["target"] for r in plan["retirements"]})
+    need(len(rows) == len(expected)
+         and all(r["Name"][1:] in expected
+             and r["Id"] == expected_d[r["Name"][1:]]["id"]
+             and r["Image"] == expected_d[r["Name"][1:]]["image"]
+             and digest(planner["normalize_inspect"](r))
+                 == expected_d[r["Name"][1:]]["metadata_sha256"]
+             for r in rows), "MAINTENANCE_METADATA_CHANGED")
+
+
+def run_independent_rollback_maintenance(args, n, p, code, planner):
+    need(os.geteuid() == 0 and sys.flags.isolated == 1
+         and SHA.fullmatch(args.candidate), "MAINTENANCE_ROOT_SOURCE")
+    sys.path.insert(0, str(INSTALL))
+    from tools import scoped_backport_coordinated_host as h
+    from tools.pmv4_host_release_guard import IndependentHostGuard
+    normal = planner["validate_policy"](json.loads(read(
+        Path("/etc/jason-owner-release/rollback-retention-policy-v2.json"))))
+    config = maintenance_configuration(code, normal)
+    record = MAINT_LEDGER / args.candidate
+    destination = MAINT_ARCHIVE / args.candidate
+    source_hashes = {name: digest(raw) for name, raw in code.items()}
+    def current_source():
+        remote = p["command"]([*p["USER"], "/usr/bin/git", "ls-remote",
+            "https://github.com/al-teamaot-com/jason.git", "refs/heads/main"]).decode().split()
+        need(remote == [args.candidate, "refs/heads/main"],
+             "MAINTENANCE_PROTECTED_MAIN_CHANGED")
+    def build_scope():
+        current_source()
+        baseline = maintenance_health(h, guard, p["command"])
+        plan, by_name = maintenance_inventory(p["command"], planner, config)
+        ref = maintenance_reference_fingerprints(plan["retirements"])
+        verified = verified_rollback_points(h, normal)
+        need(isinstance(verified, dict), "MAINTENANCE_VERIFIED_READER")
+        to_archive = {}
+        for role, counts in plan["categories"].items():
+            if not counts["remove"]:
+                continue
+            keep = [d for d in plan["keepers"] if d["role"] == role]
+            if not all(d["id"] in verified for d in keep):
+                to_archive.update({d["id"]: d for d in keep})
+        scope = {
+            "schema_version": "1.0", "action": MAINT_ACTION,
+            "policy": {"candidate_sha": args.candidate,
+                       "rollback_sha": baseline["components"].get("host_revision",
+                            "d1b8c196dadd4b672ec8ba47075f27bb61c98d63")},
+            "source_files_sha256": source_hashes,
+            "maintenance_config": config,
+            "normal_retention_policy_sha256": digest(normal),
+            "plan": plan, "historical_reference_fingerprints": ref,
+            "historical_reference_count": len(ref),
+            "unverified_keeper_cold_archive_ids": sorted(to_archive),
+            "baseline": baseline,
+            "installation_targets": [str(record), str(destination)],
+            "queue_cutover": False, "provider_writes": False,
+            "production_deployment": False,
+            "original_container_id_recreation_supported": False,
+            "image_or_volume_removal_allowed": False,
+            "archival_before_retirement": True,
+        }
+        return scope, by_name
+    guard = IndependentHostGuard()
+    if args.resume:
+        private_directory(MAINT_LEDGER, n)
+        private_directory(record, n)
+        approval = json.loads(read(record / "approval.json", private=True))
+        scope = approval["scope"]
+        need(scope["action"] == MAINT_ACTION
+             and scope["policy"]["candidate_sha"] == args.candidate
+             and digest(scope) == approval["scope_sha256"] == args.scope_sha
+             and approval["owner_oid"] == OWNER_OID
+             and scope["source_files_sha256"] == source_hashes
+             and scope["maintenance_config"] == config
+             and 0 <= (now() - datetime.fromisoformat(approval["approved_at"])).total_seconds() <= 28800,
+             "MAINTENANCE_RESUME_APPROVAL")
+    else:
+        need(not record.exists(), "MAINTENANCE_EXISTING_TRANSACTION")
+        with guard.host_release_transaction():
+            scope, _ = build_scope()
+        sha = digest(scope)
+        if not args.apply:
+            print(json.dumps({"status": "exact_two_per_category_maintenance_preflight_passed",
+                "scope_sha256": sha, "categories": scope["plan"]["categories"],
+                "retirements": len(scope["plan"]["retirements"]),
+                "historical_reference_count": scope["historical_reference_count"],
+                "keeper_extra_cold_archives": len(scope["unverified_keeper_cold_archive_ids"]),
+                "read_only": True, "owner_exact_approval_required": True},
+                sort_keys=True))
+            return
+        need(args.scope_sha == sha, "MAINTENANCE_EXACT_SCOPE_REQUIRED")
+        owner = n["owner"](scope)
+        need(owner == OWNER_OID, "MAINTENANCE_OWNER_IDENTITY")
+        with guard.host_release_transaction():
+            again, _ = build_scope()
+            need(again == scope, "MAINTENANCE_SCOPE_CHANGED_AFTER_APPROVAL")
+            private_directory(MAINT_LEDGER, n, create=True)
+            private_directory(record, n, create=True)
+            immutable_record(n, record / "approval.json", {
+                "scope": scope, "scope_sha256": sha,
+                "owner_oid": owner, "approved_at": now().isoformat()
+            })
+    current_source()
+    plan = scope["plan"]
+    needed = len(plan["retirements"])
+    complete = set()
+    for retirement in plan["retirements"]:
+        item = record / (retirement["target"]["id"] + ".json")
+        if item.exists():
+            entry = json.loads(read(item, private=True))
+            need(entry.get("status") == "archived_and_retired"
+                 and entry.get("scope_sha256") == args.scope_sha
+                 and entry.get("retirement") == retirement,
+                 "MAINTENANCE_PREVIOUS_RECEIPT_CHANGED")
+            complete.add(retirement["target"]["name"])
+    with guard.host_release_transaction():
+        current_source()
+        need(maintenance_health(h, guard, p["command"]) == scope["baseline"]
+             and maintenance_reference_fingerprints(plan["retirements"])
+                 == scope["historical_reference_fingerprints"],
+             "MAINTENANCE_PROTECTED_REFERENCES_CHANGED")
+        maintenance_verify_present(p["command"], planner, plan, complete, config)
+        capacity_policy = {**normal,
+            "maximum_archive_bytes_per_container": config["maximum_archive_bytes_per_container"]}
+        archive_destination(n, needed + len(scope["unverified_keeper_cold_archive_ids"]),
+                            config["maximum_archive_bytes_per_container"], capacity_policy)
+        private_directory(MAINT_ARCHIVE, n, create=True)
+        private_directory(destination, n, create=True)
+        for keeper in plan["keepers"]:
+            if keeper["id"] not in scope["unverified_keeper_cold_archive_ids"]:
+                continue
+            row = json.loads(p["command"]([DOCKER, "inspect", "--type", "container",
+                                           "--size", keeper["id"]]))[0]
+            retirement = {"target": keeper, "retained_siblings": [],
+                          "cold_restore_required": True, "keeper_only": True}
+            sub = destination / keeper["id"]
+            archive_exact(n, planner, sub, args.scope_sha, retirement, row,
+                          config["maximum_archive_bytes_per_container"])
+            cold_restore_exact(n, p["command"], planner, sub, args.scope_sha, retirement,
+                               config["maximum_archive_bytes_per_container"],
+                               maximum_layers=normal.get("maximum_image_layers", 128))
+        for retirement in plan["retirements"]:
+            d = retirement["target"]
+            sub = destination / d["id"]
+            if d["name"] in complete:
+                cold_restore_proof(n, planner, sub, args.scope_sha, retirement,
+                                   config["maximum_archive_bytes_per_container"],
+                                   maximum_layers=normal.get("maximum_image_layers", 128))
+                continue
+            row = json.loads(p["command"]([DOCKER, "inspect", "--type", "container",
+                                           "--size", d["id"]]))[0]
+            archive_exact(n, planner, sub, args.scope_sha, retirement, row,
+                          config["maximum_archive_bytes_per_container"])
+            cold_restore_exact(n, p["command"], planner, sub, args.scope_sha, retirement,
+                               config["maximum_archive_bytes_per_container"],
+                               maximum_layers=normal.get("maximum_image_layers", 128))
+        # All targets and any otherwise unverified keepers are cold-restorable
+        # before the first non-force removal. No image, volume or live-service
+        # removal is part of this approval.
+        for retirement in plan["retirements"]:
+            d = retirement["target"]
+            if d["name"] in complete:
+                continue
+            need(maintenance_health(h, guard, p["command"]) == scope["baseline"]
+                 and maintenance_reference_fingerprints(plan["retirements"])
+                    == scope["historical_reference_fingerprints"],
+                 "MAINTENANCE_PRE_REMOVAL_GOVERNANCE")
+            maintenance_verify_present(p["command"], planner, plan, complete, config)
+            sub = destination / d["id"]
+            proof = cold_restore_proof(n, planner, sub, args.scope_sha, retirement,
+                         config["maximum_archive_bytes_per_container"],
+                         maximum_layers=normal.get("maximum_image_layers", 128))
+            approved = json.loads(read(record / "approval.json", private=True))
+            need(approved["scope"] == scope
+                 and approved["owner_oid"] == OWNER_OID
+                 and approved["scope_sha256"] == args.scope_sha == digest(scope)
+                 and 0 <= (now() - datetime.fromisoformat(
+                     approved["approved_at"])).total_seconds() <= 28800,
+                 "MAINTENANCE_EXACT_APPROVAL_EXPIRED_OR_CHANGED")
+            p["command"]([DOCKER, "rm", d["id"]])
+            remaining = p["command"]([DOCKER, "ps", "-a", "--format", "{{.Names}}"]).decode().splitlines()
+            need(d["name"] not in remaining, "MAINTENANCE_RETIREMENT_NOT_VERIFIED")
+            complete.add(d["name"])
+            immutable_record(n, record / (d["id"] + ".json"), {
+                "scope_sha256": args.scope_sha, "retirement": retirement,
+                "archive_receipt_sha256": digest(proof), "status": "archived_and_retired"
+            })
+            print("MAINTENANCE_RETIRED=" + d["name"], flush=True)
+        maintenance_verify_present(p["command"], planner, plan, complete, config)
+        need(sorted(complete) == sorted(r["target"]["name"] for r in plan["retirements"])
+             and maintenance_health(h, guard, p["command"]) == scope["baseline"],
+             "MAINTENANCE_POSTFLIGHT")
+        result = {
+            "status": "two_per_category_retention_verified",
+            "scope_sha256": args.scope_sha,
+            "removed": needed, "remaining": len(plan["keepers"]),
+            "categories": plan["categories"],
+            "no_service_restart": True,
+            "image_or_volume_removal": False,
+            "historical_reference_records_preserved": scope["historical_reference_count"]
+        }
+        immutable_record(n, record / "result.json", result)
+        print(json.dumps(result, sort_keys=True), flush=True)

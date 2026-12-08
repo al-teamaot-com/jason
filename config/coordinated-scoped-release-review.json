@@ -1,8 +1,8 @@
 {
-  "candidate_sha": "646823e9f4a9d1da7b88fd28b8544475e1af64ae",
-  "manifest_sha256": "15f35992007221549116024e115248d8dc9b2a87ac84db1ca24ee1df12267bd7",
+  "candidate_sha": "15ac35c058d3a011e3d38d0bcb6ede62bd771018",
+  "manifest_sha256": "eb4891872b716ffb75925110b7a42388289bae25000a602d5f891ee5196c8a5f",
   "production_authority": false,
-  "profile": "aot-mail-read-config-only-v1",
+  "profile": "aot-mail-folder-location-read-v1",
   "schema_version": "3.0",
-  "scope_sha256": "9cbedc949fea419992038bbf6d79e74affb8aff0e097f9997c6d676245637323"
+  "scope_sha256": "6c30f12686fc4556770b3794728fd48bf0a3a0de950de0650173bb7d2a0380cd"
 }

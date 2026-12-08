@@ -69,7 +69,7 @@ class MicrosoftGraphMailboxReader:
             "$top": maximum,
             "$select": (
                 "id,subject,from,toRecipients,receivedDateTime,sentDateTime,"
-                "hasAttachments,internetMessageId,conversationId"
+                "hasAttachments,internetMessageId,conversationId,parentFolderId"
             ),
             "$orderby": "receivedDateTime desc",
         }
@@ -129,13 +129,29 @@ class MicrosoftGraphMailboxReader:
                 "$select": (
                     "id,subject,from,toRecipients,ccRecipients,receivedDateTime,"
                     "sentDateTime,hasAttachments,internetMessageId,conversationId,"
-                    "body,bodyPreview"
+                    "body,bodyPreview,parentFolderId"
                 )
             },
         )
+        item = dict(self._project_message(response, include_body=True))
+        folder_id = item.get("folder_id")
+        if folder_id:
+            folder = self._get(
+                tenant_id=tenant,
+                path=(
+                    f"/users/{quote(mailbox_address, safe='')}/mailFolders/"
+                    f"{quote(folder_id, safe='')}"
+                ),
+                params={"$select": "id,displayName,parentFolderId"},
+            )
+            if str(folder.get("id") or "").strip() != folder_id:
+                raise ConnectorTransportError(
+                    "Microsoft mail folder response does not match message location"
+                )
+            item["folder_name"] = folder.get("displayName")
         return {
             "mailbox": mailbox_address.casefold(),
-            "item": self._project_message(response, include_body=True),
+            "item": item,
         }
 
     def attachment_metadata(
@@ -252,6 +268,7 @@ class MicrosoftGraphMailboxReader:
             "has_attachments": bool(item.get("hasAttachments")),
             "internet_message_id": item.get("internetMessageId"),
             "conversation_id": item.get("conversationId"),
+            "folder_id": item.get("parentFolderId"),
         }
         if include_body:
             body = item.get("body")
