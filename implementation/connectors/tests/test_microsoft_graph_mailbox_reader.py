@@ -62,6 +62,7 @@ def test_search_messages_is_bounded_and_projects_safe_metadata():
             "hasAttachments": True,
             "internetMessageId": "<x@example.com>",
             "conversationId": "conv-1",
+            "parentFolderId": "folder-1",
         }]
     })
     reader = MicrosoftGraphMailboxReader(tokens=Tokens(), transport=transport)
@@ -74,6 +75,8 @@ def test_search_messages_is_bounded_and_projects_safe_metadata():
     )
     assert result["count"] == 1
     assert result["items"][0]["subject"] == "PO 123 shipped"
+    assert result["items"][0]["folder_id"] == "folder-1"
+    assert "parentFolderId" in transport.calls[0]["params"]["$select"]
     call = transport.calls[0]
     assert call["method"] == "GET"
     assert "/users/buyer%40teamaot.com/messages" in call["url"]
@@ -148,3 +151,47 @@ def test_connector_allows_exact_approved_mailbox():
     ))
     assert result.data["mailbox"] == "buyer@teamaot.com"
     assert result.data["count"] == 0
+
+
+def test_exact_message_folder_resolution_uses_existing_mailbox_scope():
+    class FolderTransport:
+        def __init__(self):
+            self.calls = []
+
+        def request(self, **kwargs):
+            self.calls.append(kwargs)
+            if kwargs["url"].endswith("/messages/msg-1"):
+                return {"id": "msg-1", "subject": "Bank statement",
+                        "parentFolderId": "folder-1"}
+            if kwargs["url"].endswith("/mailFolders/folder-1"):
+                return {"id": "folder-1", "displayName": "Other"}
+            raise AssertionError("unexpected Graph path")
+
+    transport = FolderTransport()
+    reader = MicrosoftGraphMailboxReader(tokens=Tokens(), transport=transport)
+    result = reader.read_message(
+        microsoft_tenant_id="tenant-1",
+        mailbox="buyer@teamaot.com",
+        message_id="msg-1",
+    )
+    assert result["item"]["folder_id"] == "folder-1"
+    assert result["item"]["folder_name"] == "Other"
+    assert len(transport.calls) == 2
+    assert all(call["method"] == "GET" for call in transport.calls)
+
+
+def test_folder_resolution_rejects_mismatched_graph_folder_identity():
+    class WrongFolderTransport:
+        def request(self, **kwargs):
+            if "/messages/" in kwargs["url"]:
+                return {"id": "msg-1", "parentFolderId": "folder-1"}
+            return {"id": "unexpected-folder", "displayName": "Bank Statements"}
+
+    from connectors.core.contracts import ConnectorTransportError
+    reader = MicrosoftGraphMailboxReader(tokens=Tokens(), transport=WrongFolderTransport())
+    with pytest.raises(ConnectorTransportError, match="does not match"):
+        reader.read_message(
+            microsoft_tenant_id="tenant-1",
+            mailbox="buyer@teamaot.com",
+            message_id="msg-1",
+        )
