@@ -1,0 +1,22 @@
+{
+  "schema_version": "1.0",
+  "enabled": false,
+  "recipients": [
+    "lori@teamaot.com",
+    "arnold@teamaot.com",
+    "al@teamaot.com"
+  ],
+  "approved_mailboxes": [
+    "lori@teamaot.com",
+    "arnold@teamaot.com"
+  ],
+  "accounts": [
+    {"institution": "Atlantic Union Bank", "account_name": "Checking 3049", "last4": "3049"},
+    {"institution": "Atlantic Union Bank", "account_name": "Payroll Checking 3545", "last4": "3545"},
+    {"institution": "PNC Bank", "account_name": "Checking 5842", "last4": "5842"},
+    {"institution": "Fulton Bank", "account_name": "Checking 7313", "last4": "7313"},
+    {"institution": "Truist", "account_name": "Checking 6069", "last4": "6069"},
+    {"institution": "Truist", "account_name": "Line of Credit 0034", "last4": "0034"},
+    {"institution": "American Express", "account_name": "Business Gold 41003", "last4": "1003"}
+  ]
+}

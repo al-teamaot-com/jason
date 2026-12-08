@@ -268,7 +268,14 @@ class FinancialStatementMaintenance:
     def __init__(self, *, client, state: SQLiteFinancialStatementState, tenant_id: str,
                  drive_id: str, root_path: str = "Bank Checking Accounts Register",
                  timezone_name: str = "America/New_York", run_hour: int = 5,
-                 now=lambda: datetime.now(timezone.utc), audit=None) -> None:
+                 now=lambda: datetime.now(timezone.utc), audit=None,
+                 missing_documents_notice=None, approved_mail_search=None,
+                 required_statements=()) -> None:
+        self.missing_documents_notice = missing_documents_notice
+        self.approved_mail_search = approved_mail_search
+        self.required_statements = tuple(required_statements)
+        if missing_documents_notice is not None and not callable(approved_mail_search):
+            raise ValueError("approved mailbox search is required for accounting notices")
         self.client = client
         self.state = state
         self.tenant_id = tenant_id.strip()
@@ -372,6 +379,7 @@ class FinancialStatementMaintenance:
 
         files = list(self._walk(root))
         known_hashes: dict[str, str] = {}
+        confirmed_statement_keys: set[str] = set()
         for item, path in files:
             name = str(item.get("name") or "")
             if not name.lower().endswith(".pdf"):
@@ -398,6 +406,10 @@ class FinancialStatementMaintenance:
                     summary["ambiguous_or_unclassified"] += 1
                     continue
                 summary["classified"] += 1
+                from .accounting_missing_documents import RequiredStatement
+                confirmed_statement_keys.add(RequiredStatement(
+                    identity.institution, identity.account_label, identity.last4,
+                    f"{identity.year:04d}-{identity.month:02d}").key)
                 institution = self._folder(canonical_id, identity.institution)
                 account = self._folder(str(institution["id"]), identity.account_label)
                 year = self._folder(str(account["id"]), str(identity.year))
@@ -450,5 +462,24 @@ class FinancialStatementMaintenance:
                 summary["errors"].append(error)
         completed = self.now()
         summary["success"] = not bool(summary["errors"])
+        # The accounting request is an optional consumer of this same verified
+        # SharePoint scan, never a second scheduler or another provider.
+        if self.missing_documents_notice is not None and summary["success"]:
+            from .accounting_missing_documents import SourceReview
+            prior_month = local.month - 1 or 12
+            prior_year = local.year - (1 if local.month == 1 else 0)
+            period = f"{prior_year:04d}-{prior_month:02d}"
+            requirements = [x for x in self.required_statements if x.period == period]
+            try:
+                summary["missing_document_notification"] = self.missing_documents_notice.request(
+                    expected=requirements,
+                    sharepoint=SourceReview(complete=True,
+                        verified=frozenset(confirmed_statement_keys)),
+                    approved_mail_search=self.approved_mail_search,
+                    now=current)
+            except Exception as exc:
+                # A Teams problem must not cause a second SharePoint mutation run.
+                summary["missing_document_notification"] = {
+                    "status": "blocked", "error_type": type(exc).__name__}
         self.state.finish(run_date, completed, summary, success=bool(summary["success"]))
         return summary

@@ -13,7 +13,10 @@ def build_financial_statement_maintenance(*, enabled: bool, boundary_db: Path,
                                           state_db: Path, tenant_id: str,
                                           drive_id: str, root_path: str,
                                           timezone_name: str = "America/New_York",
-                                          run_hour: int = 5, audit=None):
+                                          run_hour: int = 5, audit=None,
+                                          missing_documents_notice=None,
+                                          approved_mail_search=None,
+                                          required_statements=()):
     if not enabled:
         return None
     if audit is None or not callable(getattr(audit, "append", None)):
@@ -32,4 +35,7 @@ def build_financial_statement_maintenance(*, enabled: bool, boundary_db: Path,
         timezone_name=timezone_name,
         run_hour=run_hour,
         audit=audit,
+        missing_documents_notice=missing_documents_notice,
+        approved_mail_search=approved_mail_search,
+        required_statements=required_statements,
     )
