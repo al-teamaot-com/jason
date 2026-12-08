@@ -140,12 +140,16 @@ def test_controller_only_advance_has_exact_new_pins_without_routing_change():
         previous_coordinator_sha256="c"*64,
         coordinator_sha256="d"*64)
     assert guard.validate_manager_advance(unchanged, first, blob(first), parent, raw) == unchanged
-    for mutation in ("same_host", "same_coordinator", "bad_hash",
+    coordinator_only = dict(unchanged, host_sha256=unchanged["previous_host_sha256"])
+    assert guard.validate_manager_advance(
+        coordinator_only, first, blob(first), parent, raw) == coordinator_only
+    for mutation in ("same_coordinator", "both_unchanged", "bad_hash",
                      "remove_field", "arbitrary", "route_change"):
         altered = dict(unchanged)
-        if mutation == "same_host":
-            altered["host_sha256"] = altered["previous_host_sha256"]
         if mutation == "same_coordinator":
+            altered["coordinator_sha256"] = altered["previous_coordinator_sha256"]
+        if mutation == "both_unchanged":
+            altered["host_sha256"] = altered["previous_host_sha256"]
             altered["coordinator_sha256"] = altered["previous_coordinator_sha256"]
         if mutation == "bad_hash":
             altered["coordinator_sha256"] = "0"
@@ -334,8 +338,16 @@ def test_native_advance_preflight_reuses_exact_accepted_scope(monkeypatch):
     obj.code["tools/scoped_backport_coordinated.py"] = old_reviewed_coordinator
     old_reviewed_host = obj.code["tools/scoped_backport_coordinated_host.py"]
     obj.code["tools/scoped_backport_coordinated_host.py"] = snapshots[native.COORDINATED_HOST][0]
+    coordinator_only_scope = obj.inspect_refresh()
+    assert coordinator_only_scope["advance_kind"] == "pinned_controller_only"
+    assert (coordinator_only_scope["old_host_sha256"]
+            == coordinator_only_scope["new_host_sha256"])
+    assert (coordinator_only_scope["old_coordinator_sha256"]
+            != coordinator_only_scope["new_coordinator_sha256"])
+    obj.code["tools/scoped_backport_coordinated.py"] = coordinator_before
     with pytest.raises(PermissionError, match="RETIRED_MANAGER_CONTROLLER_ONLY_SCOPE"):
         obj.inspect_refresh()
+    obj.code["tools/scoped_backport_coordinated.py"] = old_reviewed_coordinator
     obj.code["tools/scoped_backport_coordinated_host.py"] = old_reviewed_host
 
     # The actual Jason Root reconciler still uses only the legacy v1 proof;
@@ -484,14 +496,25 @@ def test_independent_root_host_accepts_only_linear_approved_advance(tmp_path, mo
     assert host.verified_manager_artifacts()["jason_self_heal_watchdog.py"][0] == \
         legacy_root/"jason_self_heal_watchdog.py"
 
+    # Exact coordinator-only maintenance is independently accepted, with
+    # the unchanged host digest still bound to the signed historical receipt.
+    coordinator_only = dict(pinned, host_sha256=pinned["previous_host_sha256"])
+    data[next_file] = blob(coordinator_only)
+    assert guard.validate_manager_advance(
+        coordinator_only, refresh, raw_refresh, retirement, raw_retired
+    ) == coordinator_only
+    assert host.verified_manager_artifacts()["jason_self_heal_watchdog.py"][0] == \
+        legacy_root/"jason_self_heal_watchdog.py"
+
     for mutation in (
-        "unchanged_host", "unchanged_coordinator", "malformed_pin",
+        "unchanged_coordinator", "both_unchanged", "malformed_pin",
         "missing_pin", "foreign_key", "mixed_routing",
     ):
         tampered = dict(pinned)
-        if mutation == "unchanged_host":
+        if mutation == "unchanged_coordinator":
+            tampered["coordinator_sha256"] = tampered["previous_coordinator_sha256"]
+        elif mutation == "both_unchanged":
             tampered["host_sha256"] = tampered["previous_host_sha256"]
-        elif mutation == "unchanged_coordinator":
             tampered["coordinator_sha256"] = tampered["previous_coordinator_sha256"]
         elif mutation == "malformed_pin":
             tampered["host_sha256"] = "bad"

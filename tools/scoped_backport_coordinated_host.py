@@ -364,7 +364,8 @@ def verified_manager_artifacts() -> dict:
                             and re.fullmatch(r"[0-9a-f]{64}", advance[k])
                             for k in controller_fields - {"advance_kind"}
                         )
-                        and advance["previous_host_sha256"] != advance["host_sha256"]
+                        # The unchanged host must still be pinned to its
+                        # exact signed before/after SHA256 in the receipt.
                         and advance["previous_coordinator_sha256"] != advance["coordinator_sha256"]
                     )
                     if ((set(advance) != fields if routing_changed else not controller_only)
