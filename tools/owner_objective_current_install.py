@@ -1193,6 +1193,35 @@ class RefreshHost(Host):
             str(result_path): p.hash_bytes(result_raw),
         }
 
+    def _initial_teams_predecessor(self, row):
+        """Read the original typed Teams history, never mint or reuse authority."""
+        from tools import owner_objective_initial_anchor_teams as signed
+        from tools import owner_objective_maintenance_anchor as fixed
+        p = self.p
+        plan, reference = signed.restore_teams_initial_anchor_intent(row)
+        need(read(p.LEDGER/(reference["approval_id"]+".initial-teams-consumed.json"),
+                  0,0o400,maximum=16_000_000) == p.canonical(row),
+             "INITIAL_PREDECESSOR_ORIGINAL_CONSUMPTION")
+        signed.require_installed_signed_teams_only_channel()
+        pins, _ = fixed.verify_anchor()
+        before = json.loads(next(f.before for f in plan.files if f.path == p.CONFIG))
+        _, store, ports = fixed.context(p,pins,retained_config=before)
+        owner_raw = read(p.OWNER_POLICY,0,0o444,maximum=32768)
+        owner = signed.owner_from(owner_raw)
+        need(p.hash_bytes(owner_raw) == plan.evidence["unchanged_files"][str(p.OWNER_POLICY)]
+             and ports["current_owner_identity"](owner.tenant,owner.owner_oid) == owner.owner_principal,
+             "INITIAL_PREDECESSOR_CURRENT_OWNER")
+        original = store._read(store._plan(reference["approval_id"])/"verified-decision.json")
+        need(isinstance(original,dict) and isinstance(original.get("signed_envelope"),dict),
+             "INITIAL_PREDECESSOR_ORIGINAL_SIGNED_DECISION")
+        decision = signed.SignedInitialAnchorDecision(
+            store=store,approval_id=reference["approval_id"],
+            signed_envelope=original["signed_envelope"],verify_ports=ports,
+            clock=lambda:datetime.now(timezone.utc))
+        verified, outcome = decision.retained(plan)
+        need(verified == reference,"INITIAL_PREDECESSOR_ORIGINAL_TEAMS_CLAIM")
+        return plan, reference, outcome
+
     def predecessor(self,observed,*,allow_emergency=False):
         p=self.p
         root_dir(p.LEDGER)
@@ -1211,15 +1240,28 @@ class RefreshHost(Host):
             if (scope["action"] not in (p.SUCCESSOR_ACTION,p.REFRESH_ACTION,p.ENROLLMENT_ACTION)
                     and not authority_action and not initial_action):continue
             if initial_action:
-                initial_plan, reference = p.restore_initial_anchor_intent(row)
-                verifier = InitialAnchorHost(p, initial_plan.source_sha, initial_plan.reviewed_sha)
-                verifier._verify_proof(initial_plan, row["signed_owner_proof"],
-                    at=datetime.fromisoformat(row["accepted_at"]), consumed_ids=())
-                need(read(verifier._consumed(reference["approval_id"]), 0, 0o400, maximum=16_000_000)
-                     == p.canonical(row), "INITIAL_PREDECESSOR_ORIGINAL_CONSUMPTION")
+                original_teams = row.get("authority_kind") == "verified_original_teams_initial_anchor"
+                if original_teams:
+                    initial_plan, reference, outcome = self._initial_teams_predecessor(row)
+                else:
+                    # Historical MCP records retain their original typed verifier.
+                    # Neither family may be relabelled as the other's authority.
+                    initial_plan, reference = p.restore_initial_anchor_intent(row)
+                    verifier = InitialAnchorHost(p, initial_plan.source_sha, initial_plan.reviewed_sha)
+                    verifier._verify_proof(initial_plan, row["signed_owner_proof"],
+                        at=datetime.fromisoformat(row["accepted_at"]), consumed_ids=())
+                    need(read(verifier._consumed(reference["approval_id"]), 0, 0o400, maximum=16_000_000)
+                         == p.canonical(row), "INITIAL_PREDECESSOR_ORIGINAL_CONSUMPTION")
                 completed = json.loads(read(p.LEDGER/(key+".result.json"), 0, 0o400))
                 if completed["status"] == "initial_anchor_admission_rollback_verified":
                     continue
+                if original_teams:
+                    need(outcome == dict(status="verified",
+                         **{name:reference[name] for name in (
+                             "approval_id","plan_fingerprint","step_index","claim_id")},
+                         candidate_sha=initial_plan.source_sha,scope_sha256=initial_plan.digest,
+                         manifest_sha256=p.initial_anchor_offer(initial_plan)["manifest_sha256"]),
+                         "INITIAL_PREDECESSOR_ORIGINAL_TEAMS_TERMINAL")
                 ready = json.loads(read(p.LEDGER/(key+".initial-ready.json"), 0, 0o400, maximum=262144))
                 need(completed == dict(scope_sha256=key, status="initial_anchor_admission_verified", reference=reference)
                      and set(ready) == {"scope_sha256","reference","status","consumer_readbacks"}
