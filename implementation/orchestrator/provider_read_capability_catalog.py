@@ -102,6 +102,7 @@ IDENTITY_DIRECTORY_ROLE_MEMBERS_SEARCH = "identity.directory.role.members.search
 COMMUNICATION_MAIL_MESSAGE_SEARCH = "communication.mail.message.search"
 COMMUNICATION_MAIL_MESSAGE_READ = "communication.mail.message.read"
 COMMUNICATION_MAIL_ATTACHMENT_SEARCH = "communication.mail.attachment.search"
+COMMUNICATION_MAIL_ATTACHMENT_HASH_READ = "communication.mail.attachment.hash.read"
 
 
 IT_GLUE_CAPABILITIES = frozenset(
@@ -192,6 +193,7 @@ MICROSOFT_GRAPH_MAIL_CAPABILITIES = frozenset(
         COMMUNICATION_MAIL_MESSAGE_SEARCH,
         COMMUNICATION_MAIL_MESSAGE_READ,
         COMMUNICATION_MAIL_ATTACHMENT_SEARCH,
+        COMMUNICATION_MAIL_ATTACHMENT_HASH_READ,
     }
 )
 
@@ -1228,6 +1230,18 @@ def _capability_definitions(now: datetime) -> tuple[CapabilityDefinition, ...]:
             authoritative_change_sources=ms,
             collection_fact="mail attachment metadata",
             canonical_facts="id,name,content_type,size,is_inline,modified_at",
+        ),
+        _read_capability(
+            now=now,
+            capability_name=COMMUNICATION_MAIL_ATTACHMENT_HASH_READ,
+            display_name="Hash Exact Mail Attachment",
+            business_purpose="Compute SHA-256 of one bounded non-inline file attachment in an approved mailbox without exposing content.",
+            resource_types="communication_mail_attachment,email_attachment",
+            operation="read",
+            selector_keys="mailbox,message_id,attachment_id,max_bytes",
+            fact_hints="mail attachment hash,invoice provenance,document checksum,sha256",
+            authoritative_change_sources=ms,
+            canonical_facts="mailbox,message_id,attachment_id,sha256,size_bytes,content_exposed",
         ),
     )
 

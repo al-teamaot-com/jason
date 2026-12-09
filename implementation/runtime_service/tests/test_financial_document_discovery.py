@@ -263,3 +263,51 @@ def test_unverified_finance_audit_chain_cannot_be_reported(tmp_path):
          json.dumps({'source_key': 'x'}), "0" * 64, "a" * 64))
     with pytest.raises(ValueError, match="integrity"):
         read_daily_business_discovery_report(state=state, run_date="2026-12-09")
+
+
+def test_business_attachment_hash_called_only_after_verified_ownership(tmp_path):
+    p = policy()
+    seen = []
+    inbox = [
+        {"id": "business", "has_attachments": True, "internet_message_id": "bus"},
+        {"id": "personal", "has_attachments": True, "internet_message_id": "personal"},
+    ]
+    mappings = {
+        "business": dict(document_type="bank_statement", issuer="Bank Q",
+                         account_type="credit_card", last4="1111",
+                         legal_owner="Atlantic Office Technologies"),
+        "personal": dict(document_type="bank_statement", issuer="Bank Q",
+                         account_type="credit_card", last4="2222",
+                         legal_owner="Individual"),
+    }
+    def hashing(**kw):
+        seen.append(kw["message_id"])
+        return {"mailbox": kw["mailbox"], "message_id": kw["message_id"],
+                "attachment_id": kw["attachment_id"], "sha256": "a" * 64,
+                "content_exposed": False}
+    report = discover(
+        policy=p, mailbox="lori@teamaot.com",
+        start="2026-12-08T00:00:00Z", end="2026-12-09T00:00:00Z",
+        search=lambda **kw: {"mailbox": kw["mailbox"],
+                 "items": inbox, "coverage_complete": True},
+        read=lambda **kw: {"mailbox": kw["mailbox"], "item": {"id": kw["message_id"]}},
+        attachments=lambda **kw: {"mailbox": kw["mailbox"],
+                 "items": [{"id": "att-1", "name": "statement.pdf",
+                            "is_inline": False, "size": 22}]},
+        extract_identity=lambda msg, files: mappings[msg["id"]],
+        verify_mapping_evidence=lambda m: m["evidence_ref"] == "verified-agreement-1",
+        hash_attachment=hashing,
+    )
+    assert seen == ["business"]
+    assert report["attachment_hashes_verified"] is True
+    assert report["business_documents"][0]["attachment_metadata"][0]["sha256"] == "a" * 64
+    assert report["unclassified_suppressed"] == 1
+
+
+def test_attachment_hash_limit_configuration_fails_closed():
+    p = policy()
+    p["detection_rules"]["max_attachment_hash_bytes"] = 999999999
+    with pytest.raises(ValueError, match="hash limit"):
+        validate_policy(p)
+    p["detection_rules"]["max_attachment_hash_bytes"] = 1048576
+    assert validate_policy(p)["detection_rules"]["max_attachment_hash_bytes"] == 1048576

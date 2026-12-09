@@ -31,7 +31,8 @@
       "bank_statement",
       "credit_card_statement",
       "line_of_credit_statement"
-    ]
+    ],
+    "max_attachment_hash_bytes": 4194304
   },
   "vendor_mappings": [],
   "canonical_invoice": {

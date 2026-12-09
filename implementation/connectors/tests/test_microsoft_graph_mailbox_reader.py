@@ -361,3 +361,64 @@ def test_manifest_declares_all_full_text_search_selectors():
     )
     assert set(search.selector_names) <= selectors
     assert {"search_text", "page_cursor"} <= selectors
+
+
+def test_attachment_sha256_reads_bounded_embedded_file_only():
+    import base64
+    import hashlib
+
+    payload = b"an original business test invoice"
+    transport = Transport({
+        "@odata.type": "#microsoft.graph.fileAttachment",
+        "id": "attachment-1", "name": "test.pdf", "size": len(payload),
+        "isInline": False,
+        "contentBytes": base64.b64encode(payload).decode("ascii"),
+    })
+    reader = MicrosoftGraphMailboxReader(tokens=Tokens(), transport=transport)
+    result = reader.attachment_hash(
+        microsoft_tenant_id="tenant-1", mailbox="buyer@teamaot.com",
+        message_id="msg-1", attachment_id="attachment-1",
+    )
+    assert result["sha256"] == hashlib.sha256(payload).hexdigest()
+    assert result["content_exposed"] is False
+    assert "contentBytes" not in str(result) and "an original" not in str(result)
+    assert transport.calls[0]["url"].endswith("/messages/msg-1/attachments/attachment-1")
+
+
+@pytest.mark.parametrize("response", [
+    {"@odata.type": "#microsoft.graph.referenceAttachment", "id": "att", "size": 2, "isInline": False, "contentBytes": "YWI="},
+    {"@odata.type": "#microsoft.graph.fileAttachment", "id": "other", "size": 2, "isInline": False, "contentBytes": "YWI="},
+    {"@odata.type": "#microsoft.graph.fileAttachment", "id": "att", "size": 100, "isInline": False, "contentBytes": "YWI="},
+    {"@odata.type": "#microsoft.graph.fileAttachment", "id": "att", "size": 2, "isInline": True, "contentBytes": "YWI="},
+    {"@odata.type": "#microsoft.graph.fileAttachment", "id": "att", "size": 2, "isInline": False, "contentBytes": "NOT_BASE64!!"},
+])
+def test_attachment_hash_fails_closed_on_untrusted_provider_content(response):
+    reader = MicrosoftGraphMailboxReader(tokens=Tokens(), transport=Transport(response))
+    with pytest.raises(Exception):
+        reader.attachment_hash(
+            microsoft_tenant_id="tenant-1", mailbox="buyer@teamaot.com",
+            message_id="msg-1", attachment_id="att", max_bytes=20
+        )
+
+
+def test_attachment_hash_connector_keeps_original_approved_mailbox_boundary():
+    import base64
+    t = Transport({"@odata.type": "#microsoft.graph.fileAttachment",
+                   "id": "att-1", "name": "test.pdf", "isInline": False,
+                   "size": 2, "contentBytes": base64.b64encode(b"AB").decode()})
+    c = MicrosoftGraphMailboxConnector(
+        reader=MicrosoftGraphMailboxReader(tokens=Tokens(), transport=t),
+        bindings=Bindings(), approved_mailboxes=frozenset({"buyer@teamaot.com"}), audit=Audit()
+    )
+    with pytest.raises(Exception, match="not approved"):
+        c.execute(ConnectorRequest(
+            context=context("microsoft_graph.mail.attachment.hash.read"),
+            arguments={"mailbox": "other@teamaot.com", "message_id": "msg-1", "attachment_id": "att-1"},
+        ))
+    assert t.calls == []
+    response = c.execute(ConnectorRequest(
+        context=context("microsoft_graph.mail.attachment.hash.read"),
+        arguments={"mailbox": "buyer@teamaot.com", "message_id": "msg-1", "attachment_id": "att-1"},
+    ))
+    assert response.data["sha256"]
+    assert response.data["content_exposed"] is False

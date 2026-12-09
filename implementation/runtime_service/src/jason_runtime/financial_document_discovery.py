@@ -36,6 +36,10 @@ def validate_policy(policy: Mapping[str, Any]) -> dict[str, Any]:
         raise ValueError("detection rules require configured nonempty string lists")
     if any(not ext.startswith(".") for ext in rules["allowed_extensions"]):
         raise ValueError("file extensions require leading dot")
+    hash_limit = rules.get("max_attachment_hash_bytes", 4 * 1024 * 1024)
+    if (isinstance(hash_limit, bool) or not isinstance(hash_limit, int)
+            or not 1 <= hash_limit <= 8 * 1024 * 1024):
+        raise ValueError("attachment hash limit must be 1-8388608 bytes")
     mappings = policy.get("account_mappings")
     if not isinstance(mappings, list):
         raise ValueError("account_mappings must be a list")
@@ -124,6 +128,7 @@ def discover(
     state: Any | None = None, page_size: int = 50, max_pages: int = 40,
     verify_mapping_evidence: Callable[[Mapping[str, Any]], bool] | None = None,
     verify_canonical_destination: Callable[[Mapping[str, Any]], bool] | None = None,
+    hash_attachment: Callable[..., Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Produce bounded, privacy-safe report; audit only positively verified business items.
 
@@ -145,7 +150,7 @@ def discover(
     keywords = tuple(v.casefold() for v in rules["subject_keywords"])
     extensions = tuple(v.casefold() for v in rules["allowed_extensions"])
     types = set(rules["document_types"])
-    scanned = eligible = deferred = 0
+    scanned = eligible = deferred = hashed_documents = 0
     items: list[dict[str, Any]] = []
     seen_messages: set[str] = set()
     visited_pages: set[str] = set()
@@ -194,6 +199,31 @@ def discover(
                     or not verify_canonical_destination(p["canonical_invoice"])):
                 deferred += 1
                 continue
+            # Compute a byte hash only *after* independent AOT ownership
+            # verification. Never retrieve unknown/personal attachment content.
+            verified_files = []
+            for att in files:
+                entry = {"name": att.get("name"), "size": att.get("size"),
+                         "sha256": None, "hash_status": "not_available"}
+                if hash_attachment is not None:
+                    aid = str(att.get("id") or "")
+                    if not aid:
+                        raise ValueError("eligible file attachment lacks provider ID")
+                    digest = hash_attachment(
+                        mailbox=mailbox, message_id=mid, attachment_id=aid,
+                        max_bytes=rules.get("max_attachment_hash_bytes", 4 * 1024 * 1024),
+                    )
+                    if (digest.get("mailbox") != mailbox
+                            or digest.get("message_id") != mid
+                            or digest.get("attachment_id") != aid
+                            or digest.get("content_exposed") is not False
+                            or not isinstance(digest.get("sha256"), str)
+                            or not re.fullmatch(r"[0-9a-f]{64}", digest["sha256"])):
+                        raise ValueError("governed attachment hash mismatch")
+                    entry.update(sha256=digest["sha256"], hash_status="verified")
+                verified_files.append(entry)
+            if files and all(f["hash_status"] == "verified" for f in verified_files):
+                hashed_documents += 1
             eligible += 1
             business_ref = (mapping["vendor_id"] if is_invoice
                             else mapping["ledger_account_id"])
@@ -224,14 +254,13 @@ def discover(
                     "invoice_date": facts["invoice_date"],
                     "amount": facts.get("amount"),
                     "source_message_id": mid,
-                    "attachment_hash_status": "content_not_authorized",
+                    "attachment_hash_status": (
+                        "verified" if files and all(f["hash_status"] == "verified"
+                            for f in verified_files) else "not_available"
+                    ),
                     "filing_status": "not_filed_phase1",
                 } if is_invoice else None),
-                "attachment_metadata": [
-                    {"name": a.get("name"), "size": a.get("size"),
-                     "sha256": None, "hash_status": "content_not_authorized"}
-                    for a in files
-                ],
+                "attachment_metadata": verified_files,
             }
             items.append(record)
         next_cursor = result.get("next_page_cursor")
@@ -260,7 +289,9 @@ def discover(
         "mailbox": mailbox, "window_start": start, "window_end": end,
         "coverage_complete": complete, "scanned": scanned, "verified_business": eligible,
         "unclassified_suppressed": deferred, "business_documents": items,
-        "attachment_hashes_verified": False,
+        "attachment_hashes_verified": (
+            complete and eligible > 0 and hashed_documents == eligible
+        ),
         "read_only": True,
     }
 
