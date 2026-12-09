@@ -1,0 +1,158 @@
+"""Source-only checks for the *existing* native Root closure-refresh planner.
+
+No fixture can write Root; the adapter is not an authority issuer or executor.
+"""
+from copy import deepcopy
+import json
+from pathlib import Path
+
+import pytest
+
+from tools import owner_objective_current_install_plan as p
+from test_owner_objective_current_install import refresh_fixture
+
+
+def enrollment_case(monkeypatch):
+    args = refresh_fixture()
+    before = json.loads(args["observed"][p.CONFIG])
+    monkeypatch.setattr(p,"FINANCE_LORI_ROOT_SOURCE_BEFORE",before["source_sha"])
+    # Synthetic already independently enrolled maintenance-v2 predecessor.
+    # The live Root still has v1, so this does not create live authority.
+    before["operations"] = list(p.MAINTENANCE_OPERATIONS)
+    before["maintenance_contract_version"] = "2.0.0"
+    maintenance = p.exact_grants((p.MAINTENANCE_COMPONENT,))
+    args["grants"] += maintenance
+    before["required_grants_sha256"] = {
+        grant["grant_id"]:p.hash_bytes(p.canonical(grant)) for grant in args["grants"]}
+    args["observed"][p.CONFIG] = p.canonical(before)
+    args["observed"][p.REGISTRATION] = p.canonical(p.registration_for(before))
+    original = {name:args["observed"][p.TRUSTED/name] for name in p.TRUSTED_FILES}
+    args["source"] = dict(original)
+    for name,key in ((p.FINANCE_LORI_WORKER,"FINANCE_LORI_WORKER_SHA256"),
+                     (p.FINANCE_LORI_HANDLER,"FINANCE_LORI_HANDLER_SHA256")):
+        args["source"][name] += b"\n# exact reviewed Lori-only native v2 example\n"
+        monkeypatch.setattr(p,key,p.hash_bytes(args["source"][name]))
+    return args, original
+
+
+def test_lori_enrollment_reuses_native_signed_refresh_exact_targets(monkeypatch):
+    args, old = enrollment_case(monkeypatch)
+    plan = p.build_refresh_plan(**args)
+    changed = {f.path for f in plan.files if f.before != f.after}
+    assert changed == {p.CONFIG,p.REGISTRATION,
+                       p.TRUSTED/p.FINANCE_LORI_WORKER,p.TRUSTED/p.FINANCE_LORI_HANDLER}
+    before = json.loads(args["observed"][p.CONFIG])
+    after = json.loads(next(f.after for f in plan.files if f.path == p.CONFIG))
+    assert {k:after[k] for k in before.keys() if k not in ("source_sha","files_sha256")} == {
+        k:before[k] for k in before.keys() if k not in ("source_sha","files_sha256")}
+    assert after["controller_contract_version"] == "2.0.0"
+    assert after["controller_contract_action"] == p.FINANCE_LORI_ACTION
+    assert after["controller_contract_scope_schema"] == p.FINANCE_LORI_SCOPE_SCHEMA
+    assert json.loads(next(f.after for f in plan.files if f.path==p.REGISTRATION)) == p.registration_for(after)
+    assert ["release.controller.maintenance.upgrade","2.0.0"] in p.registration_for(after)["contracts"]
+    assert ["release.production.native.promote","1.0.0"] in p.registration_for(after)["contracts"]
+    assert ["release.approval.maintenance.refresh","2.0.0"] in p.registration_for(after)["contracts"]
+    before_contracts=p.registration_for(before)["contracts"]
+    after_contracts=p.registration_for(after)["contracts"]
+    assert [row for row in before_contracts if row[0]!="release.controller.maintenance.upgrade"]==[
+        row for row in after_contracts if row[0]!="release.controller.maintenance.upgrade"]
+    assert plan.files[-1].path == p.REGISTRATION
+    assert plan.grants == args["grants"]
+    assert p.APPROVAL_DB not in changed and p.APPROVAL_POLICY not in changed
+    assert p.NATIVE_POLICY not in changed and p.HOST_POLICY not in changed
+    assert "Lori-only" in p.refresh_profile(plan).title
+    assert "policy expansion" in p.refresh_profile(plan).exclusions
+    assert p.refresh_profile(plan).steps[0]["capability_version"]=="2.0.0"
+    assert not plan.scope()["production_container_replacement_allowed"]
+    assert not plan.scope()["provider_mutations_allowed"]
+
+
+@pytest.mark.parametrize("case",[
+    "extra_trusted_file","wrong_worker","wrong_handler","wrong_rollback_source",
+    "original_v2_without_independent_admission","original_action_foreign",
+])
+def test_lori_exact_transition_denies_unreviewed_code_and_config(monkeypatch,case):
+    args,_=enrollment_case(monkeypatch)
+    if case=="extra_trusted_file":
+        other="tools/pmv4_teams_objective_store.py"
+        args["source"][other] += b"\n# extra\n"
+    if case=="wrong_worker":args["source"][p.FINANCE_LORI_WORKER]+=b"\n# unreviewed\n"
+    if case=="wrong_handler":args["source"][p.FINANCE_LORI_HANDLER]+=b"\n# unreviewed\n"
+    if case=="wrong_rollback_source":
+        monkeypatch.setattr(p,"FINANCE_LORI_ROOT_SOURCE_BEFORE","f"*40)
+    if case in ("original_v2_without_independent_admission","original_action_foreign"):
+        current=json.loads(args["observed"][p.CONFIG])
+        current.update(controller_contract_version="2.0.0",
+                       controller_contract_action=p.FINANCE_LORI_ACTION,
+                       controller_contract_scope_schema=p.FINANCE_LORI_SCOPE_SCHEMA)
+        if case=="original_action_foreign":current["controller_contract_action"]="OTHER-ACTION"
+        args["observed"][p.CONFIG]=p.canonical(current)
+        args["observed"][p.REGISTRATION]=p.canonical({
+            "schema_version":"2.0","ready":True,"source_sha":current["source_sha"],
+            "policy_digest":current["policy_digest"],
+            "requester_identity_id":p.SERVICE,
+            "contracts":[[p.CAPABILITIES[op],"1.0.0"]
+                         for op in sorted(current["operations"])]
+        })
+    if case=="wrong_rollback_source":
+        # A non-case refresh must not turn on V2; both code bytes changed but
+        # the newly returned configuration stays the existing V1.
+        plan=p.build_refresh_plan(**args)
+        after=json.loads(next(f.after for f in plan.files if f.path==p.CONFIG))
+        assert after.get("controller_contract_version") is None
+        assert ["release.controller.maintenance.upgrade","1.0.0"] in p.registration_for(after)["contracts"]
+    else:
+        with pytest.raises(PermissionError):
+            p.build_refresh_plan(**args)
+
+
+def test_v1_repair_is_not_permission_to_enroll_lori(monkeypatch):
+    args,_=enrollment_case(monkeypatch)
+    before=json.loads(args["observed"][p.CONFIG])
+    before.pop("maintenance_contract_version")
+    before["operations"]=list(p.SUCCESSOR_OPERATIONS)
+    args["grants"]=tuple(grant for grant in args["grants"] if
+                         grant["capability"]!=p.CAPABILITIES[p.MAINTENANCE_COMPONENT])
+    before["required_grants_sha256"]={
+        grant["grant_id"]:p.hash_bytes(p.canonical(grant)) for grant in args["grants"]}
+    args["observed"][p.CONFIG]=p.canonical(before)
+    args["observed"][p.REGISTRATION]=p.canonical(p.registration_for(before))
+    with pytest.raises(PermissionError,match="REFRESH_LORI_INDEPENDENT_MAINTENANCE_V2_REQUIRED"):
+        p.build_refresh_plan(**args)
+
+
+def test_v1_refresh_remains_v1_and_disclaims_policy_expansion():
+    args=refresh_fixture()
+    plan=p.build_refresh_plan(**args)
+    assert json.loads(next(f.after for f in plan.files if f.path==p.CONFIG)).get("controller_contract_version") is None
+    profile=p.refresh_profile(plan)
+    assert profile.title=="Repair the existing Jason approval infrastructure"
+    assert profile.steps[0]["capability_version"]=="1.0.0"
+    assert "policy expansion" in profile.exclusions
+
+
+@pytest.mark.parametrize("name,value",[
+    ("controller_contract_version","3.0.0"),
+    ("controller_contract_action","FOREIGN-APPROVAL"),
+    ("controller_contract_scope_schema","other-schema"),
+])
+def test_registration_denies_unreviewed_root_contract(name,value):
+    cfg=json.loads(refresh_fixture()["observed"][p.CONFIG])
+    cfg["files_sha256"]=dict(cfg["files_sha256"])
+    cfg.update(controller_contract_version="2.0.0",
+               controller_contract_action=p.FINANCE_LORI_ACTION,
+               controller_contract_scope_schema=p.FINANCE_LORI_SCOPE_SCHEMA)
+    cfg["files_sha256"][p.FINANCE_LORI_WORKER]=p.FINANCE_LORI_WORKER_SHA256
+    cfg["files_sha256"][p.FINANCE_LORI_HANDLER]=p.FINANCE_LORI_HANDLER_SHA256
+    cfg[name]=value
+    with pytest.raises(PermissionError):
+        p.registration_for(cfg)
+
+
+def test_registration_denies_valid_names_with_incorrect_file_pins():
+    cfg=json.loads(refresh_fixture()["observed"][p.CONFIG])
+    cfg.update(controller_contract_version="2.0.0",
+               controller_contract_action=p.FINANCE_LORI_ACTION,
+               controller_contract_scope_schema=p.FINANCE_LORI_SCOPE_SCHEMA)
+    with pytest.raises(PermissionError):
+        p.registration_for(cfg)
