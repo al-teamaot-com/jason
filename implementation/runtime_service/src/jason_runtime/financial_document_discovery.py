@@ -276,15 +276,10 @@ def discover(
     # Never commit an incomplete or unverified scan as the daily audit report.
     if state is not None and complete:
         for record in items:
-            key = record["source_key"]
-            found = state.db.execute(
-                "SELECT 1 FROM financial_statement_events WHERE event_type=? "
-                "AND json_extract(metadata_json,'$.source_key')=? LIMIT 1",
-                ("business_document_discovered", key),
-            ).fetchone()
-            if not found:
-                state.event(run_date, datetime.now(timezone.utc),
-                            "business_document_discovered", record)
+            state.event_once(
+                run_date, datetime.now(timezone.utc),
+                "business_document_discovered", record,
+            )
         # The aggregate contains no message IDs, sender, subject, personal
         # owner, document content or bank/transaction fields.
         summary = {
@@ -296,18 +291,16 @@ def discover(
                 eligible > 0 and hashed_documents == eligible
             ),
         }
-        existing = state.db.execute(
-            "SELECT 1 FROM financial_statement_events WHERE event_type=? "
-            "AND json_extract(metadata_json, '$.source_key')=? LIMIT 1",
-            ("financial_discovery_summary", summary["source_key"]),
-        ).fetchone()
-        if not existing:
-            state.event(run_date, datetime.now(timezone.utc),
-                        "financial_discovery_summary", summary)
+        state.event_once(
+            run_date, datetime.now(timezone.utc),
+            "financial_discovery_summary", summary,
+        )
     return {
         "mailbox": mailbox, "window_start": start, "window_end": end,
         "coverage_complete": complete, "scanned": scanned, "verified_business": eligible,
-        "unclassified_suppressed": deferred, "business_documents": items,
+        "unclassified_suppressed": deferred,
+        "business_documents": items if complete else [],
+        "report_status": "complete" if complete else "incomplete",
         "attachment_hashes_verified": (
             complete and eligible > 0 and hashed_documents == eligible
         ),

@@ -385,3 +385,46 @@ def test_governed_discovery_adapter_denied_read_fails_closed():
             verify_mapping_evidence=lambda *_: False,
             verify_canonical_destination=lambda *_: False,
         )
+
+
+
+def test_incomplete_discovery_does_not_return_accepted_business_records(tmp_path):
+    p = policy()
+    state = SQLiteFinancialStatementState(tmp_path / "audit.sqlite")
+    report = discover(
+        policy=p, mailbox="lori@teamaot.com",
+        start="2026-12-08T00:00:00Z", end="2026-12-09T00:00:00Z",
+        search=lambda **kw: {
+            "mailbox": kw["mailbox"],
+            "items": [{"id": "potential", "has_attachments": True}],
+            "coverage_complete": False,
+        },
+        read=lambda **kw: {"mailbox": kw["mailbox"], "item": {"id": kw["message_id"]}},
+        attachments=lambda **kw: {"mailbox": kw["mailbox"], "items": []},
+        extract_identity=lambda *_: dict(document_type="bank_statement",
+            issuer="Bank Q", account_type="credit_card", last4="1111",
+            legal_owner="Atlantic Office Technologies"),
+        verify_mapping_evidence=lambda *_: True, state=state,
+    )
+    assert report["report_status"] == "incomplete"
+    assert report["business_documents"] == []
+    assert state.db.execute("SELECT count(*) FROM financial_statement_events").fetchone()[0] == 0
+
+
+def test_cross_connection_audit_dedup_is_atomic_with_existing_sqlite(tmp_path):
+    file = tmp_path / "existing.sqlite"
+    one = SQLiteFinancialStatementState(file)
+    two = SQLiteFinancialStatementState(file)
+    now = datetime(2026, 12, 8, tzinfo=timezone.utc)
+    args = ("2026-12-08", now, "business_document_discovered", {
+        "source_key": "source-1", "document_type": "invoice",
+    })
+    first, inserted_first = one.event_once(*args)
+    second, inserted_second = two.event_once(*args)
+    assert first == second
+    assert inserted_first is True
+    assert inserted_second is False
+    assert one.db.execute(
+        "SELECT count(*) FROM financial_statement_events"
+    ).fetchone()[0] == 1
+    assert two.verify_event_chain()
