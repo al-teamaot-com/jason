@@ -12,8 +12,6 @@ import json
 import re
 from typing import Any, Callable, Mapping
 
-_FINANCIAL = re.compile(r"\b(invoice|statement|billing|receipt|remittance)\b", re.I)
-_FILE_TYPES = {".pdf", ".xlsx", ".xls", ".csv", ".xml"}
 _REQUIRED = {"issuer", "account_type", "last4", "legal_owner", "ledger_account_id",
              "evidence_ref", "verification_status"}
 
@@ -27,6 +25,13 @@ def validate_policy(policy: Mapping[str, Any]) -> dict[str, Any]:
         not isinstance(m, str) or "@" not in m or m != m.strip().lower() for m in mailboxes
     ) or len(mailboxes) != len(set(mailboxes)):
         raise ValueError("exact distinct approved mailbox addresses required")
+    rules = policy.get("detection_rules")
+    if not isinstance(rules, dict) or any(not isinstance(rules.get(k), list) or not rules[k] or
+       any(not isinstance(v, str) or not v.strip() or len(v) > 64 for v in rules[k])
+       for k in ("subject_keywords", "allowed_extensions", "document_types")):
+        raise ValueError("detection rules require configured nonempty string lists")
+    if any(not ext.startswith(".") for ext in rules["allowed_extensions"]):
+        raise ValueError("file extensions require leading dot")
     mappings = policy.get("account_mappings")
     if not isinstance(mappings, list):
         raise ValueError("account_mappings must be a list")
@@ -89,6 +94,10 @@ def discover(
     finish = datetime.fromisoformat(end.replace("Z", "+00:00"))
     if begin.tzinfo is None or finish.tzinfo is None or not begin < finish:
         raise ValueError("bounded timezone-aware interval required")
+    rules = p["detection_rules"]
+    keywords = tuple(v.casefold() for v in rules["subject_keywords"])
+    extensions = tuple(v.casefold() for v in rules["allowed_extensions"])
+    types = set(rules["document_types"])
     scanned = eligible = deferred = 0
     items: list[dict[str, Any]] = []
     seen_messages: set[str] = set()
@@ -107,7 +116,7 @@ def discover(
                 continue
             seen_messages.add(mid)
             scanned += 1
-            if not msg.get("has_attachments") and not _FINANCIAL.search(str(msg.get("subject") or "")):
+            if not msg.get("has_attachments") and not any(k in str(msg.get("subject") or "").casefold() for k in keywords):
                 continue
             detailed = read(mailbox=mailbox, message_id=mid)
             if detailed.get("mailbox") != mailbox or not isinstance(detailed.get("item"), dict):
@@ -119,12 +128,13 @@ def discover(
                 deferred += 1  # bounded attachment metadata may be incomplete
                 continue
             files = [a for a in attachment_data["items"] if not a.get("is_inline") and
-                     any(str(a.get("name") or "").lower().endswith(ext) for ext in _FILE_TYPES)]
+                     any(str(a.get("name") or "").casefold().endswith(ext) for ext in extensions)]
             # The extractor must provide independently corroborated identity facts.
             # No business/personal document contents or unknown candidates enter audit.
             facts = extract_identity(detailed["item"], files)
             mapping = verified_business_account(facts, p)
-            if mapping is None or verify_mapping_evidence is None or not verify_mapping_evidence(mapping):
+            if (mapping is None or facts.get("document_type") not in types
+                    or verify_mapping_evidence is None or not verify_mapping_evidence(mapping)):
                 deferred += 1
                 continue
             eligible += 1

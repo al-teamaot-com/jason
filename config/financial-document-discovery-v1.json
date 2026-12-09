@@ -1,12 +1,37 @@
 {
   "schema_version": 1,
   "enabled": false,
-  "approved_mailboxes": ["lori@teamaot.com", "arnold@teamaot.com"],
+  "approved_mailboxes": [
+    "lori@teamaot.com",
+    "arnold@teamaot.com"
+  ],
   "account_mappings": [],
   "daily_scan": {
     "timezone": "America/New_York",
     "hour": 17,
     "max_pages": 40,
     "page_size": 50
+  },
+  "detection_rules": {
+    "subject_keywords": [
+      "invoice",
+      "statement",
+      "billing",
+      "receipt",
+      "remittance"
+    ],
+    "allowed_extensions": [
+      ".pdf",
+      ".xlsx",
+      ".xls",
+      ".csv",
+      ".xml"
+    ],
+    "document_types": [
+      "invoice",
+      "bank_statement",
+      "credit_card_statement",
+      "line_of_credit_statement"
+    ]
   }
 }

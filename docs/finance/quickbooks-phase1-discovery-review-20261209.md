@@ -6,7 +6,7 @@ Scope: source-only, read-only financial email discovery. **Disabled; not deploye
 - Built on the existing #3031 Microsoft Graph governed mailbox search and continuation. Do not merge this branch as a substitute for separately reviewed #3031.
 - Caller injects Jason's governed mail-search, exact-message-read and attachment-metadata capabilities. No standalone Graph client, credentials, polling service or scheduler.
 - Uses the existing `SQLiteFinancialStatementState` audit-chain events, **not** a new database/table. Only independently verified AOT business evidence is persisted. Duplicate reruns reuse stable source identity. Privacy-suppressed and ambiguous documents never enter the audit record.
-- Config values (mailboxes, account identities, scan hour/size) remain data. Live mailbox authorization and finance account-ownership verification must be enforced independently of editable configuration.
+- Config values (mailboxes, account identities, subject keywords, file extensions, recognized document types, scan hour/size) remain data. Live mailbox authorization and finance account-ownership verification must be enforced independently of editable configuration.
 - Existing QuickBooks reads, SharePoint organizer, Teams, and Ticket Core are untouched.
 
 ## Proven gaps and activation holds

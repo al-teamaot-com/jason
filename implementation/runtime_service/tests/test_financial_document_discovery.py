@@ -13,6 +13,11 @@ def policy():
     return {
         "schema_version": 1, "enabled": False,
         "approved_mailboxes": ["lori@teamaot.com"],
+        "detection_rules": {
+            "subject_keywords": ["invoice", "statement"],
+            "allowed_extensions": [".pdf", ".xlsx"],
+            "document_types": ["invoice", "bank_statement"],
+        },
         "account_mappings": [
             dict(issuer="Bank Q", account_type="credit_card", last4="1111",
                  legal_owner="Atlantic Office Technologies",
@@ -67,11 +72,11 @@ def test_two_page_scan_idempotent_and_personal_absent_from_audit(tmp_path):
     def attach(**kw):
         return dict(mailbox=kw["mailbox"], items=[dict(name="doc.pdf", is_inline=False, size=100)])
     identities = {
-        "business": dict(issuer="Bank Q", account_type="credit_card",
+        "business": dict(document_type="bank_statement", issuer="Bank Q", account_type="credit_card",
                          last4="1111", legal_owner="Atlantic Office Technologies"),
-        "personal": dict(issuer="Bank Q", account_type="credit_card",
+        "personal": dict(document_type="bank_statement", issuer="Bank Q", account_type="credit_card",
                          last4="2222", legal_owner="Individual", contents="secret balance"),
-        "ambiguous": dict(issuer="Bank Q", last4=""),
+        "ambiguous": dict(document_type="bank_statement", issuer="Bank Q", last4=""),
     }
     def extract(item, files):
         return identities[item["id"]]
@@ -120,7 +125,7 @@ def test_no_authoritative_ownership_proof_means_zero_persisted_business(tmp_path
                  "coverage_complete": True},
         read=lambda **kw: {"mailbox": kw["mailbox"], "item": {"id": kw["message_id"]}},
         attachments=lambda **kw: {"mailbox": kw["mailbox"], "items": []},
-        extract_identity=lambda *_: dict(issuer="Bank Q", account_type="credit_card",
+        extract_identity=lambda *_: dict(document_type="bank_statement", issuer="Bank Q", account_type="credit_card",
                      last4="1111", legal_owner="Atlantic Office Technologies"),
         state=state,
     )
@@ -140,7 +145,7 @@ def test_incomplete_scan_never_persists_a_partial_daily_report(tmp_path):
                  "coverage_complete": False},
         read=lambda **kw: {"mailbox": kw["mailbox"], "item": {"id": kw["message_id"]}},
         attachments=lambda **kw: {"mailbox": kw["mailbox"], "items": []},
-        extract_identity=lambda *_: dict(issuer="Bank Q", account_type="credit_card",
+        extract_identity=lambda *_: dict(document_type="bank_statement", issuer="Bank Q", account_type="credit_card",
                      last4="1111", legal_owner="Atlantic Office Technologies"),
         verify_mapping_evidence=lambda *_: True, state=state,
     )
