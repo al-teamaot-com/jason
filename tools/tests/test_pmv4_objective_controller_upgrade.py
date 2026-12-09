@@ -6,15 +6,20 @@ No production paths, credentials, services or provider writes are used.
 import json
 from contextlib import contextmanager
 from copy import deepcopy
+from datetime import timedelta
+from hashlib import sha256
 from pathlib import Path
+import subprocess
 from types import SimpleNamespace
 
 import pytest
 
 from test_scoped_backport_controller_upgrade import make_plan, make_activation_scope
+from test_pmv4_teams_objective_admission import case, NOW
 from tools import pmv4_objective_controller_upgrade as binding
 from tools import scoped_backport_controller_upgrade_root as native
 from tools.scoped_backport_release import digest
+from tools.pmv4_teams_objective_store import RootObjectiveStore
 
 
 @pytest.fixture
@@ -24,12 +29,26 @@ def controller(tmp_path, monkeypatch, request):
         extension = make_activation_scope(monkeypatch,
             transition="finance" if selection == "activation_finance" else "original")
         plan, manifest, scope = extension.plan, extension.manifest, extension.scope
+    elif selection == "finance_v2":
+        root = Path(__file__).resolve().parents[2]
+        before, after = [subprocess.check_output(["git", "-C", str(root), "show",
+            revision + ":" + native.SOURCE]) for revision in
+            (binding.FINANCE_ROLLBACK, binding.FINANCE_CANDIDATE)]
+        policy = dict.fromkeys(native.upgrade.REUSABLE_POLICY_FIELDS)
+        policy.update(schema_version="3.0", per_release_review_required=True,
+                      file_sha256={"host": sha256(before).hexdigest()})
+        plan = native.upgrade.plan_upgrade(binding.FINANCE_CANDIDATE,
+            binding.FINANCE_ROLLBACK, before, before, after, json.dumps(policy).encode())
+        manifest = {"release_id": binding.FINANCE_PRIOR_RELEASE}
+        scope = dict(plan.scope(), installer_sha="c"*40, reviewed_sha=binding.FINANCE_REVIEWED,
+                     prior_release_id=manifest["release_id"], release_policy_sha256="e"*64)
     else:
         plan = make_plan()
         manifest = {"release_id": "release-" + "a"*16}
         scope = dict(plan.scope(), installer_sha="c"*40, reviewed_sha="d"*40,
                      prior_release_id=manifest["release_id"], release_policy_sha256="e"*64)
-    handler = binding.ControllerUpgradeObjective(scope, "1"*64)
+    handler = binding.ControllerUpgradeObjective(scope, "1"*64,
+        contract_version=binding.FINANCE_VERSION if selection == "finance_v2" else binding.VERSION)
     ledger = tmp_path/"maintenance"
     listener = ["active"]
     held = [False]
@@ -76,6 +95,8 @@ def controller(tmp_path, monkeypatch, request):
             return plan.files[0].before
         if args == ("show",scope["candidate_sha"]+":"+native.SOURCE):
             return plan.files[0].after
+        if args == ("show",scope["installer_sha"]+":"+binding.SOURCE):
+            return Path(binding.__file__).read_bytes()
         raise AssertionError(args)
     monkeypatch.setattr(handler,"_verify_source",lambda **kw: None)
     monkeypatch.setattr(native,"LEDGER",ledger)
@@ -92,6 +113,7 @@ def controller(tmp_path, monkeypatch, request):
     monkeypatch.setattr(native,"git",git)
     monkeypatch.setattr(native.live,"root_directory",lambda p:p.is_dir())
     monkeypatch.setattr(native.live,"root_json",raw)
+    monkeypatch.setattr(native.live,"trusted_bytes",lambda p: Path(p).read_bytes())
     monkeypatch.setattr(native.live,"atomic_root_json",atomic)
     monkeypatch.setattr(native.live.readback,"verify_live",lambda:None)
     monkeypatch.setattr(native,"consumption_path",lambda _:pytest.fail(
@@ -110,7 +132,7 @@ def controller(tmp_path, monkeypatch, request):
         host=host,manifest=manifest)
 
 
-@pytest.mark.parametrize("controller", ["repair", "activation", "activation_finance"], indirect=True)
+@pytest.mark.parametrize("controller", ["repair", "activation", "activation_finance", "finance_v2"], indirect=True)
 def test_real_native_binding_uses_original_teams_claim_and_exact_readback(controller):
     c=controller
     assert c.handler.preflight(step_index=0,after_attempt=False)
@@ -187,34 +209,108 @@ def test_readback_rejects_case_tampering_in_retained_native_intent(controller):
         c.handler.readback(c.claim)
 
 
-@pytest.mark.parametrize("controller", ["activation"], indirect=True)
-def test_interrupted_activation_restores_original_files_from_same_teams_claim(controller, monkeypatch, tmp_path):
-    from tools import scoped_backport_coordinated as co
+@pytest.fixture
+def interrupted_controller(controller, case, monkeypatch, tmp_path):
     c = controller
+    original, envelope, sign, verify = case
+    c.handler = binding.ControllerUpgradeObjective(c.scope, verify.ports["policy_digest"],
+        contract_version=c.handler._contract_version)
+    monkeypatch.setattr(c.handler, "_verify_source", lambda **kw: None)
+    profile = c.handler.profile
+    material = deepcopy(original["material"])
+    material["requests"] = [{**material["requests"][0], **profile.expected_steps()[0]}]
+    material["scope"]["allowed_capabilities"] = [binding.CAPABILITY]
+    material["scope"]["expires_at"] = (NOW + timedelta(minutes=10)).isoformat()
+    ports = {**verify.ports, "allowed_components": frozenset({binding.COMPONENT}),
+             "registered_profiles": (profile,)}
+    registry = {k: ports[k] for k in ("policy_digest", "allowed_components", "registered_profiles")}
+    root = tmp_path / "original-teams"
+    root.mkdir(mode=0o700)
+    store = RootObjectiveStore(root=root, production=False)
+    aid = original["approval_id"]
+    staged = store.stage(approval_id=aid, material=material, at=NOW-timedelta(seconds=10),
+        allowed_requesters=frozenset({"jason-release-manager"}),
+        native_preflight=lambda _: True, **registry)
+    store.record_delivery(approval_id=aid, provider_message_id=original["provider_message_id"], **registry)
+    envelope["interaction"]["selections"]["card_challenge"] = staged["card_instance_challenge"]
+    sign()
+    claim = store.claim(approval_id=aid, step_index=0, signed_envelope=envelope, at=NOW,
+                        verify_ports=ports, native_preflight=lambda *a: True)
+    c.claim.clear()
+    c.claim.update(claim)
     c.handler.execute(c.claim, reauthorize=c.reauthorize)
-    _, result = native.attempt_paths(digest(c.scope))
-    result.unlink()
+    _, c.result = native.attempt_paths(digest(c.scope))
+    c.result.unlink()
     c.contents[c.plan.files[1].path] = c.plan.files[1].before
+    c.claim_path = root / aid / "claim-0.json"
     monkeypatch.setattr(native.live, "IndependentHostGuard", lambda: SimpleNamespace(
         host_release_transaction=lambda: c.host.release_lock(c.manifest)))
     monkeypatch.setattr(native.live, "active_staged_offer", lambda: {"manifest": c.manifest})
-    monkeypatch.setattr(native.live, "TEAMS_OBJECTIVES", tmp_path / "original-teams")
+    monkeypatch.setattr(native.live, "TEAMS_OBJECTIVES", root)
     monkeypatch.setattr(native.live, "trusted_directory", lambda _: None)
     monkeypatch.setattr(native.live, "exact_file", lambda path, **_kw: c.contents[path])
-    checked = []
-    def retained(reference, *, capability, arguments, read_record):
-        assert reference == binding.claim_reference(c.claim, c.handler.profile)
-        assert capability == binding.CAPABILITY
-        assert arguments == {k: v for k, v in c.handler.profile.expected_steps()[0]["arguments"].items()
-                             if k != "native_profile_sha256"}
-        checked.append(reference)
-    monkeypatch.setattr(co, "retained_teams_claim", retained)
+    return c
+
+
+@pytest.mark.parametrize("controller", ["repair", "activation", "activation_finance", "finance_v2"], indirect=True)
+def test_interrupted_activation_restores_original_files_from_same_teams_claim(interrupted_controller):
+    c = interrupted_controller
+    # The actual retained-claim verifier checks the originally signed plan even
+    # though its synthetic November approval has expired; no new vote is issued.
     assert c.handler.recover_interrupted() is True
-    assert len(checked) == 1 and c.votes == ["original"]
+    assert c.votes == ["original"]
     assert all(c.contents[f.path] == f.before for f in c.plan.files)
     assert c.listener == ["active"]
-    assert json.loads(result.read_text())["status"] == "controller_interrupted_rollback_verified"
+    assert json.loads(c.result.read_text())["status"] == "controller_interrupted_rollback_verified"
     assert c.handler.recover_interrupted() is False
+
+
+@pytest.mark.parametrize("controller", ["activation", "finance_v2"], indirect=True)
+@pytest.mark.parametrize("fault", ["missing_version", "unknown_version", "changed_version"])
+def test_recovery_rejects_changed_or_missing_original_version(interrupted_controller, fault):
+    c = interrupted_controller
+    claim = json.loads(c.claim_path.read_text())
+    step = claim["step_material"]
+    if fault == "missing_version": step.pop("capability_version")
+    elif fault == "unknown_version": step["capability_version"] = "3.0.0"
+    else: step["capability_version"] = "1.0.0" if step["capability_version"] == "2.0.0" else "2.0.0"
+    c.claim_path.write_text(json.dumps(claim))
+    before = dict(c.contents)
+    with pytest.raises(PermissionError):
+        c.handler.recover_interrupted()
+    assert c.contents == before and not c.result.exists() and c.votes == ["original"]
+
+
+@pytest.mark.parametrize("controller", ["finance_v2"], indirect=True)
+@pytest.mark.parametrize("selector", ["action_id", "scope_schema_id"])
+@pytest.mark.parametrize("missing", [False, True])
+def test_finance_recovery_reconstructs_exact_selectors(interrupted_controller, selector, missing):
+    c = interrupted_controller
+    claim = json.loads(c.claim_path.read_text())
+    arguments = claim["step_material"]["arguments"]
+    if missing: arguments.pop(selector)
+    else: arguments[selector] = "unreviewed-selector"
+    c.claim_path.write_text(json.dumps(claim))
+    before = dict(c.contents)
+    with pytest.raises(PermissionError, match="EXACT_ARGUMENTS"):
+        c.handler.recover_interrupted()
+    assert c.contents == before and not c.result.exists() and c.votes == ["original"]
+
+
+@pytest.mark.parametrize("controller", ["finance_v2"], indirect=True)
+def test_finance_recovery_rejects_changed_installed_handler(interrupted_controller, monkeypatch):
+    c = interrupted_controller
+    monkeypatch.setattr(native.live, "trusted_bytes", lambda _: b"unreviewed typed handler")
+    before = dict(c.contents)
+    with pytest.raises(PermissionError, match="RECOVERY_HANDLER_SOURCE"):
+        c.handler.recover_interrupted()
+    assert c.contents == before and not c.result.exists() and c.votes == ["original"]
+
+
+@pytest.mark.parametrize("controller", ["activation", "activation_finance"], indirect=True)
+def test_finance_v2_cannot_register_it_glue_activation(controller):
+    with pytest.raises(PermissionError, match="LORI_CONTROLLER_CASE_SPECIFIC_SOURCE"):
+        binding.profile_for(controller.scope, "1"*64, contract_version=binding.FINANCE_VERSION)
 
 
 @pytest.mark.parametrize("field",["claim_id","owner_evidence_sha256","plan_fingerprint"])

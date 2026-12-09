@@ -402,13 +402,35 @@ def recover(installer, reviewed, candidate, rollback, scope_hash):
             directory = live.TEAMS_OBJECTIVES / aid
             live.trusted_directory(directory)
             live.root_directory(directory)
-            co.retained_teams_claim(reference,
-                read_record=lambda name: live.root_json(directory / name, max_size=196608),
+            if type(reference.get("step_index")) is not int or reference["step_index"] != 0:
+                deny("CONTROLLER_UPGRADE_RECOVERY_AUTHORITY")
+            read_record = lambda name: live.root_json(directory / name, max_size=196608)
+            original = read_record("claim-0.json")
+            step = original.get("step_material")
+            version = step.get("capability_version") if isinstance(step, dict) else None
+            arguments = {"component_id": "coordinated-controller",
+                "candidate_sha": scope["candidate_sha"], "rollback_sha": scope["rollback_sha"],
+                "scope_sha256": scope_hash, "manifest_sha256": scope_hash,
+                "release_policy_sha256": scope["release_policy_sha256"]}
+            if version == "2.0.0":
+                # The retained version selects a verifier, never its own authority
+                # or arguments. Reuse the exact finance-only reviewed scope from
+                # the independently pinned typed handler before adding selectors.
+                name = "tools/pmv4_objective_controller_upgrade.py"
+                source = Path(__file__).absolute().parents[1] / name
+                if live.trusted_bytes(source) != git("show", installer + ":" + name):
+                    deny("CONTROLLER_UPGRADE_RECOVERY_HANDLER_SOURCE")
+                from tools import pmv4_objective_controller_upgrade as binding
+                if Path(binding.__file__).resolve() != source.resolve():
+                    deny("CONTROLLER_UPGRADE_RECOVERY_HANDLER_SOURCE")
+                binding._finance_v2_scope(scope)
+                arguments.update(action_id=binding.FINANCE_ACTION,
+                                 scope_schema_id=binding.FINANCE_SCOPE_SCHEMA)
+            elif version != "1.0.0":
+                deny("CONTROLLER_UPGRADE_RECOVERY_CONTRACT")
+            co.retained_teams_claim(reference, read_record=read_record,
                 capability="release.controller.maintenance.upgrade",
-                arguments={"component_id": "coordinated-controller",
-                    "candidate_sha": candidate, "rollback_sha": rollback,
-                    "scope_sha256": scope_hash, "manifest_sha256": scope_hash,
-                    "release_policy_sha256": scope["release_policy_sha256"]})
+                arguments=arguments, version=version)
         elif "authority_kind" in row or "teams_claim" in row:
             deny("CONTROLLER_UPGRADE_RECOVERY_AUTHORITY")
         else:

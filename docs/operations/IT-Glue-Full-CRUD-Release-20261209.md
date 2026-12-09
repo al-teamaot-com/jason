@@ -2,7 +2,7 @@
 
 Date: 2026-12-09. Tracking: [#3041](https://github.com/al-teamaot-com/jason/issues/3041).
 
-**State: engineering preparation; no production activation or provider-backed acceptance is established by this document.** The Owner authorized implementation, disposable-record testing, and preparation through the existing governed release process. An exact production release still requires the effective signed Teams Owner decision and native admission controls.
+**State: engineering preparation with verified isolated candidate images; no native admission, production activation or provider-backed acceptance is established by this document.** The Owner authorized implementation, disposable-record testing, and preparation through the existing governed release process. An exact production release still requires the effective signed Teams Owner decision and native admission controls.
 
 ## Scope and existing integration
 
@@ -99,7 +99,7 @@ After the independent finance deployment, a fresh native `verify_live()` on Dece
 
 The corresponding container IDs were Runtime `692a2ca6878c78cc1520c0797c22deff7117520382a7d76266cccc3099b79d9f` and MCP `03c84f89b0fc42bb5cbeab7ff7eb913dc44a09352ad9753fb50fb021a0235bf7`. The installed controller remained `923ac4e69685c3778a6b2e12a89b600eaa5b7e83bdf67afefe407672ac9f0517`. Revalidate these at sealing and execution; this observation does not authorize replacing them.
 
-These live component source trees lack parts of the existing protected writer foundation, including `create_claim_store.py`, `governed_record_write.py` and `it_glue_record_management.py`. Runtime composition also lacks its writer registration. The PR delta alone is therefore not a valid deployment projection. Full-tree replacement would import 1,582 Runtime or 1,581 MCP changed paths at engineering head `ae074ce239e1877cee4a49918f83d232b33ad1a2`. The following bounded source projections include the necessary writer dependencies, v5 changes and composition/MCP approval intake while preserving unrelated baseline code and the shared kernel. They are published source snapshots, not built images or admitted releases. The ticket-core-specific image builder is not substituted, and production Docker was not used for development.
+These live component source trees lack parts of the existing protected writer foundation, including `create_claim_store.py`, `governed_record_write.py` and `it_glue_record_management.py`. Runtime composition also lacks its writer registration. The PR delta alone is therefore not a valid deployment projection. Full-tree replacement would import 1,582 Runtime or 1,581 MCP changed paths at engineering head `ae074ce239e1877cee4a49918f83d232b33ad1a2`. The following bounded source projections include the necessary writer dependencies, v5 changes and composition/MCP approval intake while preserving unrelated baseline code and the shared kernel. They were initially published as source snapshots; the subsequently built and isolated-validated candidate images are recorded below and remain unadmitted. The ticket-core-specific image builder is not substituted, and production Docker was not used for development.
 
 | Component | Exact published source snapshot | Changed paths | Independently verified patch SHA-256 |
 | --- | --- | ---: | --- |
@@ -122,6 +122,27 @@ The observed live controller bytes match protected Git source `9801571003a8004ee
 | `/etc/jason-owner-release/scoped-backport-coordinated-installed.json`, `0600` | `636d59c0c8948ff37d14d169bdf794b0e629c2269d527e7fdf25648f17f6f953` | `5b14806f96c1e667457fbe80eca0d9515cdfaea6f29118aec064d666b7a565aa` |
 
 Those historical policy bytes change only the pinned host-file digest. This preview is **not admitted by the existing repair contract** and does not cover the now-combined controller. It is not an execution manifest, approval or installed state. Re-observe the separately admitted predecessor and bind its exact policy images, final source/artifacts and rollback when the sequencing and trusted-install gates are satisfied.
+
+### Verified isolated candidate images
+
+The exact 13-file Runtime and 20-file MCP projections were built as COPY-only overlays in the existing attested rootless builder, `unix:///run/user/1000/jason-mcp-builder-containerd-20261201.sock`. Their corresponding rollback bindings remain Runtime source `5117cf9c61035df74fd6bd3004f0c577beb5f223` / image `sha256:1814b7029f742900bf6fab77c4c2f71434677bcb45fabb6e847a05f1dbe1c481` and MCP source `7e8343cfe246419217a9e73b22030c6be1757538` / image `sha256:b2ac0e40c03f75a6c49226af30abe6d77d6b23a63782f184aa465142be06745b`. Final readback confirmed both rollback images remained available and the existing Root public component record was unchanged. Production daemon operations were limited to exact-base image inspect/save reads through the existing transfer helper; all imports, builds and disposable validation ran on the isolated daemon.
+
+| Component | Exact candidate source | Verified final candidate image |
+| --- | --- | --- |
+| Runtime | `79f9da6bdbfd62a20e02d8c056eea7c6a1f8c883` | `sha256:d2d0adb4b94344b13b6f60d42005ddb3860130c504734f1f7ed37f1636ac4555` |
+| MCP | `92896194ac2895ae47efc95db4889856b43badb4` | `sha256:29263519082bafa78e7cd6d1b5115d05ed5711bbafa4638a7b6f42adce03d661` |
+
+The mode-`0444`, user-owned preparation manifest is `/home/al/jason-evidence/itglue-crud-release-20261209/isolated-images-20261209T203743Z/preparation-result-manifest.json`, SHA-256 `c57b975021ecc3aeb2363d471db670549d4d9c4afc708705a64a967b5c8d99e9`. It records all source/preimage hashes, image IDs, COPY contexts, paths, permissions, configuration fingerprints, validation logs and superseded attempts. It is preparation evidence without native admission or approval authority.
+
+Both final images passed these checks as UID/GID `1000:1000` in disposable, read-only containers without network or production state mounts:
+
+- All 13/20 files match their exact projected Git blobs and hashes; existing parent-directory ownership/modes and all base layers are preserved. Runtime imports from `/app/implementation`; MCP shared modules import from `/opt/jason-src/implementation`, with its active server at `/usr/local/lib/python3.12/site-packages/jason_mcp/server.py`. Composition and entrypoint imports passed.
+- Both contain the identical 121-byte activation descriptor, SHA-256 `bfff2da612a49ed3de7782a2d86811161d0337aeb5b9a7f41e31b3895a382736`, at `/app/config/integrations/it-glue-governed-write-activation.json` and `/opt/jason-src/config/integrations/it-glue-governed-write-activation.json` respectively. The complete inherited Docker image Config is unchanged except the two source-revision labels, each set to its exact projection. Final Config SHA-256 values are Runtime `e8deb5a2a25ac9ce5bbd72b3f00fbb237bc5feadc1a14fd6ec204e2f66baaa35` and MCP `73aa1ed08975b1926da70cb6da0cd9f3c9ff63f7371594dd19f57119d801f3af`; native deployed-container configuration remains independently gated.
+- The image write profile remains off by default. In-memory registration exposed zero active writers by default and exactly 19 under v5, retaining approval and scope guards; an unknown profile was rejected. Network and protected credential/state-file access attempts were zero. Existing source-test evidence was reused; no dependency installation or provider call occurred.
+
+The first Runtime image `sha256:1000a985e097cf14979933f39e0344a28847ea6fdec0f4629ba1f40a83218333` and MCP image `sha256:56497520b51809736871f5fd4b9329a4197d9f384c213304ac86de322a362fb7` are **superseded and must not be selected**. Runtime smoke caught a descriptor-read permission failure: `COPY --chmod=0644` also created the missing `integrations` directory as `0644`, confirmed in both first images. Omitting that flag only for the descriptor COPY preserves its staged `0644` file mode and creates a traversable `0755` parent. Source bytes were unchanged; the distinct final images above passed file and directory checks.
+
+These artifacts are built and isolated-validated only. No candidate image was loaded into production, no native admission or deployment occurred, and live provider acceptance remains pending.
 
 ## Credential and boundary prerequisites
 
@@ -209,20 +230,20 @@ The current writer intentionally rejects deletion when attachment, image, child-
 
 ## Evidence required before the release decision
 
-These fields are intentionally unsealed at engineering preparation. A missing value blocks production admission; it is not permission to substitute the branch tip, an old approval, or a guessed rollback.
+The final image IDs and their preparation evidence are recorded above. The native release/work-package remains unsealed. A missing required value blocks production admission; it is not permission to substitute the branch tip, an old approval, or a guessed rollback.
 
 | Evidence | Current preparation state |
 | --- | --- |
-| Exact final source SHA and protected ancestry | Engineering source and current-main ancestry recorded in PR #3044; final production projection and artifact scope not yet sealed |
-| Complete production-baseline-to-candidate inventory and scope digest | Bounded Runtime/MCP source inventories and exact published snapshots verified above; immutable image/configuration/native release scope remains unsealed |
-| Exact immutable runtime artifact/image digest | Not yet built or admitted by this document |
-| Focused test and existing-read regression evidence | 757 combined local cases passed; clean CI dependency verification passed 632 selected cases; associate this source evidence with the final published candidate |
+| Exact final source SHA and protected ancestry | Engineering source and current-main ancestry recorded in PR #3044; exact candidate projections and images recorded above. Protected-source admission and the final native work-package remain unsealed. |
+| Complete production-baseline-to-candidate inventory and scope digest | Bounded source inventories, exact final image IDs and inherited-image Config comparison verified; signed native scope and deployed-container configuration remain unsealed. |
+| Exact immutable Runtime/MCP artifact/image digests | Final images above are built and isolated-validated in the existing rootless builder; neither is natively admitted or imported into production. |
+| Focused test and existing-read regression evidence | 757 combined local cases and 632 clean-dependency cases remain source evidence. Exact projection evidence was reused; final image file/import, default-off/v5 and invalid-profile checks passed. Current-head source CI remains required. |
 | Independent provider-write/security review | Independent implementation/security review completed with identified defects corrected; final MCP/release review found no material defect. This is agent source review, not a human release approval. |
 | Installed Root controller closure includes reviewed activation hook | Current native verifier/terminal preflight pass; the finite truthful extension contract is prepared and tested in source. Its trusted installation is blocked by freshly verified `NATIVE_OBJECTIVE_INSTALL_REFRESH_EXACT_PREDECESSOR`; no Root hook or contract was installed. |
-| Production-equivalent isolated preproduction evidence | Not established by source-only tests |
+| Production-equivalent isolated preproduction evidence | Packaging, import and profile checks passed in disposable, read-only containers without network. Native production-equivalent preproduction and provider-backed acceptance remain pending. |
 | Canonical key version and dedicated writer AppRole verification | Protected writer-file custody verified; canonical alias/version and provider mutation permissions still need governed verification |
 | Validated AOT forward/reverse boundary and requester grants | AOT mapping present and validated in current readback; effective write grants and execution-time mapping must still pass existing authority checks |
-| Rollback source/image/container identity and readiness | Current native component identities and matching controller before-image captured above; exact release projection, artifacts and rollback rehearsal remain unsealed |
+| Rollback source/image/container identity and readiness | Root public component readback and the exact rollback source/image pairs above remained unchanged after image preparation; both rollback images remain available in production and the isolated builder. Native under-lock revalidation and rollback rehearsal remain pending. |
 | Exact signed Teams Owner decision | Pending complete immutable release/work-package |
 | Provider-backed acceptance and audit references | Pending; no actual disposable IDs recorded here |
 
