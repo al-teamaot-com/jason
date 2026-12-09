@@ -1,5 +1,5 @@
 {
-  "baseline_revision": "cf1d171d3b63941688b0d7a44713a5d9cf1ece54",
+  "baseline_revision": "5117cf9c61035df74fd6bd3004f0c577beb5f223",
   "changed_file_count": 13,
   "changed_files": [
     "config/integrations/it-glue-governed-write-activation.json",
@@ -24,6 +24,7 @@
       "baseline_bytes": 0,
       "baseline_sha256": null,
       "byte_identical_to_pinned_source": true,
+      "byte_identical_to_prior_published_projection": true,
       "change": "added",
       "hunks": [
         {
@@ -34,8 +35,9 @@
       ],
       "mode": "100644",
       "path": "config/integrations/it-glue-governed-write-activation.json",
-      "pinned_source_revision": "ae074ce239e1877cee4a49918f83d232b33ad1a2",
+      "pinned_source_revision": "4c24f1b045e60b90dab300be3df2fcf441846563",
       "pinned_source_sha256": "bfff2da612a49ed3de7782a2d86811161d0337aeb5b9a7f41e31b3895a382736",
+      "prior_published_projection": "c581aabe18ebee683f27218649fe3dd359dec506",
       "projected_bytes": 121,
       "projected_git_blob": "e57711dddd0e29f1ebfb271c161216a69cd8e9f4",
       "projected_sha256": "bfff2da612a49ed3de7782a2d86811161d0337aeb5b9a7f41e31b3895a382736",
@@ -45,6 +47,7 @@
       "baseline_bytes": 12876,
       "baseline_sha256": "fb614a0089b682f88994639b8924ac78b0e3908834bdcf6399d2786625bba515",
       "byte_identical_to_pinned_source": false,
+      "byte_identical_to_prior_published_projection": true,
       "change": "modified",
       "hunks": [
         {
@@ -55,8 +58,9 @@
       ],
       "mode": "100644",
       "path": "implementation/connectors/core/openbao_secrets.py",
-      "pinned_source_revision": "ae074ce239e1877cee4a49918f83d232b33ad1a2",
+      "pinned_source_revision": "4c24f1b045e60b90dab300be3df2fcf441846563",
       "pinned_source_sha256": "eb170277f31e602be7d70d62025185110b9c91b7a04a59621abe03d7260364bf",
+      "prior_published_projection": "c581aabe18ebee683f27218649fe3dd359dec506",
       "projected_bytes": 13394,
       "projected_git_blob": "c21517b09c6cb19941b6280893b295e41f58baf7",
       "projected_sha256": "1384c744282e3bdc863ef45317dcffa1a9c893e4cb90175747e002c1badb3a63",
@@ -66,6 +70,7 @@
       "baseline_bytes": 11781,
       "baseline_sha256": "f92235ffc26b2a390a7e0f424fec3081c5f5ce151b4bb378bf9d27a8dc6cb427",
       "byte_identical_to_pinned_source": true,
+      "byte_identical_to_prior_published_projection": true,
       "change": "modified",
       "hunks": [
         {
@@ -96,8 +101,9 @@
       ],
       "mode": "100644",
       "path": "implementation/connectors/it_glue/configuration_note_update.py",
-      "pinned_source_revision": "ae074ce239e1877cee4a49918f83d232b33ad1a2",
+      "pinned_source_revision": "4c24f1b045e60b90dab300be3df2fcf441846563",
       "pinned_source_sha256": "deca80b1c552dea102b60494380b9d401003d8cdd4ca5e364e94ad3b9a8b7940",
+      "prior_published_projection": "c581aabe18ebee683f27218649fe3dd359dec506",
       "projected_bytes": 12627,
       "projected_git_blob": "c359def5546f597470ce3491c2f49b5a62f8ac7b",
       "projected_sha256": "deca80b1c552dea102b60494380b9d401003d8cdd4ca5e364e94ad3b9a8b7940",
@@ -107,6 +113,7 @@
       "baseline_bytes": 0,
       "baseline_sha256": null,
       "byte_identical_to_pinned_source": true,
+      "byte_identical_to_prior_published_projection": true,
       "change": "added",
       "hunks": [
         {
@@ -117,8 +124,9 @@
       ],
       "mode": "100644",
       "path": "implementation/connectors/it_glue/create_claim_store.py",
-      "pinned_source_revision": "ae074ce239e1877cee4a49918f83d232b33ad1a2",
+      "pinned_source_revision": "4c24f1b045e60b90dab300be3df2fcf441846563",
       "pinned_source_sha256": "bd10437575e0e1d6a0697ec74f0172d9961fca6a5e5e67eb2d2b26c55b7808cd",
+      "prior_published_projection": "c581aabe18ebee683f27218649fe3dd359dec506",
       "projected_bytes": 6323,
       "projected_git_blob": "e750288c1e82a64aa455206861f20a53dd40cfed",
       "projected_sha256": "bd10437575e0e1d6a0697ec74f0172d9961fca6a5e5e67eb2d2b26c55b7808cd",
@@ -128,6 +136,7 @@
       "baseline_bytes": 0,
       "baseline_sha256": null,
       "byte_identical_to_pinned_source": true,
+      "byte_identical_to_prior_published_projection": true,
       "change": "added",
       "hunks": [
         {
@@ -138,8 +147,9 @@
       ],
       "mode": "100644",
       "path": "implementation/connectors/it_glue/document_image_write.py",
-      "pinned_source_revision": "ae074ce239e1877cee4a49918f83d232b33ad1a2",
+      "pinned_source_revision": "4c24f1b045e60b90dab300be3df2fcf441846563",
       "pinned_source_sha256": "c7a60e50deb9942bd3ce482f4a771d04bf586b6a6fc10a0340446864cc5d538d",
+      "prior_published_projection": "c581aabe18ebee683f27218649fe3dd359dec506",
       "projected_bytes": 9950,
       "projected_git_blob": "df9bdc908058e55edbb45c10e28bd27bf3a4e7e2",
       "projected_sha256": "c7a60e50deb9942bd3ce482f4a771d04bf586b6a6fc10a0340446864cc5d538d",
@@ -149,6 +159,7 @@
       "baseline_bytes": 0,
       "baseline_sha256": null,
       "byte_identical_to_pinned_source": true,
+      "byte_identical_to_prior_published_projection": true,
       "change": "added",
       "hunks": [
         {
@@ -159,8 +170,9 @@
       ],
       "mode": "100644",
       "path": "implementation/connectors/it_glue/document_section_write.py",
-      "pinned_source_revision": "ae074ce239e1877cee4a49918f83d232b33ad1a2",
+      "pinned_source_revision": "4c24f1b045e60b90dab300be3df2fcf441846563",
       "pinned_source_sha256": "fedef63ad51f22ab9087a3ad9151d9ae96b39ce9c7651fb9e0117ab5945283f1",
+      "prior_published_projection": "c581aabe18ebee683f27218649fe3dd359dec506",
       "projected_bytes": 14955,
       "projected_git_blob": "1be2027607f835d82b3fe49919f8f395b54d742d",
       "projected_sha256": "fedef63ad51f22ab9087a3ad9151d9ae96b39ce9c7651fb9e0117ab5945283f1",
@@ -170,6 +182,7 @@
       "baseline_bytes": 0,
       "baseline_sha256": null,
       "byte_identical_to_pinned_source": true,
+      "byte_identical_to_prior_published_projection": true,
       "change": "added",
       "hunks": [
         {
@@ -180,8 +193,9 @@
       ],
       "mode": "100644",
       "path": "implementation/connectors/it_glue/flexible_asset_schema_write.py",
-      "pinned_source_revision": "ae074ce239e1877cee4a49918f83d232b33ad1a2",
+      "pinned_source_revision": "4c24f1b045e60b90dab300be3df2fcf441846563",
       "pinned_source_sha256": "461b88334889a7ce20ee11c9269637c5347538a53c6fde4ae41a286dff14ee87",
+      "prior_published_projection": "c581aabe18ebee683f27218649fe3dd359dec506",
       "projected_bytes": 37263,
       "projected_git_blob": "199a41d0c0e702bcef8a56a50c683d431c48153e",
       "projected_sha256": "461b88334889a7ce20ee11c9269637c5347538a53c6fde4ae41a286dff14ee87",
@@ -191,6 +205,7 @@
       "baseline_bytes": 0,
       "baseline_sha256": null,
       "byte_identical_to_pinned_source": true,
+      "byte_identical_to_prior_published_projection": true,
       "change": "added",
       "hunks": [
         {
@@ -201,8 +216,9 @@
       ],
       "mode": "100644",
       "path": "implementation/connectors/it_glue/governed_attachment_write.py",
-      "pinned_source_revision": "ae074ce239e1877cee4a49918f83d232b33ad1a2",
+      "pinned_source_revision": "4c24f1b045e60b90dab300be3df2fcf441846563",
       "pinned_source_sha256": "ec493214e8d0e1f2f9d8889bf541ffcd92c3edce03495e756dc1e627b244d804",
+      "prior_published_projection": "c581aabe18ebee683f27218649fe3dd359dec506",
       "projected_bytes": 15347,
       "projected_git_blob": "313e0e0c948fd5592901909b2df7f262488f8dbf",
       "projected_sha256": "ec493214e8d0e1f2f9d8889bf541ffcd92c3edce03495e756dc1e627b244d804",
@@ -212,6 +228,7 @@
       "baseline_bytes": 0,
       "baseline_sha256": null,
       "byte_identical_to_pinned_source": true,
+      "byte_identical_to_prior_published_projection": true,
       "change": "added",
       "hunks": [
         {
@@ -222,8 +239,9 @@
       ],
       "mode": "100644",
       "path": "implementation/connectors/it_glue/governed_record_delete.py",
-      "pinned_source_revision": "ae074ce239e1877cee4a49918f83d232b33ad1a2",
+      "pinned_source_revision": "4c24f1b045e60b90dab300be3df2fcf441846563",
       "pinned_source_sha256": "7eb09a50801a92a00a254495edd7ffda01828ac5dd2e5037f785389472e0d96d",
+      "prior_published_projection": "c581aabe18ebee683f27218649fe3dd359dec506",
       "projected_bytes": 16573,
       "projected_git_blob": "6026f74e164cd5af63e5d2b468357ca10c6fb8f9",
       "projected_sha256": "7eb09a50801a92a00a254495edd7ffda01828ac5dd2e5037f785389472e0d96d",
@@ -233,6 +251,7 @@
       "baseline_bytes": 0,
       "baseline_sha256": null,
       "byte_identical_to_pinned_source": true,
+      "byte_identical_to_prior_published_projection": true,
       "change": "added",
       "hunks": [
         {
@@ -243,8 +262,9 @@
       ],
       "mode": "100644",
       "path": "implementation/connectors/it_glue/governed_record_write.py",
-      "pinned_source_revision": "ae074ce239e1877cee4a49918f83d232b33ad1a2",
+      "pinned_source_revision": "4c24f1b045e60b90dab300be3df2fcf441846563",
       "pinned_source_sha256": "9f3de4071bcbddefd2a9e07609ea69b4544bee45a161cbab0d62dc488e487c5f",
+      "prior_published_projection": "c581aabe18ebee683f27218649fe3dd359dec506",
       "projected_bytes": 33484,
       "projected_git_blob": "897d33013e2a2e43dfb158a0c7e66b4dba3d4bb1",
       "projected_sha256": "9f3de4071bcbddefd2a9e07609ea69b4544bee45a161cbab0d62dc488e487c5f",
@@ -254,6 +274,7 @@
       "baseline_bytes": 0,
       "baseline_sha256": null,
       "byte_identical_to_pinned_source": true,
+      "byte_identical_to_prior_published_projection": true,
       "change": "added",
       "hunks": [
         {
@@ -264,53 +285,57 @@
       ],
       "mode": "100644",
       "path": "implementation/connectors/it_glue/record_integrity.py",
-      "pinned_source_revision": "ae074ce239e1877cee4a49918f83d232b33ad1a2",
+      "pinned_source_revision": "4c24f1b045e60b90dab300be3df2fcf441846563",
       "pinned_source_sha256": "2a7541548b79be1d4eb7813db2875416aea00a1b6527095bdbd7bd262b0ad07c",
+      "prior_published_projection": "c581aabe18ebee683f27218649fe3dd359dec506",
       "projected_bytes": 9185,
       "projected_git_blob": "24124a16b23a3c3a29c2093fc0a7d427799d5c0b",
       "projected_sha256": "2a7541548b79be1d4eb7813db2875416aea00a1b6527095bdbd7bd262b0ad07c",
       "provenance": "Byte-for-byte pinned source file; no projection adaptation."
     },
     {
-      "baseline_bytes": 148122,
-      "baseline_sha256": "38ba4043ddec2f624df50551466ba926c7993c2abe2b27b9cfef5d57d5e930f1",
+      "baseline_bytes": 152420,
+      "baseline_sha256": "ba276bbe79e3e0edf174888007bed87c31960f84b882d77d3ba9f6eb54534ea3",
       "byte_identical_to_pinned_source": false,
+      "byte_identical_to_prior_published_projection": false,
       "change": "modified",
       "hunks": [
         {
           "header": "@@ -32,6 +32,12 @@ from jason_runtime.dnsfilter_mcp_mutation import (",
           "sha256": "d84caad5d886fc9f41809072de076b5cfe4d5fa0af8ac267c4bc1236139027b4",
-          "source_mapping": "Four exact source blocks: import IT Glue write functions; register foundation; build MSA verifier and writer using existing boundaries/auth/audit; register write invoker. All other baseline composition retained."
+          "source_mapping": "Unchanged four reviewed IT Glue composition additions from published projection c581aabe18ebee683f27218649fe3dd359dec506 reapplied to exact deployed finance baseline 5117cf9c61035df74fd6bd3004f0c577beb5f223. All 66 finance composition lines and all remaining baseline composition preserved exactly."
         },
         {
           "header": "@@ -1614,6 +1620,9 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:",
           "sha256": "c95908410b671099e881848305feae2646089cf4da8c918c9ff6165c124d3f16",
-          "source_mapping": "Four exact source blocks: import IT Glue write functions; register foundation; build MSA verifier and writer using existing boundaries/auth/audit; register write invoker. All other baseline composition retained."
+          "source_mapping": "Unchanged four reviewed IT Glue composition additions from published projection c581aabe18ebee683f27218649fe3dd359dec506 reapplied to exact deployed finance baseline 5117cf9c61035df74fd6bd3004f0c577beb5f223. All 66 finance composition lines and all remaining baseline composition preserved exactly."
         },
         {
           "header": "@@ -2150,6 +2159,28 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:",
           "sha256": "10eb00f54335b8403271bcfc0ebae08b504979ee87a5059d3087dbf9df0fe974",
-          "source_mapping": "Four exact source blocks: import IT Glue write functions; register foundation; build MSA verifier and writer using existing boundaries/auth/audit; register write invoker. All other baseline composition retained."
+          "source_mapping": "Unchanged four reviewed IT Glue composition additions from published projection c581aabe18ebee683f27218649fe3dd359dec506 reapplied to exact deployed finance baseline 5117cf9c61035df74fd6bd3004f0c577beb5f223. All 66 finance composition lines and all remaining baseline composition preserved exactly."
         },
         {
           "header": "@@ -2318,6 +2349,10 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:",
           "sha256": "a7fc2ab145863ecfa3a2231a4058a92ef0a84d469d5447f4cfd5774e3b4c4310",
-          "source_mapping": "Four exact source blocks: import IT Glue write functions; register foundation; build MSA verifier and writer using existing boundaries/auth/audit; register write invoker. All other baseline composition retained."
+          "source_mapping": "Unchanged four reviewed IT Glue composition additions from published projection c581aabe18ebee683f27218649fe3dd359dec506 reapplied to exact deployed finance baseline 5117cf9c61035df74fd6bd3004f0c577beb5f223. All 66 finance composition lines and all remaining baseline composition preserved exactly."
         }
       ],
       "mode": "100644",
       "path": "implementation/runtime_service/src/jason_runtime/composition.py",
-      "pinned_source_revision": "ae074ce239e1877cee4a49918f83d232b33ad1a2",
+      "pinned_source_revision": "4c24f1b045e60b90dab300be3df2fcf441846563",
       "pinned_source_sha256": "1fe192613a0304f70abafa726e97738db4495f89f5e41126376e3546bee2bf81",
-      "projected_bytes": 149400,
-      "projected_git_blob": "b4e9b85d05d3c1020589840dd4140a2f64292848",
-      "projected_sha256": "512d876c6d1d1c644f6cde21f65c8d748c3aed08397f51ebdacf0797ea45931c",
-      "provenance": "Four exact source blocks: import IT Glue write functions; register foundation; build MSA verifier and writer using existing boundaries/auth/audit; register write invoker. All other baseline composition retained."
+      "prior_published_projection": "c581aabe18ebee683f27218649fe3dd359dec506",
+      "projected_bytes": 153698,
+      "projected_git_blob": "5eddf6d30d9d2dce6f22beb41c241a11c0902c6d",
+      "projected_sha256": "8055941651e590b1d0ef373a2b0b5d487aac549ee18e887453f5957bb633f7b6",
+      "provenance": "Unchanged four reviewed IT Glue composition additions from published projection c581aabe18ebee683f27218649fe3dd359dec506 reapplied to exact deployed finance baseline 5117cf9c61035df74fd6bd3004f0c577beb5f223. All 66 finance composition lines and all remaining baseline composition preserved exactly."
     },
     {
       "baseline_bytes": 0,
       "baseline_sha256": null,
       "byte_identical_to_pinned_source": true,
+      "byte_identical_to_prior_published_projection": true,
       "change": "added",
       "hunks": [
         {
@@ -321,44 +346,62 @@
       ],
       "mode": "100644",
       "path": "implementation/runtime_service/src/jason_runtime/it_glue_record_management.py",
-      "pinned_source_revision": "ae074ce239e1877cee4a49918f83d232b33ad1a2",
+      "pinned_source_revision": "4c24f1b045e60b90dab300be3df2fcf441846563",
       "pinned_source_sha256": "4b192740a1c099402c976d9094fe950c17ab886f4f3cb5be8de7ab99aaee9ab8",
+      "prior_published_projection": "c581aabe18ebee683f27218649fe3dd359dec506",
       "projected_bytes": 25359,
       "projected_git_blob": "5b9ef7caf71981a48703f1016251177658938b17",
       "projected_sha256": "4b192740a1c099402c976d9094fe950c17ab886f4f3cb5be8de7ab99aaee9ab8",
       "provenance": "Byte-for-byte pinned source file; no projection adaptation."
     }
   ],
+  "finance_delta_preserved": "passed_original_ITGlue_patch_reverse_recovers_exact_deployed_baseline_tree_and_finance_blocks_are_byte_equal",
   "git_apply_cached_check": "passed",
   "git_diff_check": "passed",
   "image_built": false,
+  "inherited_finance_observation": "Deployed 5117 source builds the finance dispatcher only in auxiliary mode but registers its variable only in the final else/all maintenance tuple. The rebase preserves this exactly; no finance correction or scheduling success is claimed.",
   "local_snapshot_readback_clean": true,
-  "patch_bytes": 181901,
+  "patch_bytes": 181927,
   "patch_reproduction_command": [
     "git",
     "diff",
     "--binary",
-    "cf1d171d3b63941688b0d7a44713a5d9cf1ece54",
-    "c581aabe18ebee683f27218649fe3dd359dec506"
+    "5117cf9c61035df74fd6bd3004f0c577beb5f223",
+    "79f9da6bdbfd62a20e02d8c056eea7c6a1f8c883"
   ],
-  "patch_sha256": "31ff8adc3a21d85b44667fe47d0bbfce3db719652c92e41f49a3a45c70858f6c",
-  "pinned_source_revision": "ae074ce239e1877cee4a49918f83d232b33ad1a2",
+  "patch_sha256": "6ce9b309e1814c3f89fc7ac1279267dd2a02562f87dbf6db2c28a4bdf4433948",
+  "pinned_source_revision": "4c24f1b045e60b90dab300be3df2fcf441846563",
+  "prior_baseline_revision": "cf1d171d3b63941688b0d7a44713a5d9cf1ece54",
+  "prior_projection_status": "superseded_for_current_runtime_baseline; prior_ref_not_changed",
+  "prior_published_projection": "c581aabe18ebee683f27218649fe3dd359dec506",
   "production_admission": false,
-  "projected_file_bytes": 343981,
-  "published_ref": "refs/heads/prep/itglue-runtime-crud-v5-20261209",
+  "projected_file_bytes": 348279,
+  "published_ref": "refs/heads/prep/itglue-runtime-crud-v5-r2-20261209",
   "published_source_snapshot": {
-    "candidate_sha": "c581aabe18ebee683f27218649fe3dd359dec506",
-    "git_tree": "5af27e83541b9490f90c1ed8cddea3369220589e",
+    "candidate_sha": "79f9da6bdbfd62a20e02d8c056eea7c6a1f8c883",
+    "git_tree": "c762ef7b14654f0098aa4014d2aedc9f39ca6099",
     "image_built": false,
     "independent_remote_readback_verified": true,
     "patch_sha256_verified": true,
     "production_admitted": false,
-    "snapshot_ref": "refs/heads/prep/itglue-runtime-crud-v5-20261209"
+    "snapshot_ref": "refs/heads/prep/itglue-runtime-crud-v5-r2-20261209"
+  },
+  "real_worktree_index_unchanged": true,
+  "refreshed_integration_checks": {
+    "actual_split_process_cases_passed": 2,
+    "composition_smoke": "passed",
+    "dispatcher_cases_passed": 6,
+    "enabled_writer_contracts": 19,
+    "existing_bindings_preserved": 172,
+    "existing_itglue_read_search_bindings_preserved": 6,
+    "mcp_projection_unchanged": "92896194ac2895ae47efc95db4889856b43badb4",
+    "provider_network_calls": 0,
+    "unchanged_crud_evidence_reused": true
   },
   "roundtrip_tree_equality": "passed",
-  "source_comparison_url": "https://github.com/al-teamaot-com/jason/compare/cf1d171d3b63941688b0d7a44713a5d9cf1ece54...c581aabe18ebee683f27218649fe3dd359dec506",
+  "source_comparison_url": "https://github.com/al-teamaot-com/jason/compare/5117cf9c61035df74fd6bd3004f0c577beb5f223...79f9da6bdbfd62a20e02d8c056eea7c6a1f8c883",
   "status": "unsigned_source_review_only_not_admitted",
   "supported_ingress": "MCP-selected request -> shared Teams approval -> Runtime signed callback/continuation; no new Runtime conversational client selection",
-  "unsigned_tree": "5af27e83541b9490f90c1ed8cddea3369220589e",
-  "verification_used_temporary_index": true
+  "unchanged_mcp_projection": "92896194ac2895ae47efc95db4889856b43badb4",
+  "unsigned_tree": "c762ef7b14654f0098aa4014d2aedc9f39ca6099"
 }
