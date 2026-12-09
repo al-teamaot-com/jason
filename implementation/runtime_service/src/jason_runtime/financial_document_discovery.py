@@ -1,0 +1,394 @@
+"""Phase 1 financial evidence discovery over existing governed mail reads.
+
+No provider access, scheduler, new database, or financial mutation lives here.
+Unknown ownership is never promoted to AOT finance; personal documents are not
+persisted. Callers supply established governed read functions and audit state.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import hashlib
+import json
+import re
+from typing import Any, Callable, Mapping
+
+_REQUIRED = {"issuer", "account_type", "last4", "legal_owner", "ledger_account_id",
+             "evidence_ref", "verification_status"}
+_VENDOR_REQUIRED = {"vendor_name", "vendor_id", "legal_owner", "evidence_ref",
+                    "verification_status"}
+_CANONICAL_REQUIRED = {"site_url", "library", "invoice_root", "year_folder_strategy",
+                       "filename_template"}
+
+
+def validate_policy(policy: Mapping[str, Any]) -> dict[str, Any]:
+    """Reject unverified identity claims and invalid operational configuration."""
+    if policy.get("schema_version") != 1 or type(policy.get("enabled")) is not bool:
+        raise ValueError("Phase 1 policy must be schema 1 and disabled until governed activation")
+    mailboxes = policy.get("approved_mailboxes")
+    if not isinstance(mailboxes, list) or not mailboxes or any(
+        not isinstance(m, str) or "@" not in m or m != m.strip().lower() for m in mailboxes
+    ) or len(mailboxes) != len(set(mailboxes)):
+        raise ValueError("exact distinct approved mailbox addresses required")
+    rules = policy.get("detection_rules")
+    if not isinstance(rules, dict) or any(not isinstance(rules.get(k), list) or not rules[k] or
+       any(not isinstance(v, str) or not v.strip() or len(v) > 64 for v in rules[k])
+       for k in ("subject_keywords", "allowed_extensions", "document_types")):
+        raise ValueError("detection rules require configured nonempty string lists")
+    if any(not ext.startswith(".") for ext in rules["allowed_extensions"]):
+        raise ValueError("file extensions require leading dot")
+    hash_limit = rules.get("max_attachment_hash_bytes", 4 * 1024 * 1024)
+    if (isinstance(hash_limit, bool) or not isinstance(hash_limit, int)
+            or not 1 <= hash_limit <= 8 * 1024 * 1024):
+        raise ValueError("attachment hash limit must be 1-8388608 bytes")
+    mappings = policy.get("account_mappings")
+    if not isinstance(mappings, list):
+        raise ValueError("account_mappings must be a list")
+    seen = set()
+    for entry in mappings:
+        if not isinstance(entry, dict) or not _REQUIRED <= set(entry):
+            raise ValueError("incomplete account mapping")
+        if entry["verification_status"] not in ("verified", "candidate", "rejected"):
+            raise ValueError("invalid account mapping status")
+        if not isinstance(entry["last4"], str) or not re.fullmatch(r"[0-9]{4}", entry["last4"]):
+            raise ValueError("account last4 must be four digits")
+        if entry["verification_status"] == "verified" and not all(
+            isinstance(entry[k], str) and entry[k].strip() for k in _REQUIRED - {"verification_status"}
+        ):
+            raise ValueError("verified mapping needs independent owner/account/ledger evidence")
+        key = tuple(str(entry[k]).strip().casefold() for k in ("issuer", "account_type", "last4"))
+        if key in seen:
+            raise ValueError("colliding account identities must be resolved before activation")
+        seen.add(key)
+    vendors = policy.get("vendor_mappings", [])
+    if not isinstance(vendors, list):
+        raise ValueError("vendor_mappings must be a list")
+    vendor_keys = set()
+    for entry in vendors:
+        if not isinstance(entry, dict) or not _VENDOR_REQUIRED <= set(entry):
+            raise ValueError("incomplete vendor mapping")
+        if entry["verification_status"] not in ("verified", "candidate", "rejected"):
+            raise ValueError("invalid vendor verification status")
+        if entry["verification_status"] == "verified" and not all(
+            isinstance(entry[k], str) and entry[k].strip()
+            for k in _VENDOR_REQUIRED - {"verification_status"}
+        ):
+            raise ValueError("verified vendor mapping needs independent evidence")
+        key = (str(entry["vendor_name"]).strip().casefold(),
+               str(entry["legal_owner"]).strip().casefold())
+        if key in vendor_keys:
+            raise ValueError("colliding vendor mapping identity")
+        vendor_keys.add(key)
+    dest = policy.get("canonical_invoice")
+    if not isinstance(dest, dict) or not _CANONICAL_REQUIRED <= set(dest):
+        raise ValueError("canonical invoice location must be configured")
+    if not all(isinstance(dest[k], str) and dest[k].strip() for k in _CANONICAL_REQUIRED):
+        raise ValueError("canonical invoice destination fields must be nonempty")
+    # Config changes remain subject to existing reviewed/authorized policy.
+    # Never freeze a mutable filename template in application source.
+    return dict(policy)
+
+
+def verified_business_vendor(facts: Mapping[str, Any], policy: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """Invoice ownership is established by corroborated billing entity and vendor evidence."""
+    required = ("vendor_name", "bill_to_legal_owner", "invoice_number", "invoice_date")
+    if not all(isinstance(facts.get(k), str) and facts[k].strip() for k in required):
+        return None
+    matches = [
+        m for m in policy.get("vendor_mappings", [])
+        if m["verification_status"] == "verified"
+        and m["vendor_name"].strip().casefold() == facts["vendor_name"].strip().casefold()
+        and m["legal_owner"].strip().casefold() == facts["bill_to_legal_owner"].strip().casefold()
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
+def verified_business_account(facts: Mapping[str, Any], policy: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """Match independently extracted document identity, never mailbox or issuer alone."""
+    required = ("issuer", "account_type", "last4", "legal_owner")
+    if not all(isinstance(facts.get(k), str) and facts[k].strip() for k in required):
+        return None
+    hits = [
+        mapping for mapping in policy["account_mappings"]
+        if mapping["verification_status"] == "verified"
+        and all(str(mapping[k]).strip().casefold() == facts[k].strip().casefold() for k in required)
+    ]
+    return hits[0] if len(hits) == 1 else None
+
+
+def _digest(*parts: str) -> str:
+    return hashlib.sha256(json.dumps(parts, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def discover(
+    *, policy: Mapping[str, Any], mailbox: str, start: str, end: str,
+    search: Callable[..., Mapping[str, Any]],
+    read: Callable[..., Mapping[str, Any]],
+    attachments: Callable[..., Mapping[str, Any]],
+    extract_identity: Callable[[Mapping[str, Any], list[Mapping[str, Any]]], Mapping[str, Any]],
+    state: Any | None = None, page_size: int = 50, max_pages: int = 40,
+    verify_mapping_evidence: Callable[[Mapping[str, Any]], bool] | None = None,
+    verify_canonical_destination: Callable[[Mapping[str, Any]], bool] | None = None,
+    hash_attachment: Callable[..., Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Produce bounded, privacy-safe report; audit only positively verified business items.
+
+    Production orchestration must inject already-governed provider calls.
+    No unapproved mailbox, link follow, attachment download, or financial writes.
+    """
+    p = validate_policy(policy)
+    if not p["enabled"]:
+        raise ValueError("financial discovery is disabled by configuration")
+    if mailbox not in p["approved_mailboxes"]:
+        raise ValueError("mailbox not approved by financial intake configuration")
+    if not 1 <= page_size <= 50 or not 1 <= max_pages <= 200:
+        raise ValueError("invalid bounded discovery limits")
+    begin = datetime.fromisoformat(start.replace("Z", "+00:00"))
+    finish = datetime.fromisoformat(end.replace("Z", "+00:00"))
+    if begin.tzinfo is None or finish.tzinfo is None or not begin < finish:
+        raise ValueError("bounded timezone-aware interval required")
+    rules = p["detection_rules"]
+    keywords = tuple(v.casefold() for v in rules["subject_keywords"])
+    extensions = tuple(v.casefold() for v in rules["allowed_extensions"])
+    types = set(rules["document_types"])
+    scanned = eligible = deferred = hashed_documents = 0
+    items: list[dict[str, Any]] = []
+    seen_messages: set[str] = set()
+    visited_pages: set[str] = set()
+    cursor = None
+    complete = False
+    run_date = begin.astimezone(timezone.utc).date().isoformat()
+    for _ in range(max_pages):
+        result = search(mailbox=mailbox, received_after=start, received_before=end,
+                        page_size=page_size, **({"page_cursor": cursor} if cursor else {}))
+        if result.get("mailbox") != mailbox or not isinstance(result.get("items"), list):
+            raise ValueError("provider message response violated mailbox boundary")
+        for msg in result["items"]:
+            mid = str(msg.get("id") or "")
+            if not mid or mid in seen_messages:
+                continue
+            seen_messages.add(mid)
+            scanned += 1
+            if not msg.get("has_attachments") and not any(k in str(msg.get("subject") or "").casefold() for k in keywords):
+                continue
+            detailed = read(mailbox=mailbox, message_id=mid)
+            if detailed.get("mailbox") != mailbox or not isinstance(detailed.get("item"), dict):
+                raise ValueError("provider exact message read violated mailbox boundary")
+            attachment_data = attachments(mailbox=mailbox, message_id=mid, page_size=25)
+            if attachment_data.get("mailbox") != mailbox or not isinstance(attachment_data.get("items"), list):
+                raise ValueError("provider attachment metadata violated mailbox boundary")
+            if len(attachment_data["items"]) >= 25:
+                deferred += 1  # bounded attachment metadata may be incomplete
+                continue
+            files = [a for a in attachment_data["items"] if not a.get("is_inline") and
+                     any(str(a.get("name") or "").casefold().endswith(ext) for ext in extensions)]
+            # The extractor must provide independently corroborated identity facts.
+            # No business/personal document contents or unknown candidates enter audit.
+            facts = extract_identity(detailed["item"], files)
+            doc_type = facts.get("document_type")
+            if doc_type not in types:
+                deferred += 1
+                continue
+            is_invoice = doc_type == "invoice"
+            mapping = (verified_business_vendor(facts, p) if is_invoice
+                       else verified_business_account(facts, p))
+            if (mapping is None or verify_mapping_evidence is None
+                    or not verify_mapping_evidence(mapping)):
+                deferred += 1
+                continue
+            if is_invoice and (verify_canonical_destination is None
+                    or not verify_canonical_destination(p["canonical_invoice"])):
+                deferred += 1
+                continue
+            # Compute a byte hash only *after* independent AOT ownership
+            # verification. Never retrieve unknown/personal attachment content.
+            verified_files = []
+            for att in files:
+                entry = {"name": att.get("name"), "size": att.get("size"),
+                         "sha256": None, "hash_status": "not_available"}
+                if hash_attachment is not None:
+                    aid = str(att.get("id") or "")
+                    if not aid:
+                        raise ValueError("eligible file attachment lacks provider ID")
+                    digest = hash_attachment(
+                        mailbox=mailbox, message_id=mid, attachment_id=aid,
+                        max_bytes=rules.get("max_attachment_hash_bytes", 4 * 1024 * 1024),
+                    )
+                    if (digest.get("mailbox") != mailbox
+                            or digest.get("message_id") != mid
+                            or digest.get("attachment_id") != aid
+                            or digest.get("content_exposed") is not False
+                            or not isinstance(digest.get("sha256"), str)
+                            or not re.fullmatch(r"[0-9a-f]{64}", digest["sha256"])):
+                        raise ValueError("governed attachment hash mismatch")
+                    entry.update(sha256=digest["sha256"], hash_status="verified")
+                verified_files.append(entry)
+            if files and all(f["hash_status"] == "verified" for f in verified_files):
+                hashed_documents += 1
+            eligible += 1
+            business_ref = (mapping["vendor_id"] if is_invoice
+                            else mapping["ledger_account_id"])
+            key = _digest(mailbox, str(msg.get("internet_message_id") or mid), business_ref)
+            record = {
+                "source_key": key, "mailbox": mailbox, "provider_message_id": mid,
+                "internet_message_id": str(msg.get("internet_message_id") or ""),
+                "received_at": str(msg.get("received_at") or ""),
+                "sender": str(msg.get("sender") or ""),
+                "subject": str(msg.get("subject") or ""),
+                "to_recipients": detailed["item"].get("to_recipients") or [],
+                "cc_recipients": detailed["item"].get("cc_recipients") or [],
+                "reply_to": detailed["item"].get("reply_to") or [],
+                "document_type": facts.get("document_type"),
+                "vendor": facts.get("vendor_name") if is_invoice else facts.get("vendor"),
+                "invoice_number": facts.get("invoice_number"),
+                "po_reference": facts.get("po_reference"),
+                "document_date": facts.get("invoice_date") if is_invoice else facts.get("document_date"),
+                "amount": facts.get("amount"),
+                "ledger_account_id": None if is_invoice else mapping["ledger_account_id"],
+                "vendor_id": mapping["vendor_id"] if is_invoice else None,
+                "mapping_evidence": mapping["evidence_ref"],
+                "canonical_invoice_handoff": ({
+                    "destination": dict(p["canonical_invoice"]),
+                    "vendor_name": facts["vendor_name"],
+                    "vendor_id": mapping["vendor_id"],
+                    "invoice_number": facts["invoice_number"],
+                    "invoice_date": facts["invoice_date"],
+                    "amount": facts.get("amount"),
+                    "source_message_id": mid,
+                    "attachment_hash_status": (
+                        "verified" if files and all(f["hash_status"] == "verified"
+                            for f in verified_files) else "not_available"
+                    ),
+                    "filing_status": "not_filed_phase1",
+                } if is_invoice else None),
+                "attachment_metadata": verified_files,
+            }
+            items.append(record)
+        next_cursor = result.get("next_page_cursor")
+        if next_cursor:
+            if not isinstance(next_cursor, str) or next_cursor in visited_pages:
+                raise ValueError("invalid or cyclic provider continuation")
+            visited_pages.add(next_cursor)
+            cursor = next_cursor
+            continue
+        # Conservative: legacy deployed reader has no explicit completeness signal.
+        complete = result.get("coverage_complete") is True
+        break
+    # Never commit an incomplete or unverified scan as the daily audit report.
+    if state is not None and complete:
+        for record in items:
+            state.event_once(
+                run_date, datetime.now(timezone.utc),
+                "business_document_discovered", record,
+            )
+        # The aggregate contains no message IDs, sender, subject, personal
+        # owner, document content or bank/transaction fields.
+        summary = {
+            "source_key": _digest("financial_discovery_summary", mailbox, start, end),
+            "mailbox": mailbox, "window_start": start, "window_end": end,
+            "scanned": scanned, "verified_business": eligible,
+            "unclassified_candidates": deferred,
+            "attachment_hashes_verified": (
+                eligible > 0 and hashed_documents == eligible
+            ),
+        }
+        state.event_once(
+            run_date, datetime.now(timezone.utc),
+            "financial_discovery_summary", summary,
+        )
+    return {
+        "mailbox": mailbox, "window_start": start, "window_end": end,
+        "coverage_complete": complete, "scanned": scanned, "verified_business": eligible,
+        "unclassified_suppressed": deferred,
+        "business_documents": items if complete else [],
+        "report_status": "complete" if complete else "incomplete",
+        "attachment_hashes_verified": (
+            complete and eligible > 0 and hashed_documents == eligible
+        ),
+        "read_only": True,
+    }
+
+
+def read_daily_business_discovery_report(
+    *, state: Any, run_date: str, mailbox: str | None = None,
+) -> dict[str, Any]:
+    """Read a reproducible daily business-only audit projection; no new storage.
+
+    This is a read interface over the existing financial statement event chain.
+    Private/ambiguous records are never queried into this report.
+    """
+    from datetime import date
+
+    date.fromisoformat(run_date)
+    if not state.verify_event_chain():
+        raise ValueError("financial audit chain integrity check failed")
+    rows = state.db.execute(
+        "SELECT metadata_json FROM financial_statement_events "
+        "WHERE event_type='business_document_discovered' AND run_date=? "
+        "ORDER BY event_id", (run_date,)
+    ).fetchall()
+    docs = []
+    keys = set()
+    for (metadata_json,) in rows:
+        row = json.loads(metadata_json)
+        if mailbox is not None and row.get("mailbox") != mailbox:
+            continue
+        key = row.get("source_key")
+        if not key or key in keys:
+            continue
+        keys.add(key)
+        docs.append(row)
+    summary_rows = state.db.execute(
+        "SELECT metadata_json FROM financial_statement_events "
+        "WHERE event_type='financial_discovery_summary' AND run_date=? "
+        "ORDER BY event_id", (run_date,),
+    ).fetchall()
+    summaries = [json.loads(row[0]) for row in summary_rows]
+    if mailbox is not None:
+        summaries = [row for row in summaries if row.get("mailbox") == mailbox]
+    return {"run_date": run_date, "mailbox": mailbox,
+            "business_document_count": len(docs),
+            "business_documents": docs, "audit_chain_verified": True,
+            "complete_window_summaries": summaries,
+            "unclassified_candidate_count": sum(
+                row.get("unclassified_candidates", 0) for row in summaries
+            )}
+
+
+
+def discover_via_governed_reads(
+    *, reads: Any, policy: Mapping[str, Any], mailbox: str, start: str, end: str,
+    extract_identity: Callable[[Mapping[str, Any], list[Mapping[str, Any]]], Mapping[str, Any]],
+    verify_mapping_evidence: Callable[[Mapping[str, Any]], bool],
+    verify_canonical_destination: Callable[[Mapping[str, Any]], bool],
+    state: Any | None = None,
+) -> dict[str, Any]:
+    """Use Jason's existing Central Orchestrator read port, never direct Graph.
+
+    Callers own independent authority, account evidence, and scheduling.
+    """
+    def invoke(capability: str, **arguments: Any) -> Mapping[str, Any]:
+        outcome = reads.execute(capability, arguments)
+        if not isinstance(outcome, Mapping) or outcome.get("status") != "succeeded":
+            raise PermissionError("governed financial mailbox read not authorized")
+        evidence = outcome.get("evidence")
+        data = evidence.get("data") if isinstance(evidence, Mapping) else None
+        if not isinstance(data, Mapping):
+            raise ValueError("governed mail read did not return a data mapping")
+        return data
+
+    rules = validate_policy(policy)
+    if not rules["enabled"]:
+        raise ValueError("financial discovery is disabled by configuration")
+    return discover(
+        policy=rules, mailbox=mailbox, start=start, end=end,
+        search=lambda **kw: invoke("communication.mail.message.search", **kw),
+        read=lambda **kw: invoke("communication.mail.message.read", **kw),
+        attachments=lambda **kw: invoke("communication.mail.attachment.search", **kw),
+        hash_attachment=lambda **kw: invoke("communication.mail.attachment.hash.read", **kw),
+        extract_identity=extract_identity,
+        verify_mapping_evidence=verify_mapping_evidence,
+        verify_canonical_destination=verify_canonical_destination,
+        state=state,
+        page_size=rules.get("daily_scan", {}).get("page_size", 50),
+        max_pages=rules.get("daily_scan", {}).get("max_pages", 40),
+    )
