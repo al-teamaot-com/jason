@@ -117,3 +117,52 @@ def test_v2_existing_pinned_source_is_not_currently_registered():
     import json
     live=json.loads(pth.read_text())
     assert ["release.controller.maintenance.upgrade","2.0.0"] not in live["contracts"]
+
+
+def test_v2_native_prepare_requires_exact_action_and_keeps_v1_unaltered(tmp_path,monkeypatch):
+    """Real Root worker request dispatch, fake store/native input, no Root I/O."""
+    import json
+    from tools.pmv4_teams_objective_store import RootObjectiveStore
+    from tools.pmv4_teams_objective_admission import canonical
+    from tools import pmv4_objective_controller_upgrade as approved
+
+    cfg=config()
+    cfg.update(controller_contract_version="2.0.0",
+               controller_contract_action=c.FINANCE_ACTION,
+               controller_contract_scope_schema=c.FINANCE_SCOPE_SCHEMA,
+               source_sha="a"*40,tenant_id="tenant",owner_oid="oid",
+               owner_identity_id="owner")
+    policy="d"*64
+    profile=c.profile_for(scope(),policy,contract_version=c.FINANCE_VERSION)
+    monkeypatch.setattr(worker,"root_read",lambda *a:b'{"ready":true,"source_sha":"'+b"a"*40+b'"}')
+    calls=[]
+    def reviewed(**kw):
+        calls.append(kw)
+        return scope(),profile
+    monkeypatch.setattr(approved,"prepare_reviewed_scope",reviewed)
+    store=RootObjectiveStore(root=tmp_path,production=False)
+    ports=dict(registered_profiles=(),policy_digest=policy,
+               current_owner_identity=lambda *args:"owner",allowed_components=frozenset())
+    context=(store,worker.RegisteredNativeOperations((),allow_empty=True),ports,None,canonical)
+    packet=dict(schema_version="1.0",operation="prepare",observation_id="1"*32,
+                component_id="coordinated-controller",candidate_sha=c.FINANCE_CANDIDATE,
+                reviewed_sha=c.FINANCE_REVIEWED,rollback_sha=c.FINANCE_ROLLBACK,
+                action_id=c.FINANCE_ACTION,scope_schema_id=c.FINANCE_SCOPE_SCHEMA)
+    for changed in ({"action_id":"OTHER-ACTION"},{"scope_schema_id":"wrong"},
+                    {"action_id":None},{"scope_schema_id":None}):
+        malformed=dict(packet,**changed)
+        with pytest.raises(PermissionError,match="NOT_REGISTERED"):
+            worker.process(malformed,cfg,context)
+    for field in ("action_id","scope_schema_id"):
+        malformed=dict(packet)
+        malformed.pop(field)
+        with pytest.raises(PermissionError,match="UNREGISTERED_ROOT_OPERATION|NOT_REGISTERED"):
+            worker.process(malformed,cfg,context)
+    assert not calls
+    result=worker.process(packet,cfg,context)
+    assert result["profile_sha256"]==profile.sha256
+    assert store.reviewed_offer("coordinated-controller")["profile_sha256"]==profile.sha256
+    assert len(calls)==1
+    assert calls[0]["contract_version"]=="2.0.0"
+    assert calls[0]["candidate_sha"]==c.FINANCE_CANDIDATE
+    assert calls[0]["rollback_sha"]==c.FINANCE_ROLLBACK
