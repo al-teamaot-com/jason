@@ -265,7 +265,7 @@ def test_interrupted_activation_restores_original_files_from_same_teams_claim(in
     assert c.handler.recover_interrupted() is False
 
 
-@pytest.mark.parametrize("controller", ["activation", "finance_v2"], indirect=True)
+@pytest.mark.parametrize("controller", ["repair", "activation", "finance_v2"], indirect=True)
 @pytest.mark.parametrize("fault", ["missing_version", "unknown_version", "changed_version"])
 def test_recovery_rejects_changed_or_missing_original_version(interrupted_controller, fault):
     c = interrupted_controller
