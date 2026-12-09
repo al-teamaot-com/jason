@@ -297,37 +297,3 @@ def read_daily_business_discovery_report(
     return {"run_date": run_date, "mailbox": mailbox,
             "business_document_count": len(docs),
             "business_documents": docs, "audit_chain_verified": True}
-
-
-def query_discovery_report(
-    *, state: Any, run_date: str, document_type: str | None = None,
-    limit: int = 100,
-) -> dict[str, Any]:
-    """Read previously verified AOT business discovery from existing finance audit.
-
-    Personal or ambiguous source metadata is never part of these events.
-    No new SQL table, scheduler, mailbox read, or provider operation.
-    """
-    if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", run_date):
-        raise ValueError("run_date must be ISO YYYY-MM-DD")
-    if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 500:
-        raise ValueError("report limit must be 1-500")
-    if document_type is not None and (not isinstance(document_type, str)
-                                      or not re.fullmatch(r"[a-z_]{2,48}", document_type)):
-        raise ValueError("invalid document type")
-    rows = state.db.execute(
-        "SELECT metadata_json FROM financial_statement_events "
-        "WHERE run_date=? AND event_type='business_document_discovered' "
-        "ORDER BY event_id DESC LIMIT ?", (run_date, limit + 1)
-    ).fetchall()
-    records = [json.loads(row[0]) for row in rows]
-    if document_type is not None:
-        records = [r for r in records if r.get("document_type") == document_type]
-    return {
-        "run_date": run_date,
-        "document_type": document_type,
-        "verified_business_records": records[:limit],
-        "truncated": len(rows) > limit,
-        "source": "existing_financial_statement_audit",
-        "read_only": True,
-    }

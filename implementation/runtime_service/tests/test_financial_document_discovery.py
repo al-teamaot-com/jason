@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 import pytest
 
 from jason_runtime.financial_document_discovery import (
-    discover, validate_policy, verified_business_account, query_discovery_report,
+    discover, validate_policy, verified_business_account,
     read_daily_business_discovery_report,
 )
 from jason_runtime.financial_statement_maintenance import SQLiteFinancialStatementState
@@ -263,19 +263,3 @@ def test_unverified_finance_audit_chain_cannot_be_reported(tmp_path):
          json.dumps({'source_key': 'x'}), "0" * 64, "a" * 64))
     with pytest.raises(ValueError, match="integrity"):
         read_daily_business_discovery_report(state=state, run_date="2026-12-09")
-
-def test_queryable_daily_business_report_reuses_existing_finance_audit(tmp_path):
-    state = SQLiteFinancialStatementState(tmp_path / "finance.sqlite")
-    now = datetime(2026, 12, 8, 17, tzinfo=timezone.utc)
-    state.event("2026-12-08", now, "business_document_discovered", {
-        "source_key": "business-key", "document_type": "invoice",
-        "invoice_number": "A-100", "provider_message_id": "msg-1",
-    })
-    results = query_discovery_report(state=state, run_date="2026-12-08", document_type="invoice")
-    assert len(results["verified_business_records"]) == 1
-    assert results["verified_business_records"][0]["invoice_number"] == "A-100"
-    assert results["source"] == "existing_financial_statement_audit"
-    assert not results["truncated"]
-    assert query_discovery_report(state=state, run_date="2026-12-09")["verified_business_records"] == []
-    with pytest.raises(ValueError, match="run_date"):
-        query_discovery_report(state=state, run_date="2026-12-08' OR TRUE")
