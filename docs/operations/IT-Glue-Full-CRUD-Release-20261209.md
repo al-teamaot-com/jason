@@ -1,0 +1,158 @@
+# IT Glue full CRUD — governed release preparation
+
+Date: 2026-12-09. Tracking: [#3041](https://github.com/al-teamaot-com/jason/issues/3041).
+
+**State: engineering preparation; no production activation or provider-backed acceptance is established by this document.** The Owner authorized implementation, disposable-record testing, and preparation through the existing governed release process. An exact production release still requires the effective signed Teams Owner decision and native admission controls.
+
+## Scope and existing integration
+
+Extend the existing IT Glue governed writer and its capability registry. Retain the existing read connector, regional API configuration, canonical vendor key, dedicated writer AppRole, J-102 prepared-plan approval, durable mutation claims, client-boundary ledger, audit sink, and release controller. No additional service, database, credential store, connector, or approval mechanism is required.
+
+The new source activation profile is `governed-records-crud-v5`. Profiles v1–v4 retain their existing operation sets; choosing an older profile must not activate a delete or account-wide schema mutation. Source registration is not operational enablement.
+
+| Resource | Existing operations retained | Missing governed operations in this extension |
+| --- | --- | --- |
+| Documents | Read/search; create/title update; section content creation/update through existing capabilities | Exact document delete; strengthened integrity and verification where necessary |
+| Flexible Assets | Read/search; create/update through existing writer | Exact record delete; preserving unrelated traits during update |
+| Flexible Asset Types | Read/search | Create, metadata update, exact delete |
+| Flexible Asset Fields | Schema discovery through existing type reads | Create, update, exact delete through the same governed writer |
+
+Schema operations affect the shared IT Glue account, rather than only the organization associated with a request. Require independently verified account-wide requester authority and the existing exact approval; an organization write grant alone does not establish schema authority. Keep secret/password handling outside this change under ADR-014.
+
+## Release integration and parallel work
+
+Source baseline of the isolated CRUD branch: `837cd961333435ec2e3722fdf8797216223b7c57`, branch `feature/itglue-full-crud-20261209`. This is an engineering baseline, **not a verified production rollback revision**.
+
+[PR #2955](https://github.com/al-teamaot-com/jason/pull/2955) was inspected on December 9: open draft, head `9cd98e95d739802e0f106d60bddcae5044c6aaf0`, three changed files, not mergeable at that observation. It prepares the v4 writer activation in the existing coordinated host controller. Its exact v4 scope cannot authorize v5 CRUD automatically.
+
+The existing branch already contains independent mail-read activation changes to `extra_mount_required`, `config_fingerprint`, native argument construction, and live configuration verification. This CRUD branch reconciles #2955's narrow writer hook with those shared functions without importing the historical controller snapshot or modifying the mail-read path. Its source descriptor selects v5 explicitly; the parser continues to accept v4 with its original Runtime-only target. V5 requires both existing `jason-runtime` and `jason-mcp-pilot` targets, because MCP constructs a separate runtime application and must load the new registry, client-context selector and writer itself. The resulting configuration fingerprints and target scope differ, so an old v4 approval cannot stand in for the new release. This is the proposed source successor for the conflicting three-file activation delta in #2955; #2955 itself is not edited, merged, closed, or declared deployed by this preparation. Its independent admission gates remain applicable. Review both scopes together before source integration and run both activation suites.
+
+The governed writer activation contract remains:
+
+- Include identical `config/integrations/it-glue-governed-write-activation.json` bytes in each signed Runtime/MCP projection's exact changed-file inventory for v5. Missing or differing projection configuration denies admission.
+- Use exactly `jason-runtime` and `jason-mcp-pilot` for v5, a non-standing schema-3 signed coordinated release, and `provider_writes_allowed=false` during promotion. The existing v4 profile continues to admit only `jason-runtime`.
+- Admit only the reviewed profile and the two read-only mounts from `/run/jason-runtime-credentials/openbao/it-glue-write/{role_id,secret_id}` to `/run/jason-secrets/openbao/it-glue-write/{role_id,secret_id}`.
+- Independently check credential-file custody, no conflicting or duplicate mounts, source configuration, exact native arguments, expected configuration fingerprint, and actual configuration readback.
+- Verify that Runtime and MCP use the same existing durable mutation-claim storage backing and validated authority/boundary sources. V5 host admission resolves the longest bind covering `/var/lib/jason/authority/itglue-create-claims.sqlite3` in each container, requires a unique read/write directory bind, and compares the canonical mapped host path and parent directory device/inode. Missing, ambiguous, shadowed, read-only or different backing is denied. A database not yet created is allowed only when its shared parent mapping exists; the runtime guard checks the database inode. No storage mounts or defaults are added by activation.
+- Reject simultaneous unrelated activation. Preserve QuickBooks, ticket processing, mail reads, Teams, and other production components.
+- Complete normal protected-source admission and the installed Root release path. No manual Compose invocation or direct provider-key fallback substitutes for it.
+
+The installed Root controller's attested file closure must contain the reviewed writer hook before it can execute this activation. Prepare that exact controller successor through the existing native installation/upgrade controls as a release prerequisite. A new Runtime image cannot change the installed host verifier, and the source amendment is not its own Root authorization. Disclose this dependency in the bounded work-package; preserve any independently required native approval boundary without inventing another approval service.
+
+The separate Root admission work remains under [#2849](https://github.com/al-teamaot-com/jason/issues/2849) and [#3033](https://github.com/al-teamaot-com/jason/pull/3033). Its December 9 recorded predecessor-lineage issue is a release dependency, not a reason to duplicate or redesign that workstream. Re-read current authoritative state before sealing a release.
+
+## Credential and boundary prerequisites
+
+The November 27 successor in [IT Glue Governed Record Writes](IT-Glue-Governed-Record-Writes-20261112.md) controls credential setup:
+
+1. Verify the existing canonical read identity without exposing its credential.
+2. Use the existing provider-secret lifecycle `reactivate` operation to bind a dedicated writer AppRole/policy to the **same canonical IT Glue key/KV record**. Keep the read AppRole and key unchanged.
+3. Verify both identities and the unchanged KV version. Stage the writer identity through existing governed custody. `it_glue.readwrite` must have no read-identity fallback.
+4. Validate the exact forward and reverse boundary `client-aot-internal` → IT Glue organization `5710249`, Atlantic Office Technologies - AOT, through the existing ledger. A successful organization read is not a validated mapping or write grant.
+5. Verify the authenticated requester, current capability-specific authority and approvals. The regular licensed Owner approves; Jason's service identity performs provider mutations.
+
+For v5 record requests, the existing MCP execution path consumes the exact `jason_client_id` control argument only when the trusted capability registry opts into that selector and requires client isolation. It does not forward the selector to the provider, change the authenticated binding, create grants, or infer permission. A client-bound requester cannot select a different client. The normal authority evaluation and exact approval retain the selected client throughout execution. Account-wide schema requests remain unscoped and require an account-scoped schema grant. Existing read or other-client grants cannot authorize the write.
+
+Numeric managed-customer boundaries retain their separately configured active-MSA/native-PSA verifier. This AOT disposable pilot does not enable customer writes or change [#2944](https://github.com/al-teamaot-com/jason/pull/2944).
+
+Provider credential permissions are **unverified for writes** until each relevant operation succeeds through the governed integration. An API key's successful GET, a staged AppRole, source tests, or a registry entry does not prove its mutation rights.
+
+### Live read-only observations during preparation
+
+These are observed operational facts, separate from simulated source tests. No IT Glue provider mutation, credential change, production deployment, or live capability activation was performed during this preparation.
+
+| Observation | Result |
+| --- | --- |
+| Current authenticated Jason caller | `verified_licensed_jason_owner`; live status was healthy and used the central orchestrator |
+| Effective production release route | `signed_teams_owner_only`, with Teams required and the Root-custodied deployment policy current |
+| Live IT Glue write registry | No IT Glue writes enabled; discovery still exposed working document read/search |
+| AOT client boundary | Exactly one IT Glue provider row: `client-aot-internal` → organization `5710249`, status `validated`, validated December 3, 2026; not offboarded |
+| Existing document read | Document `10150745` read successfully; correlation `corr_mcp_4dd7fc93be5a489492a4b6740d5b1cf5` |
+| Existing document search | Succeeded in organization `5710249`; correlation `corr_mcp_1f571b6fa78442078bbfe9fe6dd5e70e` |
+| Existing Flexible Asset Type search | Succeeded, returning enabled type `244804`; correlation `corr_mcp_2cf47dc1c5354aec935c3a7559620b72` |
+| Existing Flexible Asset search | Succeeded with an empty result for organization `5710249` and type `244804`; correlation `corr_mcp_07c502dd76434176ab8daeb7395e5d63`. This does not establish an exact asset-read test. |
+| Dedicated writer credential custody | Ordinary-account metadata inspection of the protected writer path returned `PermissionError`. Presence, effective key privileges, and current custody remain unverified; the protected path must not be described as absent. |
+| Existing ticket worker | Fresh complete scan and running heartbeat observed; no worker or parallel workstream was modified |
+
+The current validated AOT mapping corrects the older investigation's zero-mapping assumption. Requester-specific documentation write grants were not established by the available readback; inspect effective inherited and exact grants through the existing authority service before acceptance. Do not create authority merely to make a test pass.
+
+## Product Champion configuration
+
+The reusable type and field capabilities support a Product Champion template as ordinary IT Glue configuration. Discover the existing type and owner records first; create a type only if the intended type is absent. No product names, people, workflow schedules or client mappings are hardcoded in the implementation.
+
+Use one product-name/title field as the minimal required identifier. Keep primary owner, secondary owner, responsibilities, objectives, procedure/documentation links, last/next review, improvements, lessons learned, onboarding/offboarding standards, risks, opportunities and future priorities optional. Standard Text, Textbox, Date and supported Tag fields cover these values. Lindsey and Adam are record values or independently resolved owner references, rather than separate code paths or mandatory assignments. Populate actual product ownership from authorized business data; this engineering preparation creates no real product records.
+
+## Disposable acceptance sequence
+
+Use a unique test prefix and request IDs within the approved execution scope. Every target below is newly created for acceptance. Existing AOT documentation and all real client records are excluded. Record exact IDs immediately so later failures can be reconciled without creating duplicates.
+
+| Step | Required observation and evidence |
+| --- | --- |
+| Discover | Independently read the authorized organization, enumerate relevant existing document names/folders and Flexible Asset Types, and resolve one exact target or reject ambiguity. |
+| Type create | Create a uniquely named disposable type with a minimal required identifier and optional responsibility/owner/review fields; independently read type and field definitions. Record account scope, type ID, URL if supplied, request ID, plan and audit references. |
+| Type maintain | Add an optional field and update safe metadata. Independently verify the intended schema and unchanged unrelated definitions. Reject destructive/incompatible changes when instances or references exist. |
+| Asset create | Create one disposable asset in the approved organization using that exact type; independently verify each intended value, record ID, organization ID and provider URL if available. |
+| Asset update | Change one trait while retaining unrelated scalar and supported reference values. Independently compare retained values and intended updates. Reject stale preimages and unsafe/unrepresentable traits before dispatch. |
+| Document create | Create one uniquely named native document in the approved organization/folder. Independently verify its identity, native-document state and applicable metadata. |
+| Content update | Use existing section create/update capabilities for document contents; verify raw content by a separate GET. Update the title and verify content and unrelated metadata remain intact. |
+| Negative authorization | Prove absent write authority, absent/invalid exact approval, wrong client or organization, changed target, restricted records, and insufficient account-wide schema authority are rejected before mutation. |
+| Retry/conflict | Prove duplicate create intent and replayed destructive intent cannot dispatch twice; changed preimage, uncertain provider outcome, or mismatched readback is explicit and fails closed. |
+| Asset delete | Bind the exact newly created asset ID and explicit delete intent to the runtime approval. Require a successful provider response, a fresh GET returning genuine 404, and a successful control read proving the access path remains valid. |
+| Document delete | Bind the exact newly created document ID and explicit intent. Use the documented collection DELETE with one ID only; verify absence and access-path health independently. Preserve and check child/link impact before dispatch. |
+| Field/type cleanup | Delete only explicitly approved disposable definitions after verifying no remaining instances, dependencies or protected references. A real linked record must never be deleted merely to make schema cleanup succeed. Verify the expected absence through independent reads. |
+| Regressions | Read existing authorized IT Glue records through unchanged read capabilities; verify live registry names, callable routing, audit evidence, production health, ticket continuity and representative unaffected operations. |
+
+Unit/integration fixtures use synthetic in-memory or temporary local records. Label their evidence **simulated provider**, never live IT Glue. Live acceptance remains pending until recorded actual provider IDs and independent readbacks exist.
+
+Delete approval is per exact target and intent through the existing authority path. The Owner's development authorization does not cause an approval flag or a successful read to manufacture runtime deletion authority. If a multi-call operation partially succeeds, preserve created IDs and mutation evidence, report the partial state, and reconcile before another effect; do not silently retry or clean up unapproved targets.
+
+## Provider limitations and governed alternatives
+
+The [official API reference](https://api.itglue.com/developer/) documents the following constraints:
+
+- Document deletion is a collection operation with an explicit one-ID array, not a documented `DELETE /documents/{id}` operation.
+- Flexible Asset PATCH replaces `traits`; safe updates must preserve unrelated values. Expanded Tag read values need the supported write representation. Reject unrepresentable sensitive/Upload values rather than erase them.
+- Flexible Asset Type PATCH rejects relationships. Maintain fields through their field-specific endpoints.
+- Folder placement is available at document creation; it is not a documented ordinary PATCH field. Any later relocation needs an independently supported governed operation.
+- No documented atomic ETag/If-Match, provider idempotency-key, or API restore mechanism was established. Revision/fingerprint preflight, single-dispatch claims and independent readback reduce risk but cannot eliminate an external writer's race between GET and PATCH.
+
+The vendor's [type-maintenance guidance](https://help.itglue.kaseya.com/help/Content/2-using/flexible-assets/how-do-i-edit-delete-disable-or-enable-flexible-asset-types.html) explains that deleting a field permanently removes its values. Preserve existing schemas through additive optional fields or safe metadata edits; when a breaking migration is required, prepare an exact impact-reviewed migration using the same governed capabilities. A type in use or referenced by another type cannot be silently forced away; disabling it through an approved supported metadata operation is a governed alternative where appropriate.
+
+The vendor documents [Activity Log recovery](https://help.itglue.kaseya.com/help/Content/2-using/miscellaneous/restoring-deleted-items.html), but this does not establish reversibility for these API deletions. Do not promise API soft-delete or automatic recovery. A governed human recovery procedure may be used only after verifying that the particular deleted resource is recoverable.
+
+The current writer intentionally rejects deletion when attachment, image, child-document, linked-record or sensitive-trait impact cannot be proven empty. It also rejects unsafe edits to populated or referenced schemas and unsupported sensitive/Upload trait rewrites. These are implementation safety bounds, not claims that the vendor lacks those operations. If such a record must be changed or deleted, preserve it and prepare an exact impact-reviewed operation using supported existing controls; do not report that request as completed or silently remove linked data. This first acceptance uses native text documents and newly created ordinary disposable assets/types within those bounds.
+
+## Evidence required before the release decision
+
+These fields are intentionally unsealed at engineering preparation. A missing value blocks production admission; it is not permission to substitute the branch tip, an old approval, or a guessed rollback.
+
+| Evidence | Current preparation state |
+| --- | --- |
+| Exact final source SHA and protected ancestry | Not yet sealed |
+| Complete production-baseline-to-candidate inventory and scope digest | Not yet sealed |
+| Exact immutable runtime artifact/image digest | Not yet built or admitted by this document |
+| Focused test and existing-read regression evidence | 757 combined local cases passed; clean CI dependency verification passed 632 selected cases; associate this source evidence with the final published candidate |
+| Independent provider-write/security review | Independent implementation/security review completed with identified defects corrected; final MCP/release review found no material defect. This is agent source review, not a human release approval. |
+| Installed Root controller closure includes reviewed activation hook | Native successor installation/readback required; source presence is insufficient |
+| Production-equivalent isolated preproduction evidence | Not established by source-only tests |
+| Canonical key version and dedicated writer AppRole verification | Provider-backed verification pending |
+| Validated AOT forward/reverse boundary and requester grants | AOT mapping present and validated in current readback; effective write grants and execution-time mapping must still pass existing authority checks |
+| Rollback source/image/container identity and readiness | Current production baseline must be independently captured |
+| Exact signed Teams Owner decision | Pending complete immutable release/work-package |
+| Provider-backed acceptance and audit references | Pending; no actual disposable IDs recorded here |
+
+The immutable work-package must disclose the existing Runtime and MCP targets, exact source/artifacts/configuration, new delete/account-wide schema authority, credential mounts, organization test boundary, approved test/cleanup effects, expiry, risk, rollback, and bounded retries/recovery/verification. Preserve incident hold, breaker, protection, native release lock, current health and independent admission. One valid unchanged decision covers its disclosed scope; it does not authorize different artifacts or targets.
+
+### Source activation regression evidence
+
+The final combined source run passed **757 tests, zero failures/errors/skips**, covering all IT Glue connector tests, provider resource adapters, runtime registration, information authority, J-102 argument binding/replay, MCP client selection and existing generic/Microsoft-group/read/discovery contracts, and the release suites below. One test-runner deprecation warning was emitted; no product test failed. A separate clean scratch environment with only the CI-declared pytest, cryptography and jsonschema dependencies passed **456 IT Glue/orchestration cases plus 176 release cases**. These are overlapping confirmations, not additional distinct acceptance cases. CI workflow triggers now include the new files and preserve existing check names.
+
+On December 9, the reconciled activation hook passed **176 local source tests** across `test_it_glue_coordinated_release_activation.py`, `test_scoped_backport_coordinated_host.py`, `test_scoped_backport_coordinated.py`, and `test_mail_read_same_image_scoped_release.py`. These tests use disposable files and simulated native facts, without provider calls, Docker activity, or approvals. They cover distinct v4/v5 selection and configuration fingerprints, exact target scope, identical v5 descriptor bytes in both required projections, shared read/write claim storage, unsafe credential-file metadata, duplicate/malformed configuration, conflicting activations/mounts, native argument preservation, and existing mail-read/native release regressions. This pre-commit evidence must be associated with the final reviewed source before release; it is not live admission or provider acceptance.
+
+The MCP selector and existing generic execution/Microsoft group regression suites passed **62 local cases**, including 18 new selector cases. The new cases call the production authority evaluator through the actual MCP execution path and existing approval handoff, using disposable identities/grants and simulated authentication/delivery. They verify exact execute grants, rejection of read-only/missing/other-client grants, preservation of bound clients, account-scoped schema authorization, and selector removal from provider arguments while retaining it in the approval plan scope. They request no real approval and perform no provider mutation.
+
+## Rollback and completion
+
+Use the existing native rollback to the independently verified original Runtime and MCP images/configurations, preserving all unrelated targets and the read identity. Disable/deactivate only the writer identity/profile through existing controls when required; do not rotate or remove the shared vendor key. Runtime/MCP rollback does not undo provider mutations. Exact known disposable record cleanup remains separately bound to the approved plan and its live preconditions; retain uncertain effects for reconciliation.
+
+Completion requires actual governed document and asset create/update/delete readbacks, authorized type/schema maintenance, negative authority/client tests, audit receipts, live registry visibility, and functioning existing reads. Report source implemented, tested, merged, deployed, and operational as distinct states. A completed deployment without these outcomes is incomplete.
