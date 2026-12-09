@@ -156,3 +156,153 @@ def test_registration_denies_valid_names_with_incorrect_file_pins():
                controller_contract_scope_schema=p.FINANCE_LORI_SCOPE_SCHEMA)
     with pytest.raises(PermissionError):
         p.registration_for(cfg)
+
+
+def post_first_trust_case(monkeypatch):
+    """Fixture for a *completed* signed first trust with both reviewed bytes loaded.
+
+    The original PR fixture modeled maintenance V2 with the old worker bytes.
+    A real first-trust transaction loads the new worker/handler before V2 is
+    available, so the follow-on enrollment must be an exact config-only delta.
+    """
+    args = refresh_fixture()
+    before = json.loads(args["observed"][p.CONFIG])
+    before["source_sha"] = args["source_sha"]
+    before["operations"] = list(p.MAINTENANCE_OPERATIONS)
+    before["maintenance_contract_version"] = "2.0.0"
+    before["production_release_contract_version"] = "2.0.0"
+    args["grants"] += p.exact_grants((p.MAINTENANCE_COMPONENT,))
+    before["required_grants_sha256"] = {
+        grant["grant_id"]:p.hash_bytes(p.canonical(grant)) for grant in args["grants"]}
+    args["source"] = {name:args["observed"][p.TRUSTED/name]
+                      for name in p.TRUSTED_FILES}
+    for name,key in ((p.FINANCE_LORI_WORKER,"FINANCE_LORI_WORKER_SHA256"),
+                     (p.FINANCE_LORI_HANDLER,"FINANCE_LORI_HANDLER_SHA256")):
+        monkeypatch.setattr(p,key,p.hash_bytes(args["source"][name]))
+    before["files_sha256"] = {name:p.hash_bytes(args["source"][name])
+                               for name in p.TRUSTED_FILES}
+    args["observed"][p.CONFIG] = p.canonical(before)
+    args["observed"][p.REGISTRATION] = p.canonical(p.registration_for(before))
+    return args
+
+
+def test_post_first_trust_lori_v2_is_exact_config_only(monkeypatch):
+    args=post_first_trust_case(monkeypatch)
+    # A new protected source revision (e.g., governed finance config follow-up)
+    # supplies a distinct candidate SHA; trusted Root worker bytes are unchanged.
+    args["source_sha"]="c"*40
+    plan=p.build_refresh_plan(**args)
+    changed={f.path for f in plan.files if f.before!=f.after}
+    assert changed=={p.CONFIG,p.REGISTRATION}
+    before=json.loads(args["observed"][p.CONFIG])
+    after=json.loads(next(f.after for f in plan.files if f.path==p.CONFIG))
+    assert after["source_sha"]==args["source_sha"]!=before["source_sha"]
+    assert after["files_sha256"]==before["files_sha256"]
+    assert {key:after[key] for key in before if key!="source_sha"}=={
+        key:before[key] for key in before if key!="source_sha"}
+    assert after["controller_contract_version"]=="2.0.0"
+    assert after["controller_contract_action"]==p.FINANCE_LORI_ACTION
+    assert after["controller_contract_scope_schema"]==p.FINANCE_LORI_SCOPE_SCHEMA
+    assert p.registration_for(after)["contracts"]==[
+        ["release.approval.maintenance.refresh","2.0.0"],
+        ["release.controller.maintenance.upgrade","2.0.0"],
+        ["release.production.native.promote","2.0.0"]]
+    profile=p.refresh_profile(plan)
+    assert "Lori-only" in profile.title
+    assert "remain identical" in profile.impact
+    assert profile.steps[0]["capability_version"]=="2.0.0"
+    assert "policy expansion" in profile.exclusions
+    assert plan.files[-1].path==p.REGISTRATION
+    assert not plan.scope()["provider_mutations_allowed"]
+    assert not plan.scope()["production_container_replacement_allowed"]
+
+
+def test_post_first_trust_lori_only_same_bytes_new_main_sha(monkeypatch):
+    args=post_first_trust_case(monkeypatch)
+    args["source_sha"]="c"*40
+    plan=p.build_refresh_plan(**args)
+    after=json.loads(next(f.after for f in plan.files if f.path==p.CONFIG))
+    assert after["source_sha"]==args["source_sha"]
+    assert after["controller_contract_version"]=="2.0.0"
+    assert {f.path for f in plan.files if f.before!=f.after}=={p.CONFIG,p.REGISTRATION}
+
+
+@pytest.mark.parametrize("fault",[
+    "maintenance_v1","production_v1","foreign_action","wrong_handler_pin",
+    "wrong_worker_pin","already_enrolled","foreign_grants",
+])
+def test_post_first_trust_enrollment_fails_closed(monkeypatch,fault):
+    args=post_first_trust_case(monkeypatch)
+    args["source_sha"]="c"*40
+    before=json.loads(args["observed"][p.CONFIG])
+    if fault=="maintenance_v1":
+        before["maintenance_contract_version"]="1.0.0"
+    elif fault=="production_v1":
+        before["production_release_contract_version"]="1.0.0"
+    elif fault=="foreign_action":
+        before["controller_contract_action"]="OTHER-ACTION"
+    elif fault=="wrong_handler_pin":
+        before["files_sha256"][p.FINANCE_LORI_HANDLER]="0"*64
+    elif fault=="wrong_worker_pin":
+        before["files_sha256"][p.FINANCE_LORI_WORKER]="0"*64
+    elif fault=="already_enrolled":
+        before.update(controller_contract_version="2.0.0",
+                      controller_contract_action=p.FINANCE_LORI_ACTION,
+                      controller_contract_scope_schema=p.FINANCE_LORI_SCOPE_SCHEMA)
+    elif fault=="foreign_grants":
+        args["grants"]=tuple(dict(g,status="revoked") for g in args["grants"])
+    args["observed"][p.CONFIG]=p.canonical(before)
+    if fault not in ("foreign_action","wrong_handler_pin","wrong_worker_pin",
+                     "foreign_grants"):
+        args["observed"][p.REGISTRATION]=p.canonical(p.registration_for(before))
+    with pytest.raises(PermissionError):
+        p.build_refresh_plan(**args)
+
+
+@pytest.mark.parametrize("target",[
+    "tools/pmv4_objective_controller_upgrade.py",
+    "tools/pmv4_teams_objective_store.py",
+])
+def test_other_reviewed_source_refresh_never_silently_enrolls_lori(monkeypatch,target):
+    # A separately signed ordinary source refresh remains a legitimate
+    # maintenance operation. It must NOT enroll the Lori policy implicitly.
+    args=post_first_trust_case(monkeypatch)
+    args["source_sha"]="c"*40
+    args["source"][target]+=b"\n# changed source from separate review\n"
+    plan=p.build_refresh_plan(**args)
+    after=json.loads(next(f.after for f in plan.files if f.path==p.CONFIG))
+    assert after.get("controller_contract_version") is None
+    assert after.get("controller_contract_action") is None
+    assert ["release.controller.maintenance.upgrade","1.0.0"] in p.registration_for(after)["contracts"]
+    assert p.refresh_profile(plan).title=="Repair the existing Jason approval infrastructure"
+
+
+def test_no_code_delta_does_not_open_any_v1_refresh(monkeypatch):
+    args=post_first_trust_case(monkeypatch)
+    before=json.loads(args["observed"][p.CONFIG])
+    before["maintenance_contract_version"]="1.0.0"
+    before["production_release_contract_version"]="1.0.0"
+    args["observed"][p.CONFIG]=p.canonical(before)
+    args["observed"][p.REGISTRATION]=p.canonical(p.registration_for(before))
+    with pytest.raises(PermissionError):
+        p.build_refresh_plan(**args)
+
+
+def test_same_sha_lori_refresh_remains_forbidden_to_native_contract(monkeypatch):
+    from jason_runtime.native_approval_boundary import (
+        MAINTENANCE_V2, validate_reviewed_contract_arguments)
+    args=post_first_trust_case(monkeypatch)
+    # No new revision: source and rollback would be equal, which native
+    # maintenance REFRESH explicitly forbids. Fail before signed card creation.
+    with pytest.raises(PermissionError,match="REFRESH_EXISTING_REGISTRATION"):
+        p.build_refresh_plan(**args)
+    args["source_sha"]="c"*40
+    profile=p.refresh_profile(p.build_refresh_plan(**args))
+    assert profile.steps[0]["arguments"]["candidate_sha"]!=profile.steps[0]["arguments"]["rollback_sha"]
+    assert validate_reviewed_contract_arguments(MAINTENANCE_V2,
+        profile.steps[0]["arguments"]) is None
+    args["source_sha"]=json.loads(args["observed"][p.CONFIG])["source_sha"]
+    same_args=dict(profile.steps[0]["arguments"],
+                   candidate_sha=args["source_sha"])
+    with pytest.raises(PermissionError,match="exact reviewed v2"):
+        validate_reviewed_contract_arguments(MAINTENANCE_V2,same_args)
