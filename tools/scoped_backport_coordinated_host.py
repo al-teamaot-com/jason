@@ -70,6 +70,8 @@ FINANCE_LORI_SOURCE = "config/financial-document-discovery-v1.json"
 FINANCE_LORI_MAILBOX = "lori@teamaot.com"
 FINANCE_LORI_SUBJECT = "jason-financial-mail-intake"
 FINANCE_LORI_CLIENT = "client-aot-internal"
+FINANCE_LORI_TENANT = "f7054323-d52b-4863-8c2f-1898f0b6077c"
+FINANCE_LORI_OBJECT = "9c1f68eb-97b3-4952-9d8b-839e1820c29e"
 FINANCE_LORI_ENV_KEY = "JASON_FINANCIAL_DOCUMENT_DISCOVERY_POLICY_PATH"
 FINANCE_LORI_IMAGE_PATH = "/app/config/financial-document-discovery-v1.json"
 
@@ -709,7 +711,14 @@ def finance_lori_policy_environment(repo: Path, manifest: Mapping) -> dict[str, 
             raw = co._git(repo, "show", revision + ":" + FINANCE_LORI_SOURCE)
             if not 0 < len(raw) <= 16384:
                 raise ValueError("unbounded policy")
-            result = json.loads(raw)
+            def unique_pairs(pairs):
+                values = {}
+                for key, value in pairs:
+                    if key in values:
+                        raise ValueError("duplicate financial policy key")
+                    values[key] = value
+                return values
+            result = json.loads(raw, object_pairs_hook=unique_pairs)
             if not isinstance(result, dict):
                 raise ValueError("policy is not an object")
             return raw, result
@@ -734,9 +743,8 @@ def finance_lori_policy_environment(repo: Path, manifest: Mapping) -> dict[str, 
             or old["service_identity"].get("subject_id") != FINANCE_LORI_SUBJECT
             or old["service_identity"].get("mailbox") != FINANCE_LORI_MAILBOX
             or old["service_identity"].get("client_id") != FINANCE_LORI_CLIENT
-            or not all(isinstance(old["service_identity"].get(key), str)
-                       and old["service_identity"][key].strip()
-                       for key in ("microsoft_tenant_id", "microsoft_object_id"))
+            or old["service_identity"].get("microsoft_tenant_id") != FINANCE_LORI_TENANT
+            or old["service_identity"].get("microsoft_object_id") != FINANCE_LORI_OBJECT
             or new != dict(old, enabled=True)
             or reviewed != new):
         deny("FINANCE_LORI_POLICY_IDENTITY_OR_CONTENT_DRIFT")

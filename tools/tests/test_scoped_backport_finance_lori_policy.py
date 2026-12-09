@@ -80,7 +80,7 @@ def test_lori_policy_only_one_reviewed_change_and_one_runtime_env(monkeypatch):
 
 @pytest.mark.parametrize("change", [
     "wrong_mailbox", "enabled_false", "vendor_mapping", "account_mapping",
-    "identity_subject", "tenant_mutation", "client_mutation", "detection_mutation",
+    "identity_subject", "tenant_mutation", "principal_mutation", "client_mutation", "detection_mutation",
     "different_reviewed_main",
 ])
 def test_lori_activation_denies_expansion_or_unreviewed_policy(monkeypatch, change):
@@ -100,6 +100,8 @@ def test_lori_activation_denies_expansion_or_unreviewed_policy(monkeypatch, chan
         after["service_identity"]["subject_id"] = "jason-other-service"
     elif change == "tenant_mutation":
         after["service_identity"]["microsoft_tenant_id"] = "foreign-tenant"
+    elif change == "principal_mutation":
+        after["service_identity"]["microsoft_object_id"] = "foreign-object"
     elif change == "client_mutation":
         after["service_identity"]["client_id"] = "client-other"
     elif change == "detection_mutation":
@@ -162,4 +164,19 @@ def test_lori_policy_denies_equivalent_json_with_extra_bytes(monkeypatch):
         return raw
     monkeypatch.setattr(host.co, "_git", foreign_bytes)
     with pytest.raises(ScopedBackportDenied, match="FINANCE_LORI_POLICY_BYTES_NOT_EXACT"):
+        host.finance_lori_policy_environment(Path("/unused"), m)
+
+
+def test_duplicate_json_keys_fail_closed_before_root_release(monkeypatch):
+    m = _manifest()
+    old, new = _policy_pair()
+
+    def source(_repo, *args):
+        revision = args[1].split(":")[0]
+        if revision == m["projections"]["shared-core"]["rollback_sha"]:
+            return json.dumps(old).encode()
+        raw = json.dumps(new).encode()
+        return raw.replace(b'"enabled": true', b'"enabled": true, "enabled": true', 1)
+    monkeypatch.setattr(host.co, "_git", source)
+    with pytest.raises(ScopedBackportDenied, match="FINANCE_LORI_POLICY_SOURCE_NOT_PINNED"):
         host.finance_lori_policy_environment(Path("/unused"), m)
