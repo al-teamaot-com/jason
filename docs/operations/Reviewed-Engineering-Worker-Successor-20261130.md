@@ -21,6 +21,10 @@ source integration mutex, and immutable receipt/rollback images.
   remain bound by the native receipt, not a live patch.
 - Supporting transaction, relocation and systemd source files must be
   byte-for-byte unchanged since the accepted predecessor.
+- The retired controller's separately governed client source has advanced since
+  that predecessor. Review only its current exact SHA-256
+  `41f7c7b543722d7beda73ced869588e1a5bc3abe4d9ce2323fa620ed42393ba5`;
+  it is **not** an installed worker target. Any subsequent change fails closed.
 - Every other source change is explicitly inventoried as excluded from the
   installation target set. Changes to any supporting protected manager or
   native release boundary fail admission.
