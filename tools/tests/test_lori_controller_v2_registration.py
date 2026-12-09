@@ -53,7 +53,7 @@ def test_lori_v2_exact_profile_and_original_v1_are_separate():
 
 @pytest.mark.parametrize("change", [
     ("candidate_sha","f"*40),("rollback_sha","f"*40),("reviewed_sha","f"*40),
-    ("prior_release_id","foreign"),("installer_sha",None),
+    ("prior_release_id","foreign"),("prior_release_id","release-cf1d171d3b639416"),("installer_sha",None),
     ("release_policy_sha256","not-hash")])
 def test_v2_fails_closed_on_wrong_immutable_scope(change):
     bad=scope()
@@ -166,3 +166,12 @@ def test_v2_native_prepare_requires_exact_action_and_keeps_v1_unaltered(tmp_path
     assert calls[0]["contract_version"]=="2.0.0"
     assert calls[0]["candidate_sha"]==c.FINANCE_CANDIDATE
     assert calls[0]["rollback_sha"]==c.FINANCE_ROLLBACK
+
+
+def test_exact_new_verified_root_predecessor_is_required():
+    assert c.FINANCE_PRIOR_RELEASE == "release-5117cf9c61035df7"
+    reviewed = scope()
+    assert c.profile_for(reviewed,"1"*64,contract_version=c.FINANCE_VERSION)
+    reviewed["prior_release_id"] = "release-cf1d171d3b639416"
+    with pytest.raises(PermissionError,match="LORI_CONTROLLER_CASE_SPECIFIC_SOURCE"):
+        c.profile_for(reviewed,"1"*64,contract_version=c.FINANCE_VERSION)
