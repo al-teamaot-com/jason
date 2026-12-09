@@ -2,6 +2,7 @@
 from copy import deepcopy
 from pathlib import Path
 import json
+import os
 
 import pytest
 
@@ -32,13 +33,27 @@ def scope(profile=CONFIG["profile"]):
     }
 
 
-def configure(monkeypatch, tmp_path, values=None):
+def configure(monkeypatch, tmp_path, values=None, *, credential_owner=0):
     binds = []
     for key in ("role_id", "secret_id"):
         credential = tmp_path / key
         credential.write_text("dummy-value-NEVER-PROVIDER")
         credential.chmod(0o600)
         binds.append(("bind", str(credential), host.IT_GLUE_WRITE_DEST + "/" + key, False))
+    # Model exact credential custody independently of the CI runner's UID.
+    # Keep real type, permissions, links, size and inode; change no host owners.
+    credential_paths = {Path(binding[1]) for binding in binds}
+    real_lstat = Path.lstat
+
+    def credential_lstat(path, *args, **kwargs):
+        info = real_lstat(path, *args, **kwargs)
+        if path not in credential_paths:
+            return info
+        fields = list(info)
+        fields[4] = credential_owner
+        return os.stat_result(fields)
+
+    monkeypatch.setattr(Path, "lstat", credential_lstat)
     monkeypatch.setattr(host, "IT_GLUE_WRITE_BINDS", tuple(binds))
     monkeypatch.setattr(host, "trusted_directory", lambda _: None)
     monkeypatch.setattr(host.co, "_git", lambda *_: json.dumps(
@@ -138,6 +153,12 @@ def test_missing_or_unsafe_credential_custody_denied(monkeypatch, tmp_path, defe
     else:
         path.unlink()
     with pytest.raises((OSError, ScopedBackportDenied)):
+        host.it_glue_release_bindings(Path("/unused"), scope())
+
+
+def test_wrong_credential_owner_is_denied(monkeypatch, tmp_path):
+    configure(monkeypatch, tmp_path, credential_owner=1001)
+    with pytest.raises(ScopedBackportDenied, match="IT_GLUE_WRITER_CREDENTIAL_CUSTODY"):
         host.it_glue_release_bindings(Path("/unused"), scope())
 
 
