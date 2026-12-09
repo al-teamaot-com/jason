@@ -22,44 +22,103 @@ from tools.scoped_backport_release import digest, require_sha, require_hash
 
 CAPABILITY = "release.controller.maintenance.upgrade"
 VERSION = "1.0.0"
+FINANCE_VERSION = "2.0.0"
+FINANCE_ACTION = "ENABLE-EXACT-LORI-FINANCE-NATIVE-RELEASE-PROFILE"
+FINANCE_SCOPE_SCHEMA = "finance-lori-controller-source-extension-v1"
+# One reviewed case, not a general ability to expand privileged release profiles.
+FINANCE_CANDIDATE = "2222174ca0e1ad249bf21163007bb145d6c1b2ea"
+FINANCE_ROLLBACK = "86905aa9f438c56b234a09d67a68cc120554fb51"
+FINANCE_REVIEWED = "410fde5a62539ae60ce89ff96a138353ad343054"
+FINANCE_PRIOR_RELEASE = "release-cf1d171d3b639416"
+FINANCE_HOST_BEFORE = "923ac4e69685c3778a6b2e12a89b600eaa5b7e83bdf67afefe407672ac9f0517"
+FINANCE_HOST_AFTER = "b9e0fe1eab444c3daf4b08661f62b595b9b534d127150c353743ccde8f79b5a1"
 COMPONENT = "coordinated-controller"
 INSTALL = Path("/usr/local/lib/jason/owner-objective/trusted")
 ENTRY = INSTALL / "tools/pmv4_objective_controller_upgrade.py"
 SOURCE = "tools/pmv4_objective_controller_upgrade.py"
 
 
-def profile_for(scope, policy_digest):
+def _finance_v2_scope(scope):
+    """Only the case-specific reviewed Lori controller delta may use V2."""
+    need(set(scope) == {
+             "action", "candidate_sha", "rollback_sha", "files",
+             "installer_sha", "reviewed_sha", "prior_release_id", "release_policy_sha256"}
+         and scope.get("candidate_sha") == FINANCE_CANDIDATE
+         and scope.get("rollback_sha") == FINANCE_ROLLBACK
+         and scope.get("reviewed_sha") == FINANCE_REVIEWED
+         and scope.get("prior_release_id") == FINANCE_PRIOR_RELEASE
+         and isinstance(scope.get("files"), list) and len(scope["files"]) == 2,
+         "LORI_CONTROLLER_CASE_SPECIFIC_SOURCE")
+    paths = {str(upgrade.INSTALLED): (FINANCE_HOST_BEFORE, FINANCE_HOST_AFTER),
+             str(upgrade.POLICY): (None, None)}
+    for row in scope["files"]:
+        need(row.get("path") in paths
+             and row.get("mode") == ("0444" if row["path"] == str(upgrade.INSTALLED) else "0600"),
+             "LORI_CONTROLLER_TWO_ROOT_FILES")
+        if row["path"] == str(upgrade.INSTALLED):
+            need(row.get("before_sha256") == FINANCE_HOST_BEFORE
+                 and row.get("after_sha256") == FINANCE_HOST_AFTER,
+                 "LORI_CONTROLLER_ONLY_APPROVED_HOST_BYTES")
+        else:
+            need(row.get("before_sha256") != row.get("after_sha256")
+                 and all(isinstance(row.get(k), str) and len(row[k]) == 64
+                         for k in ("before_sha256", "after_sha256")),
+                 "LORI_CONTROLLER_POLICY_PIN_ONLY")
+    need({row["path"] for row in scope["files"]} == set(paths),
+         "LORI_CONTROLLER_EXACT_TWO_ROOT_FILES")
+
+
+def profile_for(scope, policy_digest, *, contract_version=VERSION):
     need(isinstance(scope, dict) and scope.get("action") == upgrade.ACTION,
          "CONTROLLER_MAINTENANCE_ACTION")
     for name in ("candidate_sha", "rollback_sha", "installer_sha", "reviewed_sha"):
         require_sha(scope.get(name), "CONTROLLER_MAINTENANCE_" + name.upper())
     require_hash(scope.get("release_policy_sha256"), "CONTROLLER_MAINTENANCE_POLICY")
+    need(contract_version in (VERSION, FINANCE_VERSION),
+         "CONTROLLER_MAINTENANCE_CONTRACT")
+    if contract_version == FINANCE_VERSION:
+        _finance_v2_scope(scope)
     value = digest(scope)
+    arguments = {"component_id": COMPONENT,
+                 "candidate_sha": scope["candidate_sha"],
+                 "rollback_sha": scope["rollback_sha"],
+                 "scope_sha256": value, "manifest_sha256": value,
+                 "release_policy_sha256": scope["release_policy_sha256"]}
+    if contract_version == FINANCE_VERSION:
+        arguments.update(action_id=FINANCE_ACTION, scope_schema_id=FINANCE_SCOPE_SCHEMA)
     return ReviewedNativeProfile(
         COMPONENT, policy_digest,
-        "Repair the coordinated release controller",
-        "Replace only the exact controller source and its pinned file digest; "
-        "briefly pause and restore the existing release listeners; verify live "
-        "application identity and protected peers. Restore both original files "
-        "if verification fails.",
-        "No application container restart, provider write, release promotion, "
-        "grant, standing authority, policy expansion or Ticket Core change.",
-        ({"capability_name": CAPABILITY, "capability_version": VERSION,
-          "arguments": {"component_id": COMPONENT,
-                        "candidate_sha": scope["candidate_sha"],
-                        "rollback_sha": scope["rollback_sha"],
-                        "scope_sha256": value, "manifest_sha256": value,
-                        "release_policy_sha256": scope["release_policy_sha256"]}},),
+        ("Install the reviewed Lori-only Root release profile"
+         if contract_version == FINANCE_VERSION else
+         "Repair the coordinated release controller"),
+        ("Replace only the exact reviewed Lori-specific controller source and its pinned "
+         "file digest; pause and restore the two existing release listeners under the "
+         "native lock, verify protected peers and exact rollback on failure."
+         if contract_version == FINANCE_VERSION else
+         "Replace only the exact controller source and its pinned file digest; "
+         "briefly pause and restore the existing release listeners; verify live "
+         "application identity and protected peers. Restore both original files "
+         "if verification fails."),
+        ("This expands Root's permitted release profiles solely to the existing "
+         "AOT Lori mailbox service policy; it does not install the application image, "
+         "grant any mail access, add consent, start mail discovery, perform provider "
+         "writes, change Ticket Core, or admit any other policy extension."
+         if contract_version == FINANCE_VERSION else
+         "No application container restart, provider write, release promotion, "
+         "grant, standing authority, policy expansion or Ticket Core change."),
+        ({"capability_name": CAPABILITY, "capability_version": contract_version,
+          "arguments": arguments},),
         maximum_lifetime_seconds=900)
 
 
-def prepare_reviewed_scope(*, installer_sha, candidate_sha, reviewed_sha, rollback_sha, policy_digest):
-    """Prepare only Root-derived exact maintenance material, never authority."""
+def prepare_reviewed_scope(*, installer_sha, candidate_sha, reviewed_sha, rollback_sha,
+                           policy_digest, contract_version=VERSION):
+    """Prepare only Root-derived exact material, never authority."""
     native.verified_teams_source(installer_sha, reviewed_sha, candidate_sha, rollback_sha)
     host, manifest = native.terminal_offer()
     plan = native.make_plan(candidate_sha, rollback_sha)
     scope = native.maintenance_scope(plan, installer_sha, reviewed_sha, manifest)
-    action = ControllerUpgradeObjective(scope, policy_digest)
+    action = ControllerUpgradeObjective(scope, policy_digest, contract_version=contract_version)
     # Verify the actual installed handler, lock-independent live baseline, and
     # no previous attempt before retaining or presenting a new offer.
     need(action.preflight(step_index=0, after_attempt=False) is True,
@@ -89,9 +148,10 @@ def claim_reference(claim, profile):
 class ControllerUpgradeObjective:
     """An installed typed handler, not a caller-configurable mutation port."""
 
-    def __init__(self, scope, policy_digest):
+    def __init__(self, scope, policy_digest, *, contract_version=VERSION):
         self._scope = deepcopy(scope)
-        self.profile = profile_for(self._scope, policy_digest)
+        self._contract_version = contract_version
+        self.profile = profile_for(self._scope, policy_digest, contract_version=contract_version)
 
     def _verify_source(self, *, historical=False):
         need(os.geteuid() == 0 and sys.flags.isolated == 1
