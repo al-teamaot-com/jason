@@ -285,6 +285,25 @@ def discover(
             if not found:
                 state.event(run_date, datetime.now(timezone.utc),
                             "business_document_discovered", record)
+        # The aggregate contains no message IDs, sender, subject, personal
+        # owner, document content or bank/transaction fields.
+        summary = {
+            "source_key": _digest("financial_discovery_summary", mailbox, start, end),
+            "mailbox": mailbox, "window_start": start, "window_end": end,
+            "scanned": scanned, "verified_business": eligible,
+            "unclassified_candidates": deferred,
+            "attachment_hashes_verified": (
+                eligible > 0 and hashed_documents == eligible
+            ),
+        }
+        existing = state.db.execute(
+            "SELECT 1 FROM financial_statement_events WHERE event_type=? "
+            "AND json_extract(metadata_json, '$.source_key')=? LIMIT 1",
+            ("financial_discovery_summary", summary["source_key"]),
+        ).fetchone()
+        if not existing:
+            state.event(run_date, datetime.now(timezone.utc),
+                        "financial_discovery_summary", summary)
     return {
         "mailbox": mailbox, "window_start": start, "window_end": end,
         "coverage_complete": complete, "scanned": scanned, "verified_business": eligible,
@@ -325,6 +344,18 @@ def read_daily_business_discovery_report(
             continue
         keys.add(key)
         docs.append(row)
+    summary_rows = state.db.execute(
+        "SELECT metadata_json FROM financial_statement_events "
+        "WHERE event_type='financial_discovery_summary' AND run_date=? "
+        "ORDER BY event_id", (run_date,),
+    ).fetchall()
+    summaries = [json.loads(row[0]) for row in summary_rows]
+    if mailbox is not None:
+        summaries = [row for row in summaries if row.get("mailbox") == mailbox]
     return {"run_date": run_date, "mailbox": mailbox,
             "business_document_count": len(docs),
-            "business_documents": docs, "audit_chain_verified": True}
+            "business_documents": docs, "audit_chain_verified": True,
+            "complete_window_summaries": summaries,
+            "unclassified_candidate_count": sum(
+                row.get("unclassified_candidates", 0) for row in summaries
+            )}

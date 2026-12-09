@@ -104,6 +104,13 @@ def test_two_page_scan_idempotent_and_personal_absent_from_audit(tmp_path):
     assert len(calls) == 4
     assert state.db.execute("SELECT count(*) FROM financial_statement_events "
                             "WHERE event_type='business_document_discovered'").fetchone()[0] == 1
+    summary = read_daily_business_discovery_report(
+        state=state, run_date="2026-12-08", mailbox="lori@teamaot.com"
+    )
+    assert summary["business_document_count"] == 1
+    assert summary["unclassified_candidate_count"] == 2
+    assert len(summary["complete_window_summaries"]) == 1
+    assert "secret balance" not in json.dumps(summary)
     assert state.verify_event_chain()
 
 
@@ -139,7 +146,7 @@ def test_no_authoritative_ownership_proof_means_zero_persisted_business(tmp_path
     )
     assert scan["verified_business"] == 0
     assert scan["business_documents"] == []
-    assert state.db.execute("SELECT count(*) FROM financial_statement_events").fetchone()[0] == 0
+    assert state.db.execute("SELECT count(*) FROM financial_statement_events WHERE event_type='business_document_discovered'").fetchone()[0] == 0
 
 
 def test_incomplete_scan_never_persists_a_partial_daily_report(tmp_path):
@@ -203,7 +210,8 @@ def test_invoice_discovery_uses_vendor_business_evidence_and_canonical_handoff(t
         assert handoff["filing_status"] == "not_filed_phase1"
         assert handoff["source_message_id"] == "vendor-invoice"
         assert handoff["destination"]["filename_template"] == "Vendor_YYYY-MM-DD_INV-InvoiceNumber.ext"
-    assert state.db.execute("SELECT count(*) FROM financial_statement_events").fetchone()[0] == 1
+    assert state.db.execute("SELECT count(*) FROM financial_statement_events WHERE event_type='business_document_discovered'").fetchone()[0] == 1
+    assert state.db.execute("SELECT count(*) FROM financial_statement_events WHERE event_type='financial_discovery_summary'").fetchone()[0] == 1
 
 
 def test_invoice_never_accepted_without_verified_destination_or_billing_entity(tmp_path):
@@ -311,3 +319,27 @@ def test_attachment_hash_limit_configuration_fails_closed():
         validate_policy(p)
     p["detection_rules"]["max_attachment_hash_bytes"] = 1048576
     assert validate_policy(p)["detection_rules"]["max_attachment_hash_bytes"] == 1048576
+
+
+
+def test_complete_empty_window_records_only_aggregate_summary(tmp_path):
+    p = policy()
+    state = SQLiteFinancialStatementState(tmp_path / "audit.sqlite")
+    args = dict(
+        policy=p, mailbox="lori@teamaot.com",
+        start="2026-12-08T00:00:00Z", end="2026-12-09T00:00:00Z",
+        search=lambda **kw: {
+            "mailbox": kw["mailbox"], "items": [], "coverage_complete": True,
+        },
+        read=lambda **kw: {}, attachments=lambda **kw: {},
+        extract_identity=lambda *args: {}, state=state,
+    )
+    for _ in range(2):
+        result = discover(**args)
+        assert result["coverage_complete"] is True
+    report = read_daily_business_discovery_report(
+        state=state, run_date="2026-12-08"
+    )
+    assert report["business_document_count"] == 0
+    assert len(report["complete_window_summaries"]) == 1
+    assert report["unclassified_candidate_count"] == 0
