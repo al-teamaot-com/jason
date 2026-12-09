@@ -493,3 +493,36 @@ def test_service_mail_bind_identity_and_client_must_match_before_graph_call():
     with pytest.raises(Exception, match="binding or scope"):
         connector.execute(ConnectorRequest(context=ctx,arguments={"mailbox":"buyer@teamaot.com"}))
     assert transport.calls == []
+
+
+@pytest.mark.parametrize("claimed_kind", ["human", "agent", "unknown"])
+def test_service_principal_cannot_claim_other_requester_kind_to_fetch_mail(claimed_kind):
+    """A configured service identity must not fetch before a kind mismatch is denied."""
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    class ServiceBindings:
+        def find_active_by_jason_identity(self, *, jason_identity_id):
+            assert jason_identity_id == "jason-financial-mail-intake"
+            return SimpleNamespace(
+                status="active", microsoft_tenant_id="tenant-1",
+                microsoft_object_id="service-principal-1",
+                client_id="client-aot-internal",
+            )
+    transport = Transport({"value": []})
+    connector = MicrosoftGraphMailboxConnector(
+        reader=MicrosoftGraphMailboxReader(tokens=Tokens(), transport=transport),
+        bindings=ServiceBindings(), audit=Audit(),
+        approved_mailboxes=frozenset({"buyer@teamaot.com"}),
+        service_scopes=lambda: {"jason-financial-mail-intake": {
+            "enabled": True, "microsoft_tenant_id": "tenant-1",
+            "microsoft_object_id": "service-principal-1",
+            "client_id": "client-aot-internal", "mailbox": "buyer@teamaot.com",
+        }},
+    )
+    ctx = replace(context("microsoft_graph.mail.message.search"),
+                  principal_id="jason-financial-mail-intake",
+                  requester_kind=claimed_kind, client_id="client-aot-internal")
+    with pytest.raises(Exception, match="service requester kind"):
+        connector.execute(ConnectorRequest(context=ctx,arguments={"mailbox":"buyer@teamaot.com"}))
+    assert transport.calls == []
