@@ -6,5 +6,5 @@
   "capability": "interaction.owner.acceptance.record",
   "execution_permitted": false,
   "session_id": "OwnerTeamsCanary20261209InvoiceP2A",
-  "expires_at": "2026-12-11T00:00:00+00:00"
+  "expires_at": "2026-12-11T00:00:00Z"
 }
