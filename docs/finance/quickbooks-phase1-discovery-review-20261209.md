@@ -1,0 +1,22 @@
+# QuickBooks improvement #3034 — Phase 1 source review
+
+Scope: source-only, read-only financial email discovery. **Disabled; not deployed.**
+
+## Reuse and boundary
+- Built on the existing #3031 Microsoft Graph governed mailbox search and continuation. Do not merge this branch as a substitute for separately reviewed #3031.
+- Caller injects Jason's governed mail-search, exact-message-read and attachment-metadata capabilities. No standalone Graph client, credentials, polling service or scheduler.
+- Uses the existing `SQLiteFinancialStatementState` audit-chain events, **not** a new database/table. Only independently verified AOT business evidence is persisted. Duplicate reruns reuse stable source identity. Privacy-suppressed and ambiguous documents never enter the audit record.
+- Config values (mailboxes, account identities, scan hour/size) remain data. Live mailbox authorization and finance account-ownership verification must be enforced independently of editable configuration.
+- Existing QuickBooks reads, SharePoint organizer, Teams, and Ticket Core are untouched.
+
+## Proven gaps and activation holds
+- Existing account labels with issuer/last-four are **not** verified AOT ownership, complete issuer/type/last-four/legal owner mappings, or QuickBooks ledger-ID corroboration. Real mappings need independent approved evidence; reject collisions and missing identity. A ledger account ID is not a payment-card/account number.
+- Microsoft Graph's currently deployed attachment capability exposes **metadata only**; actual attachment hashes, document contents and invoice/statement extraction cannot be claimed. No direct Graph download or unknown link fetch is implemented.
+- The current live reader may return a bounded 50-message sample without proof of full coverage. Source #3031 adds continuation and explicit coverage reporting, but its operational rollout remains separately governed. Scans without an explicit complete result do not append financial audit records.
+- Existing financial process scheduling/worker activation and any governed service-to-service mail-reader binding have not been proven. The optional source is **not** wired into an unattended production path.
+- `config/financial-document-discovery-v1.json` is an **inactive review example**. Its 17:00 setting is not evidence of a scheduled job. No financial-account mapping is pre-approved.
+- Test a real AOT document, same-issuer personal document and ambiguous document before production: only verified AOT must enter finance audit, second scan no duplicate; verify QuickBooks and Ticket Core health before/after.
+- Roll out only through the existing exact Root/PMv4 release and provider permissions. No implicit production approval.
+
+## Verified
+Focused isolated tests cover the existing connector, financial organizer, QuickBooks read activation, business/personal collision, missing ownership proof, incomplete scan and duplicate audit behavior. Unit tests do not establish live daily discovery.

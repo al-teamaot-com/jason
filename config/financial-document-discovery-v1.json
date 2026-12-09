@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "enabled": false,
+  "approved_mailboxes": ["lori@teamaot.com", "arnold@teamaot.com"],
+  "account_mappings": [],
+  "daily_scan": {
+    "timezone": "America/New_York",
+    "hour": 17,
+    "max_pages": 40,
+    "page_size": 50
+  }
+}
