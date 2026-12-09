@@ -83,6 +83,12 @@ class MicrosoftGraphMailboxConnector:
         require_capability(request, self.capabilities)
         scopes = self.service_scopes() if self.service_scopes is not None else {}
         scope = scopes.get(request.context.principal_id)
+        # A service-bound principal may never be projected as human or agent.
+        # Fail before any Graph request even when the mailbox itself matches.
+        if scope is not None and request.context.requester_kind != "service":
+            raise ConnectorAuthorizationError(
+                "Financial mail service scope requires exact service requester kind."
+            )
         # The authenticated requester-kind is projected from OrchestrationRequest.
         # Service and agent reads without an exact, enabled service policy must
         # not even reach Microsoft Graph; an information-release denial alone
