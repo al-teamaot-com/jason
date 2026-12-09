@@ -28,6 +28,9 @@ source integration mutex, and immutable receipt/rollback images.
 - Every other source change is explicitly inventoried as excluded from the
   installation target set. Changes to any supporting protected manager or
   native release boundary fail admission.
+- Open PR #2541 overlaps the manager-installer source inventory for a separate
+  Autotask catalog objective. Its later integration must reconcile this exact
+  review gate; neither PR authorizes the other's production action.
 - The pipeline stages `support_repair`, `todo_intake`, `development` and
   `integration` receive the non-root per-user Docker endpoint;
   `release_bridge`, `engineering_supervisor`, and
