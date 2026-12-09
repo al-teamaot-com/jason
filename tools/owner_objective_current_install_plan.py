@@ -443,6 +443,27 @@ FINANCE_LORI_HANDLER_SHA256 = "248200f20570ac6c715a06dec3233d42f12ec26b61c7acb3a
 FINANCE_LORI_ACTION = "ENABLE-EXACT-LORI-FINANCE-NATIVE-RELEASE-PROFILE"
 FINANCE_LORI_SCOPE_SCHEMA = "finance-lori-controller-source-extension-v1"
 
+# One finite successor of the completed Lori contract. The original finance
+# enrollment pins above remain unchanged. These four reviewed bytes alone may
+# select the existing IT Glue-aware v1 contract under a new signed refresh.
+IT_GLUE_TRUSTED_BEFORE = {
+    FINANCE_LORI_WORKER: FINANCE_LORI_WORKER_SHA256,
+    FINANCE_LORI_HANDLER: FINANCE_LORI_HANDLER_SHA256,
+    "tools/scoped_backport_controller_upgrade_root.py":
+        "33ca4dad6cee4d58de6cd397f6827887e21f6a4216447536cdaf683e86a543f8",
+    "tools/scoped_backport_controller_upgrade.py":
+        "e07317fa864d9e1839b8142724bb829da85459ad4c2247a31f77ee728772a2c1",
+}
+IT_GLUE_TRUSTED_AFTER = {
+    FINANCE_LORI_WORKER: "d4b209c015898afe4b4cf1e191e75e4a2f18987296b6434129cd9dc01986446e",
+    FINANCE_LORI_HANDLER: "60aa93b6512a5be0c0474d35963791f5a67312e39a6d55e0cee96365e159add7",
+    "tools/scoped_backport_controller_upgrade_root.py":
+        "3d215bf18d6f9379046403cd4a93d4c22a97c916a66dbc8f60a5059a4bb9360a",
+    "tools/scoped_backport_controller_upgrade.py":
+        "3870223e7c505a1f44767052fc7d1dc57cb1ed716533cbc8057a95dbd66703c7",
+}
+IT_GLUE_FINANCE_HOST_SHA256 = "b9e0fe1eab444c3daf4b08661f62b595b9b534d127150c353743ccde8f79b5a1"
+
 REFRESH_ACTION = "REFRESH-EXACT-NATIVE-APPROVAL-CLOSURE"
 REFRESH_TARGETS = {**{TRUSTED/name:(0,0o444) for name in TRUSTED_FILES},
                    CONFIG:(0,0o600), REGISTRATION:(0,0o444)}
@@ -504,6 +525,23 @@ def build_refresh_plan(*,source_sha,reviewed_sha,observed,source,grants,evidence
                         status="active") for g in grants),"REFRESH_GRANTS_PRESERVED")
     updated=dict(before,source_sha=source_sha,
                  files_sha256={name:hash_bytes(source[name]) for name in TRUSTED_FILES})
+    # After independently signed first-trust admission, the exact Lori worker
+    # and handler are ALREADY installed. Admit config-only enrollment only
+    # with a later reviewed candidate SHA (native v2 refresh requires distinct
+    # rollback and candidate SHAs), identical trusted bytes and maintenance-v2.
+    # No code mutation or arbitrary configuration/policy expansion is admitted.
+    post_anchor_lori = (
+        before.get("maintenance_contract_version","1.0.0")=="2.0.0"
+        and before.get("production_release_contract_version","1.0.0")=="2.0.0"
+        and before["operations"]==list(MAINTENANCE_OPERATIONS)
+        and before.get("controller_contract_version","1.0.0")=="1.0.0"
+        and "controller_contract_action" not in before
+        and "controller_contract_scope_schema" not in before
+        and before["files_sha256"][FINANCE_LORI_WORKER]==FINANCE_LORI_WORKER_SHA256
+        and before["files_sha256"][FINANCE_LORI_HANDLER]==FINANCE_LORI_HANDLER_SHA256
+        and all(source[n]==observed[TRUSTED/n] for n in TRUSTED_FILES))
+    # Preserve the older, separately admitted two-file transition if its
+    # verified predecessor still exists. Never reinterpret a v1 repair.
     # One exact installed v1 predecessor and reviewed two-file source transition.
     # Other current refreshes retain v1. A new independent anchor generation
     # must first admit this typed, truthfully disclosed policy change.
@@ -527,9 +565,63 @@ def build_refresh_plan(*,source_sha,reviewed_sha,observed,source,grants,evidence
         updated.update(controller_contract_version="2.0.0",
                        controller_contract_action=FINANCE_LORI_ACTION,
                        controller_contract_scope_schema=FINANCE_LORI_SCOPE_SCHEMA)
+    if post_anchor_lori:
+        updated.update(controller_contract_version="2.0.0",
+                       controller_contract_action=FINANCE_LORI_ACTION,
+                       controller_contract_scope_schema=FINANCE_LORI_SCOPE_SCHEMA)
+    it_glue_changed=any(updated["files_sha256"][name]==pin
+                        and before["files_sha256"][name]!=pin
+                        for name,pin in IT_GLUE_TRUSTED_AFTER.items())
+    if it_glue_changed or (before.get("controller_contract_version")=="2.0.0"
+                           and finance_changed):
+        need(before.get("maintenance_contract_version")=="2.0.0"
+             and before.get("production_release_contract_version")=="2.0.0"
+             and before["operations"]==list(MAINTENANCE_OPERATIONS)
+             and before.get("controller_contract_version")=="2.0.0"
+             and before.get("controller_contract_action")==FINANCE_LORI_ACTION
+             and before.get("controller_contract_scope_schema")==FINANCE_LORI_SCOPE_SCHEMA
+             and {name:before["files_sha256"][name] for name in IT_GLUE_TRUSTED_BEFORE}
+                 ==IT_GLUE_TRUSTED_BEFORE
+             and {name:updated["files_sha256"][name] for name in IT_GLUE_TRUSTED_AFTER}
+                 ==IT_GLUE_TRUSTED_AFTER
+             and all(source[name]==observed[TRUSTED/name] for name in TRUSTED_FILES
+                     if name not in IT_GLUE_TRUSTED_AFTER),
+             "REFRESH_EXACT_IT_GLUE_AFTER_FINANCE_BOUNDARY")
+        native=evidence.get("native",{})
+        proof=native.get("completed_finance_controller")
+        need(isinstance(proof,dict) and set(proof)=={
+                 "teams_claim","scope_sha256","profile_sha256","native_intent_sha256",
+                 "native_result_sha256","host_sha256","policy_sha256"}
+             and all(isinstance(proof[k],str) and re.fullmatch("[0-9a-f]{64}",proof[k])
+                     for k in proof if k!="teams_claim"),
+             "REFRESH_IT_GLUE_COMPLETED_FINANCE_REQUIRED")
+        reference=proof["teams_claim"]
+        need(isinstance(reference,dict) and set(reference)=={
+                 "approval_id","plan_fingerprint","step_index","claim_id","owner_evidence_sha256"}
+             and type(reference["step_index"]) is int and reference["step_index"]==0
+             and isinstance(reference["approval_id"],str)
+             and re.fullmatch(r"planapproval-(?:objective-)?[0-9a-f]{32}",reference["approval_id"])
+             and all(isinstance(reference[k],str) and re.fullmatch("[0-9a-f]{64}",reference[k])
+                     for k in ("plan_fingerprint","claim_id","owner_evidence_sha256")),
+             "REFRESH_IT_GLUE_ORIGINAL_FINANCE_CLAIM")
+        retained=native.get("retained_plans",{}).get(reference["approval_id"],{})
+        need(retained.get("status")=="verified_complete"
+             and all(isinstance(retained.get("records",{}).get(name),str)
+                     and re.fullmatch("[0-9a-f]{64}",retained["records"][name])
+                     for name in ("enrollment.json","delivery.json","verified-decision.json",
+                                  "claim-0.json","outcome-0.json"))
+             and proof["host_sha256"]==IT_GLUE_FINANCE_HOST_SHA256
+             and evidence.get("unchanged_files",{}).get(str(NATIVE/NATIVE_FILES["host"]))
+                 ==proof["host_sha256"]
+             and evidence.get("unchanged_files",{}).get(str(NATIVE_POLICY))==proof["policy_sha256"],
+             "REFRESH_IT_GLUE_FINANCE_AFTER_IMAGE")
+        updated["controller_contract_version"]="1.0.0"
+        del updated["controller_contract_action"]
+        del updated["controller_contract_scope_schema"]
     after={**{TRUSTED/name:raw for name,raw in source.items()},
            CONFIG:canonical(updated),REGISTRATION:canonical(registration_for(updated))}
-    need(any(after[TRUSTED/n]!=observed[TRUSTED/n] for n in TRUSTED_FILES),"REFRESH_NO_CHANGE")
+    need(any(after[TRUSTED/n]!=observed[TRUSTED/n] for n in TRUSTED_FILES)
+         or post_anchor_lori,"REFRESH_NO_CHANGE")
     files=tuple(FileChange(path,*REFRESH_TARGETS[path],observed[path],after[path])
                 for path in sorted(after) if path!=REGISTRATION)
     files+=(FileChange(REGISTRATION,*REFRESH_TARGETS[REGISTRATION],observed[REGISTRATION],after[REGISTRATION]),)
@@ -556,15 +648,33 @@ def refresh_profile(plan):
     updated_cfg=json.loads(next(f.after for f in plan.files if f.path==CONFIG))
     enrolling_lori = (cfg.get("controller_contract_version","1.0.0")=="1.0.0"
                       and updated_cfg.get("controller_contract_version")=="2.0.0")
+    enrolling_it_glue = (cfg.get("controller_contract_version")=="2.0.0"
+                         and updated_cfg.get("controller_contract_version")=="1.0.0")
+    config_only_lori = enrolling_lori and all(
+        f.before==f.after for f in plan.files if f.path in
+        {TRUSTED/name for name in TRUSTED_FILES})
     arguments = dict(component_id="approval-infrastructure",candidate_sha=plan.source_sha,
                      rollback_sha=cfg["source_sha"],scope_sha256=plan.digest,manifest_sha256=plan.digest)
     if version == "2.0.0":
         arguments.update(action_id=REFRESH_ACTION,scope_schema_id="native-approval-closure-v2")
     return ReviewedNativeProfile(
         "approval-infrastructure",cfg["policy_digest"],
-        ("Enroll the exact Lori-only Root controller v2 contract"
+        ("Enroll the reviewed IT Glue controller contract after finance"
+         if enrolling_it_glue else "Enroll the exact Lori-only Root controller v2 contract"
          if enrolling_lori else "Repair the existing Jason approval infrastructure"),
-        ("Replace only the two source-reviewed Root worker/handler bytes, bind the exact "
+        ("Install exactly the four reviewed trusted worker/controller/recovery files and select "
+         "the existing IT Glue-aware v1 controller contract in config and registration. Retire "
+         "only the completed finance v2 action/schema selectors; retain the authenticated "
+         "original finance claim and every signed decision. Preserve the verified finance "
+         "host, policy and remaining six trusted files. Pause and restore the existing native "
+         "listener; restore exact previous bytes and selectors if verification fails."
+         if enrolling_it_glue else
+         "Bind only the exact Lori-only v2 contract in the existing Root config and "
+         "registration. The already-reviewed worker/handler bytes remain identical; "
+         "pause and restore the existing native listener, retain signed decisions, "
+         "and restore the original config/registration upon failed verification."
+         if config_only_lori else
+         "Replace only the two source-reviewed Root worker/handler bytes, bind the exact "
          "Lori-only v2 contract in the existing Root config and registration, pause and "
          "restore the existing native listener, retain signed decisions and restore "
          "original bytes upon failed verification. Other trusted files are unchanged."
@@ -572,7 +682,12 @@ def refresh_profile(plan):
          "Update only the exact reviewed approval-worker files and their registration pins. "
          "Pause the existing listener, verify the new worker independently, restore the listener "
          "and preserve every existing decision. Restore exact previous bytes if verification fails."),
-        ("The only admitted policy expansion is the one Lori-only controller release profile. "
+        ("The only admitted policy expansion is the reviewed IT Glue controller case. This "
+         "does not install its combined release host, activate Runtime/MCP/Ticket Core, perform "
+         "provider writes, add grants, change finance policy, create standing authority or add "
+         "an approval channel. The controller-host change requires its own exact signed decision."
+         if enrolling_it_glue else
+         "The only admitted policy expansion is the one Lori-only controller release profile. "
          "This does not install the controller release, replace Runtime/MCP/Ticket Core, grant "
          "mail access, permit provider writes or add new approval infrastructure."
          if enrolling_lori else

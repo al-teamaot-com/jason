@@ -234,6 +234,65 @@ def current_policy(config, plan_digest):
     return policy
 
 
+def _require_completed_finance_review(offered, config, store, authenticator, machines):
+    """Keep one completed finance review as history after exact v1 selection.
+
+    This verifies the original v2 evidence without registering it for fresh
+    execution. The normal prepare path alone may replace its active pointer.
+    """
+    from tools import pmv4_objective_controller_upgrade as controller
+    from tools import scoped_backport_controller_upgrade_root as native
+    scope = offered["scope"]
+    profile = controller.profile_for(scope, config["policy_digest"],
+                                     contract_version=controller.FINANCE_VERSION)
+    if (offered["profile"] != profile.material()
+            or offered["profile_sha256"] != profile.sha256):
+        raise PermissionError("OBJECTIVE_RETAINED_FINANCE_PROFILE")
+    store.require_review_replaceable(offered, at=datetime.now(timezone.utc))
+    scope_hash = profile.steps[0]["arguments"]["scope_sha256"]
+    intent, result = native.attempt_paths(scope_hash)
+    row = native.live.root_json(intent, max_size=2_000_000)
+    if native.live.root_json(result) != {
+            "status": "controller_installed_verified", "scope_sha256": scope_hash}:
+        raise PermissionError("OBJECTIVE_RETAINED_FINANCE_NATIVE_RESULT")
+    directory = store._plan(row.get("approval_id"))
+    signed = store._read(directory / "verified-decision.json")["signed_envelope"]
+    claim, outcome = store.historical_native_claim(
+        approval_id=directory.name, step_index=0, signed_envelope=signed,
+        authenticator=authenticator, allowed_machine_identities=machines)
+    reference = controller.claim_reference(claim, profile)
+    if (row.get("authority_kind") != "verified_original_teams_plan"
+            or row.get("teams_claim") != reference
+            or row.get("approval_id") != reference["approval_id"]
+            or row.get("scope") != scope or row.get("scope_sha256") != scope_hash
+            or store.status(approval_id=directory.name)["state"] != "verified_complete"
+            or outcome != dict(status="verified",
+                **{name: reference[name] for name in (
+                    "approval_id", "plan_fingerprint", "step_index", "claim_id")},
+                candidate_sha=scope["candidate_sha"], scope_sha256=scope_hash,
+                manifest_sha256=scope_hash)):
+        raise PermissionError("OBJECTIVE_RETAINED_FINANCE_TERMINAL_PROOF")
+    # Verify the current reader's installed closure and the original immutable
+    # candidate/reviewed/rollback sources. Do not relabel the original installer
+    # or run its consumed claim against the successor implementation.
+    native.verified_teams_source(config["source_sha"], scope["reviewed_sha"],
+        scope["candidate_sha"], scope["rollback_sha"], historical=True)
+    native.git("merge-base", "--is-ancestor", scope["installer_sha"], config["source_sha"])
+    images = row.get("before_images")
+    if not isinstance(images, list) or len(images) != 2:
+        raise PermissionError("OBJECTIVE_RETAINED_FINANCE_BEFORE_IMAGES")
+    before_host, before_policy = [base64.b64decode(raw, validate=True) for raw in images]
+    plan = native.upgrade.plan_upgrade(scope["candidate_sha"], scope["rollback_sha"],
+        before_host, native.git("show", scope["rollback_sha"] + ":" + native.SOURCE),
+        native.git("show", scope["candidate_sha"] + ":" + native.SOURCE), before_policy)
+    if dict(plan.scope(), **{name: scope[name] for name in (
+            "installer_sha", "reviewed_sha", "prior_release_id", "release_policy_sha256")}) != scope:
+        raise PermissionError("OBJECTIVE_RETAINED_FINANCE_NATIVE_SCOPE")
+    if any(native.live.exact_file(item.path, uid=0, mode=item.mode) != item.after
+           for item in plan.files):
+        raise PermissionError("OBJECTIVE_RETAINED_FINANCE_AFTER_IMAGES")
+
+
 def current_runtime(config, files, authenticator, machines, *, recover_interrupted=True):
     from tools.pmv4_teams_objective_admission import canonical, plan_digest
     from tools.pmv4_teams_objective_store import RootObjectiveStore
@@ -253,14 +312,19 @@ def current_runtime(config, files, authenticator, machines, *, recover_interrupt
                    if config.get("controller_reviewed_offers") is True else None)
         scope = (offered["scope"] if offered is not None else config.get("controller_scope"))
         if scope is not None:
+            version = config.get("controller_contract_version", "1.0.0")
+            retained_steps = offered["profile"].get("steps") if offered is not None else None
             if (offered is not None and
                     offered["profile"]["policy_digest"] != config["policy_digest"]):
                 # A separately approved policy update cannot reuse an old vote.
                 # Preserve the old review and its receipts; permit fresh review
                 # only when no original card or unresolved claim would be lost.
                 store.require_review_replaceable(offered, at=datetime.now(timezone.utc))
+            elif (version == "1.0.0" and isinstance(retained_steps, list)
+                    and len(retained_steps) == 1
+                    and retained_steps[0].get("capability_version") == "2.0.0"):
+                _require_completed_finance_review(offered, config, store, authenticator, machines)
             else:
-                version = config.get("controller_contract_version", "1.0.0")
                 options = ({"contract_version": version} if version == "2.0.0" else {})
                 action = ControllerUpgradeObjective(scope, config["policy_digest"], **options)
                 if offered is not None and action.profile.sha256 != offered["profile_sha256"]:
