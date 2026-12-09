@@ -102,6 +102,7 @@ class ConnectorContext:
     mode: str = "observe"
     policy_ids: tuple[str, ...] = ()
     principal_attributes: Mapping[str, str] = field(default_factory=dict)
+    requester_kind: str = "human"
 
 
 @dataclass(frozen=True)

@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import date
+import base64
+import binascii
+import hashlib
 from time import sleep
 from typing import Any, Callable, Mapping, Protocol
-from urllib.parse import quote
+from urllib.parse import parse_qsl, quote, unquote, urlsplit
 
 from connectors.core.contracts import ConnectorTransportError, HttpTransport
 
@@ -41,6 +45,8 @@ class MicrosoftGraphMailboxReader:
         sender: str | None = None,
         received_after: str | None = None,
         received_before: str | None = None,
+        search_text: str | None = None,
+        page_cursor: str | None = None,
     ) -> Mapping[str, Any]:
         tenant = microsoft_tenant_id.strip()
         mailbox_address = mailbox.strip()
@@ -73,8 +79,35 @@ class MicrosoftGraphMailboxReader:
             ),
             "$orderby": "receivedDateTime desc",
         }
-        if filters:
+        if search_text is not None:
+            term = search_text.strip()
+            if not term or len(term) > 512 or any(ord(ch) < 32 for ch in term):
+                raise ValueError("search_text must be 1-512 printable characters")
+            terms = [term]
+            if sender:
+                terms.append(f"from:{sender.strip()}")
+            for name, value, op in (
+                ("received_after", received_after, ">="),
+                ("received_before", received_before, "<="),
+            ):
+                if value:
+                    day = value.strip()[:10]
+                    try:
+                        day = date.fromisoformat(day).isoformat()
+                    except ValueError as error:
+                        raise ValueError(
+                            f"{name} must be an ISO date or timestamp"
+                        ) from error
+                    terms.append(f"received{op}{day}")
+            params.pop("$orderby")
+            params["$search"] = " ".join(terms)
+        elif filters:
             params["$filter"] = " and ".join(filters)
+
+        if page_cursor is not None:
+            params = self._validate_page_cursor(
+                page_cursor, mailbox_address, params
+            )
 
         response = self._get(
             tenant_id=tenant,
@@ -98,11 +131,57 @@ class MicrosoftGraphMailboxReader:
                     "Microsoft mailbox search returned an invalid record"
                 )
             items.append(self._project_message(item, include_body=False))
+        next_link = response.get("@odata.nextLink")
+        if next_link is not None and not isinstance(next_link, str):
+            raise ConnectorTransportError("Invalid Microsoft mail continuation")
         return {
             "mailbox": mailbox_address.casefold(),
             "items": items,
             "count": len(items),
+            "next_page_cursor": next_link,
+            "coverage_complete": next_link is None and len(items) < maximum,
         }
+
+    @staticmethod
+    def _validate_page_cursor(
+        cursor: str,
+        mailbox: str,
+        expected: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        parsed = urlsplit(cursor)
+        path = f"/v1.0/users/{mailbox.casefold()}/messages"
+        if (
+            parsed.scheme != "https"
+            or parsed.hostname != "graph.microsoft.com"
+            or parsed.port is not None
+            or parsed.username is not None
+            or parsed.password is not None
+            or unquote(parsed.path).casefold() != path
+            or parsed.fragment
+        ):
+            raise ValueError("mail continuation must stay in the same approved mailbox")
+        pairs = parse_qsl(parsed.query, keep_blank_values=True)
+        if len(dict(pairs)) != len(pairs):
+            raise ValueError("duplicate mail continuation query parameter")
+        values = dict(pairs)
+        allowed = set(expected) | {"$skip", "$skiptoken", "$skipToken"}
+        if not values or set(values) - allowed:
+            raise ValueError("unrecognized mail continuation query parameter")
+        if not any(key in values for key in ("$skip", "$skiptoken", "$skipToken")):
+            raise ValueError("mail continuation is missing its page token")
+        if "$skip" in values:
+            try:
+                if int(values["$skip"]) <= 0:
+                    raise ValueError("mail continuation must advance")
+            except (TypeError, ValueError) as error:
+                raise ValueError("mail continuation has an invalid offset") from error
+        for key, value in expected.items():
+            if key in values and str(values[key]) != str(value):
+                raise ValueError("mail continuation changed the original search scope")
+        for key in ("$search", "$filter"):
+            if key in values and key not in expected:
+                raise ValueError("mail continuation changed the original search scope")
+        return {**expected, **values}
 
     def read_message(
         self,
@@ -186,6 +265,79 @@ class MicrosoftGraphMailboxReader:
             "message_id": message_id.strip(),
             "items": items,
             "count": len(items),
+            "content_exposed": False,
+        }
+
+    def attachment_hash(
+        self,
+        *,
+        microsoft_tenant_id: str,
+        mailbox: str,
+        message_id: str,
+        attachment_id: str,
+        max_bytes: int = 4 * 1024 * 1024,
+    ) -> Mapping[str, Any]:
+        """Return SHA-256 only, for one exact embedded file attachment.
+
+        Never return or persist content bytes; oversized, linked and malformed
+        attachments fail closed. The existing tenant-bound token is reused.
+        """
+        if not 1 <= max_bytes <= 8 * 1024 * 1024 or isinstance(max_bytes, bool):
+            raise ValueError("attachment hash max_bytes must be 1-8388608")
+        if not microsoft_tenant_id.strip() or not mailbox.strip() or "@" not in mailbox:
+            raise ValueError("tenant and exact mailbox required")
+        if not message_id.strip() or not attachment_id.strip():
+            raise ValueError("exact message and attachment IDs required")
+        path = (
+            f"/users/{quote(mailbox.strip(), safe='')}/messages/"
+            f"{quote(message_id.strip(), safe='')}/attachments/"
+            f"{quote(attachment_id.strip(), safe='')}"
+        )
+        # Check small metadata *before* requesting a potentially large payload.
+        meta = self._get(
+            tenant_id=microsoft_tenant_id.strip(), path=path,
+            params={"$select": "id,name,size,isInline"},
+        )
+        if str(meta.get("id") or "") != attachment_id.strip():
+            raise ConnectorTransportError("attachment identity mismatch")
+        if str(meta.get("@odata.type") or "") != "#microsoft.graph.fileAttachment":
+            raise ConnectorTransportError("only embedded file attachments can be hashed")
+        if meta.get("isInline") is not False:
+            raise ConnectorTransportError("inline or unknown attachment is not eligible")
+        size = meta.get("size")
+        if not isinstance(size, int) or isinstance(size, bool) or size > max_bytes or size < 0:
+            raise ConnectorTransportError("attachment exceeds hashing limit or lacks valid size")
+        response = self._get(
+            tenant_id=microsoft_tenant_id.strip(), path=path,
+            params={"$select": "id,name,size,isInline,contentBytes"},
+        )
+        if response.get("size") != size:
+            raise ConnectorTransportError("attachment changed during hashing")
+        if str(response.get("id") or "") != attachment_id.strip():
+            raise ConnectorTransportError("attachment identity mismatch")
+        attachment_type = str(response.get("@odata.type") or "")
+        if attachment_type != "#microsoft.graph.fileAttachment":
+            raise ConnectorTransportError("only embedded file attachments can be hashed")
+        if response.get("isInline") is not False:
+            raise ConnectorTransportError("inline or unknown attachment is not eligible")
+        size = response.get("size")
+        if not isinstance(size, int) or isinstance(size, bool) or size > max_bytes or size < 0:
+            raise ConnectorTransportError("attachment exceeds hashing limit or lacks valid size")
+        content = response.get("contentBytes")
+        if not isinstance(content, str) or len(content) > ((max_bytes + 2) // 3) * 4 + 12:
+            raise ConnectorTransportError("attachment content unavailable or too large")
+        try:
+            data = base64.b64decode(content, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise ConnectorTransportError("invalid attachment encoding") from exc
+        if len(data) > max_bytes:
+            raise ConnectorTransportError("decoded attachment exceeds hashing limit")
+        return {
+            "mailbox": mailbox.strip().casefold(),
+            "message_id": message_id.strip(),
+            "attachment_id": attachment_id.strip(),
+            "sha256": hashlib.sha256(data).hexdigest(),
+            "size_bytes": len(data),
             "content_exposed": False,
         }
 

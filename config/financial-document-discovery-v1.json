@@ -1,0 +1,52 @@
+{
+  "schema_version": 1,
+  "enabled": false,
+  "approved_mailboxes": [
+    "lori@teamaot.com"
+  ],
+  "account_mappings": [],
+  "daily_scan": {
+    "timezone": "America/New_York",
+    "hour": 17,
+    "max_pages": 40,
+    "page_size": 50
+  },
+  "detection_rules": {
+    "subject_keywords": [
+      "invoice",
+      "statement",
+      "billing",
+      "receipt",
+      "remittance"
+    ],
+    "allowed_extensions": [
+      ".pdf",
+      ".xlsx",
+      ".xls",
+      ".csv",
+      ".xml"
+    ],
+    "document_types": [
+      "invoice",
+      "bank_statement",
+      "credit_card_statement",
+      "line_of_credit_statement"
+    ],
+    "max_attachment_hash_bytes": 4194304
+  },
+  "vendor_mappings": [],
+  "canonical_invoice": {
+    "site_url": "https://absolnet.sharepoint.com/sites/AOTAccountingDocuments",
+    "library": "Documents",
+    "invoice_root": "Invoices",
+    "year_folder_strategy": "invoice_issue_year",
+    "filename_template": "Vendor_YYYY-MM-DD_INV-InvoiceNumber.ext"
+  },
+  "service_identity": {
+    "subject_id": "jason-financial-mail-intake",
+    "microsoft_tenant_id": "f7054323-d52b-4863-8c2f-1898f0b6077c",
+    "microsoft_object_id": "9c1f68eb-97b3-4952-9d8b-839e1820c29e",
+    "client_id": "client-aot-internal",
+    "mailbox": "lori@teamaot.com"
+  }
+}
