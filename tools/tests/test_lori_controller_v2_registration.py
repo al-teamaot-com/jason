@@ -89,9 +89,11 @@ def test_exact_v2_config_would_register_only_one_controller_contract():
                controller_contract_scope_schema=c.FINANCE_SCOPE_SCHEMA)
     w=worker.current_registration(cfg)
     assert ["release.controller.maintenance.upgrade","2.0.0"] in w["contracts"]
-    # The old independent anchor never silently admits V2. It must be
-    # explicitly installed through its own separately governed Root transaction.
-    assert ["release.controller.maintenance.upgrade","2.0.0"] not in p.registration_for(cfg)["contracts"]
+    # The native installer now supports only an exact source-pinned v2
+    # registration. An unpinned config must still be denied; neither the
+    # source proposal nor this test enrolls the independent maintenance v2.
+    with pytest.raises(PermissionError,match="CONTROLLER_V2_EXACT_LORI_SOURCE"):
+        p.registration_for(cfg)
     assert ["release.production.native.promote","1.0.0"] in w["contracts"]
     assert ["release.approval.maintenance.refresh","1.0.0"] in w["contracts"]
     assert ["release.controller.maintenance.upgrade","1.0.0"] not in w["contracts"]
