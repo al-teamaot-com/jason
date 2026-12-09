@@ -5,6 +5,7 @@ import pytest
 
 from jason_runtime.financial_document_discovery import (
     discover, validate_policy, verified_business_account,
+    read_daily_business_discovery_report,
 )
 from jason_runtime.financial_statement_maintenance import SQLiteFinancialStatementState
 
@@ -13,6 +14,13 @@ def policy():
     return {
         "schema_version": 1, "enabled": True,
         "approved_mailboxes": ["lori@teamaot.com"],
+        "vendor_mappings": [],
+        "canonical_invoice": {
+            "site_url": "https://absolnet.sharepoint.com/sites/AOTAccountingDocuments",
+            "library": "Documents", "invoice_root": "Invoices",
+            "year_folder_strategy": "invoice_issue_year",
+            "filename_template": "Vendor_YYYY-MM-DD_INV-InvoiceNumber.ext",
+        },
         "detection_rules": {
             "subject_keywords": ["invoice", "statement"],
             "allowed_extensions": [".pdf", ".xlsx"],
@@ -162,3 +170,96 @@ def test_disabled_configuration_never_enters_provider_or_audit():
             search=lambda **kw: (_ for _ in ()).throw(AssertionError("provider called")),
             read=lambda **kw: {}, attachments=lambda **kw: {},
             extract_identity=lambda *a: {})
+
+def test_invoice_discovery_uses_vendor_business_evidence_and_canonical_handoff(tmp_path):
+    p = policy()
+    p["vendor_mappings"] = [
+        dict(vendor_name="Example Supplier", vendor_id="verified-vendor-1",
+             legal_owner="Atlantic Office Technologies",
+             evidence_ref="verified-business-contract",
+             verification_status="verified")
+    ]
+    state = SQLiteFinancialStatementState(tmp_path / "audit.sqlite")
+    kwargs = dict(
+        policy=p, mailbox="lori@teamaot.com",
+        start="2026-12-08T00:00:00Z", end="2026-12-09T00:00:00Z",
+        search=lambda **kw: {"mailbox": kw["mailbox"],
+            "items": [{"id": "vendor-invoice", "has_attachments": True}],
+            "coverage_complete": True},
+        read=lambda **kw: {"mailbox": kw["mailbox"], "item": {"id": kw["message_id"]}},
+        attachments=lambda **kw: {"mailbox": kw["mailbox"], "items": [
+            {"name": "invoice.pdf", "size": 1024, "is_inline": False}]},
+        extract_identity=lambda *_: dict(document_type="invoice",
+            vendor_name="Example Supplier", bill_to_legal_owner="Atlantic Office Technologies",
+            invoice_number="INV-A1", invoice_date="2026-12-08", amount="100.00"),
+        verify_mapping_evidence=lambda m: m["evidence_ref"] == "verified-business-contract",
+        verify_canonical_destination=lambda d: d["invoice_root"] == "Invoices",
+        state=state,
+    )
+    for _ in range(2):
+        result = discover(**kwargs)
+        assert result["verified_business"] == 1
+        handoff = result["business_documents"][0]["canonical_invoice_handoff"]
+        assert handoff["filing_status"] == "not_filed_phase1"
+        assert handoff["source_message_id"] == "vendor-invoice"
+        assert handoff["destination"]["filename_template"] == "Vendor_YYYY-MM-DD_INV-InvoiceNumber.ext"
+    assert state.db.execute("SELECT count(*) FROM financial_statement_events").fetchone()[0] == 1
+
+
+def test_invoice_never_accepted_without_verified_destination_or_billing_entity(tmp_path):
+    p = policy()
+    p["vendor_mappings"] = [
+        dict(vendor_name="Example Supplier", vendor_id="verified-vendor-1",
+             legal_owner="Atlantic Office Technologies",
+             evidence_ref="verified-business-contract", verification_status="verified")
+    ]
+    args = dict(policy=p, mailbox="lori@teamaot.com",
+        start="2026-12-08T00:00:00Z", end="2026-12-09T00:00:00Z",
+        search=lambda **kw: {"mailbox": kw["mailbox"],
+            "items": [{"id": "doc", "has_attachments": True}], "coverage_complete": True},
+        read=lambda **kw: {"mailbox": kw["mailbox"], "item": {"id": kw["message_id"]}},
+        attachments=lambda **kw: {"mailbox": kw["mailbox"], "items": []},
+        extract_identity=lambda *_: dict(document_type="invoice", vendor_name="Example Supplier",
+            bill_to_legal_owner="Atlantic Office Technologies", invoice_number="INV-A1",
+            invoice_date="2026-12-08"),
+        verify_mapping_evidence=lambda *_: True)
+    assert discover(**args)["verified_business"] == 0
+    args["verify_canonical_destination"] = lambda *_: True
+    args["extract_identity"] = lambda *_: dict(document_type="invoice",
+         vendor_name="Example Supplier", bill_to_legal_owner="Individual",
+         invoice_number="INV-A1", invoice_date="2026-12-08")
+    assert discover(**args)["verified_business"] == 0
+
+
+def test_read_daily_business_report_uses_existing_audit_only(tmp_path):
+    from datetime import datetime, timezone
+    state = SQLiteFinancialStatementState(tmp_path / "existing.sqlite")
+    when = datetime(2026, 12, 9, tzinfo=timezone.utc)
+    state.event("2026-12-09", when, "business_document_discovered",
+                {"source_key": "business-1", "mailbox": "lori@teamaot.com",
+                 "invoice_number": "INV-1"})
+    state.event("2026-12-09", when, "business_document_discovered",
+                {"source_key": "business-1", "mailbox": "lori@teamaot.com",
+                 "invoice_number": "INV-1"})
+    state.event("2026-12-09", when, "run_finished",
+                {"success": True, "summary": {"incomplete": 0}})
+    report = read_daily_business_discovery_report(
+        state=state, run_date="2026-12-09", mailbox="lori@teamaot.com")
+    assert report["business_document_count"] == 1
+    assert report["business_documents"][0]["source_key"] == "business-1"
+    assert report["audit_chain_verified"] is True
+    assert read_daily_business_discovery_report(
+        state=state, run_date="2026-12-09", mailbox="other@teamaot.com"
+    )["business_document_count"] == 0
+
+
+def test_unverified_finance_audit_chain_cannot_be_reported(tmp_path):
+    state = SQLiteFinancialStatementState(tmp_path / "existing.sqlite")
+    state.db.execute(
+        "INSERT INTO financial_statement_events "
+        "(recorded_at,run_date,event_type,metadata_json,previous_sha256,event_sha256)"
+        "VALUES(?,?,?,?,?,?)",
+        ("2026-12-09T00:00:00+00:00", "2026-12-09", "business_document_discovered",
+         json.dumps({'source_key': 'x'}), "0" * 64, "a" * 64))
+    with pytest.raises(ValueError, match="integrity"):
+        read_daily_business_discovery_report(state=state, run_date="2026-12-09")

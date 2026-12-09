@@ -14,6 +14,10 @@ from typing import Any, Callable, Mapping
 
 _REQUIRED = {"issuer", "account_type", "last4", "legal_owner", "ledger_account_id",
              "evidence_ref", "verification_status"}
+_VENDOR_REQUIRED = {"vendor_name", "vendor_id", "legal_owner", "evidence_ref",
+                    "verification_status"}
+_CANONICAL_REQUIRED = {"site_url", "library", "invoice_root", "year_folder_strategy",
+                       "filename_template"}
 
 
 def validate_policy(policy: Mapping[str, Any]) -> dict[str, Any]:
@@ -51,7 +55,47 @@ def validate_policy(policy: Mapping[str, Any]) -> dict[str, Any]:
         if key in seen:
             raise ValueError("colliding account identities must be resolved before activation")
         seen.add(key)
+    vendors = policy.get("vendor_mappings", [])
+    if not isinstance(vendors, list):
+        raise ValueError("vendor_mappings must be a list")
+    vendor_keys = set()
+    for entry in vendors:
+        if not isinstance(entry, dict) or not _VENDOR_REQUIRED <= set(entry):
+            raise ValueError("incomplete vendor mapping")
+        if entry["verification_status"] not in ("verified", "candidate", "rejected"):
+            raise ValueError("invalid vendor verification status")
+        if entry["verification_status"] == "verified" and not all(
+            isinstance(entry[k], str) and entry[k].strip()
+            for k in _VENDOR_REQUIRED - {"verification_status"}
+        ):
+            raise ValueError("verified vendor mapping needs independent evidence")
+        key = (str(entry["vendor_name"]).strip().casefold(),
+               str(entry["legal_owner"]).strip().casefold())
+        if key in vendor_keys:
+            raise ValueError("colliding vendor mapping identity")
+        vendor_keys.add(key)
+    dest = policy.get("canonical_invoice")
+    if not isinstance(dest, dict) or not _CANONICAL_REQUIRED <= set(dest):
+        raise ValueError("canonical invoice location must be configured")
+    if not all(isinstance(dest[k], str) and dest[k].strip() for k in _CANONICAL_REQUIRED):
+        raise ValueError("canonical invoice destination fields must be nonempty")
+    # Config changes remain subject to existing reviewed/authorized policy.
+    # Never freeze a mutable filename template in application source.
     return dict(policy)
+
+
+def verified_business_vendor(facts: Mapping[str, Any], policy: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """Invoice ownership is established by corroborated billing entity and vendor evidence."""
+    required = ("vendor_name", "bill_to_legal_owner", "invoice_number", "invoice_date")
+    if not all(isinstance(facts.get(k), str) and facts[k].strip() for k in required):
+        return None
+    matches = [
+        m for m in policy.get("vendor_mappings", [])
+        if m["verification_status"] == "verified"
+        and m["vendor_name"].strip().casefold() == facts["vendor_name"].strip().casefold()
+        and m["legal_owner"].strip().casefold() == facts["bill_to_legal_owner"].strip().casefold()
+    ]
+    return matches[0] if len(matches) == 1 else None
 
 
 def verified_business_account(facts: Mapping[str, Any], policy: Mapping[str, Any]) -> Mapping[str, Any] | None:
@@ -79,6 +123,7 @@ def discover(
     extract_identity: Callable[[Mapping[str, Any], list[Mapping[str, Any]]], Mapping[str, Any]],
     state: Any | None = None, page_size: int = 50, max_pages: int = 40,
     verify_mapping_evidence: Callable[[Mapping[str, Any]], bool] | None = None,
+    verify_canonical_destination: Callable[[Mapping[str, Any]], bool] | None = None,
 ) -> dict[str, Any]:
     """Produce bounded, privacy-safe report; audit only positively verified business items.
 
@@ -134,14 +179,25 @@ def discover(
             # The extractor must provide independently corroborated identity facts.
             # No business/personal document contents or unknown candidates enter audit.
             facts = extract_identity(detailed["item"], files)
-            mapping = verified_business_account(facts, p)
-            if (mapping is None or facts.get("document_type") not in types
-                    or verify_mapping_evidence is None or not verify_mapping_evidence(mapping)):
+            doc_type = facts.get("document_type")
+            if doc_type not in types:
+                deferred += 1
+                continue
+            is_invoice = doc_type == "invoice"
+            mapping = (verified_business_vendor(facts, p) if is_invoice
+                       else verified_business_account(facts, p))
+            if (mapping is None or verify_mapping_evidence is None
+                    or not verify_mapping_evidence(mapping)):
+                deferred += 1
+                continue
+            if is_invoice and (verify_canonical_destination is None
+                    or not verify_canonical_destination(p["canonical_invoice"])):
                 deferred += 1
                 continue
             eligible += 1
-            key = _digest(mailbox, str(msg.get("internet_message_id") or mid),
-                          mapping["ledger_account_id"])
+            business_ref = (mapping["vendor_id"] if is_invoice
+                            else mapping["ledger_account_id"])
+            key = _digest(mailbox, str(msg.get("internet_message_id") or mid), business_ref)
             record = {
                 "source_key": key, "mailbox": mailbox, "provider_message_id": mid,
                 "internet_message_id": str(msg.get("internet_message_id") or ""),
@@ -152,13 +208,25 @@ def discover(
                 "cc_recipients": detailed["item"].get("cc_recipients") or [],
                 "reply_to": detailed["item"].get("reply_to") or [],
                 "document_type": facts.get("document_type"),
-                "vendor": facts.get("vendor"),
+                "vendor": facts.get("vendor_name") if is_invoice else facts.get("vendor"),
                 "invoice_number": facts.get("invoice_number"),
                 "po_reference": facts.get("po_reference"),
-                "document_date": facts.get("document_date"),
+                "document_date": facts.get("invoice_date") if is_invoice else facts.get("document_date"),
                 "amount": facts.get("amount"),
-                "ledger_account_id": mapping["ledger_account_id"],
-                "account_mapping_evidence": mapping["evidence_ref"],
+                "ledger_account_id": None if is_invoice else mapping["ledger_account_id"],
+                "vendor_id": mapping["vendor_id"] if is_invoice else None,
+                "mapping_evidence": mapping["evidence_ref"],
+                "canonical_invoice_handoff": ({
+                    "destination": dict(p["canonical_invoice"]),
+                    "vendor_name": facts["vendor_name"],
+                    "vendor_id": mapping["vendor_id"],
+                    "invoice_number": facts["invoice_number"],
+                    "invoice_date": facts["invoice_date"],
+                    "amount": facts.get("amount"),
+                    "source_message_id": mid,
+                    "attachment_hash_status": "content_not_authorized",
+                    "filing_status": "not_filed_phase1",
+                } if is_invoice else None),
                 "attachment_metadata": [
                     {"name": a.get("name"), "size": a.get("size"),
                      "sha256": None, "hash_status": "content_not_authorized"}
@@ -195,3 +263,37 @@ def discover(
         "attachment_hashes_verified": False,
         "read_only": True,
     }
+
+
+def read_daily_business_discovery_report(
+    *, state: Any, run_date: str, mailbox: str | None = None,
+) -> dict[str, Any]:
+    """Read a reproducible daily business-only audit projection; no new storage.
+
+    This is a read interface over the existing financial statement event chain.
+    Private/ambiguous records are never queried into this report.
+    """
+    from datetime import date
+
+    date.fromisoformat(run_date)
+    if not state.verify_event_chain():
+        raise ValueError("financial audit chain integrity check failed")
+    rows = state.db.execute(
+        "SELECT metadata_json FROM financial_statement_events "
+        "WHERE event_type='business_document_discovered' AND run_date=? "
+        "ORDER BY event_id", (run_date,)
+    ).fetchall()
+    docs = []
+    keys = set()
+    for (metadata_json,) in rows:
+        row = json.loads(metadata_json)
+        if mailbox is not None and row.get("mailbox") != mailbox:
+            continue
+        key = row.get("source_key")
+        if not key or key in keys:
+            continue
+        keys.add(key)
+        docs.append(row)
+    return {"run_date": run_date, "mailbox": mailbox,
+            "business_document_count": len(docs),
+            "business_documents": docs, "audit_chain_verified": True}

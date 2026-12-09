@@ -32,5 +32,13 @@
       "credit_card_statement",
       "line_of_credit_statement"
     ]
+  },
+  "vendor_mappings": [],
+  "canonical_invoice": {
+    "site_url": "https://absolnet.sharepoint.com/sites/AOTAccountingDocuments",
+    "library": "Documents",
+    "invoice_root": "Invoices",
+    "year_folder_strategy": "invoice_issue_year",
+    "filename_template": "Vendor_YYYY-MM-DD_INV-InvoiceNumber.ext"
   }
 }
