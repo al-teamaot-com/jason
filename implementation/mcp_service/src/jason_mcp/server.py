@@ -1270,6 +1270,83 @@ def _internal_note_arguments(
     }
 
 
+def _shared_teams_required(app=None):
+    """Select the configured shared provider-request approval route.
+
+    Handler failure cannot silently change that route. Independently verified
+    exact Owner decisions retain their own existing authorization contracts.
+    """
+    from jason_runtime.universal_approval_pilot import settings_defaults
+    mode, _ = settings_defaults(os.environ)
+    if mode not in ("off", "enforced"):
+        raise PermissionError("SHARED_TEAMS_APPROVAL_MODE_INVALID")
+    return mode == "enforced" or getattr(app, "universal_approval_handler", None) is not None
+
+def _request_shared_teams_approval(
+    app, *, capability_name, principal, organization, client_id,
+    execution_id, correlation_id, arguments, risk, policy_ids, request_key=None,
+):
+    """Hand exact server-reviewed intent to the existing approval issuer.
+
+    This path does not create a formal approval, run a provider, or accept
+    any caller decision. Missing routes and unknown delivery fail closed.
+    """
+    from types import SimpleNamespace
+    try:
+        handler = getattr(app, "universal_approval_handler", None)
+        if handler is None:
+            raise PermissionError("SHARED_TEAMS_APPROVAL_HANDLER_UNAVAILABLE")
+        tenant_id, object_id = _authenticated_microsoft_transport_identity()
+        identity = SimpleNamespace(
+            microsoft_tenant_id=tenant_id, microsoft_object_id=object_id,
+            authentication_assurance="entra-oauth-bearer")
+        pending = OrchestrationRequest(
+            execution_id=execution_id, correlation_id=correlation_id,
+            principal_id=principal, organization_id=organization,
+            client_id=client_id, capability_name=capability_name,
+            capability_version=None, requested_mode="deterministic",
+            orchestration_mode=OrchestrationMode.EXECUTE,
+            authority_allowed=False, approval_present=False, risk=risk,
+            data_handling=DataHandlingPolicy(
+                classification="internal", hosted_processing_allowed=False,
+                retention_allowed=False),
+            budget=ExecutionBudget(
+                maximum_estimated_cost=Decimal("1.00"), maximum_attempts=1),
+            arguments=arguments, requester_kind="human",
+            permission_mode="execute", policy_ids=policy_ids,
+        )
+        result = handler.request_approval(request=pending, identity=identity,
+                                          reuse_intent=True, request_key=request_key)
+        if (not result.get("approval_id") or
+                (not result.get("delivered") and result.get("retained") is not True)):
+            raise RuntimeError("canonical approval delivery not verified")
+    except (PermissionError, ValueError, LookupError, RuntimeError, OSError) as exc:
+        reason = str(exc)
+        reason_code = reason if re.fullmatch(r"REQUEST_[A-Z0-9_]{1,96}", reason) else type(exc).__name__
+        return {
+            "status": "blocked", "capability": capability_name,
+            "error_code": "SHARED_TEAMS_APPROVAL_NOT_AVAILABLE",
+            "reason_codes": [reason_code],
+            "correlation_id": correlation_id, "executed": False,
+        }
+    state = result.get("status", "awaiting_approval")
+    instruction = "Review the existing approval card in Teams. Do not resubmit the action."
+    if state == "completed":
+        instruction = "The retained plan completed. This request did not repeat the action."
+    elif state in {"denied", "expired", "cancelled", "changes_requested"}:
+        instruction = "This exact request is closed. A deliberately new operation needs a fresh request key and a new approval."
+    elif state in {"blocked", "indeterminate"}:
+        instruction = "The existing request is retained. Reconcile its recorded outcome before a new operation."
+    return {
+        "status": state, "capability": capability_name,
+        "approval_id": result["approval_id"], "channel": "microsoft_teams",
+        "correlation_id": correlation_id, "executed": False, "request_only": True,
+        "retained": result.get("retained") is True,
+        "reason_codes": [result["reason_code"]] if result.get("reason_code") else [],
+        "instruction": instruction,
+    }
+
+
 def _governed_internal_note_create(
     *,
     ticket_id: int,
@@ -3768,6 +3845,12 @@ def _governed_execute(
 ) -> dict[str, Any]:
     """Execute one explicitly MCP-enabled mutation through Jason governance."""
 
+    supplied = dict(arguments)
+    request_key = supplied.pop("jason_request_key", None)
+    if (request_key is not None and (not isinstance(request_key, str) or
+            re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", request_key) is None)):
+        return {"status": "rejected", "capability": capability_name,
+                "error_code": "REQUEST_KEY_INVALID", "executed": False}
     app = _runtime()
 
     (
@@ -3800,10 +3883,29 @@ def _governed_execute(
             "error_code": "capability_not_mcp_action_enabled",
         }
 
+    # Only a trusted registry declaration opts into explicit client selection.
+    # Selection is request context, never a grant or a mutable identity binding.
+    # The existing authority, approval and J-102 paths below bind this exact
+    # client and independently reject missing execute permission for it.
+    if "client_context_selector" in metadata:
+        selector = metadata["client_context_selector"]
+        if (selector != "jason_client_id"
+                or getattr(capability, "client_isolation_required", False) is not True):
+            return {"status": "rejected", "capability": capability_name,
+                    "error_code": "CLIENT_CONTEXT_SELECTOR_NOT_SUPPORTED", "executed": False}
+        selected_client = supplied.pop(selector, None)
+        if (not isinstance(selected_client, str)
+                or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", selected_client) is None):
+            return {"status": "rejected", "capability": capability_name,
+                    "error_code": "EXACT_CLIENT_CONTEXT_REQUIRED", "executed": False}
+        if client_id is not None and client_id != selected_client:
+            return {"status": "denied", "capability": capability_name,
+                    "reason_codes": ["BOUND_CLIENT_CONTEXT_MISMATCH"], "executed": False}
+        client_id = selected_client
+
     # Justification is control-plane material, never a provider argument. The
     # assessment supplies Jason's affirmative benefit judgment and comparison
     # to narrower fixes; it is NOT approval or source evidence verification.
-    supplied = dict(arguments)
     remediation_review = supplied.pop("jason_remediation_review", None)
     try:
         canonical_arguments = (
@@ -3940,7 +4042,25 @@ def _governed_execute(
     approval_id: str | None = None
     idempotency_key = f"idem_mcp_action_{uuid4().hex}"
 
+    standing_policy = (
+        capability_name == "automation.component.execute"
+        and datto_approval_mode == "standing_safe"
+    ) or (
+        capability_name == "service.ticket.update"
+        and canonical_arguments.get("jason_policy_class")
+        in {"ticket_work_start", "ticket_work_handoff"}
+    )
     if decision.outcome is AuthorityOutcome.APPROVAL_REQUIRED:
+        if _shared_teams_required(app) and not standing_policy:
+            policies = ("mcp-governed-execution-v1",)
+            if remediation_policy_id:
+                policies += (remediation_policy_id,)
+            return _request_shared_teams_approval(
+                app, capability_name=capability_name,
+                principal=principal, organization=organization, client_id=client_id,
+                execution_id=execution_id, correlation_id=correlation_id,
+                arguments=canonical_arguments, risk=capability.risk_level.value,
+                policy_ids=policies, request_key=request_key)
         approval_decided_by = principal
 
         if capability_name == "automation.component.execute":
@@ -8503,6 +8623,10 @@ def execute_governed_capability(
     Jason's evidence references, expected improvement, verification and review
     of less disruptive alternatives. The server classifies impact itself.
     Missing or negative justification is not overridden by technician approval.
+    When capability discovery lists `jason_client_id` as a required client
+    selector, supply that exact client in the arguments. Jason consumes it as
+    approval/execution context, independently checks the caller's permission
+    for that client, and does not send the selector to the provider.
     """
 
     capability_name = str(capability).strip()

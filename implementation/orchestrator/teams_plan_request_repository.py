@@ -11,7 +11,7 @@ import os
 import re
 import sqlite3
 from dataclasses import asdict
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Callable, Mapping
@@ -102,6 +102,9 @@ class PlanRequestRepository:
             db.execute('CREATE TABLE IF NOT EXISTS universal_plan_step_results ('
                        'approval_id TEXT NOT NULL, execution_id TEXT NOT NULL, result_json TEXT NOT NULL, '
                        'PRIMARY KEY(approval_id, execution_id))')
+            db.execute('CREATE TABLE IF NOT EXISTS universal_plan_step_closeouts ('
+                       'approval_id TEXT NOT NULL, execution_id TEXT NOT NULL, binding_json TEXT NOT NULL, '
+                       'state TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY(approval_id,execution_id))')
             db.execute('CREATE TABLE IF NOT EXISTS universal_plan_status_deliveries ('
                        'approval_id TEXT NOT NULL, state TEXT NOT NULL, recipient TEXT NOT NULL, '
                        'delivery_status TEXT NOT NULL, receipt TEXT, updated_at TEXT NOT NULL, '
@@ -163,6 +166,122 @@ class PlanRequestRepository:
                 or plan_fingerprint(requests, proposal.scope) != proposal.plan_fingerprint):
             raise PermissionError('stored plan material changed after proposal')
 
+
+    def contains(self, approval_id: str) -> bool:
+        with sqlite3.connect(self.path) as db:
+            return db.execute("SELECT 1 FROM universal_plan_requests WHERE approval_id=?",
+                              (approval_id,)).fetchone() is not None
+
+    def reserve_request_intent(self, *, intent_fingerprint: str, review_fingerprint: str,
+                               requester_namespace: str, request_key: str | None,
+                               now: datetime, terminal_check: Callable[[str], bool],
+                               new_request_check: Callable[[], None] | None = None,
+                               prior_request: OrchestrationRequest | None = None,
+                               no_execution_claims: Callable[[str], bool] | None = None,
+                               retained_review_matches: Callable[[str], bool] | None = None,
+                               ttl_seconds: int = 1800) -> tuple[str, datetime, bool]:
+        """Reserve request provenance once; this creates no approval or authority.
+
+        Reuse the canonical issuance table. Omitted keys retain the latest exact
+        intent; an explicit new operation may follow only proved terminal work.
+        The write lock also serializes simultaneous callers choosing new keys.
+        """
+        if (any(not isinstance(v, str) or re.fullmatch(r'[0-9a-f]{64}', v) is None
+                for v in (intent_fingerprint, review_fingerprint, requester_namespace))
+                or now.tzinfo is None or type(ttl_seconds) is not int or not 60 <= ttl_seconds <= 86400
+                or (request_key is not None and
+                    (not isinstance(request_key, str) or
+                     re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,127}', request_key) is None))):
+            raise ValueError('bounded exact request provenance required')
+        family = 'request-intent-v1:' + intent_fingerprint + ':'
+        template = family + review_fingerprint + ':' + str(ttl_seconds)
+        selector = ('default:' + intent_fingerprint if request_key is None else
+                    'key:' + requester_namespace + ':' + request_key)
+        approval_id = 'planapproval-request-' + hashlib.sha256(selector.encode()).hexdigest()
+        with sqlite3.connect(self.path) as db:
+            db.execute('CREATE TABLE IF NOT EXISTS universal_objective_submissions ('
+                       'approval_id TEXT PRIMARY KEY, template_id TEXT NOT NULL, issued_at TEXT NOT NULL)')
+            db.execute('BEGIN IMMEDIATE')
+            if request_key is not None:
+                prior = db.execute('SELECT approval_id,template_id,issued_at FROM universal_objective_submissions '
+                                   'WHERE approval_id=?', (approval_id,)).fetchone()
+                if prior is not None:
+                    if prior[1] != template:
+                        raise PermissionError('REQUEST_KEY_INTENT_OR_REVIEW_CHANGED')
+                    return prior[0], datetime.fromisoformat(prior[2]), False
+            latest = db.execute('SELECT approval_id,template_id,issued_at FROM universal_objective_submissions '
+                                'WHERE substr(template_id,1,?)=? ORDER BY rowid DESC LIMIT 1',
+                                (len(family), family)).fetchone()
+            if latest is not None:
+                if request_key is None:
+                    if latest[1] != template:
+                        raise PermissionError('REQUEST_REVIEW_CHANGED_RENEWAL_REQUIRED')
+                    return latest[0], datetime.fromisoformat(latest[2]), False
+                if (terminal_check(latest[0]) is not True
+                        and not self._expired_unpublished_request(db, latest, now=now, no_execution_claims=no_execution_claims)):
+                    raise PermissionError('REQUEST_PRIOR_OUTCOME_NOT_TERMINAL')
+            # Adopt matching ordinary plans created before retained intake was
+            # installed. An empty new index is not proof that no old card exists.
+            if prior_request is not None:
+                predecessors=self._matching_request_intents(db,prior_request)
+                if latest is None and request_key is None and predecessors:
+                    if retained_review_matches is None or retained_review_matches(predecessors[0]) is not True:
+                        raise PermissionError('REQUEST_REVIEW_CHANGED_RENEWAL_REQUIRED')
+                    return predecessors[0], now, False
+                for identifier in predecessors:
+                    if terminal_check(identifier) is True:
+                        continue
+                    retained=db.execute('SELECT approval_id,template_id,issued_at FROM universal_objective_submissions '
+                                        'WHERE approval_id=?',(identifier,)).fetchone()
+                    if (retained is None or not retained[1].startswith(family)
+                            or not self._expired_unpublished_request(db,retained,now=now,
+                                no_execution_claims=no_execution_claims)):
+                        raise PermissionError('REQUEST_PRIOR_OUTCOME_NOT_TERMINAL')
+            if new_request_check is not None:
+                new_request_check()
+            db.execute('INSERT INTO universal_objective_submissions VALUES (?,?,?)',
+                       (approval_id, template, now.isoformat()))
+        return approval_id, now, True
+
+    @staticmethod
+    def _matching_request_intents(db, request):
+        # Exact canonical arguments, actor and scope; never a caller-selected
+        # approval id or a match only on a ticket/device identifier.
+        from .governed_execution_ledger import intent_fingerprint
+        fields=('principal_id','organization_id','client_id','capability_name','arguments')
+        expected=intent_fingerprint(**{name:getattr(request,name) for name in fields})
+        matches=[]
+        for identifier,raw in db.execute('SELECT approval_id,material_json FROM universal_plan_requests ORDER BY rowid DESC'):
+            for step in json.loads(raw)['requests']:
+                if (step.get('requester_kind')=='human' and step.get('permission_mode')==request.permission_mode
+                        and intent_fingerprint(**{name:step[name] for name in fields})==expected):
+                    matches.append(identifier)
+                    break
+        return tuple(matches)
+
+    @staticmethod
+    def _expired_unpublished_request(db, prior, *, now, no_execution_claims):
+        # Only an original, durably bound deadline can release an orphan with
+        # no card. A new TTL or stale captured clock never extends that request.
+        identifier,template,issued=prior
+        deadline=datetime.fromisoformat(issued)+timedelta(seconds=int(template.rsplit(':',1)[1]))
+        if now < deadline or no_execution_claims is None or no_execution_claims(identifier) is not True:
+            return False
+        required={'approval_requests','approval_decision_receipts'}
+        tables={r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if not required <= tables:
+            return False
+        for table in ('approval_requests','approval_decision_receipts','universal_plan_step_results','universal_plan_step_closeouts'):
+            if db.execute('SELECT 1 FROM '+table+' WHERE approval_id=?',(identifier,)).fetchone():
+                return False
+        progress=db.execute('SELECT progress_json FROM universal_plan_progress WHERE approval_id=?',(identifier,)).fetchone()
+        if progress is not None:
+            value=json.loads(progress[0])
+            if not (value['state']=='awaiting_approval' or
+                    (value['state']=='blocked' and value.get('reason_code')=='request_expired_before_delivery')):
+                return False
+        material=db.execute('SELECT material_json FROM universal_plan_requests WHERE approval_id=?',(identifier,)).fetchone()
+        return material is None or datetime.fromisoformat(json.loads(material[0])['scope']['expires_at'])==deadline
 
     def candidate_ids(self, *, limit: int = 32) -> tuple[str, ...]:
         # Receipt presence is scheduling evidence only. The worker independently

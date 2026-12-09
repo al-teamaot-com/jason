@@ -327,6 +327,57 @@ class SQLiteGovernedExecutionLedger:
                 raise PermissionError("approval reconciliation state mismatch")
             c.commit()
 
+    def completed_plan_result(self, request, *, parent_approval_id, plan_fingerprint):
+        """Historical exact result, not a reservation or execution authorization."""
+        fp=intent_fingerprint(principal_id=request.principal_id,organization_id=request.organization_id,
+            client_id=request.client_id,capability_name=request.capability_name,arguments=request.arguments)
+        row=self.evidence(request.approval_id or "")
+        if (row is None or row["state"]!="succeeded" or not row["result_json"]
+                or row["parent_approval_id"]!=parent_approval_id
+                or row["approved_plan_fingerprint"]!=plan_fingerprint
+                or row["request_id"]!=request.execution_id
+                or row["execution_id"]!=request.execution_id
+                or row["intent_fingerprint"]!=fp or row["idempotency_key"]!=request.idempotency_key):
+            raise PermissionError("no exact completed plan result")
+        result=self._result_from_json(json.loads(row["result_json"]))
+        if (result.status is not OrchestrationStatus.SUCCEEDED or result.execution_id!=request.execution_id
+                or result.capability_name!=request.capability_name):
+            raise PermissionError("completed plan result changed")
+        return result
+
+    def has_plan_claims(self, parent_approval_id: str) -> bool:
+        """Read-only absence check; even an unconsumed child prevents orphan renewal."""
+        with self._connect() as c:
+            return c.execute('SELECT 1 FROM governed_action_approvals WHERE parent_approval_id=? LIMIT 1',
+                             (parent_approval_id,)).fetchone() is not None
+
+    def assert_legacy_intent_settled(self, request: OrchestrationRequest, *, explicit_new_operation: bool) -> None:
+        """An empty new intake history never erases a prior legacy effect fence."""
+        fp=intent_fingerprint(principal_id=request.principal_id,organization_id=request.organization_id,
+            client_id=request.client_id,capability_name=request.capability_name,arguments=request.arguments)
+        now=self.clock()
+        with self._connect() as c:
+            rows=c.execute("SELECT * FROM governed_action_approvals WHERE "
+                "(intent_fingerprint=? OR action_fingerprint=?) AND COALESCE(parent_approval_id,'')=''",
+                (fp,fp)).fetchall()
+        for row in rows:
+            if (row['state']=='reserved' and row['consumed_at'] is None
+                    and datetime.fromisoformat(row['expires_at'])<=now):
+                continue  # Its existing execution gate can no longer consume it.
+            if row['state']=='succeeded' and row['result_json']:
+                result=json.loads(row['result_json'])
+                if (result.get('status')=='succeeded' and result.get('stage')=='completed'
+                        and result.get('execution_id')==row['execution_id']
+                        and result.get('capability_name')==request.capability_name
+                        and row['completed_at'] and row['execution_plan_fingerprint']):
+                    if not explicit_new_operation:
+                        raise PermissionError('REQUEST_LEGACY_TERMINAL_RENEWAL_REQUIRED')
+                    continue
+            # Consumed, failed/uncertain, malformed success and live reservations
+            # require their original reconciliation; neither expiry nor a new key
+            # creates a second action or edits the existing evidence.
+            raise PermissionError('REQUEST_LEGACY_INTENT_UNSETTLED')
+
     def evidence(self, approval_id: str) -> dict[str, Any] | None:
         with self._connect() as c:
             r=c.execute("SELECT * FROM governed_action_approvals WHERE approval_id=?", (approval_id,)).fetchone()
