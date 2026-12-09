@@ -131,7 +131,8 @@ class FinancialDocumentDiscoveryMaintenance:
         self.verify_canonical_destination = verify_canonical_destination
         self.extract_identity = extract_identity
         self.now = now
-        self._attempted_day: str | None = None
+        self._completed_day: str | None = None
+        self._next_attempt_at: datetime | None = None
 
     def _policy(self) -> Mapping[str, Any]:
         return validate_policy(json.loads(self.policy_path.read_text()))
@@ -171,13 +172,18 @@ class FinancialDocumentDiscoveryMaintenance:
             return False
         local = self.now().astimezone(ZoneInfo(policy["daily_scan"]["timezone"]))
         local_day = local.date().isoformat()
-        if local.hour < policy["daily_scan"]["hour"] or self._attempted_day == local_day:
+        if local.hour < policy["daily_scan"]["hour"] or self._completed_day == local_day:
             return False
-        self._attempted_day = local_day  # one scan per auxiliary process/day; audit is idempotent
+        if self._next_attempt_at is not None and self.now() < self._next_attempt_at:
+            return False
+        # The existing auxiliary ticks every 0.5 seconds. A failed provider
+        # read must not retry in a tight loop or suppress the entire next day.
+        self._next_attempt_at = self.now() + timedelta(minutes=15)
         previous = local.date() - timedelta(days=1)
         tz = local.tzinfo
         begin = datetime(previous.year, previous.month, previous.day, tzinfo=tz)
         finish = begin + timedelta(days=1)
         self.run_once(start=begin.astimezone(timezone.utc).isoformat(),
                       end=finish.astimezone(timezone.utc).isoformat())
+        self._completed_day = local_day
         return True

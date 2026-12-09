@@ -164,3 +164,29 @@ def test_missing_legal_owner_or_unreviewed_mapping_never_eligible():
     destination = policy()["canonical_invoice"]
     assert verified_canonical_invoice_destination(destination) is True
     assert verified_canonical_invoice_destination({**destination, "provider_readback_ref": ""}) is False
+
+
+def test_transient_read_failure_has_bounded_retry_not_busy_loop(tmp_path):
+    from datetime import timedelta
+    m, reads, state, _ = worker(tmp_path)
+    clock = [datetime(2026, 12, 9, 22, 30, tzinfo=timezone.utc)]
+    m.now = lambda: clock[0]
+    original = reads.execute
+    failures = [True]
+
+    def flaky(capability, args):
+        if capability == "communication.mail.message.search" and failures[0]:
+            failures[0] = False
+            raise ConnectionError("temporary read error")
+        return original(capability, args)
+
+    reads.execute = flaky
+    with pytest.raises(ConnectionError):
+        m.tick()
+    assert m.tick() is False  # immediate loop is suppressed
+    clock[0] += timedelta(minutes=14)
+    assert m.tick() is False
+    clock[0] += timedelta(minutes=1)
+    assert m.tick() is True
+    assert m.tick() is False
+    assert state.verify_event_chain() is True
