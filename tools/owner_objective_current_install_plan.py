@@ -484,6 +484,7 @@ def build_refresh_plan(*,source_sha,reviewed_sha,observed,source,grants,evidence
     need(before["schema_version"]=="2.0" and before["enabled"] is True
          and before["operations"] in (list(SUCCESSOR_OPERATIONS),list(MAINTENANCE_OPERATIONS))
          and before.get("controller_reviewed_offers") is True
+         and before["source_sha"]!=source_sha
          and before["policy_path"]==str(APPROVAL_POLICY)
          and before["authority_db"]==str(AUTHORITY) and before["bindings_db"]==str(BINDINGS)
          and before["activation_path"]==str(REGISTRATION)
@@ -504,9 +505,10 @@ def build_refresh_plan(*,source_sha,reviewed_sha,observed,source,grants,evidence
     updated=dict(before,source_sha=source_sha,
                  files_sha256={name:hash_bytes(source[name]) for name in TRUSTED_FILES})
     # After independently signed first-trust admission, the exact Lori worker
-    # and handler are ALREADY installed. Allow only their reviewed, identical
-    # bytes to enroll the one v2 contract through maintenance-v2. No code
-    # mutation or arbitrary configuration/policy expansion is admitted.
+    # and handler are ALREADY installed. Admit config-only enrollment only
+    # with a later reviewed candidate SHA (native v2 refresh requires distinct
+    # rollback and candidate SHAs), identical trusted bytes and maintenance-v2.
+    # No code mutation or arbitrary configuration/policy expansion is admitted.
     post_anchor_lori = (
         before.get("maintenance_contract_version","1.0.0")=="2.0.0"
         and before.get("production_release_contract_version","1.0.0")=="2.0.0"
@@ -517,8 +519,6 @@ def build_refresh_plan(*,source_sha,reviewed_sha,observed,source,grants,evidence
         and before["files_sha256"][FINANCE_LORI_WORKER]==FINANCE_LORI_WORKER_SHA256
         and before["files_sha256"][FINANCE_LORI_HANDLER]==FINANCE_LORI_HANDLER_SHA256
         and all(source[n]==observed[TRUSTED/n] for n in TRUSTED_FILES))
-    need(before["source_sha"]!=source_sha or post_anchor_lori,
-         "REFRESH_EXISTING_REGISTRATION")
     # Preserve the older, separately admitted two-file transition if its
     # verified predecessor still exists. Never reinterpret a v1 repair.
     # One exact installed v1 predecessor and reviewed two-file source transition.
