@@ -27,6 +27,7 @@ import tempfile
 import time
 
 BUNDLE = Path(__file__).resolve().parents[1]
+ROOT_EMERGENCY_LINEAGE = Path("/var/lib/jason-owner-release/objectives/emergency-3file-owner-approved-20261208")
 REPO = Path("/var/lib/jason-scoped-backport/coordinated/source.git")
 NATIVE = Path("/usr/local/lib/jason/scoped-backport")
 AL = ("/usr/sbin/runuser","-u","al","--")
@@ -1082,7 +1083,115 @@ class RefreshHost(Host):
         self._own_refresh=dict(reference=reference,scope_sha256=plan.digest)
         return self.inspect()
 
-    def predecessor(self,observed):
+    def _verified_emergency_lineage(self, observed):
+        """Bind an existing signed native predecessor to a verified three-file repair.
+
+        This is *technical provenance*, not a signed Owner approval or permission
+        to install. The later first-trust release still requires fresh Teams consent.
+        Ordinary refresh/maintenance never uses this exceptional reader.
+        """
+        p = self.p
+        root = ROOT_EMERGENCY_LINEAGE
+        root_dir(root)
+        need(stat.S_IMODE(root.lstat().st_mode) == 0o700,
+             "EMERGENCY_LINEAGE_CUSTODY")
+        intent_path, result_path = root / "intent.json", root / "result.json"
+        intent_raw = read(intent_path, 0, 0o400, maximum=262144)
+        result_raw = read(result_path, 0, 0o400, maximum=262144)
+        intent, outcome = json.loads(intent_raw), json.loads(result_raw)
+        need(set(intent) == {"approval_channel", "created_at_utc", "kind",
+                 "native_signed_receipt", "no_provider_mutation",
+                 "no_service_restart", "previous_source_sha", "source_sha",
+                 "targets"} and
+             intent["kind"] == "owner_approved_one_time_out_of_band_root_recovery"
+             and intent["approval_channel"] ==
+                 "authenticated ChatGPT Owner explicit one-time emergency exception"
+             and intent["native_signed_receipt"] is False
+             and intent["no_provider_mutation"] is True
+             and intent["no_service_restart"] is True
+             and set(outcome) == {"completed_at_utc", "native_signed_receipt",
+                 "rollback_preimages_retained", "source_sha", "status"}
+             and outcome["status"] == "installed_and_native_verified"
+             and outcome["native_signed_receipt"] is False
+             and outcome["rollback_preimages_retained"] is True
+             and outcome["source_sha"] == intent["source_sha"]
+             and isinstance(intent["source_sha"], str)
+             and re.fullmatch(r"[0-9a-f]{40}", intent["source_sha"])
+             and isinstance(intent["previous_source_sha"], str)
+             and re.fullmatch(r"[0-9a-f]{40}", intent["previous_source_sha"])
+             and intent["source_sha"] != intent["previous_source_sha"]
+             and set(observed) == set(p.REFRESH_TARGETS)
+             and json.loads(observed[p.CONFIG])["source_sha"] == intent["source_sha"],
+             "EMERGENCY_LINEAGE_EXACT_RECORD")
+        start = datetime.fromisoformat(intent["created_at_utc"])
+        end = datetime.fromisoformat(outcome["completed_at_utc"])
+        need(start.tzinfo is not None and end.tzinfo is not None and end >= start,
+             "EMERGENCY_LINEAGE_TIME")
+        expected = {p.CONFIG, p.REGISTRATION,
+                    p.TRUSTED / "tools/owner_objective_root_worker.py"}
+        targets = intent["targets"]
+        need(isinstance(targets, list) and len(targets) == len(expected),
+             "EMERGENCY_LINEAGE_TARGETS")
+        targets_by_path = {}
+        for target in targets:
+            need(isinstance(target, dict) and set(target) ==
+                 {"path", "uid", "mode", "before_sha256", "after_sha256"}
+                 and isinstance(target["path"], str),
+                 "EMERGENCY_LINEAGE_TARGET_FIELDS")
+            path = Path(target["path"])
+            need(path in expected and path not in targets_by_path
+                 and target["uid"] == 0
+                 and target["mode"] == oct(p.REFRESH_TARGETS[path][1])
+                 and all(isinstance(target[key], str)
+                         and re.fullmatch(r"[0-9a-f]{64}", target[key])
+                         for key in ("before_sha256", "after_sha256"))
+                 and target["before_sha256"] != target["after_sha256"]
+                 and target["after_sha256"] == p.hash_bytes(observed[path]),
+                 "EMERGENCY_LINEAGE_EXACT_FILES")
+            targets_by_path[path] = target
+        need(set(targets_by_path) == expected, "EMERGENCY_LINEAGE_TARGET_SET")
+        candidates = []
+        for path in p.LEDGER.iterdir():
+            match = re.fullmatch(r"([0-9a-f]{64})\.intent\.json", path.name)
+            if not match:
+                continue
+            scope_key = match.group(1)
+            row = json.loads(read(path, 0, 0o400, maximum=16_000_000))
+            scope = row.get("scope", {})
+            if (scope.get("action") != p.REFRESH_ACTION
+                    or scope.get("source_sha") != intent["previous_source_sha"]):
+                continue
+            result = json.loads(read(p.LEDGER / (scope_key + ".result.json"),
+                                     0, 0o400))
+            if result.get("status") != "refresh_verified":
+                continue
+            need(row.get("authority_kind") == "verified_original_teams_plan"
+                 and isinstance(row.get("teams_claim"), dict)
+                 and row.get("owner_oid") == p.OWNER_OID
+                 and row.get("scope_sha256") == scope_key
+                 and p.hash_bytes(p.canonical(scope)) == scope_key
+                 and result.get("scope_sha256") == scope_key,
+                 "EMERGENCY_LINEAGE_SIGNED_NATIVE_PARENT")
+            files = scope.get("files", [])
+            need(isinstance(files, list) and
+                 {str(f.get("path")) for f in files if isinstance(f, dict)}
+                     == {str(t) for t in p.REFRESH_TARGETS} and
+                 len(files) == len(p.REFRESH_TARGETS),
+                 "EMERGENCY_LINEAGE_SIGNED_FILE_SET")
+            hashes = {Path(f["path"]): f.get("after_sha256") for f in files}
+            need(all(hashes[path] ==
+                     (targets_by_path[path]["before_sha256"] if path in expected
+                      else p.hash_bytes(observed[path]))
+                     for path in p.REFRESH_TARGETS),
+                 "EMERGENCY_LINEAGE_SIGNED_BEFORE")
+            candidates.append(scope_key)
+        need(len(candidates) == 1, "EMERGENCY_LINEAGE_UNIQUE_PREDECESSOR")
+        return candidates[0], {
+            str(intent_path): p.hash_bytes(intent_raw),
+            str(result_path): p.hash_bytes(result_raw),
+        }
+
+    def predecessor(self,observed,*,allow_emergency=False):
         p=self.p
         root_dir(p.LEDGER)
         config=json.loads(observed[p.CONFIG])
@@ -1141,6 +1250,11 @@ class RefreshHost(Host):
                 if all(entries.get(str(t),{}).get("after_sha256")==p.hash_bytes(raw)
                        for t,raw in observed.items()):
                     matches.append(key)
+        self._verified_emergency_lineage_hashes = {}
+        if not matches and allow_emergency:
+            parent, receipt_hashes = self._verified_emergency_lineage(observed)
+            matches.append(parent)
+            self._verified_emergency_lineage_hashes = receipt_hashes
         need(len(matches)==1,"REFRESH_EXACT_PREDECESSOR")
         return matches[0]
 
@@ -3118,8 +3232,10 @@ class InitialAnchorHost(RefreshHost):
         git("merge-base", "--is-ancestor", cfg["source_sha"], self.candidate)
         need(all(observed[p.TRUSTED / name] == git("show", cfg["source_sha"] + ":" + name)
                  for name in p.TRUSTED_FILES), "INITIAL_OLD_WORKER_SOURCE")
-        predecessor = self.predecessor({path: observed[path] for path in p.REFRESH_TARGETS})
+        predecessor = self.predecessor(
+            {path: observed[path] for path in p.REFRESH_TARGETS}, allow_emergency=True)
         unchanged, grants = self.preserved(cfg)
+        unchanged.update(self._verified_emergency_lineage_hashes)
         self._owner()
         module, _ = initial_owner_verifier()
         key_meta = INITIAL_OWNER_KEY.lstat()
@@ -3238,7 +3354,9 @@ class InitialAnchorHost(RefreshHost):
                 continue
             uid = 1000 if path == p.APPROVAL_POLICY else 0
             modes = {p.APPROVAL_POLICY: 0o600, p.NATIVE_POLICY: 0o600, p.HOST_POLICY: 0o600,
-                     INITIAL_OWNER_LIB: 0o644, **{file: 0o644 for file in p.UNIT_SOURCES}}
+                     INITIAL_OWNER_LIB: 0o644, **{file: 0o644 for file in p.UNIT_SOURCES},
+                     ROOT_EMERGENCY_LINEAGE / "intent.json": 0o400,
+                     ROOT_EMERGENCY_LINEAGE / "result.json": 0o400}
             mode = stat.S_IMODE(path.lstat().st_mode) if path == INITIAL_OWNER_KEY else modes.get(path, 0o444)
             need(p.hash_bytes(read(path, uid, mode)) == digest, "INITIAL_PROTECTED_AUTHORITY_CHANGED")
         need(self._freeze() == plan.evidence["freeze_sha256"], "INITIAL_FREEZE_CHANGED")
