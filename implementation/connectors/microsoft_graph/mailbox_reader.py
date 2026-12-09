@@ -2,6 +2,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import date
+import base64
+import binascii
+import hashlib
 from time import sleep
 from typing import Any, Callable, Mapping, Protocol
 from urllib.parse import parse_qsl, quote, unquote, urlsplit
@@ -278,6 +281,79 @@ class MicrosoftGraphMailboxReader:
             "message_id": message_id.strip(),
             "items": items,
             "count": len(items),
+            "content_exposed": False,
+        }
+
+    def attachment_hash(
+        self,
+        *,
+        microsoft_tenant_id: str,
+        mailbox: str,
+        message_id: str,
+        attachment_id: str,
+        max_bytes: int = 4 * 1024 * 1024,
+    ) -> Mapping[str, Any]:
+        """Return SHA-256 only, for one exact embedded file attachment.
+
+        Never return or persist content bytes; oversized, linked and malformed
+        attachments fail closed. The existing tenant-bound token is reused.
+        """
+        if not 1 <= max_bytes <= 8 * 1024 * 1024 or isinstance(max_bytes, bool):
+            raise ValueError("attachment hash max_bytes must be 1-8388608")
+        if not microsoft_tenant_id.strip() or not mailbox.strip() or "@" not in mailbox:
+            raise ValueError("tenant and exact mailbox required")
+        if not message_id.strip() or not attachment_id.strip():
+            raise ValueError("exact message and attachment IDs required")
+        path = (
+            f"/users/{quote(mailbox.strip(), safe='')}/messages/"
+            f"{quote(message_id.strip(), safe='')}/attachments/"
+            f"{quote(attachment_id.strip(), safe='')}"
+        )
+        # Check small metadata *before* requesting a potentially large payload.
+        meta = self._get(
+            tenant_id=microsoft_tenant_id.strip(), path=path,
+            params={"$select": "id,name,size,isInline"},
+        )
+        if str(meta.get("id") or "") != attachment_id.strip():
+            raise ConnectorTransportError("attachment identity mismatch")
+        if str(meta.get("@odata.type") or "") != "#microsoft.graph.fileAttachment":
+            raise ConnectorTransportError("only embedded file attachments can be hashed")
+        if meta.get("isInline") is not False:
+            raise ConnectorTransportError("inline or unknown attachment is not eligible")
+        size = meta.get("size")
+        if not isinstance(size, int) or isinstance(size, bool) or size > max_bytes or size < 0:
+            raise ConnectorTransportError("attachment exceeds hashing limit or lacks valid size")
+        response = self._get(
+            tenant_id=microsoft_tenant_id.strip(), path=path,
+            params={"$select": "id,name,size,isInline,contentBytes"},
+        )
+        if response.get("size") != size:
+            raise ConnectorTransportError("attachment changed during hashing")
+        if str(response.get("id") or "") != attachment_id.strip():
+            raise ConnectorTransportError("attachment identity mismatch")
+        attachment_type = str(response.get("@odata.type") or "")
+        if attachment_type != "#microsoft.graph.fileAttachment":
+            raise ConnectorTransportError("only embedded file attachments can be hashed")
+        if response.get("isInline") is not False:
+            raise ConnectorTransportError("inline or unknown attachment is not eligible")
+        size = response.get("size")
+        if not isinstance(size, int) or isinstance(size, bool) or size > max_bytes or size < 0:
+            raise ConnectorTransportError("attachment exceeds hashing limit or lacks valid size")
+        content = response.get("contentBytes")
+        if not isinstance(content, str) or len(content) > ((max_bytes + 2) // 3) * 4 + 12:
+            raise ConnectorTransportError("attachment content unavailable or too large")
+        try:
+            data = base64.b64decode(content, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise ConnectorTransportError("invalid attachment encoding") from exc
+        if len(data) > max_bytes:
+            raise ConnectorTransportError("decoded attachment exceeds hashing limit")
+        return {
+            "mailbox": mailbox.strip().casefold(),
+            "message_id": message_id.strip(),
+            "attachment_id": attachment_id.strip(),
+            "sha256": hashlib.sha256(data).hexdigest(),
+            "size_bytes": len(data),
             "content_exposed": False,
         }
 

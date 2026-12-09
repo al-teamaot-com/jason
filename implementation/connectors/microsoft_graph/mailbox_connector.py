@@ -28,6 +28,7 @@ class MicrosoftGraphMailboxConnector:
             "microsoft_graph.mail.message.search",
             "microsoft_graph.mail.message.read",
             "microsoft_graph.mail.attachment.search",
+            "microsoft_graph.mail.attachment.hash.read",
         }
     )
 
@@ -114,6 +115,14 @@ class MicrosoftGraphMailboxConnector:
                 microsoft_tenant_id=tenant,
                 mailbox=mailbox,
                 message_id=str(request.arguments.get("message_id") or ""),
+            )
+        elif capability == "microsoft_graph.mail.attachment.hash.read":
+            data = self.reader.attachment_hash(
+                microsoft_tenant_id=tenant,
+                mailbox=mailbox,
+                message_id=str(request.arguments.get("message_id") or ""),
+                attachment_id=str(request.arguments.get("attachment_id") or ""),
+                max_bytes=int(request.arguments.get("max_bytes", 4 * 1024 * 1024)),
             )
         else:
             data = self.reader.attachment_metadata(

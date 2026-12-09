@@ -40,6 +40,7 @@ from .provider_read_capability_catalog import (
     COMMUNICATION_MAIL_MESSAGE_SEARCH,
     COMMUNICATION_MAIL_MESSAGE_READ,
     COMMUNICATION_MAIL_ATTACHMENT_SEARCH,
+    COMMUNICATION_MAIL_ATTACHMENT_HASH_READ,
     IT_GLUE_PROVIDER,
     MICROSOFT_GRAPH_PROVIDER,
     SERVICE_COMPANY_READ,
@@ -923,6 +924,16 @@ def adapt_microsoft_graph_arguments(
         result = {"mailbox": _mailbox_address(arguments), "message_id": message_id}
         if arguments.get("page_size") is not None:
             result["page_size"] = arguments["page_size"]
+        return result
+    if capability_name == COMMUNICATION_MAIL_ATTACHMENT_HASH_READ:
+        message_id = str(arguments.get("message_id") or "").strip()
+        attachment_id = str(arguments.get("attachment_id") or "").strip()
+        if not message_id or not attachment_id:
+            raise ValueError("exact message_id and attachment_id required")
+        result = {"mailbox": _mailbox_address(arguments),
+                  "message_id": message_id, "attachment_id": attachment_id}
+        if arguments.get("max_bytes") is not None:
+            result["max_bytes"] = arguments["max_bytes"]
         return result
     if capability_name == IDENTITY_USER_READ:
         return {"resource_id": _resource_id(arguments)}
