@@ -30,3 +30,14 @@ Focused isolated tests cover the existing connector, financial organizer, QuickB
 - Phase 1's dependent PR #3035 was then rebased cleanly onto that exact `main`. It contains only the reviewed Phase 1 source, configuration, test, audit and existing-reader hash capability changes. Local focused provider/finance/QuickBooks regression tests passed after the rebase.
 - Live Jason's deployed mail registry still advertises only metadata-only attachment search and lacks continuation. This source is **not** a runtime deployment or provider-grant activation; governed deployment, exact authority and live acceptance remain separate.
 - No new service, database, scheduler, account/vendor mapping approval, personal statement ingestion, SharePoint filing, QuickBooks mutation, or Ticket Core change is included.
+
+## Concurrent financial-notice source reconciliation
+
+GitHub #3029 is a separate, disabled missing-statements Teams notice draft. It edits
+`FinancialStatementMaintenance.__init__` and `run_once` for optional notice
+consumption. Phase 1 only adds an atomic keyed event method in the existing
+`SQLiteFinancialStatementState` audit class, at a disjoint source hunk.
+Both use the same pre-existing audit table with distinct event types; no new
+scheduler, provider permission, Teams call, or statement-moving behavior is
+introduced here. This file overlap is explicitly coordinated in PR #3035 as
+`Integration coordination: #3029` and must be rechecked if either draft changes.
