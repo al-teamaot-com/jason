@@ -23,3 +23,10 @@ Scope: source-only, read-only financial email discovery. **Disabled; not deploye
 
 ## Verified
 Focused isolated tests cover the existing connector, financial organizer, QuickBooks read activation, business/personal collision, missing ownership proof, incomplete scan and duplicate audit behavior. Unit tests do not establish live daily discovery.
+
+## Dependency reconciliation — 2026-12-09
+
+- Shared mailbox search PR #3031 completed 9/9 protected checks, merged to protected `main` at `07ea12de6d4ced12260128a6d4c8fefd4d8b1205`, and was independently read back on `main`.
+- Phase 1's dependent PR #3035 was then rebased cleanly onto that exact `main`. It contains only the reviewed Phase 1 source, configuration, test, audit and existing-reader hash capability changes. Local focused provider/finance/QuickBooks regression tests passed after the rebase.
+- Live Jason's deployed mail registry still advertises only metadata-only attachment search and lacks continuation. This source is **not** a runtime deployment or provider-grant activation; governed deployment, exact authority and live acceptance remain separate.
+- No new service, database, scheduler, account/vendor mapping approval, personal statement ingestion, SharePoint filing, QuickBooks mutation, or Ticket Core change is included.
