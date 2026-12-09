@@ -86,6 +86,8 @@ def discover(
     No unapproved mailbox, link follow, attachment download, or financial writes.
     """
     p = validate_policy(policy)
+    if not p["enabled"]:
+        raise ValueError("financial discovery is disabled by configuration")
     if mailbox not in p["approved_mailboxes"]:
         raise ValueError("mailbox not approved by financial intake configuration")
     if not 1 <= page_size <= 50 or not 1 <= max_pages <= 200:

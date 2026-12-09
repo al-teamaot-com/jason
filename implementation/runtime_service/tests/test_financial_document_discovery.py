@@ -11,7 +11,7 @@ from jason_runtime.financial_statement_maintenance import SQLiteFinancialStateme
 
 def policy():
     return {
-        "schema_version": 1, "enabled": False,
+        "schema_version": 1, "enabled": True,
         "approved_mailboxes": ["lori@teamaot.com"],
         "detection_rules": {
             "subject_keywords": ["invoice", "statement"],
@@ -151,3 +151,14 @@ def test_incomplete_scan_never_persists_a_partial_daily_report(tmp_path):
     )
     assert scan["coverage_complete"] is False
     assert state.db.execute("SELECT count(*) FROM financial_statement_events").fetchone()[0] == 0
+
+
+def test_disabled_configuration_never_enters_provider_or_audit():
+    p = policy()
+    p["enabled"] = False
+    with pytest.raises(ValueError, match="disabled"):
+        discover(policy=p, mailbox="lori@teamaot.com",
+            start="2026-12-08T00:00:00Z", end="2026-12-09T00:00:00Z",
+            search=lambda **kw: (_ for _ in ()).throw(AssertionError("provider called")),
+            read=lambda **kw: {}, attachments=lambda **kw: {},
+            extract_identity=lambda *a: {})
