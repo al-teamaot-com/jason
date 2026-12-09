@@ -304,15 +304,31 @@ class MicrosoftGraphMailboxReader:
             raise ValueError("tenant and exact mailbox required")
         if not message_id.strip() or not attachment_id.strip():
             raise ValueError("exact message and attachment IDs required")
+        path = (
+            f"/users/{quote(mailbox.strip(), safe='')}/messages/"
+            f"{quote(message_id.strip(), safe='')}/attachments/"
+            f"{quote(attachment_id.strip(), safe='')}"
+        )
+        # Check small metadata *before* requesting a potentially large payload.
+        meta = self._get(
+            tenant_id=microsoft_tenant_id.strip(), path=path,
+            params={"$select": "id,name,size,isInline"},
+        )
+        if str(meta.get("id") or "") != attachment_id.strip():
+            raise ConnectorTransportError("attachment identity mismatch")
+        if str(meta.get("@odata.type") or "") != "#microsoft.graph.fileAttachment":
+            raise ConnectorTransportError("only embedded file attachments can be hashed")
+        if meta.get("isInline") is not False:
+            raise ConnectorTransportError("inline or unknown attachment is not eligible")
+        size = meta.get("size")
+        if not isinstance(size, int) or isinstance(size, bool) or size > max_bytes or size < 0:
+            raise ConnectorTransportError("attachment exceeds hashing limit or lacks valid size")
         response = self._get(
-            tenant_id=microsoft_tenant_id.strip(),
-            path=(
-                f"/users/{quote(mailbox.strip(), safe='')}/messages/"
-                f"{quote(message_id.strip(), safe='')}/attachments/"
-                f"{quote(attachment_id.strip(), safe='')}"
-            ),
+            tenant_id=microsoft_tenant_id.strip(), path=path,
             params={"$select": "id,name,size,isInline,contentBytes"},
         )
+        if response.get("size") != size:
+            raise ConnectorTransportError("attachment changed during hashing")
         if str(response.get("id") or "") != attachment_id.strip():
             raise ConnectorTransportError("attachment identity mismatch")
         attachment_type = str(response.get("@odata.type") or "")

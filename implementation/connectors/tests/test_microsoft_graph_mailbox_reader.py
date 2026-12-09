@@ -383,6 +383,9 @@ def test_attachment_sha256_reads_bounded_embedded_file_only():
     assert result["content_exposed"] is False
     assert "contentBytes" not in str(result) and "an original" not in str(result)
     assert transport.calls[0]["url"].endswith("/messages/msg-1/attachments/attachment-1")
+    assert len(transport.calls) == 2
+    assert "contentBytes" not in transport.calls[0]["params"]["$select"]
+    assert "contentBytes" in transport.calls[1]["params"]["$select"]
 
 
 @pytest.mark.parametrize("response", [
