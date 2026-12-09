@@ -25,3 +25,8 @@ Other statement identities remain unresolved, including one credit-card source w
 6. Before/after QBO, Ticket Core, SharePoint and Root image/drift readbacks. Stop and rollback through native Root release if a material regression occurs. Phase 2 SharePoint filing remains inactive.
 
 **Source tests are not live provider acceptance.** A candidate must not be offered to the signed Owner release path until the existing Root preflight identifies actual scoped images, dependency impact and rollback.
+
+## Concurrent-source coordination and validation status (December 9)
+- Integration coordination: #2541 #2944. Both edit `composition.py` for unrelated procurement/ticket/IT Glue Grafana wiring; their relevant hunks were reviewed against the finance-only auxiliary addition. Rebase/revalidate if either source merges first. No authority or production change is implied.
+- The existing maintenance loop retries provider failures with a 15-minute bounded cooldown instead of a tight loop. The same calendar day's successfully completed scan is not rerun automatically; the shared audit remains idempotent for intentional identical-interval replay.
+- Protected CI includes an unrelated PMv4 source pin mismatch: `tests/test_pmv4_c_immutable_builder.py` expects a November 17 watchdog source SHA-256 that differs from the source file already on protected `main`. The exact failing test was reproduced on unchanged main; do not repin a Root-observed watchdog without independently authenticated Root evidence. This is a CI blocker, not evidence that this optional finance dispatcher is unsafe or production-deployed.
