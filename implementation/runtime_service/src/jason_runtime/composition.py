@@ -2847,6 +2847,71 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
             actions=procurement_worker,
         )
 
+    # Optional read-only financial mail discovery uses the *existing* auxiliary
+    # process, JKD observe port and financial-statement audit. No new worker,
+    # scheduler, identity, grant, SQLite store or provider client is created.
+    financial_mail_discovery_maintenance = None
+    if maintenance_profile == "auxiliary":
+        finance_policy_path = os.getenv("JASON_FINANCIAL_DOCUMENT_DISCOVERY_POLICY_PATH", "").strip()
+        finance_state_path = os.getenv("JASON_FINANCIAL_STATEMENT_STATE_DB", "").strip()
+        if finance_policy_path and finance_state_path:
+            try:
+                if not (Path(finance_policy_path).is_absolute()
+                        and Path(finance_state_path).is_absolute()
+                        and Path(finance_policy_path).is_file()
+                        and Path(finance_state_path).is_file()):
+                    raise ValueError("existing finance policy/audit mounts are unavailable")
+                # Attach to the already provisioned financial statement audit.
+                # Do not create a new SQLite schema or reuse an unrelated DB.
+                import sqlite3
+                with sqlite3.connect(Path(finance_state_path).as_uri() + "?mode=ro", uri=True) as db:
+                    present = {row[0] for row in db.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table' AND name IN "
+                        "('financial_statement_events','financial_statement_runs')"
+                    )}
+                if present != {"financial_statement_events", "financial_statement_runs"}:
+                    raise ValueError("existing financial audit schema not installed")
+                import json
+                from .financial_document_discovery import validate_policy
+                from .financial_document_discovery_maintenance import (
+                    FinancialDocumentDiscoveryMaintenance,
+                    reviewed_mapping_evidence, verified_canonical_invoice_destination,
+                )
+                from .financial_statement_maintenance import SQLiteFinancialStatementState
+                from .autonomy_shadow_runtime import GovernedAutonomyReadPort
+                from autonomous_remediation.autonomous_principal import (
+                    AutonomousPrincipal, AutonomousRequestFactory,
+                )
+                finance_policy = validate_policy(json.loads(Path(finance_policy_path).read_text()))
+                service = finance_policy.get("service_identity")
+                if not isinstance(service, Mapping):
+                    raise ValueError("exact financial mail service identity is absent")
+                finance_requests = AutonomousRequestFactory(
+                    principal=AutonomousPrincipal(
+                        principal_id=service["subject_id"], organization_id="aot"),
+                    authority=identity_authority, capabilities=capabilities,
+                    approvals=approval_repository,
+                    execution_ledger=governed_execution_ledger,
+                    promotion_store=None,  # observe-only; no write/promotions
+                )
+                financial_mail_discovery_maintenance = FinancialDocumentDiscoveryMaintenance(
+                    reads=GovernedAutonomyReadPort(
+                        request_factory=finance_requests, orchestrator=orchestrator,
+                        client_id=service["client_id"],
+                        policy_id="aot-financial-document-discovery-read-v1"),
+                    policy_path=Path(finance_policy_path),
+                    state=SQLiteFinancialStatementState(finance_state_path),
+                    verify_mapping_evidence=reviewed_mapping_evidence,
+                    verify_canonical_destination=verified_canonical_invoice_destination,
+                )
+            except (OSError, ValueError, KeyError, TypeError, PermissionError):
+                # Do not crash Teams, QuickBooks, or ticket maintenance because
+                # the optional finance reader lacks installed trust/evidence.
+                import logging
+                logging.getLogger(__name__).error(
+                    "Finance mail discovery activation refused: configuration or prior audit unavailable"
+                )
+
     release_mobile_flow = None
     release_mobile_maintenance = None
     if settings.release_mobile_approval_mode in {
@@ -3216,6 +3281,7 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
             drmm_recent_alert_reconciliation_maintenance,
             procurement_billing_audit_maintenance,
             procurement_approval_maintenance,
+            financial_mail_discovery_maintenance,
             windows_time_source_shadow_maintenance,
             shadow_autonomy_maintenance,
         )
