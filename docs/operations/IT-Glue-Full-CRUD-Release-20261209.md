@@ -23,9 +23,16 @@ Schema operations affect the shared IT Glue account, rather than only the organi
 
 Source baseline of the isolated CRUD branch: `837cd961333435ec2e3722fdf8797216223b7c57`, branch `feature/itglue-full-crud-20261209`. This is an engineering baseline, **not a verified production rollback revision**.
 
+Source is published in [draft PR #3044](https://github.com/al-teamaot-com/jason/pull/3044), where the exact reviewed head, Git tree and hosted checks are recorded. The branch was reconciled with protected main `671477fec087421762438ba0111ed189daef9193` using an explicit merge parent to satisfy the existing ancestry gate. Main's two already-protected QuickBooks review-pointer/documentation changes were retained byte-for-byte. The PR delta remains the same 19 IT Glue/integration/test/release-plan files; protected main is not a substitute for the actual production baseline.
+
 [PR #2955](https://github.com/al-teamaot-com/jason/pull/2955) was inspected on December 9: open draft, head `9cd98e95d739802e0f106d60bddcae5044c6aaf0`, three changed files, not mergeable at that observation. It prepares the v4 writer activation in the existing coordinated host controller. Its exact v4 scope cannot authorize v5 CRUD automatically.
 
 The existing branch already contains independent mail-read activation changes to `extra_mount_required`, `config_fingerprint`, native argument construction, and live configuration verification. This CRUD branch reconciles #2955's narrow writer hook with those shared functions without importing the historical controller snapshot or modifying the mail-read path. Its source descriptor selects v5 explicitly; the parser continues to accept v4 with its original Runtime-only target. V5 requires both existing `jason-runtime` and `jason-mcp-pilot` targets, because MCP constructs a separate runtime application and must load the new registry, client-context selector and writer itself. The resulting configuration fingerprints and target scope differ, so an old v4 approval cannot stand in for the new release. This is the proposed source successor for the conflicting three-file activation delta in #2955; #2955 itself is not edited, merged, closed, or declared deployed by this preparation. Its independent admission gates remain applicable. Review both scopes together before source integration and run both activation suites.
+
+The seven-day active-overlap review also inspected these independent branches, without importing their unmerged source or authority:
+
+- [#3045](https://github.com/al-teamaot-com/jason/pull/3045), head `3137a3e27f86c0c3bdc0ee2bb2a1349bc9d52f91`, shares only the coordinated host helper. Its Lori-only finance-mail helper/constants and activation-selection branch can coexist with IT Glue's later bindings. Future integration must preserve its exact Runtime-only finance scope, and this branch's V4/V5 target, credential and shared-storage checks. Reconcile insertion conflicts explicitly and run both activation suites plus native/mail regressions before any reviewed Root successor.
+- [#2541](https://github.com/al-teamaot-com/jason/pull/2541), head `36ac27ee5d00e93c325d7ea4d6a8c774e6ac0040`, is the older 716-file Autotask Bundle branch. Its five overlapping IT Glue files match this branch's original baseline byte-for-byte. Preserve this incremental CRUD work; do not replace files with older copies. Its independent MCP membership-result additions must later coexist with the current licensed-Owner Product check and new client selector. Preserve #3025's newer coordinator-only receipt rule in the shared host file. That branch's source and native Autotask acceptance remain separate.
 
 The governed writer activation contract remains:
 
@@ -128,7 +135,7 @@ These fields are intentionally unsealed at engineering preparation. A missing va
 
 | Evidence | Current preparation state |
 | --- | --- |
-| Exact final source SHA and protected ancestry | Not yet sealed |
+| Exact final source SHA and protected ancestry | Engineering source and current-main ancestry recorded in PR #3044; final production projection and artifact scope not yet sealed |
 | Complete production-baseline-to-candidate inventory and scope digest | Not yet sealed |
 | Exact immutable runtime artifact/image digest | Not yet built or admitted by this document |
 | Focused test and existing-read regression evidence | 757 combined local cases passed; clean CI dependency verification passed 632 selected cases; associate this source evidence with the final published candidate |
