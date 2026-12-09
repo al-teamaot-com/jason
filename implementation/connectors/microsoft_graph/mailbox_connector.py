@@ -98,6 +98,16 @@ class MicrosoftGraphMailboxConnector:
                     if request.arguments.get("received_before") is not None
                     else None
                 ),
+                search_text=(
+                    str(request.arguments["search_text"])
+                    if request.arguments.get("search_text") is not None
+                    else None
+                ),
+                page_cursor=(
+                    str(request.arguments["page_cursor"])
+                    if request.arguments.get("page_cursor") is not None
+                    else None
+                ),
             )
         elif capability == "microsoft_graph.mail.message.read":
             data = self.reader.read_message(

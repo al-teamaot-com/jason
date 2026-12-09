@@ -907,7 +907,7 @@ def adapt_microsoft_graph_arguments(
 ) -> dict[str, Any]:
     if capability_name == COMMUNICATION_MAIL_MESSAGE_SEARCH:
         result = {"mailbox": _mailbox_address(arguments)}
-        for key in ("sender", "received_after", "received_before", "page_size"):
+        for key in ("sender", "received_after", "received_before", "page_size", "search_text", "page_cursor"):
             if arguments.get(key) is not None:
                 result[key] = arguments[key]
         return result

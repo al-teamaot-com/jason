@@ -195,3 +195,169 @@ def test_folder_resolution_rejects_mismatched_graph_folder_identity():
             mailbox="buyer@teamaot.com",
             message_id="msg-1",
         )
+
+
+
+def test_search_text_uses_provider_full_text_without_silent_filter_loss():
+    transport = Transport({"value": [
+        {"id": "msg-1", "subject": "Invoice for consulting"}
+    ]})
+    reader = MicrosoftGraphMailboxReader(tokens=Tokens(), transport=transport)
+    result = reader.search_messages(
+        microsoft_tenant_id="tenant-1",
+        mailbox="buyer@teamaot.com",
+        search_text="1,012.19",
+        sender="vendor@example.com",
+        received_after="2026-01-01T00:00:00Z",
+        received_before="2026-12-08T00:00:00Z",
+    )
+    params = transport.calls[0]["params"]
+    assert params["$search"] == (
+        "1,012.19 from:vendor@example.com "
+        "received>=2026-01-01 received<=2026-12-08"
+    )
+    assert "$filter" not in params and "$orderby" not in params
+    assert result["items"][0]["id"] == "msg-1"
+    assert result["coverage_complete"] is True
+    assert result["next_page_cursor"] is None
+
+
+def test_search_pagination_follows_provider_cursor_without_restarting_at_page_one():
+    link = (
+        "https://graph.microsoft.com/v1.0/users/buyer%40teamaot.com/messages"
+        "?%24top=1&%24search=invoice&%24skip=1"
+    )
+
+    class PagedTransport:
+        def __init__(self):
+            self.calls = []
+
+        def request(self, **kwargs):
+            self.calls.append(kwargs)
+            if len(self.calls) == 1:
+                return {"value": [{"id": "first"}], "@odata.nextLink": link}
+            return {"value": [{"id": "second"}]}
+
+    transport = PagedTransport()
+    reader = MicrosoftGraphMailboxReader(tokens=Tokens(), transport=transport)
+    first = reader.search_messages(
+        microsoft_tenant_id="tenant-1",
+        mailbox="buyer@teamaot.com",
+        maximum_records=1,
+        search_text="invoice",
+    )
+    assert first["next_page_cursor"] == link
+    assert first["coverage_complete"] is False
+    second = reader.search_messages(
+        microsoft_tenant_id="tenant-1",
+        mailbox="buyer@teamaot.com",
+        maximum_records=1,
+        search_text="invoice",
+        page_cursor=first["next_page_cursor"],
+    )
+    assert [a["id"] for a in second["items"]] == ["second"]
+    assert transport.calls[1]["params"]["$skip"] == "1"
+    assert second["coverage_complete"] is False  # exact page size: conservative
+
+
+def test_search_cursor_cannot_switch_mailboxes_or_change_query():
+    transport = Transport({"value": []})
+    reader = MicrosoftGraphMailboxReader(tokens=Tokens(), transport=transport)
+    for url in (
+        "https://graph.microsoft.com/v1.0/users/other%40teamaot.com/messages"
+        "?%24top=1&%24search=invoice&%24skip=1",
+        "https://evil.example/v1.0/users/buyer%40teamaot.com/messages"
+        "?%24top=1&%24search=invoice&%24skip=1",
+        "https://graph.microsoft.com/v1.0/users/buyer%40teamaot.com/messages"
+        "?%24top=1&%24search=other&%24skip=1",
+    ):
+        with pytest.raises(ValueError, match="continuation"):
+            reader.search_messages(
+                microsoft_tenant_id="tenant-1",
+                mailbox="buyer@teamaot.com",
+                maximum_records=1,
+                search_text="invoice",
+                page_cursor=url,
+            )
+    assert transport.calls == []
+
+
+def test_connector_search_text_still_requires_exact_mailbox_allowlist():
+    transport = Transport({"value": [{"id": "found"}]})
+    connector = MicrosoftGraphMailboxConnector(
+        reader=MicrosoftGraphMailboxReader(tokens=Tokens(), transport=transport),
+        bindings=Bindings(),
+        approved_mailboxes=frozenset({"buyer@teamaot.com"}),
+        audit=Audit(),
+    )
+    result = connector.execute(ConnectorRequest(
+        context=context("microsoft_graph.mail.message.search"),
+        arguments={"mailbox": "buyer@teamaot.com", "search_text": "invoice"},
+    ))
+    assert result.data["items"][0]["id"] == "found"
+    assert transport.calls[0]["params"]["$search"] == "invoice"
+    with pytest.raises(Exception, match="not approved"):
+        connector.execute(ConnectorRequest(
+            context=context("microsoft_graph.mail.message.search"),
+            arguments={"mailbox": "other@teamaot.com", "search_text": "invoice"},
+        ))
+
+
+def test_sparse_provider_cursor_keeps_full_text_filter_on_every_page():
+    transport = Transport({"value": []})
+    reader = MicrosoftGraphMailboxReader(tokens=Tokens(), transport=transport)
+    cursor = (
+        "https://graph.microsoft.com/v1.0/users/buyer%40teamaot.com/messages"
+        "?%24skip=10"
+    )
+    reader.search_messages(
+        microsoft_tenant_id="tenant-1",
+        mailbox="buyer@teamaot.com",
+        search_text="vendor renewal",
+        page_cursor=cursor,
+    )
+    assert transport.calls[0]["params"]["$search"] == "vendor renewal"
+    assert transport.calls[0]["params"]["$skip"] == "10"
+
+
+def test_orchestrator_preserves_full_text_and_page_cursor_arguments():
+    from orchestrator.provider_read_argument_adapter import (
+        adapt_microsoft_graph_arguments,
+    )
+    from orchestrator.provider_read_capability_catalog import (
+        COMMUNICATION_MAIL_MESSAGE_SEARCH,
+    )
+
+    supplied = {
+        "mailbox": "Buyer@TeamAOT.com",
+        "search_text": "quoted proposal",
+        "page_cursor": "opaque-cursor",
+        "page_size": 20,
+        "received_after": "2025-01-01T00:00:00Z",
+    }
+    adapted = adapt_microsoft_graph_arguments(
+        COMMUNICATION_MAIL_MESSAGE_SEARCH, supplied
+    )
+    assert adapted["mailbox"] == "buyer@teamaot.com"
+    assert adapted["search_text"] == supplied["search_text"]
+    assert adapted["page_cursor"] == supplied["page_cursor"]
+    assert adapted["page_size"] == 20
+    assert adapted["received_after"] == supplied["received_after"]
+
+
+def test_manifest_declares_all_full_text_search_selectors():
+    from connectors.microsoft_graph.capability_manifest import (
+        build_microsoft_graph_manifest,
+    )
+    manifest = build_microsoft_graph_manifest()
+    mail = next(
+        r for r in manifest.resources
+        if r.resource_type == "communication_mail_message"
+    )
+    selectors = {selector.name for selector in mail.selectors}
+    search = next(
+        operation for operation in mail.operations
+        if operation.operation_id == "communication.mail.message.search"
+    )
+    assert set(search.selector_names) <= selectors
+    assert {"search_text", "page_cursor"} <= selectors

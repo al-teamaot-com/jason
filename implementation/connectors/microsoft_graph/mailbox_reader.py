@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import date
 from time import sleep
 from typing import Any, Callable, Mapping, Protocol
-from urllib.parse import quote
+from urllib.parse import parse_qsl, quote, unquote, urlsplit
 
 from connectors.core.contracts import ConnectorTransportError, HttpTransport
 
@@ -41,6 +42,8 @@ class MicrosoftGraphMailboxReader:
         sender: str | None = None,
         received_after: str | None = None,
         received_before: str | None = None,
+        search_text: str | None = None,
+        page_cursor: str | None = None,
     ) -> Mapping[str, Any]:
         tenant = microsoft_tenant_id.strip()
         mailbox_address = mailbox.strip()
@@ -73,8 +76,35 @@ class MicrosoftGraphMailboxReader:
             ),
             "$orderby": "receivedDateTime desc",
         }
-        if filters:
+        if search_text is not None:
+            term = search_text.strip()
+            if not term or len(term) > 512 or any(ord(ch) < 32 for ch in term):
+                raise ValueError("search_text must be 1-512 printable characters")
+            terms = [term]
+            if sender:
+                terms.append(f"from:{sender.strip()}")
+            for name, value, op in (
+                ("received_after", received_after, ">="),
+                ("received_before", received_before, "<="),
+            ):
+                if value:
+                    day = value.strip()[:10]
+                    try:
+                        day = date.fromisoformat(day).isoformat()
+                    except ValueError as error:
+                        raise ValueError(
+                            f"{name} must be an ISO date or timestamp"
+                        ) from error
+                    terms.append(f"received{op}{day}")
+            params.pop("$orderby")
+            params["$search"] = " ".join(terms)
+        elif filters:
             params["$filter"] = " and ".join(filters)
+
+        if page_cursor is not None:
+            params = self._validate_page_cursor(
+                page_cursor, mailbox_address, params
+            )
 
         response = self._get(
             tenant_id=tenant,
@@ -98,11 +128,57 @@ class MicrosoftGraphMailboxReader:
                     "Microsoft mailbox search returned an invalid record"
                 )
             items.append(self._project_message(item, include_body=False))
+        next_link = response.get("@odata.nextLink")
+        if next_link is not None and not isinstance(next_link, str):
+            raise ConnectorTransportError("Invalid Microsoft mail continuation")
         return {
             "mailbox": mailbox_address.casefold(),
             "items": items,
             "count": len(items),
+            "next_page_cursor": next_link,
+            "coverage_complete": next_link is None and len(items) < maximum,
         }
+
+    @staticmethod
+    def _validate_page_cursor(
+        cursor: str,
+        mailbox: str,
+        expected: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        parsed = urlsplit(cursor)
+        path = f"/v1.0/users/{mailbox.casefold()}/messages"
+        if (
+            parsed.scheme != "https"
+            or parsed.hostname != "graph.microsoft.com"
+            or parsed.port is not None
+            or parsed.username is not None
+            or parsed.password is not None
+            or unquote(parsed.path).casefold() != path
+            or parsed.fragment
+        ):
+            raise ValueError("mail continuation must stay in the same approved mailbox")
+        pairs = parse_qsl(parsed.query, keep_blank_values=True)
+        if len(dict(pairs)) != len(pairs):
+            raise ValueError("duplicate mail continuation query parameter")
+        values = dict(pairs)
+        allowed = set(expected) | {"$skip", "$skiptoken", "$skipToken"}
+        if not values or set(values) - allowed:
+            raise ValueError("unrecognized mail continuation query parameter")
+        if not any(key in values for key in ("$skip", "$skiptoken", "$skipToken")):
+            raise ValueError("mail continuation is missing its page token")
+        if "$skip" in values:
+            try:
+                if int(values["$skip"]) <= 0:
+                    raise ValueError("mail continuation must advance")
+            except (TypeError, ValueError) as error:
+                raise ValueError("mail continuation has an invalid offset") from error
+        for key, value in expected.items():
+            if key in values and str(values[key]) != str(value):
+                raise ValueError("mail continuation changed the original search scope")
+        for key in ("$search", "$filter"):
+            if key in values and key not in expected:
+                raise ValueError("mail continuation changed the original search scope")
+        return {**expected, **values}
 
     def read_message(
         self,
