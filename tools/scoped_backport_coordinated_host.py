@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import subprocess
 import stat
 import tempfile
 import time
@@ -69,6 +70,19 @@ IT_GLUE_CLAIMS_PATH = Path("/var/lib/jason/authority/itglue-create-claims.sqlite
 IT_GLUE_WRITE_BINDS = tuple(("bind", str(IT_GLUE_WRITE_HOST / key),
                               IT_GLUE_WRITE_DEST + "/" + key, False)
                              for key in ("role_id", "secret_id"))
+
+
+# Exact Phase 1 configuration activation. Never a generic environment or
+# provider-grant port; the Root-owned live image remains read-only.
+FINANCE_LORI_PROFILE = "aot-finance-lori-only-policy-v1"
+FINANCE_LORI_SOURCE = "config/financial-document-discovery-v1.json"
+FINANCE_LORI_MAILBOX = "lori@teamaot.com"
+FINANCE_LORI_SUBJECT = "jason-financial-mail-intake"
+FINANCE_LORI_CLIENT = "client-aot-internal"
+FINANCE_LORI_TENANT = "f7054323-d52b-4863-8c2f-1898f0b6077c"
+FINANCE_LORI_OBJECT = "9c1f68eb-97b3-4952-9d8b-839e1820c29e"
+FINANCE_LORI_ENV_KEY = "JASON_FINANCIAL_DOCUMENT_DISCOVERY_POLICY_PATH"
+FINANCE_LORI_IMAGE_PATH = "/app/config/financial-document-discovery-v1.json"
 
 
 # These exact paths are part of the independently reviewed installation.
@@ -789,6 +803,72 @@ def require_shared_it_glue_claim_storage(containers: Mapping[str, Mapping]) -> N
         deny("COORDINATED_IT_GLUE_CLAIM_STORAGE_DIFFERS")
 
 
+def finance_lori_policy_environment(repo: Path, manifest: Mapping) -> dict[str, dict[str, str]]:
+    """Admit exactly the already reviewed *disabled to enabled* Lori policy.
+
+    The candidate and protected-main policy blobs must be identical, and the
+    one changed configuration field must be the enable bit. All existing
+    identity/tenant/ownership/mapping constraints remain immutable.
+    No additional container target, mount, or environment key is admitted.
+    """
+    m = co.validate_manifest(manifest)
+    if (m["schema_version"] != "3.0"
+            or m["profile"] != FINANCE_LORI_PROFILE
+            or m["standing_authority"] is not False
+            or m["provider_writes_allowed"] is not False
+            or [t["name"] for t in m["targets"]] != ["jason-runtime"]
+            or len(m["projections"]) != 1):
+        deny("FINANCE_LORI_POLICY_RELEASE_SCOPE")
+    t = m["targets"][0]
+    p = m["projections"][t["projection"]]
+    if p["changed_files"] != [FINANCE_LORI_SOURCE]:
+        deny("FINANCE_LORI_POLICY_CHANGED_PATHS")
+
+    def exact_blob(revision: str) -> tuple[bytes, dict]:
+        try:
+            raw = co._git(repo, "show", revision + ":" + FINANCE_LORI_SOURCE)
+            if not 0 < len(raw) <= 16384:
+                raise ValueError("unbounded policy")
+            def unique_pairs(pairs):
+                values = {}
+                for key, value in pairs:
+                    if key in values:
+                        raise ValueError("duplicate financial policy key")
+                    values[key] = value
+                return values
+            result = json.loads(raw, object_pairs_hook=unique_pairs)
+            if not isinstance(result, dict):
+                raise ValueError("policy is not an object")
+            return raw, result
+        except (ValueError, TypeError, subprocess.CalledProcessError):
+            deny("FINANCE_LORI_POLICY_SOURCE_NOT_PINNED")
+
+    old_bytes, old = exact_blob(p["rollback_sha"])
+    new_bytes, new = exact_blob(p["candidate_sha"])
+    reviewed_bytes, reviewed = exact_blob(m["protected_main_sha"])
+    # Exact serialized content, not merely equivalent parsed JSON: no
+    # unrelated whitespace, duplicate-key, mapping or mailbox change.
+    if (old_bytes.count(b'"enabled": false') != 1
+            or new_bytes != old_bytes.replace(b'"enabled": false', b'"enabled": true', 1)
+            or reviewed_bytes != new_bytes):
+        deny("FINANCE_LORI_POLICY_BYTES_NOT_EXACT")
+    if (old.get("schema_version") != 1
+            or old.get("enabled") is not False
+            or old.get("approved_mailboxes") != [FINANCE_LORI_MAILBOX]
+            or old.get("vendor_mappings") != []
+            or old.get("account_mappings") != []
+            or not isinstance(old.get("service_identity"), dict)
+            or old["service_identity"].get("subject_id") != FINANCE_LORI_SUBJECT
+            or old["service_identity"].get("mailbox") != FINANCE_LORI_MAILBOX
+            or old["service_identity"].get("client_id") != FINANCE_LORI_CLIENT
+            or old["service_identity"].get("microsoft_tenant_id") != FINANCE_LORI_TENANT
+            or old["service_identity"].get("microsoft_object_id") != FINANCE_LORI_OBJECT
+            or new != dict(old, enabled=True)
+            or reviewed != new):
+        deny("FINANCE_LORI_POLICY_IDENTITY_OR_CONTENT_DRIFT")
+    return {"jason-runtime": {FINANCE_LORI_ENV_KEY: FINANCE_LORI_IMAGE_PATH}}
+
+
 def exact_original(item: Mapping, target: Mapping) -> bool:
     return (item.get("Id") == target["rollback_container_id"]
             and item.get("Image") == target["rollback_image"]
@@ -1058,6 +1138,8 @@ class CoordinatedHost(NativeScopedBackportHost):
                         or info.st_gid != 1000 or stat.S_IMODE(info.st_mode) != 0o640
                         or info.st_nlink != 1 or not 0 < info.st_size <= 8192):
                     deny("MAIL_READ_OPENBAO_CREDENTIAL_CUSTODY")
+        elif manifest["profile"] == FINANCE_LORI_PROFILE:
+            self.canary_environment = finance_lori_policy_environment(self.repo, manifest)
         elif manifest["standing_authority"] is True:
             self.canary_environment = co.source_environment(manifest)
         else:

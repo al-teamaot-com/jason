@@ -1,0 +1,364 @@
+{
+  "baseline_revision": "cf1d171d3b63941688b0d7a44713a5d9cf1ece54",
+  "changed_file_count": 13,
+  "changed_files": [
+    "config/integrations/it-glue-governed-write-activation.json",
+    "implementation/connectors/core/openbao_secrets.py",
+    "implementation/connectors/it_glue/configuration_note_update.py",
+    "implementation/connectors/it_glue/create_claim_store.py",
+    "implementation/connectors/it_glue/document_image_write.py",
+    "implementation/connectors/it_glue/document_section_write.py",
+    "implementation/connectors/it_glue/flexible_asset_schema_write.py",
+    "implementation/connectors/it_glue/governed_attachment_write.py",
+    "implementation/connectors/it_glue/governed_record_delete.py",
+    "implementation/connectors/it_glue/governed_record_write.py",
+    "implementation/connectors/it_glue/record_integrity.py",
+    "implementation/runtime_service/src/jason_runtime/composition.py",
+    "implementation/runtime_service/src/jason_runtime/it_glue_record_management.py"
+  ],
+  "component": "runtime",
+  "diff_added_lines": 3369,
+  "diff_deleted_lines": 3,
+  "files": [
+    {
+      "baseline_bytes": 0,
+      "baseline_sha256": null,
+      "byte_identical_to_pinned_source": true,
+      "change": "added",
+      "hunks": [
+        {
+          "header": "@@ -0,0 +1,6 @@",
+          "sha256": "1889099599728c5d90ea0e4b65d009c2268dfaa0fd46994f26b1f8ee711119d4",
+          "source_mapping": "Byte-for-byte pinned source file; no projection adaptation."
+        }
+      ],
+      "mode": "100644",
+      "path": "config/integrations/it-glue-governed-write-activation.json",
+      "pinned_source_revision": "ae074ce239e1877cee4a49918f83d232b33ad1a2",
+      "pinned_source_sha256": "bfff2da612a49ed3de7782a2d86811161d0337aeb5b9a7f41e31b3895a382736",
+      "projected_bytes": 121,
+      "projected_git_blob": "e57711dddd0e29f1ebfb271c161216a69cd8e9f4",
+      "projected_sha256": "bfff2da612a49ed3de7782a2d86811161d0337aeb5b9a7f41e31b3895a382736",
+      "provenance": "Byte-for-byte pinned source file; no projection adaptation."
+    },
+    {
+      "baseline_bytes": 12876,
+      "baseline_sha256": "fb614a0089b682f88994639b8924ac78b0e3908834bdcf6399d2786625bba515",
+      "byte_identical_to_pinned_source": false,
+      "change": "modified",
+      "hunks": [
+        {
+          "header": "@@ -44,6 +44,17 @@ class OpenBaoHttpError(OpenBaoSecretResolutionError):",
+          "sha256": "44c09bf2fae4952bec00269af950aa17f6675dd0b95dc8e029e31ca6326a5fb7",
+          "source_mapping": "Exact IT_GLUE_VENDOR_KEY_PATH, IT_GLUE_WRITE_SHARED_MAPPINGS and IT_GLUE_WRITE_SHARED_FIELDS source block only; existing read aliases and unrelated provider mappings preserved."
+        }
+      ],
+      "mode": "100644",
+      "path": "implementation/connectors/core/openbao_secrets.py",
+      "pinned_source_revision": "ae074ce239e1877cee4a49918f83d232b33ad1a2",
+      "pinned_source_sha256": "eb170277f31e602be7d70d62025185110b9c91b7a04a59621abe03d7260364bf",
+      "projected_bytes": 13394,
+      "projected_git_blob": "c21517b09c6cb19941b6280893b295e41f58baf7",
+      "projected_sha256": "1384c744282e3bdc863ef45317dcffa1a9c893e4cb90175747e002c1badb3a63",
+      "provenance": "Exact IT_GLUE_VENDOR_KEY_PATH, IT_GLUE_WRITE_SHARED_MAPPINGS and IT_GLUE_WRITE_SHARED_FIELDS source block only; existing read aliases and unrelated provider mappings preserved."
+    },
+    {
+      "baseline_bytes": 11781,
+      "baseline_sha256": "f92235ffc26b2a390a7e0f424fec3081c5f5ce151b4bb378bf9d27a8dc6cb427",
+      "byte_identical_to_pinned_source": true,
+      "change": "modified",
+      "hunks": [
+        {
+          "header": "@@ -46,7 +46,13 @@ def _digest(value: str) -> str:",
+          "sha256": "9204071dc526dcdb57d10f40ea82a7c65f9c0fc74af5c791aa97070bc659350d",
+          "source_mapping": "Byte-for-byte pinned source file; no projection adaptation."
+        },
+        {
+          "header": "@@ -66,6 +72,12 @@ class ItGlueConfigurationNoteUpdateConnector:",
+          "sha256": "9290466d15ce6279e9ce01f431733255770bb582f766d56221c0eda76f5fb8f0",
+          "source_mapping": "Byte-for-byte pinned source file; no projection adaptation."
+        },
+        {
+          "header": "@@ -110,7 +122,7 @@ class ItGlueConfigurationNoteUpdateConnector:",
+          "sha256": "6a8fddfdfa2f865fa51d0436c0f576932034e17578ddef47f245e01bf803bd56",
+          "source_mapping": "Byte-for-byte pinned source file; no projection adaptation."
+        },
+        {
+          "header": "@@ -131,6 +143,9 @@ class ItGlueConfigurationNoteUpdateConnector:",
+          "sha256": "969e3ef0c59915d29c19073af8d2e593e424ac1246e8fd131a78cee214f89104",
+          "source_mapping": "Byte-for-byte pinned source file; no projection adaptation."
+        },
+        {
+          "header": "@@ -221,7 +236,7 @@ class ItGlueConfigurationNoteUpdateConnector:",
+          "sha256": "bd74979801b87d55c90313f727b56925093cf70f4b4a2093b0cec4c512ea7b84",
+          "source_mapping": "Byte-for-byte pinned source file; no projection adaptation."
+        }
+      ],
+      "mode": "100644",
+      "path": "implementation/connectors/it_glue/configuration_note_update.py",
+      "pinned_source_revision": "ae074ce239e1877cee4a49918f83d232b33ad1a2",
+      "pinned_source_sha256": "deca80b1c552dea102b60494380b9d401003d8cdd4ca5e364e94ad3b9a8b7940",
+      "projected_bytes": 12627,
+      "projected_git_blob": "c359def5546f597470ce3491c2f49b5a62f8ac7b",
+      "projected_sha256": "deca80b1c552dea102b60494380b9d401003d8cdd4ca5e364e94ad3b9a8b7940",
+      "provenance": "Byte-for-byte pinned source file; no projection adaptation."
+    },
+    {
+      "baseline_bytes": 0,
+      "baseline_sha256": null,
+      "byte_identical_to_pinned_source": true,
+      "change": "added",
+      "hunks": [
+        {
+          "header": "@@ -0,0 +1,154 @@",
+          "sha256": "bfdadfc64d81562e6dcde3d26f2809236808c23a40a31d6f5a95c98eb4399edb",
+          "source_mapping": "Byte-for-byte pinned source file; no projection adaptation."
+        }
+      ],
+      "mode": "100644",
+      "path": "implementation/connectors/it_glue/create_claim_store.py",
+      "pinned_source_revision": "ae074ce239e1877cee4a49918f83d232b33ad1a2",
+      "pinned_source_sha256": "bd10437575e0e1d6a0697ec74f0172d9961fca6a5e5e67eb2d2b26c55b7808cd",
+      "projected_bytes": 6323,
+      "projected_git_blob": "e750288c1e82a64aa455206861f20a53dd40cfed",
+      "projected_sha256": "bd10437575e0e1d6a0697ec74f0172d9961fca6a5e5e67eb2d2b26c55b7808cd",
+      "provenance": "Byte-for-byte pinned source file; no projection adaptation."
+    },
+    {
+      "baseline_bytes": 0,
+      "baseline_sha256": null,
+      "byte_identical_to_pinned_source": true,
+      "change": "added",
+      "hunks": [
+        {
+          "header": "@@ -0,0 +1,212 @@",
+          "sha256": "657bc4554f790a478f7778ee69ff23ad0b81e15deabe98b40564d3755982a280",
+          "source_mapping": "Byte-for-byte pinned source file; no projection adaptation."
+        }
+      ],
+      "mode": "100644",
+      "path": "implementation/connectors/it_glue/document_image_write.py",
+      "pinned_source_revision": "ae074ce239e1877cee4a49918f83d232b33ad1a2",
+      "pinned_source_sha256": "c7a60e50deb9942bd3ce482f4a771d04bf586b6a6fc10a0340446864cc5d538d",
+      "projected_bytes": 9950,
+      "projected_git_blob": "df9bdc908058e55edbb45c10e28bd27bf3a4e7e2",
+      "projected_sha256": "c7a60e50deb9942bd3ce482f4a771d04bf586b6a6fc10a0340446864cc5d538d",
+      "provenance": "Byte-for-byte pinned source file; no projection adaptation."
+    },
+    {
+      "baseline_bytes": 0,
+      "baseline_sha256": null,
+      "byte_identical_to_pinned_source": true,
+      "change": "added",
+      "hunks": [
+        {
+          "header": "@@ -0,0 +1,306 @@",
+          "sha256": "5dfba2949ecc4ace771cbb1c901ff944d1c539d7559ecaeed18f2d2e6ba8602c",
+          "source_mapping": "Byte-for-byte pinned source file; no projection adaptation."
+        }
+      ],
+      "mode": "100644",
+      "path": "implementation/connectors/it_glue/document_section_write.py",
+      "pinned_source_revision": "ae074ce239e1877cee4a49918f83d232b33ad1a2",
+      "pinned_source_sha256": "fedef63ad51f22ab9087a3ad9151d9ae96b39ce9c7651fb9e0117ab5945283f1",
+      "projected_bytes": 14955,
+      "projected_git_blob": "1be2027607f835d82b3fe49919f8f395b54d742d",
+      "projected_sha256": "fedef63ad51f22ab9087a3ad9151d9ae96b39ce9c7651fb9e0117ab5945283f1",
+      "provenance": "Byte-for-byte pinned source file; no projection adaptation."
+    },
+    {
+      "baseline_bytes": 0,
+      "baseline_sha256": null,
+      "byte_identical_to_pinned_source": true,
+      "change": "added",
+      "hunks": [
+        {
+          "header": "@@ -0,0 +1,700 @@",
+          "sha256": "a55e789e61be0bc4907d4b95bdde59f7e1f61c18d2d1f821246275acb287721e",
+          "source_mapping": "Byte-for-byte pinned source file; no projection adaptation."
+        }
+      ],
+      "mode": "100644",
+      "path": "implementation/connectors/it_glue/flexible_asset_schema_write.py",
+      "pinned_source_revision": "ae074ce239e1877cee4a49918f83d232b33ad1a2",
+      "pinned_source_sha256": "461b88334889a7ce20ee11c9269637c5347538a53c6fde4ae41a286dff14ee87",
+      "projected_bytes": 37263,
+      "projected_git_blob": "199a41d0c0e702bcef8a56a50c683d431c48153e",
+      "projected_sha256": "461b88334889a7ce20ee11c9269637c5347538a53c6fde4ae41a286dff14ee87",
+      "provenance": "Byte-for-byte pinned source file; no projection adaptation."
+    },
+    {
+      "baseline_bytes": 0,
+      "baseline_sha256": null,
+      "byte_identical_to_pinned_source": true,
+      "change": "added",
+      "hunks": [
+        {
+          "header": "@@ -0,0 +1,315 @@",
+          "sha256": "da0e3fc4db45ef02b46abb32f1008a39c119d6d1ce8c12a8e7c31f1f6a7fc571",
+          "source_mapping": "Byte-for-byte pinned source file; no projection adaptation."
+        }
+      ],
+      "mode": "100644",
+      "path": "implementation/connectors/it_glue/governed_attachment_write.py",
+      "pinned_source_revision": "ae074ce239e1877cee4a49918f83d232b33ad1a2",
+      "pinned_source_sha256": "ec493214e8d0e1f2f9d8889bf541ffcd92c3edce03495e756dc1e627b244d804",
+      "projected_bytes": 15347,
+      "projected_git_blob": "313e0e0c948fd5592901909b2df7f262488f8dbf",
+      "projected_sha256": "ec493214e8d0e1f2f9d8889bf541ffcd92c3edce03495e756dc1e627b244d804",
+      "provenance": "Byte-for-byte pinned source file; no projection adaptation."
+    },
+    {
+      "baseline_bytes": 0,
+      "baseline_sha256": null,
+      "byte_identical_to_pinned_source": true,
+      "change": "added",
+      "hunks": [
+        {
+          "header": "@@ -0,0 +1,334 @@",
+          "sha256": "67364aed26699cf5cc3317bc36a5ea69933bbdbe3a092cfeb4f473e1197f0dc0",
+          "source_mapping": "Byte-for-byte pinned source file; no projection adaptation."
+        }
+      ],
+      "mode": "100644",
+      "path": "implementation/connectors/it_glue/governed_record_delete.py",
+      "pinned_source_revision": "ae074ce239e1877cee4a49918f83d232b33ad1a2",
+      "pinned_source_sha256": "7eb09a50801a92a00a254495edd7ffda01828ac5dd2e5037f785389472e0d96d",
+      "projected_bytes": 16573,
+      "projected_git_blob": "6026f74e164cd5af63e5d2b468357ca10c6fb8f9",
+      "projected_sha256": "7eb09a50801a92a00a254495edd7ffda01828ac5dd2e5037f785389472e0d96d",
+      "provenance": "Byte-for-byte pinned source file; no projection adaptation."
+    },
+    {
+      "baseline_bytes": 0,
+      "baseline_sha256": null,
+      "byte_identical_to_pinned_source": true,
+      "change": "added",
+      "hunks": [
+        {
+          "header": "@@ -0,0 +1,607 @@",
+          "sha256": "969991082fe29459246009689c1a11a1b32e82c1fc7ff0f2270ca9e9900ec142",
+          "source_mapping": "Byte-for-byte pinned source file; no projection adaptation."
+        }
+      ],
+      "mode": "100644",
+      "path": "implementation/connectors/it_glue/governed_record_write.py",
+      "pinned_source_revision": "ae074ce239e1877cee4a49918f83d232b33ad1a2",
+      "pinned_source_sha256": "9f3de4071bcbddefd2a9e07609ea69b4544bee45a161cbab0d62dc488e487c5f",
+      "projected_bytes": 33484,
+      "projected_git_blob": "897d33013e2a2e43dfb158a0c7e66b4dba3d4bb1",
+      "projected_sha256": "9f3de4071bcbddefd2a9e07609ea69b4544bee45a161cbab0d62dc488e487c5f",
+      "provenance": "Byte-for-byte pinned source file; no projection adaptation."
+    },
+    {
+      "baseline_bytes": 0,
+      "baseline_sha256": null,
+      "byte_identical_to_pinned_source": true,
+      "change": "added",
+      "hunks": [
+        {
+          "header": "@@ -0,0 +1,178 @@",
+          "sha256": "28db8f67c97412610ee8dc6a7ea2e416552b1cb7d302ba98bebc3f09afc14adb",
+          "source_mapping": "Byte-for-byte pinned source file; no projection adaptation."
+        }
+      ],
+      "mode": "100644",
+      "path": "implementation/connectors/it_glue/record_integrity.py",
+      "pinned_source_revision": "ae074ce239e1877cee4a49918f83d232b33ad1a2",
+      "pinned_source_sha256": "2a7541548b79be1d4eb7813db2875416aea00a1b6527095bdbd7bd262b0ad07c",
+      "projected_bytes": 9185,
+      "projected_git_blob": "24124a16b23a3c3a29c2093fc0a7d427799d5c0b",
+      "projected_sha256": "2a7541548b79be1d4eb7813db2875416aea00a1b6527095bdbd7bd262b0ad07c",
+      "provenance": "Byte-for-byte pinned source file; no projection adaptation."
+    },
+    {
+      "baseline_bytes": 148122,
+      "baseline_sha256": "38ba4043ddec2f624df50551466ba926c7993c2abe2b27b9cfef5d57d5e930f1",
+      "byte_identical_to_pinned_source": false,
+      "change": "modified",
+      "hunks": [
+        {
+          "header": "@@ -32,6 +32,12 @@ from jason_runtime.dnsfilter_mcp_mutation import (",
+          "sha256": "d84caad5d886fc9f41809072de076b5cfe4d5fa0af8ac267c4bc1236139027b4",
+          "source_mapping": "Four exact source blocks: import IT Glue write functions; register foundation; build MSA verifier and writer using existing boundaries/auth/audit; register write invoker. All other baseline composition retained."
+        },
+        {
+          "header": "@@ -1614,6 +1620,9 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:",
+          "sha256": "c95908410b671099e881848305feae2646089cf4da8c918c9ff6165c124d3f16",
+          "source_mapping": "Four exact source blocks: import IT Glue write functions; register foundation; build MSA verifier and writer using existing boundaries/auth/audit; register write invoker. All other baseline composition retained."
+        },
+        {
+          "header": "@@ -2150,6 +2159,28 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:",
+          "sha256": "10eb00f54335b8403271bcfc0ebae08b504979ee87a5059d3087dbf9df0fe974",
+          "source_mapping": "Four exact source blocks: import IT Glue write functions; register foundation; build MSA verifier and writer using existing boundaries/auth/audit; register write invoker. All other baseline composition retained."
+        },
+        {
+          "header": "@@ -2318,6 +2349,10 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:",
+          "sha256": "a7fc2ab145863ecfa3a2231a4058a92ef0a84d469d5447f4cfd5774e3b4c4310",
+          "source_mapping": "Four exact source blocks: import IT Glue write functions; register foundation; build MSA verifier and writer using existing boundaries/auth/audit; register write invoker. All other baseline composition retained."
+        }
+      ],
+      "mode": "100644",
+      "path": "implementation/runtime_service/src/jason_runtime/composition.py",
+      "pinned_source_revision": "ae074ce239e1877cee4a49918f83d232b33ad1a2",
+      "pinned_source_sha256": "1fe192613a0304f70abafa726e97738db4495f89f5e41126376e3546bee2bf81",
+      "projected_bytes": 149400,
+      "projected_git_blob": "b4e9b85d05d3c1020589840dd4140a2f64292848",
+      "projected_sha256": "512d876c6d1d1c644f6cde21f65c8d748c3aed08397f51ebdacf0797ea45931c",
+      "provenance": "Four exact source blocks: import IT Glue write functions; register foundation; build MSA verifier and writer using existing boundaries/auth/audit; register write invoker. All other baseline composition retained."
+    },
+    {
+      "baseline_bytes": 0,
+      "baseline_sha256": null,
+      "byte_identical_to_pinned_source": true,
+      "change": "added",
+      "hunks": [
+        {
+          "header": "@@ -0,0 +1,493 @@",
+          "sha256": "56882331b43175ce5618039dc6e0dfd6939bb2c10f094dc1a7dd0f64bc088889",
+          "source_mapping": "Byte-for-byte pinned source file; no projection adaptation."
+        }
+      ],
+      "mode": "100644",
+      "path": "implementation/runtime_service/src/jason_runtime/it_glue_record_management.py",
+      "pinned_source_revision": "ae074ce239e1877cee4a49918f83d232b33ad1a2",
+      "pinned_source_sha256": "4b192740a1c099402c976d9094fe950c17ab886f4f3cb5be8de7ab99aaee9ab8",
+      "projected_bytes": 25359,
+      "projected_git_blob": "5b9ef7caf71981a48703f1016251177658938b17",
+      "projected_sha256": "4b192740a1c099402c976d9094fe950c17ab886f4f3cb5be8de7ab99aaee9ab8",
+      "provenance": "Byte-for-byte pinned source file; no projection adaptation."
+    }
+  ],
+  "git_apply_cached_check": "passed",
+  "git_diff_check": "passed",
+  "image_built": false,
+  "local_snapshot_readback_clean": true,
+  "patch_bytes": 181901,
+  "patch_reproduction_command": [
+    "git",
+    "diff",
+    "--binary",
+    "cf1d171d3b63941688b0d7a44713a5d9cf1ece54",
+    "c581aabe18ebee683f27218649fe3dd359dec506"
+  ],
+  "patch_sha256": "31ff8adc3a21d85b44667fe47d0bbfce3db719652c92e41f49a3a45c70858f6c",
+  "pinned_source_revision": "ae074ce239e1877cee4a49918f83d232b33ad1a2",
+  "production_admission": false,
+  "projected_file_bytes": 343981,
+  "published_ref": "refs/heads/prep/itglue-runtime-crud-v5-20261209",
+  "published_source_snapshot": {
+    "candidate_sha": "c581aabe18ebee683f27218649fe3dd359dec506",
+    "git_tree": "5af27e83541b9490f90c1ed8cddea3369220589e",
+    "image_built": false,
+    "independent_remote_readback_verified": true,
+    "patch_sha256_verified": true,
+    "production_admitted": false,
+    "snapshot_ref": "refs/heads/prep/itglue-runtime-crud-v5-20261209"
+  },
+  "roundtrip_tree_equality": "passed",
+  "source_comparison_url": "https://github.com/al-teamaot-com/jason/compare/cf1d171d3b63941688b0d7a44713a5d9cf1ece54...c581aabe18ebee683f27218649fe3dd359dec506",
+  "status": "unsigned_source_review_only_not_admitted",
+  "supported_ingress": "MCP-selected request -> shared Teams approval -> Runtime signed callback/continuation; no new Runtime conversational client selection",
+  "unsigned_tree": "5af27e83541b9490f90c1ed8cddea3369220589e",
+  "verification_used_temporary_index": true
+}

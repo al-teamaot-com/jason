@@ -1,0 +1,615 @@
+{
+  "baseline_revision": "7e8343cfe246419217a9e73b22030c6be1757538",
+  "changed_file_count": 20,
+  "changed_files": [
+    "config/integrations/it-glue-governed-write-activation.json",
+    "implementation/connectors/core/openbao_secrets.py",
+    "implementation/connectors/it_glue/configuration_note_update.py",
+    "implementation/connectors/it_glue/create_claim_store.py",
+    "implementation/connectors/it_glue/document_image_write.py",
+    "implementation/connectors/it_glue/document_section_write.py",
+    "implementation/connectors/it_glue/flexible_asset_schema_write.py",
+    "implementation/connectors/it_glue/governed_attachment_write.py",
+    "implementation/connectors/it_glue/governed_record_delete.py",
+    "implementation/connectors/it_glue/governed_record_write.py",
+    "implementation/connectors/it_glue/record_integrity.py",
+    "implementation/mcp_service/src/jason_mcp/server.py",
+    "implementation/orchestrator/governed_execution_ledger.py",
+    "implementation/orchestrator/teams_plan_request_repository.py",
+    "implementation/runtime_service/src/jason_runtime/composition.py",
+    "implementation/runtime_service/src/jason_runtime/it_glue_record_management.py",
+    "implementation/runtime_service/src/jason_runtime/operation_bound_store.py",
+    "implementation/runtime_service/src/jason_runtime/universal_approval_repository.py",
+    "implementation/runtime_service/src/jason_runtime/universal_plan_issuance.py",
+    "implementation/runtime_service/src/jason_runtime/universal_teams_approval.py"
+  ],
+  "component": "mcp",
+  "diff_added_lines": 3953,
+  "diff_deleted_lines": 24,
+  "files": [
+    {
+      "baseline_bytes": 0,
+      "baseline_sha256": null,
+      "byte_identical_to_pinned_source": true,
+      "change": "added",
+      "hunks": [
+        {
+          "header": "@@ -0,0 +1,6 @@",
+          "sha256": "1889099599728c5d90ea0e4b65d009c2268dfaa0fd46994f26b1f8ee711119d4",
+          "source_mapping": "Byte-for-byte pinned source file; no projection adaptation."
+        }
+      ],
+      "mode": "100644",
+      "path": "config/integrations/it-glue-governed-write-activation.json",
+      "pinned_source_revision": "ae074ce239e1877cee4a49918f83d232b33ad1a2",
+      "pinned_source_sha256": "bfff2da612a49ed3de7782a2d86811161d0337aeb5b9a7f41e31b3895a382736",
+      "projected_bytes": 121,
+      "projected_git_blob": "e57711dddd0e29f1ebfb271c161216a69cd8e9f4",
+      "projected_sha256": "bfff2da612a49ed3de7782a2d86811161d0337aeb5b9a7f41e31b3895a382736",
+      "provenance": "Byte-for-byte pinned source file; no projection adaptation."
+    },
+    {
+      "baseline_bytes": 12876,
+      "baseline_sha256": "fb614a0089b682f88994639b8924ac78b0e3908834bdcf6399d2786625bba515",
+      "byte_identical_to_pinned_source": false,
+      "change": "modified",
+      "hunks": [
+        {
+          "header": "@@ -44,6 +44,17 @@ class OpenBaoHttpError(OpenBaoSecretResolutionError):",
+          "sha256": "44c09bf2fae4952bec00269af950aa17f6675dd0b95dc8e029e31ca6326a5fb7",
+          "source_mapping": "Exact IT_GLUE_VENDOR_KEY_PATH, IT_GLUE_WRITE_SHARED_MAPPINGS and IT_GLUE_WRITE_SHARED_FIELDS source block only; existing read aliases and unrelated provider mappings preserved."
+        }
+      ],
+      "mode": "100644",
+      "path": "implementation/connectors/core/openbao_secrets.py",
+      "pinned_source_revision": "ae074ce239e1877cee4a49918f83d232b33ad1a2",
+      "pinned_source_sha256": "eb170277f31e602be7d70d62025185110b9c91b7a04a59621abe03d7260364bf",
+      "projected_bytes": 13394,
+      "projected_git_blob": "c21517b09c6cb19941b6280893b295e41f58baf7",
+      "projected_sha256": "1384c744282e3bdc863ef45317dcffa1a9c893e4cb90175747e002c1badb3a63",
+      "provenance": "Exact IT_GLUE_VENDOR_KEY_PATH, IT_GLUE_WRITE_SHARED_MAPPINGS and IT_GLUE_WRITE_SHARED_FIELDS source block only; existing read aliases and unrelated provider mappings preserved."
+    },
+    {
+      "baseline_bytes": 11781,
+      "baseline_sha256": "f92235ffc26b2a390a7e0f424fec3081c5f5ce151b4bb378bf9d27a8dc6cb427",
+      "byte_identical_to_pinned_source": true,
+      "change": "modified",
+      "hunks": [
+        {
+          "header": "@@ -46,7 +46,13 @@ def _digest(value: str) -> str:",
+          "sha256": "9204071dc526dcdb57d10f40ea82a7c65f9c0fc74af5c791aa97070bc659350d",
+          "source_mapping": "Byte-for-byte pinned source file; no projection adaptation."
+        },
+        {
+          "header": "@@ -66,6 +72,12 @@ class ItGlueConfigurationNoteUpdateConnector:",
+          "sha256": "9290466d15ce6279e9ce01f431733255770bb582f766d56221c0eda76f5fb8f0",
+          "source_mapping": "Byte-for-byte pinned source file; no projection adaptation."
+        },
+        {
+          "header": "@@ -110,7 +122,7 @@ class ItGlueConfigurationNoteUpdateConnector:",
+          "sha256": "6a8fddfdfa2f865fa51d0436c0f576932034e17578ddef47f245e01bf803bd56",
+          "source_mapping": "Byte-for-byte pinned source file; no projection adaptation."
+        },
+        {
+          "header": "@@ -131,6 +143,9 @@ class ItGlueConfigurationNoteUpdateConnector:",
+          "sha256": "969e3ef0c59915d29c19073af8d2e593e424ac1246e8fd131a78cee214f89104",
+          "source_mapping": "Byte-for-byte pinned source file; no projection adaptation."
+        },
+        {
+          "header": "@@ -221,7 +236,7 @@ class ItGlueConfigurationNoteUpdateConnector:",
+          "sha256": "bd74979801b87d55c90313f727b56925093cf70f4b4a2093b0cec4c512ea7b84",
+          "source_mapping": "Byte-for-byte pinned source file; no projection adaptation."
+        }
+      ],
+      "mode": "100644",
+      "path": "implementation/connectors/it_glue/configuration_note_update.py",
+      "pinned_source_revision": "ae074ce239e1877cee4a49918f83d232b33ad1a2",
+      "pinned_source_sha256": "deca80b1c552dea102b60494380b9d401003d8cdd4ca5e364e94ad3b9a8b7940",
+      "projected_bytes": 12627,
+      "projected_git_blob": "c359def5546f597470ce3491c2f49b5a62f8ac7b",
+      "projected_sha256": "deca80b1c552dea102b60494380b9d401003d8cdd4ca5e364e94ad3b9a8b7940",
+      "provenance": "Byte-for-byte pinned source file; no projection adaptation."
+    },
+    {
+      "baseline_bytes": 0,
+      "baseline_sha256": null,
+      "byte_identical_to_pinned_source": true,
+      "change": "added",
+      "hunks": [
+        {
+          "header": "@@ -0,0 +1,154 @@",
+          "sha256": "bfdadfc64d81562e6dcde3d26f2809236808c23a40a31d6f5a95c98eb4399edb",
+          "source_mapping": "Byte-for-byte pinned source file; no projection adaptation."
+        }
+      ],
+      "mode": "100644",
+      "path": "implementation/connectors/it_glue/create_claim_store.py",
+      "pinned_source_revision": "ae074ce239e1877cee4a49918f83d232b33ad1a2",
+      "pinned_source_sha256": "bd10437575e0e1d6a0697ec74f0172d9961fca6a5e5e67eb2d2b26c55b7808cd",
+      "projected_bytes": 6323,
+      "projected_git_blob": "e750288c1e82a64aa455206861f20a53dd40cfed",
+      "projected_sha256": "bd10437575e0e1d6a0697ec74f0172d9961fca6a5e5e67eb2d2b26c55b7808cd",
+      "provenance": "Byte-for-byte pinned source file; no projection adaptation."
+    },
+    {
+      "baseline_bytes": 0,
+      "baseline_sha256": null,
+      "byte_identical_to_pinned_source": true,
+      "change": "added",
+      "hunks": [
+        {
+          "header": "@@ -0,0 +1,212 @@",
+          "sha256": "657bc4554f790a478f7778ee69ff23ad0b81e15deabe98b40564d3755982a280",
+          "source_mapping": "Byte-for-byte pinned source file; no projection adaptation."
+        }
+      ],
+      "mode": "100644",
+      "path": "implementation/connectors/it_glue/document_image_write.py",
+      "pinned_source_revision": "ae074ce239e1877cee4a49918f83d232b33ad1a2",
+      "pinned_source_sha256": "c7a60e50deb9942bd3ce482f4a771d04bf586b6a6fc10a0340446864cc5d538d",
+      "projected_bytes": 9950,
+      "projected_git_blob": "df9bdc908058e55edbb45c10e28bd27bf3a4e7e2",
+      "projected_sha256": "c7a60e50deb9942bd3ce482f4a771d04bf586b6a6fc10a0340446864cc5d538d",
+      "provenance": "Byte-for-byte pinned source file; no projection adaptation."
+    },
+    {
+      "baseline_bytes": 0,
+      "baseline_sha256": null,
+      "byte_identical_to_pinned_source": true,
+      "change": "added",
+      "hunks": [
+        {
+          "header": "@@ -0,0 +1,306 @@",
+          "sha256": "5dfba2949ecc4ace771cbb1c901ff944d1c539d7559ecaeed18f2d2e6ba8602c",
+          "source_mapping": "Byte-for-byte pinned source file; no projection adaptation."
+        }
+      ],
+      "mode": "100644",
+      "path": "implementation/connectors/it_glue/document_section_write.py",
+      "pinned_source_revision": "ae074ce239e1877cee4a49918f83d232b33ad1a2",
+      "pinned_source_sha256": "fedef63ad51f22ab9087a3ad9151d9ae96b39ce9c7651fb9e0117ab5945283f1",
+      "projected_bytes": 14955,
+      "projected_git_blob": "1be2027607f835d82b3fe49919f8f395b54d742d",
+      "projected_sha256": "fedef63ad51f22ab9087a3ad9151d9ae96b39ce9c7651fb9e0117ab5945283f1",
+      "provenance": "Byte-for-byte pinned source file; no projection adaptation."
+    },
+    {
+      "baseline_bytes": 0,
+      "baseline_sha256": null,
+      "byte_identical_to_pinned_source": true,
+      "change": "added",
+      "hunks": [
+        {
+          "header": "@@ -0,0 +1,700 @@",
+          "sha256": "a55e789e61be0bc4907d4b95bdde59f7e1f61c18d2d1f821246275acb287721e",
+          "source_mapping": "Byte-for-byte pinned source file; no projection adaptation."
+        }
+      ],
+      "mode": "100644",
+      "path": "implementation/connectors/it_glue/flexible_asset_schema_write.py",
+      "pinned_source_revision": "ae074ce239e1877cee4a49918f83d232b33ad1a2",
+      "pinned_source_sha256": "461b88334889a7ce20ee11c9269637c5347538a53c6fde4ae41a286dff14ee87",
+      "projected_bytes": 37263,
+      "projected_git_blob": "199a41d0c0e702bcef8a56a50c683d431c48153e",
+      "projected_sha256": "461b88334889a7ce20ee11c9269637c5347538a53c6fde4ae41a286dff14ee87",
+      "provenance": "Byte-for-byte pinned source file; no projection adaptation."
+    },
+    {
+      "baseline_bytes": 0,
+      "baseline_sha256": null,
+      "byte_identical_to_pinned_source": true,
+      "change": "added",
+      "hunks": [
+        {
+          "header": "@@ -0,0 +1,315 @@",
+          "sha256": "da0e3fc4db45ef02b46abb32f1008a39c119d6d1ce8c12a8e7c31f1f6a7fc571",
+          "source_mapping": "Byte-for-byte pinned source file; no projection adaptation."
+        }
+      ],
+      "mode": "100644",
+      "path": "implementation/connectors/it_glue/governed_attachment_write.py",
+      "pinned_source_revision": "ae074ce239e1877cee4a49918f83d232b33ad1a2",
+      "pinned_source_sha256": "ec493214e8d0e1f2f9d8889bf541ffcd92c3edce03495e756dc1e627b244d804",
+      "projected_bytes": 15347,
+      "projected_git_blob": "313e0e0c948fd5592901909b2df7f262488f8dbf",
+      "projected_sha256": "ec493214e8d0e1f2f9d8889bf541ffcd92c3edce03495e756dc1e627b244d804",
+      "provenance": "Byte-for-byte pinned source file; no projection adaptation."
+    },
+    {
+      "baseline_bytes": 0,
+      "baseline_sha256": null,
+      "byte_identical_to_pinned_source": true,
+      "change": "added",
+      "hunks": [
+        {
+          "header": "@@ -0,0 +1,334 @@",
+          "sha256": "67364aed26699cf5cc3317bc36a5ea69933bbdbe3a092cfeb4f473e1197f0dc0",
+          "source_mapping": "Byte-for-byte pinned source file; no projection adaptation."
+        }
+      ],
+      "mode": "100644",
+      "path": "implementation/connectors/it_glue/governed_record_delete.py",
+      "pinned_source_revision": "ae074ce239e1877cee4a49918f83d232b33ad1a2",
+      "pinned_source_sha256": "7eb09a50801a92a00a254495edd7ffda01828ac5dd2e5037f785389472e0d96d",
+      "projected_bytes": 16573,
+      "projected_git_blob": "6026f74e164cd5af63e5d2b468357ca10c6fb8f9",
+      "projected_sha256": "7eb09a50801a92a00a254495edd7ffda01828ac5dd2e5037f785389472e0d96d",
+      "provenance": "Byte-for-byte pinned source file; no projection adaptation."
+    },
+    {
+      "baseline_bytes": 0,
+      "baseline_sha256": null,
+      "byte_identical_to_pinned_source": true,
+      "change": "added",
+      "hunks": [
+        {
+          "header": "@@ -0,0 +1,607 @@",
+          "sha256": "969991082fe29459246009689c1a11a1b32e82c1fc7ff0f2270ca9e9900ec142",
+          "source_mapping": "Byte-for-byte pinned source file; no projection adaptation."
+        }
+      ],
+      "mode": "100644",
+      "path": "implementation/connectors/it_glue/governed_record_write.py",
+      "pinned_source_revision": "ae074ce239e1877cee4a49918f83d232b33ad1a2",
+      "pinned_source_sha256": "9f3de4071bcbddefd2a9e07609ea69b4544bee45a161cbab0d62dc488e487c5f",
+      "projected_bytes": 33484,
+      "projected_git_blob": "897d33013e2a2e43dfb158a0c7e66b4dba3d4bb1",
+      "projected_sha256": "9f3de4071bcbddefd2a9e07609ea69b4544bee45a161cbab0d62dc488e487c5f",
+      "provenance": "Byte-for-byte pinned source file; no projection adaptation."
+    },
+    {
+      "baseline_bytes": 0,
+      "baseline_sha256": null,
+      "byte_identical_to_pinned_source": true,
+      "change": "added",
+      "hunks": [
+        {
+          "header": "@@ -0,0 +1,178 @@",
+          "sha256": "28db8f67c97412610ee8dc6a7ea2e416552b1cb7d302ba98bebc3f09afc14adb",
+          "source_mapping": "Byte-for-byte pinned source file; no projection adaptation."
+        }
+      ],
+      "mode": "100644",
+      "path": "implementation/connectors/it_glue/record_integrity.py",
+      "pinned_source_revision": "ae074ce239e1877cee4a49918f83d232b33ad1a2",
+      "pinned_source_sha256": "2a7541548b79be1d4eb7813db2875416aea00a1b6527095bdbd7bd262b0ad07c",
+      "projected_bytes": 9185,
+      "projected_git_blob": "24124a16b23a3c3a29c2093fc0a7d427799d5c0b",
+      "projected_sha256": "2a7541548b79be1d4eb7813db2875416aea00a1b6527095bdbd7bd262b0ad07c",
+      "provenance": "Byte-for-byte pinned source file; no projection adaptation."
+    },
+    {
+      "baseline_bytes": 336970,
+      "baseline_sha256": "11d03f8f30bb71a4a0409e111f2091e6694e9d0340e6f082002464e2ad55f651",
+      "byte_identical_to_pinned_source": false,
+      "change": "modified",
+      "hunks": [
+        {
+          "header": "@@ -1270,6 +1270,83 @@ def _internal_note_arguments(",
+          "sha256": "623ef4ccc9daef12efe626a512b05edeedf452d293bd1267d5d70cd19cc33924",
+          "source_mapping": "Exact pinned reviewed shared-request helpers, request-key extraction, standing-policy preservation and shared approval handoff; reviewed v5 client selector/context stripping and tool guidance. Existing baseline server otherwise retained; no mail/group/ticket-closeout source imported."
+        },
+        {
+          "header": "@@ -3768,6 +3845,12 @@ def _governed_execute(",
+          "sha256": "c6e3c217472033399cd1e5385f9fdc8c882443fcbeac077d7df3c2ed310e6b1d",
+          "source_mapping": "Exact pinned reviewed shared-request helpers, request-key extraction, standing-policy preservation and shared approval handoff; reviewed v5 client selector/context stripping and tool guidance. Existing baseline server otherwise retained; no mail/group/ticket-closeout source imported."
+        },
+        {
+          "header": "@@ -3800,10 +3883,29 @@ def _governed_execute(",
+          "sha256": "ce5f23bb20d1e254d4a3aa72740e247f10011923b02f4b1ada08c7853f1fa9ce",
+          "source_mapping": "Exact pinned reviewed shared-request helpers, request-key extraction, standing-policy preservation and shared approval handoff; reviewed v5 client selector/context stripping and tool guidance. Existing baseline server otherwise retained; no mail/group/ticket-closeout source imported."
+        },
+        {
+          "header": "@@ -3940,7 +4042,25 @@ def _governed_execute(",
+          "sha256": "df61c61845045d3fbac27de172a899eb04f6174f2386d30ee28d52d39828bd57",
+          "source_mapping": "Exact pinned reviewed shared-request helpers, request-key extraction, standing-policy preservation and shared approval handoff; reviewed v5 client selector/context stripping and tool guidance. Existing baseline server otherwise retained; no mail/group/ticket-closeout source imported."
+        },
+        {
+          "header": "@@ -8503,6 +8623,10 @@ def execute_governed_capability(",
+          "sha256": "3fff64a1e22e7abfae8c02ee3d84c3584111a1aaadfda09db9c7c55ea32908b6",
+          "source_mapping": "Exact pinned reviewed shared-request helpers, request-key extraction, standing-policy preservation and shared approval handoff; reviewed v5 client selector/context stripping and tool guidance. Existing baseline server otherwise retained; no mail/group/ticket-closeout source imported."
+        }
+      ],
+      "mode": "100644",
+      "path": "implementation/mcp_service/src/jason_mcp/server.py",
+      "pinned_source_revision": "ae074ce239e1877cee4a49918f83d232b33ad1a2",
+      "pinned_source_sha256": "1b25a3e1a6c5428ececbdc69ac465e7ee3fa10f8961e3d376024a9410131e398",
+      "projected_bytes": 344109,
+      "projected_git_blob": "81909f0f162063217ee314bca804bad82ab845e6",
+      "projected_sha256": "cbc28bf4fb0caaeb86156aa6448496cf99f45280255a8948ad0265b98774af2e",
+      "provenance": "Exact pinned reviewed shared-request helpers, request-key extraction, standing-policy preservation and shared approval handoff; reviewed v5 client selector/context stripping and tool guidance. Existing baseline server otherwise retained; no mail/group/ticket-closeout source imported."
+    },
+    {
+      "baseline_bytes": 21102,
+      "baseline_sha256": "80a60095e1ce58784df1ed1ab0a9c295803a79be11af982d66b0c5a85ae74e2f",
+      "byte_identical_to_pinned_source": false,
+      "change": "modified",
+      "hunks": [
+        {
+          "header": "@@ -327,6 +327,57 @@ class SQLiteGovernedExecutionLedger:",
+          "sha256": "14a805ec30613cdf6d551bf3110c27ed31307e2cf093a2621a34e743c51ece3b",
+          "source_mapping": "Only exact pinned reviewed completed_plan_result, has_plan_claims and assert_legacy_intent_settled methods; no native recovery/closeout changes."
+        }
+      ],
+      "mode": "100644",
+      "path": "implementation/orchestrator/governed_execution_ledger.py",
+      "pinned_source_revision": "ae074ce239e1877cee4a49918f83d232b33ad1a2",
+      "pinned_source_sha256": "61faefcc512fa82f264819a88b0822a5f91df0ebacb2ca11db48f1905af398ac",
+      "projected_bytes": 24627,
+      "projected_git_blob": "07a3e5ac2ebd7985182264e01a090722f628de4e",
+      "projected_sha256": "8e9e56a54645236b99c637d688a8cef13fffd1e86aefb69f071fb26db0f8baf5",
+      "provenance": "Only exact pinned reviewed completed_plan_result, has_plan_claims and assert_legacy_intent_settled methods; no native recovery/closeout changes."
+    },
+    {
+      "baseline_bytes": 17038,
+      "baseline_sha256": "ea8d4ecf58829d4679cd94619bf78163ff33d27a2e6889ea29baed630a3a3a68",
+      "byte_identical_to_pinned_source": false,
+      "change": "modified",
+      "hunks": [
+        {
+          "header": "@@ -11,7 +11,7 @@ import os",
+          "sha256": "3d96c929320d99699f6ff7212bce29aeefb56e8ea86741cc89b9e5b8258e9818",
+          "source_mapping": "Only exact pinned reviewed contains, reserve_request_intent, _matching_request_intents and _expired_unpublished_request methods, timedelta import, and existing-database universal_plan_step_closeouts table for fail-closed absence proof. Existing scheduling and continuation methods retained."
+        },
+        {
+          "header": "@@ -102,6 +102,9 @@ class PlanRequestRepository:",
+          "sha256": "177a72515e25c1dfc04ad91d942b7b03dc18b8ca528c31ad22efc0e4c920a17f",
+          "source_mapping": "Only exact pinned reviewed contains, reserve_request_intent, _matching_request_intents and _expired_unpublished_request methods, timedelta import, and existing-database universal_plan_step_closeouts table for fail-closed absence proof. Existing scheduling and continuation methods retained."
+        },
+        {
+          "header": "@@ -164,6 +167,122 @@ class PlanRequestRepository:",
+          "sha256": "caa8cb4a88d2fcb8b2c34a9a47b88ef4f9b6ad77489527d2ab0e07cd527ca5fc",
+          "source_mapping": "Only exact pinned reviewed contains, reserve_request_intent, _matching_request_intents and _expired_unpublished_request methods, timedelta import, and existing-database universal_plan_step_closeouts table for fail-closed absence proof. Existing scheduling and continuation methods retained."
+        }
+      ],
+      "mode": "100644",
+      "path": "implementation/orchestrator/teams_plan_request_repository.py",
+      "pinned_source_revision": "ae074ce239e1877cee4a49918f83d232b33ad1a2",
+      "pinned_source_sha256": "b28dbd91460aac9ee86224ae613b5f5f6d41fa538a6c270a7ea5383884a0c429",
+      "projected_bytes": 25363,
+      "projected_git_blob": "36a1eef039ac1c3e30de4d447bdebf50ffa61c07",
+      "projected_sha256": "9735f9c321b799a73a6e6099e6e67555cb993b965be82d003ed3b940c95f606e",
+      "provenance": "Only exact pinned reviewed contains, reserve_request_intent, _matching_request_intents and _expired_unpublished_request methods, timedelta import, and existing-database universal_plan_step_closeouts table for fail-closed absence proof. Existing scheduling and continuation methods retained."
+    },
+    {
+      "baseline_bytes": 148122,
+      "baseline_sha256": "38ba4043ddec2f624df50551466ba926c7993c2abe2b27b9cfef5d57d5e930f1",
+      "byte_identical_to_pinned_source": false,
+      "change": "modified",
+      "hunks": [
+        {
+          "header": "@@ -32,6 +32,12 @@ from jason_runtime.dnsfilter_mcp_mutation import (",
+          "sha256": "d84caad5d886fc9f41809072de076b5cfe4d5fa0af8ac267c4bc1236139027b4",
+          "source_mapping": "Four exact source blocks: import IT Glue write functions; register foundation; build MSA verifier and writer using existing boundaries/auth/audit; register write invoker. All other baseline composition retained."
+        },
+        {
+          "header": "@@ -1614,6 +1620,9 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:",
+          "sha256": "c95908410b671099e881848305feae2646089cf4da8c918c9ff6165c124d3f16",
+          "source_mapping": "Four exact source blocks: import IT Glue write functions; register foundation; build MSA verifier and writer using existing boundaries/auth/audit; register write invoker. All other baseline composition retained."
+        },
+        {
+          "header": "@@ -2150,6 +2159,28 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:",
+          "sha256": "10eb00f54335b8403271bcfc0ebae08b504979ee87a5059d3087dbf9df0fe974",
+          "source_mapping": "Four exact source blocks: import IT Glue write functions; register foundation; build MSA verifier and writer using existing boundaries/auth/audit; register write invoker. All other baseline composition retained."
+        },
+        {
+          "header": "@@ -2318,6 +2349,10 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:",
+          "sha256": "a7fc2ab145863ecfa3a2231a4058a92ef0a84d469d5447f4cfd5774e3b4c4310",
+          "source_mapping": "Four exact source blocks: import IT Glue write functions; register foundation; build MSA verifier and writer using existing boundaries/auth/audit; register write invoker. All other baseline composition retained."
+        }
+      ],
+      "mode": "100644",
+      "path": "implementation/runtime_service/src/jason_runtime/composition.py",
+      "pinned_source_revision": "ae074ce239e1877cee4a49918f83d232b33ad1a2",
+      "pinned_source_sha256": "1fe192613a0304f70abafa726e97738db4495f89f5e41126376e3546bee2bf81",
+      "projected_bytes": 149400,
+      "projected_git_blob": "b4e9b85d05d3c1020589840dd4140a2f64292848",
+      "projected_sha256": "512d876c6d1d1c644f6cde21f65c8d748c3aed08397f51ebdacf0797ea45931c",
+      "provenance": "Four exact source blocks: import IT Glue write functions; register foundation; build MSA verifier and writer using existing boundaries/auth/audit; register write invoker. All other baseline composition retained."
+    },
+    {
+      "baseline_bytes": 0,
+      "baseline_sha256": null,
+      "byte_identical_to_pinned_source": true,
+      "change": "added",
+      "hunks": [
+        {
+          "header": "@@ -0,0 +1,493 @@",
+          "sha256": "56882331b43175ce5618039dc6e0dfd6939bb2c10f094dc1a7dd0f64bc088889",
+          "source_mapping": "Byte-for-byte pinned source file; no projection adaptation."
+        }
+      ],
+      "mode": "100644",
+      "path": "implementation/runtime_service/src/jason_runtime/it_glue_record_management.py",
+      "pinned_source_revision": "ae074ce239e1877cee4a49918f83d232b33ad1a2",
+      "pinned_source_sha256": "4b192740a1c099402c976d9094fe950c17ab886f4f3cb5be8de7ab99aaee9ab8",
+      "projected_bytes": 25359,
+      "projected_git_blob": "5b9ef7caf71981a48703f1016251177658938b17",
+      "projected_sha256": "4b192740a1c099402c976d9094fe950c17ab886f4f3cb5be8de7ab99aaee9ab8",
+      "provenance": "Byte-for-byte pinned source file; no projection adaptation."
+    },
+    {
+      "baseline_bytes": 0,
+      "baseline_sha256": null,
+      "byte_identical_to_pinned_source": true,
+      "change": "added",
+      "hunks": [
+        {
+          "header": "@@ -0,0 +1,41 @@",
+          "sha256": "574065cd40d49096839e7b14f26ff0fbe86a416be6b12bca15653615270f39f9",
+          "source_mapping": "Byte-for-byte pinned source file; no projection adaptation."
+        }
+      ],
+      "mode": "100644",
+      "path": "implementation/runtime_service/src/jason_runtime/operation_bound_store.py",
+      "pinned_source_revision": "ae074ce239e1877cee4a49918f83d232b33ad1a2",
+      "pinned_source_sha256": "47a16362dedae4c0bf2ab257a828890200c2f3e37a77043add2d40b3bc60c5e5",
+      "projected_bytes": 1273,
+      "projected_git_blob": "76877cdc4b28f657c27a2c768e171a4eebf78e18",
+      "projected_sha256": "47a16362dedae4c0bf2ab257a828890200c2f3e37a77043add2d40b3bc60c5e5",
+      "provenance": "Byte-for-byte pinned source file; no projection adaptation."
+    },
+    {
+      "baseline_bytes": 0,
+      "baseline_sha256": null,
+      "byte_identical_to_pinned_source": true,
+      "change": "added",
+      "hunks": [
+        {
+          "header": "@@ -0,0 +1,19 @@",
+          "sha256": "370f0c9baceaa5e648a851b9987969d334eba91fd04f4cb07d20e11442d67027",
+          "source_mapping": "Byte-for-byte pinned source file; no projection adaptation."
+        }
+      ],
+      "mode": "100644",
+      "path": "implementation/runtime_service/src/jason_runtime/universal_approval_repository.py",
+      "pinned_source_revision": "ae074ce239e1877cee4a49918f83d232b33ad1a2",
+      "pinned_source_sha256": "9bde8225c1e99271edeb8bcd44f19384bdf3542dfd870679b45f1c32da24702a",
+      "projected_bytes": 878,
+      "projected_git_blob": "efd8a9c75273f15f8c4c1c7481035e20520922e7",
+      "projected_sha256": "9bde8225c1e99271edeb8bcd44f19384bdf3542dfd870679b45f1c32da24702a",
+      "provenance": "Byte-for-byte pinned source file; no projection adaptation."
+    },
+    {
+      "additional_reviewed_source_snapshot": {
+        "committed_source_claim": false,
+        "helper_sha256": "416c37f36b273e02814dfe1ae8326e778b5dbf4ab551b06dea8b3dc50b1ae6e0",
+        "source_file_sha256": "ee8a9847d59d8f67d7df6cc03a4f3762d7a8576fc30e37f59cbb796ef8614c87",
+        "source_fix": "import re; submit_plan calls _client_binding_covers; exact reviewed helper",
+        "worktree_head": "ae074ce239e1877cee4a49918f83d232b33ad1a2"
+      },
+      "baseline_bytes": 21666,
+      "baseline_sha256": "f4552e48378c5b9f2d28709ca01364edf252ed315891097466a830eae6287edb",
+      "byte_identical_to_pinned_source": false,
+      "change": "modified",
+      "hunks": [
+        {
+          "header": "@@ -10,6 +10,7 @@ from dataclasses import dataclass, replace",
+          "sha256": "3f72e9610993ae93b9407291508fc67bdb83d049ac1cdc69c05deb5b5f27a486",
+          "source_mapping": "Pinned reviewed issuer plus reviewed exact-client selection fix from current source snapshot. Projection uses the exact generic canonical-JSON chunk formatter; unrelated typed-ticket formatter dependency is omitted. Short presentation unchanged; complete long arguments and total size bounds retained. Runtime direct issuance is not widened."
+        },
+        {
+          "header": "@@ -22,11 +23,23 @@ from orchestrator.approval_plan_scope import ApprovedPlanScope",
+          "sha256": "908bad4c2ac0ad3cb21dc377edccef18c3aab840a991234a0d5bb86309bee65b",
+          "source_mapping": "Pinned reviewed issuer plus reviewed exact-client selection fix from current source snapshot. Projection uses the exact generic canonical-JSON chunk formatter; unrelated typed-ticket formatter dependency is omitted. Short presentation unchanged; complete long arguments and total size bounds retained. Runtime direct issuance is not widened."
+        },
+        {
+          "header": "@@ -71,7 +84,8 @@ class UniversalPlanIssuer:",
+          "sha256": "3286c8213926d7e7176381fc1df30f4fbc81a5599cf61132c3ec5c4c8fbd18b2",
+          "source_mapping": "Pinned reviewed issuer plus reviewed exact-client selection fix from current source snapshot. Projection uses the exact generic canonical-JSON chunk formatter; unrelated typed-ticket formatter dependency is omitted. Short presentation unchanged; complete long arguments and total size bounds retained. Runtime direct issuance is not widened."
+        },
+        {
+          "header": "@@ -99,12 +113,29 @@ class UniversalPlanIssuer:",
+          "sha256": "eee9e8d08f0a43715302d476f15ada81e8a24a0a1d26a016e536cfb86088ee43",
+          "source_mapping": "Pinned reviewed issuer plus reviewed exact-client selection fix from current source snapshot. Projection uses the exact generic canonical-JSON chunk formatter; unrelated typed-ticket formatter dependency is omitted. Short presentation unchanged; complete long arguments and total size bounds retained. Runtime direct issuance is not widened."
+        },
+        {
+          "header": "@@ -153,7 +184,10 @@ class UniversalPlanIssuer:",
+          "sha256": "2d125a527de6bb03a7543abe4b2cb1a9e3d8c87f5b9a2bba5ed806e8b7aa201e",
+          "source_mapping": "Pinned reviewed issuer plus reviewed exact-client selection fix from current source snapshot. Projection uses the exact generic canonical-JSON chunk formatter; unrelated typed-ticket formatter dependency is omitted. Short presentation unchanged; complete long arguments and total size bounds retained. Runtime direct issuance is not widened."
+        },
+        {
+          "header": "@@ -241,11 +275,48 @@ class UniversalPlanIssuer:",
+          "sha256": "612ccc14e71f002fbc23c2e5e979ff9228ccb1f4c7ba93d609586a21046506f2",
+          "source_mapping": "Pinned reviewed issuer plus reviewed exact-client selection fix from current source snapshot. Projection uses the exact generic canonical-JSON chunk formatter; unrelated typed-ticket formatter dependency is omitted. Short presentation unchanged; complete long arguments and total size bounds retained. Runtime direct issuance is not widened."
+        },
+        {
+          "header": "@@ -259,11 +330,7 @@ class UniversalPlanIssuer:",
+          "sha256": "b0b26871e4f7d9496b74b83a945751c96fdc3f893a0037fa03d2d4a24dd66a29",
+          "source_mapping": "Pinned reviewed issuer plus reviewed exact-client selection fix from current source snapshot. Projection uses the exact generic canonical-JSON chunk formatter; unrelated typed-ticket formatter dependency is omitted. Short presentation unchanged; complete long arguments and total size bounds retained. Runtime direct issuance is not widened."
+        },
+        {
+          "header": "@@ -296,6 +363,10 @@ class UniversalPlanIssuer:",
+          "sha256": "d798d1a29c4d94354d73b55772dc7d72abc9021685fb1c2a4a38c21f95ac5731",
+          "source_mapping": "Pinned reviewed issuer plus reviewed exact-client selection fix from current source snapshot. Projection uses the exact generic canonical-JSON chunk formatter; unrelated typed-ticket formatter dependency is omitted. Short presentation unchanged; complete long arguments and total size bounds retained. Runtime direct issuance is not widened."
+        },
+        {
+          "header": "@@ -315,6 +386,10 @@ class UniversalPlanIssuer:",
+          "sha256": "4b06a08329ddb69d91c674c619905ad1400c060d294822a2e777afce248a41fc",
+          "source_mapping": "Pinned reviewed issuer plus reviewed exact-client selection fix from current source snapshot. Projection uses the exact generic canonical-JSON chunk formatter; unrelated typed-ticket formatter dependency is omitted. Short presentation unchanged; complete long arguments and total size bounds retained. Runtime direct issuance is not widened."
+        },
+        {
+          "header": "@@ -324,6 +399,129 @@ class UniversalPlanIssuer:",
+          "sha256": "931ef2c81fd6df83c153109c3e730ff65342c3d8744a12bbba9dae77f0b7f523",
+          "source_mapping": "Pinned reviewed issuer plus reviewed exact-client selection fix from current source snapshot. Projection uses the exact generic canonical-JSON chunk formatter; unrelated typed-ticket formatter dependency is omitted. Short presentation unchanged; complete long arguments and total size bounds retained. Runtime direct issuance is not widened."
+        }
+      ],
+      "mode": "100644",
+      "path": "implementation/runtime_service/src/jason_runtime/universal_plan_issuance.py",
+      "pinned_source_revision": "ae074ce239e1877cee4a49918f83d232b33ad1a2",
+      "pinned_source_sha256": "df38f3d74a3a9202ce50fc3446a4afd3d392be9efd258c6d842256146fc8c92c",
+      "projected_bytes": 35289,
+      "projected_git_blob": "0bf3459b0dfde3eb55ae1c86d44655f30a377857",
+      "projected_sha256": "e0abdb5ee2a5eae86102205dfa94fe14f68458c5bc4a1a61b0cd208cf48cbe11",
+      "provenance": "Pinned reviewed issuer plus reviewed exact-client selection fix from current source snapshot. Projection uses the exact generic canonical-JSON chunk formatter; unrelated typed-ticket formatter dependency is omitted. Short presentation unchanged; complete long arguments and total size bounds retained. Runtime direct issuance is not widened."
+    },
+    {
+      "baseline_bytes": 35588,
+      "baseline_sha256": "e9b74dc68ba74008a7319dbb0b97522ec560f8cb2c336f0b7c21645fc069af02",
+      "byte_identical_to_pinned_source": true,
+      "change": "modified",
+      "hunks": [
+        {
+          "header": "@@ -186,7 +186,7 @@ class UniversalTeamsApprovalInteractionFlow:",
+          "sha256": "ea1a5abfd9872602029709e62e7099027504fb22679264586cff6e66c6f558f4",
+          "source_mapping": "Byte-for-byte pinned source file; no projection adaptation."
+        },
+        {
+          "header": "@@ -194,10 +194,20 @@ class UniversalTeamsApprovalInteractionFlow:",
+          "sha256": "08b531e89aa8d043d89d34a82f2f44a9c358293cebf8a9b93a2510ed99215fb0",
+          "source_mapping": "Byte-for-byte pinned source file; no projection adaptation."
+        },
+        {
+          "header": "@@ -553,7 +563,8 @@ def build_universal_teams_approval_runtime(*, mode: str, database_path, policy_p",
+          "sha256": "cd7a0a3fb77c460be397e3be474704e766e034d68d0800ef8e79bbda7aee4692",
+          "source_mapping": "Byte-for-byte pinned source file; no projection adaptation."
+        },
+        {
+          "header": "@@ -572,7 +583,7 @@ def build_universal_teams_approval_runtime(*, mode: str, database_path, policy_p",
+          "sha256": "2c2eb89968a36dcb27099ea70390971a70ceeffdcfe4b47bc791d1c30ef93b2e",
+          "source_mapping": "Byte-for-byte pinned source file; no projection adaptation."
+        }
+      ],
+      "mode": "100644",
+      "path": "implementation/runtime_service/src/jason_runtime/universal_teams_approval.py",
+      "pinned_source_revision": "ae074ce239e1877cee4a49918f83d232b33ad1a2",
+      "pinned_source_sha256": "99beaf691e67e60f842dd401a6540fd3d6a9ddaca2f18420e9ed11feabe3d6b4",
+      "projected_bytes": 36440,
+      "projected_git_blob": "a62b634b1f46dbffbafd38155f761cca95ac48bb",
+      "projected_sha256": "99beaf691e67e60f842dd401a6540fd3d6a9ddaca2f18420e9ed11feabe3d6b4",
+      "provenance": "Byte-for-byte pinned source file; no projection adaptation."
+    }
+  ],
+  "git_apply_cached_check": "passed",
+  "git_diff_check": "passed",
+  "image_built": false,
+  "local_snapshot_readback_clean": true,
+  "patch_bytes": 232754,
+  "patch_reproduction_command": [
+    "git",
+    "diff",
+    "--binary",
+    "7e8343cfe246419217a9e73b22030c6be1757538",
+    "92896194ac2895ae47efc95db4889856b43badb4"
+  ],
+  "patch_sha256": "0e545ae4d1fab8e8e68244d0b3326372ea89f79178d9f6046c625e090815e13a",
+  "pinned_source_revision": "ae074ce239e1877cee4a49918f83d232b33ad1a2",
+  "production_admission": false,
+  "projected_file_bytes": 811960,
+  "published_ref": "refs/heads/prep/itglue-mcp-crud-v5-20261209",
+  "published_source_snapshot": {
+    "candidate_sha": "92896194ac2895ae47efc95db4889856b43badb4",
+    "git_tree": "68a51df6eb3e0ff586e31d2b325f7cff422fa101",
+    "image_built": false,
+    "independent_remote_readback_verified": true,
+    "patch_sha256_verified": true,
+    "production_admitted": false,
+    "snapshot_ref": "refs/heads/prep/itglue-mcp-crud-v5-20261209"
+  },
+  "roundtrip_tree_equality": "passed",
+  "source_comparison_url": "https://github.com/al-teamaot-com/jason/compare/7e8343cfe246419217a9e73b22030c6be1757538...92896194ac2895ae47efc95db4889856b43badb4",
+  "status": "unsigned_source_review_only_not_admitted",
+  "supported_ingress": "MCP-selected request -> shared Teams approval -> Runtime signed callback/continuation; no new Runtime conversational client selection",
+  "unsigned_tree": "68a51df6eb3e0ff586e31d2b325f7cff422fa101",
+  "verification_used_temporary_index": true
+}
