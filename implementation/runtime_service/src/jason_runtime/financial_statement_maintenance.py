@@ -141,6 +141,29 @@ class SQLiteFinancialStatementState:
             self.db.execute("BEGIN IMMEDIATE")
             return self._append_event_unlocked(run_date, when, event_type, metadata)
 
+    def event_once(self, run_date: str, when: datetime, event_type: str,
+                   metadata: Mapping[str, Any]) -> tuple[str, bool]:
+        """Atomically append a keyed audit event once across process connections.
+
+        Uses the current append-only audit table and SQLite write lock; this
+        creates no new index/table and preserves the existing event hash chain.
+        """
+        key = metadata.get("source_key")
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError("idempotent financial event requires source_key")
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            row = self.db.execute(
+                "SELECT event_sha256 FROM financial_statement_events "
+                "WHERE event_type=? AND json_extract(metadata_json, '$.source_key')=? "
+                "ORDER BY event_id LIMIT 1", (event_type, key),
+            ).fetchone()
+            if row is not None:
+                return str(row[0]), False
+            return self._append_event_unlocked(
+                run_date, when, event_type, metadata,
+            ), True
+
     def verify_event_chain(self) -> bool:
         """Verify the local chain; suffix truncation needs an external anchor."""
         prior = "0" * 64

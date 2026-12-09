@@ -1,8 +1,8 @@
 {
-  "candidate_sha": "15ac35c058d3a011e3d38d0bcb6ede62bd771018",
-  "manifest_sha256": "eb4891872b716ffb75925110b7a42388289bae25000a602d5f891ee5196c8a5f",
+  "candidate_sha": "5117cf9c61035df74fd6bd3004f0c577beb5f223",
+  "manifest_sha256": "d64e55cc66cd04a60f1c1d0ffcb1fa2078944196af4384e635b460a488afe987",
   "production_authority": false,
-  "profile": "aot-mail-folder-location-read-v1",
+  "profile": "aot-quickbooks-phase1-dispatcher-runtime-v1",
   "schema_version": "3.0",
-  "scope_sha256": "6c30f12686fc4556770b3794728fd48bf0a3a0de950de0650173bb7d2a0380cd"
+  "scope_sha256": "330d5b3127826010b2e307ac102a8c222cc7acfc8bb29f30cf6b655dd5bf70f7"
 }
