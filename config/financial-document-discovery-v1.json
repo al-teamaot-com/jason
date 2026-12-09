@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "enabled": false,
+  "enabled": true,
   "approved_mailboxes": [
     "lori@teamaot.com"
   ],
