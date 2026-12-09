@@ -1,5 +1,6 @@
 """Provider-free tests of the exact successor scope and native rollback ordering."""
 import json
+from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -1462,6 +1463,36 @@ def test_reviewed_worker_delta_inventories_unrelated_source_without_installing_i
     assert result["reviewed_source_paths"]==sorted(m.REVIEWED_WORKER_SCOPE_FILES)
     assert result["excluded_source_paths"]==["docs/roadmaps/Project-Jason-TODO-and-Future-Ideas.md"]
     assert "tools/engineering_pipeline.py" not in result["excluded_source_paths"]
+
+
+def test_reviewed_worker_accepts_only_exact_governed_retired_client_source():
+    path = Path(__file__).resolve().parents[1] / m.REVIEWED_WORKER_EXISTING_CLIENT
+    original = path.read_bytes()
+    assert sha256(original).hexdigest() == m.REVIEWED_WORKER_EXISTING_CLIENT_SHA256
+    source = [original]
+    names = set(m.REVIEWED_WORKER_SCOPE_FILES) | {
+        m.REVIEWED_WORKER_EXISTING_CLIENT, "docs/roadmaps/Project-Jason-TODO-and-Future-Ideas.md"
+    }
+
+    def fake_git(*args):
+        if args[0] == "merge-base":
+            return b""
+        if args[0] == "diff":
+            return ("\n".join(sorted(names)) + "\n").encode()
+        assert args == ("show", "a"*40 + ":" + m.REVIEWED_WORKER_EXISTING_CLIENT)
+        return source[0]
+
+    result = m.review_reviewed_worker_delta(fake_git, "a"*40)
+    assert m.REVIEWED_WORKER_EXISTING_CLIENT in result["reviewed_source_paths"]
+    assert m.REVIEWED_WORKER_EXISTING_CLIENT not in result["excluded_source_paths"]
+    assert result["excluded_source_paths"] == [
+        "docs/roadmaps/Project-Jason-TODO-and-Future-Ideas.md"
+    ]
+    assert m.REVIEWED_WORKER_WORKERS == {"engineering_pipeline.py"}
+
+    source[0] = original + b"changed-after-review"
+    with pytest.raises(PermissionError, match="PROTECTED_SOURCE_DRIFT"):
+        m.review_reviewed_worker_delta(fake_git, "a"*40)
 
 
 @pytest.mark.parametrize("foreign", [
