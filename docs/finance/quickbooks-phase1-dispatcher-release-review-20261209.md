@@ -1,0 +1,27 @@
+# QuickBooks improvement #3034 — Phase 1 dispatch and acceptance gate
+
+Status: **source-only engineering**; no production enablement or release authority.
+
+## Smallest compatible implementation
+- Reuses the existing auxiliary runtime maintenance loop, `GovernedAutonomyReadPort` / `AutonomousRequestFactory`, Central Orchestrator and the already defined `SQLiteFinancialStatementState` audit. No service, container, scheduler, DB/table, agent, Graph client, credential or provider write was added.
+- Starts only when protected installed paths `JASON_FINANCIAL_DOCUMENT_DISCOVERY_POLICY_PATH` and `JASON_FINANCIAL_STATEMENT_STATE_DB` both exist and the database already contains the exact financial-statement audit tables. An absent/incomplete store disables only this optional capability.
+- The existing versioned Phase 1 policy must be enabled and bind exactly one reviewed AOT service principal, client and mailbox. Every read is a JKD-001 observe evaluation followed by the same Graph pre-provider restriction established in PR #3037. No identity/grant is created by this code.
+- Scans the prior **complete** local calendar day at the configured local hour in the already-running auxiliary loop; uses explicit Graph continuation and refuses incomplete coverage. A repeated scan uses the existing atomic keyed audit events and daily summary, not a second report store.
+- Extracts only explicit identity facts from the Graph message body, and reuses the existing statement classifier for issuer, account tail and period. Attached-only, unverified-owner, personal, same-issuer collision and ambiguous cases are deferred. Embedded file hashes use the existing governed capability **after** verified ownership. External links are not followed; nothing is filed.
+- Only approved, independently corroborated, versioned account/vendor mappings and existing SharePoint destination readback may pass the business gate. A policy field does not create authentication or provider permission; missing proof fails closed.
+- Negative test ensures this phase cannot mutate QuickBooks, Autotask, Microsoft 365 mail, Teams or SharePoint. The existing ticket worker is not modified or granted financial access.
+
+## Provider-correlated mapping preflight (private, not activated)
+Three statement identities were correlated between real AOT statement header ownership, issuer, exact account tail/type and active QuickBooks ledger account identity. Supporting exact provider evidence and review candidates are retained with mode 0600 **outside the public repo** at `/home/al/.local/share/jason/quickbooks-phase1-release-prep-20261209/financial-ownership-candidates-private.json`. These entries remain `candidate` until the existing governed Owner/Root approval authorizes activation of exact versioned config values; no full account numbers, transaction balances, personal document content or private financial URLs are committed.
+
+Other statement identities remain unresolved, including one credit-card source with no verifiable AOT legal ownership in available text. Do not classify it personal without independent proof, and do not ingest it into AOT finance. No vendor mapping is authorized yet.
+
+## Acceptance and release holds
+1. Source review, exact PR checks, and authorized protected merge of the *narrow dispatcher only*.
+2. Current live protected Root drift/health/breaker and **immutable** Runtime/MCP candidate based on actual running image revisions, not a broad `main` rollout. Exact rollback images/manifest and signed single-use Teams Owner approval are required before any production release.
+3. Existing AOT `jason-financial-mail-intake` JKD-001 identity plus canonical Microsoft app binding must be provisioned through governed administration (not raw SQLite), then four Lori-only mail observe grants approved only after the live pre-provider scope guard is proven. No new Entra consent is requested.
+4. Existing finance state/audit must be made available to the existing runtime auxiliary via approved configuration/mount; not a new database or mover worker. Config enabled only after mapped evidence and scope are approved.
+5. Live approved Lori interval: complete provider pagination, one actual positively proven AOT document, same-issuer personal-negative, ambiguous-negative, attachment hash where supported, read-only report and identical rerun with zero new business/summary events. No personal subject, sender, balances or account details in business audit.
+6. Before/after QBO, Ticket Core, SharePoint and Root image/drift readbacks. Stop and rollback through native Root release if a material regression occurs. Phase 2 SharePoint filing remains inactive.
+
+**Source tests are not live provider acceptance.** A candidate must not be offered to the signed Owner release path until the existing Root preflight identifies actual scoped images, dependency impact and rollback.
