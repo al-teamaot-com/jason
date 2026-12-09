@@ -372,6 +372,46 @@ def runtime_microsoft_mail_from_env(*, transport: HttpTransport):
     )
 
 
+def runtime_finance_mail_service_scopes_from_env():
+    """Existing finance configuration narrows service mail access; never grants it.
+
+    Re-read versioned config per operation. A live JKD-001 identity and exact
+    observe grant are independent, required authority. Missing config denies
+    service information release.
+    """
+    path = os.getenv("JASON_FINANCIAL_DOCUMENT_DISCOVERY_POLICY_PATH", "").strip()
+    if not path:
+        return {}
+    import json
+    import re
+
+    value = json.loads(Path(path).read_text())
+    if not isinstance(value, dict) or value.get("schema_version") != 1:
+        raise ValueError("invalid finance mailbox policy schema")
+    enabled = value.get("enabled")
+    if type(enabled) is not bool:
+        raise ValueError("financial discovery policy must explicitly enable/disable")
+    identity = value.get("service_identity")
+    if not isinstance(identity, dict):
+        raise ValueError("financial mail service identity policy missing")
+    required = ("subject_id", "microsoft_tenant_id", "microsoft_object_id",
+                "client_id", "mailbox")
+    if any(not isinstance(identity.get(k), str) or not identity[k].strip()
+           for k in required):
+        raise ValueError("incomplete financial mail service identity policy")
+    mailbox = identity["mailbox"]
+    mailboxes = value.get("approved_mailboxes")
+    if (not isinstance(mailboxes, list) or mailboxes != [mailbox]
+            or mailbox != mailbox.strip().casefold()
+            or not re.fullmatch(r"[^@\s]+@[^@\s]+", mailbox)
+            or not identity["subject_id"].startswith("jason-")
+            or any(c in identity["subject_id"] for c in ("*", "?", " "))):
+        raise ValueError("finance scope must name one exact approved AOT mailbox")
+    if mailbox not in runtime_approved_mailboxes_from_env():
+        raise ValueError("finance mailbox not in existing Graph approved-mailbox scope")
+    return {identity["subject_id"]: {**identity, "enabled": enabled}}
+
+
 def runtime_approved_mailboxes_from_env() -> frozenset[str]:
     raw = os.getenv(_RUNTIME_MICROSOFT_MAILBOXES_ENV, "")
     return frozenset(
@@ -475,6 +515,7 @@ def build_provider_read_invoker(
             reader=microsoft_mail.reader,
             bindings=raw_microsoft_bindings,
             approved_mailboxes=runtime_approved_mailboxes_from_env(),
+            service_scopes=runtime_finance_mail_service_scopes_from_env,
             audit=audit,
         )
         class _MicrosoftCompositeConnector:
@@ -508,6 +549,8 @@ def build_provider_read_invoker(
     governed_provider_reads: CapabilityInvoker = MicrosoftGraphInformationAuthorizer(
         delegate=autotask_authorized,
         bindings=effective_bindings,
+        service_bindings=raw_microsoft_bindings,
+        service_scopes=runtime_finance_mail_service_scopes_from_env,
     )
 
     standard_capabilities = (

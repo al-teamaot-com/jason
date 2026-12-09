@@ -425,3 +425,71 @@ def test_attachment_hash_connector_keeps_original_approved_mailbox_boundary():
     ))
     assert response.data["sha256"]
     assert response.data["content_exposed"] is False
+
+
+def test_service_mail_read_never_fetches_nonapproved_mailbox_or_missing_scope():
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    class ServiceBindings:
+        def find_active_by_jason_identity(self, *, jason_identity_id):
+            assert jason_identity_id == "jason-financial-mail-intake"
+            return SimpleNamespace(
+                microsoft_tenant_id="tenant-1", microsoft_object_id="service-principal-1",
+                client_id="client-aot-internal", status="active",
+            )
+
+    scope = {"jason-financial-mail-intake": {
+        "enabled": True, "microsoft_tenant_id": "tenant-1",
+        "microsoft_object_id": "service-principal-1",
+        "client_id": "client-aot-internal", "mailbox": "buyer@teamaot.com",
+    }}
+    t = Transport({"value": []})
+    reader = MicrosoftGraphMailboxReader(tokens=Tokens(), transport=t)
+    def connector(allowed):
+        return MicrosoftGraphMailboxConnector(
+            reader=reader, bindings=ServiceBindings(), audit=Audit(),
+            approved_mailboxes=frozenset({"buyer@teamaot.com", "other@teamaot.com"}),
+            service_scopes=lambda: allowed,
+        )
+    def req(mailbox):
+        ctx = replace(context("microsoft_graph.mail.message.search"),
+                      principal_id="jason-financial-mail-intake",
+                      client_id="client-aot-internal", requester_kind="service")
+        return ConnectorRequest(context=ctx, arguments={"mailbox": mailbox})
+    for scopes, mailbox in ((scope,"other@teamaot.com"), ({}, "buyer@teamaot.com"),
+                            ({"jason-financial-mail-intake":{**scope["jason-financial-mail-intake"],"enabled":False}},
+                             "buyer@teamaot.com")):
+        with pytest.raises(Exception):
+            connector(scopes).execute(req(mailbox))
+    assert t.calls == []
+    allowed = connector(scope).execute(req("buyer@teamaot.com"))
+    assert allowed.data["mailbox"] == "buyer@teamaot.com"
+    assert len(t.calls) == 1
+
+
+def test_service_mail_bind_identity_and_client_must_match_before_graph_call():
+    from dataclasses import replace
+    from types import SimpleNamespace
+    class ServiceBindings:
+        def find_active_by_jason_identity(self, *, jason_identity_id):
+            return SimpleNamespace(microsoft_tenant_id="tenant-1",
+                                   microsoft_object_id="other-principal",
+                                   client_id="client-aot-internal", status="active")
+    transport = Transport({"value":[]})
+    connector = MicrosoftGraphMailboxConnector(
+        reader=MicrosoftGraphMailboxReader(tokens=Tokens(), transport=transport),
+        bindings=ServiceBindings(), audit=Audit(),
+        approved_mailboxes=frozenset({"buyer@teamaot.com"}),
+        service_scopes=lambda: {"jason-financial-mail-intake":{
+            "enabled":True, "microsoft_tenant_id":"tenant-1",
+            "microsoft_object_id":"service-principal-1",
+            "client_id":"client-aot-internal", "mailbox":"buyer@teamaot.com",
+        }},
+    )
+    ctx = replace(context("microsoft_graph.mail.message.search"),
+                  principal_id="jason-financial-mail-intake",
+                  client_id="client-aot-internal", requester_kind="service")
+    with pytest.raises(Exception, match="binding or scope"):
+        connector.execute(ConnectorRequest(context=ctx,arguments={"mailbox":"buyer@teamaot.com"}))
+    assert transport.calls == []

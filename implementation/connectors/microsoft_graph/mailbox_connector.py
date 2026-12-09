@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import FrozenSet
+from typing import Any, Callable, FrozenSet, Mapping
 
 from connectors.core.contracts import (
     AuditSink,
@@ -21,6 +21,7 @@ class MicrosoftGraphMailboxConnector:
     bindings: object
     approved_mailboxes: FrozenSet[str]
     audit: AuditSink
+    service_scopes: Callable[[], Mapping[str, Mapping[str, Any]]] | None = None
 
     provider_name = "microsoft_graph"
     capabilities = frozenset(
@@ -32,7 +33,7 @@ class MicrosoftGraphMailboxConnector:
         }
     )
 
-    def _tenant(self, context: ConnectorContext) -> str:
+    def _tenant(self, context: ConnectorContext, service_scope: Mapping[str, Any] | None = None) -> str:
         binding = self.bindings.find_active_by_jason_identity(
             jason_identity_id=context.principal_id
         )
@@ -50,9 +51,20 @@ class MicrosoftGraphMailboxConnector:
             raise ConnectorAuthorizationError(
                 "The Microsoft identity binding does not identify a tenant."
             )
+        if service_scope is not None:
+            if (service_scope.get("enabled") is not True
+                    or context.mode != "observe"
+                    or context.organization_id != "aot"
+                    or context.client_id != service_scope.get("client_id")
+                    or getattr(binding, "client_id", None) != service_scope.get("client_id")
+                    or tenant != service_scope.get("microsoft_tenant_id")
+                    or str(getattr(binding, "microsoft_object_id", "")) != service_scope.get("microsoft_object_id")):
+                raise ConnectorAuthorizationError(
+                    "Financial service identity binding or scope is not verified."
+                )
         return tenant
 
-    def _mailbox(self, request: ConnectorRequest) -> str:
+    def _mailbox(self, request: ConnectorRequest, service_scope: Mapping[str, Any] | None = None) -> str:
         mailbox = str(request.arguments.get("mailbox") or "").strip().casefold()
         if not mailbox or "@" not in mailbox:
             raise ValueError("an exact mailbox address is required")
@@ -61,12 +73,26 @@ class MicrosoftGraphMailboxConnector:
             raise ConnectorAuthorizationError(
                 "The requested mailbox is not approved for governed mail read."
             )
+        if service_scope is not None and mailbox != service_scope.get("mailbox"):
+            raise ConnectorAuthorizationError(
+                "Financial service mailbox outside exact approved identity scope."
+            )
         return mailbox
 
     def execute(self, request: ConnectorRequest) -> ConnectorResult:
         require_capability(request, self.capabilities)
-        tenant = self._tenant(request.context)
-        mailbox = self._mailbox(request)
+        scopes = self.service_scopes() if self.service_scopes is not None else {}
+        scope = scopes.get(request.context.principal_id)
+        # The authenticated requester-kind is projected from OrchestrationRequest.
+        # Service and agent reads without an exact, enabled service policy must
+        # not even reach Microsoft Graph; an information-release denial alone
+        # would occur too late (after provider GET).
+        if request.context.requester_kind != "human" and scope is None:
+            raise ConnectorAuthorizationError(
+                "Nonhuman mail read requires exact approved service mailbox scope."
+            )
+        tenant = self._tenant(request.context, scope)
+        mailbox = self._mailbox(request, scope)
 
         self.audit.record(
             "connector.requested",
