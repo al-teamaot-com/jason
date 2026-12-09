@@ -484,7 +484,6 @@ def build_refresh_plan(*,source_sha,reviewed_sha,observed,source,grants,evidence
     need(before["schema_version"]=="2.0" and before["enabled"] is True
          and before["operations"] in (list(SUCCESSOR_OPERATIONS),list(MAINTENANCE_OPERATIONS))
          and before.get("controller_reviewed_offers") is True
-         and before["source_sha"]!=source_sha
          and before["policy_path"]==str(APPROVAL_POLICY)
          and before["authority_db"]==str(AUTHORITY) and before["bindings_db"]==str(BINDINGS)
          and before["activation_path"]==str(REGISTRATION)
@@ -504,6 +503,24 @@ def build_refresh_plan(*,source_sha,reviewed_sha,observed,source,grants,evidence
                         status="active") for g in grants),"REFRESH_GRANTS_PRESERVED")
     updated=dict(before,source_sha=source_sha,
                  files_sha256={name:hash_bytes(source[name]) for name in TRUSTED_FILES})
+    # After independently signed first-trust admission, the exact Lori worker
+    # and handler are ALREADY installed. Allow only their reviewed, identical
+    # bytes to enroll the one v2 contract through maintenance-v2. No code
+    # mutation or arbitrary configuration/policy expansion is admitted.
+    post_anchor_lori = (
+        before.get("maintenance_contract_version","1.0.0")=="2.0.0"
+        and before.get("production_release_contract_version","1.0.0")=="2.0.0"
+        and before["operations"]==list(MAINTENANCE_OPERATIONS)
+        and before.get("controller_contract_version","1.0.0")=="1.0.0"
+        and "controller_contract_action" not in before
+        and "controller_contract_scope_schema" not in before
+        and before["files_sha256"][FINANCE_LORI_WORKER]==FINANCE_LORI_WORKER_SHA256
+        and before["files_sha256"][FINANCE_LORI_HANDLER]==FINANCE_LORI_HANDLER_SHA256
+        and all(source[n]==observed[TRUSTED/n] for n in TRUSTED_FILES))
+    need(before["source_sha"]!=source_sha or post_anchor_lori,
+         "REFRESH_EXISTING_REGISTRATION")
+    # Preserve the older, separately admitted two-file transition if its
+    # verified predecessor still exists. Never reinterpret a v1 repair.
     # One exact installed v1 predecessor and reviewed two-file source transition.
     # Other current refreshes retain v1. A new independent anchor generation
     # must first admit this typed, truthfully disclosed policy change.
@@ -527,9 +544,14 @@ def build_refresh_plan(*,source_sha,reviewed_sha,observed,source,grants,evidence
         updated.update(controller_contract_version="2.0.0",
                        controller_contract_action=FINANCE_LORI_ACTION,
                        controller_contract_scope_schema=FINANCE_LORI_SCOPE_SCHEMA)
+    if post_anchor_lori:
+        updated.update(controller_contract_version="2.0.0",
+                       controller_contract_action=FINANCE_LORI_ACTION,
+                       controller_contract_scope_schema=FINANCE_LORI_SCOPE_SCHEMA)
     after={**{TRUSTED/name:raw for name,raw in source.items()},
            CONFIG:canonical(updated),REGISTRATION:canonical(registration_for(updated))}
-    need(any(after[TRUSTED/n]!=observed[TRUSTED/n] for n in TRUSTED_FILES),"REFRESH_NO_CHANGE")
+    need(any(after[TRUSTED/n]!=observed[TRUSTED/n] for n in TRUSTED_FILES)
+         or post_anchor_lori,"REFRESH_NO_CHANGE")
     files=tuple(FileChange(path,*REFRESH_TARGETS[path],observed[path],after[path])
                 for path in sorted(after) if path!=REGISTRATION)
     files+=(FileChange(REGISTRATION,*REFRESH_TARGETS[REGISTRATION],observed[REGISTRATION],after[REGISTRATION]),)
@@ -556,6 +578,9 @@ def refresh_profile(plan):
     updated_cfg=json.loads(next(f.after for f in plan.files if f.path==CONFIG))
     enrolling_lori = (cfg.get("controller_contract_version","1.0.0")=="1.0.0"
                       and updated_cfg.get("controller_contract_version")=="2.0.0")
+    config_only_lori = enrolling_lori and all(
+        f.before==f.after for f in plan.files if f.path in
+        {TRUSTED/name for name in TRUSTED_FILES})
     arguments = dict(component_id="approval-infrastructure",candidate_sha=plan.source_sha,
                      rollback_sha=cfg["source_sha"],scope_sha256=plan.digest,manifest_sha256=plan.digest)
     if version == "2.0.0":
@@ -564,7 +589,12 @@ def refresh_profile(plan):
         "approval-infrastructure",cfg["policy_digest"],
         ("Enroll the exact Lori-only Root controller v2 contract"
          if enrolling_lori else "Repair the existing Jason approval infrastructure"),
-        ("Replace only the two source-reviewed Root worker/handler bytes, bind the exact "
+        ("Bind only the exact Lori-only v2 contract in the existing Root config and "
+         "registration. The already-reviewed worker/handler bytes remain identical; "
+         "pause and restore the existing native listener, retain signed decisions, "
+         "and restore the original config/registration upon failed verification."
+         if config_only_lori else
+         "Replace only the two source-reviewed Root worker/handler bytes, bind the exact "
          "Lori-only v2 contract in the existing Root config and registration, pause and "
          "restore the existing native listener, retain signed decisions and restore "
          "original bytes upon failed verification. Other trusted files are unchanged."
