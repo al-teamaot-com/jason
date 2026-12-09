@@ -41,5 +41,12 @@
     "invoice_root": "Invoices",
     "year_folder_strategy": "invoice_issue_year",
     "filename_template": "Vendor_YYYY-MM-DD_INV-InvoiceNumber.ext"
+  },
+  "service_identity": {
+    "subject_id": "jason-financial-mail-intake",
+    "microsoft_tenant_id": "f7054323-d52b-4863-8c2f-1898f0b6077c",
+    "microsoft_object_id": "9c1f68eb-97b3-4952-9d8b-839e1820c29e",
+    "client_id": "client-aot-internal",
+    "mailbox": "lori@teamaot.com"
   }
 }
