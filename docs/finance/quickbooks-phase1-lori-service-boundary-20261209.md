@@ -83,33 +83,3 @@ identity, governance, and service/runtime facilities. Tracked in #3034.
 for the single service identity/binding does not authorize a new production
 release or unapproved read-grant expansion. No Phase 1 acceptance claim until
 provider-backed end-to-end verification succeeds.
-
-## Native scoped production-release candidate — December 9, 2026
-
-The single existing Root coordinated-release controller supports a normal
-code-only, non-standing-authority Runtime/MCP pair with no new environment,
-mounts, service, database, or provider write. The two exact reviewed source
-projections are `cf1d171d3b63941688b0d7a44713a5d9cf1ece54` (Runtime,
-rollback `ecfdfae541dd0136342f2fd7b9ed1fba5ba22f88`) and
-`7e8343cfe246419217a9e73b22030c6be1757538` (MCP, rollback
-`15ac35c058d3a011e3d38d0bcb6ede62bd771018`). The privately staged
-native manifest digest is
-`62be7385ab75fa70a81fb154281dd2bb0492d128aba60aaf253c2406db162711`;
-exact signed scope digest is
-`996532f3ae9f337c98ce6944f65ad0656a64de4550f89410cd8ce75495600841`.
-Both offline-built candidate images passed source-byte/permission verification
-and isolated import tests. Native disposable coordinated rollback rehearsal
-passed, including a deliberately interrupted second-component transition,
-restoration of original disposable container IDs, and identical readback of
-six protected production components, including PMv4 Ticket Core. Tests do
-**not** establish provider acceptance or production eligibility.
-
-**Integration coordination: #2541** — both that open PR and the separate
-review-pointer PR #3040 modify `config/coordinated-scoped-release-review.json`
-for different releases. The preexisting mail-folder offer remains native
-eligible but unapproved. Do not displace that active reviewed release until
-the Owner explicitly resolves the ordering and grants exact #3040 source-only
-approval. The actual production release still requires fresh Root-owned
-native staging, drift/rollback/health admission, and one-use signed Teams
-Owner approval. Phase 1 remains disabled without a verified service identity,
-account mappings, and accepted live daily discovery/report execution.
