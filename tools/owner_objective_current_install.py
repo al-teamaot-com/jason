@@ -1172,6 +1172,8 @@ class RefreshHost(Host):
                  and p.hash_bytes(p.canonical(scope)) == scope_key
                  and result.get("scope_sha256") == scope_key,
                  "EMERGENCY_LINEAGE_SIGNED_NATIVE_PARENT")
+            from tools.owner_objective_authority_enrollment import reference_fields
+            reference_fields(row["teams_claim"])
             files = scope.get("files", [])
             need(isinstance(files, list) and
                  {str(f.get("path")) for f in files if isinstance(f, dict)}

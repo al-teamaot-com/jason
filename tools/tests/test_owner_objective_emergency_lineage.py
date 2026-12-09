@@ -53,7 +53,13 @@ def emergency(tmp_path, monkeypatch):
     native_intent = {
         "scope": scope, "scope_sha256": key, "owner_oid": plan.OWNER_OID,
         "authority_kind": "verified_original_teams_plan",
-        "teams_claim": {"original": "signed"},
+        "teams_claim": {
+            "approval_id": "planapproval-objective-" + "1" * 32,
+            "plan_fingerprint": "2" * 64,
+            "step_index": 0,
+            "claim_id": "3" * 64,
+            "owner_evidence_sha256": "4" * 64,
+        },
     }
     native_result = {"scope_sha256": key, "status": "refresh_verified"}
     intent_file = ledger / (key + ".intent.json")
@@ -120,6 +126,7 @@ def test_exact_signed_native_parent_plus_unsigned_emergency_is_only_a_readback(e
     "missing_rollback", "bad_status", "bad_result_source", "time_reversed",
     "unrelated_protected_file", "native_unsigned", "native_bad_result",
     "native_bad_scope", "native_missing_result", "native_duplicate",
+    "native_bad_reference",
 ])
 def test_bad_or_fabricated_recovery_cannot_create_a_predecessor(emergency, bad):
     case = emergency
@@ -165,6 +172,8 @@ def test_bad_or_fabricated_recovery_cannot_create_a_predecessor(emergency, bad):
         row = deepcopy(case["intent"])
         if bad == "native_unsigned":
             row["authority_kind"] = "unverified"
+        elif bad == "native_bad_reference":
+            row["teams_claim"] = {"original": "not_a_valid_signed_reference"}
         elif bad == "native_bad_scope":
             row["scope_sha256"] = "f" * 64
         elif bad == "native_duplicate":
@@ -179,7 +188,7 @@ def test_bad_or_fabricated_recovery_cannot_create_a_predecessor(emergency, bad):
                 plan.canonical({"scope_sha256": case["key"], "status": "unauthorized"}))
         elif bad == "native_missing_result":
             case["native_result_path"].unlink()
-        if bad in ("native_unsigned", "native_bad_scope"):
+        if bad in ("native_unsigned", "native_bad_scope", "native_bad_reference"):
             case["native_intent_path"].write_bytes(plan.canonical(row))
     write_repair(case, "intent", intent)
     write_repair(case, "result", outcome)
