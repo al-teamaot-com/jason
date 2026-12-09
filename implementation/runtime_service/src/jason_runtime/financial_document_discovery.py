@@ -359,3 +359,43 @@ def read_daily_business_discovery_report(
             "unclassified_candidate_count": sum(
                 row.get("unclassified_candidates", 0) for row in summaries
             )}
+
+
+
+def discover_via_governed_reads(
+    *, reads: Any, policy: Mapping[str, Any], mailbox: str, start: str, end: str,
+    extract_identity: Callable[[Mapping[str, Any], list[Mapping[str, Any]]], Mapping[str, Any]],
+    verify_mapping_evidence: Callable[[Mapping[str, Any]], bool],
+    verify_canonical_destination: Callable[[Mapping[str, Any]], bool],
+    state: Any | None = None,
+) -> dict[str, Any]:
+    """Use Jason's existing Central Orchestrator read port, never direct Graph.
+
+    Callers own independent authority, account evidence, and scheduling.
+    """
+    def invoke(capability: str, **arguments: Any) -> Mapping[str, Any]:
+        outcome = reads.execute(capability, arguments)
+        if not isinstance(outcome, Mapping) or outcome.get("status") != "succeeded":
+            raise PermissionError("governed financial mailbox read not authorized")
+        evidence = outcome.get("evidence")
+        data = evidence.get("data") if isinstance(evidence, Mapping) else None
+        if not isinstance(data, Mapping):
+            raise ValueError("governed mail read did not return a data mapping")
+        return data
+
+    rules = validate_policy(policy)
+    if not rules["enabled"]:
+        raise ValueError("financial discovery is disabled by configuration")
+    return discover(
+        policy=rules, mailbox=mailbox, start=start, end=end,
+        search=lambda **kw: invoke("communication.mail.message.search", **kw),
+        read=lambda **kw: invoke("communication.mail.message.read", **kw),
+        attachments=lambda **kw: invoke("communication.mail.attachment.search", **kw),
+        hash_attachment=lambda **kw: invoke("communication.mail.attachment.hash.read", **kw),
+        extract_identity=extract_identity,
+        verify_mapping_evidence=verify_mapping_evidence,
+        verify_canonical_destination=verify_canonical_destination,
+        state=state,
+        page_size=rules.get("daily_scan", {}).get("page_size", 50),
+        max_pages=rules.get("daily_scan", {}).get("max_pages", 40),
+    )

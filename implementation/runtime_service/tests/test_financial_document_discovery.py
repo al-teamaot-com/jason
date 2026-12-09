@@ -6,6 +6,7 @@ import pytest
 from jason_runtime.financial_document_discovery import (
     discover, validate_policy, verified_business_account,
     read_daily_business_discovery_report,
+    discover_via_governed_reads,
 )
 from jason_runtime.financial_statement_maintenance import SQLiteFinancialStatementState
 
@@ -343,3 +344,44 @@ def test_complete_empty_window_records_only_aggregate_summary(tmp_path):
     assert report["business_document_count"] == 0
     assert len(report["complete_window_summaries"]) == 1
     assert report["unclassified_candidate_count"] == 0
+
+
+
+def test_governed_discovery_adapter_uses_registered_reads_only():
+    p = policy()
+    p["account_mappings"] = []
+    class Reads:
+        def __init__(self):
+            self.calls = []
+        def execute(self, capability, arguments):
+            self.calls.append((capability, arguments))
+            assert capability == "communication.mail.message.search"
+            return {"status": "succeeded", "evidence": {"data": {
+                "mailbox": arguments["mailbox"], "items": [],
+                "coverage_complete": True,
+            }}}
+    reads = Reads()
+    report = discover_via_governed_reads(
+        reads=reads, policy=p, mailbox="lori@teamaot.com",
+        start="2026-12-08T00:00:00Z", end="2026-12-09T00:00:00Z",
+        extract_identity=lambda *_: {},
+        verify_mapping_evidence=lambda *_: False,
+        verify_canonical_destination=lambda *_: False,
+    )
+    assert report["coverage_complete"] is True
+    assert [c[0] for c in reads.calls] == ["communication.mail.message.search"]
+
+
+def test_governed_discovery_adapter_denied_read_fails_closed():
+    p = policy()
+    class Deny:
+        def execute(self, capability, arguments):
+            return {"status": "denied", "evidence": {}}
+    with pytest.raises(PermissionError, match="not authorized"):
+        discover_via_governed_reads(
+            reads=Deny(), policy=p, mailbox="lori@teamaot.com",
+            start="2026-12-08T00:00:00Z", end="2026-12-09T00:00:00Z",
+            extract_identity=lambda *_: {},
+            verify_mapping_evidence=lambda *_: False,
+            verify_canonical_destination=lambda *_: False,
+        )
