@@ -4,6 +4,12 @@ This module is not an issuer and has no command-line or request-selected
 execution surface. The Root worker must compose it from a sealed, separately
 approved native maintenance scope and the canonical signed Teams decision.
 The legacy native bearer verifier and its consumption ledger remain unchanged.
+
+The activation-extension case is dormant until this handler and its native
+planning helpers are independently installed in the trusted approval closure.
+An existing repair decision cannot authorize that trust transition or this
+distinct case. The ordinary closure-refresh installer still requires its own
+exact canonical predecessor, protected source and signed native decision.
 """
 from __future__ import annotations
 
@@ -86,6 +92,27 @@ def profile_for(scope, policy_digest, *, contract_version=VERSION):
                  "release_policy_sha256": scope["release_policy_sha256"]}
     if contract_version == FINANCE_VERSION:
         arguments.update(action_id=FINANCE_ACTION, scope_schema_id=FINANCE_SCOPE_SCHEMA)
+    extension = upgrade.activation_extension(scope)
+    if extension:
+        return ReviewedNativeProfile(
+            COMPONENT, policy_digest,
+            "Install the reviewed IT Glue writer activation rules",
+            "Replace only the exact controller source and its pinned file digest. "
+            "Extend accepted release configurations to support the IT Glue v4 Runtime-only "
+            "writer and v5 Runtime/MCP writer pair, with the fixed read-only dedicated "
+            "writer AppRole mounts. V5 requires shared writable mutation-claim storage; "
+            "mixed activations remain denied. Briefly pause and restore the existing "
+            "release listeners, verify protected applications, and restore both original "
+            "files if verification fails. Container activation needs its own admitted release.",
+            "No application container restart or activation, provider write, credential "
+            "creation, grant, standing authority, unrelated policy expansion or Ticket Core change.",
+            ({"capability_name": CAPABILITY, "capability_version": VERSION,
+              "arguments": {"component_id": COMPONENT,
+                            "candidate_sha": scope["candidate_sha"],
+                            "rollback_sha": scope["rollback_sha"],
+                            "scope_sha256": value, "manifest_sha256": value,
+                            "release_policy_sha256": scope["release_policy_sha256"]}},),
+            maximum_lifetime_seconds=900)
     return ReviewedNativeProfile(
         COMPONENT, policy_digest,
         ("Install the reviewed Lori-only Root release profile"

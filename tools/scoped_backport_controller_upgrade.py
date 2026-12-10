@@ -13,9 +13,69 @@ from pathlib import Path
 from typing import Callable
 
 from tools.scoped_backport_coordinated_host import INSTALLED, POLICY, REUSABLE_POLICY_FIELDS
-from tools.scoped_backport_release import deny, digest, require_sha
+from tools.scoped_backport_release import deny, digest, require_hash, require_sha
 
 ACTION = "upgrade_coordinated_controller_only"
+
+# Exact reviewed code artifacts, not provider/account/business settings. This
+# finite extension cannot authorize a different controller by editing a source
+# declaration. A later controller delta requires its own reviewed trust pins.
+IT_GLUE_ACTIVATION_CASE = "it-glue-governed-write-v5"
+IT_GLUE_ACTIVATION_SOURCE = "config/integrations/it-glue-governed-write-activation.json"
+IT_GLUE_ACTIVATION_SHA256 = "bfff2da612a49ed3de7782a2d86811161d0337aeb5b9a7f41e31b3895a382736"
+IT_GLUE_CONTROLLER_BEFORE_SHA256 = "923ac4e69685c3778a6b2e12a89b600eaa5b7e83bdf67afefe407672ac9f0517"
+IT_GLUE_CONTROLLER_AFTER_SHA256 = "d1da4d60eb3451c9581865155c3b8517da83f99802611f84ccfe4ffe3e0f630b"
+IT_GLUE_CONTROLLER_FINANCE_BEFORE_SHA256 = "b9e0fe1eab444c3daf4b08661f62b595b9b534d127150c353743ccde8f79b5a1"
+IT_GLUE_CONTROLLER_FINANCE_AFTER_SHA256 = "99e051e304a254e57ed12590963d1b276514facf4dc9d489a38a54055f0ef5da"
+# Each pair adds exactly the same IT Glue behavior. The second preserves an
+# already separately admitted finance controller; this scope cannot install
+# that finance change or remove it. Never admit the cross-product of the pins.
+IT_GLUE_CONTROLLER_TRANSITIONS = frozenset({
+    (IT_GLUE_CONTROLLER_BEFORE_SHA256, IT_GLUE_CONTROLLER_AFTER_SHA256),
+    (IT_GLUE_CONTROLLER_FINANCE_BEFORE_SHA256, IT_GLUE_CONTROLLER_FINANCE_AFTER_SHA256),
+})
+
+
+def activation_extension(scope: dict) -> bool:
+    """Validate the finite, explicitly disclosed extension; retain old scopes.
+
+    The native adapter derives this case from immutable Git evidence. Its exact
+    case and descriptor hash enter the signed scope, so an existing repair
+    decision cannot be reinterpreted as an activation-policy decision.
+    """
+    files = scope.get("files")
+    has_case = "maintenance_case" in scope or "activation_descriptor_sha256" in scope
+    known_after = (isinstance(files, list) and any(isinstance(row, dict)
+        and row.get("path") == str(INSTALLED)
+        and any(row.get("after_sha256") == after for _, after in IT_GLUE_CONTROLLER_TRANSITIONS)
+        for row in files))
+    if not has_case:
+        if known_after:
+            deny("CONTROLLER_ACTIVATION_DISCLOSURE_REQUIRED")
+        return False
+    if (set(scope) != {"action", "candidate_sha", "rollback_sha", "files", "installer_sha",
+            "reviewed_sha", "prior_release_id", "release_policy_sha256", "maintenance_case",
+            "activation_descriptor_sha256"}
+            or scope.get("action") != ACTION
+            or scope.get("maintenance_case") != IT_GLUE_ACTIVATION_CASE
+            or scope.get("activation_descriptor_sha256") != IT_GLUE_ACTIVATION_SHA256
+            or not isinstance(files, list) or len(files) != 2
+            or any(not isinstance(row, dict) or set(row) != {
+                "path", "mode", "before_sha256", "after_sha256"} for row in files)
+            or files[0].get("path") != str(INSTALLED) or files[0].get("mode") != "0444"
+            or not isinstance(files[0]["before_sha256"], str)
+            or not isinstance(files[0]["after_sha256"], str)
+            or (files[0]["before_sha256"], files[0]["after_sha256"])
+                not in IT_GLUE_CONTROLLER_TRANSITIONS
+            or files[1].get("path") != str(POLICY) or files[1].get("mode") != "0600"):
+        deny("CONTROLLER_ACTIVATION_SCOPE_DENIED")
+    # The native plan independently proves this policy changes its host pin
+    # only. Both complete policy images remain bound to the original decision.
+    for key in ("before_sha256", "after_sha256"):
+        require_hash(files[1][key], "CONTROLLER_ACTIVATION_POLICY_IMAGE")
+    if files[1]["before_sha256"] == files[1]["after_sha256"]:
+        deny("CONTROLLER_ACTIVATION_POLICY_PIN_UNCHANGED")
+    return True
 
 
 @dataclass(frozen=True)

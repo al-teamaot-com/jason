@@ -244,3 +244,175 @@ def test_verified_provider_ids_preserve_general_plan_delivery(tmp_path):
         approval_id='planapproval-issued',organization_id='org')
     assert ApprovalAuditEventType.DELIVERY_RECORDED in [e.event_type for e in events]
     assert env.handler.requests.progress('planapproval-issued')['state']=='awaiting_approval'
+
+
+def selected_client_env(tmp_path, monkeypatch, *, bound_client=None, capability_changes=None):
+    """Real registered IT Glue contract and durable approval path; simulated provider."""
+    from decimal import Decimal
+    from connectors.it_glue.governed_record_write import PROFILE_ENV, CRUD_PROFILE_VALUE
+    from jason_runtime.it_glue_record_management import _definition
+    from jason_runtime.universal_teams_approval import build_universal_teams_approval_runtime
+    from kernel.capabilities import CapabilityRegistryService, InMemoryCapabilityRegistry
+    from kernel.execution_policy import DataHandlingPolicy, ExecutionBudget
+    from kernel.identity_authority import AuthorityGrant, PermissionMode
+    from orchestrator.contracts import OrchestrationMode, OrchestrationRequest
+
+    monkeypatch.setenv(PROFILE_ENV, CRUD_PROFILE_VALUE)
+    env=setup(tmp_path)
+    binding=env.bindings.find(microsoft_tenant_id='tenant',microsoft_object_id='object-requester-a')
+    env.bindings.put(replace(binding,client_id=bound_client))
+    capability=replace(_definition(now=NOW,name='documentation.document.update'),
+                       lifecycle_status=CapabilityLifecycle.ACTIVE)
+    if capability_changes:
+        capability=replace(capability,**capability_changes)
+    registry=CapabilityRegistryService(registry=InMemoryCapabilityRegistry())
+    registry.register(capability)
+    for actor in ('requester-a','approver-a','approver-b'):
+        env.grants.put(AuthorityGrant('selected-'+actor,actor,capability.capability_name,
+            'org','client',PermissionMode.EXECUTE,approval_required=actor=='requester-a'))
+    env.policy.write_text(json.dumps({'schema_version':'2.0','policy_version':'selected-client-test',
+        'enabled':True,'organizations':{'org':{
+        'role_members':{'reviewer':['approver-a','approver-b']},
+        'class_roles':{'owner':['reviewer']},'disabled_principals':[],
+        'max_risk':1,'production_allowed':True,'request_retention_allowed':True,'max_ttl_seconds':1800,
+        'routes':[{'id':'document-update','approval_classes':['owner'],'risk_levels':['medium'],
+            'data_classifications':['internal'],'permission_modes':['execute'],
+            'registry_metadata':{'resource_types':['documentation_document'],'operation':['update']},
+            'requester_kinds':['human']}], 'service_requesters':{}}}}))
+    env.policy.chmod(0o600)
+    authority=env.handler.service.teams_flow.resume_bridge.authority
+    handler=build_universal_teams_approval_runtime(mode='enforced',database_path=tmp_path/'plans.db',
+        policy_path=env.policy,bindings=env.bindings,identities=env.identities,grants=env.grants,
+        formal_approvals=env.approvals,authority=authority,
+        authenticator=env.handler.evidence_verifier.authenticator,
+        allowed_machine_identities=frozenset({'registered-gateway'}),orchestrator=env.provider,
+        governed_execution_ledger=env.execution_ledger,clock=lambda:NOW,capabilities=registry)
+    delivery=Delivery()
+    issuer=UniversalPlanIssuer(handler,handler.policy,authority,registry,env.bindings,delivery,
+        clock=lambda:NOW,approval_id_factory=lambda:'planapproval-issued')
+    env.handler=replace(handler,issuer=issuer)
+    request=OrchestrationRequest('selected-execution','selected-correlation','requester-a','org',
+        capability.capability_name,None,'deterministic',OrchestrationMode.EXECUTE,False,False,'medium',
+        DataHandlingPolicy('internal',False),ExecutionBudget(Decimal('0')),
+        arguments={'resource_id':101,'name':'Disposable updated document','request_id':'disposable-1'},
+        client_id='client',permission_mode='execute')
+    return env,delivery,issuer,request,registry
+
+
+def issue_selected_client(issuer, *requests, evidence=None):
+    return issuer.submit_plan(requests=requests,
+        identity=evidence or replace(identity(),authentication_assurance='entra-oauth-bearer'),
+        title='Review disposable document update',summary='One exact simulated document change.',
+        production=True)
+
+
+@pytest.mark.parametrize('bound_client', [None, 'client'])
+def test_selected_client_reaches_real_issuer_signed_callback_and_worker(tmp_path,monkeypatch,bound_client):
+    from kernel.identity_authority import AuthorityOutcome, AuthorityRequest, PermissionMode
+    env,delivery,issuer,request,_=selected_client_env(tmp_path,monkeypatch,bound_client=bound_client)
+    binding_before=env.bindings.find(microsoft_tenant_id='tenant',microsoft_object_id='object-requester-a')
+    grants_before=env.grants.list_for_subject('requester-a')
+    decision=issuer.authority.evaluate(AuthorityRequest(request.execution_id,request.correlation_id,
+        request.principal_id,request.organization_id,request.client_id,request.capability_name,
+        PermissionMode.EXECUTE,'entra-oauth-bearer'))
+    assert decision.outcome is AuthorityOutcome.APPROVAL_REQUIRED
+    assert issue_selected_client(issuer,request)['status']=='awaiting_approval'
+    pending=delivery.requests[0]
+    assert pending.client_id=='client' and not env.provider.calls
+    proposal=env.handler.proposals.require(pending.approval_id)
+    assert proposal.scope.allowed_clients==frozenset({'client'})
+    assert env.handler.requests.require(pending.approval_id).client_id=='client'
+    assert click(env,signed(env,proposal))['plan_status']=='queued'
+    assert not env.provider.calls
+    assert env.handler.plan_runner.tick()
+    assert env.handler.requests.progress(pending.approval_id)['state']=='completed'
+    assert len(env.provider.calls)==1
+    executed=env.provider.calls[0]
+    context=issuer.authority.contexts.get_context(executed.authority_context_id)
+    assert executed.arguments==request.arguments and executed.client_id=='client'
+    assert context.client_id=='client' and context.principal_id=='requester-a'
+    assert context.authentication_assurance=='entra-oauth-bearer'
+    assert env.bindings.find(microsoft_tenant_id='tenant',microsoft_object_id='object-requester-a')==binding_before
+    assert env.grants.list_for_subject('requester-a')==grants_before
+
+
+@pytest.mark.parametrize('capability_changes', [
+    {'metadata':{}},
+    {'metadata':{'client_context_selector':'organization_id'}},
+    {'client_isolation_required':False},
+])
+def test_unscoped_client_selection_requires_trusted_registry_opt_in(tmp_path,monkeypatch,capability_changes):
+    env,delivery,issuer,request,_=selected_client_env(tmp_path,monkeypatch,
+        capability_changes=capability_changes)
+    with pytest.raises(PermissionError,match='client binding'):
+        issue_selected_client(issuer,request)
+    assert not delivery.requests and not env.provider.calls
+
+
+def test_client_bound_requester_cannot_select_another_granted_client(tmp_path,monkeypatch):
+    env,delivery,issuer,request,_=selected_client_env(tmp_path,monkeypatch,bound_client='other-client')
+    with pytest.raises(PermissionError,match='client binding'):
+        issue_selected_client(issuer,request)
+    assert not delivery.requests and not env.provider.calls
+
+
+@pytest.mark.parametrize('client', ['', '*', '../client', ' client', 'c'*129, 81])
+def test_unscoped_selection_requires_one_bounded_exact_client(tmp_path,monkeypatch,client):
+    env,delivery,issuer,request,_=selected_client_env(tmp_path,monkeypatch)
+    with pytest.raises(PermissionError,match='client binding'):
+        issue_selected_client(issuer,replace(request,client_id=client))
+    assert not delivery.requests and not env.provider.calls
+
+
+@pytest.mark.parametrize('grant_changes', [
+    {'client_id':None}, {'client_id':'other-client'}, {'permission':'observe'},
+    {'capability':'documentation.document.read'}, {'status':'revoked'},
+])
+def test_selected_client_requires_exact_current_execute_grant(tmp_path,monkeypatch,grant_changes):
+    from kernel.identity_authority import PermissionMode
+    env,delivery,issuer,request,_=selected_client_env(tmp_path,monkeypatch)
+    changes=dict(grant_changes)
+    if 'permission' in changes:
+        changes['permission']=PermissionMode(changes['permission'])
+    env.grants.put(replace(env.grants.get('selected-requester-a'),**changes))
+    with pytest.raises(PermissionError,match='authority'):
+        issue_selected_client(issuer,request)
+    assert not delivery.requests and not env.provider.calls
+
+
+@pytest.mark.parametrize('phase', ['before_click', 'after_click'])
+def test_selected_client_authority_is_rechecked_at_callback_and_execution(tmp_path,monkeypatch,phase):
+    env,delivery,issuer,request,_=selected_client_env(tmp_path,monkeypatch)
+    issue_selected_client(issuer,request)
+    proposal=env.handler.proposals.require(delivery.requests[0].approval_id)
+    if phase=='after_click':
+        click(env,signed(env,proposal))
+    env.grants.revoke('selected-requester-a')
+    if phase=='before_click':
+        with pytest.raises(PermissionError,match='execution authority'):
+            click(env,signed(env,proposal))
+    else:
+        assert env.handler.plan_runner.tick()
+        assert env.handler.requests.progress(proposal.approval_id)['state']=='blocked'
+    assert not env.provider.calls
+
+
+@pytest.mark.parametrize('change', ['disabled_binding','wrong_object','wrong_principal','disabled_identity','service_identity','service_request'])
+def test_client_selection_keeps_current_authenticated_human_binding(tmp_path,monkeypatch,change):
+    env,delivery,issuer,request,_=selected_client_env(tmp_path,monkeypatch)
+    evidence=replace(identity(),authentication_assurance='entra-oauth-bearer')
+    binding=env.bindings.find(microsoft_tenant_id='tenant',microsoft_object_id='object-requester-a')
+    if change=='disabled_binding':
+        env.bindings.put(replace(binding,status='disabled'))
+    elif change=='wrong_object':
+        evidence=replace(evidence,microsoft_object_id='unbound-object')
+    elif change=='wrong_principal':
+        request=replace(request,principal_id='requester-b')
+    elif change in {'disabled_identity','service_identity'}:
+        record=env.identities.get('requester-a')
+        env.identities.put(replace(record,**({'status':'disabled'} if change=='disabled_identity' else {'identity_type':'service'})))
+    else:
+        request=replace(request,requester_kind='service')
+    with pytest.raises(PermissionError,match='binding'):
+        issue_selected_client(issuer,request,evidence=evidence)
+    assert not delivery.requests and not env.provider.calls

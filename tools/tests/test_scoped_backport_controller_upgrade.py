@@ -1,6 +1,8 @@
 from copy import deepcopy
 from hashlib import sha256
 import json
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -16,7 +18,46 @@ def make_plan(*, prior=b"previous controller", pinned=True):
         file_sha256={"host": sha256(prior).hexdigest() if pinned else "0" * 64},
     )
     return upgrade.plan_upgrade("a" * 40, "b" * 40, prior, b"previous controller",
-                                b"new controller", json.dumps(policy).encode())
+                                b"new controller", json.dumps(policy, sort_keys=True).encode())
+
+
+def make_activation_scope(monkeypatch, *, transition="original"):
+    """Disposable code artifacts stand in for the independently trusted pins."""
+    from tools import scoped_backport_controller_upgrade_root as native
+    controllers = {
+        "original": (b"reviewed controller before", b"reviewed bounded writer activation"),
+        "finance": (b"independently admitted finance controller",
+                    b"same finance controller plus bounded writer activation"),
+    }
+    monkeypatch.setattr(upgrade, "IT_GLUE_CONTROLLER_TRANSITIONS", frozenset(
+        (sha256(before).hexdigest(), sha256(after).hexdigest())
+        for before, after in controllers.values()))
+    before, after = controllers[transition]
+    policy = dict.fromkeys(upgrade.REUSABLE_POLICY_FIELDS)
+    policy.update(schema_version="3.0", per_release_review_required=True,
+                  file_sha256={"host": sha256(before).hexdigest(), "other": "preserved"})
+    plan = upgrade.plan_upgrade("a"*40, "b"*40, before, before, after, json.dumps(policy).encode())
+    descriptor = (Path(__file__).resolve().parents[2] / upgrade.IT_GLUE_ACTIVATION_SOURCE).read_bytes()
+    blobs = {plan.candidate_sha: descriptor, plan.rollback_sha: None}
+    calls = []
+    def git(*args):
+        calls.append(args)
+        if args[0] == "ls-tree":
+            assert args[1] == "-z" and args[3:] == ("--", upgrade.IT_GLUE_ACTIVATION_SOURCE)
+            return b"" if blobs[args[2]] is None else (
+                "100644 blob "+"f"*40+"\t"+upgrade.IT_GLUE_ACTIVATION_SOURCE+"\x00").encode()
+        if args[0] == "show":
+            rev, path = args[1].split(":", 1)
+            assert path == upgrade.IT_GLUE_ACTIVATION_SOURCE
+            return blobs[rev]
+        raise AssertionError(args)
+    monkeypatch.setattr(native, "git", git)
+    monkeypatch.setattr(native, "read_retired_release_policy", lambda: "e"*64)
+    monkeypatch.setattr(native, "require_normal_deployment_enabled", lambda *_: None)
+    manifest = {"release_id": "release-"+"a"*16}
+    scope = native.maintenance_scope(plan, "c"*40, "d"*40, manifest)
+    return SimpleNamespace(plan=plan, scope=scope, manifest=manifest,
+                           blobs=blobs, calls=calls, descriptor=descriptor, controllers=controllers)
 
 
 def test_scope_changes_only_controller_pin_and_preserves_rollback():
@@ -26,6 +67,139 @@ def test_scope_changes_only_controller_pin_and_preserves_rollback():
     expected["file_sha256"]["host"] = sha256(plan.files[0].after).hexdigest()
     assert new == expected
     assert plan.scope()["files"][1]["before_sha256"] == sha256(plan.files[1].before).hexdigest()
+
+
+def test_finite_activation_pins_match_the_reviewed_repository_artifacts():
+    repo = Path(__file__).resolve().parents[2]
+    assert sha256((repo / "tools/scoped_backport_coordinated_host.py").read_bytes()).hexdigest() == upgrade.IT_GLUE_CONTROLLER_FINANCE_AFTER_SHA256
+    assert upgrade.IT_GLUE_CONTROLLER_TRANSITIONS == frozenset({
+        (upgrade.IT_GLUE_CONTROLLER_BEFORE_SHA256, upgrade.IT_GLUE_CONTROLLER_AFTER_SHA256),
+        (upgrade.IT_GLUE_CONTROLLER_FINANCE_BEFORE_SHA256, upgrade.IT_GLUE_CONTROLLER_FINANCE_AFTER_SHA256),
+    })
+    raw = (repo / upgrade.IT_GLUE_ACTIVATION_SOURCE).read_bytes()
+    assert sha256(raw).hexdigest() == upgrade.IT_GLUE_ACTIVATION_SHA256
+    assert json.loads(raw) == {"schema_version": "1.0", "provider": "it_glue_write",
+        "profile": "governed-records-crud-v5", "enabled": True}
+
+
+@pytest.mark.parametrize("transition", ["original", "finance"])
+def test_native_scope_derives_the_case_from_exact_source_and_code(monkeypatch, transition):
+    c = make_activation_scope(monkeypatch, transition=transition)
+    assert upgrade.activation_extension(c.scope) is True
+    assert c.scope["maintenance_case"] == upgrade.IT_GLUE_ACTIVATION_CASE
+    assert c.scope["activation_descriptor_sha256"] == sha256(c.descriptor).hexdigest()
+    old, new = map(json.loads, (c.plan.files[1].before, c.plan.files[1].after))
+    assert new == dict(old, file_sha256={**old["file_sha256"], "host": sha256(c.plan.files[0].after).hexdigest()})
+    assert c.calls == [("ls-tree", "-z", c.plan.rollback_sha, "--", upgrade.IT_GLUE_ACTIVATION_SOURCE),
+        ("ls-tree", "-z", c.plan.candidate_sha, "--", upgrade.IT_GLUE_ACTIVATION_SOURCE),
+        ("show", c.plan.candidate_sha+":"+upgrade.IT_GLUE_ACTIVATION_SOURCE)]
+
+
+@pytest.mark.parametrize("change", ["unknown_case", "missing_case", "missing_descriptor", "descriptor_hash",
+    "before", "after", "extra_file", "path", "mode", "policy_path", "policy_mode", "extra_scope"])
+def test_activation_scope_cannot_bless_unknown_or_incomplete_effects(monkeypatch, change):
+    scope = deepcopy(make_activation_scope(monkeypatch).scope)
+    if change == "unknown_case": scope["maintenance_case"] = "any-policy"
+    elif change == "missing_case": scope.pop("maintenance_case")
+    elif change == "missing_descriptor": scope.pop("activation_descriptor_sha256")
+    elif change == "descriptor_hash": scope["activation_descriptor_sha256"] = "0"*64
+    elif change in ("before", "after"): scope["files"][0][change+"_sha256"] = "0"*64
+    elif change == "extra_file": scope["files"].append(dict(scope["files"][0]))
+    elif change == "path": scope["files"][0]["path"] = "/unrelated"
+    elif change == "mode": scope["files"][0]["mode"] = "0777"
+    elif change == "policy_path": scope["files"][1]["path"] = "/unrelated-policy"
+    elif change == "policy_mode": scope["files"][1]["mode"] = "0644"
+    else: scope["allow_arbitrary_policy"] = True
+    with pytest.raises(ScopedBackportDenied, match="CONTROLLER_ACTIVATION"):
+        upgrade.activation_extension(scope)
+
+
+@pytest.mark.parametrize("transition", ["original", "finance"])
+def test_known_activation_images_cannot_be_relabelled_as_legacy_repair(monkeypatch, transition):
+    scope = deepcopy(make_activation_scope(monkeypatch, transition=transition).scope)
+    scope.pop("maintenance_case")
+    scope.pop("activation_descriptor_sha256")
+    with pytest.raises(ScopedBackportDenied, match="DISCLOSURE_REQUIRED"):
+        upgrade.activation_extension(scope)
+
+
+@pytest.mark.parametrize("transition,other", [("original", "finance"), ("finance", "original")])
+def test_activation_admits_ordered_pairs_never_the_cross_product(monkeypatch, transition, other):
+    from dataclasses import replace
+    from tools import scoped_backport_controller_upgrade_root as native
+    c = make_activation_scope(monkeypatch, transition=transition)
+    other_after = c.controllers[other][1]
+    scope = deepcopy(c.scope)
+    scope["files"][0]["after_sha256"] = sha256(other_after).hexdigest()
+    with pytest.raises(ScopedBackportDenied, match="CONTROLLER_ACTIVATION_SCOPE_DENIED"):
+        upgrade.activation_extension(scope)
+    plan = replace(c.plan, files=(replace(c.plan.files[0], after=other_after), c.plan.files[1]))
+    with pytest.raises(ScopedBackportDenied, match="CONTROLLER_ACTIVATION_SCOPE_DENIED"):
+        native.maintenance_scope(plan, "c"*40, "d"*40, c.manifest)
+
+
+@pytest.mark.parametrize("change", ["missing", "changed", "preexisting", "host", "rollback"])
+def test_native_planner_rejects_declaration_or_code_drift(monkeypatch, change):
+    from dataclasses import replace
+    from tools import scoped_backport_controller_upgrade_root as native
+    c = make_activation_scope(monkeypatch)
+    plan = c.plan
+    if change == "missing": c.blobs[plan.candidate_sha] = None
+    elif change == "changed": c.blobs[plan.candidate_sha] += b"\n"
+    elif change == "preexisting": c.blobs[plan.rollback_sha] = c.descriptor
+    elif change == "host": plan = replace(plan, files=(replace(plan.files[0], after=plan.files[0].after+b"!"), plan.files[1]))
+    else: plan = replace(plan, files=(replace(plan.files[0], before=plan.files[0].before+b"!"), plan.files[1]))
+    with pytest.raises(ScopedBackportDenied, match="CONTROLLER_ACTIVATION"):
+        native.maintenance_scope(plan, "c"*40, "d"*40, c.manifest)
+
+
+def test_legacy_repair_scope_is_not_extended_when_declaration_is_unchanged(monkeypatch):
+    from tools import scoped_backport_controller_upgrade_root as native
+    c = make_activation_scope(monkeypatch)
+    c.blobs[c.plan.candidate_sha] = None
+    plan = make_plan()
+    expected = dict(plan.scope(), installer_sha="c"*40, reviewed_sha="d"*40,
+        prior_release_id=c.manifest["release_id"], release_policy_sha256="e"*64)
+    assert native.maintenance_scope(plan, "c"*40, "d"*40, c.manifest) == expected
+    assert upgrade.activation_extension(expected) is False
+
+
+def test_activation_extension_cannot_enter_bearer_apply(monkeypatch):
+    from tools import scoped_backport_controller_upgrade_root as native
+    c = make_activation_scope(monkeypatch)
+    monkeypatch.setattr(native, "_apply_native", lambda *_args, **_kw: pytest.fail("legacy apply reached transaction"))
+    with pytest.raises(ScopedBackportDenied, match="ORIGINAL_TEAMS_REQUIRED"):
+        native.apply(c.plan, c.scope, {}, None, c.manifest)
+
+
+@pytest.mark.parametrize("entry", [b"120000 blob ", b"100755 blob ", b"160000 commit ", b"100644 tree "])
+def test_activation_declaration_requires_regular_git_blob(monkeypatch, entry):
+    from tools import scoped_backport_controller_upgrade_root as native
+    raw = entry + b"f"*40 + b"\t" + upgrade.IT_GLUE_ACTIVATION_SOURCE.encode() + b"\x00"
+    calls = []
+    def git(*args):
+        calls.append(args)
+        assert args[0] == "ls-tree"
+        return raw
+    monkeypatch.setattr(native, "git", git)
+    with pytest.raises(ScopedBackportDenied, match="SOURCE_INVENTORY"):
+        native.activation_descriptor("a"*40)
+    assert len(calls) == 1
+
+
+def test_activation_recovery_rejects_a_bearer_style_intent_before_effects(monkeypatch, tmp_path):
+    from contextlib import nullcontext
+    from tools import scoped_backport_controller_upgrade_root as native
+    c = make_activation_scope(monkeypatch)
+    monkeypatch.setattr(native, "LEDGER", tmp_path)
+    monkeypatch.setattr(native.live, "IndependentHostGuard", lambda: SimpleNamespace(host_release_transaction=nullcontext))
+    monkeypatch.setattr(native.live, "root_directory", lambda _: None)
+    monkeypatch.setattr(native.live, "root_json", lambda *_a, **_k: {"scope": c.scope,
+        "scope_sha256": native.digest(c.scope), "approval_id": "owner-mcp-"+"1"*32})
+    monkeypatch.setattr(native, "consumption_path", lambda *_: pytest.fail("legacy consumption used"))
+    monkeypatch.setattr(native, "set_triggers", lambda *_: pytest.fail("recovery changed listeners"))
+    with pytest.raises(ScopedBackportDenied, match="ORIGINAL_TEAMS_REQUIRED"):
+        native.recover("c"*40, "d"*40, c.plan.candidate_sha, c.plan.rollback_sha, native.digest(c.scope))
 
 
 @pytest.mark.parametrize("args", [{"prior": b"foreign"}, {"pinned": False}])

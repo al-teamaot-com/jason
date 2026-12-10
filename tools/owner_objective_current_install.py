@@ -1046,12 +1046,75 @@ for directory in sorted(store.root.iterdir()):
     if is_own:own_records=row
     else:records[directory.name]=row
 assert own is None or own_records is not None
+
+def completed_finance_predecessor():
+    # Historical finance success is evidence for a separately signed refresh,
+    # never a new authority. Keep only exact references/digests in its scope.
+    offer=store.reviewed_offer('coordinated-controller')
+    if (offer is None or offer['profile']['policy_digest']!=cfg['policy_digest']
+            or len(offer['profile']['steps'])!=1
+            or offer['profile']['steps'][0]['capability_version']!='2.0.0'):
+        return None
+    import base64
+    from datetime import datetime,timezone
+    from tools import pmv4_objective_controller_upgrade as controller
+    native=controller.native
+    scope=offer['scope']
+    profile=controller.profile_for(scope,cfg['policy_digest'],contract_version='2.0.0')
+    assert profile.material()==offer['profile'] and profile.sha256==offer['profile_sha256']
+    matches=[]
+    for approval_id,record in records.items():
+        if record['status']!='verified_complete':continue
+        directory=store._plan(approval_id)
+        enrollment=store._enrollment(directory)
+        steps=enrollment['material']['requests']
+        expected=profile.expected_steps()[0]
+        if len(steps)!=1 or {k:steps[0].get(k) for k in expected}!=expected:continue
+        signed=store._read(directory/'verified-decision.json')['signed_envelope']
+        claim,outcome=store.historical_native_claim(approval_id=approval_id,step_index=0,
+            signed_envelope=signed,authenticator=auth,allowed_machine_identities=machines)
+        assert outcome is not None and outcome['status']=='verified'
+        reference=controller.claim_reference(dict(claim,already_verified=False),profile)
+        matches.append(reference)
+    if not matches:return None
+    store.require_review_replaceable(offer,at=datetime.now(timezone.utc))
+    assert len(matches)==1
+    reference=matches[0]
+    intent_path,result_path=native.attempt_paths(l.digest(scope))
+    intent=native.live.root_json(intent_path,max_size=2_000_000)
+    result=native.live.root_json(result_path)
+    assert (intent['authority_kind']=='verified_original_teams_plan'
+            and intent['teams_claim']==reference and intent['approval_id']==reference['approval_id']
+            and intent['scope']==scope and intent['scope_sha256']==l.digest(scope))
+    assert result==dict(status='controller_installed_verified',scope_sha256=l.digest(scope))
+    before=intent['before_images']
+    assert isinstance(before,list) and len(before)==2
+    old_controller,old_policy=[base64.b64decode(raw,validate=True) for raw in before]
+    # Validate today's installed helpers against their own admitted source;
+    # the original installer remains immutable in the signed historical scope.
+    native.git('merge-base','--is-ancestor',scope['installer_sha'],cfg['source_sha'])
+    native.verified_teams_source(cfg['source_sha'],scope['reviewed_sha'],
+        scope['candidate_sha'],scope['rollback_sha'],historical=True)
+    plan=controller.upgrade.plan_upgrade(scope['candidate_sha'],scope['rollback_sha'],old_controller,
+        native.git('show',scope['rollback_sha']+':'+native.SOURCE),
+        native.git('show',scope['candidate_sha']+':'+native.SOURCE),old_policy)
+    assert native.maintenance_scope(plan,scope['installer_sha'],scope['reviewed_sha'],m)==scope
+    native.verify_files(plan,False)
+    host.verify_protected_unchanged(intent['protected_before'])
+    assert all(native.state(unit)=='active' for unit in native.TRIGGERS)
+    return dict(teams_claim=reference,scope_sha256=l.digest(scope),profile_sha256=profile.sha256,
+        native_intent_sha256=l.digest(intent),native_result_sha256=l.digest(result),
+        host_sha256=hashlib.sha256(plan.files[0].after).hexdigest(),
+        policy_sha256=hashlib.sha256(plan.files[1].after).hexdigest())
+
+finance_controller=completed_finance_predecessor()
 names=sorted(set(l.co.TARGET_ORDER)|set(l.co.ALWAYS_PROTECTED))
 peers={n:l.peer_snapshot(l.required_container(n),n) for n in names}
 assert all(row['running'] and not row['oom'] for n,row in peers.items() if n!='jason-pmv4-shadow-gateway')
-print(json.dumps(dict(effective=effective,staged_release=m['release_id'],staged_scope=m['scope_sha256'],
-                     native_intent_present=started,peers=peers,retained_plans=records,
-                     own_plan_records=own_records),sort_keys=True))
+observed=dict(effective=effective,staged_release=m['release_id'],staged_scope=m['scope_sha256'],
+              native_intent_present=started,peers=peers,retained_plans=records,own_plan_records=own_records)
+if finance_controller is not None:observed['completed_finance_controller']=finance_controller
+print(json.dumps(observed,sort_keys=True))
 """
 
 

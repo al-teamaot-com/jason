@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import base64
 from datetime import datetime, timezone
+from hashlib import sha256
 import json
 import os
 import re
@@ -191,8 +192,37 @@ def maintenance_scope(plan, installer, reviewed, manifest):
     if mode is None:
         deny("CONTROLLER_UPGRADE_NORMAL_POLICY_REQUIRED")
     require_normal_deployment_enabled(live.FREEZE.parent, mode)
-    return dict(plan.scope(), installer_sha=installer, reviewed_sha=reviewed,
-                prior_release_id=manifest["release_id"], release_policy_sha256=mode)
+    scope = dict(plan.scope(), installer_sha=installer, reviewed_sha=reviewed,
+                 prior_release_id=manifest["release_id"], release_policy_sha256=mode)
+    # A declaration selects a finite reviewed case; it cannot authorize its own
+    # code. The complete controller before/after images must also match the
+    # independently installed contract's artifact pins.
+    before = activation_descriptor(plan.rollback_sha)
+    after = activation_descriptor(plan.candidate_sha)
+    known_after = any(scope["files"][0]["after_sha256"] == target
+                      for _, target in upgrade.IT_GLUE_CONTROLLER_TRANSITIONS)
+    if before != after or known_after:
+        if before is not None or after != upgrade.IT_GLUE_ACTIVATION_SHA256:
+            deny("CONTROLLER_ACTIVATION_SOURCE_DENIED")
+        scope.update(maintenance_case=upgrade.IT_GLUE_ACTIVATION_CASE,
+                     activation_descriptor_sha256=after)
+    upgrade.activation_extension(scope)
+    return scope
+
+
+def activation_descriptor(revision: str) -> str | None:
+    """Read only the fixed immutable source declaration; no checkout or stage."""
+    path = upgrade.IT_GLUE_ACTIVATION_SOURCE
+    entry = git("ls-tree", "-z", revision, "--", path)
+    if not entry:
+        return None
+    if (len(entry) > 1024 or re.fullmatch(rb"100644 blob [0-9a-f]{40}\t"
+            + re.escape(path.encode()) + rb"\x00", entry) is None):
+        deny("CONTROLLER_ACTIVATION_SOURCE_INVENTORY")
+    raw = git("show", revision + ":" + path)
+    if not 0 < len(raw) <= 4096:
+        deny("CONTROLLER_ACTIVATION_SOURCE_SIZE")
+    return sha256(raw).hexdigest()
 
 
 def state(unit: str) -> str:
@@ -260,12 +290,15 @@ def consumption_path(approval_id):
 
 def apply(plan, scope, proof, host, manifest):
     """Historical bearer-bound entry; its proof verifier is unchanged."""
+    if upgrade.activation_extension(scope):
+        deny("CONTROLLER_ACTIVATION_ORIGINAL_TEAMS_REQUIRED")
     return _apply_native(plan, scope, host, manifest,
                          authorize=lambda current: (verify_decision(current, scope, proof, host), None))
 
 
 def _apply_native(plan, scope, host, manifest, *, authorize):
     """Shared native transaction. Only reviewed, internal authority ports call it."""
+    extension = upgrade.activation_extension(scope)
     scope_hash = digest(scope)
     with host.release_lock(manifest):
         protected = host.snapshot_protected()
@@ -286,6 +319,8 @@ def _apply_native(plan, scope, host, manifest, *, authorize):
         def claim(current):
             nonlocal triggers_touched
             approval_id, teams_claim = authorize(current)
+            if extension and teams_claim is None:
+                deny("CONTROLLER_ACTIVATION_ORIGINAL_TEAMS_REQUIRED")
             if not os.path.lexists(LEDGER):
                 LEDGER.mkdir(mode=0o700)
             live.root_directory(LEDGER)
@@ -353,6 +388,9 @@ def recover(installer, reviewed, candidate, rollback, scope_hash):
         scope = row["scope"]
         if row["scope_sha256"] != scope_hash or digest(scope) != scope_hash:
             deny("CONTROLLER_UPGRADE_RECOVERY_SCOPE")
+        if (upgrade.activation_extension(scope)
+                and row.get("authority_kind") != "verified_original_teams_plan"):
+            deny("CONTROLLER_ACTIVATION_ORIGINAL_TEAMS_REQUIRED")
         if row.get("authority_kind") == "verified_original_teams_plan":
             from tools import scoped_backport_coordinated as co
             reference = row.get("teams_claim")
