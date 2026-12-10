@@ -508,6 +508,10 @@ class RefreshPlan:
     created_directories: tuple[Path,...] = ()
     release_components_source: bytes | None = None
 
+    @property
+    def reloads_consumers(self):
+        return {file.path for file in self.files}==set(EXTENDED_REFRESH_TARGETS)
+
     def scope(self):
         scope = dict(action=REFRESH_ACTION,source_sha=self.source_sha,reviewed_sha=self.reviewed_sha,
             files=[f.scope() for f in self.files],grants_preserved=list(self.grants),observed=self.evidence,
@@ -516,6 +520,11 @@ class RefreshPlan:
             production_container_replacement_allowed=False,provider_mutations_allowed=False,
             standing_authority=False,rollback="restore-exact-trusted-closure-and-original-registration")
         config = json.loads(next(f.before for f in self.files if f.path == CONFIG))
+        if self.reloads_consumers:
+            from tools.owner_objective_journal_admission import scope_effect
+            scope.update(reload_same_containers=list(INITIAL_ANCHOR_CONSUMERS),
+                governed_admission=scope_effect(self.evidence["journal_admission"]),
+                production_image_or_configuration_changes_allowed=False)
         if self.created_directories:
             scope["created_directories"] = [dict(path=str(path), uid=0, mode="0o755")
                                             for path in self.created_directories]
@@ -564,6 +573,9 @@ def build_refresh_plan(*,source_sha,reviewed_sha,observed,source,grants,evidence
         need(before.get("maintenance_contract_version")=="2.0.0"
              and MAINTENANCE_COMPONENT in before["operations"],
              "REFRESH_EXTENSION_INDEPENDENT_MAINTENANCE_REQUIRED")
+        from tools.owner_objective_journal_admission import validate_before
+        validate_before(evidence["journal_admission"])
+        validate_bound_consumer_states(evidence)
     need(release_components_source is None or extended,"REFRESH_CONFIGURATION_CLOSURE_REQUIRED")
     need(before["schema_version"]=="2.0" and before["enabled"] is True
          and before["operations"] in (list(SUCCESSOR_OPERATIONS),list(MAINTENANCE_OPERATIONS))
@@ -684,9 +696,10 @@ def refresh_profile(plan):
             "Refresh the shared native release closure and configuration",
             "Install the exact reviewed shared approval-worker dependency closure and pins. "
             "Apply only the release component selections disclosed in the exact before/after scope "
-            "when its reviewed configuration is present. Pause and restore the existing listener; "
-            "verify the worker and preserve every retained signed decision. Restore original bytes "
-            "and remove only newly created fixed dependencies if verification fails.",
+            "when its reviewed configuration is present. Pause the existing listener and governed "
+            "admission; drain original work, reload only the same Runtime/MCP containers, verify "
+            "their loaded registration, and restore admission. Preserve signed decisions. On failure "
+            "restore original Root bytes, reload those same containers and remove only new dependencies.",
             "Existing production and maintenance contract versions, grants, Owner identity, client "
             "authority and canonical databases remain unchanged. No provider write or production "
             "container replacement is authorized. Component selection uses only installed fixed primitives.",
@@ -822,11 +835,16 @@ def transact_refresh(plan,*,host,decision):
         host.record_teams_refresh_intent(plan,reference)
         try:
             host.pause_refresh()
+            if plan.reloads_consumers:host.pause_refresh_consumers(plan)
             for directory in plan.created_directories:
                 host.create_directory(directory,0,0o755)
             for file in plan.files:
                 if file.before!=file.after:host.apply_file(file)
-            host.verify_refresh(plan,after=True)
+            if plan.reloads_consumers:
+                host.start_consumers(plan)
+                host.verify_refresh(plan,after=True,healthy=False)
+            else:
+                host.verify_refresh(plan,after=True)
             host.record_refresh_ready(plan)
         except BaseException:
             # Atomic publication may have succeeded before the response was lost.
@@ -838,7 +856,8 @@ def transact_refresh(plan,*,host,decision):
         # The verified immutable ready receipt precedes re-enabling the path.
         # After publication, an already authorized effect could proceed; an
         # interrupted listener restore resumes, never rolls back verified code.
-        host.resume_refresh()
+        if plan.reloads_consumers:host.finish_refresh(plan)
+        else:host.resume_refresh()
         host.record_result(plan,"refresh_verified")
         return decision.complete(plan,native_readback=lambda ref:host.readback_teams_refresh(plan,ref))
 
@@ -1077,6 +1096,51 @@ def _initial_source_syntax(name, raw):
     compile(raw, name, "exec")
 
 
+def validate_bound_consumer_states(evidence):
+    """Same immutable native receipt and consumer identity proof for exact reloads."""
+    consumers = evidence["consumer_states"]
+    need(isinstance(consumers, dict) and set(consumers) == set(INITIAL_ANCHOR_CONSUMERS),
+         "INITIAL_ANCHOR_CONSUMERS")
+    # Each live consumer is independently pinned to its actual coordinated
+    # release receipt. The first Root trust *source* is a separate revision;
+    # an MCP-only release may legitimately differ from Runtime and new Root.
+    # The host first verifies this protected native receipt against live
+    # consumers. The pure plan must retain the same exact evidence binding.
+    native = evidence["native"]
+    effective = native.get("effective") if isinstance(native, dict) else None
+    need(isinstance(effective, dict) and
+         effective.get("schema_version") == "3.0" and
+         effective.get("status") == "verified_component_release" and
+         isinstance(effective.get("components"), dict) and
+         set(effective["components"]) ==
+             {"jason-runtime", "jason-mcp-pilot", "jason-teams-gateway"} and
+         all(re.fullmatch(r"[0-9a-f]{64}", effective.get(key, ""))
+             for key in ("manifest_sha256", "scope_sha256", "release_policy_sha256")),
+         "INITIAL_ANCHOR_CURRENT_NATIVE_RELEASE_PROOF")
+    need(effective.get("release_id") in {
+             "release-" + consumers[name]["source_sha"][:16]
+             for name in INITIAL_ANCHOR_CONSUMERS
+             if isinstance(consumers[name], dict) and
+             re.fullmatch(r"[0-9a-f]{40}", consumers[name].get("source_sha", ""))
+         }, "INITIAL_ANCHOR_LIVE_COORDINATED_RELEASE_ID")
+    for name, row in consumers.items():
+        need(isinstance(row, dict) and set(row) == {"id", "image", "config_sha256", "source_sha", "running",
+                                                    "started_at", "host_pid", "application_pid"}
+             and isinstance(row["started_at"], str) and 1 <= len(row["started_at"]) <= 80
+             and type(row["host_pid"]) is int and row["host_pid"] > 0
+             and type(row["application_pid"]) is int and row["application_pid"] > 0
+             and row["running"] is True
+             and re.fullmatch(r"[0-9a-f]{40}", row.get("source_sha", ""))
+             and all(isinstance(row[key], str) and re.fullmatch(r"[0-9a-f]{64}", row[key])
+                     for key in ("id", "config_sha256"))
+             and isinstance(row["image"], str) and re.fullmatch(r"sha256:[0-9a-f]{64}", row["image"])
+             and isinstance(effective["components"][name], dict)
+             and effective["components"][name].get("revision") == row["source_sha"]
+             and effective["components"][name].get("container_id") == row["id"]
+             and effective["components"][name].get("image_id") == row["image"],
+             "INITIAL_ANCHOR_COMPATIBLE_CONSUMER")
+
+
 def build_initial_anchor_plan(*, source_sha, reviewed_sha, observed, source, anchor_source, grants, evidence):
     """Construct a fixed source-and-registration delta, never approval evidence.
 
@@ -1154,47 +1218,7 @@ def build_initial_anchor_plan(*, source_sha, reviewed_sha, observed, source, anc
              r"(?:[0-9a-f]{64}\.(?:intent|result)|owner-mcp-[0-9a-f]{32}\.initial-consumed)\.json", name)
              and isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest)
              for name, digest in prior.items()), "INITIAL_PRIOR_ROLLBACK_RECORDS")
-    consumers = evidence["consumer_states"]
-    need(isinstance(consumers, dict) and set(consumers) == set(INITIAL_ANCHOR_CONSUMERS),
-         "INITIAL_ANCHOR_CONSUMERS")
-    # Each live consumer is independently pinned to its actual coordinated
-    # release receipt. The first Root trust *source* is a separate revision;
-    # an MCP-only release may legitimately differ from Runtime and new Root.
-    # The host first verifies this protected native receipt against live
-    # consumers. The pure plan must retain the same exact evidence binding.
-    native = evidence["native"]
-    effective = native.get("effective") if isinstance(native, dict) else None
-    need(isinstance(effective, dict) and
-         effective.get("schema_version") == "3.0" and
-         effective.get("status") == "verified_component_release" and
-         isinstance(effective.get("components"), dict) and
-         set(effective["components"]) ==
-             {"jason-runtime", "jason-mcp-pilot", "jason-teams-gateway"} and
-         all(re.fullmatch(r"[0-9a-f]{64}", effective.get(key, ""))
-             for key in ("manifest_sha256", "scope_sha256", "release_policy_sha256")),
-         "INITIAL_ANCHOR_CURRENT_NATIVE_RELEASE_PROOF")
-    need(effective.get("release_id") in {
-             "release-" + consumers[name]["source_sha"][:16]
-             for name in INITIAL_ANCHOR_CONSUMERS
-             if isinstance(consumers[name], dict) and
-             re.fullmatch(r"[0-9a-f]{40}", consumers[name].get("source_sha", ""))
-         }, "INITIAL_ANCHOR_LIVE_COORDINATED_RELEASE_ID")
-    for name, row in consumers.items():
-        need(isinstance(row, dict) and set(row) == {"id", "image", "config_sha256", "source_sha", "running",
-                                                    "started_at", "host_pid", "application_pid"}
-             and isinstance(row["started_at"], str) and 1 <= len(row["started_at"]) <= 80
-             and type(row["host_pid"]) is int and row["host_pid"] > 0
-             and type(row["application_pid"]) is int and row["application_pid"] > 0
-             and row["running"] is True
-             and re.fullmatch(r"[0-9a-f]{40}", row.get("source_sha", ""))
-             and all(isinstance(row[key], str) and re.fullmatch(r"[0-9a-f]{64}", row[key])
-                     for key in ("id", "config_sha256"))
-             and isinstance(row["image"], str) and re.fullmatch(r"sha256:[0-9a-f]{64}", row["image"])
-             and isinstance(effective["components"][name], dict)
-             and effective["components"][name].get("revision") == row["source_sha"]
-             and effective["components"][name].get("container_id") == row["id"]
-             and effective["components"][name].get("image_id") == row["image"],
-             "INITIAL_ANCHOR_COMPATIBLE_CONSUMER")
+    validate_bound_consumer_states(evidence)
     updated = dict(before, source_sha=source_sha,
                    files_sha256={name: hash_bytes(source[name]) for name in TRUSTED_FILES},
                    maintenance_contract_version="2.0.0", production_release_contract_version="2.0.0")

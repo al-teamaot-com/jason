@@ -5,12 +5,14 @@ from datetime import timedelta
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 import stat
 
 import pytest
 
 from test_owner_objective_current_install import refresh_fixture
 from test_pmv4_teams_objective_admission import case, NOW
+from test_owner_objective_journal_admission import before_material, PrivateJournal
 from tools import owner_objective_current_install_plan as p
 from tools import owner_objective_current_install as install
 from tools.pmv4_teams_objective_store import RootObjectiveStore
@@ -33,6 +35,19 @@ def extended_args():
         args["source"][name]=("# fixed reviewed dependency: "+name+"\n").encode()
     args.update(created_directories=p.REFRESH_EXTENSION_DIRECTORIES,
                 release_components_source=p.canonical(dict(release_components=ROWS)))
+    consumers={name:dict(id=str(index+1)*64,image="sha256:"+str(index+1)*64,
+        config_sha256="d"*64,source_sha="f"*40,running=True,
+        started_at="2026-11-29T10:00:00+00:00",host_pid=100+index,application_pid=200+index)
+        for index,name in enumerate(p.INITIAL_ANCHOR_CONSUMERS)}
+    args["evidence"].update(consumer_states=consumers,journal_admission=before_material())
+    args["evidence"]["native"]["effective"]=dict(schema_version="3.0",status="verified_component_release",
+        release_id="release-"+"f"*16,manifest_sha256="1"*64,scope_sha256="2"*64,release_policy_sha256="3"*64,
+        components={**{name:dict(revision=row["source_sha"],container_id=row["id"],image_id=row["image"])
+                     for name,row in consumers.items()},
+                    "jason-teams-gateway":dict(revision="f"*40,container_id="4"*64,image_id="sha256:"+"4"*64)})
+    args["evidence"]["native"]["peers"]={name:dict(id=row["id"],image=row["image"],
+        started_at=row["started_at"],running=True,configuration_sha256=row["config_sha256"])
+        for name,row in consumers.items()}
     return args
 
 
@@ -51,6 +66,9 @@ def test_fixed_extension_and_exact_configuration_are_disclosed_without_new_grant
         source_path=p.RELEASE_COMPONENTS_SOURCE,source_sha256=p.hash_bytes(args["release_components_source"]),
         before=None,after=ROWS)
     assert plan.scope()["created_directories"]==[dict(path=str(p.TRUSTED/"implementation/kernel"),uid=0,mode="0o755")]
+    assert plan.scope()["reload_same_containers"]==["jason-runtime","jason-mcp-pilot"]
+    assert plan.scope()["production_image_or_configuration_changes_allowed"] is False
+    assert plan.scope()["governed_admission"]["provider_replay"] is False
     profile=p.refresh_profile(plan)
     assert profile.steps[0]["capability_version"]=="2.0.0"
     assert profile.steps[0]["arguments"]["scope_sha256"]==plan.digest
@@ -140,6 +158,14 @@ def private_host(case,tmp_path,monkeypatch,request):
     cfg=json.loads(args["observed"][config]);cfg["activation_path"]=str(registration)
     args["observed"][config]=p.canonical(cfg);args["observed"][registration]=p.canonical(p.registration_for(cfg))
     args["created_directories"]=() if legacy else p.REFRESH_EXTENSION_DIRECTORIES
+    from tools import owner_objective_journal_admission as journal
+    disk=PrivateJournal(tmp_path/"journal")
+    monkeypatch.setattr(journal,"_JournalHost",lambda:disk)
+    if not legacy:
+        args["evidence"]["journal_admission"]=journal.inspect_before()
+        owner=disk.ticket_owner()
+        expected_tc=args["evidence"]["journal_admission"]["producer_before"]["jason-pmv4-ticket-core"]["container_id"]
+        disk.ticket_owner=lambda:dict(owner,container_id=expected_tc)
     plan=p.build_refresh_plan(**args)
     for f in plan.files:
         if f.before is not None:
@@ -161,6 +187,17 @@ def private_host(case,tmp_path,monkeypatch,request):
     from tools import scoped_backport_four_unit_drift_reconcile as guard
     monkeypatch.setattr(guard,"eval_guard",lambda path:dict(status="pass",problems=[]))
     states={p.UNITS[1]:"active",p.UNITS[0]:"inactive"};events=[];fault=[None]
+    consumers=deepcopy(args["evidence"].get("consumer_states",{}))
+    loaded={name:deepcopy(p.registration_for(cfg)) for name in consumers}
+    if consumers:
+        original_producers=disk.producers
+        def producers(before,*,require_running=False):
+            rows=original_producers(before,require_running=require_running)
+            for name,current in consumers.items():
+                rows[name].update(running=current["running"],started_at=current["started_at"],
+                                  process_environment_verified=current["running"])
+            return journal.validate_producers(rows,before,require_running=require_running)
+        disk.producers=producers
     def event(name):
         events.append(name)
         if fault[0]==name:
@@ -174,28 +211,69 @@ def private_host(case,tmp_path,monkeypatch,request):
         return b""
     monkeypatch.setattr(install,"systemctl",systemctl)
     def run(*argv,**kwargs):
+        if argv[0]=="/usr/bin/docker":
+            action=argv[1]
+            if action in ("stop","start"):
+                identity=argv[-1]
+                name=next(name for name,row in consumers.items() if row["id"]==identity)
+                assert action=="start" or argv[2:4]==("--time","30")
+                consumers[name]["running"]=action=="start"
+                if action=="start":
+                    consumers[name]["host_pid"]+=1;consumers[name]["application_pid"]+=1
+                    consumers[name]["started_at"]="2026-12-10T11:00:00+00:00"
+                    loaded[name]=json.loads(p.REGISTRATION.read_bytes())
+                event(action+":"+name)
+                return b""
+            assert action=="exec" and argv[-2]==install.INITIAL_NATIVE_HEALTH
+            name=argv[-1];current=json.loads(p.REGISTRATION.read_bytes());reg=loaded[name]
+            proof=dict(schema_version="1.0",status="ready",process_id=consumers[name]["application_pid"],
+                       workflow_ready=True,registered_contracts=reg["contracts"])
+            for prefix,value in (("loaded",reg),("current",current)):
+                proof.update({prefix+"_"+key:value[key] for key in ("source_sha","policy_digest","requester_identity_id","contracts")})
+                proof[prefix+"_approval_policy_digest"]=value["policy_digest"]
+                proof[prefix+"_release_components"]=value.get("release_components",[])
+            body=dict(status="ok",native_approval=proof)
+            if name=="jason-mcp-pilot":body.update(service="jason-mcp",mode="read-only",write_tools_enabled=False,write_capabilities=[],mcp_path="/mcp")
+            return p.canonical(dict(http_status=200,body=body))
         assert tuple(map(str,argv))==("/usr/bin/python3","-I","-B",str(trusted/"tools/owner_objective_root_worker.py"),"--verify-only")
         return p.canonical(dict(status="native_approval_worker_verified",source_sha=plan.source_sha,policy_digest=cfg["policy_digest"]))
     monkeypatch.setattr(install,"run",run)
+    elapsed=[0]
+    def monotonic():elapsed[0]+=1000;return elapsed[0]
+    monkeypatch.setattr(install,"time",SimpleNamespace(monotonic=monotonic,sleep=lambda _:None))
     actual_write=install.write_root
     def write(path,before,after,mode):
         actual_write(path,before,after,mode);event("write:"+str(path.relative_to(tmp_path)))
     monkeypatch.setattr(install,"write_root",write)
     class PrivateHost(install.RefreshHost):
         @contextmanager
-        def lock(self):yield
+        def lock(self):
+            try:yield
+            finally:
+                barrier=getattr(self,"_refresh_barrier",None)
+                if barrier is not None:barrier.close();self._refresh_barrier=None
+        def _container(self,name):
+            row=consumers[name]
+            return dict(Id=row["id"],Name="/"+name,State=dict(Running=row["running"],Health={"Status":"healthy"})),{
+                key:value for key,value in row.items() if key!="application_pid"}
         def inspect_for_teams(self,plan,reference):
             self._own_refresh=dict(reference=reference,scope_sha256=plan.digest)
             self._own_plan_records=dict(status="indeterminate",records={
                 path.name:p.hash_bytes(path.read_bytes()) for path in sorted((p.PRIVATE/reference["approval_id"]).glob("*.json"))})
             return plan
         def preserved(self,config):return plan.evidence["unchanged_files"],plan.grants
-        def native_observation(self):return plan.evidence["native"]
+        def native_observation(self):
+            native=deepcopy(plan.evidence["native"])
+            for name,row in consumers.items():
+                native["peers"][name].update(started_at=row["started_at"],running=row["running"])
+            return native
         def create_directory(self,path,uid,mode):
             assert path in p.REFRESH_EXTENSION_DIRECTORIES and not path.exists() and (uid,mode)==(0,0o755)
             root_dir(path.parent);path.mkdir(mode=mode);event("directory")
     host=PrivateHost(p,plan.source_sha,plan.reviewed_sha)
-    return plan,decision,clock,host,events,fault,states,PrivateHost
+    host.private_consumers=consumers;host.private_loaded=loaded;host.private_journal=disk
+    yield plan,decision,clock,host,events,fault,states,PrivateHost
+    disk.close()
 
 
 def test_native_refresh_creates_fixed_dependencies_and_projects_original_claim(private_host):
@@ -205,6 +283,9 @@ def test_native_refresh_creates_fixed_dependencies_and_projects_original_claim(p
     assert result["status"]=="verified" and states[p.UNITS[1]]=="active"
     assert decision.store.status(approval_id=decision.approval_id)["state"]=="verified_complete"
     assert all(f.path.read_bytes()==f.after for f in plan.files)
+    assert all(host.private_loaded[name]==json.loads(p.REGISTRATION.read_bytes()) for name in p.INITIAL_ANCHOR_CONSUMERS)
+    assert all(host.private_consumers[name]["id"]==plan.evidence["consumer_states"][name]["id"] for name in p.INITIAL_ANCHOR_CONSUMERS)
+    assert host.private_journal.state()["barriers"]==plan.evidence["journal_admission"]["barriers"]
     assert (p.PRIVATE/decision.approval_id/"verified-decision.json").read_bytes()==signed_before
     count=len(events)
     assert decision.complete(plan,native_readback=lambda _:pytest.fail("duplicate effect"))==result
@@ -212,13 +293,17 @@ def test_native_refresh_creates_fixed_dependencies_and_projects_original_claim(p
 
 
 @pytest.mark.parametrize("stop",["directory","write:trusted/implementation/kernel/native_release_selection.py",
-                                 "write:control/config.json","write:public/registration.json"])
+                                 "write:control/config.json","write:public/registration.json",
+                                 "start:jason-runtime","start:jason-mcp-pilot"])
 def test_actual_rollback_removes_only_new_fixed_files_and_directory(private_host,stop):
     plan,decision,clock,host,events,fault,states,_=private_host;fault[0]=stop
     with pytest.raises(RuntimeError,match="interrupted after"):
         p.transact_refresh(plan,host=host,decision=decision)
     assert all((not f.path.exists()) if f.before is None else f.path.read_bytes()==f.before for f in plan.files)
     assert not p.REFRESH_EXTENSION_DIRECTORIES[0].exists() and states[p.UNITS[1]]=="active"
+    assert all(row["running"] for row in host.private_consumers.values())
+    assert all(reg==json.loads(p.REGISTRATION.read_bytes()) for reg in host.private_loaded.values())
+    assert host.private_journal.state()["barriers"]==plan.evidence["journal_admission"]["barriers"]
     assert decision.store.status(approval_id=decision.approval_id)["state"]=="indeterminate"
     assert json.loads((p.LEDGER/(plan.digest+".result.json")).read_bytes())["status"]=="refresh_rollback_verified"
 
@@ -325,3 +410,48 @@ def test_anchor_declares_shared_parser_within_existing_bound():
     _,names=p.anchor_source_declarations(Path(anchor.__file__).read_bytes(),p.ANCHOR_FILES)
     assert "implementation/kernel/native_release_selection.py" in names
     assert len(anchor.ANCHOR_EXTENSION_FILES)<=32
+
+
+@pytest.mark.parametrize("stale",["source_sha","release_components"])
+def test_running_application_stale_registration_rolls_back_same_containers(private_host,monkeypatch,stale):
+    plan,decision,clock,host,events,fault,states,_=private_host
+    actual=install.run
+    def old_loaded(*argv,**kwargs):
+        result=actual(*argv,**kwargs)
+        if (argv[:2]==("/usr/bin/docker","start")
+                and json.loads(p.REGISTRATION.read_bytes())["source_sha"]==plan.source_sha):
+            name=next(name for name,row in host.private_consumers.items() if row["id"]==argv[-1])
+            host.private_loaded[name][stale]="0"*40 if stale=="source_sha" else []
+        return result
+    monkeypatch.setattr(install,"run",old_loaded)
+    with pytest.raises(PermissionError,match="INITIAL_LOADED"):
+        p.transact_refresh(plan,host=host,decision=decision)
+    assert all(reg==json.loads(p.REGISTRATION.read_bytes()) for reg in host.private_loaded.values())
+    assert all(row["running"] for row in host.private_consumers.values())
+    assert all(row["id"]==plan.evidence["consumer_states"][name]["id"]
+               and row["image"]==plan.evidence["consumer_states"][name]["image"]
+               and row["config_sha256"]==plan.evidence["consumer_states"][name]["config_sha256"]
+               for name,row in host.private_consumers.items())
+    assert host.private_journal.state()["barriers"]==plan.evidence["journal_admission"]["barriers"]
+    assert states[p.UNITS[1]]=="active"
+    assert not (p.LEDGER/(plan.digest+".ready.json")).exists()
+
+
+def test_recovery_restarts_original_consumers_when_root_files_never_changed(private_host):
+    plan,decision,clock,host,events,fault,states,Host=private_host
+    with host.lock():
+        reference=decision.authorize(plan,native_preflight=lambda ref:host.inspect_for_teams(plan,ref)==plan)
+        host.record_teams_refresh_intent(plan,reference)
+        host.pause_refresh_consumers(plan)
+    assert not any(row["running"] for row in host.private_consumers.values())
+    assert all((not f.path.exists()) if f.before is None else f.path.read_bytes()==f.before for f in plan.files)
+    clock[0]+=timedelta(days=1)
+    restarted=Host(p,plan.source_sha,plan.reviewed_sha)
+    restored=restarted.retained_refresh(plan.digest)
+    with restarted.lock():
+        assert restarted.recover_refresh(restored)=="refresh_interrupted_rollback_verified"
+    assert all(row["running"] for row in host.private_consumers.values())
+    assert all(reg==json.loads(p.REGISTRATION.read_bytes()) for reg in host.private_loaded.values())
+    assert host.private_journal.state()["barriers"]==plan.evidence["journal_admission"]["barriers"]
+    assert states[p.UNITS[1]]=="active"
+    assert not p.REFRESH_EXTENSION_DIRECTORIES[0].exists()
