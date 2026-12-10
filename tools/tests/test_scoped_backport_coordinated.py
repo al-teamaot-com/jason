@@ -296,6 +296,7 @@ def test_forward_main_reverted_reviewed_path_is_not_ignored(monkeypatch):
                 return (newer_main + "\trefs/heads/main\n").encode()
             return (m["candidate_sha"] + "\t" + args[-1] + "\n").encode()
         if args[:1] == ("log",):
+            assert args[1] == "-m"  # Merge conflict-resolution deltas count, too.
             assert args[-1] == reviewed_main + ".." + newer_main
             return touched[0]
         if args[:3] == ("diff", "--no-renames", "--name-only"):
