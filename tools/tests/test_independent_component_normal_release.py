@@ -473,3 +473,57 @@ def test_normal_host_verifies_exact_live_image_configuration_and_isolation(tmp_p
     else:
         with pytest.raises(old.ComponentReleaseDenied, match="LIVE_"):
             host.verify_component(bundle, manifest)
+
+
+def test_native_component_terminal_rollback_settles_once_in_existing_store(native_case):
+    c = native_case
+    host, action, claim = (c[key] for key in ("host", "action", "claim"))
+    host.fail_acceptance = True
+    with pytest.raises(old.ComponentReleaseDenied, match="ACCEPTANCE"):
+        action.execute(claim, reauthorize=c["reauthorize"])
+    host.fail_acceptance = False
+    def finish():
+        return c["store"].complete_from_native_readback(
+            approval_id=claim["approval_id"], step_index=0, native_readback=action.readback)
+    first = finish()
+    assert first["status"] == "verified_rolled_back"
+    assert finish() == first
+    assert c["store"].status(approval_id=claim["approval_id"])["state"] == "verified_rolled_back"
+    ports = c["args"]["verify_ports"]
+    assert c["store"].historical_native_claim(
+        approval_id=claim["approval_id"], step_index=0,
+        signed_envelope=c["args"]["signed_envelope"], authenticator=ports["authenticator"],
+        allowed_machine_identities=ports["allowed_machine_identities"])[1] == first
+    assert host.call_log.count("activate") == 1 and host.call_log.count("restore") == 1
+
+
+def test_native_component_readback_rejects_changed_active_manifest_digest(native_case):
+    c = native_case
+    c["action"].execute(c["claim"], reauthorize=c["reauthorize"])
+    path = c["root"] / "active" / (c["manifest"]["component_id"] + ".json")
+    active = json.loads(path.read_text())
+    active["manifest_sha256"] = "9" * 64
+    path.write_text(json.dumps(active))
+    with pytest.raises(old.ComponentReleaseDenied, match="ACTIVE_MANIFEST_CHANGED"):
+        c["action"].readback(c["claim"])
+
+
+def test_other_prepared_component_cannot_recover_another_components_transaction(native_case):
+    c = native_case
+    host, action, claim = (c[key] for key in ("host", "action", "claim"))
+    host.fail_acceptance = host.fail_restore = True
+    with pytest.raises(old.ComponentReleaseDenied, match="ACCEPTANCE"):
+        action.execute(claim, reauthorize=c["reauthorize"])
+    other = deepcopy(c["manifest"])
+    other.update(component_id="second-component", compose_project="jason-second-component",
+                 compose_service="second-component", candidate_sha="b" * 40)
+    other["scope_sha256"] = old.digest(old.canonical(
+        {key: other[key] for key in old.SCOPE_FIELDS}))
+    other_host = NativeHost("second-component")
+    independent = normal.IndependentComponentObjective(
+        other, "b" * 64, **{**c["options"], "host": other_host})
+    assert independent.recover_interrupted() == {
+        "status": "other_component_pending", "production_mutation": False}
+    assert "restore" not in other_host.call_log
+    host.fail_acceptance = host.fail_restore = False
+    assert action.recover_interrupted()["status"] == "component_rollback_verified"

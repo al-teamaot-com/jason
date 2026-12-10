@@ -286,8 +286,7 @@ def test_verified_native_rollback_is_terminal_failure_and_cannot_be_replayed(sto
         at=NOW+timedelta(seconds=2),native_proof=lambda _:pytest.fail("replayed"))==out
     with pytest.raises(TeamsObjectiveDenied,match="TERMINAL"):
         claim(store_case,0)
-    with pytest.raises(TeamsObjectiveDenied,match="TERMINAL"):
-        finish(store_case,0)
+    assert finish(store_case,0) == out  # receipt observation cannot replay effects
 
 
 def test_independent_store_requires_its_full_anchor_verification(monkeypatch):
@@ -327,3 +326,51 @@ def test_native_terminal_no_effect_never_accepts_unproved_receipt(store_case, fa
         store.complete_from_native_readback(approval_id=staged["approval_id"], step_index=0,
             native_readback=lambda _: record)
     assert store.status(approval_id=staged["approval_id"])["state"] == "indeterminate"
+
+
+@pytest.mark.parametrize("status", ["verified_rolled_back", "verified_not_started"])
+def test_duplicate_terminal_completion_returns_original_without_callback_or_replay(store_case, status):
+    store, staged, envelope, ports = store_case
+    original_claim = claim(store_case, 0)
+    calls = []
+    def native(current):
+        calls.append(current["claim_id"])
+        return dict(native_verified(current), status=status,
+                    native_result_sha256="3" * 64,
+                    verified_at=(NOW+timedelta(seconds=1)).isoformat())
+    def complete(_):
+        return store.complete_from_native_readback(
+            approval_id=staged["approval_id"], step_index=0, native_readback=native)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(complete, range(2)))
+    assert results[0] == results[1] and calls == [original_claim["claim_id"]]
+    directory = store.root / staged["approval_id"]
+    before = {path.name: path.read_bytes() for path in directory.glob("*.json")}
+    again = store.complete_from_native_readback(
+        approval_id=staged["approval_id"], step_index=0,
+        native_readback=lambda _: pytest.fail("terminal completion must not execute a callback"))
+    assert again == results[0]
+    assert before == {path.name: path.read_bytes() for path in directory.glob("*.json")}
+    assert store.status(approval_id=staged["approval_id"])["state"] == status
+    with pytest.raises(TeamsObjectiveDenied, match="TERMINAL_NO_EFFECT"):
+        claim(store_case, 0, readback_only=True)
+    with pytest.raises(TeamsObjectiveDenied, match="TERMINAL_NO_EFFECT"):
+        claim(store_case, 1)
+
+
+def test_duplicate_terminal_completion_denies_conflicting_history(store_case):
+    import json
+    store, staged, _, _ = store_case
+    original_claim = claim(store_case, 0)
+    store.complete_from_native_readback(
+        approval_id=staged["approval_id"], step_index=0,
+        native_readback=lambda current: dict(native_verified(current),
+            status="verified_rolled_back", native_result_sha256="3" * 64,
+            verified_at=(NOW+timedelta(seconds=1)).isoformat()))
+    path = store.root / staged["approval_id"] / "outcome-0.json"
+    path.write_text(json.dumps(native_verified(original_claim)))
+    path.chmod(0o600)
+    with pytest.raises(TeamsObjectiveDenied, match="CONFLICTING_TERMINAL_RECEIPTS"):
+        store.complete_from_native_readback(
+            approval_id=staged["approval_id"], step_index=0,
+            native_readback=lambda _: pytest.fail("conflict must not run a callback"))

@@ -200,6 +200,22 @@ class NormalComponentController(original.ComponentReleaseController):
         need(verified == reference, "SIGNED_TEAMS_CLAIM_CHANGED")
         return reference
 
+    def _active(self, component_id):
+        candidate = super()._active(component_id)
+        if candidate is None:
+            return None
+        releases, _, _, active = self._paths()
+        manifest = original._load_json(original.trusted_file(
+            releases / candidate / "manifest.json", production=self.production))
+        record = original._load_json(original.trusted_file(
+            active / (component_id + ".json"), production=self.production,
+            allow_owner_write=True))
+        need(record == {"component_id": component_id, "candidate_sha": candidate,
+                        "manifest_sha256": original.digest(original.canonical(manifest))}
+             and manifest.get("component_id") == component_id
+             and manifest.get("candidate_sha") == candidate, "ACTIVE_MANIFEST_CHANGED")
+        return candidate
+
     def _freeze_bytes(self, m):
         raw = policy_bytes(production=self.production, root=self.root)
         need(sha256(raw).hexdigest() == m["release_policy_sha256"],
@@ -349,7 +365,7 @@ class NormalComponentController(original.ComponentReleaseController):
                     "approval_id": verified.approval_id,
                     "protected_services_changed": False}
 
-    def recover_interrupted_rollback(self):
+    def recover_interrupted_rollback(self, *, expected_manifest=None):
         """Recover only one existing claim; never create or reissue an approval."""
         with self.transaction():
             releases, receipts, _, active = self._paths()
@@ -367,6 +383,13 @@ class NormalComponentController(original.ComponentReleaseController):
                 return {"status":"nothing_pending","production_mutation":False}
             need(len(rows)==1, "UNRESOLVED_TRANSACTION_COUNT")
             path, journal = rows[0]
+            if expected_manifest is not None:
+                manifest_valid(expected_manifest)
+                if journal.get("component_id") != expected_manifest["component_id"]:
+                    return {"status": "other_component_pending", "production_mutation": False}
+                need(journal.get("manifest_sha256") ==
+                     original.digest(original.canonical(expected_manifest)),
+                     "RECOVERY_EXPECTED_MANIFEST")
             need(journal.get("schema_version")=="2.0"
                  and journal.get("authority_kind")=="verified_original_teams_plan",
                  "RECOVERY_SCHEME")
@@ -667,7 +690,8 @@ class IndependentComponentObjective:
     def recover_interrupted(self):
         # Historical verification authorizes only completion/rollback of an
         # existing consumed transaction, never a fresh deployment.
-        return self._controller().recover_interrupted_rollback()
+        return self._controller().recover_interrupted_rollback(
+            expected_manifest=self._manifest)
 
 
 def prepare_reviewed_scope(*, component_id, candidate_sha, reviewed_sha,

@@ -233,9 +233,8 @@ def test_expired_unattempted_claim_retains_failure_and_never_reopens(release_cas
     # Even an unexpected wall-clock rollback cannot reopen a terminal claim.
     with pytest.raises(TeamsObjectiveDenied,match="TERMINAL_NO_EFFECT"):
         store.claim(**args,readback_only=True)
-    with pytest.raises(TeamsObjectiveDenied,match="TERMINAL_NO_EFFECT"):
-        store.complete_from_native_readback(approval_id=aid,step_index=0,
-                                             native_readback=lambda c:pytest.fail("readback executed"))
+    assert store.complete_from_native_readback(approval_id=aid,step_index=0,
+        native_readback=lambda c:pytest.fail("readback executed")) == record
 
 
 @pytest.mark.parametrize("failure", ["before_effects", "during_effects", "interrupted"])

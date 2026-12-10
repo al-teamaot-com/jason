@@ -536,12 +536,23 @@ class RootObjectiveStore:
         path = self._plan(approval_id)
         with self._locked(path):
             claim = self._read(path / ("claim-" + str(step_index) + ".json"))
-            need(not any(os.path.lexists(path / (prefix+str(step_index)+".json"))
-                         for prefix in ("not-started-","rolled-back-")),
-                 "NATIVE_PLAN_TERMINAL_NO_EFFECT")
-            outcome = dict(native_readback(claim))
             need(claim["approval_id"] == approval_id and claim["step_index"] == step_index,
                  "NATIVE_OUTCOME_CLAIM_SCOPE")
+            success = path / ("outcome-" + str(step_index) + ".json")
+            no_effect = path / ("not-started-" + str(step_index) + ".json")
+            rolled_back = path / ("rolled-back-" + str(step_index) + ".json")
+            need(sum(os.path.lexists(target) for target in
+                     (success, no_effect, rolled_back)) <= 1,
+                 "NATIVE_CONFLICTING_TERMINAL_RECEIPTS")
+            # Duplicate completion observes the original immutable result.
+            # It neither runs a native callback again nor renews authority.
+            if os.path.lexists(rolled_back):
+                return self._validate_rolled_back(claim, self._read(rolled_back),
+                    self._read(path / "verified-decision.json"))
+            if os.path.lexists(no_effect):
+                return self._validate_not_started(claim, self._read(no_effect),
+                    self._enrollment(path), self._read(path / "verified-decision.json"))
+            outcome = dict(native_readback(claim))
             if outcome.get("status") in ("verified_rolled_back", "verified_not_started"):
                 # The native callback runs under this lock. Do not call the
                 # public completion methods, which acquire the same lock.
