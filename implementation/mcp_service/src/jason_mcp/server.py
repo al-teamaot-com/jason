@@ -4070,6 +4070,26 @@ def _governed_execute(
             "error_code": "capability_not_mcp_action_enabled",
         }
 
+    # Only a trusted registry declaration opts into explicit client selection.
+    # Selection is request context, never a grant or a mutable identity binding.
+    # The existing authority, approval and J-102 paths below bind this exact
+    # client and independently reject missing execute permission for it.
+    if "client_context_selector" in metadata:
+        selector = metadata["client_context_selector"]
+        if (selector != "jason_client_id"
+                or getattr(capability, "client_isolation_required", False) is not True):
+            return {"status": "rejected", "capability": capability_name,
+                    "error_code": "CLIENT_CONTEXT_SELECTOR_NOT_SUPPORTED", "executed": False}
+        selected_client = supplied.pop(selector, None)
+        if (not isinstance(selected_client, str)
+                or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", selected_client) is None):
+            return {"status": "rejected", "capability": capability_name,
+                    "error_code": "EXACT_CLIENT_CONTEXT_REQUIRED", "executed": False}
+        if client_id is not None and client_id != selected_client:
+            return {"status": "denied", "capability": capability_name,
+                    "reason_codes": ["BOUND_CLIENT_CONTEXT_MISMATCH"], "executed": False}
+        client_id = selected_client
+
     # Justification is control-plane material, never a provider argument. The
     # assessment supplies Jason's affirmative benefit judgment and comparison
     # to narrower fixes; it is NOT approval or source evidence verification.
@@ -9037,6 +9057,10 @@ def execute_governed_capability(
     and is removed before provider arguments. A fresh key requires proved
     terminal completion, denial, or expired no-effect evidence for the prior
     operation, followed by the normal new approval and execution gates.
+    When capability discovery lists `jason_client_id` as a required client
+    selector, supply that exact client in the arguments. Jason consumes it as
+    approval/execution context, independently checks the caller's permission
+    for that client, and does not send the selector to the provider.
     """
 
     capability_name = str(capability).strip()
