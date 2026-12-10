@@ -278,6 +278,40 @@ def test_source_admission_exact_git_evidence(monkeypatch):
         co.source_admission(Path("."),m,profile(m))
 
 
+def test_forward_main_reverted_reviewed_path_is_not_ignored(monkeypatch):
+    """Intervening edits to scoped source invalidate approval even if reverted."""
+    m = manifest()
+    patch = b"exact binary patch"
+    m["projections"]["shared-core"]["patch_sha256"] = sha256(patch).hexdigest()
+    m["scope_sha256"] = digest(co._scope(m))
+    reviewed_main = m["protected_main_sha"]
+    newer_main = "9" * 40
+    touched = [b"tools/unrelated-test.py\n", b"tools/example.py\n"]
+
+    def git(repo, *args):
+        if args == ("remote", "get-url", "origin"):
+            return b"https://github.com/al-teamaot-com/jason.git\n"
+        if args[:1] == ("ls-remote",):
+            if args[-1] == "refs/heads/main":
+                return (newer_main + "\trefs/heads/main\n").encode()
+            return (m["candidate_sha"] + "\t" + args[-1] + "\n").encode()
+        if args[:1] == ("log",):
+            assert args[-1] == reviewed_main + ".." + newer_main
+            return touched[0]
+        if args[:3] == ("diff", "--no-renames", "--name-only"):
+            return b"tools/example.py\n"
+        if args[:2] == ("diff", "--binary"):
+            return patch
+        raise AssertionError(args)
+
+    monkeypatch.setattr(co, "_git", git)
+    monkeypatch.setattr(co, "_ancestor", lambda *_: True)
+    assert co.source_admission(Path("."), m, profile(m))["production_mutations"] is False
+    touched[0] = touched[1]
+    with pytest.raises(ScopedBackportDenied, match="COORDINATED_REVIEWED_SOURCE_CHANGED_ON_MAIN"):
+        co.source_admission(Path("."), m, profile(m))
+
+
 def normal_manifest():
     m=manifest(); m["schema_version"]="3.0"
     m["release_policy_sha256"]=m.pop("freeze_sha256")

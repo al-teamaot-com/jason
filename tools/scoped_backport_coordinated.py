@@ -349,8 +349,11 @@ def source_admission(repo: Path, manifest: Mapping[str, Any],
         if not _ancestor(repo, m["protected_main_sha"], remote[0]):
             deny("COORDINATED_PROTECTED_MAIN_REWRITTEN")
         affected = set().union(*(set(p["changed_files"]) for p in m["projections"].values()))
-        changed = set(_git(repo, "diff", "--no-renames", "--name-only",
-                           m["protected_main_sha"], remote[0]).decode().splitlines())
+        # Inspect every intervening commit, not just the net tree diff. A
+        # reviewed path edited and later reverted is still relevant movement
+        # under the existing protected-source admission contract.
+        changed = set(_git(repo, "log", "--format=", "--name-only", "--no-renames",
+                           m["protected_main_sha"] + ".." + remote[0]).decode().splitlines())
         if affected & changed:
             deny("COORDINATED_REVIEWED_SOURCE_CHANGED_ON_MAIN")
     if not _ancestor(repo, m["reviewed_feature_sha"], m["protected_main_sha"]):
