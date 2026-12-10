@@ -349,12 +349,25 @@ def source_admission(repo: Path, manifest: Mapping[str, Any],
         if not _ancestor(repo, m["protected_main_sha"], remote[0]):
             deny("COORDINATED_PROTECTED_MAIN_REWRITTEN")
         affected = set().union(*(set(p["changed_files"]) for p in m["projections"].values()))
-        # Inspect every intervening commit, not just the net tree diff. A
-        # reviewed path edited and later reverted is still relevant movement
-        # under the existing protected-source admission contract.
-        changed = set(_git(repo, "log", "-m", "--format=", "--name-only", "--no-renames",
-                           m["protected_main_sha"] + ".." + remote[0]).decode().splitlines())
-        if affected & changed:
+        # Reuse the existing source-impact policy for every admission phase.
+        # It covers intervening/reverted edits, shared controls and configured
+        # build/dependency inputs, in addition to this exact projection delta.
+        from tools.manual_release_scope import (
+            ScopeBlocked, verify_pinned_candidate_against_main,
+        )
+
+        def read_source(args, cwd):
+            if not args or args[0] != "git" or Path(cwd) != Path(repo):
+                raise ScopeBlocked("unexpected source evidence command")
+            return _git(repo, *args[1:]).decode()
+
+        try:
+            verify_pinned_candidate_against_main(
+                repo, m["protected_main_sha"], m["protected_main_sha"],
+                current_main=remote[0], read_command=read_source,
+                additional_protected_paths=affected,
+            )
+        except ScopeBlocked:
             deny("COORDINATED_REVIEWED_SOURCE_CHANGED_ON_MAIN")
     if not _ancestor(repo, m["reviewed_feature_sha"], m["protected_main_sha"]):
         deny("COORDINATED_FEATURE_NOT_MAIN")

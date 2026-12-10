@@ -296,11 +296,15 @@ def test_forward_main_reverted_reviewed_path_is_not_ignored(monkeypatch):
                 return (newer_main + "\trefs/heads/main\n").encode()
             return (m["candidate_sha"] + "\t" + args[-1] + "\n").encode()
         if args[:1] == ("log",):
-            assert args[1] == "-m"  # Merge conflict-resolution deltas count, too.
+            assert "--full-history" in args and "--diff-merges=first-parent" in args
             assert args[-1] == reviewed_main + ".." + newer_main
             return touched[0]
+        if args[:2] == ("merge-base", "--is-ancestor"):
+            return b""
+        if args == ("show", reviewed_main + ":config/release-manager-policy.json"):
+            return b'{"protected_core_globs":["implementation/kernel/*"]}'
         if args[:3] == ("diff", "--no-renames", "--name-only"):
-            return b"tools/example.py\n"
+            return b"" if args[-2:] == (reviewed_main, reviewed_main) else b"tools/example.py\n"
         if args[:2] == ("diff", "--binary"):
             return patch
         raise AssertionError(args)
@@ -410,3 +414,71 @@ def test_normal_manifest_rejects_legacy_field_and_profile():
     with pytest.raises(ScopedBackportDenied):co.validate_profile(p,m)
     m["freeze_sha256"]="5"*64
     with pytest.raises(ScopedBackportDenied):co.validate_manifest(m)
+
+
+@pytest.mark.parametrize("changed_path", [
+    "implementation/runtime_service/pyproject.toml",
+    "implementation/mcp_service/constraints-proven-pilot.txt",
+    "implementation/kernel/signed_owner_release.py",
+    "tools/scoped_backport_coordinated_host.py",
+    "infrastructure/jason-teams-gateway/package.json",
+])
+def test_real_git_admission_preserves_docs_but_rejects_shared_dependency_edits(tmp_path, monkeypatch, changed_path):
+    """Same immutable candidate survives docs, but not edited/reverted inputs."""
+    import json
+
+    def git(*args):
+        return subprocess.check_output(("git", *args), cwd=tmp_path).strip()
+
+    git("init", "-q")
+    git("config", "user.name", "Jason Release Regression")
+    git("config", "user.email", "release-test@example.invalid")
+    git("remote", "add", "origin", "https://github.com/al-teamaot-com/jason.git")
+    policy = Path(__file__).resolve().parents[2] / "config/release-manager-policy.json"
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config/release-manager-policy.json").write_bytes(policy.read_bytes())
+    target = tmp_path / "tools/example.py"
+    target.parent.mkdir()
+    target.write_text("original\n")
+    dependency = tmp_path / changed_path
+    dependency.parent.mkdir(parents=True, exist_ok=True)
+    dependency.write_text("original dependency\n")
+    git("add", ".")
+    git("commit", "-qm", "exact baseline")
+    before = git("rev-parse", "HEAD").decode()
+    target.write_text("reviewed change\n")
+    git("commit", "-qam", "exact candidate")
+    candidate = git("rev-parse", "HEAD").decode()
+    patch = subprocess.check_output(("git", "diff", "--binary", before, candidate), cwd=tmp_path)
+    m = manifest()
+    m.update(protected_main_sha=candidate, reviewed_feature_sha=candidate,
+             candidate_sha=candidate, rollback_sha=before, release_id="release-" + candidate[:16])
+    m["projections"]["shared-core"].update(candidate_sha=candidate, rollback_sha=before,
+                                         patch_sha256=sha256(patch).hexdigest())
+    for entry in m["targets"]:
+        entry["rollback_revision"] = before
+    m["scope_sha256"] = digest(co._scope(m))
+    original_manifest = json.dumps(m, sort_keys=True)
+    native_git = co._git
+
+    def exact_transport(repo, *args):
+        if args[:1] == ("ls-remote",):
+            ref = args[-1]
+            revision = git("rev-parse", "HEAD").decode() if ref == "refs/heads/main" else candidate
+            return (revision + "\t" + ref + "\n").encode()
+        return native_git(repo, *args)
+
+    monkeypatch.setattr(co, "_git", exact_transport)
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs/unrelated.md").write_text("unrelated documentation\n")
+    git("add", ".")
+    git("commit", "-qm", "unrelated documentation")
+    assert co.source_admission(tmp_path, m, profile(m))["production_mutations"] is False
+    dependency.write_text("intervening dependency change\n")
+    git("commit", "-qam", "changed shared input")
+    dependency.write_text("original dependency\n")
+    git("commit", "-qam", "restored shared input")
+    assert git("diff", "--name-only", candidate, "HEAD") == b"docs/unrelated.md"
+    with pytest.raises(ScopedBackportDenied, match="REVIEWED_SOURCE_CHANGED_ON_MAIN"):
+        co.source_admission(tmp_path, m, profile(m))
+    assert json.dumps(m, sort_keys=True) == original_manifest
