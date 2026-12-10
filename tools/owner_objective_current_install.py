@@ -2490,6 +2490,15 @@ class InitialAnchorHost(RefreshHost):
                      "verified-decision.json","claim-0.json"},
                  "INITIAL_EXACT_SIGNED_ROOT_CLAIM")
             self._initial_root_claim_record=original_records
+            # The independent probe segregates this exact signed Root claim
+            # into own_plan_records. Restore only its verified immutable echo
+            # for the existing _settled and before-scope exclusion checks.
+            # The latter removes it again before deriving the admission scope.
+            records=observed.get("retained_plans")
+            own_id=own_claim["reference"]["approval_id"]
+            need(isinstance(records,dict) and own_id not in records,
+                 "INITIAL_SIGNED_ROOT_CLAIM_DUPLICATE")
+            records[own_id]=original_records
         return observed
 
     @staticmethod

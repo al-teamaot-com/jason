@@ -633,3 +633,42 @@ def test_exact_unsigned_self_delivery_does_not_change_published_before_state():
         setattr(host, attr, { "_native_teams_review": True,
                               "_initial_lock": object(),
                               "_initial_review_rollback": None}[attr])
+
+
+def test_original_root_claim_probe_restores_only_verified_self_record(monkeypatch):
+    """Regression: separate native own_plan_records must rejoin pre-scope verification."""
+    import json
+    from tools import owner_objective_current_install as install
+
+    own = "planapproval-objective-" + "b" * 32
+    other = "planapproval-objective-" + "a" * 32
+    proof = {"status": "indeterminate", "records": {
+        "enrollment.json": "1" * 64, "delivery-claim.json": "2" * 64,
+        "delivery.json": "3" * 64, "verified-decision.json": "4" * 64,
+        "claim-0.json": "5" * 64}}
+    baseline = {other: {"status": "verified_complete",
+                        "records": {"outcome-0.json": "f" * 64}}}
+    observed = {"retained_plans": deepcopy(baseline),
+                "own_plan_records": deepcopy(proof)}
+    host = object.__new__(install.InitialAnchorHost)
+    host._initial_root_claim = {"reference": {"approval_id": own},
+                                "scope_sha256": "6" * 64,
+                                "manifest_sha256": "7" * 64}
+    host._initial_preflight_own_id = None
+    host._initial_own_delivery_id = None
+    host._native_teams_review = False
+    host._initial_lock = object()
+    host._initial_review_rollback = None
+    monkeypatch.setattr(install, "run", lambda *args, **kwargs: json.dumps(observed))
+    full = host.native_observation()
+    assert full["retained_plans"] == {**baseline, own: proof}
+    assert "own_plan_records" not in full
+    projected = host._native_before_own_delivery(full)
+    assert projected["retained_plans"] == baseline
+    assert full["retained_plans"][own] == proof
+
+    duplicate = deepcopy(observed)
+    duplicate["retained_plans"][own] = deepcopy(proof)
+    monkeypatch.setattr(install, "run", lambda *args, **kwargs: json.dumps(duplicate))
+    with pytest.raises(PermissionError, match="INITIAL_SIGNED_ROOT_CLAIM_DUPLICATE"):
+        host.native_observation()
