@@ -2414,8 +2414,14 @@ class InitialAnchorHost(RefreshHost):
                         or args.get("native_profile_sha256")!=reviewed["profile_sha256"]
                         or args.get("action_id")!=self.p.INITIAL_ANCHOR_ACTION
                         or args.get("scope_schema_id")!=self.p.INITIAL_ANCHOR_SCHEMA
-                        or args.get("component_id")!="approval-infrastructure"
-                        or enrolled["material"]["scope"]!=reviewed["scope"]):
+                        or args.get("component_id")!="approval-infrastructure"):
+                    continue
+                # Canonical PlanScope and native install scope are distinct.
+                # Bind the retained full plan to its original canonical row.
+                canonical=db.execute(
+                    "SELECT material_json FROM universal_plan_requests WHERE approval_id=?",
+                    (aid,)).fetchone()
+                if canonical is None or json.loads(canonical[0])!=enrolled["material"]:
                     continue
                 progress=db.execute(
                     "SELECT state,progress_json FROM universal_plan_progress WHERE approval_id=?",
