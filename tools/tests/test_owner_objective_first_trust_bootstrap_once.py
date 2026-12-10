@@ -577,6 +577,11 @@ def test_signed_root_preflight_requires_original_store_profile_and_intent_absent
                         else exact_read(path,*args,**kwargs))
     with pytest.raises(PermissionError,match="REGISTERED_REVIEW"):
         installed.main()
+    monkeypatch.setattr(installed,"read",exact_read)
+    monkeypatch.setattr(installed.os.path,"lexists",
+                        lambda path: path == host._path(plan,"intent"))
+    with pytest.raises(PermissionError,match="INITIAL_SIGNED_TEAMS_ALREADY_CONSUMED"):
+        installed.main()
 
 
 @pytest.mark.parametrize("uid,gid,mode",[
