@@ -1235,9 +1235,32 @@ def open_directory_no_links(path):
 
 def drain_one(config, context, *, spool=SPOOL, private=PRIVATE,
               request_uid=1000, result_uid=0, results_directory=None,
-              processed_directory=None):
-    """One bounded packet; production once() supplies fixed paths and identities."""
+              processed_directory=None, receipt=None):
+    """One bounded packet through the original validation and audit pipeline.
+
+    The native first-trust transaction may select only an already signed
+    claim's exact read-only receipt. This internal selector is never accepted
+    from a spool message or CLI; every other packet remains untouched.
+    """
     import fcntl
+    dispatch = process
+    if receipt is not None:
+        # A separately sealed first-trust host may use this exact queue after-
+        # image before installation. Approval authority remains the ORIGINAL
+        # canonical worker pinned by its fixed bootstrap, never this alias.
+        from tools import owner_objective_root_worker as original_worker
+        dispatch = original_worker.process
+        if (type(receipt) is not dict or set(receipt) != {
+                "approval_id", "step_index", "signed_envelope"}
+                or not isinstance(receipt["approval_id"], str)
+                or not re.fullmatch(r"planapproval-(?:objective-)?[0-9a-f]{32}", receipt["approval_id"])
+                or type(receipt["step_index"]) is not int
+                or not 0 <= receipt["step_index"] < 12
+                or type(receipt["signed_envelope"]) is not dict):
+            raise PermissionError("OBJECTIVE_EXACT_RECEIPT_SELECTOR")
+        context[0].historical_native_claim(**receipt,
+            authenticator=context[2]["authenticator"],
+            allowed_machine_identities=context[2]["allowed_machine_identities"])
     lock = os.open(private / "worker.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
         meta = os.fstat(lock)
@@ -1268,6 +1291,21 @@ def drain_one(config, context, *, spool=SPOOL, private=PRIVATE,
                 raw = read_at(requests, name, uid=request_uid, mode=0o600, maximum=196608)
                 if sha256(raw).hexdigest() != identifier:
                     raise PermissionError("OBJECTIVE_ROOT_REQUEST_CHANGED")
+                if receipt is not None:
+                    try:
+                        selected = json.loads(raw)
+                    except (ValueError, UnicodeError):
+                        continue
+                    if (type(selected) is not dict or set(selected) != {
+                            "schema_version", "operation", "approval_id",
+                            "step_index", "signed_envelope", "observation_id"}
+                            or selected.get("schema_version") != "1.0"
+                            or selected.get("operation") != "receipt"
+                            or any(selected.get(key) != value for key, value in receipt.items())
+                            or type(selected.get("step_index")) is not int
+                            or not isinstance(selected.get("observation_id"), str)
+                            or not re.fullmatch(r"[0-9a-f]{32}", selected["observation_id"])):
+                        continue
                 try:
                     prior = json.loads(read_at(results, name, uid=result_uid, mode=0o444, maximum=196608))
                 except FileNotFoundError:
@@ -1282,7 +1320,7 @@ def drain_one(config, context, *, spool=SPOOL, private=PRIVATE,
                         message = json.loads(raw)
                         if not isinstance(message, dict):
                             raise PermissionError("OBJECTIVE_REQUEST_OBJECT_REQUIRED")
-                        result = process(message, config, context)
+                        result = dispatch(message, config, context)
                         record = {"request_id": identifier, "status": "succeeded", "result": result}
                     except Exception as exc:
                         raw_reason = str(exc).split(":", 1)[0]

@@ -19,6 +19,7 @@ import re
 import stat
 import subprocess
 import sys
+import time
 
 ROOT_ENTRY = Path("/usr/local/lib/jason/owner-objective/first-trust-bootstrap-once.py")
 INSTALLED_ANCHOR = Path("/usr/local/lib/jason/owner-objective/anchor/tools/owner_objective_maintenance_anchor.py")
@@ -236,6 +237,47 @@ def original_claim(runtime, *, candidate, scope_sha256, approval_id):
     return p, anchor, host, dict(scope_sha256=scope_sha256, reference=reference)
 
 
+def original_receipts_only(runtime, body):
+    """Read-only classification; never drain, alter or authorize a packet."""
+    install, p, anchor, _, _, reference_fields = runtime
+    pins, checked = anchor.verify_anchor()
+    need(checked.ANCHOR == p.ANCHOR, "ORIGINAL_ROOT_ANCHOR_CHANGED")
+    _, store, ports = anchor.context(p, pins)
+    approval_id = body["reference"]["approval_id"]
+    envelope = store._read(store._plan(approval_id) / "verified-decision.json")["signed_envelope"]
+    claim, outcome = store.historical_native_claim(approval_id=approval_id, step_index=0,
+        signed_envelope=envelope, authenticator=ports["authenticator"],
+        allowed_machine_identities=ports["allowed_machine_identities"])
+    reference = reference_fields({key: claim[key] for key in (
+        "approval_id", "plan_fingerprint", "step_index", "claim_id", "owner_evidence_sha256")})
+    need(outcome is None and reference == body["reference"]
+         and claim["step_material"]["arguments"]["scope_sha256"] == body["scope_sha256"],
+         "ORIGINAL_TEAMS_CLAIM_CHANGED")
+    packets = tuple((p.SPOOL / "requests").iterdir())
+    need(len(packets) <= 128, "ORIGINAL_RECEIPT_QUEUE_OVER_LIMIT")
+    for path in packets:
+        try:
+            raw = install.read(path, 1000, 0o600, maximum=196608, fixed_read=True)
+        except FileNotFoundError:
+            # The ordinary worker may finish after this read-only listing.
+            # Never hide an extant/replaced entry or any custody/read error.
+            if os.path.lexists(path):
+                raise
+            continue
+        need(path.name == sha256(raw).hexdigest() + ".json", "ORIGINAL_RECEIPT_PACKET_CHANGED")
+        packet = json.loads(raw)
+        if (type(packet) is not dict or set(packet) != {
+                "schema_version", "operation", "approval_id", "step_index",
+                "signed_envelope", "observation_id"}
+                or packet.get("schema_version") != "1.0" or packet.get("operation") != "receipt"
+                or packet.get("approval_id") != approval_id or type(packet.get("step_index")) is not int
+                or packet["step_index"] != 0 or packet.get("signed_envelope") != envelope
+                or not isinstance(packet.get("observation_id"), str)
+                or re.fullmatch(r"[0-9a-f]{32}", packet["observation_id"]) is None):
+            return False
+    return not any((p.SPOOL / "staging").iterdir())
+
+
 def execute(runtime, candidate, scope_sha256, approval_id, *, owner_auth):
     p, anchor, host, body = original_claim(
         runtime, candidate=candidate, scope_sha256=scope_sha256,
@@ -247,11 +289,10 @@ def execute(runtime, candidate, scope_sha256, approval_id, *, owner_auth):
     print("SCOPE_SHA256=" + scope_sha256, flush=True)
     print("ORIGINAL_SIGNED_TEAMS_APPROVAL=" + approval_id, flush=True)
     owner_auth()  # Existing pinned Entra Owner; no redundant second approval.
-    # Reconstruct source, current before-state and the same signed original
-    # claim after authentication. A refreshed offer cannot reuse old consent.
-    again = original_claim(runtime, candidate=candidate,
-                           scope_sha256=scope_sha256, approval_id=approval_id)
-    need(again[3] == body, "ORIGINAL_TEAMS_CLAIM_CHANGED")
+    # The locked Teams host rechecks current source, before-images, original
+    # signed claim and expiry after authentication. Keep that verification in
+    # the native transaction instead of repeating a separate long inspection.
+    # No pre-intent transport is published to the incumbent schema1 consumer.
     # The fixed original launcher needs the COMPLETE verified Root pin
     # inventory to authenticate the existing Teams signer and Root store.
     # A schema marker alone is not an independent Root trust document.
@@ -261,21 +302,43 @@ def execute(runtime, candidate, scope_sha256, approval_id, *, owner_auth):
          and installed_plan.ANCHOR == p.ANCHOR,
          "ORIGINAL_ROOT_PINNED_CLOSURE_REQUIRED")
     install = runtime[0]
-    with anchor.exclusive(p):
-        current_pins, checked_plan = anchor.verify_anchor()
-        need(current_pins == root_pins and checked_plan.ANCHOR == p.ANCHOR,
-             "ORIGINAL_ROOT_PINS_CHANGED")
-        # The existing fixed Root transaction owns all release writes, journal
-        # pause/restart, rollback and terminal receipt. This code adds only the
-        # one-use signed handoff to its original channel, no generic executor.
-        if os.path.lexists(p.ANCHOR_HANDOFF):
-            # A lost response before the original intent is retained may
-            # resume only the byte-identical first handoff, never a new vote.
-            need(install.read(p.ANCHOR_HANDOFF, 0, 0o400) == p.canonical(body),
-                 "FOREIGN_OR_CHANGED_ROOT_HANDOFF")
-        else:
-            install.write_root(p.ANCHOR_HANDOFF, None, p.canonical(body), 0o400)
-        return host.dispatch_initial_teams_handoff(p, current_pins, body)
+    deadline = time.monotonic() + 45
+    while True:
+        try:
+            with anchor.exclusive(p):
+                current_pins, checked_plan = anchor.verify_anchor()
+                need(current_pins == root_pins and checked_plan.ANCHOR == p.ANCHOR,
+                     "ORIGINAL_ROOT_PINS_CHANGED")
+                need(not os.path.lexists(p.ANCHOR_HANDOFF),
+                     "PREEXISTING_ROOT_HANDOFF_REQUIRES_RECOVERY")
+                return host.dispatch_initial_teams_handoff(p, current_pins, body)
+        except (BlockingIOError, PermissionError) as exc:
+            if (not isinstance(exc, BlockingIOError) and str(exc) not in (
+                    "NATIVE_OBJECTIVE_INSTALL_INITIAL_EXISTING_EXECUTOR_IDLE",
+                    "NATIVE_OBJECTIVE_INSTALL_INITIAL_BOOTSTRAP_QUEUE_BUSY")):
+                raise
+            # A periodic original receipt can start the existing executor.
+            # Retry only before ANY durable consumption or transport exists;
+            # release both native locks so the ordinary worker can drain it.
+            paths = (p.ANCHOR_HANDOFF,
+                     p.LEDGER / (approval_id + ".initial-teams-consumed.json"),
+                     *(p.LEDGER / (scope_sha256 + suffix) for suffix in
+                       (".intent.json", ".result.json", ".initial-ready.json")))
+            need(not any(os.path.lexists(path) for path in paths),
+                 "CONSUMED_ROOT_ATTEMPT_REQUIRES_RECOVERY")
+            while True:
+                if time.monotonic() >= deadline or not original_receipts_only(runtime, body):
+                    raise exc
+                need(install.state(p.UNITS[1]) == "active",
+                     "ORIGINAL_EXECUTOR_LISTENER_CHANGED")
+                state = install.state(p.UNITS[0])
+                need(state in ("inactive", "active", "activating"),
+                     "ORIGINAL_EXECUTOR_STATE_CHANGED")
+                if state == "inactive" and not any((p.SPOOL / "requests").iterdir()):
+                    break
+                time.sleep(1)
+            # The same authenticated invocation, never a new card or grant.
+            # dispatch revalidates the original signed decision on every try.
 
 
 
@@ -300,10 +363,13 @@ def recover(runtime, candidate, scope_sha256, approval_id):
         need(pins.get("schema_version") in ("1.0", "3.0")
              and original.ANCHOR == p.ANCHOR,
              "ORIGINAL_ROOT_RECOVERY_ANCHOR_CHANGED")
-        body = json.loads(install.read(p.ANCHOR_HANDOFF, 0, 0o400))
-        need(body == {"scope_sha256":scope_sha256,
-                      "reference":reference},
-             "ORIGINAL_ROOT_HANDOFF_CHANGED")
+        body = {"scope_sha256":scope_sha256, "reference":reference}
+        if os.path.lexists(p.ANCHOR_HANDOFF):
+            need(json.loads(install.read(p.ANCHOR_HANDOFF, 0, 0o400)) == body,
+                 "ORIGINAL_ROOT_HANDOFF_CHANGED")
+        # A crash can occur after durable consumption but before publication.
+        # Only the original consumed transaction may reconstruct its transport,
+        # after revalidation and quiescence by the existing recovery host.
         return host.dispatch_initial_teams_handoff(p, pins, body)
 
 def main(argv=None):
