@@ -461,6 +461,18 @@ def test_original_undelivered_probe_requires_only_exact_first_trust_enrollment(t
                  install.INITIAL_SETTLED_NATIVE_PROBE):
         compile(code, "<original-read-only-root-probe>", "exec")
         assert code.count("undelivered=initial_undelivered_plan(store,directory)") == 1
+    # In the actual first delivery, stage() has written enrollment.json but
+    # status() has not created root-plan.lock. The early legacy assumption
+    # must never reject this exact, unsigned single-file state first.
+    first = install.INITIAL_READONLY_NATIVE_PROBE
+    single_file = first.index("    if names == {'enrollment.json'}:\n")
+    first_check = first.index("        undelivered=initial_undelivered_plan(store,directory)\n")
+    legacy_check = first.index("    if 'delivery.json' not in names:\n")
+    assert single_file < first_check < legacy_check
+    assert first.count("    if names == {'enrollment.json'}:\n") == 1
+    assert first.count("    if 'delivery.json' not in names:\n") == 1
+    assert install.REFRESH_PROBE.index("    if 'delivery.json' not in names:\n") < (
+        install.REFRESH_PROBE.index("    enrollment=store._enrollment(directory)\n"))
 
 
 @pytest.mark.parametrize(("expiry_hours", "reason", "receipt", "allowed"), [
