@@ -313,6 +313,39 @@ def test_forward_main_reverted_reviewed_path_is_not_ignored(monkeypatch):
         co.source_admission(Path("."), m, profile(m))
 
 
+
+def test_git_history_detects_intervening_reviewed_path_even_if_reverted(tmp_path):
+    """Prove Git's real commit-history behavior, not just mocked admission."""
+    def git(*args):
+        return subprocess.check_output(("git", *args), cwd=tmp_path, text=True).strip()
+
+    git("init", "-q")
+    git("config", "user.name", "Jason Release Regression")
+    git("config", "user.email", "release-test@example.invalid")
+    reviewed = tmp_path / "tools/example.py"
+    reviewed.parent.mkdir()
+    reviewed.write_text("original\n")
+    git("add", ".")
+    git("commit", "-qm", "reviewed")
+    before = git("rev-parse", "HEAD")
+
+    reviewed.write_text("intervening edit\n")
+    git("commit", "-qam", "changed reviewed source")
+    reviewed.write_text("original\n")
+    git("commit", "-qam", "restored reviewed source")
+    docs = tmp_path / "docs/notes.md"
+    docs.parent.mkdir()
+    docs.write_text("unrelated\n")
+    git("add", ".")
+    git("commit", "-qm", "unrelated documentation")
+    after = git("rev-parse", "HEAD")
+
+    assert git("diff", "--name-only", before, after) == "docs/notes.md"
+    touched = set(git("log", "-m", "--format=", "--name-only", "--no-renames",
+                      before + ".." + after).splitlines())
+    assert touched == {"docs/notes.md", "tools/example.py"}
+
+
 def normal_manifest():
     m=manifest(); m["schema_version"]="3.0"
     m["release_policy_sha256"]=m.pop("freeze_sha256")
