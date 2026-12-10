@@ -680,6 +680,13 @@ def test_original_signed_unclaimed_expiry_requires_verified_gateway_and_no_claim
     ("own_active_claim", False), ("own_active_missing_grant", False),
     ("own_active_foreign_packet", False), ("own_active_expired", False),
     ("own_active_wrong_state", False),
+    ("own_active_retry", True), ("own_active_retry_readback", True),
+    ("own_active_retry_wrong_reason", False), ("own_active_retry_missing_reason", False),
+    ("own_active_retry_wrong_execution", False), ("own_active_retry_completed", False),
+    ("own_active_retry_expired", False), ("own_active_retry_foreign_packet", False),
+    ("own_active_retry_no_marker", False), ("own_active_retry_bad_scope", False),
+    ("own_active_retry_claim", False), ("own_active_retry_missing_grant", False),
+    ("own_active_retry_result", False), ("own_active_retry_root_claim", False),
     ("valid_prepare_receipt", True), ("prepare_wrong_rollback", False),
     ("prepare_third_packet", False),
 ])
@@ -693,8 +700,9 @@ def test_expired_signed_unclaimed_plan_matches_original_canonical_decision_only(
     aid = "planapproval-objective-" + "c" * 32
     now = datetime.now(timezone.utc)
     own_case = change.startswith("own_active")
+    retry_case = change.startswith("own_active_retry")
     cutoff = now + timedelta(minutes=8) if change in ("unexpired", "receipt_unexpired") or (
-        own_case and change != "own_active_expired") else now - timedelta(minutes=8)
+        own_case and not change.endswith("_expired")) else now - timedelta(minutes=8)
     signed_at = min(now-timedelta(minutes=1),cutoff-timedelta(minutes=3))
     scope = {"expires_at": cutoff.isoformat(),
              "allowed_capabilities": ["release.approval.maintenance.refresh"]}
@@ -732,19 +740,29 @@ def test_expired_signed_unclaimed_plan_matches_original_canonical_decision_only(
         material = {"requests": steps}
         db.execute("INSERT INTO universal_plan_requests VALUES(?,?)",
                    (aid, json.dumps(material)))
+        phase = ("running" if own_case and change != "own_active_wrong_state"
+                 else "blocked" if change == "wrong_phase" or
+                 change.startswith("blocked_") else "indeterminate")
+        detail = {**({"completed_steps":0,"current_execution_id":aid+"-0"}
+                     if own_case else {}), "reason_code":
+            "decision_validation_OperationalError"
+            if change in ("blocked_signed_validation_error",
+                          "blocked_missing_receipt", "blocked_native_claim")
+            else "foreign" if change in ("wrong_reason", "blocked_wrong_validation_reason")
+            else "native_verified_receipt_pending"}
+        if retry_case:
+            phase = "indeterminate"
+            detail["reason_code"] = "native_readback_ObjectiveRootRequestDenied"
+            if change == "own_active_retry_wrong_reason":
+                detail["reason_code"] = "native_readback_ProviderOutcomeIndeterminate"
+            if change == "own_active_retry_missing_reason":
+                del detail["reason_code"]
+            if change == "own_active_retry_wrong_execution":
+                detail["current_execution_id"] = aid + "-1"
+            if change == "own_active_retry_completed":
+                detail["completed_steps"] = 1
         db.execute("INSERT INTO universal_plan_progress VALUES(?,?,?)",
-                   (aid, "running" if own_case and change != "own_active_wrong_state"
-                         else "blocked" if change == "wrong_phase" or
-                         change.startswith("blocked_") else "indeterminate",
-                    json.dumps({**({"completed_steps":0,"current_execution_id":aid+"-0"}
-                                  if own_case else {}), "reason_code":
-                        "decision_validation_OperationalError"
-                        if change in ("blocked_signed_validation_error",
-                                      "blocked_missing_receipt",
-                                      "blocked_native_claim")
-                        else "foreign" if change in ("wrong_reason",
-                                                      "blocked_wrong_validation_reason")
-                        else "native_verified_receipt_pending"})))
+                   (aid, phase, json.dumps(detail)))
         db.execute("INSERT INTO plan_proposals VALUES(?,?)",
                    (aid, json.dumps({"approval_id": aid, "scope": scope})))
         receipt = {"approval_id": aid, "decision": "approve", "channel": "microsoft_teams",
@@ -755,16 +773,16 @@ def test_expired_signed_unclaimed_plan_matches_original_canonical_decision_only(
         if change not in ("missing_receipt", "blocked_missing_receipt"):
             db.execute("INSERT INTO approval_decision_receipts VALUES(?,?)",
                        (aid, json.dumps(receipt)))
-        if change not in ("missing_grant","own_active_missing_grant"):
+        if change not in ("missing_grant","own_active_missing_grant", "own_active_retry_missing_grant"):
             chosen = {**scope, "expires_at": (cutoff + timedelta(days=1)).isoformat()
                       } if change == "wrong_grant_scope" else scope
             db.execute("INSERT INTO plan_grants VALUES(?,?,?,?,?,?)",
                        ("plan-" + aid, aid, "owner", "f" * 64,
                         json.dumps(chosen), signed_at.isoformat()))
         if change in ("native_claim", "receipt_native_claim", "blocked_native_claim",
-                      "own_active_claim"):
+                      "own_active_claim", "own_active_retry_claim"):
             db.execute("INSERT INTO approval_continuation_claims VALUES(?)", (aid,))
-        if change == "native_result":
+        if change in ("native_result", "own_active_retry_result"):
             db.execute("INSERT INTO universal_plan_step_results VALUES(?)", (aid,))
     monkeypatch.setattr(p, "SPOOL", spool)
     monkeypatch.setattr(p, "PRIVATE", root)
@@ -777,20 +795,26 @@ def test_expired_signed_unclaimed_plan_matches_original_canonical_decision_only(
                       "records": {name: "a" * 64 for name in (
                           "enrollment.json", "delivery-claim.json",
                           "delivery.json", "verified-decision.json")}}}
+    if change == "own_active_retry_root_claim":
+        (folder / "claim-0.json").write_text("{}")
+        recorded[aid]["records"]["claim-0.json"] = "a" * 64
+    original_files = {file.name: file.read_bytes() for file in folder.iterdir()}
     monkeypatch.setattr(install, "run", lambda *a, **kw: json.dumps(recorded).encode())
     host = install.InitialAnchorHost(p, "d" * 40, "d" * 40)
     if own_case:
         import hashlib
         host._native_teams_review=True
         host._initial_lock=object()
-        host._initial_preflight_own_id=(None if change=="own_active_no_marker" else aid)
-        host._initial_preflight_scope=("wrong" if change=="own_active_bad_scope" else "s"*64)
+        host._initial_preflight_own_id=(None if change in ("own_active_no_marker", "own_active_retry_no_marker") else aid)
+        host._initial_preflight_scope=("wrong" if change in ("own_active_bad_scope", "own_active_retry_bad_scope") else "s"*64)
         packet={"schema_version":"1.0","operation":"execute","approval_id":aid,
                 "step_index":0,"signed_envelope":signed_proof["signed_envelope"],
                 "observation_id":"a"*32}
+        if change == "own_active_retry_readback":
+            packet["operation"] = "readback"
         if change=="own_active_wrong_envelope":
             packet["signed_envelope"]={"message_id":"forged"}
-        if change=="own_active_foreign_packet":
+        if change in ("own_active_foreign_packet", "own_active_retry_foreign_packet"):
             packet["approval_id"]="planapproval-objective-"+"d"*32
         if change=="own_active_extra_field":
             packet["unreviewed_argument"]="not_authorized"
@@ -841,9 +865,11 @@ def test_expired_signed_unclaimed_plan_matches_original_canonical_decision_only(
         if own_case:
             assert host._native_before_own_delivery(
                 {"retained_plans":recorded})["retained_plans"] == {}
+        assert {file.name: file.read_bytes() for file in folder.iterdir()} == original_files
         return
     with pytest.raises(PermissionError, match="INITIAL_NATIVE_QUEUE_BUSY|INITIAL_ORIGINAL_APPROVAL_STILL_ACTIVE|INITIAL_EXPIRED_SIGNED_UNCLAIMED_PROOF|INITIAL_OWN_SIGNED_EXACT_SCOPE"):
         host._settled(recorded)
+    assert {file.name: file.read_bytes() for file in folder.iterdir()} == original_files
 
 
 @pytest.mark.parametrize(
@@ -1398,7 +1424,11 @@ def test_expired_root_delivery_without_canonical_record_is_inert_only(
 @pytest.mark.parametrize(("mutation", "expected"), [
     ("valid", "selected"),
     ("empty", "none"),
-    ("readback", "none"),
+    ("readback", "selected"),
+    ("readback_extra_field", "deny"),
+    ("readback_foreign_step", "deny"),
+    ("execute_and_readback", "deny"),
+    ("receipt", "none"),
     ("extra_field", "deny"),
     ("foreign_step", "deny"),
     ("invalid_id", "deny"),
@@ -1437,17 +1467,21 @@ def test_original_inflight_signed_root_packet_selector_is_narrow_and_readonly(
         "signed_envelope": {"message_id": "original-signed-gateway-message"},
         "observation_id": "a" * 32,
     }
-    if mutation == "readback":
+    if mutation.startswith("readback"):
         record["operation"] = "readback"
-    if mutation == "extra_field":
+    if mutation == "receipt":
+        record["operation"] = "receipt"
+    if mutation in ("extra_field", "readback_extra_field"):
         record["unreviewed_argument"] = True
-    if mutation == "foreign_step":
+    if mutation in ("foreign_step", "readback_foreign_step"):
         record["step_index"] = 1
     if mutation == "invalid_id":
         record["approval_id"] = "untrusted-id"
     original = write_packet(record, bad_name=mutation == "bad_filename")
     if mutation == "double_execute":
         write_packet({**record, "observation_id": "b" * 32})
+    if mutation == "execute_and_readback":
+        write_packet({**record, "operation": "readback", "observation_id": "b" * 32})
     if mutation == "symlink":
         original.unlink()
         original.symlink_to(requests / "nonexistent")
