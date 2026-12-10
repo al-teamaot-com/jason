@@ -527,3 +527,226 @@ def test_other_prepared_component_cannot_recover_another_components_transaction(
     assert "restore" not in other_host.call_log
     host.fail_acceptance = host.fail_restore = False
     assert action.recover_interrupted()["status"] == "component_rollback_verified"
+
+
+def test_two_configured_components_use_same_worker_store_and_release_path(tmp_path, case, monkeypatch):
+    """Disposable source acceptance; no Docker, provider calls or real approval."""
+    import shutil
+    from datetime import datetime
+    from tools import owner_objective_root_worker as worker
+    from implementation.kernel.native_release_selection import release_components
+    original_enrollment, envelope, sign, verify = case
+    root, first = setup(tmp_path / "first")
+    second = deepcopy(first)
+    second.update(component_id="second-component", compose_project="jason-second-component",
+                  compose_service="second-component", candidate_sha="b" * 40)
+    bundle = root / "releases" / second["candidate_sha"]
+    shutil.copytree(root / "releases" / first["candidate_sha"], bundle)
+    compose = (bundle / "compose.yaml").read_bytes().replace(
+        b"financial-statements", b"second-component")
+    (bundle / "compose.yaml").write_bytes(compose)
+    second["compose_sha256"] = sha256(compose).hexdigest()
+    scope = {key: second[key] for key in old.SCOPE_FIELDS}
+    second["scope_sha256"] = old.digest(old.canonical(scope))
+    (bundle / "scope.json").write_text(json.dumps(scope))
+    (bundle / "manifest.json").write_text(json.dumps(second))
+    private = tmp_path / "objectives"
+    private.mkdir(mode=0o700)
+    store = RootObjectiveStore(root=private, production=False)
+    manifests = (first, second)
+    hosts = {m["component_id"]: NativeHost(m["component_id"]) for m in manifests}
+    options = dict(store=store, authenticator=verify.ports["authenticator"],
+                   allowed_machine_identities=verify.ports["allowed_machine_identities"],
+                   production=False, root=root)
+    actions = []
+    code_before = Path(normal.__file__).read_bytes()
+    # Both candidates prepare before either candidate changes the host.
+    for m in manifests:
+        scope, profile = normal.prepare_reviewed_scope(
+            component_id=m["component_id"], candidate_sha=m["candidate_sha"],
+            reviewed_sha=m["candidate_sha"], rollback_sha=m["rollback_sha"],
+            policy_digest="b" * 64, host=hosts[m["component_id"]], **options)
+        offer = store.retain_reviewed_offer(scope=scope, profile=profile, at=NOW)
+        actions.append(normal.load_reviewed_offer(
+            offer, "b" * 64, host=hosts[m["component_id"]], **options))
+    rows = [{"component_id": m["component_id"], "operation_type": "independent-component"}
+            for m in manifests]
+    config = dict(source_sha="c" * 40, policy_digest="b" * 64,
+        requester_identity_id="jason-autonomy-worker", operations=["coordinated-release"],
+        production_release_contract_version="2.0.0", release_components=rows,
+        tenant_id="f7054323-d52b-4863-8c2f-1898f0b6077c",
+        owner_oid="bee80bdc-ffb0-4c50-b453-c09d4d411f5f",
+        owner_identity_id="person-entra-bee80bdcffb04c50b453c09d4d411f5f",
+        activation_path=str(tmp_path / "activation.json"))
+    assert worker.registered_release_components(config) == release_components(rows)
+    registered = worker.RegisteredNativeOperations(tuple(
+        worker.NativeOperationBinding(action.profile, action) for action in actions))
+    ports = {**verify.ports, "allowed_components": frozenset(hosts),
+             "registered_profiles": registered.profiles}
+    registry = {key: ports[key] for key in
+                ("policy_digest", "allowed_components", "registered_profiles")}
+    context = store, registered, ports, {}, old.canonical
+    activation = Path(config["activation_path"])
+    activation.write_text(json.dumps({"ready": True, "source_sha": config["source_sha"]}))
+    def root_read(path, *args, **kwargs):
+        assert Path(path) == activation
+        return activation.read_bytes()
+    monkeypatch.setattr(worker, "root_read", root_read)
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW
+    monkeypatch.setattr(worker, "datetime", Clock)
+    for i, action in enumerate(actions, 1):
+        aid = "planapproval-objective-" + str(i) * 32
+        material = deepcopy(original_enrollment["material"])
+        material["requests"] = [{**material["requests"][0],
+            **action.profile.expected_steps()[0], "principal_id": "jason-autonomy-worker",
+            "execution_id": "configured-release-" + str(i)}]
+        material["scope"].update(plan_id="plan-" + aid, allowed_capabilities=[normal.CAPABILITY],
+                                 expires_at=(NOW+timedelta(minutes=10)).isoformat())
+        staged = worker.process(dict(schema_version="1.0", operation="stage",
+            approval_id=aid, material=material), config, context)
+        provider_message = "disposable-provider-message-" + str(i)
+        store.record_delivery(approval_id=aid, provider_message_id=provider_message, **registry)
+        envelope["message_id"] = "disposable-signed-click-" + str(i)
+        envelope["interaction"].update(
+            approval_id=aid, callback_reply_to_id=provider_message,
+            channel_response_id=envelope["message_id"],
+            selections={"card_challenge": staged["card_instance_challenge"]})
+        sign()
+        signed = deepcopy(envelope)
+        request = dict(schema_version="1.0", operation="execute", approval_id=aid,
+                       step_index=0, signed_envelope=signed, observation_id="a" * 32)
+        outcome = worker.process(request, config, context)
+        assert outcome["status"] == "verified"
+        assert worker.process({**request, "operation": "readback"}, config, context) == outcome
+        assert worker.process({**request, "operation": "receipt"}, config, context) == outcome
+        assert worker.process(dict(schema_version="1.0", operation="status",
+            approval_id=aid, observation_id="b" * 32), config, context)["state"] == "verified_complete"
+    assert Path(normal.__file__).read_bytes() == code_before
+    assert all(host.installed == m["candidate_sha"]
+               and host.call_log.count("activate") == 1
+               for m in manifests for host in (hosts[m["component_id"]],))
+    assert config["production_release_contract_version"] == "2.0.0"
+
+
+def test_fixed_native_loader_reaches_production_constructors_without_relocating_originals(
+        tmp_path, monkeypatch):
+    """Exercise installed-layout imports using disposable custody substitutes."""
+    import importlib
+    import os
+    import stat
+    import sys
+    from types import SimpleNamespace
+    from tools import owner_objective_root_worker as worker
+    from tools import pmv4_host_release_guard as shared_guard
+
+    repo = Path(__file__).resolve().parents[2]
+    native = tmp_path / "native"
+    trusted = tmp_path / "worker"
+    originals = (
+        "implementation/kernel/signed_owner_release.py",
+        "tools/independent_component_release.py",
+        "tools/independent_component_host_adapter.py",
+    )
+    workers = (
+        "tools/independent_component_control_install_root.py",
+        "tools/independent_component_normal_release.py",
+        "implementation/kernel/native_release_selection.py",
+    )
+    paths = set()
+    for base, names in ((native, originals), (trusted, workers)):
+        for name in names:
+            path = base / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes((repo / name).read_bytes())
+            path.chmod(0o444)
+            paths.add(path)
+    profile_base = tmp_path / "profile"
+    profile_base.mkdir()
+    fixture_host = legacy_host(profile_base, FakeRunner())
+    profile = fixture_host.profile_path
+    profile.chmod(0o444)
+    directories = {native, native / "tools", native / "implementation",
+                   native / "implementation/kernel", *native.parents}
+    original_lstat = Path.lstat
+    def root_custody(path):
+        value = original_lstat(path)
+        if path in directories or path in paths or path == profile:
+            fields = list(value)
+            fields[4] = fields[5] = 0
+            if path in directories:
+                fields[0] &= ~0o022
+            return os.stat_result(fields)
+        return value
+    monkeypatch.setattr(Path, "lstat", root_custody)
+    def root_read(path, *args, **kwargs):
+        path = Path(path)
+        assert path in paths and stat.S_IMODE(path.stat().st_mode) == 0o444
+        return path.read_bytes()
+    monkeypatch.setattr(worker, "root_read", root_read)
+    monkeypatch.setattr(worker, "TRUSTED", trusted)
+    def native_path(value, *args):
+        if str(value) == "/opt/jason/independent-component-release/trusted":
+            return native
+        return Path(value, *args)
+    monkeypatch.setattr(worker, "Path", native_path)
+    # Clear only the modules whose installed identities the production loader
+    # owns. Restore the current test imports automatically on fixture exit.
+    for name in (*originals, "tools/independent_component_normal_release.py"):
+        module_name = name[:-3].replace("/", ".")
+        parent_name, attribute = module_name.rsplit(".", 1)
+        parent = importlib.import_module(parent_name)
+        monkeypatch.delattr(parent, attribute, raising=False)
+        monkeypatch.delitem(sys.modules, module_name, raising=False)
+    files = {name: sha256((trusted / name).read_bytes()).hexdigest() for name in workers}
+    config = dict(operations=["coordinated-release"],
+        production_release_contract_version="2.0.0",
+        release_components=[{"component_id": "financial-statements",
+                             "operation_type": "independent-component"}])
+    worker.load_independent_native_sources(config, files)
+    loaded = worker.load_verified(
+        trusted / workers[1], "tools.independent_component_normal_release", files[workers[1]])
+    controller_module = sys.modules["tools.independent_component_release"]
+    host_module = sys.modules["tools.independent_component_host_adapter"]
+    assert loaded.original is controller_module
+    assert loaded.IndependentComponentHost is host_module.IndependentComponentHost
+    assert Path(controller_module.__file__) == native / originals[1]
+    assert Path(host_module.__file__) == native / originals[2]
+    assert sys.modules["tools.pmv4_host_release_guard"] is shared_guard
+
+    # Substitute only installed filesystem locations/custody. Run the real
+    # production=True constructors, retaining their exact-identity conditions.
+    monkeypatch.setattr(loaded.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(controller_module, "TRUSTED_SOURCE", native / originals[1])
+    monkeypatch.setattr(controller_module, "PRODUCTION_ROOT", tmp_path / "state")
+    monkeypatch.setattr(host_module, "INSTALLED_ADAPTER", native / originals[2])
+    monkeypatch.setattr(host_module, "HOST_POLICY", profile)
+    monkeypatch.setattr(host_module, "CI_EVIDENCE", profile_base / "ci.json")
+    monkeypatch.setattr(loaded, "ROOT_MODULE", trusted / workers[1])
+    monkeypatch.setattr(shared_guard, "select_trusted_ticket_ledger",
+                        lambda: shared_guard.STAGE_C_LEDGER)
+    host = loaded.NormalComponentHost(
+        production=True, profile_path=profile, ci_path=profile_base / "ci.json")
+    assert host.production is True and isinstance(host.host_guard, shared_guard.IndependentHostGuard)
+    controller = loaded.NormalComponentController(
+        root=tmp_path / "state", production=True, teams_verify=lambda *a, **k: None,
+        host_transaction=host.host_transaction, freeze_transaction=host.freeze_transaction,
+        verify_protected=host.protected, verify_source_and_ci=host.source_and_ci,
+        verify_image=host.image, observe_component=host.observe,
+        activate_component=host.activate, restore_component=host.restore,
+        verify_component=host.verify_component)
+    assert controller.production is True
+    # A copied controller at the worker location cannot acquire production
+    # identity, even if its content hash matches the immutable native source.
+    copied_host = trusted / originals[2]
+    copied_host.write_bytes((native / originals[2]).read_bytes())
+    copied_host.chmod(0o444)
+    paths.add(copied_host)
+    monkeypatch.setattr(host_module, "__file__", str(copied_host))
+    with pytest.raises(controller_module.ComponentReleaseDenied, match="ROOT_INSTALL_REQUIRED"):
+        loaded.NormalComponentHost(
+            production=True, profile_path=profile, ci_path=profile_base / "ci.json")
+    with pytest.raises(PermissionError, match="MODULE_IDENTITY"):
+        worker.load_independent_native_sources(config, files)

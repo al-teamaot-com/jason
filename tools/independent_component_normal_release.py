@@ -595,12 +595,15 @@ class IndependentComponentObjective:
         need(type(step_index) is int and step_index == 0
              and type(after_attempt) is bool, "OBJECTIVE_STEP")
         controller = self._controller()
-        with controller.transaction():
-            if after_attempt:
-                controller._bundle(self._manifest)
-                controller._freeze_bytes(self._manifest)
-            else:
-                controller.readiness(self._manifest)
+        # Review is observation, not admission. The existing promote method
+        # repeats full readiness under both native locks before claiming an
+        # effect. Root reauthorization also calls this read-only port while
+        # those locks are already held; acquiring them again would deadlock.
+        if after_attempt:
+            controller._bundle(self._manifest)
+            controller._freeze_bytes(self._manifest)
+        else:
+            controller.readiness(self._manifest)
         return True
 
     def prove_unattempted(self, claim):
