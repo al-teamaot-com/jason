@@ -187,3 +187,32 @@ separate existing administrator sealing boundary. Merging or staging this
 source, and the earlier incident-containment exception, do not install it or
 authorize a changed native release. No installed production file is changed by
 this review.
+
+
+## Signed unclaimed native retry correction — December 10, 2026 (source only)
+
+The observed signed first-trust continuation repeatedly reached native preflight
+without a Root claim or installation intent. Its genuine executor passed the
+correct own-plan marker on execution, while canonical progress remained
+`indeterminate` with `native_readback_ObjectiveRootRequestDenied`. The preflight
+accepted that signed, unclaimed self only while `running`. Readback also omitted
+its own-plan marker because the packet selector recognized only execution.
+These explain the observed retry failures; the first rejection's cause remains
+unproven and is not inferred from them.
+
+The existing selector now recognizes the same exact readback packet shape and
+still rejects ambiguous packets. The existing preflight admits the unexpired
+own signed, unclaimed retry only for that exact indeterminate reason, zero
+completed steps and the same current execution ID. Original gateway, receipt,
+grant, profile and scope checks, the four-record no-claim closure, absent native
+intent, unchanged before-images, and genuine Root executor lock checks remain.
+Foreign plans, expiry, different reasons and unknown or claimed effects remain
+denied. Existing expired signed history is preserved without a new closeout path.
+No contract, policy, grant, service, issuer or application input changes.
+
+Three focused regression cases reproduced both failures on the protected
+predecessor. After the correction, 89 focused checks passed with no failures or
+skips, covering signed history, canonical retries, expiry and scope denial,
+packet custody and ambiguity, executor lock boundaries, and the existing
+profile/no-intent preflight. This is source verification only; it installs
+nothing and does not establish production acceptance.
