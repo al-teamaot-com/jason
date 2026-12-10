@@ -167,9 +167,9 @@ def gateway_verifier(config, files):
 
 def registered_release_components(config):
     """Select installed primitive types only from separately admitted Root config."""
-    from implementation.kernel.native_release_selection import release_components
     if "release_components" not in config:
         return ()
+    from implementation.kernel.native_release_selection import release_components
     if (config.get("production_release_contract_version") != "2.0.0"
             or "coordinated-release" not in config.get("operations", ())):
         raise PermissionError("OBJECTIVE_RELEASE_COMPONENTS_REQUIRE_PRODUCTION_ADMISSION")
@@ -397,6 +397,9 @@ def current_runtime(config, files, authenticator, machines, *, recover_interrupt
                     action.recover_interrupted()
                 bindings.append(NativeOperationBinding(action.profile, action))
     live.verify_installed_policy()
+    if (registered_release_components(config)
+            and "implementation/kernel/native_release_selection.py" not in files):
+        raise PermissionError("OBJECTIVE_REGISTERED_RELEASE_VALIDATOR_NOT_PINNED")
     load_independent_native_sources(config, files)
     current_policy(config, plan_digest)
     if "approval-infrastructure" in config["operations"]:
