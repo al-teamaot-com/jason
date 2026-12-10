@@ -2294,7 +2294,7 @@ EXACT_UNIT_RECEIPT_SHA256 = "8dec7f4d523f86f573c8fb2d55bce2d2a6c4f45d65801d3d207
 
 
 def original_inflight_initial_signed_id(p):
-    """Select the one original Root execute packet; no Owner claim or write.
+    """Select the one original Root execute/readback packet; no claim or write.
 
     Original native/canonical receipt and cgroup validation stays in _settled.
     Without this exact self-binding, a signed plan is misread as foreign while
@@ -2308,7 +2308,7 @@ def original_inflight_initial_signed_id(p):
              "INITIAL_SIGNED_PACKET_BYTES")
         message = json.loads(raw)
         need(isinstance(message, dict), "INITIAL_SIGNED_PACKET_OBJECT")
-        if message.get("operation") != "execute":
+        if message.get("operation") not in ("execute", "readback"):
             continue
         aid = message.get("approval_id")
         need(set(message) == {
@@ -3085,9 +3085,16 @@ class InitialAnchorHost(RefreshHost):
                               "decision_validation_OperationalError"))
                         and names == {"enrollment.json", "delivery-claim.json",
                                      "delivery.json", "verified-decision.json"})
+                    # The canonical continuation retries an unstarted native
+                    # step while indeterminate. Only its exact denied-readback
+                    # reason may reuse this still-valid, signed, unclaimed self;
+                    # all scope, no-effect and original before-state checks stay.
                     active_signed_unclaimed = (
                         own_signed == approval_id and now < cutoff
-                        and phase == "running" and progress is not None
+                        and progress is not None
+                        and (phase == "running" or (phase == "indeterminate"
+                             and json.loads(progress).get("reason_code") ==
+                                 "native_readback_ObjectiveRootRequestDenied"))
                         and names == {"enrollment.json","delivery-claim.json",
                                      "delivery.json","verified-decision.json"}
                         and json.loads(progress).get("completed_steps") == 0
