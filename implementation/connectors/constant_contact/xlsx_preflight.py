@@ -8,20 +8,15 @@ from __future__ import annotations
 from io import BytesIO
 from typing import Mapping
 
-from .structured_contact_preflight import ContactFilePreflightError, normalize_headers
+from .structured_contact_preflight import (
+    MAX_FILE_BYTES as MAX_WORKBOOK_BYTES, MAX_COLUMNS, MAX_ROWS as MAX_CONTACTS,
+    ContactFilePreflightError, normalize_headers,
+)
 import stat
 from zipfile import ZipFile, BadZipFile
 from xml.parsers import expat
 
 from .import_preflight import ImportPreflight, preflight
-
-MAX_WORKBOOK_BYTES = 4_000_000
-MAX_CONTACTS = 39999
-MAX_COLUMNS = 30
-ALLOWED_COLUMNS = frozenset({
-    "email", "first_name", "last_name", "company_name", "job_title",
-    "marketing_consent", "consent_evidence",
-})
 
 
 class WorkbookPreflightError(ValueError):

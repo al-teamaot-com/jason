@@ -10,11 +10,10 @@ import csv
 from io import StringIO
 from typing import Mapping, Sequence
 
-from .import_preflight import ImportPreflight, preflight
+from .import_preflight import ImportPreflight, MAX_ROWS, preflight
 
 MAX_FILE_BYTES = 4_000_000
 MAX_COLUMNS = 30
-MAX_ROWS = 39999
 CANONICAL_COLUMNS = frozenset({
     "email", "first_name", "last_name", "company_name", "job_title",
     "marketing_consent", "consent_evidence",
