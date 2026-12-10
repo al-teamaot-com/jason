@@ -10,6 +10,7 @@ import pytest
 
 from tools import owner_objective_current_install as install
 from tools import owner_objective_current_install_plan as p
+from test_pmv4_teams_objective_admission import case as gateway_case
 
 
 def test_unlisted_package_initializer_cannot_execute_before_bundle_inventory(tmp_path):
@@ -461,6 +462,18 @@ def test_original_undelivered_probe_requires_only_exact_first_trust_enrollment(t
                  install.INITIAL_SETTLED_NATIVE_PROBE):
         compile(code, "<original-read-only-root-probe>", "exec")
         assert code.count("undelivered=initial_undelivered_plan(store,directory)") == 1
+    # In the actual first delivery, stage() has written enrollment.json but
+    # status() has not created root-plan.lock. The early legacy assumption
+    # must never reject this exact, unsigned single-file state first.
+    first = install.INITIAL_READONLY_NATIVE_PROBE
+    single_file = first.index("    if names == {'enrollment.json'}:\n")
+    first_check = first.index("        undelivered=initial_undelivered_plan(store,directory)\n")
+    legacy_check = first.index("    if 'delivery.json' not in names:\n")
+    assert single_file < first_check < legacy_check
+    assert first.count("    if names == {'enrollment.json'}:\n") == 1
+    assert first.count("    if 'delivery.json' not in names:\n") == 1
+    assert install.REFRESH_PROBE.index("    if 'delivery.json' not in names:\n") < (
+        install.REFRESH_PROBE.index("    enrollment=store._enrollment(directory)\n"))
 
 
 @pytest.mark.parametrize(("expiry_hours", "reason", "receipt", "allowed"), [
@@ -667,6 +680,13 @@ def test_original_signed_unclaimed_expiry_requires_verified_gateway_and_no_claim
     ("own_active_claim", False), ("own_active_missing_grant", False),
     ("own_active_foreign_packet", False), ("own_active_expired", False),
     ("own_active_wrong_state", False),
+    ("own_active_retry", True), ("own_active_retry_readback", True),
+    ("own_active_retry_wrong_reason", False), ("own_active_retry_missing_reason", False),
+    ("own_active_retry_wrong_execution", False), ("own_active_retry_completed", False),
+    ("own_active_retry_expired", False), ("own_active_retry_foreign_packet", False),
+    ("own_active_retry_no_marker", False), ("own_active_retry_bad_scope", False),
+    ("own_active_retry_claim", False), ("own_active_retry_missing_grant", False),
+    ("own_active_retry_result", False), ("own_active_retry_root_claim", False),
     ("valid_prepare_receipt", True), ("prepare_wrong_rollback", False),
     ("prepare_third_packet", False),
 ])
@@ -680,8 +700,9 @@ def test_expired_signed_unclaimed_plan_matches_original_canonical_decision_only(
     aid = "planapproval-objective-" + "c" * 32
     now = datetime.now(timezone.utc)
     own_case = change.startswith("own_active")
+    retry_case = change.startswith("own_active_retry")
     cutoff = now + timedelta(minutes=8) if change in ("unexpired", "receipt_unexpired") or (
-        own_case and change != "own_active_expired") else now - timedelta(minutes=8)
+        own_case and not change.endswith("_expired")) else now - timedelta(minutes=8)
     signed_at = min(now-timedelta(minutes=1),cutoff-timedelta(minutes=3))
     scope = {"expires_at": cutoff.isoformat(),
              "allowed_capabilities": ["release.approval.maintenance.refresh"]}
@@ -719,19 +740,29 @@ def test_expired_signed_unclaimed_plan_matches_original_canonical_decision_only(
         material = {"requests": steps}
         db.execute("INSERT INTO universal_plan_requests VALUES(?,?)",
                    (aid, json.dumps(material)))
+        phase = ("running" if own_case and change != "own_active_wrong_state"
+                 else "blocked" if change == "wrong_phase" or
+                 change.startswith("blocked_") else "indeterminate")
+        detail = {**({"completed_steps":0,"current_execution_id":aid+"-0"}
+                     if own_case else {}), "reason_code":
+            "decision_validation_OperationalError"
+            if change in ("blocked_signed_validation_error",
+                          "blocked_missing_receipt", "blocked_native_claim")
+            else "foreign" if change in ("wrong_reason", "blocked_wrong_validation_reason")
+            else "native_verified_receipt_pending"}
+        if retry_case:
+            phase = "indeterminate"
+            detail["reason_code"] = "native_readback_ObjectiveRootRequestDenied"
+            if change == "own_active_retry_wrong_reason":
+                detail["reason_code"] = "native_readback_ProviderOutcomeIndeterminate"
+            if change == "own_active_retry_missing_reason":
+                del detail["reason_code"]
+            if change == "own_active_retry_wrong_execution":
+                detail["current_execution_id"] = aid + "-1"
+            if change == "own_active_retry_completed":
+                detail["completed_steps"] = 1
         db.execute("INSERT INTO universal_plan_progress VALUES(?,?,?)",
-                   (aid, "running" if own_case and change != "own_active_wrong_state"
-                         else "blocked" if change == "wrong_phase" or
-                         change.startswith("blocked_") else "indeterminate",
-                    json.dumps({**({"completed_steps":0,"current_execution_id":aid+"-0"}
-                                  if own_case else {}), "reason_code":
-                        "decision_validation_OperationalError"
-                        if change in ("blocked_signed_validation_error",
-                                      "blocked_missing_receipt",
-                                      "blocked_native_claim")
-                        else "foreign" if change in ("wrong_reason",
-                                                      "blocked_wrong_validation_reason")
-                        else "native_verified_receipt_pending"})))
+                   (aid, phase, json.dumps(detail)))
         db.execute("INSERT INTO plan_proposals VALUES(?,?)",
                    (aid, json.dumps({"approval_id": aid, "scope": scope})))
         receipt = {"approval_id": aid, "decision": "approve", "channel": "microsoft_teams",
@@ -742,16 +773,16 @@ def test_expired_signed_unclaimed_plan_matches_original_canonical_decision_only(
         if change not in ("missing_receipt", "blocked_missing_receipt"):
             db.execute("INSERT INTO approval_decision_receipts VALUES(?,?)",
                        (aid, json.dumps(receipt)))
-        if change not in ("missing_grant","own_active_missing_grant"):
+        if change not in ("missing_grant","own_active_missing_grant", "own_active_retry_missing_grant"):
             chosen = {**scope, "expires_at": (cutoff + timedelta(days=1)).isoformat()
                       } if change == "wrong_grant_scope" else scope
             db.execute("INSERT INTO plan_grants VALUES(?,?,?,?,?,?)",
                        ("plan-" + aid, aid, "owner", "f" * 64,
                         json.dumps(chosen), signed_at.isoformat()))
         if change in ("native_claim", "receipt_native_claim", "blocked_native_claim",
-                      "own_active_claim"):
+                      "own_active_claim", "own_active_retry_claim"):
             db.execute("INSERT INTO approval_continuation_claims VALUES(?)", (aid,))
-        if change == "native_result":
+        if change in ("native_result", "own_active_retry_result"):
             db.execute("INSERT INTO universal_plan_step_results VALUES(?)", (aid,))
     monkeypatch.setattr(p, "SPOOL", spool)
     monkeypatch.setattr(p, "PRIVATE", root)
@@ -764,20 +795,26 @@ def test_expired_signed_unclaimed_plan_matches_original_canonical_decision_only(
                       "records": {name: "a" * 64 for name in (
                           "enrollment.json", "delivery-claim.json",
                           "delivery.json", "verified-decision.json")}}}
+    if change == "own_active_retry_root_claim":
+        (folder / "claim-0.json").write_text("{}")
+        recorded[aid]["records"]["claim-0.json"] = "a" * 64
+    original_files = {file.name: file.read_bytes() for file in folder.iterdir()}
     monkeypatch.setattr(install, "run", lambda *a, **kw: json.dumps(recorded).encode())
     host = install.InitialAnchorHost(p, "d" * 40, "d" * 40)
     if own_case:
         import hashlib
         host._native_teams_review=True
         host._initial_lock=object()
-        host._initial_preflight_own_id=(None if change=="own_active_no_marker" else aid)
-        host._initial_preflight_scope=("wrong" if change=="own_active_bad_scope" else "s"*64)
+        host._initial_preflight_own_id=(None if change in ("own_active_no_marker", "own_active_retry_no_marker") else aid)
+        host._initial_preflight_scope=("wrong" if change in ("own_active_bad_scope", "own_active_retry_bad_scope") else "s"*64)
         packet={"schema_version":"1.0","operation":"execute","approval_id":aid,
                 "step_index":0,"signed_envelope":signed_proof["signed_envelope"],
                 "observation_id":"a"*32}
+        if change == "own_active_retry_readback":
+            packet["operation"] = "readback"
         if change=="own_active_wrong_envelope":
             packet["signed_envelope"]={"message_id":"forged"}
-        if change=="own_active_foreign_packet":
+        if change in ("own_active_foreign_packet", "own_active_retry_foreign_packet"):
             packet["approval_id"]="planapproval-objective-"+"d"*32
         if change=="own_active_extra_field":
             packet["unreviewed_argument"]="not_authorized"
@@ -828,9 +865,11 @@ def test_expired_signed_unclaimed_plan_matches_original_canonical_decision_only(
         if own_case:
             assert host._native_before_own_delivery(
                 {"retained_plans":recorded})["retained_plans"] == {}
+        assert {file.name: file.read_bytes() for file in folder.iterdir()} == original_files
         return
     with pytest.raises(PermissionError, match="INITIAL_NATIVE_QUEUE_BUSY|INITIAL_ORIGINAL_APPROVAL_STILL_ACTIVE|INITIAL_EXPIRED_SIGNED_UNCLAIMED_PROOF|INITIAL_OWN_SIGNED_EXACT_SCOPE"):
         host._settled(recorded)
+    assert {file.name: file.read_bytes() for file in folder.iterdir()} == original_files
 
 
 @pytest.mark.parametrize(
@@ -914,6 +953,11 @@ def test_original_signed_self_readonly_lock_never_bypasses_foreign_or_outside_se
     [
         ("original_signed_claim", True),
         ("native_readback_indeterminate", True),
+        ("native_readback_root_executor_pending", True),
+        ("canonical_missing", False),
+        ("canonical_scope_changed", False),
+        ("canonical_step_changed", False),
+        ("native_readback_other_denial", "guard"),
         ("pending_reason_missing_claim", False),
         ("pending_reason_foreign_scope", False),
         ("pending_reason_wrong_state", False),
@@ -935,6 +979,9 @@ def test_existing_immutable_bootstrap_discovers_only_original_root_claim(
     from types import SimpleNamespace
     from tools import scoped_backport_coordinated as coordinated
     from tools import owner_objective_authority_enrollment as authority
+    from datetime import datetime, timedelta, timezone
+    from orchestrator.approval_plan_scope import ApprovedPlanScope
+    from orchestrator.teams_plan_request_repository import scope_material
 
     aid = "planapproval-objective-" + "a" * 32
     source = "d" * 40
@@ -967,9 +1014,15 @@ def test_existing_immutable_bootstrap_discovers_only_original_root_claim(
     }
     step = {"capability_name": "release.approval.maintenance.refresh",
             "capability_version": "1.0.0", "arguments": arguments}
+    # The retained canonical plan scope is NOT the native installation scope.
+    plan_scope = scope_material(ApprovedPlanScope(
+        "plan-" + aid, "aot", "e" * 64,
+        frozenset({"release.approval.maintenance.refresh"}), frozenset(),
+        3, True, datetime.now(timezone.utc) + timedelta(minutes=5)))
+    material = {"scope": plan_scope, "requests": [step]}
+    assert plan_scope != offer["scope"]
     (directory / "enrollment.json").write_text(json.dumps({
-        "approval_id": aid,
-        "material": {"scope": offer["scope"], "requests": [step]},
+        "approval_id": aid, "material": material,
     }))
     (directory / "verified-decision.json").write_text(json.dumps({
         "signed_envelope": {"message_id": "signed-original"},
@@ -979,11 +1032,24 @@ def test_existing_immutable_bootstrap_discovers_only_original_root_claim(
 
     dbfile = tmp_path / "approval.sqlite3"
     with sqlite3.connect(dbfile) as db:
+        db.execute("CREATE TABLE universal_plan_requests(approval_id TEXT,material_json TEXT)")
+        canonical_material = deepcopy(material)
+        if case == "canonical_scope_changed":
+            canonical_material["scope"]["allowed_clients"] = ["foreign-client"]
+        if case == "canonical_step_changed":
+            canonical_material["requests"][0]["capability_version"] = "9.0.0"
+        if case != "canonical_missing":
+            db.execute("INSERT INTO universal_plan_requests VALUES(?,?)",
+                       (aid, json.dumps(canonical_material)))
         db.execute("CREATE TABLE universal_plan_progress(approval_id TEXT,state TEXT,progress_json TEXT)")
         db.execute("INSERT INTO universal_plan_progress VALUES(?,?,?)", (
             aid, "running" if case in ("not_indeterminate", "pending_reason_wrong_state")
                  else "indeterminate",
-            json.dumps({"reason_code": ("native_readback_ProviderOutcomeIndeterminate"
+            json.dumps({"reason_code": ("native_readback_ObjectiveRootRequestDenied"
+                                         if case == "native_readback_root_executor_pending" else
+                                         "native_readback_UnknownDenied"
+                                         if case == "native_readback_other_denial" else
+                                         "native_readback_ProviderOutcomeIndeterminate"
                                          if case.startswith("pending_reason_")
                                          or case == "native_readback_indeterminate"
                                          else "native_verified_receipt_pending"),
@@ -1068,6 +1134,180 @@ def test_existing_immutable_bootstrap_discovers_only_original_root_claim(
         assert calls == ["verified-pinned-root-claim"]
     else:
         assert calls == []
+
+
+@pytest.mark.parametrize("change", (
+    "pending", "readback_denied", "forged_gateway_signature",
+    "changed_native_claim", "terminal_native_outcome",
+    "changed_settled_reason", "changed_canonical_receipt",
+))
+def test_fixed_bootstrap_recognizes_real_signed_canonical_plan(
+    tmp_path, monkeypatch, gateway_case, change
+):
+    """Actual PlanScope, native profile, Ed25519 and retained Root claim."""
+    import base64
+    import importlib.util
+    import sqlite3
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+    from orchestrator.approval_plan_scope import ApprovedPlanScope
+    from orchestrator.teams_plan_request_repository import scope_material
+    from tools import owner_objective_initial_anchor_teams as signed
+    from tools.pmv4_teams_objective_store import RootObjectiveStore
+    from test_owner_objective_initial_anchor import initial_args
+
+    plan = p.build_initial_anchor_plan(**initial_args())
+    profile = signed.reviewed_profile(plan)
+    offer = p.initial_anchor_offer(plan)
+    aid = "planapproval-objective-" + plan.digest[:32]
+    now = datetime.now(timezone.utc)
+    original, envelope, sign, verify = gateway_case
+    step = {**deepcopy(original["material"]["requests"][0]),
+            **profile.expected_steps()[0], "execution_id": aid + "-0"}
+    canonical_scope = scope_material(ApprovedPlanScope(
+        "plan-" + aid, "aot", profile.policy_digest,
+        frozenset({signed.CONTRACT[0]}), frozenset(), 3, True,
+        now + timedelta(minutes=5)))
+    material = {"scope": canonical_scope, "requests": [step]}
+    assert canonical_scope != offer["scope"]
+    root = tmp_path / "root"
+    root.mkdir(mode=0o700)
+    store = RootObjectiveStore(root=root, production=False)
+    store.retain_reviewed_offer(profile=profile, scope=plan.scope(), at=now)
+    staged = store.stage(approval_id=aid, material=material,
+        at=now-timedelta(seconds=10), policy_digest=profile.policy_digest,
+        allowed_components=frozenset({signed.COMPONENT}),
+        allowed_requesters=frozenset({step["principal_id"]}),
+        registered_profiles=(profile,), native_preflight=lambda _: True)
+    store.record_delivery(approval_id=aid,
+        provider_message_id=original["provider_message_id"],
+        policy_digest=profile.policy_digest,
+        allowed_components=frozenset({signed.COMPONENT}),
+        registered_profiles=(profile,))
+    envelope["issued_at"] = now.isoformat()
+    envelope["expires_at"] = (now+timedelta(seconds=90)).isoformat()
+    envelope["interaction"]["approval_id"] = aid
+    envelope["interaction"]["selections"]["card_challenge"] = staged["card_instance_challenge"]
+    sign()
+    ports = dict(verify.ports, policy_digest=profile.policy_digest,
+        allowed_components=frozenset({signed.COMPONENT}),
+        registered_profiles=(profile,))
+    claimed = store.claim(approval_id=aid, step_index=0,
+        signed_envelope=envelope, at=now, verify_ports=ports,
+        native_preflight=lambda *_: True)
+    assert claimed["already_verified"] is False
+    folder = root / aid
+    assert store._read(folder/"enrollment.json")["material"] == material
+    if change == "forged_gateway_signature":
+        entry = folder/"verified-decision.json"
+        row = store._read(entry)
+        row["signed_envelope"]["signature"] = base64.b64encode(b"x"*64).decode()
+        entry.write_text(json.dumps(row))
+    elif change == "changed_native_claim":
+        entry = folder/"claim-0.json"
+        row = store._read(entry)
+        row["step_material"]["arguments"]["scope_sha256"] = "0"*64
+        entry.write_text(json.dumps(row))
+    elif change == "terminal_native_outcome":
+        args = step["arguments"]
+        store.complete_from_native_readback(approval_id=aid, step_index=0,
+            native_readback=lambda claim: dict(
+                status="verified", approval_id=aid,
+                plan_fingerprint=claim["plan_fingerprint"], step_index=0,
+                claim_id=claim["claim_id"], candidate_sha=args["candidate_sha"],
+                scope_sha256=args["scope_sha256"], manifest_sha256=args["manifest_sha256"]))
+
+    database = tmp_path/"canonical.sqlite3"
+    with sqlite3.connect(database) as db:
+        db.execute("CREATE TABLE universal_plan_requests(approval_id TEXT,material_json TEXT)")
+        db.execute("INSERT INTO universal_plan_requests VALUES(?,?)", (aid, json.dumps(material)))
+        db.execute("CREATE TABLE universal_plan_progress(approval_id TEXT,state TEXT,progress_json TEXT)")
+        db.execute("INSERT INTO universal_plan_progress VALUES(?,?,?)", (
+            aid, "indeterminate", json.dumps({
+                "reason_code": ("native_readback_ObjectiveRootRequestDenied"
+                                if change == "readback_denied" else "native_verified_receipt_pending"),
+                "completed_steps": 0, "current_execution_id": aid+"-0"})))
+        db.execute("CREATE TABLE plan_proposals(approval_id TEXT,proposal_json TEXT)")
+        db.execute("INSERT INTO plan_proposals VALUES(?,?)", (aid, json.dumps({
+            "approval_id": aid, "scope": canonical_scope})))
+        db.execute("CREATE TABLE approval_decision_receipts(approval_id TEXT,response_json TEXT)")
+        retained = store._read(folder/"verified-decision.json")
+        owner = ports["current_owner_identity"](
+            envelope["transport_identity"]["microsoft_tenant_id"],
+            envelope["transport_identity"]["microsoft_object_id"])
+        response = dict(approval_id=aid, decision="approve", channel="microsoft_teams",
+            authentication_evidence_hash=retained["evidence_sha256"],
+            channel_response_id=envelope["message_id"], approver_identity_id=owner,
+            decided_at=now.isoformat())
+        db.execute("INSERT INTO approval_decision_receipts VALUES(?,?)",
+                   (aid, json.dumps(response)))
+        db.execute("CREATE TABLE plan_grants(approval_id TEXT,plan_id TEXT,approver TEXT,"
+                   "fingerprint TEXT,scope_json TEXT,decided_at TEXT)")
+        db.execute("INSERT INTO plan_grants VALUES(?,?,?,?,?,?)", (
+            aid, "plan-"+aid, owner, retained["plan_fingerprint"],
+            json.dumps(canonical_scope), now.isoformat()))
+        db.execute("CREATE TABLE universal_plan_step_results(approval_id TEXT)")
+    offer_path = tmp_path/"offer.json"
+    offer_path.write_text(json.dumps(offer))
+    host = object.__new__(install.InitialAnchorHost)
+    host.p = SimpleNamespace(
+        INITIAL_ANCHOR_OFFER=offer_path, INITIAL_ANCHOR_OFFER_MAX_BYTES=1_000_000,
+        INITIAL_ANCHOR_ACTION=p.INITIAL_ANCHOR_ACTION,
+        INITIAL_ANCHOR_SCHEMA=p.INITIAL_ANCHOR_SCHEMA,
+        ANCHOR=tmp_path/"pinned-anchor", APPROVAL_DB=database,
+        PRIVATE=root, SPOOL=tmp_path/"spool",
+        CAPABILITIES={"maintenance": signed.CONTRACT[0]})
+    for name in ("requests", "staging"):
+        (host.p.SPOOL/name).mkdir(parents=True)
+    host.candidate, host.reviewed = plan.source_sha, plan.reviewed_sha
+    pins = {"source_sha": "c"*40}
+    anchor = SimpleNamespace(
+        verify_anchor=lambda: (pins, SimpleNamespace(ANCHOR=host.p.ANCHOR)),
+        context=lambda *_: (None, store, ports))
+    spec = SimpleNamespace(loader=SimpleNamespace(
+        exec_module=lambda module: module.__dict__.update(anchor.__dict__)))
+    monkeypatch.setattr(importlib.util, "spec_from_file_location", lambda *_: spec)
+    monkeypatch.setattr(importlib.util, "module_from_spec", lambda _: SimpleNamespace())
+    monkeypatch.setattr(sys, "argv", [
+        "/usr/local/lib/jason/owner-objective/first-trust-bootstrap-once.py"])
+    # Stub only the fixed entrypoint boundary; real store ownership checks
+    # still run against the actual disposable unprivileged UID.
+    monkeypatch.setattr(install, "os", SimpleNamespace(geteuid=lambda: 0, path=os.path))
+    monkeypatch.setattr(install, "read", lambda path, *args, **kwargs: Path(path).read_bytes())
+    before = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
+    if change in ("forged_gateway_signature", "changed_native_claim"):
+        with pytest.raises(PermissionError):
+            host._detect_fixed_bootstrap_claim(pins)
+    else:
+        host._detect_fixed_bootstrap_claim(pins)
+        found = getattr(host, "_initial_root_claim", None)
+        if change == "terminal_native_outcome":
+            assert found is None
+        else:
+            assert found == {
+                "reference": {key: claimed[key] for key in (
+                    "approval_id", "plan_fingerprint", "step_index",
+                    "claim_id", "owner_evidence_sha256")},
+                "scope_sha256": plan.digest,
+                "manifest_sha256": offer["manifest_sha256"]}
+            # Continue through the separate existing canonical own-claim
+            # guard; its read-only native subprocess is the boundary stub.
+            host._initial_root_claim_record = {"status": "indeterminate"}
+            monkeypatch.setattr(install, "run", lambda *args, **kwargs: b"{}")
+            with sqlite3.connect(database) as db:
+                if change == "changed_settled_reason":
+                    db.execute("UPDATE universal_plan_progress SET progress_json=? WHERE approval_id=?",
+                        (json.dumps({"reason_code": "native_readback_UnknownDenied",
+                                     "completed_steps": 0, "current_execution_id": aid+"-0"}), aid))
+                if change == "changed_canonical_receipt":
+                    db.execute("UPDATE approval_decision_receipts SET response_json=? WHERE approval_id=?",
+                        (json.dumps({**response, "authentication_evidence_hash": "0"*64}), aid))
+            if change in ("changed_settled_reason", "changed_canonical_receipt"):
+                with pytest.raises(PermissionError, match="INITIAL_EXACT_SIGNED_ROOT_CLAIM"):
+                    host._settled({})
+            else:
+                assert host._settled({}) == {}
+    assert {path: path.read_bytes() for path in root.rglob("*") if path.is_file()} == before
 
 
 @pytest.mark.parametrize("change,allowed", (
@@ -1184,7 +1424,11 @@ def test_expired_root_delivery_without_canonical_record_is_inert_only(
 @pytest.mark.parametrize(("mutation", "expected"), [
     ("valid", "selected"),
     ("empty", "none"),
-    ("readback", "none"),
+    ("readback", "selected"),
+    ("readback_extra_field", "deny"),
+    ("readback_foreign_step", "deny"),
+    ("execute_and_readback", "deny"),
+    ("receipt", "none"),
     ("extra_field", "deny"),
     ("foreign_step", "deny"),
     ("invalid_id", "deny"),
@@ -1223,17 +1467,21 @@ def test_original_inflight_signed_root_packet_selector_is_narrow_and_readonly(
         "signed_envelope": {"message_id": "original-signed-gateway-message"},
         "observation_id": "a" * 32,
     }
-    if mutation == "readback":
+    if mutation.startswith("readback"):
         record["operation"] = "readback"
-    if mutation == "extra_field":
+    if mutation == "receipt":
+        record["operation"] = "receipt"
+    if mutation in ("extra_field", "readback_extra_field"):
         record["unreviewed_argument"] = True
-    if mutation == "foreign_step":
+    if mutation in ("foreign_step", "readback_foreign_step"):
         record["step_index"] = 1
     if mutation == "invalid_id":
         record["approval_id"] = "untrusted-id"
     original = write_packet(record, bad_name=mutation == "bad_filename")
     if mutation == "double_execute":
         write_packet({**record, "observation_id": "b" * 32})
+    if mutation == "execute_and_readback":
+        write_packet({**record, "operation": "readback", "observation_id": "b" * 32})
     if mutation == "symlink":
         original.unlink()
         original.symlink_to(requests / "nonexistent")

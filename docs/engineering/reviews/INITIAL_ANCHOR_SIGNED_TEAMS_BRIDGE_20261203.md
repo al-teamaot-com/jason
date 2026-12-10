@@ -144,3 +144,75 @@ THIS IS NOT A MERGE OF EITHER PR. The validated union is an integration
 coordination instruction to carry forward when the two independently
 governed source merges are eventually authorized. Do not drop the other
 workstream or silently override its action registration.
+
+
+## First-trust handoff lifecycle correction — December 10, 2026 (source only)
+
+The authenticated first-trust attempt exposed an ordering defect: the fixed
+bootstrap published its transport before durable native consumption. An ordinary
+receipt request could then activate the incumbent executor between native
+inspections. The idle gate correctly denied the attempt, but the retained
+transport led the schema1 consumer to import an extension not yet installed.
+The source correction keeps both authentication gates and the idle/foreign-queue
+checks. It does not change any capability, contract version, policy or grant.
+
+The existing Teams host now persists the exact signed consumption and intent,
+quiesces the exact pinned path and executor, and only then publishes transport.
+The original transaction still owns application/journal pause, file changes,
+verification and rollback. Before consumption, only an exact own receipt/idle
+race may retry within the same authenticated invocation; locks are released so
+the ordinary worker can drain it. Changed authority/source, foreign packets and
+any durable consumption prevent that retry. A pre-intent failure writes no
+transport. Recovery can reconstruct missing transport only from the original
+consumed intent, and terminal response replay verifies the original native and
+canonical results without a new decision.
+
+After both issuers stop, a narrow hook uses the existing queue dispatcher to
+process only the original claim's read-only receipt. Normal validation, response,
+archive and replay behavior are retained. Every foreign packet remains untouched
+and the unchanged settlement/empty-spool gates still deny it. The dispatcher
+implementation is loaded only from the exact signed worker after-image under a
+private module name; the original independently pinned worker's processing,
+Root store and signature verification remain the authority. No canonical
+approval module is replaced by a staged module.
+
+The worker change requires a deterministic exact finance-worker source-pin
+update. The same shared hunk must be reconciled into the combined IT Glue worker
+and its finite after-image pin before that later release. Other finance handlers,
+controller target pairs, policies and contract versions are unchanged.
+
+This remains source-only work. The fixed bootstrap is outside the ordinary
+initial transaction's target inventory: its exact replacement requires the
+separate existing administrator sealing boundary. Merging or staging this
+source, and the earlier incident-containment exception, do not install it or
+authorize a changed native release. No installed production file is changed by
+this review.
+
+
+## Signed unclaimed native retry correction — December 10, 2026 (source only)
+
+The observed signed first-trust continuation repeatedly reached native preflight
+without a Root claim or installation intent. Its genuine executor passed the
+correct own-plan marker on execution, while canonical progress remained
+`indeterminate` with `native_readback_ObjectiveRootRequestDenied`. The preflight
+accepted that signed, unclaimed self only while `running`. Readback also omitted
+its own-plan marker because the packet selector recognized only execution.
+These explain the observed retry failures; the first rejection's cause remains
+unproven and is not inferred from them.
+
+The existing selector now recognizes the same exact readback packet shape and
+still rejects ambiguous packets. The existing preflight admits the unexpired
+own signed, unclaimed retry only for that exact indeterminate reason, zero
+completed steps and the same current execution ID. Original gateway, receipt,
+grant, profile and scope checks, the four-record no-claim closure, absent native
+intent, unchanged before-images, and genuine Root executor lock checks remain.
+Foreign plans, expiry, different reasons and unknown or claimed effects remain
+denied. Existing expired signed history is preserved without a new closeout path.
+No contract, policy, grant, service, issuer or application input changes.
+
+Three focused regression cases reproduced both failures on the protected
+predecessor. After the correction, 89 focused checks passed with no failures or
+skips, covering signed history, canonical retries, expiry and scope denial,
+packet custody and ambiguity, executor lock boundaries, and the existing
+profile/no-intent preflight. This is source verification only; it installs
+nothing and does not establish production acceptance.

@@ -2071,12 +2071,16 @@ INITIAL_READONLY_NATIVE_PROBE = REFRESH_PROBE.replace("store=RootObjectiveStore(
     "import fcntl,stat\nfrom contextlib import contextmanager\n" +
     INITIAL_READONLY_ROOT_STORE_CLASS + INITIAL_UNDELIVERED_PLAN_PROBE +
     INITIAL_EXACT_REVOKED_PROBE + "store=ReadOnlyStore()", 1).replace(
-    "    enrollment=store._enrollment(directory)\n",
-    "    undelivered=initial_undelivered_plan(store,directory)\n"
-    "    if undelivered is not None:\n"
+    "    if 'delivery.json' not in names:\n",
+    # The original Root stage writes enrollment.json BEFORE it makes the
+    # plan lock. Verify exactly that single-file first-trust state first;
+    # all other stages still follow their unchanged legacy lock gate.
+    "    if names == {'enrollment.json'}:\n"
+    "        undelivered=initial_undelivered_plan(store,directory)\n"
+    "        assert undelivered is not None\n"
     "        records[directory.name]=undelivered\n"
     "        continue\n"
-    "    enrollment=store._enrollment(directory)\n", 1)
+    "    if 'delivery.json' not in names:\n", 1)
 # Require the original signed revocation marker to verify before a historical
 # plan can appear as revoked in the initial Root scope snapshot.
 _probe_status="    plan_status=store.status(approval_id=directory.name)\n"
@@ -2227,7 +2231,7 @@ EXACT_UNIT_RECEIPT_SHA256 = "8dec7f4d523f86f573c8fb2d55bce2d2a6c4f45d65801d3d207
 
 
 def original_inflight_initial_signed_id(p):
-    """Select the one original Root execute packet; no Owner claim or write.
+    """Select the one original Root execute/readback packet; no claim or write.
 
     Original native/canonical receipt and cgroup validation stays in _settled.
     Without this exact self-binding, a signed plan is misread as foreign while
@@ -2241,7 +2245,7 @@ def original_inflight_initial_signed_id(p):
              "INITIAL_SIGNED_PACKET_BYTES")
         message = json.loads(raw)
         need(isinstance(message, dict), "INITIAL_SIGNED_PACKET_OBJECT")
-        if message.get("operation") != "execute":
+        if message.get("operation") not in ("execute", "readback"):
             continue
         aid = message.get("approval_id")
         need(set(message) == {
@@ -2410,8 +2414,14 @@ class InitialAnchorHost(RefreshHost):
                         or args.get("native_profile_sha256")!=reviewed["profile_sha256"]
                         or args.get("action_id")!=self.p.INITIAL_ANCHOR_ACTION
                         or args.get("scope_schema_id")!=self.p.INITIAL_ANCHOR_SCHEMA
-                        or args.get("component_id")!="approval-infrastructure"
-                        or enrolled["material"]["scope"]!=reviewed["scope"]):
+                        or args.get("component_id")!="approval-infrastructure"):
+                    continue
+                # Canonical PlanScope and native install scope are distinct.
+                # Bind the retained full plan to its original canonical row.
+                canonical=db.execute(
+                    "SELECT material_json FROM universal_plan_requests WHERE approval_id=?",
+                    (aid,)).fetchone()
+                if canonical is None or json.loads(canonical[0])!=enrolled["material"]:
                     continue
                 progress=db.execute(
                     "SELECT state,progress_json FROM universal_plan_progress WHERE approval_id=?",
@@ -2426,7 +2436,8 @@ class InitialAnchorHost(RefreshHost):
                 # before-state and scope are independently checked below.
                 need(detail.get("reason_code") in
                      ("native_readback_required","native_verified_receipt_pending",
-                      "native_readback_ProviderOutcomeIndeterminate")
+                      "native_readback_ProviderOutcomeIndeterminate",
+                      "native_readback_ObjectiveRootRequestDenied")
                      and detail.get("completed_steps")==0
                      and detail.get("current_execution_id")==aid+"-0",
                      "INITIAL_FIXED_BOOTSTRAP_CANONICAL")
@@ -2891,7 +2902,8 @@ class InitialAnchorHost(RefreshHost):
                          and phase=="indeterminate" and progress is not None
                          and json.loads(progress).get("reason_code") in
                              ("native_readback_required","native_verified_receipt_pending",
-                              "native_readback_ProviderOutcomeIndeterminate")
+                              "native_readback_ProviderOutcomeIndeterminate",
+                              "native_readback_ObjectiveRootRequestDenied")
                          and isinstance(material,dict) and len(requests)==1
                          and requests[0]["arguments"].get("scope_sha256")==
                              own_claim["scope_sha256"]
@@ -3010,9 +3022,16 @@ class InitialAnchorHost(RefreshHost):
                               "decision_validation_OperationalError"))
                         and names == {"enrollment.json", "delivery-claim.json",
                                      "delivery.json", "verified-decision.json"})
+                    # The canonical continuation retries an unstarted native
+                    # step while indeterminate. Only its exact denied-readback
+                    # reason may reuse this still-valid, signed, unclaimed self;
+                    # all scope, no-effect and original before-state checks stay.
                     active_signed_unclaimed = (
                         own_signed == approval_id and now < cutoff
-                        and phase == "running" and progress is not None
+                        and progress is not None
+                        and (phase == "running" or (phase == "indeterminate"
+                             and json.loads(progress).get("reason_code") ==
+                                 "native_readback_ObjectiveRootRequestDenied"))
                         and names == {"enrollment.json","delivery-claim.json",
                                      "delivery.json","verified-decision.json"}
                         and json.loads(progress).get("completed_steps") == 0
@@ -3182,6 +3201,20 @@ class InitialAnchorHost(RefreshHost):
     def _native_before_own_delivery(self, observed):
         own_signed = getattr(self,"_initial_preflight_own_id",None)
         own = own_signed or getattr(self, "_initial_own_delivery_id", None)
+        own_claim = getattr(self, "_initial_root_claim", None)
+        if own_claim is not None:
+            # After the original signed claim is retained, its exact five-file
+            # indeterminate Root plan is also new relative to the published
+            # BEFORE snapshot. It was independently authenticated against the
+            # Root store, canonical plan and gateway by the fixed bootstrap.
+            # Never let that plan recursively change the scope it authorized.
+            need(own is None and type(own_claim) is dict
+                 and set(own_claim) == {"reference","scope_sha256","manifest_sha256"}
+                 and type(own_claim["reference"]) is dict
+                 and re.fullmatch(r"planapproval-objective-[0-9a-f]{32}",
+                                  own_claim["reference"].get("approval_id", "")) is not None,
+                 "INITIAL_OWN_CLAIM_SCOPE")
+            own = own_claim["reference"]["approval_id"]
         if own is None:
             return observed
         need(self._native_teams_review and self._initial_lock is not None
@@ -3189,16 +3222,28 @@ class InitialAnchorHost(RefreshHost):
              "INITIAL_OWN_DELIVERY_READ_ONLY")
         records = observed.get("retained_plans")
         row = records.get(own) if isinstance(records, dict) else None
-        allowed = ({"enrollment.json","delivery-claim.json",
-                    "delivery.json","verified-decision.json"}
-                   if own_signed is not None else {"enrollment.json"})
-        need(isinstance(row, dict) and row.get("status") == "awaiting_step"
-             and isinstance(row.get("records"), dict)
-             and set(row["records"]) == allowed,
-             "INITIAL_OWN_SIGNED_SCOPE" if own_signed else "INITIAL_OWN_UNSIGNED_SCOPE")
-        # Preserve the full verified live snapshot above. The in-flight
-        # enrollment did not exist when this Root-owned offer was published.
-        # Do not let a request change the before-state authorizing itself.
+        if own_claim is not None:
+            # native_observation and _settled already checked ALL live Root and
+            # canonical rows, including the claimed plan. Exclude ONLY its
+            # immutable verified echo, not any foreign plan or queued packet.
+            need(isinstance(row, dict) and row.get("status") == "indeterminate"
+                 and type(row.get("records")) is dict
+                 and set(row["records"]) == {
+                     "enrollment.json","delivery-claim.json","delivery.json",
+                     "verified-decision.json","claim-0.json"}
+                 and row == getattr(self, "_initial_root_claim_record", None),
+                 "INITIAL_OWN_CLAIM_CHANGED")
+        else:
+            allowed = ({"enrollment.json","delivery-claim.json",
+                        "delivery.json","verified-decision.json"}
+                       if own_signed is not None else {"enrollment.json"})
+            need(isinstance(row, dict) and row.get("status") == "awaiting_step"
+                 and isinstance(row.get("records"), dict)
+                 and set(row["records"]) == allowed,
+                 "INITIAL_OWN_SIGNED_SCOPE" if own_signed else "INITIAL_OWN_UNSIGNED_SCOPE")
+        # Preserve the full verified live snapshot above. Only the exact own
+        # original enrollment or Root-signed claim was absent from the review.
+        # No request may change the BEFORE state authorizing itself.
         return {**observed, "retained_plans": {
             key: value for key, value in records.items() if key != own}}
 
@@ -3441,6 +3486,9 @@ class InitialAnchorHost(RefreshHost):
              "INITIAL_FOREIGN_CONSUMER")
         return row, current
 
+    def _settle_initial_receipts(self, plan):
+        """Typed Teams host may drain its original read-only receipt here."""
+
     def pause(self, plan, *, forward):
         self._retained(plan, forward=forward)
         self.pause_refresh()
@@ -3456,6 +3504,7 @@ class InitialAnchorHost(RefreshHost):
             if current["running"]:
                 run("/usr/bin/docker", "stop", "--time", "30", row["Id"], timeout=90)
             need(not self._consumer_exact(plan, name)[1]["running"], "INITIAL_CONSUMER_NOT_STOPPED")
+        self._settle_initial_receipts(plan)
         if forward:
             self._settled(plan.evidence["native"]["retained_plans"])
 
