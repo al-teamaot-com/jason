@@ -51,10 +51,12 @@ def test_dynamic_catalog_is_bounded_by_activated_governed_registry(monkeypatch):
     assert view.operational
     model = broker_model_context(broker)
     assert len(model['resources']) == len(manifest.resources)
-    assert any(operation['kind'] == 'execute'
-               for resource in model['resources'] for operation in resource['operations'])
     assert any(operation['kind'] == 'create'
                for resource in model['resources'] for operation in resource['operations'])
+    assert any(operation['kind'] == 'delete'
+               for resource in model['resources'] for operation in resource['operations'])
+    from orchestrator.investigation_decision import _eligible_operation_targets
+    assert not _eligible_operation_targets(broker=broker, context=None)
 
 
 def test_legacy_profile_does_not_expose_new_crud(monkeypatch):

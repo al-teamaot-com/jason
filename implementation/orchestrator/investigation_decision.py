@@ -173,6 +173,9 @@ def _eligible_operation_targets(
     eligible = []
 
     for target in broker_operation_targets(broker):
+        # Investigation is observe-only; mutations use the governed action path.
+        if not target.operation.read_only:
+            continue
         # Raw Resolution Memory is client-isolated. Do not even expose its
         # operations to the reasoning model when the authenticated conversation
         # lacks a current client boundary.

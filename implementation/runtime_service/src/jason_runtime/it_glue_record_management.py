@@ -475,7 +475,7 @@ def build_it_glue_write_operation_manifest(*, capabilities: CapabilityRegistrySe
                 or operation not in ("create", "update", "delete")):
             raise ItGlueWriteActivationError("IT_GLUE_WRITE_DISCOVERY_METADATA_INVALID")
         kind = {"create": OperationKind.CREATE, "update": OperationKind.UPDATE,
-                "delete": OperationKind.EXECUTE}[operation]
+                "delete": OperationKind.DELETE}[operation]
         grouped.setdefault(resource, []).append(IntegrationOperation(
             operation_id=name,
             kind=kind,
