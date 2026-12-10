@@ -9,7 +9,7 @@ AOT technician provides a consent-backed CSV or XLSX file, reviews exact destina
 
 Reuse existing MCP HTTPS callback, OpenBao, Jason Central Orchestrator, universal verified plan ledger, and native governed execution-plan binding. The Constant Contact connector owns only its provider adapter, encrypted work records, subscription evidence and asynchronous job ledger. This is separate from PMv3 and must not interrupt the ticket worker.
 
-The current *implemented* universal plan issuer relies on signed authenticated Teams ingress. The import contract itself is channel-neutral ("canonical_verified_owner"); a newly verified authenticated Owner channel can be adopted independently after full signature/identity/grant acceptance. Chat text, unsigned approvals and unlicensed-account notifications cannot grant provider writes. Production release approval follows the separately verified Owner-reviewed Teams-optional release policy.
+The current *implemented* universal plan issuer relies on signed authenticated Teams ingress. The import contract itself is channel-neutral ("canonical_verified_owner"); a newly verified authenticated Owner channel can be adopted independently after full signature/identity/grant acceptance. Chat text, unsigned approvals and unlicensed-account notifications cannot grant provider writes. The effective production release controller currently requires independently verified signed Teams Owner approval for the exact reviewed release; this source-only work does not change that policy.
 
 ## OAuth and account binding
 
