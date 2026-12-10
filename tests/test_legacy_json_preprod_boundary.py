@@ -156,6 +156,19 @@ def test_staged_baseline_allows_only_synthetic_verified_read_boundary(staged_reg
     assert not evaluate(m, owner=owner, reg=staged_registry).allowed
 
 
+@pytest.mark.parametrize("conflicting_target", [False, True])
+def test_duplicate_cases_for_one_playbook_are_not_authorized(staged_registry, conflicting_target):
+    m = reviewed_staged_manifest(staged_registry)
+    duplicate = deepcopy(m["cases"][0])
+    if conflicting_target:
+        duplicate["target_id"] = "OTHER-SYNTHETIC-TARGET"
+    m["cases"].append(duplicate)
+    owner = {"status": "succeeded", "owner_identity_verified": True}
+    decision = evaluate(m, owner=owner, reg=staged_registry)
+    assert not decision.allowed
+    assert "DUPLICATE_PLAYBOOK_CASE" in decision.reasons
+
+
 def test_staged_baseline_requires_receipt_for_modifying_action(staged_registry):
     m = reviewed_staged_manifest(staged_registry, "modifying")
     owner = {"status": "succeeded", "owner_identity_verified": True}
