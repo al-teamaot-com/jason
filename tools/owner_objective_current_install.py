@@ -2414,8 +2414,14 @@ class InitialAnchorHost(RefreshHost):
                         or args.get("native_profile_sha256")!=reviewed["profile_sha256"]
                         or args.get("action_id")!=self.p.INITIAL_ANCHOR_ACTION
                         or args.get("scope_schema_id")!=self.p.INITIAL_ANCHOR_SCHEMA
-                        or args.get("component_id")!="approval-infrastructure"
-                        or enrolled["material"]["scope"]!=reviewed["scope"]):
+                        or args.get("component_id")!="approval-infrastructure"):
+                    continue
+                # Canonical PlanScope and native install scope are distinct.
+                # Bind the retained full plan to its original canonical row.
+                canonical=db.execute(
+                    "SELECT material_json FROM universal_plan_requests WHERE approval_id=?",
+                    (aid,)).fetchone()
+                if canonical is None or json.loads(canonical[0])!=enrolled["material"]:
                     continue
                 progress=db.execute(
                     "SELECT state,progress_json FROM universal_plan_progress WHERE approval_id=?",
@@ -2430,7 +2436,8 @@ class InitialAnchorHost(RefreshHost):
                 # before-state and scope are independently checked below.
                 need(detail.get("reason_code") in
                      ("native_readback_required","native_verified_receipt_pending",
-                      "native_readback_ProviderOutcomeIndeterminate")
+                      "native_readback_ProviderOutcomeIndeterminate",
+                      "native_readback_ObjectiveRootRequestDenied")
                      and detail.get("completed_steps")==0
                      and detail.get("current_execution_id")==aid+"-0",
                      "INITIAL_FIXED_BOOTSTRAP_CANONICAL")
@@ -2895,7 +2902,8 @@ class InitialAnchorHost(RefreshHost):
                          and phase=="indeterminate" and progress is not None
                          and json.loads(progress).get("reason_code") in
                              ("native_readback_required","native_verified_receipt_pending",
-                              "native_readback_ProviderOutcomeIndeterminate")
+                              "native_readback_ProviderOutcomeIndeterminate",
+                              "native_readback_ObjectiveRootRequestDenied")
                          and isinstance(material,dict) and len(requests)==1
                          and requests[0]["arguments"].get("scope_sha256")==
                              own_claim["scope_sha256"]
