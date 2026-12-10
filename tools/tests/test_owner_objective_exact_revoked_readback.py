@@ -10,10 +10,10 @@ from tools import owner_objective_exact_expired_cancel as operator
 from tools.pmv4_teams_objective_admission import canonical
 
 
-@pytest.fixture(params=tuple(operator.IDS))
+@pytest.fixture(params=tuple(operator.IDS) + tuple(operator.CURRENT_PAIR_IDS))
 def revoked(tmp_path, request):
     aid = request.param
-    candidate = operator.IDS[aid]
+    candidate = (operator.IDS | operator.CURRENT_PAIR_IDS)[aid]
     now = datetime.now(timezone.utc)
     root = tmp_path / aid
     root.mkdir()

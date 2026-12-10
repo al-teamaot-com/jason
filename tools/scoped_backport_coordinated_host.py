@@ -61,6 +61,15 @@ OWNER_UAT_SOURCE = "config/communications/owner-uat-coordinated-canary.json"
 OWNER_UAT_COMPONENTS = ("jason-runtime", "jason-mcp-pilot")
 OWNER_UAT_READBACK_DIRECTORY = "/etc/jason-owner-release/coordinated-readback"
 OWNER_UAT_BIND = ("bind", OWNER_UAT_READBACK_DIRECTORY, OWNER_UAT_READBACK_DIRECTORY, False)
+IT_GLUE_WRITE_SOURCE = "config/integrations/it-glue-governed-write-activation.json"
+IT_GLUE_WRITE_HOST = Path("/run/jason-runtime-credentials/openbao/it-glue-write")
+IT_GLUE_WRITE_DEST = "/run/jason-secrets/openbao/it-glue-write"
+IT_GLUE_WRITE_PROFILES = frozenset({"governed-records-notes-v4", "governed-records-crud-v5"})
+IT_GLUE_CRUD_COMPONENTS = ("jason-runtime", "jason-mcp-pilot")
+IT_GLUE_CLAIMS_PATH = Path("/var/lib/jason/authority/itglue-create-claims.sqlite3")
+IT_GLUE_WRITE_BINDS = tuple(("bind", str(IT_GLUE_WRITE_HOST / key),
+                              IT_GLUE_WRITE_DEST + "/" + key, False)
+                             for key in ("role_id", "secret_id"))
 
 # Source-bound activation of the existing catalog execution identity setting.
 # This admits no requester grants, provider writes, extra targets or mounts.
@@ -625,7 +634,8 @@ def extra_mount_required(mounts: list[tuple], expected: tuple, *, error: str = "
 
 def config_fingerprint(item: Mapping, *, environment: Mapping | None = None,
                        extra_mount: tuple | None = None,
-                       extra_mounts: tuple[tuple, ...] = ()) -> str:
+                       extra_mounts: tuple[tuple, ...] = (),
+                       extra_mount_error: str = "COORDINATED_MAIL_READ_MOUNT_CONFLICT") -> str:
     """Compare configuration without writing environment secrets to receipts."""
     c, h = item["Config"], item["HostConfig"]
     values = {}
@@ -641,7 +651,7 @@ def config_fingerprint(item: Mapping, *, environment: Mapping | None = None,
     if extra_mount is not None and extra_mount_required(mounts, extra_mount):
         mounts.append(extra_mount)
     for binding in extra_mounts:
-        if extra_mount_required(mounts, binding, error="COORDINATED_MAIL_READ_MOUNT_CONFLICT"):
+        if extra_mount_required(mounts, binding, error=extra_mount_error):
             mounts.append(binding)
     # Retain the prior security settings, identities, networks and all mounts.
     return digest({
@@ -760,6 +770,114 @@ def owner_uat_environment(repo: Path, manifest: Mapping, *, now: datetime) -> di
         } for name in targets
     }
 
+
+
+def it_glue_release_bindings(repo: Path, manifest: Mapping) -> tuple[dict, dict]:
+    """Reuse the exact writer activation prepared in #2955, including its v4 scope.
+
+    v5 is a distinct source-pinned selection, never an alias that widens v4.
+    Existing source admission and the signed manifest bind the selected bytes.
+    """
+    projections = manifest["projections"]
+    selected = [p for p in projections.values()
+                if IT_GLUE_WRITE_SOURCE in p["changed_files"]]
+    if not selected:
+        return {}, {}
+    if (manifest["schema_version"] != "3.0"
+            or manifest["standing_authority"] is not False
+            or manifest["provider_writes_allowed"] is not False):
+        deny("COORDINATED_IT_GLUE_WRITER_RELEASE_SCOPE")
+    if (manifest.get("profile") == co.MAIL_PROFILE
+            or any(OWNER_UAT_SOURCE in p["changed_files"] for p in projections.values())):
+        deny("COORDINATED_IT_GLUE_WRITER_OTHER_ACTIVATION")
+    blobs = [co._git(repo, "show", p["candidate_sha"] + ":" + IT_GLUE_WRITE_SOURCE)
+             for p in selected]
+    raw = blobs[0]
+    if not 0 < len(raw) <= 4096:
+        deny("COORDINATED_IT_GLUE_WRITER_CONFIG_SIZE")
+    if any(value != raw for value in blobs):
+        deny("COORDINATED_IT_GLUE_WRITER_SOURCE_DIFFERS")
+
+    def unique_pairs(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                deny("COORDINATED_IT_GLUE_WRITER_CONFIG_DUPLICATE_KEY")
+            obj[key] = value
+        return obj
+
+    try:
+        obj = json.loads(raw, object_pairs_hook=unique_pairs)
+    except (ValueError, TypeError):
+        deny("COORDINATED_IT_GLUE_WRITER_CONFIG_INVALID")
+    if (type(obj) is not dict
+            or set(obj) != {"schema_version", "provider", "profile", "enabled"}
+            or obj.get("schema_version") != "1.0"
+            or obj.get("provider") != "it_glue_write"
+            or not isinstance(obj.get("profile"), str)
+            or obj["profile"] not in IT_GLUE_WRITE_PROFILES
+            or obj.get("enabled") is not True):
+        deny("COORDINATED_IT_GLUE_WRITER_CONFIG_DENIED")
+    # MCP builds its own runtime application. v5 requires the same reviewed
+    # selector/profile/provider code in both existing processes; v4 preserves
+    # its historical Runtime-only activation contract without broadening it.
+    targets = (IT_GLUE_CRUD_COMPONENTS if obj["profile"] == "governed-records-crud-v5"
+               else ("jason-runtime",))
+    if (tuple(t["name"] for t in manifest["targets"]) != targets
+            or len(projections) != len(targets) or len(selected) != len(targets)):
+        deny("COORDINATED_IT_GLUE_WRITER_RELEASE_SCOPE")
+    # No credential values enter arguments, environment variables or receipts.
+    for _, host, _, _ in IT_GLUE_WRITE_BINDS:
+        trusted_directory(Path(host).parent)
+        info = Path(host).lstat()
+        if (Path(host).is_symlink() or not stat.S_ISREG(info.st_mode)
+                or info.st_nlink != 1 or info.st_uid not in (0, 1000)
+                or info.st_mode & 0o077 or not 0 < info.st_size <= 8192):
+            deny("COORDINATED_IT_GLUE_WRITER_CREDENTIAL_CUSTODY")
+    return ({name: {"JASON_IT_GLUE_RECORDS_RW_PROFILE": obj["profile"]} for name in targets},
+            {name: IT_GLUE_WRITE_BINDS for name in targets})
+
+
+def require_shared_it_glue_claim_storage(containers: Mapping[str, Mapping]) -> None:
+    """Resolve the existing RW authority bind; never add storage during release.
+
+    Both workers must lock the same claim database and share its SQLite sidecar
+    directory. A first activation may not have created the database yet.
+    """
+    backing = []
+    for name in IT_GLUE_CRUD_COMPONENTS:
+        covering = []
+        for mount in containers[name].get("Mounts") or []:
+            destination = Path(mount.get("Destination", ""))
+            if not destination.is_absolute() or ".." in destination.parts:
+                deny("COORDINATED_IT_GLUE_CLAIM_MOUNT_INVALID")
+            if IT_GLUE_CLAIMS_PATH.is_relative_to(destination):
+                covering.append((len(destination.parts), destination, mount))
+        if not covering:
+            deny("COORDINATED_IT_GLUE_CLAIM_MOUNT_MISSING")
+        longest = max(row[0] for row in covering)
+        matches = [row for row in covering if row[0] == longest]
+        if len(matches) != 1:
+            deny("COORDINATED_IT_GLUE_CLAIM_MOUNT_AMBIGUOUS")
+        _, destination, mount = matches[0]
+        origin = Path(mount.get("Source", ""))
+        if (mount.get("Type") != "bind" or mount.get("RW") is not True
+                or destination == IT_GLUE_CLAIMS_PATH
+                or not origin.is_absolute() or ".." in origin.parts):
+            deny("COORDINATED_IT_GLUE_CLAIM_MOUNT_INVALID")
+        try:
+            if not origin.is_dir():
+                deny("COORDINATED_IT_GLUE_CLAIM_MOUNT_MISSING")
+            mapped = origin / IT_GLUE_CLAIMS_PATH.relative_to(destination)
+            parent = mapped.parent.resolve(strict=True)
+            info = parent.stat()
+            if not stat.S_ISDIR(info.st_mode):
+                deny("COORDINATED_IT_GLUE_CLAIM_MOUNT_INVALID")
+        except OSError:
+            deny("COORDINATED_IT_GLUE_CLAIM_MOUNT_MISSING")
+        backing.append((str(parent / mapped.name), info.st_dev, info.st_ino))
+    if backing[0] != backing[1]:
+        deny("COORDINATED_IT_GLUE_CLAIM_STORAGE_DIFFERS")
 
 
 def finance_lori_policy_environment(repo: Path, manifest: Mapping) -> dict[str, dict[str, str]]:
@@ -910,6 +1028,7 @@ class CoordinatedHost(NativeScopedBackportHost):
         self.active_review_sha = None
         self._staging = False
         self.canary_environment: dict[str, dict[str, str]] = {}
+        self.activation_mounts: dict[str, tuple[tuple, ...]] = {}
         self.candidate_configs: dict[str, str] = {}
 
     def enforce_installed_root_trust(self, profile: Mapping) -> None:
@@ -1008,6 +1127,13 @@ class CoordinatedHost(NativeScopedBackportHost):
                           for row in required_container(name).get("Mounts", [])]
                 if extra_mount_required(mounts, OWNER_UAT_BIND):
                     args.extend(("--add-readonly-bind", OWNER_UAT_READBACK_DIRECTORY + ":" + OWNER_UAT_READBACK_DIRECTORY))
+        activation_mounts = getattr(self, "activation_mounts", {}).get(name, ())
+        if activation_mounts:
+            mounts = [(row["Type"], row["Source"], row["Destination"], row["RW"])
+                      for row in required_container(name).get("Mounts", [])]
+            for binding in activation_mounts:
+                if extra_mount_required(mounts, binding, error="COORDINATED_IT_GLUE_WRITER_MOUNT_CONFLICT"):
+                    args.extend(("--add-readonly-bind", binding[1] + ":" + binding[2]))
         if m["profile"] == co.MAIL_PROFILE:
             mounts = [(row["Type"], row["Source"], row["Destination"], row["RW"])
                       for row in required_container(name).get("Mounts", [])]
@@ -1099,6 +1225,15 @@ class CoordinatedHost(NativeScopedBackportHost):
             self.canary_environment = owner_uat_environment(self.repo, manifest, now=datetime.now(timezone.utc))
             if self.canary_environment:
                 trusted_directory(Path(OWNER_UAT_READBACK_DIRECTORY))
+        writer_env, self.activation_mounts = it_glue_release_bindings(self.repo, manifest)
+        if writer_env:
+            if self.canary_environment:
+                deny("COORDINATED_IT_GLUE_WRITER_OTHER_ACTIVATION")
+            self.canary_environment = writer_env
+            if any(env.get("JASON_IT_GLUE_RECORDS_RW_PROFILE") == "governed-records-crud-v5"
+                   for env in writer_env.values()):
+                require_shared_it_glue_claim_storage({
+                    name: required_container(name) for name in IT_GLUE_CRUD_COMPONENTS})
         for t in manifest["targets"]:
             name = t["name"]
             item = required_container(name)
@@ -1111,7 +1246,11 @@ class CoordinatedHost(NativeScopedBackportHost):
                 item, environment=environment,
                 extra_mount=OWNER_UAT_BIND if environment and "JASON_OWNER_UAT_MODE" in environment else None,
                 extra_mounts=(co.mail_readonly_bindings(manifest)
-                              if manifest["profile"] == co.MAIL_PROFILE else ()))
+                              if manifest["profile"] == co.MAIL_PROFILE
+                              else self.activation_mounts.get(name, ())),
+                extra_mount_error=("COORDINATED_IT_GLUE_WRITER_MOUNT_CONFLICT"
+                                   if self.activation_mounts.get(name)
+                                   else "COORDINATED_MAIL_READ_MOUNT_CONFLICT"))
             for key, rev in (("candidate_image", co.expected_target_revision(manifest, t)),
                              ("rollback_image", t["rollback_revision"])):
                 image = json.loads(run("docker", "image", "inspect", t[key], timeout=15).stdout)
