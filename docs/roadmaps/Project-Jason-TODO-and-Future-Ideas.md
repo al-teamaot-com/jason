@@ -693,6 +693,23 @@ When complete, document the implementation, tests, capability changes, and remai
 - **Decision owner:** Jason Governance Authority / Technology Steward
 - **Review trigger:** Complete typed-override acceptance and then standardize lifecycle cards/delivery evidence.
 - **Implementation evidence:** Jason Release Manager release-18f9e070c9e674d8 reached closed; production SHA 18f9e070c9e674d88bedc097b88875fd40d082b9.
+### TODO-COMM-008 — Read Microsoft Teams user presence
+
+- **Priority:** P1
+- **Status:** Proposed — Owner-requested 2026-12-10
+- **Risk level:** Low
+- **Idea:** Let Jason read a specified AOT user's current Microsoft Teams presence, including Available, Busy, Do Not Disturb, Away, and Offline, through the existing governed integration.
+- **Why it matters:** Al and Jason need to check a colleague's availability when coordinating work and follow-ups.
+- **Why not now:** The current connected Teams tools do not expose live presence; the supported read path and required permissions need verification.
+- **Prerequisites:** Existing Entra user resolution, authorized presence-read access, and existing Jason identity, audience, and audit controls.
+- **Autonomous engineering readiness:** Not reviewed
+- **Approved scope:** Record this P1 backlog item. Implementation, permission changes, and production activation are not approved by this entry.
+- **Authority basis:** Al requested that Teams user-status visibility be added to the existing To-Do list as P1 on 2026-12-10.
+- **Required capabilities:** Resolve the intended AOT user and read their current Teams availability/activity; report unknown or unavailable explicitly when live status cannot be verified.
+- **Acceptance test:** Retrieve an authorized user's presence through the normal Jason request path, identify the resolved user and observation time, and compare it with live Teams. Verify that the read does not change presence or send a message.
+- **Decision owner:** AOT Owner / Al Davis
+- **Review trigger:** Prioritization of the next P1 Teams integration work.
+
 ### TODO-COMM-003 — Secure client portal messaging
 
 - **Priority:** P2
