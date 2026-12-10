@@ -531,3 +531,59 @@ def test_protected_change_introduced_only_in_merge_is_not_hidden(repo):
     git(root,"commit","-m","Merge with protected control delta")
     with pytest.raises(m.ScopeBlocked,match="release_manager_guard"):
         m.verify_pinned_candidate_against_main(root,base,candidate,git(root,"rev-parse","HEAD"))
+
+
+def test_reviewed_candidate_imported_as_second_merge_parent_is_not_new_change(repo):
+    root,base,candidate,_=repo
+    git(root,"checkout","-b","docs/reviewed-import",base)
+    (root/"README.md").write_text("documentation only\n")
+    git(root,"add",".");git(root,"commit","-m","Documentation")
+    git(root,"merge","--no-ff","-m","Merge reviewed main into docs",candidate)
+    imported=git(root,"rev-parse","HEAD")
+    assert git(root,"rev-parse",imported+"^2")==candidate
+    git(root,"checkout","main")
+    git(root,"merge","--no-ff","-m","Merge documentation","docs/reviewed-import")
+    head=git(root,"rev-parse","HEAD")
+    assert git(root,"diff","--name-only",candidate,head)=="README.md"
+    m.verify_pinned_candidate_against_main(root,base,candidate,head)
+    assert git(root,"status","--porcelain")==""
+
+
+def test_protected_side_branch_edit_and_revert_remain_visible_after_merge(repo):
+    root,base,candidate,_=repo
+    git(root,"checkout","-b","feature/protected-revert")
+    (root/"shared.py").write_text("unreviewed protected edit\n")
+    git(root,"commit","-am","Protected edit")
+    (root/"shared.py").write_text("approved change\n")
+    git(root,"commit","-am","Revert protected edit")
+    git(root,"checkout","main")
+    git(root,"merge","--no-ff","-m","Merge reverted branch","feature/protected-revert")
+    head=git(root,"rev-parse","HEAD")
+    assert git(root,"diff","--name-only",candidate,head)==""
+    with pytest.raises(m.ScopeBlocked,match="shared.py"):
+        m.verify_pinned_candidate_against_main(root,base,candidate,head)
+
+
+def test_merge_only_rollback_then_restore_is_not_hidden_by_combined_or_net_diff(repo):
+    root,base,candidate,_=repo
+    git(root,"checkout","-b","docs/old-parent",base)
+    (root/"README.md").write_text("docs branch\n")
+    git(root,"add",".");git(root,"commit","-m","Docs from older source")
+    git(root,"merge","--no-ff","--no-commit",candidate)
+    (root/"shared.py").write_text("baseline\n")
+    git(root,"commit","-am","Merge selects old parent protected bytes")
+    rollback_merge=git(root,"rev-parse","HEAD")
+    git(root,"checkout","-b","docs/restore-parent",candidate)
+    (root/"guide.md").write_text("independent documentation\n")
+    git(root,"add",".");git(root,"commit","-m","Reviewed parent documentation")
+    git(root,"checkout","docs/old-parent")
+    git(root,"merge","--no-ff","--no-commit","docs/restore-parent")
+    (root/"shared.py").write_text("approved change\n")
+    git(root,"commit","-am","Merge restores reviewed parent protected bytes")
+    head=git(root,"rev-parse","HEAD")
+    assert git(root,"diff","--name-only",candidate,head,"--","shared.py")==""
+    assert "shared.py" not in git(root,"log","--format=","--name-only","--full-history",
+        "--diff-merges=combined",candidate+".."+head).splitlines()
+    assert git(root,"rev-parse",rollback_merge+"^2")==candidate
+    with pytest.raises(m.ScopeBlocked,match="shared.py"):
+        m.verify_pinned_candidate_against_main(root,base,candidate,head)

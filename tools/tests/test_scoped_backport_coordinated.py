@@ -296,8 +296,11 @@ def test_forward_main_reverted_reviewed_path_is_not_ignored(monkeypatch):
                 return (newer_main + "\trefs/heads/main\n").encode()
             return (m["candidate_sha"] + "\t" + args[-1] + "\n").encode()
         if args[:1] == ("log",):
-            assert "--full-history" in args and "--diff-merges=first-parent" in args
+            assert "--full-history" in args
             assert args[-1] == reviewed_main + ".." + newer_main
+            if "--no-patch" in args:
+                return b""
+            assert "--no-merges" in args
             return touched[0]
         if args[:2] == ("merge-base", "--is-ancestor"):
             return b""
