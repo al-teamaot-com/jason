@@ -2134,12 +2134,16 @@ INITIAL_READONLY_NATIVE_PROBE = REFRESH_PROBE.replace("store=RootObjectiveStore(
     "import fcntl,stat\nfrom contextlib import contextmanager\n" +
     INITIAL_READONLY_ROOT_STORE_CLASS + INITIAL_UNDELIVERED_PLAN_PROBE +
     INITIAL_EXACT_REVOKED_PROBE + "store=ReadOnlyStore()", 1).replace(
-    "    enrollment=store._enrollment(directory)\n",
-    "    undelivered=initial_undelivered_plan(store,directory)\n"
-    "    if undelivered is not None:\n"
+    "    if 'delivery.json' not in names:\n",
+    # The original Root stage writes enrollment.json BEFORE it makes the
+    # plan lock. Verify exactly that single-file first-trust state first;
+    # all other stages still follow their unchanged legacy lock gate.
+    "    if names == {'enrollment.json'}:\n"
+    "        undelivered=initial_undelivered_plan(store,directory)\n"
+    "        assert undelivered is not None\n"
     "        records[directory.name]=undelivered\n"
     "        continue\n"
-    "    enrollment=store._enrollment(directory)\n", 1)
+    "    if 'delivery.json' not in names:\n", 1)
 # Require the original signed revocation marker to verify before a historical
 # plan can appear as revoked in the initial Root scope snapshot.
 _probe_status="    plan_status=store.status(approval_id=directory.name)\n"
