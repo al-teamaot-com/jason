@@ -3217,7 +3217,14 @@ class InitialAnchorHost(RefreshHost):
             own = own_claim["reference"]["approval_id"]
         if own is None:
             return observed
-        need(self._native_teams_review and self._initial_lock is not None
+        # The fixed, Owner-authenticated bootstrap does not run in the
+        # transient Teams review mode. Its independently pinned signed Root
+        # claim was validated by _detect_fixed_bootstrap_claim above. Permit
+        # only that exact claim to project its own immutable evidence out of
+        # the original BEFORE scope; all unsigned/review cases still require
+        # the existing review-mode gate and exclusive lock.
+        need((self._native_teams_review or own_claim is not None)
+             and self._initial_lock is not None
              and getattr(self, "_initial_review_rollback", None) is None,
              "INITIAL_OWN_DELIVERY_READ_ONLY")
         records = observed.get("retained_plans")
