@@ -10,6 +10,7 @@ import re
 from kernel.capabilities import CapabilityApproval, CapabilityLifecycle, CapabilityRisk
 from kernel.execution_providers import ProviderApproval, ProviderHealth, ProviderLifecycle
 from orchestrator.execution_plan import ExecutionPlan, PreparedExecutionPlan
+from orchestrator.governed_execution_ledger import NATIVE_NO_EFFECT_REASONS
 from orchestrator.service import InvocationResult, ProviderOutcomeIndeterminate
 from .owner_objective_root_client import ObjectiveRootRequestDenied
 from .native_approval_boundary import requires_native_enrollment
@@ -109,7 +110,7 @@ class ObjectiveRootInvoker:
         if historical_receipt:
             if (self.native_registry is None or (evidence.get("state") not in ("consumed","succeeded") and
                          not (evidence.get("state")=="failed" and
-                              evidence.get("failure_reason") in ("native_expired_verified_not_started","native_verified_rolled_back")))
+                              evidence.get("failure_reason") in NATIVE_NO_EFFECT_REASONS))
                     or evidence.get("request_id") != request.execution_id
                     or evidence.get("execution_id") != request.execution_id
                     or evidence.get("idempotency_key") != request.idempotency_key):
@@ -224,12 +225,16 @@ class ObjectiveRootInvoker:
             try:
                 expires = datetime.fromisoformat(result["scope_expires_at"])
                 observed = datetime.fromisoformat(result["verified_at"])
-                valid = (expires == proposal.scope.expires_at and observed >= expires
+                native_terminal = "native_result_sha256" in result
+                valid = (expires == proposal.scope.expires_at
+                         and observed.tzinfo is not None
+                         and (re.fullmatch(r"[0-9a-f]{64}", result["native_result_sha256"]) is not None
+                              if native_terminal else observed >= expires)
                          and re.fullmatch(r"[0-9a-f]{64}",result["claim_id"]) is not None)
             except (ValueError, TypeError, KeyError, AttributeError):
                 valid = False
             if not valid:
-                raise ProviderOutcomeIndeterminate("exact expired native no-effect receipt is unavailable")
+                raise ProviderOutcomeIndeterminate("exact native no-effect receipt is unavailable")
         rollback=historical and result.get("status")=="verified_rolled_back"
         if rollback:
             try:

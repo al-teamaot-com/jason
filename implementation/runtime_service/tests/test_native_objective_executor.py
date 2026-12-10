@@ -164,3 +164,23 @@ def test_historical_receipt_requires_consumed_exact_plan_and_never_executes(nati
             native.invoker.historical_receipt(native.request)
         evidence[key]=old
     assert native.calls==["receipt"]
+
+
+@pytest.mark.parametrize("digest", ["a"*64, None, "invalid"])
+def test_historical_preexpiry_terminal_failure_requires_native_digest(native, monkeypatch, digest):
+    from datetime import timedelta
+    expiry = NOW+timedelta(minutes=10)
+    monkeypatch.setattr(native.handler.proposals, "require", lambda _: SimpleNamespace(
+        plan_fingerprint=FP, scope=SimpleNamespace(expires_at=expiry)))
+    outcome = dict(native.outcome, status="verified_not_started", claim_id="b"*64,
+        scope_expires_at=expiry.isoformat(), verified_at=(NOW+timedelta(seconds=5)).isoformat())
+    if digest is not None:
+        outcome["native_result_sha256"] = digest
+    if digest == "a"*64:
+        native.invoker._verify_outcome(native.request, PARENT, 0, outcome, historical=True)
+    else:
+        with pytest.raises(ProviderOutcomeIndeterminate):
+            native.invoker._verify_outcome(native.request, PARENT, 0, outcome, historical=True)
+    # An execution response can never report this historical failure as success.
+    with pytest.raises(ProviderOutcomeIndeterminate):
+        native.invoker._verify_outcome(native.request, PARENT, 0, outcome)

@@ -310,3 +310,20 @@ def test_independent_store_requires_its_full_anchor_verification(monkeypatch):
     monkeypatch.setattr(module,"__file__","/tmp/foreign/pmv4_teams_objective_store.py")
     with pytest.raises(PermissionError,match="INSTALLED_ROOT_STORE_REQUIRED"):
         module.require_installed_store(module.ROOT)
+
+
+@pytest.mark.parametrize("fault", ["missing_digest", "invalid_digest", "before_decision", "caller_expiry", "wrong_scope"])
+def test_native_terminal_no_effect_never_accepts_unproved_receipt(store_case, fault):
+    store, staged, envelope, ports = store_case
+    original = claim(store_case, 0)
+    record = dict(native_verified(original), status="verified_not_started",
+        native_result_sha256="a"*64, verified_at=(NOW+timedelta(seconds=1)).isoformat())
+    if fault == "missing_digest": record.pop("native_result_sha256")
+    elif fault == "invalid_digest": record["native_result_sha256"] = "not-a-digest"
+    elif fault == "before_decision": record["verified_at"] = (NOW-timedelta(seconds=1)).isoformat()
+    elif fault == "caller_expiry": record["scope_expires_at"] = (NOW+timedelta(days=1)).isoformat()
+    elif fault == "wrong_scope": record["scope_sha256"] = "0"*64
+    with pytest.raises(TeamsObjectiveDenied):
+        store.complete_from_native_readback(approval_id=staged["approval_id"], step_index=0,
+            native_readback=lambda _: record)
+    assert store.status(approval_id=staged["approval_id"])["state"] == "indeterminate"

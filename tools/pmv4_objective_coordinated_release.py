@@ -7,6 +7,7 @@ remain owned by the existing coordinated release controller.
 from __future__ import annotations
 
 from copy import deepcopy
+from datetime import datetime, timezone
 import os
 from pathlib import Path
 import sys
@@ -140,17 +141,40 @@ class CoordinatedReleaseObjective:
         with host.release_lock(m):
             host._require_current_staged_scope()
             journal = host._journal(m)
-            need(journal.get("outcome") == "production_components_verified"
-                 and journal.get("authority_kind") == "verified_original_teams_plan"
+            need(journal.get("authority_kind") == "verified_original_teams_plan"
                  and journal.get("teams_claim") == reference
                  and journal.get("approval_id") == reference["approval_id"]
                  and journal.get("manifest_sha256") == digest(m)
                  and journal.get("scope_sha256") == m["scope_sha256"]
                  and host.authorization_consumed(m, journal),
                  "COORDINATED_RELEASE_OBJECTIVE_READBACK")
-            maintenance.verify_successful_predecessor(m, journal)
-        return {"status": "verified",
-                **{k: reference[k] for k in
-                   ("approval_id", "plan_fingerprint", "step_index", "claim_id")},
+            common = {**{k: reference[k] for k in
+                ("approval_id", "plan_fingerprint", "step_index", "claim_id")},
                 "candidate_sha": m["candidate_sha"], "scope_sha256": m["scope_sha256"],
                 "manifest_sha256": digest(m)}
+            outcome = journal.get("outcome")
+            if outcome == "production_components_verified":
+                maintenance.verify_successful_predecessor(m, journal)
+                return dict(status="verified", **common)
+            need(journal.get("status") == "outcome_recorded"
+                 and outcome in ("rollback_verified", "failed_before_mutation")
+                 and type(journal.get("mutation_attempted")) is bool
+                 and (outcome != "failed_before_mutation" or journal["mutation_attempted"] is False),
+                 "COORDINATED_RELEASE_OBJECTIVE_TERMINAL_REQUIRED")
+            # Observe an already-resolved native transaction only. Recovery
+            # remains in the original host recovery worker; this port cannot
+            # restore, promote, consume again or clear a breaker. Independently
+            # recheck exact original containers/configuration, protected peers,
+            # policy and native receipt before settling the canonical failure.
+            host.verify_rollback(m)
+            need(set(journal["protected_before"]) == set(m["protected_services"]),
+                 "COORDINATED_RELEASE_OBJECTIVE_PROTECTED_SCOPE")
+            host.verify_protected_unchanged(journal["protected_before"])
+            host._frozen(m)
+            need(live.readback.read() == journal["previous_readback"]
+                 and live.readback.verify_live() is not None,
+                 "COORDINATED_RELEASE_OBJECTIVE_ORIGINAL_READBACK")
+            return dict(status=("verified_rolled_back" if outcome == "rollback_verified"
+                                else "verified_not_started"), **common,
+                native_result_sha256=digest(journal),
+                verified_at=datetime.now(timezone.utc).isoformat())
