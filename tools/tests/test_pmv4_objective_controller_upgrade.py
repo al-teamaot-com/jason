@@ -39,7 +39,11 @@ def controller(tmp_path, monkeypatch, request):
         scope = dict(plan.scope(), installer_sha="c"*40, reviewed_sha=binding.FINANCE_REVIEWED,
                      prior_release_id=manifest["release_id"], release_policy_sha256="e"*64)
     else:
-        plan = make_plan()
+        if selection == "dependency_closure":
+            from test_controller_dependency_closure import dependency_plan
+            plan = dependency_plan()
+        else:
+            plan = make_plan()
         manifest = {"release_id": "release-" + "a"*16}
         scope = dict(plan.scope(), installer_sha="c"*40, reviewed_sha="d"*40,
                      prior_release_id=manifest["release_id"], release_policy_sha256="e"*64)
@@ -73,7 +77,7 @@ def controller(tmp_path, monkeypatch, request):
         for path, before, after, _ in reversed(changes):
             assert contents[path] in (before, after)
             contents[path] = before
-    def verify(current, rolled_back):
+    def verify(current, rolled_back, **kwargs):
         assert held[0] and listener[0] == "active"
         assert all(contents[f.path] == (f.before if rolled_back else f.after)
                    for f in current.files)
@@ -87,6 +91,9 @@ def controller(tmp_path, monkeypatch, request):
     def raw(path, **_):
         return json.loads(path.read_text())
     def git(*args):
+        if selection == "dependency_closure" and args[0] == "show":
+            from test_controller_dependency_closure import git_for_plan
+            return git_for_plan(plan)(*args)
         if args == ("show",scope["rollback_sha"]+":"+native.SOURCE):
             return plan.files[0].before
         if args == ("show",scope["candidate_sha"]+":"+native.SOURCE):
@@ -98,6 +105,7 @@ def controller(tmp_path, monkeypatch, request):
     monkeypatch.setattr(native,"LEDGER",ledger)
     monkeypatch.setattr(native,"terminal_offer",lambda:(host,manifest))
     monkeypatch.setattr(native,"make_plan",lambda *_:plan)
+    monkeypatch.setattr(native,"make_dependency_plan",lambda *_:plan)
     monkeypatch.setattr(native,"maintenance_scope",lambda *_:scope)
     monkeypatch.setattr(native,"state",lambda _:listener[0])
     monkeypatch.setattr(native,"set_triggers",lambda cmd:listener.__setitem__(
@@ -275,7 +283,7 @@ def interrupted_controller(controller, case, monkeypatch, tmp_path):
     return c
 
 
-@pytest.mark.parametrize("controller", ["repair", "finance_v2"], indirect=True)
+@pytest.mark.parametrize("controller", ["repair", "finance_v2", "dependency_closure"], indirect=True)
 def test_interrupted_controller_restores_original_files_from_same_teams_claim(interrupted_controller):
     c = interrupted_controller
     # The actual retained-claim verifier checks the originally signed plan even
@@ -288,7 +296,7 @@ def test_interrupted_controller_restores_original_files_from_same_teams_claim(in
     assert c.handler.recover_interrupted() is False
 
 
-@pytest.mark.parametrize("controller", ["repair", "finance_v2"], indirect=True)
+@pytest.mark.parametrize("controller", ["repair", "finance_v2", "dependency_closure"], indirect=True)
 @pytest.mark.parametrize("fault", ["missing_version", "unknown_version", "changed_version"])
 def test_recovery_rejects_changed_or_missing_original_version(interrupted_controller, fault):
     c = interrupted_controller
@@ -328,3 +336,31 @@ def test_finance_recovery_rejects_changed_installed_handler(interrupted_controll
     with pytest.raises(PermissionError, match="RECOVERY_HANDLER_SOURCE"):
         c.handler.recover_interrupted()
     assert c.contents == before and not c.result.exists() and c.votes == ["original"]
+
+
+@pytest.mark.parametrize("controller", ["dependency_closure"], indirect=True)
+def test_fixed_closure_readback_uses_original_claim_and_fresh_installed_reader(interrupted_controller, monkeypatch):
+    c = interrupted_controller
+    # Retained real signed Root claim, with a fully installed disposable state.
+    for file in c.plan.files:
+        c.contents[file.path] = file.after
+    c.result.write_text(json.dumps({"status": "controller_installed_verified",
+                                   "scope_sha256": digest(c.scope)}))
+    monkeypatch.setattr(native, "verified_teams_source", lambda *a, **kw: None)
+    calls = []
+    def fresh(*, maintenance_scope):
+        calls.append(maintenance_scope)
+        return native.maintenance_readback_report(maintenance_scope)
+    monkeypatch.setattr(native, "fresh_installed_report", fresh)
+    writes = list(c.writes)
+    first = c.handler.readback(c.claim)
+    assert first["status"] == "verified"
+    assert c.handler.readback(c.claim) == first
+    assert calls == [digest(c.scope), digest(c.scope)]
+    assert c.writes == writes and c.votes == ["original"]
+    stored = json.loads(c.claim_path.read_text())
+    stored["step_material"]["arguments"]["scope_sha256"] = "0"*64
+    c.claim_path.write_text(json.dumps(stored))
+    with pytest.raises(PermissionError):
+        c.handler.readback(c.claim)
+    assert c.writes == writes and c.votes == ["original"]

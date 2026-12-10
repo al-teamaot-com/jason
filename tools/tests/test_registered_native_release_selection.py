@@ -242,3 +242,59 @@ def test_trusted_refresh_keeps_installed_legacy_coordinator_abi(monkeypatch):
     with pytest.raises(PermissionError, match="REGISTERED_NATIVE_CLOSURE_REQUIRED"):
         binding.CoordinatedReleaseObjective(manifest,native_profile,"b"*64,
             component_id="runtime-delivery",contract_version="2.0.0")
+
+
+@pytest.mark.parametrize("registered", [False, True])
+def test_actual_once_resolves_native_kernel_before_optional_worker_selector(tmp_path, registered):
+    import subprocess
+    import sys
+    root = Path(__file__).resolve().parents[2]
+    trusted, native = tmp_path/"worker", tmp_path/"native"
+    for folder in (trusted/"tools", trusted/"implementation/kernel",
+                   native/"tools", native/"implementation/kernel"):
+        folder.mkdir(parents=True, exist_ok=True)
+    entry = trusted/"tools/owner_objective_root_worker.py"
+    entry.write_bytes(Path(worker.__file__).read_bytes())
+    selector = (root/"implementation/kernel/native_release_selection.py").read_bytes()
+    for install in (trusted, native):
+        (install/"implementation/kernel/native_release_selection.py").write_bytes(selector)
+    # Exact installed package shape: native has a regular kernel package;
+    # worker has only the separately admitted selector namespace file.
+    (native/"implementation/kernel/__init__.py").write_text("")
+    (native/"implementation/kernel/signed_owner_release.py").write_text("NATIVE_SIGNER = True\n")
+    cfg = config()
+    cfg.update(schema_version="2.0", enabled=True, tenant_id="tenant", owner_oid="owner",
+               owner_identity_id="owner-id")
+    if not registered:
+        cfg.pop("release_components")
+    code = '''import importlib.util,json,sys
+from pathlib import Path
+from types import SimpleNamespace
+entry, native = Path(sys.argv[1]), Path(sys.argv[2])
+spec=importlib.util.spec_from_file_location("isolated_worker",entry)
+w=importlib.util.module_from_spec(spec);sys.modules[spec.name]=w;spec.loader.exec_module(w)
+w.ENTRY=entry;w.TRUSTED=entry.parents[1];w.NATIVE_INSTALL=native
+config=json.loads(sys.argv[3]);w.root_read=lambda *a,**kw:json.dumps(config).encode()
+w.os.geteuid=lambda:0
+original=Path.lstat
+def custody(path,*args,**kw):
+    st=original(path,*args,**kw)
+    return SimpleNamespace(st_uid=0,st_mode=st.st_mode & ~0o022)
+Path.lstat=custody
+w.anchor_call=lambda *a:{"action_id":"RELEASE-EXACT-TICKET-CORE-POLICY-CONSUMER",
+"scope_schema_id":"ticket-core-policy-consumer-release-v1",
+"capability_name":"release.production.native.promote","capability_version":"2.0.0"}
+def runtime(config,**kw):
+    from implementation.kernel import signed_owner_release
+    assert signed_owner_release.NATIVE_SIGNER is True
+    assert Path(signed_owner_release.__file__)==native/"implementation/kernel/signed_owner_release.py"
+    result=w.current_registration(config)
+    assert result["schema_version"] == ("3.0" if "release_components" in config else "2.0")
+    return (None,None,{"current_owner_identity":lambda *a:"owner-id"})
+w.runtime=runtime
+w.once(verify_only=True)
+'''
+    result = subprocess.run([sys.executable, "-I", "-B", "-c", code,
+                             str(entry), str(native), json.dumps(cfg)], capture_output=True)
+    assert result.returncode == 0, result.stderr.decode()
+    assert json.loads(result.stdout)["status"] == "native_approval_worker_verified"

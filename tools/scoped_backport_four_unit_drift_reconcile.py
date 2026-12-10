@@ -429,12 +429,41 @@ def approved_root_file_changes(preflight: dict):
     return paths
 
 
-def atomic_exact_root_file(path: Path, expected: bytes, target: bytes,
+def _root_parent(path: Path) -> None:
+    for directory in (path.parent, *path.parent.parents):
+        meta = directory.lstat()
+        need(not directory.is_symlink() and stat.S_ISDIR(meta.st_mode)
+             and meta.st_uid == 0 and not meta.st_mode & 0o022,
+             "ROOT_FILE_PARENT_CUSTODY")
+
+
+def _sync_parent(path: Path) -> None:
+    fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def atomic_exact_root_file(path: Path, expected: bytes | None, target: bytes | None,
                            mode: int) -> None:
-    """Replace one root-owned file, only when its expected bytes still match."""
+    """Replace exact Root bytes; a reviewed absent before-image stays explicit."""
     need(mode in (0o444, 0o600, 0o644), "ROOT_FILE_MODE_NOT_ALLOWLISTED")
-    need(read_root(path, mode=mode, maxsize=1_000_000) == expected,
-         "ROOT_FILE_CHANGED_UNDER_TRANSACTION")
+    if expected is None or target is None:
+        _root_parent(path)
+    if expected is None:
+        need(not os.path.lexists(path), "ROOT_FILE_CHANGED_UNDER_TRANSACTION")
+    else:
+        need(read_root(path, mode=mode, maxsize=1_000_000) == expected,
+             "ROOT_FILE_CHANGED_UNDER_TRANSACTION")
+    if target is None:
+        need(expected is not None, "ROOT_FILE_ABSENT_NO_CHANGE")
+        os.unlink(path)
+        _sync_parent(path)
+        need(not os.path.lexists(path), "ROOT_CORRECTIVE_READBACK_FAILED")
+        return
+    need(isinstance(target, bytes) and 0 < len(target) <= 1_000_000,
+         "ROOT_FILE_TARGET_BYTES")
     fd, temp = tempfile.mkstemp(prefix=".scoped-root-correct-", dir=path.parent)
     try:
         with os.fdopen(fd, "wb") as out:
@@ -443,12 +472,13 @@ def atomic_exact_root_file(path: Path, expected: bytes, target: bytes,
             os.fsync(out.fileno())
         os.chown(temp, 0, 0)
         os.chmod(temp, mode)
-        os.replace(temp, path)
-        dirfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(dirfd)
-        finally:
-            os.close(dirfd)
+        if expected is None:
+            # Atomic no-overwrite publication, as used by native eligibility.
+            os.link(temp, path, follow_symlinks=False)
+            os.unlink(temp)
+        else:
+            os.replace(temp, path)
+        _sync_parent(path)
         need(read_root(path, mode=mode, maxsize=1_000_000) == target,
              "ROOT_CORRECTIVE_READBACK_FAILED")
     finally:
@@ -459,6 +489,9 @@ def atomic_exact_root_file(path: Path, expected: bytes, target: bytes,
 def restore_attempted_root_files(attempted_changes) -> None:
     """Restore only recorded prior bytes, never overwrite foreign changes."""
     for path, old_bytes, new_bytes, mode in reversed(attempted_changes):
+        if old_bytes is None and not os.path.lexists(path):
+            _root_parent(path)
+            continue
         current = read_root(path, mode=mode, maxsize=1_000_000)
         if current == new_bytes:
             atomic_exact_root_file(path, new_bytes, old_bytes, mode)

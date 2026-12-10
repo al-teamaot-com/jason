@@ -401,9 +401,14 @@ def current_runtime(config, files, authenticator, machines, *, recover_interrupt
                     action.recover_interrupted()
                 bindings.append(NativeOperationBinding(action.profile, action))
     live.verify_installed_policy()
-    if (registered_release_components(config)
-            and "implementation/kernel/native_release_selection.py" not in files):
-        raise PermissionError("OBJECTIVE_REGISTERED_RELEASE_VALIDATOR_NOT_PINNED")
+    if registered_release_components(config):
+        name = "implementation/kernel/native_release_selection.py"
+        if name not in files:
+            raise PermissionError("OBJECTIVE_REGISTERED_RELEASE_VALIDATOR_NOT_PINNED")
+        from implementation.kernel import native_release_selection as selection
+        if (Path(selection.__file__).resolve() != NATIVE_INSTALL / name
+                or sha256(root_read(NATIVE_INSTALL / name)).hexdigest() != files[name]):
+            raise PermissionError("OBJECTIVE_REGISTERED_RELEASE_VALIDATOR_CLOSURE_CHANGED")
     load_independent_native_sources(config, files)
     current_policy(config, plan_digest)
     if "approval-infrastructure" in config["operations"]:
@@ -1335,8 +1340,10 @@ def once(*, verify_only=False):
             meta = path.lstat()
             if path.is_symlink() or meta.st_uid != 0 or meta.st_mode & 0o022 or not stat.S_ISDIR(meta.st_mode):
                 raise PermissionError("OBJECTIVE_CURRENT_NATIVE_CUSTODY")
-        current_registration(config)
+        # Resolve the native regular kernel package before any optional shared
+        # selector import; a worker-only namespace must not shadow its signer.
         sys.path.insert(0, str(NATIVE_INSTALL))
+        current_registration(config)
     if verify_only:
         if config["schema_version"] != "2.0":
             raise PermissionError("OBJECTIVE_CURRENT_VERIFICATION_REQUIRED")

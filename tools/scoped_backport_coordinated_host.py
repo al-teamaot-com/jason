@@ -107,13 +107,21 @@ RETENTION_REVIEW_FILES = {
 }
 
 
+RELEASE_LIFECYCLE_FILES = {
+    "release_selection": INSTALL / "implementation/kernel/native_release_selection.py",
+    "source_admission": INSTALL / "tools/manual_release_scope.py",
+}
+
+
 def installed_file_closure(policy):
-    keys=set(policy["file_sha256"])
-    base=set(FILES)
-    if keys==base:
+    keys = set(policy["file_sha256"])
+    if keys == set(FILES):
         return FILES
-    if policy["schema_version"]=="3.0" and keys==base|set(RETENTION_REVIEW_FILES):
-        return {**FILES,**RETENTION_REVIEW_FILES}
+    if policy["schema_version"] == "3.0":
+        for optional in (RETENTION_REVIEW_FILES, RELEASE_LIFECYCLE_FILES,
+                         {**RETENTION_REVIEW_FILES, **RELEASE_LIFECYCLE_FILES}):
+            if keys == set(FILES) | set(optional):
+                return {**FILES, **optional}
     deny("COORDINATED_INSTALL_CLOSURE")
 
 
