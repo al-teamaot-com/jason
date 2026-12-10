@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Root verified one-plan follow-up after two retained historical revocations.
+"""Exact Owner-authenticated recovery of expired signed, unclaimed Root plans.
 
-Owner-authenticated recovery of one additional signed, expired, unclaimed plan.
-Both previously revoked plans remain immutable and independently verified.
-Reuses the installed Root store and Runtime plan repository.
-No new approval service, no general release authority, no service restart.
+The original three-plan follow-up remains the unchanged default. The explicit
+--current-exact-pair option permits only two additional reviewed historic IDs.
+Both paths reuse the existing Root store and canonical Runtime repository.
+No generic cancel service, approval-limit change, or service restart.
 """
 from __future__ import annotations
 
@@ -43,6 +43,21 @@ IDS = {
         "evidence_schema": "root-expired-one-followup-v1",
     },
 }
+# This is an additional exact Owner-authorized pair, not a general cancel API.
+# The historical three-plan follow-up above retains its original default path.
+CURRENT_PAIR_IDS = {
+    "planapproval-objective-c6f4d7952477ae53772c44854e89821e": {
+        "scope": "c6f4d7952477ae53772c44854e89821edbb688f7eda306975db731ac935c4e82",
+        "candidate": "d5ea1e972d1eb52cf6c5df5d61170af439430f3c",
+        "state": "indeterminate", "reason": "native_verified_receipt_pending",
+    },
+    "planapproval-objective-b98276f2afa440947699598a87fbcbcb": {
+        "scope": "b98276f2afa440947699598a87fbcbcb879ae9caa47c70bcc9f4ec3a13756ff6",
+        "candidate": "b273c64be125ee4a80226a29e921879c00e9c2cf",
+        "state": "indeterminate", "reason": "native_verified_receipt_pending",
+    },
+}
+CURRENT_PAIR_ACTION = "CANCEL-EXACT-TWO-EXPIRED-UNCLAIMED-ROOT-PLANS"
 ROOT_DIR = Path("/var/lib/jason-owner-release/objectives")
 ROOT_TRUST = Path("/usr/local/lib/jason/owner-objective/trusted")
 NATIVE = Path("/usr/local/lib/jason/scoped-backport")
@@ -60,6 +75,7 @@ STAGE_ROOT = Path("/run/jason-expired-cancel")
 CANDIDATE_PATH = "tools/owner_objective_exact_expired_cancel.py"
 CONTROL = Path("/var/lib/jason/openclaw/release-manager/production-control-state.json")
 DRIFT = Path("/var/lib/jason/openclaw/release-manager/production-drift.json")
+INITIAL_LEDGER = Path("/etc/jason-owner-release/native-objective-current-install-ledger")
 
 
 def need(ok, name):
@@ -149,8 +165,21 @@ def read_canonical():
                            uri=True, timeout=4)
 
 
-def audit_plan(store, ports, cfg, db, approval_id, *, accept_revoked=False):
-    bound = IDS[approval_id]
+def audit_plan(store, ports, cfg, db, approval_id, *, accept_revoked=False, exact_pair=False):
+    bound = (CURRENT_PAIR_IDS if exact_pair else IDS)[approval_id]
+    if exact_pair:
+        # Root's signed-plan store and the independent native first-trust
+        # installer must both prove no effects before an expired cancellation.
+        meta = INITIAL_LEDGER.lstat()
+        need(stat.S_ISDIR(meta.st_mode) and not INITIAL_LEDGER.is_symlink()
+             and meta.st_uid == os.geteuid() and not meta.st_mode & 0o022,
+             "EXACT_PAIR_NATIVE_LEDGER_CUSTODY")
+        for suffix in (".intent.json", ".result.json", ".initial-ready.json"):
+            need(not os.path.lexists(INITIAL_LEDGER / (bound["scope"] + suffix)),
+                 "EXACT_PAIR_NATIVE_EFFECT_PRESENT")
+        need(not os.path.lexists(INITIAL_LEDGER / (
+             approval_id + ".initial-teams-consumed.json")),
+             "EXACT_PAIR_NATIVE_EFFECT_PRESENT")
     path = ROOT_DIR / approval_id
     status = store.status(approval_id=approval_id)
     need(status["state"] in (("awaiting_step", "revoked") if accept_revoked else ("awaiting_step",)),
@@ -267,11 +296,25 @@ def require_one_new_only(rows):
          "EXACT_TWO_PRIOR_TERMINAL_ONE_FOLLOWUP_UNCLAIMED")
 
 
-def inspect(store, ports, cfg):
+def require_exact_current_pair(rows):
+    # Both original signed decisions are expired and unclaimed. A partial
+    # previous Root-only revocation may be resumed; other states fail closed.
+    need(len(rows) == len(CURRENT_PAIR_IDS) and
+         {item["approval_id"] for item in rows} == set(CURRENT_PAIR_IDS) and
+         all((item["root_state"], item["canonical_state"]) in (
+             ("awaiting_step", "indeterminate"),
+             ("revoked", "indeterminate"),
+             ("revoked", "denied")) for item in rows),
+         "EXACT_CURRENT_PAIR_ONLY_UNCLAIMED_OR_REVOKED")
+
+
+def inspect(store, ports, cfg, *, exact_pair=False):
+    ids = CURRENT_PAIR_IDS if exact_pair else IDS
     with read_canonical() as db:
-        result = [audit_plan(store, ports, cfg, db, aid, accept_revoked=True)
-                  for aid in IDS]
-    require_one_new_only(result)
+        result = [audit_plan(store, ports, cfg, db, aid,
+                             accept_revoked=True, exact_pair=exact_pair)
+                  for aid in ids]
+    require_exact_current_pair(result) if exact_pair else require_one_new_only(result)
     return result
 
 
@@ -306,14 +349,16 @@ for aid,expected in ids.items():
     return run.stdout.strip()
 
 
-def apply(store, ports, cfg, owner):
+def apply(store, ports, cfg, owner, *, exact_pair=False):
     need(owner == cfg["owner_oid"], "OWNER_REAUTHENTICATION_CHANGED")
+    ids = CURRENT_PAIR_IDS if exact_pair else IDS
     with worker_lock():
         verify_worker_queue(store)
         with read_canonical() as db:
-            before = [audit_plan(store, ports, cfg, db, aid, accept_revoked=True)
-                      for aid in IDS]
-        require_one_new_only(before)
+            before = [audit_plan(store, ports, cfg, db, aid,
+                                 accept_revoked=True, exact_pair=exact_pair)
+                      for aid in ids]
+        require_exact_current_pair(before) if exact_pair else require_one_new_only(before)
         for item in before:
             if item["root_state"] == "revoked":
                 continue
@@ -321,13 +366,15 @@ def apply(store, ports, cfg, owner):
                                    verified_revocation_sha256=item["receipt_digest"])
         with read_canonical() as db:
             root_verification = [audit_plan(store, ports, cfg, db, aid,
-                                           accept_revoked=True) for aid in IDS]
+                                           accept_revoked=True, exact_pair=exact_pair)
+                                 for aid in ids]
         need(all(item["root_state"] == "revoked" for item in root_verification),
              "ROOT_REVOCATION_NOT_DURABLE")
-        print(reconcile_canonical(IDS, ports["policy_digest"]), flush=True)
+        print(reconcile_canonical(ids, ports["policy_digest"]), flush=True)
         with read_canonical() as db:
-            after = [audit_plan(store, ports, cfg, db, aid, accept_revoked=True)
-                     for aid in IDS]
+            after = [audit_plan(store, ports, cfg, db, aid,
+                                accept_revoked=True, exact_pair=exact_pair)
+                     for aid in ids]
         need(all(item["root_state"] == "revoked" and item["canonical_state"] == "denied"
                  for item in after), "TERMINAL_BOTH_STORES_NOT_VERIFIED")
         return after
@@ -338,11 +385,15 @@ def main():
     parser.add_argument("--inspect", action="store_true")
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--reviewed-sha")
+    parser.add_argument("--current-exact-pair", action="store_true",
+                        help="exact two expired signed plans; preserve default historical mode")
     options = parser.parse_args()
     need(options.inspect != options.apply, "EXACT_MODE_REQUIRED")
     worker, store, ports, cfg = root_modules()
-    current = inspect(store, ports, cfg)
-    print("EXACT_ONE_NEW_PLAN_WITH_TWO_RETAINED_TERMINAL=" + json.dumps(current, sort_keys=True), flush=True)
+    current = inspect(store, ports, cfg, exact_pair=options.current_exact_pair)
+    print(("EXACT_CURRENT_TWO_EXPIRED_UNCLAIMED=" if options.current_exact_pair
+           else "EXACT_ONE_NEW_PLAN_WITH_TWO_RETAINED_TERMINAL=") +
+          json.dumps(current, sort_keys=True), flush=True)
     if options.inspect:
         return
     verify_exact_main_stage(options.reviewed_sha)
@@ -357,10 +408,11 @@ def main():
     spec.loader.exec_module(helper)
     owner = helper.owner_sign_in()
     need(owner == cfg["owner_oid"], "OWNER_AUTHENTICATION_FAILED")
-    prompt = input("Type " + ACTION + " to confirm one new expired plan after two verified historical revocations: ")
-    need(prompt.strip() == ACTION, "OWNER_EXACT_SCOPE_NOT_CONFIRMED")
+    action = CURRENT_PAIR_ACTION if options.current_exact_pair else ACTION
+    prompt = input("Type " + action + " to confirm the exact expired plan targets: ")
+    need(prompt.strip() == action, "OWNER_EXACT_SCOPE_NOT_CONFIRMED")
     verify_exact_main_stage(options.reviewed_sha)
-    results = apply(store, ports, cfg, owner)
+    results = apply(store, ports, cfg, owner, exact_pair=options.current_exact_pair)
     print("VERIFIED_TERMINAL_CANCEL=" + json.dumps(results, sort_keys=True), flush=True)
 
 
