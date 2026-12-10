@@ -922,8 +922,8 @@ def signed_lifecycle(lifecycle_gateway_case, tmp_path, monkeypatch):
             locks.pop()
             events.append("anchor-unlock")
 
-    def enqueue_receipt(observation_id, *, foreign=False):
-        message = dict(schema_version="1.0", operation="receipt", approval_id=aid,
+    def enqueue_receipt(observation_id, *, foreign=False, operation="receipt"):
+        message = dict(schema_version="1.0", operation=operation, approval_id=aid,
             step_index=0, signed_envelope=deepcopy(envelope), observation_id=observation_id)
         if foreign:
             message["approval_id"] = "planapproval-" + "f"*32
@@ -1235,7 +1235,7 @@ def test_signed_lifecycle_admits_after_periodic_receipt_with_one_authentication(
 
 @pytest.mark.parametrize("changed", ["expiry", "owner", "source", "foreign_queue", "foreign_handoff"])
 def test_signed_lifecycle_preintent_change_cannot_publish_transport_or_authority(
-    native_lifecycle, changed
+    native_lifecycle, monkeypatch, changed
 ):
     c = native_lifecycle
     c.timing.race = False
@@ -1254,6 +1254,13 @@ def test_signed_lifecycle_preintent_change_cannot_publish_transport_or_authority
             c.put(c.p.CONFIG, c.p.canonical(current), 0o600)
         elif changed == "foreign_queue":
             foreign = c.enqueue_receipt("f"*32, foreign=True)
+            # This case keeps the foreign work queued for the whole bound.
+            # Separately, the ordinary-drain tests prove a completed packet
+            # does not end the already authenticated invocation.
+            def wait_without_drain(seconds):
+                c.timing.now += timedelta(seconds=seconds)
+            monkeypatch.setattr(once, "time", SimpleNamespace(
+                monotonic=lambda: c.timing.now.timestamp(), sleep=wait_without_drain))
         else:
             foreign = c.p.ANCHOR_HANDOFF
             c.put(foreign, b'{"scope_sha256":"foreign"}', 0o400)
@@ -1451,5 +1458,185 @@ def test_signed_queue_busy_retry_releases_lock_before_fresh_preflight(
     assert (c.p.PRIVATE / "processed" / packet.name).exists()
     response = json.loads((c.p.RESULTS / packet.name).read_bytes())
     assert response["status"] == "denied" and response["execution_state"] == "indeterminate"
+    assert all((file.path.read_bytes() if file.path.exists() else None) == file.before
+               for file in c.plan.files)
+
+
+@pytest.mark.parametrize("observation", ["foreign_receipt", "readback"])
+def test_signed_lifecycle_waits_for_busy_observation_with_one_authentication(
+    native_lifecycle, monkeypatch, observation
+):
+    c = native_lifecycle
+    c.timing.race = False
+    original = {name: (c.store.root/c.aid/name).read_bytes()
+                for name in ("enrollment.json", "verified-decision.json", "claim-0.json")}
+    pending = {}
+    def authenticate():
+        c.owner_auth()
+        packet = c.enqueue_receipt("d"*32, foreign=observation == "foreign_receipt",
+            operation="readback" if observation == "readback" else "receipt")
+        pending.update(path=packet, raw=packet.read_bytes())
+        c.units[c.p.UNITS[0]] = "activating"
+    class BeforeConsumption(RuntimeError):
+        pass
+    original_authorize = lifecycle_signed.SignedInitialAnchorDecision.authorize
+    authorized = []
+    def authorize(decision, plan, **kwargs):
+        reference = original_authorize(decision, plan, **kwargs)
+        assert "ordinary-receipt-drained" in c.events
+        authorized.append(reference)
+        raise BeforeConsumption("fresh original authorization passed after ordinary drain")
+    monkeypatch.setattr(lifecycle_signed.SignedInitialAnchorDecision, "authorize", authorize)
+    with pytest.raises(BeforeConsumption):
+        once.execute(c.runtime(), c.plan.source_sha, c.plan.digest, c.aid,
+                     owner_auth=authenticate)
+    assert authorized == [c.reference]
+    assert c.events.count("owner-auth") == 1
+    assert c.events.count("ordinary-receipt-drained") == 1
+    packet = pending["path"]
+    assert not packet.exists()
+    assert (c.p.PRIVATE/"processed"/packet.name).read_bytes() == pending["raw"]
+    assert json.loads((c.p.RESULTS/packet.name).read_bytes())["status"] == "denied"
+    assert {name: (c.store.root/c.aid/name).read_bytes() for name in original} == original
+    assert c.store.status(approval_id=c.aid)["state"] == "indeterminate"
+    assert not c.p.ANCHOR_HANDOFF.exists()
+    assert not (c.p.LEDGER/(c.aid+".initial-teams-consumed.json")).exists()
+    assert all((file.path.read_bytes() if file.path.exists() else None) == file.before
+               for file in c.plan.files)
+
+
+def test_busy_observation_wait_preserves_deadline_and_has_no_native_effect(
+    native_lifecycle, monkeypatch
+):
+    c = native_lifecycle
+    c.timing.race = False
+    elapsed = [0]
+    def sleep(seconds):
+        elapsed[0] += seconds
+        c.timing.now += timedelta(seconds=seconds)
+    monkeypatch.setattr(once, "time", SimpleNamespace(
+        monotonic=lambda: elapsed[0], sleep=sleep))
+    def authenticate():
+        c.owner_auth()
+        c.enqueue_receipt("e"*32, foreign=True)
+        c.units[c.p.UNITS[0]] = "activating"
+    with pytest.raises(PermissionError, match="INITIAL_EXISTING_EXECUTOR_IDLE"):
+        once.execute(c.runtime(), c.plan.source_sha, c.plan.digest, c.aid,
+                     owner_auth=authenticate)
+    assert elapsed[0] == 120
+    assert c.events.count("owner-auth") == 1
+    assert c.events.count("anchor-lock") == 1
+    assert "ordinary-receipt-drained" not in c.events
+    packet = c.queued[0]
+    assert packet.exists()
+    assert not (c.p.PRIVATE/"processed"/packet.name).exists()
+    assert not (c.p.RESULTS/packet.name).exists()
+    assert not c.p.ANCHOR_HANDOFF.exists()
+    assert not (c.p.LEDGER/(c.aid+".initial-teams-consumed.json")).exists()
+    assert not (c.p.LEDGER/(c.plan.digest+".intent.json")).exists()
+    assert all((file.path.read_bytes() if file.path.exists() else None) == file.before
+               for file in c.plan.files)
+    assert not any(isinstance(event, tuple) and event[0] in ("systemctl", "stop", "start")
+                   for event in c.events)
+
+
+def test_busy_observation_wait_does_not_suppress_packet_custody_failure(
+    native_lifecycle, monkeypatch
+):
+    c = native_lifecycle
+    c.timing.race = False
+    original_read = lifecycle_install.read
+    def read(path, *args, **kwargs):
+        if path.parent == c.p.SPOOL/"requests":
+            raise PermissionError("BUSY_PACKET_CUSTODY_CHANGED")
+        return original_read(path, *args, **kwargs)
+    monkeypatch.setattr(lifecycle_install, "read", read)
+    monkeypatch.setattr(once.time, "sleep",
+                        lambda _: pytest.fail("custody failure was treated as transient"))
+    def authenticate():
+        c.owner_auth()
+        c.enqueue_receipt("f"*32, foreign=True)
+        c.units[c.p.UNITS[0]] = "activating"
+    with pytest.raises(PermissionError, match="BUSY_PACKET_CUSTODY_CHANGED"):
+        once.execute(c.runtime(), c.plan.source_sha, c.plan.digest, c.aid,
+                     owner_auth=authenticate)
+    assert c.events.count("owner-auth") == 1
+    assert c.queued[0].exists()
+    assert not c.p.ANCHOR_HANDOFF.exists()
+    assert not (c.p.LEDGER/(c.aid+".initial-teams-consumed.json")).exists()
+    assert all((file.path.read_bytes() if file.path.exists() else None) == file.before
+               for file in c.plan.files)
+
+
+@pytest.mark.parametrize("changed", ["owner", "expiry", "source"])
+def test_busy_observation_wait_revalidates_authority_after_ordinary_drain(
+    native_lifecycle, monkeypatch, changed
+):
+    c = native_lifecycle
+    c.timing.race = False
+    ordinary_sleep = once.time.sleep
+    expected_files = {}
+    def sleep(seconds):
+        ordinary_sleep(seconds)
+        if changed == "owner":
+            c.ports["current_owner_identity"] = lambda *_: "foreign-owner"
+        elif changed == "expiry":
+            c.timing.now += timedelta(minutes=11)
+        else:
+            current = json.loads(c.p.CONFIG.read_bytes())
+            current["source_sha"] = "0"*40 if current["source_sha"] != "0"*40 else "1"*40
+            c.put(c.p.CONFIG, c.p.canonical(current), 0o600)
+        expected_files.update({file.path: file.path.read_bytes() if file.path.exists() else None
+                               for file in c.plan.files})
+    monkeypatch.setattr(once.time, "sleep", sleep)
+    def authenticate():
+        c.owner_auth()
+        c.enqueue_receipt("1"*32, foreign=True)
+        c.units[c.p.UNITS[0]] = "activating"
+    with pytest.raises(PermissionError):
+        once.execute(c.runtime(), c.plan.source_sha, c.plan.digest, c.aid,
+                     owner_auth=authenticate)
+    assert c.events.count("owner-auth") == 1
+    assert c.events.count("ordinary-receipt-drained") == 1
+    assert not c.p.ANCHOR_HANDOFF.exists()
+    assert not (c.p.LEDGER/(c.aid+".initial-teams-consumed.json")).exists()
+    assert not (c.p.LEDGER/(c.plan.digest+".intent.json")).exists()
+    assert {file.path: file.path.read_bytes() if file.path.exists() else None
+            for file in c.plan.files} == expected_files
+    assert not any(isinstance(event, tuple) and event[0] in ("systemctl", "stop", "start")
+                   for event in c.events)
+
+
+def test_busy_observation_never_waits_after_original_durable_consumption(
+    native_lifecycle, monkeypatch
+):
+    c = native_lifecycle
+    c.timing.race = False
+    consumed = c.p.LEDGER/(c.aid+".initial-teams-consumed.json")
+    retained = c.p.canonical(lifecycle_signed.teams_initial_anchor_intent(
+        plan=c.plan, reference=c.reference, accepted_at=NOW.isoformat()))
+    original_inspect = lifecycle_install.InitialAnchorHost.inspect
+    def inspect(host):
+        try:
+            return original_inspect(host)
+        except PermissionError as exc:
+            if str(exc) == "NATIVE_OBJECTIVE_INSTALL_INITIAL_EXISTING_EXECUTOR_IDLE":
+                c.put(consumed, retained, 0o400)
+            raise
+    monkeypatch.setattr(lifecycle_install.InitialAnchorHost, "inspect", inspect)
+    monkeypatch.setattr(once.time, "sleep",
+                        lambda _: pytest.fail("durable consumption entered the pre-intent wait"))
+    def authenticate():
+        c.owner_auth()
+        c.enqueue_receipt("2"*32, foreign=True)
+        c.units[c.p.UNITS[0]] = "activating"
+    with pytest.raises(PermissionError, match="CONSUMED_ROOT_ATTEMPT_REQUIRES_RECOVERY"):
+        once.execute(c.runtime(), c.plan.source_sha, c.plan.digest, c.aid,
+                     owner_auth=authenticate)
+    assert c.events.count("owner-auth") == 1
+    assert c.queued[0].exists()
+    assert consumed.read_bytes() == retained
+    assert not c.p.ANCHOR_HANDOFF.exists()
+    assert not (c.p.LEDGER/(c.plan.digest+".intent.json")).exists()
     assert all((file.path.read_bytes() if file.path.exists() else None) == file.before
                for file in c.plan.files)

@@ -302,7 +302,10 @@ def execute(runtime, candidate, scope_sha256, approval_id, *, owner_auth):
          and installed_plan.ANCHOR == p.ANCHOR,
          "ORIGINAL_ROOT_PINNED_CLOSURE_REQUIRED")
     install = runtime[0]
-    deadline = time.monotonic() + 45
+    # The original native plan reader polls on a short cadence while this
+    # approved first-trust claim remains indeterminate. Allow bounded extra
+    # quiescence observations without accepting a queued packet or reauthenticating.
+    deadline = time.monotonic() + 120
     while True:
         try:
             with anchor.exclusive(p):
@@ -327,14 +330,19 @@ def execute(runtime, candidate, scope_sha256, approval_id, *, owner_auth):
             need(not any(os.path.lexists(path) for path in paths),
                  "CONSUMED_ROOT_ATTEMPT_REQUIRES_RECOVERY")
             while True:
-                if time.monotonic() >= deadline or not original_receipts_only(runtime, body):
+                if time.monotonic() >= deadline:
                     raise exc
+                # Other observations keep this authenticated invocation waiting.
+                # Only the ordinary worker drains them; dispatch still requires
+                # the unchanged original claim and an idle, empty native queue.
+                receipts_only = original_receipts_only(runtime, body)
                 need(install.state(p.UNITS[1]) == "active",
                      "ORIGINAL_EXECUTOR_LISTENER_CHANGED")
                 state = install.state(p.UNITS[0])
                 need(state in ("inactive", "active", "activating"),
                      "ORIGINAL_EXECUTOR_STATE_CHANGED")
-                if state == "inactive" and not any((p.SPOOL / "requests").iterdir()):
+                if (receipts_only and state == "inactive"
+                        and not any((p.SPOOL / "requests").iterdir())):
                     break
                 time.sleep(1)
             # The same authenticated invocation, never a new card or grant.

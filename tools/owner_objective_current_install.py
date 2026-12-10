@@ -3201,23 +3201,56 @@ class InitialAnchorHost(RefreshHost):
     def _native_before_own_delivery(self, observed):
         own_signed = getattr(self,"_initial_preflight_own_id",None)
         own = own_signed or getattr(self, "_initial_own_delivery_id", None)
+        own_claim = getattr(self, "_initial_root_claim", None)
+        if own_claim is not None:
+            # After the original signed claim is retained, its exact five-file
+            # indeterminate Root plan is also new relative to the published
+            # BEFORE snapshot. It was independently authenticated against the
+            # Root store, canonical plan and gateway by the fixed bootstrap.
+            # Never let that plan recursively change the scope it authorized.
+            need(own is None and type(own_claim) is dict
+                 and set(own_claim) == {"reference","scope_sha256","manifest_sha256"}
+                 and type(own_claim["reference"]) is dict
+                 and re.fullmatch(r"planapproval-objective-[0-9a-f]{32}",
+                                  own_claim["reference"].get("approval_id", "")) is not None,
+                 "INITIAL_OWN_CLAIM_SCOPE")
+            own = own_claim["reference"]["approval_id"]
         if own is None:
             return observed
-        need(self._native_teams_review and self._initial_lock is not None
+        # The fixed, Owner-authenticated bootstrap does not run in the
+        # transient Teams review mode. Its independently pinned signed Root
+        # claim was validated by _detect_fixed_bootstrap_claim above. Permit
+        # only that exact claim to project its own immutable evidence out of
+        # the original BEFORE scope; all unsigned/review cases still require
+        # the existing review-mode gate and exclusive lock.
+        need((self._native_teams_review or own_claim is not None)
+             and self._initial_lock is not None
              and getattr(self, "_initial_review_rollback", None) is None,
              "INITIAL_OWN_DELIVERY_READ_ONLY")
         records = observed.get("retained_plans")
         row = records.get(own) if isinstance(records, dict) else None
-        allowed = ({"enrollment.json","delivery-claim.json",
-                    "delivery.json","verified-decision.json"}
-                   if own_signed is not None else {"enrollment.json"})
-        need(isinstance(row, dict) and row.get("status") == "awaiting_step"
-             and isinstance(row.get("records"), dict)
-             and set(row["records"]) == allowed,
-             "INITIAL_OWN_SIGNED_SCOPE" if own_signed else "INITIAL_OWN_UNSIGNED_SCOPE")
-        # Preserve the full verified live snapshot above. The in-flight
-        # enrollment did not exist when this Root-owned offer was published.
-        # Do not let a request change the before-state authorizing itself.
+        if own_claim is not None:
+            # native_observation and _settled already checked ALL live Root and
+            # canonical rows, including the claimed plan. Exclude ONLY its
+            # immutable verified echo, not any foreign plan or queued packet.
+            need(isinstance(row, dict) and row.get("status") == "indeterminate"
+                 and type(row.get("records")) is dict
+                 and set(row["records"]) == {
+                     "enrollment.json","delivery-claim.json","delivery.json",
+                     "verified-decision.json","claim-0.json"}
+                 and row == getattr(self, "_initial_root_claim_record", None),
+                 "INITIAL_OWN_CLAIM_CHANGED")
+        else:
+            allowed = ({"enrollment.json","delivery-claim.json",
+                        "delivery.json","verified-decision.json"}
+                       if own_signed is not None else {"enrollment.json"})
+            need(isinstance(row, dict) and row.get("status") == "awaiting_step"
+                 and isinstance(row.get("records"), dict)
+                 and set(row["records"]) == allowed,
+                 "INITIAL_OWN_SIGNED_SCOPE" if own_signed else "INITIAL_OWN_UNSIGNED_SCOPE")
+        # Preserve the full verified live snapshot above. Only the exact own
+        # original enrollment or Root-signed claim was absent from the review.
+        # No request may change the BEFORE state authorizing itself.
         return {**observed, "retained_plans": {
             key: value for key, value in records.items() if key != own}}
 
