@@ -164,3 +164,176 @@ def test_foreign_first_root_source_evidence_denied_before_owner_claim(
         host.apply_teams(plan)
     assert "verify-claim" not in events
     assert "exact-existing-root-transaction" not in events
+
+
+from copy import deepcopy
+from datetime import timedelta
+from test_pmv4_teams_objective_admission import case as gateway_case, NOW
+from test_owner_objective_initial_anchor import initial_args
+
+
+@pytest.fixture
+def completed_teams_initial(gateway_case, tmp_path, monkeypatch):
+    """Actual typed initial plan and Ed25519 canonical claim in disposable stores."""
+    from tools import owner_objective_maintenance_anchor as fixed
+    from tools.pmv4_teams_objective_store import RootObjectiveStore
+    ledger = tmp_path / "native-ledger"
+    ledger.mkdir()
+    monkeypatch.setattr(p, "LEDGER", ledger)
+    args = initial_args()
+    owner_raw = (Path(__file__).resolve().parents[2] /
+                 "config/jason-owner-authorization-profile.json").read_bytes()
+    args["evidence"]["unchanged_files"][str(p.OWNER_POLICY)] = p.hash_bytes(owner_raw)
+    plan = p.build_initial_anchor_plan(**args)
+    profile = signed.reviewed_profile(plan)
+    enrolled, envelope, sign, verify = gateway_case
+    material = deepcopy(enrolled["material"])
+    material["requests"] = [{**material["requests"][0], **profile.expected_steps()[0],
+                             "principal_id": p.SERVICE}]
+    material["scope"].update(policy_digest=profile.policy_digest,
+        allowed_capabilities=[signed.CONTRACT[0]],
+        expires_at=(NOW + timedelta(minutes=10)).isoformat())
+    ports = dict(verify.ports, policy_digest=profile.policy_digest,
+        allowed_components=frozenset({signed.COMPONENT}), registered_profiles=(profile,))
+    registry = {k: ports[k] for k in ("policy_digest", "allowed_components", "registered_profiles")}
+    root = tmp_path / "canonical-original-store"
+    root.mkdir(mode=0o700)
+    store = RootObjectiveStore(root=root, production=False)
+    aid = enrolled["approval_id"]
+    staged = store.stage(approval_id=aid, material=material, at=NOW-timedelta(seconds=10),
+        allowed_requesters=frozenset({p.SERVICE}), native_preflight=lambda _: True, **registry)
+    store.record_delivery(approval_id=aid, provider_message_id=enrolled["provider_message_id"], **registry)
+    envelope["interaction"]["selections"]["card_challenge"] = staged["card_instance_challenge"]
+    sign()
+    store.claim(approval_id=aid, step_index=0, signed_envelope=envelope,
+        at=NOW, verify_ports=ports, native_preflight=lambda *_: True)
+    decision = signed.SignedInitialAnchorDecision(store=store, approval_id=aid,
+        signed_envelope=envelope, verify_ports=ports, clock=lambda: NOW)
+    reference, outcome = decision.retained(plan)
+    assert outcome is None
+    row = signed.teams_initial_anchor_intent(plan=plan, reference=reference,
+                                             accepted_at=NOW.isoformat())
+    def path(suffix):
+        return ledger / (plan.digest + "." + suffix + ".json")
+    def save(target, value):
+        target.write_bytes(p.canonical(value))
+    save(path("intent"), row)
+    consumed = ledger / (aid + ".initial-teams-consumed.json")
+    save(consumed, row)
+    ready = dict(scope_sha256=plan.digest, reference=reference,
+                 status="initial_anchor_loaded_verified", consumer_readbacks={})
+    save(path("initial-ready"), ready)
+    # Run the original native terminal constructor with disposable effect ports.
+    finish = SimpleNamespace(ready=lambda _: True, start_consumers=lambda _: None,
+        verify_files=lambda *a, **kw: None, verify_consumers=lambda *a, **kw: None,
+        verify_native=lambda _: None, resume_refresh=lambda: None,
+        _journal=lambda _: SimpleNamespace(resume=lambda: None, assert_restored=lambda: None),
+        _path=lambda _, suffix: path(suffix), _record=save, _retained=lambda _: reference)
+    assert native.old.InitialAnchorHost._finish(finish, plan) == "initial_anchor_admission_verified"
+    decision.complete(plan, native_readback=lambda claim: dict(status="verified",
+        **{k: claim[k] for k in ("approval_id", "plan_fingerprint", "step_index", "claim_id")},
+        candidate_sha=plan.source_sha, scope_sha256=plan.digest,
+        manifest_sha256=p.initial_anchor_offer(plan)["manifest_sha256"]))
+    observed = {f.path: f.after for f in plan.files if f.path in p.REFRESH_TARGETS}
+    before = json.loads(next(f.before for f in plan.files if f.path == p.CONFIG))
+    pins = {"independently_verified_fixture": True}
+    context_calls = []
+    monkeypatch.setattr(fixed, "verify_anchor", lambda: (pins, p))
+    def context(module, actual_pins, *, retained_config=None):
+        assert module is p and actual_pins is pins and retained_config == before
+        context_calls.append(retained_config)
+        return before, store, ports
+    monkeypatch.setattr(fixed, "context", context)
+    monkeypatch.setattr(native.old, "root_dir", lambda x: None if x == ledger else pytest.fail("outside fixture"))
+    reads = []
+    def read(target, uid, mode, **kwargs):
+        reads.append((target, uid, mode))
+        if target == p.OWNER_POLICY:
+            assert (uid, mode) == (0, 0o444)
+            return owner_raw
+        if target == signed.RELEASE_POLICY:
+            assert (uid, mode) == (0, 0o644)
+            return b'{"schema_version":"1.0","production_freeze":false,"release_approval_channel":"signed_teams_owner_only"}'
+        assert target.parent == ledger and (uid, mode) == (0, 0o400)
+        return target.read_bytes()
+    monkeypatch.setattr(native.old, "read", read)
+    for name in ("claim", "stage", "record_delivery", "complete_from_native_readback",
+                 "complete_verified_rollback"):
+        monkeypatch.setattr(store, name, lambda *a, **kw: pytest.fail("historical read attempted an effect"))
+    host = native.old.RefreshHost(p, plan.source_sha, plan.source_sha)
+    return dict(host=host, plan=plan, row=row, reference=reference, observed=observed,
+        ledger=ledger, consumed=consumed, path=path, save=save, store=store,
+        envelope=envelope, ports=ports, reads=reads, context_calls=context_calls)
+
+
+def test_real_completed_teams_initial_is_a_verified_refresh_predecessor(completed_teams_initial):
+    case = completed_teams_initial
+    assert case["host"].predecessor(case["observed"]) == case["plan"].digest
+    assert case["context_calls"]
+    assert case["host"]._verified_emergency_lineage_hashes == {}
+    assert case["store"].status(approval_id=case["reference"]["approval_id"])["state"] == "verified_complete"
+
+
+@pytest.mark.parametrize("fault", [
+    "missing_consumption", "changed_consumption", "swapped_claim", "legacy_relabel",
+    "foreign_owner", "changed_scope", "missing_signature", "tampered_signature",
+    "missing_terminal_claim", "changed_terminal_claim", "changed_native_result",
+    "missing_native_ready", "current_owner_revoked", "current_owner_policy_changed",
+    "current_bytes_changed",
+])
+def test_initial_teams_predecessor_denies_changed_original_evidence(
+    completed_teams_initial, monkeypatch, fault,
+):
+    c = completed_teams_initial
+    row = deepcopy(c["row"])
+    store_path = c["store"]._plan(c["reference"]["approval_id"])
+    def replace_store(name, edit):
+        target = store_path / name
+        value = json.loads(target.read_bytes())
+        edit(value)
+        target.chmod(0o600)
+        target.write_bytes(p.canonical(value))
+        target.chmod(0o400)
+    if fault == "missing_consumption":
+        c["consumed"].unlink()
+    elif fault == "changed_consumption":
+        row["accepted_at"] = (NOW + timedelta(seconds=1)).isoformat()
+        c["save"](c["consumed"], row)
+    elif fault == "swapped_claim":
+        row["original_claim"]["claim_id"] = "0" * 64
+        c["save"](c["path"]("intent"), row)
+        c["save"](c["consumed"], row)
+    elif fault == "legacy_relabel":
+        row["authority_kind"] = "verified_initial_owner_exact_release"
+        c["save"](c["path"]("intent"), row)
+    elif fault == "foreign_owner":
+        row["owner_oid"] = "foreign"
+        c["save"](c["path"]("intent"), row)
+    elif fault == "changed_scope":
+        row["scope"]["source_sha"] = "0" * 40
+        c["save"](c["path"]("intent"), row)
+    elif fault == "missing_signature":
+        (store_path / "verified-decision.json").unlink()
+    elif fault == "tampered_signature":
+        replace_store("verified-decision.json",
+            lambda value: value["signed_envelope"]["interaction"].update(decision="deny"))
+    elif fault == "missing_terminal_claim":
+        (store_path / "outcome-0.json").unlink()
+    elif fault == "changed_terminal_claim":
+        replace_store("outcome-0.json", lambda value: value.update(scope_sha256="0" * 64))
+    elif fault == "changed_native_result":
+        result = json.loads(c["path"]("result").read_bytes())
+        result["reference"]["claim_id"] = "0" * 64
+        c["save"](c["path"]("result"), result)
+    elif fault == "missing_native_ready":
+        c["path"]("initial-ready").unlink()
+    elif fault == "current_owner_revoked":
+        c["ports"]["current_owner_identity"] = lambda *_: None
+    elif fault == "current_owner_policy_changed":
+        read = native.old.read
+        monkeypatch.setattr(native.old, "read", lambda path, *a, **kw:
+            read(path, *a, **kw) + b"\n" if path == p.OWNER_POLICY else read(path, *a, **kw))
+    elif fault == "current_bytes_changed":
+        c["observed"][p.TRUSTED / p.FINANCE_LORI_WORKER] += b"\n# drift\n"
+    with pytest.raises((PermissionError, ValueError, FileNotFoundError, KeyError)):
+        c["host"].predecessor(c["observed"])

@@ -185,6 +185,21 @@ def current_registration(config):
                 and config.get("controller_reviewed_offers") is True)):
         raise PermissionError("OBJECTIVE_CURRENT_REGISTRATION")
     contracts = dict(CURRENT_CONTRACTS)
+    controller_version = config.get("controller_contract_version", "1.0.0")
+    if controller_version not in ("1.0.0", "2.0.0"):
+        raise PermissionError("OBJECTIVE_CONTROLLER_CONTRACT_VERSION")
+    if controller_version == "2.0.0":
+        # Exact-source case-specific extension, no generic new approval route.
+        from tools import pmv4_objective_controller_upgrade as controller
+        if ("coordinated-controller" not in operations
+                or config.get("controller_reviewed_offers") is not True
+                or config.get("controller_contract_action") != controller.FINANCE_ACTION
+                or config.get("controller_contract_scope_schema") != controller.FINANCE_SCOPE_SCHEMA):
+            raise PermissionError("OBJECTIVE_CONTROLLER_V2_LORI_ONLY")
+        contracts["coordinated-controller"] = (controller.CAPABILITY, controller_version)
+    elif ("controller_contract_action" in config
+          or "controller_contract_scope_schema" in config):
+        raise PermissionError("OBJECTIVE_CONTROLLER_V1_NO_EXTENSION")
     version = config.get("maintenance_contract_version", "1.0.0")
     if version not in ("1.0.0", "2.0.0"):
         raise PermissionError("OBJECTIVE_MAINTENANCE_CONTRACT_VERSION")
@@ -245,7 +260,9 @@ def current_runtime(config, files, authenticator, machines, *, recover_interrupt
                 # only when no original card or unresolved claim would be lost.
                 store.require_review_replaceable(offered, at=datetime.now(timezone.utc))
             else:
-                action = ControllerUpgradeObjective(scope, config["policy_digest"])
+                version = config.get("controller_contract_version", "1.0.0")
+                options = ({"contract_version": version} if version == "2.0.0" else {})
+                action = ControllerUpgradeObjective(scope, config["policy_digest"], **options)
                 if offered is not None and action.profile.sha256 != offered["profile_sha256"]:
                     raise PermissionError("OBJECTIVE_REVIEWED_CONTROLLER_POLICY_CHANGED")
                 if recover_interrupted:
@@ -981,16 +998,27 @@ def process(message: dict, config: dict, context) -> dict:
         # Staging a typed, independently reviewed offer is non-mutating with
         # respect to application/authority policy. No request selects code,
         # file paths, grants, scope bytes or an approval decision.
-        if (set(message)&prepare_selectors or message["component_id"] != "coordinated-controller"
+        controller_version = config.get("controller_contract_version", "1.0.0")
+        exact_v2 = (message.get("action_id"), message.get("scope_schema_id")) == (
+            "ENABLE-EXACT-LORI-FINANCE-NATIVE-RELEASE-PROFILE",
+            "finance-lori-controller-source-extension-v1")
+        if ((set(message)&prepare_selectors != prepare_selectors
+             if controller_version == "2.0.0"
+             else bool(set(message)&prepare_selectors))
+                or (controller_version == "2.0.0" and not exact_v2)
+                or message["component_id"] != "coordinated-controller"
                 or config.get("controller_reviewed_offers") is not True
                 or "coordinated-controller" not in config.get("operations", [])
                 or ports["current_owner_identity"](config["tenant_id"], config["owner_oid"]) !=
                    config["owner_identity_id"]):
             raise PermissionError("OBJECTIVE_PREPARE_NOT_REGISTERED")
         from tools.pmv4_objective_controller_upgrade import prepare_reviewed_scope
+        options = ({"contract_version": controller_version}
+                   if controller_version == "2.0.0" else {})
         scope, profile = prepare_reviewed_scope(installer_sha=config["source_sha"],
             candidate_sha=message["candidate_sha"], reviewed_sha=message["reviewed_sha"],
-            rollback_sha=message["rollback_sha"], policy_digest=ports["policy_digest"])
+            rollback_sha=message["rollback_sha"], policy_digest=ports["policy_digest"],
+            **options)
         row = store.retain_reviewed_offer(scope=scope, profile=profile, at=now)
         return {"profile": row["profile"], "profile_sha256": row["profile_sha256"],
                 "expected_steps": list(profile.expected_steps())}

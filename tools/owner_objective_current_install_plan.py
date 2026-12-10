@@ -267,12 +267,25 @@ def registration_for(config):
     need(production_version in ("1.0.0", "2.0.0") and
          (production_version == "1.0.0" or "coordinated-release" in config["operations"]),
          "PRODUCTION_CONTRACT_VERSION")
-    # Version 2 is a separately admitted independent boundary, not a setting
-    # this installer/ordinary refresh is allowed to turn on.
+    controller_version = config.get("controller_contract_version", "1.0.0")
+    need(controller_version in ("1.0.0", "2.0.0"), "CONTROLLER_CONTRACT_VERSION")
+    if controller_version == "2.0.0":
+        need("coordinated-controller" in config["operations"]
+             and config.get("controller_reviewed_offers") is True
+             and config.get("controller_contract_action") == FINANCE_LORI_ACTION
+             and config.get("controller_contract_scope_schema") == FINANCE_LORI_SCOPE_SCHEMA
+             and config.get("files_sha256", {}).get(FINANCE_LORI_WORKER) == FINANCE_LORI_WORKER_SHA256
+             and config.get("files_sha256", {}).get(FINANCE_LORI_HANDLER) == FINANCE_LORI_HANDLER_SHA256,
+             "CONTROLLER_V2_EXACT_LORI_SOURCE")
+    else:
+        need("controller_contract_action" not in config
+             and "controller_contract_scope_schema" not in config,
+             "CONTROLLER_V1_NO_EXTENSION")
     return dict(schema_version="2.0", ready=True, source_sha=config["source_sha"],
                 policy_digest=config["policy_digest"], requester_identity_id=SERVICE,
                 contracts=[[CAPABILITIES[op], version if op == MAINTENANCE_COMPONENT else
-                            production_version if op == "coordinated-release" else "1.0.0"]
+                            production_version if op == "coordinated-release" else
+                            controller_version if op == "coordinated-controller" else "1.0.0"]
                            for op in sorted(config["operations"])])
 
 
@@ -420,6 +433,16 @@ def transact_successor(plan, actor, *, host):
         host.record_result(plan,"successor_activation_verified")
 
 
+# Case-specific Lori-only v2 trust enrollment through the EXISTING signed
+# native closure refresh. No generic Root policy patch or approval port.
+FINANCE_LORI_ROOT_SOURCE_BEFORE = "7bfe76d086a9cb12d3b940e1b71cf0e4a28904fa"
+FINANCE_LORI_WORKER = "tools/owner_objective_root_worker.py"
+FINANCE_LORI_HANDLER = "tools/pmv4_objective_controller_upgrade.py"
+FINANCE_LORI_WORKER_SHA256 = "236ba25d24fe6ba5459eb8b2bbc3a6a73aa872d0b6eff9491739528107f7d1dd"
+FINANCE_LORI_HANDLER_SHA256 = "248200f20570ac6c715a06dec3233d42f12ec26b61c7acb3ad6eed1a65343aae"
+FINANCE_LORI_ACTION = "ENABLE-EXACT-LORI-FINANCE-NATIVE-RELEASE-PROFILE"
+FINANCE_LORI_SCOPE_SCHEMA = "finance-lori-controller-source-extension-v1"
+
 REFRESH_ACTION = "REFRESH-EXACT-NATIVE-APPROVAL-CLOSURE"
 REFRESH_TARGETS = {**{TRUSTED/name:(0,0o444) for name in TRUSTED_FILES},
                    CONFIG:(0,0o600), REGISTRATION:(0,0o444)}
@@ -481,9 +504,54 @@ def build_refresh_plan(*,source_sha,reviewed_sha,observed,source,grants,evidence
                         status="active") for g in grants),"REFRESH_GRANTS_PRESERVED")
     updated=dict(before,source_sha=source_sha,
                  files_sha256={name:hash_bytes(source[name]) for name in TRUSTED_FILES})
+    # After independently signed first-trust admission, the exact Lori worker
+    # and handler are ALREADY installed. Admit config-only enrollment only
+    # with a later reviewed candidate SHA (native v2 refresh requires distinct
+    # rollback and candidate SHAs), identical trusted bytes and maintenance-v2.
+    # No code mutation or arbitrary configuration/policy expansion is admitted.
+    post_anchor_lori = (
+        before.get("maintenance_contract_version","1.0.0")=="2.0.0"
+        and before.get("production_release_contract_version","1.0.0")=="2.0.0"
+        and before["operations"]==list(MAINTENANCE_OPERATIONS)
+        and before.get("controller_contract_version","1.0.0")=="1.0.0"
+        and "controller_contract_action" not in before
+        and "controller_contract_scope_schema" not in before
+        and before["files_sha256"][FINANCE_LORI_WORKER]==FINANCE_LORI_WORKER_SHA256
+        and before["files_sha256"][FINANCE_LORI_HANDLER]==FINANCE_LORI_HANDLER_SHA256
+        and all(source[n]==observed[TRUSTED/n] for n in TRUSTED_FILES))
+    # Preserve the older, separately admitted two-file transition if its
+    # verified predecessor still exists. Never reinterpret a v1 repair.
+    # One exact installed v1 predecessor and reviewed two-file source transition.
+    # Other current refreshes retain v1. A new independent anchor generation
+    # must first admit this typed, truthfully disclosed policy change.
+    finance_files=(FINANCE_LORI_WORKER,FINANCE_LORI_HANDLER)
+    finance_changed=any(source[n]!=observed[TRUSTED/n] for n in finance_files)
+    if before["source_sha"]==FINANCE_LORI_ROOT_SOURCE_BEFORE and finance_changed:
+        # A v1 maintenance/repair approval cannot enroll a new contract.
+        # A separately enrolled independent maintenance v2 boundary must
+        # already be live, signed and independently verified by Root.
+        need(before.get("maintenance_contract_version","1.0.0")=="2.0.0"
+             and MAINTENANCE_COMPONENT in before["operations"],
+             "REFRESH_LORI_INDEPENDENT_MAINTENANCE_V2_REQUIRED")
+        need(before.get("controller_contract_version","1.0.0")=="1.0.0"
+             and "controller_contract_action" not in before
+             and "controller_contract_scope_schema" not in before
+             and all(source[n]==observed[TRUSTED/n] for n in TRUSTED_FILES
+                     if n not in finance_files)
+             and updated["files_sha256"][FINANCE_LORI_WORKER]==FINANCE_LORI_WORKER_SHA256
+             and updated["files_sha256"][FINANCE_LORI_HANDLER]==FINANCE_LORI_HANDLER_SHA256,
+             "REFRESH_EXACT_LORI_V2_BOUNDARY")
+        updated.update(controller_contract_version="2.0.0",
+                       controller_contract_action=FINANCE_LORI_ACTION,
+                       controller_contract_scope_schema=FINANCE_LORI_SCOPE_SCHEMA)
+    if post_anchor_lori:
+        updated.update(controller_contract_version="2.0.0",
+                       controller_contract_action=FINANCE_LORI_ACTION,
+                       controller_contract_scope_schema=FINANCE_LORI_SCOPE_SCHEMA)
     after={**{TRUSTED/name:raw for name,raw in source.items()},
            CONFIG:canonical(updated),REGISTRATION:canonical(registration_for(updated))}
-    need(any(after[TRUSTED/n]!=observed[TRUSTED/n] for n in TRUSTED_FILES),"REFRESH_NO_CHANGE")
+    need(any(after[TRUSTED/n]!=observed[TRUSTED/n] for n in TRUSTED_FILES)
+         or post_anchor_lori,"REFRESH_NO_CHANGE")
     files=tuple(FileChange(path,*REFRESH_TARGETS[path],observed[path],after[path])
                 for path in sorted(after) if path!=REGISTRATION)
     files+=(FileChange(REGISTRATION,*REFRESH_TARGETS[REGISTRATION],observed[REGISTRATION],after[REGISTRATION]),)
@@ -507,18 +575,39 @@ def refresh_profile(plan):
     need(rebuilt==plan,"REFRESH_PLAN_EXACT")
     cfg=json.loads(observed[CONFIG])
     version = cfg.get("maintenance_contract_version", "1.0.0")
+    updated_cfg=json.loads(next(f.after for f in plan.files if f.path==CONFIG))
+    enrolling_lori = (cfg.get("controller_contract_version","1.0.0")=="1.0.0"
+                      and updated_cfg.get("controller_contract_version")=="2.0.0")
+    config_only_lori = enrolling_lori and all(
+        f.before==f.after for f in plan.files if f.path in
+        {TRUSTED/name for name in TRUSTED_FILES})
     arguments = dict(component_id="approval-infrastructure",candidate_sha=plan.source_sha,
                      rollback_sha=cfg["source_sha"],scope_sha256=plan.digest,manifest_sha256=plan.digest)
     if version == "2.0.0":
         arguments.update(action_id=REFRESH_ACTION,scope_schema_id="native-approval-closure-v2")
     return ReviewedNativeProfile(
         "approval-infrastructure",cfg["policy_digest"],
-        "Repair the existing Jason approval infrastructure",
-        "Update only the exact reviewed approval-worker files and their registration pins. "
-        "Pause the existing listener, verify the new worker independently, restore the listener "
-        "and preserve every existing decision. Restore exact previous bytes if verification fails.",
-        "No provider writes, production container replacements, new grants, standing authority, "
-        "new approval channel, or policy expansion.",
+        ("Enroll the exact Lori-only Root controller v2 contract"
+         if enrolling_lori else "Repair the existing Jason approval infrastructure"),
+        ("Bind only the exact Lori-only v2 contract in the existing Root config and "
+         "registration. The already-reviewed worker/handler bytes remain identical; "
+         "pause and restore the existing native listener, retain signed decisions, "
+         "and restore the original config/registration upon failed verification."
+         if config_only_lori else
+         "Replace only the two source-reviewed Root worker/handler bytes, bind the exact "
+         "Lori-only v2 contract in the existing Root config and registration, pause and "
+         "restore the existing native listener, retain signed decisions and restore "
+         "original bytes upon failed verification. Other trusted files are unchanged."
+         if enrolling_lori else
+         "Update only the exact reviewed approval-worker files and their registration pins. "
+         "Pause the existing listener, verify the new worker independently, restore the listener "
+         "and preserve every existing decision. Restore exact previous bytes if verification fails."),
+        ("The only admitted policy expansion is the one Lori-only controller release profile. "
+         "This does not install the controller release, replace Runtime/MCP/Ticket Core, grant "
+         "mail access, permit provider writes or add new approval infrastructure."
+         if enrolling_lori else
+         "No provider writes, production container replacements, new grants, standing authority, "
+         "new approval channel, or policy expansion."),
         ({"capability_name":"release.approval.maintenance.refresh","capability_version":version,
           "arguments":arguments},),maximum_lifetime_seconds=900)
 
