@@ -926,6 +926,8 @@ def test_original_signed_self_readonly_lock_never_bypasses_foreign_or_outside_se
     [
         ("original_signed_claim", True),
         ("native_readback_indeterminate", True),
+        ("native_readback_root_executor_pending", True),
+        ("native_readback_other_denial", "guard"),
         ("pending_reason_missing_claim", False),
         ("pending_reason_foreign_scope", False),
         ("pending_reason_wrong_state", False),
@@ -995,7 +997,11 @@ def test_existing_immutable_bootstrap_discovers_only_original_root_claim(
         db.execute("INSERT INTO universal_plan_progress VALUES(?,?,?)", (
             aid, "running" if case in ("not_indeterminate", "pending_reason_wrong_state")
                  else "indeterminate",
-            json.dumps({"reason_code": ("native_readback_ProviderOutcomeIndeterminate"
+            json.dumps({"reason_code": ("native_readback_ObjectiveRootRequestDenied"
+                                         if case == "native_readback_root_executor_pending"
+                                         else "native_readback_UnknownDenied"
+                                         if case == "native_readback_other_denial"
+                                         else "native_readback_ProviderOutcomeIndeterminate"
                                          if case.startswith("pending_reason_")
                                          or case == "native_readback_indeterminate"
                                          else "native_verified_receipt_pending"),

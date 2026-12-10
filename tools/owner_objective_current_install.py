@@ -2430,7 +2430,8 @@ class InitialAnchorHost(RefreshHost):
                 # before-state and scope are independently checked below.
                 need(detail.get("reason_code") in
                      ("native_readback_required","native_verified_receipt_pending",
-                      "native_readback_ProviderOutcomeIndeterminate")
+                      "native_readback_ProviderOutcomeIndeterminate",
+                      "native_readback_ObjectiveRootRequestDenied")
                      and detail.get("completed_steps")==0
                      and detail.get("current_execution_id")==aid+"-0",
                      "INITIAL_FIXED_BOOTSTRAP_CANONICAL")
@@ -2895,7 +2896,8 @@ class InitialAnchorHost(RefreshHost):
                          and phase=="indeterminate" and progress is not None
                          and json.loads(progress).get("reason_code") in
                              ("native_readback_required","native_verified_receipt_pending",
-                              "native_readback_ProviderOutcomeIndeterminate")
+                              "native_readback_ProviderOutcomeIndeterminate",
+                              "native_readback_ObjectiveRootRequestDenied")
                          and isinstance(material,dict) and len(requests)==1
                          and requests[0]["arguments"].get("scope_sha256")==
                              own_claim["scope_sha256"]
