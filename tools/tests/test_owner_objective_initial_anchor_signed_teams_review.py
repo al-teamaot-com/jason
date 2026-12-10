@@ -523,6 +523,11 @@ def test_exact_signed_root_claim_does_not_change_original_published_scope():
                                 "manifest_sha256": "7" * 64}
     host._initial_root_claim_record = deepcopy(own_record)
     assert host._native_before_own_delivery(observed) == before
+    # This is the actual fixed-bootstrap mode, not the Teams review endpoint:
+    # a fully verified Root claim must not require the transient review flag.
+    host._native_teams_review = False
+    assert host._native_before_own_delivery(observed) == before
+    host._native_teams_review = True
     assert observed["retained_plans"][own] == own_record
     # The signed, immutable own plan is absent from the published BEFORE
     # image; every other retained plan remains, including any foreign drift.
@@ -558,16 +563,22 @@ def test_exact_signed_root_claim_does_not_change_original_published_scope():
         with pytest.raises(PermissionError, match="INITIAL_OWN_CLAIM_SCOPE"):
             host._native_before_own_delivery(observed)
         setattr(host, attr, prior)
-    for attr, value in (
-        ("_native_teams_review", False),
-        ("_initial_lock", None),
-        ("_initial_review_rollback", "c" * 40),
-    ):
-        prior = getattr(host, attr)
-        setattr(host, attr, value)
-        with pytest.raises(PermissionError, match="INITIAL_OWN_DELIVERY_READ_ONLY"):
-            host._native_before_own_delivery(observed)
-        setattr(host, attr, prior)
+    for mode in (False, True):
+        host._native_teams_review = mode
+        for attr, value in (
+            ("_initial_lock", None),
+            ("_initial_review_rollback", "c" * 40),
+        ):
+            prior = getattr(host, attr)
+            setattr(host, attr, value)
+            with pytest.raises(PermissionError, match="INITIAL_OWN_DELIVERY_READ_ONLY"):
+                host._native_before_own_delivery(observed)
+            setattr(host, attr, prior)
+    host._native_teams_review = False
+    host._initial_root_claim = None
+    host._initial_own_delivery_id = own
+    with pytest.raises(PermissionError, match="INITIAL_OWN_DELIVERY_READ_ONLY"):
+        host._native_before_own_delivery(observed)
 
 
 def test_exact_unsigned_self_delivery_does_not_change_published_before_state():
