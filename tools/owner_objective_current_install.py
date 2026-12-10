@@ -27,6 +27,7 @@ import tempfile
 import time
 
 BUNDLE = Path(__file__).resolve().parents[1]
+ROOT_EMERGENCY_LINEAGE = Path("/var/lib/jason-owner-release/objectives/emergency-3file-owner-approved-20261208")
 REPO = Path("/var/lib/jason-scoped-backport/coordinated/source.git")
 NATIVE = Path("/usr/local/lib/jason/scoped-backport")
 AL = ("/usr/sbin/runuser","-u","al","--")
@@ -1000,9 +1001,22 @@ own_records=None
 for directory in sorted(store.root.iterdir()):
     if not directory.name.startswith('planapproval-'):continue
     store._plan(directory.name)
+    is_own=own is not None and directory.name==own['reference']['approval_id']
+    names={f.name for f in directory.iterdir()}
+    if 'delivery.json' not in names:
+        # An undelivered enrollment is not an attempted Root action. Retain
+        # its exact evidence digest; never ignore a claim or partial delivery.
+        assert not is_own and names=={'enrollment.json','root-plan.lock'}
+        staged=store._read(directory/'enrollment.json')
+        assert (staged.get('schema_version')=='1.0' and
+                staged.get('approval_id')==directory.name and
+                staged.get('provider_message_id') is None)
+        records[directory.name]={'status':'awaiting_step','records':{
+            'enrollment.json':hashlib.sha256(
+                w.root_read(directory/'enrollment.json',0o600,maximum=196608)).hexdigest()}}
+        continue
     enrollment=store._enrollment(directory)
     plan_status=store.status(approval_id=directory.name)
-    is_own=own is not None and directory.name==own['reference']['approval_id']
     if is_own:
         assert len(enrollment['material']['requests'])==1
         assert plan_status['state']=='indeterminate'
@@ -1069,7 +1083,146 @@ class RefreshHost(Host):
         self._own_refresh=dict(reference=reference,scope_sha256=plan.digest)
         return self.inspect()
 
-    def predecessor(self,observed):
+    def _verified_emergency_lineage(self, observed):
+        """Bind an existing signed native predecessor to a verified three-file repair.
+
+        This is *technical provenance*, not a signed Owner approval or permission
+        to install. The later first-trust release still requires fresh Teams consent.
+        Ordinary refresh/maintenance never uses this exceptional reader.
+        """
+        p = self.p
+        root = ROOT_EMERGENCY_LINEAGE
+        root_dir(root)
+        need(stat.S_IMODE(root.lstat().st_mode) == 0o700,
+             "EMERGENCY_LINEAGE_CUSTODY")
+        intent_path, result_path = root / "intent.json", root / "result.json"
+        intent_raw = read(intent_path, 0, 0o400, maximum=262144)
+        result_raw = read(result_path, 0, 0o400, maximum=262144)
+        intent, outcome = json.loads(intent_raw), json.loads(result_raw)
+        need(set(intent) == {"approval_channel", "created_at_utc", "kind",
+                 "native_signed_receipt", "no_provider_mutation",
+                 "no_service_restart", "previous_source_sha", "source_sha",
+                 "targets"} and
+             intent["kind"] == "owner_approved_one_time_out_of_band_root_recovery"
+             and intent["approval_channel"] ==
+                 "authenticated ChatGPT Owner explicit one-time emergency exception"
+             and intent["native_signed_receipt"] is False
+             and intent["no_provider_mutation"] is True
+             and intent["no_service_restart"] is True
+             and set(outcome) == {"completed_at_utc", "native_signed_receipt",
+                 "rollback_preimages_retained", "source_sha", "status"}
+             and outcome["status"] == "installed_and_native_verified"
+             and outcome["native_signed_receipt"] is False
+             and outcome["rollback_preimages_retained"] is True
+             and outcome["source_sha"] == intent["source_sha"]
+             and isinstance(intent["source_sha"], str)
+             and re.fullmatch(r"[0-9a-f]{40}", intent["source_sha"])
+             and isinstance(intent["previous_source_sha"], str)
+             and re.fullmatch(r"[0-9a-f]{40}", intent["previous_source_sha"])
+             and intent["source_sha"] != intent["previous_source_sha"]
+             and set(observed) == set(p.REFRESH_TARGETS)
+             and json.loads(observed[p.CONFIG])["source_sha"] == intent["source_sha"],
+             "EMERGENCY_LINEAGE_EXACT_RECORD")
+        start = datetime.fromisoformat(intent["created_at_utc"])
+        end = datetime.fromisoformat(outcome["completed_at_utc"])
+        need(start.tzinfo is not None and end.tzinfo is not None and end >= start,
+             "EMERGENCY_LINEAGE_TIME")
+        expected = {p.CONFIG, p.REGISTRATION,
+                    p.TRUSTED / "tools/owner_objective_root_worker.py"}
+        targets = intent["targets"]
+        need(isinstance(targets, list) and len(targets) == len(expected),
+             "EMERGENCY_LINEAGE_TARGETS")
+        targets_by_path = {}
+        for target in targets:
+            need(isinstance(target, dict) and set(target) ==
+                 {"path", "uid", "mode", "before_sha256", "after_sha256"}
+                 and isinstance(target["path"], str),
+                 "EMERGENCY_LINEAGE_TARGET_FIELDS")
+            path = Path(target["path"])
+            need(path in expected and path not in targets_by_path
+                 and target["uid"] == 0
+                 and target["mode"] == oct(p.REFRESH_TARGETS[path][1])
+                 and all(isinstance(target[key], str)
+                         and re.fullmatch(r"[0-9a-f]{64}", target[key])
+                         for key in ("before_sha256", "after_sha256"))
+                 and target["before_sha256"] != target["after_sha256"]
+                 and target["after_sha256"] == p.hash_bytes(observed[path]),
+                 "EMERGENCY_LINEAGE_EXACT_FILES")
+            targets_by_path[path] = target
+        need(set(targets_by_path) == expected, "EMERGENCY_LINEAGE_TARGET_SET")
+        candidates = []
+        for path in p.LEDGER.iterdir():
+            match = re.fullmatch(r"([0-9a-f]{64})\.intent\.json", path.name)
+            if not match:
+                continue
+            scope_key = match.group(1)
+            row = json.loads(read(path, 0, 0o400, maximum=16_000_000))
+            scope = row.get("scope", {})
+            if (scope.get("action") != p.REFRESH_ACTION
+                    or scope.get("source_sha") != intent["previous_source_sha"]):
+                continue
+            result = json.loads(read(p.LEDGER / (scope_key + ".result.json"),
+                                     0, 0o400))
+            if result.get("status") != "refresh_verified":
+                continue
+            need(row.get("authority_kind") == "verified_original_teams_plan"
+                 and isinstance(row.get("teams_claim"), dict)
+                 and row.get("owner_oid") == p.OWNER_OID
+                 and row.get("scope_sha256") == scope_key
+                 and p.hash_bytes(p.canonical(scope)) == scope_key
+                 and result.get("scope_sha256") == scope_key,
+                 "EMERGENCY_LINEAGE_SIGNED_NATIVE_PARENT")
+            from tools.owner_objective_authority_enrollment import reference_fields
+            reference_fields(row["teams_claim"])
+            files = scope.get("files", [])
+            need(isinstance(files, list) and
+                 {str(f.get("path")) for f in files if isinstance(f, dict)}
+                     == {str(t) for t in p.REFRESH_TARGETS} and
+                 len(files) == len(p.REFRESH_TARGETS),
+                 "EMERGENCY_LINEAGE_SIGNED_FILE_SET")
+            hashes = {Path(f["path"]): f.get("after_sha256") for f in files}
+            need(all(hashes[path] ==
+                     (targets_by_path[path]["before_sha256"] if path in expected
+                      else p.hash_bytes(observed[path]))
+                     for path in p.REFRESH_TARGETS),
+                 "EMERGENCY_LINEAGE_SIGNED_BEFORE")
+            candidates.append(scope_key)
+        need(len(candidates) == 1, "EMERGENCY_LINEAGE_UNIQUE_PREDECESSOR")
+        return candidates[0], {
+            str(intent_path): p.hash_bytes(intent_raw),
+            str(result_path): p.hash_bytes(result_raw),
+        }
+
+    def _initial_teams_predecessor(self, row):
+        """Read the original typed Teams history, never mint or reuse authority."""
+        from tools import owner_objective_initial_anchor_teams as signed
+        from tools import owner_objective_maintenance_anchor as fixed
+        p = self.p
+        plan, reference = signed.restore_teams_initial_anchor_intent(row)
+        need(read(p.LEDGER/(reference["approval_id"]+".initial-teams-consumed.json"),
+                  0,0o400,maximum=16_000_000) == p.canonical(row),
+             "INITIAL_PREDECESSOR_ORIGINAL_CONSUMPTION")
+        signed.require_installed_signed_teams_only_channel()
+        pins, _ = fixed.verify_anchor()
+        before = json.loads(next(f.before for f in plan.files if f.path == p.CONFIG))
+        _, store, ports = fixed.context(p,pins,retained_config=before)
+        owner_raw = read(p.OWNER_POLICY,0,0o444,maximum=32768)
+        owner = signed.owner_from(owner_raw)
+        need(p.hash_bytes(owner_raw) == plan.evidence["unchanged_files"][str(p.OWNER_POLICY)]
+             and ports["current_owner_identity"](owner.tenant,owner.owner_oid) == owner.owner_principal,
+             "INITIAL_PREDECESSOR_CURRENT_OWNER")
+        original = store._read(store._plan(reference["approval_id"])/"verified-decision.json")
+        need(isinstance(original,dict) and isinstance(original.get("signed_envelope"),dict),
+             "INITIAL_PREDECESSOR_ORIGINAL_SIGNED_DECISION")
+        decision = signed.SignedInitialAnchorDecision(
+            store=store,approval_id=reference["approval_id"],
+            signed_envelope=original["signed_envelope"],verify_ports=ports,
+            clock=lambda:datetime.now(timezone.utc))
+        verified, outcome = decision.retained(plan)
+        need(verified == reference,"INITIAL_PREDECESSOR_ORIGINAL_TEAMS_CLAIM")
+        return plan, reference, outcome
+
+    def predecessor(self,observed,*,allow_emergency=False):
         p=self.p
         root_dir(p.LEDGER)
         config=json.loads(observed[p.CONFIG])
@@ -1087,15 +1240,28 @@ class RefreshHost(Host):
             if (scope["action"] not in (p.SUCCESSOR_ACTION,p.REFRESH_ACTION,p.ENROLLMENT_ACTION)
                     and not authority_action and not initial_action):continue
             if initial_action:
-                initial_plan, reference = p.restore_initial_anchor_intent(row)
-                verifier = InitialAnchorHost(p, initial_plan.source_sha, initial_plan.reviewed_sha)
-                verifier._verify_proof(initial_plan, row["signed_owner_proof"],
-                    at=datetime.fromisoformat(row["accepted_at"]), consumed_ids=())
-                need(read(verifier._consumed(reference["approval_id"]), 0, 0o400, maximum=16_000_000)
-                     == p.canonical(row), "INITIAL_PREDECESSOR_ORIGINAL_CONSUMPTION")
+                original_teams = row.get("authority_kind") == "verified_original_teams_initial_anchor"
+                if original_teams:
+                    initial_plan, reference, outcome = self._initial_teams_predecessor(row)
+                else:
+                    # Historical MCP records retain their original typed verifier.
+                    # Neither family may be relabelled as the other's authority.
+                    initial_plan, reference = p.restore_initial_anchor_intent(row)
+                    verifier = InitialAnchorHost(p, initial_plan.source_sha, initial_plan.reviewed_sha)
+                    verifier._verify_proof(initial_plan, row["signed_owner_proof"],
+                        at=datetime.fromisoformat(row["accepted_at"]), consumed_ids=())
+                    need(read(verifier._consumed(reference["approval_id"]), 0, 0o400, maximum=16_000_000)
+                         == p.canonical(row), "INITIAL_PREDECESSOR_ORIGINAL_CONSUMPTION")
                 completed = json.loads(read(p.LEDGER/(key+".result.json"), 0, 0o400))
                 if completed["status"] == "initial_anchor_admission_rollback_verified":
                     continue
+                if original_teams:
+                    need(outcome == dict(status="verified",
+                         **{name:reference[name] for name in (
+                             "approval_id","plan_fingerprint","step_index","claim_id")},
+                         candidate_sha=initial_plan.source_sha,scope_sha256=initial_plan.digest,
+                         manifest_sha256=p.initial_anchor_offer(initial_plan)["manifest_sha256"]),
+                         "INITIAL_PREDECESSOR_ORIGINAL_TEAMS_TERMINAL")
                 ready = json.loads(read(p.LEDGER/(key+".initial-ready.json"), 0, 0o400, maximum=262144))
                 need(completed == dict(scope_sha256=key, status="initial_anchor_admission_verified", reference=reference)
                      and set(ready) == {"scope_sha256","reference","status","consumer_readbacks"}
@@ -1128,6 +1294,11 @@ class RefreshHost(Host):
                 if all(entries.get(str(t),{}).get("after_sha256")==p.hash_bytes(raw)
                        for t,raw in observed.items()):
                     matches.append(key)
+        self._verified_emergency_lineage_hashes = {}
+        if not matches and allow_emergency:
+            parent, receipt_hashes = self._verified_emergency_lineage(observed)
+            matches.append(parent)
+            self._verified_emergency_lineage_hashes = receipt_hashes
         need(len(matches)==1,"REFRESH_EXACT_PREDECESSOR")
         return matches[0]
 
@@ -1811,8 +1982,8 @@ INITIAL_UNDELIVERED_PLAN_PROBE = """def initial_undelivered_plan(store,directory
   file.name:hashlib.sha256(w.root_read(file,0o600,maximum=196608)).hexdigest()}}
 """
 
-# Exactly the two earlier authenticated Root plans that the bounded recovery
-# can permanently revoke. No other revoked plan relaxes initial trust.
+# Two retained terminal revocations plus one exact separately authenticated
+# expired unclaimed follow-up. No other revoked plan relaxes initial trust.
 INITIAL_EXACT_REVOKED = {
     "planapproval-objective-628ee65648664fd9d562948d941c745c": (
         "628ee65648664fd9d562948d941c745c6cf2456b24aa392b914bdc18ac7f00c1",
@@ -1820,6 +1991,9 @@ INITIAL_EXACT_REVOKED = {
     "planapproval-objective-dfed6f08a83b93c6bcc7fc13d2660131": (
         "dfed6f08a83b93c6bcc7fc13d26601311cd4645efe852a6ff36ee664f214e7c8",
         "14acd22172fee71f084b9cce49fe1677f03c3e0b"),
+    "planapproval-objective-6e265f2aaee489d981c9534b7213b7dc": (
+        "6e265f2aaee489d981c9534b7213b7dcd17ab70b5056c838bea577dbc73b74fc",
+        "449fc18de4eff15ce31a144a615ed9630e197f90"),
 }
 INITIAL_EXACT_REVOKED_PROBE = """from datetime import datetime,timezone
 from tools.pmv4_teams_objective_admission import canonical
@@ -1832,7 +2006,10 @@ def verified_exact_two_revoked(store,directory,status,auth,machines,cfg):
    '93e4673eff3d780fbf44340994c7f421f61909dd'),
   'planapproval-objective-dfed6f08a83b93c6bcc7fc13d2660131':(
    'dfed6f08a83b93c6bcc7fc13d26601311cd4645efe852a6ff36ee664f214e7c8',
-   '14acd22172fee71f084b9cce49fe1677f03c3e0b')}
+   '14acd22172fee71f084b9cce49fe1677f03c3e0b'),
+  'planapproval-objective-6e265f2aaee489d981c9534b7213b7dc':(
+   '6e265f2aaee489d981c9534b7213b7dcd17ab70b5056c838bea577dbc73b74fc',
+   '449fc18de4eff15ce31a144a615ed9630e197f90')}
  assert directory.name in pinned
  names={f.name for f in directory.iterdir()}
  assert names=={'root-plan.lock','enrollment.json','verified-decision.json',
@@ -1878,7 +2055,8 @@ def verified_exact_two_revoked(store,directory,status,auth,machines,cfg):
  assert proof['plan_fingerprint']==original['plan_fingerprint']
  assert proof['evidence_sha256']==hashlib.sha256(canonical(
    {k:v for k,v in signed.items() if k!='signature'})).hexdigest()
- evidence={'schema':'root-expired-two-exact-cancel-v1','approval_id':directory.name,
+ evidence={'schema':('root-expired-one-followup-v1' if directory.name=='planapproval-objective-6e265f2aaee489d981c9534b7213b7dc' else 'root-expired-two-exact-cancel-v1'),
+     'approval_id':directory.name,
      'scope_sha256':args['scope_sha256'],'candidate_sha':args['candidate_sha'],
      'enrollment_sha256':hashlib.sha256(canonical(original)).hexdigest(),
      'signed_evidence_sha256':proof['evidence_sha256'],
@@ -1893,12 +2071,16 @@ INITIAL_READONLY_NATIVE_PROBE = REFRESH_PROBE.replace("store=RootObjectiveStore(
     "import fcntl,stat\nfrom contextlib import contextmanager\n" +
     INITIAL_READONLY_ROOT_STORE_CLASS + INITIAL_UNDELIVERED_PLAN_PROBE +
     INITIAL_EXACT_REVOKED_PROBE + "store=ReadOnlyStore()", 1).replace(
-    "    enrollment=store._enrollment(directory)\n",
-    "    undelivered=initial_undelivered_plan(store,directory)\n"
-    "    if undelivered is not None:\n"
+    "    if 'delivery.json' not in names:\n",
+    # The original Root stage writes enrollment.json BEFORE it makes the
+    # plan lock. Verify exactly that single-file first-trust state first;
+    # all other stages still follow their unchanged legacy lock gate.
+    "    if names == {'enrollment.json'}:\n"
+    "        undelivered=initial_undelivered_plan(store,directory)\n"
+    "        assert undelivered is not None\n"
     "        records[directory.name]=undelivered\n"
     "        continue\n"
-    "    enrollment=store._enrollment(directory)\n", 1)
+    "    if 'delivery.json' not in names:\n", 1)
 # Require the original signed revocation marker to verify before a historical
 # plan can appear as revoked in the initial Root scope snapshot.
 _probe_status="    plan_status=store.status(approval_id=directory.name)\n"
@@ -2049,7 +2231,7 @@ EXACT_UNIT_RECEIPT_SHA256 = "8dec7f4d523f86f573c8fb2d55bce2d2a6c4f45d65801d3d207
 
 
 def original_inflight_initial_signed_id(p):
-    """Select the one original Root execute packet; no Owner claim or write.
+    """Select the one original Root execute/readback packet; no claim or write.
 
     Original native/canonical receipt and cgroup validation stays in _settled.
     Without this exact self-binding, a signed plan is misread as foreign while
@@ -2063,7 +2245,7 @@ def original_inflight_initial_signed_id(p):
              "INITIAL_SIGNED_PACKET_BYTES")
         message = json.loads(raw)
         need(isinstance(message, dict), "INITIAL_SIGNED_PACKET_OBJECT")
-        if message.get("operation") != "execute":
+        if message.get("operation") not in ("execute", "readback"):
             continue
         aid = message.get("approval_id")
         need(set(message) == {
@@ -2232,8 +2414,14 @@ class InitialAnchorHost(RefreshHost):
                         or args.get("native_profile_sha256")!=reviewed["profile_sha256"]
                         or args.get("action_id")!=self.p.INITIAL_ANCHOR_ACTION
                         or args.get("scope_schema_id")!=self.p.INITIAL_ANCHOR_SCHEMA
-                        or args.get("component_id")!="approval-infrastructure"
-                        or enrolled["material"]["scope"]!=reviewed["scope"]):
+                        or args.get("component_id")!="approval-infrastructure"):
+                    continue
+                # Canonical PlanScope and native install scope are distinct.
+                # Bind the retained full plan to its original canonical row.
+                canonical=db.execute(
+                    "SELECT material_json FROM universal_plan_requests WHERE approval_id=?",
+                    (aid,)).fetchone()
+                if canonical is None or json.loads(canonical[0])!=enrolled["material"]:
                     continue
                 progress=db.execute(
                     "SELECT state,progress_json FROM universal_plan_progress WHERE approval_id=?",
@@ -2241,8 +2429,15 @@ class InitialAnchorHost(RefreshHost):
                 if progress is None or progress[0]!="indeterminate":
                     continue
                 detail=json.loads(progress[1])
+                # The original V1 first-trust handler intentionally leaves
+                # its signed Root claim pending for the authenticated bootstrap.
+                # Canonical readback may classify that exact pending claim as
+                # ProviderOutcomeIndeterminate; the immutable claim, signer,
+                # before-state and scope are independently checked below.
                 need(detail.get("reason_code") in
-                     ("native_readback_required","native_verified_receipt_pending")
+                     ("native_readback_required","native_verified_receipt_pending",
+                      "native_readback_ProviderOutcomeIndeterminate",
+                      "native_readback_ObjectiveRootRequestDenied")
                      and detail.get("completed_steps")==0
                      and detail.get("current_execution_id")==aid+"-0",
                      "INITIAL_FIXED_BOOTSTRAP_CANONICAL")
@@ -2706,7 +2901,9 @@ class InitialAnchorHost(RefreshHost):
                     need(approval_id not in records and proposal_raw is not None
                          and phase=="indeterminate" and progress is not None
                          and json.loads(progress).get("reason_code") in
-                             ("native_readback_required","native_verified_receipt_pending")
+                             ("native_readback_required","native_verified_receipt_pending",
+                              "native_readback_ProviderOutcomeIndeterminate",
+                              "native_readback_ObjectiveRootRequestDenied")
                          and isinstance(material,dict) and len(requests)==1
                          and requests[0]["arguments"].get("scope_sha256")==
                              own_claim["scope_sha256"]
@@ -2825,9 +3022,16 @@ class InitialAnchorHost(RefreshHost):
                               "decision_validation_OperationalError"))
                         and names == {"enrollment.json", "delivery-claim.json",
                                      "delivery.json", "verified-decision.json"})
+                    # The canonical continuation retries an unstarted native
+                    # step while indeterminate. Only its exact denied-readback
+                    # reason may reuse this still-valid, signed, unclaimed self;
+                    # all scope, no-effect and original before-state checks stay.
                     active_signed_unclaimed = (
                         own_signed == approval_id and now < cutoff
-                        and phase == "running" and progress is not None
+                        and progress is not None
+                        and (phase == "running" or (phase == "indeterminate"
+                             and json.loads(progress).get("reason_code") ==
+                                 "native_readback_ObjectiveRootRequestDenied"))
                         and names == {"enrollment.json","delivery-claim.json",
                                      "delivery.json","verified-decision.json"}
                         and json.loads(progress).get("completed_steps") == 0
@@ -3091,8 +3295,10 @@ class InitialAnchorHost(RefreshHost):
         git("merge-base", "--is-ancestor", cfg["source_sha"], self.candidate)
         need(all(observed[p.TRUSTED / name] == git("show", cfg["source_sha"] + ":" + name)
                  for name in p.TRUSTED_FILES), "INITIAL_OLD_WORKER_SOURCE")
-        predecessor = self.predecessor({path: observed[path] for path in p.REFRESH_TARGETS})
+        predecessor = self.predecessor(
+            {path: observed[path] for path in p.REFRESH_TARGETS}, allow_emergency=True)
         unchanged, grants = self.preserved(cfg)
+        unchanged.update(self._verified_emergency_lineage_hashes)
         self._owner()
         module, _ = initial_owner_verifier()
         key_meta = INITIAL_OWNER_KEY.lstat()
@@ -3211,7 +3417,9 @@ class InitialAnchorHost(RefreshHost):
                 continue
             uid = 1000 if path == p.APPROVAL_POLICY else 0
             modes = {p.APPROVAL_POLICY: 0o600, p.NATIVE_POLICY: 0o600, p.HOST_POLICY: 0o600,
-                     INITIAL_OWNER_LIB: 0o644, **{file: 0o644 for file in p.UNIT_SOURCES}}
+                     INITIAL_OWNER_LIB: 0o644, **{file: 0o644 for file in p.UNIT_SOURCES},
+                     ROOT_EMERGENCY_LINEAGE / "intent.json": 0o400,
+                     ROOT_EMERGENCY_LINEAGE / "result.json": 0o400}
             mode = stat.S_IMODE(path.lstat().st_mode) if path == INITIAL_OWNER_KEY else modes.get(path, 0o444)
             need(p.hash_bytes(read(path, uid, mode)) == digest, "INITIAL_PROTECTED_AUTHORITY_CHANGED")
         need(self._freeze() == plan.evidence["freeze_sha256"], "INITIAL_FREEZE_CHANGED")
@@ -3252,6 +3460,9 @@ class InitialAnchorHost(RefreshHost):
              "INITIAL_FOREIGN_CONSUMER")
         return row, current
 
+    def _settle_initial_receipts(self, plan):
+        """Typed Teams host may drain its original read-only receipt here."""
+
     def pause(self, plan, *, forward):
         self._retained(plan, forward=forward)
         self.pause_refresh()
@@ -3267,6 +3478,7 @@ class InitialAnchorHost(RefreshHost):
             if current["running"]:
                 run("/usr/bin/docker", "stop", "--time", "30", row["Id"], timeout=90)
             need(not self._consumer_exact(plan, name)[1]["running"], "INITIAL_CONSUMER_NOT_STOPPED")
+        self._settle_initial_receipts(plan)
         if forward:
             self._settled(plan.evidence["native"]["retained_plans"])
 

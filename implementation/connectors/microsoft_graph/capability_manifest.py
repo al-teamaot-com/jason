@@ -18,6 +18,7 @@ from orchestrator.provider_read_capability_catalog import (
     COMMUNICATION_MAIL_MESSAGE_SEARCH,
     COMMUNICATION_MAIL_MESSAGE_READ,
     COMMUNICATION_MAIL_ATTACHMENT_SEARCH,
+    COMMUNICATION_MAIL_ATTACHMENT_HASH_READ,
     MICROSOFT_GRAPH_PROVIDER,
 )
 
@@ -69,11 +70,16 @@ def build_microsoft_graph_manifest() -> IntegrationManifest:
                     SelectorDefinition("received_before", "Optional upper received-time bound."),
                     SelectorDefinition("message_id", "Durable Microsoft Graph message identifier.", verified_identity_required=True),
                     SelectorDefinition("page_size", "Maximum bounded records."),
+                    SelectorDefinition("search_text", "Optional full-text query over sender, subject, and body."),
+                    SelectorDefinition("page_cursor", "Provider continuation restricted to the same approved mailbox and original query."),
+                    SelectorDefinition("attachment_id", "Exact attachment ID on an approved mailbox message.", verified_identity_required=True),
+                    SelectorDefinition("max_bytes", "Maximum bounded embedded attachment size for hash-only read."),
                 ),
                 operations=(
-                    IntegrationOperation(operation_id="communication.mail.message.search",kind=OperationKind.SEARCH,capability_name=COMMUNICATION_MAIL_MESSAGE_SEARCH,description="Search bounded messages in an approved mailbox.",read_only=True,selector_names=("mailbox","sender","received_after","received_before","page_size"),collection_supported=True),
+                    IntegrationOperation(operation_id="communication.mail.message.search",kind=OperationKind.SEARCH,capability_name=COMMUNICATION_MAIL_MESSAGE_SEARCH,description="Search indexed sender, subject, and message-body content with governed continuation.",read_only=True,selector_names=("mailbox","sender","received_after","received_before","page_size","search_text","page_cursor"),collection_supported=True),
                     IntegrationOperation(operation_id="communication.mail.message.read",kind=OperationKind.READ,capability_name=COMMUNICATION_MAIL_MESSAGE_READ,description="Read one exact approved mailbox message.",read_only=True,selector_names=("mailbox","message_id")),
                     IntegrationOperation(operation_id="communication.mail.attachment.search",kind=OperationKind.SEARCH,capability_name=COMMUNICATION_MAIL_ATTACHMENT_SEARCH,description="Read attachment metadata without attachment content.",read_only=True,selector_names=("mailbox","message_id","page_size"),collection_supported=True),
+                    IntegrationOperation(operation_id="communication.mail.attachment.hash.read",kind=OperationKind.READ,capability_name=COMMUNICATION_MAIL_ATTACHMENT_HASH_READ,description="Compute one bounded embedded attachment SHA-256 without returning content.",read_only=True,selector_names=("mailbox","message_id","attachment_id","max_bytes")),
                 ),
                 observations=(ResourceObservation("mail_evidence","Subject, sender, timestamps, body for exact read, and attachment metadata."),),
                 relationships=("mail message -> procurement evidence",),

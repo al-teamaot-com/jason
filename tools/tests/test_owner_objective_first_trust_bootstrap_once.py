@@ -114,14 +114,11 @@ def test_one_approved_owner_and_signed_teams_handoff_uses_existing_root_transact
     result = once.execute(runtime, CANDIDATE, SCOPE, APPROVAL,
                           owner_auth=lambda: events.append("owner"))
     assert result["original_teams"] is True
-    assert [event[0] if isinstance(event,tuple) else event for event in events] == [
-        "owner", "write", "dispatch"]
-    assert events[1][1] == (runtime[1].ANCHOR_HANDOFF,
-                            None, b"same-original-teams-claim", 0o400)
-    assert events[2][1] == BODY
-    assert events[2][2]["files_sha256"] == {
+    assert [event[0] if isinstance(event, tuple) else event for event in events] == [
+        "owner", "dispatch"]
+    assert events[1][1] == BODY
+    assert events[1][2]["files_sha256"] == {
         "tools/owner_objective_root_worker.py": "b"*64}
-
 
 def test_changed_root_pins_after_original_claim_fail_closed(monkeypatch):
     runtime, events = ready(monkeypatch)
@@ -151,50 +148,39 @@ def test_existing_owner_authentication_failure_blocks_root_write(monkeypatch):
 
 def test_live_scope_drift_after_owner_auth_blocks_root_write(monkeypatch):
     runtime, events = ready(monkeypatch)
-    count = [0]
-    def original_claim(*args,**kwargs):
-        count[0] += 1
-        if count[0] == 1:
-            return runtime[1],runtime[2],runtime[4],BODY
-        return runtime[1],runtime[2],runtime[4],dict(BODY,scope_sha256="f"*64)
-    monkeypatch.setattr(once, "original_claim", original_claim)
-    with pytest.raises(PermissionError, match="ORIGINAL_TEAMS_CLAIM_CHANGED"):
+    def changed(*args):
+        raise PermissionError("ROOT_CURRENT_BEFORE_IMAGE_CHANGED")
+    runtime[4].dispatch_initial_teams_handoff = changed
+    with pytest.raises(PermissionError, match="ROOT_CURRENT_BEFORE_IMAGE_CHANGED"):
         once.execute(runtime, CANDIDATE, SCOPE, APPROVAL,
-                     owner_auth=lambda:events.append("owner"))
+                     owner_auth=lambda: events.append("owner"))
     assert events == ["owner"]
-
 
 def test_foreign_handoff_blocks_double_submission(monkeypatch):
     runtime, events = ready(monkeypatch)
     monkeypatch.setattr(once.os.path, "lexists", lambda path: True)
-    runtime[0].read=lambda *args: b"foreign-handoff"
-    with pytest.raises(PermissionError, match="FOREIGN_OR_CHANGED_ROOT_HANDOFF"):
+    runtime[0].read = lambda *args: b"foreign-handoff"
+    with pytest.raises(PermissionError, match="PREEXISTING_ROOT_HANDOFF_REQUIRES_RECOVERY"):
         once.execute(runtime, CANDIDATE, SCOPE, APPROVAL,
-                     owner_auth=lambda:events.append("owner"))
+                     owner_auth=lambda: events.append("owner"))
     assert events == ["owner"]
 
-
-def test_exact_existing_handoff_resumes_without_new_write(monkeypatch):
+def test_exact_existing_unconsumed_handoff_requires_original_recovery(monkeypatch):
     runtime, events = ready(monkeypatch)
     monkeypatch.setattr(once.os.path, "lexists", lambda path: True)
-    result=once.execute(runtime, CANDIDATE, SCOPE, APPROVAL,
-                        owner_auth=lambda:events.append("owner"))
-    assert result["original_teams"] is True
-    assert [e[0] if isinstance(e,tuple) else e for e in events] == [
-        "owner", "dispatch"]
-
+    with pytest.raises(PermissionError, match="PREEXISTING_ROOT_HANDOFF_REQUIRES_RECOVERY"):
+        once.execute(runtime, CANDIDATE, SCOPE, APPROVAL,
+                     owner_auth=lambda: events.append("owner"))
+    assert events == ["owner"]
 
 def test_terminal_failure_never_claims_completion_or_issues_new_vote(monkeypatch):
     runtime, events = ready(monkeypatch)
-    runtime[4].dispatch_initial_teams_handoff=lambda *args:(
+    runtime[4].dispatch_initial_teams_handoff = lambda *args: (
         (_ for _ in ()).throw(PermissionError("ROOT_ORIGINAL_CLAIM_INVALID")))
     with pytest.raises(PermissionError, match="ROOT_ORIGINAL_CLAIM_INVALID"):
         once.execute(runtime, CANDIDATE, SCOPE, APPROVAL,
-                     owner_auth=lambda:events.append("owner"))
-    assert events[0] == "owner"
-    assert events[1][0] == "write"
-    assert not any(event == "success" for event in events)
-
+                     owner_auth=lambda: events.append("owner"))
+    assert events == ["owner"]
 
 @pytest.mark.parametrize("output,retcode", [
     (b"f"*40 + b"\trefs/heads/main\n", 0),
@@ -225,6 +211,7 @@ def recovery_fixture(tmp_path):
     p = SimpleNamespace(
         LEDGER=tmp_path, ANCHOR=Path("/root/original"),
         ANCHOR_HANDOFF=tmp_path/"handoff.json")
+    p.ANCHOR_HANDOFF.write_text(__import__("json").dumps(BODY))
     original_plan = SimpleNamespace(source_sha=CANDIDATE,
                                     reviewed_sha=CANDIDATE,digest=SCOPE)
     install = SimpleNamespace(read=lambda path,*args,**kwargs:
@@ -590,6 +577,11 @@ def test_signed_root_preflight_requires_original_store_profile_and_intent_absent
                         else exact_read(path,*args,**kwargs))
     with pytest.raises(PermissionError,match="REGISTERED_REVIEW"):
         installed.main()
+    monkeypatch.setattr(installed,"read",exact_read)
+    monkeypatch.setattr(installed.os.path,"lexists",
+                        lambda path: path == host._path(plan,"intent"))
+    with pytest.raises(PermissionError,match="INITIAL_SIGNED_TEAMS_ALREADY_CONSUMED"):
+        installed.main()
 
 
 @pytest.mark.parametrize("uid,gid,mode",[
@@ -753,3 +745,711 @@ def test_original_first_trust_teams_claim_never_enters_legacy_maintenance_handof
     with pytest.raises(PermissionError,match="MAINTENANCE_CLAIM_CHANGED"):
         obj.execute(claim,reauthorize=lambda:bad)
     assert not list(tmp_path.iterdir())
+
+
+# The physical Root/systemd ports below use private UID1000 files and a service
+# state machine. Plan construction, original Ed25519 decision, Root store,
+# bootstrap, dispatcher, host, and idle predicate are the production functions.
+from contextlib import contextmanager
+from copy import deepcopy
+from datetime import datetime, timedelta, timezone
+import importlib.util
+import json
+import stat
+import types
+
+from test_pmv4_teams_objective_admission import case as lifecycle_gateway_case, NOW
+from test_owner_objective_initial_anchor import initial_args
+from tools import owner_objective_current_install as lifecycle_install
+from tools import owner_objective_current_install_plan as lifecycle_plan
+from tools import owner_objective_initial_anchor_teams as lifecycle_signed
+from tools import owner_objective_initial_anchor_teams_host as lifecycle_host
+from tools import owner_objective_maintenance_anchor as lifecycle_anchor
+from tools.owner_objective_authority_enrollment import reference_fields
+from tools.pmv4_teams_objective_store import RootObjectiveStore
+
+
+@pytest.fixture
+def signed_lifecycle(lifecycle_gateway_case, tmp_path, monkeypatch):
+    p = lifecycle_plan
+    private = tmp_path / "private-system"
+    private.mkdir()
+    repo = Path(__file__).resolve().parents[2]
+
+    def mapped(value):
+        if isinstance(value, Path) and value.is_absolute():
+            return private / str(value).lstrip("/")
+        if isinstance(value, dict):
+            return {mapped(key): mapped(item) for key, item in value.items()}
+        if isinstance(value, tuple):
+            return tuple(mapped(item) for item in value)
+        return value
+
+    for name, value in list(vars(p).items()):
+        replacement = mapped(value)
+        if replacement != value:
+            monkeypatch.setattr(p, name, replacement)
+
+    def safe(path):
+        path = Path(path)
+        assert path == private or private in path.parents
+        assert not path.is_symlink()
+        return path
+
+    def put(path, raw, mode):
+        path = safe(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(raw)
+        path.chmod(mode)
+
+    def read(path, uid, mode, maximum=1_000_000, empty=False, **kwargs):
+        path = safe(path)
+        info = path.lstat()
+        assert uid in (0, 1000)
+        assert stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+        assert info.st_nlink == 1 and stat.S_IMODE(info.st_mode) == mode
+        raw = path.read_bytes()
+        assert (0 if empty else 1) <= len(raw) <= maximum
+        return raw
+
+    def root_dir(path):
+        safe(path)
+        assert path.is_dir()
+
+    monkeypatch.setattr(lifecycle_install, "read", read)
+    monkeypatch.setattr(lifecycle_install, "root_dir", root_dir)
+    monkeypatch.setattr(lifecycle_anchor, "pinned_bytes",
+        lambda path, mode=0o444, maximum=2_000_000: read(path, 0, mode, maximum))
+
+    args = initial_args()
+    args["reviewed_sha"] = args["source_sha"]
+    owner_raw = (repo / "config/jason-owner-authorization-profile.json").read_bytes()
+    args["evidence"]["unchanged_files"][str(p.OWNER_POLICY)] = p.hash_bytes(owner_raw)
+    from tools import owner_objective_journal_admission as lifecycle_journal
+    from test_owner_objective_journal_admission import PrivateJournal
+    from test_owner_objective_initial_anchor import v1_enrollment_fixture
+    disk = PrivateJournal(tmp_path / "journal")
+    monkeypatch.setattr(lifecycle_journal, "_JournalHost", lambda: disk)
+    args["evidence"]["journal_admission"] = lifecycle_journal.inspect_before()
+    ticket = args["evidence"]["journal_admission"]["producer_before"]["jason-pmv4-ticket-core"]["container_id"]
+    original_ticket = disk.ticket_owner
+    disk.ticket_owner = lambda: dict(original_ticket(), container_id=ticket)
+    args["evidence"]["native"].update(staged_release="release-" + "f"*16,
+        staged_scope="6"*64,
+        peers={name: {"image": state["image"], "started_at": state["started_at"], "running": True}
+               for name, state in args["evidence"]["consumer_states"].items()})
+    plan = p.build_initial_anchor_plan(**args)
+    original_enrollment = p.build_enrollment_plan(**v1_enrollment_fixture())
+    policy = next(change.after for change in original_enrollment.activation_files
+                  if change.path == p.APPROVAL_POLICY)
+    put(p.APPROVAL_POLICY, policy, 0o600)
+    for change in plan.files:
+        if change.before is not None:
+            put(change.path, change.before, change.mode)
+    put(p.OWNER_POLICY, owner_raw, 0o444)
+    put(lifecycle_signed.RELEASE_POLICY if private in lifecycle_signed.RELEASE_POLICY.parents
+        else private / "release-policy.json",
+        b'{"schema_version":"1.0","production_freeze":false,"release_approval_channel":"signed_teams_owner_only"}',
+        0o644)
+    monkeypatch.setattr(lifecycle_signed, "RELEASE_POLICY", private / "release-policy.json")
+    p.LEDGER.mkdir(parents=True, exist_ok=True)
+    for name in args["evidence"]["enrollment_records"]:
+        suffix = name[len(args["evidence"]["enrollment_scope"]):]
+        put(p.LEDGER / name, suffix.encode(), 0o400)
+    for name in ("requests", "staging", "results", "processed"):
+        (p.SPOOL / name).mkdir(parents=True, exist_ok=True)
+    p.PRIVATE.mkdir(parents=True, exist_ok=True, mode=0o700)
+    p.PRIVATE.chmod(0o700)
+    store = RootObjectiveStore(root=p.PRIVATE, production=False)
+    profile = lifecycle_signed.reviewed_profile(plan)
+    registry = dict(policy_digest=profile.policy_digest,
+        allowed_components=frozenset({lifecycle_signed.COMPONENT}),
+        registered_profiles=(profile,))
+    enrolled, envelope, sign, gateway_verify = lifecycle_gateway_case
+    material = deepcopy(enrolled["material"])
+    material["requests"] = [{**material["requests"][0],
+        **profile.expected_steps()[0], "principal_id": p.SERVICE}]
+    material["scope"].update(policy_digest=profile.policy_digest,
+        allowed_capabilities=[lifecycle_signed.CONTRACT[0]],
+        expires_at=(NOW + timedelta(minutes=10)).isoformat())
+    aid = enrolled["approval_id"]
+    staged = store.stage(approval_id=aid, material=material,
+        at=NOW-timedelta(seconds=10), allowed_requesters=frozenset({p.SERVICE}),
+        native_preflight=lambda _: True, **registry)
+    store.record_delivery(approval_id=aid,
+        provider_message_id=enrolled["provider_message_id"], **registry)
+    envelope["interaction"]["selections"]["card_challenge"] = staged["card_instance_challenge"]
+    sign()
+    ports = dict(gateway_verify.ports, **registry)
+    claim = store.claim(approval_id=aid, step_index=0, signed_envelope=envelope,
+        at=NOW, verify_ports=ports, native_preflight=lambda *_: True)
+    store.retain_reviewed_offer(scope=plan.scope(), profile=profile, at=NOW)
+    offer = p.canonical(p.initial_anchor_offer(plan))
+    put(p.INITIAL_ANCHOR_OFFER, offer, 0o444)
+    put(p.LEDGER / (plan.digest + ".initial-offer.json"), offer, 0o400)
+    cfg = json.loads(next(change.before for change in plan.files if change.path == p.CONFIG))
+    pins = json.loads(next(change.before for change in plan.files if change.path == p.ANCHOR_CONFIG))
+    units = {p.UNITS[0]: "inactive", p.UNITS[1]: "active"}
+    events, locks, queued = [], [], []
+    timing = SimpleNamespace(now=NOW, race=True, injected=False, near=False, near_injected=False)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return timing.now
+
+    monkeypatch.setattr(lifecycle_host, "datetime", Clock)
+    monkeypatch.setattr(lifecycle_install.InitialAnchorHost, "clock",
+                        staticmethod(lambda: timing.now))
+    monkeypatch.setattr(lifecycle_install, "state", lambda unit: units[unit])
+
+    @contextmanager
+    def host_lock(self):
+        events.append("host-lock")
+        try:
+            yield SimpleNamespace(poll=lambda: None)
+        finally:
+            events.append("host-unlock")
+
+    @contextmanager
+    def anchor_lock(module):
+        assert module is p and not locks
+        locks.append("anchor")
+        events.append("anchor-lock")
+        try:
+            yield
+        finally:
+            locks.pop()
+            events.append("anchor-unlock")
+
+    def enqueue_receipt(observation_id, *, foreign=False):
+        message = dict(schema_version="1.0", operation="receipt", approval_id=aid,
+            step_index=0, signed_envelope=deepcopy(envelope), observation_id=observation_id)
+        if foreign:
+            message["approval_id"] = "planapproval-" + "f"*32
+        raw = p.canonical(message)
+        packet = p.SPOOL / "requests" / (p.hash_bytes(raw) + ".json")
+        put(packet, raw, 0o600)
+        queued.append(packet)
+        return packet
+
+    def inspect(self):
+        lifecycle_install.need(self._review_executor_ready(),
+                               "INITIAL_EXISTING_EXECUTOR_IDLE")
+        observed = {change.path: (read(change.path, change.uid, change.mode,
+                                      maximum=16_000_000)
+                                 if change.path.exists() else None)
+                    for change in plan.files}
+        current = p.build_initial_anchor_plan(**{**args, "observed": observed})
+        events.append("inspect-before")
+        if locks and timing.race and not timing.injected:
+            timing.injected = True
+            units[p.UNITS[0]] = "activating"
+            enqueue_receipt("a"*32)
+            events.append("periodic-receipt-start")
+        return current
+
+    monkeypatch.setattr(lifecycle_install.Host, "lock", host_lock)
+    monkeypatch.setattr(lifecycle_install.InitialAnchorHost, "inspect", inspect)
+    monkeypatch.setattr(lifecycle_install, "verify_bundle", lambda *a, **kw: p)
+    monkeypatch.setattr(lifecycle_anchor, "verify_anchor", lambda: (pins, p))
+    monkeypatch.setattr(lifecycle_anchor, "context", lambda *a, **kw: (cfg, store, ports))
+    monkeypatch.setattr(lifecycle_anchor, "exclusive", anchor_lock)
+    source = lifecycle_signed.sealed_initial_source_admission(
+        candidate_sha=plan.source_sha, reviewed_sha=plan.reviewed_sha)
+    monkeypatch.setattr(once.sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(once.sys.stdout, "isatty", lambda: True)
+
+    def authenticate():
+        events.append("owner-auth")
+        # Actual decision and current Owner remain checked by original_claim
+        # and SignedInitialAnchorDecision; this port replaces browser I/O only.
+        assert ports["current_owner_identity"](p.TENANT, p.OWNER_OID) == p.OWNER
+
+    def runtime(module=lifecycle_host):
+        return lifecycle_install, p, lifecycle_anchor, lifecycle_signed, module, reference_fields
+
+    return SimpleNamespace(p=p, plan=plan, store=store, profile=profile, aid=aid,
+        claim=claim, envelope=envelope, pins=pins, ports=ports, cfg=cfg, units=units,
+        events=events, queued=queued, timing=timing, read=read, put=put,
+        owner_auth=authenticate, runtime=runtime, source=source, repo=repo,
+        args=args, disk=disk, private=private, enqueue_receipt=enqueue_receipt)
+
+
+@pytest.fixture
+def native_lifecycle(signed_lifecycle, tmp_path, monkeypatch):
+    """Actual native transaction/store/settlement; disposable hardware ports."""
+    import sqlite3
+    from tools import owner_objective_root_worker as worker
+    c = signed_lifecycle
+    p, plan = c.p, c.plan
+    original = c.store._read(c.store._plan(c.aid) / "verified-decision.json")
+    enrollment = c.store._read(c.store._plan(c.aid) / "enrollment.json")
+    material = enrollment["material"]
+    p.APPROVAL_DB.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(p.APPROVAL_DB) as db:
+        db.execute("CREATE TABLE universal_plan_requests(approval_id TEXT,material_json TEXT)")
+        db.execute("INSERT INTO universal_plan_requests VALUES(?,?)", (c.aid, json.dumps(material)))
+        db.execute("CREATE TABLE universal_plan_progress(approval_id TEXT,state TEXT,progress_json TEXT)")
+        db.execute("INSERT INTO universal_plan_progress VALUES(?,?,?)", (c.aid, "indeterminate",
+            json.dumps(dict(reason_code="native_readback_ObjectiveRootRequestDenied",
+                            completed_steps=0, current_execution_id=c.aid+"-0"))))
+        db.execute("CREATE TABLE plan_proposals(approval_id TEXT,proposal_json TEXT)")
+        db.execute("INSERT INTO plan_proposals VALUES(?,?)", (c.aid,
+            json.dumps(dict(approval_id=c.aid, scope=material["scope"]))))
+        db.execute("CREATE TABLE approval_decision_receipts(approval_id TEXT,response_json TEXT)")
+        response = dict(approval_id=c.aid, decision="approve", channel="microsoft_teams",
+            authentication_evidence_hash=original["evidence_sha256"],
+            channel_response_id=c.envelope["message_id"], approver_identity_id=p.OWNER,
+            decided_at=NOW.isoformat())
+        db.execute("INSERT INTO approval_decision_receipts VALUES(?,?)", (c.aid, json.dumps(response)))
+        db.execute("CREATE TABLE plan_grants(approval_id TEXT,plan_id TEXT,approver TEXT,"
+                   "fingerprint TEXT,scope_json TEXT,decided_at TEXT)")
+        db.execute("INSERT INTO plan_grants VALUES(?,?,?,?,?,?)",
+            (c.aid, "plan-"+c.aid, p.OWNER, original["plan_fingerprint"],
+             json.dumps(material["scope"]), NOW.isoformat()))
+        db.execute("CREATE TABLE universal_plan_step_results(approval_id TEXT)")
+        db.execute("CREATE TABLE approval_continuation_claims(approval_id TEXT)")
+    reference = {name: c.claim[name] for name in (
+        "approval_id", "plan_fingerprint", "step_index", "claim_id", "owner_evidence_sha256")}
+    before_inspect = lifecycle_install.InitialAnchorHost.inspect
+
+    def inspect(host):
+        lifecycle_install.need(host._review_executor_ready(), "INITIAL_EXISTING_EXECUTOR_IDLE")
+        host._initial_root_claim = dict(reference=reference, scope_sha256=plan.digest,
+            manifest_sha256=p.initial_anchor_offer(plan)["manifest_sha256"])
+        host._initial_root_claim_record = dict(status="indeterminate")
+        # The actual canonical own-claim guard runs before every reconstructed
+        # hardware snapshot. Neither receipt/grant validation nor queue gates
+        # are replaced with an always-successful fixture.
+        host._settled({})
+        return before_inspect(host)
+
+    monkeypatch.setattr(lifecycle_install.InitialAnchorHost, "inspect", inspect)
+    monkeypatch.setattr(lifecycle_install, "datetime", lifecycle_host.datetime)
+    monkeypatch.setattr(lifecycle_install.InitialAnchorHost, "_freeze",
+                        lambda self: plan.evidence["freeze_sha256"])
+
+    def identity(host, grants, **kwargs):
+        assert tuple(grants) == tuple(plan.grants)
+        lifecycle_install.need(c.ports["current_owner_identity"](p.TENANT, p.OWNER_OID) == p.OWNER,
+                               "INITIAL_OWNER_POLICY_CHANGED")
+
+    monkeypatch.setattr(lifecycle_install.Host, "identity", identity)
+    states = deepcopy(plan.evidence["consumer_states"])
+    loaded = {name: json.loads(next(file.before for file in plan.files
+                                    if file.path == p.REGISTRATION))
+              for name in p.INITIAL_ANCHOR_CONSUMERS}
+    c.states = states
+    def container(host, name):
+        value = states[name]
+        current = {key: value[key] for key in value if key != "application_pid"}
+        return dict(Id=value["id"], Name="/"+name,
+                    State=dict(Running=value["running"], Health={"Status":"healthy"})), current
+    monkeypatch.setattr(lifecycle_install.InitialAnchorHost, "_container", container)
+
+    def systemctl(*args):
+        if args == ("stop", p.UNITS[1], p.UNITS[0]) and c.timing.near and not c.timing.near_injected:
+            c.timing.near_injected = True
+            assert (p.LEDGER / (c.aid + ".initial-teams-consumed.json")).exists()
+            assert (p.LEDGER / (plan.digest + ".intent.json")).exists()
+            assert not p.ANCHOR_HANDOFF.exists()
+            c.enqueue_receipt("b"*32, foreign=c.timing.near == "foreign")
+            c.units[p.UNITS[0]] = "activating"
+            c.events.append("near-quiescence-receipt")
+        c.events.append(("systemctl", *args))
+        if args[0] in ("stop", "start"):
+            for unit in args[1:]:
+                c.units[unit] = "inactive" if args[0] == "stop" else "active"
+        if args[0] == "is-enabled":
+            return b"enabled\n"
+        return b""
+    monkeypatch.setattr(lifecycle_install, "systemctl", systemctl)
+
+    actual_write = lifecycle_install.write_root
+    def write_root(path, before, after, mode):
+        if path == p.ANCHOR_HANDOFF:
+            assert (p.LEDGER / (c.aid + ".initial-teams-consumed.json")).exists()
+            assert (p.LEDGER / (plan.digest + ".intent.json")).exists()
+            assert all(c.units[unit] == "inactive" for unit in p.UNITS)
+            c.events.append("transport-after-durable-intent-and-quiescence")
+        return actual_write(path, before, after, mode)
+    monkeypatch.setattr(lifecycle_install, "write_root", write_root)
+
+    def run(*args, **kwargs):
+        if lifecycle_install.INITIAL_SETTLED_NATIVE_PROBE in args:
+            return b"{}"
+        if lifecycle_install.INITIAL_PROTECTED_NATIVE_PROBE in args:
+            observed = native_observation(None)
+            observed.pop("retained_plans")
+            return p.canonical(observed)
+        if args[-1] == "--verify-only":
+            c.events.append("verify-installed-anchor")
+            return b"{}"
+        assert args[0] == "/usr/bin/docker", args
+        action = args[1]
+        identity = args[2] if action == "start" else args[-1] if action == "stop" else args[4]
+        name = next(name for name, value in states.items() if value["id"] == identity)
+        if action in ("start", "stop"):
+            c.events.append((action, name))
+            states[name]["running"] = action == "start"
+            if action == "start":
+                states[name]["host_pid"] += 1
+                states[name]["application_pid"] += 1
+                states[name]["started_at"] = c.timing.now.isoformat()
+                loaded[name] = json.loads(p.REGISTRATION.read_bytes())
+            return b""
+        assert action == "exec" and args[-2] == lifecycle_install.INITIAL_NATIVE_HEALTH
+        reg = loaded[name]
+        proof = dict(schema_version="1.0", status="ready",
+            process_id=states[name]["application_pid"], workflow_ready=True,
+            registered_contracts=reg["contracts"])
+        for prefix, value in (("loaded", reg), ("current", json.loads(p.REGISTRATION.read_bytes()))):
+            proof.update({prefix+"_"+key: value[key]
+                for key in ("source_sha", "policy_digest", "requester_identity_id", "contracts")})
+            proof[prefix+"_approval_policy_digest"] = p.hash_bytes(p.APPROVAL_POLICY.read_bytes())
+        body = dict(status="ok", native_approval=proof)
+        if name == "jason-mcp-pilot":
+            body.update(service="jason-mcp", mode="read-only", write_tools_enabled=False,
+                        write_capabilities=[], mcp_path="/mcp")
+        return p.canonical(dict(http_status=200, body=body))
+
+    def native_observation(host):
+        observed = deepcopy(plan.evidence["native"])
+        for name, value in states.items():
+            observed["peers"][name].update(started_at=value["started_at"],
+                                          running=value["running"])
+        return observed
+
+    monkeypatch.setattr(lifecycle_install, "run", run)
+    monkeypatch.setattr(lifecycle_install.InitialAnchorHost, "native_observation", native_observation)
+    monkeypatch.setattr(lifecycle_install.InitialAnchorHost, "gates",
+                        lambda self: deepcopy(plan.evidence["gates"]))
+
+    def create_directory(host, path, uid, mode):
+        assert uid == 0 and path in plan.directories
+        assert not path.exists()
+        path.mkdir(mode=mode)
+    monkeypatch.setattr(lifecycle_install.Host, "create_directory", create_directory)
+    for path, mode in ((p.SPOOL/"requests", 0o700), (p.SPOOL/"staging", 0o700),
+                       (p.RESULTS, 0o755), (p.PRIVATE/"processed", 0o700)):
+        path.mkdir(parents=True, exist_ok=True)
+        path.chmod(mode)
+    monkeypatch.setattr(worker, "PRIVATE", p.PRIVATE)
+    monkeypatch.setattr(worker, "_INITIAL_FIRST_TRUST_OFFER", p.INITIAL_ANCHOR_OFFER)
+    monkeypatch.setattr(worker, "_INITIAL_FIRST_TRUST_LEDGER", p.LEDGER)
+    monkeypatch.setattr(worker, "datetime", lifecycle_host.datetime)
+    monkeypatch.setattr(worker, "root_read", lambda path, mode=0o600, maximum=196608:
+                        c.read(path, 0, mode, maximum))
+    staged_host = c.private / "sealed-stage/tools/owner_objective_initial_anchor_teams_host.py"
+    staged_worker = staged_host.with_name("owner_objective_root_worker.py")
+    c.put(staged_worker, next(file.after for file in plan.files if file.path ==
+                             p.TRUSTED / "tools/owner_objective_root_worker.py"), 0o444)
+    monkeypatch.setattr(lifecycle_host, "__file__", str(staged_host))
+    actual_module = importlib.util.module_from_spec
+    class QueueCustodyPort(types.ModuleType):
+        def __getattribute__(self, name):
+            value = super().__getattribute__(name)
+            if name == "drain_one":
+                return lambda config, context, **kwargs: value(config, context,
+                    **dict(kwargs, request_uid=os.getuid(), result_uid=os.getuid()))
+            return value
+    def queue_module(spec):
+        module = actual_module(spec)
+        if spec.name == "_jason_initial_signed_receipt_queue":
+            module.__class__ = QueueCustodyPort
+        return module
+    monkeypatch.setattr(importlib.util, "module_from_spec", queue_module)
+    actual_drain = worker.drain_one
+    def drain(config, context, **kwargs):
+        # Substitute only physical custody UID in the disposable queue.
+        return actual_drain(config, context, **dict(kwargs,
+            request_uid=os.getuid(), result_uid=os.getuid()))
+    monkeypatch.setattr(worker, "drain_one", drain)
+    handler = worker.ApprovalInfrastructureObjective(
+        c.store.reviewed_offer(lifecycle_signed.COMPONENT), c.cfg)
+    operations = worker.RegisteredNativeOperations((
+        worker.NativeOperationBinding(c.profile, handler),))
+    context = (c.store, operations, c.ports, {}, p.canonical)
+
+    def ordinary_receipt():
+        assert not c.p.ANCHOR_HANDOFF.exists()
+        assert not any(event == "anchor-lock" for event in c.events[-1:])
+        while worker.drain_one(c.cfg, context, spool=p.SPOOL, private=p.PRIVATE,
+                results_directory=p.RESULTS, processed_directory=p.PRIVATE/"processed"):
+            pass
+        c.units[p.UNITS[0]] = "inactive"
+        c.events.append("ordinary-receipt-drained")
+
+    elapsed = [0]
+    def sleep(seconds):
+        elapsed[0] += seconds
+        c.timing.now += timedelta(seconds=seconds)
+        ordinary_receipt()
+    monkeypatch.setattr(once, "time", SimpleNamespace(
+        monotonic=lambda: elapsed[0], sleep=sleep))
+    health_clock = [0]
+    def health_monotonic():
+        health_clock[0] += 1000
+        return health_clock[0]
+    monkeypatch.setattr(lifecycle_install, "time", SimpleNamespace(
+        monotonic=health_monotonic, sleep=lambda _: None))
+    c.ordinary_receipt = ordinary_receipt
+    c.reference = reference
+    return c
+
+
+def test_signed_lifecycle_admits_after_periodic_receipt_with_one_authentication(native_lifecycle):
+    c = native_lifecycle
+    c.timing.near = True
+    result = once.execute(c.runtime(), c.plan.source_sha, c.plan.digest, c.aid,
+                          owner_auth=c.owner_auth)
+    assert result == dict(status="initial_anchor_admission_verified",
+                         scope_sha256=c.plan.digest, original_teams=True)
+    assert c.events.count("owner-auth") == 1
+    assert c.events.count("ordinary-receipt-drained") == 1
+    assert c.store.status(approval_id=c.aid)["state"] == "verified_complete"
+    assert not c.p.ANCHOR_HANDOFF.exists()
+    assert all(file.path.read_bytes() == file.after for file in c.plan.files)
+    assert not tuple((c.p.SPOOL/"requests").iterdir())
+    assert c.units == {c.p.UNITS[0]: "inactive", c.p.UNITS[1]: "active"}
+    assert c.disk.saved["phase"] == "resumed"
+    assert c.events.count("near-quiescence-receipt") == 1
+    assert c.events.count("transport-after-durable-intent-and-quiescence") == 1
+    assert len(c.queued) == 2
+    for packet in c.queued:
+        response = json.loads((c.p.RESULTS/packet.name).read_bytes())
+        assert response["request_id"] == packet.stem
+        assert response["status"] == "denied"
+        assert response["execution_state"] == "indeterminate"
+        assert (c.p.PRIVATE/"processed"/packet.name).exists()
+    # A lost caller response after transport cleanup reuses the completed
+    # original claim and native journal, without a second authentication.
+    before = {path: path.read_bytes() for path in c.p.LEDGER.iterdir()}
+    recovered = once.recover(c.runtime(), c.plan.source_sha, c.plan.digest, c.aid)
+    assert recovered == result
+    assert c.events.count("owner-auth") == 1
+    assert {path: path.read_bytes() for path in c.p.LEDGER.iterdir()} == before
+    assert not c.p.ANCHOR_HANDOFF.exists()
+
+
+@pytest.mark.parametrize("changed", ["expiry", "owner", "source", "foreign_queue", "foreign_handoff"])
+def test_signed_lifecycle_preintent_change_cannot_publish_transport_or_authority(
+    native_lifecycle, changed
+):
+    c = native_lifecycle
+    c.timing.race = False
+    expected_files = {}
+    foreign = None
+    def authenticate():
+        nonlocal foreign
+        c.owner_auth()
+        if changed == "expiry":
+            c.timing.now += timedelta(minutes=11)
+        elif changed == "owner":
+            c.ports["current_owner_identity"] = lambda *_: "foreign-owner"
+        elif changed == "source":
+            current = json.loads(c.p.CONFIG.read_bytes())
+            current["source_sha"] = "0"*40 if current["source_sha"] != "0"*40 else "1"*40
+            c.put(c.p.CONFIG, c.p.canonical(current), 0o600)
+        elif changed == "foreign_queue":
+            foreign = c.enqueue_receipt("f"*32, foreign=True)
+        else:
+            foreign = c.p.ANCHOR_HANDOFF
+            c.put(foreign, b'{"scope_sha256":"foreign"}', 0o400)
+        expected_files.update({file.path: file.path.read_bytes() if file.path.exists() else None
+                               for file in c.plan.files})
+    with pytest.raises(PermissionError):
+        once.execute(c.runtime(), c.plan.source_sha, c.plan.digest, c.aid,
+                     owner_auth=authenticate)
+    assert c.events.count("owner-auth") == 1
+    assert not (c.p.LEDGER / (c.aid + ".initial-teams-consumed.json")).exists()
+    assert not (c.p.LEDGER / (c.plan.digest + ".intent.json")).exists()
+    assert not (c.p.LEDGER / (c.plan.digest + ".result.json")).exists()
+    assert {file.path: file.path.read_bytes() if file.path.exists() else None
+            for file in c.plan.files} == expected_files
+    assert not any(isinstance(event, tuple) and event[0] in ("systemctl", "stop", "start")
+                   for event in c.events)
+    if foreign is None:
+        assert not c.p.ANCHOR_HANDOFF.exists()
+    else:
+        assert foreign.exists()
+        if changed == "foreign_queue":
+            assert not (c.p.PRIVATE / "processed" / foreign.name).exists()
+            assert not (c.p.RESULTS / foreign.name).exists()
+    assert c.store.status(approval_id=c.aid)["state"] == "indeterminate"
+
+
+def test_signed_lifecycle_foreign_receipt_at_quiescence_is_preserved(native_lifecycle):
+    c = native_lifecycle
+    c.timing.race = False
+    c.timing.near = "foreign"
+    with pytest.raises(PermissionError, match="ROOT_FIRST_TRUST_BOOTSTRAP_CONSUMED_ROOT_ATTEMPT_REQUIRES_RECOVERY"):
+        once.execute(c.runtime(), c.plan.source_sha, c.plan.digest, c.aid,
+                     owner_auth=c.owner_auth)
+    assert c.events.count("owner-auth") == 1
+    assert len(c.queued) == 1
+    packet = c.queued[0]
+    assert packet.exists()
+    assert not (c.p.RESULTS / packet.name).exists()
+    assert not (c.p.PRIVATE / "processed" / packet.name).exists()
+    assert all((file.path.read_bytes() if file.path.exists() else None) == file.before
+               for file in c.plan.files)
+    assert (c.p.LEDGER / (c.aid + ".initial-teams-consumed.json")).exists()
+    assert c.store.status(approval_id=c.aid)["state"] == "indeterminate"
+
+
+@pytest.mark.parametrize("boundary", ["consumed_before_intent", "intent_before_transport"])
+def test_signed_lifecycle_interrupted_consumption_retains_original_recovery(
+    native_lifecycle, monkeypatch, boundary
+):
+    c = native_lifecycle
+    c.timing.race = False
+    consumed = c.p.LEDGER / (c.aid + ".initial-teams-consumed.json")
+    intent = c.p.LEDGER / (c.plan.digest + ".intent.json")
+    original_write = lifecycle_install.write_root
+    class PowerLoss(RuntimeError):
+        pass
+    def interrupted(path, before, after, mode):
+        if boundary == "intent_before_transport" and path == c.p.ANCHOR_HANDOFF:
+            raise PowerLoss("before original transport publication")
+        result = original_write(path, before, after, mode)
+        if boundary == "consumed_before_intent" and path == consumed:
+            raise PowerLoss("after original consumption fsync")
+        return result
+    monkeypatch.setattr(lifecycle_install, "write_root", interrupted)
+    with pytest.raises(PowerLoss):
+        once.execute(c.runtime(), c.plan.source_sha, c.plan.digest, c.aid,
+                     owner_auth=c.owner_auth)
+    retained = consumed.read_bytes()
+    assert intent.exists() == (boundary == "intent_before_transport")
+    assert not c.p.ANCHOR_HANDOFF.exists()
+    assert all((file.path.read_bytes() if file.path.exists() else None) == file.before
+               for file in c.plan.files)
+    restored, reference = lifecycle_signed.restore_teams_initial_anchor_intent(json.loads(retained))
+    assert restored == c.plan and reference == c.reference
+    monkeypatch.setattr(lifecycle_install, "write_root", original_write)
+    result = once.recover(c.runtime(), c.plan.source_sha, c.plan.digest, c.aid)
+    assert result == dict(status="initial_anchor_admission_rollback_verified",
+                         scope_sha256=c.plan.digest, original_teams=True)
+    assert c.events.count("owner-auth") == 1
+    assert consumed.read_bytes() == intent.read_bytes() == retained
+    assert not c.p.ANCHOR_HANDOFF.exists()
+    assert all((file.path.read_bytes() if file.path.exists() else None) == file.before
+               for file in c.plan.files)
+    assert c.store.status(approval_id=c.aid)["state"] == "verified_rolled_back"
+
+
+def test_signed_receipt_loader_preserves_canonical_legacy_worker(native_lifecycle, monkeypatch):
+    from tools import owner_objective_root_worker as worker
+    c = native_lifecycle
+    c.timing.race = False
+    row = lifecycle_signed.teams_initial_anchor_intent(
+        plan=c.plan, reference=c.reference, accepted_at=NOW.isoformat())
+    c.put(c.p.LEDGER / (c.aid + ".initial-teams-consumed.json"), c.p.canonical(row), 0o400)
+    c.put(c.p.LEDGER / (c.plan.digest + ".intent.json"), c.p.canonical(row), 0o400)
+    for unit in c.units:
+        c.units[unit] = "inactive"
+    for state in c.states.values():
+        state["running"] = False
+    packet = c.enqueue_receipt("c"*32)
+    canonical = sys.modules["tools.owner_objective_root_worker"]
+    process = worker.process
+    classes = worker.RegisteredNativeOperations, worker.NativeOperationBinding
+    def legacy_drain(config, context, *, spool, private, results_directory, processed_directory):
+        pytest.fail("the canonical legacy queue must not receive the new selector")
+    monkeypatch.setattr(worker, "drain_one", legacy_drain)
+    decision = lifecycle_signed.SignedInitialAnchorDecision(
+        store=c.store, approval_id=c.aid, signed_envelope=c.envelope,
+        verify_ports=c.ports, clock=lambda: c.timing.now)
+    host = lifecycle_host.TeamsInitialAnchorHost(c.p, c.plan.source_sha,
+        c.plan.reviewed_sha, decision=decision, pinned_generation=c.source)
+    host._initial_row = row
+    with host.lock():
+        host._settle_initial_receipts(c.plan)
+    assert sys.modules["tools.owner_objective_root_worker"] is canonical
+    assert worker.process is process and worker.drain_one is legacy_drain
+    assert (worker.RegisteredNativeOperations, worker.NativeOperationBinding) == classes
+    assert "_jason_initial_signed_receipt_queue" not in sys.modules
+    assert not packet.exists()
+    assert (c.p.PRIVATE / "processed" / packet.name).exists()
+    response = json.loads((c.p.RESULTS / packet.name).read_bytes())
+    assert response["request_id"] == packet.stem
+    assert response["status"] == "denied" and response["execution_state"] == "indeterminate"
+    assert c.store.status(approval_id=c.aid)["state"] == "indeterminate"
+
+
+@pytest.mark.parametrize("change", ["removed", "extant", "broken_symlink", "custody"])
+def test_original_receipt_classifier_only_tolerates_completed_unlink(
+    signed_lifecycle, monkeypatch, change
+):
+    c = signed_lifecycle
+    packet = c.enqueue_receipt("d"*32)
+    reference = {name: c.claim[name] for name in (
+        "approval_id", "plan_fingerprint", "step_index", "claim_id", "owner_evidence_sha256")}
+    original_read = lifecycle_install.read
+    def raced_read(path, *args, **kwargs):
+        if path != packet:
+            return original_read(path, *args, **kwargs)
+        if change == "custody":
+            raise PermissionError("IMMUTABLE_CUSTODY_CHANGED")
+        if change == "removed":
+            path.unlink()
+        elif change == "broken_symlink":
+            path.unlink()
+            path.symlink_to(path.with_name("absent-target"))
+        raise FileNotFoundError(path)
+    monkeypatch.setattr(lifecycle_install, "read", raced_read)
+    body = dict(scope_sha256=c.plan.digest, reference=reference)
+    if change == "removed":
+        assert once.original_receipts_only(c.runtime(), body) is True
+        assert not os.path.lexists(packet)
+    else:
+        error = PermissionError if change == "custody" else FileNotFoundError
+        with pytest.raises(error):
+            once.original_receipts_only(c.runtime(), body)
+        assert os.path.lexists(packet)
+    assert not c.p.RESULTS.exists() or not tuple(c.p.RESULTS.iterdir())
+    assert not (c.p.PRIVATE / "processed").exists() or not tuple(
+        (c.p.PRIVATE / "processed").iterdir())
+
+
+def test_signed_queue_busy_retry_releases_lock_before_fresh_preflight(
+    native_lifecycle, monkeypatch
+):
+    c = native_lifecycle
+    c.timing.race = False
+    original_inspect = lifecycle_install.InitialAnchorHost.inspect
+    reasons = []
+    class BeforeConsumption(RuntimeError):
+        pass
+    def inspect(host):
+        try:
+            current = original_inspect(host)
+        except PermissionError as exc:
+            reasons.append(str(exc))
+            raise
+        if "ordinary-receipt-drained" in c.events:
+            raise BeforeConsumption("fresh actual settlement passed after ordinary drain")
+        return current
+    monkeypatch.setattr(lifecycle_install.InitialAnchorHost, "inspect", inspect)
+    def authenticate():
+        c.owner_auth()
+        c.enqueue_receipt("e"*32)
+        assert c.units[c.p.UNITS[0]] == "inactive"
+    with pytest.raises(BeforeConsumption):
+        once.execute(c.runtime(), c.plan.source_sha, c.plan.digest, c.aid,
+                     owner_auth=authenticate)
+    assert reasons == ["NATIVE_OBJECTIVE_INSTALL_INITIAL_BOOTSTRAP_QUEUE_BUSY"]
+    assert c.events.count("owner-auth") == 1
+    assert c.events.count("ordinary-receipt-drained") == 1
+    assert not c.p.ANCHOR_HANDOFF.exists()
+    assert not (c.p.LEDGER / (c.aid + ".initial-teams-consumed.json")).exists()
+    assert not (c.p.LEDGER / (c.plan.digest + ".intent.json")).exists()
+    assert not tuple((c.p.SPOOL / "requests").iterdir())
+    packet = c.queued[0]
+    assert (c.p.PRIVATE / "processed" / packet.name).exists()
+    response = json.loads((c.p.RESULTS / packet.name).read_bytes())
+    assert response["status"] == "denied" and response["execution_state"] == "indeterminate"
+    assert all((file.path.read_bytes() if file.path.exists() else None) == file.before
+               for file in c.plan.files)

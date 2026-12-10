@@ -102,6 +102,7 @@ IDENTITY_DIRECTORY_ROLE_MEMBERS_SEARCH = "identity.directory.role.members.search
 COMMUNICATION_MAIL_MESSAGE_SEARCH = "communication.mail.message.search"
 COMMUNICATION_MAIL_MESSAGE_READ = "communication.mail.message.read"
 COMMUNICATION_MAIL_ATTACHMENT_SEARCH = "communication.mail.attachment.search"
+COMMUNICATION_MAIL_ATTACHMENT_HASH_READ = "communication.mail.attachment.hash.read"
 
 
 IT_GLUE_CAPABILITIES = frozenset(
@@ -192,6 +193,7 @@ MICROSOFT_GRAPH_MAIL_CAPABILITIES = frozenset(
         COMMUNICATION_MAIL_MESSAGE_SEARCH,
         COMMUNICATION_MAIL_MESSAGE_READ,
         COMMUNICATION_MAIL_ATTACHMENT_SEARCH,
+        COMMUNICATION_MAIL_ATTACHMENT_HASH_READ,
     }
 )
 
@@ -1195,14 +1197,14 @@ def _capability_definitions(now: datetime) -> tuple[CapabilityDefinition, ...]:
             now=now,
             capability_name=COMMUNICATION_MAIL_MESSAGE_SEARCH,
             display_name="Search Approved Mailbox Messages",
-            business_purpose="Search bounded messages in one explicitly approved AOT mailbox for operational evidence.",
+            business_purpose="Search sender, subject, and message-body text in one explicitly approved AOT mailbox, continuing all available result pages.",
             resource_types="communication_mail_message,email_message,mailbox_message",
             operation="search",
-            selector_keys="mailbox,sender,received_after,received_before,page_size",
-            fact_hints="mailbox,email,message,vendor order,ETA,shipping,tracking,backorder,invoice,delivery",
+            selector_keys="mailbox,sender,received_after,received_before,page_size,search_text,page_cursor",
+            fact_hints="mailbox,email,message,mail body,full text,email content,receipt,invoice,vendor order,ETA,shipping,tracking,backorder,delivery",
             authoritative_change_sources=ms,
             collection_fact="mail messages",
-            canonical_facts="id,subject,sender,received_at,has_attachments,internet_message_id,conversation_id",
+            canonical_facts="id,subject,sender,received_at,has_attachments,internet_message_id,conversation_id,folder_id,next_page_cursor,coverage_complete",
         ),
         _read_capability(
             now=now,
@@ -1214,7 +1216,7 @@ def _capability_definitions(now: datetime) -> tuple[CapabilityDefinition, ...]:
             selector_keys="mailbox,message_id",
             fact_hints="email body,message body,vendor update,order confirmation,ETA,shipping,tracking,invoice",
             authoritative_change_sources=ms,
-            canonical_facts="id,subject,sender,received_at,body_type,body,body_preview",
+            canonical_facts="id,subject,sender,received_at,body_type,body,body_preview,folder_id,folder_name",
         ),
         _read_capability(
             now=now,
@@ -1228,6 +1230,18 @@ def _capability_definitions(now: datetime) -> tuple[CapabilityDefinition, ...]:
             authoritative_change_sources=ms,
             collection_fact="mail attachment metadata",
             canonical_facts="id,name,content_type,size,is_inline,modified_at",
+        ),
+        _read_capability(
+            now=now,
+            capability_name=COMMUNICATION_MAIL_ATTACHMENT_HASH_READ,
+            display_name="Hash Exact Mail Attachment",
+            business_purpose="Compute SHA-256 of one bounded non-inline file attachment in an approved mailbox without exposing content.",
+            resource_types="communication_mail_attachment,email_attachment",
+            operation="read",
+            selector_keys="mailbox,message_id,attachment_id,max_bytes",
+            fact_hints="mail attachment hash,invoice provenance,document checksum,sha256",
+            authoritative_change_sources=ms,
+            canonical_facts="mailbox,message_id,attachment_id,sha256,size_bytes,content_exposed",
         ),
     )
 

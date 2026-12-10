@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from hashlib import sha256
 import importlib.util
+import base64
+import binascii
 import json
 import os
 from pathlib import Path
@@ -183,6 +185,21 @@ def current_registration(config):
                 and config.get("controller_reviewed_offers") is True)):
         raise PermissionError("OBJECTIVE_CURRENT_REGISTRATION")
     contracts = dict(CURRENT_CONTRACTS)
+    controller_version = config.get("controller_contract_version", "1.0.0")
+    if controller_version not in ("1.0.0", "2.0.0"):
+        raise PermissionError("OBJECTIVE_CONTROLLER_CONTRACT_VERSION")
+    if controller_version == "2.0.0":
+        # Exact-source case-specific extension, no generic new approval route.
+        from tools import pmv4_objective_controller_upgrade as controller
+        if ("coordinated-controller" not in operations
+                or config.get("controller_reviewed_offers") is not True
+                or config.get("controller_contract_action") != controller.FINANCE_ACTION
+                or config.get("controller_contract_scope_schema") != controller.FINANCE_SCOPE_SCHEMA):
+            raise PermissionError("OBJECTIVE_CONTROLLER_V2_LORI_ONLY")
+        contracts["coordinated-controller"] = (controller.CAPABILITY, controller_version)
+    elif ("controller_contract_action" in config
+          or "controller_contract_scope_schema" in config):
+        raise PermissionError("OBJECTIVE_CONTROLLER_V1_NO_EXTENSION")
     version = config.get("maintenance_contract_version", "1.0.0")
     if version not in ("1.0.0", "2.0.0"):
         raise PermissionError("OBJECTIVE_MAINTENANCE_CONTRACT_VERSION")
@@ -243,7 +260,9 @@ def current_runtime(config, files, authenticator, machines, *, recover_interrupt
                 # only when no original card or unresolved claim would be lost.
                 store.require_review_replaceable(offered, at=datetime.now(timezone.utc))
             else:
-                action = ControllerUpgradeObjective(scope, config["policy_digest"])
+                version = config.get("controller_contract_version", "1.0.0")
+                options = ({"contract_version": version} if version == "2.0.0" else {})
+                action = ControllerUpgradeObjective(scope, config["policy_digest"], **options)
                 if offered is not None and action.profile.sha256 != offered["profile_sha256"]:
                     raise PermissionError("OBJECTIVE_REVIEWED_CONTROLLER_POLICY_CHANGED")
                 if recover_interrupted:
@@ -462,6 +481,188 @@ def admitted_maintenance_pairs():
     return frozenset(pairs)
 
 
+# Historical V1 first-trust no-effect proof. This is a readback of the
+# existing signed, Root-owned scope, not a second execution/release route.
+_INITIAL_FIRST_TRUST_OFFER = Path(
+    "/etc/jason-owner-release/coordinated-readback/initial-independent-anchor-offer.json")
+_INITIAL_FIRST_TRUST_LEDGER = Path(
+    "/etc/jason-owner-release/native-objective-current-install-ledger")
+_INITIAL_ROTATION_LEDGER = Path("/var/lib/jason-owner-release/root-anchor-rotation")
+
+
+
+def _verified_later_root_rotation(changed, intent, terminal, signed_expires_at):
+    """Only the sealed before-images of a verified, later Root rotation count.
+
+    This is historical evidence, not authority to execute the expired claim.
+    Its native intent was committed before any Root trust mutation.
+    """
+    try:
+        scope = intent["scope"]
+        source = "existing_owner_identity_and_native_source_verifier"
+        owner = json.loads(root_read(CONFIG, 0o600))["owner_oid"]
+        if (intent.get("owner_oid") != owner or
+                intent.get("source") != source or
+                intent.get("phase") != "intent_before_any_root_mutation" or
+                intent.get("listener_before") != "active" or
+                scope.get("action") != "ROTATE-EXACT-ROOT-ANCHOR-CLOSURE" or
+                scope.get("effects") != "rotate-only-current-pinned-anchor-closure" or
+                any(scope.get(key) is not False for key in (
+                    "new_files_allowed", "standing_authority",
+                    "breaker_mutations_allowed",
+                    "production_application_mutations_allowed",
+                    "new_capabilities_or_grants_allowed",
+                    "automatic_retry_budget_reset_allowed"))):
+            return False
+        scope_sha = sha256(json.dumps(scope, sort_keys=True,
+            separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+        if (intent.get("scope_sha256") != scope_sha or
+                terminal.get("scope_sha256") != scope_sha or
+                terminal.get("scope") != scope or
+                terminal.get("status") != "verified" or
+                datetime.fromisoformat(intent["authenticated_at"]) <
+                    datetime.fromisoformat(signed_expires_at) or
+                datetime.fromisoformat(terminal["at"]) <
+                    datetime.fromisoformat(intent["authenticated_at"])):
+            return False
+        images, targets = intent["images"], scope["root_targets"]
+        if (type(images) is not list or type(targets) is not list or
+                len(images) != len(targets) or
+                len(images) != len(changed) or not 1 <= len(changed) <= 16):
+            return False
+        actual_paths = set()
+        for item, target in zip(images, targets):
+            path = item["path"]
+            if (path in actual_paths or path not in changed or
+                    set(item) != {"path", "before", "after", "mode"} or
+                    set(target) != {"path", "before_sha256", "after_sha256",
+                                     "uid", "gid", "mode"} or
+                    target["path"] != path or target["uid"] != 0 or
+                    target["gid"] != 0 or
+                    target["mode"] != item["mode"]):
+                return False
+            original_sha, current_sha, original_mode = changed[path]
+            if item["mode"] != original_mode:
+                return False
+            before = base64.b64decode(item["before"], validate=True)
+            after = base64.b64decode(item["after"], validate=True)
+            if (sha256(before).hexdigest() != original_sha or
+                    sha256(after).hexdigest() != current_sha or
+                    sha256(before).hexdigest() != target["before_sha256"] or
+                    sha256(after).hexdigest() != target["after_sha256"]):
+                return False
+            if root_read(Path(path), int(original_mode, 8),
+                         maximum=16_000_000) != after:
+                return False
+            actual_paths.add(path)
+        return actual_paths == set(changed)
+    except (KeyError, TypeError, ValueError, OSError, binascii.Error):
+        return False
+
+
+def _later_rotation_preserves_original_before(changed, claim):
+    """Fail closed unless one already-verified Root-owned transaction matches."""
+    try:
+        # The later maintenance must have been authenticated after the
+        # original signed claim's expiry, not merely at some arbitrary time.
+        enrolled = json.loads(root_read(
+            PRIVATE / claim["approval_id"] / "enrollment.json", 0o600))
+        signed_expires_at = enrolled["material"]["scope"]["expires_at"]
+        meta = _INITIAL_ROTATION_LEDGER.lstat()
+        if (_INITIAL_ROTATION_LEDGER.is_symlink() or
+                not stat.S_ISDIR(meta.st_mode) or
+                meta.st_uid != 0 or meta.st_gid != 0 or
+                stat.S_IMODE(meta.st_mode) != 0o700):
+            return False
+        results = sorted(_INITIAL_ROTATION_LEDGER.glob("*.result.json"))
+        if not 1 <= len(results) <= 32:
+            return False
+        matches = 0
+        for result in results:
+            identifier = result.name[:-len(".result.json")]
+            if not _ID.fullmatch(identifier):
+                return False
+            raw = root_read(result, 0o400, maximum=65536)
+            terminal = json.loads(raw)
+            if terminal.get("status") != "verified":
+                continue
+            intent_path = _INITIAL_ROTATION_LEDGER / (identifier + ".intent.json")
+            intent = json.loads(root_read(intent_path, 0o400,
+                                          maximum=2_000_000))
+            if (intent.get("scope_sha256") != identifier or
+                    terminal.get("scope_sha256") != identifier):
+                return False
+            if _verified_later_root_rotation(changed, intent, terminal, signed_expires_at):
+                matches += 1
+        return matches == 1
+    except (KeyError, TypeError, ValueError, OSError, binascii.Error):
+        return False
+
+
+def original_initial_no_effect(claim, offer):
+    """Return True only for the original first-trust scope with no native effect."""
+    args = offer["profile"]["steps"][0]["arguments"]
+    signed_args = claim.get("step_material", {}).get("arguments", {})
+    if (claim.get("step_index") != 0 or type(signed_args) is not dict
+            or signed_args.get("native_profile_sha256") != offer["profile_sha256"]
+            or {key: value for key, value in signed_args.items()
+                if key != "native_profile_sha256"} != args):
+        return False
+    retained = json.loads(root_read(_INITIAL_FIRST_TRUST_OFFER, 0o444, maximum=16_000_000))
+    scope = offer["scope"]
+    digest = sha256(json.dumps(scope, sort_keys=True, separators=(",", ":"),
+                               allow_nan=False).encode()).hexdigest()
+    if (retained.get("scope") != scope or retained.get("scope_sha256") != digest
+            or args.get("scope_sha256") != digest
+            or args.get("action_id") != "ADMIT-EXACT-INITIAL-INDEPENDENT-ANCHOR"
+            or args.get("scope_schema_id") != "initial-independent-anchor-admission-v1"
+            or args.get("candidate_sha") != retained.get("candidate_sha")
+            or args.get("rollback_sha") != retained.get("rollback_sha")
+            or args.get("manifest_sha256") != retained.get("manifest_sha256")):
+        return False
+    files = scope.get("files")
+    directories = scope.get("directories")
+    # The already signed initial V1 scope contained 28 retained files, 32
+    # absent target files and three absent target directories. Fail closed
+    # for any different scope instead of expanding this recovery authority.
+    if (not isinstance(files, list) or len(files) != 60 or
+            sum(row.get("before_sha256") is None for row in files) != 32 or
+            not isinstance(directories, list) or len(directories) != 3 or
+            len({row.get("path") for row in files}) != 60):
+        return False
+    if any(os.path.lexists(path) for path in (
+            PRIVATE / "maintenance-handoff.json",
+            *(_INITIAL_FIRST_TRUST_LEDGER / (digest + ext) for ext in
+              (".intent.json", ".result.json", ".initial-ready.json")))):
+        return False
+    changed = {}
+    for row in files:
+        if set(row) != {"path", "uid", "mode", "before_sha256", "after_sha256"}:
+            return False
+        path = Path(row["path"])
+        if (not path.is_absolute() or ".." in path.parts or
+                row["uid"] != 0 or row["mode"] not in
+                ("0o400", "0o444", "0o600", "0o644")):
+            return False
+        if row["before_sha256"] is None:
+            if os.path.lexists(path):
+                return False
+        else:
+            if not os.path.lexists(path) or path.resolve(strict=True) != path:
+                return False
+            current = sha256(root_read(path, int(row["mode"], 8),
+                                       maximum=16_000_000)).hexdigest()
+            if current != row["before_sha256"]:
+                changed[str(path)] = (row["before_sha256"], current, row["mode"])
+    for row in directories:
+        if (set(row) != {"path", "uid", "mode"} or
+                row["uid"] != 0 or row["mode"] != "0o755" or
+                not Path(row["path"]).is_absolute() or
+                os.path.lexists(row["path"])):
+            return False
+    return not changed or _later_rotation_preserves_original_before(changed, claim)
+
+
 class ApprovalInfrastructureObjective:
     """The existing worker only reviews/claims; the fixed launcher executes.
 
@@ -563,9 +764,10 @@ class ApprovalInfrastructureObjective:
     def prove_unattempted(self,claim):
         # A claim alone is not a native write. A handoff or native intent
         # belongs exclusively to the stable consumer, including recovery.
-        operation=("preflight-initial-teams" if self._initial_teams_first_root
-                   else "preflight")
-        return anchor_call(operation,self.profile.steps[0]["arguments"]["scope_sha256"])=={"ready":True}
+        if self._initial_teams_first_root:
+            return original_initial_no_effect(claim, self.offer)
+        return anchor_call("preflight",
+                           self.profile.steps[0]["arguments"]["scope_sha256"])=={"ready":True}
 
     def readback(self,claim):
         path=PRIVATE/claim["approval_id"]/("outcome-"+str(claim["step_index"])+".json")
@@ -796,16 +998,27 @@ def process(message: dict, config: dict, context) -> dict:
         # Staging a typed, independently reviewed offer is non-mutating with
         # respect to application/authority policy. No request selects code,
         # file paths, grants, scope bytes or an approval decision.
-        if (set(message)&prepare_selectors or message["component_id"] != "coordinated-controller"
+        controller_version = config.get("controller_contract_version", "1.0.0")
+        exact_v2 = (message.get("action_id"), message.get("scope_schema_id")) == (
+            "ENABLE-EXACT-LORI-FINANCE-NATIVE-RELEASE-PROFILE",
+            "finance-lori-controller-source-extension-v1")
+        if ((set(message)&prepare_selectors != prepare_selectors
+             if controller_version == "2.0.0"
+             else bool(set(message)&prepare_selectors))
+                or (controller_version == "2.0.0" and not exact_v2)
+                or message["component_id"] != "coordinated-controller"
                 or config.get("controller_reviewed_offers") is not True
                 or "coordinated-controller" not in config.get("operations", [])
                 or ports["current_owner_identity"](config["tenant_id"], config["owner_oid"]) !=
                    config["owner_identity_id"]):
             raise PermissionError("OBJECTIVE_PREPARE_NOT_REGISTERED")
         from tools.pmv4_objective_controller_upgrade import prepare_reviewed_scope
+        options = ({"contract_version": controller_version}
+                   if controller_version == "2.0.0" else {})
         scope, profile = prepare_reviewed_scope(installer_sha=config["source_sha"],
             candidate_sha=message["candidate_sha"], reviewed_sha=message["reviewed_sha"],
-            rollback_sha=message["rollback_sha"], policy_digest=ports["policy_digest"])
+            rollback_sha=message["rollback_sha"], policy_digest=ports["policy_digest"],
+            **options)
         row = store.retain_reviewed_offer(scope=scope, profile=profile, at=now)
         return {"profile": row["profile"], "profile_sha256": row["profile_sha256"],
                 "expected_steps": list(profile.expected_steps())}
@@ -1022,9 +1235,32 @@ def open_directory_no_links(path):
 
 def drain_one(config, context, *, spool=SPOOL, private=PRIVATE,
               request_uid=1000, result_uid=0, results_directory=None,
-              processed_directory=None):
-    """One bounded packet; production once() supplies fixed paths and identities."""
+              processed_directory=None, receipt=None):
+    """One bounded packet through the original validation and audit pipeline.
+
+    The native first-trust transaction may select only an already signed
+    claim's exact read-only receipt. This internal selector is never accepted
+    from a spool message or CLI; every other packet remains untouched.
+    """
     import fcntl
+    dispatch = process
+    if receipt is not None:
+        # A separately sealed first-trust host may use this exact queue after-
+        # image before installation. Approval authority remains the ORIGINAL
+        # canonical worker pinned by its fixed bootstrap, never this alias.
+        from tools import owner_objective_root_worker as original_worker
+        dispatch = original_worker.process
+        if (type(receipt) is not dict or set(receipt) != {
+                "approval_id", "step_index", "signed_envelope"}
+                or not isinstance(receipt["approval_id"], str)
+                or not re.fullmatch(r"planapproval-(?:objective-)?[0-9a-f]{32}", receipt["approval_id"])
+                or type(receipt["step_index"]) is not int
+                or not 0 <= receipt["step_index"] < 12
+                or type(receipt["signed_envelope"]) is not dict):
+            raise PermissionError("OBJECTIVE_EXACT_RECEIPT_SELECTOR")
+        context[0].historical_native_claim(**receipt,
+            authenticator=context[2]["authenticator"],
+            allowed_machine_identities=context[2]["allowed_machine_identities"])
     lock = os.open(private / "worker.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
         meta = os.fstat(lock)
@@ -1055,6 +1291,21 @@ def drain_one(config, context, *, spool=SPOOL, private=PRIVATE,
                 raw = read_at(requests, name, uid=request_uid, mode=0o600, maximum=196608)
                 if sha256(raw).hexdigest() != identifier:
                     raise PermissionError("OBJECTIVE_ROOT_REQUEST_CHANGED")
+                if receipt is not None:
+                    try:
+                        selected = json.loads(raw)
+                    except (ValueError, UnicodeError):
+                        continue
+                    if (type(selected) is not dict or set(selected) != {
+                            "schema_version", "operation", "approval_id",
+                            "step_index", "signed_envelope", "observation_id"}
+                            or selected.get("schema_version") != "1.0"
+                            or selected.get("operation") != "receipt"
+                            or any(selected.get(key) != value for key, value in receipt.items())
+                            or type(selected.get("step_index")) is not int
+                            or not isinstance(selected.get("observation_id"), str)
+                            or not re.fullmatch(r"[0-9a-f]{32}", selected["observation_id"])):
+                        continue
                 try:
                     prior = json.loads(read_at(results, name, uid=result_uid, mode=0o444, maximum=196608))
                 except FileNotFoundError:
@@ -1069,7 +1320,7 @@ def drain_one(config, context, *, spool=SPOOL, private=PRIVATE,
                         message = json.loads(raw)
                         if not isinstance(message, dict):
                             raise PermissionError("OBJECTIVE_REQUEST_OBJECT_REQUIRED")
-                        result = process(message, config, context)
+                        result = dispatch(message, config, context)
                         record = {"request_id": identifier, "status": "succeeded", "result": result}
                     except Exception as exc:
                         raw_reason = str(exc).split(":", 1)[0]

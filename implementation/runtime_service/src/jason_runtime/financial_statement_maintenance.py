@@ -22,6 +22,9 @@ from zoneinfo import ZoneInfo
 
 CANONICAL_ROOT = "Bank Statements - Organized"
 _ACCOUNT_PATTERNS = (
+    # Prefer the explicitly identified statement account over incidental card
+    # references, dates and numbers in transaction descriptions.
+    re.compile(r"(?i)\baccount\s+ending(?:\s+in)?\s*(?:[0-9]+-)?(?:[x*]+\s*)?([0-9]{4,5})(?![0-9])"),
     re.compile(r"(?i)(?:account|acct|card|line of credit)[^\n]{0,45}?(?:ending\s*(?:in)?|x{2,}|\*{2,}|#)?\s*([0-9]{4})(?:\D|$)"),
     re.compile(r"(?i)(?:ending\s+in|last\s+four(?:\s+digits)?(?:\s+are)?)[^0-9]{0,8}([0-9]{4})"),
 )
@@ -36,8 +39,8 @@ _PERIOD_RANGE_WORD = re.compile(
     r"\s*(?:-|through|to)\s*([A-Z][a-z]+)\s+(0?[1-9]|[12][0-9]|3[01]),?\s+(20[0-9]{2})"
 )
 _PERIOD_PATTERNS = (
-    re.compile(r"(?i)(?:statement\s+(?:date|period|ending\s+date)|closing\s+date|period\s+ending|through)\s*[:\-]?\s*(0?[1-9]|1[0-2])[/\-](0?[1-9]|[12][0-9]|3[01])[/\-](20[0-9]{2})"),
-    re.compile(r"(?i)(?:statement\s+(?:date|period|ending\s+date)|closing\s+date|period\s+ending|through)\s*[:\-]?\s*([A-Z][a-z]+)\s+(0?[1-9]|[12][0-9]|3[01]),?\s+(20[0-9]{2})"),
+    re.compile(r"(?i)(?:statement\s+(?:date|period|ending\s+date)|closing\s+date|period\s+ending|through)\s*[:\-]?\s*(0?[1-9]|1[0-2])[/\-](0?[1-9]|[12][0-9]|3[01])[/\-](20[0-9]{2}|[0-9]{2})"),
+    re.compile(r"(?i)(?:statement\s+(?:date|period|ending\s+date)|closing\s+date|period\s+ending|through)\s*[:\-]?\s*([A-Z][a-z]+)\s+(0?[1-9]|[12][0-9]|3[01]),?\s+(20[0-9]{2}|[0-9]{2})"),
 )
 _MONTHS = {m.lower(): i for i, m in enumerate(("January","February","March","April","May","June","July","August","September","October","November","December"), 1)}
 _INSTITUTIONS = (
@@ -47,7 +50,9 @@ _INSTITUTIONS = (
     (re.compile(r"(?i)Fulton\s+Bank"), "Fulton Bank", "FultonBank"),
     (re.compile(r"(?i)American\s+Express|\bAMEX\b"), "American Express", "AmericanExpress"),
 )
-_NON_STATEMENT = re.compile(r"(?i)payroll\s+approval|invoice|receipt|packing\s+slip")
+_NON_STATEMENT = re.compile(r"(?i)payroll\s+approval|invoice|packing\s+slip")
+_RECEIPT = re.compile(r"(?i)\breceipt\b")
+_STATEMENT_DATE_ANCHOR = re.compile(r"(?i)\b(?:closing\s+date|statement\s+(?:date|period|cycle)|billing\s+period)\b")
 _KNOWN_ACCOUNT_FOLDERS = {
     ("Atlantic Union Bank", "3049"): "Checking 3049",
     ("Atlantic Union Bank", "3545"): "Payroll Checking 3545",
@@ -136,6 +141,29 @@ class SQLiteFinancialStatementState:
             self.db.execute("BEGIN IMMEDIATE")
             return self._append_event_unlocked(run_date, when, event_type, metadata)
 
+    def event_once(self, run_date: str, when: datetime, event_type: str,
+                   metadata: Mapping[str, Any]) -> tuple[str, bool]:
+        """Atomically append a keyed audit event once across process connections.
+
+        Uses the current append-only audit table and SQLite write lock; this
+        creates no new index/table and preserves the existing event hash chain.
+        """
+        key = metadata.get("source_key")
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError("idempotent financial event requires source_key")
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            row = self.db.execute(
+                "SELECT event_sha256 FROM financial_statement_events "
+                "WHERE event_type=? AND json_extract(metadata_json, '$.source_key')=? "
+                "ORDER BY event_id LIMIT 1", (event_type, key),
+            ).fetchone()
+            if row is not None:
+                return str(row[0]), False
+            return self._append_event_unlocked(
+                run_date, when, event_type, metadata,
+            ), True
+
     def verify_event_chain(self) -> bool:
         """Verify the local chain; suffix truncation needs an external anchor."""
         prior = "0" * 64
@@ -206,6 +234,10 @@ def extract_pdf_text(data: bytes) -> str:
 def classify_statement(text: str) -> StatementIdentity | None:
     if not text.strip() or _NON_STATEMENT.search(text):
         return None
+    # Transaction descriptions on genuine statements may mention receipts.
+    # Standalone receipts still require positive statement-period evidence.
+    if _RECEIPT.search(text) and not _STATEMENT_DATE_ANCHOR.search(text):
+        return None
     institution = None
     for pattern, display, slug in _INSTITUTIONS:
         if pattern.search(text):
@@ -215,7 +247,7 @@ def classify_statement(text: str) -> StatementIdentity | None:
         return None
     last4 = None
     for pattern in _ACCOUNT_PATTERNS:
-        matches = {m.group(1) for m in pattern.finditer(text)}
+        matches = {m.group(1)[-4:] for m in pattern.finditer(text)}
         if len(matches) == 1:
             last4 = next(iter(matches))
             break
@@ -244,6 +276,8 @@ def classify_statement(text: str) -> StatementIdentity | None:
             else:
                 month = _MONTHS.get(first.lower())
             year = int(third)
+            if len(third) == 2:
+                year += 2000
             break
     if month is None or year is None:
         return None

@@ -1,4 +1,4 @@
-"""Disposable security tests for the exact two-plan Root cancellation operator."""
+"""Guard one additional expired unclaimed plan and retain two old revocations."""
 from __future__ import annotations
 
 from contextlib import nullcontext
@@ -103,7 +103,19 @@ def prepared(tmp_path, monkeypatch):
             write(root / approval_id / "revoked.json",
                 {"approval_id": approval_id,
                  "verified_revocation_sha256": verified_revocation_sha256})
-    return SimpleNamespace(root=root, db=database, store=Store(), cfg=conf, ports=ports)
+    store = Store()
+    # Actual live inputs: the original two plans are already Root revoked and
+    # canonically denied. Only the third is still expired and unclaimed.
+    for aid in tuple(recovery.IDS)[:2]:
+        with sqlite3.connect(database) as db:
+            original = recovery.audit_plan(store, ports, conf, db, aid,
+                                           accept_revoked=True)
+            store.revoke_from_root(approval_id=aid,
+                                   verified_revocation_sha256=original["receipt_digest"])
+            db.execute("UPDATE universal_plan_progress SET state=?,progress_json=? "
+                       "WHERE approval_id=?", ("denied", json.dumps(dict(
+                           reason_code=recovery.DENIAL, completed_steps=0)), aid))
+    return SimpleNamespace(root=root, db=database, store=store, cfg=conf, ports=ports)
 
 
 def audit(prepared, identifier=None):
@@ -113,14 +125,19 @@ def audit(prepared, identifier=None):
                                    accept_revoked=True)
 
 
-def test_exact_original_two_plans_have_authenticated_unclaimed_readback(prepared):
+def test_two_originals_remain_revoked_and_one_new_expired_plan_is_unclaimed(prepared):
     with sqlite3.connect(prepared.db) as db:
         rows = [recovery.audit_plan(prepared.store, prepared.ports,
                                     prepared.cfg, db, aid, accept_revoked=True)
                 for aid in recovery.IDS]
-    assert len(rows)==2
-    assert all(r["signed_original_verified"] and r["root_state"]=="awaiting_step"
-               and len(r["receipt_digest"])==64 for r in rows)
+    assert len(rows)==3
+    assert all(r["signed_original_verified"] and len(r["receipt_digest"])==64
+               for r in rows)
+    assert all(r["root_state"]=="revoked" and r["canonical_state"]=="denied"
+               for r in rows[:2])
+    assert rows[2]["root_state"]=="awaiting_step"
+    assert rows[2]["canonical_state"]=="blocked"
+    recovery.require_one_new_only(rows)
 
 
 @pytest.mark.parametrize("change", (
@@ -178,14 +195,14 @@ def test_fail_closed_on_exact_cancellation_evidence_drift(prepared,change):
         audit(prepared,aid)
 
 
-def test_both_roots_revoked_before_canonical_denial(prepared,monkeypatch):
+def test_only_new_root_is_revoked_before_canonical_denial(prepared,monkeypatch):
     order=[]
     monkeypatch.setattr(recovery,"worker_lock",lambda:nullcontext())
     monkeypatch.setattr(recovery,"verify_worker_queue",lambda store:None)
     def canonical(ids,policy_digest):
         assert set(ids)==set(recovery.IDS)
         assert all(prepared.store.status(approval_id=aid)["state"]=="revoked" for aid in ids)
-        order.append("canonical_after_both_root_markers")
+        order.append("canonical_after_all_three_root_markers")
         with sqlite3.connect(prepared.db) as db:
             for aid in ids:
                 db.execute("UPDATE universal_plan_progress SET state=?,progress_json=? WHERE approval_id=?",
@@ -195,7 +212,7 @@ def test_both_roots_revoked_before_canonical_denial(prepared,monkeypatch):
     prepared.ports["policy_digest"]="test"
     after=recovery.apply(prepared.store,prepared.ports,prepared.cfg,
                          prepared.cfg["owner_oid"])
-    assert order==["canonical_after_both_root_markers"]
+    assert order==["canonical_after_all_three_root_markers"]
     assert all(r["canonical_state"]=="denied" and r["root_state"]=="revoked" for r in after)
     assert audit(prepared)["root_state"]=="revoked"
 
@@ -205,8 +222,9 @@ def test_owner_signin_mismatch_denies_before_any_root_effect(prepared,monkeypatc
         AssertionError("worker lock must not be entered")))
     with pytest.raises(PermissionError,match="OWNER_REAUTHENTICATION_CHANGED"):
         recovery.apply(prepared.store,prepared.ports,prepared.cfg,"wrong-user")
-    assert all(prepared.store.status(approval_id=aid)["state"]=="awaiting_step"
-               for aid in recovery.IDS)
+    assert all(prepared.store.status(approval_id=aid)["state"]=="revoked"
+               for aid in tuple(recovery.IDS)[:2])
+    assert prepared.store.status(approval_id=tuple(recovery.IDS)[-1])["state"]=="awaiting_step"
 
 
 def test_recovery_native_repository_is_bounded_and_uses_existing_service(monkeypatch):
@@ -231,10 +249,10 @@ def test_recovery_native_repository_fail_closed(monkeypatch):
 
 
 def test_partial_root_revocation_recovers_using_same_exact_evidence(prepared, monkeypatch):
-    first = next(iter(recovery.IDS))
-    proof = audit(prepared, first)
+    target = tuple(recovery.IDS)[-1]
+    proof = audit(prepared, target)
     prepared.store.revoke_from_root(
-        approval_id=first, verified_revocation_sha256=proof["receipt_digest"])
+        approval_id=target, verified_revocation_sha256=proof["receipt_digest"])
     monkeypatch.setattr(recovery, "worker_lock", lambda: nullcontext())
     monkeypatch.setattr(recovery, "verify_worker_queue", lambda store: None)
 
@@ -256,8 +274,8 @@ def test_partial_root_revocation_recovers_using_same_exact_evidence(prepared, mo
     prepared.ports["policy_digest"] = "test"
     result = recovery.apply(prepared.store, prepared.ports, prepared.cfg,
                             prepared.cfg["owner_oid"])
-    assert calls == [list(recovery.IDS)[1]]
-    assert len(result) == 2 and all(item["root_state"] == "revoked"
+    assert calls == []
+    assert len(result) == 3 and all(item["root_state"] == "revoked"
                                     and item["canonical_state"] == "denied" for item in result)
 
 
@@ -267,3 +285,23 @@ def test_changed_existing_revocation_receipt_denied(prepared):
         "approval_id": aid, "verified_revocation_sha256": "0" * 64})
     with pytest.raises(PermissionError, match="REVOCATION_RECEIPT_CHANGED"):
         audit(prepared, aid)
+
+
+def test_followup_refuses_other_active_or_unverified_priors(prepared):
+    rows = [audit(prepared, aid) for aid in recovery.IDS]
+    assert recovery.require_one_new_only(rows) is None
+    unreviewed = [{**row} for row in rows]
+    unreviewed[0]["canonical_state"] = "blocked"
+    with pytest.raises(PermissionError, match="EXACT_TWO_PRIOR_TERMINAL"):
+        recovery.require_one_new_only(unreviewed)
+    unreviewed = [{**row} for row in rows]
+    unreviewed[-1]["root_state"] = "indeterminate"
+    with pytest.raises(PermissionError, match="EXACT_TWO_PRIOR_TERMINAL"):
+        recovery.require_one_new_only(unreviewed)
+
+
+def test_followup_root_claim_cannot_be_cancelled(prepared):
+    target = tuple(recovery.IDS)[-1]
+    write(prepared.root / target / "claim-0.json", {})
+    with pytest.raises((PermissionError, KeyError)):
+        audit(prepared, target)
