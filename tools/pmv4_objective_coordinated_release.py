@@ -22,14 +22,14 @@ from tools.scoped_backport_release import digest
 ENTRY = Path("/usr/local/lib/jason/owner-objective/trusted/tools/pmv4_objective_coordinated_release.py")
 
 
-def profile_for(manifest, native_profile, policy_digest):
+def profile_for(manifest, native_profile, policy_digest, *, component_id=co.TEAMS_RELEASE_COMPONENT, contract_version="1.0.0"):
     m = co.validate_manifest(manifest)
     co.validate_profile(native_profile, m)
-    args = co.teams_release_arguments(m)
+    args = co.teams_release_arguments(m, component_id=component_id, version=contract_version)
     targets = ", ".join(row["name"] for row in m["targets"])
     peers = ", ".join(m["protected_services"])
     return ReviewedNativeProfile(
-        co.TEAMS_RELEASE_COMPONENT, policy_digest,
+        component_id, policy_digest,
         "Deploy the exact reviewed Jason release",
         "Replace only these reviewed components: " + targets +
         ". Verify each component and native release readback; restore the exact "
@@ -37,15 +37,17 @@ def profile_for(manifest, native_profile, policy_digest):
         "Protected components: " + peers + ". No provider data writes, "
         "new grants, standing authority or release policy changes.",
         ({"capability_name": co.TEAMS_RELEASE_CAPABILITY,
-          "capability_version": "1.0.0", "arguments": args},),
+          "capability_version": contract_version, "arguments": args},),
         maximum_lifetime_seconds=900)
 
 
 class CoordinatedReleaseObjective:
-    def __init__(self, manifest, native_profile, policy_digest):
+    def __init__(self, manifest, native_profile, policy_digest, *,
+                 component_id=co.TEAMS_RELEASE_COMPONENT, contract_version="1.0.0"):
         self._manifest = deepcopy(manifest)
         self._native_profile = deepcopy(native_profile)
-        self.profile = profile_for(self._manifest, self._native_profile, policy_digest)
+        self.profile = profile_for(self._manifest, self._native_profile, policy_digest,
+                                   component_id=component_id, contract_version=contract_version)
 
     def _offer(self, *, before_attempt):
         need(os.geteuid() == 0 and sys.flags.isolated == 1
@@ -83,8 +85,9 @@ class CoordinatedReleaseObjective:
              {k: claim["step_material"].get(k) for k in
               ("capability_name", "capability_version", "arguments")} ==
              self.profile.expected_steps()[0], "COORDINATED_RELEASE_OBJECTIVE_EXACT_STEP")
+        step = self.profile.steps[0]
         return co.teams_reference(claim, capability=co.TEAMS_RELEASE_CAPABILITY,
-                                  arguments=co.teams_release_arguments(self._manifest))
+                                  arguments=step["arguments"], version=step["capability_version"])
 
     def prove_unattempted(self, claim):
         """A claimed release may still be before its durable native intent.

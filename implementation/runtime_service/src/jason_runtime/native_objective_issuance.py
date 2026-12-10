@@ -22,7 +22,8 @@ from .native_approval_boundary import (
     CONTRACTS, MAINTENANCE_V2, MAINTENANCE_V2_SCOPES, JSON_SELECTION_PUBLICATION,
     PRODUCTION_V2, PRODUCTION_V2_SCOPES, EXTERNAL_JSON_SELECTION_PUBLICATION,
     ROOT_JSON_POLICY_PUBLICATION,
-    admitted_component_contract, read_registration, validate_reviewed_contract_arguments,
+    admitted_component_contract, admitted_component_selector, read_registration,
+    validate_reviewed_contract_arguments, RELEASE_OPERATIONS, release_components,
 )
 
 PREFIX = "planapproval-objective-"
@@ -65,7 +66,9 @@ def requires_native_release_approval(app):
             if (boundary is None or any(value is not boundary for value in boundaries)
                     or boundary.contracts != registered
                     or boundary.requester_identity_id != registration["requester_identity_id"]
-                    or boundary.policy_digest != registration["policy_digest"]):
+                    or boundary.policy_digest != registration["policy_digest"]
+                    or boundary.release_components != (release_components(registration["release_components"])
+                        if "release_components" in registration else ())):
                 raise PermissionError("native approval composition differs from trusted registration")
         release_contracts = tuple(item for item in registered if item[0] == contract[0])
         if not release_contracts:
@@ -120,6 +123,9 @@ def review(boundary, component, scope):
                 or "native_profile_sha256" in args):
             raise PermissionError("reviewed native operation or scope changed")
         validate_reviewed_contract_arguments(contract, args)
+        if component not in CONTRACTS and (
+                args.get("action_id"), args.get("scope_schema_id")) != admitted_component_selector(boundary, component):
+            raise PermissionError("reviewed release operation differs from enrolled component")
         expected.append({**step, "arguments": {**args, "native_profile_sha256": digest}})
     if result["expected_steps"] != expected:
         raise PermissionError("native profile step bindings changed")
@@ -223,7 +229,7 @@ def prepare_review(app, *, component, candidate, reviewed, rollback, action_id=N
     handler = app.universal_approval_handler
     issuer = handler.issuer if handler else None
     boundary = issuer.native_boundary if issuer else None
-    if (boundary is None or component not in CONTRACTS
+    if (boundary is None
             or boundary.requester_identity_id != "jason-autonomy-worker"
             or any(not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{40}", value)
                    for value in (candidate, reviewed, rollback))):
@@ -234,7 +240,9 @@ def prepare_review(app, *, component, candidate, reviewed, rollback, action_id=N
         allowed = ((contract == MAINTENANCE_V2 and isinstance(action_id, str)
                     and MAINTENANCE_V2_SCOPES.get(action_id) == scope_schema_id)
                    or (contract == PRODUCTION_V2 and isinstance(action_id, str)
-                       and PRODUCTION_V2_SCOPES.get(action_id) == scope_schema_id)
+                       and ((component == "coordinated-release" and PRODUCTION_V2_SCOPES.get(action_id) == scope_schema_id)
+                            or (component not in CONTRACTS and (action_id, scope_schema_id)
+                                == admitted_component_selector(boundary, component))))
                    or (contract == CONTRACTS["approval-infrastructure"]
                        and component == "approval-infrastructure"
                        and (action_id, scope_schema_id) == FIRST_TRUST_V1))
@@ -292,7 +300,7 @@ def request_reviewed(app, *, component, candidate):
     handler = getattr(app,"universal_approval_handler",None)
     issuer = getattr(handler,"issuer",None)
     boundary = getattr(issuer,"native_boundary",None)
-    if (boundary is None or component not in CONTRACTS
+    if (boundary is None
             or not isinstance(candidate,str) or not re.fullmatch(r"[0-9a-f]{40}",candidate)):
         raise PermissionError("exact registered reviewed native candidate required")
     admitted_component_contract(boundary, component)
@@ -325,8 +333,9 @@ def issue(app, *, component, scope, request_id):
     if boundary is None or boundary.requester_identity_id != "jason-autonomy-worker":
         raise PermissionError("installed native approval boundary unavailable")
     approval_id = PREFIX + request_id
-    if not re.fullmatch(r"[0-9a-f]{64}", scope) or component not in CONTRACTS:
+    if not isinstance(scope, str) or not re.fullmatch(r"[0-9a-f]{64}", scope):
         raise PermissionError("exact native component and scope required")
+    admitted_component_contract(boundary, component)
     progress = handler.requests.progress(approval_id)
     if progress is not None:
         retained = handler.requests.steps(approval_id)
@@ -367,14 +376,15 @@ def issue(app, *, component, scope, request_id):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--component", choices=tuple(CONTRACTS), required=True)
+    parser.add_argument("--component", required=True, help="Exact component from installed Root registration")
     parser.add_argument("--scope-sha256")
     parser.add_argument("--request-id")
     parser.add_argument("--prepare-review", action="store_true")
     parser.add_argument("--candidate-sha")
     parser.add_argument("--reviewed-sha")
     parser.add_argument("--rollback-sha")
-    named_scopes = {**MAINTENANCE_V2_SCOPES, **PRODUCTION_V2_SCOPES,
+    generic_scopes = dict(RELEASE_OPERATIONS.values())
+    named_scopes = {**MAINTENANCE_V2_SCOPES, **PRODUCTION_V2_SCOPES, **generic_scopes,
                     FIRST_TRUST_V1[0]: FIRST_TRUST_V1[1]}
     parser.add_argument("--action-id", choices=tuple(named_scopes))
     parser.add_argument("--scope-schema-id", choices=tuple(named_scopes.values()))
@@ -390,7 +400,8 @@ def main():
             component_scopes = ({**MAINTENANCE_V2_SCOPES,
                                  FIRST_TRUST_V1[0]: FIRST_TRUST_V1[1]}
                                 if args.component == "approval-infrastructure"
-                                else PRODUCTION_V2_SCOPES if args.component == "coordinated-release" else {})
+                                else PRODUCTION_V2_SCOPES if args.component == "coordinated-release"
+                                else generic_scopes if args.component not in CONTRACTS else {})
             if component_scopes.get(args.action_id) != args.scope_schema_id:
                 parser.error("review action and schema must belong to the exact component")
         publication = (args.action_id, args.scope_schema_id) in (

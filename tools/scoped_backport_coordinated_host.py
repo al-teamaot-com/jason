@@ -1158,9 +1158,14 @@ class CoordinatedHost(NativeScopedBackportHost):
         trusted_directory(directory)
         root_directory(TEAMS_OBJECTIVES)
         root_directory(directory)
+        index = reference.get("step_index")
+        if type(index) is not int or not 0 <= index < 12:
+            deny("COORDINATED_TEAMS_REFERENCE")
+        original = root_json(directory / ("claim-" + str(index) + ".json"), max_size=196608)
+        version, arguments = co.teams_claim_contract(manifest, original)
         return co.retained_teams_claim(reference,
             read_record=lambda name: root_json(directory / name, max_size=196608),
-            capability=co.TEAMS_RELEASE_CAPABILITY, arguments=co.teams_release_arguments(manifest))
+            capability=co.TEAMS_RELEASE_CAPABILITY, arguments=arguments, version=version)
 
     def consume_teams_claim(self, manifest: Mapping, reference: Mapping) -> None:
         self._bound(manifest)

@@ -281,12 +281,19 @@ def registration_for(config):
         need("controller_contract_action" not in config
              and "controller_contract_scope_schema" not in config,
              "CONTROLLER_V1_NO_EXTENSION")
-    return dict(schema_version="2.0", ready=True, source_sha=config["source_sha"],
+    result = dict(schema_version="2.0", ready=True, source_sha=config["source_sha"],
                 policy_digest=config["policy_digest"], requester_identity_id=SERVICE,
                 contracts=[[CAPABILITIES[op], version if op == MAINTENANCE_COMPONENT else
                             production_version if op == "coordinated-release" else
                             controller_version if op == "coordinated-controller" else "1.0.0"]
                            for op in sorted(config["operations"])])
+    if "release_components" in config:
+        from implementation.kernel.native_release_selection import release_components, component_rows
+        need(production_version == "2.0.0" and "coordinated-release" in config["operations"],
+             "REGISTERED_RELEASE_PRODUCTION_ADMISSION")
+        components = release_components(config["release_components"])
+        result.update(schema_version="3.0", release_components=component_rows(components))
+    return result
 
 
 def maintenance_policy(raw):
