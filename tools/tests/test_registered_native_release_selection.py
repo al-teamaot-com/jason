@@ -167,11 +167,18 @@ def test_configured_coordinated_release_uses_one_original_signed_claim(case, tmp
     assert host.events.count("teams_consume") == 1
     assert host.outcomes == ["production_components_verified"]
     monkeypatch.setattr(binding.maintenance,"verify_successful_predecessor",lambda *a:None)
+    monkeypatch.setattr(binding.live,"active_staged_offer",lambda:None)
+    with pytest.raises(PermissionError, match="UNRESOLVED_NATIVE_CLAIM"):
+        worker.registered_release_action(config(), "runtime-delivery", "coordinated-components",
+            retained, store=store, authenticator=None, machines=frozenset())
     store.complete_from_native_readback(approval_id=aid,step_index=0,native_readback=action.readback)
     for _ in range(3):
         assert action.readback(claim)["status"] == "verified"
     assert host.events.count("teams_consume") == 1
     assert store.status(approval_id=aid)["state"] == "verified_complete"
+    assert worker.registered_release_action(config(), "runtime-delivery", "coordinated-components",
+        retained, store=store, authenticator=None, machines=frozenset()) is None
+    assert store.reviewed_offer("runtime-delivery") == retained
 
 
 def test_existing_json_workflow_configuration_reaches_typed_review_with_same_source():

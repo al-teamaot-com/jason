@@ -227,7 +227,11 @@ def registered_release_action(config, component, kind, offer, *, store, authenti
         manifest = co.validate_manifest(dict(scope, scope_sha256=digest(scope)))
         staged = live.active_staged_offer()
         if staged is None or staged.get("manifest") != manifest:
-            raise PermissionError("OBJECTIVE_REGISTERED_COORDINATED_OFFER_CHANGED")
+            # A completed or unclaimed expired review must not block another
+            # independent component after the native staged offer advances.
+            # Preserve every original record; unresolved claims/cards still deny.
+            store.require_review_replaceable(offer, at=datetime.now(timezone.utc))
+            return None
         action = CoordinatedReleaseObjective(manifest, staged["profile"], config["policy_digest"],
                                              component_id=component, contract_version="2.0.0")
     elif kind == "independent-component":
@@ -433,6 +437,8 @@ def current_runtime(config, files, authenticator, machines, *, recover_interrupt
             continue
         action = registered_release_action(config, component, kind, offer, store=store,
                                            authenticator=authenticator, machines=machines)
+        if action is None:
+            continue
         if recover_interrupted and callable(getattr(action, "recover_interrupted", None)):
             action.recover_interrupted()
         bindings.append(NativeOperationBinding(action.profile, action))
