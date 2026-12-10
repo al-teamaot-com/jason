@@ -179,6 +179,7 @@ jobs:
             tools/tests/test_scoped_backport_component_readback.py \
             tools/tests/test_native_readback_adoption.py \
             tools/tests/test_scoped_backport_coordinated_host.py \
+            tools/tests/test_scoped_backport_catalog_identity.py \
             tools/tests/test_scoped_backport_boot_readback_reconcile.py \
             tools/tests/test_jason_boot_recovery.py \
             tools/tests/test_postboot_recovery.py \
