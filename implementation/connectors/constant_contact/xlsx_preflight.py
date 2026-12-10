@@ -7,6 +7,8 @@ from __future__ import annotations
 
 from io import BytesIO
 from typing import Mapping
+
+from .structured_contact_preflight import ContactFilePreflightError, normalize_headers
 import stat
 from zipfile import ZipFile, BadZipFile
 from xml.parsers import expat
@@ -93,6 +95,7 @@ def _check_archive_safety(data: bytes) -> None:
 
 def preview_xlsx(
     data: bytes, *,
+    column_mapping: Mapping[str, str] | None = None,
     known_suppressed: set[str] | None = None,
     suppression_inventory_complete: bool = False,
 ) -> ImportPreflight:
@@ -122,11 +125,12 @@ def preview_xlsx(
                 raise WorkbookPreflightError("Workbook has no header")
             if len(header_cells) > MAX_COLUMNS:
                 raise WorkbookPreflightError("Workbook rows or columns exceed bounds")
-            headers = [str(c.value or "").strip().lower() for c in header_cells]
-            if len(headers) != len(set(headers)) or any(h not in ALLOWED_COLUMNS for h in headers):
-                raise WorkbookPreflightError("Headers are duplicated or not approved")
-            if not {"email", "marketing_consent", "consent_evidence"} <= set(headers):
-                raise WorkbookPreflightError("Required contact and consent columns missing")
+            try:
+                headers = normalize_headers(
+                    [str(c.value or "") for c in header_cells], column_mapping,
+                )
+            except ContactFilePreflightError as exc:
+                raise WorkbookPreflightError(str(exc)) from None
             rows: list[dict[str, object]] = []
             for row_number, cells in enumerate(iterator, start=2):
                 if row_number > MAX_CONTACTS + 1 or len(cells) > MAX_COLUMNS:

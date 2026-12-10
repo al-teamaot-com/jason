@@ -1,11 +1,11 @@
-# Constant Contact V3 — Governed AOT Excel Contact Import
+# Constant Contact V3 — Governed AOT Contact Import (CSV/XLSX)
 
 **Status:** SOURCE-ONLY / STAGED; NOT DEPLOYED; NO LIVE CONSTANT CONTACT ACCOUNT CONNECTED.
 **Tracking:** issue #2383, feature PR #2384, requester authorization fix PR #2439.
 
 ## Objective and architecture
 
-AOT technician provides a consent-backed XLSX workbook, reviews exact destination list mapping, obtains a verified exact-action approval, imports once, and receives authoritative per-record activity/readback evidence. No campaigns or SMS.
+AOT technician provides a consent-backed CSV or XLSX file, reviews exact destination list mapping, obtains a verified exact-action approval, imports once, and receives authoritative per-record activity/readback evidence. No campaigns or SMS.
 
 Reuse existing MCP HTTPS callback, OpenBao, Jason Central Orchestrator, universal verified plan ledger, and native governed execution-plan binding. The Constant Contact connector owns only its provider adapter, encrypted work records, subscription evidence and asynchronous job ledger. This is separate from PMv3 and must not interrupt the ticket worker.
 
@@ -26,9 +26,13 @@ OpenBao logical secret "constant_contact.oauth_client" maps to "secret/data/conn
 
 The account file must include organization_id="aot", the independently confirmed encoded_account_id, and verification_basis="owner_approved_oauth_readback". Use root installation, never user-writable directories. Encrypted work uses a domain-separated HKDF key derived from protected OAuth encryption material. Encryption rotation/recovery and provider revocation need a separate reviewed operations procedure.
 
-## Excel and consent rules
+## CSV/XLSX and consent rules
 
-The initial pilot intentionally caps one import at **25 contacts**, even though Constant Contact supports up to 40,000 JSON contacts and a less-than-4-MB payload. Exactly one XLSX worksheet, up to 4 MB input. Allowed columns: email, first_name, last_name, company_name, job_title, marketing_consent, consent_evidence. Required columns are email, marketing_consent, consent_evidence. Duplicate headers, formulas, unsupported columns, invalid/duplicate emails, excess length, missing explicit consent or missing consent evidence are rejected.
+The initial pilot intentionally caps one import at **25 contacts**, even though Constant Contact supports up to 40,000 JSON contacts and a less-than-4-MB payload. CSV must be UTF-8 (optional BOM), with one header; XLSX must have exactly one worksheet. Both formats are limited to 4 MB and use the same contact validator. Supported canonical columns are email, first_name, last_name, company_name, job_title, marketing_consent, consent_evidence. Email, marketing_consent and consent_evidence remain mandatory. Duplicate/ambiguous headers, unsupported columns, invalid/duplicate emails, excess length, absent explicit consent and missing consent evidence are denied. XLSX formulas, hidden-underreported worksheet content and external relationships are denied; CSV malformed quoting, encoding and row-width mismatches are denied.
+
+For unfamiliar headers, the existing MCP preview accepts an optional **column_mapping** configuration object (source header -> canonical column), for example {"E-mail Address": "email", "Opt-in": "marketing_consent", "Consent Proof": "consent_evidence"}. This is an explicitly reviewed mapping input, not a permission grant. It must cover all required canonical fields, contain no missing/ambiguous source keys, and use only the existing canonical vocabulary. The mapping changes without recompilation, and normalized rows flow through the same original-byte hash, encrypted work store, suppression checks, immutable preview digest and exact approved import. No provider account/list/consent may be inferred from a mapping.
+
+**Source-only 2026-12-10 development:** The CSV and mapping changes remain isolated on an engineering branch; they have not been released or live-tested against Constant Contact. The earlier XLSX security correction from PR #2750 is incorporated without adding a second parser. The 25-contact cap remains in force and must not be raised solely by configuration before a larger-import execution plan is independently reviewed and verified.
 
 Each stated consent proof must correspond to a real independent AOT record (e.g., dated opt-in form), not an invented value. Spreadsheet evidence is hash-bound for review, not automatically authenticated. Explicit review remains necessary. No implicit opt-in, campaigns or SMS are attempted.
 
@@ -39,7 +43,7 @@ Rate-limit: pace provider verification GETs by at least 0.3 seconds to stay unde
 ## Exact-action execution
 
 1. A previously authenticated AOT requester requests preview. Verify the current Jason identity binding BEFORE fetching any Constant Contact data.
-2. XLSX preflight plus current account, destination-list and per-contact subscription evidence yields an immutable preview + JSON specification digest; encrypt raw work data at rest.
+2. CSV/XLSX preflight plus current account, destination-list and per-contact subscription evidence yields an immutable preview + JSON specification digest; encrypt raw work data at rest.
 3. Issuance: immutable canonical plan contains a server-generated work ID, account/preview/specification/suppression hashes, exact list IDs and count. Raw emails, OAuth tokens and secrets are NOT included in the approval request. The original canonical issuer must verify permission and transport the exact plan.
 4. Approval: verify the original immutable plan's actual whole-plan fingerprint (not the import intent digest), authentic decision receipt, one-use state, policy, exact work/requester/scope and current expiration. Never accept a typed chat response as an import approval.
 5. Dispatch: only the native governed "prepare -> bind -> re-prepare -> execute" connector path can write. Recheck current provider account, lists, contact preferences, signed plan receipt, approval state and one-time durable claim. A POST /v3/activities/contacts_json_import may occur ONCE for that intent.
