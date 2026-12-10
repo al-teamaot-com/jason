@@ -17,7 +17,8 @@ from kernel.execution_providers import (
 )
 from jason_runtime.it_glue_record_management import (
     CANONICAL_CAPABILITIES, BASE_CANONICAL_CAPABILITIES, PROFILE_ENV, PROFILE_VALUE,
-    CONTENT_PROFILE_VALUE, ATTACHMENT_PROFILE_VALUE, NOTES_PROFILE_VALUE,
+    CONTENT_PROFILE_VALUE, ATTACHMENT_PROFILE_VALUE, NOTES_PROFILE_VALUE, CRUD_PROFILE_VALUE,
+    NOTES_CANONICAL_CAPABILITIES, CRUD_CANONICAL_CAPABILITIES, LEGACY_CANONICAL_CAPABILITIES,
     CONTENT_CANONICAL_CAPABILITIES, ATTACHMENT_CANONICAL_CAPABILITIES,
     ItGlueWriteActivationError, ValidatedClientItGlueWriteAuthority,
     build_it_glue_write_invoker, current_msa_write_gate_from_environment,
@@ -131,7 +132,8 @@ def test_disabled_profile_registers_only_building_and_planned(monkeypatch):
         assert c.lifecycle_status is CapabilityLifecycle.BUILDING
         assert c.approval.required
         assert c.maximum_attempts == 1
-        assert c.client_isolation_required
+        assert c.tenant_isolation_required
+        assert c.client_isolation_required is (c.metadata["mutation_scope"] == "client_record")
         assert c.metadata["mcp_action_enabled"] == "true"
     assert providers.get(PROVIDER_ID).lifecycle_status is ProviderLifecycle.PLANNED
 
@@ -239,7 +241,7 @@ def test_explicit_write_separate_secret_factory_and_scoped_canonical_map(monkeyp
 
 
 def test_all_canonical_operations_are_explicit_approved_names():
-    assert CANONICAL_CAPABILITIES == {
+    assert LEGACY_CANONICAL_CAPABILITIES == {
         "documentation.flexible.asset.create": "it_glue.flexible_asset.create",
         "documentation.flexible.asset.update": "it_glue.flexible_asset.update",
         "documentation.document.create": "it_glue.document.create",
@@ -287,9 +289,58 @@ def test_configuration_notes_v4_requires_separate_explicit_profile(monkeypatch):
     state = register_it_glue_write_foundation(
         capabilities=caps, providers=providers, now=datetime.now(timezone.utc))
     assert state.enabled and state.profile == NOTES_PROFILE_VALUE
-    assert set(state.capability_names) == set(CANONICAL_CAPABILITIES)
+    assert set(state.capability_names) == set(NOTES_CANONICAL_CAPABILITIES)
     assert all(caps.get(capability_name=name, version="1.0").lifecycle_status
-               is CapabilityLifecycle.ACTIVE for name in CANONICAL_CAPABILITIES)
+               is CapabilityLifecycle.ACTIVE for name in NOTES_CANONICAL_CAPABILITIES)
+    assert all(caps.get(capability_name=name, version="1.0").lifecycle_status
+               is CapabilityLifecycle.BUILDING for name in CRUD_CANONICAL_CAPABILITIES)
+
+
+def test_crud_profile_adds_exact_delete_and_schema_capabilities(monkeypatch):
+    from kernel.capabilities import CapabilityRisk
+    monkeypatch.setenv(PROFILE_ENV, CRUD_PROFILE_VALUE)
+    caps, providers = registry()
+    state = register_it_glue_write_foundation(
+        capabilities=caps, providers=providers, now=datetime.now(timezone.utc))
+    assert set(state.capability_names) == set(CANONICAL_CAPABILITIES)
+    assert len(state.capability_names) == 19
+    assert CRUD_CANONICAL_CAPABILITIES == {
+        "documentation.document.delete": "it_glue.document.delete",
+        "documentation.flexible.asset.delete": "it_glue.flexible_asset.delete",
+        **{"documentation.flexible.asset." + family + "." + verb:
+           "it_glue.flexible_asset." + family + "." + verb
+           for family in ("type", "field") for verb in ("create", "update", "delete")},
+    }
+    for name in state.capability_names:
+        cap = caps.get(capability_name=name, version="1.0")
+        assert cap.approval.required and cap.approval.approver_classes == ("owner",)
+        assert cap.metadata["operation"] == name.rsplit(".", 1)[1]
+        assert cap.maximum_attempts == 1 and cap.idempotency_key_required
+        assert cap.risk_level is (CapabilityRisk.HIGH if name in CRUD_CANONICAL_CAPABILITIES
+                                  else CapabilityRisk.MEDIUM)
+
+
+def test_schema_scope_requires_current_unscoped_human_binding(monkeypatch):
+    from dataclasses import replace
+    binding = SimpleNamespace(client_id=None, status="active", jason_identity_id="technician",
+        microsoft_tenant_id="verified-tenant", microsoft_object_id="verified-object")
+    bindings = SimpleNamespace(find_active_by_jason_identity=lambda **_: binding)
+    authority = ValidatedClientItGlueWriteAuthority(bindings, Boundaries())
+    scoped = replace(context(client=None), capability="it_glue.flexible_asset.type.create")
+    authority.require_schema_authorized(scoped)
+    for key, bad in (("client_id", "client-aot-internal"), ("status", "inactive"),
+                     ("microsoft_tenant_id", None), ("jason_identity_id", "other")):
+        prior = getattr(binding, key)
+        setattr(binding, key, bad)
+        with pytest.raises(ConnectorAuthorizationError, match="ACCOUNT_SCHEMA_AUTHORITY"):
+            authority.require_schema_authorized(scoped)
+        setattr(binding, key, prior)
+    for changed in (replace(scoped, client_id="client-aot-internal"),
+                    replace(scoped, requester_kind="service"),
+                    replace(scoped, mode="observe"),
+                    replace(scoped, capability="it_glue.document.update")):
+        with pytest.raises(ConnectorAuthorizationError, match="ACCOUNT_SCHEMA_AUTHORITY"):
+            authority.require_schema_authorized(changed)
 
 
 def test_builder_connects_exact_existing_msa_gate_without_generic_write_permission(monkeypatch, tmp_path):
