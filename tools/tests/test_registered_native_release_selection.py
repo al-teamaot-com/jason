@@ -224,3 +224,21 @@ def test_existing_json_workflow_configuration_reaches_typed_review_with_same_sou
     assert profile.steps[0]["arguments"]["candidate_sha"] == profile.steps[0]["arguments"]["rollback_sha"]
     assert plan.scope()["changes_container_image"] is False
     assert plan.scope()["changes_provider_authority"] is False
+
+
+def test_trusted_refresh_keeps_installed_legacy_coordinator_abi(monkeypatch):
+    manifest = normal_manifest()
+    native_profile = normal_profile(manifest)
+    original = co.teams_release_arguments
+    observed = []
+    def installed_v1_arguments(value):
+        observed.append(value)
+        return original(value)
+    monkeypatch.setattr(co, "teams_release_arguments", installed_v1_arguments)
+    monkeypatch.delattr(co, "teams_claim_contract")
+    legacy = binding.CoordinatedReleaseObjective(manifest,native_profile,"b"*64)
+    assert legacy.profile.steps[0]["capability_version"] == "1.0.0"
+    assert observed == [manifest]
+    with pytest.raises(PermissionError, match="REGISTERED_NATIVE_CLOSURE_REQUIRED"):
+        binding.CoordinatedReleaseObjective(manifest,native_profile,"b"*64,
+            component_id="runtime-delivery",contract_version="2.0.0")

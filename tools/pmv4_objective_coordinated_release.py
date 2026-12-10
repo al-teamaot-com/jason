@@ -25,7 +25,15 @@ ENTRY = Path("/usr/local/lib/jason/owner-objective/trusted/tools/pmv4_objective_
 def profile_for(manifest, native_profile, policy_digest, *, component_id=co.TEAMS_RELEASE_COMPONENT, contract_version="1.0.0"):
     m = co.validate_manifest(manifest)
     co.validate_profile(native_profile, m)
-    args = co.teams_release_arguments(m, component_id=component_id, version=contract_version)
+    if contract_version == "1.0.0":
+        need(component_id == co.TEAMS_RELEASE_COMPONENT, "COORDINATED_RELEASE_LEGACY_COMPONENT")
+        # Root closure refresh precedes native controller maintenance. Preserve
+        # the installed V1 ABI until the separately approved native upgrade.
+        args = co.teams_release_arguments(m)
+    else:
+        need(contract_version == "2.0.0" and callable(getattr(co, "teams_claim_contract", None)),
+             "COORDINATED_RELEASE_REGISTERED_NATIVE_CLOSURE_REQUIRED")
+        args = co.teams_release_arguments(m, component_id=component_id, version=contract_version)
     targets = ", ".join(row["name"] for row in m["targets"])
     peers = ", ".join(m["protected_services"])
     return ReviewedNativeProfile(
