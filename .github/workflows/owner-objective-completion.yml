@@ -5,6 +5,11 @@ on:
       - 'tools/*objective*'
       - 'tools/tests/test_*objective*'
       - 'tools/tests/test_registered_native_root_worker.py'
+      - 'tools/tests/test_registered_native_release_selection.py'
+      - 'tools/independent_component_normal_release.py'
+      - 'tools/tests/test_independent_component_normal_release.py'
+      - 'implementation/kernel/native_release_selection.py'
+      - 'config/native-release-components.json'
       - 'tools/tests/test_ticket_core_*.py'
       - 'tools/tests/test_deploy_retained_lifecycle.py'
       - 'tools/tests/test_json_registry_preservation.py'
@@ -77,6 +82,8 @@ jobs:
               tools/tests/test_pmv4_teams_objective_store.py \
               tools/tests/test_owner_objective_root_io.py \
               tools/tests/test_registered_native_root_worker.py \
+              tools/tests/test_registered_native_release_selection.py \
+              tools/tests/test_independent_component_normal_release.py \
               tools/tests/test_pmv4_objective_documentation.py \
               tools/tests/test_pmv4_objective_controller_upgrade.py \
               tools/tests/test_pmv4_objective_coordinated_release.py \
