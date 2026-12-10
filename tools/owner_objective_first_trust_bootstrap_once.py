@@ -302,7 +302,10 @@ def execute(runtime, candidate, scope_sha256, approval_id, *, owner_auth):
          and installed_plan.ANCHOR == p.ANCHOR,
          "ORIGINAL_ROOT_PINNED_CLOSURE_REQUIRED")
     install = runtime[0]
-    deadline = time.monotonic() + 45
+    # The original native plan reader polls on a short cadence while this
+    # approved first-trust claim remains indeterminate. Allow bounded extra
+    # quiescence observations without accepting a queued packet or reauthenticating.
+    deadline = time.monotonic() + 120
     while True:
         try:
             with anchor.exclusive(p):

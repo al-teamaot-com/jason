@@ -1523,7 +1523,7 @@ def test_busy_observation_wait_preserves_deadline_and_has_no_native_effect(
     with pytest.raises(PermissionError, match="INITIAL_EXISTING_EXECUTOR_IDLE"):
         once.execute(c.runtime(), c.plan.source_sha, c.plan.digest, c.aid,
                      owner_auth=authenticate)
-    assert elapsed[0] == 45
+    assert elapsed[0] == 120
     assert c.events.count("owner-auth") == 1
     assert c.events.count("anchor-lock") == 1
     assert "ordinary-receipt-drained" not in c.events
