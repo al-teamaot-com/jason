@@ -58,6 +58,8 @@ def fake_native(test_case,tmp_path,monkeypatch):
                         events.append(("persist-original-intent",path,row)))
     monkeypatch.setattr(host,"_path",lambda plan,suffix:
                         tmp_path/(plan.digest+"."+suffix+".json"))
+    monkeypatch.setattr(host,"_publish_consumed_handoff",lambda plan,reference:
+                        events.append("quiesce-and-publish-original-handoff"))
     monkeypatch.setattr(host,"_apply_retained_initial",lambda plan:
                         events.append("exact-existing-root-transaction")
                         or "initial_anchor_admission_verified")
@@ -77,6 +79,11 @@ def test_original_teams_reuses_existing_root_transaction_only_after_immutable_jo
         i for i,v in enumerate(events) if isinstance(v,tuple)
         and v[0]=="persist-original-intent")
     assert events.index("complete-original-teams-claim")>events.index(
+        "exact-existing-root-transaction")
+    assert events.index("quiesce-and-publish-original-handoff") > next(
+        i for i, value in enumerate(events) if isinstance(value, tuple)
+        and value[0] == "persist-original-intent")
+    assert events.index("quiesce-and-publish-original-handoff") < events.index(
         "exact-existing-root-transaction")
     assert events[-1]=="release-original-lock"
     intent=next(v[2] for v in events if isinstance(v,tuple) and v[0]=="write-original-consumed")

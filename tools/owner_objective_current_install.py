@@ -3516,6 +3516,9 @@ class InitialAnchorHost(RefreshHost):
              "INITIAL_FOREIGN_CONSUMER")
         return row, current
 
+    def _settle_initial_receipts(self, plan):
+        """Typed Teams host may drain its original read-only receipt here."""
+
     def pause(self, plan, *, forward):
         self._retained(plan, forward=forward)
         self.pause_refresh()
@@ -3531,6 +3534,7 @@ class InitialAnchorHost(RefreshHost):
             if current["running"]:
                 run("/usr/bin/docker", "stop", "--time", "30", row["Id"], timeout=90)
             need(not self._consumer_exact(plan, name)[1]["running"], "INITIAL_CONSUMER_NOT_STOPPED")
+        self._settle_initial_receipts(plan)
         if forward:
             self._settled(plan.evidence["native"]["retained_plans"])
 

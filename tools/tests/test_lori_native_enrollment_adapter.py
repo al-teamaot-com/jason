@@ -329,9 +329,9 @@ def test_same_sha_lori_refresh_remains_forbidden_to_native_contract(monkeypatch)
 
 def actual_finance_enrollment():
     repo=Path(__file__).resolve().parents[2]
-    # Protected #3053 prerequisite source includes historical v2 recovery;
+    # Protected #3057 includes original v2 recovery and the shared receipt queue;
     # this is an immutable byte fixture, not an import or an execution authority.
-    finance_source="430df598ee8be2f772efbb2f21e94c3688fade54"
+    finance_source="d5ea1e972d1eb52cf6c5df5d61170af439430f3c"
     before_source={name:subprocess.check_output(
         ["git","-C",str(repo),"show",finance_source+":"+name]) for name in p.TRUSTED_FILES}
     assert {name:p.hash_bytes(before_source[name]) for name in p.IT_GLUE_TRUSTED_BEFORE}==p.IT_GLUE_TRUSTED_BEFORE
