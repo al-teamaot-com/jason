@@ -19,6 +19,7 @@ from connectors.core.contracts import (
 from connectors.core.openapi_operation import OpenAPIOperation, compile_openapi_operation
 from connectors.datto_rmm.auth import acquire_access_token, require_durable_credentials
 from orchestrator.connector_invoker import ProviderPreparedExecution
+from orchestrator.evidence_sanitization import sanitize_evidence_tree
 from orchestrator.execution_plan import normalize_provider_relative_path
 from orchestrator.service import ProviderOutcomeIndeterminate
 
@@ -454,11 +455,17 @@ class DattoRmmOwnerOpenAPIConnector:
             "method": selected.method, "provider_attempts": 1,
             "readback_verified": verification["readbackVerified"],
         })
+        # Sanitize BEFORE the result reaches the orchestration ledger,
+        # evidence cache, approval transport, or MCP projection. Existing
+        # provider-neutral sanitizer covers credential keys and secret
+        # name/value records without per-vendor response schemas.
+        safe_response = sanitize_evidence_tree(result)
         return ConnectorResult(
             capability=PROVIDER_CAPABILITY, provider=self.provider_name,
             data={
-                "providerResponse": result,
+                "providerResponse": safe_response,
                 "jasonVerification": {
+                    "providerResponseProtected": safe_response != result,
                     "providerAccepted": True,
                     "verificationKind": ("provider_read" if not selected.action
                                          else "provider_write"),

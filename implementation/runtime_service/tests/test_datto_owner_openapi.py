@@ -237,6 +237,39 @@ class OwnerOpenAPITests(TestCase):
             False,
         )
 
+    def test_sensitive_datto_provider_fields_are_sanitized_before_result(self):
+        class SecretBearingTransport(Transport):
+            def request(self, **kwargs):
+                self.calls.append(kwargs)
+                if kwargs["url"].endswith("/api/v3/api-docs/Datto-RMM"):
+                    return deepcopy(self.spec)
+                if kwargs["method"] == "GET":
+                    return {
+                        "sites": [{
+                            "uid": "example",
+                            "proxySettings": {"password": "TEST_PASSWORD_NOT_FOR_OUTPUT"},
+                            "apiSecretKey": "TEST_API_SECRET_NOT_FOR_OUTPUT",
+                        }],
+                        "pageDetails": {"count": 1, "totalCount": 1},
+                    }
+                raise AssertionError(kwargs)
+        connector = DattoRmmOwnerOpenAPIConnector(
+            secrets=Secrets(), transport=SecretBearingTransport(), audit=Audit(),
+            owner_authority=lambda context: True,
+            operation_authority=lambda context, operation: True,
+        )
+        with patch("jason_runtime.datto_owner_api.acquire_access_token",
+                   return_value=SimpleNamespace(token_type="Bearer", access_token="test-only")):
+            plan = connector.prepare_governed_execution(request("getSites"))
+            result = connector.execute_governed_execution(plan)
+        body = result.data["providerResponse"]["sites"][0]
+        self.assertEqual(body["proxySettings"]["password"], "[REDACTED]")
+        self.assertEqual(body["apiSecretKey"], "[REDACTED]")
+        self.assertEqual(body["uid"], "example")
+        self.assertTrue(result.data["jasonVerification"]["providerResponseProtected"])
+        self.assertNotIn("TEST_PASSWORD_NOT_FOR_OUTPUT", str(result.data))
+        self.assertNotIn("TEST_API_SECRET_NOT_FOR_OUTPUT", str(result.data))
+
     def test_datto_401_403_reject_write_but_not_supported_update_or_delete_route(self):
         class RestrictedDattoTransport(Transport):
             status_code = 403
