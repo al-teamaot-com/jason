@@ -240,27 +240,49 @@ class AuthorityTests(TestCase):
         self.assertEqual(providers.get(runtime.PROVIDER_ID).lifecycle_status,
                          ProviderLifecycle.AVAILABLE)
 
-    def test_owner_api_requires_distinct_secret_and_never_component_fallback(self):
-        self.assertEqual(runtime.DATTO_OWNER_LOGICAL_SECRET, "datto_rmm.owner")
-        self.assertNotEqual(runtime.DATTO_OWNER_LOGICAL_SECRET, "datto_rmm.execution")
-        self.assertNotIn("datto-rmm-execution", str(runtime.DATTO_OWNER_ROLE_PATH))
-        self.assertNotIn("datto-rmm-execution", str(runtime.DATTO_OWNER_SECRET_PATH))
+    def test_owner_api_reuses_existing_datto_rw_credential_without_new_identity(self):
+        from connectors.core.openbao_secrets import DEFAULT_MAPPINGS, DEFAULT_FIELDS
+        from connectors.datto_rmm.execution_identity import (
+            DATTO_RMM_EXECUTION_LOGICAL_SECRET, DATTO_RMM_READONLY_LOGICAL_SECRET,
+            DattoRmmExecutionIdentityContainment,
+        )
+        self.assertEqual(runtime.DATTO_OWNER_LOGICAL_SECRET, DATTO_RMM_EXECUTION_LOGICAL_SECRET)
+        self.assertNotEqual(runtime.DATTO_OWNER_LOGICAL_SECRET, DATTO_RMM_READONLY_LOGICAL_SECRET)
         self.assertEqual(runtime.DATTO_OWNER_KV_PATH,
-                         "secret/data/connectors/datto-rmm/production/owner-api")
+                         "secret/data/connectors/datto-rmm/production/execution")
+        self.assertEqual(DEFAULT_MAPPINGS[runtime.DATTO_OWNER_LOGICAL_SECRET],
+                         runtime.DATTO_OWNER_KV_PATH)
+        self.assertEqual(DEFAULT_FIELDS[runtime.DATTO_OWNER_LOGICAL_SECRET],
+                         frozenset({"api_url", "api_key", "api_secret"}))
+        self.assertEqual(runtime.DATTO_OWNER_ROLE_ENV,
+                         "JASON_DATTO_EXECUTION_OPENBAO_ROLE_ID_PATH")
+        self.assertEqual(runtime.DATTO_OWNER_SECRET_ENV,
+                         "JASON_DATTO_EXECUTION_OPENBAO_SECRET_ID_PATH")
+        self.assertEqual(str(runtime.DATTO_OWNER_ROLE_PATH),
+                         "/run/jason-secrets/openbao/datto-rmm-execution/role_id")
+        self.assertEqual(str(runtime.DATTO_OWNER_SECRET_PATH),
+                         "/run/jason-secrets/openbao/datto-rmm-execution/secret_id")
+        # Reuse must not silently change Datto's existing API security level.
+        self.assertFalse(DattoRmmExecutionIdentityContainment.__dataclass_fields__[
+            "site_administration_allowed"
+        ].default)
+        self.assertFalse(DattoRmmExecutionIdentityContainment.__dataclass_fields__[
+            "user_administration_allowed"
+        ].default)
         now = datetime(2026, 12, 11, tzinfo=timezone.utc)
         capabilities = CapabilityRegistryService(registry=InMemoryCapabilityRegistry())
         providers = ExecutionProviderRegistryService(registry=InMemoryExecutionProviderRegistry())
         with patch.dict(os.environ, {
             runtime.PROFILE_ENV: runtime.PROFILE,
-            runtime.DATTO_OWNER_ROLE_ENV: "/nonexistent/owner/role_id",
-            runtime.DATTO_OWNER_SECRET_ENV: "/nonexistent/owner/secret_id",
+            runtime.DATTO_OWNER_ROLE_ENV: "/nonexistent/execution/role_id",
+            runtime.DATTO_OWNER_SECRET_ENV: "/nonexistent/execution/secret_id",
         }), patch.object(runtime, "read_datto_policy", return_value=activated_policy()):
-            with self.assertRaisesRegex(PermissionError, "NOT_PROVISIONED"):
+            with self.assertRaisesRegex(PermissionError, "EXISTING_RW_IDENTITY_NOT_MOUNTED"):
                 runtime.register_foundation(
                     capabilities=capabilities, providers=providers, now=now,
                 )
 
-    def test_owner_invoker_uses_only_owner_openbao_mapping(self):
+    def test_owner_invoker_uses_existing_rw_api_openbao_mapping(self):
         from implementation.runtime_service.tests.test_datto_owner_openapi import (
             Audit, Transport,
         )
@@ -270,6 +292,8 @@ class AuthorityTests(TestCase):
                 transport=Transport(), audit=Audit(), verifier=verifier(),
             )
         settings = resolver.call_args.kwargs
+        self.assertEqual(settings["role_id_path"], runtime.DATTO_OWNER_ROLE_PATH)
+        self.assertEqual(settings["secret_id_path"], runtime.DATTO_OWNER_SECRET_PATH)
         self.assertEqual(settings["mappings"], {
             runtime.DATTO_OWNER_LOGICAL_SECRET: runtime.DATTO_OWNER_KV_PATH,
         })
@@ -332,18 +356,19 @@ class AuthorityTests(TestCase):
             with self.assertRaises(PermissionError):
                 auth.ensure_datto_owner_grants(authority)
 
-    def test_owner_api_deploy_mount_is_optional_and_rollback_disabled(self):
+    def test_owner_api_deploy_reuses_existing_mount_and_rollback_disables_profile(self):
         root = Path(__file__).resolve().parents[3]
         deploy = (root / "infrastructure/jason-mcp/production-deploy.sh").read_text()
-        policy = (root / "deploy/openbao/config/jason-datto-rmm-owner-api-policy.hcl").read_text()
+        existing_policy = (root / "deploy/openbao/config/jason-datto-rmm-execution-policy.hcl").read_text()
         self.assertIn('if [ "$IMAGE" = "jason-mcp:rollback-current" ]; then\n  DRMM_OWNER_API_PROFILE=""', deploy)
         self.assertIn('DRMM_OWNER_API_PROFILE="${JASON_DATTO_OWNER_API_PROFILE:-}"', deploy)
         self.assertIn('--set-env "JASON_DATTO_OWNER_API_PROFILE=$DRMM_OWNER_API_PROFILE"', deploy)
-        self.assertIn('/run/jason-secrets/openbao/datto-rmm-owner/role_id', deploy)
-        self.assertIn('/run/jason-secrets/openbao/datto-rmm-owner/secret_id', deploy)
-        self.assertNotIn('secret/data/connectors/datto-rmm/production/execution', policy)
-        self.assertIn('secret/data/connectors/datto-rmm/production/owner-api', policy)
-        self.assertIn('capabilities = ["read"]', policy)
+        self.assertNotIn("datto-rmm-owner-approle", deploy)
+        self.assertNotIn("/run/jason-secrets/openbao/datto-rmm-owner/", deploy)
+        self.assertNotIn("DRMM_OWNER_API_ARGS", deploy)
+        self.assertFalse((root / "deploy/openbao/config/jason-datto-rmm-owner-api-policy.hcl").exists())
+        self.assertIn("secret/data/connectors/datto-rmm/production/execution", existing_policy)
+        self.assertIn('capabilities = ["read"]', existing_policy)
 
     def test_missing_owner_binding_fails_even_for_canonical_owner(self):
         verifier_without_bindings = auth.DattoOwnerGroupVerifier(

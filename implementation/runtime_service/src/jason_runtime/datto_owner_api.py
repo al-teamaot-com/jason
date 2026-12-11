@@ -18,14 +18,16 @@ from connectors.core.contracts import (
 )
 from connectors.core.openapi_operation import OpenAPIOperation, compile_openapi_operation
 from connectors.datto_rmm.auth import acquire_access_token, require_durable_credentials
+from connectors.datto_rmm.execution_identity import DATTO_RMM_EXECUTION_LOGICAL_SECRET
 from orchestrator.connector_invoker import ProviderPreparedExecution
 from orchestrator.evidence_sanitization import sanitize_evidence_tree
 from orchestrator.execution_plan import normalize_provider_relative_path
 from orchestrator.service import ProviderOutcomeIndeterminate
 
 PROVIDER_CAPABILITY = "datto_rmm.owner.operation"
-# Must not resolve datto_rmm.execution (restricted component-execution API user).
-DATTO_OWNER_LOGICAL_SECRET = "datto_rmm.owner"
+# Reuse AOT's existing Datto RMM RW execution API identity. Datto's API
+# Security Level, not a Jason per-endpoint denylist, determines each operation.
+DATTO_OWNER_LOGICAL_SECRET = DATTO_RMM_EXECUTION_LOGICAL_SECRET
 SWAGGER_PATH = "/api/v3/api-docs/Datto-RMM"
 
 

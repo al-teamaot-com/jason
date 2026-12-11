@@ -13,7 +13,9 @@ from pathlib import Path
 from typing import Any
 
 from connectors.core.contracts import AuditSink, HttpTransport
-from connectors.core.openbao_secrets import OpenBaoSecretResolver
+from connectors.core.openbao_secrets import (
+    DEFAULT_FIELDS, DEFAULT_MAPPINGS, OpenBaoSecretResolver,
+)
 from kernel.capabilities import (
     CapabilityApproval, CapabilityDefinition, CapabilityEvidence,
     CapabilityLifecycle, CapabilityRegistryService, CapabilityRisk,
@@ -31,17 +33,21 @@ from .datto_owner_authority import CAPABILITY, DattoOwnerGroupVerifier, read_dat
 from .datto_owner_api import (
     DATTO_OWNER_LOGICAL_SECRET, DattoRmmOwnerOpenAPIConnector, PROVIDER_CAPABILITY,
 )
+from .datto_alert_resolution import (
+    DATTO_EXECUTION_ROLE_ID_PATH_ENV, DATTO_EXECUTION_SECRET_ID_PATH_ENV,
+    DEFAULT_ROLE_ID_PATH, DEFAULT_SECRET_ID_PATH,
+)
 
 PROVIDER_ID = "datto_rmm_owner_api"
 PROFILE_ENV = "JASON_DATTO_OWNER_API_PROFILE"
 PROFILE = "owner-openapi-v1"
-# Deliberately separate from datto_rmm.execution, whose approved Datto
-# Security Level forbids site administration. No fallback is allowed.
-DATTO_OWNER_KV_PATH = "secret/data/connectors/datto-rmm/production/owner-api"
-DATTO_OWNER_ROLE_ENV = "JASON_DATTO_OWNER_OPENBAO_ROLE_ID_PATH"
-DATTO_OWNER_SECRET_ENV = "JASON_DATTO_OWNER_OPENBAO_SECRET_ID_PATH"
-DATTO_OWNER_ROLE_PATH = Path("/run/jason-secrets/openbao/datto-rmm-owner/role_id")
-DATTO_OWNER_SECRET_PATH = Path("/run/jason-secrets/openbao/datto-rmm-owner/secret_id")
+# Reuse the existing Datto RW execution secret and its deployed AppRole.
+# The API user's provider permissions remain solely under Datto's control.
+DATTO_OWNER_KV_PATH = DEFAULT_MAPPINGS[DATTO_OWNER_LOGICAL_SECRET]
+DATTO_OWNER_ROLE_ENV = DATTO_EXECUTION_ROLE_ID_PATH_ENV
+DATTO_OWNER_SECRET_ENV = DATTO_EXECUTION_SECRET_ID_PATH_ENV
+DATTO_OWNER_ROLE_PATH = DEFAULT_ROLE_ID_PATH
+DATTO_OWNER_SECRET_PATH = DEFAULT_SECRET_ID_PATH
 
 
 @dataclass(frozen=True, slots=True)
@@ -140,7 +146,7 @@ def _provider(*, now: datetime) -> ExecutionProvider:
         pricing_profile_id="zero-cost-foundation",
         stewardship=ProviderStewardship(
             technology_steward="technology-steward",
-            business_justification="Use an independently governed Datto Owner API identity without expanding the component-execution account.",
+            business_justification="Reuse AOT's existing Datto RMM RW API identity; Datto permissions govern operation availability.",
             review_interval_days=30,
             last_reviewed_at=now,
             retirement_criteria=("Provider privileges cannot be verified.",),
@@ -167,7 +173,7 @@ def register_foundation(
         role = Path(os.getenv(DATTO_OWNER_ROLE_ENV, str(DATTO_OWNER_ROLE_PATH)))
         secret = Path(os.getenv(DATTO_OWNER_SECRET_ENV, str(DATTO_OWNER_SECRET_PATH)))
         if not (role.is_file() and secret.is_file()):
-            raise PermissionError("DATTO_OWNER_SEPARATE_API_IDENTITY_NOT_PROVISIONED")
+            raise PermissionError("DATTO_OWNER_EXISTING_RW_IDENTITY_NOT_MOUNTED")
         capabilities.set_lifecycle(
             capability_name=CAPABILITY, version="1.0",
             lifecycle_status=CapabilityLifecycle.ACTIVE,
@@ -186,12 +192,10 @@ def build_invoker(
         base_url=openbao_url,
         role_id_path=Path(os.getenv(DATTO_OWNER_ROLE_ENV, str(DATTO_OWNER_ROLE_PATH))),
         secret_id_path=Path(os.getenv(DATTO_OWNER_SECRET_ENV, str(DATTO_OWNER_SECRET_PATH))),
-        # A separate AppRole must only read this exact owner key. The default
-        # read-only and component-execution resolver mappings remain untouched.
+        # Use the already deployed read/write execution AppRole and its
+        # existing single-secret allowlist; no new key or credential path.
         mappings={DATTO_OWNER_LOGICAL_SECRET: DATTO_OWNER_KV_PATH},
-        allowed_fields={DATTO_OWNER_LOGICAL_SECRET: frozenset(
-            {"api_url", "api_key", "api_secret"},
-        )},
+        allowed_fields={DATTO_OWNER_LOGICAL_SECRET: DEFAULT_FIELDS[DATTO_OWNER_LOGICAL_SECRET]},
     )
     connector = DattoRmmOwnerOpenAPIConnector(
         secrets=secrets, transport=transport, audit=audit,

@@ -66,7 +66,7 @@ SPEC = {
 
 class Secrets:
     def resolve(self, logical_name, context):
-        assert logical_name == "datto_rmm.owner"
+        assert logical_name == "datto_rmm.execution"
         return {
             "api_url": "https://vidal-api.centrastage.net",
             "api_key": "ephemeral-test",
