@@ -102,6 +102,51 @@ def test_existing_executor_uses_exact_original_native_receipt(native):
     assert native.calls == ["execute"]
 
 
+def test_original_signed_root_handoff_is_not_reexecuted_or_read_back(native, monkeypatch):
+    from jason_runtime.owner_objective_root_client import ObjectiveRootRequestDenied
+    from jason_runtime.owner_objective_capabilities import NativeIndependentHandoffPending
+    def pending(operation, **kwargs):
+        native.calls.append(operation)
+        raise ObjectiveRootRequestDenied("OBJECTIVE_INITIAL_SIGNED_TEAMS_ROOT_PENDING", "not_started")
+    monkeypatch.setattr(native.root, "call", pending)
+    plan = native.invoker.prepare_execution_plan(request=native.request, resolution=native.resolution)
+    with pytest.raises(NativeIndependentHandoffPending) as caught:
+        native.invoker.invoke_execution_plan(request=native.request,
+            resolution=native.resolution, prepared=plan)
+    assert caught.value.error_code == "NATIVE_INDEPENDENT_HANDOFF_PENDING"
+    assert native.calls == ["execute"]
+
+
+def test_unrelated_root_not_started_denial_keeps_prior_indeterminate_behavior(native, monkeypatch):
+    from jason_runtime.owner_objective_root_client import ObjectiveRootRequestDenied
+    def denied(operation, **kwargs):
+        native.calls.append(operation)
+        raise ObjectiveRootRequestDenied("SOME_OTHER_DENIAL", "not_started")
+    monkeypatch.setattr(native.root, "call", denied)
+    plan = native.invoker.prepare_execution_plan(request=native.request, resolution=native.resolution)
+    with pytest.raises(ProviderOutcomeIndeterminate) as caught:
+        native.invoker.invoke_execution_plan(request=native.request,
+            resolution=native.resolution, prepared=plan)
+    assert type(caught.value) is ProviderOutcomeIndeterminate
+    assert native.calls == ["execute"]
+
+
+@pytest.mark.parametrize("pending_on", ["readback", "execute"])
+def test_recovered_native_claim_waits_for_independent_root_instead_of_replaying(native, monkeypatch, pending_on):
+    from jason_runtime.owner_objective_root_client import ObjectiveRootRequestDenied
+    from jason_runtime.owner_objective_capabilities import NativeIndependentHandoffPending
+    def pending(operation, **kwargs):
+        native.calls.append(operation)
+        if pending_on == "execute" and operation == "readback":
+            raise ObjectiveRootRequestDenied("NO_EFFECT_CONFIRMED", "not_started")
+        raise ObjectiveRootRequestDenied("OBJECTIVE_INITIAL_SIGNED_TEAMS_ROOT_PENDING", "not_started")
+    monkeypatch.setattr(native.root, "call", pending)
+    with pytest.raises(NativeIndependentHandoffPending):
+        native.invoker.readback(native.request)
+    assert native.calls == (["readback"] if pending_on == "readback"
+                            else ["readback", "execute"])
+
+
 @pytest.mark.parametrize("field,value",[("capability_version","3.0.0"),("risk","low"),
     ("requester_kind","human"),("permission_mode","observe"),("principal_id","other"),
     ("arguments",dict(ARGS,native_profile_sha256="1"*64))])
