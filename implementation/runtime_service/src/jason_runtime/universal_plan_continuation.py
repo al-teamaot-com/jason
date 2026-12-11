@@ -18,6 +18,7 @@ from typing import Any, Callable, Mapping
 
 from orchestrator.approval_audit import ApprovalAuditEventType, ApprovalAuditRecorder
 from orchestrator.approval_plan_scope import ProposedPlanStep
+from orchestrator.governed_execution_ledger import NATIVE_NO_EFFECT_REASONS, native_no_effect_reason
 from orchestrator.teams_approval_flow import TeamsApprovalFlowResult
 from orchestrator.teams_plan_grant_bridge import record_verified_teams_plan_grant
 from .ticket_work_closeout import is_ticket_work_mutation
@@ -245,7 +246,7 @@ class UniversalPlanContinuationMaintenance:
                     evidence=self.execution_ledger.evidence(child_id)
                     if not evidence or (evidence.get("state") not in ("consumed","succeeded")
                             and not (evidence.get("state")=="failed" and
-                                     evidence.get("failure_reason") in ("native_expired_verified_not_started","native_verified_rolled_back"))):
+                                     evidence.get("failure_reason") in NATIVE_NO_EFFECT_REASONS)):
                         break
                     historical=replace(original,approval_id=child_id,idempotency_key=evidence["idempotency_key"])
                     output=self.historical_native_receipt(historical)
@@ -255,7 +256,7 @@ class UniversalPlanContinuationMaintenance:
                         if prior is None:
                             self.requests.record_step_result(approval_id,result,now=self.clock())
                         self._progress(approval_id,"blocked",completed=completed,
-                            execution_id=current_execution_id,reason=("native_verified_rolled_back" if output["status"]=="verified_rolled_back" else "native_expired_verified_not_started"))
+                            execution_id=current_execution_id,reason=native_no_effect_reason(output))
                         return
                     if prior is not None:
                         break

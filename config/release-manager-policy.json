@@ -89,7 +89,15 @@
     "tools/pmv3_integration_queue.py",
     "tools/jason_self_heal_watchdog.py",
     "tools/install_support_repair_host_worker.py",
-    "infrastructure/openclaw-operations/systemd/user/jason-support-repair-worker.service"
+    "infrastructure/openclaw-operations/systemd/user/jason-support-repair-worker.service",
+    "tools/scoped_backport_*.py",
+    "implementation/pyproject.toml",
+    "implementation/connectors/openclaw/pyproject.toml",
+    "implementation/runtime_service/pyproject.toml",
+    "implementation/mcp_service/pyproject.toml",
+    "implementation/mcp_service/constraints-proven-pilot.txt",
+    "infrastructure/jason-teams-gateway/Dockerfile",
+    "infrastructure/jason-teams-gateway/package.json"
   ],
   "priority": {
     "order": [

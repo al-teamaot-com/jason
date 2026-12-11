@@ -182,6 +182,13 @@ def write_root(path, before, after, mode):
     root_dir(path.parent)
     if before is None:need(not os.path.lexists(path),"NEW_FILE_PRESENT")
     else:need(read(path,0,mode)==before,"BEFORE_IMAGE_CHANGED")
+    if after is None:
+        # Only restoration of an exact retained absent preimage uses deletion.
+        # The caller's reviewed fixed plan owns the path and before bytes.
+        need(before is not None,"DELETE_BEFORE_IMAGE_REQUIRED")
+        path.unlink();sync(path.parent)
+        need(not os.path.lexists(path),"ABSENT_FILE_READBACK")
+        return
     fd,tmp=tempfile.mkstemp(prefix=".native-objective-",dir=path.parent)
     try:
         with os.fdopen(fd,"wb") as out:
@@ -219,7 +226,8 @@ def verify_refresh_review(candidate, plan):
         raw=git(*argv[1:])
         need(len(raw)<=6_000_000,"REFRESH_GIT_EVIDENCE_BOUND")
         return raw.decode()
-    extra=tuple(sorted(set(BOOTSTRAP_FILES)|set(plan.SOURCE_FILES)|set(plan.ANCHOR_FILES)|{
+    extra=tuple(sorted(set(BOOTSTRAP_FILES)|set(plan.SOURCE_FILES)|set(plan.ANCHOR_FILES)|set(plan.TRUSTED_REFRESH_FILES)|{
+        plan.RELEASE_COMPONENTS_SOURCE,
         "AGENTS.md","docs/engineering/JASON_ENGINEERING_STANDARDS.md",
         "docs/engineering/Owner-Objective-Approval-Policy-v1.md"}))
     verify_pinned_candidate_against_main(REPO,old,candidate,current_main=remote[0],
@@ -1056,12 +1064,68 @@ print(json.dumps(dict(effective=effective,staged_release=m['release_id'],staged_
 
 
 class RefreshHost(Host):
-    """Replace only the reviewed existing trusted closure, not authority.
+    """Refresh the exact trusted closure while retaining its original authority.
 
-    No container restart, policy edit, grant, new capability, or clearing of
-    a plan/claim/receipt. The same canonical executor path is restored after
-    verification; it retains every queued signed decision.
+    Historical ten-file scopes pause only the native listener. The fixed
+    extended scope also discloses same-container Runtime/MCP reload, reusing
+    initial admission's exact identity, journal and actual loaded-health ports.
     """
+    @contextmanager
+    def lock(self):
+        with super().lock() as lease:
+            try:yield lease
+            finally:
+                barrier=getattr(self,"_refresh_barrier",None)
+                if barrier is not None:
+                    barrier.close();self._refresh_barrier=None
+
+    def _retained(self,plan,*,forward=False):
+        """Re-read the original immutable consumed claim; never mint authority."""
+        need(plan.reloads_consumers,"REFRESH_CONSUMER_SCOPE_REQUIRED")
+        own=getattr(self,"_own_refresh",None)
+        row=json.loads(read(self.p.LEDGER/(plan.digest+".intent.json"),0,0o400,maximum=16_000_000))
+        need(isinstance(own,dict) and own["scope_sha256"]==plan.digest
+             and row["scope"]==plan.scope() and row["scope_sha256"]==plan.digest
+             and row["authority_kind"]=="verified_original_teams_plan"
+             and row["owner_oid"]==self.p.OWNER_OID
+             and row["teams_claim"]==own["reference"]
+             and row["own_plan_records"]==getattr(self,"_own_plan_records",None),
+             "REFRESH_ORIGINAL_CONSUMER_CLAIM")
+        directory=self.p.PRIVATE/own["reference"]["approval_id"]
+        root_dir(directory)
+        need(row["own_plan_records"]==dict(status="indeterminate",records={
+            file.name:self.p.hash_bytes(read(file,0,0o600,maximum=196608))
+            for file in sorted(directory.glob("*.json"))}),"REFRESH_ORIGINAL_CLAIM_CHANGED")
+        return own["reference"]
+
+    def _journal(self,plan):
+        from tools.owner_objective_journal_admission import RetainedJournalAdmission
+        reference=self._retained(plan)
+        barrier=getattr(self,"_refresh_barrier",None)
+        if barrier is None:
+            barrier=RetainedJournalAdmission(scope_sha256=plan.digest,reference=reference,
+                before=plan.evidence["journal_admission"],require_original_claim=lambda:self._retained(plan))
+            self._refresh_barrier=barrier
+        need(barrier.scope==plan.digest and barrier.reference==reference,"REFRESH_ORIGINAL_JOURNAL")
+        return barrier
+
+    # These shared ports compare exact fixed container/image/config identities
+    # and observe the running application; a new subprocess import is not proof.
+    def _container(self,name):return InitialAnchorHost._container(self,name)
+    def _health(self,name,expected,*,healthy):return InitialAnchorHost._health(self,name,expected,healthy=healthy)
+    def _consumer_exact(self,plan,name):return InitialAnchorHost._consumer_exact(self,plan,name)
+    def _settle_initial_receipts(self,plan):return None
+    def start_consumers(self,plan):return InitialAnchorHost.start_consumers(self,plan)
+    def pause_refresh_consumers(self,plan):return InitialAnchorHost.pause(self,plan,forward=False)
+
+    def finish_refresh(self,plan,*,after=True):
+        self.start_consumers(plan)
+        self.verify_refresh(plan,after=after,healthy=False)
+        self._journal(plan).resume()
+        self.verify_refresh(plan,after=after,healthy=True)
+        self.resume_refresh()
+        self._journal(plan).assert_restored()
+
     def native_observation(self):
         own=getattr(self,"_own_refresh",None)
         observed=json.loads(run("/usr/bin/python3","-I","-B","-c",REFRESH_PROBE,
@@ -1328,27 +1392,69 @@ class RefreshHost(Host):
         self.identity(tuple(grants),installed=True)
         return hashes,tuple(grants)
 
+    def _refresh_image(self,file):
+        if os.path.lexists(file.path):
+            return read(file.path,file.uid,file.mode)
+        need(file.before is None and file.path in
+             {self.p.TRUSTED/name for name in self.p.TRUSTED_REFRESH_EXTENSION_FILES},
+             "REFRESH_REQUIRED_FILE_MISSING")
+        return None
+
+    def _reviewed_component_configuration(self):
+        p=self.p
+        listings=[git("ls-tree","--name-only",revision,"--",p.RELEASE_COMPONENTS_SOURCE)
+                  for revision in (self.candidate,self.reviewed)]
+        need(listings[0]==listings[1] and listings[0] in
+             (b"",(p.RELEASE_COMPONENTS_SOURCE+"\n").encode()),
+             "REFRESH_REVIEWED_CONFIGURATION_PATH")
+        if not listings[0]:
+            return None
+        raw=git("show",self.candidate+":"+p.RELEASE_COMPONENTS_SOURCE)
+        need(raw==git("show",self.reviewed+":"+p.RELEASE_COMPONENTS_SOURCE),
+             "REFRESH_REVIEWED_CONFIGURATION_BYTES")
+        p.reviewed_release_components(raw)
+        return raw
+
     def inspect(self):
         p=self.p
         verify_refresh_review(self.candidate,p)
         need(state(p.UNITS[1])=="active","REFRESH_PATH")
-        observed={path:read(path,uid,mode) for path,(uid,mode) in p.REFRESH_TARGETS.items()}
+        observed={path:read(path,uid,mode) if os.path.lexists(path) else None
+                  for path,(uid,mode) in p.EXTENDED_REFRESH_TARGETS.items()}
         config=json.loads(observed[p.CONFIG])
+        prior_names=p.refresh_trusted_files(config)
+        need({path for path,raw in observed.items() if raw is not None}==
+             {p.TRUSTED/name for name in prior_names}|{p.CONFIG,p.REGISTRATION},
+             "REFRESH_EXACT_EXISTING_CLOSURE")
         old=config["source_sha"]
         need(re.fullmatch(r"[0-9a-f]{40}",old),"REFRESH_INSTALLED_SOURCE")
         git("merge-base","--is-ancestor",old,self.candidate)
         need(all(observed[p.TRUSTED/name]==git("show",old+":"+name)
-                 for name in p.TRUSTED_FILES),"REFRESH_INSTALLED_SOURCE_BYTES")
-        source={name:git("show",self.candidate+":"+name) for name in p.TRUSTED_FILES}
+                 for name in prior_names),"REFRESH_INSTALLED_SOURCE_BYTES")
+        source={name:git("show",self.candidate+":"+name) for name in p.TRUSTED_REFRESH_FILES}
         need(all(raw==git("show",self.reviewed+":"+name) for name,raw in source.items()),
              "REFRESH_REVIEWED_SOURCE_BYTES")
         for name,raw in source.items():compile(raw,name,"exec")
-        prior=self.predecessor(observed)
+        created=[]
+        for directory in p.REFRESH_EXTENSION_DIRECTORIES:
+            if os.path.lexists(directory):
+                root_dir(directory)
+                need(stat.S_IMODE(directory.lstat().st_mode)==0o755,"REFRESH_DIRECTORY_MODE")
+            else:
+                root_dir(directory.parent)
+                created.append(directory)
+        components=self._reviewed_component_configuration()
+        prior=self.predecessor({path:raw for path,raw in observed.items() if raw is not None})
         unchanged,grants=self.preserved(config)
+        from tools import owner_objective_journal_admission as journal
+        expected=json.loads(observed[p.REGISTRATION])
+        consumers={name:self._health(name,expected,healthy=True) for name in p.INITIAL_ANCHOR_CONSUMERS}
         evidence=dict(predecessor_scope=prior,policy_digest=config["policy_digest"],
-                      unchanged_files=unchanged,native=self.native_observation(),gates=self.gates())
+                      unchanged_files=unchanged,native=self.native_observation(),gates=self.gates(),
+                      consumer_states=consumers,journal_admission=journal.inspect_before())
         return p.build_refresh_plan(source_sha=self.candidate,reviewed_sha=self.reviewed,
-            observed=observed,source=source,grants=grants,evidence=evidence)
+            observed=observed,source=source,grants=grants,evidence=evidence,
+            created_directories=tuple(created),release_components_source=components)
 
     def record_teams_refresh_intent(self,plan,reference):
         # The independently enrolled maintenance port must call this only
@@ -1357,7 +1463,7 @@ class RefreshHost(Host):
         p=self.p
         root_dir(p.LEDGER)
         need(stat.S_IMODE(p.LEDGER.stat().st_mode)==0o700,"LEDGER_MODE")
-        encode=lambda raw:base64.b64encode(raw).decode()
+        encode=lambda raw:None if raw is None else base64.b64encode(raw).decode()
         need(getattr(self,"_own_refresh",None)==dict(reference=reference,scope_sha256=plan.digest)
              and isinstance(getattr(self,"_own_plan_records",None),dict),"REFRESH_CLAIM_READBACK_REQUIRED")
         row=dict(scope=plan.scope(),scope_sha256=plan.digest,owner_oid=p.OWNER_OID,
@@ -1366,6 +1472,8 @@ class RefreshHost(Host):
                  own_plan_records=self._own_plan_records,
                  images=[dict(path=str(f.path),before=encode(f.before),after=encode(f.after))
                          for f in plan.files])
+        if plan.release_components_source is not None:
+            row["release_components_source"]=encode(plan.release_components_source)
         write_root(p.LEDGER/(plan.digest+".intent.json"),None,p.canonical(row),0o400)
 
     def pause_refresh(self):
@@ -1383,18 +1491,35 @@ class RefreshHost(Host):
         need(state(p.UNITS[1])=="active" and systemctl("is-enabled",p.UNITS[1]).strip()==b"enabled",
              "REFRESH_PATH_RESTORE")
 
-    def verify_refresh(self,plan,*,after):
+    def verify_refresh(self,plan,*,after,healthy=True):
         p=self.p
-        need(all(read(f.path,f.uid,f.mode)==(f.after if after else f.before) for f in plan.files),
+        need(all(self._refresh_image(f)==(f.after if after else f.before) for f in plan.files),
              "REFRESH_FILE_READBACK")
+        for directory in plan.created_directories:
+            if after:
+                root_dir(directory)
+                need(stat.S_IMODE(directory.lstat().st_mode)==0o755,"REFRESH_DIRECTORY_MODE")
+            else:
+                need(not os.path.lexists(directory),"REFRESH_DIRECTORY_ROLLBACK_READBACK")
         config=json.loads(read(p.CONFIG,0,0o600))
         unchanged,grants=self.preserved(config)
         need(unchanged==plan.evidence["unchanged_files"] and grants==plan.grants,
              "REFRESH_PROTECTED_AUTHORITY_CHANGED")
-        need(self.native_observation()==plan.evidence["native"],"REFRESH_NATIVE_OR_PLAN_CHANGED")
-        from tools.scoped_backport_four_unit_drift_reconcile import eval_guard
-        doc=eval_guard(p.HOST_POLICY)
-        need(doc["status"]=="pass" and doc["problems"]==[],"REFRESH_INDEPENDENT_DRIFT")
+        if plan.reloads_consumers:
+            loaded=InitialAnchorHost.verify_consumers(self,plan,after=after,healthy=healthy)
+            if after and not healthy:self._refresh_loaded_readback=loaded
+        if healthy:
+            current=self.native_observation()
+            expected=json.loads(p.canonical(plan.evidence["native"]))
+            if plan.reloads_consumers:
+                # A disclosed reload changes start time only. Container/image/
+                # configuration and every unaffected peer stay exact.
+                for name in p.INITIAL_ANCHOR_CONSUMERS:
+                    expected["peers"][name]["started_at"]=current["peers"][name]["started_at"]
+            need(current==expected,"REFRESH_NATIVE_OR_PLAN_CHANGED")
+            from tools.scoped_backport_four_unit_drift_reconcile import eval_guard
+            doc=eval_guard(p.HOST_POLICY)
+            need(doc["status"]=="pass" and doc["problems"]==[],"REFRESH_INDEPENDENT_DRIFT")
         if after:
             actual=json.loads(run("/usr/bin/python3","-I","-B",
                 p.TRUSTED/"tools/owner_objective_root_worker.py","--verify-only",timeout=60))
@@ -1421,34 +1546,54 @@ class RefreshHost(Host):
 
     def record_refresh_ready(self,plan):
         p=self.p
-        write_root(p.LEDGER/(plan.digest+".ready.json"),None,p.canonical(
-            dict(scope_sha256=plan.digest,status="refresh_ready_verified")),0o400)
+        row=dict(scope_sha256=plan.digest,status="refresh_ready_verified")
+        if plan.reloads_consumers:
+            loaded=getattr(self,"_refresh_loaded_readback",None)
+            p.validate_bound_consumer_states({**plan.evidence,"consumer_states":loaded})
+            row["consumer_readbacks"]=loaded
+        write_root(p.LEDGER/(plan.digest+".ready.json"),None,p.canonical(row),0o400)
 
     def refresh_ready_retained(self,plan):
         path=self.p.LEDGER/(plan.digest+".ready.json")
         if not os.path.lexists(path):return False
-        need(json.loads(read(path,0,0o400))==dict(scope_sha256=plan.digest,status="refresh_ready_verified"),
-             "REFRESH_READY_SCOPE")
+        row=json.loads(read(path,0,0o400))
+        expected=dict(scope_sha256=plan.digest,status="refresh_ready_verified")
+        if plan.reloads_consumers:
+            loaded=row.get("consumer_readbacks")
+            self.p.validate_bound_consumer_states({**plan.evidence,"consumer_states":loaded})
+            expected["consumer_readbacks"]=loaded
+        need(row==expected,"REFRESH_READY_SCOPE")
         return True
 
     def rollback_refresh(self,plan):
         need(not self.refresh_ready_retained(plan),"REFRESH_READY_CANNOT_ROLL_BACK")
-        observed={f.path:read(f.path,f.uid,f.mode) for f in plan.files}
+        observed={f.path:self._refresh_image(f) for f in plan.files}
         need(all(observed[f.path] in (f.before,f.after) for f in plan.files),
              "REFRESH_FOREIGN_ROLLBACK_FILE")
-        if all(observed[f.path]==f.before for f in plan.files):
-            # A failed quiescence attempt may have stopped only the listener.
-            # No file restoration is necessary; do not strand the old worker.
-            self.resume_refresh()
+        if (all(observed[f.path]==f.before for f in plan.files)
+                and not any(os.path.lexists(path) for path in plan.created_directories)):
+            # Restore a possibly paused consumer/barrier without another stop
+            # when no Root image changed and the exact original files remain.
+            if plan.reloads_consumers:self.finish_refresh(plan,after=False)
+            else:self.resume_refresh()
             return
-        self.pause_refresh()
-        need(all(read(f.path,f.uid,f.mode)==observed[f.path] for f in plan.files),
+        if plan.reloads_consumers:self.pause_refresh_consumers(plan)
+        else:self.pause_refresh()
+        need(all(self._refresh_image(f)==observed[f.path] for f in plan.files),
              "REFRESH_ROLLBACK_SCOPE_CHANGED")
         for f in reversed(plan.files):
             if observed[f.path]==f.after and f.before!=f.after:
                 self.apply_file(self.p.FileChange(f.path,f.uid,f.mode,f.after,f.before))
-        self.verify_refresh(plan,after=False)
-        self.resume_refresh()
+        for directory in reversed(plan.created_directories):
+            if os.path.lexists(directory):
+                root_dir(directory)
+                need(stat.S_IMODE(directory.lstat().st_mode)==0o755
+                     and not any(directory.iterdir()),"REFRESH_FOREIGN_ROLLBACK_DIRECTORY")
+                directory.rmdir();sync(directory.parent)
+        if plan.reloads_consumers:self.finish_refresh(plan,after=False)
+        else:
+            self.verify_refresh(plan,after=False)
+            self.resume_refresh()
 
     def retained_refresh(self,digest,*,allow_terminal=False):
         p=self.p
@@ -1462,15 +1607,23 @@ class RefreshHost(Host):
              and scope["source_sha"]==self.candidate and scope["reviewed_sha"]==self.reviewed,
              "REFRESH_RECOVERY_AUTHORITY")
         images={x["path"]:x for x in row["images"]}
+        need(len(images)==len(row["images"]),"REFRESH_RECOVERY_DUPLICATE_IMAGE")
+        targets=p.refresh_targets(Path(item["path"]) for item in scope["files"])
+        need(set(images)=={str(path) for path in targets},"REFRESH_RECOVERY_EXACT_IMAGES")
         observed={};source={}
         for item in scope["files"]:
-            path=Path(item["path"]);uid,mode=p.REFRESH_TARGETS[path]
+            path=Path(item["path"]);uid,mode=targets[path]
             image=images[str(path)]
-            observed[path]=base64.b64decode(image["before"],validate=True)
+            observed[path]=(None if image["before"] is None else
+                            base64.b64decode(image["before"],validate=True))
             if path not in (p.CONFIG,p.REGISTRATION):
                 source[str(path.relative_to(p.TRUSTED))]=base64.b64decode(image["after"],validate=True)
+        encoded=row.get("release_components_source")
+        components=None if encoded is None else base64.b64decode(encoded,validate=True)
         plan=p.build_refresh_plan(source_sha=self.candidate,reviewed_sha=self.reviewed,
-            observed=observed,source=source,grants=tuple(scope["grants_preserved"]),evidence=scope["observed"])
+            observed=observed,source=source,grants=tuple(scope["grants_preserved"]),evidence=scope["observed"],
+            created_directories=tuple(Path(item["path"]) for item in scope.get("created_directories",())),
+            release_components_source=components)
         need(plan.scope()==scope and plan.digest==digest and len(images)==len(plan.files),
              "REFRESH_RECOVERY_MATERIAL")
         if row.get("authority_kind")=="verified_original_teams_plan":
@@ -1499,14 +1652,15 @@ class RefreshHost(Host):
         p=self.p
         ready=p.LEDGER/(plan.digest+".ready.json")
         if os.path.lexists(ready):
-            need(json.loads(read(ready,0,0o400))==dict(scope_sha256=plan.digest,status="refresh_ready_verified")
+            need(self.refresh_ready_retained(plan)
                  and all(read(f.path,f.uid,f.mode)==f.after for f in plan.files),
                  "REFRESH_READY_SCOPE")
             config=json.loads(read(p.CONFIG,0,0o600))
             unchanged,grants=self.preserved(config)
             need(unchanged==plan.evidence["unchanged_files"] and grants==plan.grants,
                  "REFRESH_READY_AUTHORITY_CHANGED")
-            self.resume_refresh()
+            if plan.reloads_consumers:self.finish_refresh(plan)
+            else:self.resume_refresh()
             outcome="refresh_verified_recovered"
         else:
             self.rollback_refresh(plan)
@@ -2545,6 +2699,9 @@ class InitialAnchorHost(RefreshHost):
                  "INITIAL_LOADED_NATIVE_REGISTRATION")
         need(proof.get("registered_contracts") == expected["contracts"],
              "INITIAL_REGISTERED_NATIVE_CONTRACTS")
+        if "release_components" in expected:
+            need(all(proof.get(prefix+"_release_components")==expected["release_components"]
+                     for prefix in ("loaded","current")),"INITIAL_LOADED_RELEASE_COMPONENTS")
         if healthy:
             need(health["http_status"] == 200 and health["body"].get("status") == "ok", "INITIAL_PROCESS_HEALTH")
             if name == "jason-runtime":

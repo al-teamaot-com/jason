@@ -349,9 +349,25 @@ def source_admission(repo: Path, manifest: Mapping[str, Any],
         if not _ancestor(repo, m["protected_main_sha"], remote[0]):
             deny("COORDINATED_PROTECTED_MAIN_REWRITTEN")
         affected = set().union(*(set(p["changed_files"]) for p in m["projections"].values()))
-        changed = set(_git(repo, "diff", "--no-renames", "--name-only",
-                           m["protected_main_sha"], remote[0]).decode().splitlines())
-        if affected & changed:
+        # Reuse the existing source-impact policy for every admission phase.
+        # It covers intervening/reverted edits, shared controls and configured
+        # build/dependency inputs, in addition to this exact projection delta.
+        from tools.manual_release_scope import (
+            ScopeBlocked, verify_pinned_candidate_against_main,
+        )
+
+        def read_source(args, cwd):
+            if not args or args[0] != "git" or Path(cwd) != Path(repo):
+                raise ScopeBlocked("unexpected source evidence command")
+            return _git(repo, *args[1:]).decode()
+
+        try:
+            verify_pinned_candidate_against_main(
+                repo, m["protected_main_sha"], m["protected_main_sha"],
+                current_main=remote[0], read_command=read_source,
+                additional_protected_paths=affected,
+            )
+        except ScopeBlocked:
             deny("COORDINATED_REVIEWED_SOURCE_CHANGED_ON_MAIN")
     if not _ancestor(repo, m["reviewed_feature_sha"], m["protected_main_sha"]):
         deny("COORDINATED_FEATURE_NOT_MAIN")
@@ -421,14 +437,43 @@ TEAMS_REFERENCE_FIELDS = frozenset({"approval_id", "plan_fingerprint", "step_ind
                                     "claim_id", "owner_evidence_sha256"})
 
 
-def teams_release_arguments(manifest):
+def teams_release_arguments(manifest, *, component_id=TEAMS_RELEASE_COMPONENT, version="1.0.0"):
     m = validate_manifest(manifest)
     if m["schema_version"] != "3.0":
         deny("COORDINATED_TEAMS_NORMAL_MODE_REQUIRED")
-    return {"component_id": TEAMS_RELEASE_COMPONENT,
+    if version == "1.0.0":
+        if component_id != TEAMS_RELEASE_COMPONENT:
+            deny("COORDINATED_TEAMS_LEGACY_COMPONENT")
+        selectors = {}
+    elif version == "2.0.0":
+        from implementation.kernel.native_release_selection import RELEASE_OPERATIONS, RESERVED_COMPONENTS
+        if (not isinstance(component_id, str) or not _SLUG.fullmatch(component_id)
+                or component_id in RESERVED_COMPONENTS):
+            deny("COORDINATED_TEAMS_REGISTERED_COMPONENT")
+        action, schema = RELEASE_OPERATIONS["coordinated-components"]
+        selectors = {"action_id": action, "scope_schema_id": schema}
+    else:
+        deny("COORDINATED_TEAMS_CONTRACT_VERSION")
+    return {"component_id": component_id,
             "candidate_sha": m["candidate_sha"], "rollback_sha": m["rollback_sha"],
             "scope_sha256": m["scope_sha256"], "manifest_sha256": digest(m),
-            "release_policy_sha256": m["release_policy_sha256"]}
+            "release_policy_sha256": m["release_policy_sha256"], **selectors}
+
+
+def teams_claim_contract(manifest, claim):
+    """Interpret only the original immutable claim's known historical contract.
+
+    New execution still needs Root's current enrolled component and original
+    signed reauthorization under the native lock. This only maps exact schemas.
+    """
+    step = claim.get("step_material") if isinstance(claim, Mapping) else None
+    args = step.get("arguments") if isinstance(step, Mapping) else None
+    if not isinstance(args, Mapping):
+        deny("COORDINATED_TEAMS_ARGUMENTS")
+    version = step.get("capability_version")
+    expected = teams_release_arguments(manifest, component_id=args.get("component_id"), version=version)
+    teams_reference(claim, capability=TEAMS_RELEASE_CAPABILITY, arguments=expected, version=version)
+    return version, expected
 
 
 def teams_reference(claim, *, capability, arguments, version="1.0.0"):
@@ -607,16 +652,17 @@ def governed_promote_teams(manifest, profile, *, host, original_claim, reauthori
     native lock; the native host also independently reads its durable claim.
     This route is not exposed by the legacy CLI or request dispatcher.
     """
-    expected_args = teams_release_arguments(manifest)
+    version, expected_args = teams_claim_contract(manifest, original_claim)
     if original_claim.get("already_verified") is not False:
         deny("COORDINATED_TEAMS_FRESH_NATIVE_CLAIM_REQUIRED")
     reference = teams_reference(original_claim, capability=TEAMS_RELEASE_CAPABILITY,
-                                arguments=expected_args)
+                                arguments=expected_args, version=version)
     def authorize(m):
         current = reauthorize()
         if (current.get("already_verified") is True
+                or teams_claim_contract(m, current) != (version, expected_args)
                 or teams_reference(current, capability=TEAMS_RELEASE_CAPABILITY,
-                                   arguments=teams_release_arguments(m)) != reference):
+                                   arguments=expected_args, version=version) != reference):
             deny("COORDINATED_TEAMS_CURRENT_CLAIM_CHANGED")
         host.verify_teams_claim(m, reference)
         return {"approval_id": reference["approval_id"],

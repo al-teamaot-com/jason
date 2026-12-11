@@ -107,6 +107,7 @@ ANCHOR_EXTENSION_FILES = (
     "tools/parallel_development_install.py",
     "tools/install_support_repair_host_worker.py",
     "tools/owner_objective_root_breaker_timer_release.py",
+    "implementation/kernel/native_release_selection.py",
 )
 
 
@@ -296,19 +297,27 @@ def exact_before(p,scope,*,handoff_absent=True):
     """Lock-independent no-intent/read-only probe; never import mutable code."""
     from tools import owner_objective_current_install as install
     digest=p.hash_bytes(p.canonical(scope))
-    need(scope["action"]==p.REFRESH_ACTION and
-         {row["path"] for row in scope["files"]}=={str(path) for path in p.REFRESH_TARGETS}
-         and len(scope["files"])==len(p.REFRESH_TARGETS),"EXACT_TARGETS")
+    need(scope["action"]==p.REFRESH_ACTION,"EXACT_ACTION")
+    targets=p.refresh_targets(Path(row["path"]) for row in scope["files"])
     if os.path.lexists(p.LEDGER/(digest+".intent.json")):
         return False
     if handoff_absent and os.path.lexists(p.ANCHOR_HANDOFF):
         return False
     for row in scope["files"]:
-        path=Path(row["path"]);uid,mode=p.REFRESH_TARGETS[path]
+        path=Path(row["path"]);uid,mode=targets[path]
         need((row["uid"],row["mode"])==(uid,oct(mode)),"TARGET_MODE")
-        if p.hash_bytes(install.read(path,uid,mode))!=row["before_sha256"]:
+        if row["before_sha256"] is None:
+            need(path in {p.TRUSTED/name for name in p.TRUSTED_REFRESH_EXTENSION_FILES},
+                 "EXACT_ABSENT_TARGET")
+            if os.path.lexists(path):return False
+        elif p.hash_bytes(install.read(path,uid,mode))!=row["before_sha256"]:
             return False
-    return True
+    directories=scope.get("created_directories",[])
+    need(isinstance(directories,list) and len(directories)==len({row["path"] for row in directories})
+         and all(row==dict(path=row["path"],uid=0,mode="0o755")
+                 and Path(row["path"]) in p.REFRESH_EXTENSION_DIRECTORIES for row in directories),
+         "EXACT_NEW_DIRECTORIES")
+    return not any(os.path.lexists(Path(row["path"])) for row in directories)
 
 
 def review(p,pins,candidate,reviewed,rollback):

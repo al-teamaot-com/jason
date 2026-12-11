@@ -61,6 +61,38 @@ def repository_from_origin(repo):
     return path
 
 
+def newer_touched_paths(read, repo, candidate, current_main):
+    """Retain real edit/revert history without counting reviewed merge imports.
+
+    A side branch can merge the reviewed candidate as its second parent. Its
+    first-parent diff then includes already-reviewed source. Compare such a
+    merge with every parent containing the candidate instead. A merge that
+    actually rolls protected content back is still visible, even if a later
+    merge restores it. Other merges retain the conservative first-parent rule.
+    """
+    span = candidate + ".." + current_main
+    paths = set(read(["git", "log", "--format=", "--name-only", "--no-merges",
+                      "--no-renames", "--full-history", span], repo).splitlines())
+    rows = read(["git", "log", "--format=%H %P", "--no-patch", "--merges",
+                 "--full-history", span], repo).splitlines()
+    if not rows:
+        return paths
+    descendants = set(read(["git", "rev-list", "--ancestry-path", span], repo).splitlines())
+    if not all(SHA.fullmatch(revision) for revision in descendants):
+        raise ScopeBlocked("newer merge ancestry evidence is invalid")
+    descendants.add(candidate)
+    for row in rows:
+        revisions = row.split()
+        if len(revisions) < 3 or not all(SHA.fullmatch(revision) for revision in revisions):
+            raise ScopeBlocked("newer merge parent evidence is invalid")
+        revision, parents = revisions[0], revisions[1:]
+        relevant = [parent for parent in parents if parent in descendants] or parents[:1]
+        for parent in relevant:
+            paths.update(read(["git", "diff", "--no-renames", "--name-only",
+                               parent, revision], repo).splitlines())
+    return paths
+
+
 def verify_pinned_candidate_against_main(repo, baseline, candidate, current_main=None, *,
                                          read_command=None, additional_protected_paths=()):
     """Reconcile PR #2156 with JES-005; read-only proof, never release authority."""
@@ -98,9 +130,7 @@ def verify_pinned_candidate_against_main(repo, baseline, candidate, current_main
     candidate_paths = set(read(["git", "diff", "--no-renames", "--name-only",
                                    baseline, candidate], repo).splitlines())
     # Inspect all newer touched paths, including edits subsequently reverted.
-    newer_paths = set(read(["git", "log", "--format=", "--name-only",
-                               "--no-renames", "--full-history", "--diff-merges=first-parent",
-                               candidate + ".." + current_main], repo).splitlines())
+    newer_paths = newer_touched_paths(read, repo, candidate, current_main)
     control_paths = {"tools/manual_release_scope.py",
                      "config/release-manager-policy.json",
                      "config/production-desired-state.json"} | set(additional_protected_paths)

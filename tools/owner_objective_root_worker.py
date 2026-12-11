@@ -165,6 +165,133 @@ def gateway_verifier(config, files):
     return authenticator, frozenset(machines.values())
 
 
+def registered_release_components(config):
+    """Select installed primitive types only from separately admitted Root config."""
+    if "release_components" not in config:
+        return ()
+    from implementation.kernel.native_release_selection import release_components
+    if (config.get("production_release_contract_version") != "2.0.0"
+            or "coordinated-release" not in config.get("operations", ())):
+        raise PermissionError("OBJECTIVE_RELEASE_COMPONENTS_REQUIRE_PRODUCTION_ADMISSION")
+    return release_components(config["release_components"])
+
+
+def load_independent_native_sources(config, files):
+    """Reuse fixed existing native modules without changing their immutable files.
+
+    The normal adapter and shared guard belong to this reviewed worker/native
+    closure. Only the original independent controller/host and unchanged signer
+    load from their preexisting native installation. No request supplies a path.
+    """
+    if not any(kind == "independent-component" for _, kind in registered_release_components(config)):
+        return
+    root = Path("/opt/jason/independent-component-release/trusted")
+    for path in (root, root / "tools", root / "implementation", root / "implementation/kernel", *root.parents):
+        info = path.lstat()
+        if (path.is_symlink() or not stat.S_ISDIR(info.st_mode)
+                or info.st_uid != 0 or info.st_mode & 0o022):
+            raise PermissionError("OBJECTIVE_INDEPENDENT_NATIVE_CUSTODY")
+    source = "tools/independent_component_control_install_root.py"
+    if source not in files or "tools/independent_component_normal_release.py" not in files:
+        raise PermissionError("OBJECTIVE_INDEPENDENT_NATIVE_CLOSURE_REQUIRED")
+    pins = load_verified(TRUSTED / source, "objective_existing_independent_pins", files[source]).PINNED
+    # Preserve the current separately verified shared safety guard; the old
+    # standalone install retains its old guard for immutable historical use.
+    names = ("implementation/kernel/signed_owner_release.py",
+             "tools/independent_component_release.py", "tools/independent_component_host_adapter.py")
+    for name in names:
+        module_name = name[:-3].replace("/", ".")
+        expected = pins[name]
+        existing = sys.modules.get(module_name)
+        if existing is not None:
+            path = Path(existing.__file__).resolve()
+            if path not in (root / name, TRUSTED / name, NATIVE_INSTALL / name):
+                raise PermissionError("OBJECTIVE_INDEPENDENT_NATIVE_MODULE_ORIGIN")
+            if sha256(root_read(path)).hexdigest() != expected:
+                raise PermissionError("OBJECTIVE_INDEPENDENT_NATIVE_MODULE_CHANGED")
+            # The immutable controller/host enforce their original __file__.
+            if name.startswith("tools/") and path != root / name:
+                raise PermissionError("OBJECTIVE_INDEPENDENT_NATIVE_MODULE_IDENTITY")
+        else:
+            load_verified(root / name, module_name, expected)
+
+
+def registered_release_action(config, component, kind, offer, *, store, authenticator, machines):
+    """Compose a fixed typed handler from independently retained native material."""
+    from tools.scoped_backport_release import digest
+    if kind == "coordinated-components":
+        from tools import scoped_backport_coordinated as co
+        from tools import scoped_backport_coordinated_host as live
+        from tools.pmv4_objective_coordinated_release import CoordinatedReleaseObjective
+        scope = offer["scope"]
+        manifest = co.validate_manifest(dict(scope, scope_sha256=digest(scope)))
+        staged = live.active_staged_offer()
+        if staged is None or staged.get("manifest") != manifest:
+            # A completed or unclaimed expired review must not block another
+            # independent component after the native staged offer advances.
+            # Preserve every original record; unresolved claims/cards still deny.
+            store.require_review_replaceable(offer, at=datetime.now(timezone.utc))
+            return None
+        action = CoordinatedReleaseObjective(manifest, staged["profile"], config["policy_digest"],
+                                             component_id=component, contract_version="2.0.0")
+    elif kind == "independent-component":
+        from tools.independent_component_normal_release import load_reviewed_offer
+        action = load_reviewed_offer(offer, config["policy_digest"], store=store,
+            authenticator=authenticator, allowed_machine_identities=machines)
+    else:
+        raise PermissionError("OBJECTIVE_UNREGISTERED_RELEASE_PRIMITIVE")
+    if (action.profile.component_id != component or action.profile.policy_digest != config["policy_digest"]
+            or action.profile.material() != offer["profile"]
+            or action.profile.sha256 != offer["profile_sha256"]):
+        raise PermissionError("OBJECTIVE_REGISTERED_RELEASE_PROFILE_CHANGED")
+    return action
+
+
+def prepare_registered_release(config, message, *, store, ports, now):
+    from implementation.kernel.native_release_selection import release_selector
+    from tools.scoped_backport_release import digest
+    components = registered_release_components(config)
+    component = message["component_id"]
+    selector = release_selector(components, component)
+    if ((message.get("action_id"), message.get("scope_schema_id")) != selector
+            or set(message) != {"schema_version", "operation", "component_id", "candidate_sha",
+                                "reviewed_sha", "rollback_sha", "action_id", "scope_schema_id"}
+            or any(not isinstance(message[k], str) or re.fullmatch(r"[0-9a-f]{40}", message[k]) is None
+                   for k in ("candidate_sha", "reviewed_sha", "rollback_sha"))
+            or ports["current_owner_identity"](config["tenant_id"], config["owner_oid"]) != config["owner_identity_id"]):
+        raise PermissionError("OBJECTIVE_EXACT_REGISTERED_RELEASE_REVIEW_REQUIRED")
+    kind = dict(components)[component]
+    if kind == "coordinated-components":
+        from tools import scoped_backport_coordinated as co
+        from tools import scoped_backport_coordinated_root as native
+        from tools.pmv4_objective_coordinated_release import CoordinatedReleaseObjective
+        host, manifest, native_profile = native.load_installed()
+        if (manifest["candidate_sha"] != message["candidate_sha"]
+                or manifest["rollback_sha"] != message["rollback_sha"]
+                or host.active_review_sha != message["reviewed_sha"]):
+            raise PermissionError("OBJECTIVE_REGISTERED_COORDINATED_SOURCE_CHANGED")
+        action = CoordinatedReleaseObjective(manifest, native_profile, config["policy_digest"],
+                                             component_id=component, contract_version="2.0.0")
+        if action.preflight(step_index=0, after_attempt=False) is not True:
+            raise PermissionError("OBJECTIVE_REGISTERED_RELEASE_PREFLIGHT")
+        scope, profile = co._scope(manifest), action.profile
+    else:
+        from tools.independent_component_normal_release import prepare_reviewed_scope
+        scope, profile = prepare_reviewed_scope(component_id=component,
+            candidate_sha=message["candidate_sha"], reviewed_sha=message["reviewed_sha"],
+            rollback_sha=message["rollback_sha"], policy_digest=config["policy_digest"], store=store,
+            authenticator=ports["authenticator"], allowed_machine_identities=ports["allowed_machine_identities"])
+    args = profile.steps[0]["arguments"]
+    if (profile.component_id != component or args["scope_sha256"] != digest(scope)
+            or (args["action_id"], args["scope_schema_id"]) != selector
+            or args["candidate_sha"] != message["candidate_sha"]
+            or args["rollback_sha"] != message["rollback_sha"]):
+        raise PermissionError("OBJECTIVE_REGISTERED_RELEASE_SCOPE_CHANGED")
+    row = store.retain_reviewed_offer(scope=scope, profile=profile, at=now)
+    return {"profile": row["profile"], "profile_sha256": row["profile_sha256"],
+            "expected_steps": list(profile.expected_steps())}
+
+
 def current_registration(config):
     operations = config.get("operations")
     if (not isinstance(operations, list) or not operations
@@ -220,10 +347,15 @@ def current_registration(config):
                 "capability_name": "release.production.native.promote", "capability_version": "2.0.0"}):
             raise PermissionError("OBJECTIVE_INDEPENDENT_PRODUCTION_V2_ADMISSION_REQUIRED")
         contracts["coordinated-release"] = ("release.production.native.promote", "2.0.0")
-    return {"schema_version": "2.0", "ready": True, "source_sha": config["source_sha"],
+    registration = {"schema_version": "2.0", "ready": True, "source_sha": config["source_sha"],
             "policy_digest": config["policy_digest"],
             "requester_identity_id": config["requester_identity_id"],
             "contracts": [list(contracts[name]) for name in sorted(operations)]}
+    components = registered_release_components(config)
+    if components:
+        from implementation.kernel.native_release_selection import component_rows
+        registration.update(schema_version="3.0", release_components=component_rows(components))
+    return registration
 
 
 def current_policy(config, plan_digest):
@@ -269,6 +401,15 @@ def current_runtime(config, files, authenticator, machines, *, recover_interrupt
                     action.recover_interrupted()
                 bindings.append(NativeOperationBinding(action.profile, action))
     live.verify_installed_policy()
+    if registered_release_components(config):
+        name = "implementation/kernel/native_release_selection.py"
+        if name not in files:
+            raise PermissionError("OBJECTIVE_REGISTERED_RELEASE_VALIDATOR_NOT_PINNED")
+        from implementation.kernel import native_release_selection as selection
+        if (Path(selection.__file__).resolve() != NATIVE_INSTALL / name
+                or sha256(root_read(NATIVE_INSTALL / name)).hexdigest() != files[name]):
+            raise PermissionError("OBJECTIVE_REGISTERED_RELEASE_VALIDATOR_CLOSURE_CHANGED")
+    load_independent_native_sources(config, files)
     current_policy(config, plan_digest)
     if "approval-infrastructure" in config["operations"]:
         offer = store.reviewed_offer("approval-infrastructure")
@@ -292,6 +433,20 @@ def current_runtime(config, files, authenticator, machines, *, recover_interrupt
             if offer is not None:
                 action = CoordinatedReleaseObjective(offer["manifest"], offer["profile"], config["policy_digest"])
                 bindings.append(NativeOperationBinding(action.profile, action))
+    for component, kind in registered_release_components(config):
+        offer = store.reviewed_offer(component)
+        if offer is None:
+            continue
+        if offer["profile"]["policy_digest"] != config["policy_digest"]:
+            store.require_review_replaceable(offer, at=datetime.now(timezone.utc))
+            continue
+        action = registered_release_action(config, component, kind, offer, store=store,
+                                           authenticator=authenticator, machines=machines)
+        if action is None:
+            continue
+        if recover_interrupted and callable(getattr(action, "recover_interrupted", None)):
+            action.recover_interrupted()
+        bindings.append(NativeOperationBinding(action.profile, action))
     actions = RegisteredNativeOperations(tuple(bindings), allow_empty=True)
     caps = tuple(name for name, version in expected["contracts"])
 
@@ -919,6 +1074,8 @@ def process(message: dict, config: dict, context) -> dict:
                 or (message["component_id"] == "coordinated-release" and
                     (message.get("action_id"), message.get("scope_schema_id")) in PRODUCTION_PUBLICATIONS)):
             raise PermissionError("OBJECTIVE_PREPARE_SELECTION_COMPONENT")
+        if message["component_id"] in dict(registered_release_components(config)):
+            return prepare_registered_release(config, message, store=store, ports=ports, now=now)
         if message["component_id"] == "approval-infrastructure":
             if ("approval-infrastructure" not in config["operations"]
                     or ports["current_owner_identity"](config["tenant_id"],config["owner_oid"])
@@ -1183,8 +1340,10 @@ def once(*, verify_only=False):
             meta = path.lstat()
             if path.is_symlink() or meta.st_uid != 0 or meta.st_mode & 0o022 or not stat.S_ISDIR(meta.st_mode):
                 raise PermissionError("OBJECTIVE_CURRENT_NATIVE_CUSTODY")
-        current_registration(config)
+        # Resolve the native regular kernel package before any optional shared
+        # selector import; a worker-only namespace must not shadow its signer.
         sys.path.insert(0, str(NATIVE_INSTALL))
+        current_registration(config)
     if verify_only:
         if config["schema_version"] != "2.0":
             raise PermissionError("OBJECTIVE_CURRENT_VERIFICATION_REQUIRED")

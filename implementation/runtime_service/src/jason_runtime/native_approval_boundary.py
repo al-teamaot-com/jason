@@ -14,6 +14,9 @@ import stat
 from datetime import datetime, timezone
 
 from kernel.capabilities import CapabilityLifecycle
+from kernel.native_release_selection import (
+    RELEASE_OPERATIONS, PRODUCTION_CONTRACT, release_components, release_selector, component_rows,
+)
 
 from orchestrator.approval_delivery import ApprovalDeliveryReceipt
 
@@ -64,6 +67,7 @@ class NativeApprovalBoundary:
     policy_digest: str | None = None
     # Registration actually loaded by this retained application, not current disk state.
     source_sha: str | None = None
+    release_components: tuple[tuple[str, str], ...] = ()
 
     def stage(self, *, proposal, requests, pending):
         if len(pending.authorized_approver_ids) != 1:
@@ -149,16 +153,39 @@ MAINTENANCE_SAME_SOURCE_ACTIONS = frozenset({
 
 
 def admitted_component_contract(boundary, component):
-    if component not in CONTRACTS:
-        raise PermissionError("exact registered native component required")
-    name = CONTRACTS[component][0]
+    if component in CONTRACTS:
+        name = CONTRACTS[component][0]
+    else:
+        release_selector(boundary.release_components, component)
+        name = PRODUCTION_CONTRACT[0]
     matches = tuple(c for c in boundary.contracts if c[0] == name)
     if len(matches) != 1 or matches[0] not in SUPPORTED_CONTRACTS:
         raise PermissionError("one independently admitted native contract required")
+    if component not in CONTRACTS and matches[0] != PRODUCTION_CONTRACT:
+        raise PermissionError("enrolled release requires the exact production contract")
     return matches[0]
 
 
+def admitted_component_selector(boundary, component):
+    return release_selector(boundary.release_components, component)
+
+
 def validate_reviewed_contract_arguments(contract, arguments):
+    if (contract == PRODUCTION_V2 and isinstance(arguments, dict)
+            and (arguments.get("action_id"), arguments.get("scope_schema_id"))
+                in RELEASE_OPERATIONS.values()):
+        fields = {"component_id", "candidate_sha", "rollback_sha", "scope_sha256",
+                  "manifest_sha256", "release_policy_sha256", "action_id", "scope_schema_id"}
+        if (set(arguments) != fields or not all(isinstance(v, str) for v in arguments.values())
+                or not re.fullmatch(r"[a-z][a-z0-9-]{2,63}", arguments["component_id"])
+                or arguments["component_id"] in CONTRACTS
+                or any(re.fullmatch(r"[0-9a-f]{40}", arguments[k]) is None
+                       for k in ("candidate_sha", "rollback_sha"))
+                or arguments["candidate_sha"] == arguments["rollback_sha"]
+                or any(re.fullmatch(r"[0-9a-f]{64}", arguments[k]) is None
+                       for k in ("scope_sha256", "manifest_sha256", "release_policy_sha256"))):
+            raise PermissionError("exact enrolled production operation required")
+        return
     if contract == PRODUCTION_V2:
         fields = {"component_id", "candidate_sha", "rollback_sha", "scope_sha256", "manifest_sha256",
                   "action_id", "scope_schema_id"}
@@ -230,9 +257,11 @@ def validate_reviewed_contract_arguments(contract, arguments):
 
 def parse_registration(raw):
     data = json.loads(raw)
-    if (not isinstance(data, dict) or set(data) != {"schema_version", "ready",
-            "source_sha", "policy_digest", "requester_identity_id", "contracts"}
-            or data["schema_version"] != "2.0" or data["ready"] is not True
+    fields = {"schema_version", "ready", "source_sha", "policy_digest", "requester_identity_id", "contracts"}
+    if isinstance(data, dict) and data.get("schema_version") == "3.0":
+        fields.add("release_components")
+    if (not isinstance(data, dict) or set(data) != fields
+            or data["schema_version"] not in ("2.0", "3.0") or data["ready"] is not True
             or data["requester_identity_id"] != "jason-autonomy-worker"
             or not re.fullmatch(r"[0-9a-f]{40}", data["source_sha"])
             or not re.fullmatch(r"[0-9a-f]{64}", data["policy_digest"])
@@ -241,6 +270,10 @@ def parse_registration(raw):
                    for x in data["contracts"])
             or len({x[0] for x in data["contracts"]}) != len(data["contracts"])):
         raise PermissionError("invalid native objective registration")
+    if data["schema_version"] == "3.0":
+        release_components(data["release_components"])
+        if list(PRODUCTION_CONTRACT) not in data["contracts"]:
+            raise PermissionError("component registration requires admitted production contract")
     return data
 
 
@@ -280,7 +313,8 @@ def load_installed_native_boundary(settings):
     return NativeApprovalBoundary(ObjectiveRootClient(SPOOL, results_directory=RESULTS),
         lambda: datetime.now(timezone.utc),
         tuple(tuple(x) for x in data["contracts"]),
-        data["requester_identity_id"], data["policy_digest"], data["source_sha"])
+        data["requester_identity_id"], data["policy_digest"], data["source_sha"],
+        release_components(data["release_components"]) if "release_components" in data else ())
 
 
 def build_native_approval_readback(*, boundary, capabilities, handler, invoker,
@@ -299,6 +333,7 @@ def build_native_approval_readback(*, boundary, capabilities, handler, invoker,
         "policy_digest": boundary.policy_digest if boundary is not None else None,
         "requester_identity_id": boundary.requester_identity_id if boundary is not None else None,
         "contracts": tuple(boundary.contracts) if boundary is not None else (),
+        "release_components": tuple(boundary.release_components) if boundary is not None else (),
     }
     issuer = handler.issuer if handler is not None else None
 
@@ -334,6 +369,8 @@ def build_native_approval_readback(*, boundary, capabilities, handler, invoker,
             "current_requester_identity_id": None,
             "loaded_contracts": [list(item) for item in loaded["contracts"]],
             "current_contracts": [], "registered_contracts": [],
+            "loaded_release_components": component_rows(loaded["release_components"]),
+            "current_release_components": [],
             "loaded_approval_policy_digest": loaded_approval,
             "current_approval_policy_digest": None, "workflow_ready": False,
         }
@@ -342,6 +379,7 @@ def build_native_approval_readback(*, boundary, capabilities, handler, invoker,
             if current is not None:
                 for name in ("source_sha", "policy_digest", "requester_identity_id", "contracts"):
                     result["current_" + name] = current[name]
+                result["current_release_components"] = current.get("release_components", [])
             result["registered_contracts"], tokens = registered()
             if boundary is None:
                 if current is None and not result["registered_contracts"] and invoker is None:
@@ -363,6 +401,8 @@ def build_native_approval_readback(*, boundary, capabilities, handler, invoker,
                     or tokens != loaded_tokens
                     or result["registered_contracts"] != result["loaded_contracts"]
                     or result["current_contracts"] != result["loaded_contracts"]
+                    or result["current_release_components"] != result["loaded_release_components"]
+                    or boundary.release_components != loaded["release_components"]
                     or any(result["current_" + name] != loaded[name]
                            for name in ("source_sha", "policy_digest", "requester_identity_id"))
                     or any(getattr(boundary, name) != loaded[name]

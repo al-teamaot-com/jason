@@ -419,21 +419,33 @@ class RootObjectiveStore:
                 outcome = self._validate_rolled_back(claim,self._read(rolled_back),decision)
             elif os.path.lexists(no_effect):
                 outcome = self._validate_not_started(claim, self._read(no_effect),
-                    self._enrollment(path))
+                    self._enrollment(path), decision)
             else:
                 outcome = self._validate_outcome(claim,self._read(target)) if os.path.lexists(target) else None
             return claim, outcome
 
     @staticmethod
-    def _validate_not_started(claim, outcome, enrollment):
+    def _validate_not_started(claim, outcome, enrollment, decision=None):
         scope = enrollment["material"]["scope"]
         args = claim["step_material"]["arguments"]
         expected = dict(status="verified_not_started",
             **{k: claim[k] for k in ("approval_id","plan_fingerprint","step_index","claim_id")},
             **{k: args[k] for k in ("candidate_sha","scope_sha256","manifest_sha256")},
             scope_expires_at=scope["expires_at"], verified_at=outcome.get("verified_at"))
-        need(outcome == expected and timestamp(outcome["verified_at"]) >= timestamp(scope["expires_at"]),
-             "NATIVE_NO_EFFECT_RECEIPT")
+        # Existing expiry-only receipts retain their original interpretation.
+        # A typed native reader may also prove a consumed transaction reached
+        # a durable terminal failure before any effects. Its exact result is
+        # evidence of failure, never renewed authority or a retry budget.
+        native_result = outcome.get("native_result_sha256")
+        if "native_result_sha256" in outcome:
+            expected["native_result_sha256"] = native_result
+            valid_time = (isinstance(native_result, str)
+                and re.fullmatch(r"[0-9a-f]{64}", native_result) is not None
+                and isinstance(decision, dict)
+                and timestamp(outcome["verified_at"]) >= timestamp(decision["verified_at"]))
+        else:
+            valid_time = timestamp(outcome["verified_at"]) >= timestamp(scope["expires_at"])
+        need(outcome == expected and valid_time, "NATIVE_NO_EFFECT_RECEIPT")
         return outcome
 
     @staticmethod
@@ -502,7 +514,8 @@ class RootObjectiveStore:
                 need(not os.path.lexists(target), "NATIVE_CONFLICTING_TERMINAL_RECEIPTS")
                 return None
             if os.path.lexists(target):
-                return self._validate_not_started(claim,self._read(target),enrollment)
+                return self._validate_not_started(claim,self._read(target),enrollment,
+                    self._read(path / "verified-decision.json"))
             if native_proof(claim) is not True:
                 return None
             args = claim["step_material"]["arguments"]
@@ -523,12 +536,43 @@ class RootObjectiveStore:
         path = self._plan(approval_id)
         with self._locked(path):
             claim = self._read(path / ("claim-" + str(step_index) + ".json"))
-            need(not any(os.path.lexists(path / (prefix+str(step_index)+".json"))
-                         for prefix in ("not-started-","rolled-back-")),
-                 "NATIVE_PLAN_TERMINAL_NO_EFFECT")
-            outcome = dict(native_readback(claim))
             need(claim["approval_id"] == approval_id and claim["step_index"] == step_index,
                  "NATIVE_OUTCOME_CLAIM_SCOPE")
+            success = path / ("outcome-" + str(step_index) + ".json")
+            no_effect = path / ("not-started-" + str(step_index) + ".json")
+            rolled_back = path / ("rolled-back-" + str(step_index) + ".json")
+            need(sum(os.path.lexists(target) for target in
+                     (success, no_effect, rolled_back)) <= 1,
+                 "NATIVE_CONFLICTING_TERMINAL_RECEIPTS")
+            # Duplicate completion observes the original immutable result.
+            # It neither runs a native callback again nor renews authority.
+            if os.path.lexists(rolled_back):
+                return self._validate_rolled_back(claim, self._read(rolled_back),
+                    self._read(path / "verified-decision.json"))
+            if os.path.lexists(no_effect):
+                return self._validate_not_started(claim, self._read(no_effect),
+                    self._enrollment(path), self._read(path / "verified-decision.json"))
+            outcome = dict(native_readback(claim))
+            if outcome.get("status") in ("verified_rolled_back", "verified_not_started"):
+                # The native callback runs under this lock. Do not call the
+                # public completion methods, which acquire the same lock.
+                need(not os.path.lexists(path / ("outcome-" + str(step_index) + ".json")),
+                     "NATIVE_CONFLICTING_TERMINAL_RECEIPTS")
+                decision = self._read(path / "verified-decision.json")
+                if outcome["status"] == "verified_rolled_back":
+                    self._validate_rolled_back(claim, outcome, decision)
+                    prefix = "rolled-back-"
+                else:
+                    # Only independently proved native terminal failure can
+                    # close before expiry; expiry-only proof has its own port.
+                    need("native_result_sha256" in outcome, "NATIVE_TERMINAL_RESULT_REQUIRED")
+                    enrollment = self._enrollment(path)
+                    need("scope_expires_at" not in outcome, "NATIVE_TERMINAL_EXPIRY_FROM_ROOT")
+                    outcome["scope_expires_at"] = enrollment["material"]["scope"]["expires_at"]
+                    self._validate_not_started(claim, outcome, enrollment, decision)
+                    prefix = "not-started-"
+                _atomic_json(path / (prefix + str(step_index) + ".json"), outcome)
+                return outcome
             self._validate_outcome(claim,outcome)
             target = path / ("outcome-" + str(step_index) + ".json")
             if target.exists():
@@ -561,7 +605,7 @@ class RootObjectiveStore:
                     self._read(rollback),self._read(path/"verified-decision.json"))
             if terminal_no_effect:
                 self._validate_not_started(self._read(path / ("claim-" + str(completed) + ".json")),
-                    self._read(no_effect), enrollment)
+                    self._read(no_effect), enrollment, self._read(path/"verified-decision.json"))
             indeterminate = (path / ("claim-" + str(completed) + ".json")).exists()
             return dict(approval_id=approval_id, plan_fingerprint=enrollment["plan_fingerprint"],
                 completed_steps=completed, total_steps=count,
