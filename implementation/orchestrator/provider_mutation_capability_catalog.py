@@ -13,6 +13,7 @@ from kernel.capabilities import (
 )
 
 
+SERVICE_ENTITY_MUTATE = "service.entity.mutate"
 SERVICE_TICKET_CREATE = "service.ticket.create"
 SERVICE_TICKET_UPDATE = "service.ticket.update"
 SERVICE_TICKET_NOTE_CREATE = "service.ticket.note.create"
@@ -422,4 +423,20 @@ def autotask_mutation_capability_definitions(
             operation="receive",
             idempotency_behavior=IdempotencyBehavior.NON_IDEMPOTENT,
         ),
+    )
+
+
+def owner_generic_mutation_capability_definition(*, now: datetime) -> CapabilityDefinition:
+    """One Owner-governed schema-driven provider operation, dormant by default."""
+    return _mutation_capability(
+        now=now,
+        capability_name=SERVICE_ENTITY_MUTATE,
+        display_name="Perform Governed Autotask Entity Operation",
+        business_purpose=(
+            "Perform one exact Owner-authorized provider-supported Autotask "
+            "create, update, replace, or delete against a live-verified entity schema."
+        ),
+        resource_types="service_entity,service_catalog,autotask",
+        operation="mutate",
+        idempotency_behavior=IdempotencyBehavior.NON_IDEMPOTENT,
     )
