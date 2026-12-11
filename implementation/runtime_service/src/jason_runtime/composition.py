@@ -290,6 +290,9 @@ from .autotask_ticket_update import (
 from .autotask_procurement import (
     AUTOTASK_PROCUREMENT_PROFILE,
     AUTOTASK_PROCUREMENT_PROFILE_ENV,
+    owner_generic_enabled,
+    AutotaskOwnerGroupSubjectResolver,
+    ensure_owner_group_autotask_authority,
     build_autotask_procurement_invoker,
     register_autotask_procurement_invoker,
     register_autotask_procurement_runtime_foundation,
@@ -1923,6 +1926,10 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
         approvals=approval_repository,
         contexts=authority_store,
         audit=authority_store,
+        group_subject_resolver=AutotaskOwnerGroupSubjectResolver(
+            reader=microsoft_directory.owner_groups,
+            bindings=bindings,
+        ),
         capability_matcher=GovernedProviderReadAuthorityMatcher(
             capabilities=capabilities, providers=providers,
             identities=identity_repository,
@@ -1938,6 +1945,9 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
     ensure_aot_technician_read_authority(identity_authority)
     ensure_aot_routine_autotask_write_authority(
         identity_authority, enabled=routine_autotask_write_enabled,
+    )
+    ensure_owner_group_autotask_authority(
+        identity_authority, enabled=owner_generic_enabled(),
     )
     ensure_aot_staff_internal_note_authority(
         identity_authority, enabled=staff_internal_note_enabled,
@@ -3688,6 +3698,7 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
         capabilities=capabilities,
         microsoft_identity_bindings=bindings,
         microsoft_user_directory=microsoft_directory.directory,
+        microsoft_owner_group_reader=microsoft_directory.owner_groups,
         maintenance=autonomy_maintenance,
         health_probe=health_probe,
     )

@@ -633,3 +633,98 @@ def test_exact_unsigned_self_delivery_does_not_change_published_before_state():
         setattr(host, attr, { "_native_teams_review": True,
                               "_initial_lock": object(),
                               "_initial_review_rollback": None}[attr])
+
+
+def test_original_root_claim_probe_restores_only_verified_self_record(monkeypatch):
+    """Regression: separate native own_plan_records must rejoin pre-scope verification."""
+    import json
+    from tools import owner_objective_current_install as install
+
+    own = "planapproval-objective-" + "b" * 32
+    other = "planapproval-objective-" + "a" * 32
+    proof = {"status": "indeterminate", "records": {
+        "enrollment.json": "1" * 64, "delivery-claim.json": "2" * 64,
+        "delivery.json": "3" * 64, "verified-decision.json": "4" * 64,
+        "claim-0.json": "5" * 64}}
+    baseline = {other: {"status": "verified_complete",
+                        "records": {"outcome-0.json": "f" * 64}}}
+    observed = {"retained_plans": deepcopy(baseline),
+                "own_plan_records": deepcopy(proof)}
+    host = object.__new__(install.InitialAnchorHost)
+    host._initial_root_claim = {"reference": {"approval_id": own},
+                                "scope_sha256": "6" * 64,
+                                "manifest_sha256": "7" * 64}
+    host._initial_preflight_own_id = None
+    host._initial_own_delivery_id = None
+    host._native_teams_review = False
+    host._initial_lock = object()
+    host._initial_review_rollback = None
+    monkeypatch.setattr(install, "run", lambda *args, **kwargs: json.dumps(observed))
+    full = host.native_observation()
+    assert full["retained_plans"] == {**baseline, own: proof}
+    assert "own_plan_records" not in full
+    projected = host._native_before_own_delivery(full)
+    assert projected["retained_plans"] == baseline
+    assert full["retained_plans"][own] == proof
+
+    duplicate = deepcopy(observed)
+    duplicate["retained_plans"][own] = deepcopy(proof)
+    monkeypatch.setattr(install, "run", lambda *args, **kwargs: json.dumps(duplicate))
+    with pytest.raises(PermissionError, match="INITIAL_SIGNED_ROOT_CLAIM_DUPLICATE"):
+        host.native_observation()
+
+
+def test_signed_root_claim_settled_probe_excludes_only_verified_self(tmp_path, monkeypatch):
+    """The settled probe excludes the claim, but never a foreign Root plan."""
+    import json
+    import sqlite3
+    from tools import owner_objective_current_install as install
+
+    own = "planapproval-objective-" + "b" * 32
+    claim = {"reference": {"approval_id": own}, "scope_sha256": "6" * 64,
+             "manifest_sha256": "7" * 64}
+    original = {"status": "indeterminate", "records": {
+        "enrollment.json": "1" * 64, "delivery-claim.json": "2" * 64,
+        "delivery.json": "3" * 64, "verified-decision.json": "4" * 64,
+        "claim-0.json": "5" * 64}}
+    (tmp_path / "requests").mkdir()
+    (tmp_path / "staging").mkdir()
+    database = tmp_path / "canonical.sqlite3"
+    with sqlite3.connect(database) as db:
+        db.executescript("""
+            CREATE TABLE universal_plan_requests(approval_id TEXT, material_json TEXT);
+            CREATE TABLE universal_plan_progress(approval_id TEXT, state TEXT, progress_json TEXT);
+            CREATE TABLE plan_proposals(approval_id TEXT, proposal_json TEXT);
+        """)
+    host = object.__new__(install.InitialAnchorHost)
+    host.p = SimpleNamespace(SPOOL=tmp_path, APPROVAL_DB=database, CAPABILITIES={})
+    host._initial_own_delivery_id = None
+    host._initial_preflight_own_id = None
+    host._initial_root_claim = claim
+    host._initial_root_claim_record = deepcopy(original)
+    host._native_teams_review = False
+    host._initial_lock = object()
+    host._initial_review_rollback = None
+
+    def settled_read(*args, **kwargs):
+        assert args[:5] == ("/usr/bin/python3", "-I", "-B", "-c",
+                            install.INITIAL_SETTLED_NATIVE_PROBE)
+        assert json.loads(args[5]) == claim
+        return "{}"  # Independent probe omits the separately verified self.
+
+    monkeypatch.setattr(install, "run", settled_read)
+    assert host._settled({own: deepcopy(original)}) == {}
+    altered = deepcopy(original)
+    altered["records"]["claim-0.json"] = "9" * 64
+    # The independent settled probe intentionally excludes the original
+    # self-claim. Its exact Root record is checked at the subsequent scope
+    # projection, not by an earlier foreign-record comparison.
+    assert host._settled({own: altered}) == {}
+    with pytest.raises(PermissionError, match="INITIAL_OWN_CLAIM_CHANGED"):
+        host._native_before_own_delivery({"retained_plans": {own: altered}})
+    # The earlier read-only observation also accepts a previously projected
+    # before-scope; exact self custody is checked by the later projection.
+    assert host._settled({}) == {}
+    foreign = {"status": "verified_complete", "records": {"outcome-0.json": "f" * 64}}
+    with pytest.raises(PermissionError, match="INITIAL_NATIVE_CLAIM_OR_OUTCOME_CHANGED"):
+        host._settled({own: deepcopy(original), "other": foreign})
