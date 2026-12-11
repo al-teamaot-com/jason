@@ -274,6 +274,19 @@ PY_OWNER_SIGNER
   )
 fi
 
+# Datto generic Owner API: disabled until exact Root-governed activation.
+# Reuses the existing, already-mounted Datto RW execution AppRole; never
+# creates or mounts an additional Datto account, key, or secret.
+DRMM_OWNER_API_PROFILE="${JASON_DATTO_OWNER_API_PROFILE:-}"
+if [ "$IMAGE" = "jason-mcp:rollback-current" ]; then
+  DRMM_OWNER_API_PROFILE=""
+fi
+if [ -n "$DRMM_OWNER_API_PROFILE" ] &&
+   [ "$DRMM_OWNER_API_PROFILE" != "owner-openapi-v1" ]; then
+  echo "DENIED: invalid DRMM Owner API activation profile" >&2
+  exit 2
+fi
+
 # Only the dedicated public policy projection is mounted, never the
 # private Owner-control directory. Retiring the global marker requires a
 # subsequent exact native transaction that verifies this mount is present
@@ -418,6 +431,7 @@ python3 "$REPO_ROOT/tools/deploy_live_container.py"   --live jason-mcp-pilot   -
   --set-env "JASON_PROVIDER_READ_ACTIVATION_PROFILE=$AUTOTASK_READ_PROFILE" \
   --set-env "JASON_M365_GROUP_ADMIN_PROFILE=$M365_GROUP_PROFILE" \
   --set-env "JASON_AOT_TECHNICIAN_DIAGNOSTIC_READ_PROFILE=$AOT_DIAGNOSTIC_READ_PROFILE" \
+  --set-env "JASON_DATTO_OWNER_API_PROFILE=$DRMM_OWNER_API_PROFILE" \
   "${M365_GROUP_BIND_ARGS[@]}" \
   --set-env "JASON_QUICKBOOKS_READ_PROFILE=$QUICKBOOKS_READ_PROFILE" \
   --set-env "JASON_DATTO_LINUX_SHELL_WORKER_DEVICE_UID=${JASON_DATTO_LINUX_SHELL_WORKER_DEVICE_UID:-}" \

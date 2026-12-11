@@ -2206,6 +2206,51 @@ def _project_action_result(
         "raw_provider_evidence_exposed": False,
     }
 
+    if capability_name == "platform.api.operation":
+        # One schema-driven DRMM result boundary for all documented operations.
+        # Central Orchestrator has already required the active Root Owner policy,
+        # fresh JKD-001 authority and signed exact action plan. Do not silently
+        # discard the full validated response or truncate pages/fields.
+        if (output.get("provider") != "datto_rmm"
+            or output.get("provider_capability") != "datto_rmm.owner.operation"):
+            result["provider_response_denied"] = "provider_binding_not_verified"
+            return result
+        try:
+            _, organization, assurance, client_id = _authenticated_write_identity()
+            if (organization != "aot" or assurance != "entra-oauth-bearer"
+                or client_id is not None):
+                raise PermissionError("DATTO_OWNER_RESPONSE_IDENTITY_REQUIRED")
+        except (PermissionError, ValueError, RuntimeError, LookupError, OSError, AttributeError):
+            result["provider_response_denied"] = "owner_identity_not_verified"
+            return result
+        verification = data.get("jasonVerification")
+        if not isinstance(verification, Mapping):
+            result["verification_available"] = False
+            return result
+        result["verification_available"] = True
+        result["readback_verified"] = verification.get("readbackVerified") is True
+        result["provider_accepted"] = verification.get("providerAccepted") is True
+        if (not result["readback_verified"] or not result["provider_accepted"]):
+            return result
+        response = data.get("providerResponse")
+        if not isinstance(response, (Mapping, list)):
+            result["provider_response_denied"] = "provider_response_invalid"
+            return result
+        # Defense in depth: the connector already uses the shared evidence
+        # sanitizer before orchestration retention, while the MCP projection
+        # preserves complete returned records without revealing credentials.
+        from orchestrator.evidence_sanitization import sanitize_evidence_tree
+        safe_response = sanitize_evidence_tree(response)
+        result.update({
+            "operation": str(verification.get("operation") or ""),
+            "schema_digest": str(verification.get("schemaDigest") or ""),
+            "provider_response": safe_response,
+            "provider_response_sanitized": safe_response != response
+                                           or verification.get("providerResponseProtected") is True,
+            "result_exposed": True,
+        })
+        return result
+
     if capability_name == SERVICE_ENTITY_MUTATE:
         verification = data.get("jasonVerification")
         if not isinstance(verification, Mapping):

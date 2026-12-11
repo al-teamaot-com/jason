@@ -26,6 +26,19 @@
         "jason-pmv4-ticket-core",
         "openbao"
       ]
+    },
+    {
+      "policy_id": "aot-jason-datto-owner-api-v1",
+      "target": "/etc/jason-owner-release/coordinated-readback/datto-owner-api-policy.json",
+      "consumer": "jason-runtime",
+      "validator": "datto.owner.api.v1",
+      "maximum_bytes": 4096,
+      "protected_services": [
+        "jason-mcp-pilot",
+        "jason-teams-gateway",
+        "jason-pmv4-ticket-core",
+        "openbao"
+      ]
     }
   ]
 }

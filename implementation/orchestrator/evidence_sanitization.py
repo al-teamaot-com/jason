@@ -209,6 +209,13 @@ def _mapping_declares_sensitive_value(value: Mapping[Any, Any]) -> bool:
     metadata must be considered without adding provider-specific field names.
     """
 
+    # A provider may mark a variable sensitive without a secret-like name.
+    # Only a literal boolean mask flag grants this classification; the field
+    # name and other nonsecret metadata remain available for identification.
+    if any(_normalized_key(str(key)) in {"masked", "ismasked"} and flag is True
+           for key, flag in value.items()):
+        return True
+
     for raw_key, descriptor in value.items():
         if _normalized_key(str(raw_key)) not in _SENSITIVE_DESCRIPTOR_KEYS:
             continue

@@ -67,7 +67,7 @@ def exact_registry(raw, policy_id):
         reg = root_json.RegisteredPolicy(row["policy_id"], Path(row["target"]),
                                          row["consumer"], row["maximum_bytes"])
         need(row["policy_id"] not in seen and row["validator"] in
-             {"teams.workflow.v1", "autotask.owner.group.v1"}
+             {"teams.workflow.v1", "autotask.owner.group.v1", "datto.owner.api.v1"}
              and isinstance(row["protected_services"], list)
              and 1 <= len(row["protected_services"]) <= 12
              and len(set(row["protected_services"])) == len(row["protected_services"])
@@ -82,6 +82,14 @@ def exact_registry(raw, policy_id):
                  and row["maximum_bytes"] <= 4096
                  and "jason-mcp-pilot" in row["protected_services"],
                  "AUTOTASK_OWNER_GROUP_EXACT_TARGET")
+        if row["validator"] == "datto.owner.api.v1":
+            need(row["policy_id"] == "aot-jason-datto-owner-api-v1"
+                 and row["target"] ==
+                    "/etc/jason-owner-release/coordinated-readback/datto-owner-api-policy.json"
+                 and row["consumer"] == "jason-runtime"
+                 and row["maximum_bytes"] <= 4096
+                 and "jason-mcp-pilot" in row["protected_services"],
+                 "DATTO_OWNER_API_EXACT_TARGET")
         seen.add(reg.policy_id)
     need(policy_id in seen, "UNREGISTERED_POLICY")
     return next(row for row in doc["policies"] if row["policy_id"] == policy_id)
@@ -94,10 +102,14 @@ def reviewed_bundle(entry, bundle):
                                    ("manifest_b64", "disabled_b64", "enabled_b64")]
     meta = json.loads(manifest)
     need(isinstance(meta, dict), "MANIFEST_OBJECT")
-    group_policy = entry["validator"] == "autotask.owner.group.v1"
-    expected_manifest = ("jason-autotask-owner-group-activation-review-v1"
-                         if group_policy else
-                         "jason-universal-teams-policy-activation-review-v1")
+    group_policy = entry["validator"] in {"autotask.owner.group.v1", "datto.owner.api.v1"}
+    expected_manifest = (
+        "jason-autotask-owner-group-activation-review-v1"
+        if entry["validator"] == "autotask.owner.group.v1" else
+        "jason-datto-owner-api-activation-review-v1"
+        if entry["validator"] == "datto.owner.api.v1" else
+        "jason-universal-teams-policy-activation-review-v1"
+    )
     expected_hash_field = ("enabled_sha256" if group_policy else
                            "enabled_pilot_sha256")
     expected_internal = not group_policy
@@ -130,7 +142,9 @@ def reviewed_bundle(entry, bundle):
              and {k: v for k, v in before.items() if k != "enabled"} ==
                  {k: v for k, v in after.items() if k != "enabled"}
              and after.get("policy_id") == entry["policy_id"]
-             and after.get("capability") == "service.entity.mutate"
+             and after.get("capability") ==
+                 ("service.entity.mutate" if entry["validator"] == "autotask.owner.group.v1"
+                  else "platform.api.operation")
              and after.get("approval_required") is True
              and after.get("provider_execution_uses_jason_service_identity") is True,
              "AUTOTASK_GROUP_EXACT_DISABLED_ENABLED_PAIR")
@@ -202,22 +216,30 @@ def profile(plan):
                 scope_sha256=plan.digest, manifest_sha256=plan.digest,
                 action_id=ACTION, scope_schema_id=SCHEMA,
                 selection_policy_sha256=sha(p.canonical(plan.bundle)))
-    group = plan.registry["validator"] == "autotask.owner.group.v1"
-    purpose = ("Activate approved AOT Autotask Owner-group eligibility policy" if group
-               else "Activate reviewed Root JSON workflow policy")
+    group = plan.registry["validator"] in {"autotask.owner.group.v1", "datto.owner.api.v1"}
+    purpose = (
+        "Activate approved AOT Datto Owner API eligibility policy"
+        if plan.registry["validator"] == "datto.owner.api.v1" else
+        "Activate approved AOT Autotask Owner-group eligibility policy"
+        if group else "Activate reviewed Root JSON workflow policy"
+    )
     explanation = (
         ("Install disabled Root group policy, restart only Runtime once, enable exact "
-         "AOT_Jason_Owners member eligibility for governed Autotask API actions, "
-         "and verify the effective file and protected peers. Every provider mutation "
-         "still requires its own authorization. " if group else
+         + ("AOT_Jason_Owners member eligibility for governed Datto API actions, "
+            if plan.registry["validator"] == "datto.owner.api.v1" else
+            "AOT_Jason_Owners member eligibility for governed Autotask API actions, ")
+         + "and verify the effective file and protected peers. Every provider mutation "
+         + "still requires its own authorization. " if group else
          "Install disabled policy; restart only the existing Runtime once; activate exact "
          "reviewed internal pilot; verify live effective file and protected peers. ")
         + "Policy=" + r.registration.policy_id + "; manifest=" + r.manifest_sha256 + "."
     )
     risk = (
-        "Changes Owner-group eligibility, NOT Autotask service-account permissions, "
-        "customer rights or approval controls; no provider write or new service. "
-        "Restore reviewed disabled group policy on failure." if group else
+        (("Changes Owner-group eligibility, NOT Datto service-account permissions, "
+          if plan.registry["validator"] == "datto.owner.api.v1" else
+          "Changes Owner-group eligibility, NOT Autotask service-account permissions, ")
+         + "customer rights or approval controls; no provider write or new service. "
+         + "Restore reviewed disabled group policy on failure.") if group else
         "No new approval/sender, permission, provider write, client change, image "
         "release or Ticket Core mutation. Restore reviewed disabled policy on failure."
     )
@@ -236,6 +258,19 @@ class SignedRootJsonPolicyDecision(a.SignedAuthorityEnrollmentDecision):
 
 
 def _policy_probe_script(registration):
+    if registration["validator"] == "datto.owner.api.v1":
+        path = repr(registration["target"])
+        return (
+            "import hashlib,json\n"
+            "from pathlib import Path\n"
+            "from kernel.owner_authorization_policy import read_policy\n"
+            "from jason_runtime.datto_owner_authority import validate_policy\n"
+            "raw=Path(" + path + ").read_bytes()\n"
+            "doc=json.loads(raw)\n"
+            "policy=validate_policy(doc,read_policy())\n"
+            "print(json.dumps({'sha256':hashlib.sha256(raw).hexdigest(),"
+            "'enabled':policy.enabled},sort_keys=True))\n"
+        )
     if registration["validator"] == "autotask.owner.group.v1":
         path = repr(registration["target"])
         return (
@@ -295,7 +330,18 @@ class RootJsonPolicyHost(ticket.TicketCoreReleaseHost):
     def _validate_live_policy(self, raw, registration):
         need(registration["consumer"] == "jason-runtime",
              "REGISTERED_RUNTIME_PARSER")
-        if registration["validator"] == "autotask.owner.group.v1":
+        if registration["validator"] == "datto.owner.api.v1":
+            script = (
+                "import hashlib,json,sys\n"
+                "from kernel.owner_authorization_policy import read_policy\n"
+                "from jason_runtime.datto_owner_authority import validate_policy\n"
+                "raw=sys.stdin.buffer.read(4097)\n"
+                "assert 0<len(raw)<=4096\n"
+                "policy=validate_policy(json.loads(raw),read_policy())\n"
+                "print(json.dumps({'raw_sha256':hashlib.sha256(raw).hexdigest(),"
+                "'enabled':policy.enabled}))\n"
+            )
+        elif registration["validator"] == "autotask.owner.group.v1":
             script = (
                 "import hashlib,json,sys\n"
                 "from jason_runtime.autotask_owner_group_policy import validate_group_policy\n"
@@ -335,6 +381,14 @@ class RootJsonPolicyHost(ticket.TicketCoreReleaseHost):
              isinstance(bundle.get("policy_id"), str), "POLICY_SELECTION")
         entry = self._registry(bundle["policy_id"])
         review = reviewed_bundle(entry, bundle)
+        if entry["validator"] == "datto.owner.api.v1":
+            expected = json.loads(install.git(
+                "show", self.candidate + ":config/datto-owner-api-policy.json"
+            ))
+            need(json.loads(review.enabled) == dict(expected, enabled=True)
+                 and expected["enabled"] is False
+                 and review.registration.target.name == "datto-owner-api-policy.json",
+                 "DATTO_OWNER_API_BOUND_TO_REVIEWED_SOURCE")
         if entry["validator"] == "autotask.owner.group.v1":
             expected = json.loads(install.git(
                 "show", self.candidate + ":config/autotask-owner-group-authority.json"
@@ -514,6 +568,19 @@ def _recover_policy(plan, host, reference):
 
 
 def _publication_schema_validator(registration):
+    if registration["validator"] == "datto.owner.api.v1":
+        # Root admission uses the exact reviewed source document; the existing
+        # Runtime live-parser check separately applies the trusted Owner policy.
+        expected = json.loads((Path(__file__).resolve().parents[1] /
+                               "config/datto-owner-api-policy.json").read_text())
+        def validate(row):
+            need(isinstance(row, dict)
+                 and type(row.get("enabled")) is bool
+                 and {k: v for k, v in row.items() if k != "enabled"} ==
+                     {k: v for k, v in expected.items() if k != "enabled"}
+                 and expected["enabled"] is False,
+                 "DATTO_OWNER_API_SCHEMA")
+        return validate
     if registration["validator"] == "autotask.owner.group.v1":
         from uuid import UUID
         fields = {

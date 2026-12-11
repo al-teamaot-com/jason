@@ -326,6 +326,14 @@ from .datto_component_execution import (
     register_datto_component_execution_invoker,
     register_datto_component_execution_runtime_foundation,
 )
+from .datto_owner_authority import (
+    DattoOwnerGroupVerifier, ScopedOwnerGroupResolver, ensure_datto_owner_grants,
+)
+from .datto_owner_runtime import (
+    register_foundation as register_datto_owner_api_foundation,
+    build_invoker as build_datto_owner_api_invoker,
+    register_invoker as register_datto_owner_api_invoker,
+)
 from .datto_powershell_read import (
     build_datto_powershell_read_invoker,
     register_datto_powershell_read_invoker,
@@ -1888,6 +1896,10 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
         providers=providers,
         now=now,
     )
+    # Dormant unless Root-installed Datto Owner policy and exact profile agree.
+    datto_owner_activation = register_datto_owner_api_foundation(
+        capabilities=capabilities, providers=providers, now=now,
+    )
     register_datto_edr_scan_runtime_foundation(
         capabilities=capabilities,
         providers=providers,
@@ -1920,15 +1932,24 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
                 privileged_policy.admin_approver_binding[1]
             ).hex,
         })
+    datto_owner_verifier = DattoOwnerGroupVerifier(
+        reader=microsoft_directory.owner_groups,
+        bindings=bindings, identities=identity_repository,
+    )
+    existing_owner_group_resolver = AutotaskOwnerGroupSubjectResolver(
+        reader=microsoft_directory.owner_groups,
+        bindings=bindings,
+    )
     identity_authority = IdentityAuthorityService(
         identities=identity_repository,
         grants=SQLiteAuthorityGrantRepository(authority_store),
         approvals=approval_repository,
         contexts=authority_store,
         audit=authority_store,
-        group_subject_resolver=AutotaskOwnerGroupSubjectResolver(
-            reader=microsoft_directory.owner_groups,
-            bindings=bindings,
+        group_subject_resolver=(
+            ScopedOwnerGroupResolver(
+                previous=existing_owner_group_resolver, datto=datto_owner_verifier,
+            ) if datto_owner_activation.enabled else existing_owner_group_resolver
         ),
         capability_matcher=GovernedProviderReadAuthorityMatcher(
             capabilities=capabilities, providers=providers,
@@ -1949,6 +1970,8 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
     ensure_owner_group_autotask_authority(
         identity_authority, enabled=owner_generic_enabled(),
     )
+    if datto_owner_activation.enabled:
+        ensure_datto_owner_grants(identity_authority)
     ensure_aot_staff_internal_note_authority(
         identity_authority, enabled=staff_internal_note_enabled,
     )
@@ -2336,6 +2359,14 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
         transport=http_transport,
         audit=ConnectorEventAudit(orchestration_events),
     )
+    datto_owner_api_invoker = (
+        build_datto_owner_api_invoker(
+            openbao_url=settings.openbao_url,
+            transport=http_transport,
+            audit=ConnectorEventAudit(orchestration_events),
+            verifier=datto_owner_verifier,
+        ) if datto_owner_activation.enabled else None
+    )
     datto_edr_scan_invoker = build_datto_edr_scan_invoker(
         openbao_url=settings.openbao_url,
         transport=http_transport,
@@ -2662,6 +2693,10 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
         invokers=invokers,
         invoker=datto_alert_resolution_invoker,
     )
+    if datto_owner_api_invoker is not None:
+        register_datto_owner_api_invoker(
+            invokers=invokers, invoker=datto_owner_api_invoker,
+        )
     register_datto_edr_scan_invoker(
         invokers=invokers,
         invoker=datto_edr_scan_invoker,
