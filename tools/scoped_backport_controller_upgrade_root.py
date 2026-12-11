@@ -461,9 +461,13 @@ def recover(installer, reviewed, candidate, rollback, scope_hash):
                 deny("CONTROLLER_UPGRADE_RECOVERY_AUTHORITY")
         old_controller, old_policy = [base64.b64decode(raw, validate=True)
                                       for raw in row["before_images"]]
+        # Reconstruct the exact originally signed controller *image* rather
+        # than silently substituting later protected-main controller source.
+        # Retained Root before-images permit the same pinned plan even after
+        # a partial first-file replacement; any changed image/rollback denies.
+        proposed, original = catalog_source_images(candidate, rollback, old_controller)
         plan = upgrade.plan_upgrade(
-            candidate, rollback, old_controller, git("show", rollback + ":" + SOURCE),
-            git("show", candidate + ":" + SOURCE), old_policy,
+            candidate, rollback, old_controller, original, proposed, old_policy,
         )
         offer = live.active_staged_offer()
         if offer is None or maintenance_scope(plan, installer, reviewed, offer["manifest"]) != scope:
