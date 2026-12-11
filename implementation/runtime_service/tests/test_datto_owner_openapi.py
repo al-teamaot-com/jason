@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import json
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest import TestCase
@@ -185,6 +186,32 @@ class OwnerOpenAPITests(TestCase):
             with self.assertRaises(PermissionError):
                 connector.execute_governed_execution(plan)
 
+    def test_plan_payload_is_digest_bound_without_secret_plaintext(self):
+        connector = DattoRmmOwnerOpenAPIConnector(
+            secrets=Secrets(), transport=Transport(), audit=Audit(),
+            owner_authority=lambda ctx: True,
+            operation_authority=lambda ctx, op: True,
+        )
+        secret_value = "DONOTLOG_SECRET_20261211"
+        with patch("jason_runtime.datto_owner_api.acquire_access_token",
+                   return_value=SimpleNamespace(token_type="Bearer", access_token="test-only")):
+            prepared = connector.prepare_governed_execution(request(
+                "create", payload={"name": "test", "description": secret_value},
+            ))
+            serializable = json.dumps({
+                "payload": prepared.payload, "parameters": prepared.parameters,
+                "path": prepared.normalized_path,
+            })
+            self.assertNotIn(secret_value, serializable)
+            self.assertIn("payload_sha256", prepared.payload)
+            result = connector.execute_governed_execution(prepared)
+            self.assertTrue(result.data["jasonVerification"]["providerAccepted"])
+            with self.assertRaises(PermissionError):
+                connector.execute_governed_execution(replace(
+                    prepared, payload={"payload_sha256": "0" * 64,
+                                       "payload_fields": ["name", "description"]},
+                ))
+
     def test_write_does_not_claim_readback(self):
         connector = DattoRmmOwnerOpenAPIConnector(
             secrets=Secrets(), transport=Transport(), audit=Audit(),
@@ -300,6 +327,117 @@ class OwnerOpenAPITests(TestCase):
         self.assertFalse(result.data["jasonVerification"]["readbackVerified"])
         self.assertEqual(result.data["jasonVerification"]["reason"],
                          "provider_readback_identity_mismatch")
+
+    def test_vendor_variable_routes_verify_empty_create_update_delete_results(self):
+        vendor = deepcopy(SPEC)
+        parameter = [
+            {"name": "siteUid", "in": "path", "required": True,
+             "schema": {"type": "string"}},
+        ]
+        body = {"content": {"application/json": {
+            "schema": {"type": "object", "properties": {
+                "name": {"type": "string"}, "value": {"type": "string"},
+                "masked": {"type": "boolean"},
+            }},
+        }}, "required": True}
+        vendor["paths"]["/v2/site/{siteUid}/variable"] = {
+            "put": {"operationId": "createSiteVariable", "parameters": parameter,
+                    "requestBody": body, "responses": {"200": {}}},
+        }
+        vendor["paths"]["/v2/site/{siteUid}/variable/{variableId}"].update({
+            "post": {"operationId": "updateSiteVariable",
+                     "parameters": parameter + [
+                         {"name": "variableId", "in": "path", "required": True,
+                          "schema": {"type": "integer"}},
+                     ], "requestBody": body, "responses": {"200": {}}},
+        })
+        vendor["paths"]["/v2/site/{siteUid}/variables"] = {
+            "get": {"operationId": "getSiteVariables", "parameters": parameter + [
+                {"name": "page", "in": "query", "schema": {"type": "integer"}},
+                {"name": "max", "in": "query", "schema": {"type": "integer"}},
+            ], "responses": {"200": {"content": {"application/json": {
+                "schema": {"type": "object", "properties": {
+                    "variables": {"type": "array", "items": {"type": "object"}},
+                    "pageDetails": {"type": "object"},
+                }},
+            }}}}},
+        }
+
+        class VariableTransport(Transport):
+            def __init__(self):
+                super().__init__()
+                self.spec = vendor
+                self.rows = [{"id": 7, "name": "unrelated", "value": "fixed", "masked": False}]
+                self.hold_second_page = False
+                self.mask_value = False
+
+            def request(self, **kwargs):
+                self.calls.append(kwargs)
+                if kwargs["url"].endswith("/api/v3/api-docs/Datto-RMM"):
+                    return deepcopy(self.spec)
+                path = kwargs["url"].removeprefix(BASE)
+                if kwargs["method"] == "PUT" and path.endswith("/variable"):
+                    self.rows.append({"id": 42, **kwargs["json"]})
+                    return {}   # Actual Datto success is documented without body
+                if kwargs["method"] == "POST" and path.endswith("/variable/42"):
+                    self.rows[-1].update(kwargs["json"])
+                    return {}
+                if kwargs["method"] == "DELETE" and path.endswith("/variable/42"):
+                    self.rows = [item for item in self.rows if item["id"] != 42]
+                    return {}
+                if kwargs["method"] == "GET" and path.endswith("/variables"):
+                    page = kwargs["params"]["page"]
+                    if self.hold_second_page:
+                        data = [dict(self.rows[0])] if page == 0 else []
+                    else:
+                        data = [dict(row) for row in self.rows[page:page+1]]
+                    if self.mask_value:
+                        for item in data:
+                            if item.get("id") == 42:
+                                item["value"] = "***"
+                    return {
+                        "pageDetails": {"count": len(data), "totalCount": len(self.rows)},
+                        "variables": data,
+                    }
+                raise AssertionError(kwargs)
+
+        transport = VariableTransport()
+        connector = DattoRmmOwnerOpenAPIConnector(
+            secrets=Secrets(), transport=transport, audit=Audit(),
+            owner_authority=lambda context: True,
+            operation_authority=lambda context, operation: True,
+        )
+        def run(op, **arguments):
+            plan = connector.prepare_governed_execution(request(
+                op, path_arguments={"siteUid": "site-demo", **arguments.pop("path_arguments", {})},
+                **arguments,
+            ))
+            return connector.execute_governed_execution(plan).data["jasonVerification"]
+        with patch("jason_runtime.datto_owner_api.acquire_access_token",
+                   return_value=SimpleNamespace(token_type="Bearer",
+                                                access_token="test-only")):
+            created = run("createSiteVariable",
+                          payload={"name": "JASON_API_CANARY", "value": "created", "masked": False})
+            self.assertTrue(created["readbackVerified"], created)
+            updated = run("updateSiteVariable", path_arguments={"variableId": 42},
+                          payload={"name": "JASON_API_CANARY", "value": "updated"})
+            self.assertTrue(updated["readbackVerified"], updated)
+            transport.mask_value = True
+            unverified = run("updateSiteVariable", path_arguments={"variableId": 42},
+                             payload={"name": "JASON_API_CANARY", "value": "updated"})
+            self.assertFalse(unverified["readbackVerified"])
+            self.assertIn("value", unverified["fieldsNotVerified"])
+            transport.mask_value = False
+            transport.hold_second_page = True
+            incomplete = run("updateSiteVariable", path_arguments={"variableId": 42},
+                             payload={"name": "JASON_API_CANARY", "value": "updated"})
+            self.assertFalse(incomplete["readbackVerified"])
+            self.assertEqual(incomplete["reason"], "collection_pagination_incomplete")
+            transport.hold_second_page = False
+            deleted = run("deleteSiteVariable", path_arguments={"variableId": 42})
+            self.assertTrue(deleted["readbackVerified"], deleted)
+            self.assertEqual(deleted["reason"], "collection_exact_item_absent")
+        self.assertEqual(len([v for v in transport.calls if v["method"] == "DELETE"]), 1)
 
     def test_technician_and_client_scoped_requests_denied(self):
         connector = DattoRmmOwnerOpenAPIConnector(

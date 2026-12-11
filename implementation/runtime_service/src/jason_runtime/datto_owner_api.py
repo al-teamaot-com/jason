@@ -7,6 +7,8 @@ Central Orchestrator plan and a dedicated appropriately scoped Datto identity.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from hashlib import sha256
+import json
 from typing import Any, Callable, Mapping
 from urllib.parse import quote, urlsplit
 
@@ -122,6 +124,24 @@ class DattoRmmOwnerOpenAPIConnector:
                 "DATTO_OWNER_OPERATION_RISK_POLICY_REQUIRED"
             )
 
+    @staticmethod
+    def _plan_payload(selected: OpenAPIOperation) -> dict[str, Any]:
+        """Bind the complete payload without persisting passwords/variable values.
+
+        The approved plan contains a cryptographic digest and field names, while
+        the actual JSON survives only in the private connector envelope.
+        """
+        if selected.payload is None:
+            return {}
+        canonical = json.dumps(
+            selected.payload, sort_keys=True, separators=(",", ":"),
+            ensure_ascii=False, allow_nan=False,
+        ).encode("utf-8")
+        return {
+            "payload_sha256": sha256(canonical).hexdigest(),
+            "payload_fields": sorted(selected.payload),
+        }
+
     def prepare_governed_execution(self, request: ConnectorRequest) -> ProviderPreparedExecution:
         self._preflight(request)
         # All requests use the separate Jason execution identity, not a
@@ -144,11 +164,106 @@ class DattoRmmOwnerOpenAPIConnector:
             resource_type="datto_rmm_openapi_operation",
             resource_identifier=next(iter(map(str, selected.path_arguments.values())), None),
             normalized_path="/api" + selected.path,
-            payload=dict(selected.payload or {}),
+            payload=self._plan_payload(selected),
             parameters=material, symbolic_resolutions={},
             opaque=_PrivatePrepared(request=request, operation=selected,
                                     credentials=credentials, token=token),
         )
+
+    def _collection_write_readback(
+        self, *, spec: Mapping[str, Any], selected: OpenAPIOperation,
+        root: str, headers: Mapping[str, str],
+    ) -> dict[str, Any] | None:
+        """Verify a declared singular mutation against its paginated collection.
+
+        The route, collection field, and required pagination must all be in
+        current vendor metadata. Never follow arbitrary nextPageUrl links or
+        equate a partial page with absence (especially for DELETE).
+        """
+        template = selected.template
+        parts = template.rstrip("/").split("/")
+        item_field = None
+        if parts[-1].startswith("{") and parts[-1].endswith("}") and len(parts) > 2:
+            item_field = parts[-1][1:-1]
+            singular = parts[-2]
+            collection_template = "/".join(parts[:-2] + [singular + "s"])
+            collection_path = "/".join(selected.path.split("/")[:-2] + [singular + "s"])
+        else:
+            singular = parts[-1]
+            collection_template = template + "s"
+            collection_path = selected.path + "s"
+        if (not singular or "{" in singular or "}" in singular
+            or not isinstance(spec.get("paths", {}).get(collection_template), Mapping)
+            or "get" not in spec["paths"][collection_template]):
+            return None
+        get = spec["paths"][collection_template]["get"]
+        query_fields = {
+            p.get("name") for p in get.get("parameters", [])
+            if isinstance(p, Mapping) and p.get("in") == "query"
+        }
+        if not {"page", "max"}.issubset(query_fields):
+            return {"readbackVerified": False, "reason": "collection_pagination_not_declared"}
+        collection_field = singular + "s"
+        item_id = selected.path_arguments.get(item_field) if item_field else None
+        expected = selected.payload if isinstance(selected.payload, Mapping) else {}
+        expected_name = expected.get("name") if isinstance(expected.get("name"), str) else None
+        if item_id is None and (selected.method != "PUT" or not expected_name):
+            return {"readbackVerified": False, "reason": "collection_target_not_unique"}
+        if item_id is not None and selected.method not in {"POST", "PUT", "DELETE"}:
+            return {"readbackVerified": False, "reason": "collection_method_not_verified"}
+        matched = []
+        total = None
+        seen = 0
+        for page in range(30):  # bounded; never request unbounded provider pages
+            try:
+                observed = self._transport.request(
+                    method="GET", url=root + "/api" + collection_path,
+                    headers=headers, params={"page": page, "max": 100},
+                    json=None, timeout_seconds=12.0,
+                )
+            except (ConnectorTransportError, TimeoutError, OSError, ValueError):
+                return {"readbackVerified": False, "reason": "collection_readback_unavailable"}
+            if not isinstance(observed, Mapping):
+                return {"readbackVerified": False, "reason": "collection_page_invalid"}
+            entries = observed.get(collection_field)
+            details = observed.get("pageDetails")
+            if (not isinstance(entries, list) or not isinstance(details, Mapping)
+                or any(not isinstance(x, Mapping) for x in entries)
+                or type(details.get("count")) is not int
+                or type(details.get("totalCount")) is not int
+                or details["count"] != len(entries) or details["totalCount"] < 0):
+                return {"readbackVerified": False, "reason": "collection_page_invalid"}
+            if total is None:
+                total = details["totalCount"]
+            if details["totalCount"] != total or seen + len(entries) > total:
+                return {"readbackVerified": False, "reason": "collection_page_drift"}
+            seen += len(entries)
+            for row in entries:
+                if (item_id is not None and str(row.get("id")) == str(item_id)
+                    or item_id is None and row.get("name") == expected_name):
+                    matched.append(row)
+            if seen == total:
+                break
+            if not entries:
+                return {"readbackVerified": False, "reason": "collection_pagination_incomplete"}
+        if total is None or seen != total:
+            return {"readbackVerified": False, "reason": "collection_pagination_incomplete"}
+        if selected.method == "DELETE":
+            return {
+                "readbackVerified": not matched,
+                "reason": ("collection_exact_item_absent" if not matched
+                           else "collection_item_still_present"),
+            }
+        if len(matched) != 1:
+            return {"readbackVerified": False, "reason": "collection_identity_not_unique"}
+        missing = sorted(name for name, value in expected.items()
+                         if name not in matched[0] or matched[0][name] != value)
+        return {
+            "readbackVerified": not missing,
+            "reason": ("collection_expected_fields_confirmed" if not missing
+                       else "collection_expected_fields_not_verified"),
+            "fieldsNotVerified": missing,
+        }
 
     def _write_readback(
         self, *, spec: Mapping[str, Any], selected: OpenAPIOperation,
@@ -169,6 +284,11 @@ class DattoRmmOwnerOpenAPIConnector:
         declared = paths.get(template)
         direct_get = isinstance(declared, Mapping) and "get" in declared
         if not direct_get:
+            collection = self._collection_write_readback(
+                spec=spec, selected=selected, root=root, headers=headers,
+            )
+            if collection is not None:
+                return collection
             prefix = template.rstrip("/") + "/{"
             # Creation may return a durable UID and the vendor may declare an
             # item GET. Require exactly one direct child; never infer cross-site
@@ -252,7 +372,7 @@ class DattoRmmOwnerOpenAPIConnector:
             prepared.normalized_path != normalize_provider_relative_path("/api" + selected.path) or
             prepared.resource_identifier != next(iter(map(str, selected.path_arguments.values())), None) or
             dict(prepared.parameters) != expected or
-            dict(prepared.payload) != dict(selected.payload or {}) or
+            dict(prepared.payload) != self._plan_payload(selected) or
             dict(prepared.symbolic_resolutions)):
             raise PermissionError("DATTO_OWNER_EXECUTION_PLAN_DRIFT")
         root = self._root_url(opaque.credentials)
