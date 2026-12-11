@@ -2153,6 +2153,44 @@ def _governed_datto_threat_correlation_read(
     return result
 
 
+_AUTOTASK_OWNER_PROTECTED_KEYS = frozenset({
+    "password", "secret", "apikey", "api_key", "access_token", "refresh_token",
+    "credential", "client_secret", "private_key", "authorization",
+})
+
+
+def _owner_authorized_provider_response(value: Any) -> tuple[Any, tuple[str, ...]]:
+    """Preserve complete provider data; explicitly protect credential material.
+
+    Unlike ordinary technician-safe projections, Owner API responses are not
+    silently capped at 80 keys, 100 records, or eight nesting levels.
+    """
+    redacted: list[str] = []
+    def clean(node, path):
+        if isinstance(node, Mapping):
+            output = {}
+            for key, child in node.items():
+                if not isinstance(key, str):
+                    raise ValueError("AUTOTASK_OWNER_RESPONSE_KEY_INVALID")
+                subpath = f"{path}.{key}" if path else key
+                if key.casefold().replace("-", "_") in _AUTOTASK_OWNER_PROTECTED_KEYS:
+                    redacted.append(subpath)
+                    output[key] = "[protected credential]"
+                else:
+                    output[key] = clean(child, subpath)
+            return output
+        if isinstance(node, (list, tuple)):
+            return [clean(child, f"{path}[{i}]") for i, child in enumerate(node)]
+        if node is None or isinstance(node, (str, int, bool)):
+            return node
+        if isinstance(node, float):
+            if node != node or node in (float("inf"), float("-inf")):
+                raise ValueError("AUTOTASK_OWNER_RESPONSE_NUMBER_INVALID")
+            return node
+        raise ValueError("AUTOTASK_OWNER_RESPONSE_TYPE_INVALID")
+    return clean(value, ""), tuple(redacted)
+
+
 def _project_action_result(
     capability_name: str,
     output: Mapping[str, Any],
@@ -2180,6 +2218,25 @@ def _project_action_result(
         result["operation"] = _safe(verification.get("operation"))
         result["fields_verified"] = _safe(verification.get("fieldsVerified"))
         result["fields_not_verified"] = _safe(verification.get("fieldsNotVerified"))
+        result["provider_accepted"] = bool(verification.get("providerAccepted", False))
+        if isinstance(data.get("providerResponse"), (Mapping, list)):
+            raw_data = data["providerResponse"]
+        else:
+            raw_data = {k: v for k, v in data.items() if k != "jasonVerification"}
+        if raw_data:
+            try:
+                verified_owner, verified_org = _licensed_jason_owner()
+                principal, organization, assurance, client_id = _authenticated_write_identity()
+                if (principal != verified_owner or organization != verified_org or
+                        assurance != "entra-oauth-bearer" or client_id is not None):
+                    raise PermissionError("AUTOTASK_GENERIC_OWNER_DISCLOSURE_DENIED")
+            except (PermissionError, ValueError, RuntimeError, LookupError, OSError, AttributeError):
+                result["provider_response_denied"] = "owner_identity_not_verified"
+                return result
+            full_response, protected_fields = _owner_authorized_provider_response(raw_data)
+            result["provider_response"] = full_response
+            result["protected_credential_fields"] = list(protected_fields)
+            result["raw_provider_evidence_exposed"] = not bool(protected_fields)
         return result
 
     if capability_name == "service.ticket.create":

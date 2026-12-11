@@ -6,6 +6,7 @@ on:
       - 'implementation/mcp_service/src/jason_mcp/server.py'
       - 'implementation/mcp_service/tests/test_capability_discovery.py'
       - 'implementation/mcp_service/tests/test_it_glue_write_client_context.py'
+      - 'implementation/mcp_service/tests/test_autotask_owner_generic_surface.py'
       - 'implementation/mcp_service/tests/test_governed_read_failure_contract.py'
       - 'implementation/mcp_service/tests/test_endpoint_device_search_contract.py'
       - 'implementation/mcp_service/tests/test_ticket_work_lifecycle_contract.py'
@@ -19,6 +20,7 @@ on:
       - 'implementation/mcp_service/src/jason_mcp/server.py'
       - 'implementation/mcp_service/tests/test_capability_discovery.py'
       - 'implementation/mcp_service/tests/test_it_glue_write_client_context.py'
+      - 'implementation/mcp_service/tests/test_autotask_owner_generic_surface.py'
       - 'implementation/mcp_service/tests/test_governed_read_failure_contract.py'
       - 'implementation/mcp_service/tests/test_endpoint_device_search_contract.py'
       - 'implementation/mcp_service/tests/test_ticket_work_lifecycle_contract.py'
@@ -59,6 +61,7 @@ jobs:
             implementation/mcp_service/src/jason_mcp/server.py \
             implementation/mcp_service/tests/test_capability_discovery.py \
             implementation/mcp_service/tests/test_it_glue_write_client_context.py \
+            implementation/mcp_service/tests/test_autotask_owner_generic_surface.py \
             implementation/mcp_service/tests/test_governed_read_failure_contract.py \
             implementation/mcp_service/tests/test_endpoint_device_search_contract.py \
             implementation/mcp_service/tests/test_ticket_work_lifecycle_contract.py \
@@ -72,6 +75,7 @@ jobs:
           python -m pytest -q \
             implementation/mcp_service/tests/test_capability_discovery.py \
             implementation/mcp_service/tests/test_it_glue_write_client_context.py \
+            implementation/mcp_service/tests/test_autotask_owner_generic_surface.py \
             implementation/mcp_service/tests/test_governed_read_failure_contract.py \
             implementation/mcp_service/tests/test_endpoint_device_search_contract.py \
             implementation/mcp_service/tests/test_ticket_work_lifecycle_contract.py \

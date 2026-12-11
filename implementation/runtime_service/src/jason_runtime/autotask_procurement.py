@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 
 from connectors.autotask.connector import AutotaskConnector
 from connectors.autotask.dynamic_schema_mutation import validate_live_generic_mutation
+from connectors.autotask.swagger_operation import resolve_swagger_operation
 from connectors.autotask.impersonating_connector import TrustedPrincipalBindingResolver
 from connectors.autotask.mutation_connector import (
     AUTOTASK_MUTATION_ENABLED_ENV,
@@ -451,14 +452,258 @@ class AutotaskProductionProcurementConnector(AutotaskProcurementMutationConnecto
                 else None,
         )
 
+    def _swagger_document(self, prepared: PreparedRequest) -> Mapping[str, Any]:
+        """Retrieve exact vendor route contract from the account's discovered zone."""
+        root = self._api_root(prepared)
+        host = urlsplit(root)
+        if (host.scheme != "https" or not host.hostname
+                or not host.hostname.casefold().endswith(".autotask.net")
+                or host.username or host.password or host.port is not None
+                or host.query or host.fragment):
+            raise PermissionError("AUTOTASK_SWAGGER_VENDOR_ZONE_REQUIRED")
+        contract = self._transport.request(
+            method="GET", url=f"{root}/swagger/docs/v1",
+            headers={"Accept": "application/json"}, params=None, json=None,
+            timeout_seconds=prepared.timeout_seconds,
+        )
+        if not isinstance(contract, Mapping):
+            raise PermissionError("AUTOTASK_SWAGGER_PROVIDER_SCHEMA_UNAVAILABLE")
+        return contract
+
+    @staticmethod
+    def _swagger_identity_probe(request: ConnectorRequest) -> ConnectorRequest:
+        return ConnectorRequest(
+            context=replace(request.context, capability="autotask.entity.describe"),
+            arguments={"entity": "Tickets"},
+        )
+
+    def _prepare_swagger_execution(self, request: ConnectorRequest) -> ProviderPreparedExecution:
+        if request.context.mode != "execute" or not owner_generic_enabled():
+            raise PermissionError("AUTOTASK_OWNER_GENERIC_PROFILE_NOT_ACTIVATED")
+        if (request.context.principal_id == PROCUREMENT_WORKER_ID
+                or request.context.requester_kind != "human"
+                or request.context.client_id is not None):
+            raise PermissionError("AUTOTASK_OWNER_GENERIC_HUMAN_AUTHORITY_REQUIRED")
+        credentials = self._secrets.resolve(self.logical_secret, request.context)
+        base = AutotaskConnector.prepare_request(
+            self, self._swagger_identity_probe(request), credentials,
+        )
+        root = self._api_root(base)
+        contract = self._swagger_document(base)
+        selected = resolve_swagger_operation(
+            spec=contract, api_url=root, arguments=request.arguments,
+        )
+        prepared = PreparedRequest(
+            method=selected.method, url=f"{root}{selected.path}",
+            headers=base.headers, params=selected.query or None,
+            json=selected.body, timeout_seconds=base.timeout_seconds,
+            audit_operation=selected.path,
+        )
+        target = (selected.path_args.get("id") or
+                  (selected.body or {}).get("id"))
+        if isinstance(target, bool) or (
+            type(target) is int and target <= 0
+        ):
+            raise ValueError("AUTOTASK_SWAGGER_TARGET_INVALID")
+        return ProviderPreparedExecution(
+            provider_capability=OWNER_GENERIC_PROVIDER_OPERATION,
+            action_method=selected.method,
+            resource_type=f"autotask_swagger_{selected.tag or 'operation'}",
+            resource_identifier=str(target) if target is not None else None,
+            normalized_path=selected.path,
+            payload=dict(selected.body or {}),
+            parameters={
+                "operation_id": selected.operation_id,
+                "template": selected.template,
+                "path_arguments": selected.path_args,
+                "query_arguments": selected.query,
+                "swagger_signature": selected.signature,
+                "execution_auth_mode": "jason_managed",
+                "execution_account": prepared.headers["UserName"],
+            },
+            symbolic_resolutions={},
+            opaque=_PreparedAutotaskProcurement(
+                request=request, entity=selected.tag or "Swagger",
+                resource_id=int(target) if isinstance(target, int) else None,
+                prepared=prepared,
+            ),
+        )
+
+    def _swagger_write_readback(
+        self, *, contract: Mapping[str, Any], prepared: PreparedRequest,
+        selected, response: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Verify exact documented GET when present, otherwise report pending."""
+        paths = contract.get("paths", {})
+        if not isinstance(paths, Mapping):
+            return {"readbackVerified": False, "reason": "provider_schema_unavailable"}
+        template = selected.template
+        read_path = selected.path
+        item_id = response.get("itemId", response.get("itemID"))
+        if isinstance(item_id, bool):
+            item_id = None
+        if (selected.method == "POST" and
+                (not isinstance(paths.get(template), Mapping)
+                 or "get" not in paths[template])):
+            child_path = template.rstrip("/") + "/{id}"
+            if (isinstance(item_id, int) and item_id > 0 and
+                    isinstance(paths.get(child_path), Mapping)
+                    and "get" in paths[child_path]):
+                read_path = selected.path.rstrip("/") + "/" + str(item_id)
+            else:
+                return {"readbackVerified": False,
+                        "reason": "no_documented_exact_read_route"}
+        elif not isinstance(paths.get(template), Mapping) or "get" not in paths[template]:
+            return {"readbackVerified": False,
+                    "reason": "no_documented_exact_read_route"}
+        if selected.method == "DELETE":
+            try:
+                self._transport.request(
+                    method="GET", url=self._api_root(prepared) + read_path,
+                    headers=prepared.headers, params=None, json=None,
+                    timeout_seconds=prepared.timeout_seconds,
+                )
+            except ConnectorTransportError as exc:
+                if exc.status_code == 404:
+                    return {"readbackVerified": True, "reason": "target_absent_after_delete"}
+                raise
+            return {"readbackVerified": False, "reason": "target_still_accessible"}
+        observed = self._transport.request(
+            method="GET", url=self._api_root(prepared) + read_path,
+            headers=prepared.headers, params=None, json=None,
+            timeout_seconds=prepared.timeout_seconds,
+        )
+        if not isinstance(observed, Mapping):
+            return {"readbackVerified": False, "reason": "provider_readback_not_mapping"}
+        item = observed.get("item")
+        item = item if isinstance(item, Mapping) else observed
+        if not isinstance(item, Mapping):
+            return {"readbackVerified": False, "reason": "provider_readback_missing_item"}
+        candidate = item_id if isinstance(item_id, int) else selected.path_args.get("id")
+        if candidate is not None and item.get("id") != candidate:
+            return {"readbackVerified": False, "reason": "provider_readback_id_mismatch"}
+        body = selected.body or {}
+        matching = [name for name, value in body.items()
+                    if name in item and item[name] == value]
+        unverified = [name for name, value in body.items()
+                      if name not in item or item[name] != value]
+        return {
+            "readbackVerified": bool(body) and not unverified,
+            "fieldsVerified": matching,
+            "fieldsNotVerified": unverified,
+            "reason": ("fields_confirmed" if body and not unverified
+                       else "readback_does_not_confirm_all_fields"),
+        }
+
+    def _execute_swagger(self, execution: ProviderPreparedExecution) -> ConnectorResult:
+        opaque = execution.opaque
+        if not isinstance(opaque, _PreparedAutotaskProcurement):
+            raise PermissionError("AUTOTASK_SWAGGER_PLAN_INVALID")
+        request, prepared = opaque.request, opaque.prepared
+        if not owner_generic_enabled() or request.context.capability != OWNER_GENERIC_PROVIDER_OPERATION:
+            raise PermissionError("AUTOTASK_OWNER_GENERIC_PROFILE_NOT_ACTIVATED")
+        contract = self._swagger_document(prepared)
+        selected = resolve_swagger_operation(
+            spec=contract, api_url=self._api_root(prepared),
+            arguments=request.arguments,
+        )
+        expected = {
+            "operation_id": selected.operation_id,
+            "template": selected.template,
+            "path_arguments": selected.path_args,
+            "query_arguments": selected.query,
+            "swagger_signature": selected.signature,
+            "execution_auth_mode": "jason_managed",
+            "execution_account": prepared.headers["UserName"],
+        }
+        target = selected.path_args.get("id") or (selected.body or {}).get("id")
+        if (execution.provider_capability != OWNER_GENERIC_PROVIDER_OPERATION
+                or execution.action_method != selected.method
+                or execution.normalized_path != selected.path
+                or execution.normalized_path != normalize_provider_relative_path(prepared.audit_operation)
+                or execution.resource_type != f"autotask_swagger_{selected.tag or 'operation'}"
+                or execution.resource_identifier != (
+                    str(target) if target is not None else None
+                )
+                or execution.payload != dict(selected.body or {})
+                or execution.parameters != expected
+                or prepared.method != selected.method
+                or prepared.url != f"{self._api_root(prepared)}{selected.path}"
+                or dict(prepared.params or {}) != selected.query
+                or dict(prepared.json or {}) != dict(selected.body or {})):
+            raise PermissionError("AUTOTASK_SWAGGER_EXECUTION_PLAN_DRIFT")
+        self._audit_mutation_event("connector.mutation.requested", request)
+        try:
+            provider_data = self._transport.request(
+                method=prepared.method, url=prepared.url,
+                headers=prepared.headers, params=prepared.params,
+                json=prepared.json, timeout_seconds=prepared.timeout_seconds,
+            )
+            if provider_data is None:
+                provider_data = {}
+            if not isinstance(provider_data, (Mapping, list)):
+                raise ValueError("AUTOTASK_SWAGGER_PROVIDER_RESULT_INVALID")
+        except Exception as error:
+            self._audit_mutation_event(
+                "connector.mutation.failed", request, error_type=type(error).__name__,
+            )
+            raise
+        # Keep the vendor response distinct. Never overwrite a provider field
+        # named jasonVerification or silently discard fields/results.
+        data = {"providerResponse": (
+            dict(provider_data) if isinstance(provider_data, Mapping)
+            else list(provider_data)
+        )}
+        if selected.method == "GET" or selected.operation_id.endswith(("_Query", "_QueryCount")):
+            # Provider read response is returned in full to the independently
+            # authenticated Owner, with vendor page metadata unchanged.
+            verified = True
+            result_kind = "provider_read"
+        else:
+            # A vendor HTTP response is acceptance, NOT durable verification.
+            # Special child actions may have no exact GET. Never imply a full
+            # change was verified solely because POST/PATCH/DELETE returned 2xx.
+            verified = False
+            result_kind = "provider_write_accepted_readback_pending"
+        readback = {}
+        if not verified:
+            try:
+                readback = self._swagger_write_readback(
+                    contract=contract, prepared=prepared,
+                    selected=selected,
+                    response=provider_data if isinstance(provider_data, Mapping) else {},
+                )
+            except (ConnectorTransportError, ValueError, PermissionError, TypeError):
+                readback = {"readbackVerified": False,
+                            "reason": "provider_readback_unavailable_after_accepted_action"}
+            verified = readback.get("readbackVerified") is True
+        data["jasonVerification"] = {
+            "readbackVerified": verified,
+            "entity": selected.tag,
+            "operation": selected.operation_id,
+            "providerAccepted": True,
+            "verificationKind": result_kind,
+            **readback,
+        }
+        self._audit_mutation_event("connector.mutation.completed", request)
+        return ConnectorResult(
+            capability=OWNER_GENERIC_PROVIDER_OPERATION,
+            provider=self.provider_name, data=data,
+            warnings=() if verified else ("AUTOTASK_SWAGGER_WRITE_NEEDS_PROVIDER_READBACK",),
+        )
+
     def _prepare_generic_execution(self, request: ConnectorRequest) -> ProviderPreparedExecution:
+        if "operation_id" in request.arguments:
+            return self._prepare_swagger_execution(request)
         if request.context.mode != "execute":
             raise ConnectorAuthorizationError("generic mutation requires execute mode")
         if not owner_generic_enabled():
             raise PermissionError("AUTOTASK_OWNER_GENERIC_PROFILE_NOT_ACTIVATED")
         # An internal procurement worker is not an Owner. The governing
         # capability still requires independently bound Owner-group authority.
-        if request.context.principal_id == PROCUREMENT_WORKER_ID:
+        if (request.context.principal_id == PROCUREMENT_WORKER_ID
+                or request.context.requester_kind != "human"
+                or request.context.client_id is not None):
             raise PermissionError("AUTOTASK_OWNER_GENERIC_HUMAN_AUTHORITY_REQUIRED")
         entity = request.arguments.get("entity")
         operation = request.arguments.get("operation")
@@ -495,6 +740,10 @@ class AutotaskProductionProcurementConnector(AutotaskProcurementMutationConnecto
         )
 
     def _execute_generic(self, execution: ProviderPreparedExecution) -> ConnectorResult:
+        if isinstance(execution.opaque, _PreparedAutotaskProcurement) and (
+            "operation_id" in execution.opaque.request.arguments
+        ):
+            return self._execute_swagger(execution)
         opaque = execution.opaque
         if not isinstance(opaque, _PreparedAutotaskProcurement):
             raise PermissionError("AUTOTASK_GENERIC_PREPARED_ENVELOPE_INVALID")
