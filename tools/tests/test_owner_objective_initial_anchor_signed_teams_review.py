@@ -718,8 +718,9 @@ def test_signed_root_claim_settled_probe_excludes_only_verified_self(tmp_path, m
     altered["records"]["claim-0.json"] = "9" * 64
     with pytest.raises(PermissionError, match="INITIAL_SIGNED_ROOT_CLAIM_SETTLED"):
         host._settled({own: altered})
-    with pytest.raises(PermissionError, match="INITIAL_SIGNED_ROOT_CLAIM_SETTLED"):
-        host._settled({})
+    # The earlier read-only observation also accepts a previously projected
+    # before-scope; exact self custody is checked by the later projection.
+    assert host._settled({}) == {}
     foreign = {"status": "verified_complete", "records": {"outcome-0.json": "f" * 64}}
     with pytest.raises(PermissionError, match="INITIAL_NATIVE_CLAIM_OR_OUTCOME_CHANGED"):
         host._settled({own: deepcopy(original), "other": foreign})
