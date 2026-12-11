@@ -203,6 +203,9 @@ def test_teams_source_admission_separates_installed_trust_from_reviewed_candidat
             return b""
         if args[0]=="rev-parse":
             return b"same-reviewed-tree\n"
+        if args[0]=="ls-tree":
+            assert args[2:]==("--",native.CATALOG_IMAGE)
+            return b""
         if args[0]=="log":
             return later[0]
         if args[0]=="show":

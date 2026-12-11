@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+from hashlib import sha256
 from datetime import datetime, timezone
 import json
 import os
@@ -48,6 +49,13 @@ REQUEST = "jason-scoped-backport-requests.service"
 RECOVERY = "jason-scoped-backport-recovery.service"
 TRIGGERS = ("jason-scoped-backport-requests.path", "jason-scoped-backport-recovery.timer")
 SOURCE = "tools/scoped_backport_coordinated_host.py"
+# Immutable, reviewed controller bytes for one catalog-only maintenance case.
+# This image is data for the existing signed two-file transaction, never a
+# second installed controller or a new Root executable.
+CATALOG_IMAGE = "docs/releases/autotask-catalog-only-controller-20261211.txt"
+CATALOG_ROLLBACK_SHA = "7bfe76d086a9cb12d3b940e1b71cf0e4a28904fa"
+CATALOG_BEFORE_SHA256 = "923ac4e69685c3778a6b2e12a89b600eaa5b7e83bdf67afefe407672ac9f0517"
+CATALOG_AFTER_SHA256 = "6554be7c5780bb4fee83d8c4f84afe2def91eb8d05deed25e8c59efa1559f176"
 BUNDLE_FILES = (
     "tools/scoped_backport_controller_upgrade_root.py",
     "tools/scoped_backport_controller_upgrade.py",
@@ -62,6 +70,49 @@ def git(*args: str) -> bytes:
              "GIT_NO_REPLACE_OBJECTS": "1", "GIT_TERMINAL_PROMPT": "0"},
         check=True, capture_output=True, timeout=30,
     ).stdout
+
+
+
+def catalog_controller_image(revision: str) -> bytes | None:
+    """Read only one fixed protected Git blob; reject altered or symlink images."""
+    require_sha(revision, "CONTROLLER_UPGRADE_CATALOG_REVISION")
+    listing = git("ls-tree", revision, "--", CATALOG_IMAGE).decode()
+    if not listing:
+        return None
+    lines = listing.splitlines()
+    if len(lines) != 1:
+        deny("CONTROLLER_UPGRADE_CATALOG_IMAGE_TREE")
+    identity, sep, path = lines[0].partition("\t")
+    fields = identity.split()
+    if (not sep or path != CATALOG_IMAGE or len(fields) != 3
+            or fields[0] != "100644" or fields[1] != "blob"
+            or not re.fullmatch(r"[0-9a-f]{40}", fields[2])):
+        deny("CONTROLLER_UPGRADE_CATALOG_IMAGE_TREE")
+    raw = git("show", revision + ":" + CATALOG_IMAGE)
+    if (not 50_000 <= len(raw) <= 120_000
+            or sha256(raw).hexdigest() != CATALOG_AFTER_SHA256):
+        deny("CONTROLLER_UPGRADE_CATALOG_IMAGE_CHANGED")
+    return raw
+
+
+def catalog_source_images(candidate: str, rollback: str, installed: bytes) -> tuple[bytes, bytes]:
+    """Select only exact catalog review bytes, or retain the old source path.
+
+    A later ordinary maintenance can roll back from this exact image without
+    relying on an unrelated controller source blob from protected main.
+    """
+    current_sha = sha256(installed).hexdigest()
+    if current_sha == CATALOG_BEFORE_SHA256:
+        image = catalog_controller_image(candidate)
+        if image is not None:
+            if rollback != CATALOG_ROLLBACK_SHA:
+                deny("CONTROLLER_UPGRADE_CATALOG_ROLLBACK")
+            return image, git("show", rollback + ":" + SOURCE)
+    if current_sha == CATALOG_AFTER_SHA256:
+        image = catalog_controller_image(rollback)
+        if image is not None:
+            return git("show", candidate + ":" + SOURCE), image
+    return git("show", candidate + ":" + SOURCE), git("show", rollback + ":" + SOURCE)
 
 
 def verified_source(installer: str, reviewed: str, candidate: str, rollback: str) -> None:
@@ -114,6 +165,12 @@ def verified_teams_source(installer: str, reviewed: str, candidate: str, rollbac
         git("merge-base", "--is-ancestor", candidate, remote[0])
         if git("log", "--format=", "--name-only", candidate + ".." + remote[0], "--", SOURCE).strip():
             deny("CONTROLLER_UPGRADE_REVIEWED_SOURCE_CHANGED")
+        # Catalog artifacts are immutable within the protected reviewed window.
+        # The ordinary SOURCE ancestry, CI and Teams checks above remain intact.
+        if catalog_controller_image(candidate) is not None:
+            if git("log", "--format=", "--name-only", candidate + ".." + remote[0],
+                   "--", CATALOG_IMAGE).strip():
+                deny("CONTROLLER_UPGRADE_CATALOG_IMAGE_HISTORY_CHANGED")
         require_ci_green(reviewed)
     source = Path(__file__).absolute().parents[1]
     for name in BUNDLE_FILES:
@@ -224,9 +281,10 @@ def verify_files(plan: upgrade.Upgrade, rolled_back: bool) -> None:
 
 def make_plan(candidate: str, rollback: str) -> upgrade.Upgrade:
     live.verify_installed_policy()
+    current = live.exact_file(live.INSTALLED, uid=0, mode=0o444)
+    proposed, original = catalog_source_images(candidate, rollback, current)
     return upgrade.plan_upgrade(
-        candidate, rollback, live.exact_file(live.INSTALLED, uid=0, mode=0o444),
-        git("show", rollback + ":" + SOURCE), git("show", candidate + ":" + SOURCE),
+        candidate, rollback, current, original, proposed,
         live.exact_file(live.POLICY, uid=0, mode=0o600),
     )
 
