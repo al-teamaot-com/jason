@@ -1982,8 +1982,8 @@ INITIAL_UNDELIVERED_PLAN_PROBE = """def initial_undelivered_plan(store,directory
   file.name:hashlib.sha256(w.root_read(file,0o600,maximum=196608)).hexdigest()}}
 """
 
-# Two retained terminal revocations plus one exact separately authenticated
-# expired unclaimed follow-up. No other revoked plan relaxes initial trust.
+# Only the exact previously verified signed, expired, unclaimed plans may
+# enter Root history as revoked. No other revocation relaxes initial trust.
 INITIAL_EXACT_REVOKED = {
     "planapproval-objective-628ee65648664fd9d562948d941c745c": (
         "628ee65648664fd9d562948d941c745c6cf2456b24aa392b914bdc18ac7f00c1",
@@ -1994,7 +1994,14 @@ INITIAL_EXACT_REVOKED = {
     "planapproval-objective-6e265f2aaee489d981c9534b7213b7dc": (
         "6e265f2aaee489d981c9534b7213b7dcd17ab70b5056c838bea577dbc73b74fc",
         "449fc18de4eff15ce31a144a615ed9630e197f90"),
+    "planapproval-objective-c6f4d7952477ae53772c44854e89821e": (
+        "c6f4d7952477ae53772c44854e89821edbb688f7eda306975db731ac935c4e82",
+        "d5ea1e972d1eb52cf6c5df5d61170af439430f3c"),
+    "planapproval-objective-b98276f2afa440947699598a87fbcbcb": (
+        "b98276f2afa440947699598a87fbcbcb879ae9caa47c70bcc9f4ec3a13756ff6",
+        "b273c64be125ee4a80226a29e921879c00e9c2cf"),
 }
+
 INITIAL_EXACT_REVOKED_PROBE = """from datetime import datetime,timezone
 from tools.pmv4_teams_objective_admission import canonical
 
@@ -2009,7 +2016,13 @@ def verified_exact_two_revoked(store,directory,status,auth,machines,cfg):
    '14acd22172fee71f084b9cce49fe1677f03c3e0b'),
   'planapproval-objective-6e265f2aaee489d981c9534b7213b7dc':(
    '6e265f2aaee489d981c9534b7213b7dcd17ab70b5056c838bea577dbc73b74fc',
-   '449fc18de4eff15ce31a144a615ed9630e197f90')}
+   '449fc18de4eff15ce31a144a615ed9630e197f90'),
+  'planapproval-objective-c6f4d7952477ae53772c44854e89821e':(
+   'c6f4d7952477ae53772c44854e89821edbb688f7eda306975db731ac935c4e82',
+   'd5ea1e972d1eb52cf6c5df5d61170af439430f3c'),
+  'planapproval-objective-b98276f2afa440947699598a87fbcbcb':(
+   'b98276f2afa440947699598a87fbcbcb879ae9caa47c70bcc9f4ec3a13756ff6',
+   'b273c64be125ee4a80226a29e921879c00e9c2cf')}
  assert directory.name in pinned
  names={f.name for f in directory.iterdir()}
  assert names=={'root-plan.lock','enrollment.json','verified-decision.json',
@@ -3217,7 +3230,14 @@ class InitialAnchorHost(RefreshHost):
             own = own_claim["reference"]["approval_id"]
         if own is None:
             return observed
-        need(self._native_teams_review and self._initial_lock is not None
+        # The fixed, Owner-authenticated bootstrap does not run in the
+        # transient Teams review mode. Its independently pinned signed Root
+        # claim was validated by _detect_fixed_bootstrap_claim above. Permit
+        # only that exact claim to project its own immutable evidence out of
+        # the original BEFORE scope; all unsigned/review cases still require
+        # the existing review-mode gate and exclusive lock.
+        need((self._native_teams_review or own_claim is not None)
+             and self._initial_lock is not None
              and getattr(self, "_initial_review_rollback", None) is None,
              "INITIAL_OWN_DELIVERY_READ_ONLY")
         records = observed.get("retained_plans")
