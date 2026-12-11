@@ -60,7 +60,6 @@ def validate_group_policy(document: object) -> OwnerGroupPolicy:
             or document.get("capability") != CAPABILITY
             or document.get("organization_id") != "aot"
             or type(document.get("enabled")) is not bool
-            or document.get("enabled") is not True
             or document.get("approval_required") is not True
             or document.get("provider_execution_uses_jason_service_identity") is not True
             or not isinstance(document.get("owner_group_name"), str)
@@ -74,7 +73,7 @@ def validate_group_policy(document: object) -> OwnerGroupPolicy:
         owner_group_name=document["owner_group_name"],
         bound_owner_policy_id=POLICY_ID,
         capability=CAPABILITY,
-        enabled=True,
+        enabled=document["enabled"],
     )
 
 
