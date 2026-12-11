@@ -1,8 +1,8 @@
 {
-  "candidate_sha": "5117cf9c61035df74fd6bd3004f0c577beb5f223",
-  "manifest_sha256": "d64e55cc66cd04a60f1c1d0ffcb1fa2078944196af4384e635b460a488afe987",
+  "candidate_sha": "5a0fbcfb2cdd166dae588d73e5dae756b8f3c634",
+  "manifest_sha256": "df0d21b6f7cf3c74360a6a0332745f8eedc593cc76ff803ca90fdc5882623184",
   "production_authority": false,
-  "profile": "aot-quickbooks-phase1-dispatcher-runtime-v1",
+  "profile": "aot-root-handoff-runtime-v1",
   "schema_version": "3.0",
-  "scope_sha256": "330d5b3127826010b2e307ac102a8c222cc7acfc8bb29f30cf6b655dd5bf70f7"
+  "scope_sha256": "dc5bda9e8e0c6982679144146a99afb632e854b1412584527f8565b3a93af97c"
 }
