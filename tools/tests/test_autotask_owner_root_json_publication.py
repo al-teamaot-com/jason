@@ -174,3 +174,29 @@ def test_existing_teams_root_json_manifest_contract_preserved():
         "enabled_b64": base64.b64encode(raw_after).decode(),
     })
     assert review.registration.policy_id == "teams.workflow"
+    from jason_runtime.native_objective_issuance import _root_policy_material
+    selected, digest = _root_policy_material({
+        "policy_id": "teams.workflow",
+        "manifest_b64": base64.b64encode(json.dumps(manifest).encode()).decode(),
+        "disabled_b64": base64.b64encode(raw_before).decode(),
+        "enabled_b64": base64.b64encode(raw_after).decode(),
+    })
+    assert selected["policy_id"] == "teams.workflow"
+    assert len(digest) == 64
+
+
+def test_existing_native_issuer_accepts_exact_group_review_bundle():
+    from jason_runtime.native_objective_issuance import _root_policy_material
+    bundle = pack()
+    selected, digest = _root_policy_material(bundle)
+    assert selected == bundle
+    assert len(digest) == 64
+    with pytest.raises(PermissionError, match="bounded reviewed manifest"):
+        _root_policy_material(pack(edits={"policy.enabled_sha256": "0" * 64}))
+
+
+def test_native_issuer_rejects_wrong_checksum_profile():
+    from jason_runtime.native_objective_issuance import _root_policy_material
+    malformed = pack(edits={"schema_version": "unreviewed-v1"})
+    with pytest.raises(PermissionError, match="bounded reviewed manifest"):
+        _root_policy_material(malformed)
