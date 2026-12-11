@@ -21,16 +21,14 @@ CAPABILITY = "platform.api.operation"
 PROVIDER_CAPABILITY = "datto_rmm.owner.operation"
 POLICY_ID = "aot-jason-datto-owner-api-v1"
 POLICY_PATH = Path("/etc/jason-owner-release/coordinated-readback/datto-owner-api-policy.json")
-# These have established specialist containment or disruptive effects. A
-# generic route must not silently bypass their separately governed controls.
-_MANDATORY_SPECIALIST_EXCLUSIONS = frozenset({
-    "resetApiKeys", "createQuickJob", "updateProxy", "deleteProxy",
-})
+# Datto Security Levels and the API user's provider permissions govern
+# operation availability. Jason does not keep a competing per-endpoint denylist.
+# The existing approval and safety checks still govern every write request.
 _FIELDS = frozenset({
     "schema_version", "policy_id", "enabled", "organization_id",
     "microsoft_tenant_id", "bound_owner_policy_id", "owner_group_name",
     "owner_group_object_id", "capability", "provider", "approval_required",
-    "provider_execution_uses_jason_service_identity", "denied_operations",
+    "provider_execution_uses_jason_service_identity",
 })
 
 
@@ -52,7 +50,6 @@ class DattoOwnerPolicy:
     organization: str
     group_name: str
     group_oid: str
-    denied_operations: frozenset[str]
     enabled: bool
 
 
@@ -67,20 +64,15 @@ def validate_policy(value: object, owner: OwnerPolicy) -> DattoOwnerPolicy:
         or value["provider_execution_uses_jason_service_identity"] is not True
         or not isinstance(value["owner_group_name"], str)
         or value["owner_group_name"] != "AOT_Jason_Owners"
-        or not isinstance(value["denied_operations"], list)
-        or not all(isinstance(i, str) and i and len(i) <= 128
-                   for i in value["denied_operations"])
-        or len(value["denied_operations"]) != len(set(value["denied_operations"]))):
+        ):
         raise PermissionError("DATTO_OWNER_POLICY_INVALID")
     tenant, group_oid = _uuid(value["microsoft_tenant_id"]), _uuid(value["owner_group_object_id"])
     if (tenant != owner.tenant
-        or group_oid in {owner.owner_oid, owner.microsoft_admin_oid}
-        or not _MANDATORY_SPECIALIST_EXCLUSIONS.issubset(value["denied_operations"])):
+        or group_oid in {owner.owner_oid, owner.microsoft_admin_oid}):
         raise PermissionError("DATTO_OWNER_POLICY_MISMATCH")
     return DattoOwnerPolicy(
         tenant=tenant, organization=owner.organization,
         group_name=value["owner_group_name"], group_oid=group_oid,
-        denied_operations=frozenset(value["denied_operations"]),
         enabled=value["enabled"],
     )
 
@@ -188,8 +180,13 @@ class DattoOwnerGroupVerifier:
     def operation_authority(self, context: ConnectorContext, operation: Any) -> bool:
         try:
             policy = self.policy_reader(self.owner_reader())
-            return (policy.enabled and operation.operation_id not in policy.denied_operations
-                    and operation.method in {"GET", "PUT", "POST", "PATCH", "DELETE"})
+            # This is Jason's signed-operation and Owner policy gate, not a
+            # second vendor permission system. Datto returns its own 403/404
+            # for operations unavailable to the configured API user.
+            return (policy.enabled
+                    and operation.method in {"GET", "PUT", "POST", "PATCH", "DELETE"}
+                    and isinstance(operation.operation_id, str)
+                    and bool(operation.operation_id))
         except (PermissionError, ValueError, TypeError, AttributeError):
             return False
 

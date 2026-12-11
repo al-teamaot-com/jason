@@ -97,7 +97,7 @@ def _capability(*, now: datetime) -> CapabilityDefinition:
         idempotency_behavior=IdempotencyBehavior.NON_IDEMPOTENT,
         idempotency_key_required=True, timeout_seconds=60,
         maximum_attempts=1,
-        failure_behavior="Fail closed; no retry on unknown write results or generic bypass of specialist controls.",
+        failure_behavior="Fail closed; no retry on unknown writes. Exact Owner approval is required; provider permissions are enforced by Datto.",
         tenant_isolation_required=True, client_isolation_required=False,
         stewardship=CapabilityStewardship(
             steward="technology-steward",

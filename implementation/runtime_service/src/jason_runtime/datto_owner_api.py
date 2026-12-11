@@ -404,8 +404,22 @@ class DattoRmmOwnerOpenAPIConnector:
             if not isinstance(result, (Mapping, list)):
                 raise ValueError("DATTO_OWNER_RESULT_TYPE_UNSUPPORTED")
         except Exception as exc:
-            # Never capture provider bodies, authorization tokens or payload
-            # values in failure audit. Unknown write outcome is not retried.
+            # A completed HTTP 401/403 is a definitive Datto rejection of
+            # this request. It may reflect API Security Level, expired keys or
+            # provider throttling; it is not a missing Jason operation.
+            if (isinstance(exc, ConnectorTransportError)
+                and exc.status_code in (401, 403)):
+                self._audit.record("connector.provider_denied", request.context, {
+                    "provider": self.provider_name, "operation": selected.operation_id,
+                    "method": selected.method, "http_status": exc.status_code,
+                    "provider_attempts": 1, "automatic_retry": False,
+                })
+                raise ConnectorAuthorizationError(
+                    f"DATTO_PROVIDER_HTTP_{exc.status_code}"
+                ) from exc
+            # For other failed writes, the provider may have changed state.
+            # Preserve the consumed signed approval and never retry the write.
+            # Never capture provider bodies, credentials or JSON values.
             self._audit.record(
                 "connector.indeterminate" if selected.action else "connector.failed",
                 request.context, {

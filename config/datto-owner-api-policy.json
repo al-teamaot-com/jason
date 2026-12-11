@@ -10,11 +10,5 @@
   "capability": "platform.api.operation",
   "provider": "datto_rmm",
   "approval_required": true,
-  "provider_execution_uses_jason_service_identity": true,
-  "denied_operations": [
-    "resetApiKeys",
-    "createQuickJob",
-    "updateProxy",
-    "deleteProxy"
-  ]
+  "provider_execution_uses_jason_service_identity": true
 }

@@ -237,6 +237,65 @@ class OwnerOpenAPITests(TestCase):
             False,
         )
 
+    def test_datto_401_403_reject_write_but_not_supported_update_or_delete_route(self):
+        class RestrictedDattoTransport(Transport):
+            status_code = 403
+
+            def request(self, **kwargs):
+                self.calls.append(kwargs)
+                if kwargs["url"].endswith("/api/v3/api-docs/Datto-RMM"):
+                    return deepcopy(self.spec)
+                if kwargs["method"] in ("POST", "DELETE"):
+                    raise ConnectorTransportError(
+                        "Datto rejected operation", status_code=self.status_code
+                    )
+                raise AssertionError(kwargs)
+
+        # These are distinct layers. Jason compiles and approves an operation
+        # independent of Datto account permissions; the provider may reject
+        # either UPDATE or DELETE and must be reported as the actual source.
+        cases = (
+            ("update", {"path_arguments": {"siteUid": "site-demo"},
+                        "payload": {"name": "nonproduction-test"}}, "POST"),
+            ("deleteSiteVariable", {"path_arguments": {
+                "siteUid": "site-demo", "variableId": 42,
+            }}, "DELETE"),
+        )
+        for code in (401, 403):
+            for operation_id, arguments, method in cases:
+                with self.subTest(status=code, operation_id=operation_id):
+                    transport, audit = RestrictedDattoTransport(), Audit()
+                    transport.status_code = code
+                    connector = DattoRmmOwnerOpenAPIConnector(
+                        secrets=Secrets(), transport=transport, audit=audit,
+                        owner_authority=lambda context: True,
+                        operation_authority=lambda context, operation: True,
+                    )
+                    with patch("jason_runtime.datto_owner_api.acquire_access_token",
+                               return_value=SimpleNamespace(
+                                   token_type="Bearer", access_token="test-only",
+                               )):
+                        prepared = connector.prepare_governed_execution(
+                            request(operation_id, **arguments)
+                        )
+                        self.assertEqual(prepared.action_method, method)
+                        with self.assertRaisesRegex(
+                            ConnectorAuthorizationError, f"DATTO_PROVIDER_HTTP_{code}",
+                        ):
+                            connector.execute_governed_execution(prepared)
+                    self.assertEqual(sum(
+                        entry["method"] == method for entry in transport.calls
+                    ), 1)
+                    self.assertEqual(
+                        [event for event, _ in audit.events
+                         if event == "connector.provider_denied"],
+                        ["connector.provider_denied"],
+                    )
+                    self.assertNotIn(
+                        "connector.completed",
+                        [event for event, _ in audit.events],
+                    )
+
     def test_uncertain_transport_write_is_central_indeterminate_and_single_attempt(self):
         self.assertTrue(issubclass(DattoOwnerUnverifiedMutation, ProviderOutcomeIndeterminate))
         class WriteTransport(Transport):

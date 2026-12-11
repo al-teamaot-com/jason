@@ -82,7 +82,7 @@ class DattoRootPublicationTests(TestCase):
         with self.assertRaises(PermissionError):
             publisher.reviewed_bundle(selected(), bundle(before=changed))
         changed = dict(SOURCE, enabled=True,
-                       denied_operations=["createQuickJob"])
+                       owner_group_object_id="11111111-1111-4111-8111-111111111111")
         with self.assertRaises(PermissionError):
             publisher.reviewed_bundle(selected(), bundle(after=changed)).validate(
                 schema_validator=publisher._publication_schema_validator(selected())

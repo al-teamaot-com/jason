@@ -103,10 +103,13 @@ class AuthorityTests(TestCase):
             with self.assertRaises(PermissionError):
                 auth.read_datto_policy(OWNER)
 
-    def test_policy_rejects_removed_specialist_containment_or_tenant_drift(self):
+    def test_owner_policy_rejects_local_endpoint_denylist_and_tenant_drift(self):
+        # The API account's Datto Security Level, not a Jason per-endpoint
+        # denylist, governs which documented vendor operations are permitted.
+        self.assertNotIn("denied_operations", CONFIG)
         modified = deepcopy(CONFIG)
         modified["enabled"] = True
-        modified["denied_operations"].remove("createQuickJob")
+        modified["denied_operations"] = ["deleteSiteVariable"]
         with self.assertRaises(PermissionError):
             auth.validate_policy(modified, OWNER)
         modified = deepcopy(CONFIG)
@@ -164,19 +167,32 @@ class AuthorityTests(TestCase):
             request=SimpleNamespace(**{**vars(req), "capability": "service.entity.mutate"}),
             identity=identity), ("original",))
 
-    def test_operation_risk_classification_does_not_allow_specialist_bypass(self):
+    def test_generic_owner_policy_does_not_duplicate_vendor_permissions(self):
         v = verifier()
         context = ConnectorContext(
             correlation_id="test", principal_id=PRINCIPAL,
             organization_id="aot", client_id=None,
             capability=auth.PROVIDER_CAPABILITY, mode="execute",
         )
-        for banned in CONFIG["denied_operations"]:
-            self.assertFalse(v.operation_authority(
-                context, SimpleNamespace(operation_id=banned, method="POST"),
+        # All documented operation identities are eligible to enter the
+        # approval path; the Datto account decides execution permissions.
+        for operation_id, method in (
+            ("setUdfFields", "POST"),
+            ("resetApiKeys", "POST"),
+            ("createQuickJob", "POST"),
+            ("updateProxy", "POST"),
+            ("deleteProxy", "DELETE"),
+            ("deleteSiteVariable", "DELETE"),
+        ):
+            self.assertTrue(v.operation_authority(
+                context, SimpleNamespace(operation_id=operation_id, method=method),
             ))
-        self.assertTrue(v.operation_authority(
-            context, SimpleNamespace(operation_id="setUdfFields", method="POST"),
+        self.assertFalse(v.operation_authority(
+            context, SimpleNamespace(operation_id="missing", method="TRACE"),
+        ))
+        disabled = auth.validate_policy(CONFIG, OWNER)
+        self.assertFalse(verifier(policy=disabled).operation_authority(
+            context, SimpleNamespace(operation_id="deleteProxy", method="DELETE"),
         ))
 
     def test_group_access_revoked_between_prepare_and_execution_is_denied(self):
