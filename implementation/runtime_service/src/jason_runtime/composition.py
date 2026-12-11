@@ -47,6 +47,11 @@ from jason_runtime.it_glue_record_management import (
     register_it_glue_write_invoker,
 )
 from connectors.kyocera_kfs.connector import KyoceraKfsConnector
+from jason_runtime.itglue_msa_runtime_action import (
+    register_msa_mapping_foundation,
+    register_msa_mapping_invoker,
+    build_msa_mapping_runtime_invoker,
+)
 from connectors.backup_net.connector import (
     BACKUP_NET_FULL_ACCESS_SECRET,
     BACKUP_NET_READONLY_SECRET,
@@ -1812,6 +1817,9 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
         providers=providers,
         now=now,
     )
+    msa_mapping_runtime_enabled = register_msa_mapping_foundation(
+        capabilities=capabilities, providers=providers, now=now,
+    )
     autonomous_repair_deployment_activation = (
         register_autonomous_repair_deployment_foundation(
             capabilities=capabilities,
@@ -2833,6 +2841,27 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
             governed_execution_ledger=governed_execution_ledger,
             capabilities=capabilities,
         )
+    # The MSA ledger writer is a separate, exact-release J-102 action.
+    # It never runs in Grafana or through a browser service bearer and needs
+    # the already authenticated canonical Teams + JKD-001 plan stores.
+    if msa_mapping_runtime_enabled:
+        if (universal_approval_handler is None
+                or settings.universal_approval_mode != "enforced"):
+            raise PermissionError("MSA_MAPPING_ENFORCED_SIGNED_TEAMS_PLAN_REQUIRED")
+        msa_mapping_invoker = build_msa_mapping_runtime_invoker(
+            handler=universal_approval_handler,
+            identities=SQLiteIdentityRepository(authority_store),
+            boundaries=provider_boundaries,
+            execution_ledger=governed_execution_ledger,
+            openbao_url=settings.openbao_url,
+            transport=http_transport,
+            connector_audit=ConnectorEventAudit(orchestration_events),
+            orchestration_events_db=settings.orchestration_events_db,
+        )
+        if msa_mapping_invoker is None:
+            raise PermissionError("MSA_MAPPING_EXACT_RUNTIME_INVOCATION_REQUIRED")
+        register_msa_mapping_invoker(
+            invokers=invokers, invoker=msa_mapping_invoker)
     native_invoker = None
     if native_approval_boundary is not None:
         # This is an internal composition port for a separately reviewed,
