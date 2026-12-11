@@ -151,7 +151,7 @@ def controller(tmp_path, monkeypatch, request):
         host=host,manifest=manifest)
 
 
-@pytest.mark.parametrize("controller", ["repair", "finance_v2"], indirect=True)
+@pytest.mark.parametrize("controller", ["repair", "finance_v2", "catalog"], indirect=True)
 def test_real_native_binding_uses_original_teams_claim_and_exact_readback(controller):
     c=controller
     assert c.handler.preflight(step_index=0,after_attempt=False)

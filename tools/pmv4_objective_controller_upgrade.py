@@ -282,10 +282,13 @@ class ControllerUpgradeObjective:
         need(isinstance(before, list) and len(before) == 2,
              "CONTROLLER_MAINTENANCE_BEFORE_IMAGES")
         old_controller, old_policy = [base64.b64decode(x, validate=True) for x in before]
+        # Read back exactly the signed catalog-only source image, not unrelated
+        # controller code that exists in the same later protected Git tree.
+        proposed, original = native.catalog_source_images(
+            scope["candidate_sha"], scope["rollback_sha"], old_controller)
         plan = upgrade.plan_upgrade(
-            scope["candidate_sha"], scope["rollback_sha"], old_controller,
-            native.git("show", scope["rollback_sha"] + ":" + native.SOURCE),
-            native.git("show", scope["candidate_sha"] + ":" + native.SOURCE), old_policy)
+            scope["candidate_sha"], scope["rollback_sha"],
+            old_controller, original, proposed, old_policy)
         host, manifest = native.terminal_offer()
         with host.release_lock(manifest):
             need(native.maintenance_scope(plan, scope["installer_sha"], scope["reviewed_sha"],
