@@ -2750,6 +2750,15 @@ class InitialAnchorHost(RefreshHost):
              and set(own_claim)=={"reference","scope_sha256","manifest_sha256"}
              and isinstance(getattr(self,"_initial_root_claim_record",None),dict)),
              "INITIAL_EXACT_SIGNED_ROOT_CLAIM")
+        if own_claim is not None:
+            # The independent settled Root probe verifies and excludes the
+            # original signed self-claim; native_observation retains its exact
+            # verified echo only for the later before-scope projection.
+            own_id = own_claim["reference"]["approval_id"]
+            need(isinstance(expected, dict) and
+                 expected.get(own_id) == self._initial_root_claim_record,
+                 "INITIAL_SIGNED_ROOT_CLAIM_SETTLED")
+            expected = {aid: row for aid, row in expected.items() if aid != own_id}
         if own_signed is not None:
             need(self._native_teams_review and self._initial_lock is not None
                  and getattr(self,"_initial_review_rollback",None) is None
