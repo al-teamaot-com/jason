@@ -129,6 +129,7 @@ from jason_runtime.autotask_internal_note import (
     autotask_internal_note_mcp_surface_enabled,
 )
 from orchestrator.provider_mutation_capability_catalog import (
+    SERVICE_ENTITY_MUTATE,
     SERVICE_PURCHASE_ORDER_ITEM_UPDATE,
     SERVICE_PURCHASE_ORDER_UPDATE,
     SERVICE_TICKET_ATTACHMENT_CREATE,
@@ -2166,6 +2167,20 @@ def _project_action_result(
     result: dict[str, Any] = {
         "raw_provider_evidence_exposed": False,
     }
+
+    if capability_name == SERVICE_ENTITY_MUTATE:
+        verification = data.get("jasonVerification")
+        if not isinstance(verification, Mapping):
+            result["verification_available"] = False
+            return result
+        result["verification_available"] = True
+        result["readback_verified"] = bool(verification.get("readbackVerified"))
+        result["resource_id"] = _safe(verification.get("resourceId"))
+        result["entity"] = _safe(verification.get("entity"))
+        result["operation"] = _safe(verification.get("operation"))
+        result["fields_verified"] = _safe(verification.get("fieldsVerified"))
+        result["fields_not_verified"] = _safe(verification.get("fieldsNotVerified"))
+        return result
 
     if capability_name == "service.ticket.create":
         verification = data.get("jasonVerification")
@@ -9074,6 +9089,26 @@ def execute_governed_capability(
         return _request_json_playbook_admin(arguments)
 
     execution_arguments = dict(arguments or {})
+
+    # A generic Owner operation never inherits authority merely from a
+    # technician's role or an accidentally broad capability grant. Until a
+    # formally configured Owner-group resolver is verified, admit only the
+    # exact authenticated canonical Entra Owner. The future group membership
+    # path must pass this same independent identity gate before invoking Jason.
+    if capability_name == SERVICE_ENTITY_MUTATE:
+        try:
+            verified_owner, verified_org = _licensed_jason_owner()
+            principal, organization, assurance, client_id = _authenticated_write_identity()
+            if (principal != verified_owner or organization != verified_org
+                    or assurance != "entra-oauth-bearer" or client_id is not None):
+                raise PermissionError("AUTOTASK_GENERIC_OWNER_IDENTITY_REQUIRED")
+        except (PermissionError, ValueError, RuntimeError, LookupError, OSError, AttributeError):
+            return {
+                "status": "denied",
+                "capability": capability_name,
+                "error_code": "AUTOTASK_GENERIC_OWNER_IDENTITY_REQUIRED",
+                "executed": False,
+            }
 
     procurement_raw_mutations = {
         "service.vendor.create",
