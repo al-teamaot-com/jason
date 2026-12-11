@@ -47,6 +47,7 @@ class DattoRmmOwnerOpenAPIConnector:
     def __init__(
         self, *, secrets: SecretResolver, transport: HttpTransport, audit: AuditSink,
         owner_authority: Callable[[ConnectorContext], bool] | None = None,
+        operation_authority: Callable[[ConnectorContext, OpenAPIOperation], bool] | None = None,
     ) -> None:
         self._secrets = secrets
         self._transport = transport
@@ -54,6 +55,10 @@ class DattoRmmOwnerOpenAPIConnector:
         # This must be injected from Jason trusted identity and direct Owner-group
         # membership resolution, not from request attributes or email text.
         self._owner_authority = owner_authority
+        # Existing exact-action hazard policy must independently authorize
+        # high-risk operation identity, targets and effect; no implicit write
+        # permission follows from Owner membership alone.
+        self._operation_authority = operation_authority
 
     @staticmethod
     def _root_url(credentials: Mapping[str, str]) -> str:
@@ -104,6 +109,19 @@ class DattoRmmOwnerOpenAPIConnector:
             or self._owner_authority(request.context) is not True):
             raise ConnectorAuthorizationError("DATTO_OWNER_VERIFIED_MEMBERSHIP_REQUIRED")
 
+    def _require_operation_authority(
+        self, context: ConnectorContext, selected: OpenAPIOperation,
+    ) -> None:
+        # The adapter is strictly fail-closed until the trusted central policy
+        # is wired. A GET still needs Owner identity but no write approval.
+        if selected.action and (
+            self._operation_authority is None
+            or self._operation_authority(context, selected) is not True
+        ):
+            raise ConnectorAuthorizationError(
+                "DATTO_OWNER_OPERATION_RISK_POLICY_REQUIRED"
+            )
+
     def prepare_governed_execution(self, request: ConnectorRequest) -> ProviderPreparedExecution:
         self._preflight(request)
         # All requests use the separate Jason execution identity, not a
@@ -111,6 +129,7 @@ class DattoRmmOwnerOpenAPIConnector:
         credentials = self._secrets.resolve(DATTO_RMM_EXECUTION_LOGICAL_SECRET, request.context)
         token = acquire_access_token(credentials=credentials)
         selected = self._current_operation(request, credentials)
+        self._require_operation_authority(request.context, selected)
         material = {
             "operation_id": selected.operation_id,
             "template": selected.template,
@@ -138,6 +157,7 @@ class DattoRmmOwnerOpenAPIConnector:
         request = opaque.request
         self._preflight(request)
         selected = self._current_operation(request, opaque.credentials)
+        self._require_operation_authority(request.context, selected)
         expected = {
             "operation_id": selected.operation_id,
             "template": selected.template,
