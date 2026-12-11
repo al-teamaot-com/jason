@@ -2046,16 +2046,29 @@ REVIEWED_WORKER_PROTECTED_SOURCE_PATHS = frozenset({
     "infrastructure/pmv4-e-engineering-manager/systemd/jason-pmv4-engineering.service",
     "config/release-breaker-self-recovery-policy.json",
 })
+# A previously governed retired-controller release changed this client; the
+# worker successor reviews its EXACT source bytes but never installs the client.
+# A later client change remains protected and fails closed.
+REVIEWED_WORKER_EXISTING_CLIENT = "tools/pmv4_e_engineering_manager_client.py"
+REVIEWED_WORKER_EXISTING_CLIENT_SHA256 = "41f7c7b543722d7beda73ced869588e1a5bc3abe4d9ce2323fa620ed42393ba5"
+
 def review_reviewed_worker_delta(git,candidate):
     git("merge-base", "--is-ancestor", REVIEWED_WORKER_BASELINE,candidate)
     changed=set(git("diff","--no-renames","--name-only",REVIEWED_WORKER_BASELINE,candidate).decode().splitlines())
     need(REVIEWED_WORKER_SCOPE_FILES <= changed,"REVIEWED_WORKER_DELTA_INCOMPLETE")
-    excluded=changed-REVIEWED_WORKER_SCOPE_FILES
+    reviewed=set(REVIEWED_WORKER_SCOPE_FILES)
+    excluded=changed-reviewed
+    if REVIEWED_WORKER_EXISTING_CLIENT in excluded:
+        need(sha256(git("show",candidate+":"+REVIEWED_WORKER_EXISTING_CLIENT)).hexdigest()
+             == REVIEWED_WORKER_EXISTING_CLIENT_SHA256,
+             "REVIEWED_WORKER_PROTECTED_SOURCE_DRIFT")
+        reviewed.add(REVIEWED_WORKER_EXISTING_CLIENT)
+        excluded.remove(REVIEWED_WORKER_EXISTING_CLIENT)
     need(not (excluded & REVIEWED_WORKER_PROTECTED_SOURCE_PATHS)
          and not any(path.startswith("infrastructure/pmv4-e-engineering-manager/")
                      for path in excluded),"REVIEWED_WORKER_PROTECTED_SOURCE_DRIFT")
     return {"baseline":REVIEWED_WORKER_BASELINE,"candidate":candidate,
-            "reviewed_source_paths":sorted(REVIEWED_WORKER_SCOPE_FILES),
+            "reviewed_source_paths":sorted(reviewed),
             "excluded_source_paths":sorted(excluded)}
 
 CLOSED_LOOP_BASELINES = (CLOSED_LOOP_BASELINE, BREAKER_CUSTODY_BASELINE, WATCHDOG_RECOVERY_BASELINE, NORMAL_MANAGER_BASELINE, POST_RETIREMENT_MANAGER_BASELINE, REVIEWED_WORKER_BASELINE)

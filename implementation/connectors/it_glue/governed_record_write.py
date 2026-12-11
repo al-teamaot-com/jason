@@ -16,7 +16,7 @@ from typing import Any, Mapping, Protocol
 
 from connectors.core.contracts import (
     AuditSink, ConnectorAuthorizationError, ConnectorContext, ConnectorRequest,
-    ConnectorResult, HttpTransport, SecretResolver,
+    ConnectorResult, HttpTransport, SecretResolver, ConnectorTransportError,
 )
 from orchestrator.connector_invoker import ProviderPreparedExecution
 from orchestrator.execution_plan import normalize_provider_relative_path
@@ -27,6 +27,13 @@ PROFILE_VALUE = "governed-records-v1"
 CONTENT_PROFILE_VALUE = "governed-records-content-v2"
 ATTACHMENT_PROFILE_VALUE = "governed-records-attachments-v3"
 NOTES_PROFILE_VALUE = "governed-records-notes-v4"
+CRUD_PROFILE_VALUE = "governed-records-crud-v5"
+CRUD_CAPABILITIES = frozenset({
+    "it_glue.document.delete", "it_glue.flexible_asset.delete",
+    "it_glue.flexible_asset.type.create", "it_glue.flexible_asset.type.update",
+    "it_glue.flexible_asset.type.delete", "it_glue.flexible_asset.field.create",
+    "it_glue.flexible_asset.field.update", "it_glue.flexible_asset.field.delete",
+})
 CAPABILITIES = frozenset({
     "it_glue.flexible_asset.create",
     "it_glue.flexible_asset.update",
@@ -58,6 +65,7 @@ class TrustedItGlueRecordWriteAuthority(Protocol):
     """Positive existing requester authorization and exact client mapping."""
     def require_authorized(self, context: ConnectorContext) -> None: ...
     def organization_id_for_client(self, *, client_id: str) -> int: ...
+    def require_schema_authorized(self, context: ConnectorContext) -> None: ...
 
 
 class DurableCreationClaim(Protocol):
@@ -118,6 +126,7 @@ class _PreparedRecord:
     check_attributes: Mapping[str, Any] = field(repr=False)
     headers: Mapping[str, str] = field(repr=False)
     request_key: str | None = field(default=None, repr=False)
+    integrity: Mapping[str, Any] = field(default_factory=dict, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -130,7 +139,7 @@ class ItGlueGovernedRecordWriter:
     base_url: str = "https://api.itglue.com"
 
     provider_name = "it_glue"
-    capabilities = CAPABILITIES | frozenset({
+    capabilities = CAPABILITIES | CRUD_CAPABILITIES | frozenset({
         'it_glue.document.section.create', 'it_glue.document.section.update',
         'it_glue.document.image.create',
         'it_glue.attachment.create', 'it_glue.attachment.update',
@@ -147,19 +156,29 @@ class ItGlueGovernedRecordWriter:
     @staticmethod
     def _profile() -> str:
         profile = os.getenv(PROFILE_ENV, "").strip()
-        if profile not in {PROFILE_VALUE, CONTENT_PROFILE_VALUE, ATTACHMENT_PROFILE_VALUE, NOTES_PROFILE_VALUE}:
+        if profile not in {PROFILE_VALUE, CONTENT_PROFILE_VALUE, ATTACHMENT_PROFILE_VALUE, NOTES_PROFILE_VALUE, CRUD_PROFILE_VALUE}:
             raise PermissionError("IT_GLUE_RECORD_WRITES_DISABLED")
         return profile
 
-    def _scope(self, context: ConnectorContext, capability: str) -> int:
+    def _scope(self, context: ConnectorContext, capability: str) -> int | None:
         profile = self._profile()
+        if capability in CRUD_CAPABILITIES and profile != CRUD_PROFILE_VALUE:
+            raise PermissionError("IT_GLUE_FULL_CRUD_PROFILE_REQUIRED")
+        if (capability.startswith("it_glue.flexible_asset.type.")
+                or capability.startswith("it_glue.flexible_asset.field.")):
+            if (context.capability != capability or context.mode != "execute"
+                    or context.organization_id != "aot" or context.client_id is not None
+                    or not context.principal_id.strip()):
+                raise ConnectorAuthorizationError("IT_GLUE_EXACT_ACCOUNT_SCOPE_REQUIRED")
+            self.authorization.require_schema_authorized(context)
+            return None
         if (capability.startswith("it_glue.document.section.")
                 or capability.startswith("it_glue.document.image.")):
-            if profile not in {CONTENT_PROFILE_VALUE, ATTACHMENT_PROFILE_VALUE, NOTES_PROFILE_VALUE}:
+            if profile not in {CONTENT_PROFILE_VALUE, ATTACHMENT_PROFILE_VALUE, NOTES_PROFILE_VALUE, CRUD_PROFILE_VALUE}:
                 raise PermissionError("IT_GLUE_DOCUMENT_CONTENT_PROFILE_REQUIRED")
-        if capability.startswith("it_glue.attachment.") and profile not in {ATTACHMENT_PROFILE_VALUE, NOTES_PROFILE_VALUE}:
+        if capability.startswith("it_glue.attachment.") and profile not in {ATTACHMENT_PROFILE_VALUE, NOTES_PROFILE_VALUE, CRUD_PROFILE_VALUE}:
             raise PermissionError("IT_GLUE_ATTACHMENT_PROFILE_REQUIRED")
-        if capability == "it_glue.configuration.update" and profile != NOTES_PROFILE_VALUE:
+        if capability == "it_glue.configuration.update" and profile not in {NOTES_PROFILE_VALUE, CRUD_PROFILE_VALUE}:
             raise PermissionError("IT_GLUE_CONFIGURATION_NOTES_PROFILE_REQUIRED")
         if (context.capability != capability or context.mode != "execute"
                 or context.organization_id != "aot"
@@ -221,6 +240,14 @@ class ItGlueGovernedRecordWriter:
     def _validated_input(self, request: ConnectorRequest, org: int
                          ) -> tuple[str, str, str, int | None, dict[str, Any], str | None]:
         cap, a = request.context.capability, request.arguments
+        v5 = self._profile() == CRUD_PROFILE_VALUE
+        def traits(value):
+            if v5:
+                if not isinstance(value, Mapping) or not value:
+                    raise ValueError("IT_GLUE_TRAITS_INVALID")
+                # Schema validation and lossless merge follow the scoped read.
+                return json.loads(json.dumps(dict(value), allow_nan=False))
+            return _traits(value)
         if cap not in CAPABILITIES:
             raise ValueError("IT_GLUE_CAPABILITY_NOT_SUPPORTED")
         family, verb = cap.rsplit(".", 1)
@@ -230,7 +257,7 @@ class ItGlueGovernedRecordWriter:
                 required = {"flexible_asset_type_id", "traits", "request_id"}
                 attrs = {"organization-id": org,
                          "flexible-asset-type-id": _id(a.get("flexible_asset_type_id"), "TYPE"),
-                         "traits": _traits(a.get("traits"))}
+                         "traits": traits(a.get("traits"))}
             elif cap == "it_glue.document.create":
                 # A root-level native document needs no folder. A supplied
                 # folder must still be independently checked for client scope.
@@ -252,9 +279,14 @@ class ItGlueGovernedRecordWriter:
         else:
             required = {"resource_id", "traits"} if kind == "flexible-assets" else {"resource_id", "name"}
             record_id = _id(a.get("resource_id"), "RECORD")
-            attrs = ({"traits": _traits(a.get("traits"))} if kind == "flexible-assets"
+            attrs = ({"traits": traits(a.get("traits"))} if kind == "flexible-assets"
                      else {"name": _name(a.get("name"))})
             request_id = None
+            if v5:
+                required.add("request_id")
+                request_id = a.get("request_id")
+                if not isinstance(request_id, str) or not _REQUEST_KEY.fullmatch(request_id):
+                    raise ValueError("IT_GLUE_MUTATION_REQUEST_ID_INVALID")
             path = "/" + route + "/" + str(record_id)
         if set(a) != required:
             raise ValueError("IT_GLUE_RECORD_FIELDS_NOT_APPROVED")
@@ -272,6 +304,12 @@ class ItGlueGovernedRecordWriter:
 
     def prepare_governed_execution(self, request: ConnectorRequest) -> ProviderPreparedExecution:
         cap = request.context.capability
+        if cap in {"it_glue.document.delete", "it_glue.flexible_asset.delete"}:
+            from connectors.it_glue.governed_record_delete import prepare_delete
+            return prepare_delete(self, request)
+        if cap in CRUD_CAPABILITIES:
+            from connectors.it_glue.flexible_asset_schema_write import prepare_schema
+            return prepare_schema(self, request)
         if cap in {'it_glue.document.section.create', 'it_glue.document.section.update'}:
             from connectors.it_glue.document_section_write import prepare_section
             return prepare_section(self, request)
@@ -287,11 +325,18 @@ class ItGlueGovernedRecordWriter:
         org = self._scope(request.context, cap)
         method, kind, path, resource_id, attrs, request_id = self._validated_input(request, org)
         headers = self._headers(request.context)
+        v5 = self._profile() == CRUD_PROFILE_VALUE
+        integrity: dict[str, Any] = {"profile": CRUD_PROFILE_VALUE} if v5 else {}
         previous_hash: str | None = None
         revision: str | None = None
         if method == "UPDATE":
             before, revision, previous_hash = self._existing(path, kind, resource_id, org, headers)
-            if kind == "flexible-assets":
+            if kind == "flexible-assets" and v5:
+                from connectors.it_glue.record_integrity import prepare_traits
+                attrs["traits"], integrity["schema"] = prepare_traits(
+                    self, _id(before.get("flexible-asset-type-id"), "TYPE"),
+                    attrs["traits"], before.get("traits"), org, headers)
+            elif kind == "flexible-assets":
                 prior_traits = before.get("traits")
                 if not isinstance(prior_traits, Mapping):
                     raise ConnectorAuthorizationError("IT_GLUE_EXISTING_TRAITS_MISSING")
@@ -334,6 +379,12 @@ class ItGlueGovernedRecordWriter:
                 if folder_attrs.get("restricted") is not False or folder_attrs.get("my-glue") is True:
                     raise ConnectorAuthorizationError("IT_GLUE_DOCUMENT_FOLDER_RESTRICTED")
             http_method = "POST"
+        if v5 and http_method == "POST":
+            from connectors.it_glue.record_integrity import prepare_traits, ensure_no_duplicate
+            if kind == "flexible-assets":
+                attrs["traits"], integrity["schema"] = prepare_traits(
+                    self, attrs["flexible-asset-type-id"], attrs["traits"], {}, org, headers)
+            ensure_no_duplicate(self, kind, attrs, org, headers, integrity.get("schema"))
         public_plan = {
             "type": kind,
             "attributes_sha256": _sha(attrs),
@@ -341,6 +392,8 @@ class ItGlueGovernedRecordWriter:
             "preimage_sha256": previous_hash,
             "preimage_updated_at": revision,
         }
+        if integrity:
+            public_plan["record_integrity_sha256"] = _sha(integrity)
         params = {"organization_id": org}
         if request_id is not None:
             params["request_id_sha256"] = _sha(request_id)
@@ -350,6 +403,7 @@ class ItGlueGovernedRecordWriter:
             resource_id=resource_id, before_sha256=previous_hash,
             before_revision=revision, desired_attributes=attrs,
             check_attributes=dict(attrs), headers=headers, request_key=request_id,
+            integrity=integrity,
         )
         return ProviderPreparedExecution(
             provider_capability=cap, action_method=http_method,
@@ -360,6 +414,38 @@ class ItGlueGovernedRecordWriter:
         )
 
     def execute_governed_execution(self, plan: ProviderPreparedExecution) -> ConnectorResult:
+        try:
+            if self._profile() == CRUD_PROFILE_VALUE:
+                guard = getattr(self.creation_claims, "mutation_guard", None)
+                if not callable(guard):
+                    raise ConnectorAuthorizationError("IT_GLUE_PROCESS_SAFE_MUTATION_GUARD_REQUIRED")
+                # The same existing DB inode is shared by Runtime and MCP.
+                # Serialize final discovery/preimage checks, dispatch and
+                # readback across Jason workers; no new lock service/store.
+                with guard():
+                    return self._execute_governed_execution(plan)
+            return self._execute_governed_execution(plan)
+        except Exception as exc:
+            context = getattr(plan.opaque, "context", None)
+            if isinstance(context, ConnectorContext):
+                message = str(exc)
+                code = (message if re.fullmatch(r"IT_GLUE_[A-Z0-9_]+", message)
+                        else getattr(exc, "error_code", "IT_GLUE_MUTATION_FAILED"))
+                self.audit.record("connector.mutation.failed", context, {
+                    "provider": self.provider_name, "capability": plan.provider_capability,
+                    "resource_id": plan.resource_identifier, "error_code": code,
+                    "provider_status": getattr(exc, "status_code", None),
+                    "success": False,
+                })
+            raise
+
+    def _execute_governed_execution(self, plan: ProviderPreparedExecution) -> ConnectorResult:
+        if plan.provider_capability in {"it_glue.document.delete", "it_glue.flexible_asset.delete"}:
+            from connectors.it_glue.governed_record_delete import execute_delete
+            return execute_delete(self, plan)
+        if plan.provider_capability in CRUD_CAPABILITIES:
+            from connectors.it_glue.flexible_asset_schema_write import execute_schema
+            return execute_schema(self, plan)
         if plan.provider_capability in {'it_glue.document.section.create', 'it_glue.document.section.update'}:
             from connectors.it_glue.document_section_write import execute_section
             return execute_section(self, plan)
@@ -389,6 +475,10 @@ class ItGlueGovernedRecordWriter:
             "preimage_sha256": state.before_sha256,
             "preimage_updated_at": state.before_revision,
         }
+        if state.integrity:
+            if self._profile() != state.integrity.get("profile"):
+                raise ConnectorAuthorizationError("IT_GLUE_MUTATION_PROFILE_CHANGED")
+            expected["record_integrity_sha256"] = _sha(state.integrity)
         params = {"organization_id": org}
         if state.request_key is not None:
             params["request_id_sha256"] = _sha(state.request_key)
@@ -404,14 +494,36 @@ class ItGlueGovernedRecordWriter:
             raise ConnectorAuthorizationError("IT_GLUE_PREPARED_PLAN_TAMPERED")
         performed = False
         rid = state.resource_id
+        claim_key = _sha([state.context.client_id, state.capability, org, state.request_key])
+        if state.integrity:
+            claim_key = _sha([state.context.organization_id, state.context.principal_id,
+                              state.context.client_id, state.capability, org, state.request_key])
+            from connectors.it_glue.record_integrity import verify_schema, ensure_no_duplicate
+            if "schema" in state.integrity:
+                verify_schema(self, state.integrity["schema"], state.headers)
+                from connectors.it_glue.record_integrity import normalize_traits
+                # Targets newly proposed by the plan also need a fresh scope
+                # read before any effect; checking only existing links is late.
+                normalize_traits(self, attrs["traits"], state.integrity["schema"],
+                                 org, state.headers)
+            if state.method == "POST":
+                ensure_no_duplicate(self, state.resource_type, attrs, org,
+                                    state.headers, state.integrity.get("schema"))
         if state.method == "PATCH":
             current, rev, digest = self._existing(
                 state.relative_path, state.resource_type, rid, org, state.headers)
+            if "schema" in state.integrity:
+                from connectors.it_glue.record_integrity import normalize_traits
+                current = {**current, "traits": normalize_traits(self, current.get("traits"),
+                    state.integrity["schema"], org, state.headers)}
             if all(current.get(k) == v for k, v in attrs.items()):
                 pass
             elif digest != state.before_sha256 or rev != state.before_revision:
                 raise ConnectorAuthorizationError("IT_GLUE_STALE_RESOURCE_PREIMAGE")
             else:
+                if state.integrity and (self.creation_claims is None
+                        or self.creation_claims.claim_once(key=claim_key, payload_sha256=_sha(attrs)) is not True):
+                    raise ConnectorAuthorizationError("IT_GLUE_MUTATION_ALREADY_CLAIMED_RECONCILE_REQUIRED")
                 self.audit.record("connector.mutation.requested", state.context, {
                     "provider": self.provider_name, "resource_type": state.resource_type,
                     "resource_id": rid, "organization_id": org,
@@ -427,8 +539,6 @@ class ItGlueGovernedRecordWriter:
             if self.creation_claims is None:
                 raise ConnectorAuthorizationError("IT_GLUE_DURABLE_CREATE_CLAIM_MISSING")
             # Claim before POST; ambiguous provider outcomes must never be retried.
-            claim_key = _sha([state.context.client_id, state.capability,
-                              org, state.request_key])
             if self.creation_claims.claim_once(
                     key=claim_key, payload_sha256=_sha(attrs)) is not True:
                 raise ConnectorAuthorizationError("IT_GLUE_CREATE_ALREADY_CLAIMED")
@@ -446,11 +556,20 @@ class ItGlueGovernedRecordWriter:
             if not isinstance(item, Mapping) or item.get("type") != state.resource_type:
                 raise RuntimeError("IT_GLUE_CREATE_RESPONSE_INVALID")
             rid = _id(item.get("id"), "CREATED_ID")
+            self.audit.record("connector.mutation.created", state.context, {
+                "provider": self.provider_name, "resource_type": state.resource_type,
+                "resource_id": rid, "organization_id": org,
+                "request_id_sha256": _sha(state.request_key),
+            })
             performed = True
         # Independent provider readback, never accept an unverified success.
         check_path = "/" + _TYPES[state.capability.rsplit(".", 1)[0]][1] + "/" + str(rid)
         observed, _, _ = self._existing(
             check_path, state.resource_type, rid, org, state.headers)
+        if "schema" in state.integrity:
+            from connectors.it_glue.record_integrity import normalize_traits
+            observed = {**observed, "traits": normalize_traits(self, observed.get("traits"),
+                state.integrity["schema"], org, state.headers)}
         checks = dict(state.check_attributes)
         if state.method == "POST":
             checks.pop("organization_id", None)
@@ -466,11 +585,10 @@ class ItGlueGovernedRecordWriter:
                 "resource_id": rid,
             })
             raise RuntimeError("IT_GLUE_RECORD_READBACK_MISMATCH")
-        if state.method == "POST" and self.creation_claims is not None:
+        if (state.method == "POST" or (state.integrity and performed)) and self.creation_claims is not None:
             mark_verified = getattr(self.creation_claims, "mark_verified", None)
             if callable(mark_verified):
-                mark_verified(key=_sha([state.context.client_id, state.capability,
-                                       org, state.request_key]),
+                mark_verified(key=claim_key,
                               payload_sha256=_sha(attrs))
         self.audit.record("connector.mutation.verified", state.context, {
             "provider": self.provider_name, "resource_type": state.resource_type,
@@ -480,6 +598,7 @@ class ItGlueGovernedRecordWriter:
             capability=state.capability, provider=self.provider_name,
             data={
                 "resource_id": rid, "organization_id": org,
+                "resource_url": observed.get("resource-url"),
                 "mutation_performed": performed,
                 "jasonVerification": {"readbackVerified": True,
                                       "verifiedFields": sorted(checks)},

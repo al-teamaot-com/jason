@@ -185,6 +185,21 @@ def current_registration(config):
                 and config.get("controller_reviewed_offers") is True)):
         raise PermissionError("OBJECTIVE_CURRENT_REGISTRATION")
     contracts = dict(CURRENT_CONTRACTS)
+    controller_version = config.get("controller_contract_version", "1.0.0")
+    if controller_version not in ("1.0.0", "2.0.0"):
+        raise PermissionError("OBJECTIVE_CONTROLLER_CONTRACT_VERSION")
+    if controller_version == "2.0.0":
+        # Exact-source case-specific extension, no generic new approval route.
+        from tools import pmv4_objective_controller_upgrade as controller
+        if ("coordinated-controller" not in operations
+                or config.get("controller_reviewed_offers") is not True
+                or config.get("controller_contract_action") != controller.FINANCE_ACTION
+                or config.get("controller_contract_scope_schema") != controller.FINANCE_SCOPE_SCHEMA):
+            raise PermissionError("OBJECTIVE_CONTROLLER_V2_LORI_ONLY")
+        contracts["coordinated-controller"] = (controller.CAPABILITY, controller_version)
+    elif ("controller_contract_action" in config
+          or "controller_contract_scope_schema" in config):
+        raise PermissionError("OBJECTIVE_CONTROLLER_V1_NO_EXTENSION")
     version = config.get("maintenance_contract_version", "1.0.0")
     if version not in ("1.0.0", "2.0.0"):
         raise PermissionError("OBJECTIVE_MAINTENANCE_CONTRACT_VERSION")
@@ -245,7 +260,9 @@ def current_runtime(config, files, authenticator, machines, *, recover_interrupt
                 # only when no original card or unresolved claim would be lost.
                 store.require_review_replaceable(offered, at=datetime.now(timezone.utc))
             else:
-                action = ControllerUpgradeObjective(scope, config["policy_digest"])
+                version = config.get("controller_contract_version", "1.0.0")
+                options = ({"contract_version": version} if version == "2.0.0" else {})
+                action = ControllerUpgradeObjective(scope, config["policy_digest"], **options)
                 if offered is not None and action.profile.sha256 != offered["profile_sha256"]:
                     raise PermissionError("OBJECTIVE_REVIEWED_CONTROLLER_POLICY_CHANGED")
                 if recover_interrupted:
@@ -981,16 +998,27 @@ def process(message: dict, config: dict, context) -> dict:
         # Staging a typed, independently reviewed offer is non-mutating with
         # respect to application/authority policy. No request selects code,
         # file paths, grants, scope bytes or an approval decision.
-        if (set(message)&prepare_selectors or message["component_id"] != "coordinated-controller"
+        controller_version = config.get("controller_contract_version", "1.0.0")
+        exact_v2 = (message.get("action_id"), message.get("scope_schema_id")) == (
+            "ENABLE-EXACT-LORI-FINANCE-NATIVE-RELEASE-PROFILE",
+            "finance-lori-controller-source-extension-v1")
+        if ((set(message)&prepare_selectors != prepare_selectors
+             if controller_version == "2.0.0"
+             else bool(set(message)&prepare_selectors))
+                or (controller_version == "2.0.0" and not exact_v2)
+                or message["component_id"] != "coordinated-controller"
                 or config.get("controller_reviewed_offers") is not True
                 or "coordinated-controller" not in config.get("operations", [])
                 or ports["current_owner_identity"](config["tenant_id"], config["owner_oid"]) !=
                    config["owner_identity_id"]):
             raise PermissionError("OBJECTIVE_PREPARE_NOT_REGISTERED")
         from tools.pmv4_objective_controller_upgrade import prepare_reviewed_scope
+        options = ({"contract_version": controller_version}
+                   if controller_version == "2.0.0" else {})
         scope, profile = prepare_reviewed_scope(installer_sha=config["source_sha"],
             candidate_sha=message["candidate_sha"], reviewed_sha=message["reviewed_sha"],
-            rollback_sha=message["rollback_sha"], policy_digest=ports["policy_digest"])
+            rollback_sha=message["rollback_sha"], policy_digest=ports["policy_digest"],
+            **options)
         row = store.retain_reviewed_offer(scope=scope, profile=profile, at=now)
         return {"profile": row["profile"], "profile_sha256": row["profile_sha256"],
                 "expected_steps": list(profile.expected_steps())}
@@ -1207,9 +1235,32 @@ def open_directory_no_links(path):
 
 def drain_one(config, context, *, spool=SPOOL, private=PRIVATE,
               request_uid=1000, result_uid=0, results_directory=None,
-              processed_directory=None):
-    """One bounded packet; production once() supplies fixed paths and identities."""
+              processed_directory=None, receipt=None):
+    """One bounded packet through the original validation and audit pipeline.
+
+    The native first-trust transaction may select only an already signed
+    claim's exact read-only receipt. This internal selector is never accepted
+    from a spool message or CLI; every other packet remains untouched.
+    """
     import fcntl
+    dispatch = process
+    if receipt is not None:
+        # A separately sealed first-trust host may use this exact queue after-
+        # image before installation. Approval authority remains the ORIGINAL
+        # canonical worker pinned by its fixed bootstrap, never this alias.
+        from tools import owner_objective_root_worker as original_worker
+        dispatch = original_worker.process
+        if (type(receipt) is not dict or set(receipt) != {
+                "approval_id", "step_index", "signed_envelope"}
+                or not isinstance(receipt["approval_id"], str)
+                or not re.fullmatch(r"planapproval-(?:objective-)?[0-9a-f]{32}", receipt["approval_id"])
+                or type(receipt["step_index"]) is not int
+                or not 0 <= receipt["step_index"] < 12
+                or type(receipt["signed_envelope"]) is not dict):
+            raise PermissionError("OBJECTIVE_EXACT_RECEIPT_SELECTOR")
+        context[0].historical_native_claim(**receipt,
+            authenticator=context[2]["authenticator"],
+            allowed_machine_identities=context[2]["allowed_machine_identities"])
     lock = os.open(private / "worker.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
         meta = os.fstat(lock)
@@ -1240,6 +1291,21 @@ def drain_one(config, context, *, spool=SPOOL, private=PRIVATE,
                 raw = read_at(requests, name, uid=request_uid, mode=0o600, maximum=196608)
                 if sha256(raw).hexdigest() != identifier:
                     raise PermissionError("OBJECTIVE_ROOT_REQUEST_CHANGED")
+                if receipt is not None:
+                    try:
+                        selected = json.loads(raw)
+                    except (ValueError, UnicodeError):
+                        continue
+                    if (type(selected) is not dict or set(selected) != {
+                            "schema_version", "operation", "approval_id",
+                            "step_index", "signed_envelope", "observation_id"}
+                            or selected.get("schema_version") != "1.0"
+                            or selected.get("operation") != "receipt"
+                            or any(selected.get(key) != value for key, value in receipt.items())
+                            or type(selected.get("step_index")) is not int
+                            or not isinstance(selected.get("observation_id"), str)
+                            or not re.fullmatch(r"[0-9a-f]{32}", selected["observation_id"])):
+                        continue
                 try:
                     prior = json.loads(read_at(results, name, uid=result_uid, mode=0o444, maximum=196608))
                 except FileNotFoundError:
@@ -1254,7 +1320,7 @@ def drain_one(config, context, *, spool=SPOOL, private=PRIVATE,
                         message = json.loads(raw)
                         if not isinstance(message, dict):
                             raise PermissionError("OBJECTIVE_REQUEST_OBJECT_REQUIRED")
-                        result = process(message, config, context)
+                        result = dispatch(message, config, context)
                         record = {"request_id": identifier, "status": "succeeded", "result": result}
                     except Exception as exc:
                         raw_reason = str(exc).split(":", 1)[0]

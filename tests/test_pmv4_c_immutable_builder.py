@@ -35,17 +35,19 @@ def test_candidate_policy_adds_only_ticket_core(tmp_path):
     assert candidate["allowed_running_containers"]==(
         base["allowed_running_containers"]+[root.WORKER])
 
-def test_installed_watchdog_byte_shape_matches_root_observed_diff():
-    # A read-only privileged diff from 2026-11-17 proved that the active root
-    # policy has sorted object keys and alphabetically sorted required unit
-    # arrays, with NO addition/deletion of required/allowed entries.
+def test_reviewed_repository_watchdog_byte_shape_is_bound_to_source():
+    # This source-only builder test pins protected repository policy bytes.
+    # The former November 17 root snapshot (db3eaf92...) was superseded in
+    # source by the approved December 3 optional breaker pair (39ee04c3).
+    # Independent installed Root bytes are NOT asserted by a GitHub runner;
+    # production release still requires authenticated live Root readback.
     source_root=Path(builder.__file__).resolve().parents[1]
     raw=(source_root/"config/production-desired-state.json").read_bytes()
     canonical,candidate=builder._candidate_policy(source_root)
     assert hashlib.sha256(raw).hexdigest()==(
-        "db3eaf92b16ccfb3d0bad6bd351ab99bffb84bd9a338bb8321ac7c0691562b50")
+        "e9978798d8ec52810d89490338ab05a819d2aeb56c9efed6342ad09fe9de4c63")
     assert hashlib.sha256(canonical).hexdigest()==(
-        "9d3d4a634f2b347b760da80e0dc2bb057d3b35ddcbaf88293bffd47971d0c804")
+        "3932908d31432509629c2a0dd403dbd7502a9aec2c655c7ad9fc4e16dadf9e01")
     original=json.loads(raw)
     root_format=json.loads(canonical)
     assert set(original)==set(root_format)

@@ -305,3 +305,220 @@ def test_followup_root_claim_cannot_be_cancelled(prepared):
     write(prepared.root / target / "claim-0.json", {})
     with pytest.raises((PermissionError, KeyError)):
         audit(prepared, target)
+
+
+@pytest.fixture
+def current_pair_prepared(prepared, monkeypatch):
+    # Reuse the full prior signed-plan fixtures and add exactly two new
+    # historical signed approvals. Legacy Root revocations remain untouched.
+    old = tuple(recovery.IDS)[-1]
+    native = prepared.root / "native-first-trust-ledger"
+    native.mkdir(mode=0o700)
+    native.chmod(0o700)
+    monkeypatch.setattr(recovery, "INITIAL_LEDGER", native)
+    template_root = prepared.root / old
+    original = json.loads((template_root / "enrollment.json").read_text())
+    decision = json.loads((template_root / "verified-decision.json").read_text())
+    for aid, bound in recovery.CURRENT_PAIR_IDS.items():
+        folder = prepared.root / aid
+        folder.mkdir()
+        enrolled = json.loads(json.dumps(original))
+        enrolled["approval_id"] = aid
+        args = enrolled["material"]["requests"][0]["arguments"]
+        args["scope_sha256"] = bound["scope"]
+        args["candidate_sha"] = bound["candidate"]
+        enrolled["material"]["scope"]["plan_id"] = "plan-" + aid
+        signed = json.loads(json.dumps(decision))
+        envelope = signed["signed_envelope"]
+        envelope["message_id"] = "message-" + aid[-8:]
+        envelope["interaction"]["approval_id"] = aid
+        envelope["interaction"]["channel_response_id"] = envelope["message_id"]
+        for filename, data in (("enrollment.json", enrolled),
+                               ("verified-decision.json", signed),
+                               ("delivery-claim.json", {}), ("delivery.json", {})):
+            write(folder / filename, data)
+        (folder / "root-plan.lock").write_text("")
+        with sqlite3.connect(prepared.db) as db:
+            db.execute("INSERT INTO universal_plan_progress VALUES (?,?,?)",
+                       (aid, bound["state"], json.dumps({"reason_code": bound["reason"]})))
+            db.execute("INSERT INTO universal_plan_requests VALUES (?,?)",
+                       (aid, json.dumps(enrolled["material"])))
+            db.execute("INSERT INTO approval_decision_receipts VALUES (?,?)",
+                       (aid, json.dumps(dict(
+                           approval_id=aid, decision="approve", channel="microsoft_teams",
+                           authentication_evidence_hash=signed["evidence_sha256"],
+                           channel_response_id=envelope["message_id"],
+                           approver_identity_id=prepared.cfg["owner_identity_id"],
+                           decided_at=(datetime.now(timezone.utc)-timedelta(hours=2)).isoformat()))))
+            db.execute("INSERT INTO plan_grants VALUES (?,?,?,?,?,?)",
+                       ("plan-" + aid, aid, prepared.cfg["owner_identity_id"],
+                        signed["plan_fingerprint"],
+                        json.dumps(enrolled["material"]["scope"]),
+                        (datetime.now(timezone.utc)-timedelta(hours=2)).isoformat()))
+    return prepared
+
+
+def pair_audit(prepared, aid):
+    with sqlite3.connect(prepared.db) as db:
+        return recovery.audit_plan(prepared.store, prepared.ports, prepared.cfg,
+                                   db, aid, accept_revoked=True, exact_pair=True)
+
+
+def test_current_pair_exact_root_and_canonical_evidence(current_pair_prepared):
+    e = current_pair_prepared
+    rows = recovery.inspect(e.store, e.ports, e.cfg, exact_pair=True)
+    assert [item["approval_id"] for item in rows] == list(recovery.CURRENT_PAIR_IDS)
+    assert all(item["root_state"] == "awaiting_step" and
+               item["canonical_state"] == "indeterminate" and
+               item["signed_original_verified"] is True and
+               len(item["receipt_digest"]) == 64 for item in rows)
+    assert recovery.require_exact_current_pair(rows) is None
+    assert len(recovery.CURRENT_PAIR_IDS) == 2
+    assert not (set(recovery.CURRENT_PAIR_IDS) & set(recovery.IDS))
+
+
+@pytest.mark.parametrize("change", (
+    "root_claim", "root_outcome", "foreign_root_file", "forged_signature",
+    "wrong_owner", "wrong_scope", "wrong_candidate", "wrong_state",
+    "changed_receipt", "changed_grant", "step_result", "continuation_claim",
+    "missing_receipt", "unexpired", "wrong_client", "wrong_approval",
+    "native_intent", "native_result", "native_ready", "native_consumed",
+))
+def test_current_pair_fail_closed_on_drift(current_pair_prepared, change):
+    e = current_pair_prepared
+    aid = next(iter(recovery.CURRENT_PAIR_IDS))
+    folder = e.root / aid
+    enrolled = json.loads((folder / "enrollment.json").read_text())
+    signed = json.loads((folder / "verified-decision.json").read_text())
+    with sqlite3.connect(e.db) as db:
+        if change == "root_claim":
+            write(folder / "claim-0.json", {})
+        elif change == "root_outcome":
+            write(folder / "outcome-0.json", {})
+        elif change == "foreign_root_file":
+            write(folder / "foreign.json", {})
+        elif change == "forged_signature":
+            signed["signed_envelope"]["signature"] = "forged"
+            write(folder / "verified-decision.json", signed)
+        elif change == "wrong_owner":
+            signed["signed_envelope"]["transport_identity"]["microsoft_object_id"] = "wrong"
+            write(folder / "verified-decision.json", signed)
+        elif change == "wrong_scope":
+            enrolled["material"]["requests"][0]["arguments"]["scope_sha256"] = "0" * 64
+            write(folder / "enrollment.json", enrolled)
+        elif change == "wrong_candidate":
+            enrolled["material"]["requests"][0]["arguments"]["candidate_sha"] = "0" * 40
+            write(folder / "enrollment.json", enrolled)
+        elif change == "wrong_state":
+            db.execute("UPDATE universal_plan_progress SET state='completed' WHERE approval_id=?", (aid,))
+        elif change == "changed_receipt":
+            db.execute("UPDATE approval_decision_receipts SET response_json='{}' WHERE approval_id=?", (aid,))
+        elif change == "changed_grant":
+            db.execute("UPDATE plan_grants SET fingerprint='invalid' WHERE approval_id=?", (aid,))
+        elif change == "step_result":
+            db.execute("INSERT INTO universal_plan_step_results VALUES (?)", (aid,))
+        elif change == "continuation_claim":
+            db.execute("INSERT INTO approval_continuation_claims VALUES (?)", (aid,))
+        elif change == "missing_receipt":
+            db.execute("DELETE FROM approval_decision_receipts WHERE approval_id=?", (aid,))
+        elif change == "unexpired":
+            enrolled["material"]["scope"]["expires_at"] = (
+                datetime.now(timezone.utc)+timedelta(hours=1)).isoformat()
+            write(folder / "enrollment.json", enrolled)
+        elif change == "wrong_client":
+            enrolled["material"]["scope"]["allowed_clients"] = ["another-client"]
+            write(folder / "enrollment.json", enrolled)
+        elif change == "wrong_approval":
+            enrolled["approval_id"] = "planapproval-objective-" + "f" * 32
+            write(folder / "enrollment.json", enrolled)
+        elif change.startswith("native_"):
+            scope = recovery.CURRENT_PAIR_IDS[aid]["scope"]
+            filename = (aid + ".initial-teams-consumed.json" if change == "native_consumed"
+                        else scope + {"native_intent": ".intent.json",
+                                      "native_result": ".result.json",
+                                      "native_ready": ".initial-ready.json"}[change])
+            write(recovery.INITIAL_LEDGER / filename, {})
+    with pytest.raises((PermissionError, KeyError)):
+        pair_audit(e, aid)
+
+
+def test_current_pair_root_first_canonical_second_only_two(current_pair_prepared, monkeypatch):
+    e = current_pair_prepared
+    old_original = [pair_audit(e, aid)["receipt_digest"]
+                    for aid in recovery.CURRENT_PAIR_IDS]
+    legacy_names = {aid: sorted(x.name for x in (e.root / aid).iterdir())
+                    for aid in recovery.IDS}
+    order = []
+    monkeypatch.setattr(recovery, "worker_lock", lambda: nullcontext())
+    monkeypatch.setattr(recovery, "verify_worker_queue", lambda store: None)
+    def native(ids, policy_digest):
+        assert list(ids) == list(recovery.CURRENT_PAIR_IDS)
+        assert all(e.store.status(approval_id=aid)["state"] == "revoked" for aid in ids)
+        assert all(sorted(x.name for x in (e.root / aid).iterdir()) == names
+                   for aid,names in legacy_names.items())
+        order.append("two_root_tombstones_before_canonical")
+        with sqlite3.connect(e.db) as db:
+            for aid in ids:
+                db.execute("UPDATE universal_plan_progress SET state=?,progress_json=? "
+                           "WHERE approval_id=?", ("denied", json.dumps(
+                               {"reason_code": recovery.DENIAL, "completed_steps": 0}), aid))
+        return "NATIVE_TERMINAL"
+    monkeypatch.setattr(recovery, "reconcile_canonical", native)
+    e.ports["policy_digest"] = "policy"
+    result = recovery.apply(e.store, e.ports, e.cfg, e.cfg["owner_oid"],
+                            exact_pair=True)
+    assert order == ["two_root_tombstones_before_canonical"]
+    assert {row["approval_id"] for row in result} == set(recovery.CURRENT_PAIR_IDS)
+    assert all(row["root_state"] == "revoked" and row["canonical_state"] == "denied"
+               for row in result)
+    assert sorted(row["receipt_digest"] for row in result) == sorted(old_original)
+    assert all(sorted(x.name for x in (e.root / aid).iterdir()) == names
+               for aid,names in legacy_names.items())
+
+
+def test_current_pair_partial_root_only_recovery(current_pair_prepared, monkeypatch):
+    e = current_pair_prepared
+    first,second = tuple(recovery.CURRENT_PAIR_IDS)
+    proof = pair_audit(e, first)
+    e.store.revoke_from_root(approval_id=first, verified_revocation_sha256=proof["receipt_digest"])
+    root_calls = []
+    original = e.store.revoke_from_root
+    def track(**kw):
+        root_calls.append(kw["approval_id"])
+        return original(**kw)
+    e.store.revoke_from_root = track
+    monkeypatch.setattr(recovery, "worker_lock", lambda: nullcontext())
+    monkeypatch.setattr(recovery, "verify_worker_queue", lambda store: None)
+    def native(ids,policy_digest):
+        with sqlite3.connect(e.db) as db:
+            for aid in ids:
+                db.execute("UPDATE universal_plan_progress SET state=?,progress_json=? "
+                           "WHERE approval_id=?", ("denied",json.dumps(
+                               {"reason_code":recovery.DENIAL,"completed_steps":0}),aid))
+        return "TERMINAL"
+    monkeypatch.setattr(recovery, "reconcile_canonical", native)
+    e.ports["policy_digest"] = "policy"
+    done = recovery.apply(e.store,e.ports,e.cfg,e.cfg["owner_oid"],exact_pair=True)
+    assert root_calls == [second]
+    assert all(row["root_state"] == "revoked" for row in done)
+
+
+def test_current_pair_owner_identity_mismatch_denies_before_effect(current_pair_prepared,monkeypatch):
+    e=current_pair_prepared
+    monkeypatch.setattr(recovery,"worker_lock",lambda:(_ for _ in ()).throw(
+        AssertionError("must not acquire lock for wrong Owner")))
+    with pytest.raises(PermissionError,match="OWNER_REAUTHENTICATION_CHANGED"):
+        recovery.apply(e.store,e.ports,e.cfg,"wrong-owner",exact_pair=True)
+    assert all(e.store.status(approval_id=a)["state"]=="awaiting_step"
+               for a in recovery.CURRENT_PAIR_IDS)
+
+
+def test_current_pair_scope_must_remain_exact(current_pair_prepared):
+    e=current_pair_prepared
+    rows=recovery.inspect(e.store,e.ports,e.cfg,exact_pair=True)
+    for key,value in (("approval_id","wrong"),("root_state","indeterminate"),
+                      ("canonical_state","blocked")):
+        forged=[dict(row) for row in rows]
+        forged[0][key]=value
+        with pytest.raises(PermissionError,match="EXACT_CURRENT_PAIR_ONLY"):
+            recovery.require_exact_current_pair(forged)

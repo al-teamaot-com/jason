@@ -10,6 +10,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import re
 import secrets
 from typing import Any, Callable
 from uuid import uuid4
@@ -122,13 +123,29 @@ class UniversalPlanIssuer:
             record = self.authority.identities.get(first.principal_id)
             if (record is None or record.status != 'active' or record.identity_type != 'human'
                     or record.organization_id != first.organization_id
-                    or any(r.requester_kind != 'human' or r.client_id != binding.client_id for r in requests)):
+                    or any(r.requester_kind != 'human' or not self._client_binding_covers(binding,r)
+                           for r in requests)):
                 raise PermissionError('requester identity or client binding does not cover the reviewed plan')
         return self._submit_plan(
             requests=requests, title=title, summary=summary, production=production,
             ttl_seconds=ttl_seconds, tenant_id=tenant_id,
             authentication_assurance=assurance, reuse_intent=reuse_intent,
             request_key=request_key)
+
+    def _client_binding_covers(self, binding, request) -> bool:
+        if request.client_id == binding.client_id:
+            return True
+        # An unscoped human may select a client only where the trusted registry
+        # explicitly supports that context. Selection never changes the binding
+        # or grants authority: _submit_plan rechecks the exact client for each
+        # step, and callback/continuation require fresh authority for that client.
+        if (binding.client_id is not None or type(request.client_id) is not str
+                or re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,127}',request.client_id) is None):
+            return False
+        capability=self.capabilities.get_current(
+            capability_name=request.capability_name,allow_pilot=True)
+        return (getattr(capability,'client_isolation_required',False) is True
+                and capability.metadata.get('client_context_selector') == 'jason_client_id')
 
     def submit_service_plan(self, *, requests: tuple[OrchestrationRequest,...],
                             principal, title: str, summary: str, production: bool,

@@ -494,6 +494,93 @@ def test_first_trust_stage_and_delivery_preflight_only_for_current_unsigned_offe
     own.unlink()
 
 
+def test_exact_signed_root_claim_does_not_change_original_published_scope():
+    """Exclude only the independently verified, unconsumed own Root claim."""
+    from tools import owner_objective_current_install as install
+
+    own = "planapproval-objective-" + "b" * 32
+    predecessor = "planapproval-objective-" + "a" * 32
+    before = {"effective": {"release_id": "release-prior"},
+              "retained_plans": {
+                  predecessor: {"status": "verified_complete",
+                                "records": {"outcome-0.json": "f" * 64}}}}
+    own_record = {"status": "indeterminate", "records": {
+        "enrollment.json": "1" * 64,
+        "delivery-claim.json": "2" * 64,
+        "delivery.json": "3" * 64,
+        "verified-decision.json": "4" * 64,
+        "claim-0.json": "5" * 64}}
+    observed = deepcopy(before)
+    observed["retained_plans"][own] = deepcopy(own_record)
+    host = object.__new__(install.InitialAnchorHost)
+    host._native_teams_review = True
+    host._initial_lock = object()
+    host._initial_review_rollback = None
+    host._initial_own_delivery_id = None
+    host._initial_preflight_own_id = None
+    host._initial_root_claim = {"reference": {"approval_id": own},
+                                "scope_sha256": "6" * 64,
+                                "manifest_sha256": "7" * 64}
+    host._initial_root_claim_record = deepcopy(own_record)
+    assert host._native_before_own_delivery(observed) == before
+    # This is the actual fixed-bootstrap mode, not the Teams review endpoint:
+    # a fully verified Root claim must not require the transient review flag.
+    host._native_teams_review = False
+    assert host._native_before_own_delivery(observed) == before
+    host._native_teams_review = True
+    assert observed["retained_plans"][own] == own_record
+    # The signed, immutable own plan is absent from the published BEFORE
+    # image; every other retained plan remains, including any foreign drift.
+    foreign = deepcopy(observed)
+    foreign["retained_plans"][predecessor]["records"]["outcome-0.json"] = "8" * 64
+    projected = host._native_before_own_delivery(foreign)
+    assert projected["retained_plans"][predecessor] == foreign["retained_plans"][predecessor]
+    assert projected != before
+    for change in ("missing", "status", "new_outcome", "changed_hash", "stale_proof"):
+        candidate = deepcopy(observed)
+        if change == "missing":
+            del candidate["retained_plans"][own]
+        elif change == "status":
+            candidate["retained_plans"][own]["status"] = "verified_complete"
+        elif change == "new_outcome":
+            candidate["retained_plans"][own]["records"]["outcome-0.json"] = "9" * 64
+        elif change == "changed_hash":
+            candidate["retained_plans"][own]["records"]["claim-0.json"] = "9" * 64
+        elif change == "stale_proof":
+            host._initial_root_claim_record = {"status": "awaiting_step"}
+        with pytest.raises(PermissionError, match="INITIAL_OWN_CLAIM_CHANGED"):
+            host._native_before_own_delivery(candidate)
+        host._initial_root_claim_record = deepcopy(own_record)
+    for attr, value in (
+        ("_initial_preflight_own_id", own),
+        ("_initial_own_delivery_id", own),
+        ("_initial_root_claim", {"reference": {"approval_id": "not-a-plan"},
+                                 "scope_sha256": "6" * 64,
+                                 "manifest_sha256": "7" * 64}),
+    ):
+        prior = getattr(host, attr)
+        setattr(host, attr, value)
+        with pytest.raises(PermissionError, match="INITIAL_OWN_CLAIM_SCOPE"):
+            host._native_before_own_delivery(observed)
+        setattr(host, attr, prior)
+    for mode in (False, True):
+        host._native_teams_review = mode
+        for attr, value in (
+            ("_initial_lock", None),
+            ("_initial_review_rollback", "c" * 40),
+        ):
+            prior = getattr(host, attr)
+            setattr(host, attr, value)
+            with pytest.raises(PermissionError, match="INITIAL_OWN_DELIVERY_READ_ONLY"):
+                host._native_before_own_delivery(observed)
+            setattr(host, attr, prior)
+    host._native_teams_review = False
+    host._initial_root_claim = None
+    host._initial_own_delivery_id = own
+    with pytest.raises(PermissionError, match="INITIAL_OWN_DELIVERY_READ_ONLY"):
+        host._native_before_own_delivery(observed)
+
+
 def test_exact_unsigned_self_delivery_does_not_change_published_before_state():
     """Validate the live self-plan first; exclude only its frozen-scope echo."""
     from copy import deepcopy
@@ -546,3 +633,98 @@ def test_exact_unsigned_self_delivery_does_not_change_published_before_state():
         setattr(host, attr, { "_native_teams_review": True,
                               "_initial_lock": object(),
                               "_initial_review_rollback": None}[attr])
+
+
+def test_original_root_claim_probe_restores_only_verified_self_record(monkeypatch):
+    """Regression: separate native own_plan_records must rejoin pre-scope verification."""
+    import json
+    from tools import owner_objective_current_install as install
+
+    own = "planapproval-objective-" + "b" * 32
+    other = "planapproval-objective-" + "a" * 32
+    proof = {"status": "indeterminate", "records": {
+        "enrollment.json": "1" * 64, "delivery-claim.json": "2" * 64,
+        "delivery.json": "3" * 64, "verified-decision.json": "4" * 64,
+        "claim-0.json": "5" * 64}}
+    baseline = {other: {"status": "verified_complete",
+                        "records": {"outcome-0.json": "f" * 64}}}
+    observed = {"retained_plans": deepcopy(baseline),
+                "own_plan_records": deepcopy(proof)}
+    host = object.__new__(install.InitialAnchorHost)
+    host._initial_root_claim = {"reference": {"approval_id": own},
+                                "scope_sha256": "6" * 64,
+                                "manifest_sha256": "7" * 64}
+    host._initial_preflight_own_id = None
+    host._initial_own_delivery_id = None
+    host._native_teams_review = False
+    host._initial_lock = object()
+    host._initial_review_rollback = None
+    monkeypatch.setattr(install, "run", lambda *args, **kwargs: json.dumps(observed))
+    full = host.native_observation()
+    assert full["retained_plans"] == {**baseline, own: proof}
+    assert "own_plan_records" not in full
+    projected = host._native_before_own_delivery(full)
+    assert projected["retained_plans"] == baseline
+    assert full["retained_plans"][own] == proof
+
+    duplicate = deepcopy(observed)
+    duplicate["retained_plans"][own] = deepcopy(proof)
+    monkeypatch.setattr(install, "run", lambda *args, **kwargs: json.dumps(duplicate))
+    with pytest.raises(PermissionError, match="INITIAL_SIGNED_ROOT_CLAIM_DUPLICATE"):
+        host.native_observation()
+
+
+def test_signed_root_claim_settled_probe_excludes_only_verified_self(tmp_path, monkeypatch):
+    """The settled probe excludes the claim, but never a foreign Root plan."""
+    import json
+    import sqlite3
+    from tools import owner_objective_current_install as install
+
+    own = "planapproval-objective-" + "b" * 32
+    claim = {"reference": {"approval_id": own}, "scope_sha256": "6" * 64,
+             "manifest_sha256": "7" * 64}
+    original = {"status": "indeterminate", "records": {
+        "enrollment.json": "1" * 64, "delivery-claim.json": "2" * 64,
+        "delivery.json": "3" * 64, "verified-decision.json": "4" * 64,
+        "claim-0.json": "5" * 64}}
+    (tmp_path / "requests").mkdir()
+    (tmp_path / "staging").mkdir()
+    database = tmp_path / "canonical.sqlite3"
+    with sqlite3.connect(database) as db:
+        db.executescript("""
+            CREATE TABLE universal_plan_requests(approval_id TEXT, material_json TEXT);
+            CREATE TABLE universal_plan_progress(approval_id TEXT, state TEXT, progress_json TEXT);
+            CREATE TABLE plan_proposals(approval_id TEXT, proposal_json TEXT);
+        """)
+    host = object.__new__(install.InitialAnchorHost)
+    host.p = SimpleNamespace(SPOOL=tmp_path, APPROVAL_DB=database, CAPABILITIES={})
+    host._initial_own_delivery_id = None
+    host._initial_preflight_own_id = None
+    host._initial_root_claim = claim
+    host._initial_root_claim_record = deepcopy(original)
+    host._native_teams_review = False
+    host._initial_lock = object()
+    host._initial_review_rollback = None
+
+    def settled_read(*args, **kwargs):
+        assert args[:5] == ("/usr/bin/python3", "-I", "-B", "-c",
+                            install.INITIAL_SETTLED_NATIVE_PROBE)
+        assert json.loads(args[5]) == claim
+        return "{}"  # Independent probe omits the separately verified self.
+
+    monkeypatch.setattr(install, "run", settled_read)
+    assert host._settled({own: deepcopy(original)}) == {}
+    altered = deepcopy(original)
+    altered["records"]["claim-0.json"] = "9" * 64
+    # The independent settled probe intentionally excludes the original
+    # self-claim. Its exact Root record is checked at the subsequent scope
+    # projection, not by an earlier foreign-record comparison.
+    assert host._settled({own: altered}) == {}
+    with pytest.raises(PermissionError, match="INITIAL_OWN_CLAIM_CHANGED"):
+        host._native_before_own_delivery({"retained_plans": {own: altered}})
+    # The earlier read-only observation also accepts a previously projected
+    # before-scope; exact self custody is checked by the later projection.
+    assert host._settled({}) == {}
+    foreign = {"status": "verified_complete", "records": {"outcome-0.json": "f" * 64}}
+    with pytest.raises(PermissionError, match="INITIAL_NATIVE_CLAIM_OR_OUTCOME_CHANGED"):
+        host._settled({own: deepcopy(original), "other": foreign})

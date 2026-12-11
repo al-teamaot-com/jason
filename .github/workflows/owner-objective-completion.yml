@@ -32,7 +32,7 @@ permissions:
 jobs:
   signed-objective-and-root-recovery:
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
         with:
@@ -89,6 +89,7 @@ jobs:
               tools/tests/test_owner_objective_source_verifier.py \
               tools/tests/test_owner_objective_install_scope.py \
               tools/tests/test_owner_objective_current_install.py \
+              tools/tests/test_owner_objective_emergency_lineage.py \
               tools/tests/test_owner_objective_initial_anchor.py \
               tools/tests/test_owner_objective_initial_anchor_rotation_history.py \
               tools/tests/test_owner_objective_initial_anchor_signed_teams_review.py \
@@ -106,6 +107,7 @@ jobs:
               tools/tests/test_owner_objective_anchor_launcher.py \
               tools/tests/test_owner_objective_anchor_successor.py \
               tools/tests/test_owner_objective_json_policy.py \
+              tools/tests/test_autotask_owner_root_json_publication.py \
               tools/tests/test_owner_objective_json_prepare.py \
               tools/tests/test_owner_objective_json_binding_probe.py \
               tools/tests/test_owner_objective_json_ticket_hosting.py \

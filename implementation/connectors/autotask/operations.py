@@ -6,6 +6,7 @@ from typing import Any, Mapping
 
 from .verified_read_extensions import v12_entity_read_enabled
 from .dynamic_schema_read import dynamic_generic_entity_eligible
+from .dynamic_schema_mutation import compile_generic_mutation
 
 
 @dataclass(frozen=True)
@@ -434,6 +435,9 @@ def resolve_operation_request(
     Write bodies are passed as structured mappings rather than arbitrary URLs or
     raw request fragments. Update bodies must include a positive durable id.
     """
+
+    if capability == "autotask.entity.mutate":
+        return compile_generic_mutation(arguments)
 
     definition = AUTOTASK_OPERATIONS.get(capability)
 
