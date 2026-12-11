@@ -2225,7 +2225,7 @@ def _project_action_result(
             raw_data = {k: v for k, v in data.items() if k != "jasonVerification"}
         if raw_data:
             try:
-                verified_owner, verified_org = _licensed_jason_owner()
+                verified_owner, verified_org, _ = _verified_autotask_owner_principal()
                 principal, organization, assurance, client_id = _authenticated_write_identity()
                 if (principal != verified_owner or organization != verified_org or
                         assurance != "entra-oauth-bearer" or client_id is not None):
@@ -4162,6 +4162,19 @@ def _governed_execute(
                     "reason_codes": ["BOUND_CLIENT_CONTEXT_MISMATCH"], "executed": False}
         client_id = selected_client
 
+    if capability_name == SERVICE_ENTITY_MUTATE:
+        try:
+            verified_principal, verified_org, _ = (
+                _verified_autotask_owner_principal()
+            )
+            if (verified_principal != principal or verified_org != organization
+                    or assurance != "entra-oauth-bearer" or client_id is not None):
+                raise PermissionError("AUTOTASK_OWNER_GROUP_IDENTITY_DENIED")
+        except (PermissionError, ValueError, RuntimeError, LookupError, OSError, AttributeError):
+            return {"status": "denied", "capability": capability_name,
+                    "error_code": "AUTOTASK_GENERIC_OWNER_IDENTITY_REQUIRED",
+                    "executed": False}
+
     # Justification is control-plane material, never a provider argument. The
     # assessment supplies Jason's affirmative benefit judgment and comparison
     # to narrower fixes; it is NOT approval or source evidence verification.
@@ -4701,6 +4714,65 @@ def _licensed_jason_owner(policy=None) -> tuple[str, str]:
             or identity.identity_type != "human" or identity.organization_id != policy.organization):
         raise PermissionError("JASON_OWNER_BINDING_NOT_VERIFIED")
     return identity.identity_id, identity.organization_id
+
+
+def _verified_autotask_owner_principal() -> tuple[str, str, tuple[str, ...]]:
+    """Live-Entra verified canonical Owner or approved group member.
+
+    The group is selected only by the installed Root-owned Owner policy, and
+    membership is independently fetched using the consented Group.Read.All app.
+    No token group claim, user-supplied group ID, email or role is authority.
+    """
+    from uuid import UUID
+    from jason_mcp.owner_policy import OwnerPolicyError
+    try:
+        current, organization = _licensed_jason_owner()
+    except (OwnerPolicyError, PermissionError):
+        current = organization = None
+    if current is not None:
+        return current, organization, ()
+    owner = _configured_jason_owner_policy()
+    if owner is None or not owner.enabled:
+        raise PermissionError("AUTOTASK_OWNER_GROUP_NOT_ACTIVATED")
+    from jason_runtime.autotask_owner_group_policy import require_group_policy
+    policy = require_group_policy(owner)
+    principal, organization, assurance, client_id = _authenticated_write_identity()
+    token = get_access_token()
+    claims = getattr(token, "claims", None) or {}
+    if not isinstance(claims, Mapping):
+        raise PermissionError("AUTOTASK_OWNER_GROUP_CLAIMS_INVALID")
+    try:
+        oid = str(UUID(claims["oid"]))
+    except (KeyError, ValueError, TypeError, AttributeError) as exc:
+        raise PermissionError("AUTOTASK_OWNER_GROUP_CLAIMS_INVALID") from exc
+    if (claims.get("tid") != policy.tenant
+            or policy.tenant != JASON_ENTRA_TENANT_ID
+            or oid in {owner.microsoft_admin_oid, owner.owner_oid}
+            or principal != "person-entra-" + UUID(oid).hex
+            or organization != policy.organization
+            or assurance != "entra-oauth-bearer" or client_id is not None):
+        raise PermissionError("AUTOTASK_OWNER_GROUP_IDENTITY_DENIED")
+    app = _runtime()
+    bindings = getattr(app, "microsoft_identity_bindings", None)
+    binding = bindings.find(
+        microsoft_tenant_id=policy.tenant, microsoft_object_id=oid,
+    ) if bindings is not None else None
+    identities = getattr(getattr(app, "identity_authority", None), "identities", None)
+    identity = identities.get(principal) if identities is not None else None
+    if (binding is None or binding.status != "active"
+            or binding.client_id is not None
+            or binding.jason_identity_id != principal
+            or identity is None or identity.status != "active"
+            or identity.identity_type != "human"
+            or identity.identity_id != principal
+            or identity.organization_id != policy.organization):
+        raise PermissionError("AUTOTASK_OWNER_GROUP_IDENTITY_NOT_BOUND")
+    from jason_runtime.autotask_procurement import verify_aot_owner_group_member
+    verify_aot_owner_group_member(
+        reader=getattr(app, "microsoft_owner_group_reader", None),
+        policy=policy, user_oid=oid,
+    )
+    return principal, organization, ("group:entra:" + policy.owner_group_oid,)
 
 
 def _authority_admin_owner() -> tuple[str, str]:
@@ -9147,14 +9219,11 @@ def execute_governed_capability(
 
     execution_arguments = dict(arguments or {})
 
-    # A generic Owner operation never inherits authority merely from a
-    # technician's role or an accidentally broad capability grant. Until a
-    # formally configured Owner-group resolver is verified, admit only the
-    # exact authenticated canonical Entra Owner. The future group membership
-    # path must pass this same independent identity gate before invoking Jason.
+    # Group authority is independently verified against the installed Root
+    # policy, current Graph membership and the bound human Entra identity.
     if capability_name == SERVICE_ENTITY_MUTATE:
         try:
-            verified_owner, verified_org = _licensed_jason_owner()
+            verified_owner, verified_org, _ = _verified_autotask_owner_principal()
             principal, organization, assurance, client_id = _authenticated_write_identity()
             if (principal != verified_owner or organization != verified_org
                     or assurance != "entra-oauth-bearer" or client_id is not None):

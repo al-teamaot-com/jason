@@ -7,6 +7,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Mapping
 from urllib.parse import urlsplit
+from uuid import UUID
 
 from connectors.autotask.connector import AutotaskConnector
 from connectors.autotask.dynamic_schema_mutation import validate_live_generic_mutation
@@ -26,6 +27,9 @@ from connectors.core.contracts import (
 )
 from connectors.core.openbao_secrets import OpenBaoSecretResolver
 from kernel.capabilities import CapabilityLifecycle, CapabilityRegistryService
+from kernel.identity_authority import AuthorityGrant, PermissionMode
+from kernel.owner_authorization_policy import read_policy as read_owner_policy
+from .autotask_owner_group_policy import require_group_policy
 from kernel.execution_providers import (
     ExecutionProvider, ExecutionProviderRegistryService, ProviderApproval,
     ProviderFeatures, ProviderHealth, ProviderLifecycle, ProviderLimits,
@@ -82,6 +86,123 @@ def owner_generic_enabled() -> bool:
         os.getenv(OWNER_GENERIC_PROFILE_ENV, "").strip() == OWNER_GENERIC_PROFILE
         and autotask_mutation_execution_enabled()
     )
+
+
+def verify_aot_owner_group_member(*, reader, policy, user_oid: str) -> None:
+    """Require the exact live AOT security group and direct active membership."""
+    if reader is None or not policy.owner_group_oid:
+        raise PermissionError("AUTOTASK_OWNER_GROUP_READER_UNAVAILABLE")
+    group = reader.read_group(
+        tenant_id=policy.tenant, group_id=policy.owner_group_oid,
+    )
+    if (not isinstance(group, Mapping)
+            or group.get("id") != policy.owner_group_oid
+            or group.get("displayName") != policy.owner_group_name
+            or group.get("securityEnabled") is not True
+            or group.get("mailEnabled") is not False
+            or group.get("isAssignableToRole") is not False
+            or group.get("onPremisesSyncEnabled") is True
+            or group.get("groupTypes") != []):
+        raise PermissionError("AUTOTASK_OWNER_GROUP_ENTITY_NOT_VERIFIED")
+    user = reader.read_user(
+        tenant_id=policy.tenant, user_id=user_oid,
+    )
+    if (not isinstance(user, Mapping)
+            or user.get("id") != user_oid
+            or user.get("accountEnabled") is not True
+            or reader.is_member(
+                tenant_id=policy.tenant, group_id=policy.owner_group_oid,
+                user_id=user_oid,
+            ) is not True):
+        raise PermissionError("AUTOTASK_OWNER_GROUP_MEMBERSHIP_DENIED")
+
+
+@dataclass(frozen=True, slots=True)
+class AutotaskOwnerGroupSubjectResolver:
+    """Fresh Graph membership proof for every initial and resumed JKD-001 check.
+
+    Only one explicitly approved Autotask capability is eligible. A signed
+    Teams continuation re-evaluates the same user's current membership; an
+    expired, deleted, or revoked group membership never survives as a grant.
+    """
+    reader: Any
+    bindings: Any
+
+    def subjects_for(self, *, request, identity) -> tuple[str, ...]:
+        if request.capability != OWNER_GENERIC_CAPABILITY:
+            return ()
+        owner = read_owner_policy()
+        if request.principal_id == owner.owner_principal:
+            return ()
+        policy = require_group_policy(owner)
+        if (request.organization_id != policy.organization
+                or request.client_id is not None
+                or request.authentication_assurance != "entra-oauth-bearer"
+                or identity.identity_type != "human"
+                or identity.status != "active"
+                or identity.organization_id != policy.organization
+                or identity.identity_id != request.principal_id
+                or not request.principal_id.startswith("person-entra-")):
+            raise PermissionError("AUTOTASK_OWNER_GROUP_AUTHORITY_IDENTITY_INVALID")
+        raw_oid = request.principal_id[len("person-entra-"):]
+        try:
+            user_oid = str(UUID(hex=raw_oid))
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise PermissionError("AUTOTASK_OWNER_GROUP_PRINCIPAL_INVALID") from exc
+        if (raw_oid != UUID(user_oid).hex
+                or user_oid in {owner.owner_oid, owner.microsoft_admin_oid}):
+            raise PermissionError("AUTOTASK_OWNER_GROUP_PRINCIPAL_EXCLUDED")
+        binding = self.bindings.find(
+            microsoft_tenant_id=policy.tenant, microsoft_object_id=user_oid,
+        ) if self.bindings is not None else None
+        if (binding is None or binding.status != "active"
+                or binding.client_id is not None
+                or binding.jason_identity_id != request.principal_id):
+            raise PermissionError("AUTOTASK_OWNER_GROUP_BOUND_IDENTITY_REQUIRED")
+        verify_aot_owner_group_member(
+            reader=self.reader, policy=policy, user_oid=user_oid,
+        )
+        return ("group:entra:" + policy.owner_group_oid,)
+
+
+def ensure_owner_group_autotask_authority(identity_authority, *, enabled: bool) -> bool:
+    """Activate only the canonical Owner and installed AOT Owner-group grant.
+
+    Called by the existing composition only under an explicitly enabled
+    generic API profile and after Root's immutable Owner policy is deployed.
+    No per-member grants, standing approvals or provider permissions created.
+    """
+    if not enabled:
+        return False
+    owner = read_owner_policy()
+    policy = require_group_policy(owner)
+    subjects = (
+        ("owner", owner.owner_principal),
+        ("group", "group:entra:" + policy.owner_group_oid),
+    )
+    records = [
+        AuthorityGrant(
+            grant_id="grant-autotask-generic-owner-v1-" + kind,
+            subject_id=subject,
+            capability=OWNER_GENERIC_CAPABILITY,
+            organization_id=policy.organization,
+            client_id=None,
+            permission=PermissionMode.EXECUTE,
+            approval_required=True,
+        )
+        for kind, subject in subjects
+    ]
+    # Fail closed on existing contradictory records; avoid half-enrollment.
+    for record in records:
+        existing = identity_authority.grants.get(record.grant_id)
+        if existing is not None and existing != record:
+            raise PermissionError("AUTOTASK_OWNER_GROUP_AUTHORITY_GRANT_DRIFT")
+    changed = False
+    for record in records:
+        if identity_authority.grants.get(record.grant_id) is None:
+            identity_authority.grants.put(record)
+            changed = True
+    return changed
 
 
 AUTOTASK_PROCUREMENT_PROVIDER = "autotask_procurement"
