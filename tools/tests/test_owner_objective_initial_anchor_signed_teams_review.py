@@ -716,8 +716,12 @@ def test_signed_root_claim_settled_probe_excludes_only_verified_self(tmp_path, m
     assert host._settled({own: deepcopy(original)}) == {}
     altered = deepcopy(original)
     altered["records"]["claim-0.json"] = "9" * 64
-    with pytest.raises(PermissionError, match="INITIAL_SIGNED_ROOT_CLAIM_SETTLED"):
-        host._settled({own: altered})
+    # The independent settled probe intentionally excludes the original
+    # self-claim. Its exact Root record is checked at the subsequent scope
+    # projection, not by an earlier foreign-record comparison.
+    assert host._settled({own: altered}) == {}
+    with pytest.raises(PermissionError, match="INITIAL_OWN_CLAIM_CHANGED"):
+        host._native_before_own_delivery({"retained_plans": {own: altered}})
     # The earlier read-only observation also accepts a previously projected
     # before-scope; exact self custody is checked by the later projection.
     assert host._settled({}) == {}
