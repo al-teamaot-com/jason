@@ -14,7 +14,6 @@ from typing import Any
 
 from connectors.core.contracts import AuditSink, HttpTransport
 from connectors.core.openbao_secrets import OpenBaoSecretResolver
-from connectors.datto_rmm.execution_identity import DATTO_RMM_EXECUTION_LOGICAL_SECRET
 from kernel.capabilities import (
     CapabilityApproval, CapabilityDefinition, CapabilityEvidence,
     CapabilityLifecycle, CapabilityRegistryService, CapabilityRisk,
@@ -28,16 +27,21 @@ from kernel.execution_providers import (
 from orchestrator.connector_invoker import GovernedConnectorCapabilityInvoker
 from orchestrator.invokers import CapabilityInvokerRegistry
 
-from .datto_alert_resolution import (
-    DATTO_EXECUTION_ROLE_ID_PATH_ENV, DATTO_EXECUTION_SECRET_ID_PATH_ENV,
-    DEFAULT_ROLE_ID_PATH, DEFAULT_SECRET_ID_PATH,
-)
 from .datto_owner_authority import CAPABILITY, DattoOwnerGroupVerifier, read_datto_policy
-from .datto_owner_api import DattoRmmOwnerOpenAPIConnector, PROVIDER_CAPABILITY
+from .datto_owner_api import (
+    DATTO_OWNER_LOGICAL_SECRET, DattoRmmOwnerOpenAPIConnector, PROVIDER_CAPABILITY,
+)
 
 PROVIDER_ID = "datto_rmm_owner_api"
 PROFILE_ENV = "JASON_DATTO_OWNER_API_PROFILE"
 PROFILE = "owner-openapi-v1"
+# Deliberately separate from datto_rmm.execution, whose approved Datto
+# Security Level forbids site administration. No fallback is allowed.
+DATTO_OWNER_KV_PATH = "secret/data/connectors/datto-rmm/production/owner-api"
+DATTO_OWNER_ROLE_ENV = "JASON_DATTO_OWNER_OPENBAO_ROLE_ID_PATH"
+DATTO_OWNER_SECRET_ENV = "JASON_DATTO_OWNER_OPENBAO_SECRET_ID_PATH"
+DATTO_OWNER_ROLE_PATH = Path("/run/jason-secrets/openbao/datto-rmm-owner/role_id")
+DATTO_OWNER_SECRET_PATH = Path("/run/jason-secrets/openbao/datto-rmm-owner/secret_id")
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,7 +140,7 @@ def _provider(*, now: datetime) -> ExecutionProvider:
         pricing_profile_id="zero-cost-foundation",
         stewardship=ProviderStewardship(
             technology_steward="technology-steward",
-            business_justification="Reuse Jason's dedicated Datto service identity with provider-enforced API privileges.",
+            business_justification="Use an independently governed Datto Owner API identity without expanding the component-execution account.",
             review_interval_days=30,
             last_reviewed_at=now,
             retirement_criteria=("Provider privileges cannot be verified.",),
@@ -146,7 +150,7 @@ def _provider(*, now: datetime) -> ExecutionProvider:
         created_at=now,
         metadata={
             "connector_id": "datto_rmm", "write_capability": "true",
-            "logical_secret": DATTO_RMM_EXECUTION_LOGICAL_SECRET,
+            "logical_secret": DATTO_OWNER_LOGICAL_SECRET,
             "activation_state": "source_only_not_activated",
         },
     )
@@ -160,10 +164,10 @@ def register_foundation(
     providers.register(_provider(now=now))
     active = owner_api_enabled()
     if active:
-        role = Path(os.getenv(DATTO_EXECUTION_ROLE_ID_PATH_ENV, str(DEFAULT_ROLE_ID_PATH)))
-        secret = Path(os.getenv(DATTO_EXECUTION_SECRET_ID_PATH_ENV, str(DEFAULT_SECRET_ID_PATH)))
+        role = Path(os.getenv(DATTO_OWNER_ROLE_ENV, str(DATTO_OWNER_ROLE_PATH)))
+        secret = Path(os.getenv(DATTO_OWNER_SECRET_ENV, str(DATTO_OWNER_SECRET_PATH)))
         if not (role.is_file() and secret.is_file()):
-            raise PermissionError("DATTO_OWNER_SERVICE_IDENTITY_NOT_PROVISIONED")
+            raise PermissionError("DATTO_OWNER_SEPARATE_API_IDENTITY_NOT_PROVISIONED")
         capabilities.set_lifecycle(
             capability_name=CAPABILITY, version="1.0",
             lifecycle_status=CapabilityLifecycle.ACTIVE,
@@ -180,8 +184,14 @@ def build_invoker(
 ):
     secrets = OpenBaoSecretResolver(
         base_url=openbao_url,
-        role_id_path=Path(os.getenv(DATTO_EXECUTION_ROLE_ID_PATH_ENV, str(DEFAULT_ROLE_ID_PATH))),
-        secret_id_path=Path(os.getenv(DATTO_EXECUTION_SECRET_ID_PATH_ENV, str(DEFAULT_SECRET_ID_PATH))),
+        role_id_path=Path(os.getenv(DATTO_OWNER_ROLE_ENV, str(DATTO_OWNER_ROLE_PATH))),
+        secret_id_path=Path(os.getenv(DATTO_OWNER_SECRET_ENV, str(DATTO_OWNER_SECRET_PATH))),
+        # A separate AppRole must only read this exact owner key. The default
+        # read-only and component-execution resolver mappings remain untouched.
+        mappings={DATTO_OWNER_LOGICAL_SECRET: DATTO_OWNER_KV_PATH},
+        allowed_fields={DATTO_OWNER_LOGICAL_SECRET: frozenset(
+            {"api_url", "api_key", "api_secret"},
+        )},
     )
     connector = DattoRmmOwnerOpenAPIConnector(
         secrets=secrets, transport=transport, audit=audit,

@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from connectors.core.contracts import ConnectorContext, ConnectorRequest, ConnectorAuthorizationError, ConnectorTransportError
 from connectors.core.openapi_operation import compile_openapi_operation
-from jason_runtime.datto_owner_api import DattoRmmOwnerOpenAPIConnector
+from jason_runtime.datto_owner_api import DattoRmmOwnerOpenAPIConnector, DattoOwnerUnverifiedMutation
 
 BASE = "https://vidal-api.centrastage.net/api"
 SPEC = {
@@ -65,7 +65,7 @@ SPEC = {
 
 class Secrets:
     def resolve(self, logical_name, context):
-        assert logical_name == "datto_rmm.execution"
+        assert logical_name == "datto_rmm.owner"
         return {
             "api_url": "https://vidal-api.centrastage.net",
             "api_key": "ephemeral-test",
@@ -204,17 +204,18 @@ class OwnerOpenAPITests(TestCase):
             })
             self.assertNotIn(secret_value, serializable)
             self.assertIn("payload_sha256", prepared.payload)
-            result = connector.execute_governed_execution(prepared)
-            self.assertTrue(result.data["jasonVerification"]["providerAccepted"])
+            with self.assertRaises(DattoOwnerUnverifiedMutation):
+                connector.execute_governed_execution(prepared)
             with self.assertRaises(PermissionError):
                 connector.execute_governed_execution(replace(
                     prepared, payload={"payload_sha256": "0" * 64,
                                        "payload_fields": ["name", "description"]},
                 ))
 
-    def test_write_does_not_claim_readback(self):
+    def test_write_without_readback_is_indeterminate_not_success(self):
+        audit = Audit()
         connector = DattoRmmOwnerOpenAPIConnector(
-            secrets=Secrets(), transport=Transport(), audit=Audit(),
+            secrets=Secrets(), transport=Transport(), audit=audit,
             owner_authority=lambda ctx: ctx.principal_id == "signed-human-owner",
             operation_authority=lambda ctx, op: True,
         )
@@ -222,10 +223,18 @@ class OwnerOpenAPITests(TestCase):
                    return_value=SimpleNamespace(token_type="Bearer", access_token="test-only")):
             plan = connector.prepare_governed_execution(
                 request("create", payload={"name": "synthetic"}))
-            result = connector.execute_governed_execution(plan)
-            self.assertTrue(result.data["jasonVerification"]["providerAccepted"])
-            self.assertFalse(result.data["jasonVerification"]["readbackVerified"])
-            self.assertIn("DATTO_OWNER_WRITE_REQUIRES_INDEPENDENT_READBACK", result.warnings)
+            with self.assertRaises(DattoOwnerUnverifiedMutation):
+                connector.execute_governed_execution(plan)
+        self.assertEqual(
+            [event for event, details in audit.events
+             if event == "connector.indeterminate"],
+            ["connector.indeterminate"],
+        )
+        self.assertEqual(
+            next(details for event, details in audit.events
+                 if event == "connector.indeterminate")["automatic_retry"],
+            False,
+        )
 
     def test_missing_or_denied_operation_risk_policy_denies_write(self):
         req = request("create", payload={"name": "synthetic"})
@@ -323,10 +332,8 @@ class OwnerOpenAPITests(TestCase):
                 "update", path_arguments={"siteUid": "site-demo"},
                 payload={"name": "Updated"},
             ))
-            result = connector.execute_governed_execution(plan)
-        self.assertFalse(result.data["jasonVerification"]["readbackVerified"])
-        self.assertEqual(result.data["jasonVerification"]["reason"],
-                         "provider_readback_identity_mismatch")
+            with self.assertRaises(DattoOwnerUnverifiedMutation):
+                connector.execute_governed_execution(plan)
 
     def test_vendor_variable_routes_verify_empty_create_update_delete_results(self):
         vendor = deepcopy(SPEC)
@@ -423,16 +430,14 @@ class OwnerOpenAPITests(TestCase):
                           payload={"name": "JASON_API_CANARY", "value": "updated"})
             self.assertTrue(updated["readbackVerified"], updated)
             transport.mask_value = True
-            unverified = run("updateSiteVariable", path_arguments={"variableId": 42},
-                             payload={"name": "JASON_API_CANARY", "value": "updated"})
-            self.assertFalse(unverified["readbackVerified"])
-            self.assertIn("value", unverified["fieldsNotVerified"])
+            with self.assertRaises(DattoOwnerUnverifiedMutation):
+                run("updateSiteVariable", path_arguments={"variableId": 42},
+                    payload={"name": "JASON_API_CANARY", "value": "updated"})
             transport.mask_value = False
             transport.hold_second_page = True
-            incomplete = run("updateSiteVariable", path_arguments={"variableId": 42},
-                             payload={"name": "JASON_API_CANARY", "value": "updated"})
-            self.assertFalse(incomplete["readbackVerified"])
-            self.assertEqual(incomplete["reason"], "collection_pagination_incomplete")
+            with self.assertRaises(DattoOwnerUnverifiedMutation):
+                run("updateSiteVariable", path_arguments={"variableId": 42},
+                    payload={"name": "JASON_API_CANARY", "value": "updated"})
             transport.hold_second_page = False
             deleted = run("deleteSiteVariable", path_arguments={"variableId": 42})
             self.assertTrue(deleted["readbackVerified"], deleted)

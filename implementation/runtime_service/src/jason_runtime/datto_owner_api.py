@@ -14,18 +14,26 @@ from urllib.parse import quote, urlsplit
 
 from connectors.core.contracts import (
     AuditSink, ConnectorAuthorizationError, ConnectorContext, ConnectorRequest,
-    ConnectorResult, ConnectorTransportError, HttpTransport, SecretResolver,
+    ConnectorResult, ConnectorTransportError, ConnectorError, HttpTransport, SecretResolver,
 )
 from connectors.core.openapi_operation import OpenAPIOperation, compile_openapi_operation
 from connectors.datto_rmm.auth import acquire_access_token, require_durable_credentials
-from connectors.datto_rmm.execution_identity import (
-    DATTO_RMM_EXECUTION_LOGICAL_SECRET,
-)
 from orchestrator.connector_invoker import ProviderPreparedExecution
 from orchestrator.execution_plan import normalize_provider_relative_path
 
 PROVIDER_CAPABILITY = "datto_rmm.owner.operation"
+# Must not resolve datto_rmm.execution (restricted component-execution API user).
+DATTO_OWNER_LOGICAL_SECRET = "datto_rmm.owner"
 SWAGGER_PATH = "/api/v3/api-docs/Datto-RMM"
+
+
+class DattoOwnerUnverifiedMutation(ConnectorError):
+    """Provider write attempted, but independently confirmed outcome is unknown.
+
+    Never retry automatically: repeating a create or update can duplicate
+    effects. Separate audited recovery can reconcile the exact target.
+    """
+    error_code = "DATTO_OWNER_WRITE_UNVERIFIED"
 
 
 @dataclass(frozen=True, slots=True)
@@ -146,7 +154,7 @@ class DattoRmmOwnerOpenAPIConnector:
         self._preflight(request)
         # All requests use the separate Jason execution identity, not a
         # technician's Datto credentials or the existing read-only secret.
-        credentials = self._secrets.resolve(DATTO_RMM_EXECUTION_LOGICAL_SECRET, request.context)
+        credentials = self._secrets.resolve(DATTO_OWNER_LOGICAL_SECRET, request.context)
         token = acquire_access_token(credentials=credentials)
         selected, _ = self._current_operation(request, credentials)
         self._require_operation_authority(request.context, selected)
@@ -414,6 +422,15 @@ class DattoRmmOwnerOpenAPIConnector:
                 spec=spec, selected=selected, result=result, root=root, headers=headers,
             )
         )
+        if selected.action and verification["readbackVerified"] is not True:
+            self._audit.record("connector.indeterminate", request.context, {
+                "provider": self.provider_name, "operation": selected.operation_id,
+                "method": selected.method, "reason": verification.get("reason"),
+                "provider_attempts": 1, "automatic_retry": False,
+            })
+            raise DattoOwnerUnverifiedMutation(
+                "Datto accepted a mutating request but its final state was not verified."
+            )
         return ConnectorResult(
             capability=PROVIDER_CAPABILITY, provider=self.provider_name,
             data={

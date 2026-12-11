@@ -274,6 +274,44 @@ PY_OWNER_SIGNER
   )
 fi
 
+# Datto generic Owner API: source-only dormant by default. Never reuse
+# the component-execution AppRole. An exact Root-governed release must install
+# an approved independent Owner credential and deliberately select this profile.
+# A rollback disables the profile and omits both owner-key mounts.
+DRMM_OWNER_API_ARGS=()
+DRMM_OWNER_API_PROFILE="${JASON_DATTO_OWNER_API_PROFILE:-}"
+if [ "$IMAGE" = "jason-mcp:rollback-current" ]; then
+  DRMM_OWNER_API_PROFILE=""
+fi
+if [ -n "$DRMM_OWNER_API_PROFILE" ] &&
+   [ "$DRMM_OWNER_API_PROFILE" != "owner-openapi-v1" ]; then
+  echo "DENIED: invalid DRMM Owner API activation profile" >&2
+  exit 2
+fi
+if [ "$DRMM_OWNER_API_PROFILE" = "owner-openapi-v1" ]; then
+  DRMM_OWNER_ROLE_HOST="${JASON_DATTO_OWNER_OPENBAO_ROLE_ID_HOST_PATH:-/opt/jason/bootstrap/secrets/openbao/datto-rmm-owner-approle/role-id}"
+  DRMM_OWNER_SECRET_HOST="${JASON_DATTO_OWNER_OPENBAO_SECRET_ID_HOST_PATH:-/opt/jason/bootstrap/secrets/openbao/datto-rmm-owner-approle/secret-id}"
+  python3 - "$DRMM_OWNER_ROLE_HOST" "$DRMM_OWNER_SECRET_HOST" <<'PY_DATTO_OWNER_PROJECTION'
+import os,stat,sys
+from pathlib import Path
+for raw in sys.argv[1:]:
+    p=Path(raw)
+    if not p.is_absolute() or p.is_symlink():
+        raise SystemExit("DENIED: Datto Owner AppRole projection path")
+    info=p.stat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+        or stat.S_IMODE(info.st_mode) != 0o400 or info.st_uid != 1000
+        or info.st_size < 1 or info.st_size > 4096):
+        raise SystemExit("DENIED: Datto Owner AppRole projection custody")
+PY_DATTO_OWNER_PROJECTION
+  DRMM_OWNER_API_ARGS=(
+    --add-readonly-bind "$DRMM_OWNER_ROLE_HOST:/run/jason-secrets/openbao/datto-rmm-owner/role_id"
+    --add-readonly-bind "$DRMM_OWNER_SECRET_HOST:/run/jason-secrets/openbao/datto-rmm-owner/secret_id"
+    --set-env "JASON_DATTO_OWNER_OPENBAO_ROLE_ID_PATH=/run/jason-secrets/openbao/datto-rmm-owner/role_id"
+    --set-env "JASON_DATTO_OWNER_OPENBAO_SECRET_ID_PATH=/run/jason-secrets/openbao/datto-rmm-owner/secret_id"
+  )
+fi
+
 # Only the dedicated public policy projection is mounted, never the
 # private Owner-control directory. Retiring the global marker requires a
 # subsequent exact native transaction that verifies this mount is present
@@ -418,6 +456,8 @@ python3 "$REPO_ROOT/tools/deploy_live_container.py"   --live jason-mcp-pilot   -
   --set-env "JASON_PROVIDER_READ_ACTIVATION_PROFILE=$AUTOTASK_READ_PROFILE" \
   --set-env "JASON_M365_GROUP_ADMIN_PROFILE=$M365_GROUP_PROFILE" \
   --set-env "JASON_AOT_TECHNICIAN_DIAGNOSTIC_READ_PROFILE=$AOT_DIAGNOSTIC_READ_PROFILE" \
+  --set-env "JASON_DATTO_OWNER_API_PROFILE=$DRMM_OWNER_API_PROFILE" \
+  "${DRMM_OWNER_API_ARGS[@]}" \
   "${M365_GROUP_BIND_ARGS[@]}" \
   --set-env "JASON_QUICKBOOKS_READ_PROFILE=$QUICKBOOKS_READ_PROFILE" \
   --set-env "JASON_DATTO_LINUX_SHELL_WORKER_DEVICE_UID=${JASON_DATTO_LINUX_SHELL_WORKER_DEVICE_UID:-}" \
