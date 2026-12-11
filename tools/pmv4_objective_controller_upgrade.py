@@ -68,6 +68,26 @@ def _finance_v2_scope(scope):
          "LORI_CONTROLLER_EXACT_TWO_ROOT_FILES")
 
 
+def _catalog_only_scope(scope):
+    """Describe only the exact one-time catalog source image, never a generic policy extension."""
+    rows = scope.get("files")
+    if not isinstance(rows, list) or len(rows) != 2:
+        return False
+    host = [row for row in rows if row.get("path") == str(upgrade.INSTALLED)]
+    if len(host) != 1 or host[0].get("after_sha256") != native.CATALOG_AFTER_SHA256:
+        return False
+    need(scope.get("rollback_sha") == native.CATALOG_ROLLBACK_SHA
+         and scope.get("prior_release_id") == "release-5117cf9c61035df7"
+         and host[0].get("before_sha256") == native.CATALOG_BEFORE_SHA256
+         and host[0].get("mode") == "0444"
+         and {row.get("path") for row in rows} == {
+             str(upgrade.INSTALLED), str(upgrade.POLICY)}
+         and all(row.get("mode") == ("0444" if row is host[0] else "0600")
+                 for row in rows),
+         "CATALOG_ONLY_CONTROLLER_SCOPE")
+    return True
+
+
 def profile_for(scope, policy_digest, *, contract_version=VERSION):
     need(isinstance(scope, dict) and scope.get("action") == upgrade.ACTION,
          "CONTROLLER_MAINTENANCE_ACTION")
@@ -78,6 +98,8 @@ def profile_for(scope, policy_digest, *, contract_version=VERSION):
          "CONTROLLER_MAINTENANCE_CONTRACT")
     if contract_version == FINANCE_VERSION:
         _finance_v2_scope(scope)
+    is_catalog = _catalog_only_scope(scope)
+    need(not is_catalog or contract_version == VERSION, "CATALOG_ONLY_CONTRACT_VERSION")
     value = digest(scope)
     arguments = {"component_id": COMPONENT,
                  "candidate_sha": scope["candidate_sha"],
@@ -90,11 +112,17 @@ def profile_for(scope, policy_digest, *, contract_version=VERSION):
         COMPONENT, policy_digest,
         ("Install the reviewed Lori-only Root release profile"
          if contract_version == FINANCE_VERSION else
+         "Admit exact AOT catalog-only controller source"
+         if is_catalog else
          "Repair the coordinated release controller"),
         ("Replace only the exact reviewed Lori-specific controller source and its pinned "
          "file digest; pause and restore the two existing release listeners under the "
          "native lock, verify protected peers and exact rollback on failure."
          if contract_version == FINANCE_VERSION else
+         "Install only the pinned AOT catalog execution-identity admission profile "
+         "from its immutable protected Git artifact; preserve original controller "
+         "bytes as rollback, pause/restore existing listeners, verify protected peers."
+         if is_catalog else
          "Replace only the exact controller source and its pinned file digest; "
          "briefly pause and restore the existing release listeners; verify live "
          "application identity and protected peers. Restore both original files "
@@ -104,6 +132,10 @@ def profile_for(scope, policy_digest, *, contract_version=VERSION):
          "grant any mail access, add consent, start mail discovery, perform provider "
          "writes, change Ticket Core, or admit any other policy extension."
          if contract_version == FINANCE_VERSION else
+         "Adds one tightly validated catalog service-identity setting option. "
+         "Does not select the option, deploy containers, grant provider permission, "
+         "write Autotask records, change existing client billing, or alter Ticket Core."
+         if is_catalog else
          "No application container restart, provider write, release promotion, "
          "grant, standing authority, policy expansion or Ticket Core change."),
         ({"capability_name": CAPABILITY, "capability_version": contract_version,
@@ -250,10 +282,13 @@ class ControllerUpgradeObjective:
         need(isinstance(before, list) and len(before) == 2,
              "CONTROLLER_MAINTENANCE_BEFORE_IMAGES")
         old_controller, old_policy = [base64.b64decode(x, validate=True) for x in before]
+        # Read back exactly the signed catalog-only source image, not unrelated
+        # controller code that exists in the same later protected Git tree.
+        proposed, original = native.catalog_source_images(
+            scope["candidate_sha"], scope["rollback_sha"], old_controller)
         plan = upgrade.plan_upgrade(
-            scope["candidate_sha"], scope["rollback_sha"], old_controller,
-            native.git("show", scope["rollback_sha"] + ":" + native.SOURCE),
-            native.git("show", scope["candidate_sha"] + ":" + native.SOURCE), old_policy)
+            scope["candidate_sha"], scope["rollback_sha"],
+            old_controller, original, proposed, old_policy)
         host, manifest = native.terminal_offer()
         with host.release_lock(manifest):
             need(native.maintenance_scope(plan, scope["installer_sha"], scope["reviewed_sha"],

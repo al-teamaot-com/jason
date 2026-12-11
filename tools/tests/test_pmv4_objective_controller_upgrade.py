@@ -25,7 +25,22 @@ from tools.pmv4_teams_objective_store import RootObjectiveStore
 @pytest.fixture
 def controller(tmp_path, monkeypatch, request):
     selection = getattr(request, "param", None)
-    if selection == "finance_v2":
+    if selection == "catalog":
+        root = Path(__file__).resolve().parents[2]
+        before = subprocess.check_output(
+            ["git", "-C", str(root), "show",
+             native.CATALOG_ROLLBACK_SHA + ":" + native.SOURCE])
+        after = (root/native.CATALOG_IMAGE).read_bytes()
+        policy = dict.fromkeys(native.upgrade.REUSABLE_POLICY_FIELDS)
+        policy.update(schema_version="3.0", per_release_review_required=True,
+                      file_sha256={"host": sha256(before).hexdigest()})
+        plan = native.upgrade.plan_upgrade("a"*40, native.CATALOG_ROLLBACK_SHA,
+            before, before, after, json.dumps(policy).encode())
+        manifest = {"release_id": "release-5117cf9c61035df7"}
+        scope = dict(plan.scope(), installer_sha="c"*40, reviewed_sha="a"*40,
+                     prior_release_id=manifest["release_id"],
+                     release_policy_sha256="e"*64)
+    elif selection == "finance_v2":
         root = Path(__file__).resolve().parents[2]
         before, after = [subprocess.check_output(["git", "-C", str(root), "show",
             revision + ":" + native.SOURCE]) for revision in
@@ -87,6 +102,14 @@ def controller(tmp_path, monkeypatch, request):
     def raw(path, **_):
         return json.loads(path.read_text())
     def git(*args):
+        if args == ("ls-tree",scope["candidate_sha"],"--",native.CATALOG_IMAGE):
+            if selection == "catalog":
+                return (f"100644 blob {'1'*40}\t{native.CATALOG_IMAGE}\n").encode()
+            return b""
+        if args == ("show",scope["candidate_sha"]+":"+native.CATALOG_IMAGE):
+            if selection == "catalog":
+                return plan.files[0].after
+            raise AssertionError(args)
         if args == ("show",scope["rollback_sha"]+":"+native.SOURCE):
             return plan.files[0].before
         if args == ("show",scope["candidate_sha"]+":"+native.SOURCE):
@@ -128,7 +151,7 @@ def controller(tmp_path, monkeypatch, request):
         host=host,manifest=manifest)
 
 
-@pytest.mark.parametrize("controller", ["repair", "finance_v2"], indirect=True)
+@pytest.mark.parametrize("controller", ["repair", "finance_v2", "catalog"], indirect=True)
 def test_real_native_binding_uses_original_teams_claim_and_exact_readback(controller):
     c=controller
     assert c.handler.preflight(step_index=0,after_attempt=False)
@@ -203,6 +226,9 @@ def test_teams_source_admission_separates_installed_trust_from_reviewed_candidat
             return b""
         if args[0]=="rev-parse":
             return b"same-reviewed-tree\n"
+        if args[0]=="ls-tree":
+            assert args[2:]==("--",native.CATALOG_IMAGE)
+            return b""
         if args[0]=="log":
             return later[0]
         if args[0]=="show":
@@ -275,7 +301,7 @@ def interrupted_controller(controller, case, monkeypatch, tmp_path):
     return c
 
 
-@pytest.mark.parametrize("controller", ["repair", "finance_v2"], indirect=True)
+@pytest.mark.parametrize("controller", ["repair", "finance_v2", "catalog"], indirect=True)
 def test_interrupted_controller_restores_original_files_from_same_teams_claim(interrupted_controller):
     c = interrupted_controller
     # The actual retained-claim verifier checks the originally signed plan even
@@ -328,3 +354,22 @@ def test_finance_recovery_rejects_changed_installed_handler(interrupted_controll
     with pytest.raises(PermissionError, match="RECOVERY_HANDLER_SOURCE"):
         c.handler.recover_interrupted()
     assert c.contents == before and not c.result.exists() and c.votes == ["original"]
+
+
+@pytest.mark.parametrize("controller", ["catalog"], indirect=True)
+def test_catalog_interrupted_recovery_rejects_tampered_exact_image(interrupted_controller, monkeypatch):
+    c = interrupted_controller
+    original_git = native.git
+
+    def tampered(*args):
+        if args == ("show", c.scope["candidate_sha"] + ":" + native.CATALOG_IMAGE):
+            return b"foreign controller bytes"
+        return original_git(*args)
+
+    monkeypatch.setattr(native, "git", tampered)
+    before = dict(c.contents)
+    with pytest.raises(PermissionError, match="CATALOG_IMAGE_CHANGED"):
+        c.handler.recover_interrupted()
+    assert c.contents == before
+    assert not c.result.exists()
+    assert c.votes == ["original"]
