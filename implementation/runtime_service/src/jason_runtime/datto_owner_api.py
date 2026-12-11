@@ -14,12 +14,13 @@ from urllib.parse import quote, urlsplit
 
 from connectors.core.contracts import (
     AuditSink, ConnectorAuthorizationError, ConnectorContext, ConnectorRequest,
-    ConnectorResult, ConnectorTransportError, ConnectorError, HttpTransport, SecretResolver,
+    ConnectorResult, ConnectorTransportError, HttpTransport, SecretResolver,
 )
 from connectors.core.openapi_operation import OpenAPIOperation, compile_openapi_operation
 from connectors.datto_rmm.auth import acquire_access_token, require_durable_credentials
 from orchestrator.connector_invoker import ProviderPreparedExecution
 from orchestrator.execution_plan import normalize_provider_relative_path
+from orchestrator.service import ProviderOutcomeIndeterminate
 
 PROVIDER_CAPABILITY = "datto_rmm.owner.operation"
 # Must not resolve datto_rmm.execution (restricted component-execution API user).
@@ -27,7 +28,7 @@ DATTO_OWNER_LOGICAL_SECRET = "datto_rmm.owner"
 SWAGGER_PATH = "/api/v3/api-docs/Datto-RMM"
 
 
-class DattoOwnerUnverifiedMutation(ConnectorError):
+class DattoOwnerUnverifiedMutation(ProviderOutcomeIndeterminate):
     """Provider write attempted, but independently confirmed outcome is unknown.
 
     Never retry automatically: repeating a create or update can duplicate
@@ -405,16 +406,19 @@ class DattoRmmOwnerOpenAPIConnector:
         except Exception as exc:
             # Never capture provider bodies, authorization tokens or payload
             # values in failure audit. Unknown write outcome is not retried.
-            self._audit.record("connector.failed", request.context, {
-                "provider": self.provider_name, "operation": selected.operation_id,
-                "method": selected.method, "error_type": type(exc).__name__,
-                "provider_attempts": 1,
-            })
+            self._audit.record(
+                "connector.indeterminate" if selected.action else "connector.failed",
+                request.context, {
+                    "provider": self.provider_name, "operation": selected.operation_id,
+                    "method": selected.method, "error_type": type(exc).__name__,
+                    "provider_attempts": 1, "automatic_retry": False,
+                },
+            )
+            if selected.action:
+                raise DattoOwnerUnverifiedMutation(
+                    "Datto write was attempted, but the provider outcome is unknown."
+                ) from exc
             raise
-        self._audit.record("connector.completed", request.context, {
-            "provider": self.provider_name, "operation": selected.operation_id,
-            "method": selected.method, "provider_attempts": 1,
-        })
         verification = (
             {"readbackVerified": True, "reason": "provider_read"}
             if not selected.action else
@@ -431,6 +435,11 @@ class DattoRmmOwnerOpenAPIConnector:
             raise DattoOwnerUnverifiedMutation(
                 "Datto accepted a mutating request but its final state was not verified."
             )
+        self._audit.record("connector.completed", request.context, {
+            "provider": self.provider_name, "operation": selected.operation_id,
+            "method": selected.method, "provider_attempts": 1,
+            "readback_verified": verification["readbackVerified"],
+        })
         return ConnectorResult(
             capability=PROVIDER_CAPABILITY, provider=self.provider_name,
             data={

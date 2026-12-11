@@ -11,6 +11,7 @@ from unittest.mock import patch
 from connectors.core.contracts import ConnectorContext, ConnectorRequest, ConnectorAuthorizationError, ConnectorTransportError
 from connectors.core.openapi_operation import compile_openapi_operation
 from jason_runtime.datto_owner_api import DattoRmmOwnerOpenAPIConnector, DattoOwnerUnverifiedMutation
+from orchestrator.service import ProviderOutcomeIndeterminate
 
 BASE = "https://vidal-api.centrastage.net/api"
 SPEC = {
@@ -235,6 +236,36 @@ class OwnerOpenAPITests(TestCase):
                  if event == "connector.indeterminate")["automatic_retry"],
             False,
         )
+
+    def test_uncertain_transport_write_is_central_indeterminate_and_single_attempt(self):
+        self.assertTrue(issubclass(DattoOwnerUnverifiedMutation, ProviderOutcomeIndeterminate))
+        class WriteTransport(Transport):
+            def request(self, **kwargs):
+                self.calls.append(kwargs)
+                if kwargs["url"].endswith("/api/v3/api-docs/Datto-RMM"):
+                    return deepcopy(self.spec)
+                if kwargs["method"] == "PUT":
+                    raise ConnectorTransportError("Datto HTTP 503", status_code=503)
+                raise AssertionError(kwargs)
+        transport, audit = WriteTransport(), Audit()
+        connector = DattoRmmOwnerOpenAPIConnector(
+            secrets=Secrets(), transport=transport, audit=audit,
+            owner_authority=lambda ctx: True,
+            operation_authority=lambda ctx, op: True,
+        )
+        with patch("jason_runtime.datto_owner_api.acquire_access_token",
+                   return_value=SimpleNamespace(token_type="Bearer", access_token="test-only")):
+            plan = connector.prepare_governed_execution(request(
+                "create", payload={"name": "synthetic"},
+            ))
+            with self.assertRaises(ProviderOutcomeIndeterminate):
+                connector.execute_governed_execution(plan)
+        self.assertEqual(sum(x["method"] == "PUT" for x in transport.calls), 1)
+        self.assertEqual(
+            [event for event, data in audit.events if event == "connector.indeterminate"],
+            ["connector.indeterminate"],
+        )
+        self.assertNotIn("connector.completed", [event for event, data in audit.events])
 
     def test_missing_or_denied_operation_risk_policy_denies_write(self):
         req = request("create", payload={"name": "synthetic"})
