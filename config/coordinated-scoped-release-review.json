@@ -1,8 +1,8 @@
 {
   "candidate_sha": "5a0fbcfb2cdd166dae588d73e5dae756b8f3c634",
-  "manifest_sha256": "b87491a3f13281b1a4aca825e4cc97d4b894ed0ca52698aa5193db36252733fd",
+  "manifest_sha256": "df0d21b6f7cf3c74360a6a0332745f8eedc593cc76ff803ca90fdc5882623184",
   "production_authority": false,
   "profile": "aot-root-handoff-runtime-v1",
   "schema_version": "3.0",
-  "scope_sha256": "dc981dd9f7b34273c3d962b2e14005ea74beddcc0cb62a013872c26fafb40bcc"
+  "scope_sha256": "dc5bda9e8e0c6982679144146a99afb632e854b1412584527f8565b3a93af97c"
 }
