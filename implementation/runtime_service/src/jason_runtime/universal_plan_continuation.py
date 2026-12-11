@@ -58,6 +58,16 @@ class UniversalPlanContinuationMaintenance:
                 if (not progress or progress["state"]!="indeterminate"
                         or now<datetime.fromisoformat(progress["updated_at"])+timedelta(seconds=15)):
                     continue
+                # The separately authenticated Root executor owns a claimed
+                # handoff. Do not wake it repeatedly while the original
+                # bounded signed Teams plan is still valid. This does not
+                # extend the approval or authorize a new native attempt.
+                if progress.get('reason_code') == 'native_independent_handoff_pending':
+                    try:
+                        if now < self.proposals.require(approval_id).scope.expires_at:
+                            continue
+                    except (PermissionError, LookupError, ValueError):
+                        continue
                 try: native=self.native_plan_selector(self.requests.steps(approval_id))
                 except (PermissionError,LookupError,ValueError): continue
                 if native:
@@ -288,8 +298,11 @@ class UniversalPlanContinuationMaintenance:
                 if "provider_outcome_indeterminate" in getattr(result, "reason_codes", ()):
                     # Preserve the original canonical consumed claim. A native
                     # readback can reconcile it; no second vote or blind retry.
+                    reason = ('native_independent_handoff_pending'
+                              if getattr(result, 'error_code', None) == 'NATIVE_INDEPENDENT_HANDOFF_PENDING'
+                              else 'native_readback_required')
                     self._progress(approval_id, "indeterminate", completed=completed,
-                        execution_id=current_execution_id, reason="native_readback_required")
+                        execution_id=current_execution_id, reason=reason)
                     return
                 self.requests.record_step_result(approval_id,result,now=self.clock())
                 if result.status.value != 'succeeded':
@@ -301,6 +314,8 @@ class UniversalPlanContinuationMaintenance:
         except Exception as exc:
             # Never restart a claimed provider step blindly after a crash or an
             # uncertain outcome. Keep its existing claim and report indeterminate.
-            state='indeterminate' if stage in ('step_execution', 'native_readback') else 'blocked'
+            pending = getattr(exc, 'error_code', None) == 'NATIVE_INDEPENDENT_HANDOFF_PENDING'
+            state='indeterminate' if pending or stage in ('step_execution', 'native_readback') else 'blocked'
             self._progress(approval_id,state,completed=completed,execution_id=current_execution_id,
-                           reason=stage+'_'+type(exc).__name__)
+                           reason=('native_independent_handoff_pending' if pending
+                                   else stage+'_'+type(exc).__name__))
