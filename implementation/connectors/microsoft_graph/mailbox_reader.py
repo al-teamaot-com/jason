@@ -139,7 +139,7 @@ class MicrosoftGraphMailboxReader:
             "items": items,
             "count": len(items),
             "next_page_cursor": next_link,
-            "coverage_complete": next_link is None and len(items) < maximum,
+            "coverage_complete": next_link is None,
         }
 
     @staticmethod
