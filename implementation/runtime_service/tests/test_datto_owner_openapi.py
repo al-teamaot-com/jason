@@ -163,6 +163,7 @@ class OwnerOpenAPITests(TestCase):
         connector = DattoRmmOwnerOpenAPIConnector(
             secrets=Secrets(), transport=transport, audit=audit,
             owner_authority=lambda ctx: ctx.principal_id == "signed-human-owner",
+            operation_authority=lambda ctx, op: True,
         )
         with patch("jason_runtime.datto_owner_api.acquire_access_token",
                    return_value=SimpleNamespace(token_type="Bearer", access_token="test-only")):
@@ -188,6 +189,7 @@ class OwnerOpenAPITests(TestCase):
         connector = DattoRmmOwnerOpenAPIConnector(
             secrets=Secrets(), transport=Transport(), audit=Audit(),
             owner_authority=lambda ctx: ctx.principal_id == "signed-human-owner",
+            operation_authority=lambda ctx, op: True,
         )
         with patch("jason_runtime.datto_owner_api.acquire_access_token",
                    return_value=SimpleNamespace(token_type="Bearer", access_token="test-only")):
@@ -197,6 +199,19 @@ class OwnerOpenAPITests(TestCase):
             self.assertTrue(result.data["jasonVerification"]["providerAccepted"])
             self.assertFalse(result.data["jasonVerification"]["readbackVerified"])
             self.assertIn("DATTO_OWNER_WRITE_REQUIRES_INDEPENDENT_READBACK", result.warnings)
+
+    def test_missing_or_denied_operation_risk_policy_denies_write(self):
+        req = request("create", payload={"name": "synthetic"})
+        for guard in (None, lambda ctx, op: False):
+            connector = DattoRmmOwnerOpenAPIConnector(
+                secrets=Secrets(), transport=Transport(), audit=Audit(),
+                owner_authority=lambda ctx: True,
+                operation_authority=guard,
+            )
+            with patch("jason_runtime.datto_owner_api.acquire_access_token",
+                       return_value=SimpleNamespace(token_type="Bearer", access_token="test-only")):
+                with self.assertRaises(ConnectorAuthorizationError):
+                    connector.prepare_governed_execution(req)
 
     def test_missing_independent_owner_authority_denied(self):
         connector = DattoRmmOwnerOpenAPIConnector(
@@ -209,6 +224,7 @@ class OwnerOpenAPITests(TestCase):
         connector = DattoRmmOwnerOpenAPIConnector(
             secrets=Secrets(), transport=Transport(), audit=Audit(),
             owner_authority=lambda ctx: ctx.principal_id == "signed-human-owner",
+            operation_authority=lambda ctx, op: True,
         )
         source = request("getSites")
         for changed in (
