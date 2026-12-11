@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 
-from connectors.core.contracts import ConnectorContext, ConnectorRequest, ConnectorAuthorizationError
+from connectors.core.contracts import ConnectorContext, ConnectorRequest, ConnectorAuthorizationError, ConnectorTransportError
 from connectors.core.openapi_operation import compile_openapi_operation
 from jason_runtime.datto_owner_api import DattoRmmOwnerOpenAPIConnector
 
@@ -219,6 +219,87 @@ class OwnerOpenAPITests(TestCase):
         )
         with self.assertRaises(ConnectorAuthorizationError):
             connector.prepare_governed_execution(request("getSites"))
+
+    def test_synthetic_provider_state_create_update_delete_exact_readback(self):
+        state = {"site_exists": True, "name": "Original"}
+        class StatefulTransport(Transport):
+            def request(self, **kwargs):
+                self.calls.append(kwargs)
+                if kwargs["url"].endswith("/api/v3/api-docs/Datto-RMM"):
+                    return deepcopy(self.spec)
+                path = kwargs["url"].removeprefix("https://vidal-api.centrastage.net/api")
+                if kwargs["method"] == "PUT" and path == "/v2/site":
+                    state.update(site_exists=True, name=kwargs["json"]["name"])
+                    return {"uid": "site-demo"}
+                if kwargs["method"] == "POST" and path == "/v2/site/site-demo":
+                    state["name"] = kwargs["json"]["name"]
+                    return {"updated": True}
+                if kwargs["method"] == "DELETE" and path == "/v2/site/site-demo":
+                    state["site_exists"] = False
+                    return {}
+                if kwargs["method"] == "GET" and path == "/v2/site/site-demo":
+                    if not state["site_exists"]:
+                        raise ConnectorTransportError("Not found", status_code=404)
+                    return {"uid": "site-demo", "name": state["name"]}
+                raise AssertionError(kwargs)
+        t = StatefulTransport()
+        t.spec["paths"]["/v2/site/{siteUid}"]["delete"] = {
+            "operationId": "deleteSite", "parameters": [
+                {"name": "siteUid", "in": "path", "required": True,
+                 "schema": {"type": "string"}},
+            ], "responses": {"204": {"description": "Deleted"}},
+        }
+        connector = DattoRmmOwnerOpenAPIConnector(
+            secrets=Secrets(), transport=t, audit=Audit(),
+            owner_authority=lambda context: True,
+            operation_authority=lambda context, operation: True,
+        )
+        with patch("jason_runtime.datto_owner_api.acquire_access_token",
+                   return_value=SimpleNamespace(token_type="Bearer", access_token="test-only")):
+            create_plan = connector.prepare_governed_execution(
+                request("create", payload={"name": "Created"}))
+            created = connector.execute_governed_execution(create_plan)
+            self.assertTrue(created.data["jasonVerification"]["readbackVerified"])
+            self.assertEqual(created.data["jasonVerification"]["reason"], "provider_fields_confirmed")
+
+            update_plan = connector.prepare_governed_execution(request(
+                "update", path_arguments={"siteUid": "site-demo"},
+                payload={"name": "Updated"},
+            ))
+            updated = connector.execute_governed_execution(update_plan)
+            self.assertTrue(updated.data["jasonVerification"]["readbackVerified"])
+
+            delete_plan = connector.prepare_governed_execution(request(
+                "deleteSite", path_arguments={"siteUid": "site-demo"},
+            ))
+            deleted = connector.execute_governed_execution(delete_plan)
+            self.assertTrue(deleted.data["jasonVerification"]["readbackVerified"])
+            self.assertEqual(deleted.data["jasonVerification"]["reason"], "exact_provider_item_absent")
+        self.assertEqual(len([v for v in t.calls if v["method"] in ("PUT", "POST", "DELETE")]), 3)
+
+    def test_provider_readback_never_claims_success_for_mismatched_record(self):
+        class WrongTargetTransport(Transport):
+            def request(self, **kwargs):
+                if kwargs["url"].endswith("/api/v3/api-docs/Datto-RMM"):
+                    return deepcopy(self.spec)
+                if kwargs["method"] == "POST":
+                    return {"updated": True}
+                return {"uid": "wrong-site", "name": "Updated"}
+        connector = DattoRmmOwnerOpenAPIConnector(
+            secrets=Secrets(), transport=WrongTargetTransport(), audit=Audit(),
+            owner_authority=lambda context: True,
+            operation_authority=lambda context, operation: True,
+        )
+        with patch("jason_runtime.datto_owner_api.acquire_access_token",
+                   return_value=SimpleNamespace(token_type="Bearer", access_token="test-only")):
+            plan = connector.prepare_governed_execution(request(
+                "update", path_arguments={"siteUid": "site-demo"},
+                payload={"name": "Updated"},
+            ))
+            result = connector.execute_governed_execution(plan)
+        self.assertFalse(result.data["jasonVerification"]["readbackVerified"])
+        self.assertEqual(result.data["jasonVerification"]["reason"],
+                         "provider_readback_identity_mismatch")
 
     def test_technician_and_client_scoped_requests_denied(self):
         connector = DattoRmmOwnerOpenAPIConnector(
