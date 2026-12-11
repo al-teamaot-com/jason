@@ -120,6 +120,73 @@ class OwnerOpenAPITests(TestCase):
         self.assertEqual(op.query_arguments, {"page": 0, "max": 250})
         self.assertFalse(op.action)
 
+    def test_pre_main_discovered_account_variables_read_uses_generic_owner_path(self):
+        # Account-level variables were not in Jason's named capability registry.
+        # A vendor-declared operation must work without adding an endpoint handler.
+        vendor = deepcopy(SPEC)
+        vendor["paths"]["/v2/account/variables"] = {
+            "get": {
+                "operationId": "getAccountVariables",
+                "parameters": [
+                    {"name": name, "in": "query", "required": False,
+                     "schema": {"type": "integer"}}
+                    for name in ("page", "max")
+                ],
+                "responses": {"200": {"content": {
+                    "application/json": {"schema": {"type": "object"}},
+                }}},
+            },
+        }
+
+        class AccountVariablesTransport(Transport):
+            def __init__(self):
+                super().__init__()
+                self.spec = vendor
+
+            def request(self, **kwargs):
+                self.calls.append(kwargs)
+                if kwargs["url"].endswith("/api/v3/api-docs/Datto-RMM"):
+                    return deepcopy(self.spec)
+                if (kwargs["method"] == "GET"
+                    and kwargs["url"] == BASE + "/v2/account/variables"
+                    and kwargs["params"] == {"page": 0, "max": 100}):
+                    return {"variables": [
+                        {"id": 11, "name": "AOT_TEST_PUBLIC", "value": "visible", "masked": False},
+                        {"id": 12, "name": "AOT_TEST_PRIVATE", "value": "test-only-secret", "masked": True},
+                    ], "pageDetails": {"count": 2, "totalCount": 2}}
+                raise AssertionError("Unexpected simulated provider request")
+
+        transport = AccountVariablesTransport()
+        connector = DattoRmmOwnerOpenAPIConnector(
+            secrets=Secrets(), transport=transport, audit=Audit(),
+            owner_authority=lambda ctx: ctx.principal_id == "signed-human-owner",
+            operation_authority=lambda ctx, op: True,
+        )
+        args = request("getAccountVariables", query_arguments={"page": 0, "max": 100})
+        with patch("jason_runtime.datto_owner_api.acquire_access_token",
+                   return_value=SimpleNamespace(token_type="Bearer", access_token="test-only")):
+            result = connector.execute_governed_execution(
+                connector.prepare_governed_execution(args))
+            self.assertTrue(result.data["jasonVerification"]["readbackVerified"])
+            rows = result.data["providerResponse"]["variables"]
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(rows[0]["name"], "AOT_TEST_PUBLIC")
+            self.assertEqual(rows[0]["value"], "visible")
+            self.assertEqual(rows[1]["name"], "AOT_TEST_PRIVATE")
+            self.assertEqual(rows[1]["value"], "[REDACTED]")
+            self.assertEqual(result.data["providerResponse"]["pageDetails"]["totalCount"], 2)
+            self.assertEqual([c["method"] for c in transport.calls], ["GET", "GET", "GET"])
+            self.assertEqual(sum(c["url"].endswith("/v2/account/variables")
+                                 for c in transport.calls), 1)
+            for invalid in (
+                replace(args.context, principal_id="unverified-technician"),
+                replace(args.context, organization_id="different-tenant"),
+                replace(args.context, client_id="customer"),
+            ):
+                with self.assertRaises(ConnectorAuthorizationError):
+                    connector.prepare_governed_execution(replace(args, context=invalid))
+            self.assertEqual(len(transport.calls), 3)
+
     def test_create_update_delete_from_same_schema_without_per_endpoint_code(self):
         create = self.compile("create", payload={"name": "synthetic"})
         update = self.compile("update", path_arguments={"siteUid": "abcd"},
