@@ -7,6 +7,7 @@ import pytest
 from tools import owner_objective_initial_anchor_teams as bridge
 from tools import owner_objective_current_install_plan as source
 from test_owner_objective_initial_anchor_signed_teams_review import case as test_case
+from test_owner_objective_initial_anchor import initial_args
 
 
 def accepted(case):
@@ -31,6 +32,33 @@ def test_original_signed_teams_intent_roundtrip_preserves_every_root_byte(test_c
                  "production_container_replacement_allowed",
                  "original_legacy_mcp_proof_reused","standing_authority"):
         assert row[name] is False
+
+
+def test_original_c69_signed_scope_reconstructs_without_altering_new_journal_policy():
+    args = initial_args()
+    args["source_sha"] = args["reviewed_sha"] = "c69c4498547fd2e6922f5fef1211b58142a425bf"
+    original = source.build_initial_anchor_plan(**args)
+    assert original.scope()["governed_admission"]["admitted_work"] == \
+        "finish-and-reconcile-original-durable-outcomes"
+    assert source.validate_initial_anchor_plan(original) == original
+    reference = dict(approval_id="planapproval-" + "a" * 32,
+        plan_fingerprint="b" * 64, step_index=0,
+        claim_id="c" * 64, owner_evidence_sha256="d" * 64)
+    row = bridge.teams_initial_anchor_intent(
+        plan=original, reference=reference,
+        accepted_at="2026-12-12T10:00:00+00:00")
+    assert bridge.restore_teams_initial_anchor_intent(row) == (original, reference)
+    # The current release keeps the retained-unknown journal behavior.
+    args["source_sha"] = args["reviewed_sha"] = "6faa78df257f24dcf6186adf252ec4764bdf1818"
+    current = source.build_initial_anchor_plan(**args)
+    assert current.scope()["governed_admission"]["admitted_work"] == \
+        "reconcile-durable-outcomes-and-retain-unchanged-original-30m-quiet-unknowns"
+    assert current.digest != original.digest
+    changed = deepcopy(row)
+    changed["scope"]["governed_admission"]["admitted_work"] = \
+        "reconcile-durable-outcomes-and-retain-unchanged-original-30m-quiet-unknowns"
+    with pytest.raises(PermissionError):
+        bridge.restore_teams_initial_anchor_intent(changed)
 
 
 @pytest.mark.parametrize("fault",[
