@@ -38,6 +38,33 @@ def test_one_request_is_archived_and_exact_replay_does_not_execute_again(queue):
     assert not drain()
 
 
+def test_bounded_root_spool_drains_63_signed_receipts_in_one_service_start(queue):
+    # A DirectoryNotEmpty path unit has a five-start rate limit. A one-packet
+    # worker previously left a large receipt backlog and disabled the watcher.
+    spool, _, calls, submit, drain = queue
+    originals = [json.dumps({"operation": "receipt", "observation_id": i}).encode()
+                 for i in range(63)]
+    names = [submit(raw).name for raw in originals]
+    assert drain() is True
+    assert len(calls) == 63
+    assert not list((spool / "requests").iterdir())
+    assert {p.name for p in (spool / "results").iterdir()} == set(names)
+    assert {p.name for p in (spool / "processed").iterdir()} == set(names)
+    assert drain() is False
+    submit(originals[0])
+    assert drain() is True
+    assert len(calls) == 63  # duplicate signed packet is result-readback, not replay
+
+
+def test_root_spool_over_128_still_fails_closed_before_processing(queue):
+    spool, _, calls, submit, drain = queue
+    for i in range(129):
+        submit(json.dumps({"operation": "receipt", "observation_id": i}).encode())
+    with pytest.raises(PermissionError, match="QUEUE_OVER_LIMIT"):
+        drain()
+    assert not calls and len(list((spool / "requests").iterdir())) == 129
+
+
 @pytest.mark.parametrize("raw",[b'{bad-json',b'[]',b'null'])
 def test_malformed_packet_is_bounded_denial_and_does_not_poison_queue(queue,raw):
     spool,_,calls,submit,drain=queue
