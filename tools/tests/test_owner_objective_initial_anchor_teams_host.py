@@ -376,3 +376,47 @@ def test_initial_teams_predecessor_denies_changed_original_evidence(
         c["observed"][p.TRUSTED / p.FINANCE_LORI_WORKER] += b"\n# drift\n"
     with pytest.raises((PermissionError, ValueError, FileNotFoundError, KeyError)):
         c["host"].predecessor(c["observed"])
+
+
+def test_retained_signed_handoff_rechecks_original_bundle_at_second_root_gate(
+        test_case, tmp_path, monkeypatch):
+    """Both original-source gates must select c69, never the new review stage."""
+    from tools import owner_objective_maintenance_anchor as fixed
+    plan,profile,store,claim,seen,options=test_case
+    reference=signed.retained_original_claim(**options)
+    row=signed.teams_initial_anchor_intent(
+        plan=plan,reference=reference,accepted_at="2026-12-12T09:00:00+00:00")
+    monkeypatch.setattr(native.os.path,"lexists",
+                        lambda path:str(path).endswith(".initial-teams-consumed.json"))
+    before_config=next(file.before for file in plan.files if file.path==p.CONFIG)
+    def read(path,uid,mode,maximum=1_000_000,empty=False,*,fixed_read=False):
+        if path==p.CONFIG:return before_config
+        if path.name.endswith(".initial-teams-consumed.json"):return p.canonical(row)
+        pytest.fail("unexpected Root file read")
+    monkeypatch.setattr(native.old,"read",read)
+    native_store=SimpleNamespace(
+        reviewed_offer=lambda component:dict(scope=plan.scope(),
+             profile=profile.material(),profile_sha256=profile.sha256),
+        _plan=lambda approval_id:tmp_path,
+        _read=lambda path:{"signed_envelope":{"test":True}})
+    monkeypatch.setattr(fixed,"context",lambda *args,**kwargs:(
+        {"operations":["approval-infrastructure"],"policy_digest":profile.policy_digest},
+        native_store,{}))
+    monkeypatch.setattr(native.signed,"sealed_initial_source_recovery",
+                        lambda **kwargs:{"schema_version":"fixed-original-test"})
+    monkeypatch.setattr(native.signed,"admission",lambda source:None)
+    monkeypatch.setattr(native.signed,"SignedInitialAnchorDecision",
+                        lambda **kwargs:SimpleNamespace(approval_id=reference["approval_id"]))
+    class SourceReached(Exception):pass
+    captured=[]
+    def bound(*args,**kwargs):
+        captured.append((args,kwargs))
+        raise SourceReached
+    monkeypatch.setattr(native.old,"verify_bundle",bound)
+    with pytest.raises(SourceReached):
+        native.dispatch_initial_teams_handoff(p,{"schema_version":"1.0"},
+               {"scope_sha256":plan.digest,"reference":reference})
+    assert captured==[((plan.source_sha,plan.reviewed_sha),dict(
+        initial_anchor=True,recovery_scope=plan.digest,
+        recovery_approval_id=reference["approval_id"],
+        original_signed_recovery=True))]
