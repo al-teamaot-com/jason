@@ -2321,6 +2321,8 @@ def _project_action_result(
         "service.service.update",
         "service.service.bundle.create",
         "service.service.bundle.update",
+        "service.service.bundle.membership.create",
+        "service.service.bundle.membership.delete",
         "service.purchase.order.create",
         "service.purchase.order.update",
         "service.purchase.order.item.create",

@@ -22,6 +22,8 @@ AUTOTASK_PROCUREMENT_MUTATION_OPERATIONS = frozenset(
         "autotask.service.update",
         "autotask.service.bundle.create",
         "autotask.service.bundle.update",
+        "autotask.service.bundle.membership.create",
+        "autotask.service.bundle.membership.delete",
         "autotask.opportunity.create",
         "autotask.quote.location.create",
         "autotask.quote.create",
@@ -45,6 +47,8 @@ PROCUREMENT_OPERATION_PREFLIGHT = {
     "autotask.service.update": ("Services", "userAccessForUpdate"),
     "autotask.service.bundle.create": ("ServiceBundles", "userAccessForCreate"),
     "autotask.service.bundle.update": ("ServiceBundles", "userAccessForUpdate"),
+    "autotask.service.bundle.membership.create": ("ServiceBundleServices", "userAccessForCreate"),
+    "autotask.service.bundle.membership.delete": ("ServiceBundleServices", "userAccessForDelete"),
     "autotask.opportunity.create": ("Opportunities", "userAccessForCreate"),
     "autotask.quote.location.create": ("QuoteLocations", "userAccessForCreate"),
     "autotask.quote.create": ("Quotes", "userAccessForCreate"),
@@ -112,6 +116,12 @@ SAFE_FIELDS = {
     "autotask.service.bundle.update": frozenset({
         "id", "billingCodeID", "name", "unitPrice", "description",
         "invoiceDescription", "isActive", "sku", "catalogNumberPartNumber",
+    }),
+    "autotask.service.bundle.membership.create": frozenset({
+        "serviceBundleID", "serviceID",
+    }),
+    "autotask.service.bundle.membership.delete": frozenset({
+        "id", "serviceBundleID", "serviceID",
     }),
     "autotask.opportunity.create": frozenset({
         "amount", "companyID", "contactID", "cost", "description", "ownerResourceID",
@@ -182,6 +192,8 @@ REQUIRED_CREATE_FIELDS = {
         {"billingCodeID", "name", "periodType", "unitPrice"}
     ),
     "autotask.service.bundle.create": frozenset({"billingCodeID", "name"}),
+    "autotask.service.bundle.membership.create": frozenset({"serviceBundleID", "serviceID"}),
+    "autotask.service.bundle.membership.delete": frozenset({"id", "serviceBundleID", "serviceID"}),
     "autotask.opportunity.create": frozenset({
         "amount", "companyID", "cost", "ownerResourceID", "probability",
         "projectedCloseDate", "stage", "startDate", "status", "title", "useQuoteTotals",
@@ -230,13 +242,19 @@ class AutotaskProcurementMutationConnector(AutotaskMutationConnector):
         unknown = set(normalized) - allowed
         if unknown:
             raise PermissionError("AUTOTASK_PROCUREMENT_FIELD_NOT_ALLOWED")
-        if operation.endswith(".update"):
+        if operation.endswith((".update", ".membership.delete")):
             raw_id = normalized.get("id")
             if isinstance(raw_id, bool) or not str(raw_id or "").isdigit():
                 raise ValueError("procurement update requires a positive durable id")
             if int(raw_id) < 1:
                 raise ValueError("procurement update requires a positive durable id")
             normalized["id"] = int(raw_id)
+        if operation.startswith("autotask.service.bundle.membership."):
+            for field in ("serviceBundleID", "serviceID"):
+                raw = normalized.get(field)
+                if isinstance(raw, bool) or not str(raw or "").isdigit() or int(raw) <= 0:
+                    raise ValueError("AUTOTASK_BUNDLE_MEMBERSHIP_ID_INVALID")
+                normalized[field] = int(raw)
         if operation == "autotask.vendor.create":
             # Procurement authority may create only Autotask Vendor companies.
             # AOT defaults are server-controlled and cannot be supplied or changed
@@ -276,6 +294,8 @@ class AutotaskProcurementMutationConnector(AutotaskMutationConnector):
             request.arguments.get("payload"),
         )
         arguments = {**dict(request.arguments), "payload": payload}
+        if request.context.capability == "autotask.service.bundle.membership.delete":
+            arguments["membership_id"] = payload["id"]
         if request.context.capability == "autotask.product.vendor.create":
             arguments["productID"] = int(payload["productID"])
         if request.context.capability == "autotask.quote.item.create":
