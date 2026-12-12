@@ -954,6 +954,7 @@ def test_original_signed_self_readonly_lock_never_bypasses_foreign_or_outside_se
         ("original_signed_claim", True),
         ("native_readback_indeterminate", True),
         ("native_readback_root_executor_pending", True),
+        ("independent_handoff_pending", True),
         ("canonical_missing", False),
         ("canonical_scope_changed", False),
         ("canonical_step_changed", False),
@@ -1049,6 +1050,8 @@ def test_existing_immutable_bootstrap_discovers_only_original_root_claim(
                                          if case == "native_readback_root_executor_pending" else
                                          "native_readback_UnknownDenied"
                                          if case == "native_readback_other_denial" else
+                                         "native_independent_handoff_pending"
+                                         if case == "independent_handoff_pending" else
                                          "native_readback_ProviderOutcomeIndeterminate"
                                          if case.startswith("pending_reason_")
                                          or case == "native_readback_indeterminate"

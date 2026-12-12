@@ -2450,7 +2450,8 @@ class InitialAnchorHost(RefreshHost):
                 need(detail.get("reason_code") in
                      ("native_readback_required","native_verified_receipt_pending",
                       "native_readback_ProviderOutcomeIndeterminate",
-                      "native_readback_ObjectiveRootRequestDenied")
+                      "native_readback_ObjectiveRootRequestDenied",
+                      "native_independent_handoff_pending")
                      and detail.get("completed_steps")==0
                      and detail.get("current_execution_id")==aid+"-0",
                      "INITIAL_FIXED_BOOTSTRAP_CANONICAL")

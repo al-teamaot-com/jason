@@ -1015,6 +1015,19 @@ def test_auxiliary_process_sends_queued_ticket_owner_notifications_even_when_adm
     )
 
 
+def _group_admin_pilot_clock(monkeypatch, *, expired=False):
+    """Exercise fixed pilot policy before/after its real expiry, independent of wall clock."""
+    from datetime import datetime, timezone, timedelta
+    from jason_runtime import microsoft_group_admin_activation as pilot
+    at = pilot.GRANT_EXPIRES + timedelta(seconds=1) if expired else pilot.GRANT_EXPIRES - timedelta(days=1)
+    class PilotDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return at.astimezone(tz or timezone.utc)
+    monkeypatch.setattr(pilot, "datetime", PilotDateTime)
+    return at
+
+
 def test_group_admin_composition_disabled_without_exact_source_profile(tmp_path, monkeypatch):
     monkeypatch.delenv("JASON_M365_GROUP_ADMIN_PROFILE", raising=False)
     app = build_runtime_application(_settings(tmp_path))
@@ -1025,6 +1038,7 @@ def test_group_admin_composition_disabled_without_exact_source_profile(tmp_path,
 
 def test_group_admin_composition_exact_activation_only_two_scoped_invokers(tmp_path, monkeypatch):
     from jason_runtime.microsoft_group_admin_activation import PROFILE
+    _group_admin_pilot_clock(monkeypatch)
     monkeypatch.setenv("JASON_M365_GROUP_ADMIN_PROFILE", PROFILE)
     app = build_runtime_application(_settings(tmp_path))
     for name in ("identity.group.create", "identity.group.member.add"):
@@ -1054,15 +1068,16 @@ def test_group_admin_only_owner_exact_aot_approval_grants(tmp_path, monkeypatch)
     )
     from datetime import datetime, timezone, timedelta
 
+    now = _group_admin_pilot_clock(monkeypatch)
     monkeypatch.setenv("JASON_M365_GROUP_ADMIN_PROFILE", PROFILE)
     app=build_runtime_application(_settings(tmp_path))
+    app.identity_authority.clock = lambda: now
     own=AOT_PILOT_OWNER_PRINCIPAL_ID
     other="person-entra-11111111111141118111111111111111"
     for principal in (own,other):
         app.identity_authority.identities.put(
             IdentityRecord(identity_id=principal,identity_type="human",
                            organization_id="aot",status="active"))
-    now=datetime.now(timezone.utc)
     assert GRANT_EXPIRES > now
     for index,capability in enumerate(("identity.group.create","identity.group.member.add")):
         grant_id=GRANT_PREFIX+capability.replace(".","-")
@@ -1106,6 +1121,15 @@ def test_group_admin_only_owner_exact_aot_approval_grants(tmp_path, monkeypatch)
         assert app.identity_authority.evaluate(AuthorityRequest(
             **{**common,"request_id":"other-request"},approval_id=approval_id
         )).outcome is AuthorityOutcome.DENIED
+
+
+def test_group_admin_expired_pilot_still_denied(tmp_path, monkeypatch):
+    import pytest
+    from jason_runtime.microsoft_group_admin_activation import PROFILE
+    _group_admin_pilot_clock(monkeypatch, expired=True)
+    monkeypatch.setenv("JASON_M365_GROUP_ADMIN_PROFILE", PROFILE)
+    with pytest.raises(PermissionError, match="M365_GROUP_PILOT_EXPIRED"):
+        build_runtime_application(_settings(tmp_path))
 
 
 def test_group_admin_default_composition_has_no_owner_group_grants(tmp_path, monkeypatch):
