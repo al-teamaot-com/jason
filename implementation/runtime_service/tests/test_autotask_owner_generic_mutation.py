@@ -12,6 +12,7 @@ from connectors.core.contracts import (
     ConnectorContext, ConnectorRequest, ConnectorTransportError,
 )
 from jason_runtime.autotask_procurement import (
+    AutotaskReadbackPending,
     AUTOTASK_PROCUREMENT_PROFILE_ENV,
     OWNER_GENERIC_CAPABILITY, OWNER_GENERIC_PROFILE_ENV,
     OWNER_GENERIC_PROFILE, OWNER_GENERIC_PROVIDER_OPERATION,
@@ -89,7 +90,12 @@ class Transport:
             return {"itemId": self.next_id}
         if url.endswith("/V1.0/NewWidgets") and method in {"PATCH", "PUT"}:
             item_id = kw["json"]["id"]
-            self.items[item_id].update(kw["json"])
+            if method == "PUT":
+                for field in self.fields["fields"]:
+                    if not field.get("isReadOnly"):
+                        self.items[item_id][field["name"]] = kw["json"].get(field["name"])
+            else:
+                self.items[item_id].update(kw["json"])
             return {"itemId": item_id}
         if "/V1.0/NewWidgets/" in url and method == "DELETE":
             del self.items[int(url.rsplit("/", 1)[-1])]
@@ -186,6 +192,7 @@ def test_new_entity_create_then_update_then_delete_provider_readback():
     assert prepared.resource_identifier == "123"
     updated = c.execute_governed_execution(prepared)
     assert updated.data["jasonVerification"]["readbackVerified"] is True
+    assert updated.data["jasonVerification"]["providerAccepted"] is True
     assert transport.items[123]["name"] == "Renamed"
     deleted = c.execute_governed_execution(c.prepare_governed_execution(
         request("delete", resource_id=123)
@@ -297,12 +304,54 @@ def test_field_not_visible_on_readback_is_not_reported_as_verified():
             return value
 
     c = connector(OpaqueFieldTransport())
+    with pytest.raises(AutotaskReadbackPending):
+        c.execute_governed_execution(c.prepare_governed_execution(
+            request("update", {"id": 77, "name": "After"})
+        ))
+    assert c._audit.events[-1][0] == "connector.mutation.accepted"
+
+
+def test_put_requires_explicit_clear_and_patch_preserves_omitted_values():
+    transport = Transport(fields={"fields": FIELDS["fields"] + [{"name": "description"}]})
+    transport.items[77]["description"] = "Preserve this"
+    c = connector(transport)
+    changes = {"id": 77, "name": "After"}
+    with pytest.raises(PermissionError, match="USE_PATCH"):
+        c.execute_governed_execution(c.prepare_governed_execution(request("replace", changes)))
+    assert not any(x["method"] == "PUT" for x in transport.calls)
+    c.execute_governed_execution(c.prepare_governed_execution(request("update", changes)))
+    assert transport.items[77]["description"] == "Preserve this"
     result = c.execute_governed_execution(c.prepare_governed_execution(
-        request("update", {"id": 77, "name": "After"})
-    ))
-    assert result.data["jasonVerification"]["readbackVerified"] is False
-    assert result.data["jasonVerification"]["fieldsNotVerified"] == ["name"]
-    assert result.warnings == ("AUTOTASK_GENERIC_PARTIAL_FIELD_VERIFICATION",)
+        request("replace", {**changes, "description": None})))
+    assert transport.items[77]["description"] is None
+    assert "description" in result.data["jasonVerification"]["fieldsVerified"]
+
+
+def test_put_rechecks_udf_added_after_preparation():
+    c = connector()
+    plan = c.prepare_governed_execution(request("replace", {"id": 77, "name": "After"}))
+    c._transport.items[77]["userDefinedFields"] = [{"name": "Site", "value": "Keep"}]
+    with pytest.raises(PermissionError, match="CLEAR_UDF"):
+        c.execute_governed_execution(plan)
+    assert not any(x["method"] == "PUT" for x in c._transport.calls)
+
+
+def test_accepted_create_timeout_preserves_receipt_without_second_post():
+    class Delayed(Transport):
+        def request(self, **kw):
+            if kw["url"].endswith("/NewWidgets/123"):
+                raise ConnectorTransportError("read unavailable")
+            return super().request(**kw)
+
+    c = connector(Delayed())
+    with pytest.raises(AutotaskReadbackPending):
+        c.execute_governed_execution(c.prepare_governed_execution(
+            request("create", {"name": "New", "parentID": 1})))
+    assert len([x for x in c._transport.calls if x["method"] == "POST"]) == 1
+    assert c._audit.events[-1][1]["resourceId"] == 123
+    assert [x[0] for x in c._audit.events] == [
+        "connector.mutation.requested", "connector.mutation.accepted",
+    ]
 
 
 def test_bad_activation_profile_denied_before_network(monkeypatch):

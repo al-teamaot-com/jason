@@ -1293,6 +1293,45 @@ def _shared_teams_required(app=None):
     return mode == "enforced" or getattr(app, "universal_approval_handler", None) is not None
 
 
+def _retained_autotask_result(handler, pending, approval_id):
+    """Read one exact completed step without issuing a new execution claim."""
+    from dataclasses import replace
+
+    proposal = handler.proposals.require(approval_id)
+    handler.requests.verify_proposal(proposal)
+    original, = handler.requests.steps(approval_id)
+    if (proposal.approval_id != approval_id
+            or original.capability_name != SERVICE_ENTITY_MUTATE
+            or original.principal_id != pending.principal_id
+            or original.organization_id != pending.organization_id
+            or original.client_id is not None or pending.client_id is not None
+            or original.arguments != pending.arguments):
+        raise PermissionError("AUTOTASK_RETAINED_REQUEST_CHANGED")
+    step = handler.requests.step_result(approval_id, original.execution_id)
+    if not step or step.get("status") != "succeeded":
+        raise PermissionError("AUTOTASK_RETAINED_STEP_UNPROVEN")
+    digest = proposal.plan_fingerprint
+    child_id = "planstep-" + hashlib.sha256(
+        f"{approval_id}|{original.execution_id}|{digest}".encode()).hexdigest()
+    ledger = handler.plan_runner.execution_ledger
+    evidence = ledger.evidence(child_id)
+    if not evidence or not evidence.get("idempotency_key"):
+        raise PermissionError("AUTOTASK_RETAINED_RECEIPT_MISSING")
+    # The ledger also checks the current caller's exact typed intent fingerprint.
+    completed = ledger.completed_plan_result(
+        replace(pending, approval_id=child_id, execution_id=original.execution_id,
+                idempotency_key=evidence["idempotency_key"]),
+        parent_approval_id=approval_id, plan_fingerprint=digest,
+    )
+    principal, org, _ = _verified_autotask_owner_principal()
+    if (principal, org) != (pending.principal_id, pending.organization_id):
+        raise PermissionError("AUTOTASK_RETAINED_IDENTITY_CHANGED")
+    projected = _project_action_result(SERVICE_ENTITY_MUTATE, completed.output)
+    if projected.get("readback_verified") is not True or projected.get("provider_response_denied"):
+        raise PermissionError("AUTOTASK_RETAINED_PROOF_UNAVAILABLE")
+    return projected
+
+
 def _request_shared_teams_approval(
     app, *, capability_name, principal, organization, client_id,
     execution_id, correlation_id, arguments, risk, policy_ids, request_key=None,
@@ -1348,7 +1387,7 @@ def _request_shared_teams_approval(
         instruction = "This exact request is closed. A deliberately new operation needs a fresh request key and a new approval."
     elif state in {"blocked", "indeterminate"}:
         instruction = "The existing request is retained. Reconcile its recorded outcome before a new operation."
-    return {
+    response = {
         "status": state, "capability": capability_name,
         "approval_id": result["approval_id"], "channel": "microsoft_teams",
         "correlation_id": correlation_id, "executed": False, "request_only": True,
@@ -1356,6 +1395,15 @@ def _request_shared_teams_approval(
         "reason_codes": [result["reason_code"]] if result.get("reason_code") else [],
         "instruction": instruction,
     }
+    if capability_name == SERVICE_ENTITY_MUTATE and state == "completed":
+        try:
+            if result.get("retained") is not True:
+                raise PermissionError("AUTOTASK_RETAINED_RECEIPT_REQUIRED")
+            response["result"] = _retained_autotask_result(handler, pending, result["approval_id"])
+        except (AttributeError, LookupError, OSError, RuntimeError, TypeError, ValueError, sqlite3.Error):
+            response.update(status="indeterminate", error_code="AUTOTASK_RETAINED_RESULT_UNAVAILABLE",
+                            instruction="Verify the original receipt before any further action.")
+    return response
 
 
 def _governed_internal_note_create(
@@ -2154,8 +2202,8 @@ def _governed_datto_threat_correlation_read(
 
 
 _AUTOTASK_OWNER_PROTECTED_KEYS = frozenset({
-    "password", "secret", "apikey", "api_key", "access_token", "refresh_token",
-    "credential", "client_secret", "private_key", "authorization",
+    "password", "secret", "apikey", "accesstoken", "refreshtoken",
+    "credential", "clientsecret", "privatekey", "authorization", "apiintegrationcode",
 })
 
 
@@ -2173,7 +2221,7 @@ def _owner_authorized_provider_response(value: Any) -> tuple[Any, tuple[str, ...
                 if not isinstance(key, str):
                     raise ValueError("AUTOTASK_OWNER_RESPONSE_KEY_INVALID")
                 subpath = f"{path}.{key}" if path else key
-                if key.casefold().replace("-", "_") in _AUTOTASK_OWNER_PROTECTED_KEYS:
+                if key.casefold().replace("-", "").replace("_", "") in _AUTOTASK_OWNER_PROTECTED_KEYS:
                     redacted.append(subpath)
                     output[key] = "[protected credential]"
                 else:
@@ -2212,18 +2260,19 @@ def _project_action_result(
             result["verification_available"] = False
             return result
         result["verification_available"] = True
-        result["readback_verified"] = bool(verification.get("readbackVerified"))
+        result["readback_verified"] = verification.get("readbackVerified") is True
         result["resource_id"] = _safe(verification.get("resourceId"))
         result["entity"] = _safe(verification.get("entity"))
         result["operation"] = _safe(verification.get("operation"))
         result["fields_verified"] = _safe(verification.get("fieldsVerified"))
         result["fields_not_verified"] = _safe(verification.get("fieldsNotVerified"))
-        result["provider_accepted"] = bool(verification.get("providerAccepted", False))
+        result["provider_accepted"] = verification.get("providerAccepted") is True
+        result["verification_kind"] = _safe(verification.get("verificationKind"))
         if isinstance(data.get("providerResponse"), (Mapping, list)):
             raw_data = data["providerResponse"]
         else:
             raw_data = {k: v for k, v in data.items() if k != "jasonVerification"}
-        if raw_data:
+        if raw_data or "providerResponse" in data:
             try:
                 verified_owner, verified_org, _ = _verified_autotask_owner_principal()
                 principal, organization, assurance, client_id = _authenticated_write_identity()
@@ -2235,6 +2284,8 @@ def _project_action_result(
                 return result
             full_response, protected_fields = _owner_authorized_provider_response(raw_data)
             result["provider_response"] = full_response
+            if verification.get("nextPage"):
+                result["next_page"] = verification["nextPage"]
             result["protected_credential_fields"] = list(protected_fields)
             result["raw_provider_evidence_exposed"] = not bool(protected_fields)
         return result

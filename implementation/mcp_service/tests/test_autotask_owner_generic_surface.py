@@ -117,7 +117,9 @@ def test_provider_response_protects_only_explicit_credentials_not_other_data(mon
         "data": {
             "providerResponse": {
                 "email": "owner@example.invalid", "description": "complete",
-                "nested": {"Secret": "do-not-expose", "value": "keep"},
+                "nested": {"Secret": "do-not-expose", "value": "keep",
+                           "accessToken": "private", "client_secret": "private",
+                           "API-Integration-Code": "private"},
             },
             "jasonVerification": {"readbackVerified": True},
         },
@@ -126,7 +128,9 @@ def test_provider_response_protects_only_explicit_credentials_not_other_data(mon
     assert response["provider_response"]["email"] == "owner@example.invalid"
     assert response["provider_response"]["nested"]["Secret"] == "[protected credential]"
     assert response["provider_response"]["nested"]["value"] == "keep"
-    assert response["protected_credential_fields"] == ["nested.Secret"]
+    assert response["protected_credential_fields"] == [
+        "nested.Secret", "nested.accessToken", "nested.client_secret", "nested.API-Integration-Code"]
+    assert "private" not in repr(response)
     assert response["raw_provider_evidence_exposed"] is False
 
 
