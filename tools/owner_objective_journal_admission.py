@@ -615,10 +615,12 @@ class RetainedJournalAdmission:
         snapshots = [event["observed"]["reservations"] for event in row["history"]
                      if event["cycle"] == row["cycle"] and event["phase"] == "arming"]
         need(len(snapshots) == 1, "ORIGINAL_ADMISSION_SNAPSHOT")
-        original = {entry[0] for entry in snapshots[0]}
+        # Remaining bytes and provider-start state are part of the reservation.
+        # A completed row may disappear. A surviving row must match exactly.
+        original = {tuple(entry) for entry in snapshots[0]}
         current = state["reservations"]
         need(len(current) == state["reservation_count"] <= 128, "EXACT_RESERVATION_READBACK")
-        return ({entry[0] for entry in current} <= original
+        return (all(tuple(entry) in original for entry in current)
                 and len(self.host.historical_reservations(current)) == len(current))
 
     def _load(self):
