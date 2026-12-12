@@ -44,6 +44,7 @@ from jason_runtime.it_glue_record_management import (
     current_msa_write_gate_from_environment,
     build_it_glue_write_invoker,
     register_it_glue_write_foundation,
+    build_it_glue_write_operation_manifest,
     register_it_glue_write_invoker,
 )
 from connectors.kyocera_kfs.connector import KyoceraKfsConnector
@@ -1807,6 +1808,10 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
     it_glue_write_activation = register_it_glue_write_foundation(
         capabilities=capabilities, providers=providers, now=now,
     )
+    if it_glue_write_activation.enabled:
+        integration_broker.register(build_it_glue_write_operation_manifest(
+            capabilities=capabilities, activation=it_glue_write_activation,
+        ))
     autonomous_completion_notifications_enabled = register_autonomous_completion_foundation(
         capabilities=capabilities,
         providers=providers,
