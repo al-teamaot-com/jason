@@ -255,16 +255,21 @@ def test_new_reviewed_recovery_source_cannot_replace_original_signed_claim(tmp_p
     original.source_sha = original.reviewed_sha = original_revision
     monkeypatch.setattr(once, "require_protected_main",
                         lambda source: events.append(("checked_current_main", source)))
+    monkeypatch.setattr(once.sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(once.sys.stdout, "isatty", lambda: True)
     result = once.recover(runtime, CANDIDATE, SCOPE, APPROVAL,
-                          original_candidate=original_revision)
+                          original_candidate=original_revision,
+                          owner_auth=lambda: events.append(("owner_entra_authenticated", True)))
     assert result["status"] == "initial_anchor_admission_rollback_verified"
     assert events[0] == ("checked_current_main", CANDIDATE)
     assert events[1][1] == dict(candidate_sha=original_revision,
         reviewed_sha=original_revision, scope_sha256=SCOPE, approval_id=APPROVAL)
-    assert events[2][0] == "recover"
+    assert events[2] == ("owner_entra_authenticated", True)
+    assert events[3][0] == "recover"
     with pytest.raises(PermissionError, match="ORIGINAL_CONSUMED_SIGNED_INTENT_CHANGED"):
         once.recover(runtime, CANDIDATE, SCOPE, APPROVAL,
-                     original_candidate="b" * 40)
+                     original_candidate="b" * 40,
+                     owner_auth=lambda: pytest.fail("foreign claim triggered Owner login"))
 
 
 @pytest.mark.parametrize("alter",["source","scope","approval","handoff","root_pins"])

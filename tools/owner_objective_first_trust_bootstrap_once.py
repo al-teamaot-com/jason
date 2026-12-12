@@ -350,7 +350,8 @@ def execute(runtime, candidate, scope_sha256, approval_id, *, owner_auth):
 
 
 
-def recover(runtime, candidate, scope_sha256, approval_id, *, original_candidate=None):
+def recover(runtime, candidate, scope_sha256, approval_id, *, original_candidate=None,
+            owner_auth=None):
     """Recover an already consumed, sealed original claim, never authorize new work."""
     original_candidate = candidate if original_candidate is None else original_candidate
     need(HEX40.fullmatch(original_candidate) is not None, "ORIGINAL_SOURCE_REQUIRED")
@@ -358,6 +359,8 @@ def recover(runtime, candidate, scope_sha256, approval_id, *, original_candidate
         # A corrected recovery implementation is independently reviewed on
         # protected main. Its source may not replace or re-sign the old action.
         require_protected_main(candidate)
+        need(sys.stdin.isatty() and sys.stdout.isatty() and callable(owner_auth),
+             "OWNER_INTERACTIVE_AUTH_REQUIRED")
     install, p, anchor, signed, host, reference_fields = runtime
     need(APPROVAL.fullmatch(approval_id) is not None
          and HEX64.fullmatch(scope_sha256) is not None,
@@ -372,6 +375,8 @@ def recover(runtime, candidate, scope_sha256, approval_id, *, original_candidate
     signed.sealed_initial_source_recovery(
         candidate_sha=original_candidate, reviewed_sha=original_candidate,
         scope_sha256=scope_sha256, approval_id=approval_id)
+    if original_candidate != candidate:
+        owner_auth()  # Existing independently pinned Entra Owner; no new grant.
     with anchor.exclusive(p):
         pins, original = anchor.verify_anchor()
         need(pins.get("schema_version") in ("1.0", "3.0")
@@ -406,8 +411,13 @@ def main(argv=None):
     need(args.original_candidate is None or args.recover, "ORIGINAL_SOURCE_RECOVERY_ONLY")
     runtime = root_source(args.candidate, recovery=args.recover)
     if args.recover:
+        if args.original_candidate is not None and args.original_candidate != args.candidate:
+            from tools.scoped_backport_four_unit_drift_reconcile import owner_sign_in
+        else:
+            owner_sign_in = None
         outcome = recover(runtime, args.candidate, args.scope, args.approval_id,
-                          original_candidate=args.original_candidate)
+                          original_candidate=args.original_candidate,
+                          owner_auth=owner_sign_in)
         print(json.dumps(outcome, sort_keys=True))
         return
     if args.inspect:
