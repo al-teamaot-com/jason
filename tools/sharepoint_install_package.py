@@ -178,6 +178,98 @@ def rollback_container(current, before, installed):
     return deepcopy(before)
 
 
+def native_release_review_scope(*, source_sha, baseline, runtime_before,
+                                grafana_before, root_policy_before,
+                                candidate_runtime_image, candidate_sidecar_image):
+    """Pure exact-action material for the EXISTING signed Root controller.
+
+    This does not enroll an action, grant authority, stage a native release,
+    authorize a site, or make a production change. The Root controller must
+    independently source/CI-attest both images, capture private before-images,
+    validate its installed action registry and obtain one exact Owner decision.
+    """
+    plan = installation_plan(source_sha, baseline)
+    need(source_sha != baseline["runtime_source"], "CANDIDATE_IS_LIVE_SOURCE")
+    need(isinstance(candidate_runtime_image, str)
+         and IMAGE.fullmatch(candidate_runtime_image), "RUNTIME_IMAGE_ID")
+    need(isinstance(candidate_sidecar_image, str)
+         and IMAGE.fullmatch(candidate_sidecar_image), "SIDECAR_IMAGE_ID")
+    need(candidate_runtime_image != candidate_sidecar_image,
+         "COMPONENT_IMAGE_ISOLATION")
+
+    policy_delta = policy_changes(root_policy_before)
+    need(policy_delta["additions"] == {
+        "allowed_running_containers": [CONTAINER],
+        "allowed_system_units": [SERVICE, TIMER],
+    }, "PROTECTED_POLICY_TARGETS_ALREADY_PRESENT")
+    runtime_after = container_projection(
+        runtime_before, role="jason-runtime",
+        candidate_image=candidate_runtime_image)
+    grafana_after = container_projection(grafana_before, role="jason-grafana")
+    need(runtime_before["Image"] == baseline["runtime_image"],
+         "RUNTIME_BEFORE_IMAGE_CHANGED")
+    need(grafana_after["Image"] == grafana_before["Image"],
+         "GRAFANA_IMAGE_CHANGE_DENIED")
+
+    target = plan["initial_site_request"]
+    need(target == initial_site_request()
+         and target["other_initial_sites_enabled"] == []
+         and target["independent_owner_approval_recorded"] is False
+         and target["production_applied"] is False,
+         "INITIAL_SITE_AUTHORITY_NOT_GRANTED")
+    need(plan["production_authority"] is False
+         and plan["production_ready"] is False
+         and plan["production_changes_performed"] is False,
+         "REVIEW_PACKAGE_NOT_PRODUCTION_AUTHORITY")
+
+    def fingerprint(value):
+        return digest(canonical(value))
+
+    # The private before-images, exact candidate image labels/CI,
+    # signed approval and root journal are checked by the installed Root
+    # controller; they cannot be supplied by a caller's review JSON.
+    return {
+        "schema_version": "1.0",
+        "action": "INSTALL-EXACT-SHAREPOINT-READER",
+        "scope_schema_id": "sharepoint-reader-native-release-v1",
+        "component_id": "coordinated-release",
+        "capability_name": "release.production.native.promote",
+        "capability_version": "2.0.0",
+        "source_sha": source_sha,
+        "rollback_sha": baseline["runtime_source"],
+        "installation_plan_sha256": fingerprint(plan),
+        "candidate_runtime_image": candidate_runtime_image,
+        "candidate_sidecar_image": candidate_sidecar_image,
+        "before_sha256": {
+            "runtime": fingerprint(runtime_before),
+            "grafana": fingerprint(grafana_before),
+            "root_policy_canonical": fingerprint(root_policy_before),
+        },
+        "after_sha256": {
+            "runtime": fingerprint(runtime_after),
+            "grafana": fingerprint(grafana_after),
+            "root_policy_canonical": fingerprint(policy_delta["after"]),
+        },
+        "exact_site_id": target["site_id"],
+        "exact_site_url": target["site_url"],
+        "root_policy_additions": policy_delta["additions"],
+        "discovery_timer": plan["daily_discovery"]["on_calendar"],
+        "owner_signed_exact_action_required": True,
+        "root_source_and_image_attestation_required": True,
+        "private_before_images_and_journal_required": True,
+        "root_raw_before_image_pinned_independently": True,
+        "native_rollback_required": True,
+        "timer_enabled_only_after_acceptance": True,
+        "new_sites_disabled_by_default": True,
+        "provider_financial_writes": False,
+        "standing_authority": False,
+        "native_release_admitted": False,
+        "site_approval_applied": False,
+        "production_ready": False,
+        "production_changes_performed": False,
+    }
+
+
 def installation_plan(source_sha, baseline):
     need(isinstance(source_sha, str) and SHA.fullmatch(source_sha), "EXACT_SOURCE_SHA")
     need(set(baseline) == {"runtime_image", "mcp_image", "runtime_source", "observed_at"},
