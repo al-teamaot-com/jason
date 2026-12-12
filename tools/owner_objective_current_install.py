@@ -1210,6 +1210,12 @@ class RefreshHost(Host):
 
     def _initial_teams_predecessor(self, row):
         """Read the original typed Teams history, never mint or reuse authority."""
+        # Historical signed Teams verification imports its already installed
+        # native transport. An isolated sealed installer omits that namespace;
+        # resolve only the existing Root-owned directory before that import.
+        root_dir(NATIVE)
+        root_dir(NATIVE / "tools")
+        sys.path.append(str(NATIVE))
         from tools import owner_objective_initial_anchor_teams as signed
         from tools import owner_objective_maintenance_anchor as fixed
         p = self.p

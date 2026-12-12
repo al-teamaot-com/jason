@@ -1671,3 +1671,73 @@ def test_busy_observation_never_waits_after_original_durable_consumption(
     assert not (c.p.LEDGER/(c.plan.digest+".intent.json")).exists()
     assert all((file.path.read_bytes() if file.path.exists() else None) == file.before
                for file in c.plan.files)
+
+
+def test_original_teams_predecessor_finds_root_native_without_pythonpath(tmp_path):
+    """Reproduce the sealed `python -I -B` historical-predecessor import.
+
+    The stage is a namespace package and intentionally lacks the independently
+    installed native module. Use the real method's AST, not an adjusted copy;
+    the synthetic native root only supplies the pre-existing read-only import.
+    """
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    stage = tmp_path / "sealed-stage"
+    native = tmp_path / "installed-native"
+    (stage / "tools").mkdir(parents=True)
+    (native / "tools").mkdir(parents=True)
+    (stage / "tools/owner_objective_initial_anchor_teams.py").write_text(
+        "from tools.scoped_backport_coordinated import teams_reference\n"
+        "def restore_teams_initial_anchor_intent(row):\n"
+        "    raise RuntimeError('ORIGINAL_TEAMS_IMPORT_REACHED')\n"
+    )
+    (stage / "tools/owner_objective_maintenance_anchor.py").write_text(
+        "# Existing independently pinned fixed Root anchor.\n"
+    )
+    (native / "tools/scoped_backport_coordinated.py").write_text(
+        "teams_reference = object()\n"
+    )
+    source = Path(__file__).resolve().parents[1] / "owner_objective_current_install.py"
+    script = '''
+import ast
+import importlib.util
+import sys
+from pathlib import Path
+
+stage, native, source = map(Path, sys.argv[1:])
+sys.path.insert(0, str(stage))
+assert importlib.util.find_spec("tools.scoped_backport_coordinated") is None
+node = ast.parse(source.read_text())
+cls = next(n for n in node.body if isinstance(n, ast.ClassDef) and n.name == "RefreshHost")
+method = next(n for n in cls.body if isinstance(n, ast.FunctionDef)
+              and n.name == "_initial_teams_predecessor")
+proxy = ast.ClassDef(name="OriginalHistoryProbe", bases=[], keywords=[],
+                     body=[method], decorator_list=[])
+module = ast.fix_missing_locations(ast.Module(body=[proxy], type_ignores=[]))
+trusted = []
+def root_dir(path):
+    assert path in (native, native / "tools") and path.is_dir()
+    trusted.append(path)
+context = {"sys": sys, "NATIVE": native, "root_dir": root_dir}
+exec(compile(module, str(source), "exec"), context)
+probe = context["OriginalHistoryProbe"]()
+probe.p = object()
+try:
+    probe._initial_teams_predecessor({})
+except RuntimeError as exc:
+    assert str(exc) == "ORIGINAL_TEAMS_IMPORT_REACHED", repr(exc)
+else:
+    raise AssertionError("historical Teams import did not run")
+assert trusted == [native, native / "tools"], trusted
+spec = importlib.util.find_spec("tools.scoped_backport_coordinated")
+assert spec is not None and Path(spec.origin) == native / "tools/scoped_backport_coordinated.py"
+print("ORIGINAL_SIGNED_TEAMS_ISOLATED_IMPORT=PASS")
+'''
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", script, str(stage), str(native), str(source)],
+        capture_output=True, text=True, timeout=20,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "ORIGINAL_SIGNED_TEAMS_ISOLATED_IMPORT=PASS" in result.stdout
