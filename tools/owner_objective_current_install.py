@@ -2934,7 +2934,8 @@ class InitialAnchorHost(RefreshHost):
                          and json.loads(progress).get("reason_code") in
                              ("native_readback_required","native_verified_receipt_pending",
                               "native_readback_ProviderOutcomeIndeterminate",
-                              "native_readback_ObjectiveRootRequestDenied")
+                              "native_readback_ObjectiveRootRequestDenied",
+                              "native_independent_handoff_pending")
                          and isinstance(material,dict) and len(requests)==1
                          and requests[0]["arguments"].get("scope_sha256")==
                              own_claim["scope_sha256"]
