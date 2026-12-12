@@ -277,6 +277,9 @@ def completed_teams_initial(gateway_case, tmp_path, monkeypatch):
     before = json.loads(next(f.before for f in plan.files if f.path == p.CONFIG))
     pins = {"independently_verified_fixture": True}
     context_calls = []
+    # Historical predecessor must select the independently installed anchor.
+    # The disposable root fixture substitutes this precise trusted module.
+    monkeypatch.setattr(native.old.RefreshHost, "_installed_original_anchor", lambda self: fixed)
     monkeypatch.setattr(fixed, "verify_anchor", lambda: (pins, p))
     def context(module, actual_pins, *, retained_config=None):
         assert module is p and actual_pins is pins and retained_config == before

@@ -1724,6 +1724,7 @@ context = {"sys": sys, "NATIVE": native, "root_dir": root_dir}
 exec(compile(module, str(source), "exec"), context)
 probe = context["OriginalHistoryProbe"]()
 probe.p = object()
+probe._installed_original_anchor = lambda: None
 try:
     probe._initial_teams_predecessor({})
 except RuntimeError as exc:
@@ -1741,3 +1742,25 @@ print("ORIGINAL_SIGNED_TEAMS_ISOLATED_IMPORT=PASS")
     )
     assert result.returncode == 0, result.stderr
     assert "ORIGINAL_SIGNED_TEAMS_ISOLATED_IMPORT=PASS" in result.stdout
+
+
+def test_historical_root_anchor_resolves_independent_installed_file(tmp_path, monkeypatch):
+    """Historical proof loads the fixed installed anchor, never its staged twin."""
+    from types import SimpleNamespace
+    from tools import owner_objective_current_install as install
+
+    entry = tmp_path / "independent-anchor" / "tools" / "owner_objective_maintenance_anchor.py"
+    entry.parent.mkdir(parents=True)
+    entry.write_text("ORIGINAL_ANCHOR_SENTINEL = True\n")
+    calls = []
+    def pinned_read(path, uid, mode, maximum=1_000_000):
+        calls.append((path, uid, mode, maximum))
+        assert path == entry and (uid, mode) == (0, 0o444)
+        return entry.read_bytes()
+    monkeypatch.setattr(install, "read", pinned_read)
+    host = object.__new__(install.RefreshHost)
+    host.p = SimpleNamespace(ANCHOR=entry.parent.parent)
+    loaded = host._installed_original_anchor()
+    assert loaded.__file__ == str(entry)
+    assert loaded.ORIGINAL_ANCHOR_SENTINEL is True
+    assert calls == [(entry, 0, 0o444, 1_000_000)]

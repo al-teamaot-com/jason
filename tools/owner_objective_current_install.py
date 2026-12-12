@@ -1208,6 +1208,23 @@ class RefreshHost(Host):
             str(result_path): p.hash_bytes(result_raw),
         }
 
+    def _installed_original_anchor(self):
+        """Load only the independently installed Root anchor for history proof."""
+        import importlib.util
+        entry = self.p.ANCHOR / "tools/owner_objective_maintenance_anchor.py"
+        # The staged Git-identical module is NOT the installed trust root.
+        # Validate the existing installed directory and immutable file before
+        # using the same explicit-path loader as first-trust-bootstrap-once.
+        read(entry, 0, 0o444, maximum=1_000_000)
+        spec = importlib.util.spec_from_file_location(
+            "_jason_original_installed_history_anchor", entry)
+        need(spec is not None and spec.loader is not None,
+             "ORIGINAL_INSTALLED_ANCHOR_LOADER")
+        anchor = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(anchor)
+        need(Path(anchor.__file__) == entry, "ORIGINAL_INSTALLED_ANCHOR_PATH")
+        return anchor
+
     def _initial_teams_predecessor(self, row):
         """Read the original typed Teams history, never mint or reuse authority."""
         # Historical signed Teams verification imports its already installed
@@ -1217,7 +1234,7 @@ class RefreshHost(Host):
         root_dir(NATIVE / "tools")
         sys.path.append(str(NATIVE))
         from tools import owner_objective_initial_anchor_teams as signed
-        from tools import owner_objective_maintenance_anchor as fixed
+        fixed = self._installed_original_anchor()
         p = self.p
         plan, reference = signed.restore_teams_initial_anchor_intent(row)
         need(read(p.LEDGER/(reference["approval_id"]+".initial-teams-consumed.json"),
