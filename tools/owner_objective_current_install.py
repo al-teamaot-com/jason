@@ -3175,6 +3175,68 @@ class InitialAnchorHost(RefreshHost):
                                         (approval_id,)).fetchone() is None,
                              "INITIAL_ORIGINAL_APPROVAL_STILL_ACTIVE")
                     continue
+                if records[approval_id]["status"] == "verified_rolled_back":
+                    # The installed Root store independently authenticated the
+                    # original signed claim and verified its immutable rollback
+                    # receipt above. A rollback is terminal, never a success or
+                    # reusable authorization. Require the canonical failed step
+                    # and exact original signed approval to agree with Root.
+                    result = db.execute(
+                        "SELECT execution_id,result_json FROM universal_plan_step_results "
+                        "WHERE approval_id=?", (approval_id,)).fetchall()
+                    receipt = db.execute(
+                        "SELECT response_json FROM approval_decision_receipts "
+                        "WHERE approval_id=?", (approval_id,)).fetchall()
+                    grant = db.execute(
+                        "SELECT plan_id,approver,fingerprint,scope_json,decided_at "
+                        "FROM plan_grants WHERE approval_id=?", (approval_id,)).fetchall()
+                    progress_doc = json.loads(progress) if progress else {}
+                    expiry = datetime.fromisoformat(proposal["scope"]["expires_at"])
+                    original = json.loads(read(p.PRIVATE / approval_id /
+                                               "enrollment.json", 0, 0o600))
+                    retained = json.loads(read(p.PRIVATE / approval_id /
+                                               "verified-decision.json", 0, 0o600))
+                    decision = json.loads(receipt[0][0]) if len(receipt) == 1 else {}
+                    step = json.loads(result[0][1]) if len(result) == 1 else {}
+                    row = grant[0] if len(grant) == 1 else ()
+                    names = set(records[approval_id]["records"])
+                    execution = approval_id + "-0"
+                    need(phase == "blocked" and progress_doc.get("reason_code") ==
+                             "native_verified_rolled_back"
+                         and progress_doc.get("completed_steps") == 0
+                         and progress_doc.get("current_execution_id") == execution
+                         and len(requests) == 1 and expiry.tzinfo is not None
+                         and datetime.now(timezone.utc) >= expiry
+                         and original.get("approval_id") == approval_id
+                         and original.get("material") == material
+                         and proposal["scope"]["expires_at"] ==
+                             original["material"]["scope"]["expires_at"]
+                         and {"enrollment.json", "verified-decision.json",
+                              "claim-0.json", "rolled-back-0.json"} <= names
+                         and not ({"outcome-0.json", "not-started-0.json"} & names)
+                         and len(result) == 1 and result[0][0] == execution
+                         and step.get("execution_id") == execution
+                         and step.get("status") == "failed"
+                         and step.get("stage") == "failed"
+                         and len(receipt) == 1
+                         and decision.get("approval_id") == approval_id
+                         and decision.get("decision") == "approve"
+                         and decision.get("channel") == "microsoft_teams"
+                         and decision.get("authentication_evidence_hash") ==
+                             retained.get("evidence_sha256")
+                         and decision.get("channel_response_id") ==
+                             retained.get("signed_envelope", {}).get("message_id")
+                         and len(row) == 5 and row[0] == "plan-" + approval_id
+                         and row[1] == decision.get("approver_identity_id")
+                         and row[2] == original.get("plan_fingerprint")
+                         and json.loads(row[3]) == proposal["scope"]
+                         and datetime.fromisoformat(row[4]) <= expiry
+                         and datetime.fromisoformat(decision["decided_at"]) <= expiry
+                         and db.execute("SELECT 1 FROM approval_continuation_claims "
+                                        "WHERE approval_id=? LIMIT 1",
+                                        (approval_id,)).fetchone() is None,
+                         "INITIAL_ROLLBACK_CANONICAL_TERMINAL")
+                    continue
                 if phase in ("completed", "denied"):
                     continue
                 need(phase == "blocked" and json.loads(progress).get("reason_code") == "native_expired_verified_not_started"
