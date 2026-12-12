@@ -1724,7 +1724,7 @@ context = {"sys": sys, "NATIVE": native, "root_dir": root_dir}
 exec(compile(module, str(source), "exec"), context)
 probe = context["OriginalHistoryProbe"]()
 probe.p = object()
-probe._installed_original_anchor = lambda: None
+probe._installed_original_anchor = lambda: type("Installed",(),{"verify_anchor": lambda self: ({},None)})()
 try:
     probe._initial_teams_predecessor({})
 except RuntimeError as exc:
@@ -1764,3 +1764,65 @@ def test_historical_root_anchor_resolves_independent_installed_file(tmp_path, mo
     assert loaded.__file__ == str(entry)
     assert loaded.ORIGINAL_ANCHOR_SENTINEL is True
     assert calls == [(entry, 0, 0o444, 1_000_000)]
+
+
+def test_historical_teams_store_selected_after_installed_anchor_verification(tmp_path):
+    """The real historical inspection method must not cache the staged Root store."""
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    stage = tmp_path / "reviewed-stage"
+    installed = tmp_path / "installed-anchor"
+    native = tmp_path / "installed-native"
+    for p in (stage / "tools", installed / "tools", native / "tools"):
+        p.mkdir(parents=True)
+    (stage / "tools/owner_objective_initial_anchor_teams.py").write_text(
+        "from tools.pmv4_teams_objective_store import SOURCE\n"
+        "def restore_teams_initial_anchor_intent(row):\n"
+        "    raise RuntimeError('selected:' + SOURCE)\n"
+    )
+    (stage / "tools/pmv4_teams_objective_store.py").write_text("SOURCE='STAGED_REJECTED'\n")
+    (installed / "tools/pmv4_teams_objective_store.py").write_text("SOURCE='INSTALLED_TRUSTED'\n")
+    source = Path(__file__).resolve().parents[1] / "owner_objective_current_install.py"
+    script = '''
+import ast
+import sys
+from pathlib import Path
+stage, installed, native, source = map(Path, sys.argv[1:])
+sys.path.insert(0,str(stage))
+import tools
+node = ast.parse(source.read_text())
+cls = next(x for x in node.body if isinstance(x,ast.ClassDef) and x.name=="RefreshHost")
+method = next(x for x in cls.body if isinstance(x,ast.FunctionDef)
+              and x.name=="_initial_teams_predecessor")
+proxy = ast.ClassDef(name="HistoricalProbe",bases=[],keywords=[],body=[method],decorator_list=[])
+module = ast.fix_missing_locations(ast.Module(body=[proxy],type_ignores=[]))
+class Installed:
+    def verify_anchor(self):
+        sys.path[:0]=[str(installed),str(native)]
+        return {"trusted":True},None
+class Host:
+    def _installed_original_anchor(self):
+        return Installed()
+context={"sys":sys,"NATIVE":native,"root_dir":lambda p:None}
+exec(compile(module,str(source),"exec"),context)
+probe=context["HistoricalProbe"]()
+probe._installed_original_anchor=Host()._installed_original_anchor
+probe.p=object()
+try:
+    probe._initial_teams_predecessor({})
+except RuntimeError as exc:
+    assert str(exc)=="selected:INSTALLED_TRUSTED",str(exc)
+else:
+    raise AssertionError("historical source import missing")
+assert Path(sys.modules["tools.pmv4_teams_objective_store"].__file__)==installed/"tools/pmv4_teams_objective_store.py"
+assert Path(sys.modules["tools.owner_objective_initial_anchor_teams"].__file__)==stage/"tools/owner_objective_initial_anchor_teams.py"
+print('SIGNED_HISTORY_STORE_MODULE=INSTALLED_PINNED')
+'''
+    result = subprocess.run(
+        [sys.executable,"-I","-B","-c",script,str(stage),str(installed),str(native),str(source)],
+        capture_output=True,text=True,timeout=20,
+    )
+    assert result.returncode==0,result.stderr
+    assert 'SIGNED_HISTORY_STORE_MODULE=INSTALLED_PINNED' in result.stdout
