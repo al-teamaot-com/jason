@@ -8969,10 +8969,11 @@ def constant_contact_excel_preview(
     source_reference: str,
     filename: str,
     list_ids: list[str],
+    column_mapping: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Preview a SHA-verified XLSX attachment in the disabled-by-default pilot.
+    """Preview a SHA-verified CSV/XLSX attachment in the disabled-by-default pilot.
 
-    Supply exact original XLSX bytes as base64, not reconstructed contact rows.
+    Supply exact original file bytes as base64, not reconstructed contact rows.
     This is a provider-read preview, NOT an upload or write authorization.
     """
     identity = _constant_contact_mcp_identity()
@@ -8985,6 +8986,7 @@ def constant_contact_excel_preview(
             source_reference=source_reference,
             filename=filename,
             list_ids=tuple(list_ids),
+            **({"column_mapping": column_mapping} if column_mapping is not None else {}),
         )
     except PermissionError:
         return {"status": "denied", "error_code": "constant_contact_not_authorized"}
