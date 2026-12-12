@@ -54,6 +54,14 @@ def test_main_rejects_unsigned_apply_without_loading_root(monkeypatch):
         once.main(["--candidate", CANDIDATE, "--scope", SCOPE, "--apply"])
 
 
+def test_original_claim_revision_can_only_be_selected_for_signed_recovery(monkeypatch):
+    monkeypatch.setattr(once, "root_source",
+                        lambda *a, **k: pytest.fail("unverified root source imported"))
+    with pytest.raises(PermissionError, match="ORIGINAL_SOURCE_RECOVERY_ONLY"):
+        once.main(["--candidate", CANDIDATE, "--scope", SCOPE,
+                   "--original-candidate", "0" * 40, "--inspect"])
+
+
 def test_main_does_not_use_owner_approval_in_read_only_mode(monkeypatch):
     monkeypatch.setattr(once, "root_source",
                         lambda candidate: pytest.fail("unverified Root source imported"))
@@ -239,6 +247,29 @@ def test_original_signed_root_intent_can_recover_without_new_owner_vote(tmp_path
     assert events[0][1]=={
         "candidate_sha":CANDIDATE,"reviewed_sha":CANDIDATE,
         "scope_sha256":SCOPE,"approval_id":APPROVAL}
+
+
+def test_new_reviewed_recovery_source_cannot_replace_original_signed_claim(tmp_path, monkeypatch):
+    runtime, events, original = recovery_fixture(tmp_path)
+    original_revision = "a" * 40
+    original.source_sha = original.reviewed_sha = original_revision
+    monkeypatch.setattr(once, "require_protected_main",
+                        lambda source: events.append(("checked_current_main", source)))
+    monkeypatch.setattr(once.sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(once.sys.stdout, "isatty", lambda: True)
+    result = once.recover(runtime, CANDIDATE, SCOPE, APPROVAL,
+                          original_candidate=original_revision,
+                          owner_auth=lambda: events.append(("owner_entra_authenticated", True)))
+    assert result["status"] == "initial_anchor_admission_rollback_verified"
+    assert events[0] == ("checked_current_main", CANDIDATE)
+    assert events[1][1] == dict(candidate_sha=original_revision,
+        reviewed_sha=original_revision, scope_sha256=SCOPE, approval_id=APPROVAL)
+    assert events[2] == ("owner_entra_authenticated", True)
+    assert events[3][0] == "recover"
+    with pytest.raises(PermissionError, match="ORIGINAL_CONSUMED_SIGNED_INTENT_CHANGED"):
+        once.recover(runtime, CANDIDATE, SCOPE, APPROVAL,
+                     original_candidate="b" * 40,
+                     owner_auth=lambda: pytest.fail("foreign claim triggered Owner login"))
 
 
 @pytest.mark.parametrize("alter",["source","scope","approval","handoff","root_pins"])

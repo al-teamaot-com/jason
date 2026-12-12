@@ -67,6 +67,38 @@ def fake_native(test_case,tmp_path,monkeypatch):
     return host,plan,ref,events
 
 
+@pytest.mark.parametrize("fault", ["none", "worker_running", "changed_root", "unhealthy_consumer", "journal_not_resumed"])
+def test_original_consumed_noeffect_rollback_requires_exact_unchanged_readback(fake_native, monkeypatch, fault):
+    host, plan, reference, events = fake_native
+    host._initial_row = {"fixture": "retained_original_teams"}
+    host._initial_recovery = True
+    monkeypatch.setattr(host, "_retained", lambda _: events.append("original_signed_claim"))
+    monkeypatch.setattr(host, "ready", lambda _: False)
+    monkeypatch.setattr(native.old, "state", lambda unit: "active" if fault == "worker_running" else "inactive")
+    def root_files(*args, **kwargs):
+        events.append("root_files")
+        if fault == "changed_root":
+            raise PermissionError("EXACT_ROOT_IMAGE_DRIFT")
+    def consumers(*args, **kwargs):
+        events.append("original_consumers")
+        if fault == "unhealthy_consumer":
+            raise PermissionError("ORIGINAL_CONSUMER_DRIFT")
+    monkeypatch.setattr(host, "verify_files", root_files)
+    monkeypatch.setattr(host, "verify_consumers", consumers)
+    monkeypatch.setattr(host, "verify_native", lambda *a, **kw: events.append("native_before_image"))
+    def journal():
+        events.append("journal_resumed_readback")
+        if fault == "journal_not_resumed":
+            raise PermissionError("EXACT_ADMISSION_NOT_RESTORED")
+    monkeypatch.setattr(host, "_journal", lambda _: SimpleNamespace(assert_restored=journal))
+    if fault == "none":
+        assert host._verified_unapplied_original(plan) is True
+        assert events[-4:] == ["root_files", "original_consumers", "native_before_image", "journal_resumed_readback"]
+    else:
+        with pytest.raises(PermissionError):
+            host._verified_unapplied_original(plan)
+
+
 def test_original_teams_reuses_existing_root_transaction_only_after_immutable_journal(
     fake_native,
 ):
