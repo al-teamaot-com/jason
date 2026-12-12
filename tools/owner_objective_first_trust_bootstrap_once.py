@@ -350,8 +350,14 @@ def execute(runtime, candidate, scope_sha256, approval_id, *, owner_auth):
 
 
 
-def recover(runtime, candidate, scope_sha256, approval_id):
-    """Recover ONLY an already durably consumed original Teams Root intent."""
+def recover(runtime, candidate, scope_sha256, approval_id, *, original_candidate=None):
+    """Recover an already consumed, sealed original claim, never authorize new work."""
+    original_candidate = candidate if original_candidate is None else original_candidate
+    need(HEX40.fullmatch(original_candidate) is not None, "ORIGINAL_SOURCE_REQUIRED")
+    if original_candidate != candidate:
+        # A corrected recovery implementation is independently reviewed on
+        # protected main. Its source may not replace or re-sign the old action.
+        require_protected_main(candidate)
     install, p, anchor, signed, host, reference_fields = runtime
     need(APPROVAL.fullmatch(approval_id) is not None
          and HEX64.fullmatch(scope_sha256) is not None,
@@ -359,12 +365,12 @@ def recover(runtime, candidate, scope_sha256, approval_id):
     path = p.LEDGER / (approval_id + ".initial-teams-consumed.json")
     row = json.loads(install.read(path, 0, 0o400, maximum=16_000_000))
     prior, reference = signed.restore_teams_initial_anchor_intent(row)
-    need(prior.source_sha == prior.reviewed_sha == candidate
+    need(prior.source_sha == prior.reviewed_sha == original_candidate
          and prior.digest == scope_sha256
          and reference_fields(reference)["approval_id"] == approval_id,
          "ORIGINAL_CONSUMED_SIGNED_INTENT_CHANGED")
     signed.sealed_initial_source_recovery(
-        candidate_sha=candidate, reviewed_sha=candidate,
+        candidate_sha=original_candidate, reviewed_sha=original_candidate,
         scope_sha256=scope_sha256, approval_id=approval_id)
     with anchor.exclusive(p):
         pins, original = anchor.verify_anchor()
@@ -385,6 +391,7 @@ def main(argv=None):
     parser.add_argument("--candidate", required=True)
     parser.add_argument("--scope", required=True)
     parser.add_argument("--approval-id")
+    parser.add_argument("--original-candidate")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--inspect", action="store_true")
     mode.add_argument("--apply", action="store_true")
@@ -396,9 +403,11 @@ def main(argv=None):
         need(args.approval_id is not None, "ORIGINAL_TEAMS_APPROVAL_REQUIRED")
     else:
         need(args.approval_id is None, "INSPECT_NEVER_USES_APPROVAL")
+    need(args.original_candidate is None or args.recover, "ORIGINAL_SOURCE_RECOVERY_ONLY")
     runtime = root_source(args.candidate, recovery=args.recover)
     if args.recover:
-        outcome = recover(runtime, args.candidate, args.scope, args.approval_id)
+        outcome = recover(runtime, args.candidate, args.scope, args.approval_id,
+                          original_candidate=args.original_candidate)
         print(json.dumps(outcome, sort_keys=True))
         return
     if args.inspect:
