@@ -257,7 +257,23 @@ def test_search_pagination_follows_provider_cursor_without_restarting_at_page_on
     )
     assert [a["id"] for a in second["items"]] == ["second"]
     assert transport.calls[1]["params"]["$skip"] == "1"
-    assert second["coverage_complete"] is False  # exact page size: conservative
+    assert second["coverage_complete"] is True  # no nextLink means final page
+
+
+def test_shared_mail_search_supports_nonfinancial_body_and_subject_queries():
+    """The generic Graph reader is not an invoice/statement-specific search."""
+    for term in ("internet outage", "employee onboarding"):
+        transport = Transport({"value": [{"id": "message-1", "subject": term}]})
+        reader = MicrosoftGraphMailboxReader(tokens=Tokens(), transport=transport)
+        result = reader.search_messages(
+            microsoft_tenant_id="tenant-1",
+            mailbox="buyer@teamaot.com",
+            maximum_records=1,
+            search_text=term,
+        )
+        assert transport.calls[0]["params"]["$search"] == term
+        assert result["coverage_complete"] is True
+        assert result["items"][0]["id"] == "message-1"
 
 
 def test_search_cursor_cannot_switch_mailboxes_or_change_query():
