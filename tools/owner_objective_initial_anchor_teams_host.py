@@ -515,7 +515,8 @@ def dispatch_initial_teams_handoff(p,pins,body):
     root_plan=old.verify_bundle(
         scope["source_sha"],scope["reviewed_sha"],initial_anchor=True,
         recovery_scope=(body["scope_sha256"] if recovering else None),
-        recovery_approval_id=(reference["approval_id"] if recovering else None))
+        recovery_approval_id=(reference["approval_id"] if recovering else None),
+        original_signed_recovery=recovering)
     host=TeamsInitialAnchorHost(
         root_plan,scope["source_sha"],scope["reviewed_sha"],
         decision=decision,pinned_generation=source)
