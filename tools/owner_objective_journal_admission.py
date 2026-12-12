@@ -10,7 +10,7 @@ from __future__ import annotations
 import ast
 import ctypes
 from hashlib import sha256
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 import fcntl
 import importlib
 import json
@@ -38,6 +38,7 @@ POLICY = Path("/etc/jason-owner-release/audit-journal-v1.json")
 ROOT = Path(__file__).resolve().parents[1]
 BARRIERS = ("audit_journal_maintenance_admission", "audit_journal_maintenance_invoking")
 DRAIN_SECONDS = 300
+RETAINED_QUIET_SECONDS = 1800  # older than a bounded provider operation; evidence remains unknown
 SOURCE_FILES = (
     "tools/owner_objective_journal_admission.py",
     "implementation/orchestrator/journal_sql.py",
@@ -178,7 +179,7 @@ def scope_effect(before):
     validate_before(before)
     return dict(kind="temporary-global-governed-admission-pause",
                 journal=str(JOURNAL), exact_before=before,
-                admitted_work="finish-and-reconcile-original-durable-outcomes",
+                admitted_work="reconcile-durable-outcomes-and-retain-unchanged-original-30m-quiet-unknowns",
                 deadline_seconds=DRAIN_SECONDS,
                 local_projection_fence="new-failed-scan-after-owned-pause-same-exclusive-child",
                 local_projection_deadline_seconds=DRAIN_SECONDS,
@@ -444,6 +445,26 @@ class _JournalHost:
     def state(self):
         return self.sql("scoped_admission_state", {"path": str(JOURNAL)})
 
+    def historical_reservations(self, reservations):
+        """Read original archived event times, never reinterpret unknown outcomes."""
+        need(self.profile is not None and len(reservations) <= 128, "BOUNDED_RETAINED_HISTORY")
+        sj = importlib.import_module(_journal().__package__ + ".segmented_journal")
+        store = sj.SegmentedOrchestrationEventStore(self.profile)
+        cutoff = self.utcnow() - timedelta(seconds=RETAINED_QUIET_SECONDS)
+        old = []
+        try:
+            for entry in reservations:
+                events = store.list_by_execution(entry[0])
+                if not events:
+                    continue  # no independently verified archived source
+                newest = max(event.occurred_at for event in events)
+                need(newest.tzinfo is not None, "RETAINED_EVENT_AWARE_TIMESTAMP")
+                if newest <= cutoff:
+                    old.append(entry)
+            return old
+        finally:
+            store.close()
+
     def cas(self, before, scope, enabled):
         return self.sql("scoped_admission_cas", dict(
             path=str(JOURNAL), pin=before["pin"], scope=scope, enabled=enabled))
@@ -588,6 +609,18 @@ class RetainedJournalAdmission:
         state["producers"] = self.host.producers(self.before)
         return state, owned
 
+    def _historical_only(self, state, row):
+        """Allow unchanged, aged original unknowns, never new/admitted work."""
+        need(state["pending_outcomes"] == 0, "UNRECONCILED_DURABLE_OUTCOME")
+        snapshots = [event["observed"]["reservations"] for event in row["history"]
+                     if event["cycle"] == row["cycle"] and event["phase"] == "arming"]
+        need(len(snapshots) == 1, "ORIGINAL_ADMISSION_SNAPSHOT")
+        original = {entry[0] for entry in snapshots[0]}
+        current = state["reservations"]
+        need(len(current) == state["reservation_count"] <= 128, "EXACT_RESERVATION_READBACK")
+        return ({entry[0] for entry in current} <= original
+                and len(self.host.historical_reservations(current)) == len(current))
+
     def _load(self):
         row = self.host.load(self.scope)
         if row is not None:
@@ -644,7 +677,7 @@ class RetainedJournalAdmission:
         while True:
             state, owned = self._check()
             need(state["barriers"] == owned, "OWNED_PAUSE_LOST")
-            if state["reservation_count"] == state["pending_outcomes"] == 0:
+            if state["pending_outcomes"] == 0 and self._historical_only(state, row):
                 if row["phase"] == "armed":
                     row = self._save(row, "drained", state)
                 return dict(status="admitted_work_drained", scope_sha256=self.scope,
@@ -670,7 +703,7 @@ class RetainedJournalAdmission:
         row = self._load()
         need(row is not None and row["phase"] in ("drained", "fencing", "fenced", "resuming")
              and state["barriers"] == owned
-             and state["reservation_count"] == state["pending_outcomes"] == 0,
+             and self._historical_only(state, row),
              "LOCAL_FENCE_REQUIRES_DRAIN")
         armed = [event for event in row["history"]
                  if event["cycle"] == row["cycle"] and event["phase"] == "armed"]
@@ -716,7 +749,7 @@ class RetainedJournalAdmission:
                 if max(arm_time, fence_time) < started <= completed:
                     final, current_owned = self._check()
                     need(final["barriers"] == current_owned
-                         and final["reservation_count"] == final["pending_outcomes"] == 0
+                         and self._historical_only(final, row)
                          and self.host.ticket_owner() == owner
                          and self.host.ticket_contract(container_id) == contract, "LOCAL_FENCE_FINAL_DRIFT")
                     proof = dict(status="ticket_core_local_projection_drained", scope_sha256=self.scope,
@@ -746,7 +779,7 @@ class RetainedJournalAdmission:
         need(matches and not any(event["phase"] in ("resumed", "arming")
              for event in row["history"][matches[-1]+1:]), "ADMISSION_RESUME_PRECLUDES_STARTUP_EXEMPTION")
         need(state["barriers"] == owned
-             and state["reservation_count"] == state["pending_outcomes"] == 0,
+             and self._historical_only(state, row),
              "CONTINUOUS_PAUSE_CURRENT_PROOF")
         return dict(status="admission_continuously_blocked_after_original_fence",
                     scope_sha256=self.scope, cycle=row["cycle"],

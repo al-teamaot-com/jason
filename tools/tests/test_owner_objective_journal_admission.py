@@ -16,6 +16,7 @@ from tools import owner_objective_current_install_plan as p
 sql = j._journal()
 sj = __import__(sql.__package__ + ".segmented_journal", fromlist=["JournalProfile"])
 es = __import__(sql.__package__ + ".event_store", fromlist=["OrchestrationEvent"])
+REAL_JOURNAL_HOST = j._JournalHost
 
 
 def producer_material(before):
@@ -107,6 +108,10 @@ class PrivateJournal:
         self.clock = 0
         self.on_wait = None
         self.fail_save = None
+        self.aged = set()
+
+    def historical_reservations(self, reservations):
+        return [entry for entry in reservations if entry[0] in self.aged]
 
     def acquire(self):
         if self.fd is None:
@@ -296,6 +301,56 @@ def test_rollback_rearms_and_drains_new_admitted_work_before_stop(private):
     assert host.state()["reservation_count"] == 0
     adapter.resume()
     assert host.events == ["pause", "resume", "pause", "resume"]
+
+
+def test_retained_history_requires_actual_old_archived_event(private):
+    from types import SimpleNamespace
+    host, _, _, _ = private
+    host.admitted()
+    row = host.state()["reservations"][0]
+    recent = SimpleNamespace(profile=host.profile, utcnow=lambda: datetime.now(timezone.utc))
+    aged = SimpleNamespace(profile=host.profile,
+        utcnow=lambda: datetime.now(timezone.utc) + timedelta(seconds=j.RETAINED_QUIET_SECONDS + 60))
+    assert REAL_JOURNAL_HOST.historical_reservations(recent, [row]) == []
+    assert REAL_JOURNAL_HOST.historical_reservations(aged, [row]) == [row]
+    assert REAL_JOURNAL_HOST.historical_reservations(aged, [["unknown", 1, 0]]) == []
+
+
+def test_aged_original_reservation_is_preserved_through_local_fence(private):
+    host, adapter, before, _ = private
+    host.admitted()
+    host.aged.add("original-admitted")
+    result = adapter.arm_and_drain()
+    assert result["status"] == "admitted_work_drained"
+    assert result["state"]["reservation_count"] == 1
+    proof = adapter.fence_ticket_core(container_id="f" * 64, owner_lock_inode=500)
+    assert proof["status"] == "ticket_core_local_projection_drained"
+    assert proof["journal"]["reservation_count"] == 1
+    assert adapter.resume()["barriers"] == before["barriers"]
+    assert host.state()["reservation_count"] == 1  # unknown outcome is not deleted
+    assert host.state()["pending_outcomes"] == 0
+
+
+def test_unobserved_new_reservation_during_pause_cannot_be_carried(private):
+    host, adapter, before, _ = private
+    host.admitted()
+    host.aged.update({"original-admitted", "new-after-snapshot"})
+    original_cas = host.cas
+
+    def changed_after_pause(before_state, scope, enabled):
+        result = original_cas(before_state, scope, enabled)
+        if enabled:
+            with sql.connection(host.path, write=True) as db:
+                db.execute("INSERT INTO audit_journal_inflight VALUES (?,?,?)",
+                           ("new-after-snapshot", 32768, 1))
+        return result
+
+    host.cas = changed_after_pause
+    with pytest.raises(PermissionError, match="DRAIN_NOT_COMPLETE"):
+        adapter.arm_and_drain()
+    assert host.state()["reservation_count"] == 2
+    assert adapter.resume()["barriers"] == before["barriers"]
+    assert host.state()["reservation_count"] == 2
 
 
 def test_timeout_never_claims_drained_and_retains_owned_pause(private):
