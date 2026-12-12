@@ -1826,3 +1826,98 @@ print('SIGNED_HISTORY_STORE_MODULE=INSTALLED_PINNED')
     )
     assert result.returncode==0,result.stderr
     assert 'SIGNED_HISTORY_STORE_MODULE=INSTALLED_PINNED' in result.stdout
+
+# Owner-selected Entra path uses the same signed proof and Root handoff,
+# but cannot turn Teams-only, missing or expired evidence into authority.
+MCP_ID = "owner-mcp-" + "7"*32
+
+
+def mcp_ready_fixture(tmp_path, *, channel="legacy_oauth_owner", bad_proof=False):
+    events=[]
+    approval=Path("/var/lib/jason/authority/scoped-backport-release/owner-approvals/mcp-fixture.json")
+    policy_path=Path("/etc/jason-owner-release/normal-release-policy/deployment.json")
+    root_offer=Path("/root/immutable-offer.json")
+    plan=SimpleNamespace(digest=SCOPE)
+    source=SimpleNamespace(ANCHOR=Path("/root/original-anchor"),
+                           INITIAL_ANCHOR_OFFER=root_offer,
+                           INITIAL_ANCHOR_OFFER_MAX_BYTES=4096,
+                           LEDGER=tmp_path,
+                           canonical=lambda obj:b"fixed-offer",
+                           initial_anchor_offer=lambda p:{"scope_sha256":p.digest},
+                           initial_anchor_receipt_path=lambda digest,oid:approval,
+                           validate_initial_anchor_receipt=lambda p,e:
+                               {"payload":{"approval_id":MCP_ID}})
+    class Host:
+        def lock(self):return nullcontext()
+        def inspect(self):return plan
+        def _verify_proof(self,*args,**kw):
+            events.append("proof-verified")
+            if bad_proof:raise PermissionError("OWNER_SIGNATURE_DENIED")
+            return {"owner_oid":"verified"}
+        def apply_initial(self,*args):
+            events.append("signed-root-apply")
+            return "initial_anchor_admission_verified"
+    host=Host()
+    def read(path,uid,mode,maximum=None):
+        if path==policy_path:
+            return __import__("json").dumps({
+                "schema_version":"1.0","production_freeze":False,
+                "release_approval_channel":channel}).encode()
+        if path==root_offer:return b"fixed-offer"
+        if path==approval:return b'{"source":"signed-owner-proof"}'
+        raise AssertionError("unexpected file access")
+    install=SimpleNamespace(verify_bundle=lambda *args,**kw:object(),
+                            InitialAnchorHost=lambda *args:host,
+                            read=read)
+    anchor=SimpleNamespace(verify_anchor=lambda:(
+        {"schema_version":"1.0"},SimpleNamespace(ANCHOR=source.ANCHOR)))
+    return (install,source,anchor,None,None,None),events
+
+
+def test_mcp_owner_proof_checked_before_existing_owner_login(tmp_path,monkeypatch):
+    runtime,events=mcp_ready_fixture(tmp_path)
+    monkeypatch.setattr(once.sys.stdin,"isatty",lambda:True)
+    monkeypatch.setattr(once.sys.stdout,"isatty",lambda:True)
+    result=once.execute_mcp(runtime,CANDIDATE,SCOPE,MCP_ID,
+                            owner_auth=lambda:events.append("owner-entra-login"))
+    assert result["owner_mcp"] is True
+    assert result["status"]=="initial_anchor_admission_verified"
+    assert events==["proof-verified","owner-entra-login","signed-root-apply"]
+
+
+@pytest.mark.parametrize("channel,bad_proof",[
+    ("signed_teams_owner_only",False),
+    ("legacy_oauth_owner",True),
+    ("other",False),
+])
+def test_mcp_initial_denies_bad_channel_or_proof_before_owner_login(
+    tmp_path,monkeypatch,channel,bad_proof
+):
+    runtime,events=mcp_ready_fixture(tmp_path,channel=channel,bad_proof=bad_proof)
+    monkeypatch.setattr(once.sys.stdin,"isatty",lambda:True)
+    monkeypatch.setattr(once.sys.stdout,"isatty",lambda:True)
+    with pytest.raises(PermissionError):
+        once.execute_mcp(runtime,CANDIDATE,SCOPE,MCP_ID,
+                         owner_auth=lambda:pytest.fail("unverified owner login"))
+    assert "signed-root-apply" not in events
+
+
+def test_mcp_owner_login_failure_never_enters_root_transaction(tmp_path,monkeypatch):
+    runtime,events=mcp_ready_fixture(tmp_path)
+    monkeypatch.setattr(once.sys.stdin,"isatty",lambda:True)
+    monkeypatch.setattr(once.sys.stdout,"isatty",lambda:True)
+    with pytest.raises(PermissionError,match="OWNER_LOGIN_DENIED"):
+        once.execute_mcp(runtime,CANDIDATE,SCOPE,MCP_ID,
+                         owner_auth=lambda:(_ for _ in ()).throw(
+                             PermissionError("OWNER_LOGIN_DENIED")))
+    assert events==["proof-verified"]
+
+
+def test_mcp_noninteractive_root_promotion_denied(tmp_path,monkeypatch):
+    runtime,events=mcp_ready_fixture(tmp_path)
+    monkeypatch.setattr(once.sys.stdin,"isatty",lambda:False)
+    monkeypatch.setattr(once.sys.stdout,"isatty",lambda:False)
+    with pytest.raises(PermissionError,match="OWNER_INTERACTIVE_AUTH_REQUIRED"):
+        once.execute_mcp(runtime,CANDIDATE,SCOPE,MCP_ID,
+                         owner_auth=lambda:pytest.fail("interactive bypass"))
+    assert events==["proof-verified"]
