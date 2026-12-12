@@ -221,7 +221,8 @@ def sealed_initial_source_recovery(*, candidate_sha, reviewed_sha,
     from tools import owner_objective_current_install as installer
     selected=installer.verify_bundle(
         candidate_sha,reviewed_sha,initial_anchor=True,
-        recovery_scope=scope_sha256,recovery_approval_id=approval_id)
+        recovery_scope=scope_sha256,recovery_approval_id=approval_id,
+        original_signed_recovery=True)
     need(selected.ANCHOR==plan_source.ANCHOR,
          "EXACT_ROOT_ORIGINAL_RECOVERY_BUNDLE_REQUIRED")
     original=installer.read(

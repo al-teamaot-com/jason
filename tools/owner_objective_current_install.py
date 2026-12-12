@@ -229,15 +229,30 @@ def verify_refresh_review(candidate, plan):
 
 
 def verify_bundle(candidate, reviewed, *, recovery_scope=None, refresh_review=False,
-                  initial_anchor=False, recovery_approval_id=None):
+                  initial_anchor=False, recovery_approval_id=None,
+                  original_signed_recovery=False):
     need(os.geteuid()==0 and sys.flags.isolated and sys.dont_write_bytecode,
          "ISOLATED_ROOT_REQUIRED")
-    root_dir(BUNDLE);root_dir(REPO)
+    # The original consumed Teams claim is signed against its original source.
+    # Verify that separately Root-sealed historical bundle as DATA, while the
+    # currently reviewed recovery implementation remains the executing code.
+    bundle = BUNDLE
+    if original_signed_recovery:
+        need(initial_anchor and recovery_scope is not None
+             and candidate == reviewed and re.fullmatch(r"[0-9a-f]{40}",candidate)
+             and isinstance(recovery_approval_id,str)
+             and re.fullmatch(r"planapproval-(?:objective-)?[0-9a-f]{32}",
+                              recovery_approval_id),
+             "EXACT_ORIGINAL_SIGNED_RECOVERY_ONLY")
+        need(re.fullmatch(r"first-trust-stage-[0-9a-f]{12}",BUNDLE.name),
+             "CURRENT_REVIEWED_ROOT_STAGE_ONLY")
+        bundle = BUNDLE.parent / ("first-trust-stage-" + candidate[:12])
+    root_dir(bundle);root_dir(REPO)
     need(all(re.fullmatch(r"[0-9a-f]{40}",v) for v in (candidate,reviewed)),"SOURCE")
     need(git("remote","get-url","origin").strip()==b"https://github.com/al-teamaot-com/jason.git","ORIGIN")
     need(git("rev-parse",candidate+"^{tree}")==git("rev-parse",reviewed+"^{tree}"),"REVIEWED_TREE")
     for name in BOOTSTRAP_FILES:
-        need(read(BUNDLE/name,0,0o444)==git("show",candidate+":"+name),"BOOTSTRAP_SOURCE")
+        need(read(bundle/name,0,0o444)==git("show",candidate+":"+name),"BOOTSTRAP_SOURCE")
     names = set(BOOTSTRAP_FILES)
     if initial_anchor:
         # A separately typed fresh bundle is needed for the existing journal
@@ -245,7 +260,7 @@ def verify_bundle(candidate, reviewed, *, recovery_scope=None, refresh_review=Fa
         # Load only the already hashed stdlib file. In particular an unlisted
         # tools/__init__.py cannot run before the complete inventory is denied.
         import importlib.util
-        declared_path = BUNDLE / "tools/owner_objective_current_scope.py"
+        declared_path = bundle / "tools/owner_objective_current_scope.py"
         spec = importlib.util.spec_from_file_location("_jason_sealed_initial_declarations", declared_path)
         need(spec is not None and spec.loader is not None, "INITIAL_DECLARATION_LOADER")
         declaration = importlib.util.module_from_spec(spec)
@@ -255,12 +270,12 @@ def verify_bundle(candidate, reviewed, *, recovery_scope=None, refresh_review=Fa
             git("show", candidate + ":" + declaration.ANCHOR_ENTRY), declaration.ANCHOR_FILES)
         names.update(extra)
         names.update(declaration.TRUSTED_FILES)
-        need(all(path.lstat().st_mode & 0o001 for path in (BUNDLE, *BUNDLE.parents)),
+        need(all(path.lstat().st_mode & 0o001 for path in (bundle, *bundle.parents)),
              "INITIAL_WRITER_SOURCE_TRAVERSAL")
-    need({str(path.relative_to(BUNDLE)) for path in BUNDLE.rglob("*") if not path.is_dir()} == names
-         and not any(path.is_symlink() for path in BUNDLE.rglob("*")), "BOOTSTRAP_CLOSURE")
+    need({str(path.relative_to(bundle)) for path in bundle.rglob("*") if not path.is_dir()} == names
+         and not any(path.is_symlink() for path in bundle.rglob("*")), "BOOTSTRAP_CLOSURE")
     for name in names:
-        need(read(BUNDLE/name,0,0o444)==git("show",candidate+":"+name),"BOOTSTRAP_SOURCE")
+        need(read(bundle/name,0,0o444)==git("show",candidate+":"+name),"BOOTSTRAP_SOURCE")
     if recovery_scope is not None:
         # Recovery uses the original verified Root intent, not fresh online
         # approval authority. A newer main or GitHub outage must not prevent
