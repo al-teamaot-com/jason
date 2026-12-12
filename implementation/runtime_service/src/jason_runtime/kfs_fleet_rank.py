@@ -58,7 +58,7 @@ def rank_fleet_usage(
         raise ValueError("governed usage source has no records")
     expected = source.get("selected_device_count")
     if (
-        not source.get("inventory_coverage_verified")
+        source.get("inventory_coverage_verified") is not True
         or type(expected) is not int
         or expected < 0 or expected > 1000
         or len(records) != expected
