@@ -1233,15 +1233,18 @@ class RefreshHost(Host):
         root_dir(NATIVE)
         root_dir(NATIVE / "tools")
         sys.path.append(str(NATIVE))
-        from tools import owner_objective_initial_anchor_teams as signed
         fixed = self._installed_original_anchor()
+        # The signed Teams module imports the historical Root store. Verify
+        # and select the installed anchor namespace BEFORE that import, or
+        # Python caches the staged store and rightly rejects its identity.
+        pins, _ = fixed.verify_anchor()
+        from tools import owner_objective_initial_anchor_teams as signed
         p = self.p
         plan, reference = signed.restore_teams_initial_anchor_intent(row)
         need(read(p.LEDGER/(reference["approval_id"]+".initial-teams-consumed.json"),
                   0,0o400,maximum=16_000_000) == p.canonical(row),
              "INITIAL_PREDECESSOR_ORIGINAL_CONSUMPTION")
         signed.require_installed_signed_teams_only_channel()
-        pins, _ = fixed.verify_anchor()
         before = json.loads(next(f.before for f in plan.files if f.path == p.CONFIG))
         _, store, ports = fixed.context(p,pins,retained_config=before)
         owner_raw = read(p.OWNER_POLICY,0,0o444,maximum=32768)
