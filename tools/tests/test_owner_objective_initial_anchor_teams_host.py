@@ -283,7 +283,11 @@ def completed_teams_initial(gateway_case, tmp_path, monkeypatch):
         context_calls.append(retained_config)
         return before, store, ports
     monkeypatch.setattr(fixed, "context", context)
-    monkeypatch.setattr(native.old, "root_dir", lambda x: None if x == ledger else pytest.fail("outside fixture"))
+    # The sealed historical verifier checks the two fixed installed native
+    # directories before loading the pre-existing signed Teams reference.
+    # Keep the disposable fixture fail-closed for every other Root path.
+    permitted = frozenset({ledger, native.old.NATIVE, native.old.NATIVE / "tools"})
+    monkeypatch.setattr(native.old, "root_dir", lambda x: None if x in permitted else pytest.fail("outside fixture"))
     reads = []
     def read(target, uid, mode, **kwargs):
         reads.append((target, uid, mode))
