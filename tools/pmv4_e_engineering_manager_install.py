@@ -78,7 +78,7 @@ RETIRED_MANAGER_ADVANCE_SOURCES = frozenset(RETIRED_MANAGER_REFRESH_SOURCES | {
 RELEASE_CHANNEL_POLICY_ACTION = "ADOPT-EXACT-NORMAL-RELEASE-CHANNEL"
 RELEASE_CHANNEL_POLICY_TARGET = Path(
     "/etc/jason-owner-release/normal-release-policy/deployment.json")
-RELEASE_CHANNEL_POLICY_SOURCE = "config/production-release-channel-teams-only-candidate.json"
+RELEASE_CHANNEL_POLICY_SOURCE = "config/production-release-channel-owner-reviewed-candidate.json"
 RELEASE_CHANNEL_POLICY_LEDGER = Path("/var/lib/jason-owner-release/normal-release-channel-adoption")
 RELEASE_CHANNEL_POLICY_SOURCES = frozenset({
     "tools/pmv4_e_engineering_manager_install.py",
@@ -5348,10 +5348,10 @@ def normal_release_channel_images(before, source, reader):
          set(current) in ({"schema_version","production_freeze"},
                           {"schema_version","production_freeze","release_approval_channel"})
          and candidate == {"schema_version":"1.0","production_freeze":False,
-                            "release_approval_channel":"signed_teams_owner_only"}
+                            "release_approval_channel":"legacy_oauth_owner"}
          and current["production_freeze"] is False
          and current.get("release_approval_channel","legacy_oauth_owner")
-                 == "legacy_oauth_owner"
+                 == "signed_teams_owner_only"
          and before[0] != source,
          "NORMAL_CHANNEL_ONLY_REVIEWED_TRANSITION")
     return image(source,0,0o644)
@@ -5444,7 +5444,7 @@ def run_normal_release_channel_policy(args,n,p):
             else:
                 need(current==before,"NORMAL_CHANNEL_RECOVERY_FOREIGN_BYTES")
             need(snapshot(target)==before,"NORMAL_CHANNEL_RECOVERY_NOT_VERIFIED")
-            need(normal_release_channel_installed_reader(p)=="legacy_oauth_owner",
+            need(normal_release_channel_installed_reader(p)=="signed_teams_owner_only",
                  "NORMAL_CHANNEL_RECOVERY_ROOT_READBACK")
             n["write"](directory/"result.json",canon({
                 "status":"normal_release_channel_rollback_verified",
@@ -5470,7 +5470,7 @@ def run_normal_release_channel_policy(args,n,p):
         pins=json.loads(policy[0]).get("file_sha256",{})
         need(pins.get("normal_owner_proof")==digest(proof),
              "NORMAL_CHANNEL_ROOT_PROOF_PIN")
-        need(normal_release_channel_installed_reader(p)=="legacy_oauth_owner",
+        need(normal_release_channel_installed_reader(p)=="signed_teams_owner_only",
              "NORMAL_CHANNEL_BASELINE_ROOT_READBACK")
         health=normal_release_channel_health(p)
         hold=p["read"](MANAGER/"auto-promotion-incident-hold",1000,0o664)
@@ -5486,7 +5486,7 @@ def run_normal_release_channel_policy(args,n,p):
             "coordinated_policy_sha256":digest(policy[0]),
             "incident_hold_sha256":digest(hold),
             "protected_health":health,
-            "new_release_approval_channel":"signed_teams_owner_only",
+            "new_release_approval_channel":"legacy_oauth_owner",
             "preserve_production_freeze":False,
             "service_restarts_allowed":False,"provider_writes":False,
             "production_release_approved":False,"standing_authority":False,
@@ -5538,7 +5538,7 @@ def run_normal_release_channel_policy(args,n,p):
             mutation_attempted=True
             replace_exact(target,before,after,p["rename_noreplace"])
             need(snapshot(target)==after,"NORMAL_CHANNEL_AFTER_IMAGE")
-            need(normal_release_channel_installed_reader(p)=="signed_teams_owner_only",
+            need(normal_release_channel_installed_reader(p)=="legacy_oauth_owner",
                  "NORMAL_CHANNEL_ROOT_NOT_ENFORCING")
             need(normal_release_channel_health(p)==scope["protected_health"],
                  "NORMAL_CHANNEL_POSTMUTATION_HEALTH")
@@ -5552,7 +5552,7 @@ def run_normal_release_channel_policy(args,n,p):
                 else:
                     need(current==before,"NORMAL_CHANNEL_FOREIGN_ROLLBACK_BYTES")
                 need(snapshot(target)==before,"NORMAL_CHANNEL_ROLLBACK_MISMATCH")
-                need(normal_release_channel_installed_reader(p)=="legacy_oauth_owner",
+                need(normal_release_channel_installed_reader(p)=="signed_teams_owner_only",
                      "NORMAL_CHANNEL_ROLLBACK_ROOT_READBACK")
                 n["write"](directory/"result.json",canon({
                     "status":"normal_release_channel_rollback_verified",

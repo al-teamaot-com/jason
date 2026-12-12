@@ -3767,43 +3767,53 @@ class InitialAnchorHost(RefreshHost):
         return "initial_anchor_admission_rollback_verified"
 
     def apply_initial(self, plan, approval_id):
-        """No new MCP Owner release, including if Root policy is absent/drifted.
+        """Admit an exact signed Entra Owner proof only on the Root-selected OAuth channel.
 
-        Historical receipts remain readable via recover_initial. The original
-        old release transaction is retained below for isolated pre-policy
-        historical tests, NOT registered in the production Root CLI.
-        """
-        raise PermissionError("INITIAL_NEW_MCP_RELEASE_FORBIDDEN_SIGNED_TEAMS")
-
-    def _historical_pre_teams_initial(self, plan, approval_id):
-        """Historical original transaction fixture; no Root CLI registration.
-
-        Only the unmodified legacy test fixture exercises pre-policy accepted
-        source for evidence compatibility. New live admission uses original
-        Teams-signed Root path, never this historical method.
+        This is the existing pre-Teams signed transaction, with its original
+        one-use receipt, audit, root locks and rollback. No chat consent, missing
+        policy or ordinary unverified bearer token is execution authority.
         """
         with self.lock():
-            need(self.inspect() == plan, "INITIAL_LIVE_SCOPE_CHANGED")
-            offer_raw = self.p.canonical(self.p.initial_anchor_offer(plan))
-            need(read(self.p.INITIAL_ANCHOR_OFFER, 0, 0o444, maximum=self.p.INITIAL_ANCHOR_OFFER_MAX_BYTES) == offer_raw
-                 and read(self._path(plan, "initial-offer"), 0, 0o400,
-                          maximum=self.p.INITIAL_ANCHOR_OFFER_MAX_BYTES) == offer_raw,
-                 "INITIAL_ROOT_OFFER_REQUIRED")
-            consumed = {path.name.removesuffix(".initial-consumed.json")
-                        for path in self.p.LEDGER.glob("owner-mcp-*.initial-consumed.json")}
-            need(not os.path.lexists(self._path(plan, "intent")), "INITIAL_SCOPE_ALREADY_CONSUMED")
-            envelope = json.loads(read(self.p.initial_anchor_receipt_path(plan.digest, approval_id), 1000, 0o600, maximum=32768))
-            signed = self.p.validate_initial_anchor_receipt(plan, envelope)
-            need(signed["payload"]["approval_id"] == approval_id, "INITIAL_APPROVAL_ID_CHANGED")
-            at = self.clock()
-            proof = self._verify_proof(plan, signed, at=at, consumed_ids=consumed)
-            row = self.p.initial_anchor_intent(plan, issuer_receipt=envelope, accepted_at=at.isoformat())
-            need(len(self.p.canonical(row)) <= 16_000_000, "INITIAL_RETAINED_INTENT_BOUND")
-            # Atomic no-overwrite publication consumes the proof before any effect.
-            write_root(self._consumed(proof["approval_id"]), None, self.p.canonical(row), 0o400)
-            self._record(self._path(plan, "intent"), row)
-            self._initial_row = row
-            return self._apply_retained_initial(plan)
+            path = Path("/etc/jason-owner-release/normal-release-policy/deployment.json")
+            try:
+                channel = json.loads(read(path, 0, 0o644, maximum=4096))
+            except (OSError, ValueError, TypeError) as exc:
+                raise PermissionError("INITIAL_OWNER_OAUTH_CHANNEL_REQUIRED") from exc
+            need(channel == {
+                "schema_version": "1.0",
+                "production_freeze": False,
+                "release_approval_channel": "legacy_oauth_owner",
+            }, "INITIAL_OWNER_OAUTH_CHANNEL_REQUIRED")
+            return self._mcp_initial_locked(plan, approval_id)
+
+    def _historical_pre_teams_initial(self, plan, approval_id):
+        """Preserved signed proof/rollback fixture; never a production CLI option."""
+        with self.lock():
+            return self._mcp_initial_locked(plan, approval_id)
+
+    def _mcp_initial_locked(self, plan, approval_id):
+        """Shared original Root proof verification and durable transaction."""
+        need(self.inspect() == plan, "INITIAL_LIVE_SCOPE_CHANGED")
+        offer_raw = self.p.canonical(self.p.initial_anchor_offer(plan))
+        need(read(self.p.INITIAL_ANCHOR_OFFER, 0, 0o444, maximum=self.p.INITIAL_ANCHOR_OFFER_MAX_BYTES) == offer_raw
+             and read(self._path(plan, "initial-offer"), 0, 0o400,
+                      maximum=self.p.INITIAL_ANCHOR_OFFER_MAX_BYTES) == offer_raw,
+             "INITIAL_ROOT_OFFER_REQUIRED")
+        consumed = {path.name.removesuffix(".initial-consumed.json")
+                    for path in self.p.LEDGER.glob("owner-mcp-*.initial-consumed.json")}
+        need(not os.path.lexists(self._path(plan, "intent")), "INITIAL_SCOPE_ALREADY_CONSUMED")
+        envelope = json.loads(read(self.p.initial_anchor_receipt_path(plan.digest, approval_id), 1000, 0o600, maximum=32768))
+        signed = self.p.validate_initial_anchor_receipt(plan, envelope)
+        need(signed["payload"]["approval_id"] == approval_id, "INITIAL_APPROVAL_ID_CHANGED")
+        at = self.clock()
+        proof = self._verify_proof(plan, signed, at=at, consumed_ids=consumed)
+        row = self.p.initial_anchor_intent(plan, issuer_receipt=envelope, accepted_at=at.isoformat())
+        need(len(self.p.canonical(row)) <= 16_000_000, "INITIAL_RETAINED_INTENT_BOUND")
+        # Atomic no-overwrite publication consumes the proof before any effect.
+        write_root(self._consumed(proof["approval_id"]), None, self.p.canonical(row), 0o400)
+        self._record(self._path(plan, "intent"), row)
+        self._initial_row = row
+        return self._apply_retained_initial(plan)
 
     def _apply_retained_initial(self, plan):
         """One original Root transaction, shared across exact approval formats.

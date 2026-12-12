@@ -14,7 +14,7 @@ from implementation.kernel import signed_owner_release_v2 as proof
 from tools import pmv4_e_engineering_manager_install as native
 
 
-def original(channel=None, *, freeze=False, **unknown):
+def original(channel="signed_teams_owner_only", *, freeze=False, **unknown):
     row={"schema_version":"1.0","production_freeze":freeze}
     if channel is not None:
         row["release_approval_channel"]=channel
@@ -28,12 +28,12 @@ def candidate():
 
 @pytest.mark.parametrize("old,updated", [
     (original(freeze=True),candidate()),
-    (original(channel="signed_teams_owner_only"),candidate()),
+    (original(channel="legacy_oauth_owner"),candidate()),
     (original(channel="unexpected"),candidate()),
     (original(),original()),
     (original(),original(freeze=True,channel="signed_teams_owner_only")),
-    (original(),original(channel="legacy_oauth_owner")),
-    (original(),original(channel="signed_teams_owner_only",unreviewed=True)),
+    (original(),original(channel="signed_teams_owner_only")),
+    (original(),original(channel="legacy_oauth_owner",unreviewed=True)),
 ])
 def test_only_reviewed_channel_transition_allowed(old, updated):
     with pytest.raises((PermissionError,proof.OwnerReleaseProofDenied),match="NORMAL_CHANNEL|DEPLOYMENT_CONFIG"):
@@ -48,12 +48,12 @@ def test_wrong_original_custody_fails_closed(uid,gid,mode):
             (original(),uid,gid,mode),candidate(),proof._configured_deployment)
 
 
-def test_teams_candidate_passes_shared_parser_preserves_freeze():
+def test_owner_candidate_passes_shared_parser_preserves_freeze():
     before=native.image(original(),0,0o644)
     after=native.normal_release_channel_images(before,candidate(),proof._configured_deployment)
     assert after==(candidate(),0,0,0o644)
     assert json.loads(after[0])=={"schema_version":"1.0","production_freeze":False,
-                                 "release_approval_channel":"signed_teams_owner_only"}
+                                 "release_approval_channel":"legacy_oauth_owner"}
 
 
 def fixture(monkeypatch,tmp_path):
@@ -169,11 +169,11 @@ def test_wrong_owner_scope_race_or_foreign_state_cannot_promote(monkeypatch,tmp_
         files[native.NATIVE_NORMAL_OWNER_PROOF]=native.image(b"foreign proof",0,0o644)
     if fault=="wrong_root_readback":
         monkeypatch.setattr(native,"normal_release_channel_installed_reader",
-                            lambda p:"signed_teams_owner_only")
+                            lambda p:"legacy_oauth_owner")
     if fault=="host_rejects_after_switch":
         normal=native.normal_release_channel_installed_reader
         monkeypatch.setattr(native,"normal_release_channel_installed_reader",
-                            lambda p:("legacy_oauth_owner" if files[cfg][0]==candidate() else normal(p)))
+                            lambda p:("signed_teams_owner_only" if files[cfg][0]==candidate() else normal(p)))
     with pytest.raises((PermissionError,KeyError),match="NORMAL_CHANNEL"):
         native.run_normal_release_channel_policy(args,n,p)
     assert files[cfg][0] in (original(),original(freeze=True))
