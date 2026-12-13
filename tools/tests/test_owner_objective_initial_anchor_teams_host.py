@@ -320,6 +320,18 @@ def test_real_completed_teams_initial_is_a_verified_refresh_predecessor(complete
     assert case["store"].status(approval_id=case["reference"]["approval_id"])["state"] == "verified_complete"
 
 
+def test_completed_teams_history_survives_authenticated_owner_channel_migration(
+    completed_teams_initial, monkeypatch,
+):
+    """Historical signed readback must not demand today's Teams-only channel."""
+    case = completed_teams_initial
+    monkeypatch.setattr(signed, "require_installed_signed_teams_only_channel",
+                        lambda: pytest.fail("historical proof tried to use new Teams admission"))
+    assert case["host"].predecessor(case["observed"]) == case["plan"].digest
+    assert not any(path == signed.RELEASE_POLICY for path, *_ in case["reads"])
+    assert case["store"].status(approval_id=case["reference"]["approval_id"])["state"] == "verified_complete"
+
+
 @pytest.mark.parametrize("fault", [
     "missing_consumption", "changed_consumption", "swapped_claim", "legacy_relabel",
     "foreign_owner", "changed_scope", "missing_signature", "tampered_signature",
