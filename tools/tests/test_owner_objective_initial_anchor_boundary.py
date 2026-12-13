@@ -948,6 +948,71 @@ def test_original_signed_self_readonly_lock_never_bypasses_foreign_or_outside_se
         after.st_size, after.st_mtime_ns, after.st_ino)
 
 
+def _read_fixed_bootstrap_teams_fixture(path, *args, **kwargs):
+    if path == Path("/etc/jason-owner-release/normal-release-policy/deployment.json"):
+        assert args == (0, 0o644) and kwargs == {"maximum": 4096}
+        return b'{"schema_version":"1.0","production_freeze":false,"release_approval_channel":"signed_teams_owner_only"}'
+    return Path(path).read_bytes()
+
+
+@pytest.mark.parametrize("policy,permitted", [
+    ({"schema_version":"1.0", "production_freeze":False,
+      "release_approval_channel":"legacy_oauth_owner"}, True),
+    ({"schema_version":"1.0", "production_freeze":True,
+      "release_approval_channel":"legacy_oauth_owner"}, False),
+    ({"schema_version":"1.0", "production_freeze":False,
+      "release_approval_channel":"unknown"}, False),
+    ({"schema_version":"1.0", "production_freeze":False,
+      "release_approval_channel":"legacy_oauth_owner", "extra":True}, False),
+])
+def test_fixed_bootstrap_oauth_review_preserves_all_original_claims(
+    tmp_path, monkeypatch, policy, permitted
+):
+    """The selected OAuth channel must not demand or exclude a new Teams claim."""
+    import importlib.util
+    from types import SimpleNamespace
+
+    source = "d" * 40
+    offer_path = tmp_path / "offer.json"
+    offer_path.write_text(json.dumps({
+        "action_id": p.INITIAL_ANCHOR_ACTION,
+        "scope_schema_id": p.INITIAL_ANCHOR_SCHEMA,
+        "candidate_sha": source, "reviewed_sha": source,
+    }))
+    policy_path = Path("/etc/jason-owner-release/normal-release-policy/deployment.json")
+
+    def read(path, uid, mode, maximum=None):
+        if path == policy_path:
+            assert (uid, mode, maximum) == (0, 0o644, 4096)
+            return json.dumps(policy).encode()
+        assert path == offer_path and (uid, mode) == (0, 0o444)
+        return path.read_bytes()
+
+    monkeypatch.setattr(install, "read", read)
+    monkeypatch.setattr(sys, "argv", [
+        "/usr/local/lib/jason/owner-objective/first-trust-bootstrap-once.py"])
+    monkeypatch.setattr(install.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(importlib.util, "spec_from_file_location",
+                        lambda *a, **kw: pytest.fail("OAuth attempted Teams-only review"))
+    host = object.__new__(install.InitialAnchorHost)
+    host.p = SimpleNamespace(
+        INITIAL_ANCHOR_OFFER=offer_path,
+        INITIAL_ANCHOR_OFFER_MAX_BYTES=10000,
+        INITIAL_ANCHOR_ACTION=p.INITIAL_ANCHOR_ACTION,
+        INITIAL_ANCHOR_SCHEMA=p.INITIAL_ANCHOR_SCHEMA,
+        ANCHOR=tmp_path / "pinned-original-anchor",
+    )
+    host.candidate = host.reviewed = source
+    if not permitted:
+        with pytest.raises(PermissionError, match="INITIAL_FIXED_BOOTSTRAP_CHANNEL"):
+            host._detect_fixed_bootstrap_claim({})
+        return
+    host._detect_fixed_bootstrap_claim({})
+    assert getattr(host, "_initial_root_claim", None) is None
+    retained = {"retained_plans": {"historical": {"status": "indeterminate"}}}
+    assert host._native_before_own_delivery(retained) == retained
+
+
 @pytest.mark.parametrize(
     "case,expected",
     [
@@ -1107,8 +1172,7 @@ def test_existing_immutable_bootstrap_discovers_only_original_root_claim(
     monkeypatch.setattr(sys, "argv", [
         "/usr/local/lib/jason/owner-objective/first-trust-bootstrap-once.py"])
     monkeypatch.setattr(install.os, "geteuid", lambda: 0)
-    monkeypatch.setattr(install, "read", lambda path, *a, **kw:
-                        Path(path).read_bytes())
+    monkeypatch.setattr(install, "read", _read_fixed_bootstrap_teams_fixture)
     monkeypatch.setattr(coordinated, "teams_reference", lambda *a, **kw:
                         {"approval_id": aid, "claim_id": "c" * 64})
     monkeypatch.setattr(authority, "reference_fields", lambda data: data)
@@ -1279,7 +1343,7 @@ def test_fixed_bootstrap_recognizes_real_signed_canonical_plan(
     # Stub only the fixed entrypoint boundary; real store ownership checks
     # still run against the actual disposable unprivileged UID.
     monkeypatch.setattr(install, "os", SimpleNamespace(geteuid=lambda: 0, path=os.path))
-    monkeypatch.setattr(install, "read", lambda path, *args, **kwargs: Path(path).read_bytes())
+    monkeypatch.setattr(install, "read", _read_fixed_bootstrap_teams_fixture)
     before = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
     if change in ("forged_gateway_signature", "changed_native_claim"):
         with pytest.raises(PermissionError):
