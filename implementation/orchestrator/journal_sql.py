@@ -320,6 +320,14 @@ def scoped_admission_sql(scope):
             "SELECT RAISE(ABORT,'JASON_AUDIT_JOURNAL_MAINTENANCE'); END")
 
 
+def _bounded_inflight(db):
+    # Original identities only; never delete, reinterpret or synthesize outcomes.
+    rows=db.execute("SELECT execution_id, remaining_bytes, provider_started "
+                    "FROM audit_journal_inflight ORDER BY execution_id").fetchmany(129)
+    need(len(rows)<=128,"JOURNAL_RETAINED_BASELINE_BOUND")
+    return rows
+
+
 def _scoped_admission_state(db, path):
     meta = Path(path).lstat()
     need(not Path(path).is_symlink() and stat.S_ISREG(meta.st_mode) and meta.st_nlink == 1,
@@ -340,6 +348,7 @@ def _scoped_admission_state(db, path):
                          schema_sha256=sha256(canonical(schema)).hexdigest()),
                 barriers={name: barriers.get(name) for name in _SCOPED_BARRIERS},
                 reservation_count=db.execute("SELECT count(*) FROM audit_journal_inflight").fetchone()[0],
+                reservations=[list(row) for row in _bounded_inflight(db)],
                 pending_outcomes=db.execute("SELECT count(*) FROM audit_journal_pending_outcomes").fetchone()[0])
 
 

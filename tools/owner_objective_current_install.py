@@ -229,15 +229,30 @@ def verify_refresh_review(candidate, plan):
 
 
 def verify_bundle(candidate, reviewed, *, recovery_scope=None, refresh_review=False,
-                  initial_anchor=False, recovery_approval_id=None):
+                  initial_anchor=False, recovery_approval_id=None,
+                  original_signed_recovery=False):
     need(os.geteuid()==0 and sys.flags.isolated and sys.dont_write_bytecode,
          "ISOLATED_ROOT_REQUIRED")
-    root_dir(BUNDLE);root_dir(REPO)
+    # The original consumed Teams claim is signed against its original source.
+    # Verify that separately Root-sealed historical bundle as DATA, while the
+    # currently reviewed recovery implementation remains the executing code.
+    bundle = BUNDLE
+    if original_signed_recovery:
+        need(initial_anchor and recovery_scope is not None
+             and candidate == reviewed and re.fullmatch(r"[0-9a-f]{40}",candidate)
+             and isinstance(recovery_approval_id,str)
+             and re.fullmatch(r"planapproval-(?:objective-)?[0-9a-f]{32}",
+                              recovery_approval_id),
+             "EXACT_ORIGINAL_SIGNED_RECOVERY_ONLY")
+        need(re.fullmatch(r"first-trust-stage-[0-9a-f]{12}",BUNDLE.name),
+             "CURRENT_REVIEWED_ROOT_STAGE_ONLY")
+        bundle = BUNDLE.parent / ("first-trust-stage-" + candidate[:12])
+    root_dir(bundle);root_dir(REPO)
     need(all(re.fullmatch(r"[0-9a-f]{40}",v) for v in (candidate,reviewed)),"SOURCE")
     need(git("remote","get-url","origin").strip()==b"https://github.com/al-teamaot-com/jason.git","ORIGIN")
     need(git("rev-parse",candidate+"^{tree}")==git("rev-parse",reviewed+"^{tree}"),"REVIEWED_TREE")
     for name in BOOTSTRAP_FILES:
-        need(read(BUNDLE/name,0,0o444)==git("show",candidate+":"+name),"BOOTSTRAP_SOURCE")
+        need(read(bundle/name,0,0o444)==git("show",candidate+":"+name),"BOOTSTRAP_SOURCE")
     names = set(BOOTSTRAP_FILES)
     if initial_anchor:
         # A separately typed fresh bundle is needed for the existing journal
@@ -245,7 +260,7 @@ def verify_bundle(candidate, reviewed, *, recovery_scope=None, refresh_review=Fa
         # Load only the already hashed stdlib file. In particular an unlisted
         # tools/__init__.py cannot run before the complete inventory is denied.
         import importlib.util
-        declared_path = BUNDLE / "tools/owner_objective_current_scope.py"
+        declared_path = bundle / "tools/owner_objective_current_scope.py"
         spec = importlib.util.spec_from_file_location("_jason_sealed_initial_declarations", declared_path)
         need(spec is not None and spec.loader is not None, "INITIAL_DECLARATION_LOADER")
         declaration = importlib.util.module_from_spec(spec)
@@ -255,12 +270,12 @@ def verify_bundle(candidate, reviewed, *, recovery_scope=None, refresh_review=Fa
             git("show", candidate + ":" + declaration.ANCHOR_ENTRY), declaration.ANCHOR_FILES)
         names.update(extra)
         names.update(declaration.TRUSTED_FILES)
-        need(all(path.lstat().st_mode & 0o001 for path in (BUNDLE, *BUNDLE.parents)),
+        need(all(path.lstat().st_mode & 0o001 for path in (bundle, *bundle.parents)),
              "INITIAL_WRITER_SOURCE_TRAVERSAL")
-    need({str(path.relative_to(BUNDLE)) for path in BUNDLE.rglob("*") if not path.is_dir()} == names
-         and not any(path.is_symlink() for path in BUNDLE.rglob("*")), "BOOTSTRAP_CLOSURE")
+    need({str(path.relative_to(bundle)) for path in bundle.rglob("*") if not path.is_dir()} == names
+         and not any(path.is_symlink() for path in bundle.rglob("*")), "BOOTSTRAP_CLOSURE")
     for name in names:
-        need(read(BUNDLE/name,0,0o444)==git("show",candidate+":"+name),"BOOTSTRAP_SOURCE")
+        need(read(bundle/name,0,0o444)==git("show",candidate+":"+name),"BOOTSTRAP_SOURCE")
     if recovery_scope is not None:
         # Recovery uses the original verified Root intent, not fresh online
         # approval authority. A newer main or GitHub outage must not prevent
@@ -1193,17 +1208,43 @@ class RefreshHost(Host):
             str(result_path): p.hash_bytes(result_raw),
         }
 
+    def _installed_original_anchor(self):
+        """Load only the independently installed Root anchor for history proof."""
+        import importlib.util
+        entry = self.p.ANCHOR / "tools/owner_objective_maintenance_anchor.py"
+        # The staged Git-identical module is NOT the installed trust root.
+        # Validate the existing installed directory and immutable file before
+        # using the same explicit-path loader as first-trust-bootstrap-once.
+        read(entry, 0, 0o444, maximum=1_000_000)
+        spec = importlib.util.spec_from_file_location(
+            "_jason_original_installed_history_anchor", entry)
+        need(spec is not None and spec.loader is not None,
+             "ORIGINAL_INSTALLED_ANCHOR_LOADER")
+        anchor = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(anchor)
+        need(Path(anchor.__file__) == entry, "ORIGINAL_INSTALLED_ANCHOR_PATH")
+        return anchor
+
     def _initial_teams_predecessor(self, row):
         """Read the original typed Teams history, never mint or reuse authority."""
+        # Historical signed Teams verification imports its already installed
+        # native transport. An isolated sealed installer omits that namespace;
+        # resolve only the existing Root-owned directory before that import.
+        root_dir(NATIVE)
+        root_dir(NATIVE / "tools")
+        sys.path.append(str(NATIVE))
+        fixed = self._installed_original_anchor()
+        # The signed Teams module imports the historical Root store. Verify
+        # and select the installed anchor namespace BEFORE that import, or
+        # Python caches the staged store and rightly rejects its identity.
+        pins, _ = fixed.verify_anchor()
         from tools import owner_objective_initial_anchor_teams as signed
-        from tools import owner_objective_maintenance_anchor as fixed
         p = self.p
         plan, reference = signed.restore_teams_initial_anchor_intent(row)
         need(read(p.LEDGER/(reference["approval_id"]+".initial-teams-consumed.json"),
                   0,0o400,maximum=16_000_000) == p.canonical(row),
              "INITIAL_PREDECESSOR_ORIGINAL_CONSUMPTION")
         signed.require_installed_signed_teams_only_channel()
-        pins, _ = fixed.verify_anchor()
         before = json.loads(next(f.before for f in plan.files if f.path == p.CONFIG))
         _, store, ports = fixed.context(p,pins,retained_config=before)
         owner_raw = read(p.OWNER_POLICY,0,0o444,maximum=32768)
@@ -2450,7 +2491,8 @@ class InitialAnchorHost(RefreshHost):
                 need(detail.get("reason_code") in
                      ("native_readback_required","native_verified_receipt_pending",
                       "native_readback_ProviderOutcomeIndeterminate",
-                      "native_readback_ObjectiveRootRequestDenied")
+                      "native_readback_ObjectiveRootRequestDenied",
+                      "native_independent_handoff_pending")
                      and detail.get("completed_steps")==0
                      and detail.get("current_execution_id")==aid+"-0",
                      "INITIAL_FIXED_BOOTSTRAP_CANONICAL")
@@ -2933,7 +2975,8 @@ class InitialAnchorHost(RefreshHost):
                          and json.loads(progress).get("reason_code") in
                              ("native_readback_required","native_verified_receipt_pending",
                               "native_readback_ProviderOutcomeIndeterminate",
-                              "native_readback_ObjectiveRootRequestDenied")
+                              "native_readback_ObjectiveRootRequestDenied",
+                              "native_independent_handoff_pending")
                          and isinstance(material,dict) and len(requests)==1
                          and requests[0]["arguments"].get("scope_sha256")==
                              own_claim["scope_sha256"]
@@ -3131,6 +3174,68 @@ class InitialAnchorHost(RefreshHost):
                                         " WHERE approval_id=? LIMIT 1",
                                         (approval_id,)).fetchone() is None,
                              "INITIAL_ORIGINAL_APPROVAL_STILL_ACTIVE")
+                    continue
+                if records[approval_id]["status"] == "verified_rolled_back":
+                    # The installed Root store independently authenticated the
+                    # original signed claim and verified its immutable rollback
+                    # receipt above. A rollback is terminal, never a success or
+                    # reusable authorization. Require the canonical failed step
+                    # and exact original signed approval to agree with Root.
+                    result = db.execute(
+                        "SELECT execution_id,result_json FROM universal_plan_step_results "
+                        "WHERE approval_id=?", (approval_id,)).fetchall()
+                    receipt = db.execute(
+                        "SELECT response_json FROM approval_decision_receipts "
+                        "WHERE approval_id=?", (approval_id,)).fetchall()
+                    grant = db.execute(
+                        "SELECT plan_id,approver,fingerprint,scope_json,decided_at "
+                        "FROM plan_grants WHERE approval_id=?", (approval_id,)).fetchall()
+                    progress_doc = json.loads(progress) if progress else {}
+                    expiry = datetime.fromisoformat(proposal["scope"]["expires_at"])
+                    original = json.loads(read(p.PRIVATE / approval_id /
+                                               "enrollment.json", 0, 0o600))
+                    retained = json.loads(read(p.PRIVATE / approval_id /
+                                               "verified-decision.json", 0, 0o600))
+                    decision = json.loads(receipt[0][0]) if len(receipt) == 1 else {}
+                    step = json.loads(result[0][1]) if len(result) == 1 else {}
+                    row = grant[0] if len(grant) == 1 else ()
+                    names = set(records[approval_id]["records"])
+                    execution = approval_id + "-0"
+                    need(phase == "blocked" and progress_doc.get("reason_code") ==
+                             "native_verified_rolled_back"
+                         and progress_doc.get("completed_steps") == 0
+                         and progress_doc.get("current_execution_id") == execution
+                         and len(requests) == 1 and expiry.tzinfo is not None
+                         and datetime.now(timezone.utc) >= expiry
+                         and original.get("approval_id") == approval_id
+                         and original.get("material") == material
+                         and proposal["scope"]["expires_at"] ==
+                             original["material"]["scope"]["expires_at"]
+                         and {"enrollment.json", "verified-decision.json",
+                              "claim-0.json", "rolled-back-0.json"} <= names
+                         and not ({"outcome-0.json", "not-started-0.json"} & names)
+                         and len(result) == 1 and result[0][0] == execution
+                         and step.get("execution_id") == execution
+                         and step.get("status") == "failed"
+                         and step.get("stage") == "failed"
+                         and len(receipt) == 1
+                         and decision.get("approval_id") == approval_id
+                         and decision.get("decision") == "approve"
+                         and decision.get("channel") == "microsoft_teams"
+                         and decision.get("authentication_evidence_hash") ==
+                             retained.get("evidence_sha256")
+                         and decision.get("channel_response_id") ==
+                             retained.get("signed_envelope", {}).get("message_id")
+                         and len(row) == 5 and row[0] == "plan-" + approval_id
+                         and row[1] == decision.get("approver_identity_id")
+                         and row[2] == original.get("plan_fingerprint")
+                         and json.loads(row[3]) == proposal["scope"]
+                         and datetime.fromisoformat(row[4]) <= expiry
+                         and datetime.fromisoformat(decision["decided_at"]) <= expiry
+                         and db.execute("SELECT 1 FROM approval_continuation_claims "
+                                        "WHERE approval_id=? LIMIT 1",
+                                        (approval_id,)).fetchone() is None,
+                         "INITIAL_ROLLBACK_CANONICAL_TERMINAL")
                     continue
                 if phase in ("completed", "denied"):
                     continue
@@ -3662,43 +3767,53 @@ class InitialAnchorHost(RefreshHost):
         return "initial_anchor_admission_rollback_verified"
 
     def apply_initial(self, plan, approval_id):
-        """No new MCP Owner release, including if Root policy is absent/drifted.
+        """Admit an exact signed Entra Owner proof only on the Root-selected OAuth channel.
 
-        Historical receipts remain readable via recover_initial. The original
-        old release transaction is retained below for isolated pre-policy
-        historical tests, NOT registered in the production Root CLI.
-        """
-        raise PermissionError("INITIAL_NEW_MCP_RELEASE_FORBIDDEN_SIGNED_TEAMS")
-
-    def _historical_pre_teams_initial(self, plan, approval_id):
-        """Historical original transaction fixture; no Root CLI registration.
-
-        Only the unmodified legacy test fixture exercises pre-policy accepted
-        source for evidence compatibility. New live admission uses original
-        Teams-signed Root path, never this historical method.
+        This is the existing pre-Teams signed transaction, with its original
+        one-use receipt, audit, root locks and rollback. No chat consent, missing
+        policy or ordinary unverified bearer token is execution authority.
         """
         with self.lock():
-            need(self.inspect() == plan, "INITIAL_LIVE_SCOPE_CHANGED")
-            offer_raw = self.p.canonical(self.p.initial_anchor_offer(plan))
-            need(read(self.p.INITIAL_ANCHOR_OFFER, 0, 0o444, maximum=self.p.INITIAL_ANCHOR_OFFER_MAX_BYTES) == offer_raw
-                 and read(self._path(plan, "initial-offer"), 0, 0o400,
-                          maximum=self.p.INITIAL_ANCHOR_OFFER_MAX_BYTES) == offer_raw,
-                 "INITIAL_ROOT_OFFER_REQUIRED")
-            consumed = {path.name.removesuffix(".initial-consumed.json")
-                        for path in self.p.LEDGER.glob("owner-mcp-*.initial-consumed.json")}
-            need(not os.path.lexists(self._path(plan, "intent")), "INITIAL_SCOPE_ALREADY_CONSUMED")
-            envelope = json.loads(read(self.p.initial_anchor_receipt_path(plan.digest, approval_id), 1000, 0o600, maximum=32768))
-            signed = self.p.validate_initial_anchor_receipt(plan, envelope)
-            need(signed["payload"]["approval_id"] == approval_id, "INITIAL_APPROVAL_ID_CHANGED")
-            at = self.clock()
-            proof = self._verify_proof(plan, signed, at=at, consumed_ids=consumed)
-            row = self.p.initial_anchor_intent(plan, issuer_receipt=envelope, accepted_at=at.isoformat())
-            need(len(self.p.canonical(row)) <= 16_000_000, "INITIAL_RETAINED_INTENT_BOUND")
-            # Atomic no-overwrite publication consumes the proof before any effect.
-            write_root(self._consumed(proof["approval_id"]), None, self.p.canonical(row), 0o400)
-            self._record(self._path(plan, "intent"), row)
-            self._initial_row = row
-            return self._apply_retained_initial(plan)
+            path = Path("/etc/jason-owner-release/normal-release-policy/deployment.json")
+            try:
+                channel = json.loads(read(path, 0, 0o644, maximum=4096))
+            except (OSError, ValueError, TypeError) as exc:
+                raise PermissionError("INITIAL_OWNER_OAUTH_CHANNEL_REQUIRED") from exc
+            need(channel == {
+                "schema_version": "1.0",
+                "production_freeze": False,
+                "release_approval_channel": "legacy_oauth_owner",
+            }, "INITIAL_OWNER_OAUTH_CHANNEL_REQUIRED")
+            return self._mcp_initial_locked(plan, approval_id)
+
+    def _historical_pre_teams_initial(self, plan, approval_id):
+        """Preserved signed proof/rollback fixture; never a production CLI option."""
+        with self.lock():
+            return self._mcp_initial_locked(plan, approval_id)
+
+    def _mcp_initial_locked(self, plan, approval_id):
+        """Shared original Root proof verification and durable transaction."""
+        need(self.inspect() == plan, "INITIAL_LIVE_SCOPE_CHANGED")
+        offer_raw = self.p.canonical(self.p.initial_anchor_offer(plan))
+        need(read(self.p.INITIAL_ANCHOR_OFFER, 0, 0o444, maximum=self.p.INITIAL_ANCHOR_OFFER_MAX_BYTES) == offer_raw
+             and read(self._path(plan, "initial-offer"), 0, 0o400,
+                      maximum=self.p.INITIAL_ANCHOR_OFFER_MAX_BYTES) == offer_raw,
+             "INITIAL_ROOT_OFFER_REQUIRED")
+        consumed = {path.name.removesuffix(".initial-consumed.json")
+                    for path in self.p.LEDGER.glob("owner-mcp-*.initial-consumed.json")}
+        need(not os.path.lexists(self._path(plan, "intent")), "INITIAL_SCOPE_ALREADY_CONSUMED")
+        envelope = json.loads(read(self.p.initial_anchor_receipt_path(plan.digest, approval_id), 1000, 0o600, maximum=32768))
+        signed = self.p.validate_initial_anchor_receipt(plan, envelope)
+        need(signed["payload"]["approval_id"] == approval_id, "INITIAL_APPROVAL_ID_CHANGED")
+        at = self.clock()
+        proof = self._verify_proof(plan, signed, at=at, consumed_ids=consumed)
+        row = self.p.initial_anchor_intent(plan, issuer_receipt=envelope, accepted_at=at.isoformat())
+        need(len(self.p.canonical(row)) <= 16_000_000, "INITIAL_RETAINED_INTENT_BOUND")
+        # Atomic no-overwrite publication consumes the proof before any effect.
+        write_root(self._consumed(proof["approval_id"]), None, self.p.canonical(row), 0o400)
+        self._record(self._path(plan, "intent"), row)
+        self._initial_row = row
+        return self._apply_retained_initial(plan)
 
     def _apply_retained_initial(self, plan):
         """One original Root transaction, shared across exact approval formats.

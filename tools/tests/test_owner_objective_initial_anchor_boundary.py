@@ -954,6 +954,7 @@ def test_original_signed_self_readonly_lock_never_bypasses_foreign_or_outside_se
         ("original_signed_claim", True),
         ("native_readback_indeterminate", True),
         ("native_readback_root_executor_pending", True),
+        ("independent_handoff_pending", True),
         ("canonical_missing", False),
         ("canonical_scope_changed", False),
         ("canonical_step_changed", False),
@@ -1049,6 +1050,8 @@ def test_existing_immutable_bootstrap_discovers_only_original_root_claim(
                                          if case == "native_readback_root_executor_pending" else
                                          "native_readback_UnknownDenied"
                                          if case == "native_readback_other_denial" else
+                                         "native_independent_handoff_pending"
+                                         if case == "independent_handoff_pending" else
                                          "native_readback_ProviderOutcomeIndeterminate"
                                          if case.startswith("pending_reason_")
                                          or case == "native_readback_indeterminate"
@@ -1137,8 +1140,8 @@ def test_existing_immutable_bootstrap_discovers_only_original_root_claim(
 
 
 @pytest.mark.parametrize("change", (
-    "pending", "readback_denied", "forged_gateway_signature",
-    "changed_native_claim", "terminal_native_outcome",
+    "pending", "readback_denied", "independent_handoff_pending",
+    "forged_gateway_signature", "changed_native_claim", "terminal_native_outcome",
     "changed_settled_reason", "changed_canonical_receipt",
 ))
 def test_fixed_bootstrap_recognizes_real_signed_canonical_plan(
@@ -1225,7 +1228,10 @@ def test_fixed_bootstrap_recognizes_real_signed_canonical_plan(
         db.execute("INSERT INTO universal_plan_progress VALUES(?,?,?)", (
             aid, "indeterminate", json.dumps({
                 "reason_code": ("native_readback_ObjectiveRootRequestDenied"
-                                if change == "readback_denied" else "native_verified_receipt_pending"),
+                                if change == "readback_denied" else
+                                "native_independent_handoff_pending"
+                                if change == "independent_handoff_pending" else
+                                "native_verified_receipt_pending"),
                 "completed_steps": 0, "current_execution_id": aid+"-0"})))
         db.execute("CREATE TABLE plan_proposals(approval_id TEXT,proposal_json TEXT)")
         db.execute("INSERT INTO plan_proposals VALUES(?,?)", (aid, json.dumps({

@@ -252,6 +252,25 @@ class TeamsInitialAnchorHost(old.InitialAnchorHost):
             "manifest_sha256":self.p.initial_anchor_offer(plan)["manifest_sha256"],
         }
 
+    def _verified_unapplied_original(self, plan):
+        """Close a consumed claim only when its exact original host was never changed.
+
+        This is a rollback readback, not a new action or permission to discard
+        any unknown journal reservation. The original admission was already
+        resumed by its independently verified, same-claim CAS recovery.
+        """
+        self._retained(plan)
+        need(not self.ready(plan)
+             and not any(os.path.lexists(d) for d in plan.directories)
+             and old.state(self.p.UNITS[0]) == "inactive"
+             and old.state(self.p.UNITS[1]) == "inactive",
+             "ORIGINAL_UNAPPLIED_ROOT_AND_EXECUTOR_REQUIRED")
+        self.verify_files(plan, after=False)
+        self.verify_consumers(plan, after=False, healthy=True)
+        self.verify_native(plan, restoring=True)
+        self._journal(plan).assert_restored()  # no deletion or fake terminal event
+        return True
+
     def recover_teams(self, approval_id):
         """Only original signed claimed intent; no new Owner approval issuance."""
         with self.lock():
@@ -273,6 +292,10 @@ class TeamsInitialAnchorHost(old.InitialAnchorHost):
                               maximum=16_000_000)==self.p.canonical(row),
                      "ORIGINAL_SIGNED_INTENT_TERMINAL_CHANGED")
                 result=json.loads(old.read(terminal,0,0o400))
+                if (result.get("status") == "initial_anchor_admission_rollback_verified"
+                        and old.state(self.p.UNITS[1]) == "inactive"):
+                    self._verified_unapplied_original(plan)
+                    return "initial_anchor_admission_rollback_verified"
                 return self._terminal_readback(plan,reference,result)
             # Recovery cannot execute a new action; it can only finish the
             # exact previously authorized ready state or roll back originals.
@@ -281,6 +304,23 @@ class TeamsInitialAnchorHost(old.InitialAnchorHost):
             self._retire_offer(plan)
             if self.ready(plan):
                 return self._finish(plan)
+            # A previously claimed and durably paused bootstrap can fail
+            # before changing any Root file. Do not re-enter an unnecessary
+            # journal drain merely to prove the unchanged original state.
+            unchanged = (not self.ready(plan)
+                and old.state(self.p.UNITS[0]) == "inactive"
+                and old.state(self.p.UNITS[1]) == "inactive"
+                and not any(os.path.lexists(d) for d in plan.directories)
+                and all((old.read(f.path, f.uid, f.mode)
+                         if os.path.lexists(f.path) else None) == f.before
+                        for f in plan.files))
+            if unchanged:
+                self._verified_unapplied_original(plan)
+                self._record(self._path(plan, "result"), dict(
+                    scope_sha256=plan.digest,
+                    status="initial_anchor_admission_rollback_verified",
+                    reference=reference))
+                return "initial_anchor_admission_rollback_verified"
             return self.rollback(plan)
 
 def review_initial_anchor(candidate, reviewed, rollback):
@@ -475,7 +515,8 @@ def dispatch_initial_teams_handoff(p,pins,body):
     root_plan=old.verify_bundle(
         scope["source_sha"],scope["reviewed_sha"],initial_anchor=True,
         recovery_scope=(body["scope_sha256"] if recovering else None),
-        recovery_approval_id=(reference["approval_id"] if recovering else None))
+        recovery_approval_id=(reference["approval_id"] if recovering else None),
+        original_signed_recovery=recovering)
     host=TeamsInitialAnchorHost(
         root_plan,scope["source_sha"],scope["reviewed_sha"],
         decision=decision,pinned_generation=source)
@@ -510,6 +551,7 @@ def dispatch_initial_teams_handoff(p,pins,body):
         # Failure must not be recorded as a successful Root upgrade. The
         # exact original rollback must be independently rechecked under
         # the same Root lock before the canonical store marks it terminal.
+        paused_unapplied = False
         with host.lock():
             plan,prior=signed.restore_teams_initial_anchor_intent(
                 host._initial_row)
@@ -520,7 +562,14 @@ def dispatch_initial_teams_handoff(p,pins,body):
                 "status":"initial_anchor_admission_rollback_verified",
                 "reference":prior},
                 "ROOT_EXACT_SIGNED_TEAMS_ROLLBACK_RECEIPT")
-            host._terminal_readback(plan,prior,receipt)
+            if recovering and old.state(p.UNITS[1]) == "inactive":
+                # The exact old Root watcher was temporarily paused by this
+                # already-consumed signed release; no changed Root images may
+                # be accepted as a no-effect rollback.
+                host._verified_unapplied_original(plan)
+                paused_unapplied = True
+            else:
+                host._terminal_readback(plan,prior,receipt)
             raw=old.read(recorded,0,0o400)
             digest=p.hash_bytes(raw)
             def exact_claim(claim):
@@ -551,5 +600,15 @@ def dispatch_initial_teams_handoff(p,pins,body):
         # recover_teams already verified the original native terminal images
         # and journal; canonical completion above binds the same signed claim.
         need(recovering,"ORIGINAL_TEAMS_HANDOFF_MISSING")
+    if result == "initial_anchor_admission_rollback_verified" and paused_unapplied:
+        # Restore exactly the pre-release listener only AFTER the verified
+        # no-effect receipt is terminal and the stale signed handoff is gone.
+        need(old.state(p.UNITS[0]) == "inactive"
+             and old.state(p.UNITS[1]) == "inactive",
+             "ORIGINAL_PAUSED_EXECUTOR_CHANGED")
+        old.systemctl("start", p.UNITS[1])
+        need(old.state(p.UNITS[1]) == "active", "ORIGINAL_LISTENER_NOT_RESTORED")
+        with host.lock():
+            host._terminal_readback(plan, prior, receipt)
     return {"status":result,"scope_sha256":body["scope_sha256"],
             "original_teams":True}
