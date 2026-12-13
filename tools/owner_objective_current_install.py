@@ -3415,7 +3415,59 @@ class InitialAnchorHost(RefreshHost):
         return {**observed, "retained_plans": {
             key: value for key, value in records.items() if key != own}}
 
-    def _freeze(self):
+    def _retained_normal_release(self, reader, plan):
+        """Verify exact component identity through the reviewed pause and restart."""
+        self._locked()
+        need(self._initial_row is not None
+             and all(state(unit) == "inactive" for unit in self.p.UNITS),
+             "INITIAL_NORMAL_READBACK_REQUIRES_PAUSE")
+        approved = reader.read()
+        need(approved is not None and approved["schema_version"] == "3.0",
+             "INITIAL_RETIRED_NORMAL_POLICY")
+        need(reader.HOST_CURRENT.is_symlink(), "INITIAL_NORMAL_HOST_POINTER")
+        host = reader.HOST_CURRENT.resolve(strict=True)
+        need(host.parent == Path("/opt/jason/releases")
+             and not os.path.lexists(reader.FREEZE), "INITIAL_NORMAL_HOST_OR_FREEZE")
+        raw = reader._root_read(reader.NORMAL_POLICY)
+        env = os.environ.copy()
+        env.pop("DOCKER_HOST", None)
+        env.pop("DOCKER_CONTEXT", None)
+        rows = json.loads(run("/usr/bin/docker", "inspect", "--type", "container",
+                              *reader.COMPONENTS, timeout=25, env=env))
+        need(isinstance(rows, list) and len(rows) == len(reader.COMPONENTS),
+             "INITIAL_NORMAL_COMPONENT_COUNT")
+        actual = {}
+        for row in rows:
+            name = row["Name"].lstrip("/")
+            need(name in reader.COMPONENTS and name not in actual,
+                 "INITIAL_NORMAL_COMPONENT_NAME")
+            version = (row["Config"].get("Labels") or {}).get("com.teamaot.jason.source_revision")
+            component = dict(revision=version, image_id=row["Image"], container_id=row["Id"])
+            runtime = row["State"]
+            health = (runtime.get("Health") or {}).get("Status", "none")
+            if name in self.p.INITIAL_ANCHOR_CONSUMERS:
+                before = plan.evidence["consumer_states"][name]
+                from tools.owner_objective_ticket_core_release import config_fingerprint
+                revisions = [item for item in row["Config"].get("Env") or []
+                             if item.startswith("JASON_SOURCE_REVISION=")]
+                need(component == dict(revision=before["source_sha"], image_id=before["image"],
+                                       container_id=before["id"])
+                     and revisions == ["JASON_SOURCE_REVISION=" + before["source_sha"]]
+                     and config_fingerprint(row) == before["config_sha256"],
+                     "INITIAL_NORMAL_CONSUMER_IDENTITY")
+                need((runtime["Running"] is False and runtime["Status"] == "exited") or
+                     (runtime["Running"] is True and runtime["Status"] == "running"
+                      and health in (("healthy", "starting") if name == "jason-runtime"
+                                     else ("none", "healthy"))),
+                     "INITIAL_NORMAL_CONSUMER_STATE")
+            else:
+                need(runtime["Running"] is True and runtime["Status"] == "running"
+                     and health in ("none", "healthy"), "INITIAL_NORMAL_PEER_HEALTH")
+            actual[name] = component
+        return reader.verify(approved, actual, host_revision=host.name,
+                             release_policy_sha256=self.p.hash_bytes(raw))
+
+    def _freeze(self, *, retained=None):
         if not os.path.lexists(INITIAL_FREEZE):
             # The approved global-freeze retirement replaced the legacy marker
             # with a Root-custodied, signed-manager-attested normal release
@@ -3433,7 +3485,10 @@ class InitialAnchorHost(RefreshHost):
                  retirement.get("engineering_retired") is True and
                  retirement.get("operational_ready") is True,
                  "INITIAL_RETIRED_MANAGER_PROOF")
-            observed = reader.verify_live()
+            if retained is not None and all(state(unit) == "inactive" for unit in self.p.UNITS):
+                observed = self._retained_normal_release(reader, retained)
+            else:
+                observed = reader.verify_live()
             need(isinstance(observed, dict) and observed.get("schema_version") == "3.0"
                  and isinstance(observed.get("release_policy_sha256"), str)
                  and re.fullmatch(r"[0-9a-f]{64}", observed["release_policy_sha256"]),
@@ -3616,7 +3671,7 @@ class InitialAnchorHost(RefreshHost):
                      ROOT_EMERGENCY_LINEAGE / "result.json": 0o400}
             mode = stat.S_IMODE(path.lstat().st_mode) if path == INITIAL_OWNER_KEY else modes.get(path, 0o444)
             need(p.hash_bytes(read(path, uid, mode)) == digest, "INITIAL_PROTECTED_AUTHORITY_CHANGED")
-        need(self._freeze() == plan.evidence["freeze_sha256"], "INITIAL_FREEZE_CHANGED")
+        need(self._freeze(retained=plan) == plan.evidence["freeze_sha256"], "INITIAL_FREEZE_CHANGED")
         self._owner(plan)
 
     def _retained(self, plan, *, forward=False):

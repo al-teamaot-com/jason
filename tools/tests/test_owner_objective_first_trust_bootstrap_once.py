@@ -1059,7 +1059,7 @@ def native_lifecycle(signed_lifecycle, tmp_path, monkeypatch):
     monkeypatch.setattr(lifecycle_install.InitialAnchorHost, "inspect", inspect)
     monkeypatch.setattr(lifecycle_install, "datetime", lifecycle_host.datetime)
     monkeypatch.setattr(lifecycle_install.InitialAnchorHost, "_freeze",
-                        lambda self: plan.evidence["freeze_sha256"])
+                        lambda self, **kwargs: plan.evidence["freeze_sha256"])
 
     def identity(host, grants, **kwargs):
         assert tuple(grants) == tuple(plan.grants)

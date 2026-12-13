@@ -1576,3 +1576,77 @@ def test_original_signed_native_cli_wires_exact_root_packet_identity():
     source = inspect.getsource(install.main)
     assert "host._initial_preflight_own_id = original_inflight_initial_signed_id(p)" in source
     assert "host._initial_preflight_scope = args.scope" in source
+
+
+@pytest.mark.parametrize(("mutation", "error"), [
+    (None, None),
+    ("peer_stopped", "INITIAL_NORMAL_PEER_HEALTH"),
+    ("different_image", "INITIAL_NORMAL_CONSUMER_IDENTITY"),
+    ("different_source_env", "INITIAL_NORMAL_CONSUMER_IDENTITY"),
+    ("different_config", "INITIAL_NORMAL_CONSUMER_IDENTITY"),
+    ("positive_health_failure", "INITIAL_NORMAL_CONSUMER_STATE"),
+    ("executor_active", "INITIAL_NORMAL_READBACK_REQUIRES_PAUSE"),
+])
+def test_retained_normal_release_checks_exact_components_during_pause(
+    monkeypatch, tmp_path, mutation, error,
+):
+    from types import SimpleNamespace
+    from tools import scoped_backport_component_readback as reader
+    from tools.owner_objective_ticket_core_release import config_fingerprint
+
+    revision = "a" * 40
+    image = "sha256:" + "b" * 64
+    host_pointer = SimpleNamespace(
+        is_symlink=lambda: True,
+        resolve=lambda **kwargs: Path("/opt/jason/releases") / revision,
+    )
+    monkeypatch.setattr(reader, "HOST_CURRENT", host_pointer)
+    monkeypatch.setattr(reader, "FREEZE", tmp_path / "freeze")
+    monkeypatch.setattr(reader, "_root_read", lambda path: b"normal policy")
+    monkeypatch.setattr(install, "state", lambda unit: "active" if (
+        mutation == "executor_active" and unit == p.UNITS[1]) else "inactive")
+    host = install.InitialAnchorHost(p, revision, revision)
+    host._initial_lock = SimpleNamespace(poll=lambda: None)
+    host._initial_row = {"retained": True}
+    rows = []
+    before = {}
+    approved = {}
+    for i, name in enumerate(reader.COMPONENTS, 1):
+        running = name != "jason-mcp-pilot"
+        row = dict(Name="/" + name, Id=str(i) * 64, Image=image,
+                   Config=dict(Env=["JASON_SOURCE_REVISION=" + revision],
+                               Labels={"com.teamaot.jason.source_revision": revision}),
+                   HostConfig={}, Mounts=[], NetworkSettings={},
+                   State=dict(Running=running, Status="running" if running else "exited"))
+        rows.append(row)
+        if name == "jason-runtime":
+            row["State"]["Health"] = {"Status": "starting"}
+        approved[name] = dict(revision=revision, image_id=image, container_id=row["Id"])
+        if name in p.INITIAL_ANCHOR_CONSUMERS:
+            before[name] = dict(source_sha=revision, image=image, id=row["Id"],
+                                config_sha256=config_fingerprint(row))
+    policy = p.hash_bytes(b"normal policy")
+    readback = dict(schema_version="3.0", status="verified_component_release",
+                    host_revision=revision, release_id="release-" + revision[:16],
+                    manifest_sha256="c" * 64, scope_sha256="d" * 64,
+                    release_policy_sha256=policy, components=approved)
+    monkeypatch.setattr(reader, "read", lambda: readback)
+    by_name = {row["Name"][1:]: row for row in rows}
+    runtime = by_name["jason-runtime"]
+    if mutation == "peer_stopped":
+        by_name["jason-teams-gateway"]["State"] = dict(Running=False, Status="exited")
+    elif mutation == "different_image":
+        runtime["Image"] = "sha256:" + "e" * 64
+    elif mutation == "different_source_env":
+        runtime["Config"]["Env"] = ["JASON_SOURCE_REVISION=" + "e" * 40]
+    elif mutation == "different_config":
+        runtime["Config"]["User"] = "root"
+    elif mutation == "positive_health_failure":
+        runtime["State"]["Health"]["Status"] = "unhealthy"
+    monkeypatch.setattr(install, "run", lambda *args, **kwargs: p.canonical(rows))
+    retained_plan = SimpleNamespace(evidence={"consumer_states": before})
+    if error:
+        with pytest.raises(PermissionError, match=error):
+            host._retained_normal_release(reader, retained_plan)
+    else:
+        assert host._retained_normal_release(reader, retained_plan) == readback
