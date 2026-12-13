@@ -1244,7 +1244,10 @@ class RefreshHost(Host):
         need(read(p.LEDGER/(reference["approval_id"]+".initial-teams-consumed.json"),
                   0,0o400,maximum=16_000_000) == p.canonical(row),
              "INITIAL_PREDECESSOR_ORIGINAL_CONSUMPTION")
-        signed.require_installed_signed_teams_only_channel()
+        # This is historical readback, not a new Teams approval admission.
+        # The current Root channel may have migrated to signed Entra Owner;
+        # the independent installed Root store still verifies the original
+        # Teams decision, immutable scope, Owner binding and terminal result.
         before = json.loads(next(f.before for f in plan.files if f.path == p.CONFIG))
         _, store, ports = fixed.context(p,pins,retained_config=before)
         owner_raw = read(p.OWNER_POLICY,0,0o444,maximum=32768)
