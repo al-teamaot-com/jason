@@ -230,19 +230,21 @@ def verify_refresh_review(candidate, plan):
 
 def verify_bundle(candidate, reviewed, *, recovery_scope=None, refresh_review=False,
                   initial_anchor=False, recovery_approval_id=None,
-                  original_signed_recovery=False):
+                  original_signed_recovery=False, original_mcp_recovery=False):
     need(os.geteuid()==0 and sys.flags.isolated and sys.dont_write_bytecode,
          "ISOLATED_ROOT_REQUIRED")
-    # The original consumed Teams claim is signed against its original source.
+    # A consumed claim is signed against its original source.
     # Verify that separately Root-sealed historical bundle as DATA, while the
     # currently reviewed recovery implementation remains the executing code.
     bundle = BUNDLE
-    if original_signed_recovery:
-        need(initial_anchor and recovery_scope is not None
+    if original_signed_recovery or original_mcp_recovery:
+        approval_pattern = (r"owner-mcp-[0-9a-f]{32}" if original_mcp_recovery
+                            else r"planapproval-(?:objective-)?[0-9a-f]{32}")
+        need(not (original_signed_recovery and original_mcp_recovery)
+             and initial_anchor and recovery_scope is not None
              and candidate == reviewed and re.fullmatch(r"[0-9a-f]{40}",candidate)
              and isinstance(recovery_approval_id,str)
-             and re.fullmatch(r"planapproval-(?:objective-)?[0-9a-f]{32}",
-                              recovery_approval_id),
+             and re.fullmatch(approval_pattern, recovery_approval_id),
              "EXACT_ORIGINAL_SIGNED_RECOVERY_ONLY")
         need(re.fullmatch(r"first-trust-stage-[0-9a-f]{12}",BUNDLE.name),
              "CURRENT_REVIEWED_ROOT_STAGE_ONLY")
@@ -3890,7 +3892,27 @@ class InitialAnchorHost(RefreshHost):
         self._journal(plan).assert_restored()
         return expected
 
-    def recover_initial(self, approval_id):
+    def _close_unmodified_initial(self, plan):
+        """Restore only the original admission fence and listener."""
+        need(not self.ready(plan), "INITIAL_UNMODIFIED_READY")
+        need(state(self.p.UNITS[0]) == "inactive"
+             and state(self.p.UNITS[1]) in ("inactive", "active"),
+             "INITIAL_UNMODIFIED_EXECUTOR")
+        need(not any(os.path.lexists(path) for path in plan.directories),
+             "INITIAL_UNMODIFIED_DIRECTORIES")
+        self.verify_files(plan, after=False)
+        self.verify_consumers(plan, after=False, healthy=False)
+        self.verify_native(plan, restoring=True)
+        self._journal(plan).resume()
+        self.verify_consumers(plan, after=False, healthy=True)
+        self.resume_refresh()
+        self._journal(plan).assert_restored()
+        result = dict(scope_sha256=plan.digest, status="initial_anchor_admission_rollback_verified",
+                      reference=self._retained(plan))
+        self._record(self._path(plan, "result"), result)
+        return self._terminal_readback(plan, result["reference"], result)
+
+    def recover_initial(self, approval_id, *, unchanged_only=False):
         with self.lock():
             row = json.loads(read(self._consumed(approval_id), 0, 0o400, maximum=16_000_000))
             plan, reference = self.p.restore_initial_anchor_intent(row)
@@ -3910,6 +3932,8 @@ class InitialAnchorHost(RefreshHost):
             self._record(self._consumed(approval_id), row)
             self._record(self._path(plan, "intent"), row)
             self._retire_offer(plan)
+            if unchanged_only:
+                return self._close_unmodified_initial(plan)
             if self.ready(plan):
                 return self._finish(plan)
             return self.rollback(plan)

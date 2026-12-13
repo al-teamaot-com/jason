@@ -468,21 +468,34 @@ def main(argv=None):
     runtime = root_source(args.candidate, recovery=args.recover)
     if args.recover:
         if MCP_APPROVAL.fullmatch(args.approval_id):
-            # Signed recovery cannot switch to a later unconsumed source.
-            need(args.original_candidate in (None, args.candidate),
-                 "MCP_RECOVERY_ORIGINAL_SOURCE_REQUIRED")
+            original_candidate = args.original_candidate or args.candidate
+            corrected = original_candidate != args.candidate
+            if corrected:
+                require_protected_main(args.candidate)
+                need(sys.stdin.isatty() and sys.stdout.isatty(), "OWNER_INTERACTIVE_AUTH_REQUIRED")
+                from tools.scoped_backport_four_unit_drift_reconcile import owner_sign_in
             install, p, _, _, _, _ = runtime
-            sealed = install.verify_bundle(args.candidate, args.candidate,
-                                           initial_anchor=True)
-            operator = install.InitialAnchorHost(sealed, args.candidate, args.candidate)
             consumed = p.LEDGER / (args.approval_id + ".initial-consumed.json")
             recorded = json.loads(install.read(consumed, 0, 0o400, maximum=16_000_000))
             original, reference = p.restore_initial_anchor_intent(recorded)
             need(original.digest == args.scope
-                 and original.source_sha == args.candidate
+                 and original.source_sha == original.reviewed_sha == original_candidate
                  and reference["approval_id"] == args.approval_id,
                  "MCP_RECOVERY_RETAINED_SCOPE_REQUIRED")
-            outcome = operator.recover_initial(args.approval_id)
+            if corrected:
+                install.verify_bundle(args.candidate, args.candidate, initial_anchor=True)
+                sealed = install.verify_bundle(
+                    original_candidate, original_candidate, initial_anchor=True,
+                    recovery_scope=args.scope, recovery_approval_id=args.approval_id,
+                    original_mcp_recovery=True)
+            else:
+                sealed = install.verify_bundle(args.candidate, args.candidate, initial_anchor=True)
+            operator = install.InitialAnchorHost(sealed, original_candidate, original_candidate)
+            if corrected:
+                owner_sign_in()
+                outcome = operator.recover_initial(args.approval_id, unchanged_only=True)
+            else:
+                outcome = operator.recover_initial(args.approval_id)
             print(json.dumps({"status":outcome, "scope_sha256":args.scope,
                               "owner_mcp":True}, sort_keys=True))
             return
