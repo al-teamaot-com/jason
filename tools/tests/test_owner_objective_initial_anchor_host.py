@@ -441,3 +441,35 @@ def test_corrected_recovery_restores_only_unmodified_admission(initial_host, mon
     assert case.disk.saved["phase"] == "resumed"
     assert case.units[p.UNITS[1]] == "active"
     assert not any(effect[0] in {"stop", "start"} for effect in case.effects)
+
+
+def test_corrected_recovery_finishes_after_journal_already_restored(initial_host, monkeypatch):
+    case = initial_host
+    approval_id, _ = case.issue()
+
+    def interrupted(plan):
+        case.host.pause_refresh()
+        journal = case.host._journal(plan)
+        journal.arm_and_drain()
+        journal.resume()
+        raise RuntimeError("rollback interrupted after restoring the journal")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(case.host, "_apply_retained_initial", interrupted)
+        with pytest.raises(RuntimeError, match="after restoring the journal"):
+            case.host.apply_initial(case.plan, approval_id)
+
+    assert case.disk.saved["phase"] == "resumed"
+    assert case.units[p.UNITS[1]] == "inactive"
+    case.effects.clear()
+    recovered = install.InitialAnchorHost(p, case.plan.source_sha, case.plan.reviewed_sha)
+    assert recovered.recover_initial(approval_id, unchanged_only=True) == (
+        "initial_anchor_admission_rollback_verified")
+    assert case.units[p.UNITS[1]] == "active"
+    assert case.disk.saved["phase"] == "resumed"
+    assert not any(effect[0] in {"stop", "start"} for effect in case.effects)
+
+    effects = list(case.effects)
+    assert recovered.recover_initial(approval_id, unchanged_only=True) == (
+        "initial_anchor_admission_rollback_verified")
+    assert case.effects == effects
