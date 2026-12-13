@@ -472,4 +472,4 @@ def test_corrected_recovery_finishes_after_journal_already_restored(initial_host
     effects = list(case.effects)
     assert recovered.recover_initial(approval_id, unchanged_only=True) == (
         "initial_anchor_admission_rollback_verified")
-    assert case.effects == effects
+    assert case.effects[len(effects):] == [("verify_anchor",)]
