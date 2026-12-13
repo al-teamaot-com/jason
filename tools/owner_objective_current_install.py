@@ -2416,9 +2416,6 @@ class InitialAnchorHost(RefreshHost):
                 "/usr/local/lib/jason/owner-objective/first-trust-bootstrap-once.py"):
             return
         need(os.geteuid()==0,"INITIAL_ROOT_BOOTSTRAP_IDENTITY")
-        from importlib.util import spec_from_file_location, module_from_spec
-        from tools.scoped_backport_coordinated import teams_reference
-        from tools.owner_objective_authority_enrollment import reference_fields
         if not os.path.lexists(self.p.INITIAL_ANCHOR_OFFER):
             return
         offer=json.loads(read(self.p.INITIAL_ANCHOR_OFFER,0,0o444,
@@ -2428,6 +2425,30 @@ class InitialAnchorHost(RefreshHost):
              and offer.get("action_id")==self.p.INITIAL_ANCHOR_ACTION
              and offer.get("scope_schema_id")==self.p.INITIAL_ANCHOR_SCHEMA,
              "INITIAL_FIXED_BOOTSTRAP_OFFER")
+        # This projection is exclusively for the original Teams claim whose
+        # delivery adds its own retained records after the immutable offer.
+        # The Root-selected OAuth route has no such Teams self-claim; leave
+        # every historical plan in the ordinary native/settled inspection.
+        channel = json.loads(read(
+            Path("/etc/jason-owner-release/normal-release-policy/deployment.json"),
+            0, 0o644, maximum=4096))
+        need(type(channel) is dict and set(channel) == {
+            "schema_version", "production_freeze", "release_approval_channel"}
+            and channel["schema_version"] == "1.0"
+            and channel["production_freeze"] is False
+            and channel["release_approval_channel"] in (
+                "legacy_oauth_owner", "signed_teams_owner_only"),
+            "INITIAL_FIXED_BOOTSTRAP_CHANNEL")
+        if channel["release_approval_channel"] == "legacy_oauth_owner":
+            need(getattr(self, "_initial_root_claim", None) is None
+                 and getattr(self, "_initial_preflight_own_id", None) is None,
+                 "INITIAL_FIXED_BOOTSTRAP_CHANNEL")
+            # Signed MCP proof, immutable offer, Root custody, interactive
+            # Owner sign-in and locked apply-time rechecks remain mandatory.
+            return
+        from importlib.util import spec_from_file_location, module_from_spec
+        from tools.scoped_backport_coordinated import teams_reference
+        from tools.owner_objective_authority_enrollment import reference_fields
         # Reuse the independently pinned ORIGINAL Root authorization and
         # signer context already used by the immutable bootstrap. No staged
         # Root authority or second signer is introduced.
