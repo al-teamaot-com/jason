@@ -316,6 +316,70 @@ def _writer_parent_death(parent_pid):
         os.kill(os.getpid(), signal.SIGKILL)
 
 
+def verify_resumed_rollover_lineage(before, catalog, current_pin, resumed_at, receipts, verify_archive, now):
+    """Recognize only a Root-receipted rotation/seal chain after an exact resume.
+
+    This is evidence, not permission to change either journal. The first
+    transition must bind the signed catalog and file; every successor must
+    bind its predecessor, and the last must bind the actual current pin.
+    """
+    original = before["pin"]
+    identity = {key: original["file"][key] for key in ("device", "inode")}
+    epoch, catalog_digest = original["epoch"], before["catalog_sha256"]
+    seen = set()
+    closed = resumed_at
+    while True:
+        matches = [row for row in receipts
+                   if row.get("status") == "verified" and row.get("operation") == "transition"
+                   and row.get("source_identity") == identity
+                   and row.get("before", {}).get("epoch") == epoch
+                   and _hash(row["before"]) == catalog_digest]
+        need(len(matches) == 1, "RESUMED_ROLLOVER_EXACT_TRANSITION")
+        row = matches[0]
+        prior, after = row["before"], row["after"]
+        identifier = row["identifier"]
+        need(isinstance(identifier, str) and re.fullmatch(r"[0-9a-f]{32}", identifier)
+             and identifier not in seen and after["mode"] == prior["mode"] == "segmented"
+             and after["epoch"] != epoch
+             and after["generation"] == prior["generation"] + 1
+             and after["segments"][:-1] == prior["segments"]
+             and len(after["segments"]) == len(prior["segments"]) + 1,
+             "RESUMED_ROLLOVER_TRANSITION_SHAPE")
+        seen.add(identifier)
+        pending = after["segments"][-1]
+        need(pending["id"] == identifier and pending["file"] == row["pending"] == identifier + ".sqlite3"
+             and pending["state"] == "pending" and pending["proof"] is None
+             and {key: pending["fingerprint"][key] for key in identity} == identity
+             and closed <= _stamp(after["opened_at"]) <= _stamp(pending["closed_at"]) <= now,
+             "RESUMED_ROLLOVER_ORIGINAL_FILE")
+        records = [record for record in catalog["segments"] if record["id"] == identifier]
+        need(len(records) == 1, "RESUMED_ROLLOVER_RETAINED_SEGMENT")
+        sealed = records[0]
+        proof = sealed.get("proof") or {}
+        need(sealed["state"] == "sealed" and sealed["file"] == pending["file"]
+             and sealed["closed_at"] == pending["closed_at"]
+             and proof.get("source_before_image") == pending["file"]
+             and proof.get("source_before_fingerprint") == pending["fingerprint"]
+             and proof.get("integrity") == "ok" and proof.get("restore_verified") is True
+             and proof.get("restore_basis") == "identical_bytes_to_full_verified_source",
+             "RESUMED_ROLLOVER_SEAL_PROOF")
+        verify_archive(sealed, epoch, original["schema_sha256"], before["barriers"])
+        expected = {**after, "generation": after["generation"] + 1,
+                    "segments": [*after["segments"][:-1], sealed]}
+        identity, epoch = row["target_identity"], after["epoch"]
+        closed = _stamp(pending["closed_at"])
+        need(set(identity) == {"device", "inode"} and identity != row["source_identity"],
+             "RESUMED_ROLLOVER_SUCCESSOR_IDENTITY")
+        if epoch == catalog["epoch"]:
+            need(expected == catalog and current_pin["epoch"] == epoch
+                 and {key: current_pin["file"][key] for key in identity} == identity
+                 and current_pin["schema_sha256"] == original["schema_sha256"],
+                 "RESUMED_ROLLOVER_LIVE_SUCCESSOR")
+            return
+        catalog_digest = _hash(expected)
+        need(len(seen) < len(receipts), "RESUMED_ROLLOVER_LINEAGE_BOUND")
+
+
 class _JournalHost:
     """Fixed production ports; tests substitute private ports, not live paths."""
     def __init__(self):
@@ -444,6 +508,34 @@ class _JournalHost:
 
     def state(self):
         return self.sql("scoped_admission_state", {"path": str(JOURNAL)})
+
+    def verify_resumed_rollover(self, before, controls, state, resumed_at):
+        need(self.lock_fd is not None and self.profile is not None,
+             "RESUMED_ROLLOVER_SERIALIZED")
+        catalog = self.profile.catalog()
+        need(_hash(catalog) == controls[1] and catalog["epoch"] == controls[2],
+             "RESUMED_ROLLOVER_CURRENT_CATALOG")
+        paths = sorted(PRIVATE.glob("receipt-*.json"))
+        need(0 < len(paths) <= 512, "RESUMED_ROLLOVER_RECEIPT_BOUND")
+        receipts = [a.document(install.read(path, 0, 0o400)) for path in paths]
+
+        def verify_archive(segment, epoch, schema, barriers):
+            receipt = a.document(install.read(PRIVATE / ("seal-" + segment["id"] + ".json"), 0, 0o400))
+            need(receipt.get("status") == "verified" and receipt.get("segment") == segment
+                 and receipt.get("restored_state", {}).get("epoch") == epoch,
+                 "RESUMED_ROLLOVER_ROOT_SEAL_RECEIPT")
+            path = self.profile.artifact(segment)
+            need(path.stat().st_dev != self.profile.active.stat().st_dev
+                 and _journal().file_hash(path) == segment["proof"]["file_sha256"],
+                 "RESUMED_ROLLOVER_ARCHIVE_BYTES")
+            archived = _journal().scoped_admission_state(path)
+            need(archived["pin"]["epoch"] == epoch and archived["pin"]["schema_sha256"] == schema
+                 and archived["barriers"] == barriers and archived["pending_outcomes"] == 0,
+                 "RESUMED_ROLLOVER_ARCHIVED_ADMISSION")
+            self.profile.artifact(segment)
+
+        verify_resumed_rollover_lineage(before, catalog, state["pin"], resumed_at,
+                                       receipts, verify_archive, self.utcnow())
 
     def historical_reservations(self, reservations):
         """Read original archived event times, never reinterpret unknown outcomes."""
@@ -799,6 +891,50 @@ class RetainedJournalAdmission:
                     and proof["ticket_owner"].get("container_started_at") == container_started_at):
                 return proof
         raise PermissionError("OWNER_JOURNAL_ORIGINAL_START_FENCE_REQUIRED")
+
+    def restored_rollback(self, *, resume=False):
+        """Finish an interrupted, already-restored exact Owner rollback.
+
+        Same-epoch recovery uses the original implementation. A changed epoch
+        may only be *observed* after the original durable resume receipt, never
+        used for CAS, a fresh admission, or a replacement retained claim.
+        """
+        self.require_original_claim()
+        self.host.acquire()
+        controls = self.host.controls()
+        original = (self.before["profile_sha256"], self.before["catalog_sha256"],
+                    self.before["pin"]["epoch"])
+        if controls == original:
+            return self.resume() if resume else self.assert_restored()
+        need(self.reference_key == "owner_release_claim" and controls[0] == original[0]
+             and controls[2] != original[2], "CONTROL_OR_EPOCH_DRIFT")
+        row = self._load()
+        need(row is not None and row["phase"] == "resumed", "RESUMED_ROLLOVER_ORIGINAL_RESUME")
+        last = row["history"][-1]
+        need(last["observed"]["pin"] == self.before["pin"]
+             and last["observed"]["barriers"] == self.before["barriers"],
+             "RESUMED_ROLLOVER_ORIGINAL_READBACK")
+        state = self.host.state()
+        need(state["barriers"] == self.before["barriers"]
+             and state["pin"]["epoch"] == controls[2]
+             and state["pin"]["schema_sha256"] == self.before["pin"]["schema_sha256"],
+             "RESUMED_ROLLOVER_CURRENT_ADMISSION")
+        self.host.verify_resumed_rollover(self.before, controls, state, _stamp(last["confirmed_at"]))
+        live = {**self.before, "pin": state["pin"], "catalog_sha256": controls[1]}
+        producers = self.host.producers(live, require_running=True)
+        # The exact domain rollback also verifies native components and health.
+        # Only a new active-file identity and permitted process restart may
+        # differ in the adopted journal producer contract.
+        need(all(all(current[key] == self.before["producer_before"][role][key]
+                     for key in ("container_id", "image_id", "configuration_sha256",
+                                 "modules_sha256", "profile_sha256", "factory"))
+                 for role, current in producers.items()), "RESUMED_ROLLOVER_PRODUCERS")
+        validate_before({**live, "producer_before": producers})
+        self.require_original_claim()
+        need(self.host.controls() == controls, "RESUMED_ROLLOVER_FINAL_CONTROL")
+        return dict(status="original_admission_restored_after_verified_rollover",
+                    scope_sha256=self.scope, cycle=row["cycle"], pin=state["pin"],
+                    barriers=state["barriers"])
 
     def resume(self):
         state, owned = self._check()
