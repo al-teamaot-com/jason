@@ -406,3 +406,70 @@ def test_forward_start_rechecks_expiry_after_container_inspection(initial_host,m
             case.host.start_consumers(case.plan,forward=True)
         assert case.effects==effects and case.states[first]["running"] is False
         assert all((file.path.read_bytes() if file.path.exists() else None)==file.before for file in case.plan.files)
+
+
+@pytest.mark.parametrize("modified", [False, True])
+def test_corrected_recovery_restores_only_unmodified_admission(initial_host, monkeypatch, modified):
+    case = initial_host
+    approval_id, _ = case.issue()
+
+    def interrupted(plan):
+        case.host.pause_refresh()
+        case.host._journal(plan).arm_and_drain()
+        raise RuntimeError("interrupted before installing Root files")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(case.host, "_apply_retained_initial", interrupted)
+        with pytest.raises(RuntimeError, match="interrupted before installing"):
+            case.host.apply_initial(case.plan, approval_id)
+
+    recovered = install.InitialAnchorHost(p, case.plan.source_sha, case.plan.reviewed_sha)
+    case.now[0] += timedelta(hours=1)
+    assert case.disk.saved["phase"] == "drained"
+    if modified:
+        target = next(file for file in case.plan.files if file.before is None)
+        case.put(target.path, target.after, target.mode, target.uid)
+        with pytest.raises(PermissionError, match="INITIAL_(UNMODIFIED_DIRECTORIES|FILE_READBACK)"):
+            recovered.recover_initial(approval_id, unchanged_only=True)
+        assert case.disk.saved["phase"] == "drained"
+        assert case.units[p.UNITS[1]] == "inactive"
+        return
+
+    case.effects.clear()
+    assert recovered.recover_initial(approval_id, unchanged_only=True) == (
+        "initial_anchor_admission_rollback_verified")
+    assert case.disk.saved["phase"] == "resumed"
+    assert case.units[p.UNITS[1]] == "active"
+    assert not any(effect[0] in {"stop", "start"} for effect in case.effects)
+
+
+def test_corrected_recovery_finishes_after_journal_already_restored(initial_host, monkeypatch):
+    case = initial_host
+    approval_id, _ = case.issue()
+
+    def interrupted(plan):
+        case.host.pause_refresh()
+        journal = case.host._journal(plan)
+        journal.arm_and_drain()
+        journal.resume()
+        raise RuntimeError("rollback interrupted after restoring the journal")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(case.host, "_apply_retained_initial", interrupted)
+        with pytest.raises(RuntimeError, match="after restoring the journal"):
+            case.host.apply_initial(case.plan, approval_id)
+
+    assert case.disk.saved["phase"] == "resumed"
+    assert case.units[p.UNITS[1]] == "inactive"
+    case.effects.clear()
+    recovered = install.InitialAnchorHost(p, case.plan.source_sha, case.plan.reviewed_sha)
+    assert recovered.recover_initial(approval_id, unchanged_only=True) == (
+        "initial_anchor_admission_rollback_verified")
+    assert case.units[p.UNITS[1]] == "active"
+    assert case.disk.saved["phase"] == "resumed"
+    assert not any(effect[0] in {"stop", "start"} for effect in case.effects)
+
+    effects = list(case.effects)
+    assert recovered.recover_initial(approval_id, unchanged_only=True) == (
+        "initial_anchor_admission_rollback_verified")
+    assert case.effects[len(effects):] == [("verify_anchor",)]

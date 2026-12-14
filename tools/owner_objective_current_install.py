@@ -230,19 +230,21 @@ def verify_refresh_review(candidate, plan):
 
 def verify_bundle(candidate, reviewed, *, recovery_scope=None, refresh_review=False,
                   initial_anchor=False, recovery_approval_id=None,
-                  original_signed_recovery=False):
+                  original_signed_recovery=False, original_mcp_recovery=False):
     need(os.geteuid()==0 and sys.flags.isolated and sys.dont_write_bytecode,
          "ISOLATED_ROOT_REQUIRED")
-    # The original consumed Teams claim is signed against its original source.
+    # A consumed claim is signed against its original source.
     # Verify that separately Root-sealed historical bundle as DATA, while the
     # currently reviewed recovery implementation remains the executing code.
     bundle = BUNDLE
-    if original_signed_recovery:
-        need(initial_anchor and recovery_scope is not None
+    if original_signed_recovery or original_mcp_recovery:
+        approval_pattern = (r"owner-mcp-[0-9a-f]{32}" if original_mcp_recovery
+                            else r"planapproval-(?:objective-)?[0-9a-f]{32}")
+        need(not (original_signed_recovery and original_mcp_recovery)
+             and initial_anchor and recovery_scope is not None
              and candidate == reviewed and re.fullmatch(r"[0-9a-f]{40}",candidate)
              and isinstance(recovery_approval_id,str)
-             and re.fullmatch(r"planapproval-(?:objective-)?[0-9a-f]{32}",
-                              recovery_approval_id),
+             and re.fullmatch(approval_pattern, recovery_approval_id),
              "EXACT_ORIGINAL_SIGNED_RECOVERY_ONLY")
         need(re.fullmatch(r"first-trust-stage-[0-9a-f]{12}",BUNDLE.name),
              "CURRENT_REVIEWED_ROOT_STAGE_ONLY")
@@ -3413,7 +3415,59 @@ class InitialAnchorHost(RefreshHost):
         return {**observed, "retained_plans": {
             key: value for key, value in records.items() if key != own}}
 
-    def _freeze(self):
+    def _retained_normal_release(self, reader, plan):
+        """Verify exact component identity through the reviewed pause and restart."""
+        self._locked()
+        need(self._initial_row is not None
+             and all(state(unit) == "inactive" for unit in self.p.UNITS),
+             "INITIAL_NORMAL_READBACK_REQUIRES_PAUSE")
+        approved = reader.read()
+        need(approved is not None and approved["schema_version"] == "3.0",
+             "INITIAL_RETIRED_NORMAL_POLICY")
+        need(reader.HOST_CURRENT.is_symlink(), "INITIAL_NORMAL_HOST_POINTER")
+        host = reader.HOST_CURRENT.resolve(strict=True)
+        need(host.parent == Path("/opt/jason/releases")
+             and not os.path.lexists(reader.FREEZE), "INITIAL_NORMAL_HOST_OR_FREEZE")
+        raw = reader._root_read(reader.NORMAL_POLICY)
+        env = os.environ.copy()
+        env.pop("DOCKER_HOST", None)
+        env.pop("DOCKER_CONTEXT", None)
+        rows = json.loads(run("/usr/bin/docker", "inspect", "--type", "container",
+                              *reader.COMPONENTS, timeout=25, env=env))
+        need(isinstance(rows, list) and len(rows) == len(reader.COMPONENTS),
+             "INITIAL_NORMAL_COMPONENT_COUNT")
+        actual = {}
+        for row in rows:
+            name = row["Name"].lstrip("/")
+            need(name in reader.COMPONENTS and name not in actual,
+                 "INITIAL_NORMAL_COMPONENT_NAME")
+            version = (row["Config"].get("Labels") or {}).get("com.teamaot.jason.source_revision")
+            component = dict(revision=version, image_id=row["Image"], container_id=row["Id"])
+            runtime = row["State"]
+            health = (runtime.get("Health") or {}).get("Status", "none")
+            if name in self.p.INITIAL_ANCHOR_CONSUMERS:
+                before = plan.evidence["consumer_states"][name]
+                from tools.owner_objective_ticket_core_release import config_fingerprint
+                revisions = [item for item in row["Config"].get("Env") or []
+                             if item.startswith("JASON_SOURCE_REVISION=")]
+                need(component == dict(revision=before["source_sha"], image_id=before["image"],
+                                       container_id=before["id"])
+                     and revisions == ["JASON_SOURCE_REVISION=" + before["source_sha"]]
+                     and config_fingerprint(row) == before["config_sha256"],
+                     "INITIAL_NORMAL_CONSUMER_IDENTITY")
+                need((runtime["Running"] is False and runtime["Status"] == "exited") or
+                     (runtime["Running"] is True and runtime["Status"] == "running"
+                      and health in (("healthy", "starting") if name == "jason-runtime"
+                                     else ("none", "healthy"))),
+                     "INITIAL_NORMAL_CONSUMER_STATE")
+            else:
+                need(runtime["Running"] is True and runtime["Status"] == "running"
+                     and health in ("none", "healthy"), "INITIAL_NORMAL_PEER_HEALTH")
+            actual[name] = component
+        return reader.verify(approved, actual, host_revision=host.name,
+                             release_policy_sha256=self.p.hash_bytes(raw))
+
+    def _freeze(self, *, retained=None):
         if not os.path.lexists(INITIAL_FREEZE):
             # The approved global-freeze retirement replaced the legacy marker
             # with a Root-custodied, signed-manager-attested normal release
@@ -3431,7 +3485,10 @@ class InitialAnchorHost(RefreshHost):
                  retirement.get("engineering_retired") is True and
                  retirement.get("operational_ready") is True,
                  "INITIAL_RETIRED_MANAGER_PROOF")
-            observed = reader.verify_live()
+            if retained is not None and all(state(unit) == "inactive" for unit in self.p.UNITS):
+                observed = self._retained_normal_release(reader, retained)
+            else:
+                observed = reader.verify_live()
             need(isinstance(observed, dict) and observed.get("schema_version") == "3.0"
                  and isinstance(observed.get("release_policy_sha256"), str)
                  and re.fullmatch(r"[0-9a-f]{64}", observed["release_policy_sha256"]),
@@ -3614,7 +3671,7 @@ class InitialAnchorHost(RefreshHost):
                      ROOT_EMERGENCY_LINEAGE / "result.json": 0o400}
             mode = stat.S_IMODE(path.lstat().st_mode) if path == INITIAL_OWNER_KEY else modes.get(path, 0o444)
             need(p.hash_bytes(read(path, uid, mode)) == digest, "INITIAL_PROTECTED_AUTHORITY_CHANGED")
-        need(self._freeze() == plan.evidence["freeze_sha256"], "INITIAL_FREEZE_CHANGED")
+        need(self._freeze(retained=plan) == plan.evidence["freeze_sha256"], "INITIAL_FREEZE_CHANGED")
         self._owner(plan)
 
     def _retained(self, plan, *, forward=False):
@@ -3890,7 +3947,27 @@ class InitialAnchorHost(RefreshHost):
         self._journal(plan).assert_restored()
         return expected
 
-    def recover_initial(self, approval_id):
+    def _close_unmodified_initial(self, plan):
+        """Restore only the original admission fence and listener."""
+        need(not self.ready(plan), "INITIAL_UNMODIFIED_READY")
+        need(state(self.p.UNITS[0]) == "inactive"
+             and state(self.p.UNITS[1]) in ("inactive", "active"),
+             "INITIAL_UNMODIFIED_EXECUTOR")
+        need(not any(os.path.lexists(path) for path in plan.directories),
+             "INITIAL_UNMODIFIED_DIRECTORIES")
+        self.verify_files(plan, after=False)
+        self.verify_consumers(plan, after=False, healthy=False)
+        self.verify_native(plan, restoring=True)
+        self._journal(plan).resume()
+        self.verify_consumers(plan, after=False, healthy=True)
+        self.resume_refresh()
+        self._journal(plan).assert_restored()
+        result = dict(scope_sha256=plan.digest, status="initial_anchor_admission_rollback_verified",
+                      reference=self._retained(plan))
+        self._record(self._path(plan, "result"), result)
+        return self._terminal_readback(plan, result["reference"], result)
+
+    def recover_initial(self, approval_id, *, unchanged_only=False):
         with self.lock():
             row = json.loads(read(self._consumed(approval_id), 0, 0o400, maximum=16_000_000))
             plan, reference = self.p.restore_initial_anchor_intent(row)
@@ -3910,6 +3987,8 @@ class InitialAnchorHost(RefreshHost):
             self._record(self._consumed(approval_id), row)
             self._record(self._path(plan, "intent"), row)
             self._retire_offer(plan)
+            if unchanged_only:
+                return self._close_unmodified_initial(plan)
             if self.ready(plan):
                 return self._finish(plan)
             return self.rollback(plan)
