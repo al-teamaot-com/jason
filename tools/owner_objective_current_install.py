@@ -3944,7 +3944,10 @@ class InitialAnchorHost(RefreshHost):
         self.verify_files(plan, after=success)
         self.verify_consumers(plan, after=success, healthy=True)
         self.verify_native(plan, restoring=not success)
-        self._journal(plan).assert_restored()
+        if success:
+            self._journal(plan).assert_restored()
+        else:
+            self._journal(plan).restored_rollback()
         return expected
 
     def _close_unmodified_initial(self, plan):
@@ -3958,10 +3961,10 @@ class InitialAnchorHost(RefreshHost):
         self.verify_files(plan, after=False)
         self.verify_consumers(plan, after=False, healthy=False)
         self.verify_native(plan, restoring=True)
-        self._journal(plan).resume()
+        self._journal(plan).restored_rollback(resume=True)
         self.verify_consumers(plan, after=False, healthy=True)
         self.resume_refresh()
-        self._journal(plan).assert_restored()
+        self._journal(plan).restored_rollback()
         result = dict(scope_sha256=plan.digest, status="initial_anchor_admission_rollback_verified",
                       reference=self._retained(plan))
         self._record(self._path(plan, "result"), result)
