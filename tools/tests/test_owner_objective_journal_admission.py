@@ -852,3 +852,162 @@ host.sql('scoped_admission_state',{'fixture':True})
             except ProcessLookupError:
                 pass
         os.close(verifier)
+
+
+def rollover_private(host):
+    """Private real SQLite successor with the native transition/seal receipt shape."""
+    import shutil
+    before = host.profile.catalog()
+    old_pin = host.state()["pin"]
+    ident = f"{before['generation']:032x}"
+    archive = host.profile.archives / (ident + ".sqlite3")
+    pending = host.profile.pending / archive.name
+    sql.checkpoint(host.path)
+    host.path.rename(pending)
+    old_fingerprint = sj.fingerprint(pending.stat())
+    shutil.copyfile(pending, archive)
+    if os.geteuid() == 0:
+        os.chown(archive, 0, 1000)
+    archive.chmod(0o440)
+    proof = sql.proof(archive)
+    stamp = host.utcnow() + timedelta(seconds=1)
+    host.clock += 2
+    pending_row = dict(id=ident, file=archive.name, state="pending",
+                       fingerprint=old_fingerprint, proof=None, closed_at=stamp.isoformat())
+    sealed = {**pending_row, "state": "sealed", "fingerprint": sj.fingerprint(archive.stat()),
+              "filters": {}, "proof": {**proof, "restore_verified": True,
+              "restore_basis": "identical_bytes_to_full_verified_source",
+              "source_before_image": archive.name, "source_before_fingerprint": old_fingerprint}}
+    epoch = "fixture-epoch-" + ident
+    sql.create_active(host.path, epoch)
+    pending.unlink()
+    if os.geteuid() == 0:
+        os.chown(host.path, 1000, 1000)
+    after = {**before, "epoch": epoch, "opened_at": stamp.isoformat(),
+             "generation": before["generation"] + 1,
+             "segments": [*before["segments"], pending_row]}
+    catalog = {**after, "generation": after["generation"] + 1,
+               "segments": [*before["segments"], sealed]}
+    file = host.profile.control / "catalog.json"
+    file.chmod(0o644)
+    file.write_bytes(p.canonical(catalog))
+    file.chmod(0o444)
+    host.catalog_hash = j._hash(catalog)
+    host.controls = lambda: (host.profile_hash, j._hash(host.profile.catalog()), host.profile.catalog()["epoch"])
+    identity = lambda pin: {k: pin["file"][k] for k in ("device", "inode")}
+    receipt = dict(status="verified", operation="transition", before=before, after=after,
+                   source_identity=identity(old_pin), target_identity=identity(host.state()["pin"]),
+                   identifier=ident, pending=archive.name)
+    if not hasattr(host, "rotation_receipts"):
+        host.rotation_receipts = []
+    host.rotation_receipts.append(receipt)
+
+    def archive_proof(record, original_epoch, schema, barriers):
+        artifact = host.profile.artifact(record)
+        assert sql.file_hash(artifact) == record["proof"]["file_sha256"]
+        state = sql.scoped_admission_state(artifact)
+        assert state["pin"]["epoch"] == original_epoch
+        assert state["pin"]["schema_sha256"] == schema
+        assert state["barriers"] == barriers
+        assert state["pending_outcomes"] == 0
+
+    def verify(original, controls, state, resumed_at):
+        j.verify_resumed_rollover_lineage(original, host.profile.catalog(), state["pin"],
+            resumed_at, host.rotation_receipts, archive_proof, host.utcnow())
+    host.verify_resumed_rollover = verify
+    return receipt
+
+
+def exact_owner_rollback_adapter(host, before, calls):
+    ref = dict(authority_kind="authenticated_owner_exact_release",
+        approval_id="owner-mcp-"+"a"*32, action_id=p.INITIAL_ANCHOR_ACTION,
+        scope_schema_id=p.INITIAL_ANCHOR_SCHEMA, scope_sha256="e"*64,
+        manifest_sha256="b"*64, owner_evidence_sha256="c"*64)
+    return j.RetainedJournalAdmission(scope_sha256="e"*64, reference=ref, before=before,
+        require_original_claim=lambda:calls.append("original_claim_and_lock"))
+
+
+@pytest.mark.parametrize("rotations", [1, 2])
+def test_verified_rollover_closes_only_previously_restored_owner_rollback(private, rotations):
+    host, _, before, calls = private
+    adapter = exact_owner_rollback_adapter(host, before, calls)
+    adapter.arm_and_drain()
+    adapter.resume()
+    original = deepcopy(host.saved)
+    effects = list(host.events)
+    for _ in range(rotations):
+        rollover_private(host)
+    with pytest.raises(PermissionError, match="CONTROL_OR_EPOCH_DRIFT"):
+        adapter.resume()
+    with pytest.raises(PermissionError, match="CONTROL_OR_EPOCH_DRIFT"):
+        adapter.arm_and_drain()
+    assert adapter.restored_rollback(resume=True)["status"] == "original_admission_restored_after_verified_rollover"
+    assert adapter.restored_rollback()["pin"] == host.state()["pin"]
+    assert host.events == effects
+    assert host.saved == original
+    adapter.close()
+
+
+@pytest.mark.parametrize("fault", ["missing_receipt", "duplicate_receipt", "foreign_source",
+    "wrong_catalog", "wrong_target", "unverified_seal", "late_resume", "foreign_barrier",
+    "unresumed", "profile_drift", "producer_changed", "archive_bytes"])
+def test_rollover_rejects_unproven_successor_without_effects(private, fault):
+    host, _, before, calls = private
+    adapter = exact_owner_rollback_adapter(host, before, calls)
+    adapter.arm_and_drain()
+    adapter.resume()
+    receipt = rollover_private(host)
+    if fault == "missing_receipt":
+        host.rotation_receipts.clear()
+    elif fault == "duplicate_receipt":
+        host.rotation_receipts.append(deepcopy(receipt))
+    elif fault == "foreign_source":
+        receipt["source_identity"]["inode"] += 1
+    elif fault == "wrong_catalog":
+        receipt["before"]["generation"] += 1
+    elif fault == "wrong_target":
+        receipt["target_identity"]["inode"] += 1
+    elif fault == "unverified_seal":
+        catalog = host.profile.catalog()
+        catalog["segments"][-1]["proof"]["restore_verified"] = False
+        file = host.profile.control / "catalog.json"
+        file.chmod(0o644);file.write_bytes(p.canonical(catalog));file.chmod(0o444)
+    elif fault in ("unresumed", "late_resume"):
+        row = host.load(adapter.scope)
+        if fault == "unresumed":
+            row["history"].pop()
+            row["phase"] = row["history"][-1]["phase"]
+        else:
+            row["history"][-1]["confirmed_at"] = (host.utcnow() + timedelta(days=1)).isoformat()
+        (host.root/"state.json").write_bytes(p.canonical(row))
+    elif fault == "foreign_barrier":
+        with sqlite3.connect(host.path) as db:
+            db.execute(sql.scoped_admission_sql("a"*64))
+    elif fault == "profile_drift":
+        host.profile_hash = "9"*64
+    elif fault == "producer_changed":
+        def changed(current, *, require_running=False):
+            rows = producer_material(current)
+            rows["jason-pmv4-ticket-core"]["configuration_sha256"] = "9"*64
+            return rows
+        host.producers = changed
+    elif fault == "archive_bytes":
+        archive = host.profile.archives / receipt["pending"]
+        archive.chmod(0o640)
+        with archive.open("ab") as out:out.write(b"foreign")
+    before_effects = list(host.events)
+    retained = deepcopy(host.load(adapter.scope))
+    with pytest.raises((PermissionError, AssertionError, sj.JournalUnavailable)):
+        adapter.restored_rollback(resume=True)
+    assert host.events == before_effects
+    assert host.load(adapter.scope) == retained
+    adapter.close()
+
+
+def test_rollover_never_relaxes_teams_retained_journal(private):
+    host, adapter, _, _ = private
+    adapter.arm_and_drain()
+    adapter.resume()
+    rollover_private(host)
+    with pytest.raises(PermissionError, match="CONTROL_OR_EPOCH_DRIFT"):
+        adapter.restored_rollback(resume=True)

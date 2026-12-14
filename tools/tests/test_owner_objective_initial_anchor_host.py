@@ -20,7 +20,7 @@ from tools import owner_objective_current_install as install
 from tools import owner_objective_current_install_plan as p
 from tools import owner_objective_journal_admission as journal
 from test_owner_objective_initial_anchor import initial_args, v1_enrollment_fixture
-from test_owner_objective_journal_admission import PrivateJournal
+from test_owner_objective_journal_admission import PrivateJournal, rollover_private
 
 
 @pytest.fixture
@@ -473,3 +473,34 @@ def test_corrected_recovery_finishes_after_journal_already_restored(initial_host
     assert recovered.recover_initial(approval_id, unchanged_only=True) == (
         "initial_anchor_admission_rollback_verified")
     assert case.effects[len(effects):] == [("verify_anchor",)]
+
+def test_corrected_recovery_finishes_after_verified_journal_rollover(initial_host, monkeypatch):
+    case = initial_host
+    approval_id, _ = case.issue()
+
+    def interrupted(plan):
+        case.host.pause_refresh()
+        retained = case.host._journal(plan)
+        retained.arm_and_drain()
+        retained.resume()
+        raise RuntimeError("rollback interrupted after restoring the journal")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(case.host, "_apply_retained_initial", interrupted)
+        with pytest.raises(RuntimeError, match="after restoring the journal"):
+            case.host.apply_initial(case.plan, approval_id)
+    assert case.disk.saved["phase"] == "resumed"
+    assert case.units[p.UNITS[1]] == "inactive"
+    rollover_private(case.disk)
+    retained = deepcopy(case.disk.saved)
+    journal_effects = list(case.disk.events)
+    case.effects.clear()
+    recovered = install.InitialAnchorHost(p, case.plan.source_sha, case.plan.reviewed_sha)
+    assert recovered.recover_initial(approval_id, unchanged_only=True) == "initial_anchor_admission_rollback_verified"
+    assert case.units[p.UNITS[1]] == "active"
+    assert case.disk.saved == retained and case.disk.events == journal_effects
+    assert not any(effect[0] in {"stop", "start"} for effect in case.effects)
+    effects = list(case.effects)
+    assert recovered.recover_initial(approval_id, unchanged_only=True) == "initial_anchor_admission_rollback_verified"
+    assert case.effects[len(effects):] == [("verify_anchor",)]
+    assert case.disk.saved == retained and case.disk.events == journal_effects
