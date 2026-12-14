@@ -247,6 +247,35 @@ that all 19 migrations meet this standard from a single supported workflow.
 - Source tests and CI do not establish production deployment. Exact reviewed
   release, immutable rollback, and real post-release acceptance remain required.
 
+## JES-012 - Subscription-only AI usage; exact task spending approvals
+
+- Owner direction, December 2, 2026: Jason OC, its specialist agents,
+  scheduled work, and all Jason-managed AI routes must use only already-included
+  ChatGPT/Codex subscription allowance by default. OAuth authentication is not
+  evidence that a model call is free of extra workspace-credit charges.
+- Any workspace-credit, metered API, paid-provider or similar usage outside
+  the subscription requires one independently authenticated approval bound to
+  the exact task, model, provider, account, maximum charge, expiry and bounded
+  retries. Reuse the existing Teams approval service, signed plan ledger,
+  immutable request fingerprint, revocation and audit. No blanket paid
+  fallback, automatic credit purchase, workspace cap increase or reused grant.
+- Enforce decisions before each provider dispatch and native follow-up turn,
+  not only at prompt entry or via a fail-open plugin hook. Unknown or stale
+  provider evidence, missing verified credit-spend lock, unmatched tasks or
+  unpriced usage deny. Preserve pending work for subscription reset rather
+  than repeatedly retrying through a credit-bearing route.
+- Approval does not enlarge a provider-side or workspace-wide budget.
+  Any provider setting affecting other tasks or people needs separately
+  bounded, explicitly disclosed authority.
+- Verification requires provider-backed actual reply, included-quota and
+  credit-balance evidence, negative paid-call tests, concurrent task limits,
+  exact Teams authorization and operational post-release readback.
+  A source patch, valid OAuth login or healthy gateway is not sufficient.
+- Enforcement: P0 #2931; versioned configuration and the existing
+  execution/approval machinery; protected tests plus separately authorized
+  production deployment. This standard is approved direction, not a claim
+  that the required control has been implemented or enabled.
+
 ## Conflict and priority
 These standards do not replace existing human-governance, production-freeze, non-disruptive-operation or security requirements. More restrictive safeguards remain in force.
 
