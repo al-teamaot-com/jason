@@ -8,11 +8,11 @@ This record is updated by Jason's post-success documentation reconciliation proc
 
 ## Latest validated source
 
-- Revision: `5244ea32757406cd3ef196d494b0e27e88753e0c`
+- Revision: `449fc18de4eff15ce31a144a615ed9630e197f90`
 - Status: `ci_passed`
 - Workflow: `Validate Jason`
-- Workflow run: `47827370801`
-- Observed: `2026-12-07T13:12:06+00:00`
+- Workflow run: `47869368274`
+- Observed: `2026-12-07T17:00:10+00:00`
 
 ## Latest production alignment
 
