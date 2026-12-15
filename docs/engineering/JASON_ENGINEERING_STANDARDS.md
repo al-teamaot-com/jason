@@ -247,6 +247,22 @@ that all 19 migrations meet this standard from a single supported workflow.
 - Source tests and CI do not establish production deployment. Exact reviewed
   release, immutable rollback, and real post-release acceptance remain required.
 
+## JES-012 — Capability-first development
+
+- **Authority and scope.** The Owner approved this directive on December 15,
+  2026 for Jason engineering, including release and recovery work.
+- **Purpose.** Solve recurring classes of authorized AOT problems without
+  growing a separate workflow or deployment mechanism for every request.
+- **Implementation.** Check existing validated configuration, native APIs and
+  shared capabilities first. Prefer removing duplication or extending shared
+  logic. Keep vendor mappings, schedules and business rules configurable.
+  Justify any unavoidable one-off in the existing review. Preserve governance,
+  client isolation, service identity, financial controls and working operations.
+- **Enforcement.** Use existing review and CI to check reuse, maintenance cost,
+  affected dependencies and regressions. Verify actual outcomes through
+  authorized readback. For example, a provider field change should use shared
+  metadata discovery without changing the release controller.
+
 ## Conflict and priority
 These standards do not replace existing human-governance, production-freeze, non-disruptive-operation or security requirements. More restrictive safeguards remain in force.
 

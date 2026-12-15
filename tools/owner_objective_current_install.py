@@ -2323,6 +2323,21 @@ def original_inflight_initial_signed_id(p):
     return selected[0] if selected else None
 
 
+def _initial_release_channel(denial):
+    """Read fresh Root policy at each boundary. Bootstrap permits no legacy defaults."""
+    path = Path("/etc/jason-owner-release/normal-release-policy/deployment.json")
+    try:
+        policy = json.loads(read(path, 0, 0o644, maximum=4096))
+    except (OSError, ValueError, TypeError) as exc:
+        raise PermissionError(denial) from exc
+    need(type(policy) is dict and set(policy) == {
+        "schema_version", "production_freeze", "release_approval_channel"}
+        and policy["schema_version"] == "1.0"
+        and policy["production_freeze"] is False
+        and policy["release_approval_channel"] in ("legacy_oauth_owner", "signed_teams_owner_only"), denial)
+    return policy["release_approval_channel"]
+
+
 class InitialAnchorHost(RefreshHost):
     """Existing sealed installer, a new exact scope and one fresh original proof.
 
@@ -2431,17 +2446,7 @@ class InitialAnchorHost(RefreshHost):
         # delivery adds its own retained records after the immutable offer.
         # The Root-selected OAuth route has no such Teams self-claim; leave
         # every historical plan in the ordinary native/settled inspection.
-        channel = json.loads(read(
-            Path("/etc/jason-owner-release/normal-release-policy/deployment.json"),
-            0, 0o644, maximum=4096))
-        need(type(channel) is dict and set(channel) == {
-            "schema_version", "production_freeze", "release_approval_channel"}
-            and channel["schema_version"] == "1.0"
-            and channel["production_freeze"] is False
-            and channel["release_approval_channel"] in (
-                "legacy_oauth_owner", "signed_teams_owner_only"),
-            "INITIAL_FIXED_BOOTSTRAP_CHANNEL")
-        if channel["release_approval_channel"] == "legacy_oauth_owner":
+        if _initial_release_channel("INITIAL_FIXED_BOOTSTRAP_CHANNEL") == "legacy_oauth_owner":
             need(getattr(self, "_initial_root_claim", None) is None
                  and getattr(self, "_initial_preflight_own_id", None) is None,
                  "INITIAL_FIXED_BOOTSTRAP_CHANNEL")
@@ -3754,11 +3759,9 @@ class InitialAnchorHost(RefreshHost):
             actual = read(file.path, file.uid, file.mode) if os.path.lexists(file.path) else None
             need(actual == expected, "INITIAL_FILE_READBACK")
         self._protected(plan)
-        if after:
-            run("/usr/bin/python3", "-I", "-B", self.p.ANCHOR / self.p.ANCHOR_ENTRY, "--verify-only", timeout=120)
-        else:
+        if not after:
             need(not os.path.lexists(self.p.INITIAL_ANCHOR_BOOTSTRAP), "INITIAL_ROLLBACK_BOOTSTRAP_PRESENT")
-            run("/usr/bin/python3", "-I", "-B", self.p.ANCHOR / self.p.ANCHOR_ENTRY, "--verify-only", timeout=120)
+        run("/usr/bin/python3", "-I", "-B", self.p.ANCHOR / self.p.ANCHOR_ENTRY, "--verify-only", timeout=120)
 
     def verify_consumers(self, plan, *, after, healthy):
         expected = json.loads(next((file.after if after else file.before) for file in plan.files
@@ -3803,19 +3806,27 @@ class InitialAnchorHost(RefreshHost):
              and row["status"] == "initial_anchor_loaded_verified", "INITIAL_READY_RECEIPT")
         return True
 
-    def _finish(self, plan):
-        need(self.ready(plan), "INITIAL_READY_REQUIRED")
-        self.start_consumers(plan)
-        self.verify_files(plan, after=True)
-        self.verify_consumers(plan, after=True, healthy=False)
+    def _finish(self, plan, *, restoring=False):
+        """Verify the selected files and consumers before recording either outcome."""
+        if restoring:
+            need(not self.ready(plan), "INITIAL_VERIFIED_READY_CANNOT_ROLL_BACK")
+            self.verify_files(plan, after=False)
+            self.start_consumers(plan)
+            status = "initial_anchor_admission_rollback_verified"
+        else:
+            need(self.ready(plan), "INITIAL_READY_REQUIRED")
+            self.start_consumers(plan)
+            self.verify_files(plan, after=True)
+            status = "initial_anchor_admission_verified"
+        self.verify_consumers(plan, after=not restoring, healthy=False)
         self._journal(plan).resume()
-        self.verify_consumers(plan, after=True, healthy=True)
-        self.verify_native(plan)
+        self.verify_consumers(plan, after=not restoring, healthy=True)
+        self.verify_native(plan, restoring=restoring)
         self.resume_refresh()
         self._journal(plan).assert_restored()
         self._record(self._path(plan, "result"), dict(scope_sha256=plan.digest,
-            status="initial_anchor_admission_verified", reference=self._retained(plan)))
-        return "initial_anchor_admission_verified"
+            status=status, reference=self._retained(plan)))
+        return status
 
     def rollback(self, plan):
         need(not self.ready(plan), "INITIAL_VERIFIED_READY_CANNOT_ROLL_BACK")
@@ -3835,17 +3846,7 @@ class InitialAnchorHost(RefreshHost):
                 need(not any(directory.iterdir()), "INITIAL_FOREIGN_ROLLBACK_DIRECTORY")
                 directory.rmdir(); sync(directory.parent)
         self.reload_units()
-        self.verify_files(plan, after=False)
-        self.start_consumers(plan)
-        self.verify_consumers(plan, after=False, healthy=False)
-        self._journal(plan).resume()
-        self.verify_consumers(plan, after=False, healthy=True)
-        self.verify_native(plan, restoring=True)
-        self.resume_refresh()
-        self._journal(plan).assert_restored()
-        self._record(self._path(plan, "result"), dict(scope_sha256=plan.digest,
-            status="initial_anchor_admission_rollback_verified", reference=self._retained(plan)))
-        return "initial_anchor_admission_rollback_verified"
+        return self._finish(plan, restoring=True)
 
     def apply_initial(self, plan, approval_id):
         """Admit an exact signed Entra Owner proof only on the Root-selected OAuth channel.
@@ -3855,16 +3856,8 @@ class InitialAnchorHost(RefreshHost):
         policy or ordinary unverified bearer token is execution authority.
         """
         with self.lock():
-            path = Path("/etc/jason-owner-release/normal-release-policy/deployment.json")
-            try:
-                channel = json.loads(read(path, 0, 0o644, maximum=4096))
-            except (OSError, ValueError, TypeError) as exc:
-                raise PermissionError("INITIAL_OWNER_OAUTH_CHANNEL_REQUIRED") from exc
-            need(channel == {
-                "schema_version": "1.0",
-                "production_freeze": False,
-                "release_approval_channel": "legacy_oauth_owner",
-            }, "INITIAL_OWNER_OAUTH_CHANNEL_REQUIRED")
+            denial = "INITIAL_OWNER_OAUTH_CHANNEL_REQUIRED"
+            need(_initial_release_channel(denial) == "legacy_oauth_owner", denial)
             return self._mcp_initial_locked(plan, approval_id)
 
     def _historical_pre_teams_initial(self, plan, approval_id):
