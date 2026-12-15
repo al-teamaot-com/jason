@@ -13,7 +13,7 @@ OWNER = {"schema_version":"1.0", "production_freeze":False,
 
 
 @pytest.mark.parametrize("effective_policy", [
-    "teams_only", "missing", "symlink", "unreadable", "unknown", "frozen",
+    "teams_only", "missing", "symlink", "unreadable", "unknown", "frozen", "numeric_zero", "absent_channel",
 ])
 def test_production_mcp_root_entrypoint_denies_without_proof_or_effect(
     monkeypatch, effective_policy
@@ -41,6 +41,10 @@ def test_production_mcp_root_entrypoint_denies_without_proof_or_effect(
             value["release_approval_channel"] = "unexpected"
         if effective_policy == "frozen":
             value["production_freeze"] = True
+        if effective_policy == "numeric_zero":
+            value["production_freeze"] = 0
+        if effective_policy == "absent_channel":
+            del value["release_approval_channel"]
         return json.dumps(value).encode()
     monkeypatch.setattr(old, "read", read)
     with pytest.raises(PermissionError,match="INITIAL_OWNER_OAUTH_CHANNEL_REQUIRED"):

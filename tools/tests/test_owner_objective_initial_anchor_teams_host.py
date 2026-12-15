@@ -263,12 +263,14 @@ def completed_teams_initial(gateway_case, tmp_path, monkeypatch):
                  status="initial_anchor_loaded_verified", consumer_readbacks={})
     save(path("initial-ready"), ready)
     # Run the original native terminal constructor with disposable effect ports.
+    events = []
     finish = SimpleNamespace(ready=lambda _: True, start_consumers=lambda _: None,
         verify_files=lambda *a, **kw: None, verify_consumers=lambda *a, **kw: None,
-        verify_native=lambda _: None, resume_refresh=lambda: None,
+        verify_native=lambda _, *, restoring: events.append(restoring), resume_refresh=lambda: None,
         _journal=lambda _: SimpleNamespace(resume=lambda: None, assert_restored=lambda: None),
         _path=lambda _, suffix: path(suffix), _record=save, _retained=lambda _: reference)
     assert native.old.InitialAnchorHost._finish(finish, plan) == "initial_anchor_admission_verified"
+    assert events == [False]
     decision.complete(plan, native_readback=lambda claim: dict(status="verified",
         **{k: claim[k] for k in ("approval_id", "plan_fingerprint", "step_index", "claim_id")},
         candidate_sha=plan.source_sha, scope_sha256=plan.digest,
