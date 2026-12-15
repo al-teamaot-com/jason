@@ -186,7 +186,7 @@ class UniversalTeamsApprovalInteractionFlow:
             return True
         return False
 
-    def request_approval(self, *, request, identity):
+    def request_approval(self, *, request, identity, reuse_intent=False, request_key=None):
         if self.issuer is None:
             raise RuntimeError('universal approval issuance is not composed')
         title = request.capability_name
@@ -194,10 +194,20 @@ class UniversalTeamsApprovalInteractionFlow:
             cap = self.policy.capabilities.get_current(capability_name=request.capability_name,
                                                         allow_pilot=False)
             title = cap.display_name
+        summary = 'Review the exact action and target below. One decision covers this bounded plan only.'
+        impacts = tuple(p.removeprefix('reviewed-remediation-impact:') for p in request.policy_ids
+                        if p.startswith('reviewed-remediation-impact:'))
+        if impacts:
+            if len(impacts) != 1 or impacts[0] not in {'targeted','service_interruption','host_disruption'}:
+                raise PermissionError('invalid reviewed remediation impact')
+            if impacts[0] == 'service_interruption':
+                summary += ' This action may interrupt an affected service.'
+            elif impacts[0] == 'host_disruption':
+                summary += ' This action may disrupt the affected device or user session.'
         return self.issuer.submit_plan(requests=(request,),identity=identity,
-            title=('Approval required: '+title)[:180],
-            summary='Review the exact action and target below. One decision covers this bounded plan only.',
-            production=request.permission_mode not in {'observe','recommend'},ttl_seconds=1800)
+            title=('Approval required: '+title)[:180], summary=summary,
+            production=request.permission_mode not in {'observe','recommend'},ttl_seconds=1800,
+            **({'reuse_intent':True,'request_key':request_key} if reuse_intent else {}))
 
     def handle(self, *, approval_id: str, decision: str,
             microsoft_tenant_id: str, microsoft_object_id: str,
