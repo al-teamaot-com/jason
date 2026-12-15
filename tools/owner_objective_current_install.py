@@ -1487,17 +1487,14 @@ class RefreshHost(Host):
         observed={f.path:read(f.path,f.uid,f.mode) for f in plan.files}
         need(all(observed[f.path] in (f.before,f.after) for f in plan.files),
              "REFRESH_FOREIGN_ROLLBACK_FILE")
-        if all(observed[f.path]==f.before for f in plan.files):
-            # A failed quiescence attempt may have stopped only the listener.
-            # No file restoration is necessary; do not strand the old worker.
-            self.resume_refresh()
-            return
-        self.pause_refresh()
-        need(all(read(f.path,f.uid,f.mode)==observed[f.path] for f in plan.files),
-             "REFRESH_ROLLBACK_SCOPE_CHANGED")
-        for f in reversed(plan.files):
-            if observed[f.path]==f.after and f.before!=f.after:
-                self.apply_file(self.p.FileChange(f.path,f.uid,f.mode,f.after,f.before))
+        # A failed pause can leave every file intact. Skip writes, not verification.
+        if any(observed[f.path] != f.before for f in plan.files):
+            self.pause_refresh()
+            need(all(read(f.path,f.uid,f.mode)==observed[f.path] for f in plan.files),
+                 "REFRESH_ROLLBACK_SCOPE_CHANGED")
+            for f in reversed(plan.files):
+                if observed[f.path]==f.after and f.before!=f.after:
+                    self.apply_file(self.p.FileChange(f.path,f.uid,f.mode,f.after,f.before))
         self.verify_refresh(plan,after=False)
         self.resume_refresh()
 
@@ -1547,16 +1544,9 @@ class RefreshHost(Host):
         return plan
 
     def recover_refresh(self,plan):
-        p=self.p
-        ready=p.LEDGER/(plan.digest+".ready.json")
-        if os.path.lexists(ready):
-            need(json.loads(read(ready,0,0o400))==dict(scope_sha256=plan.digest,status="refresh_ready_verified")
-                 and all(read(f.path,f.uid,f.mode)==f.after for f in plan.files),
-                 "REFRESH_READY_SCOPE")
-            config=json.loads(read(p.CONFIG,0,0o600))
-            unchanged,grants=self.preserved(config)
-            need(unchanged==plan.evidence["unchanged_files"] and grants==plan.grants,
-                 "REFRESH_READY_AUTHORITY_CHANGED")
+        if self.refresh_ready_retained(plan):
+            # The ready receipt selects completion, but live state may have changed.
+            self.verify_refresh(plan, after=True)
             self.resume_refresh()
             outcome="refresh_verified_recovered"
         else:
