@@ -516,3 +516,46 @@ def test_corrected_recovery_finishes_after_verified_journal_rollover(initial_hos
     assert recovered.recover_initial(approval_id, unchanged_only=True) == "initial_anchor_admission_rollback_verified"
     assert case.effects[len(effects):] == [("verify_anchor",)]
     assert case.disk.saved == retained and case.disk.events == journal_effects
+
+
+def test_original_recovery_closes_restored_rollback_without_another_pause(initial_host, monkeypatch):
+    case = initial_host
+    approval_id, _ = case.issue()
+    original_verify = case.host.verify_files
+
+    def reject_forward(plan, *, after):
+        if after:
+            raise PermissionError("forward verifier failed")
+        return original_verify(plan, after=after)
+
+    def stale_gate(*args, **kwargs):
+        raise PermissionError("NATIVE_OBJECTIVE_INSTALL_PRODUCTION_GATE")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(case.host, "verify_files", reject_forward)
+        patch.setattr(case.host, "verify_native", stale_gate)
+        with pytest.raises(PermissionError, match="PRODUCTION_GATE"):
+            case.host.apply_initial(case.plan, approval_id)
+
+    assert all((file.path.read_bytes() if file.path.exists() else None) == file.before
+               for file in case.plan.files)
+    assert all(item["running"] for item in case.states.values())
+    assert case.disk.saved["phase"] == "resumed"
+    assert case.units[p.UNITS[1]] == "inactive"
+    assert not case.host._path(case.plan, "result").exists()
+    retained = deepcopy(case.disk.saved)
+    journal_effects = list(case.disk.events)
+    case.effects.clear()
+    recovered = install.InitialAnchorHost(p, case.plan.source_sha, case.plan.reviewed_sha)
+    with monkeypatch.context() as patch:
+        patch.setattr(recovered, "verify_native", stale_gate)
+        with pytest.raises(PermissionError, match="PRODUCTION_GATE"):
+            recovered.recover_initial(approval_id)
+    assert case.disk.saved == retained and case.disk.events == journal_effects
+    assert not any(effect[0] in {"stop", "start", "systemctl"} for effect in case.effects)
+    assert not recovered._path(case.plan, "result").exists()
+    case.effects.clear()
+    assert recovered.recover_initial(approval_id) == "initial_anchor_admission_rollback_verified"
+    assert case.units[p.UNITS[1]] == "active"
+    assert case.disk.saved == retained and case.disk.events == journal_effects
+    assert not any(effect[0] in {"stop", "start"} for effect in case.effects)

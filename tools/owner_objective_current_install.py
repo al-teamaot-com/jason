@@ -4007,6 +4007,18 @@ class InitialAnchorHost(RefreshHost):
                 return self._close_unmodified_initial(plan)
             if self.ready(plan):
                 return self._finish(plan)
+            # A rollback can restore all original files, consumers and admission
+            # before its final health gate succeeds. Do not stop the restored
+            # consumers and rearm the journal on a subsequent closeout attempt.
+            # The existing unmodified closeout rechecks the full signed plan,
+            # protected native state, fresh production gates and admission.
+            if (not any(os.path.lexists(path) for path in plan.directories)
+                    and all((read(file.path, file.uid, file.mode)
+                             if os.path.lexists(file.path) else None) == file.before
+                            for file in plan.files)
+                    and all(self._consumer_exact(plan, name)[1]["running"]
+                            for name in self.p.INITIAL_ANCHOR_CONSUMERS)):
+                return self._close_unmodified_initial(plan)
             return self.rollback(plan)
 
 
