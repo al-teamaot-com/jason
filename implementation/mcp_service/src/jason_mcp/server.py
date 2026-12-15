@@ -43,7 +43,7 @@ import jwt
 from jwt import PyJWKClient
 from jwt.exceptions import PyJWTError
 from mcp.server import MCPServer
-from mcp.types import BlobResourceContents, EmbeddedResource, ImageContent, TextContent
+from mcp.types import BlobResourceContents, EmbeddedResource, ImageContent, TextContent, ToolAnnotations
 from mcp.server.transport_security import (
     TransportSecurityMiddleware,
     TransportSecuritySettings,
@@ -6719,7 +6719,11 @@ def _owner_identity_policy_readback() -> dict[str, Any]:
 
 
 
-@mcp.tool()
+@mcp.tool(
+    annotations=ToolAnnotations(
+        read_only_hint=True, destructive_hint=False, open_world_hint=False,
+    ),
+)
 def jason_mcp_status(
     review_action_id: str | None = None,
     review_scope_schema_id: str | None = None,
@@ -7351,7 +7355,11 @@ def _filter_discoverable_capabilities(
     return result
 
 
-@mcp.tool()
+@mcp.tool(
+    annotations=ToolAnnotations(
+        read_only_hint=True, destructive_hint=False, open_world_hint=False,
+    ),
+)
 def discover_capabilities(
     resource_type: str = "",
     operation: str = "",
@@ -7378,7 +7386,11 @@ def discover_capabilities(
     )
 
 
-@mcp.tool()
+@mcp.tool(
+    annotations=ToolAnnotations(
+        read_only_hint=True, destructive_hint=False, open_world_hint=True,
+    ),
+)
 def execute_read_capability(
     capability: str,
     arguments: dict[str, Any],
