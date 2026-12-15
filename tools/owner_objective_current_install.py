@@ -3803,14 +3803,13 @@ class InitialAnchorHost(RefreshHost):
         """Verify the selected files and consumers before recording either outcome."""
         if restoring:
             need(not self.ready(plan), "INITIAL_VERIFIED_READY_CANNOT_ROLL_BACK")
-            self.verify_files(plan, after=False)
-            self.start_consumers(plan)
             status = "initial_anchor_admission_rollback_verified"
         else:
             need(self.ready(plan), "INITIAL_READY_REQUIRED")
-            self.start_consumers(plan)
-            self.verify_files(plan, after=True)
             status = "initial_anchor_admission_verified"
+        # A retained ready receipt cannot prove the files still match at restart.
+        self.verify_files(plan, after=not restoring)
+        self.start_consumers(plan)
         self.verify_consumers(plan, after=not restoring, healthy=False)
         self._journal(plan).resume()
         self.verify_consumers(plan, after=not restoring, healthy=True)
