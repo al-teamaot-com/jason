@@ -4018,7 +4018,9 @@ class InitialAnchorHost(RefreshHost):
                             for file in plan.files)
                     and all(self._consumer_exact(plan, name)[1]["running"]
                             for name in self.p.INITIAL_ANCHOR_CONSUMERS)):
-                return self._close_unmodified_initial(plan)
+                journal = self._journal(plan)._load()
+                if journal is not None and journal["phase"] == "resumed":
+                    return self._close_unmodified_initial(plan)
             return self.rollback(plan)
 
 
