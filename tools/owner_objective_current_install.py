@@ -2281,6 +2281,12 @@ def initial_owner_verifier():
 EXACT_UNIT_BEFORE_SHA256 = "5546ad27ac59340bb051ee2e53d438eabbda09960ad0cd12c6c5ba173667002f"
 EXACT_UNIT_AFTER_SHA256 = "0b19812d9d9a11629458750e0b0738c43803ca97dbbc852c34fc6169741a5916"
 EXACT_UNIT_RECEIPT_SHA256 = "8dec7f4d523f86f573c8fb2d55bce2d2a6c4f45d65801d3d20703ed667ef2a23"
+# This exact prior independently signed admission used the original receipt
+# verifier and subsequently restored its verified before-image. Its durable
+# records may prove that SAME historical baseline, never authorize execution.
+EXACT_UNIT_PRIOR_SOURCE = "1523f3ae71431fb1dbfc36238175be42759e5139"
+EXACT_UNIT_PRIOR_SCOPE = "41587d8543567306731e6014f5f2fe20b25c3a63ba5937a4c8aa9efd90bf66d4"
+EXACT_UNIT_EVIDENCE = Path("/run/jason-root-unit-exception-20261204")
 
 
 def original_inflight_initial_signed_id(p):
@@ -2653,7 +2659,7 @@ class InitialAnchorHost(RefreshHost):
         return tuple(scopes)
 
     @staticmethod
-    def _reconcile_exact_prior_executor_exception(selected, observed):
+    def _reconcile_exact_prior_executor_exception(selected, observed, *, prior_unit_baseline=False):
         """Recognize only the one audited WAL-path repair; never bypass rotation.
 
         The emergency receipt is NOT a signed Owner release. This comparison
@@ -2674,7 +2680,12 @@ class InitialAnchorHost(RefreshHost):
              and before.count(marker) == 1 and added not in before
              and after == before.replace(marker, added + marker, 1),
              "INITIAL_EXACT_UNIT_EXCEPTION_IMAGE")
-        evidence = Path("/run/jason-root-unit-exception-20261204")
+        evidence = EXACT_UNIT_EVIDENCE
+        # /run is volatile. Only an already independently verified, exact
+        # historical signed rollback for this enrollment can replace missing
+        # volatile evidence. Never fall back on partial or corrupt evidence.
+        if prior_unit_baseline and not os.path.lexists(evidence):
+            return {**observed, unit: before}
         need(read(evidence / "before.service", 0, 0o600, maximum=8192) == before,
              "INITIAL_EXACT_UNIT_EXCEPTION_BACKUP")
         receipt = read(evidence / "readback.json", 0, 0o600, maximum=8192)
@@ -2695,7 +2706,7 @@ class InitialAnchorHost(RefreshHost):
         # contiguous rotation chain; only this exact prior unit image is masked.
         return {**observed, unit: before}
 
-    def _verified_predecessor_rotation(self, selected, observed):
+    def _verified_predecessor_rotation(self, selected, observed, *, prior_unit_baseline=False):
         """Prove authorized later Root trust rotation from the original ledger.
 
         The verifier is loaded only after validating its independent Root pin.
@@ -2765,10 +2776,11 @@ class InitialAnchorHost(RefreshHost):
             if result["status"] == "verified":
                 steps.setdefault(plan.before_source, []).append(plan)
         return self._follow_verified_rotations(
-            selected, self._reconcile_exact_prior_executor_exception(selected, observed),
+            selected, self._reconcile_exact_prior_executor_exception(
+                selected, observed, prior_unit_baseline=prior_unit_baseline),
             steps, self.p.ANCHOR_CONFIG)
 
-    def _completed_enrollment(self, observed):
+    def _completed_enrollment(self, observed, *, prior_unit_baselines=frozenset()):
         p = self.p
         matches = []
         for path in p.LEDGER.glob("*.intent.json"):
@@ -2793,7 +2805,8 @@ class InitialAnchorHost(RefreshHost):
                         {p.ANCHOR / name for name in p.ANCHOR_FILES} | {p.ANCHOR_CONFIG, p.EXECUTOR_UNIT}}
             if any(observed[path] != raw for path, raw in selected.items()):
                 self._verified_predecessor_rotation(
-                    selected, {path: observed[path] for path in selected})
+                    selected, {path: observed[path] for path in selected},
+                    prior_unit_baseline=key in prior_unit_baselines)
             marker = json.loads(read(p.LEDGER / (key + ".activation-ready.json"), 0, 0o400))
             need(marker == dict(scope_sha256=key, status="maintenance_enrollment_activation_verified"),
                  "INITIAL_COMPLETED_ENROLLMENT_REQUIRED")
@@ -3551,7 +3564,12 @@ class InitialAnchorHost(RefreshHost):
         key_meta = INITIAL_OWNER_KEY.lstat()
         unchanged[str(INITIAL_OWNER_KEY)] = p.hash_bytes(read(INITIAL_OWNER_KEY, 0, stat.S_IMODE(key_meta.st_mode)))
         unchanged[str(INITIAL_OWNER_LIB)] = p.hash_bytes(read(INITIAL_OWNER_LIB, 0, 0o644))
-        enrollment, records = self._completed_enrollment(observed)
+        # Reuse the same verified immutable prior history in this inspection.
+        # Its hashes remain bound into the new offer and protected readback.
+        prior_unit_baselines = set()
+        prior_results = self._prior_initial_results(unit_baselines=prior_unit_baselines)
+        enrollment, records = self._completed_enrollment(
+            observed, prior_unit_baselines=prior_unit_baselines)
         expected = json.loads(observed[p.REGISTRATION])
         consumers = {name: self._health(name, expected, healthy=True) for name in p.INITIAL_ANCHOR_CONSUMERS}
         self._detect_fixed_bootstrap_claim(pins)
@@ -3562,7 +3580,7 @@ class InitialAnchorHost(RefreshHost):
         evidence = dict(predecessor_scope=predecessor, policy_digest=cfg["policy_digest"],
             unchanged_files=unchanged, native=native, gates=self.gates(), enrollment_scope=enrollment,
             enrollment_records=records, consumer_states=consumers, journal_admission=journal.inspect_before(),
-            freeze_sha256=self._freeze(), prior_initial_results=self._prior_initial_results())
+            freeze_sha256=self._freeze(), prior_initial_results=prior_results)
         return p.build_initial_anchor_plan(source_sha=self.candidate, reviewed_sha=self.reviewed, observed=observed,
             source=source, anchor_source=anchor, grants=grants, evidence=evidence)
 
@@ -3626,7 +3644,7 @@ class InitialAnchorHost(RefreshHost):
                  self.p.canonical(self.p.initial_anchor_offer(plan)), "INITIAL_PUBLIC_OFFER_CHANGED")
             target.unlink(); sync(target.parent)
 
-    def _prior_initial_results(self):
+    def _prior_initial_results(self, *, unit_baselines=None):
         result = {}
         for path in self.p.LEDGER.glob("owner-mcp-*.initial-consumed.json"):
             raw = read(path, 0, 0o400, maximum=16_000_000)
@@ -3641,13 +3659,23 @@ class InitialAnchorHost(RefreshHost):
             self._verify_proof(old, row["signed_owner_proof"],
                                at=datetime.fromisoformat(row["accepted_at"]), consumed_ids=())
             terminal = self._path(old, "result")
-            actual = json.loads(read(terminal, 0, 0o400))
+            terminal_raw = read(terminal, 0, 0o400)
+            actual = json.loads(terminal_raw)
             need(actual == dict(scope_sha256=old.digest, status="initial_anchor_admission_rollback_verified",
                                 reference=reference), "INITIAL_PREVIOUS_ATTEMPT_UNRESOLVED")
-            need(read(self._path(old, "intent"), 0, 0o400, maximum=16_000_000) == raw,
+            intent = self._path(old, "intent")
+            need(read(intent, 0, 0o400, maximum=16_000_000) == raw,
                  "INITIAL_HISTORY_INTENT")
-            for name in (path, self._path(old, "intent"), terminal):
-                result[name.name] = self.p.hash_bytes(read(name, 0, 0o400, maximum=16_000_000))
+            for name, verified_raw in ((path, raw), (intent, raw), (terminal, terminal_raw)):
+                result[name.name] = self.p.hash_bytes(verified_raw)
+            if (unit_baselines is not None and old.digest == EXACT_UNIT_PRIOR_SCOPE
+                    and old.source_sha == old.reviewed_sha == EXACT_UNIT_PRIOR_SOURCE):
+                unit = next(file for file in old.files if file.path == self.p.EXECUTOR_UNIT)
+                need(isinstance(unit.before, bytes)
+                     and sha256(unit.before).hexdigest() == EXACT_UNIT_AFTER_SHA256
+                     and old.evidence["unchanged_files"].get(str(self.p.EXECUTOR_UNIT))
+                         == EXACT_UNIT_AFTER_SHA256, "INITIAL_HISTORY_EXACT_UNIT_BASELINE")
+                unit_baselines.add(old.evidence["enrollment_scope"])
         need(len(result) <= 192, "INITIAL_HISTORY_BOUND")
         return result
 
