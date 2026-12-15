@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
+import re
 from pathlib import Path
 import sqlite3
 from typing import Any, Mapping, Callable
@@ -326,6 +327,172 @@ class SQLiteGovernedExecutionLedger:
             if c.total_changes != 1:
                 raise PermissionError("approval reconciliation state mismatch")
             c.commit()
+
+    def reconcile_consumed_no_effect(self, request, *, output, parent_approval_id, plan_fingerprint):
+        """Retain an independently verified expired no-effect or rollback result.
+
+        The typed native receipt reader has already checked the original
+        signed claim, exact reviewed plan and absence of the native intent.
+        This method closes, but never resets or reauthorizes, the consumed
+        execution. Reconciliation remains idempotent across process loss.
+        """
+        args = request.arguments
+        rollback=output.get("status")=="verified_rolled_back"
+        if (not request.approval_id or output.get("status") not in ("verified_not_started","verified_rolled_back")
+                or output.get("approval_id") != parent_approval_id
+                or output.get("plan_fingerprint") != plan_fingerprint
+                or any(output.get(k) != args.get(k) or not args.get(k)
+                       for k in ("candidate_sha","scope_sha256","manifest_sha256"))):
+            raise PermissionError("exact native no-effect receipt required")
+        fp = intent_fingerprint(principal_id=request.principal_id,
+            organization_id=request.organization_id,client_id=request.client_id,
+            capability_name=request.capability_name,arguments=args)
+        reason = "native_verified_rolled_back" if rollback else "native_expired_verified_not_started"
+        with self._connect() as c:
+            c.execute("BEGIN IMMEDIATE")
+            row = c.execute("SELECT * FROM governed_action_approvals WHERE approval_id=?",
+                            (request.approval_id,)).fetchone()
+            if (row is None or row["parent_approval_id"]!=parent_approval_id
+                    or row["approved_plan_fingerprint"]!=plan_fingerprint
+                    or row["request_id"]!=request.execution_id
+                    or row["execution_id"]!=request.execution_id
+                    or row["intent_fingerprint"]!=fp or row["idempotency_key"]!=request.idempotency_key
+                    or not row["execution_plan_fingerprint"] or not row["execution_plan_json"]):
+                raise PermissionError("native no-effect execution binding changed")
+            try:
+                verified=datetime.fromisoformat(output["verified_at"])
+                if rollback:
+                    if (not re.fullmatch(r"[0-9a-f]{64}",output["native_result_sha256"])
+                            or verified < datetime.fromisoformat(row["consumed_at"])):
+                        raise ValueError("rollback evidence")
+                else:
+                    expiry=datetime.fromisoformat(output["scope_expires_at"])
+                    if not (verified >= expiry >= datetime.fromisoformat(row["expires_at"])):
+                        raise ValueError("unexpired")
+            except (ValueError,TypeError,KeyError) as exc:
+                raise PermissionError("native no-effect receipt expiry is not verified") from exc
+            plan=json.loads(row["execution_plan_json"])
+            result=OrchestrationResult(execution_id=request.execution_id,
+                correlation_id=str(row["correlation_id"]),capability_name=request.capability_name,
+                status=OrchestrationStatus.FAILED,stage=ExecutionStage.FAILED,
+                reason_codes=(reason,),resolution=None,output=dict(output),attempts=1 if rollback else 0,
+                provider_id=plan.get("selected_provider_id"),error_code=reason)
+            payload=self._result_to_json(result)
+            if row["state"]=="failed":
+                if row["failure_reason"]!=reason or json.loads(row["result_json"] or "{}")!=payload:
+                    raise PermissionError("native no-effect result changed")
+            elif row["state"]=="consumed":
+                c.execute("UPDATE governed_action_approvals SET state='failed',result_json=?,completed_at=?,"
+                          "failure_reason=? WHERE approval_id=? AND state='consumed'",
+                          (json.dumps(payload,sort_keys=True,separators=(",",":"),default=str),
+                           self.clock().isoformat(),reason,request.approval_id))
+                if c.total_changes!=1:
+                    raise PermissionError("native no-effect reconciliation state mismatch")
+            else:
+                raise PermissionError("native no-effect reconciliation requires consumed execution")
+            c.commit()
+            return result
+
+    def cancel_unconsumed_plan_step(self, request, *, parent_approval_id, plan_fingerprint):
+        """Cancel only this unstarted child before releasing its local work claim.
+
+        The compare-and-set races safely with normal provider-plan consumption.
+        A consumed/failed/succeeded effect is never reset or made executable.
+        Expiry is deliberately not an obstacle to cancelling an unstarted child.
+        """
+        fp = intent_fingerprint(principal_id=request.principal_id, organization_id=request.organization_id,
+            client_id=request.client_id, capability_name=request.capability_name, arguments=request.arguments)
+        with self._connect() as c:
+            c.execute("BEGIN IMMEDIATE")
+            row = c.execute("SELECT * FROM governed_action_approvals WHERE approval_id=?",
+                            (request.approval_id,)).fetchone()
+            if (row is None or row["parent_approval_id"] != parent_approval_id
+                    or row["approved_plan_fingerprint"] != plan_fingerprint
+                    or row["request_id"] != request.execution_id
+                    or row["intent_fingerprint"] != fp or row["idempotency_key"] != request.idempotency_key):
+                raise PermissionError("unstarted plan cancellation binding changed")
+            if row["state"] == "failed" and row["failure_reason"] == "ticket_closeout_not_started":
+                return True
+            if row["state"] != "reserved":
+                return False
+            c.execute("UPDATE governed_action_approvals SET state='failed',failure_reason=?,completed_at=? "
+                      "WHERE approval_id=? AND state='reserved'",
+                      ("ticket_closeout_not_started", self.clock().isoformat(), request.approval_id))
+            return c.total_changes == 1
+
+    def completed_legacy_result(self, request, *, approval_id):
+        """Read a held direct action's original success; never reserve or execute.
+
+        The current requester/client/action must exactly match that historical
+        result. Its original execution identity is returned, never replaced by
+        the identity of this readback attempt. No expiry extension is made.
+        """
+        fp = intent_fingerprint(principal_id=request.principal_id, organization_id=request.organization_id,
+            client_id=request.client_id, capability_name=request.capability_name, arguments=request.arguments)
+        row = self.evidence(approval_id)
+        if (row is None or row["parent_approval_id"] is not None or row["state"] != "succeeded"
+                or not row["result_json"] or row["intent_fingerprint"] != fp
+                or row["principal_id"] != request.principal_id
+                or row["organization_id"] != request.organization_id or row["client_id"] != request.client_id
+                or row["capability_name"] != request.capability_name or not row["execution_id"]):
+            raise PermissionError("no exact successful direct ticket result")
+        result = self._result_from_json(json.loads(row["result_json"]))
+        if (result.status is not OrchestrationStatus.SUCCEEDED
+                or result.execution_id != row["execution_id"]
+                or result.capability_name != request.capability_name):
+            raise PermissionError("successful direct ticket result changed")
+        return result
+
+    def completed_plan_result(self, request, *, parent_approval_id, plan_fingerprint):
+        """Historical exact result, not a reservation or execution authorization."""
+        fp=intent_fingerprint(principal_id=request.principal_id,organization_id=request.organization_id,
+            client_id=request.client_id,capability_name=request.capability_name,arguments=request.arguments)
+        row=self.evidence(request.approval_id or "")
+        if (row is None or row["state"]!="succeeded" or not row["result_json"]
+                or row["parent_approval_id"]!=parent_approval_id
+                or row["approved_plan_fingerprint"]!=plan_fingerprint
+                or row["request_id"]!=request.execution_id
+                or row["execution_id"]!=request.execution_id
+                or row["intent_fingerprint"]!=fp or row["idempotency_key"]!=request.idempotency_key):
+            raise PermissionError("no exact completed plan result")
+        result=self._result_from_json(json.loads(row["result_json"]))
+        if (result.status is not OrchestrationStatus.SUCCEEDED or result.execution_id!=request.execution_id
+                or result.capability_name!=request.capability_name):
+            raise PermissionError("completed plan result changed")
+        return result
+
+    def has_plan_claims(self, parent_approval_id: str) -> bool:
+        """Read-only absence check; even an unconsumed child prevents orphan renewal."""
+        with self._connect() as c:
+            return c.execute('SELECT 1 FROM governed_action_approvals WHERE parent_approval_id=? LIMIT 1',
+                             (parent_approval_id,)).fetchone() is not None
+
+    def assert_legacy_intent_settled(self, request: OrchestrationRequest, *, explicit_new_operation: bool) -> None:
+        """An empty new intake history never erases a prior legacy effect fence."""
+        fp=intent_fingerprint(principal_id=request.principal_id,organization_id=request.organization_id,
+            client_id=request.client_id,capability_name=request.capability_name,arguments=request.arguments)
+        now=self.clock()
+        with self._connect() as c:
+            rows=c.execute("SELECT * FROM governed_action_approvals WHERE "
+                "(intent_fingerprint=? OR action_fingerprint=?) AND COALESCE(parent_approval_id,'')=''",
+                (fp,fp)).fetchall()
+        for row in rows:
+            if (row['state']=='reserved' and row['consumed_at'] is None
+                    and datetime.fromisoformat(row['expires_at'])<=now):
+                continue  # Its existing execution gate can no longer consume it.
+            if row['state']=='succeeded' and row['result_json']:
+                result=json.loads(row['result_json'])
+                if (result.get('status')=='succeeded' and result.get('stage')=='completed'
+                        and result.get('execution_id')==row['execution_id']
+                        and result.get('capability_name')==request.capability_name
+                        and row['completed_at'] and row['execution_plan_fingerprint']):
+                    if not explicit_new_operation:
+                        raise PermissionError('REQUEST_LEGACY_TERMINAL_RENEWAL_REQUIRED')
+                    continue
+            # Consumed, failed/uncertain, malformed success and live reservations
+            # require their original reconciliation; neither expiry nor a new key
+            # creates a second action or edits the existing evidence.
+            raise PermissionError('REQUEST_LEGACY_INTENT_UNSETTLED')
 
     def evidence(self, approval_id: str) -> dict[str, Any] | None:
         with self._connect() as c:

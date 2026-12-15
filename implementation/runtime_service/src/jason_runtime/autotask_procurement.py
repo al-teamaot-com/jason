@@ -6,9 +6,14 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Mapping
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
+from uuid import UUID
 
 from connectors.autotask.connector import AutotaskConnector
+from connectors.autotask.dynamic_schema_mutation import (
+    require_complete_replacement, validate_live_generic_mutation,
+)
+from connectors.autotask.swagger_operation import is_query, resolve_swagger_operation
 from connectors.autotask.impersonating_connector import TrustedPrincipalBindingResolver
 from connectors.autotask.mutation_connector import (
     AUTOTASK_MUTATION_ENABLED_ENV,
@@ -20,10 +25,13 @@ from connectors.autotask.procurement_mutation_connector import (
 )
 from connectors.core.connector_base import PreparedRequest
 from connectors.core.contracts import (
-    AuditSink, ConnectorAuthorizationError, ConnectorRequest, ConnectorResult, HttpTransport,
+    AuditSink, ConnectorAuthorizationError, ConnectorRequest, ConnectorResult, ConnectorTransportError, HttpTransport,
 )
 from connectors.core.openbao_secrets import OpenBaoSecretResolver
 from kernel.capabilities import CapabilityLifecycle, CapabilityRegistryService
+from kernel.identity_authority import AuthorityGrant, PermissionMode
+from kernel.owner_authorization_policy import read_policy as read_owner_policy
+from .autotask_owner_group_policy import require_group_policy
 from kernel.execution_providers import (
     ExecutionProvider, ExecutionProviderRegistryService, ProviderApproval,
     ProviderFeatures, ProviderHealth, ProviderLifecycle, ProviderLimits,
@@ -34,6 +42,7 @@ from orchestrator.execution_plan import normalize_provider_relative_path
 from orchestrator.invokers import CapabilityInvokerRegistry
 from orchestrator.provider_mutation_capability_catalog import (
     AUTOTASK_MUTATION_CAPABILITIES,
+    SERVICE_ENTITY_MUTATE,
     SERVICE_VENDOR_CREATE, SERVICE_PRODUCT_CREATE, SERVICE_PRODUCT_UPDATE,
     SERVICE_PRODUCT_VENDOR_CREATE, SERVICE_PRODUCT_VENDOR_UPDATE,
     SERVICE_SERVICE_CREATE, SERVICE_SERVICE_UPDATE,
@@ -45,8 +54,147 @@ from orchestrator.provider_mutation_capability_catalog import (
     SERVICE_PURCHASE_ORDER_RECEIVE,
     SERVICE_TICKET_CHARGE_CREATE, SERVICE_TICKET_CHARGE_UPDATE,
     autotask_mutation_capability_definitions,
+    owner_generic_mutation_capability_definition,
 )
-from orchestrator.service import CapabilityInvoker
+from orchestrator.service import CapabilityInvoker, ProviderOutcomeIndeterminate
+
+# A single provider-operation capability, not one registered capability per entity.
+# It remains inactive unless an independently reviewed release selects its exact
+# profile. The existing Owner approval/authority and release machinery applies.
+OWNER_GENERIC_CAPABILITY = SERVICE_ENTITY_MUTATE
+OWNER_GENERIC_PROVIDER_OPERATION = "autotask.entity.mutate"
+OWNER_GENERIC_PROFILE_ENV = "JASON_AUTOTASK_OWNER_GENERIC_PROFILE"
+OWNER_GENERIC_PROFILE = "owner-generic-api-v1"
+
+
+class AutotaskReadbackPending(ProviderOutcomeIndeterminate):
+    """Keep the original execution claim until the accepted write is proven."""
+    error_code = "AUTOTASK_ACCEPTED_READBACK_PENDING"
+
+
+def owner_generic_enabled() -> bool:
+    return (
+        os.getenv(OWNER_GENERIC_PROFILE_ENV, "").strip() == OWNER_GENERIC_PROFILE
+        and autotask_mutation_execution_enabled()
+    )
+
+
+def verify_aot_owner_group_member(*, reader, policy, user_oid: str) -> None:
+    """Require the exact live AOT security group and direct active membership."""
+    if reader is None or not policy.owner_group_oid:
+        raise PermissionError("AUTOTASK_OWNER_GROUP_READER_UNAVAILABLE")
+    group = reader.read_group(
+        tenant_id=policy.tenant, group_id=policy.owner_group_oid,
+    )
+    if (not isinstance(group, Mapping)
+            or group.get("id") != policy.owner_group_oid
+            or group.get("displayName") != policy.owner_group_name
+            or group.get("securityEnabled") is not True
+            or group.get("mailEnabled") is not False
+            or group.get("isAssignableToRole") is not False
+            or group.get("onPremisesSyncEnabled") is True
+            or group.get("groupTypes") != []):
+        raise PermissionError("AUTOTASK_OWNER_GROUP_ENTITY_NOT_VERIFIED")
+    user = reader.read_user(
+        tenant_id=policy.tenant, user_id=user_oid,
+    )
+    if (not isinstance(user, Mapping)
+            or user.get("id") != user_oid
+            or user.get("accountEnabled") is not True
+            or reader.is_member(
+                tenant_id=policy.tenant, group_id=policy.owner_group_oid,
+                user_id=user_oid,
+            ) is not True):
+        raise PermissionError("AUTOTASK_OWNER_GROUP_MEMBERSHIP_DENIED")
+
+
+@dataclass(frozen=True, slots=True)
+class AutotaskOwnerGroupSubjectResolver:
+    """Fresh Graph membership proof for every initial and resumed JKD-001 check.
+
+    Only one explicitly approved Autotask capability is eligible. A signed
+    Teams continuation re-evaluates the same user's current membership; an
+    expired, deleted, or revoked group membership never survives as a grant.
+    """
+    reader: Any
+    bindings: Any
+
+    def subjects_for(self, *, request, identity) -> tuple[str, ...]:
+        if request.capability != OWNER_GENERIC_CAPABILITY:
+            return ()
+        owner = read_owner_policy()
+        if request.principal_id == owner.owner_principal:
+            return ()
+        policy = require_group_policy(owner)
+        if (request.organization_id != policy.organization
+                or request.client_id is not None
+                or request.authentication_assurance != "entra-oauth-bearer"
+                or identity.identity_type != "human"
+                or identity.status != "active"
+                or identity.organization_id != policy.organization
+                or identity.identity_id != request.principal_id
+                or not request.principal_id.startswith("person-entra-")):
+            raise PermissionError("AUTOTASK_OWNER_GROUP_AUTHORITY_IDENTITY_INVALID")
+        raw_oid = request.principal_id[len("person-entra-"):]
+        try:
+            user_oid = str(UUID(hex=raw_oid))
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise PermissionError("AUTOTASK_OWNER_GROUP_PRINCIPAL_INVALID") from exc
+        if (raw_oid != UUID(user_oid).hex
+                or user_oid in {owner.owner_oid, owner.microsoft_admin_oid}):
+            raise PermissionError("AUTOTASK_OWNER_GROUP_PRINCIPAL_EXCLUDED")
+        binding = self.bindings.find(
+            microsoft_tenant_id=policy.tenant, microsoft_object_id=user_oid,
+        ) if self.bindings is not None else None
+        if (binding is None or binding.status != "active"
+                or binding.client_id is not None
+                or binding.jason_identity_id != request.principal_id):
+            raise PermissionError("AUTOTASK_OWNER_GROUP_BOUND_IDENTITY_REQUIRED")
+        verify_aot_owner_group_member(
+            reader=self.reader, policy=policy, user_oid=user_oid,
+        )
+        return ("group:entra:" + policy.owner_group_oid,)
+
+
+def ensure_owner_group_autotask_authority(identity_authority, *, enabled: bool) -> bool:
+    """Activate only the canonical Owner and installed AOT Owner-group grant.
+
+    Called by the existing composition only under an explicitly enabled
+    generic API profile and after Root's immutable Owner policy is deployed.
+    No per-member grants, standing approvals or provider permissions created.
+    """
+    if not enabled:
+        return False
+    owner = read_owner_policy()
+    policy = require_group_policy(owner)
+    subjects = (
+        ("owner", owner.owner_principal),
+        ("group", "group:entra:" + policy.owner_group_oid),
+    )
+    records = [
+        AuthorityGrant(
+            grant_id="grant-autotask-generic-owner-v1-" + kind,
+            subject_id=subject,
+            capability=OWNER_GENERIC_CAPABILITY,
+            organization_id=policy.organization,
+            client_id=None,
+            permission=PermissionMode.EXECUTE,
+            approval_required=True,
+        )
+        for kind, subject in subjects
+    ]
+    # Fail closed on existing contradictory records; avoid half-enrollment.
+    for record in records:
+        existing = identity_authority.grants.get(record.grant_id)
+        if existing is not None and existing != record:
+            raise PermissionError("AUTOTASK_OWNER_GROUP_AUTHORITY_GRANT_DRIFT")
+    changed = False
+    for record in records:
+        if identity_authority.grants.get(record.grant_id) is None:
+            identity_authority.grants.put(record)
+            changed = True
+    return changed
+
 
 AUTOTASK_PROCUREMENT_PROVIDER = "autotask_procurement"
 AUTOTASK_PROCUREMENT_PROFILE_ENV = "JASON_AUTOTASK_PROCUREMENT_MCP_PROFILE"
@@ -68,6 +216,7 @@ PROCUREMENT_CAPABILITIES = frozenset({
 })
 
 PROVIDER_MAP = {
+    (AUTOTASK_PROCUREMENT_PROVIDER, OWNER_GENERIC_CAPABILITY): OWNER_GENERIC_PROVIDER_OPERATION,
     (AUTOTASK_PROCUREMENT_PROVIDER, SERVICE_VENDOR_CREATE): "autotask.vendor.create",
     (AUTOTASK_PROCUREMENT_PROVIDER, SERVICE_PRODUCT_CREATE): "autotask.product.create",
     (AUTOTASK_PROCUREMENT_PROVIDER, SERVICE_PRODUCT_UPDATE): "autotask.product.update",
@@ -152,6 +301,19 @@ def _definitions(now: datetime):
         result.append(replace(base, client_isolation_required=False, metadata=metadata))
     return tuple(result)
 
+def _generic_definition(now: datetime):
+    definition = owner_generic_mutation_capability_definition(now=now)
+    metadata = dict(definition.metadata)
+    metadata.update({
+        "mcp_action_enabled": "true",
+        "mcp_tool_name": "execute_governed_capability",
+        "activation_state": "owner_generic_source_only_not_activated",
+        "pilot_scope": "canonical_owner_only_group_membership_pending",
+        "provider_credential": "autotask.write",
+    })
+    return replace(definition, client_isolation_required=False, metadata=metadata)
+
+
 def _provider(now: datetime) -> ExecutionProvider:
     return ExecutionProvider(
         provider_id=AUTOTASK_PROCUREMENT_PROVIDER,
@@ -161,7 +323,12 @@ def _provider(now: datetime) -> ExecutionProvider:
         health_status=ProviderHealth.UNKNOWN,
         approval_status=ProviderApproval.PILOT,
         execution_modes=frozenset({"deterministic"}),
-        capabilities=PROCUREMENT_CAPABILITIES,
+        capabilities=(
+            PROCUREMENT_CAPABILITIES | (
+                frozenset({OWNER_GENERIC_CAPABILITY}) if owner_generic_enabled()
+                else frozenset()
+            )
+        ),
         supported_classifications=frozenset({"internal"}),
         regions=frozenset(),
         limits=ProviderLimits(
@@ -198,6 +365,11 @@ class _PreparedAutotaskProcurement:
 
 
 class AutotaskProductionProcurementConnector(AutotaskProcurementMutationConnector):
+    # Generic mutations cannot be discovered/used unless the governed registry
+    # independently activates OWNER_GENERIC_CAPABILITY with an Owner grant.
+    capabilities = AutotaskProcurementMutationConnector.capabilities | frozenset({
+        OWNER_GENERIC_PROVIDER_OPERATION,
+    })
     logical_secret = "autotask.write"
 
     def _trusted_email(self, request: ConnectorRequest) -> str | None:
@@ -345,9 +517,435 @@ class AutotaskProductionProcurementConnector(AutotaskProcurementMutationConnecto
             arguments["ticketID"] = int(raw_ticket_id)
         return ConnectorRequest(context=request.context, arguments=arguments)
 
+    def _generic_metadata(self, prepared: PreparedRequest, entity: str, payload=None):
+        root = self._api_root(prepared)
+        def get(suffix: str):
+            response = self._transport.request(
+                method="GET", url=f"{root}/V1.0/{entity}/{suffix}",
+                headers=prepared.headers, params=None, json=None,
+                timeout_seconds=prepared.timeout_seconds,
+            )
+            if not isinstance(response, Mapping):
+                raise PermissionError("AUTOTASK_GENERIC_METADATA_UNVERIFIED")
+            return response
+        return (
+            get("entityInformation"),
+            get("entityInformation/fields"),
+            get("entityInformation/userDefinedFields")
+                if isinstance(payload, Mapping) and "userDefinedFields" in payload
+                else None,
+        )
+
+    def _swagger_document(self, prepared: PreparedRequest) -> Mapping[str, Any]:
+        """Retrieve exact vendor route contract from the account's discovered zone."""
+        root = self._api_root(prepared)
+        host = urlsplit(root)
+        if (host.scheme != "https" or not host.hostname
+                or not host.hostname.casefold().endswith(".autotask.net")
+                or host.username or host.password or host.port is not None
+                or host.query or host.fragment):
+            raise PermissionError("AUTOTASK_SWAGGER_VENDOR_ZONE_REQUIRED")
+        contract = self._transport.request(
+            method="GET", url=f"{root}/swagger/docs/v1",
+            headers={"Accept": "application/json"}, params=None, json=None,
+            timeout_seconds=prepared.timeout_seconds,
+        )
+        if not isinstance(contract, Mapping):
+            raise PermissionError("AUTOTASK_SWAGGER_PROVIDER_SCHEMA_UNAVAILABLE")
+        return contract
+
+    @staticmethod
+    def _swagger_identity_probe(request: ConnectorRequest) -> ConnectorRequest:
+        return ConnectorRequest(
+            context=replace(request.context, capability="autotask.entity.describe"),
+            arguments={"entity": "Tickets"},
+        )
+
+    def _prepare_swagger_execution(self, request: ConnectorRequest) -> ProviderPreparedExecution:
+        if request.context.mode != "execute" or not owner_generic_enabled():
+            raise PermissionError("AUTOTASK_OWNER_GENERIC_PROFILE_NOT_ACTIVATED")
+        if (request.context.principal_id == PROCUREMENT_WORKER_ID
+                or request.context.requester_kind != "human"
+                or request.context.client_id is not None):
+            raise PermissionError("AUTOTASK_OWNER_GENERIC_HUMAN_AUTHORITY_REQUIRED")
+        credentials = self._secrets.resolve(self.logical_secret, request.context)
+        base = AutotaskConnector.prepare_request(
+            self, self._swagger_identity_probe(request), credentials,
+        )
+        root = self._api_root(base)
+        contract = self._swagger_document(base)
+        selected = resolve_swagger_operation(
+            spec=contract, api_url=root, arguments=request.arguments,
+        )
+        prepared = PreparedRequest(
+            method=selected.method, url=f"{root}{selected.path}",
+            headers=base.headers, params=selected.query or None,
+            json=selected.body, timeout_seconds=base.timeout_seconds,
+            audit_operation=selected.path,
+        )
+        target = (selected.path_args.get("id") or
+                  (selected.body or {}).get("id"))
+        if isinstance(target, bool) or (
+            type(target) is int and target <= 0
+        ):
+            raise ValueError("AUTOTASK_SWAGGER_TARGET_INVALID")
+        return ProviderPreparedExecution(
+            provider_capability=OWNER_GENERIC_PROVIDER_OPERATION,
+            action_method=selected.method,
+            resource_type=f"autotask_swagger_{selected.tag or 'operation'}",
+            resource_identifier=str(target) if target is not None else None,
+            normalized_path=selected.path,
+            payload=dict(selected.body or {}),
+            parameters={
+                "operation_id": selected.operation_id,
+                "template": selected.template,
+                "path_arguments": selected.path_args,
+                "query_arguments": selected.query,
+                "swagger_signature": selected.signature,
+                "execution_auth_mode": "jason_managed",
+                "execution_account": prepared.headers["UserName"],
+            },
+            symbolic_resolutions={},
+            opaque=_PreparedAutotaskProcurement(
+                request=request, entity=selected.tag or "Swagger",
+                resource_id=int(target) if isinstance(target, int) else None,
+                prepared=prepared,
+            ),
+        )
+
+    def _owner_call(self, request, prepared, *, entity, operation, verify=None):
+        """Keep one consumed claim when a write may have taken effect."""
+        self._audit_mutation_event("connector.mutation.requested", request)
+        try:
+            response = self._transport.request(
+                method=prepared.method, url=prepared.url,
+                headers=prepared.headers, params=prepared.params,
+                json=prepared.json, timeout_seconds=prepared.timeout_seconds,
+            )
+        except Exception as exc:
+            status = getattr(exc, "status_code", None)
+            if verify is not None and not (
+                isinstance(status, int) and 400 <= status < 500 and status != 408
+            ):
+                raise ProviderOutcomeIndeterminate("Autotask write outcome unknown") from exc
+            self._audit_mutation_event("connector.mutation.failed", request,
+                                       error_type=type(exc).__name__)
+            raise
+        if response is None:
+            response = {}
+        if verify is None:
+            if not isinstance(response, (Mapping, list)):
+                raise ValueError("AUTOTASK_SWAGGER_PROVIDER_RESULT_INVALID")
+            proof = {"readbackVerified": True, "verificationKind": "provider_read"}
+            page = response.get("pageDetails") if isinstance(response, Mapping) else None
+            if isinstance(page, Mapping) and page.get("nextPageUrl"):
+                # Keep the original response intact. Only expose a reusable
+                # cursor for a continuation of this same vendor query.
+                original, nxt = urlsplit(prepared.url), urlsplit(page["nextPageUrl"])
+                path = original.path.removesuffix("/next") + "/next"
+                cursor = parse_qs(nxt.query).get("paging", ())
+                if (nxt.scheme == original.scheme and nxt.netloc == original.netloc
+                        and nxt.path.casefold() == path.casefold() and len(cursor) == 1):
+                    proof["nextPage"] = cursor[0]
+            self._audit_mutation_event("connector.mutation.completed", request)
+        else:
+            try:
+                if not isinstance(response, Mapping):
+                    raise ValueError("AUTOTASK_OWNER_INVALID_WRITE_RESPONSE")
+                receipt = {"provider": self.provider_name, "capability": request.context.capability}
+                if any(response.get(k) is not None for k in ("itemId", "itemID", "id")):
+                    receipt["resourceId"] = self._id(response)
+                self._audit.record("connector.mutation.accepted", request.context, receipt)
+                proof = verify(response)
+                if proof.get("readbackVerified") is not True:
+                    raise ValueError("AUTOTASK_OWNER_READBACK_UNCONFIRMED")
+                proof["verificationKind"] = "provider_write_verified"
+                self._audit_mutation_event("connector.mutation.completed", request)
+            except Exception as exc:
+                raise AutotaskReadbackPending("Autotask accepted, verification pending") from exc
+        proof.update(entity=entity, operation=operation, providerAccepted=True)
+        return ConnectorResult(
+            capability=OWNER_GENERIC_PROVIDER_OPERATION, provider=self.provider_name,
+            data={"providerResponse": response, "jasonVerification": proof},
+        )
+
+    @staticmethod
+    def _verify_fields(observed, body, target):
+        if target is not None and (type(observed.get("id")) is not int or observed["id"] != target):
+            raise ValueError("AUTOTASK_GENERIC_READBACK_ID_MISMATCH")
+        checked = []
+        for field, expected in body.items():
+            if field == "id":
+                continue
+            if field not in observed:
+                raise ValueError("AUTOTASK_GENERIC_READBACK_FIELD_MISSING")
+            actual = observed[field]
+            if field == "userDefinedFields" and isinstance(expected, list):
+                by_name = {item["name"]: item["value"] for item in actual}
+                if len(by_name) != len(actual) or not expected or any(
+                    item["name"] not in by_name or by_name[item["name"]] != item["value"]
+                    or isinstance(by_name[item["name"]], bool) != isinstance(item["value"], bool)
+                    for item in expected
+                ):
+                    raise ValueError("AUTOTASK_GENERIC_UDF_READBACK_MISMATCH")
+            elif actual != expected or isinstance(actual, bool) != isinstance(expected, bool):
+                raise ValueError("AUTOTASK_GENERIC_READBACK_FIELD_MISMATCH")
+            checked.append(field)
+        return {"readbackVerified": bool(checked), "resourceId": target,
+                "fieldsVerified": checked, "fieldsNotVerified": []}
+
+    @staticmethod
+    def _verify_deleted(read, target):
+        try:
+            read()
+        except ConnectorTransportError as exc:
+            if exc.status_code == 404:
+                return {"readbackVerified": True, "resourceId": target,
+                        "reason": "target_absent_after_delete"}
+            raise
+        raise ValueError("AUTOTASK_GENERIC_DELETE_READBACK_STILL_PRESENT")
+
+    def _swagger_item(self, contract, prepared, selected, target):
+        """Use a documented item GET, retaining the complete parent path."""
+        paths = contract["paths"]
+        template, path = selected.template, selected.path
+        if selected.member_field:
+            levels = 2 if selected.method == "DELETE" else 1
+            template, path = template.rsplit("/", levels)[0], path.rsplit("/", levels)[0]
+        child = template.rstrip("/") + "/{id}"
+        if ("id" not in selected.path_args and type(target) is int and target > 0
+                and "get" in paths.get(child, {})):
+            template, path = child, path.rstrip("/") + "/" + str(target)
+        if not is_query("get", paths.get(template, {}).get("get", {})):
+            raise PermissionError("AUTOTASK_NO_DOCUMENTED_EXACT_READ_ROUTE")
+        observed = self._transport.request(
+            method="GET", url=self._api_root(prepared) + path,
+            headers=prepared.headers, params=None, json=None,
+            timeout_seconds=prepared.timeout_seconds,
+        )
+        if not isinstance(observed, Mapping) or "items" in observed:
+            raise ValueError("AUTOTASK_EXPECTED_ONE_ITEM")
+        item = observed.get("item", observed)
+        if not isinstance(item, Mapping):
+            raise ValueError("AUTOTASK_EXPECTED_ONE_ITEM")
+        return item
+
+    def _change_members(self, request, prepared, contract, selected, target):
+        """Verify the complete before/after membership under the same parent."""
+        field = selected.member_field
+
+        def ids(values):
+            if (not isinstance(values, list) or any(type(i) is not int or i < 1 for i in values)
+                    or len(values) != len(set(values))):
+                raise ValueError("AUTOTASK_INVALID_MEMBER_IDS")
+            return set(values)
+
+        def members():
+            return ids(self._swagger_item(contract, prepared, selected, target)[field])
+
+        before = members()
+        if selected.method == "DELETE":
+            key = selected.template.rsplit("/", 1)[-1].strip("{}")
+            removed = ids([selected.path_args[key]])
+            if not removed <= before:
+                raise PermissionError("AUTOTASK_MEMBER_NOT_PRESENT")
+            expected = before - removed
+        else:
+            if set(selected.body or {}) != {"items"} or not selected.body["items"]:
+                raise ValueError("AUTOTASK_MEMBER_IDS_REQUIRED")
+            expected = before | ids(selected.body["items"])
+
+        def verify(response):
+            return {"readbackVerified": members() == expected, "resourceId": target,
+                    "fieldsVerified": [field], "fieldsNotVerified": []}
+
+        return self._owner_call(request, prepared, entity=selected.tag,
+                                operation=selected.operation_id, verify=verify)
+
+    def _execute_swagger(self, execution: ProviderPreparedExecution) -> ConnectorResult:
+        opaque = execution.opaque
+        if not isinstance(opaque, _PreparedAutotaskProcurement):
+            raise PermissionError("AUTOTASK_SWAGGER_PLAN_INVALID")
+        request, prepared = opaque.request, opaque.prepared
+        if not owner_generic_enabled() or request.context.capability != OWNER_GENERIC_PROVIDER_OPERATION:
+            raise PermissionError("AUTOTASK_OWNER_GENERIC_PROFILE_NOT_ACTIVATED")
+        contract = self._swagger_document(prepared)
+        selected = resolve_swagger_operation(
+            spec=contract, api_url=self._api_root(prepared),
+            arguments=request.arguments,
+        )
+        expected = {
+            "operation_id": selected.operation_id,
+            "template": selected.template,
+            "path_arguments": selected.path_args,
+            "query_arguments": selected.query,
+            "swagger_signature": selected.signature,
+            "execution_auth_mode": "jason_managed",
+            "execution_account": prepared.headers["UserName"],
+        }
+        target = selected.path_args.get("id") or (selected.body or {}).get("id")
+        if (execution.provider_capability != OWNER_GENERIC_PROVIDER_OPERATION
+                or execution.action_method != selected.method
+                or execution.normalized_path != selected.path
+                or execution.normalized_path != normalize_provider_relative_path(prepared.audit_operation)
+                or execution.resource_type != f"autotask_swagger_{selected.tag or 'operation'}"
+                or execution.resource_identifier != (
+                    str(target) if target is not None else None
+                )
+                or execution.payload != dict(selected.body or {})
+                or execution.parameters != expected
+                or prepared.method != selected.method
+                or prepared.url != f"{self._api_root(prepared)}{selected.path}"
+                or dict(prepared.params or {}) != selected.query
+                or dict(prepared.json or {}) != dict(selected.body or {})):
+            raise PermissionError("AUTOTASK_SWAGGER_EXECUTION_PLAN_DRIFT")
+        if selected.is_read:
+            return self._owner_call(request, prepared, entity=selected.tag,
+                                    operation=selected.operation_id)
+        if selected.member_field:
+            return self._change_members(request, prepared, contract, selected, target)
+        if selected.method in {"PUT", "DELETE"}:
+            before = self._swagger_item(contract, prepared, selected, target)
+            if (target is not None and not selected.singleton
+                    and (type(before.get("id")) is not int or before["id"] != target)):
+                raise PermissionError("AUTOTASK_REPLACEMENT_TARGET_UNVERIFIED")
+            if selected.method == "PUT":
+                require_complete_replacement(before, selected.body or {}, read_only=selected.read_only_fields)
+
+        def verify(response):
+            if selected.method == "GET":
+                # Never invoke a GET command a second time as its own readback.
+                raise ValueError("AUTOTASK_COMMAND_REQUIRES_INDEPENDENT_READBACK")
+            resource_id = target
+            if selected.method == "POST":
+                resource_id = self._id(response)
+            elif not selected.singleton and any(k in response for k in ("itemId", "itemID", "id")):
+                returned = self._id(response)
+                if target is not None and returned != target:
+                    raise ValueError("AUTOTASK_SWAGGER_RESPONSE_ID_MISMATCH")
+                resource_id = returned
+
+            def read():
+                return self._swagger_item(contract, prepared, selected, resource_id)
+            if selected.method == "DELETE":
+                return self._verify_deleted(read, resource_id)
+            proof = self._verify_fields(read(), selected.body or {}, None if selected.singleton else resource_id)
+            proof["resourceId"] = resource_id
+            return proof
+
+        return self._owner_call(request, prepared, entity=selected.tag,
+                                operation=selected.operation_id, verify=verify)
+
+    def _prepare_generic_execution(self, request: ConnectorRequest) -> ProviderPreparedExecution:
+        if "operation_id" in request.arguments:
+            return self._prepare_swagger_execution(request)
+        if request.context.mode != "execute":
+            raise ConnectorAuthorizationError("generic mutation requires execute mode")
+        if not owner_generic_enabled():
+            raise PermissionError("AUTOTASK_OWNER_GENERIC_PROFILE_NOT_ACTIVATED")
+        # An internal procurement worker is not an Owner. The governing
+        # capability still requires independently bound Owner-group authority.
+        if (request.context.principal_id == PROCUREMENT_WORKER_ID
+                or request.context.requester_kind != "human"
+                or request.context.client_id is not None):
+            raise PermissionError("AUTOTASK_OWNER_GENERIC_HUMAN_AUTHORITY_REQUIRED")
+        entity = request.arguments.get("entity")
+        operation = request.arguments.get("operation")
+        credentials = self._secrets.resolve(self.logical_secret, request.context)
+        prepared = AutotaskConnector.prepare_request(self, request, credentials)
+        entity_metadata, field_metadata, udf_metadata = self._generic_metadata(prepared, entity, prepared.json)
+        validate_live_generic_mutation(
+            entity=entity, operation=operation, payload=prepared.json,
+            entity_metadata=entity_metadata, field_metadata=field_metadata,
+            udf_metadata=udf_metadata,
+        )
+        target = (request.arguments.get("resource_id")
+                  if operation == "delete" else
+                  (prepared.json or {}).get("id"))
+        if target is not None:
+            target = int(target)
+        return ProviderPreparedExecution(
+            provider_capability=OWNER_GENERIC_PROVIDER_OPERATION,
+            action_method=prepared.method,
+            resource_type=f"autotask_{entity}",
+            resource_identifier=str(target) if target is not None else None,
+            normalized_path=prepared.audit_operation or urlsplit(prepared.url).path,
+            payload=dict(prepared.json or {}),
+            parameters={
+                "entity": entity, "operation": operation,
+                "execution_auth_mode": "jason_managed",
+                "execution_account": prepared.headers["UserName"],
+            },
+            symbolic_resolutions={},
+            opaque=_PreparedAutotaskProcurement(
+                request=request, entity=entity, resource_id=target,
+                prepared=prepared,
+            ),
+        )
+
+    def _execute_generic(self, execution: ProviderPreparedExecution) -> ConnectorResult:
+        if isinstance(execution.opaque, _PreparedAutotaskProcurement) and (
+            "operation_id" in execution.opaque.request.arguments
+        ):
+            return self._execute_swagger(execution)
+        opaque = execution.opaque
+        if not isinstance(opaque, _PreparedAutotaskProcurement):
+            raise PermissionError("AUTOTASK_GENERIC_PREPARED_ENVELOPE_INVALID")
+        request, prepared = opaque.request, opaque.prepared
+        if request.context.capability != OWNER_GENERIC_PROVIDER_OPERATION or not owner_generic_enabled():
+            raise PermissionError("AUTOTASK_OWNER_GENERIC_PROFILE_NOT_ACTIVATED")
+        entity = request.arguments["entity"]
+        operation = request.arguments["operation"]
+        expected = {
+            "entity": entity, "operation": operation,
+            "execution_auth_mode": "jason_managed",
+            "execution_account": prepared.headers["UserName"],
+        }
+        if (execution.provider_capability != OWNER_GENERIC_PROVIDER_OPERATION
+                or execution.action_method != prepared.method
+                or execution.normalized_path != normalize_provider_relative_path(prepared.audit_operation)
+                or execution.resource_type != f"autotask_{entity}"
+                or execution.resource_identifier != (
+                    str(opaque.resource_id) if opaque.resource_id is not None else None
+                )
+                or dict(execution.payload) != dict(prepared.json or {})
+                or dict(execution.parameters) != expected):
+            raise PermissionError("AUTOTASK_GENERIC_EXECUTION_PLAN_DRIFT")
+        # Check current account permissions, fields and record immediately before dispatch.
+        entity_metadata, field_metadata, udf_metadata = self._generic_metadata(prepared, entity, prepared.json)
+        fields = validate_live_generic_mutation(
+            entity=entity, operation=operation, payload=prepared.json,
+            entity_metadata=entity_metadata, field_metadata=field_metadata,
+            udf_metadata=udf_metadata,
+        )
+        if operation in {"delete", "update", "replace"}:
+            before = self._readback(prepared, entity, int(opaque.resource_id))
+            if type(before.get("id")) is not int or before["id"] != opaque.resource_id:
+                raise PermissionError("AUTOTASK_GENERIC_TARGET_NOT_FOUND")
+            if operation == "replace":
+                require_complete_replacement(
+                    before, prepared.json,
+                    read_only={name for name, f in fields.items() if f.get("isReadOnly") is True},
+                )
+
+        def verify(response):
+            target = self._id(response) if operation == "create" else opaque.resource_id
+            if any(k in response for k in ("itemId", "itemID", "id")) and self._id(response) != target:
+                raise ValueError("AUTOTASK_GENERIC_RESPONSE_ID_MISMATCH")
+
+            def read():
+                return self._readback(prepared, entity, target)
+            if operation == "delete":
+                return self._verify_deleted(read, target)
+            return self._verify_fields(read(), prepared.json, target)
+
+        return self._owner_call(request, prepared, entity=entity, operation=operation, verify=verify)
+
     def prepare_governed_execution(
         self, request: ConnectorRequest
     ) -> ProviderPreparedExecution:
+        if request.context.capability == OWNER_GENERIC_PROVIDER_OPERATION:
+            return self._prepare_generic_execution(request)
         normalized = self._normalized_request(request)
         if normalized.context.mode != "execute":
             raise ConnectorAuthorizationError("Autotask mutation requires explicit execute mode.")
@@ -412,6 +1010,8 @@ class AutotaskProductionProcurementConnector(AutotaskProcurementMutationConnecto
     def execute_governed_execution(
         self, prepared_execution: ProviderPreparedExecution
     ) -> ConnectorResult:
+        if prepared_execution.provider_capability == OWNER_GENERIC_PROVIDER_OPERATION:
+            return self._execute_generic(prepared_execution)
         opaque = prepared_execution.opaque
         if not isinstance(opaque, _PreparedAutotaskProcurement):
             raise PermissionError("invalid Autotask procurement prepared execution")
@@ -501,35 +1101,49 @@ def register_autotask_procurement_runtime_foundation(
     *, capabilities: CapabilityRegistryService,
     providers: ExecutionProviderRegistryService, now: datetime,
 ) -> ProcurementActivationState:
-    for definition in _definitions(now):
+    for definition in (*_definitions(now), _generic_definition(now)):
         capabilities.register(definition)
     providers.register(_provider(now))
     profile = os.getenv(AUTOTASK_PROCUREMENT_PROFILE_ENV, "").strip().casefold()
-    if not profile:
-        return ProcurementActivationState("", False, (), ())
-    if profile != AUTOTASK_PROCUREMENT_PROFILE or not _enabled():
+    owner_profile = os.getenv(OWNER_GENERIC_PROFILE_ENV, "").strip()
+    if profile and (profile != AUTOTASK_PROCUREMENT_PROFILE or not _enabled()):
         raise ProcurementActivationError("unsupported or disabled procurement MCP profile")
-    for name in sorted(PROCUREMENT_CAPABILITIES):
+    if owner_profile and (owner_profile != OWNER_GENERIC_PROFILE or not owner_generic_enabled()):
+        raise ProcurementActivationError("unsupported generic Owner API activation profile")
+    activated = set()
+    if profile:
+        for name in sorted(PROCUREMENT_CAPABILITIES):
+            capabilities.set_lifecycle(
+                capability_name=name, version="1.0",
+                lifecycle_status=CapabilityLifecycle.ACTIVE,
+            )
+        activated.update(PROCUREMENT_CAPABILITIES)
+    if owner_profile:
         capabilities.set_lifecycle(
-            capability_name=name, version="1.0",
+            capability_name=OWNER_GENERIC_CAPABILITY, version="1.0",
             lifecycle_status=CapabilityLifecycle.ACTIVE,
         )
-    providers.set_approval(
-        provider_id=AUTOTASK_PROCUREMENT_PROVIDER,
-        approval_status=ProviderApproval.APPROVED,
-    )
-    providers.set_health(
-        provider_id=AUTOTASK_PROCUREMENT_PROVIDER,
-        health_status=ProviderHealth.HEALTHY,
-    )
-    providers.set_lifecycle(
-        provider_id=AUTOTASK_PROCUREMENT_PROVIDER,
-        lifecycle_status=ProviderLifecycle.AVAILABLE,
-    )
+        activated.add(OWNER_GENERIC_CAPABILITY)
+    if activated:
+        providers.set_approval(
+            provider_id=AUTOTASK_PROCUREMENT_PROVIDER,
+            approval_status=ProviderApproval.APPROVED,
+        )
+        providers.set_health(
+            provider_id=AUTOTASK_PROCUREMENT_PROVIDER,
+            health_status=ProviderHealth.HEALTHY,
+        )
+        providers.set_lifecycle(
+            provider_id=AUTOTASK_PROCUREMENT_PROVIDER,
+            lifecycle_status=ProviderLifecycle.AVAILABLE,
+        )
     return ProcurementActivationState(
-        profile, True, (AUTOTASK_PROCUREMENT_PROVIDER,),
-        tuple(sorted(PROCUREMENT_CAPABILITIES)),
+        profile or owner_profile,
+        bool(activated),
+        (AUTOTASK_PROCUREMENT_PROVIDER,) if activated else (),
+        tuple(sorted(activated)),
     )
+
 
 def build_autotask_procurement_invoker(
     *, openbao_url: str, role_id_path: Path, secret_id_path: Path,
@@ -552,5 +1166,5 @@ def build_autotask_procurement_invoker(
 def register_autotask_procurement_invoker(
     *, invokers: CapabilityInvokerRegistry, invoker: CapabilityInvoker,
 ) -> None:
-    for name in sorted(PROCUREMENT_CAPABILITIES):
+    for name in sorted(PROCUREMENT_CAPABILITIES | frozenset({OWNER_GENERIC_CAPABILITY})):
         invokers.register(name, invoker)

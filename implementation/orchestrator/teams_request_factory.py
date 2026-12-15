@@ -126,7 +126,11 @@ class GovernedTeamsOrchestrationRequestFactory:
 
         approval_present = False
         if decision.outcome is AuthorityOutcome.APPROVAL_REQUIRED:
-            if not self._authenticated_imperative_may_approve(capability, intent):
+            # Once the canonical approval requester is composed, an imperative
+            # is an intent, not a human decision. Never fall back to a locally
+            # minted approval if delivery or route admission fails.
+            if (self.approval_requester is not None
+                    or not self._authenticated_imperative_may_approve(capability, intent)):
                 if self.approval_requester is not None:
                     pending = OrchestrationRequest(
                         execution_id=execution_id, correlation_id=correlation_id,
