@@ -6,12 +6,14 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Mapping
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 from uuid import UUID
 
 from connectors.autotask.connector import AutotaskConnector
-from connectors.autotask.dynamic_schema_mutation import validate_live_generic_mutation
-from connectors.autotask.swagger_operation import resolve_swagger_operation
+from connectors.autotask.dynamic_schema_mutation import (
+    require_complete_replacement, validate_live_generic_mutation,
+)
+from connectors.autotask.swagger_operation import is_query, resolve_swagger_operation
 from connectors.autotask.impersonating_connector import TrustedPrincipalBindingResolver
 from connectors.autotask.mutation_connector import (
     AUTOTASK_MUTATION_ENABLED_ENV,
@@ -54,7 +56,7 @@ from orchestrator.provider_mutation_capability_catalog import (
     autotask_mutation_capability_definitions,
     owner_generic_mutation_capability_definition,
 )
-from orchestrator.service import CapabilityInvoker
+from orchestrator.service import CapabilityInvoker, ProviderOutcomeIndeterminate
 
 # Catalog execution identity is deployment configuration, never caller input.
 AUTOTASK_CATALOG_AUTH_MODE_ENV = "JASON_AUTOTASK_CATALOG_AUTH_MODE"
@@ -80,6 +82,12 @@ OWNER_GENERIC_CAPABILITY = SERVICE_ENTITY_MUTATE
 OWNER_GENERIC_PROVIDER_OPERATION = "autotask.entity.mutate"
 OWNER_GENERIC_PROFILE_ENV = "JASON_AUTOTASK_OWNER_GENERIC_PROFILE"
 OWNER_GENERIC_PROFILE = "owner-generic-api-v1"
+
+
+class AutotaskReadbackPending(ProviderOutcomeIndeterminate):
+    """Keep the original execution claim until the accepted write is proven."""
+    error_code = "AUTOTASK_ACCEPTED_READBACK_PENDING"
+
 
 def owner_generic_enabled() -> bool:
     return (
@@ -650,71 +658,154 @@ class AutotaskProductionProcurementConnector(AutotaskProcurementMutationConnecto
             ),
         )
 
-    def _swagger_write_readback(
-        self, *, contract: Mapping[str, Any], prepared: PreparedRequest,
-        selected, response: Mapping[str, Any],
-    ) -> dict[str, Any]:
-        """Verify exact documented GET when present, otherwise report pending."""
-        paths = contract.get("paths", {})
-        if not isinstance(paths, Mapping):
-            return {"readbackVerified": False, "reason": "provider_schema_unavailable"}
-        template = selected.template
-        read_path = selected.path
-        item_id = response.get("itemId", response.get("itemID"))
-        if isinstance(item_id, bool):
-            item_id = None
-        if (selected.method == "POST" and
-                (not isinstance(paths.get(template), Mapping)
-                 or "get" not in paths[template])):
-            child_path = template.rstrip("/") + "/{id}"
-            if (isinstance(item_id, int) and item_id > 0 and
-                    isinstance(paths.get(child_path), Mapping)
-                    and "get" in paths[child_path]):
-                read_path = selected.path.rstrip("/") + "/" + str(item_id)
-            else:
-                return {"readbackVerified": False,
-                        "reason": "no_documented_exact_read_route"}
-        elif not isinstance(paths.get(template), Mapping) or "get" not in paths[template]:
-            return {"readbackVerified": False,
-                    "reason": "no_documented_exact_read_route"}
-        if selected.method == "DELETE":
+    def _owner_call(self, request, prepared, *, entity, operation, verify=None):
+        """Keep one consumed claim when a write may have taken effect."""
+        self._audit_mutation_event("connector.mutation.requested", request)
+        try:
+            response = self._transport.request(
+                method=prepared.method, url=prepared.url,
+                headers=prepared.headers, params=prepared.params,
+                json=prepared.json, timeout_seconds=prepared.timeout_seconds,
+            )
+        except Exception as exc:
+            status = getattr(exc, "status_code", None)
+            if verify is not None and not (
+                isinstance(status, int) and 400 <= status < 500 and status != 408
+            ):
+                raise ProviderOutcomeIndeterminate("Autotask write outcome unknown") from exc
+            self._audit_mutation_event("connector.mutation.failed", request,
+                                       error_type=type(exc).__name__)
+            raise
+        if response is None:
+            response = {}
+        if verify is None:
+            if not isinstance(response, (Mapping, list)):
+                raise ValueError("AUTOTASK_SWAGGER_PROVIDER_RESULT_INVALID")
+            proof = {"readbackVerified": True, "verificationKind": "provider_read"}
+            page = response.get("pageDetails") if isinstance(response, Mapping) else None
+            if isinstance(page, Mapping) and page.get("nextPageUrl"):
+                # Keep the original response intact. Only expose a reusable
+                # cursor for a continuation of this same vendor query.
+                original, nxt = urlsplit(prepared.url), urlsplit(page["nextPageUrl"])
+                path = original.path.removesuffix("/next") + "/next"
+                cursor = parse_qs(nxt.query).get("paging", ())
+                if (nxt.scheme == original.scheme and nxt.netloc == original.netloc
+                        and nxt.path.casefold() == path.casefold() and len(cursor) == 1):
+                    proof["nextPage"] = cursor[0]
+            self._audit_mutation_event("connector.mutation.completed", request)
+        else:
             try:
-                self._transport.request(
-                    method="GET", url=self._api_root(prepared) + read_path,
-                    headers=prepared.headers, params=None, json=None,
-                    timeout_seconds=prepared.timeout_seconds,
-                )
-            except ConnectorTransportError as exc:
-                if exc.status_code == 404:
-                    return {"readbackVerified": True, "reason": "target_absent_after_delete"}
-                raise
-            return {"readbackVerified": False, "reason": "target_still_accessible"}
+                if not isinstance(response, Mapping):
+                    raise ValueError("AUTOTASK_OWNER_INVALID_WRITE_RESPONSE")
+                receipt = {"provider": self.provider_name, "capability": request.context.capability}
+                if any(response.get(k) is not None for k in ("itemId", "itemID", "id")):
+                    receipt["resourceId"] = self._id(response)
+                self._audit.record("connector.mutation.accepted", request.context, receipt)
+                proof = verify(response)
+                if proof.get("readbackVerified") is not True:
+                    raise ValueError("AUTOTASK_OWNER_READBACK_UNCONFIRMED")
+                proof["verificationKind"] = "provider_write_verified"
+                self._audit_mutation_event("connector.mutation.completed", request)
+            except Exception as exc:
+                raise AutotaskReadbackPending("Autotask accepted, verification pending") from exc
+        proof.update(entity=entity, operation=operation, providerAccepted=True)
+        return ConnectorResult(
+            capability=OWNER_GENERIC_PROVIDER_OPERATION, provider=self.provider_name,
+            data={"providerResponse": response, "jasonVerification": proof},
+        )
+
+    @staticmethod
+    def _verify_fields(observed, body, target):
+        if target is not None and (type(observed.get("id")) is not int or observed["id"] != target):
+            raise ValueError("AUTOTASK_GENERIC_READBACK_ID_MISMATCH")
+        checked = []
+        for field, expected in body.items():
+            if field == "id":
+                continue
+            if field not in observed:
+                raise ValueError("AUTOTASK_GENERIC_READBACK_FIELD_MISSING")
+            actual = observed[field]
+            if field == "userDefinedFields" and isinstance(expected, list):
+                by_name = {item["name"]: item["value"] for item in actual}
+                if len(by_name) != len(actual) or not expected or any(
+                    item["name"] not in by_name or by_name[item["name"]] != item["value"]
+                    or isinstance(by_name[item["name"]], bool) != isinstance(item["value"], bool)
+                    for item in expected
+                ):
+                    raise ValueError("AUTOTASK_GENERIC_UDF_READBACK_MISMATCH")
+            elif actual != expected or isinstance(actual, bool) != isinstance(expected, bool):
+                raise ValueError("AUTOTASK_GENERIC_READBACK_FIELD_MISMATCH")
+            checked.append(field)
+        return {"readbackVerified": bool(checked), "resourceId": target,
+                "fieldsVerified": checked, "fieldsNotVerified": []}
+
+    @staticmethod
+    def _verify_deleted(read, target):
+        try:
+            read()
+        except ConnectorTransportError as exc:
+            if exc.status_code == 404:
+                return {"readbackVerified": True, "resourceId": target,
+                        "reason": "target_absent_after_delete"}
+            raise
+        raise ValueError("AUTOTASK_GENERIC_DELETE_READBACK_STILL_PRESENT")
+
+    def _swagger_item(self, contract, prepared, selected, target):
+        """Use a documented item GET, retaining the complete parent path."""
+        paths = contract["paths"]
+        template, path = selected.template, selected.path
+        if selected.member_field:
+            levels = 2 if selected.method == "DELETE" else 1
+            template, path = template.rsplit("/", levels)[0], path.rsplit("/", levels)[0]
+        child = template.rstrip("/") + "/{id}"
+        if ("id" not in selected.path_args and type(target) is int and target > 0
+                and "get" in paths.get(child, {})):
+            template, path = child, path.rstrip("/") + "/" + str(target)
+        if not is_query("get", paths.get(template, {}).get("get", {})):
+            raise PermissionError("AUTOTASK_NO_DOCUMENTED_EXACT_READ_ROUTE")
         observed = self._transport.request(
-            method="GET", url=self._api_root(prepared) + read_path,
+            method="GET", url=self._api_root(prepared) + path,
             headers=prepared.headers, params=None, json=None,
             timeout_seconds=prepared.timeout_seconds,
         )
-        if not isinstance(observed, Mapping):
-            return {"readbackVerified": False, "reason": "provider_readback_not_mapping"}
-        item = observed.get("item")
-        item = item if isinstance(item, Mapping) else observed
+        if not isinstance(observed, Mapping) or "items" in observed:
+            raise ValueError("AUTOTASK_EXPECTED_ONE_ITEM")
+        item = observed.get("item", observed)
         if not isinstance(item, Mapping):
-            return {"readbackVerified": False, "reason": "provider_readback_missing_item"}
-        candidate = item_id if isinstance(item_id, int) else selected.path_args.get("id")
-        if candidate is not None and item.get("id") != candidate:
-            return {"readbackVerified": False, "reason": "provider_readback_id_mismatch"}
-        body = selected.body or {}
-        matching = [name for name, value in body.items()
-                    if name in item and item[name] == value]
-        unverified = [name for name, value in body.items()
-                      if name not in item or item[name] != value]
-        return {
-            "readbackVerified": bool(body) and not unverified,
-            "fieldsVerified": matching,
-            "fieldsNotVerified": unverified,
-            "reason": ("fields_confirmed" if body and not unverified
-                       else "readback_does_not_confirm_all_fields"),
-        }
+            raise ValueError("AUTOTASK_EXPECTED_ONE_ITEM")
+        return item
+
+    def _change_members(self, request, prepared, contract, selected, target):
+        """Verify the complete before/after membership under the same parent."""
+        field = selected.member_field
+
+        def ids(values):
+            if (not isinstance(values, list) or any(type(i) is not int or i < 1 for i in values)
+                    or len(values) != len(set(values))):
+                raise ValueError("AUTOTASK_INVALID_MEMBER_IDS")
+            return set(values)
+
+        def members():
+            return ids(self._swagger_item(contract, prepared, selected, target)[field])
+
+        before = members()
+        if selected.method == "DELETE":
+            key = selected.template.rsplit("/", 1)[-1].strip("{}")
+            removed = ids([selected.path_args[key]])
+            if not removed <= before:
+                raise PermissionError("AUTOTASK_MEMBER_NOT_PRESENT")
+            expected = before - removed
+        else:
+            if set(selected.body or {}) != {"items"} or not selected.body["items"]:
+                raise ValueError("AUTOTASK_MEMBER_IDS_REQUIRED")
+            expected = before | ids(selected.body["items"])
+
+        def verify(response):
+            return {"readbackVerified": members() == expected, "resourceId": target,
+                    "fieldsVerified": [field], "fieldsNotVerified": []}
+
+        return self._owner_call(request, prepared, entity=selected.tag,
+                                operation=selected.operation_id, verify=verify)
 
     def _execute_swagger(self, execution: ProviderPreparedExecution) -> ConnectorResult:
         opaque = execution.opaque
@@ -753,65 +844,42 @@ class AutotaskProductionProcurementConnector(AutotaskProcurementMutationConnecto
                 or dict(prepared.params or {}) != selected.query
                 or dict(prepared.json or {}) != dict(selected.body or {})):
             raise PermissionError("AUTOTASK_SWAGGER_EXECUTION_PLAN_DRIFT")
-        self._audit_mutation_event("connector.mutation.requested", request)
-        try:
-            provider_data = self._transport.request(
-                method=prepared.method, url=prepared.url,
-                headers=prepared.headers, params=prepared.params,
-                json=prepared.json, timeout_seconds=prepared.timeout_seconds,
-            )
-            if provider_data is None:
-                provider_data = {}
-            if not isinstance(provider_data, (Mapping, list)):
-                raise ValueError("AUTOTASK_SWAGGER_PROVIDER_RESULT_INVALID")
-        except Exception as error:
-            self._audit_mutation_event(
-                "connector.mutation.failed", request, error_type=type(error).__name__,
-            )
-            raise
-        # Keep the vendor response distinct. Never overwrite a provider field
-        # named jasonVerification or silently discard fields/results.
-        data = {"providerResponse": (
-            dict(provider_data) if isinstance(provider_data, Mapping)
-            else list(provider_data)
-        )}
-        if selected.method == "GET" or selected.operation_id.endswith(("_Query", "_QueryCount")):
-            # Provider read response is returned in full to the independently
-            # authenticated Owner, with vendor page metadata unchanged.
-            verified = True
-            result_kind = "provider_read"
-        else:
-            # A vendor HTTP response is acceptance, NOT durable verification.
-            # Special child actions may have no exact GET. Never imply a full
-            # change was verified solely because POST/PATCH/DELETE returned 2xx.
-            verified = False
-            result_kind = "provider_write_accepted_readback_pending"
-        readback = {}
-        if not verified:
-            try:
-                readback = self._swagger_write_readback(
-                    contract=contract, prepared=prepared,
-                    selected=selected,
-                    response=provider_data if isinstance(provider_data, Mapping) else {},
-                )
-            except (ConnectorTransportError, ValueError, PermissionError, TypeError):
-                readback = {"readbackVerified": False,
-                            "reason": "provider_readback_unavailable_after_accepted_action"}
-            verified = readback.get("readbackVerified") is True
-        data["jasonVerification"] = {
-            "readbackVerified": verified,
-            "entity": selected.tag,
-            "operation": selected.operation_id,
-            "providerAccepted": True,
-            "verificationKind": result_kind,
-            **readback,
-        }
-        self._audit_mutation_event("connector.mutation.completed", request)
-        return ConnectorResult(
-            capability=OWNER_GENERIC_PROVIDER_OPERATION,
-            provider=self.provider_name, data=data,
-            warnings=() if verified else ("AUTOTASK_SWAGGER_WRITE_NEEDS_PROVIDER_READBACK",),
-        )
+        if selected.is_read:
+            return self._owner_call(request, prepared, entity=selected.tag,
+                                    operation=selected.operation_id)
+        if selected.member_field:
+            return self._change_members(request, prepared, contract, selected, target)
+        if selected.method in {"PUT", "DELETE"}:
+            before = self._swagger_item(contract, prepared, selected, target)
+            if (target is not None and not selected.singleton
+                    and (type(before.get("id")) is not int or before["id"] != target)):
+                raise PermissionError("AUTOTASK_REPLACEMENT_TARGET_UNVERIFIED")
+            if selected.method == "PUT":
+                require_complete_replacement(before, selected.body or {}, read_only=selected.read_only_fields)
+
+        def verify(response):
+            if selected.method == "GET":
+                # Never invoke a GET command a second time as its own readback.
+                raise ValueError("AUTOTASK_COMMAND_REQUIRES_INDEPENDENT_READBACK")
+            resource_id = target
+            if selected.method == "POST":
+                resource_id = self._id(response)
+            elif not selected.singleton and any(k in response for k in ("itemId", "itemID", "id")):
+                returned = self._id(response)
+                if target is not None and returned != target:
+                    raise ValueError("AUTOTASK_SWAGGER_RESPONSE_ID_MISMATCH")
+                resource_id = returned
+
+            def read():
+                return self._swagger_item(contract, prepared, selected, resource_id)
+            if selected.method == "DELETE":
+                return self._verify_deleted(read, resource_id)
+            proof = self._verify_fields(read(), selected.body or {}, None if selected.singleton else resource_id)
+            proof["resourceId"] = resource_id
+            return proof
+
+        return self._owner_call(request, prepared, entity=selected.tag,
+                                operation=selected.operation_id, verify=verify)
 
     def _prepare_generic_execution(self, request: ConnectorRequest) -> ProviderPreparedExecution:
         if "operation_id" in request.arguments:
@@ -888,98 +956,35 @@ class AutotaskProductionProcurementConnector(AutotaskProcurementMutationConnecto
                 or dict(execution.payload) != dict(prepared.json or {})
                 or dict(execution.parameters) != expected):
             raise PermissionError("AUTOTASK_GENERIC_EXECUTION_PLAN_DRIFT")
-        # Re-check the provider's current authorization and actual fields under
-        # the same service identity immediately before the irreversible request.
+        # Check current account permissions, fields and record immediately before dispatch.
         entity_metadata, field_metadata, udf_metadata = self._generic_metadata(prepared, entity, prepared.json)
-        validate_live_generic_mutation(
+        fields = validate_live_generic_mutation(
             entity=entity, operation=operation, payload=prepared.json,
             entity_metadata=entity_metadata, field_metadata=field_metadata,
             udf_metadata=udf_metadata,
         )
         if operation in {"delete", "update", "replace"}:
             before = self._readback(prepared, entity, int(opaque.resource_id))
-            if int(before.get("id", 0)) != opaque.resource_id:
+            if type(before.get("id")) is not int or before["id"] != opaque.resource_id:
                 raise PermissionError("AUTOTASK_GENERIC_TARGET_NOT_FOUND")
-        self._audit_mutation_event("connector.mutation.requested", request)
-        try:
-            provider_data = self._transport.request(
-                method=prepared.method, url=prepared.url,
-                headers=prepared.headers, params=prepared.params,
-                json=prepared.json, timeout_seconds=prepared.timeout_seconds,
-            )
-            if provider_data is None:
-                provider_data = {}
-            if not isinstance(provider_data, Mapping):
-                raise ValueError("AUTOTASK_GENERIC_PROVIDER_RESULT_INVALID")
-            if operation == "delete":
-                # Exactly one 404 on the same id after an acknowledged DELETE is
-                # evidence that this target no longer exists, never a retry.
-                try:
-                    self._readback(prepared, entity, int(opaque.resource_id))
-                except ConnectorTransportError as error:
-                    if error.status_code != 404:
-                        raise
-                else:
-                    raise ValueError("AUTOTASK_GENERIC_DELETE_READBACK_STILL_PRESENT")
-                target_id = int(opaque.resource_id)
-                checked = []
-                unverified = []
-            else:
-                target_id = (
-                    self._id(provider_data) if operation == "create"
-                    else int(opaque.resource_id)
+            if operation == "replace":
+                require_complete_replacement(
+                    before, prepared.json,
+                    read_only={name for name, f in fields.items() if f.get("isReadOnly") is True},
                 )
-                observed = self._readback(prepared, entity, target_id)
-                if int(observed.get("id", 0)) != target_id:
-                    raise ValueError("AUTOTASK_GENERIC_READBACK_ID_MISMATCH")
-                checked = []
-                unverified = []
-                for field, expected_value in dict(prepared.json or {}).items():
-                    if field == "id":
-                        continue
-                    if field not in observed:
-                        unverified.append(field)
-                    elif field == "userDefinedFields":
-                        observed_udfs = observed[field]
-                        if not isinstance(observed_udfs, list):
-                            unverified.append(field)
-                        else:
-                            by_name = {
-                                item["name"]: item.get("value")
-                                for item in observed_udfs if isinstance(item, Mapping)
-                                and isinstance(item.get("name"), str)
-                            }
-                            if any(
-                                item["name"] not in by_name or
-                                by_name[item["name"]] != item["value"]
-                                for item in expected_value
-                            ):
-                                raise ValueError("AUTOTASK_GENERIC_UDF_READBACK_MISMATCH")
-                            checked.append(field)
-                    elif observed[field] != expected_value:
-                        raise ValueError("AUTOTASK_GENERIC_READBACK_FIELD_MISMATCH")
-                    else:
-                        checked.append(field)
-            data = dict(provider_data)
-            data["jasonVerification"] = {
-                "readbackVerified": not unverified,
-                "resourceId": target_id,
-                "entity": entity, "operation": operation,
-                "fieldsVerified": sorted(checked),
-                "fieldsNotVerified": sorted(unverified),
-            }
-        except Exception as error:
-            self._audit_mutation_event(
-                "connector.mutation.failed", request, error_type=type(error).__name__,
-            )
-            raise
-        self._audit_mutation_event("connector.mutation.completed", request)
-        return ConnectorResult(
-            capability=OWNER_GENERIC_PROVIDER_OPERATION,
-            provider=self.provider_name, data=data,
-            warnings=("AUTOTASK_GENERIC_PARTIAL_FIELD_VERIFICATION",)
-                if unverified else (),
-        )
+
+        def verify(response):
+            target = self._id(response) if operation == "create" else opaque.resource_id
+            if any(k in response for k in ("itemId", "itemID", "id")) and self._id(response) != target:
+                raise ValueError("AUTOTASK_GENERIC_RESPONSE_ID_MISMATCH")
+
+            def read():
+                return self._readback(prepared, entity, target)
+            if operation == "delete":
+                return self._verify_deleted(read, target)
+            return self._verify_fields(read(), prepared.json, target)
+
+        return self._owner_call(request, prepared, entity=entity, operation=operation, verify=verify)
 
     def prepare_governed_execution(
         self, request: ConnectorRequest
