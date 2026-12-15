@@ -36,6 +36,31 @@ def fixture():
     return args
 
 
+def test_reviewed_files_reuse_only_identical_pinned_inputs(monkeypatch):
+    from tools import owner_objective_current_install as installer
+
+    candidate, other = "a" * 40, "b" * 40
+    reads = []
+    def show(command, spec):
+        assert command == "show"
+        reads.append(spec)
+        return spec.encode()
+
+    monkeypatch.setattr(installer, "git", show)
+    host = installer.Host(p, candidate, candidate)
+    for _ in range(2):
+        assert host._reviewed_files(("x", "y", "x"), "SOURCE_BYTES") == {
+            name: (candidate + ":" + name).encode() for name in ("x", "y")}
+    assert reads == [candidate + ":x", candidate + ":y"] * 2
+
+    with pytest.raises(PermissionError, match="SOURCE_BYTES"):
+        installer.Host(p, candidate, other)._reviewed_files(("x",), "SOURCE_BYTES")
+    assert reads[-2:] == [candidate + ":x", other + ":x"]
+    with pytest.raises(PermissionError, match="SOURCE_BYTES"):
+        installer.Host(p, "main", "main")._reviewed_files(("x",), "SOURCE_BYTES")
+    assert len(reads) == 6
+
+
 def test_exact_activation_scope_and_source_pins():
     args=fixture();old=deepcopy(args["observed"])
     plan=p.build_plan(**args)

@@ -357,6 +357,16 @@ class Host:
     def __init__(self,plan,candidate,reviewed):
         self.p,self.candidate,self.reviewed=plan,candidate,reviewed
 
+    def _reviewed_files(self, names, denial):
+        """Read each immutable Git input once per inspection. Never retain live evidence."""
+        need(all(isinstance(rev, str) and re.fullmatch(r"[0-9a-f]{40}", rev)
+                 for rev in (self.candidate, self.reviewed)), denial)
+        source = {name: git("show", self.candidate + ":" + name) for name in dict.fromkeys(names)}
+        if self.candidate != self.reviewed:
+            need(all(raw == git("show", self.reviewed + ":" + name)
+                     for name, raw in source.items()), denial)
+        return source
+
     @contextmanager
     def lock(self):
         # The installed Root guard owns both existing locks. Keep its lease
@@ -500,8 +510,7 @@ class Host:
         need(git("ls-remote","origin","refs/heads/main").decode().split()==
              [self.candidate,"refs/heads/main"],"PROTECTED_MAIN_MOVED")
         need(all(not os.path.lexists(path) for path in (*p.NEW,*p.DIRS)),"INSTALL_TARGET_PRESENT")
-        source={name:git("show",self.candidate+":"+name) for name in p.SOURCE_FILES}
-        need(all(raw==git("show",self.reviewed+":"+name) for name,raw in source.items()),"SOURCE_BYTES")
+        source = self._reviewed_files(p.SOURCE_FILES, "SOURCE_BYTES")
         for name,raw in source.items():
             if name.endswith(".py"):compile(raw,name,"exec")
         observed={path:read(path,uid,mode) for path,(uid,mode) in p.EXISTING.items()}
@@ -775,9 +784,7 @@ class SuccessorHost(Host):
                  for name in p.TRUSTED_FILES)
              and observed[p.EXECUTOR_UNIT]==git("show",old+":"+p.UNIT_SOURCES[p.EXECUTOR_UNIT]),
              "SUCCESSOR_INSTALLED_SOURCE_BYTES")
-        source={name:git("show",self.candidate+":"+name) for name in p.TRUSTED_FILES}
-        need(all(raw==git("show",self.reviewed+":"+name) for name,raw in source.items()),
-             "SUCCESSOR_SOURCE_BYTES")
+        source = self._reviewed_files(p.TRUSTED_FILES, "SUCCESSOR_SOURCE_BYTES")
         for name,raw in source.items():
             compile(raw,name,"exec")
         prior,grants,previous=self.history(observed)
@@ -1385,9 +1392,7 @@ class RefreshHost(Host):
         git("merge-base","--is-ancestor",old,self.candidate)
         need(all(observed[p.TRUSTED/name]==git("show",old+":"+name)
                  for name in p.TRUSTED_FILES),"REFRESH_INSTALLED_SOURCE_BYTES")
-        source={name:git("show",self.candidate+":"+name) for name in p.TRUSTED_FILES}
-        need(all(raw==git("show",self.reviewed+":"+name) for name,raw in source.items()),
-             "REFRESH_REVIEWED_SOURCE_BYTES")
+        source = self._reviewed_files(p.TRUSTED_FILES, "REFRESH_REVIEWED_SOURCE_BYTES")
         for name,raw in source.items():compile(raw,name,"exec")
         prior=self.predecessor(observed)
         unchanged,grants=self.preserved(config)
@@ -1690,8 +1695,7 @@ class EnrollmentHost(RefreshHost):
         unit=read(p.EXECUTOR_UNIT,0,0o644)
         old=json.loads(next(f.before for f in base.files if f.path==p.CONFIG))["source_sha"]
         need(unit==p.maintenance_unit(git("show",old+":"+p.UNIT_SOURCES[p.EXECUTOR_UNIT])),"ENROLLMENT_UNIT_SOURCE")
-        anchor={n:git("show",self.candidate+":"+n) for n in p.ANCHOR_FILES}
-        need(all(v==git("show",self.reviewed+":"+n) for n,v in anchor.items()),"ENROLLMENT_ANCHOR_REVIEW")
+        anchor = self._reviewed_files(p.ANCHOR_FILES, "ENROLLMENT_ANCHOR_REVIEW")
         for name,raw in anchor.items():compile(raw,name,"exec")
         release=json.loads(run("/usr/bin/python3","-I","-B","-c",ENROLLMENT_RELEASE_PROBE,
                                self.release_id,timeout=180))
@@ -3526,10 +3530,9 @@ class InitialAnchorHost(RefreshHost):
              and not os.path.lexists(p.INITIAL_ANCHOR_GENERATIONS), "INITIAL_ALREADY_ADMITTED")
         entry = git("show", self.candidate + ":" + p.ANCHOR_ENTRY)
         _, names = p.anchor_source_declarations(entry, p.ANCHOR_FILES)
-        anchor = {name: git("show", self.candidate + ":" + name) for name in names}
-        source = {name: git("show", self.candidate + ":" + name) for name in p.TRUSTED_FILES}
-        need(all(raw == git("show", self.reviewed + ":" + name) for name, raw in {**source, **anchor}.items()),
-             "INITIAL_REVIEWED_SOURCE")
+        files = self._reviewed_files((*names, *p.TRUSTED_FILES), "INITIAL_REVIEWED_SOURCE")
+        anchor = {name: files[name] for name in names}
+        source = {name: files[name] for name in p.TRUSTED_FILES}
         observed = {path: read(path, uid, mode) if os.path.lexists(path) else None
                     for path, (uid, mode) in p.initial_anchor_targets(anchor).items()}
         pins = json.loads(observed[p.ANCHOR_CONFIG])
