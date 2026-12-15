@@ -276,6 +276,18 @@ def test_original_signed_transaction_recovers_after_interruption_and_expiry(init
     with pytest.raises(RuntimeError):case.host.apply_initial(case.plan,aid)
     assert fired[0]
     case.now[0]+=timedelta(hours=1)
+    if boundary == "ready_after":
+        # A stopped consumer would load any changed registration on restart.
+        case.states["jason-mcp-pilot"]["running"] = False
+        original_registration = p.REGISTRATION.read_bytes()
+        case.put(p.REGISTRATION, original_registration + b" ", 0o444)
+        effects, history = list(case.effects), deepcopy(case.disk.saved)
+        with pytest.raises(PermissionError, match="INITIAL_FILE_READBACK"):
+            install.InitialAnchorHost(p, case.plan.source_sha, case.plan.reviewed_sha).recover_initial(aid)
+        assert case.effects == effects and case.disk.saved == history
+        assert not case.states["jason-mcp-pilot"]["running"]
+        assert not case.host._path(case.plan, "result").exists()
+        case.put(p.REGISTRATION, original_registration, 0o444)
     recovered=install.InitialAnchorHost(p,case.plan.source_sha,case.plan.reviewed_sha)
     expected="initial_anchor_admission_verified" if boundary in ("ready_after","result_after") else "initial_anchor_admission_rollback_verified"
     assert recovered.recover_initial(aid)==expected
