@@ -78,12 +78,18 @@ RETIRED_MANAGER_ADVANCE_SOURCES = frozenset(RETIRED_MANAGER_REFRESH_SOURCES | {
 RELEASE_CHANNEL_POLICY_ACTION = "ADOPT-EXACT-NORMAL-RELEASE-CHANNEL"
 RELEASE_CHANNEL_POLICY_TARGET = Path(
     "/etc/jason-owner-release/normal-release-policy/deployment.json")
-RELEASE_CHANNEL_POLICY_SOURCE = "config/production-release-channel-teams-only-candidate.json"
+RELEASE_CHANNEL_POLICY_SOURCE = "config/production-release-channel-owner-reviewed-candidate.json"
 RELEASE_CHANNEL_POLICY_LEDGER = Path("/var/lib/jason-owner-release/normal-release-channel-adoption")
+ROOT_FIRST_TRUST_LAUNCHER_SOURCE = "tools/owner_objective_first_trust_bootstrap_once.py"
+ROOT_FIRST_TRUST_LAUNCHER_TARGET = Path(
+    "/usr/local/lib/jason/owner-objective/first-trust-bootstrap-once.py")
+ROOT_FIRST_TRUST_LAUNCHER_PREVIOUS_SHA256 = (
+    "167f276e8b5e26aaa9aa9612b4e46acc67099808cb1d54ee14554bc96e90ae91")
 RELEASE_CHANNEL_POLICY_SOURCES = frozenset({
     "tools/pmv4_e_engineering_manager_install.py",
     "config/jason-owner-authorization-profile.json",
     RELEASE_CHANNEL_POLICY_SOURCE,
+    ROOT_FIRST_TRUST_LAUNCHER_SOURCE,
     "implementation/kernel/signed_owner_release_v2.py",
     "tools/tests/test_normal_release_channel_activation.py",
     "docs/operations/Retired-Release-Manager-Native-Refresh-20261201.md",
@@ -5348,10 +5354,10 @@ def normal_release_channel_images(before, source, reader):
          set(current) in ({"schema_version","production_freeze"},
                           {"schema_version","production_freeze","release_approval_channel"})
          and candidate == {"schema_version":"1.0","production_freeze":False,
-                            "release_approval_channel":"signed_teams_owner_only"}
+                            "release_approval_channel":"legacy_oauth_owner"}
          and current["production_freeze"] is False
          and current.get("release_approval_channel","legacy_oauth_owner")
-                 == "legacy_oauth_owner"
+                 == "signed_teams_owner_only"
          and before[0] != source,
          "NORMAL_CHANNEL_ONLY_REVIEWED_TRANSITION")
     return image(source,0,0o644)
@@ -5404,6 +5410,19 @@ def normal_release_channel_installed_reader(p):
     return state["channel"]
 
 
+def normal_release_first_trust_images(code):
+    """Fixed, previously Root-sealed first-trust launcher, no arbitrary path."""
+    old = snapshot(ROOT_FIRST_TRUST_LAUNCHER_TARGET)
+    need(old is not None and old[1:] == (0,0,0o444)
+         and digest(old[0]) == ROOT_FIRST_TRUST_LAUNCHER_PREVIOUS_SHA256,
+         "NORMAL_CHANNEL_ORIGINAL_LAUNCHER_CHANGED")
+    raw = code[ROOT_FIRST_TRUST_LAUNCHER_SOURCE]
+    need(isinstance(raw,bytes) and 1024 < len(raw) <= 1000000
+         and digest(raw) != digest(old[0]),
+         "NORMAL_CHANNEL_REVIEWED_LAUNCHER_INVALID")
+    return old, image(raw,0,0o444)
+
+
 def run_normal_release_channel_policy(args,n,p):
     """One exact registered deployment-JSON transition in the existing native Root path.
 
@@ -5426,6 +5445,11 @@ def run_normal_release_channel_policy(args,n,p):
         before_raw=p["read"](directory/"before-deployment.json",0,0o400)
         before=image(before_raw,0,0o644)
         after=normal_release_channel_images(before,candidate,verified_reader)
+        old_launcher_raw=p["read"](directory/"before-launcher.py",0,0o400)
+        launcher_before=image(old_launcher_raw,0,0o444)
+        need(digest(old_launcher_raw)==ROOT_FIRST_TRUST_LAUNCHER_PREVIOUS_SHA256,
+             "NORMAL_CHANNEL_RECOVERY_ORIGINAL_LAUNCHER")
+        launcher_after=image(code[ROOT_FIRST_TRUST_LAUNCHER_SOURCE],0,0o444)
         scope=approval.get("scope")
         need(isinstance(scope,dict) and scope.get("action")==RELEASE_CHANNEL_POLICY_ACTION
              and scope.get("policy",{}).get("candidate_sha")==args.candidate
@@ -5433,6 +5457,10 @@ def run_normal_release_channel_policy(args,n,p):
              and scope.get("target")==str(target)
              and scope.get("before")==describe(before)
              and scope.get("after")==describe(after)
+             and scope.get("root_launcher")=={
+                 "target":str(ROOT_FIRST_TRUST_LAUNCHER_TARGET),
+                 "before":describe(launcher_before),
+                 "after":describe(launcher_after)}
              and approval.get("scope_sha256")==digest(canon(scope))
              and (args.scope_sha is None or args.scope_sha==approval["scope_sha256"])
              and not os.path.lexists(directory/"result.json"),
@@ -5443,8 +5471,17 @@ def run_normal_release_channel_policy(args,n,p):
                 replace_exact(target,after,before,p["rename_noreplace"])
             else:
                 need(current==before,"NORMAL_CHANNEL_RECOVERY_FOREIGN_BYTES")
-            need(snapshot(target)==before,"NORMAL_CHANNEL_RECOVERY_NOT_VERIFIED")
-            need(normal_release_channel_installed_reader(p)=="legacy_oauth_owner",
+            current_launcher=snapshot(ROOT_FIRST_TRUST_LAUNCHER_TARGET)
+            if current_launcher==launcher_after:
+                replace_exact(ROOT_FIRST_TRUST_LAUNCHER_TARGET,
+                              launcher_after,launcher_before,p["rename_noreplace"])
+            else:
+                need(current_launcher==launcher_before,
+                     "NORMAL_CHANNEL_RECOVERY_FOREIGN_LAUNCHER")
+            need(snapshot(target)==before
+                 and snapshot(ROOT_FIRST_TRUST_LAUNCHER_TARGET)==launcher_before,
+                 "NORMAL_CHANNEL_RECOVERY_NOT_VERIFIED")
+            need(normal_release_channel_installed_reader(p)=="signed_teams_owner_only",
                  "NORMAL_CHANNEL_RECOVERY_ROOT_READBACK")
             n["write"](directory/"result.json",canon({
                 "status":"normal_release_channel_rollback_verified",
@@ -5458,6 +5495,7 @@ def run_normal_release_channel_policy(args,n,p):
     def inspect():
         before=snapshot(target)
         after=normal_release_channel_images(before,candidate,verified_reader)
+        launcher_before,launcher_after=normal_release_first_trust_images(code)
         # Both independent installed native owner verifiers are identical to
         # the protected reviewed source, not substituted by this transaction.
         coordinated=snapshot(COORDINATED_NORMAL_OWNER_PROOF)
@@ -5470,15 +5508,20 @@ def run_normal_release_channel_policy(args,n,p):
         pins=json.loads(policy[0]).get("file_sha256",{})
         need(pins.get("normal_owner_proof")==digest(proof),
              "NORMAL_CHANNEL_ROOT_PROOF_PIN")
-        need(normal_release_channel_installed_reader(p)=="legacy_oauth_owner",
+        need(normal_release_channel_installed_reader(p)=="signed_teams_owner_only",
              "NORMAL_CHANNEL_BASELINE_ROOT_READBACK")
         health=normal_release_channel_health(p)
         hold=p["read"](MANAGER/"auto-promotion-incident-hold",1000,0o664)
         scope={
             "schema_version":"1.0","action":RELEASE_CHANNEL_POLICY_ACTION,
             "policy":{"candidate_sha":args.candidate,"rollback_sha":LKG},
-            "target":str(target),"installation_targets":[str(target)],
+            "target":str(target),"installation_targets":[
+                str(target),str(ROOT_FIRST_TRUST_LAUNCHER_TARGET)],
             "before":describe(before),"after":describe(after),
+            "root_launcher":{
+                "target":str(ROOT_FIRST_TRUST_LAUNCHER_TARGET),
+                "before":describe(launcher_before),
+                "after":describe(launcher_after)},
             "owner_policy_sha256":digest(code[OWNER_PROFILE_SOURCE]),
             "required_owner_oid":expected_owner,
             "reviewed_source_sha256":{k:digest(v) for k,v in sorted(code.items())},
@@ -5486,17 +5529,17 @@ def run_normal_release_channel_policy(args,n,p):
             "coordinated_policy_sha256":digest(policy[0]),
             "incident_hold_sha256":digest(hold),
             "protected_health":health,
-            "new_release_approval_channel":"signed_teams_owner_only",
+            "new_release_approval_channel":"legacy_oauth_owner",
             "preserve_production_freeze":False,
             "service_restarts_allowed":False,"provider_writes":False,
             "production_release_approved":False,"standing_authority":False,
             "rollback_authorized":True,
             "rollback":"Restore exact original Root deployment JSON after a bounded failed or interrupted policy activation; preserve release history, Owner evidence and incident hold.",
         }
-        return scope,before,after
+        return scope,before,after,launcher_before,launcher_after
 
     with n["locks"]():
-        scope,before,after=inspect()
+        scope,before,after,launcher_before,launcher_after=inspect()
     scope_sha=digest(canon(scope))
     if not args.apply:
         print(json.dumps({"status":"normal_release_channel_exact_preflight_passed",
@@ -5511,7 +5554,8 @@ def run_normal_release_channel_policy(args,n,p):
          "NORMAL_CHANNEL_REVIEWED_SOURCE_CHANGED")
     with n["locks"]():
         need(not os.path.lexists(directory),"NORMAL_CHANNEL_ALREADY_ATTEMPTED")
-        need(inspect()==(scope,before,after),"NORMAL_CHANNEL_CHANGED_AFTER_OWNER")
+        need(inspect()==(scope,before,after,launcher_before,launcher_after),
+             "NORMAL_CHANNEL_CHANGED_AFTER_OWNER")
         root=RELEASE_CHANNEL_POLICY_LEDGER
         n["directory"](root.parent,0o700)
         if not os.path.lexists(root):
@@ -5522,6 +5566,7 @@ def run_normal_release_channel_policy(args,n,p):
         n["sync_dir"](root)
         n["directory"](directory,0o700)
         n["write"](directory/"before-deployment.json",before[0],0o400)
+        n["write"](directory/"before-launcher.py",launcher_before[0],0o400)
         n["write"](directory/"approval.json",canon({
             "scope":scope,"scope_sha256":scope_sha,
             "owner_oid":owner,"approved_at":stamp()}),0o400)
@@ -5535,10 +5580,16 @@ def run_normal_release_channel_policy(args,n,p):
                  ==scope["incident_hold_sha256"],
                  "NORMAL_CHANNEL_INCIDENT_HOLD_CHANGED")
             cleanup_staged(target,[before,after])
+            cleanup_staged(ROOT_FIRST_TRUST_LAUNCHER_TARGET,
+                           [launcher_before,launcher_after])
             mutation_attempted=True
+            replace_exact(ROOT_FIRST_TRUST_LAUNCHER_TARGET,
+                          launcher_before,launcher_after,p["rename_noreplace"])
             replace_exact(target,before,after,p["rename_noreplace"])
-            need(snapshot(target)==after,"NORMAL_CHANNEL_AFTER_IMAGE")
-            need(normal_release_channel_installed_reader(p)=="signed_teams_owner_only",
+            need(snapshot(target)==after
+                 and snapshot(ROOT_FIRST_TRUST_LAUNCHER_TARGET)==launcher_after,
+                 "NORMAL_CHANNEL_AFTER_IMAGE")
+            need(normal_release_channel_installed_reader(p)=="legacy_oauth_owner",
                  "NORMAL_CHANNEL_ROOT_NOT_ENFORCING")
             need(normal_release_channel_health(p)==scope["protected_health"],
                  "NORMAL_CHANNEL_POSTMUTATION_HEALTH")
@@ -5551,8 +5602,17 @@ def run_normal_release_channel_policy(args,n,p):
                     replace_exact(target,after,before,p["rename_noreplace"])
                 else:
                     need(current==before,"NORMAL_CHANNEL_FOREIGN_ROLLBACK_BYTES")
-                need(snapshot(target)==before,"NORMAL_CHANNEL_ROLLBACK_MISMATCH")
-                need(normal_release_channel_installed_reader(p)=="legacy_oauth_owner",
+                current_launcher=snapshot(ROOT_FIRST_TRUST_LAUNCHER_TARGET)
+                if current_launcher==launcher_after:
+                    replace_exact(ROOT_FIRST_TRUST_LAUNCHER_TARGET,
+                                  launcher_after,launcher_before,p["rename_noreplace"])
+                else:
+                    need(current_launcher==launcher_before,
+                         "NORMAL_CHANNEL_FOREIGN_LAUNCHER_ROLLBACK")
+                need(snapshot(target)==before
+                     and snapshot(ROOT_FIRST_TRUST_LAUNCHER_TARGET)==launcher_before,
+                     "NORMAL_CHANNEL_ROLLBACK_MISMATCH")
+                need(normal_release_channel_installed_reader(p)=="signed_teams_owner_only",
                      "NORMAL_CHANNEL_ROLLBACK_ROOT_READBACK")
                 n["write"](directory/"result.json",canon({
                     "status":"normal_release_channel_rollback_verified",
@@ -5563,6 +5623,8 @@ def run_normal_release_channel_policy(args,n,p):
             "status":"normal_release_channel_activated_verified",
             "scope_sha256":scope_sha,"source_sha":args.candidate,
             "before_sha256":digest(before[0]),"after_sha256":digest(after[0]),
+            "before_launcher_sha256":digest(launcher_before[0]),
+            "after_launcher_sha256":digest(launcher_after[0]),
             "provider_writes":False,"production_release_approved":False,
             "service_restarts":0}),0o400)
         print(json.dumps({"status":"normal_release_channel_activated_verified",

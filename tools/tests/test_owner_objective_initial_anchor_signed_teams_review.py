@@ -728,3 +728,122 @@ def test_signed_root_claim_settled_probe_excludes_only_verified_self(tmp_path, m
     foreign = {"status": "verified_complete", "records": {"outcome-0.json": "f" * 64}}
     with pytest.raises(PermissionError, match="INITIAL_NATIVE_CLAIM_OR_OUTCOME_CHANGED"):
         host._settled({own: deepcopy(original), "other": foreign})
+
+
+@pytest.mark.parametrize("alteration,accepted", [
+    ("unchanged", True),
+    ("wrong_reason", False),
+    ("active_phase", False),
+    ("missing_failed_step", False),
+    ("successful_step", False),
+    ("foreign_receipt", False),
+    ("mismatched_grant", False),
+    ("outstanding_continuation", False),
+    ("missing_root_rollback", False),
+    ("conflicting_root_outcome", False),
+    ("canonical_material_changed", False),
+    ("future_expiry", False),
+    ("wrong_root_state", False),
+])
+def test_initial_anchor_historical_verified_rollback_requires_matching_terminal_proof(
+    tmp_path, monkeypatch, alteration, accepted,
+):
+    """An authenticated Root rollback is terminal, never reusable consent."""
+    import json
+    import sqlite3
+    from datetime import datetime, timedelta, timezone
+    from pathlib import Path
+    from types import SimpleNamespace
+    from tools import owner_objective_current_install as install
+
+    approval_id = "planapproval-objective-" + "a" * 32
+    expiry = (datetime.now(timezone.utc) + timedelta(
+        hours=1 if alteration == "future_expiry" else -1)).isoformat()
+    decided_at = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
+    scope = dict(plan_id="plan-" + approval_id,
+                 expires_at=expiry,
+                 allowed_capabilities=["release.approval.maintenance.refresh"])
+    material = dict(scope=scope, requests=[dict(
+        capability_name="release.approval.maintenance.refresh",
+        arguments=dict(scope_sha256="b" * 64))])
+    canonical = dict(material)
+    if alteration == "canonical_material_changed":
+        canonical["extra"] = "foreign"
+    root = tmp_path / "root"
+    directory = root / approval_id
+    directory.mkdir(parents=True)
+    enrollment = dict(approval_id=approval_id, material=material,
+                      plan_fingerprint="c" * 64)
+    (directory / "enrollment.json").write_text(json.dumps(enrollment))
+    (directory / "verified-decision.json").write_text(json.dumps(dict(
+        evidence_sha256="d" * 64, signed_envelope=dict(message_id="signed-1"))))
+    spool = tmp_path / "spool"
+    for name in ("requests", "staging"):
+        (spool / name).mkdir(parents=True)
+    database = tmp_path / "canonical.sqlite3"
+    progress = dict(reason_code="native_verified_rolled_back", completed_steps=0,
+                    current_execution_id=approval_id + "-0")
+    if alteration == "wrong_reason":
+        progress["reason_code"] = "native_expired_verified_not_started"
+    phase = "running" if alteration == "active_phase" else "blocked"
+    receipt = dict(approval_id=approval_id, decision="approve",
+                   channel="microsoft_teams", approver_identity_id="owner",
+                   authentication_evidence_hash="d" * 64,
+                   channel_response_id="signed-1", decided_at=decided_at)
+    if alteration == "foreign_receipt":
+        receipt["channel"] = "chat"
+    execution = approval_id + "-0"
+    failed = dict(execution_id=execution, status="failed", stage="failed")
+    if alteration == "successful_step":
+        failed["status"] = "completed"
+    with sqlite3.connect(database) as db:
+        db.executescript("""
+            CREATE TABLE universal_plan_requests(approval_id TEXT,material_json TEXT);
+            CREATE TABLE universal_plan_progress(approval_id TEXT,state TEXT,progress_json TEXT);
+            CREATE TABLE plan_proposals(approval_id TEXT,proposal_json TEXT);
+            CREATE TABLE approval_decision_receipts(approval_id TEXT,response_json TEXT);
+            CREATE TABLE plan_grants(plan_id TEXT,approval_id TEXT,approver TEXT,
+                fingerprint TEXT,scope_json TEXT,decided_at TEXT);
+            CREATE TABLE approval_continuation_claims(approval_id TEXT);
+            CREATE TABLE universal_plan_step_results(approval_id TEXT,execution_id TEXT,result_json TEXT);
+        """)
+        db.execute("INSERT INTO universal_plan_requests VALUES(?,?)",
+                   (approval_id, json.dumps(canonical)))
+        db.execute("INSERT INTO universal_plan_progress VALUES(?,?,?)",
+                   (approval_id, phase, json.dumps(progress)))
+        db.execute("INSERT INTO plan_proposals VALUES(?,?)",
+                   (approval_id, json.dumps(dict(approval_id=approval_id, scope=scope))))
+        db.execute("INSERT INTO approval_decision_receipts VALUES(?,?)",
+                   (approval_id, json.dumps(receipt)))
+        db.execute("INSERT INTO plan_grants VALUES(?,?,?,?,?,?)",
+                   ("plan-" + approval_id,approval_id,"owner",
+                    "e" * 64 if alteration == "mismatched_grant" else "c" * 64,
+                    json.dumps(scope),decided_at))
+        if alteration != "missing_failed_step":
+            db.execute("INSERT INTO universal_plan_step_results VALUES(?,?,?)",
+                       (approval_id, execution, json.dumps(failed)))
+        if alteration == "outstanding_continuation":
+            db.execute("INSERT INTO approval_continuation_claims VALUES(?)",
+                       (approval_id,))
+    names = {name: "f" * 64 for name in (
+        "enrollment.json", "delivery-claim.json", "delivery.json",
+        "verified-decision.json", "claim-0.json", "rolled-back-0.json")}
+    if alteration == "missing_root_rollback":
+        names.pop("rolled-back-0.json")
+    if alteration == "conflicting_root_outcome":
+        names["outcome-0.json"] = "f" * 64
+    native = {approval_id: dict(status=("verified_not_started"
+              if alteration == "wrong_root_state" else "verified_rolled_back"),
+              records=names)}
+    host = object.__new__(install.InitialAnchorHost)
+    host.p = SimpleNamespace(SPOOL=spool, PRIVATE=root, APPROVAL_DB=database,
+                             CAPABILITIES={"maintenance": "release.approval.maintenance.refresh"})
+    host._native_teams_review = False
+    monkeypatch.setattr(install, "run", lambda *args, **kwargs: json.dumps(native).encode())
+    monkeypatch.setattr(install, "read", lambda path, *args, **kwargs: Path(path).read_bytes())
+    if accepted:
+        assert host._settled(native) == native
+    else:
+        with pytest.raises(PermissionError, match=
+                           "INITIAL_ROLLBACK_CANONICAL_TERMINAL|INITIAL_ORIGINAL_APPROVAL_STILL_ACTIVE"):
+            host._settled(native)

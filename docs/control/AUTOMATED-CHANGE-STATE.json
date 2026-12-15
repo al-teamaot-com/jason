@@ -30,11 +30,11 @@
   },
   "schema_version": "1.0",
   "validated_source": {
-    "observed_at": "2026-12-07T13:12:06+00:00",
-    "revision": "5244ea32757406cd3ef196d494b0e27e88753e0c",
+    "observed_at": "2026-12-07T17:00:10+00:00",
+    "revision": "449fc18de4eff15ce31a144a615ed9630e197f90",
     "status": "ci_passed",
     "workflow": "Validate Jason",
-    "workflow_run_id": "47827370801",
-    "workflow_url": "https://github.com/al-teamaot-com/jason/actions/runs/47827370801"
+    "workflow_run_id": "47869368274",
+    "workflow_url": "https://github.com/al-teamaot-com/jason/actions/runs/47869368274"
   }
 }

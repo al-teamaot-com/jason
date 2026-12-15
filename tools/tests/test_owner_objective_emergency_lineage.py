@@ -217,7 +217,7 @@ def test_signed_plan_preserves_and_rechecks_both_emergency_file_hashes(emergency
         "unchanged_files": h._verified_emergency_lineage_hashes,
         "freeze_sha256": "f" * 64,
     })
-    only_read = SimpleNamespace(p=plan, _freeze=lambda: "f" * 64,
+    only_read = SimpleNamespace(p=plan, _freeze=lambda *, retained: "f" * 64,
                                 _owner=lambda _: None)
     host.InitialAnchorHost._protected(only_read, bound)
     assert len(bound.evidence["unchanged_files"]) == 2

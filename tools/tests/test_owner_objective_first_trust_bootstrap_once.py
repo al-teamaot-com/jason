@@ -1059,7 +1059,7 @@ def native_lifecycle(signed_lifecycle, tmp_path, monkeypatch):
     monkeypatch.setattr(lifecycle_install.InitialAnchorHost, "inspect", inspect)
     monkeypatch.setattr(lifecycle_install, "datetime", lifecycle_host.datetime)
     monkeypatch.setattr(lifecycle_install.InitialAnchorHost, "_freeze",
-                        lambda self: plan.evidence["freeze_sha256"])
+                        lambda self, **kwargs: plan.evidence["freeze_sha256"])
 
     def identity(host, grants, **kwargs):
         assert tuple(grants) == tuple(plan.grants)
@@ -1671,3 +1671,253 @@ def test_busy_observation_never_waits_after_original_durable_consumption(
     assert not (c.p.LEDGER/(c.plan.digest+".intent.json")).exists()
     assert all((file.path.read_bytes() if file.path.exists() else None) == file.before
                for file in c.plan.files)
+
+
+def test_original_teams_predecessor_finds_root_native_without_pythonpath(tmp_path):
+    """Reproduce the sealed `python -I -B` historical-predecessor import.
+
+    The stage is a namespace package and intentionally lacks the independently
+    installed native module. Use the real method's AST, not an adjusted copy;
+    the synthetic native root only supplies the pre-existing read-only import.
+    """
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    stage = tmp_path / "sealed-stage"
+    native = tmp_path / "installed-native"
+    (stage / "tools").mkdir(parents=True)
+    (native / "tools").mkdir(parents=True)
+    (stage / "tools/owner_objective_initial_anchor_teams.py").write_text(
+        "from tools.scoped_backport_coordinated import teams_reference\n"
+        "def restore_teams_initial_anchor_intent(row):\n"
+        "    raise RuntimeError('ORIGINAL_TEAMS_IMPORT_REACHED')\n"
+    )
+    (stage / "tools/owner_objective_maintenance_anchor.py").write_text(
+        "# Existing independently pinned fixed Root anchor.\n"
+    )
+    (native / "tools/scoped_backport_coordinated.py").write_text(
+        "teams_reference = object()\n"
+    )
+    source = Path(__file__).resolve().parents[1] / "owner_objective_current_install.py"
+    script = '''
+import ast
+import importlib.util
+import sys
+from pathlib import Path
+
+stage, native, source = map(Path, sys.argv[1:])
+sys.path.insert(0, str(stage))
+assert importlib.util.find_spec("tools.scoped_backport_coordinated") is None
+node = ast.parse(source.read_text())
+cls = next(n for n in node.body if isinstance(n, ast.ClassDef) and n.name == "RefreshHost")
+method = next(n for n in cls.body if isinstance(n, ast.FunctionDef)
+              and n.name == "_initial_teams_predecessor")
+proxy = ast.ClassDef(name="OriginalHistoryProbe", bases=[], keywords=[],
+                     body=[method], decorator_list=[])
+module = ast.fix_missing_locations(ast.Module(body=[proxy], type_ignores=[]))
+trusted = []
+def root_dir(path):
+    assert path in (native, native / "tools") and path.is_dir()
+    trusted.append(path)
+context = {"sys": sys, "NATIVE": native, "root_dir": root_dir}
+exec(compile(module, str(source), "exec"), context)
+probe = context["OriginalHistoryProbe"]()
+probe.p = object()
+probe._installed_original_anchor = lambda: type("Installed",(),{"verify_anchor": lambda self: ({},None)})()
+try:
+    probe._initial_teams_predecessor({})
+except RuntimeError as exc:
+    assert str(exc) == "ORIGINAL_TEAMS_IMPORT_REACHED", repr(exc)
+else:
+    raise AssertionError("historical Teams import did not run")
+assert trusted == [native, native / "tools"], trusted
+spec = importlib.util.find_spec("tools.scoped_backport_coordinated")
+assert spec is not None and Path(spec.origin) == native / "tools/scoped_backport_coordinated.py"
+print("ORIGINAL_SIGNED_TEAMS_ISOLATED_IMPORT=PASS")
+'''
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", script, str(stage), str(native), str(source)],
+        capture_output=True, text=True, timeout=20,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "ORIGINAL_SIGNED_TEAMS_ISOLATED_IMPORT=PASS" in result.stdout
+
+
+def test_historical_root_anchor_resolves_independent_installed_file(tmp_path, monkeypatch):
+    """Historical proof loads the fixed installed anchor, never its staged twin."""
+    from types import SimpleNamespace
+    from tools import owner_objective_current_install as install
+
+    entry = tmp_path / "independent-anchor" / "tools" / "owner_objective_maintenance_anchor.py"
+    entry.parent.mkdir(parents=True)
+    entry.write_text("ORIGINAL_ANCHOR_SENTINEL = True\n")
+    calls = []
+    def pinned_read(path, uid, mode, maximum=1_000_000):
+        calls.append((path, uid, mode, maximum))
+        assert path == entry and (uid, mode) == (0, 0o444)
+        return entry.read_bytes()
+    monkeypatch.setattr(install, "read", pinned_read)
+    host = object.__new__(install.RefreshHost)
+    host.p = SimpleNamespace(ANCHOR=entry.parent.parent)
+    loaded = host._installed_original_anchor()
+    assert loaded.__file__ == str(entry)
+    assert loaded.ORIGINAL_ANCHOR_SENTINEL is True
+    assert calls == [(entry, 0, 0o444, 1_000_000)]
+
+
+def test_historical_teams_store_selected_after_installed_anchor_verification(tmp_path):
+    """The real historical inspection method must not cache the staged Root store."""
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    stage = tmp_path / "reviewed-stage"
+    installed = tmp_path / "installed-anchor"
+    native = tmp_path / "installed-native"
+    for p in (stage / "tools", installed / "tools", native / "tools"):
+        p.mkdir(parents=True)
+    (stage / "tools/owner_objective_initial_anchor_teams.py").write_text(
+        "from tools.pmv4_teams_objective_store import SOURCE\n"
+        "def restore_teams_initial_anchor_intent(row):\n"
+        "    raise RuntimeError('selected:' + SOURCE)\n"
+    )
+    (stage / "tools/pmv4_teams_objective_store.py").write_text("SOURCE='STAGED_REJECTED'\n")
+    (installed / "tools/pmv4_teams_objective_store.py").write_text("SOURCE='INSTALLED_TRUSTED'\n")
+    source = Path(__file__).resolve().parents[1] / "owner_objective_current_install.py"
+    script = '''
+import ast
+import sys
+from pathlib import Path
+stage, installed, native, source = map(Path, sys.argv[1:])
+sys.path.insert(0,str(stage))
+import tools
+node = ast.parse(source.read_text())
+cls = next(x for x in node.body if isinstance(x,ast.ClassDef) and x.name=="RefreshHost")
+method = next(x for x in cls.body if isinstance(x,ast.FunctionDef)
+              and x.name=="_initial_teams_predecessor")
+proxy = ast.ClassDef(name="HistoricalProbe",bases=[],keywords=[],body=[method],decorator_list=[])
+module = ast.fix_missing_locations(ast.Module(body=[proxy],type_ignores=[]))
+class Installed:
+    def verify_anchor(self):
+        sys.path[:0]=[str(installed),str(native)]
+        return {"trusted":True},None
+class Host:
+    def _installed_original_anchor(self):
+        return Installed()
+context={"sys":sys,"NATIVE":native,"root_dir":lambda p:None}
+exec(compile(module,str(source),"exec"),context)
+probe=context["HistoricalProbe"]()
+probe._installed_original_anchor=Host()._installed_original_anchor
+probe.p=object()
+try:
+    probe._initial_teams_predecessor({})
+except RuntimeError as exc:
+    assert str(exc)=="selected:INSTALLED_TRUSTED",str(exc)
+else:
+    raise AssertionError("historical source import missing")
+assert Path(sys.modules["tools.pmv4_teams_objective_store"].__file__)==installed/"tools/pmv4_teams_objective_store.py"
+assert Path(sys.modules["tools.owner_objective_initial_anchor_teams"].__file__)==stage/"tools/owner_objective_initial_anchor_teams.py"
+print('SIGNED_HISTORY_STORE_MODULE=INSTALLED_PINNED')
+'''
+    result = subprocess.run(
+        [sys.executable,"-I","-B","-c",script,str(stage),str(installed),str(native),str(source)],
+        capture_output=True,text=True,timeout=20,
+    )
+    assert result.returncode==0,result.stderr
+    assert 'SIGNED_HISTORY_STORE_MODULE=INSTALLED_PINNED' in result.stdout
+
+# Owner-selected Entra path uses the same signed proof and Root handoff,
+# but cannot turn Teams-only, missing or expired evidence into authority.
+MCP_ID = "owner-mcp-" + "7"*32
+
+
+def mcp_ready_fixture(tmp_path, *, channel="legacy_oauth_owner", bad_proof=False):
+    events=[]
+    approval=Path("/var/lib/jason/authority/scoped-backport-release/owner-approvals/mcp-fixture.json")
+    policy_path=Path("/etc/jason-owner-release/normal-release-policy/deployment.json")
+    root_offer=Path("/root/immutable-offer.json")
+    plan=SimpleNamespace(digest=SCOPE)
+    source=SimpleNamespace(ANCHOR=Path("/root/original-anchor"),
+                           INITIAL_ANCHOR_OFFER=root_offer,
+                           INITIAL_ANCHOR_OFFER_MAX_BYTES=4096,
+                           LEDGER=tmp_path,
+                           canonical=lambda obj:b"fixed-offer",
+                           initial_anchor_offer=lambda p:{"scope_sha256":p.digest},
+                           initial_anchor_receipt_path=lambda digest,oid:approval,
+                           validate_initial_anchor_receipt=lambda p,e:
+                               {"payload":{"approval_id":MCP_ID}})
+    class Host:
+        def lock(self):return nullcontext()
+        def inspect(self):return plan
+        def _verify_proof(self,*args,**kw):
+            events.append("proof-verified")
+            if bad_proof:raise PermissionError("OWNER_SIGNATURE_DENIED")
+            return {"owner_oid":"verified"}
+        def apply_initial(self,*args):
+            events.append("signed-root-apply")
+            return "initial_anchor_admission_verified"
+    host=Host()
+    def read(path,uid,mode,maximum=None):
+        if path==policy_path:
+            return __import__("json").dumps({
+                "schema_version":"1.0","production_freeze":False,
+                "release_approval_channel":channel}).encode()
+        if path==root_offer:return b"fixed-offer"
+        if path==approval:return b'{"source":"signed-owner-proof"}'
+        raise AssertionError("unexpected file access")
+    install=SimpleNamespace(verify_bundle=lambda *args,**kw:object(),
+                            InitialAnchorHost=lambda *args:host,
+                            read=read)
+    anchor=SimpleNamespace(verify_anchor=lambda:(
+        {"schema_version":"1.0"},SimpleNamespace(ANCHOR=source.ANCHOR)))
+    return (install,source,anchor,None,None,None),events
+
+
+def test_mcp_owner_proof_checked_before_existing_owner_login(tmp_path,monkeypatch):
+    runtime,events=mcp_ready_fixture(tmp_path)
+    monkeypatch.setattr(once.sys.stdin,"isatty",lambda:True)
+    monkeypatch.setattr(once.sys.stdout,"isatty",lambda:True)
+    result=once.execute_mcp(runtime,CANDIDATE,SCOPE,MCP_ID,
+                            owner_auth=lambda:events.append("owner-entra-login"))
+    assert result["owner_mcp"] is True
+    assert result["status"]=="initial_anchor_admission_verified"
+    assert events==["proof-verified","owner-entra-login","signed-root-apply"]
+
+
+@pytest.mark.parametrize("channel,bad_proof",[
+    ("signed_teams_owner_only",False),
+    ("legacy_oauth_owner",True),
+    ("other",False),
+])
+def test_mcp_initial_denies_bad_channel_or_proof_before_owner_login(
+    tmp_path,monkeypatch,channel,bad_proof
+):
+    runtime,events=mcp_ready_fixture(tmp_path,channel=channel,bad_proof=bad_proof)
+    monkeypatch.setattr(once.sys.stdin,"isatty",lambda:True)
+    monkeypatch.setattr(once.sys.stdout,"isatty",lambda:True)
+    with pytest.raises(PermissionError):
+        once.execute_mcp(runtime,CANDIDATE,SCOPE,MCP_ID,
+                         owner_auth=lambda:pytest.fail("unverified owner login"))
+    assert "signed-root-apply" not in events
+
+
+def test_mcp_owner_login_failure_never_enters_root_transaction(tmp_path,monkeypatch):
+    runtime,events=mcp_ready_fixture(tmp_path)
+    monkeypatch.setattr(once.sys.stdin,"isatty",lambda:True)
+    monkeypatch.setattr(once.sys.stdout,"isatty",lambda:True)
+    with pytest.raises(PermissionError,match="OWNER_LOGIN_DENIED"):
+        once.execute_mcp(runtime,CANDIDATE,SCOPE,MCP_ID,
+                         owner_auth=lambda:(_ for _ in ()).throw(
+                             PermissionError("OWNER_LOGIN_DENIED")))
+    assert events==["proof-verified"]
+
+
+def test_mcp_noninteractive_root_promotion_denied(tmp_path,monkeypatch):
+    runtime,events=mcp_ready_fixture(tmp_path)
+    monkeypatch.setattr(once.sys.stdin,"isatty",lambda:False)
+    monkeypatch.setattr(once.sys.stdout,"isatty",lambda:False)
+    with pytest.raises(PermissionError,match="OWNER_INTERACTIVE_AUTH_REQUIRED"):
+        once.execute_mcp(runtime,CANDIDATE,SCOPE,MCP_ID,
+                         owner_auth=lambda:pytest.fail("interactive bypass"))
+    assert events==["proof-verified"]

@@ -948,6 +948,71 @@ def test_original_signed_self_readonly_lock_never_bypasses_foreign_or_outside_se
         after.st_size, after.st_mtime_ns, after.st_ino)
 
 
+def _read_fixed_bootstrap_teams_fixture(path, *args, **kwargs):
+    if path == Path("/etc/jason-owner-release/normal-release-policy/deployment.json"):
+        assert args == (0, 0o644) and kwargs == {"maximum": 4096}
+        return b'{"schema_version":"1.0","production_freeze":false,"release_approval_channel":"signed_teams_owner_only"}'
+    return Path(path).read_bytes()
+
+
+@pytest.mark.parametrize("policy,permitted", [
+    ({"schema_version":"1.0", "production_freeze":False,
+      "release_approval_channel":"legacy_oauth_owner"}, True),
+    ({"schema_version":"1.0", "production_freeze":True,
+      "release_approval_channel":"legacy_oauth_owner"}, False),
+    ({"schema_version":"1.0", "production_freeze":False,
+      "release_approval_channel":"unknown"}, False),
+    ({"schema_version":"1.0", "production_freeze":False,
+      "release_approval_channel":"legacy_oauth_owner", "extra":True}, False),
+])
+def test_fixed_bootstrap_oauth_review_preserves_all_original_claims(
+    tmp_path, monkeypatch, policy, permitted
+):
+    """The selected OAuth channel must not demand or exclude a new Teams claim."""
+    import importlib.util
+    from types import SimpleNamespace
+
+    source = "d" * 40
+    offer_path = tmp_path / "offer.json"
+    offer_path.write_text(json.dumps({
+        "action_id": p.INITIAL_ANCHOR_ACTION,
+        "scope_schema_id": p.INITIAL_ANCHOR_SCHEMA,
+        "candidate_sha": source, "reviewed_sha": source,
+    }))
+    policy_path = Path("/etc/jason-owner-release/normal-release-policy/deployment.json")
+
+    def read(path, uid, mode, maximum=None):
+        if path == policy_path:
+            assert (uid, mode, maximum) == (0, 0o644, 4096)
+            return json.dumps(policy).encode()
+        assert path == offer_path and (uid, mode) == (0, 0o444)
+        return path.read_bytes()
+
+    monkeypatch.setattr(install, "read", read)
+    monkeypatch.setattr(sys, "argv", [
+        "/usr/local/lib/jason/owner-objective/first-trust-bootstrap-once.py"])
+    monkeypatch.setattr(install.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(importlib.util, "spec_from_file_location",
+                        lambda *a, **kw: pytest.fail("OAuth attempted Teams-only review"))
+    host = object.__new__(install.InitialAnchorHost)
+    host.p = SimpleNamespace(
+        INITIAL_ANCHOR_OFFER=offer_path,
+        INITIAL_ANCHOR_OFFER_MAX_BYTES=10000,
+        INITIAL_ANCHOR_ACTION=p.INITIAL_ANCHOR_ACTION,
+        INITIAL_ANCHOR_SCHEMA=p.INITIAL_ANCHOR_SCHEMA,
+        ANCHOR=tmp_path / "pinned-original-anchor",
+    )
+    host.candidate = host.reviewed = source
+    if not permitted:
+        with pytest.raises(PermissionError, match="INITIAL_FIXED_BOOTSTRAP_CHANNEL"):
+            host._detect_fixed_bootstrap_claim({})
+        return
+    host._detect_fixed_bootstrap_claim({})
+    assert getattr(host, "_initial_root_claim", None) is None
+    retained = {"retained_plans": {"historical": {"status": "indeterminate"}}}
+    assert host._native_before_own_delivery(retained) == retained
+
+
 @pytest.mark.parametrize(
     "case,expected",
     [
@@ -1107,8 +1172,7 @@ def test_existing_immutable_bootstrap_discovers_only_original_root_claim(
     monkeypatch.setattr(sys, "argv", [
         "/usr/local/lib/jason/owner-objective/first-trust-bootstrap-once.py"])
     monkeypatch.setattr(install.os, "geteuid", lambda: 0)
-    monkeypatch.setattr(install, "read", lambda path, *a, **kw:
-                        Path(path).read_bytes())
+    monkeypatch.setattr(install, "read", _read_fixed_bootstrap_teams_fixture)
     monkeypatch.setattr(coordinated, "teams_reference", lambda *a, **kw:
                         {"approval_id": aid, "claim_id": "c" * 64})
     monkeypatch.setattr(authority, "reference_fields", lambda data: data)
@@ -1279,7 +1343,7 @@ def test_fixed_bootstrap_recognizes_real_signed_canonical_plan(
     # Stub only the fixed entrypoint boundary; real store ownership checks
     # still run against the actual disposable unprivileged UID.
     monkeypatch.setattr(install, "os", SimpleNamespace(geteuid=lambda: 0, path=os.path))
-    monkeypatch.setattr(install, "read", lambda path, *args, **kwargs: Path(path).read_bytes())
+    monkeypatch.setattr(install, "read", _read_fixed_bootstrap_teams_fixture)
     before = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
     if change in ("forged_gateway_signature", "changed_native_claim"):
         with pytest.raises(PermissionError):
@@ -1512,3 +1576,77 @@ def test_original_signed_native_cli_wires_exact_root_packet_identity():
     source = inspect.getsource(install.main)
     assert "host._initial_preflight_own_id = original_inflight_initial_signed_id(p)" in source
     assert "host._initial_preflight_scope = args.scope" in source
+
+
+@pytest.mark.parametrize(("mutation", "error"), [
+    (None, None),
+    ("peer_stopped", "INITIAL_NORMAL_PEER_HEALTH"),
+    ("different_image", "INITIAL_NORMAL_CONSUMER_IDENTITY"),
+    ("different_source_env", "INITIAL_NORMAL_CONSUMER_IDENTITY"),
+    ("different_config", "INITIAL_NORMAL_CONSUMER_IDENTITY"),
+    ("positive_health_failure", "INITIAL_NORMAL_CONSUMER_STATE"),
+    ("executor_active", "INITIAL_NORMAL_READBACK_REQUIRES_PAUSE"),
+])
+def test_retained_normal_release_checks_exact_components_during_pause(
+    monkeypatch, tmp_path, mutation, error,
+):
+    from types import SimpleNamespace
+    from tools import scoped_backport_component_readback as reader
+    from tools.owner_objective_ticket_core_release import config_fingerprint
+
+    revision = "a" * 40
+    image = "sha256:" + "b" * 64
+    host_pointer = SimpleNamespace(
+        is_symlink=lambda: True,
+        resolve=lambda **kwargs: Path("/opt/jason/releases") / revision,
+    )
+    monkeypatch.setattr(reader, "HOST_CURRENT", host_pointer)
+    monkeypatch.setattr(reader, "FREEZE", tmp_path / "freeze")
+    monkeypatch.setattr(reader, "_root_read", lambda path: b"normal policy")
+    monkeypatch.setattr(install, "state", lambda unit: "active" if (
+        mutation == "executor_active" and unit == p.UNITS[1]) else "inactive")
+    host = install.InitialAnchorHost(p, revision, revision)
+    host._initial_lock = SimpleNamespace(poll=lambda: None)
+    host._initial_row = {"retained": True}
+    rows = []
+    before = {}
+    approved = {}
+    for i, name in enumerate(reader.COMPONENTS, 1):
+        running = name != "jason-mcp-pilot"
+        row = dict(Name="/" + name, Id=str(i) * 64, Image=image,
+                   Config=dict(Env=["JASON_SOURCE_REVISION=" + revision],
+                               Labels={"com.teamaot.jason.source_revision": revision}),
+                   HostConfig={}, Mounts=[], NetworkSettings={},
+                   State=dict(Running=running, Status="running" if running else "exited"))
+        rows.append(row)
+        if name == "jason-runtime":
+            row["State"]["Health"] = {"Status": "starting"}
+        approved[name] = dict(revision=revision, image_id=image, container_id=row["Id"])
+        if name in p.INITIAL_ANCHOR_CONSUMERS:
+            before[name] = dict(source_sha=revision, image=image, id=row["Id"],
+                                config_sha256=config_fingerprint(row))
+    policy = p.hash_bytes(b"normal policy")
+    readback = dict(schema_version="3.0", status="verified_component_release",
+                    host_revision=revision, release_id="release-" + revision[:16],
+                    manifest_sha256="c" * 64, scope_sha256="d" * 64,
+                    release_policy_sha256=policy, components=approved)
+    monkeypatch.setattr(reader, "read", lambda: readback)
+    by_name = {row["Name"][1:]: row for row in rows}
+    runtime = by_name["jason-runtime"]
+    if mutation == "peer_stopped":
+        by_name["jason-teams-gateway"]["State"] = dict(Running=False, Status="exited")
+    elif mutation == "different_image":
+        runtime["Image"] = "sha256:" + "e" * 64
+    elif mutation == "different_source_env":
+        runtime["Config"]["Env"] = ["JASON_SOURCE_REVISION=" + "e" * 40]
+    elif mutation == "different_config":
+        runtime["Config"]["User"] = "root"
+    elif mutation == "positive_health_failure":
+        runtime["State"]["Health"]["Status"] = "unhealthy"
+    monkeypatch.setattr(install, "run", lambda *args, **kwargs: p.canonical(rows))
+    retained_plan = SimpleNamespace(evidence={"consumer_states": before})
+    if error:
+        with pytest.raises(PermissionError, match=error):
+            host._retained_normal_release(reader, retained_plan)
+    else:
+        assert host._retained_normal_release(reader, retained_plan) == readback

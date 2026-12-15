@@ -191,3 +191,133 @@ def test_exact_emergency_unit_exception_cannot_cover_other_history_changes(monke
     else:
         with pytest.raises(PermissionError, match="NATIVE_OBJECTIVE_INSTALL_INITIAL_"):
             InitialAnchorHost._reconcile_exact_prior_executor_exception(old, actual)
+
+
+@pytest.mark.parametrize("fault", (
+    "none", "no_verified_history", "partial", "corrupt", "changed_unit",
+    "missing_rotation", "wrong_enrollment"))
+def test_lost_volatile_receipt_requires_exact_verified_baseline_and_rotation(
+        monkeypatch, tmp_path, fault):
+    from tools import owner_objective_current_install as install
+    old, _, actual, p1, p2, unit, evidence, _ = _exact_repair_case(monkeypatch)
+    directory = tmp_path / "volatile-receipt"
+    monkeypatch.setattr(install, "EXACT_UNIT_EVIDENCE", directory)
+    enrollment = "a" * 64
+    proven_enrollments = {enrollment}
+    if fault == "wrong_enrollment":
+        proven_enrollments = {"b" * 64}
+    elif fault == "no_verified_history":
+        proven_enrollments.clear()
+    elif fault in ("partial", "corrupt"):
+        directory.mkdir()
+        if fault == "partial":
+            del evidence["readback.json"]
+        else:
+            evidence["readback.json"] += b" "
+    elif fault == "changed_unit":
+        actual[unit] += b"ReadWritePaths=/etc\n"
+
+    # The volatile directory really disappeared. Never consult a real host
+    # path in this synthetic history fixture.
+    def read(path, uid, mode, maximum=8192, **kwargs):
+        assert path.parent == directory and uid == 0 and mode == 0o600
+        if not directory.exists() or path.name not in evidence:
+            raise FileNotFoundError(path)
+        return evidence[path.name]
+    monkeypatch.setattr(install, "read", read)
+    def normalize():
+        return InitialAnchorHost._reconcile_exact_prior_executor_exception(
+            old, actual, prior_unit_baseline=enrollment in proven_enrollments)
+    if fault in ("no_verified_history", "partial", "wrong_enrollment"):
+        with pytest.raises(FileNotFoundError): normalize()
+    elif fault in ("corrupt", "changed_unit"):
+        with pytest.raises(PermissionError): normalize()
+    else:
+        normalized = normalize()
+        if fault == "missing_rotation":
+            with pytest.raises(PermissionError): follow(old, normalized, p2)
+        else:
+            assert follow(old, normalized, p1, p2) == (p1.scope_sha256, p2.scope_sha256)
+            assert actual[unit] != old[unit]  # read-only historical comparison
+
+
+@pytest.mark.parametrize("fault", (
+    "none", "signature", "intent", "nonterminal", "unknown_scope", "unknown_source",
+    "unit_hash", "missing_record", "missing_unit_pin"))
+def test_durable_baseline_requires_exact_original_signed_rollback(monkeypatch, tmp_path, fault):
+    """Real disposable Ed25519 proof and plan; only private fixture I/O is mocked."""
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from kernel import signed_owner_release as signing
+    from tools import owner_objective_current_install as install
+    from tools import owner_objective_current_install_plan as plan_source
+    from test_owner_objective_initial_anchor import initial_args
+
+    ledger = tmp_path / "ledger"
+    ledger.mkdir()
+    monkeypatch.setattr(plan_source, "LEDGER", ledger)
+    args = initial_args()
+    args["source_sha"] = args["reviewed_sha"] = "f" * 40
+    unit = plan_source.EXECUTOR_UNIT
+    before = args["observed"][unit]
+    marker = b"ReadWritePaths=/run/docker.sock /var/run/docker.sock\n"
+    added = b"ReadWritePaths=/var/lib/jason/governed-ticket-shared\n"
+    assert before.count(marker) == 1 and added not in before
+    after = before.replace(marker, added + marker, 1)
+    args["observed"][unit] = after
+    if fault != "missing_unit_pin":
+        args["evidence"]["unchanged_files"][str(unit)] = sha256(after).hexdigest()
+    plan = plan_source.build_initial_anchor_plan(**args)
+    monkeypatch.setattr(install, "EXACT_UNIT_PRIOR_SCOPE", "e" * 64 if fault == "unknown_scope" else plan.digest)
+    monkeypatch.setattr(install, "EXACT_UNIT_PRIOR_SOURCE", "e" * 40 if fault == "unknown_source" else plan.source_sha)
+    monkeypatch.setattr(install, "EXACT_UNIT_AFTER_SHA256", "0" * 64 if fault == "unit_hash" else sha256(after).hexdigest())
+    key = Ed25519PrivateKey.generate()
+    owner = SimpleNamespace(tenant=signing.TID, owner_oid=signing.OWNER_OID,
+                            owner_principal=signing.EXACT_OWNER_OAUTH_SUBJECTS[signing.OWNER_OID])
+    monkeypatch.setattr(install, "initial_owner_verifier", lambda: (signing, key.public_key()))
+    monkeypatch.setattr(InitialAnchorHost, "_owner", lambda self, plan=None: owner)
+    host = InitialAnchorHost(plan_source, plan.source_sha, plan.reviewed_sha)
+    at = datetime(2026, 12, 13, 12, tzinfo=timezone.utc)
+    offer = plan_source.initial_anchor_offer(plan)
+    aid = "owner-mcp-" + "a" * 32
+    proof = signing.issue_exact_owner_release(approval_id=aid, release_id=offer["release_id"],
+        candidate_sha=offer["candidate_sha"], rollback_sha=offer["rollback_sha"],
+        scope_sha256=plan.digest, manifest_sha256=offer["manifest_sha256"],
+        freeze_sha256=offer["freeze_sha256"], verified_tenant_id=owner.tenant,
+        verified_owner_oid=owner.owner_oid, verified_principal=owner.owner_principal,
+        verified_organization_id="aot", confirmed_decision="approve", at=at, private_key=key)
+    if fault == "signature":
+        proof["signature_base64url"] = "A" * 86
+    envelope = {k: v for k, v in offer.items() if k not in ("scope", "manifest")}
+    envelope.update(offer_sha256=plan_source.hash_bytes(plan_source.canonical(offer)),
+                    approved_by=plan_source.OWNER, organization_id="aot",
+                    source="authenticated_jason_mcp_owner:" + aid, signed_owner_proof=proof)
+    row = plan_source.initial_anchor_intent(plan, issuer_receipt=envelope, accepted_at=at.isoformat())
+    raw = plan_source.canonical(row)
+    consumed, intent, result = host._consumed(aid), host._path(plan, "intent"), host._path(plan, "result")
+    if fault != "missing_record": consumed.write_bytes(raw)
+    intent.write_bytes(raw + (b" " if fault == "intent" else b""))
+    result.write_bytes(plan_source.canonical(dict(scope_sha256=plan.digest,
+        status="initial_anchor_admission_verified" if fault == "nonterminal" else "initial_anchor_admission_rollback_verified",
+        reference=row["reference"])))
+    reads = []
+    def private_read(path, uid, mode, **kwargs):
+        assert path.parent == ledger and uid == 0 and mode == 0o400
+        reads.append(path)
+        return path.read_bytes()
+    monkeypatch.setattr(install, "read", private_read)
+    baselines = set()
+    if fault in ("signature", "intent", "nonterminal", "unit_hash", "missing_unit_pin"):
+        with pytest.raises((PermissionError, ValueError)):
+            host._prior_initial_results(unit_baselines=baselines)
+        assert not baselines
+    else:
+        records = host._prior_initial_results(unit_baselines=baselines)
+        if fault == "missing_record":
+            assert records == {} and baselines == set()
+        else:
+            assert records == {path.name: sha256(path.read_bytes()).hexdigest()
+                               for path in (consumed, intent, result)}
+            assert len(reads) == 3  # reuse exactly the validated bytes
+            assert baselines == ({args["evidence"]["enrollment_scope"]} if fault == "none" else set())

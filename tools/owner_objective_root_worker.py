@@ -1236,11 +1236,11 @@ def open_directory_no_links(path):
 def drain_one(config, context, *, spool=SPOOL, private=PRIVATE,
               request_uid=1000, result_uid=0, results_directory=None,
               processed_directory=None, receipt=None):
-    """One bounded packet through the original validation and audit pipeline.
+    """Drain a bounded queue snapshot through existing validation and audit.
 
     The native first-trust transaction may select only an already signed
-    claim's exact read-only receipt. This internal selector is never accepted
-    from a spool message or CLI; every other packet remains untouched.
+    claim's exact read-only receipt. That internal selector processes only
+    one matching packet; it is never accepted from a spool message or CLI.
     """
     import fcntl
     dispatch = process
@@ -1284,6 +1284,7 @@ def drain_one(config, context, *, spool=SPOOL, private=PRIVATE,
             files = sorted(os.listdir(requests))
             if len(files) > 128:
                 raise PermissionError("OBJECTIVE_ROOT_QUEUE_OVER_LIMIT")
+            processed_any = False
             for name in files:
                 identifier = name.removesuffix(".json")
                 if name != identifier + ".json" or not _ID.fullmatch(identifier):
@@ -1351,8 +1352,10 @@ def drain_one(config, context, *, spool=SPOOL, private=PRIVATE,
                 os.unlink(name, dir_fd=requests)
                 os.fsync(requests)
                 print(json.dumps({"request_id": identifier, "status": "processed"}))
-                return True
-            return False
+                processed_any = True
+                if receipt is not None:
+                    return True
+            return processed_any
         finally:
             for fd in handles.values():
                 os.close(fd)

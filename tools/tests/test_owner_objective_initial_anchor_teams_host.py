@@ -263,12 +263,14 @@ def completed_teams_initial(gateway_case, tmp_path, monkeypatch):
                  status="initial_anchor_loaded_verified", consumer_readbacks={})
     save(path("initial-ready"), ready)
     # Run the original native terminal constructor with disposable effect ports.
+    events = []
     finish = SimpleNamespace(ready=lambda _: True, start_consumers=lambda _: None,
         verify_files=lambda *a, **kw: None, verify_consumers=lambda *a, **kw: None,
-        verify_native=lambda _: None, resume_refresh=lambda: None,
+        verify_native=lambda _, *, restoring: events.append(restoring), resume_refresh=lambda: None,
         _journal=lambda _: SimpleNamespace(resume=lambda: None, assert_restored=lambda: None),
         _path=lambda _, suffix: path(suffix), _record=save, _retained=lambda _: reference)
     assert native.old.InitialAnchorHost._finish(finish, plan) == "initial_anchor_admission_verified"
+    assert events == [False]
     decision.complete(plan, native_readback=lambda claim: dict(status="verified",
         **{k: claim[k] for k in ("approval_id", "plan_fingerprint", "step_index", "claim_id")},
         candidate_sha=plan.source_sha, scope_sha256=plan.digest,
@@ -277,13 +279,20 @@ def completed_teams_initial(gateway_case, tmp_path, monkeypatch):
     before = json.loads(next(f.before for f in plan.files if f.path == p.CONFIG))
     pins = {"independently_verified_fixture": True}
     context_calls = []
+    # Historical predecessor must select the independently installed anchor.
+    # The disposable root fixture substitutes this precise trusted module.
+    monkeypatch.setattr(native.old.RefreshHost, "_installed_original_anchor", lambda self: fixed)
     monkeypatch.setattr(fixed, "verify_anchor", lambda: (pins, p))
     def context(module, actual_pins, *, retained_config=None):
         assert module is p and actual_pins is pins and retained_config == before
         context_calls.append(retained_config)
         return before, store, ports
     monkeypatch.setattr(fixed, "context", context)
-    monkeypatch.setattr(native.old, "root_dir", lambda x: None if x == ledger else pytest.fail("outside fixture"))
+    # The sealed historical verifier checks the two fixed installed native
+    # directories before loading the pre-existing signed Teams reference.
+    # Keep the disposable fixture fail-closed for every other Root path.
+    permitted = frozenset({ledger, native.old.NATIVE, native.old.NATIVE / "tools"})
+    monkeypatch.setattr(native.old, "root_dir", lambda x: None if x in permitted else pytest.fail("outside fixture"))
     reads = []
     def read(target, uid, mode, **kwargs):
         reads.append((target, uid, mode))
@@ -310,6 +319,18 @@ def test_real_completed_teams_initial_is_a_verified_refresh_predecessor(complete
     assert case["host"].predecessor(case["observed"]) == case["plan"].digest
     assert case["context_calls"]
     assert case["host"]._verified_emergency_lineage_hashes == {}
+    assert case["store"].status(approval_id=case["reference"]["approval_id"])["state"] == "verified_complete"
+
+
+def test_completed_teams_history_survives_authenticated_owner_channel_migration(
+    completed_teams_initial, monkeypatch,
+):
+    """Historical signed readback must not demand today's Teams-only channel."""
+    case = completed_teams_initial
+    monkeypatch.setattr(signed, "require_installed_signed_teams_only_channel",
+                        lambda: pytest.fail("historical proof tried to use new Teams admission"))
+    assert case["host"].predecessor(case["observed"]) == case["plan"].digest
+    assert not any(path == signed.RELEASE_POLICY for path, *_ in case["reads"])
     assert case["store"].status(approval_id=case["reference"]["approval_id"])["state"] == "verified_complete"
 
 
@@ -376,3 +397,47 @@ def test_initial_teams_predecessor_denies_changed_original_evidence(
         c["observed"][p.TRUSTED / p.FINANCE_LORI_WORKER] += b"\n# drift\n"
     with pytest.raises((PermissionError, ValueError, FileNotFoundError, KeyError)):
         c["host"].predecessor(c["observed"])
+
+
+def test_retained_signed_handoff_rechecks_original_bundle_at_second_root_gate(
+        test_case, tmp_path, monkeypatch):
+    """Both original-source gates must select c69, never the new review stage."""
+    from tools import owner_objective_maintenance_anchor as fixed
+    plan,profile,store,claim,seen,options=test_case
+    reference=signed.retained_original_claim(**options)
+    row=signed.teams_initial_anchor_intent(
+        plan=plan,reference=reference,accepted_at="2026-12-12T09:00:00+00:00")
+    monkeypatch.setattr(native.os.path,"lexists",
+                        lambda path:str(path).endswith(".initial-teams-consumed.json"))
+    before_config=next(file.before for file in plan.files if file.path==p.CONFIG)
+    def read(path,uid,mode,maximum=1_000_000,empty=False,*,fixed_read=False):
+        if path==p.CONFIG:return before_config
+        if path.name.endswith(".initial-teams-consumed.json"):return p.canonical(row)
+        pytest.fail("unexpected Root file read")
+    monkeypatch.setattr(native.old,"read",read)
+    native_store=SimpleNamespace(
+        reviewed_offer=lambda component:dict(scope=plan.scope(),
+             profile=profile.material(),profile_sha256=profile.sha256),
+        _plan=lambda approval_id:tmp_path,
+        _read=lambda path:{"signed_envelope":{"test":True}})
+    monkeypatch.setattr(fixed,"context",lambda *args,**kwargs:(
+        {"operations":["approval-infrastructure"],"policy_digest":profile.policy_digest},
+        native_store,{}))
+    monkeypatch.setattr(native.signed,"sealed_initial_source_recovery",
+                        lambda **kwargs:{"schema_version":"fixed-original-test"})
+    monkeypatch.setattr(native.signed,"admission",lambda source:None)
+    monkeypatch.setattr(native.signed,"SignedInitialAnchorDecision",
+                        lambda **kwargs:SimpleNamespace(approval_id=reference["approval_id"]))
+    class SourceReached(Exception):pass
+    captured=[]
+    def bound(*args,**kwargs):
+        captured.append((args,kwargs))
+        raise SourceReached
+    monkeypatch.setattr(native.old,"verify_bundle",bound)
+    with pytest.raises(SourceReached):
+        native.dispatch_initial_teams_handoff(p,{"schema_version":"1.0"},
+               {"scope_sha256":plan.digest,"reference":reference})
+    assert captured==[((plan.source_sha,plan.reviewed_sha),dict(
+        initial_anchor=True,recovery_scope=plan.digest,
+        recovery_approval_id=reference["approval_id"],
+        original_signed_recovery=True))]
