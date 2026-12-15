@@ -116,13 +116,21 @@ RETENTION_REVIEW_FILES = {
 }
 
 
+RELEASE_LIFECYCLE_FILES = {
+    "release_selection": INSTALL / "implementation/kernel/native_release_selection.py",
+    "source_admission": INSTALL / "tools/manual_release_scope.py",
+}
+
+
 def installed_file_closure(policy):
-    keys=set(policy["file_sha256"])
-    base=set(FILES)
-    if keys==base:
+    keys = set(policy["file_sha256"])
+    if keys == set(FILES):
         return FILES
-    if policy["schema_version"]=="3.0" and keys==base|set(RETENTION_REVIEW_FILES):
-        return {**FILES,**RETENTION_REVIEW_FILES}
+    if policy["schema_version"] == "3.0":
+        for optional in (RETENTION_REVIEW_FILES, RELEASE_LIFECYCLE_FILES,
+                         {**RETENTION_REVIEW_FILES, **RELEASE_LIFECYCLE_FILES}):
+            if keys == set(FILES) | set(optional):
+                return {**FILES, **optional}
     deny("COORDINATED_INSTALL_CLOSURE")
 
 
@@ -1297,9 +1305,14 @@ class CoordinatedHost(NativeScopedBackportHost):
         trusted_directory(directory)
         root_directory(TEAMS_OBJECTIVES)
         root_directory(directory)
+        index = reference.get("step_index")
+        if type(index) is not int or not 0 <= index < 12:
+            deny("COORDINATED_TEAMS_REFERENCE")
+        original = root_json(directory / ("claim-" + str(index) + ".json"), max_size=196608)
+        version, arguments = co.teams_claim_contract(manifest, original)
         return co.retained_teams_claim(reference,
             read_record=lambda name: root_json(directory / name, max_size=196608),
-            capability=co.TEAMS_RELEASE_CAPABILITY, arguments=co.teams_release_arguments(manifest))
+            capability=co.TEAMS_RELEASE_CAPABILITY, arguments=arguments, version=version)
 
     def consume_teams_claim(self, manifest: Mapping, reference: Mapping) -> None:
         self._bound(manifest)

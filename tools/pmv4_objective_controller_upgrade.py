@@ -7,8 +7,8 @@ The legacy native bearer verifier and its consumption ledger remain unchanged.
 """
 from __future__ import annotations
 
-import base64
 from copy import deepcopy
+from hashlib import sha256
 import os
 from pathlib import Path
 import re
@@ -68,6 +68,28 @@ def _finance_v2_scope(scope):
          "LORI_CONTROLLER_EXACT_TWO_ROOT_FILES")
 
 
+def _dependency_scope(scope):
+    need(set(scope) == {"action", "candidate_sha", "rollback_sha", "files", "closure_schema",
+                       "installer_sha", "reviewed_sha", "prior_release_id", "release_policy_sha256"}
+         and scope["closure_schema"] == upgrade.DEPENDENCY_CLOSURE,
+         "CONTROLLER_MAINTENANCE_FIXED_CLOSURE")
+    paths = [(str(upgrade.NATIVE_ROOT / name), "0444", key in upgrade.DEPENDENCY_SOURCES)
+             for key, name in upgrade.CLOSURE_SOURCES.items()]
+    paths.append((str(upgrade.POLICY), "0600", False))
+    need(isinstance(scope["files"], list) and len(scope["files"]) == len(paths),
+         "CONTROLLER_MAINTENANCE_FIXED_FILES")
+    for row, (path, mode, may_be_absent) in zip(scope["files"], paths):
+        need(isinstance(row, dict) and set(row) ==
+             {"path", "mode", "before_sha256", "after_sha256"}
+             and row["path"] == path and row["mode"] == mode,
+             "CONTROLLER_MAINTENANCE_FIXED_FILES")
+        require_hash(row["after_sha256"], "CONTROLLER_MAINTENANCE_AFTER")
+        if row["before_sha256"] is None:
+            need(may_be_absent, "CONTROLLER_MAINTENANCE_ABSENT_DEPENDENCY")
+        else:
+            require_hash(row["before_sha256"], "CONTROLLER_MAINTENANCE_BEFORE")
+
+
 def profile_for(scope, policy_digest, *, contract_version=VERSION):
     need(isinstance(scope, dict) and scope.get("action") == upgrade.ACTION,
          "CONTROLLER_MAINTENANCE_ACTION")
@@ -76,7 +98,11 @@ def profile_for(scope, policy_digest, *, contract_version=VERSION):
     require_hash(scope.get("release_policy_sha256"), "CONTROLLER_MAINTENANCE_POLICY")
     need(contract_version in (VERSION, FINANCE_VERSION),
          "CONTROLLER_MAINTENANCE_CONTRACT")
-    if contract_version == FINANCE_VERSION:
+    closure = "closure_schema" in scope
+    if closure:
+        need(contract_version == VERSION, "CONTROLLER_MAINTENANCE_CLOSURE_CONTRACT")
+        _dependency_scope(scope)
+    elif contract_version == FINANCE_VERSION:
         _finance_v2_scope(scope)
     value = digest(scope)
     arguments = {"component_id": COMPONENT,
@@ -90,11 +116,17 @@ def profile_for(scope, policy_digest, *, contract_version=VERSION):
         COMPONENT, policy_digest,
         ("Install the reviewed Lori-only Root release profile"
          if contract_version == FINANCE_VERSION else
+         "Repair the coordinated release controller dependency closure" if closure else
          "Repair the coordinated release controller"),
         ("Replace only the exact reviewed Lori-specific controller source and its pinned "
          "file digest; pause and restore the two existing release listeners under the "
          "native lock, verify protected peers and exact rollback on failure."
          if contract_version == FINANCE_VERSION else
+         "Replace the exact coordinated controller, coordinator, two fixed dependencies "
+         "and their installed file pins. Pause and restore the two existing release "
+         "listeners under the native lock; independently verify installed bytes and "
+         "protected peers. Restore every before-image, including prior file absence, "
+         "on failure." if closure else
          "Replace only the exact controller source and its pinned file digest; "
          "briefly pause and restore the existing release listeners; verify live "
          "application identity and protected peers. Restore both original files "
@@ -104,6 +136,10 @@ def profile_for(scope, policy_digest, *, contract_version=VERSION):
          "grant any mail access, add consent, start mail discovery, perform provider "
          "writes, change Ticket Core, or admit any other policy extension."
          if contract_version == FINANCE_VERSION else
+         "No application release, container restart, provider write, component enrollment, "
+         "permission grant or Ticket Core change. Existing release policy, migrated "
+         "readers and host guard are preserved; only the disclosed executable file "
+         "pins are updated." if closure else
          "No application container restart, provider write, release promotion, "
          "grant, standing authority, policy expansion or Ticket Core change."),
         ({"capability_name": CAPABILITY, "capability_version": contract_version,
@@ -116,7 +152,8 @@ def prepare_reviewed_scope(*, installer_sha, candidate_sha, reviewed_sha, rollba
     """Prepare only Root-derived exact material, never authority."""
     native.verified_teams_source(installer_sha, reviewed_sha, candidate_sha, rollback_sha)
     host, manifest = native.terminal_offer()
-    plan = native.make_plan(candidate_sha, rollback_sha)
+    plan = (native.make_plan(candidate_sha, rollback_sha) if contract_version == FINANCE_VERSION
+            else native.make_supported_plan(candidate_sha, rollback_sha))
     scope = native.maintenance_scope(plan, installer_sha, reviewed_sha, manifest)
     action = ControllerUpgradeObjective(scope, policy_digest, contract_version=contract_version)
     # Verify the actual installed handler, lock-independent live baseline, and
@@ -159,7 +196,8 @@ class ControllerUpgradeObjective:
              "CONTROLLER_MAINTENANCE_INSTALLED_ROOT_REQUIRED")
         s = self._scope
         native.verified_teams_source(s["installer_sha"], s["reviewed_sha"],
-                                     s["candidate_sha"], s["rollback_sha"], historical=historical)
+                                     s["candidate_sha"], s["rollback_sha"], historical=historical,
+                                     **({"closure_schema": s["closure_schema"]} if "closure_schema" in s else {}))
         need(native.live.trusted_bytes(ENTRY) ==
              native.git("show", s["installer_sha"] + ":" + SOURCE),
              "CONTROLLER_MAINTENANCE_HANDLER_SOURCE_CHANGED")
@@ -168,7 +206,7 @@ class ControllerUpgradeObjective:
         self._verify_source()
         s = self._scope
         host, manifest = native.terminal_offer()
-        plan = native.make_plan(s["candidate_sha"], s["rollback_sha"])
+        plan = native.plan_for_scope(s)
         need(native.maintenance_scope(plan, s["installer_sha"], s["reviewed_sha"], manifest)
              == s, "CONTROLLER_MAINTENANCE_SCOPE_CHANGED")
         intent, result = native.attempt_paths(digest(s))
@@ -246,24 +284,24 @@ class ControllerUpgradeObjective:
         record = native.live.root_json(result)
         need(record == {"status": "controller_installed_verified", "scope_sha256": scope_hash},
              "CONTROLLER_MAINTENANCE_OUTCOME_NOT_VERIFIED")
-        before = row.get("before_images")
-        need(isinstance(before, list) and len(before) == 2,
-             "CONTROLLER_MAINTENANCE_BEFORE_IMAGES")
-        old_controller, old_policy = [base64.b64decode(x, validate=True) for x in before]
-        plan = upgrade.plan_upgrade(
-            scope["candidate_sha"], scope["rollback_sha"], old_controller,
-            native.git("show", scope["rollback_sha"] + ":" + native.SOURCE),
-            native.git("show", scope["candidate_sha"] + ":" + native.SOURCE), old_policy)
-        host, manifest = native.terminal_offer()
-        with host.release_lock(manifest):
-            need(native.maintenance_scope(plan, scope["installer_sha"], scope["reviewed_sha"],
-                                          manifest) == scope,
-                 "CONTROLLER_MAINTENANCE_READBACK_SCOPE")
-            native.verify_files(plan, False)
-            host.verify_protected_unchanged(row["protected_before"])
-            native.live.readback.verify_live()
-            need(all(native.state(unit) == "active" for unit in native.TRIGGERS),
-                 "CONTROLLER_MAINTENANCE_LISTENER_READBACK")
+        plan = native.retained_plan(scope, row.get("before_images"))
+        if plan.closure_schema == upgrade.DEPENDENCY_CLOSURE:
+            need(native.fresh_installed_report(maintenance_scope=scope_hash) == {
+                "status": "controller_installed_verified", "scope_sha256": scope_hash,
+                "intent_sha256": digest(row), "result_sha256": digest(record),
+                "policy_sha256": sha256(plan.files[-1].after).hexdigest()},
+                "CONTROLLER_MAINTENANCE_FRESH_READBACK")
+        else:
+            host, manifest = native.terminal_offer()
+            with host.release_lock(manifest):
+                need(native.maintenance_scope(plan, scope["installer_sha"], scope["reviewed_sha"],
+                                              manifest) == scope,
+                     "CONTROLLER_MAINTENANCE_READBACK_SCOPE")
+                native.verify_files(plan, False)
+                host.verify_protected_unchanged(row["protected_before"])
+                native.live.readback.verify_live()
+                need(all(native.state(unit) == "active" for unit in native.TRIGGERS),
+                     "CONTROLLER_MAINTENANCE_LISTENER_READBACK")
         return {"status": "verified", **{k: reference[k] for k in
                  ("approval_id", "plan_fingerprint", "step_index", "claim_id")},
                 "candidate_sha": scope["candidate_sha"], "scope_sha256": scope_hash,

@@ -10,6 +10,7 @@ import argparse
 import base64
 from datetime import datetime, timezone
 import json
+from hashlib import sha256
 import os
 import re
 from pathlib import Path
@@ -48,6 +49,7 @@ REQUEST = "jason-scoped-backport-requests.service"
 RECOVERY = "jason-scoped-backport-recovery.service"
 TRIGGERS = ("jason-scoped-backport-requests.path", "jason-scoped-backport-recovery.timer")
 SOURCE = "tools/scoped_backport_coordinated_host.py"
+VERIFY_ENTRY = Path("/usr/local/lib/jason/owner-objective/trusted/tools/scoped_backport_controller_upgrade_root.py")
 BUNDLE_FILES = (
     "tools/scoped_backport_controller_upgrade_root.py",
     "tools/scoped_backport_controller_upgrade.py",
@@ -86,14 +88,29 @@ def verified_source(installer: str, reviewed: str, candidate: str, rollback: str
             deny("CONTROLLER_UPGRADE_INSTALLER_BYTES_CHANGED")
 
 
-def verified_teams_source(installer: str, reviewed: str, candidate: str, rollback: str, *, historical=False) -> None:
+def verify_installer_module_origins():
+    """Native-first imports must not shadow the admitted maintenance helpers."""
+    bundle = Path(__file__).absolute().parents[1]
+    for name in ("tools.scoped_backport_controller_upgrade",
+                 "tools.scoped_backport_four_unit_drift_reconcile"):
+        module = sys.modules.get(name)
+        expected = bundle / (name.replace(".", "/") + ".py")
+        if module is None or Path(module.__file__).absolute() != expected:
+            deny("CONTROLLER_UPGRADE_INSTALLER_MODULE_ORIGIN")
+
+
+def verified_teams_source(installer: str, reviewed: str, candidate: str, rollback: str, *, historical=False, closure_schema=None) -> None:
     """Separate the installed trust anchor from each later exact reviewed repair.
 
     No new source can execute as Root. The existing installed helpers remain
     byte-pinned to their activation source; the candidate is data for the
-    fixed two-file transaction, independently admitted from protected main.
+    fixed maintenance transaction, independently admitted from protected main.
     The legacy bearer installer retains its original stricter admission.
     """
+    if closure_schema not in (None, upgrade.DEPENDENCY_CLOSURE):
+        deny("CONTROLLER_UPGRADE_CLOSURE_SCHEMA")
+    if closure_schema is not None:
+        verify_installer_module_origins()
     for revision in (installer, reviewed, candidate, rollback):
         require_sha(revision, "CONTROLLER_UPGRADE_SOURCE")
     live.trusted_directory(live.REPO)
@@ -112,7 +129,8 @@ def verified_teams_source(installer: str, reviewed: str, candidate: str, rollbac
         require_sha(remote[0], "CONTROLLER_UPGRADE_PROTECTED_MAIN")
         git("merge-base", "--is-ancestor", installer, remote[0])
         git("merge-base", "--is-ancestor", candidate, remote[0])
-        if git("log", "--format=", "--name-only", candidate + ".." + remote[0], "--", SOURCE).strip():
+        paths = tuple(upgrade.CLOSURE_SOURCES.values()) if closure_schema else (SOURCE,)
+        if git("log", "-m", "--format=", "--name-only", candidate + ".." + remote[0], "--", *paths).strip():
             deny("CONTROLLER_UPGRADE_REVIEWED_SOURCE_CHANGED")
         require_ci_green(reviewed)
     source = Path(__file__).absolute().parents[1]
@@ -212,14 +230,54 @@ def check_workers() -> None:
         deny("CONTROLLER_UPGRADE_WORKER_NOT_QUIESCENT")
 
 
-def verify_files(plan: upgrade.Upgrade, rolled_back: bool) -> None:
+def fresh_installed_report(*, maintenance_scope=None):
+    """Read installed bytes in a fresh isolated process, never a caller path.
+
+    A running worker can still hold the former native module after the exact
+    transaction. It must not substitute that cached reader for the new closure.
+    """
+    if Path(__file__).absolute() != VERIFY_ENTRY:
+        deny("CONTROLLER_UPGRADE_FIXED_VERIFY_ENTRY")
+    live.trusted_bytes(VERIFY_ENTRY)
+    command = ["/usr/bin/python3", "-I", "-B", str(VERIFY_ENTRY), "--verify-installed"]
+    if maintenance_scope is not None:
+        require_hash(maintenance_scope, "CONTROLLER_UPGRADE_SCOPE")
+        command += ["--maintenance-scope", maintenance_scope]
+    result = subprocess.run(command, env={"PATH": "/usr/bin:/bin"},
+                            check=True, capture_output=True, timeout=120)
+    if len(result.stdout) > 4096:
+        deny("CONTROLLER_UPGRADE_FRESH_READBACK")
+    record = json.loads(result.stdout)
+    if not isinstance(record, dict):
+        deny("CONTROLLER_UPGRADE_FRESH_READBACK")
+    return record
+
+
+def installed_policy_report():
     policy = live.verify_installed_policy()
-    for item in plan.files:
-        expected = item.before if rolled_back else item.after
-        if live.exact_file(item.path, uid=0, mode=item.mode) != expected:
-            deny("CONTROLLER_UPGRADE_FILE_READBACK")
     if policy["per_release_review_required"] is not True:
         deny("CONTROLLER_UPGRADE_POLICY_READBACK")
+    return {"status": "controller_installed_policy_verified",
+            "policy_sha256": sha256(live.exact_file(live.POLICY, uid=0, mode=0o600)).hexdigest()}
+
+
+def verify_files(plan: upgrade.Upgrade, rolled_back: bool, *, fresh=True) -> None:
+    for item in plan.files:
+        expected = item.before if rolled_back else item.after
+        if expected is None:
+            live.trusted_directory(item.path.parent)
+            if os.path.lexists(item.path):
+                deny("CONTROLLER_UPGRADE_FILE_READBACK")
+        elif live.exact_file(item.path, uid=0, mode=item.mode) != expected:
+            deny("CONTROLLER_UPGRADE_FILE_READBACK")
+    if plan.closure_schema == upgrade.DEPENDENCY_CLOSURE and fresh:
+        expected_policy = plan.files[-1].before if rolled_back else plan.files[-1].after
+        if fresh_installed_report() != {
+                "status": "controller_installed_policy_verified",
+                "policy_sha256": sha256(expected_policy).hexdigest()}:
+            deny("CONTROLLER_UPGRADE_POLICY_READBACK")
+    else:
+        installed_policy_report()
 
 
 def make_plan(candidate: str, rollback: str) -> upgrade.Upgrade:
@@ -229,6 +287,82 @@ def make_plan(candidate: str, rollback: str) -> upgrade.Upgrade:
         git("show", rollback + ":" + SOURCE), git("show", candidate + ":" + SOURCE),
         live.exact_file(live.POLICY, uid=0, mode=0o600),
     )
+
+
+def make_dependency_plan(candidate: str, rollback: str) -> upgrade.Upgrade:
+    live.verify_installed_policy()
+    installed_policy = live.exact_file(live.POLICY, uid=0, mode=0o600)
+    policy = json.loads(installed_policy)
+    installed = {}
+    for key, name in upgrade.CLOSURE_SOURCES.items():
+        path = NATIVE / name
+        if key in upgrade.DEPENDENCY_SOURCES and key not in policy["file_sha256"]:
+            live.trusted_directory(path.parent)
+            if os.path.lexists(path):
+                deny("CONTROLLER_UPGRADE_UNPINNED_DEPENDENCY")
+            installed[key] = None
+        else:
+            installed[key] = live.exact_file(path, uid=0, mode=0o444)
+    return upgrade.plan_dependency_upgrade(candidate, rollback, installed,
+        {key: git("show", rollback + ":" + name) for key, name in upgrade.CLOSURE_SOURCES.items()
+         if installed[key] is not None},
+        {key: git("show", candidate + ":" + name) for key, name in upgrade.CLOSURE_SOURCES.items()},
+        installed_policy)
+
+
+def make_supported_plan(candidate: str, rollback: str) -> upgrade.Upgrade:
+    """Select executable maintenance from fixed installed/candidate bytes only."""
+    live.verify_installed_policy()
+    policy = json.loads(live.exact_file(live.POLICY, uid=0, mode=0o600))
+    coordinator = upgrade.CLOSURE_SOURCES["coordinator"]
+    if live.exact_file(NATIVE / coordinator, uid=0, mode=0o444) != git("show", candidate + ":" + coordinator):
+        return make_dependency_plan(candidate, rollback)
+    if set(upgrade.DEPENDENCY_SOURCES) <= set(policy["file_sha256"]):
+        for key, name in upgrade.DEPENDENCY_SOURCES.items():
+            if live.exact_file(NATIVE / name, uid=0, mode=0o444) != git("show", candidate + ":" + name):
+                return make_dependency_plan(candidate, rollback)
+    else:
+        # A historical host-only repair may predate the new fixed closure.
+        # Its original two-file contract does not acquire missing source files.
+        names = set(git("ls-tree", "-r", "--name-only", candidate, "--",
+                        *upgrade.DEPENDENCY_SOURCES.values()).decode().splitlines())
+        if names == set(upgrade.DEPENDENCY_SOURCES.values()):
+            return make_dependency_plan(candidate, rollback)
+    return make_plan(candidate, rollback)
+
+
+def plan_for_scope(scope):
+    if "closure_schema" not in scope:
+        return make_plan(scope["candidate_sha"], scope["rollback_sha"])
+    if scope["closure_schema"] != upgrade.DEPENDENCY_CLOSURE:
+        deny("CONTROLLER_UPGRADE_CLOSURE_SCHEMA")
+    return make_dependency_plan(scope["candidate_sha"], scope["rollback_sha"])
+
+
+def retained_plan(scope, before_images):
+    """Reconstruct the original exact file contract, never today's selection."""
+    closure = scope.get("closure_schema")
+    if "closure_schema" in scope and closure != upgrade.DEPENDENCY_CLOSURE:
+        deny("CONTROLLER_UPGRADE_CLOSURE_SCHEMA")
+    expected = len(upgrade.CLOSURE_SOURCES) + 1 if closure else 2
+    if not isinstance(before_images, list) or len(before_images) != expected:
+        deny("CONTROLLER_UPGRADE_BEFORE_IMAGES")
+    decoded = [base64.b64decode(raw, validate=True) if isinstance(raw, str) else None
+               for raw in before_images]
+    if any(raw is not None and not isinstance(raw, str) for raw in before_images):
+        deny("CONTROLLER_UPGRADE_BEFORE_IMAGES")
+    candidate, rollback = scope["candidate_sha"], scope["rollback_sha"]
+    if closure:
+        installed = dict(zip(upgrade.CLOSURE_SOURCES, decoded[:-1]))
+        return upgrade.plan_dependency_upgrade(candidate, rollback, installed,
+            {key: git("show", rollback + ":" + name) for key, name in upgrade.CLOSURE_SOURCES.items()
+             if installed[key] is not None},
+            {key: git("show", candidate + ":" + name) for key, name in upgrade.CLOSURE_SOURCES.items()},
+            decoded[-1])
+    if any(raw is None for raw in decoded):
+        deny("CONTROLLER_UPGRADE_BEFORE_IMAGES")
+    return upgrade.plan_upgrade(candidate, rollback, decoded[0],
+        git("show", rollback + ":" + SOURCE), git("show", candidate + ":" + SOURCE), decoded[1])
 
 
 def verify_decision(plan, scope, proof, host):
@@ -275,7 +409,7 @@ def _apply_native(plan, scope, host, manifest, *, authorize):
 
         def revalidate():
             _, current = terminal_offer()
-            current_plan = make_plan(plan.candidate_sha, plan.rollback_sha)
+            current_plan = plan_for_scope(scope)
             if maintenance_scope(current_plan, scope["installer_sha"], scope["reviewed_sha"], current) != scope:
                 deny("CONTROLLER_UPGRADE_LIVE_SCOPE_CHANGED")
             return current_plan
@@ -293,7 +427,8 @@ def _apply_native(plan, scope, host, manifest, *, authorize):
                 deny("CONTROLLER_UPGRADE_SCOPE_ALREADY_ATTEMPTED")
             row = {
                 "scope": scope, "scope_sha256": scope_hash, "approval_id": approval_id,
-                "before_images": [base64.b64encode(file.before).decode() for file in current.files],
+                "before_images": [base64.b64encode(file.before).decode() if file.before is not None else None
+                                  for file in current.files],
             }
             if teams_claim is not None:
                 # The canonical Root claim already exists, and was independently
@@ -342,6 +477,62 @@ def _apply_native(plan, scope, host, manifest, *, authorize):
                 set_triggers("start")
 
 
+def verify_retained_authority(row, scope, installer):
+    scope_hash = digest(scope)
+    if row.get("authority_kind") == "verified_original_teams_plan":
+        from tools import scoped_backport_coordinated as co
+        reference = row.get("teams_claim")
+        aid = row.get("approval_id")
+        if (not isinstance(reference, dict) or reference.get("approval_id") != aid
+                or not isinstance(aid, str)
+                or not re.fullmatch(r"planapproval-(?:objective-)?[0-9a-f]{32}", aid)):
+            deny("CONTROLLER_UPGRADE_RECOVERY_AUTHORITY")
+        directory = live.TEAMS_OBJECTIVES / aid
+        live.trusted_directory(directory)
+        live.root_directory(directory)
+        if type(reference.get("step_index")) is not int or reference["step_index"] != 0:
+            deny("CONTROLLER_UPGRADE_RECOVERY_AUTHORITY")
+        read_record = lambda name: live.root_json(directory / name, max_size=196608)
+        original = read_record("claim-0.json")
+        step = original.get("step_material")
+        version = step.get("capability_version") if isinstance(step, dict) else None
+        arguments = {"component_id": "coordinated-controller",
+            "candidate_sha": scope["candidate_sha"], "rollback_sha": scope["rollback_sha"],
+            "scope_sha256": scope_hash, "manifest_sha256": scope_hash,
+            "release_policy_sha256": scope["release_policy_sha256"]}
+        if version == "2.0.0":
+            if "closure_schema" in scope:
+                deny("CONTROLLER_UPGRADE_RECOVERY_CONTRACT")
+            # The retained version selects a verifier, never its own authority
+            # or arguments. Reuse the exact finance-only reviewed scope from
+            # the independently pinned typed handler before adding selectors.
+            name = "tools/pmv4_objective_controller_upgrade.py"
+            source = Path(__file__).absolute().parents[1] / name
+            if live.trusted_bytes(source) != git("show", installer + ":" + name):
+                deny("CONTROLLER_UPGRADE_RECOVERY_HANDLER_SOURCE")
+            from tools import pmv4_objective_controller_upgrade as binding
+            if Path(binding.__file__).resolve() != source.resolve():
+                deny("CONTROLLER_UPGRADE_RECOVERY_HANDLER_SOURCE")
+            binding._finance_v2_scope(scope)
+            arguments.update(action_id=binding.FINANCE_ACTION,
+                             scope_schema_id=binding.FINANCE_SCOPE_SCHEMA)
+        elif version != "1.0.0":
+            deny("CONTROLLER_UPGRADE_RECOVERY_CONTRACT")
+        co.retained_teams_claim(reference, read_record=read_record,
+            capability="release.controller.maintenance.upgrade",
+            arguments=arguments, version=version)
+    elif "authority_kind" in row or "teams_claim" in row:
+        deny("CONTROLLER_UPGRADE_RECOVERY_AUTHORITY")
+    else:
+        if "closure_schema" in scope:
+            deny("CONTROLLER_UPGRADE_RECOVERY_AUTHORITY")
+        consumption = live.root_json(consumption_path(row["approval_id"]))
+        if (consumption.get("action") != upgrade.ACTION
+                or consumption.get("scope_sha256") != scope_hash
+                or consumption.get("approval_id") != row["approval_id"]):
+            deny("CONTROLLER_UPGRADE_RECOVERY_AUTHORITY")
+
+
 def recover(installer, reviewed, candidate, rollback, scope_hash):
     """Restore before-images from an authenticated interrupted transaction."""
     with live.IndependentHostGuard().host_release_transaction():
@@ -351,67 +542,21 @@ def recover(installer, reviewed, candidate, rollback, scope_hash):
             deny("CONTROLLER_UPGRADE_ALREADY_RESOLVED")
         row = live.root_json(intent, max_size=2_000_000)
         scope = row["scope"]
-        if row["scope_sha256"] != scope_hash or digest(scope) != scope_hash:
+        if (row["scope_sha256"] != scope_hash or digest(scope) != scope_hash
+                or any(scope.get(key) != value for key, value in (
+                    ("installer_sha", installer), ("reviewed_sha", reviewed),
+                    ("candidate_sha", candidate), ("rollback_sha", rollback)))):
             deny("CONTROLLER_UPGRADE_RECOVERY_SCOPE")
-        if row.get("authority_kind") == "verified_original_teams_plan":
-            from tools import scoped_backport_coordinated as co
-            reference = row.get("teams_claim")
-            aid = row.get("approval_id")
-            if (not isinstance(reference, dict) or reference.get("approval_id") != aid
-                    or not isinstance(aid, str)
-                    or not re.fullmatch(r"planapproval-(?:objective-)?[0-9a-f]{32}", aid)):
-                deny("CONTROLLER_UPGRADE_RECOVERY_AUTHORITY")
-            directory = live.TEAMS_OBJECTIVES / aid
-            live.trusted_directory(directory)
-            live.root_directory(directory)
-            if type(reference.get("step_index")) is not int or reference["step_index"] != 0:
-                deny("CONTROLLER_UPGRADE_RECOVERY_AUTHORITY")
-            read_record = lambda name: live.root_json(directory / name, max_size=196608)
-            original = read_record("claim-0.json")
-            step = original.get("step_material")
-            version = step.get("capability_version") if isinstance(step, dict) else None
-            arguments = {"component_id": "coordinated-controller",
-                "candidate_sha": scope["candidate_sha"], "rollback_sha": scope["rollback_sha"],
-                "scope_sha256": scope_hash, "manifest_sha256": scope_hash,
-                "release_policy_sha256": scope["release_policy_sha256"]}
-            if version == "2.0.0":
-                # The retained version selects a verifier, never its own authority
-                # or arguments. Reuse the exact finance-only reviewed scope from
-                # the independently pinned typed handler before adding selectors.
-                name = "tools/pmv4_objective_controller_upgrade.py"
-                source = Path(__file__).absolute().parents[1] / name
-                if live.trusted_bytes(source) != git("show", installer + ":" + name):
-                    deny("CONTROLLER_UPGRADE_RECOVERY_HANDLER_SOURCE")
-                from tools import pmv4_objective_controller_upgrade as binding
-                if Path(binding.__file__).resolve() != source.resolve():
-                    deny("CONTROLLER_UPGRADE_RECOVERY_HANDLER_SOURCE")
-                binding._finance_v2_scope(scope)
-                arguments.update(action_id=binding.FINANCE_ACTION,
-                                 scope_schema_id=binding.FINANCE_SCOPE_SCHEMA)
-            elif version != "1.0.0":
-                deny("CONTROLLER_UPGRADE_RECOVERY_CONTRACT")
-            co.retained_teams_claim(reference, read_record=read_record,
-                capability="release.controller.maintenance.upgrade",
-                arguments=arguments, version=version)
-        elif "authority_kind" in row or "teams_claim" in row:
-            deny("CONTROLLER_UPGRADE_RECOVERY_AUTHORITY")
-        else:
-            consumption = live.root_json(consumption_path(row["approval_id"]))
-            if (consumption.get("action") != upgrade.ACTION
-                    or consumption.get("scope_sha256") != scope_hash
-                    or consumption.get("approval_id") != row["approval_id"]):
-                deny("CONTROLLER_UPGRADE_RECOVERY_AUTHORITY")
-        old_controller, old_policy = [base64.b64decode(raw, validate=True)
-                                      for raw in row["before_images"]]
-        plan = upgrade.plan_upgrade(
-            candidate, rollback, old_controller, git("show", rollback + ":" + SOURCE),
-            git("show", candidate + ":" + SOURCE), old_policy,
-        )
+        verify_retained_authority(row, scope, installer)
+        plan = retained_plan(scope, row.get("before_images"))
         offer = live.active_staged_offer()
         if offer is None or maintenance_scope(plan, installer, reviewed, offer["manifest"]) != scope:
             deny("CONTROLLER_UPGRADE_RECOVERY_SCOPE_CHANGED")
         # Validate every before/after identity before touching either file.
         for item in plan.files:
+            if item.before is None and not os.path.lexists(item.path):
+                live.trusted_directory(item.path.parent)
+                continue
             if live.exact_file(item.path, uid=0, mode=item.mode) not in (item.before, item.after):
                 deny("CONTROLLER_UPGRADE_RECOVERY_FOREIGN_FILE")
         try:
@@ -426,7 +571,49 @@ def recover(installer, reviewed, candidate, rollback, scope_hash):
                                       "scope_sha256": scope_hash})
 
 
+def maintenance_readback_report(scope_hash):
+    """Read one retained exact transaction with the freshly installed reader."""
+    intent, result = attempt_paths(scope_hash)
+    row = live.root_json(intent, max_size=2_000_000)
+    scope = row.get("scope")
+    if (not isinstance(scope, dict) or scope.get("closure_schema") != upgrade.DEPENDENCY_CLOSURE
+            or digest(scope) != scope_hash or row.get("scope_sha256") != scope_hash):
+        deny("CONTROLLER_UPGRADE_READBACK_SCOPE")
+    verify_retained_authority(row, scope, scope["installer_sha"])
+    verified_teams_source(scope["installer_sha"], scope["reviewed_sha"],
+        scope["candidate_sha"], scope["rollback_sha"], historical=True,
+        closure_schema=upgrade.DEPENDENCY_CLOSURE)
+    record = live.root_json(result)
+    if record != {"status": "controller_installed_verified", "scope_sha256": scope_hash}:
+        deny("CONTROLLER_UPGRADE_READBACK_RESULT")
+    plan = retained_plan(scope, row.get("before_images"))
+    host, manifest = terminal_offer()
+    with host.release_lock(manifest):
+        if maintenance_scope(plan, scope["installer_sha"], scope["reviewed_sha"], manifest) != scope:
+            deny("CONTROLLER_UPGRADE_READBACK_SCOPE")
+        verify_files(plan, False, fresh=False)
+        host.verify_protected_unchanged(row["protected_before"])
+        live.readback.verify_live()
+        if any(state(unit) != "active" for unit in TRIGGERS):
+            deny("CONTROLLER_UPGRADE_TRIGGER_STATE")
+    return {"status": "controller_installed_verified", "scope_sha256": scope_hash,
+            "intent_sha256": digest(row), "result_sha256": digest(record),
+            "policy_sha256": sha256(plan.files[-1].after).hexdigest()}
+
+
 def main():
+    if sys.argv[1:2] == ["--verify-installed"]:
+        if Path(__file__).absolute() != VERIFY_ENTRY:
+            deny("CONTROLLER_UPGRADE_FIXED_VERIFY_ENTRY")
+        verify_installer_module_origins()
+        if len(sys.argv) == 2:
+            report = installed_policy_report()
+        elif len(sys.argv) == 4 and sys.argv[2] == "--maintenance-scope":
+            report = maintenance_readback_report(sys.argv[3])
+        else:
+            deny("CONTROLLER_UPGRADE_VERIFY_ARGUMENTS")
+        print(json.dumps(report, sort_keys=True))
+        return
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--installer-sha", required=True)
     cli.add_argument("--reviewed-sha", required=True)

@@ -418,7 +418,7 @@ class AnchorSuccessorHost(install.RefreshHost):
     def _protected(self,cfg):
         hashes,grants=self.preserved(cfg)
         paths={p.CONFIG:(0,0o600),p.REGISTRATION:(0,0o444),BOOTSTRAP_PINS:(0,0o400),
-               **{p.TRUSTED/name:(0,0o444) for name in p.TRUSTED_FILES}}
+               **{p.TRUSTED/name:(0,0o444) for name in p.refresh_trusted_files(cfg)}}
         hashes.update({str(path):p.hash_bytes(install.read(path,*mode)) for path,mode in paths.items()})
         hashes["canonical_native_grants_sha256"]=p.hash_bytes(p.canonical(grants))
         return hashes

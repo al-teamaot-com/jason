@@ -98,6 +98,16 @@ TRUSTED_FILES = (
     "implementation/connectors/openclaw/src/jason_openclaw/signed_transport.py",
 )
 
+# Keep the historical ten-file inventory unchanged: old signed installs and
+# refreshes reconstruct their original target set. The independently admitted
+# maintenance generation may add only this fixed shared dependency closure.
+TRUSTED_REFRESH_EXTENSION_FILES = (
+    "implementation/kernel/native_release_selection.py",
+    "tools/independent_component_control_install_root.py",
+    "tools/independent_component_normal_release.py",
+)
+TRUSTED_REFRESH_FILES = tuple(sorted((*TRUSTED_FILES, *TRUSTED_REFRESH_EXTENSION_FILES)))
+
 ANCHOR_ENTRY = "tools/owner_objective_maintenance_anchor.py"
 
 ANCHOR_FILES = tuple(sorted({
