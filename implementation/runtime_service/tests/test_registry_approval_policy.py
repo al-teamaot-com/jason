@@ -410,3 +410,91 @@ def test_request_cannot_supply_its_own_approval_origin(tmp_path):
     with pytest.raises(PermissionError, match='own approval requester origin'):
         issue_from_origin(issuer, request, identity())
     assert not delivery.requests and not env.provider.calls
+
+
+def test_owner_only_signed_teams_self_approval_is_explicit_and_exact(tmp_path):
+    """The sole Owner can sign their own action, but not bypass Teams or JKD."""
+    from jason_runtime.registry_approval_policy import route_candidates
+    env, delivery, issuer, request, registry = setup_registry(tmp_path, second=False)
+    doc = policy_doc()
+    org = doc['organizations']['org']
+    org['role_members']['supervisor'] = ['requester-a']
+    org['routes'][0]['requester_kinds'] = ['human']
+    human = replace(request, principal_id='requester-a', requester_kind='human')
+    write_policy(env.policy, doc)
+    with pytest.raises(PermissionError, match='approver'):
+        issuer.submit_plan(requests=(human,), identity=identity(),
+                           title='Exact action', summary='Signed Teams decision', production=True)
+    assert not delivery.requests and not env.provider.calls
+
+    doc['organizations']['org']['routes'][0]['owner_self_approval'] = True
+    write_policy(env.policy, doc)
+    route = doc['organizations']['org']['routes'][0]
+    assert route_candidates(org, route, 'requester-a') == ('requester-a',)
+    assert route_candidates(org, route, 'approver-b') == ('requester-a',)
+    issued = issuer.submit_plan(requests=(human,), identity=identity(),
+                                title='Exact action', summary='Signed Teams decision', production=True)
+    assert issued['status'] == 'awaiting_approval'
+    assert len(delivery.requests) == 1 and not env.provider.calls
+    plan = env.handler.proposals.require(issued['approval_id'])
+    assert click(env, signed(env, plan, approver='requester-a'))['plan_status'] == 'queued'
+    assert env.handler.plan_runner.tick()
+    assert len(env.provider.calls) == 1
+    assert env.provider.calls[0].principal_id == 'requester-a'
+    assert not env.handler.plan_runner.tick()
+    assert len(env.provider.calls) == 1
+
+
+@pytest.mark.parametrize('invalid', [
+    {'owner_self_approval': 'true'},
+    {'owner_self_approval': 1},
+    {'owner_self_approval': True, 'approval_classes': ['other']},
+    {'owner_self_approval': True, 'requester_kinds': ['human', 'service']},
+])
+def test_owner_self_approval_rejects_unreviewed_policy_shapes(tmp_path, invalid):
+    from jason_runtime.registry_approval_policy import validate_document
+    doc = policy_doc()
+    doc['organizations']['org']['routes'][0].update(invalid)
+    with pytest.raises(ValueError):
+        validate_document(doc)
+
+
+def test_owner_self_approval_cannot_be_reused_after_route_revocation(tmp_path):
+    env, delivery, issuer, request, _ = setup_registry(tmp_path, second=False)
+    policy = policy_doc()
+    org = policy['organizations']['org']
+    org['role_members']['supervisor'] = ['requester-a']
+    route = org['routes'][0]
+    route['requester_kinds'] = ['human']
+    route['owner_self_approval'] = True
+    write_policy(env.policy, policy)
+    human = replace(request, principal_id='requester-a', requester_kind='human')
+    issued = issuer.submit_plan(requests=(human,), identity=identity(),
+                                title='Review', summary='Exact change', production=True)
+    assert issued['status'] == 'awaiting_approval'
+    del route['owner_self_approval']
+    write_policy(env.policy, policy)
+    plan = env.handler.proposals.require(issued['approval_id'])
+    with pytest.raises(PermissionError):
+        click(env, signed(env, plan, approver='requester-a'))
+    assert not env.provider.calls
+
+
+def test_owner_self_approval_rejects_multistep_self_grant(tmp_path):
+    env, delivery, issuer, request, _ = setup_registry(tmp_path, second=True)
+    policy = policy_doc()
+    org = policy['organizations']['org']
+    org['role_members']['supervisor'] = ['requester-a']
+    route = org['routes'][0]
+    route['requester_kinds'] = ['human']
+    route['owner_self_approval'] = True
+    write_policy(env.policy, policy)
+    first = replace(request, principal_id='requester-a', requester_kind='human')
+    second = replace(first, execution_id='second', capability_name=SECOND,
+                     arguments={'record_id': 'another-target', 'change': 'reviewed'})
+    issued = issuer.submit_plan(requests=(first, second), identity=identity(),
+                                title='Review', summary='Exact changes', production=True)
+    plan = env.handler.proposals.require(issued['approval_id'])
+    with pytest.raises(PermissionError, match='requester cannot approve'):
+        click(env, signed(env, plan, approver='requester-a'))
+    assert not env.provider.calls
