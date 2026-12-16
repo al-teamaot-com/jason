@@ -56,3 +56,10 @@ tests alone is insufficient.
 Code rollback uses the existing approved last-known-good release process.
 Provider configuration or data changes require their own scoped reconciliation;
 rolling back the runtime must not rewind meter baselines or duplicate billing.
+
+Integration review: active PRs #3119 (draft Owner V2 helpers) and #2541 (bundle
+membership) touch the same runtime file. Their reviewed heads merge cleanly with
+this repair. Retain the live UDF metadata fetch and verification argument if
+Swagger preflight/readback is extracted into helpers. Callers omitting metadata
+retain strict comparison. This repair does not adopt draft V2 authority;
+combined behavior must be revalidated at actual integration and release time.
