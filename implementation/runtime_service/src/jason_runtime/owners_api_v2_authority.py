@@ -27,7 +27,7 @@ POLICY_ID = "aot-owners-api-v2-independent-v1"
 _FIELDS = frozenset({
     "schema_version", "policy_id", "mode", "organization_id",
     "microsoft_tenant_id", "owner_group_name", "owner_group_object_id",
-    "oauth_client_id", "mfa_context",
+    "oauth_client_id",
     "max_session_seconds", "approval_reference", "amendment_sha256",
 })
 
@@ -68,13 +68,10 @@ def validate_authority_document(document: Mapping[str, Any]) -> bool:
         raise PermissionError("OWNER_V2_AUTHORITY_APPROVAL_EVIDENCE_INVALID")
     try:
         client = document["oauth_client_id"]
-        context = document["mfa_context"]
-        if (not UUID(client).int or str(UUID(client)) != client
-                or not isinstance(context, str)
-                or not re.fullmatch(r"c[1-9][0-9]?", context)):
+        if not UUID(client).int or str(UUID(client)) != client:
             raise ValueError
     except (ValueError, AttributeError, TypeError):
-        raise PermissionError("OWNER_V2_AUTHORITY_MFA_BINDING_INVALID") from None
+        raise PermissionError("OWNER_V2_AUTHORITY_CLIENT_BINDING_INVALID") from None
     return True
 
 

@@ -1,15 +1,15 @@
-"""Fresh Entra MFA proof, replay and credential-leak negatives for Owner V2."""
+"""Entra session confirmation, replay and credential-leak negatives for Owner V2."""
 import sqlite3
 
 import pytest
 
 from orchestrator.event_store import SQLiteOrchestrationEventStore
-from jason_runtime.owners_api_v2_step_up import FreshEntraMfaStepUp
+from jason_runtime.owners_api_v2_step_up import EntraSessionConfirmation
 from test_owners_api_v2 import AL, OTHER, AOT_TENANT
 
 NOW = 2000
 CLIENT = "jason-entra-client"
-PROOF = "signed-mfa-proof-only-from-trusted-ui"
+PROOF = "one-use-nonce-only-from-the-browser-flow"
 
 
 class VerifiedEntra:
@@ -17,9 +17,7 @@ class VerifiedEntra:
         self.claims = {
             "tid": AOT_TENANT,
             "oid": AL,
-            "aud": CLIENT, "acrs": ["c2"],
-            "amr": ["pwd", "mfa"],
-            "auth_time": 1900,
+            "aud": CLIENT, "nonce": PROOF,
             "iat": 1950,
             "exp": 2300,
         }
@@ -32,14 +30,14 @@ def use_proof(step, verifier):
     )
 
 
-def test_signed_mfa_proof_consumed_once_even_across_process_restart(tmp_path):
+def test_signed_confirmation_consumed_once_even_across_process_restart(tmp_path):
     path = tmp_path / "owners-v2-evidence.sqlite3"
     store = SQLiteOrchestrationEventStore(path)
     verifier = VerifiedEntra()
-    step_up = FreshEntraMfaStepUp(
-        mfa_context="c2", spent_proofs=store,
+    step_up = EntraSessionConfirmation(
+        spent_proofs=store,
     )
-    assert use_proof(step_up, verifier) == 2200
+    assert use_proof(step_up, verifier) == 2250
     verifier.claims["iat"] += 10
     assert use_proof(step_up, verifier) == 0
     raw = store._connection.execute(
@@ -49,8 +47,8 @@ def test_signed_mfa_proof_consumed_once_even_across_process_restart(tmp_path):
     assert '"proof_sha256"' in raw
     store.close()
     restarted = SQLiteOrchestrationEventStore(path)
-    next_step_up = FreshEntraMfaStepUp(
-        mfa_context="c2", spent_proofs=restarted,
+    next_step_up = EntraSessionConfirmation(
+        spent_proofs=restarted,
     )
     assert use_proof(next_step_up, verifier) == 0
     restarted.close()
@@ -59,25 +57,20 @@ def test_signed_mfa_proof_consumed_once_even_across_process_restart(tmp_path):
 @pytest.mark.parametrize("field,value", [
     ("tid", OTHER),
     ("oid", OTHER),
-    ("azp", "other-client"), ("aud", OTHER), ("acrs", ["c3"]),
-    ("acrs", "c2"), ("amr", None), ("auth_time", 1700),
-    ("amr", ["pwd"]),
-    ("amr", "mfa"),
-    ("auth_time", 1600),
-    ("auth_time", 2040),
-    ("auth_time", None),
-    ("iat", 1850),
+    ("azp", "other-client"), ("aud", OTHER),
+    ("nonce", ""), ("nonce", None), ("nonce", "too-short"),
+    ("iat", 1700), ("iat", 1600), ("iat", 2001), ("iat", True),
     ("iat", None),
     ("exp", 2000),
 ])
-def test_wrong_client_group_identity_stale_or_absent_mfa_claims_fail_closed(
+def test_wrong_client_group_identity_stale_or_absent_confirmation_claims_fail_closed(
     tmp_path, field, value
 ):
     store = SQLiteOrchestrationEventStore(tmp_path / "proof.sqlite3")
     verifier = VerifiedEntra()
     verifier.claims[field] = value
-    assert use_proof(FreshEntraMfaStepUp(
-        mfa_context="c2", spent_proofs=store,
+    assert use_proof(EntraSessionConfirmation(
+        spent_proofs=store,
     ), verifier) == 0
     assert not store._connection.execute(
         "SELECT event_id FROM orchestration_events"
@@ -92,8 +85,8 @@ def test_replay_store_failure_blocks_elevation():
         def get(self, event_id):
             return None
     verifier = VerifiedEntra()
-    step = FreshEntraMfaStepUp(
-        mfa_context="c2", spent_proofs=FailedStore(),
+    step = EntraSessionConfirmation(
+        spent_proofs=FailedStore(),
     )
     with pytest.raises(PermissionError, match="STORE_UNAVAILABLE"):
         use_proof(step, verifier)

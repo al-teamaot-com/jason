@@ -1,4 +1,4 @@
-"""Isolated same-session Owner MFA, with no tenant, credential or provider access."""
+"""Isolated same-session Owner confirmation, with no tenant, credential or provider access."""
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
@@ -33,10 +33,10 @@ def env(tmp_path):
     e = SimpleNamespace(now=2000, enabled=True, directory=FakeDirectory(), provider=FakeProvider())
     e.db = db
     e.claims = dict(tid=AOT_TENANT, oid=AL, sub="opaque", aud=CLIENT, ver="2.0",
-                    sid="signed-session", acrs=["c2"], amr=["mfa"], nbf=1900, auth_time=1950,
+                    sid="signed-session", nbf=1900,
                     iat=1980, exp=2500)
     e.flow = OwnerV2BrowserOAuth(
-        client_id=CLIENT, mfa_context="c2", events=db, clock=lambda: e.now,
+        client_id=CLIENT, events=db, clock=lambda: e.now,
         authority_enabled=lambda: e.enabled,
         verify_id_token=lambda token: e.claims if token == "signed-id" else None,
     )
@@ -57,6 +57,8 @@ def env(tmp_path):
     assert query["response_type"] == ["id_token"] and query["response_mode"] == ["form_post"]
     assert query["scope"] == ["openid profile"] and query["redirect_uri"] == [CALLBACK]
     assert query["client_id"] == [CLIENT] and "client_secret" not in query
+    assert "prompt" not in query and "max_age" not in query
+    assert all(name not in query["claims"][0] for name in ("auth_time", "amr", "acrs"))
     e.claims["nonce"] = query["nonce"][0]
     e.form = dict(state=query["state"][0], id_token="signed-id")
     e.finish = lambda: e.flow.complete(callback=e.form, csrf_cookie=e.cookie)
@@ -88,8 +90,8 @@ def test_same_session_only_one_interactive_activation_and_no_renewal(env):
 @pytest.mark.parametrize("change", [
     {"sid": "different"}, {"sid": None}, {"tid": OTHER}, {"oid": OTHER},
     {"aud": OTHER}, {"azp": OTHER}, {"nonce": "fake"}, {"sub": ""},
-    {"auth_time": 1699, "iat": 2000}, {"nbf": 2020}, {"exp": 1999},
-    {"amr": ["pwd"]}, {"amr": None}, {"acrs": ["c1"]}, {"scp": "Jason.Read"},
+    {"iat": 1699}, {"nbf": 2020}, {"exp": 1999},
+    {"iat": 2001}, {"iat": None}, {"scp": "Jason.Read"},
 ])
 def test_wrong_or_stale_proof_denied(env, change):
     env.claims.update(change)
@@ -101,6 +103,7 @@ def test_wrong_or_stale_proof_denied(env, change):
 
 
 @pytest.mark.parametrize("change", [
+    {"error": "interaction_required"}, {"error": "access_denied"},
     {"state": "wrong"}, {"error": "denied"}, {"id_token": "untrusted"}, {"code": "bad"},
 ])
 def test_untrusted_callback_cannot_be_retried(env, change):
@@ -123,7 +126,7 @@ def test_browser_cookie_and_flow_deadline(env):
 
 @pytest.mark.parametrize("change", ["revoked", "disabled", "stale", "expired", "root"])
 def test_changes_before_activation_fail_closed(env, change):
-    env.claims.update(auth_time=1701 if change == "stale" else 1950,
+    env.claims.update(iat=1701 if change == "stale" else 1950,
                       exp=2001 if change == "expired" else 2500)
     env.finish()
     if change == "revoked":
@@ -160,7 +163,7 @@ def test_integrated_signed_step_up_server_lease_and_durable_audit(env):
         "SELECT event_type, payload FROM orchestration_events"
     ).fetchall()
     assert {r["event_type"] for r in events} == {
-        "owner_v2.mfa.proof_consumed", "owner_v2.session.activated",
+        "owner_v2.confirmation.proof_consumed", "owner_v2.session.activated",
         "owner_v2.operation.requested", "owner_v2.operation.response_received",
         "owner_v2.session.deactivated",
     }
@@ -173,3 +176,15 @@ def test_explicit_exit_invalidates_pending_sign_in(env):
     env.flow.cancel(env.gateway._subject("signed-al"))
     with pytest.raises(PermissionError):
         env.activate()
+
+
+
+@pytest.mark.parametrize("sign_in", [
+    {}, {"auth_time": 10}, {"amr": ["pwd"]}, {"amr": ["pwd", "mfa"], "auth_time": 100},
+])
+def test_normal_entra_signin_accepts_existing_sso_and_microsoft_mfa(env, sign_in):
+    env.claims.update(sign_in)
+    env.finish()
+    assert env.activate()["adminMode"] == "active"
+    assert env.read() and env.read()
+    assert env.bridge.deactivate(bearer_token="signed-al") == {"adminMode": "inactive"}

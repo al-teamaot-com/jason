@@ -70,7 +70,7 @@ def build_owners_api_v2_runtime(
         SQLiteOrchestrationEventStore(settings.orchestration_events_db))
     audit = OwnerV2DurableAudit(events)
     handoff = OwnerV2BrowserOAuth(
-        client_id=client, mfa_context=bindings["mfa_context"],
+        client_id=client,
         verify_id_token=lambda token: verify_id_token(token, client),
         authority_enabled=authority, events=events,
     )

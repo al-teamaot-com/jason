@@ -21,7 +21,6 @@ DRAFT = {
     "owner_group_object_id": AOT_OWNERS_GROUP,
     "max_session_seconds": 3600,
     "oauth_client_id": "",
-    "mfa_context": "",
     "approval_reference": "",
     "amendment_sha256": "",
 }
@@ -41,13 +40,13 @@ def test_exact_provenance_is_required_when_policy_is_adopted():
         validate_authority_document(amended)
     amended["approval_reference"] = "teams:trusted-review-record"
     amended["amendment_sha256"] = "a" * 64
-    with pytest.raises(PermissionError, match="MFA_BINDING"):
+    with pytest.raises(PermissionError, match="CLIENT_BINDING"):
         validate_authority_document(amended)
-    amended.update(oauth_client_id="11111111-2222-4333-8444-555555555555", mfa_context="c12")
+    amended.update(oauth_client_id="11111111-2222-4333-8444-555555555555")
     assert validate_authority_document(amended) is True
-    for change in ({"mfa_context": "c0"}, {"mfa_context": "c100"},
-                   {"oauth_client_id": "any"}, {"mfa_context": None}):
-        with pytest.raises(PermissionError, match="MFA_BINDING"):
+    for change in ({"oauth_client_id": "any"}, {"oauth_client_id": None},
+                   {"oauth_client_id": "00000000-0000-0000-0000-000000000000"}):
+        with pytest.raises(PermissionError, match="CLIENT_BINDING"):
             validate_authority_document({**amended, **change})
 
 

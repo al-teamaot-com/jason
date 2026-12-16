@@ -14,7 +14,7 @@ from typing import Any, Callable, Mapping
 from urllib.parse import urlencode
 
 from .owners_api_v2 import AOT_TENANT, _Subject
-from .owners_api_v2_step_up import FreshEntraMfaStepUp
+from .owners_api_v2_step_up import EntraSessionConfirmation
 
 ORIGIN = "https://mcp-jason.teamaot.com"
 CALLBACK = ORIGIN + "/owner-api-v2/callback"
@@ -31,15 +31,14 @@ class _Challenge:
 class OwnerV2BrowserOAuth:
     """Keep only bounded, short-lived, single-use state in this MCP process."""
 
-    def __init__(self, *, client_id: str, mfa_context: str,
+    def __init__(self, *, client_id: str,
                  verify_id_token: Callable[[str], Mapping[str, Any] | None],
                  authority_enabled: Callable[[], bool], events,
                  clock: Callable[[], float] = time.time):
         self._client = client_id
-        self._context = mfa_context
         self._verify = verify_id_token
         self._authority = authority_enabled
-        self._mfa = FreshEntraMfaStepUp(mfa_context=mfa_context, spent_proofs=events)
+        self._confirmation = EntraSessionConfirmation(spent_proofs=events)
         self._clock = clock
         self._lock = Lock()
         self._links: dict[str, _Challenge] = {}
@@ -76,16 +75,14 @@ class OwnerV2BrowserOAuth:
             if not link or self._clock() >= link.expires:
                 raise PermissionError("OWNER_V2_LINK_INVALID")
             self._flows[cookie] = _Challenge(link.subject, link.expires, state, nonce)
-        claims = {"id_token": {
-            "acrs": {"essential": True, "value": self._context},
-            "auth_time": {"essential": True}, "amr": {"essential": True},
-            "sid": {"essential": True},
-        }}
+        # No prompt, max_age or requested authentication method. Microsoft
+        # handles normal SSO, interaction, MFA and Conditional Access decisions.
+        claims = {"id_token": {"sid": {"essential": True}}}
         query = urlencode({
             "client_id": self._client, "response_type": "id_token",
             "response_mode": "form_post", "scope": "openid profile",
             "redirect_uri": CALLBACK, "state": state, "nonce": nonce,
-            "max_age": "300", "claims": json.dumps(claims),
+            "claims": json.dumps(claims),
         })
         return f"https://login.microsoftonline.com/{AOT_TENANT}/oauth2/v2.0/authorize?{query}", cookie
 
@@ -111,12 +108,12 @@ class OwnerV2BrowserOAuth:
                 or type(claims.get("nbf")) is not int or claims["nbf"] > now
                 or now >= flow.expires):
             raise PermissionError("OWNER_V2_BROWSER_IDENTITY_INVALID")
-        deadline = self._mfa.consume_verified(
+        deadline = self._confirmation.consume_verified(
             claims=claims, tenant_id=subject.tenant, user_oid=subject.oid,
             oauth_client_id=subject.client, now=now,
         )
         if not deadline:
-            raise PermissionError("OWNER_V2_FRESH_MFA_REQUIRED")
+            raise PermissionError("OWNER_V2_CONFIRMATION_REQUIRED")
         self._require_authority()
         with self._lock:
             if self._verifying.pop(csrf_cookie, None) is not flow:

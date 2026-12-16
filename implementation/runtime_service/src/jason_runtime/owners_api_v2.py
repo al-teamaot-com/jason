@@ -26,7 +26,7 @@ class SignedClaimsVerifier(Protocol):
 
 
 class InteractiveActivationVerifier(Protocol):
-    """Consume a server-verified, MFA-backed one-time activation challenge."""
+    """Consume a server-verified, Entra-backed one-time activation challenge."""
 
     def consume(self, *, proof: str, tenant_id: str, user_oid: str,
                 oauth_client_id: str, now: float) -> bool: ...
@@ -65,7 +65,7 @@ class _Lease:
 class OwnerAdminModeGateway:
     """Short-lived Owner-only API boundary, separate from Jason governance.
 
-    A trusted Entra verifier and MFA step-up service are necessary dependencies.
+    A trusted Entra verifier and confirmation service are necessary dependencies.
     No Owner sessions survive a process restart. A future trusted web/MCP
     boundary must keep opaque lease secrets out of model-visible tool results,
     e.g. in a protected HttpOnly session cookie.
@@ -164,7 +164,7 @@ class OwnerAdminModeGateway:
     def activate(self, *, bearer_token: str, activation_proof: str) -> str:
         """Issue an opaque lease only after an independently verified step-up.
 
-        The activation_proof is consumed by a trusted interactive MFA service,
+        The activation_proof is consumed by a trusted interactive Entra service,
         never evaluated as a literal chat passphrase or self-issued access code.
         """
         self._require_authority()

@@ -1,8 +1,8 @@
 """Server-side bridge for Jason MCP to a separately activated Owner V2 session.
 
 Inert until registered by a later exact authorized release. An independent,
-trusted browser/OAuth callback must invoke activate() after verified MFA. Do
-NOT expose that callback, the MFA proof or lease secret as a model-facing tool.
+trusted browser/OAuth callback must invoke activate() after verified Entra sign-in. Do
+NOT expose that callback, the sign-in proof or lease secret as a model-facing tool.
 Subsequent MCP tools use the existing signed Entra bearer; no opaque Admin Mode
 lease ever appears in chat/tool input/output.
 """
@@ -50,7 +50,7 @@ class OwnerV2SessionBridge:
     def activate_after_browser_signin(
         self, *, bearer_token: str, handoff,
     ) -> Mapping[str, Any]:
-        """Model-facing API takes NO MFA proof or lease from user input.
+        """Model-facing API takes NO sign-in proof or lease from user input.
 
         The browser proof is stored only inside the server and can be claimed
         once for the same freshly signed Entra human from the MCP request.

@@ -45,7 +45,7 @@ def test_owner_session_browser_and_provider_boundary(tmp_path, monkeypatch):
     client = "11111111-2222-4333-8444-555555555555"
     now = int(time.time())
     signing = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    policy = {"oauth_client_id": client, "mfa_context": "c7"}
+    policy = {"oauth_client_id": client}
     active = [None]
     reads = []
     directory = SimpleNamespace(
@@ -92,8 +92,8 @@ def test_owner_session_browser_and_provider_boundary(tmp_path, monkeypatch):
         cookie = start.headers["set-cookie"].lower()
         assert "httponly" in cookie and "secure" in cookie and "samesite=none" in cookie
         query = parse_qs(urlsplit(start.headers["location"]).query)
-        claims = dict(common, aud=client, amr=["mfa"], acrs=["c7"], auth_time=now - 15,
-                      nonce=query["nonce"][0])
+        assert not {"prompt", "max_age"}.intersection(query)
+        claims = dict(common, aud=client, nonce=query["nonce"][0])
         proof = jwt.encode(claims, signing, algorithm="RS256")
         callback = query["redirect_uri"][0]
         form = dict(state=query["state"][0], id_token=proof)
@@ -119,20 +119,27 @@ def test_owner_session_browser_and_provider_boundary(tmp_path, monkeypatch):
         assert server.owners_api_v2_deactivate() == {"adminMode": "inactive"}
         assert server.owners_api_v2_discover_operations("autotask")["status"] == "denied"
 
-        # Even with a fresh nonce and a newly signed token a silent refresh
-        # must not resurrect the session after explicit deactivation.
+        # A previous signed ID token is invalid even with a new state and cookie.
         retry = request(server.owners_api_v2_signin_link()["url"], ORIGIN)
         fresh = parse_qs(urlsplit(retry.headers["location"]).query)
-        renewed = jwt.encode({**claims, "nonce": fresh["nonce"][0], "jti": "new-jwt"},
-                             signing, algorithm="RS256")
-        retry_form = urlencode({"state": fresh["state"][0], "id_token": renewed})
+        retry_form = urlencode({"state": fresh["state"][0], "id_token": proof})
         retry_cookie = retry.headers["set-cookie"].split(";")[0]
         denial = request(callback, args[1], retry_form, retry_cookie)
-        assert denial.status_code == 403 and renewed not in denial.text
+        assert denial.status_code == 403 and proof not in denial.text
         assert server.owners_api_v2_activate()["status"] == "denied"
 
+        # A new deliberate confirmation may reuse the same Microsoft sign-in.
+        again = request(server.owners_api_v2_signin_link()["url"], ORIGIN)
+        next_query = parse_qs(urlsplit(again.headers["location"]).query)
+        next_token = jwt.encode({**claims, "nonce": next_query["nonce"][0], "auth_time": now - 7200},
+                                signing, algorithm="RS256")
+        next_form = urlencode({"state": next_query["state"][0], "id_token": next_token})
+        assert request(callback, args[1], next_form,
+                       again.headers["set-cookie"].split(";")[0]).status_code == 200
+        assert server.owners_api_v2_activate()["adminMode"] == "active"
+
         # Cached runtime bindings must never follow a different Root policy.
-        active[0] = {**policy, "mfa_context": "c8"}
+        active[0] = {**policy, "oauth_client_id": oid}
         assert server.owners_api_v2_signin_link()["status"] == "unavailable"
         assert reads == []
     finally:

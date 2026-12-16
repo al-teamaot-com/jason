@@ -10073,7 +10073,7 @@ def _owners_v2_signed_mcp_bearer() -> str:
 
 @mcp.tool()
 def owners_api_v2_signin_link() -> dict[str, Any]:
-    """Offer interactive MFA for the current Entra session for Owners API V2.
+    """Offer interactive confirmation through the current Entra session.
 
     This is independent of Jason approvals. Opening the link alone does not
     activate Admin Mode, and it cannot be used until Root adopts the policy.
@@ -10096,7 +10096,7 @@ def owners_api_v2_signin_link() -> dict[str, Any]:
 
 @mcp.tool()
 def owners_api_v2_activate() -> dict[str, Any]:
-    """Activate temporary Owner Admin Mode AFTER separate browser MFA.
+    """Activate temporary Owner Admin Mode after verified browser confirmation.
 
     No proof, secret or user-supplied identity input. This is a human
     authenticated session, not a Jason capability grant or operation approval.
