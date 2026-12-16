@@ -509,3 +509,32 @@ def test_readback_transport_failure_keeps_receipt_and_safe_diagnostics():
     assert details["http_status"] == 503 and details["provider_trace_id"] == "trace-123"
     assert "raw private error" not in str(details)
     assert len([x for x in c._transport.calls if x["method"] == "POST"]) == 1
+
+
+@pytest.mark.parametrize("accepted", [False, True])
+def test_diagnostic_audit_failure_cannot_make_a_consumed_write_retryable(accepted):
+    from orchestrator.service import ProviderOutcomeIndeterminate
+
+    class FailedAudit(Audit):
+        def record(self, event_type, context, details):
+            if event_type in {"connector.mutation.failed", "connector.mutation.verification_pending"}:
+                raise RuntimeError("diagnostic sink unavailable")
+            super().record(event_type, context, details)
+
+    class Unavailable(Transport):
+        def request(self, **kw):
+            if not accepted and kw["method"] == "POST":
+                self.calls.append(kw)
+                raise ConnectorTransportError("uncertain write", status_code=500)
+            if accepted and kw["url"].endswith("/NewWidgets/123"):
+                raise ConnectorTransportError("read unavailable", status_code=503)
+            return super().request(**kw)
+
+    c = connector(Unavailable())
+    c._audit = FailedAudit()
+    error = AutotaskReadbackPending if accepted else ProviderOutcomeIndeterminate
+    with pytest.raises(error):
+        c.execute_governed_execution(c.prepare_governed_execution(
+            request("create", {"name": "New", "parentID": 1})))
+    assert len([x for x in c._transport.calls if x["method"] == "POST"]) == 1
+    assert [x[0] for x in c._audit.events].count("connector.mutation.accepted") == int(accepted)

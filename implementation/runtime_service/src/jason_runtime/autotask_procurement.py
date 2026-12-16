@@ -669,14 +669,18 @@ class AutotaskProductionProcurementConnector(AutotaskProcurementMutationConnecto
             )
         except Exception as exc:
             status = getattr(exc, "status_code", None)
-            self._audit_mutation_event("connector.mutation.failed", request,
-                                       error_type=type(exc).__name__,
-                                       transport_error=exc)
-            if verify is not None and not (
-                isinstance(status, int) and 400 <= status < 500 and status != 408
-            ):
-                raise ProviderOutcomeIndeterminate("Autotask write outcome unknown") from exc
-            raise
+            try:
+                self._audit_mutation_event("connector.mutation.failed", request,
+                                           error_type=type(exc).__name__,
+                                           transport_error=exc)
+            finally:
+                # A diagnostic sink failure must not change the write's outcome
+                # classification or make an uncertain consumed action retryable.
+                if verify is not None and not (
+                    isinstance(status, int) and 400 <= status < 500 and status != 408
+                ):
+                    raise ProviderOutcomeIndeterminate("Autotask write outcome unknown") from exc
+                raise exc
         if response is None:
             response = {}
         if verify is None:
@@ -708,10 +712,12 @@ class AutotaskProductionProcurementConnector(AutotaskProcurementMutationConnecto
                 proof["verificationKind"] = "provider_write_verified"
                 self._audit_mutation_event("connector.mutation.completed", request)
             except Exception as exc:
-                self._audit_mutation_event("connector.mutation.verification_pending", request,
-                                           error_type=type(exc).__name__,
-                                           transport_error=exc)
-                raise AutotaskReadbackPending("Autotask accepted, verification pending") from exc
+                try:
+                    self._audit_mutation_event("connector.mutation.verification_pending", request,
+                                               error_type=type(exc).__name__,
+                                               transport_error=exc)
+                finally:
+                    raise AutotaskReadbackPending("Autotask accepted, verification pending") from exc
         proof.update(entity=entity, operation=operation, providerAccepted=True)
         return ConnectorResult(
             capability=OWNER_GENERIC_PROVIDER_OPERATION, provider=self.provider_name,
