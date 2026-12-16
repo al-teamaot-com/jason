@@ -156,7 +156,9 @@ class InvoiceFiling:
         # A conflicting pair in one window must be reviewed before either
         # version becomes canonical. Do not choose the first email by order.
         versions = {}
-        for row in evidence.values():
+        fresh = [d for d in report["business_documents"] if d["document_type"] == "invoice"]
+        mismatched = {d["source_key"] for d in fresh if evidence.get(d["source_key"]) != d}
+        for row in [*evidence.values(), *fresh]:
             invoice = (row["vendor_id"], row["invoice_number"].casefold(), row["document_date"])
             versions.setdefault(invoice, set()).add(tuple(a.get("sha256") for a in row["attachment_metadata"]))
         outcome = {"filed": 0, "reused": 0, "review": 0, "exceptions": []}
@@ -165,7 +167,7 @@ class InvoiceFiling:
                 continue
             key = doc["source_key"]
             try:
-                _check(evidence.get(key) == doc, "discovery_changed")
+                _check(key not in mismatched, "discovery_changed")
                 invoice = (doc["vendor_id"], doc["invoice_number"].casefold(), doc["document_date"])
                 _check(len(versions[invoice]) == 1, "conflicting_attachments")
                 plan, _ = self._prepare(doc, policy, run_date, report)
@@ -258,7 +260,8 @@ class InvoiceFiling:
         folder = _segment(mapping.get("folder_name", vendor))
         _check(not any(x.strip().casefold() in v.casefold()
                        for x in cfg["excluded_vendors"] for v in (vendor, folder)), "excluded_vendor")
-        _check(isinstance(mapping.get("billing_senders"), list) and doc["sender"]
+        _check(h.get("sender_verified") is True
+               and isinstance(mapping.get("billing_senders"), list) and doc["sender"]
                and doc["sender"].casefold() in [s.casefold() for s in mapping["billing_senders"]],
                "unverified_sender")
         issued, number = h["invoice_date"], _segment(h["invoice_number"])
