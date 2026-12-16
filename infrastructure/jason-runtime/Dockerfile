@@ -23,6 +23,10 @@ RUN python -m pip install --no-cache-dir \
     && chown -R 0:1000 /app/implementation /app/config \
     && chmod -R go-w,g+rX /app/implementation /app/config
 
+# Only an opt-in auxiliary build needs the financial component's PDF reader.
+ARG JASON_FINANCIAL_PDF_READER=0
+RUN if [ "$JASON_FINANCIAL_PDF_READER" = 1 ]; then python -m pip install --no-cache-dir pypdf==6.21.4; fi
+
 USER 1000:1000
 
 EXPOSE 8080

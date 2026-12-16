@@ -20,6 +20,26 @@ _CANONICAL_REQUIRED = {"site_url", "library", "invoice_root", "year_folder_strat
                        "filename_template"}
 
 
+def finance_service_scope(policy: Mapping[str, Any]) -> dict[str, Any]:
+    """Accept the original single mailbox or an exact manifest-bound list."""
+    service = policy.get("service_identity")
+    boxes = policy.get("approved_mailboxes")
+    if (not isinstance(service, dict) or "mailboxes" in service
+            or not isinstance(boxes, list) or not 1 <= len(boxes) <= 100
+            or any(not isinstance(m, str) or m != m.strip().casefold()
+                   or not re.fullmatch(r"[^@\s,*?]+@[^@\s,*?]+", m) for m in boxes)):
+        raise ValueError("exact approved finance mailboxes required")
+    if "approved_mailboxes_sha256" not in service:
+        if boxes != [service.get("mailbox")]:
+            raise ValueError("one exact approved finance mailbox required")
+        return dict(service, enabled=policy["enabled"])
+    digest = hashlib.sha256("\n".join(boxes).encode("utf-8")).hexdigest()
+    if ("mailbox" in service or boxes != sorted(set(boxes))
+            or service["approved_mailboxes_sha256"] != digest):
+        raise ValueError("exact approved finance mailbox list changed")
+    return dict(service, enabled=policy["enabled"], mailboxes=tuple(boxes))
+
+
 def validate_policy(policy: Mapping[str, Any]) -> dict[str, Any]:
     """Reject unverified identity claims and invalid operational configuration."""
     if policy.get("schema_version") != 1 or type(policy.get("enabled")) is not bool:
@@ -171,12 +191,14 @@ def discover(
             if not msg.get("has_attachments") and not any(k in str(msg.get("subject") or "").casefold() for k in keywords):
                 continue
             detailed = read(mailbox=mailbox, message_id=mid)
-            if detailed.get("mailbox") != mailbox or not isinstance(detailed.get("item"), dict):
+            if (detailed.get("mailbox") != mailbox or not isinstance(detailed.get("item"), dict)
+                    or detailed["item"].get("id", mid) != mid):
                 raise ValueError("provider exact message read violated mailbox boundary")
             attachment_data = attachments(mailbox=mailbox, message_id=mid, page_size=25)
-            if attachment_data.get("mailbox") != mailbox or not isinstance(attachment_data.get("items"), list):
+            if (attachment_data.get("mailbox") != mailbox or attachment_data.get("message_id", mid) != mid
+                    or not isinstance(attachment_data.get("items"), list)):
                 raise ValueError("provider attachment metadata violated mailbox boundary")
-            if len(attachment_data["items"]) >= 25:
+            if len(attachment_data["items"]) >= 25 or attachment_data.get("has_more"):
                 deferred += 1  # bounded attachment metadata may be incomplete
                 continue
             files = [a for a in attachment_data["items"] if not a.get("is_inline") and
@@ -195,6 +217,12 @@ def discover(
                     or not verify_mapping_evidence(mapping)):
                 deferred += 1
                 continue
+            if is_invoice and mapping.get("billing_account_sha256"):
+                sender = str(msg.get("sender") or "").casefold()
+                if (not sender or sender != str(detailed["item"].get("sender") or "").casefold()
+                        or sender not in {s.casefold() for s in mapping.get("billing_senders", [])}):
+                    deferred += 1
+                    continue
             if is_invoice and (verify_canonical_destination is None
                     or not verify_canonical_destination(p["canonical_invoice"])):
                 deferred += 1
@@ -221,6 +249,9 @@ def discover(
                             or not re.fullmatch(r"[0-9a-f]{64}", digest["sha256"])):
                         raise ValueError("governed attachment hash mismatch")
                     entry.update(sha256=digest["sha256"], hash_status="verified")
+                    if is_invoice and p.get("invoice_filing", {}).get("enabled") is True:
+                        entry["attachment_id"] = aid
+                        entry["size_bytes"] = digest.get("size_bytes")
                 verified_files.append(entry)
             if files and all(f["hash_status"] == "verified" for f in verified_files):
                 hashed_documents += 1
@@ -262,6 +293,11 @@ def discover(
                 } if is_invoice else None),
                 "attachment_metadata": verified_files,
             }
+            if is_invoice and p.get("invoice_filing", {}).get("enabled") is True:
+                record["canonical_invoice_handoff"].update(
+                    bill_to_legal_owner=facts["bill_to_legal_owner"],
+                    window_key=_digest(mailbox, start, end),
+                )
             items.append(record)
         next_cursor = result.get("next_page_cursor")
         if next_cursor:

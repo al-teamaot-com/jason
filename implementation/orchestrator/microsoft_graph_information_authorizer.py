@@ -73,8 +73,10 @@ def _trusted_scoped_service_mail_request(
     requested_mailbox = request.arguments.get("mailbox")
     if not isinstance(requested_mailbox, str):
         return False
-    if (requested_mailbox.strip().casefold() != scope.get("mailbox")
-            or request.client_id != scope.get("client_id")):
+    mailbox = requested_mailbox.strip().casefold()
+    matches = mailbox == scope.get("mailbox") or (
+        isinstance(scope.get("mailboxes"), tuple) and mailbox in scope["mailboxes"])
+    if not matches or request.client_id != scope.get("client_id"):
         return False
     binding = bindings.find_active_by_jason_identity(
         jason_identity_id=request.principal_id
