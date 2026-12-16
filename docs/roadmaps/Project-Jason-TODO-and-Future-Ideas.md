@@ -631,6 +631,25 @@ When complete, document the implementation, tests, capability changes, and remai
 
 ---
 
+### TODO-OPS-015 — Monthly client address and location confirmation
+
+- **Priority:** P2
+- **Status:** Proposed
+- **Risk level:** Moderate
+- **Idea:** Establish a monthly process to confirm the current physical/service addresses and locations of active AOT clients, including multiple locations where applicable.
+- **Why it matters:** Reliable client locations support accurate service delivery and reduce reliance on stale or inconsistent records.
+- **Why not now:** The monthly process, authoritative confirmation sources, and operational verification have not yet been established.
+- **Prerequisites:** Identify active clients and locations; reuse existing authorized Autotask, IT Glue, and other suitable records; identify reliable evidence for confirming current addresses; and reuse an existing permitted scheduler, workflow, and audit record where practical.
+- **Autonomous engineering readiness:** Not reviewed
+- **Approved scope:** Record and evaluate this to-do. Existing authorization and client communication policies continue to govern any future client outreach or changes to records.
+- **Authority basis:** AOT Owner requested this to-do on 2026-12-16. The request does not itself establish a live schedule or authorize production deployment.
+- **Required capabilities:** Monthly review of in-scope clients and their locations; evidence-backed confirmation of each address; last-confirmed date and source; visibility of missing, conflicting, or unconfirmed addresses; and follow-up through the existing governed workflow. Matching two internal systems alone must not be treated as proof that an address is still current.
+- **Acceptance test:** Demonstrate a monthly review, including a client with multiple locations, that records which addresses were confirmed and when, identifies those needing follow-up, handles authorized corrections or outreach through existing policies, and produces a usable staff-facing result. Verify an actual completed review before marking this item implemented.
+- **Open questions:** Which existing sources or client-confirmation methods are authoritative for each location, and how should unresolved exceptions be routed?
+- **Decision owner:** AOT Owner / Technology Steward
+- **Review trigger:** Review through the existing TODO process as soon as the appropriate sources and workflow can be identified.
+- **Related idea:** [Client/account master-data reconciliation](https://github.com/al-teamaot-com/jason/issues/877#issuecomment-5981613306).
+
 ## Internal knowledge and documentation controls
 
 ### TODO-KNOW-001 — AOT-wide IT Glue internal knowledge scope
