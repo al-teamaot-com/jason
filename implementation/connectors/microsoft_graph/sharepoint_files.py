@@ -2,11 +2,16 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import re
 from time import sleep
 from typing import Any, Callable, Mapping, Protocol
 from urllib.parse import quote, urlsplit
 
 from connectors.core.contracts import ConnectorTransportError, HttpTransport
+
+
+class FileCreateIndeterminate(ConnectorTransportError):
+    """The upload was attempted. Inspect the target before any retry."""
 
 
 class TenantTokenProvider(Protocol):
@@ -21,7 +26,7 @@ class SharePointFileClient:
     timeout_seconds: float = 30.0
     max_attempts: int = 3
     max_retry_delay_seconds: float = 10.0
-    max_download_bytes: int = 16 * 1024 * 1024
+    max_download_bytes: int = 15 * 1024 * 1024
     sleeper: Callable[[float], None] = field(default=sleep, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -107,6 +112,7 @@ class SharePointFileClient:
         if not drive or not item:
             raise ValueError("drive_id and item_id are required")
         url = f"{self.base_url}/drives/{drive}/items/{item}/children?$top=200"
+        expected_path = urlsplit(url).path
         values: list[Mapping[str, Any]] = []
         pages = 0
         while url:
@@ -118,10 +124,13 @@ class SharePointFileClient:
             if not isinstance(raw, list):
                 raise ConnectorTransportError("SharePoint children response is invalid")
             for entry in raw:
-                if isinstance(entry, Mapping):
-                    values.append(dict(entry))
+                if not isinstance(entry, Mapping):
+                    raise ConnectorTransportError("invalid SharePoint folder entry")
+                values.append(dict(entry))
             nxt = data.get("@odata.nextLink")
-            url = str(nxt).strip() if isinstance(nxt, str) and nxt.strip() else ""
+            if nxt is not None and (not isinstance(nxt, str) or urlsplit(nxt).path != expected_path):
+                raise ConnectorTransportError("SharePoint continuation changed folder")
+            url = nxt or ""
         return tuple(values)
 
     def download_file(self, *, tenant_id: str, drive_id: str, item_id: str) -> bytes:
@@ -139,6 +148,44 @@ class SharePointFileClient:
             url=f"{self.base_url}/drives/{quote(drive_id.strip(), safe='')}/items/{quote(parent_id.strip(), safe='')}/children",
             body={"name": folder_name, "folder": {}, "@microsoft.graph.conflictBehavior": "fail"},
         )
+
+    def create_file(self, *, tenant_id: str, drive_id: str, parent_id: str,
+                    name: str, content: bytes, upload_host: str) -> Mapping[str, Any]:
+        """One bounded, create-only Graph session. Never PUT to an existing item."""
+        if (not isinstance(content, bytes) or not 0 < len(content) <= 8 * 1024 * 1024
+                or not re.fullmatch(r"[a-z0-9-]+\.sharepoint\.com", upload_host)
+                or not all(re.fullmatch(r"[\w!_-]+", part) for part in (drive_id, parent_id))
+                or not 0 < len(name) <= 255 or name != name.strip(" .")
+                or re.search(r'[\x00-\x1f"*:<>?/\\|#%]', name)):
+            raise ValueError("invalid bounded SharePoint file create")
+        session = self._request(
+            tenant_id=tenant_id, method="POST",
+            url=(f"{self.base_url}/drives/{quote(drive_id, safe='')}/items/"
+                 f"{quote(parent_id, safe='')}:/{quote(name, safe='')}:/createUploadSession"),
+            body={"item": {"name": name, "@microsoft.graph.conflictBehavior": "fail"}},
+        )
+        url = session.get("uploadUrl")
+        if not isinstance(url, str) or any(c.isspace() for c in url):
+            raise ConnectorTransportError("missing SharePoint upload URL")
+        target = urlsplit(url)
+        if (target.scheme != "https" or target.netloc.casefold() != upload_host
+                or not target.path.startswith("/") or target.fragment):
+            raise ConnectorTransportError("untrusted SharePoint upload URL")
+        # Session URLs contain temporary credentials. Never log them or forward
+        # the Graph bearer token. Reconcile ambiguous failures by readback.
+        length = len(content)
+        try:
+            result = self.transport.request(
+                method="PUT", url=url, binary_body=content, timeout_seconds=self.timeout_seconds,
+                headers={"Content-Type": "application/octet-stream",
+                         "Content-Range": f"bytes 0-{length - 1}/{length}"},
+            )
+        except ConnectorTransportError as error:
+            raise FileCreateIndeterminate("SharePoint create requires readback",
+                                          status_code=error.status_code) from None
+        if not isinstance(result, Mapping) or not result.get("id") or result.get("name") != name:
+            raise FileCreateIndeterminate("SharePoint create returned unexpected metadata")
+        return {"id": result["id"], "name": name}
 
     def move_and_rename(self, *, tenant_id: str, drive_id: str, item_id: str,
                         destination_parent_id: str, new_name: str) -> Mapping[str, Any]:

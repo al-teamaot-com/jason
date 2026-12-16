@@ -154,6 +154,11 @@ def _http_service(url: str) -> str | None:
     return hostname.strip().lower() if hostname else None
 
 
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, hdrs, newurl):
+        return None
+
+
 class UrlLibJsonHttpTransport:
     """Small reusable JSON HTTP transport for governed connectors.
 
@@ -169,6 +174,7 @@ class UrlLibJsonHttpTransport:
         headers: Mapping[str, str],
         params: Mapping[str, Any] | None = None,
         json: Mapping[str, Any] | None = None,
+        binary_body: bytes | None = None,
         timeout_seconds: float = 30.0,
         response_metadata: MutableMapping[str, str] | None = None,
     ) -> Any:
@@ -180,7 +186,12 @@ class UrlLibJsonHttpTransport:
             )
             target = f"{target}{'&' if '?' in target else '?'}{query}"
 
-        payload = None
+        if binary_body is not None and (
+            json is not None or method.upper().strip() != "PUT"
+            or not isinstance(binary_body, bytes) or not 0 < len(binary_body) <= 8 * 1024 * 1024
+        ):
+            raise ValueError("expected one bounded binary PUT body")
+        payload = binary_body
         request_headers = {str(key): str(value) for key, value in headers.items()}
         if json is not None:
             payload = json_module.dumps(dict(json), separators=(",", ":")).encode("utf-8")
@@ -196,7 +207,11 @@ class UrlLibJsonHttpTransport:
         effective_timeout = bounded_transport_timeout(timeout_seconds)
         deadline_limited = effective_timeout < timeout_seconds
         try:
-            with urlopen(request, timeout=effective_timeout) as response:
+            # A preauthenticated binary upload must never follow a redirect.
+            open_request = urlopen if binary_body is None else build_opener(_NoRedirect).open
+            with open_request(request, timeout=effective_timeout) as response:
+                if binary_body is not None and response.status != 201:
+                    raise ConnectorTransportError("binary create was not confirmed")
                 provider_trace_id = _provider_trace_id(response.headers)
                 if provider_trace_id and response_metadata is not None:
                     response_metadata["provider_trace_id"] = provider_trace_id
@@ -268,10 +283,6 @@ class UrlLibJsonHttpTransport:
                 doseq=True,
             )
             target = f"{target}{'&' if '?' in target else '?'}{query}"
-
-        class _NoRedirect(HTTPRedirectHandler):
-            def redirect_request(self, req, fp, code, msg, hdrs, newurl):
-                return None
 
         opener = build_opener(_NoRedirect)
         original_host = (_http_service(target) or "").casefold()

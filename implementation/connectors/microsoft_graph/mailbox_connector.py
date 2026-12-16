@@ -73,11 +73,49 @@ class MicrosoftGraphMailboxConnector:
             raise ConnectorAuthorizationError(
                 "The requested mailbox is not approved for governed mail read."
             )
-        if service_scope is not None and mailbox != service_scope.get("mailbox"):
+        if service_scope is not None and mailbox != service_scope.get("mailbox") and not (
+                isinstance(service_scope.get("mailboxes"), tuple) and mailbox in service_scope["mailboxes"]):
             raise ConnectorAuthorizationError(
                 "Financial service mailbox outside exact approved identity scope."
             )
         return mailbox
+
+    def verified_file_for_transfer(self, request: ConnectorRequest, *,
+                                   action: ConnectorRequest, tenant_id: str,
+                                   expected_sha256: str) -> bytes:
+        """Internal transfer only, called inside a separately governed action.
+
+        Never register this as a read operation or expose bytes via execute().
+        Require the original service's live mail boundary as well.
+        """
+        import hashlib
+        import re
+        context = request.context
+        scope = (self.service_scopes() if self.service_scopes else {}).get(context.principal_id)
+        execution = action.context
+        if (execution.mode != "execute" or execution.requester_kind != "service"
+                or execution.capability != "documentation.invoice.file"
+                or execution.principal_id != context.principal_id
+                or execution.client_id != context.client_id
+                or execution.organization_id != context.organization_id
+                or action.arguments.get("sha256") != expected_sha256
+                or action.arguments.get("tenant_id") != tenant_id
+                or any(action.arguments.get(k) != request.arguments.get(k)
+                       for k in ("mailbox", "message_id", "attachment_id", "max_bytes"))
+                or not scope or context.requester_kind != "service" or context.mode != "observe"
+                or context.capability != "microsoft_graph.mail.attachment.hash.read"
+                or self._tenant(context, scope) != tenant_id
+                or not re.fullmatch(r"[0-9a-f]{64}", expected_sha256)):
+            raise ConnectorAuthorizationError("exact financial service mail binding required")
+        mailbox = self._mailbox(request, scope)
+        args = request.arguments
+        data = self.reader._embedded_file(
+            microsoft_tenant_id=tenant_id, mailbox=mailbox, message_id=args["message_id"],
+            attachment_id=args["attachment_id"], max_bytes=args["max_bytes"],
+        )
+        if hashlib.sha256(data).hexdigest() != expected_sha256:
+            raise ConnectorAuthorizationError("source attachment changed")
+        return data
 
     def execute(self, request: ConnectorRequest) -> ConnectorResult:
         require_capability(request, self.capabilities)
