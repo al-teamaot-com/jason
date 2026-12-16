@@ -79,7 +79,7 @@ def _pdf_matches(data, handoff):
 
 @dataclass(frozen=True)
 class InvoiceFiling:
-    """Dormant adapter for the existing action port and Central Orchestrator.
+    """Service adapter for the existing action port and Central Orchestrator.
 
     Only the service may request a transfer from the verified audit. An
     approved plan binds the invoice, mailbox, folder and exact policy bytes.
@@ -96,7 +96,7 @@ class InvoiceFiling:
 
     capability = "documentation.invoice.file"
     capabilities = frozenset({capability})
-    provider_name = "microsoft_graph_sharepoint"
+    provider_name = "microsoft_graph_sharepoint_write"
 
     def invoker(self):
         from orchestrator.connector_invoker import GovernedConnectorCapabilityInvoker
@@ -199,7 +199,8 @@ class InvoiceFiling:
         if (ctx.mode != "execute" or ctx.capability != self.capability
                 or ctx.requester_kind != "service" or ctx.organization_id != "aot"
                 or ctx.principal_id != self.mail_context.principal_id
-                or ctx.client_id != self.mail_context.client_id):
+                or ctx.client_id != self.mail_context.client_id
+                or self.scope.policy_id not in ctx.policy_ids):
             raise PermissionError("exact financial service required")
         policy = json.loads(self.policy_path.read_text())
         # Re-read the verified evidence. Caller-supplied document facts,
@@ -285,17 +286,6 @@ class InvoiceFiling:
         _check(host.scheme == "https" and re.fullmatch(r"[a-z0-9-]+\.sharepoint\.com", host.netloc)
                and not host.query and not host.fragment, "invalid_site")
 
-        def event(kind, **details):
-            payload = {**ref, **details}
-            signature = state.event(run_date, datetime.now(timezone.utc), kind, payload)
-            self.audit.append("financial.invoice." + kind, {
-                "execution_id": "invoice-" + signature[:32], "event_sha256": signature,
-                "organization_id": self.mail_context.organization_id,
-                "principal_id": service["subject_id"], "correlation_id": self.mail_context.correlation_id,
-                "capability_name": "documentation.invoice.file",
-                "stage": "invoking" if kind.endswith("_intent") else "completed", "details": payload,
-            })
-
         def at(path, parent, kind, expected=None):
             item = self.files.get_item_by_path(**scope, path=path)
             parent_ref = item.get("parentReference") or {}
@@ -326,6 +316,18 @@ class InvoiceFiling:
         def transfer(action: ConnectorRequest):
             if not isinstance(action, ConnectorRequest) or action.arguments != plan:
                 raise PermissionError("exact invoice transfer required")
+
+            def event(kind, **details):
+                payload = {**ref, **details}
+                signature = state.event(run_date, datetime.now(timezone.utc), kind, payload)
+                self.audit.append("financial.invoice." + kind, {
+                    "execution_id": "invoice-" + signature[:32], "event_sha256": signature,
+                    "organization_id": self.mail_context.organization_id,
+                    "principal_id": service["subject_id"], "correlation_id": action.context.correlation_id,
+                    "capability_name": "documentation.invoice.file",
+                    "stage": "invoking" if kind.endswith("_intent") else "completed", "details": payload,
+                })
+
             data = self.mail.verified_file_for_transfer(
                 ConnectorRequest(context=self.mail_context, arguments=source),
                 action=action, tenant_id=tenant, expected_sha256=digest)

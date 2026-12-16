@@ -2160,7 +2160,10 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
         },
     )
     ticket_attention_relay = TicketAttentionRelay()
+    # Share the exact authorized mailbox connector only inside the auxiliary process.
+    finance_mail = []
     provider_read_invoker = build_provider_read_invoker(
+        on_mailbox_ready=finance_mail.append if maintenance_profile == "auxiliary" else None,
         secrets=openbao,
         transport=http_transport,
         audit=ConnectorEventAudit(orchestration_events),
@@ -3217,9 +3220,8 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
             actions=procurement_worker,
         )
 
-    # Optional read-only financial mail discovery uses the *existing* auxiliary
-    # process, JKD observe port and financial-statement audit. No new worker,
-    # scheduler, identity, grant, SQLite store or provider client is created.
+    # The auxiliary discovery worker remains read-only unless an independent
+    # owner promotion binds the exact filing policy and dedicated writer.
     financial_mail_discovery_maintenance = None
     if maintenance_profile == "auxiliary":
         finance_policy_path = os.getenv("JASON_FINANCIAL_DOCUMENT_DISCOVERY_POLICY_PATH", "").strip()
@@ -3264,13 +3266,31 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
                     execution_ledger=governed_execution_ledger,
                     promotion_store=None,  # observe-only; no write/promotions
                 )
+                finance_state = SQLiteFinancialStatementState(finance_state_path)
+                finance_reads = GovernedAutonomyReadPort(
+                    request_factory=finance_requests, orchestrator=orchestrator,
+                    client_id=service["client_id"],
+                    policy_id="aot-financial-document-discovery-read-v1")
+                filing = None
+                filing_config = finance_policy.get("invoice_filing", {})
+                if isinstance(filing_config, Mapping) and filing_config.get("enabled") is True:
+                    try:
+                        from .financial_invoice_runtime import bind_invoice_filing
+                        filing = bind_invoice_filing(
+                            policy=finance_policy, policy_path=Path(finance_policy_path),
+                            state=finance_state, reads=finance_reads,
+                            mail=finance_mail[0] if len(finance_mail) == 1 else None,
+                            promotion_db=settings.autonomy_promotion_db,
+                            providers=providers, invokers=invokers, audit=orchestration_events,
+                            transport=http_transport, openbao_url=settings.openbao_url, now=now)
+                    except Exception:
+                        # Continue discovery. The consumer refuses to report filing
+                        # success without the complete, authorized runtime binding.
+                        import logging
+                        logging.getLogger(__name__).error("Financial invoice filing activation refused")
                 financial_mail_discovery_maintenance = FinancialDocumentDiscoveryMaintenance(
-                    reads=GovernedAutonomyReadPort(
-                        request_factory=finance_requests, orchestrator=orchestrator,
-                        client_id=service["client_id"],
-                        policy_id="aot-financial-document-discovery-read-v1"),
-                    policy_path=Path(finance_policy_path),
-                    state=SQLiteFinancialStatementState(finance_state_path),
+                    reads=finance_reads, policy_path=Path(finance_policy_path),
+                    state=finance_state, invoice_filing=filing,
                     verify_mapping_evidence=reviewed_mapping_evidence,
                     verify_canonical_destination=verified_canonical_invoice_destination,
                 )

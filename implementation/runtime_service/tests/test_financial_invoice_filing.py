@@ -156,13 +156,13 @@ class FilingTests(unittest.TestCase):
     def approve_fixture(self):
         digest = sha256(self.state._canonical_event_bytes(self.cfg)).hexdigest()
         self.filer = InvoiceFiling(self.mail, self.context, SharePointFileClient(self.graph, self.graph),
-                                   digest, SimpleNamespace(execute=self.execute), "approved-test-scope",
+                                   digest, SimpleNamespace(execute=self.execute), SimpleNamespace(policy_id="reviewed"),
                                    SimpleNamespace(append=lambda *v: self.events.append(v)), self.path, self.state)
 
     def execute(self, scope, capability, plan):
         # Simulate the approved action port, exercise the real shared invoker,
         # plan digest, re-preparation, and provider response projection.
-        assert scope == "approved-test-scope" and capability == "documentation.invoice.file"
+        assert scope.policy_id == "reviewed" and capability == "documentation.invoice.file"
         assert plan["mailbox"] == MAIL and plan["attachment_id"] == "a1"
         assert plan["destination"] == PATH + "/" + FILE and plan["conflict_behavior"] == "fail"
         self.plans.append(plan)
@@ -313,7 +313,7 @@ class FilingTests(unittest.TestCase):
     def test_changed_action_rejected(self):
         self.run_window()
         self.graph.writes.clear()
-        ctx = replace(self.context, mode="execute", capability=self.filer.capability)
+        ctx = replace(self.context, mode="execute", capability=self.filer.capability, policy_ids=("reviewed",))
         plan = self.plans[0]
         prepared = self.filer.prepare_governed_execution(ConnectorRequest(ctx, plan))
         with self.assertRaises(PermissionError):
@@ -405,3 +405,220 @@ class FilingTests(unittest.TestCase):
                 client.request(**kw)
             with self.assertRaises(ValueError):
                 client.request(**kw, json={})
+
+
+TENANT = "00000000-0000-4000-8000-000000000001"
+SUBJECT = "jason-test-finance"
+
+
+class ScheduledGraph(Graph):
+    """Only the HTTP layer and token acquisition are simulated for Graph."""
+    def access_token_for_tenant(self, *, microsoft_tenant_id):
+        assert microsoft_tenant_id == TENANT
+        return "fake"
+
+    def request(self, *, method, url, headers, **kw):
+        if "/users/" in url:
+            assert method == "GET" and "/users/finance%40example.invalid/messages" in url
+            assert headers["Authorization"] == "Bearer fake"
+            message = {"id": "message", "subject": "Invoice", "hasAttachments": True,
+                       "receivedDateTime": "2026-12-14T14:00:00Z",
+                       "from": {"emailAddress": {"address": "billing@example.invalid"}}}
+            if url.endswith("/messages"):
+                assert kw["params"]["$filter"] == (
+                    "receivedDateTime ge 2026-12-14T05:00:00+00:00 and "
+                    "receivedDateTime le 2026-12-15T05:00:00+00:00")
+                return {"value": [message]}
+            if url.endswith("/message"):
+                return dict(message, body={"contentType": "text", "content": TEXT})
+            if url.endswith("/message/attachments"):
+                return {"value": [{"id": "a1", "name": "original.pdf", "isInline": False,
+                                    "size": len(self.attachment)}]}
+        return super().request(method=method, url=url, headers=headers, **kw)
+
+
+class ScheduledInvoiceTests(unittest.TestCase):
+    def setUp(self):
+        from datetime import datetime, timezone, timedelta
+        import os
+        from autonomous_remediation.playbook_autonomy_approval import SQLitePlaybookAutonomyApprovalStore
+        from kernel.client_boundaries import SQLiteClientBoundaryStore, SQLiteClientBoundaryRepository
+        from kernel.client_boundaries.contracts import ClientBoundary, BoundaryStatus
+        from kernel.identity_authority import (
+            AuthorityGrant, IdentityRecord, PermissionMode, SQLiteIdentityAuthorityStore,
+            SQLiteIdentityRepository, SQLiteAuthorityGrantRepository,
+        )
+        from orchestrator.provider_read_capability_catalog import MICROSOFT_GRAPH_MAIL_CAPABILITIES
+        from jason_runtime import financial_invoice_runtime as runtime, provider_reads as providers
+        from jason_runtime.provider_read_activation import PROVIDER_READ_ENTRA_PROCUREMENT_MAIL_CATALOG_PROFILE
+        from test_composition import _settings
+
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        now = datetime.now(timezone.utc)
+        self.settings = replace(_settings(root), autonomy_promotion_db=root / "promotions.db",
+            autonomy_worker_db=root / "worker.db", autonomy_targeted_wake_db=root / "wake.db")
+        self.graph = ScheduledGraph()
+        self.state = SQLiteFinancialStatementState(root / "audit.db")
+        self.addCleanup(self.state.db.close)
+        self.policy = config()
+        self.policy["daily_scan"] = {"timezone": "America/New_York", "hour": 17}
+        self.policy["service_identity"].update(subject_id=SUBJECT, microsoft_tenant_id=TENANT)
+        self.path = root / "policy.json"
+        boundary_db = root / "writer.db"
+        store = SQLiteClientBoundaryStore(boundary_db)
+        self.boundaries = SQLiteClientBoundaryRepository(store)
+        self.addCleanup(store.close)
+        self.boundary = ClientBoundary(
+            "binding", "internal", "microsoft_sharepoint", TENANT, "example.invalid",
+            "sharepoint-write", "application", BoundaryStatus.VALIDATED, "consent", now,
+            consented_at=now, validated_at=now, service_principal_id="writer",
+            external_scope_ids=("accounting-site",))
+        self.boundaries.add(self.boundary)
+        writer = {"enabled": False, "tenant_id": TENANT, "drive_id": "drive",
+                  "root_path": "Bank Checking Accounts Register", "run_hour": 17,
+                  "timezone": "America/New_York", "openbao_url": self.settings.openbao_url,
+                  "role_id_path": str(root / "role"), "secret_id_path": str(root / "secret"),
+                  "boundary_snapshot": str(boundary_db)}
+        for key in ("role_id_path", "secret_id_path"):
+            Path(writer[key]).touch()
+        self.writer = root / "writer.json"
+        self.writer.write_text(json.dumps(writer))
+        self.policy["invoice_filing"].update(site_id="accounting-site", writer_application_id="application")
+        self.policy["invoice_filing"]["writer_config_sha256"] = sha256(
+            self.state._canonical_event_bytes(writer)).hexdigest()
+        self.path.write_text(json.dumps(self.policy))
+        self.promotions = SQLitePlaybookAutonomyApprovalStore(root / "promotions.db")
+        self.addCleanup(self.promotions.close)
+        digest = sha256(self.state._canonical_event_bytes(self.policy)).hexdigest()
+        self.approval = self.promotions.new(
+            playbook_id="financial_invoice_filing", playbook_version="1.0",
+            policy_id="invoice-filing:" + digest, allowed_capabilities=[InvoiceFiling.capability],
+            approved_by="fixture-owner", expires_at=now + timedelta(hours=1))
+        self.promotions.put(self.approval)
+        self.enterContext(patch.dict(os.environ, {
+            "JASON_FINANCIAL_DOCUMENT_DISCOVERY_POLICY_PATH": str(self.path),
+            "JASON_FINANCIAL_STATEMENT_STATE_DB": str(root / "audit.db"),
+            "JASON_PROVIDER_READ_ACTIVATION_PROFILE": PROVIDER_READ_ENTRA_PROCUREMENT_MAIL_CATALOG_PROFILE,
+            "JASON_MICROSOFT_MAIL_APPROVED_MAILBOXES": MAIL}))
+        self.enterContext(patch.object(UrlLibJsonHttpTransport, "request", self.graph.request))
+        self.enterContext(patch.object(UrlLibJsonHttpTransport, "request_bytes", self.graph.request_bytes))
+        self.enterContext(patch.object(runtime, "CONFIG", self.writer))
+        self.pdf_available = self.enterContext(patch.object(runtime, "find_spec", return_value=object()))
+        self.enterContext(patch("jason_runtime.financial_invoice_filing.extract_pdf_text", return_value=TEXT))
+        self.enterContext(patch("connectors.microsoft_graph.token.MsalCertificateTokenProvider.acquire_for_client",
+            return_value=SimpleNamespace(application_id="application", tenant_id=TENANT, access_token="fake")))
+        binding = SimpleNamespace(jason_identity_id=SUBJECT, status="active", client_id="internal",
+                                  microsoft_object_id="object", microsoft_tenant_id=TENANT)
+        bindings = SimpleNamespace(find_active_by_jason_identity=lambda **kw: binding)
+        self.enterContext(patch.object(providers, "runtime_principal_bindings_from_env", return_value=bindings))
+        self.enterContext(patch.object(providers, "runtime_microsoft_directory_from_env", return_value=MagicMock()))
+        self.enterContext(patch.object(providers, "runtime_microsoft_mail_from_env",
+            return_value=SimpleNamespace(reader=MicrosoftGraphMailboxReader(self.graph, self.graph))))
+        identities = SQLiteIdentityAuthorityStore(self.settings.authority_db)
+        self.addCleanup(identities.close)
+        self.grants = SQLiteAuthorityGrantRepository(identities)
+        service = SQLiteIdentityRepository(identities)
+        service.put(IdentityRecord(SUBJECT, "service", "aot"))
+        for name in (*MICROSOFT_GRAPH_MAIL_CAPABILITIES, InvoiceFiling.capability):
+            write = name == InvoiceFiling.capability
+            self.grants.put(AuthorityGrant(grant_id=name, subject_id=SUBJECT, capability=name,
+                organization_id="aot", client_id="internal", approval_required=write,
+                permission=PermissionMode.EXECUTE if write else PermissionMode.OBSERVE))
+        self.clock = datetime(2026, 12, 15, 22, 0, tzinfo=timezone.utc)
+
+    def worker(self):
+        from jason_runtime.composition import build_runtime_application
+        from jason_runtime.maintenance_process import auxiliary_maintenance_runtime_settings
+        self.path.write_text(json.dumps(self.policy))
+        self.app = build_runtime_application(
+            auxiliary_maintenance_runtime_settings(self.settings), maintenance_profile="auxiliary")
+        worker, = [s for s in self.app.maintenance.services
+                   if isinstance(s, FinancialDocumentDiscoveryMaintenance)]
+        self.addCleanup(worker.state.db.close)
+        worker.now = lambda: self.clock
+        if worker.invoice_filing:
+            self.addCleanup(worker.invoice_filing.actions.promotion_store.close)
+            self.addCleanup(worker.invoice_filing.files.tokens.boundaries._store.close)
+        return worker
+
+    def assert_inactive(self):
+        self.assertIsNone(self.worker().invoice_filing)
+        self.assertNotIn(InvoiceFiling.capability, {c.capability_name for c in self.app.capabilities.list_all()})
+        self.assertNotIn(InvoiceFiling.capability, self.app.governed_orchestrator._invoker.registered_capabilities())
+        self.assertFalse(self.graph.writes)
+
+    def test_tick_through_authority_resolution_and_readback(self):
+        from datetime import timedelta
+        worker = self.worker()
+        self.assertIsNotNone(worker.invoice_filing)
+        self.assertIs(worker.invoice_filing.actions.orchestrator, self.app.governed_orchestrator)
+        self.assertIsNone(worker.reads.request_factory.promotion_store)
+        self.clock -= timedelta(seconds=1)
+        self.assertFalse(worker.tick())
+        self.clock += timedelta(seconds=1)
+        self.assertTrue(worker.tick())
+        self.assertFalse(worker.tick())
+        # A restarted auxiliary process has no in-memory daily checkpoint.
+        # Reopen the same durable ledger, authority and finance audit.
+        self.assertTrue(self.worker().tick())
+        self.assertEqual(self.graph.writes, ["folder", "upload"])
+        self.assertEqual(self.graph.content, {"saved": PDF})
+        self.assertTrue(self.state.verify_event_chain())
+        self.assertEqual(self.state.db.execute(
+            "SELECT count(*) FROM financial_statement_events WHERE event_type='invoice_verified'").fetchone()[0], 1)
+
+    def test_absent_config_does_not_register_or_load_writer(self):
+        self.policy.pop("invoice_filing")
+        self.writer.unlink()
+        self.assert_inactive()
+
+    def test_no_promotion_file_never_provisions_a_new_store(self):
+        path = self.promotions.path.with_name("absent.db")
+        self.settings = replace(self.settings, autonomy_promotion_db=path)
+        self.assert_inactive()
+        self.assertFalse(path.exists())
+
+    def test_promotion_is_pinned_to_every_policy_field(self):
+        self.policy["vendor_mappings"][0]["billing_senders"] = ["different@example.invalid"]
+        self.assert_inactive()
+
+    def test_writer_config_and_profile_must_match(self):
+        original = self.writer.read_text()
+        self.writer.write_text(original.replace('"drive"', '"other"'))
+        self.assert_inactive()
+
+    def test_reader_profile_cannot_replace_the_dedicated_writer(self):
+        self.boundaries.replace(replace(self.boundary, profile="sharepoint-read"))
+        self.assert_inactive()
+
+    def test_same_writer_for_another_site_fails_closed(self):
+        self.boundaries.replace(replace(self.boundary, external_scope_ids=("other-site",)))
+        self.assert_inactive()
+
+    def test_missing_pdf_reader_cannot_consume_approval(self):
+        self.pdf_available.return_value = None
+        self.assert_inactive()
+
+    def test_revocation_reaches_the_bound_worker(self):
+        from jason_runtime.autonomy_worker_runtime import OperationalAutonomyError
+        worker = self.worker()
+        self.promotions.revoke(self.approval.approval_id, revoked_by="fixture-owner")
+        with self.assertRaises(OperationalAutonomyError):
+            worker.tick()
+        self.assertFalse(self.graph.writes)
+
+    def test_missing_execute_grant_stops_before_sharepoint(self):
+        worker = self.worker()
+        self.grants.revoke(InvoiceFiling.capability)
+        with self.assertRaises(PermissionError):
+            worker.tick()
+        self.assertFalse(self.graph.writes)
+
+    def test_missing_observe_grant_stops_before_filing(self):
+        worker = self.worker()
+        self.grants.revoke("communication.mail.attachment.hash.read")
+        with self.assertRaises(PermissionError):
+            worker.tick()
+        self.assertFalse(self.graph.writes)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+from typing import Callable
 from datetime import datetime
 from pathlib import Path
 
@@ -454,6 +455,7 @@ def build_provider_read_invoker(
     it_glue_secrets: SecretResolver | None = None,
     autotask_secrets: SecretResolver | None = None,
     bindings: TrustedPrincipalBindingResolver | None = None,
+    on_mailbox_ready: Callable[[MicrosoftGraphMailboxConnector], None] | None = None,
 ) -> CapabilityInvoker:
     """Compose governed provider reads plus Datto automation evidence reads.
 
@@ -518,6 +520,9 @@ def build_provider_read_invoker(
             service_scopes=runtime_finance_mail_service_scopes_from_env,
             audit=audit,
         )
+        if on_mailbox_ready is not None:
+            on_mailbox_ready(mailbox_connector)
+
         class _MicrosoftCompositeConnector:
             provider_name = MICROSOFT_GRAPH_PROVIDER
             capabilities = (
