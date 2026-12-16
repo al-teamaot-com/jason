@@ -1,7 +1,6 @@
-"""Owners API V2: independent, nonregistered Admin Mode gateway (source-only).
+"""Owners API V2: independent Admin Mode gateway (source-only).
 
-No MCP route, HTTP handler, Root release hook or production composition imports
-this module. The authority predicate MUST be wired to independently adopted
+The authority predicate MUST be wired to independently adopted
 policy/release evidence; it defaults to disabled and cannot be set from a request.
 Entra claims and activation challenges are verified by trusted injected services.
 """
@@ -54,6 +53,7 @@ class _Subject:
     tenant: str
     oid: str
     client: str
+    session: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,7 +129,12 @@ class OwnerAdminModeGateway:
                 raise ValueError("noncanonical")
         except (ValueError, TypeError, AttributeError) as exc:
             raise PermissionError("OWNER_V2_SIGNED_IDENTITY_UNAUTHORIZED") from exc
-        return _Subject(tenant=tenant, oid=oid, client=client)
+        # Only a signed session identifier may survive a token refresh.
+        sid = claims.get("sid")
+        if (not isinstance(sid, str) or not sid.strip() or len(sid) > 256
+                or type(claims.get("exp")) is not int or claims["exp"] <= self._clock()):
+            raise PermissionError("OWNER_V2_SIGNED_SESSION_REQUIRED")
+        return _Subject(tenant=tenant, oid=oid, client=client, session=sid)
 
     def _require_current_membership(self, subject: _Subject) -> None:
         try:

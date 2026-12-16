@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import re
 import stat
+from uuid import UUID
 from typing import Any, Mapping
 
 from .owners_api_v2 import AOT_OWNERS_GROUP, AOT_OWNERS_NAME, AOT_TENANT
@@ -26,6 +27,7 @@ POLICY_ID = "aot-owners-api-v2-independent-v1"
 _FIELDS = frozenset({
     "schema_version", "policy_id", "mode", "organization_id",
     "microsoft_tenant_id", "owner_group_name", "owner_group_object_id",
+    "oauth_client_id", "mfa_context",
     "max_session_seconds", "approval_reference", "amendment_sha256",
 })
 
@@ -64,6 +66,15 @@ def validate_authority_document(document: Mapping[str, Any]) -> bool:
             or not isinstance(amendment_sha, str)
             or not re.fullmatch(r"[0-9a-f]{64}", amendment_sha)):
         raise PermissionError("OWNER_V2_AUTHORITY_APPROVAL_EVIDENCE_INVALID")
+    try:
+        client = document["oauth_client_id"]
+        context = document["mfa_context"]
+        if (not UUID(client).int or str(UUID(client)) != client
+                or not isinstance(context, str)
+                or not re.fullmatch(r"c[1-9][0-9]?", context)):
+            raise ValueError
+    except (ValueError, AttributeError, TypeError):
+        raise PermissionError("OWNER_V2_AUTHORITY_MFA_BINDING_INVALID") from None
     return True
 
 
@@ -72,6 +83,9 @@ class RootCustodiedOwnerV2Authority:
     """Fixed Root proof; passing this as gateway authority_enabled is opt-in."""
 
     def __call__(self) -> bool:
+        return self.adopted() is not None
+
+    def adopted(self) -> Mapping[str, Any] | None:
         try:
             for parent in POLICY_PATH.parents:
                 meta = parent.lstat()
@@ -94,12 +108,11 @@ class RootCustodiedOwnerV2Authority:
                 data = stream.read(4097)
             if len(data) != meta.st_size:
                 raise PermissionError("OWNER_V2_AUTHORITY_FILE_CHANGED")
-            return validate_authority_document(
-                json.loads(data, object_pairs_hook=_reject_duplicate_keys)
-            )
+            document = json.loads(data, object_pairs_hook=_reject_duplicate_keys)
+            return document if validate_authority_document(document) else None
         except FileNotFoundError:
             # Missing policy is the normal, intentional OFF state.
-            return False
+            return None
         except PermissionError:
             raise
         except (OSError, ValueError, UnicodeError, TypeError) as exc:

@@ -42,7 +42,7 @@ class FakeSignedEntra:
         return {
             "tid": AOT_TENANT if bearer_token != "signed-bad-tenant" else OTHER,
             "oid": AL if bearer_token != "signed-other" else OTHER,
-            "azp": "trusted-entra-client",
+            "azp": "trusted-entra-client", "sid": "signed-session", "exp": 4102444800,
             "scp": "Jason.Read" if bearer_token != "signed-bad-scope" else "Other.Scope",
         }
 

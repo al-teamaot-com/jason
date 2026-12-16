@@ -10055,30 +10055,11 @@ def _owners_v2_source_runtime():
         settings=RuntimeSettings.from_env(),
         signed_entra_tokens=_entra_token_verifier,
         owner_groups=_runtime().microsoft_owner_group_reader,
-    )
-
-
-@lru_cache(maxsize=1)
-def _owners_v2_browser_flow():
-    """Only Root-adopted authority permits resolving the OAuth app credential."""
-    from jason_mcp.owners_api_v2_runtime import build_owner_v2_msal_browser_flow
-    runtime = _owners_v2_source_runtime()
-    if runtime.authority() is not True:
-        raise PermissionError("OWNER_V2_STANDING_AUTHORITY_NOT_ADOPTED")
-    # The Jason MCP API's resource application is NOT its authenticated
-    # ChatGPT OAuth client. Browser MFA must use the reviewed existing
-    # confidential client whose azp claim matches the MCP Owner token.
-    # A missing client binding must fail closed; never substitute the
-    # resource/audience application or a guessed OAuth client.
-    browser_client = os.environ.get(
-        "JASON_OWNER_V2_BROWSER_CLIENT_ID", "").strip()
-    if not browser_client or browser_client == JASON_ENTRA_CLIENT_ID:
-        raise PermissionError("OWNER_V2_BROWSER_CLIENT_NOT_CONFIGURED")
-    return build_owner_v2_msal_browser_flow(
-        runtime=runtime, settings=RuntimeSettings.from_env(),
-        signed_entra_tokens=_entra_token_verifier,
-        oauth_client_id=browser_client,
-        oauth_scope=JASON_OAUTH_REQUEST_SCOPE,
+        resource_id=JASON_ENTRA_CLIENT_ID,
+        verify_id_token=lambda token, client: verify_signed_entra_claims(
+            token, signing_key_lookup=_entra_token_verifier._jwks.get_signing_key_from_jwt,
+            issuer=JASON_ENTRA_ISSUER, audience=client,
+        ),
     )
 
 
@@ -10092,7 +10073,7 @@ def _owners_v2_signed_mcp_bearer() -> str:
 
 @mcp.tool()
 def owners_api_v2_signin_link() -> dict[str, Any]:
-    """Offer the separate Microsoft Entra MFA browser sign-in for Owners API V2.
+    """Offer interactive MFA for the current Entra session for Owners API V2.
 
     This is independent of Jason approvals. Opening the link alone does not
     activate Admin Mode, and it cannot be used until Root adopts the policy.
@@ -10101,12 +10082,14 @@ def owners_api_v2_signin_link() -> dict[str, Any]:
         _owners_v2_source_runtime().gateway._require_authority()
         subject = _owners_v2_source_runtime().gateway._subject(
             _owners_v2_signed_mcp_bearer())
-        _owners_v2_source_runtime().gateway._require_current_membership(subject)
+        runtime = _owners_v2_source_runtime()
+        runtime.gateway._require_current_membership(subject)
+        link = runtime.handoff.offer(subject)
     except (PermissionError, ValueError):
         return {"status": "unavailable", "reason": "owner_v2_not_authorized"}
     return {
         "status": "browser_signin_required",
-        "url": "https://mcp-jason.teamaot.com/owner-api-v2/start",
+        "url": link,
         "duration_minutes": 60,
     }
 
@@ -10186,63 +10169,75 @@ def owners_api_v2_execute(
 def owners_api_v2_deactivate() -> dict[str, str]:
     """Immediately end the independent Owner Admin Mode, without approvals."""
     try:
-        return dict(_owners_v2_source_runtime().bridge.deactivate(
-            bearer_token=_owners_v2_signed_mcp_bearer(),
-        ))
+        runtime = _owners_v2_source_runtime()
+        bearer = _owners_v2_signed_mcp_bearer()
+        runtime.handoff.cancel(runtime.gateway._subject(bearer))
+        return dict(runtime.bridge.deactivate(bearer_token=bearer))
     except (PermissionError, ValueError):
         return {"adminMode": "inactive"}
 
 
-async def owners_api_v2_browser_start(_request: StarletteRequest):
-    """Start trusted Microsoft browser MFA; no API credential leaves this host."""
+_V2_HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "same-origin",
+               "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'; base-uri 'none'",
+               "X-Content-Type-Options": "nosniff"}
+_V2_COOKIE = "__Host-jason-owner-v2"
+
+
+async def owners_api_v2_browser_start(request: StarletteRequest):
+    """A link preview or unsolicited GET must never initiate elevation."""
+    from starlette.responses import HTMLResponse
+    from jason_runtime.owners_api_v2_oauth import ORIGIN
     try:
-        url, csrf_value = await asyncio.to_thread(
-            lambda: _owners_v2_browser_flow().start(),
-        )
+        ticket, = request.query_params.getlist("ticket")
+        if request.method == "GET":
+            await asyncio.to_thread(lambda: _owners_v2_source_runtime().gateway._require_authority())
+            return HTMLResponse(
+                "<title>Jason Owner verification</title><h1>Verify Owner access</h1>"
+                "<p>Continue only if you requested Admin Mode in Jason. After verification, "
+                "your current Jason session can activate provider access for up to 60 minutes.</p>"
+                '<form method="post"><button>Verify with Microsoft</button></form>',
+                headers=_V2_HEADERS,
+            )
+        if request.headers.get("origin") != ORIGIN:
+            raise PermissionError
+        url, cookie = await asyncio.to_thread(lambda: _owners_v2_source_runtime().handoff.start(ticket))
     except Exception:
-        return JSONResponse({"error": "owner_v2_signin_unavailable"},
-                            status_code=503,
-                            headers={"Cache-Control": "no-store"})
-    response = RedirectResponse(
-        url, status_code=302, headers={"Cache-Control": "no-store",
-                                     "Referrer-Policy": "no-referrer"})
-    response.set_cookie(
-        "jason_owner_v2_state", csrf_value, secure=True, httponly=True,
-        samesite="lax", path="/owner-api-v2", max_age=300,
-    )
+        return JSONResponse({"error": "owner_v2_signin_unavailable"}, status_code=403,
+                            headers=_V2_HEADERS)
+    response = RedirectResponse(url, status_code=303, headers=_V2_HEADERS)
+    response.set_cookie(_V2_COOKIE, cookie, secure=True, httponly=True, samesite="none",
+                        path="/", max_age=300)
     return response
 
 
 async def owners_api_v2_browser_callback(request: StarletteRequest):
-    """Consume signed OIDC code flow state, never expose tokens in a response."""
+    """Accept a bounded single-use form post, never a token in the URL."""
+    from urllib.parse import parse_qsl
     try:
-        callback = {
-            key: str(value) for key, value in request.query_params.items()
-        }
+        if (request.url.query or request.headers.get("origin") != "https://login.microsoftonline.com"
+                or request.headers.get("content-type", "").split(";")[0].strip().lower()
+                != "application/x-www-form-urlencoded"):
+            raise PermissionError
+        body = bytearray()
+        async for chunk in request.stream():
+            if len(body) + len(chunk) > 24576:
+                raise PermissionError
+            body.extend(chunk)
+        fields = parse_qsl(body.decode("ascii"), strict_parsing=True, keep_blank_values=True,
+                           max_num_fields=3, errors="strict")
+        if len(dict(fields)) != len(fields):
+            raise PermissionError
         outcome = await asyncio.to_thread(
-            lambda: _owners_v2_browser_flow().complete(
-                callback=callback,
-                csrf_cookie=str(request.cookies.get("jason_owner_v2_state") or ""),
+            lambda: _owners_v2_source_runtime().handoff.complete(
+                callback=dict(fields), csrf_cookie=request.cookies.get(_V2_COOKIE, ""),
             ),
         )
-        response = JSONResponse(
-            dict(outcome), headers={
-                "Cache-Control": "no-store",
-                "Referrer-Policy": "no-referrer",
-                "X-Content-Type-Options": "nosniff",
-            },
-        )
+        response = JSONResponse(dict(outcome), headers=_V2_HEADERS)
     except Exception:
-        response = JSONResponse(
-            {"error": "owner_v2_signin_not_verified"},
-            status_code=403, headers={"Cache-Control": "no-store"},
-        )
-    response.delete_cookie(
-        "jason_owner_v2_state", path="/owner-api-v2",
-        secure=True, httponly=True, samesite="lax",
-    )
+        response = JSONResponse({"error": "owner_v2_signin_not_verified"},
+                                status_code=403, headers=_V2_HEADERS)
+    response.delete_cookie(_V2_COOKIE, path="/", secure=True, httponly=True, samesite="none")
     return response
-
 
 
 app = mcp.streamable_http_app(
@@ -10259,8 +10254,8 @@ app.add_route(
 
 # These routes are identity-only and source-inert until the Root-custodied
 # standing Owner V2 authority has been independently adopted and installed.
-app.add_route("/owner-api-v2/start", owners_api_v2_browser_start, methods=["GET"])
-app.add_route("/owner-api-v2/callback", owners_api_v2_browser_callback, methods=["GET"])
+app.add_route("/owner-api-v2/start", owners_api_v2_browser_start, methods=["GET", "POST"])
+app.add_route("/owner-api-v2/callback", owners_api_v2_browser_callback, methods=["POST"])
 
 app.add_route(
     "/component-control/components",

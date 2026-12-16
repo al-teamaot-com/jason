@@ -553,13 +553,12 @@ def default_msal_application_factory(
     *,
     client_id: str,
     authority: str,
-    client_credential: Mapping[str, str] | str,
+    client_credential: Mapping[str, str],
 ) -> MsalConfidentialApplication:
     from msal import ConfidentialClientApplication
 
     return ConfidentialClientApplication(
         client_id=client_id,
         authority=authority,
-        client_credential=(client_credential if isinstance(client_credential, str)
-                           else dict(client_credential)),
+        client_credential=dict(client_credential),
     )

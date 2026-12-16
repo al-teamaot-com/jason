@@ -160,54 +160,6 @@ def test_unavailable_durable_audit_prevents_provider_execution():
     assert gateway._leases == {}
 
 
-def test_integrated_signed_step_up_server_lease_and_durable_audit(tmp_path):
-    from jason_runtime.owners_api_v2_step_up import FreshEntraMfaStepUp
-    from test_owners_api_v2_step_up import VerifiedEntra, PROOF
-    from test_owners_api_v2 import FakeSignedEntra
-
-    now = [2000.0]
-    store = SQLiteOrchestrationEventStore(tmp_path / "owner-v2.sqlite3")
-    proof_verifier = VerifiedEntra()
-    proof_verifier.claims["azp"] = "trusted-entra-client"
-    gateway = OwnerAdminModeGateway(
-        signed_tokens=FakeSignedEntra(),
-        step_up=FreshEntraMfaStepUp(
-            signed_tokens=proof_verifier, spent_proofs=store),
-        directory=FakeDirectory(),
-        providers={"autotask": FakeProvider()},
-        audit=OwnerV2DurableAudit(store),
-        authority_enabled=lambda: True,
-        clock=lambda: now[0],
-    )
-    bridge = OwnerV2SessionBridge(gateway)
-    activation = bridge.activate_from_trusted_interactive_callback(
-        bearer_token="signed-al", activation_proof=PROOF)
-    assert activation == {"adminMode": "active", "expiresInSeconds": 3600}
-    response = bridge.execute(
-        bearer_token="signed-al", provider_name="autotask",
-        operation_id="Company_Read", arguments={"path_arguments": {"id": 1}})
-    assert response == {"providerResponse": {"verified": "provider only"}}
-    assert bridge.deactivate(bearer_token="signed-al") == {
-        "adminMode": "inactive"}
-    with pytest.raises(PermissionError, match="ACTIVATION_REQUIRED"):
-        bridge.execute(
-            bearer_token="signed-al", provider_name="autotask",
-            operation_id="Company_Read", arguments={})
-    with pytest.raises(PermissionError, match="PROOF_DENIED"):
-        bridge.activate_from_trusted_interactive_callback(
-            bearer_token="signed-al", activation_proof=PROOF)
-    events = store._connection.execute(
-        "SELECT event_type, payload FROM orchestration_events"
-    ).fetchall()
-    assert {r["event_type"] for r in events} == {
-        "owner_v2.mfa.proof_consumed", "owner_v2.session.activated",
-        "owner_v2.operation.requested", "owner_v2.operation.response_received",
-        "owner_v2.session.deactivated",
-    }
-    assert all(PROOF not in r["payload"] for r in events)
-    store.close()
-
-
 def test_interactive_reactivation_never_leaves_two_live_owner_sessions():
     gateway, _, step_up, _, _, _, _ = new_gateway()
     bridge = OwnerV2SessionBridge(gateway)

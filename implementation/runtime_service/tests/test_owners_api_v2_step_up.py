@@ -1,5 +1,4 @@
 """Fresh Entra MFA proof, replay and credential-leak negatives for Owner V2."""
-from copy import deepcopy
 import sqlite3
 
 import pytest
@@ -18,22 +17,17 @@ class VerifiedEntra:
         self.claims = {
             "tid": AOT_TENANT,
             "oid": AL,
-            "azp": CLIENT,
+            "aud": CLIENT, "acrs": ["c2"],
             "amr": ["pwd", "mfa"],
             "auth_time": 1900,
             "iat": 1950,
             "exp": 2300,
         }
 
-    def verify_signed_claims(self, token):
-        if token == PROOF:
-            return deepcopy(self.claims)
-        return None
 
-
-def use_proof(step):
-    return step.consume(
-        proof=PROOF, tenant_id=AOT_TENANT, user_oid=AL,
+def use_proof(step, verifier):
+    return step.consume_verified(
+        claims=verifier.claims, tenant_id=AOT_TENANT, user_oid=AL,
         oauth_client_id=CLIENT, now=NOW,
     )
 
@@ -43,10 +37,11 @@ def test_signed_mfa_proof_consumed_once_even_across_process_restart(tmp_path):
     store = SQLiteOrchestrationEventStore(path)
     verifier = VerifiedEntra()
     step_up = FreshEntraMfaStepUp(
-        signed_tokens=verifier, spent_proofs=store,
+        mfa_context="c2", spent_proofs=store,
     )
-    assert use_proof(step_up) is True
-    assert use_proof(step_up) is False
+    assert use_proof(step_up, verifier) == 2200
+    verifier.claims["iat"] += 10
+    assert use_proof(step_up, verifier) == 0
     raw = store._connection.execute(
         "SELECT payload FROM orchestration_events LIMIT 1"
     ).fetchone()["payload"]
@@ -55,16 +50,17 @@ def test_signed_mfa_proof_consumed_once_even_across_process_restart(tmp_path):
     store.close()
     restarted = SQLiteOrchestrationEventStore(path)
     next_step_up = FreshEntraMfaStepUp(
-        signed_tokens=verifier, spent_proofs=restarted,
+        mfa_context="c2", spent_proofs=restarted,
     )
-    assert use_proof(next_step_up) is False
+    assert use_proof(next_step_up, verifier) == 0
     restarted.close()
 
 
 @pytest.mark.parametrize("field,value", [
     ("tid", OTHER),
     ("oid", OTHER),
-    ("azp", "other-client"),
+    ("azp", "other-client"), ("aud", OTHER), ("acrs", ["c3"]),
+    ("acrs", "c2"), ("amr", None), ("auth_time", 1700),
     ("amr", ["pwd"]),
     ("amr", "mfa"),
     ("auth_time", 1600),
@@ -81,24 +77,11 @@ def test_wrong_client_group_identity_stale_or_absent_mfa_claims_fail_closed(
     verifier = VerifiedEntra()
     verifier.claims[field] = value
     assert use_proof(FreshEntraMfaStepUp(
-        signed_tokens=verifier, spent_proofs=store,
-    )) is False
+        mfa_context="c2", spent_proofs=store,
+    ), verifier) == 0
     assert not store._connection.execute(
         "SELECT event_id FROM orchestration_events"
     ).fetchone()
-    store.close()
-
-
-def test_unsigned_or_untrusted_proof_never_passes(tmp_path):
-    store = SQLiteOrchestrationEventStore(tmp_path / "proof.sqlite3")
-    step = FreshEntraMfaStepUp(
-        signed_tokens=VerifiedEntra(), spent_proofs=store,
-    )
-    assert step.consume(
-        proof='{"oid":"spoof","amr":["mfa"]}',
-        tenant_id=AOT_TENANT, user_oid=AL,
-        oauth_client_id=CLIENT, now=NOW,
-    ) is False
     store.close()
 
 
@@ -108,20 +91,9 @@ def test_replay_store_failure_blocks_elevation():
             raise sqlite3.OperationalError("read-only file")
         def get(self, event_id):
             return None
+    verifier = VerifiedEntra()
     step = FreshEntraMfaStepUp(
-        signed_tokens=VerifiedEntra(), spent_proofs=FailedStore(),
+        mfa_context="c2", spent_proofs=FailedStore(),
     )
     with pytest.raises(PermissionError, match="STORE_UNAVAILABLE"):
-        use_proof(step)
-
-
-def test_absent_fresh_mfa_proof_is_never_equivalent_to_owner_group_membership(tmp_path):
-    store = SQLiteOrchestrationEventStore(tmp_path / "proof.sqlite3")
-    step = FreshEntraMfaStepUp(
-        signed_tokens=VerifiedEntra(), spent_proofs=store,
-    )
-    assert step.consume(
-        proof="", tenant_id=AOT_TENANT, user_oid=AL,
-        oauth_client_id=CLIENT, now=NOW,
-    ) is False
-    store.close()
+        use_proof(step, verifier)

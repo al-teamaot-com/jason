@@ -56,10 +56,7 @@ class OwnerV2SessionBridge:
         once for the same freshly signed Entra human from the MCP request.
         """
         subject = self.gateway._subject(bearer_token)
-        proof = handoff.claim_for_authenticated_mcp(
-            tenant_id=subject.tenant, user_oid=subject.oid,
-            oauth_client_id=subject.client,
-        )
+        proof = handoff.claim_for_authenticated_mcp(subject)
         return self.activate_from_trusted_interactive_callback(
             bearer_token=bearer_token, activation_proof=proof,
         )
