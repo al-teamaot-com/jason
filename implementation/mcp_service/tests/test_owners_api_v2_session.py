@@ -118,6 +118,22 @@ def test_owner_session_browser_and_provider_boundary(tmp_path, monkeypatch):
         assert server.owners_api_v2_discover_operations("autotask")["total"] == 1
         assert server.owners_api_v2_deactivate() == {"adminMode": "inactive"}
         assert server.owners_api_v2_discover_operations("autotask")["status"] == "denied"
+
+        # Even with a fresh nonce and a newly signed token a silent refresh
+        # must not resurrect the session after explicit deactivation.
+        retry = request(server.owners_api_v2_signin_link()["url"], ORIGIN)
+        fresh = parse_qs(urlsplit(retry.headers["location"]).query)
+        renewed = jwt.encode({**claims, "nonce": fresh["nonce"][0], "jti": "new-jwt"},
+                             signing, algorithm="RS256")
+        retry_form = urlencode({"state": fresh["state"][0], "id_token": renewed})
+        retry_cookie = retry.headers["set-cookie"].split(";")[0]
+        denial = request(callback, args[1], retry_form, retry_cookie)
+        assert denial.status_code == 403 and renewed not in denial.text
+        assert server.owners_api_v2_activate()["status"] == "denied"
+
+        # Cached runtime bindings must never follow a different Root policy.
+        active[0] = {**policy, "mfa_context": "c8"}
+        assert server.owners_api_v2_signin_link()["status"] == "unavailable"
         assert reads == []
     finally:
         server._owners_v2_source_runtime.cache_clear()
