@@ -179,12 +179,14 @@ class MicrosoftGraphMailboxConnector:
                     if request.arguments.get("page_cursor") is not None
                     else None
                 ),
+                **({"exclusive_end": True} if scope is not None else {}),
             )
         elif capability == "microsoft_graph.mail.message.read":
             data = self.reader.read_message(
                 microsoft_tenant_id=tenant,
                 mailbox=mailbox,
                 message_id=str(request.arguments.get("message_id") or ""),
+                **({"verify_sender": True} if scope is not None else {}),
             )
         elif capability == "microsoft_graph.mail.attachment.hash.read":
             data = self.reader.attachment_hash(

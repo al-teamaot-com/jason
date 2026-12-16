@@ -217,7 +217,11 @@ def discover(
                     or not verify_mapping_evidence(mapping)):
                 deferred += 1
                 continue
-            if is_invoice and mapping.get("billing_account_sha256"):
+            filing = is_invoice and p.get("invoice_filing", {}).get("enabled") is True
+            if filing and detailed["item"].get("sender_verified") is not True:
+                deferred += 1
+                continue
+            if is_invoice and (filing or mapping.get("billing_account_sha256")):
                 sender = str(msg.get("sender") or "").casefold()
                 if (not sender or sender != str(detailed["item"].get("sender") or "").casefold()
                         or sender not in {s.casefold() for s in mapping.get("billing_senders", [])}):
@@ -258,7 +262,9 @@ def discover(
             eligible += 1
             business_ref = (mapping["vendor_id"] if is_invoice
                             else mapping["ledger_account_id"])
-            key = _digest(mailbox, str(msg.get("internet_message_id") or mid), business_ref)
+            # Distinct deliveries may share an Internet Message-ID. Retain
+            # both provider identities for the all-mailbox conflict check.
+            key = _digest(mailbox, mid if filing else str(msg.get("internet_message_id") or mid), business_ref)
             record = {
                 "source_key": key, "mailbox": mailbox, "provider_message_id": mid,
                 "internet_message_id": str(msg.get("internet_message_id") or ""),
@@ -296,6 +302,7 @@ def discover(
             if is_invoice and p.get("invoice_filing", {}).get("enabled") is True:
                 record["canonical_invoice_handoff"].update(
                     bill_to_legal_owner=facts["bill_to_legal_owner"],
+                    sender_verified=True,
                     window_key=_digest(mailbox, start, end),
                 )
             items.append(record)

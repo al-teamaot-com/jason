@@ -184,7 +184,8 @@ class FilingTests(unittest.TestCase):
             result = {"coverage_complete": self.complete, "items": [
                 {"id": self.mid, "sender": self.sender, "has_attachments": True, "subject": "Invoice"}]}
         elif capability.endswith("message.read"):
-            result = {"item": {"id": args["message_id"], "body": self.body, "sender": self.sender}}
+            result = {"item": {"id": args["message_id"], "body": self.body, "sender": self.sender,
+                               "sender_verified": True}}
         elif capability.endswith("attachment.search"):
             result = {"message_id": args["message_id"], "items": [
                 {"id": "a1", "name": "original.pdf", "is_inline": False, "size": len(PDF)}] * self.count}
@@ -233,6 +234,18 @@ class FilingTests(unittest.TestCase):
         self.body += " INVOICE NUMBER INVOICE DATE AMOUNT A-002 01/12/2026"
         self.assertEqual(self.run_window()["filed"], 0)
         self.assertFalse(self.plans)
+
+    def test_one_header_multiple_rows_rejected_before_hash(self):
+        self.use_table()
+        self.body += " PO123 $5.00 A-002 01/13/2026 PO124 $6.00"
+        with patch.object(type(self.reader), "attachment_hash", side_effect=AssertionError):
+            self.assertEqual(self.run_window()["filed"], 0)
+        self.assertFalse(self.plans)
+
+    def test_repeated_preview_with_identical_single_row(self):
+        self.use_table()
+        self.body += " INVOICE NUMBER INVOICE DATE AMOUNT A-001 01/12/2026"
+        self.assertEqual(self.run_window()["filed"], 1)
 
     def test_create_and_idempotent_repeat_and_resend(self):
         self.assertEqual(self.run_window()["filed"], 1)
@@ -313,6 +326,29 @@ class FilingTests(unittest.TestCase):
         self.assertFalse(self.graph.writes)
         self.assertFalse(self.plans)
 
+    def _assert_conflicting_message_ids(self, reverse):
+        def conflicting(capability, args):
+            response = self.read(capability, args)
+            result = response["evidence"]["data"]
+            if capability.endswith("message.search"):
+                result["items"][0]["internet_message_id"] = "<same@example.invalid>"
+                result["items"].append(dict(result["items"][0], id="other"))
+                if reverse:
+                    result["items"].reverse()
+            elif capability.endswith("attachment.hash.read") and args["message_id"] == "other":
+                result["sha256"] = "e" * 64
+            return response
+        self.worker.reads.execute = conflicting
+        self.assertEqual(self.run_window()["review"], 2)
+        self.assertFalse(self.graph.writes)
+        self.assertFalse(self.plans)
+
+    def test_same_internet_id_neither_copy_filed(self):
+        self._assert_conflicting_message_ids(False)
+
+    def test_same_internet_id_neither_copy_filed_reversed(self):
+        self._assert_conflicting_message_ids(True)
+
     def test_missing_receipt_cannot_be_counted(self):
         self.filer.actions.execute = lambda scope, cap, plan: {"data": dict(plan, result="filed")}
         with self.assertRaisesRegex(PermissionError, "receipt"):
@@ -376,7 +412,9 @@ class FilingTests(unittest.TestCase):
 
     def test_sender_and_multiple_attachments(self):
         self.sender = "unknown@example.invalid"
-        self.assertEqual(self.run_window()["review"], 1)
+        with patch.object(type(self.reader), "attachment_hash", side_effect=AssertionError):
+            self.assertEqual(self.run_window()["filed"], 0)
+        self.assertFalse(self.plans)
         self.mid, self.sender, self.count = "second", "billing@example.invalid", 2
         self.assertEqual(self.run_window()["review"], 1)
         self.assertFalse(self.plans)
@@ -447,6 +485,35 @@ TENANT = "00000000-0000-4000-8000-000000000001"
 SUBJECT = "jason-test-finance"
 
 
+def ingress_headers():
+    return [
+        {"name": "Authentication-Results", "value":
+            "spf=pass; dkim=pass (signature was verified) header.d=example.invalid; "
+            "dmarc=pass action=none header.from=example.invalid; compauth=pass reason=100"},
+        {"name": "Received", "value": "from mx.example.invalid by edge.mail.protection.outlook.com with ESMTP"},
+        {"name": "X-MS-Exchange-Organization-AuthSource", "value": "edge.mail.protection.outlook.com"},
+        {"name": "X-MS-Exchange-Organization-AuthAs", "value": "Anonymous"},
+        {"name": "X-MS-Exchange-Organization-MessageDirectionality", "value": "Incoming"},
+    ]
+
+
+class SenderTests(unittest.TestCase):
+    def test_external_routing_and_domain_proof(self):
+        from connectors.microsoft_graph.mailbox_reader import _exchange_sender_verified
+        def verify(rows):
+            message = dict(sender={"emailAddress": {"address": "billing@example.invalid"}},
+                           isDraft=False, internetMessageHeaders=rows)
+            return _exchange_sender_verified(message, "billing@example.invalid")
+        h = ingress_headers()
+        self.assertTrue(verify(h))
+        for rows in ([], [h[0]], h[1:], h+[h[0]], [h[1],h[0],*h[2:]], h[:-1],
+                     [*h[:2], dict(h[2], value="arbitrary.invalid"), *h[3:]]):
+            self.assertFalse(verify(rows))
+        for bad in ("dkim", "dmarc", "compauth", "header.d", "header.from"):
+            verdict = h[0]["value"].replace(bad+"=", bad+"=bad.")
+            self.assertFalse(verify([dict(h[0], value=verdict), *h[1:]]))
+
+
 class ScheduledGraph(Graph):
     """Only the HTTP layer and token acquisition are simulated for Graph."""
     def access_token_for_tenant(self, *, microsoft_tenant_id):
@@ -472,10 +539,13 @@ class ScheduledGraph(Graph):
             if url.endswith("/messages"):
                 assert kw["params"]["$filter"].replace("Z", "+00:00") == (
                     "receivedDateTime ge 2026-12-14T05:00:00+00:00 and "
-                    "receivedDateTime le 2026-12-15T05:00:00+00:00")
+                    "receivedDateTime lt 2026-12-15T05:00:00+00:00")
                 return {"value": [message]}
             if url.endswith("/message"):
-                return dict(message, body={"contentType": "text", "content": TEXT})
+                assert "internetMessageHeaders" in kw["params"]["$select"]
+                return dict(message, body={"contentType": "text", "content": TEXT},
+                            isDraft=False, sender=message["from"],
+                            internetMessageHeaders=getattr(self, "transport_headers", ingress_headers()))
             if url.endswith("/message/attachments"):
                 return {"value": [{"id": "a1", "name": "original.pdf", "isInline": False,
                                     "size": len(self.attachment)}]}
@@ -608,6 +678,13 @@ class ScheduledInvoiceTests(unittest.TestCase):
                                     policy_id="invoice-filing:" + digest))
         os.environ["JASON_MICROSOFT_MAIL_APPROVED_MAILBOXES"] = ",".join(boxes)
         return boxes
+
+    def test_matching_from_without_transport_proof_cannot_file(self):
+        self.graph.transport_headers = []
+        with patch.object(self.graph, "request_bytes", side_effect=AssertionError):
+            result = self.worker().run_once(**WINDOW)
+        self.assertEqual(result["verified_business"], 0)
+        self.assertFalse(self.graph.writes)
 
     def test_every_approved_mailbox_and_only_one_upload(self):
         boxes = self.use_mailboxes()
