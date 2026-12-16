@@ -91,7 +91,18 @@ class UniversalPlanContinuationMaintenance:
                 or self.clock() >= accepted.expires_at or self.clock() >= proposal.scope.expires_at):
             raise PermissionError('plan approval expired or exceeds configured lifetime')
         if accepted.decided_by == proposal.requester_id:
-            raise PermissionError('requester cannot approve their own plan')
+            # Recheck the explicitly configured, human Owner-only exception
+            # on every continuation and recovery. Signed Teams evidence and
+            # the exact registered capability remain mandatory.
+            if (not self.policy.is_registry_policy() or len(steps) != 1
+                    or steps[0].requester_kind != 'human'
+                    or steps[0].permission_mode != 'execute'
+                    or accepted.decided_by not in self.policy.candidates(
+                        organization_id=steps[0].organization_id,
+                        capability=steps[0].capability_name,
+                        requester_id=steps[0].principal_id,
+                        requested_mode=steps[0].permission_mode)):
+                raise PermissionError('requester cannot approve their own plan')
         checker=self.service.teams_flow.approval_service.authority
         for step in steps:
             self.policy.assert_request_allowed(step, required=step.requester_kind == 'service', pinned=True)
