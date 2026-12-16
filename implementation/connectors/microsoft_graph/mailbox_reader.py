@@ -13,8 +13,9 @@ from urllib.parse import parse_qsl, quote, unquote, urlsplit
 from connectors.core.contracts import ConnectorTransportError, HttpTransport
 
 
-def _exchange_sender_verified(message: Mapping[str, Any], address: str) -> bool:
-    """Accept only an unambiguous external EOP ingress and aligned domain verdict.
+def _exchange_sender_verified(message: Mapping[str, Any], address: str, *,
+                              microsoft_arc: Mapping[str, Any] | None = None) -> bool:
+    """Accept direct EOP delivery or a policy-bound Microsoft ARC override.
 
     Called on a direct Graph result, never a caller-supplied verdict. Deployment
     requires a tenant-verified Exchange header firewall and some routing chains
@@ -33,14 +34,19 @@ def _exchange_sender_verified(message: Mapping[str, Any], address: str) -> bool:
     domain = address.casefold().split("@")[1]
     fields = {}
     ingress = []
+    size = 0
     for index, row in enumerate(headers):
         if not isinstance(row, Mapping):
             return False
         name, value = row.get("name"), row.get("value")
-        if not isinstance(name, str) or not isinstance(value, str):
+        if (not isinstance(name, str) or not isinstance(value, str)
+                or not re.fullmatch(r"[!-9;-~]{1,128}", name)):
             return False
-        name = name.casefold()
-        value = " ".join(value.casefold().split())
+        size += len(name) + len(value)
+        if size > 256 * 1024 or re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]|\r(?!\n)|\n(?![ \t])", value):
+            return False
+        name = name.lower()
+        value = " ".join(value.lower().split())
         if name == "received":
             edge = re.search(r"\bby ([a-z0-9.-]+\.mail\.protection\.outlook\.com) ", value)
             if edge:
@@ -51,10 +57,16 @@ def _exchange_sender_verified(message: Mapping[str, Any], address: str) -> bool:
                 return False
             fields[name] = (index, value)
     position, verdict = fields.get("authentication-results", (-1, ""))
-    if (len(ingress) != 1 or not 0 <= position < ingress[0][0]
-            or fields.get("x-ms-exchange-organization-authsource", (0, ""))[1] != ingress[0][1]
+    source = fields.get("x-ms-exchange-organization-authsource", (0, ""))[1]
+    if (not ingress or not source or not 0 <= position < ingress[0][0]
             or fields.get("x-ms-exchange-organization-authas", (0, ""))[1] != "anonymous"
             or fields.get("x-ms-exchange-organization-messagedirectionality", (0, ""))[1] != "incoming"):
+        return False
+    if len(ingress) == 2 and microsoft_arc is not None:
+        from .microsoft_arc import verified_override
+        return verified_override(message, address, microsoft_arc, ingress, position, source)
+    if (len(ingress) != 1 or source != ingress[0][1]
+            or re.search(r"\breason\s*=\s*130\b", verdict)):
         return False
     # Do not accept pass tokens embedded in comments, quoted data, repeated
     # methods or different domains. Fail closed on a nonstandard result.
@@ -252,6 +264,7 @@ class MicrosoftGraphMailboxReader:
         mailbox: str,
         message_id: str,
         verify_sender: bool = False,
+        microsoft_arc: Mapping[str, Any] | None = None,
     ) -> Mapping[str, Any]:
         tenant = microsoft_tenant_id.strip()
         mailbox_address = mailbox.strip()
@@ -278,7 +291,10 @@ class MicrosoftGraphMailboxReader:
         )
         item = dict(self._project_message(response, include_body=True))
         if verify_sender:
-            item["sender_verified"] = _exchange_sender_verified(response, item.get("sender"))
+            item["sender_verified"] = (
+                durable_id == response.get("id")
+                and _exchange_sender_verified(response, item.get("sender"), microsoft_arc=microsoft_arc)
+            )
         folder_id = item.get("folder_id")
         if folder_id:
             folder = self._get(

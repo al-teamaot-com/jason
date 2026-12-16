@@ -186,7 +186,8 @@ class MicrosoftGraphMailboxConnector:
                 microsoft_tenant_id=tenant,
                 mailbox=mailbox,
                 message_id=str(request.arguments.get("message_id") or ""),
-                **({"verify_sender": True} if scope is not None else {}),
+                **({"verify_sender": True, "microsoft_arc": scope.get("microsoft_arc")}
+                   if scope is not None else {}),
             )
         elif capability == "microsoft_graph.mail.attachment.hash.read":
             data = self.reader.attachment_hash(
