@@ -544,6 +544,7 @@ class ScheduledGraph(Graph):
             if url.endswith("/message"):
                 assert "internetMessageHeaders" in kw["params"]["$select"]
                 return dict(message, body={"contentType": "text", "content": TEXT},
+                            internetMessageId=getattr(self, "internet_id", None),
                             isDraft=False, sender=message["from"],
                             internetMessageHeaders=getattr(self, "transport_headers", ingress_headers()))
             if url.endswith("/message/attachments"):
@@ -685,6 +686,39 @@ class ScheduledInvoiceTests(unittest.TestCase):
             result = self.worker().run_once(**WINDOW)
         self.assertEqual(result["verified_business"], 0)
         self.assertFalse(self.graph.writes)
+
+    def arc_window(self):
+        from test_microsoft_arc import MSGID, example, keypair
+        key, trust = keypair()
+        self.policy["service_identity"]["microsoft_arc"] = trust
+        self.graph.internet_id = MSGID
+        self.graph.transport_headers = example(key)
+        return self.use_mailboxes()
+
+    def test_verified_arc_uses_existing_19_mailbox_filing_path(self):
+        boxes = self.arc_window()
+        result = self.worker().run_once(**WINDOW)
+        self.assertEqual(self.graph.searched, boxes)
+        self.assertEqual(result["complete_window_summaries"], 19)
+        self.assertEqual(result["invoice_filing"]["filed"], 1)
+        self.assertEqual(result["invoice_filing"]["reused"], 1)
+        self.assertEqual(self.graph.writes, ["folder", "upload"])
+        self.assertEqual(self.graph.content, {"saved": PDF})
+        self.assertTrue(self.state.verify_event_chain())
+
+    def test_bad_arc_stops_before_attachment_bytes_and_writes(self):
+        boxes = self.arc_window()
+        self.graph.transport_headers[1]["value"] += "AAAA"
+        with patch.object(self.graph, "request_bytes", side_effect=AssertionError):
+            result = self.worker().run_once(**WINDOW)
+        self.assertEqual(self.graph.searched, boxes)
+        self.assertEqual(result["verified_business"], 0)
+        self.assertFalse(self.graph.writes)
+
+    def test_changing_arc_trust_invalidates_promotion(self):
+        self.arc_window()
+        self.policy["service_identity"]["microsoft_arc"]["trusted_sealers"] = ["other.invalid"]
+        self.assert_inactive()
 
     def test_every_approved_mailbox_and_only_one_upload(self):
         boxes = self.use_mailboxes()
