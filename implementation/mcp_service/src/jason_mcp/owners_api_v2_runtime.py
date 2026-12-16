@@ -6,14 +6,17 @@ factory is lazy and resolves no provider credential until an authorized call.
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from uuid import UUID, uuid4
 
 from connectors.autotask.owners_api_v2_adapter import AutotaskOwnersApiV2
+from connectors.core.contracts import ConnectorContext
 from connectors.core.http_transport import UrlLibJsonHttpTransport
 from connectors.core.openbao_secrets import OpenBaoSecretResolver
-from jason_runtime.owners_api_v2 import OwnerAdminModeGateway
+from jason_runtime.owners_api_v2 import AOT_TENANT, OwnerAdminModeGateway
 from jason_runtime.owners_api_v2_audit import OwnerV2DurableAudit, OwnerV2SerializedEvents
 from jason_runtime.owners_api_v2_authority import RootCustodiedOwnerV2Authority
 from jason_runtime.owners_api_v2_bridge import OwnerV2SessionBridge
@@ -107,7 +110,7 @@ def build_owners_api_v2_runtime(
 
 
 def _browser_approle_paths(settings) -> tuple[Path, Path]:
-    """Use the dedicated V2 mount only. Never fall back to the Graph AppRole."""
+    """Require an existing scoped OAuth reader. No shared Graph fallback."""
     directory = Path(os.getenv("JASON_OWNER_V2_BROWSER_OPENBAO_DIR", ""))
     if not directory.is_absolute():
         raise PermissionError("OWNER_V2_BROWSER_APPROLE_NOT_CONFIGURED")
@@ -136,47 +139,51 @@ def build_owner_v2_msal_browser_flow(
     *, runtime: OwnersApiV2Runtime, settings, signed_entra_tokens,
     oauth_client_id: str, oauth_scope: str,
 ):
-    """Use the existing Entra app and OpenBao cert; deny if not configured."""
+    """Use only the existing ChatGPT confidential client and its approved KV reference."""
     if runtime.authority() is not True:
         raise PermissionError("OWNER_V2_BROWSER_NOT_ADOPTED")
-    from connectors.microsoft_graph.openbao_credentials import (
-        OpenBaoMicrosoftCredentialSource,
-    )
     from connectors.microsoft_graph.token import default_msal_application_factory
     from jason_runtime.owners_api_v2_oauth import OwnerV2BrowserOAuth
+
+    try:
+        client = UUID(oauth_client_id)
+        if not client.int or str(client) != oauth_client_id:
+            raise ValueError
+    except (ValueError, TypeError, AttributeError):
+        raise PermissionError("OWNER_V2_BROWSER_CLIENT_INVALID") from None
     role, secret = _browser_approle_paths(settings)
-    source = OpenBaoMicrosoftCredentialSource(
-        secrets=OpenBaoSecretResolver(
-            base_url=settings.openbao_url,
-            role_id_path=role,
-            secret_id_path=secret,
-            mappings={
-                "owner_v2.browser_oauth": (
-                    "secret/data/connectors/microsoft-graph/"
-                    "production/owner-v2-browser-oauth"
-                ),
-            },
-            allowed_fields={
-                "owner_v2.browser_oauth": frozenset({
-                    "private_key_pem", "certificate_pem",
-                    "certificate_thumbprint", "generation",
-                }),
-            },
-        ),
+    # A reviewed reference only. Never accept a raw secret, search KV, create
+    # a credential, or try a different identity after a denial.
+    path = os.environ.get("JASON_OWNER_V2_BROWSER_OAUTH_KV_PATH", "")
+    if not re.fullmatch(
+        r"secret/data/connectors/[a-z0-9_-]{1,64}/production/[a-z0-9_-]{1,96}", path,
+    ):
+        raise PermissionError("OWNER_V2_BROWSER_OAUTH_REFERENCE_INVALID")
+    alias = "owner_v2.browser_oauth"
+    source = OpenBaoSecretResolver(
+        base_url=settings.openbao_url,
+        role_id_path=role, secret_id_path=secret,
+        mappings={alias: path},
+        allowed_fields={alias: frozenset({"client_id", "client_secret"})},
     )
-    # This cert must match the configured ChatGPT OAuth client (azp), not Jason API resource audience.
-    # No fallback to a different Graph app or an arbitrary public-client flow.
-    credential = source.resolve("owner_v2.browser_oauth")
-    app = default_msal_application_factory(
-        client_id=oauth_client_id,
-        authority="https://login.microsoftonline.com/"
-                  "f7054323-d52b-4863-8c2f-1898f0b6077c",
-        client_credential={
-            "private_key": credential.private_key_pem,
-            "thumbprint": credential.certificate_thumbprint,
-            "public_certificate": credential.certificate_pem,
-        },
-    )
+    try:
+        credential = source.resolve(alias, ConnectorContext(
+            correlation_id=uuid4().hex, principal_id="jason-mcp",
+            organization_id="aot", client_id=None,
+            capability=alias, requester_kind="service",
+        ))
+        value = credential["client_secret"]
+        if (credential["client_id"] != oauth_client_id
+                or not value or value != value.strip() or not value.isprintable()
+                or value in {"None", "True", "False"}):
+            raise ValueError
+        app = default_msal_application_factory(
+            client_id=oauth_client_id,
+            authority=f"https://login.microsoftonline.com/{AOT_TENANT}",
+            client_credential=value,
+        )
+    except Exception:
+        raise PermissionError("OWNER_V2_BROWSER_OAUTH_UNAVAILABLE") from None
     return OwnerV2BrowserOAuth(
         client=app, client_id=oauth_client_id,
         scopes=(oauth_scope,),

@@ -58,6 +58,7 @@ class OwnerV2SessionBridge:
         subject = self.gateway._subject(bearer_token)
         proof = handoff.claim_for_authenticated_mcp(
             tenant_id=subject.tenant, user_oid=subject.oid,
+            oauth_client_id=subject.client,
         )
         return self.activate_from_trusted_interactive_callback(
             bearer_token=bearer_token, activation_proof=proof,

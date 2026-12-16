@@ -30,6 +30,7 @@ class MsalAuthorizationCodeClient(Protocol):
 @dataclass(frozen=True)
 class _Started:
     flow: Mapping[str, Any]
+    sent_nonce: str
     expires_at: float
 
 
@@ -91,19 +92,18 @@ class OwnerV2BrowserOAuth:
             raise PermissionError("OWNER_V2_BROWSER_OAUTH_FLOW_INVALID")
         uri = flow.get("auth_uri")
         state = flow.get("state")
-        nonce = flow.get("nonce")
         if (not isinstance(uri, str) or not isinstance(state, str)
-                or len(state) < 20
-                or (nonce is not None
-                    and (not isinstance(nonce, str) or len(nonce) < 16))):
+                or len(state) < 20):
             raise PermissionError("OWNER_V2_BROWSER_OAUTH_FLOW_INVALID")
         parts = urlsplit(uri)
         query = parse_qs(parts.query, keep_blank_values=True)
+        nonces = query.get("nonce", [])
         expected_path = f"/{AOT_TENANT}/oauth2/v2.0/authorize"
         if (parts.scheme != "https" or parts.hostname != "login.microsoftonline.com"
                 or parts.path != expected_path
                 or parts.port is not None or parts.username or parts.password
                 or parts.fragment
+                or len(nonces) != 1 or len(nonces[0]) < 16
                 or query.get("state") != [state]
                 or query.get("client_id") != [self._client_id]
                 or query.get("redirect_uri") != [self._redirect]
@@ -123,7 +123,7 @@ class OwnerV2BrowserOAuth:
             if len(self._flows) >= 100:
                 raise PermissionError("OWNER_V2_BROWSER_SIGNIN_CAPACITY")
             self._flows[key] = _Started(
-                flow=dict(flow), expires_at=now + self._ttl,
+                flow=dict(flow), sent_nonce=nonces[0], expires_at=now + self._ttl,
             )
         return uri, cookie
 
@@ -162,10 +162,9 @@ class OwnerV2BrowserOAuth:
         if (not isinstance(access_claims, Mapping)
                 or id_claims.get("tid") != access_claims.get("tid")
                 or id_claims.get("oid") != access_claims.get("oid")
-                # MSAL handles the OAuth nonce internally even if the flow
-                # dictionary does not expose that reserved implementation field.
-                or (started.flow.get("nonce") is not None
-                    and id_claims.get("nonce") != started.flow["nonce"])):
+                # MSAL can hash its private nonce before sending it to Entra.
+                # Bind to the exact challenge in the original authorize URI.
+                or id_claims.get("nonce") != started.sent_nonce):
             raise PermissionError("OWNER_V2_BROWSER_OIDC_BINDING_INVALID")
         # MSAL verified code/PKCE/state/nonce; the existing Entra JWKS
         # verifier independently verified the resource access token.

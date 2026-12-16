@@ -9,10 +9,13 @@ import pytest
 from connectors.core.openbao_secrets import OpenBaoSecretResolver
 from connectors.microsoft_graph import token
 
+CLIENT = "9bdefd9b-df74-4ac7-801b-8aa610366901"
+REFERENCE = "JASON_OWNER_V2_BROWSER_OAUTH_KV_PATH"
+EXISTING = "secret/data/connectors/entra/production/test-existing-oauth"
 ENV = "JASON_OWNER_V2_BROWSER_OPENBAO_DIR"
 BROWSER_REQUESTS = [
     "v1/auth/approle/login",
-    "v1/secret/data/connectors/microsoft-graph/production/owner-v2-browser-oauth",
+    f"v1/{EXISTING}",
     "v1/auth/token/revoke-self",
 ]
 
@@ -28,6 +31,7 @@ def browser(tmp_path, monkeypatch):
         for name in ("role_id", "secret_id"):
             (folder / name).write_text(str(uuid4()))
     monkeypatch.setenv(ENV, str(dedicated))
+    monkeypatch.setenv(REFERENCE, EXISTING)
     settings = SimpleNamespace(
         openbao_url="https://bao.invalid",
         microsoft_openbao_role_id_path=graph / "role_id",
@@ -41,7 +45,7 @@ def browser(tmp_path, monkeypatch):
         return build_owner_v2_msal_browser_flow(
             runtime=SimpleNamespace(authority=lambda: enabled, handoff=object()),
             settings=settings, signed_entra_tokens=object(),
-            oauth_client_id=str(uuid4()), oauth_scope=f"api://{uuid4()}/Jason.Read",
+            oauth_client_id=CLIENT, oauth_scope=f"api://{uuid4()}/Jason.Read",
         )
 
     return build, request, graph, dedicated
@@ -84,32 +88,60 @@ def test_browser_denies_before_openbao(browser, monkeypatch, case):
     token.default_msal_application_factory.assert_not_called()
 
 
-def test_browser_uses_only_dedicated_pair_and_exact_certificate(browser):
-    build, request, _, dedicated = browser
+@pytest.mark.parametrize("path", [
+    "", "https://untrusted.invalid", EXISTING + "/../other", EXISTING + "?v=2",
+    EXISTING.replace("production", "development"), "secret/data/other",
+])
+def test_only_reviewed_production_reference_is_accepted(browser, monkeypatch, path):
+    build, request, _, _ = browser
+    monkeypatch.setenv(REFERENCE, path)
+    with pytest.raises(PermissionError, match="REFERENCE_INVALID"):
+        build()
+    request.assert_not_called()
+    token.default_msal_application_factory.assert_not_called()
+
+
+def test_browser_reuses_existing_client_secret_without_provisioning(browser):
+    build, request, _, reader = browser
+    value = str(uuid4())
     request.side_effect = [
         {"auth": {"client_token": str(uuid4())}},
-        {"data": {"data": {
-            "private_key_pem": "synthetic PRIVATE KEY",
-            "certificate_pem": "synthetic BEGIN CERTIFICATE",
-            "certificate_thumbprint": "A" * 40,
-            "generation": "1",
-        }}},
+        {"data": {"data": {"client_id": CLIENT, "client_secret": value}}},
         {},
     ]
-    build()
+    flow = build()
     assert [c.kwargs["path"] for c in request.call_args_list] == BROWSER_REQUESTS
+    assert [c.kwargs["method"] for c in request.call_args_list] == ["POST", "GET", "POST"]
     assert request.call_args_list[0].kwargs["payload"] == {
-        name: (dedicated / name).read_text() for name in ("role_id", "secret_id")
+        name: (reader / name).read_text() for name in ("role_id", "secret_id")
     }
-    token.default_msal_application_factory.assert_called_once()
+    token.default_msal_application_factory.assert_called_once_with(
+        client_id=CLIENT, client_credential=value,
+        authority="https://login.microsoftonline.com/f7054323-d52b-4863-8c2f-1898f0b6077c",
+    )
+    assert value not in repr(flow)
 
 
-def test_denied_browser_certificate_revokes_without_graph_retry(browser):
+@pytest.mark.parametrize("case", ["denied", "missing", "blank", "null", "wrong_app"])
+def test_invalid_secret_revokes_without_retry_or_disclosure(browser, case):
     build, request, _, _ = browser
+    value = str(uuid4())
+    record = {"client_id": CLIENT, "client_secret": value}
+    if case == "wrong_app":
+        record["client_id"] = str(uuid4())
+    elif case == "missing":
+        del record["client_secret"]
+    elif case == "blank":
+        record["client_secret"] = " "
+    elif case == "null":
+        record["client_secret"] = None
     request.side_effect = [
-        {"auth": {"client_token": str(uuid4())}}, PermissionError("403"), {},
+        {"auth": {"client_token": str(uuid4())}},
+        PermissionError(value) if case == "denied" else {"data": {"data": record}},
+        {},
     ]
-    with pytest.raises(token.MicrosoftCredentialError):
+    with pytest.raises(PermissionError, match="OAUTH_UNAVAILABLE") as exc:
         build()
+    assert value not in str(exc.value)
     assert [c.kwargs["path"] for c in request.call_args_list] == BROWSER_REQUESTS
     token.default_msal_application_factory.assert_not_called()

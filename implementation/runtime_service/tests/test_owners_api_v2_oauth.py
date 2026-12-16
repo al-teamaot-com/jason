@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from hashlib import sha256
 import secrets
 from urllib.parse import urlencode
 
@@ -17,7 +18,17 @@ from test_owners_api_v2 import (
     AL, OTHER, FakeSignedEntra, FakeAudit, FakeDirectory, FakeProvider,
 )
 
-CLIENT = "9b9996e9-5c34-48b7-948c-f44f89352f89"
+CLIENT = "9bdefd9b-df74-4ac7-801b-8aa610366901"
+
+
+class SignedMcp(FakeSignedEntra):
+    def verify_signed_claims(self, bearer_token):
+        claims = super().verify_signed_claims(bearer_token)
+        if claims is not None:
+            claims["azp"] = CLIENT
+        return claims
+
+
 REDIRECT = "https://mcp-jason.teamaot.com/owner-api-v2/callback"
 SCOPE = "api://9b9996e9-5c34-48b7-948c-f44f89352f89/Jason.Read"
 
@@ -46,6 +57,7 @@ class FakeMsal:
         state, nonce = secrets.token_urlsafe(30), secrets.token_urlsafe(30)
         query = urlencode({
             "client_id": CLIENT, "state": state, "redirect_uri": redirect_uri,
+            "nonce": sha256(nonce.encode("ascii")).hexdigest(),
             "prompt": kwargs["prompt"], "code_challenge_method": "S256",
             "code_challenge": secrets.token_urlsafe(32),
         })
@@ -64,7 +76,8 @@ class FakeMsal:
             "id_token_claims": {
                 "tid": AOT_TENANT,
                 "oid": self.response_oid,
-                "nonce": "wrong-nonce" if self.response_nonce_wrong else flow["nonce"],
+                "nonce": (flow["nonce"] if self.response_nonce_wrong else
+                          sha256(flow["nonce"].encode("ascii")).hexdigest()),
             },
         }
 
@@ -89,7 +102,7 @@ def fixture(tmp_path, *, enabled=True):
         clock=lambda: now[0],
     )
     gateway = OwnerAdminModeGateway(
-        signed_tokens=FakeSignedEntra(), step_up=handoff,
+        signed_tokens=SignedMcp(), step_up=handoff,
         directory=FakeDirectory(),
         providers={"autotask": FakeProvider()},
         audit=FakeAudit(), authority_enabled=lambda: authority[0],
@@ -119,6 +132,9 @@ def test_only_browser_proof_and_same_signed_mcp_user_activate(tmp_path):
     with pytest.raises(PermissionError, match="BROWSER_SIGNIN_REQUIRED"):
         bridge.activate_after_browser_signin(
             bearer_token="signed-other", handoff=handoff)
+    with pytest.raises(PermissionError, match="BROWSER_SIGNIN_REQUIRED"):
+        handoff.claim_for_authenticated_mcp(
+            tenant_id=AOT_TENANT, user_oid=AL, oauth_client_id=OTHER)
     result = bridge.activate_after_browser_signin(
         bearer_token="signed-al", handoff=handoff)
     assert result == {"adminMode": "active", "expiresInSeconds": 3600}
@@ -196,7 +212,8 @@ def test_wrong_signed_browser_identity_or_missing_fresh_mfa_fails(
     with pytest.raises(PermissionError):
         complete(browser)
     with pytest.raises(PermissionError, match="BROWSER_SIGNIN_REQUIRED"):
-        handoff.claim_for_authenticated_mcp(tenant_id=AOT_TENANT, user_oid=AL)
+        handoff.claim_for_authenticated_mcp(
+            tenant_id=AOT_TENANT, user_oid=AL, oauth_client_id=CLIENT)
     store.close()
 
 
@@ -226,4 +243,16 @@ def test_pending_browser_authorization_state_is_bounded_and_expires(tmp_path):
     now[0] += 300.
     browser.start()
     assert len(browser._flows) == 1
+    store.close()
+
+
+def test_claimed_mfa_cannot_be_swapped_to_another_client_or_replayed(tmp_path):
+    browser, _, _, handoff, _, now, _, store = fixture(tmp_path)
+    complete(browser)
+    proof = handoff.claim_for_authenticated_mcp(
+        tenant_id=AOT_TENANT, user_oid=AL, oauth_client_id=CLIENT)
+    for client in (OTHER, CLIENT):
+        assert not handoff.consume(
+            proof=proof, tenant_id=AOT_TENANT, user_oid=AL,
+            oauth_client_id=client, now=now[0])
     store.close()

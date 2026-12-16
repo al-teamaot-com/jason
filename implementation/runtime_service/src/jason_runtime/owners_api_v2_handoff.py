@@ -46,8 +46,8 @@ class OwnerV2MfaBrowserHandoff:
         self._fresh_mfa = fresh_mfa
         self._clock = clock
         self._ttl = maximum_age_seconds
-        self._pending: dict[tuple[str, str], _Pending] = {}
-        self._claimed: dict[str, tuple[str, str, float]] = {}
+        self._pending: dict[tuple[str, str, str], _Pending] = {}
+        self._claimed: dict[str, tuple[str, str, str, float]] = {}
         self._lock = Lock()
 
     @staticmethod
@@ -85,24 +85,27 @@ class OwnerV2MfaBrowserHandoff:
             raise PermissionError("OWNER_V2_BROWSER_MFA_UNAVAILABLE") from exc
         if accepted is not True:
             raise PermissionError("OWNER_V2_BROWSER_MFA_NOT_FRESH")
-        key = (tenant, oid)
+        key = (tenant, oid, client)
         with self._lock:
             self._pending[key] = _Pending(
                 marker=secrets.token_urlsafe(32), expires_at=now + self._ttl,
             )
         return {"status": "identity_verified", "next": "activate_in_chat"}
 
-    def claim_for_authenticated_mcp(self, *, tenant_id: str, user_oid: str) -> str:
+    def claim_for_authenticated_mcp(
+        self, *, tenant_id: str, user_oid: str, oauth_client_id: str,
+    ) -> str:
         """Only the server bridge calls this for a separately signed MCP bearer."""
-        if tenant_id != AOT_TENANT or not self._valid_oid(user_oid):
+        if (tenant_id != AOT_TENANT or not self._valid_oid(user_oid)
+                or not isinstance(oauth_client_id, str) or not oauth_client_id):
             raise PermissionError("OWNER_V2_HANDOFF_IDENTITY_INVALID")
         now = self._clock()
         with self._lock:
-            pending = self._pending.pop((tenant_id, user_oid), None)
+            pending = self._pending.pop((tenant_id, user_oid, oauth_client_id), None)
             if pending is None or now >= pending.expires_at:
                 raise PermissionError("OWNER_V2_BROWSER_SIGNIN_REQUIRED")
             key = sha256(pending.marker.encode("ascii")).hexdigest()
-            self._claimed[key] = (tenant_id, user_oid, pending.expires_at)
+            self._claimed[key] = (tenant_id, user_oid, oauth_client_id, pending.expires_at)
             return pending.marker
 
     def consume(self, *, proof: str, tenant_id: str, user_oid: str,
@@ -116,7 +119,8 @@ class OwnerV2MfaBrowserHandoff:
             claimed = self._claimed.pop(key, None)
         if claimed is None:
             return False
-        bound_tenant, bound_oid, expires = claimed
+        bound_tenant, bound_oid, bound_client, expires = claimed
         return (compare_digest(bound_tenant, tenant_id)
                 and compare_digest(bound_oid, user_oid)
+                and bound_client == oauth_client_id
                 and now < expires)
