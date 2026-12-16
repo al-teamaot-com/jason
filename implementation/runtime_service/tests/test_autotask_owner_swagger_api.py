@@ -7,6 +7,7 @@ import pytest
 from connectors.autotask.swagger_operation import resolve_swagger_operation
 from connectors.core.contracts import ConnectorContext, ConnectorRequest
 from jason_runtime.autotask_procurement import (
+    AutotaskReadbackPending,
     AutotaskProductionProcurementConnector,
 )
 
@@ -197,6 +198,12 @@ def test_swagger_get_returns_full_vendor_page_data():
 
 def test_special_put_is_provider_accepted_not_falsely_verified():
     c = make_connector()
+    class Unchanged(Transport):
+        def request(self, **kw):
+            if kw["method"] == "GET" and kw["url"].endswith("/invoiceSettings"):
+                return {"item": {"id": 1, "companyID": 1, "contactIDs": [9]}}
+            return super().request(**kw)
+    c._transport = Unchanged()
     exact_request = owner_request(
         "CompanyInvoiceSettings_Update", path_arguments={"id": 1},
         payload={"companyID": 1, "contactIDs": [12]},
@@ -205,11 +212,47 @@ def test_special_put_is_provider_accepted_not_falsely_verified():
     assert plan.action_method == "PUT"
     assert plan.normalized_path == "/V1.0/Companies/1/invoiceSettings"
     assert "ephemeral-test-secret" not in repr(plan.parameters)
-    response = c.execute_governed_execution(plan)
-    assert response.data["providerResponse"]["status"] == "accepted"
-    assert response.data["jasonVerification"]["readbackVerified"] is False
-    assert response.warnings == ("AUTOTASK_SWAGGER_WRITE_NEEDS_PROVIDER_READBACK",)
+    with pytest.raises(AutotaskReadbackPending):
+        c.execute_governed_execution(plan)
+    assert c._audit.events[-1][0] == "connector.mutation.accepted"
     assert len([x for x in c._transport.calls if x["method"] == "PUT"]) == 1
+
+
+@pytest.mark.parametrize("method", ["patch", "put"])
+def test_collection_update_reads_documented_item_and_protects_omissions(method):
+    class Widgets(Transport):
+        name = "Before"
+
+        def request(self, **kw):
+            if kw["url"].endswith("/Widgets/77"):
+                self.calls.append(kw)
+                return {"item": {"id": 77, "name": self.name, "notes": "Retain"}}
+            if kw["method"] == method.upper():
+                self.calls.append(kw)
+                self.name = kw["json"]["name"]
+                return {"itemId": 77}
+            return super().request(**kw)
+
+    c = make_connector()
+    c._transport = Widgets()
+    paths = c.mock_spec["paths"]
+    paths["/V1.0/Widgets"] = {method: {"operationId": "Widgets_Change",
+        "parameters": [{"name": "model", "in": "body", "schema": {"type": "object"}}]}}
+    paths["/V1.0/Widgets/{id}"] = {"get": {"operationId": "Widgets_Read",
+        "parameters": [{"name": "id", "in": "path", "type": "integer"}]}}
+    body = {"id": 77, "name": "After"}
+    if method == "put":
+        with pytest.raises(PermissionError, match="USE_PATCH"):
+            c.execute_governed_execution(c.prepare_governed_execution(
+                owner_request("Widgets_Change", payload=body)))
+        assert all(x["method"] == "GET" for x in c._transport.calls)
+        body["notes"] = "Retain"
+    response = c.execute_governed_execution(c.prepare_governed_execution(
+        owner_request("Widgets_Change", payload=body)))
+    proof = response.data["jasonVerification"]
+    assert proof["resourceId"] == 77 and proof["readbackVerified"]
+    assert proof["verificationKind"] == "provider_write_verified"
+    assert c._transport.calls[-1]["url"].endswith("/Widgets/77")
 
 
 def test_live_swagger_route_drift_denies_before_write():
@@ -335,6 +378,8 @@ def test_special_child_delete_requires_not_found_readback():
             if (kw["method"] == "GET" and
                     kw["url"].endswith("/V1.0/Tickets/45/Attachments/456")):
                 self.calls.append(kw)
+                if not any(c["method"] == "DELETE" for c in self.calls):
+                    return {"item": {"id": 456}}
                 raise ConnectorTransportError("missing", status_code=404)
             return super().request(**kw)
     c = make_connector()
@@ -345,6 +390,119 @@ def test_special_child_delete_requires_not_found_readback():
     )))
     assert result.data["jasonVerification"]["readbackVerified"] is True
     assert result.data["jasonVerification"]["reason"] == "target_absent_after_delete"
+
+
+def test_underlying_get_command_is_never_replayed_or_marked_as_a_read():
+    c = make_connector()
+    c.mock_spec["paths"]["/V1.0/Requests/{parentId}/Approve"] = {"get": {
+        "operationId": "RequestsApproveChild_CreateEntity",
+        "parameters": [{"name": "parentId", "in": "path", "type": "integer"}],
+        "responses": {"200": {"schema": {"$ref": "#/definitions/OperationResultModel"}}},
+    }}
+    plan = c.prepare_governed_execution(owner_request(
+        "RequestsApproveChild_CreateEntity", path_arguments={"parentId": 8}))
+    with pytest.raises(AutotaskReadbackPending):
+        c.execute_governed_execution(plan)
+    assert len([q for q in c._transport.calls if q["url"].endswith("/Approve")]) == 1
+    assert c._audit.events[-1][0] == "connector.mutation.accepted"
+
+
+def test_provider_shaped_singleton_and_recipient_array_use_exact_parent_readback():
+    c = make_connector()
+    template = "/V1.0/Companies/{id}/invoiceSettings"
+    routes = c.mock_spec["paths"]
+    settings = routes[template]
+    parent = settings["get"]["parameters"][0]
+    methods = {"otherEmails": {"type": "string"}, "taxExempt": {"type": "boolean"}}
+    ids = {"type": "array", "items": {"type": "integer"}}
+    c.mock_spec["definitions"]["InvoiceUpdate"]["properties"] = methods
+    c.mock_spec["definitions"]["SettingsResult"] = {"type": "object", "properties": {
+        **methods, "contactRecipients": ids}}
+    settings["get"]["responses"] = {"200": {"schema": {"$ref": "#/definitions/SettingsResult"}}}
+    routes[template + "/contactRecipients"] = {"post": {
+        "operationId": "Settings_AddContactRecipients", "parameters": [parent, {
+            "name": "model", "in": "body", "schema": {"type": "object", "properties": {"items": ids}},
+        }]}}
+    routes[template + "/contactRecipients/{contactId}"] = {"delete": {
+        "operationId": "Settings_DeleteContactRecipient", "parameters": [parent, {
+            "name": "contactId", "in": "path", "type": "integer"}]}}
+
+    class Settings(Transport):
+        def __init__(self):
+            super().__init__()
+            self.state = dict(taxExempt=False, otherEmails="old", contactRecipients=[4])
+
+        def request(self, **kw):
+            if kw["url"].endswith("zoneInformation"):
+                return super().request(**kw)
+            self.calls.append(kw)
+            assert "/Companies/7/invoiceSettings" in kw["url"]
+            if kw["method"] == "GET":
+                assert kw["url"].endswith("/invoiceSettings")
+                return deepcopy(self.state)
+            if kw["method"] == "PUT":
+                self.state.update(kw["json"])
+                return {"itemId": None}
+            if kw["method"] == "POST":
+                self.state["contactRecipients"].extend(kw["json"]["items"])
+                return {"contactRecipients": self.state["contactRecipients"]}
+            if kw["method"] == "DELETE":
+                self.state["contactRecipients"].remove(int(kw["url"].rsplit("/", 1)[-1]))
+                return {}
+            raise AssertionError(kw)
+
+    c._transport = Settings()
+
+    def execute(op, **kw):
+        return c.execute_governed_execution(c.prepare_governed_execution(owner_request(
+            op, path_arguments={"id": 7, **kw.pop("extra", {})}, **kw))).data["jasonVerification"]
+
+    with pytest.raises(PermissionError, match="USE_PATCH"):
+        execute("CompanyInvoiceSettings_Update", payload={"otherEmails": "new"})
+    assert execute("CompanyInvoiceSettings_Update",
+                   payload={"taxExempt": False, "otherEmails": "new"})["readbackVerified"]
+    assert execute("Settings_AddContactRecipients", payload={"items": [8]})["fieldsVerified"] == [
+        "contactRecipients"]
+    assert c._transport.state["contactRecipients"] == [4, 8]
+    assert execute("Settings_DeleteContactRecipient", extra={"contactId": 8})["readbackVerified"]
+    assert c._transport.state["contactRecipients"] == [4]
+    with pytest.raises(PermissionError, match="MEMBER_NOT_PRESENT"):
+        execute("Settings_DeleteContactRecipient", extra={"contactId": 8})
+    assert len([q for q in c._transport.calls if q["method"] == "DELETE"]) == 1
+
+
+@pytest.mark.parametrize("verb", ["get", "post"])
+def test_pagination_uses_original_query_and_vendor_cursor_only(verb):
+    c = make_connector()
+    query = "/V1.0/ServiceBundleServices/query"
+    c.mock_spec["paths"][query]["get"] = {"operationId": "Services_UrlParameterQuery",
+        "parameters": [{"in": "query", "name": "search", "type": "string", "required": True}]}
+    name, kwargs = ("Services_UrlParameterQuery", {"query_arguments": {"search": '{"filter":[]}'}}) if (
+        verb == "get") else ("ServiceBundleServices_Query", {"payload": {"filter": []}})
+
+    class Pages(Transport):
+        def request(self, **kw):
+            if kw["url"].endswith("zoneInformation"):
+                return super().request(**kw)
+            self.calls.append(kw)
+            assert kw["method"] == verb.upper()
+            if kw["url"].endswith("/next"):
+                assert kw["json"] == self.calls[1]["json"]
+                assert (kw["params"] or {}).get("search") == (self.calls[1]["params"] or {}).get("search")
+                assert kw["params"]["paging"] == '{"nextIds":[1]}'
+                return {"items": [{"id": 2}], "pageDetails": {"nextPageUrl": None}}
+            return {"items": [{"id": 1}], "pageDetails": {
+                "nextPageUrl": BASE.rstrip("/") + query + "/next?paging=%7B%22nextIds%22%3A%5B1%5D%7D"}}
+
+    c._transport = Pages()
+    page = c.execute_governed_execution(c.prepare_governed_execution(owner_request(name, **kwargs)))
+    cursor = page.data["jasonVerification"]["nextPage"]
+    result = c.execute_governed_execution(c.prepare_governed_execution(
+        owner_request(name, **kwargs, next_page=cursor)))
+    assert result.data["providerResponse"]["items"] == [{"id": 2}]
+    assert "nextPage" not in result.data["jasonVerification"]
+    with pytest.raises(ValueError, match="CURSOR_INVALID"):
+        c.prepare_governed_execution(owner_request(name, **kwargs, next_page="https://example.invalid"))
 
 
 @pytest.mark.parametrize("requester_kind,client_id", [

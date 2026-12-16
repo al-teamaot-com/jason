@@ -154,3 +154,65 @@ def test_canonical_individual_owner_remains_authorized_without_group_lookup(curr
     assert principal == current.p.owner_principal
     assert org == "aot" and groups == ()
     assert current.reader.calls == 0
+
+
+def test_group_member_reads_only_the_exact_completed_teams_result(current, tmp_path, monkeypatch):
+    """Reuse a real SQLite ledger and a distinct group member. No provider is available."""
+    from dataclasses import replace
+    from datetime import datetime, timedelta, timezone
+    from hashlib import sha256
+    from orchestrator.contracts import ExecutionStage, OrchestrationResult, OrchestrationStatus
+    from orchestrator.execution_plan import ExecutionPlan
+    from orchestrator.governed_execution_ledger import SQLiteGovernedExecutionLedger
+
+    ledger = SQLiteGovernedExecutionLedger(str(tmp_path / "ledger.db"))
+    ledger.initialize()
+    approval_id, digest = "planapproval-test", "c" * 64
+    proposal = SimpleNamespace(approval_id=approval_id, plan_fingerprint=digest)
+    child = "planstep-" + sha256(f"{approval_id}|original|{digest}".encode()).hexdigest()
+    saved = []
+
+    def retained(*, request, **kwargs):
+        if not saved:
+            original = replace(request, execution_id="original")
+            saved.append(original)
+            reservation = ledger.reserve_approved_plan_step(
+                approval_id=child, parent_approval_id=approval_id, plan_fingerprint=digest,
+                request=original, expires_at=datetime.now(timezone.utc) + timedelta(minutes=5))
+            approved = replace(original, approval_id=child, idempotency_key=reservation.idempotency_key)
+            ledger.authorize_execution_plan(approved, ExecutionPlan(
+                PRINCIPAL, "aot", None, SERVICE_ENTITY_MUTATE, "autotask_procurement",
+                "autotask.entity.mutate", "GET", "widgets", "7", "/V1.0/Widgets/7"))
+            ledger.complete(approved, OrchestrationResult(
+                "original", request.correlation_id, SERVICE_ENTITY_MUTATE,
+                OrchestrationStatus.SUCCEEDED, ExecutionStage.COMPLETED, ("verified",), None,
+                output={"data": {"providerResponse": {"id": 7, "secret": "private"},
+                                 "jasonVerification": {"readbackVerified": True,
+                                                       "providerAccepted": True}}}))
+        return dict(approval_id=approval_id, retained=True, status="completed")
+
+    current.app.universal_approval_handler = SimpleNamespace(
+        request_approval=retained, proposals=SimpleNamespace(require=lambda _: proposal),
+        requests=SimpleNamespace(verify_proposal=lambda _: None, steps=lambda _: tuple(saved),
+                                 step_result=lambda *_: {"status": "succeeded"}),
+        plan_runner=SimpleNamespace(execution_ledger=ledger))
+    monkeypatch.setattr(server, "_authenticated_microsoft_transport_identity",
+                        lambda: (current.p.tenant, USER_OID))
+
+    def check(target):
+        return server._request_shared_teams_approval(
+            current.app, capability_name=SERVICE_ENTITY_MUTATE, principal=PRINCIPAL,
+            organization="aot", client_id=None, execution_id="lookup", correlation_id="check",
+            arguments={"operation_id": "Widgets_QueryItem", "path_arguments": {"id": target}},
+            risk="high", policy_ids=())
+
+    result = check(7)
+    assert result["status"] == "completed" and not result["executed"]
+    assert result["result"]["provider_response"] == {"id": 7, "secret": "[protected credential]"}
+    assert result["result"]["provider_accepted"] is True
+    assert current.reader.calls >= 3
+    assert check(8)["status"] == "indeterminate"
+    current.reader.member = False
+    denied = check(7)
+    assert denied["status"] == "indeterminate" and "result" not in denied
+    assert ledger.evidence(child)["state"] == "succeeded"

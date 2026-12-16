@@ -28,6 +28,33 @@ def _positive_id(value: object) -> int:
     return value
 
 
+def require_complete_replacement(
+    before: Mapping[str, Any], payload: Mapping[str, Any],
+    *, read_only: set[str] | frozenset[str],
+) -> None:
+    """An omitted writable PUT field can be cleared. Require an explicit value
+    (including an intentional null) instead of copying unapproved old values.
+    """
+    if not before or not payload:
+        raise PermissionError("AUTOTASK_REPLACEMENT_STATE_REQUIRED")
+    for name, value in before.items():
+        if name == "id" or name in read_only or value is None:
+            continue
+        if name == "userDefinedFields":
+            proposed = payload.get(name, [])
+            if not isinstance(value, list) or not isinstance(proposed, list):
+                raise PermissionError("AUTOTASK_REPLACEMENT_UDF_STATE_REQUIRED")
+            supplied = {row["name"] for row in proposed
+                        if isinstance(row, Mapping) and isinstance(row.get("name"), str)
+                        and "value" in row}
+            if any(not isinstance(row, Mapping) or
+                   (row.get("value") is not None and row.get("name") not in supplied)
+                   for row in value):
+                raise PermissionError("AUTOTASK_REPLACEMENT_WOULD_CLEAR_UDF")
+        elif name not in payload:
+            raise PermissionError("AUTOTASK_REPLACEMENT_INCOMPLETE_USE_PATCH")
+
+
 def compile_generic_mutation(arguments: Mapping[str, Any]) -> tuple[str, str, None, dict[str, Any] | None]:
     """Compile a REST entity operation without accepting an arbitrary URL."""
     if not isinstance(arguments, Mapping) or set(arguments) - {"entity", "operation", "payload", "resource_id"}:

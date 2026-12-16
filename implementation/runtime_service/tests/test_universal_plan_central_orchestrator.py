@@ -103,6 +103,31 @@ def test_changed_provider_plan_rejected_before_any_provider_invocation(tmp_path)
     assert any('denied' in name or 'invalid' in name for name,_ in audit.events)
 
 
+def test_unverified_autotask_effect_keeps_original_claim_and_stops_plan(tmp_path, monkeypatch):
+    from jason_runtime.autotask_procurement import AutotaskReadbackPending
+
+    env = setup(tmp_path)
+    grant_verification_step(env)
+    provider, _ = real_central(env, tmp_path)
+    plan = seed(env, extra_step=True)
+    click(env, signed(env, plan))
+
+    def unconfirmed(*, request, resolution, prepared):
+        provider.calls.append(request)
+        raise AutotaskReadbackPending("synthetic accepted write, readback unavailable")
+
+    monkeypatch.setattr(provider, "invoke_execution_plan", unconfirmed)
+    assert env.handler.plan_runner.tick()
+    progress = env.handler.requests.progress(plan.approval_id)
+    assert progress["state"] == "indeterminate" and progress["completed_steps"] == 0
+    assert len(provider.calls) == 1
+    request, = provider.calls
+    assert env.execution_ledger.evidence(request.approval_id)["state"] == "consumed"
+    assert env.handler.requests.step_result(plan.approval_id, request.execution_id) is None
+    assert rebuild(env, tmp_path).plan_runner.tick() is False
+    assert len(provider.calls) == 1
+
+
 def test_completed_provider_result_recovers_without_second_invocation(tmp_path,monkeypatch):
     env=setup(tmp_path)
     provider,audit=real_central(env,tmp_path)
