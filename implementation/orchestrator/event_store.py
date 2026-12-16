@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+from threading import RLock
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -108,6 +109,9 @@ class SQLiteOrchestrationEventStore:
 
     def __init__(self, path: str | Path = ":memory:") -> None:
         self._path = path
+        # SQLite's check_same_thread=False permits cross-thread access, but
+        # does not serialize concurrent transactions on one shared connection.
+        self._lock = RLock()
         # MCP synchronous tools may execute in worker threads while the runtime is
         # process-cached. Preserve the append-only audit store across those threads
         # rather than failing after authority succeeds and before/while execution.
@@ -146,7 +150,7 @@ class SQLiteOrchestrationEventStore:
             dict(event.payload), sort_keys=True, separators=(",", ":")
         )
         try:
-            with self._connection:
+            with self._lock, self._connection:
                 self._connection.execute(
                     """
                     INSERT INTO orchestration_events(
@@ -175,36 +179,40 @@ class SQLiteOrchestrationEventStore:
             ) from exc
 
     def get(self, event_id: str) -> OrchestrationEvent | None:
-        row = self._connection.execute(
-            "SELECT * FROM orchestration_events WHERE event_id = ?",
-            (event_id,),
-        ).fetchone()
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT * FROM orchestration_events WHERE event_id = ?",
+                (event_id,),
+            ).fetchone()
         return None if row is None else self._from_row(row)
 
     def list_by_execution(self, execution_id: str) -> tuple[OrchestrationEvent, ...]:
-        rows = self._connection.execute(
-            """
-            SELECT * FROM orchestration_events
-            WHERE execution_id = ?
-            ORDER BY occurred_at, event_id
-            """,
-            (execution_id,),
-        ).fetchall()
+        with self._lock:
+            rows = self._connection.execute(
+                """
+                SELECT * FROM orchestration_events
+                WHERE execution_id = ?
+                ORDER BY occurred_at, event_id
+                """,
+                (execution_id,),
+            ).fetchall()
         return tuple(self._from_row(row) for row in rows)
 
     def list_by_correlation(self, correlation_id: str) -> tuple[OrchestrationEvent, ...]:
-        rows = self._connection.execute(
-            """
-            SELECT * FROM orchestration_events
-            WHERE correlation_id = ?
-            ORDER BY occurred_at, event_id
-            """,
-            (correlation_id,),
-        ).fetchall()
+        with self._lock:
+            rows = self._connection.execute(
+                """
+                SELECT * FROM orchestration_events
+                WHERE correlation_id = ?
+                ORDER BY occurred_at, event_id
+                """,
+                (correlation_id,),
+            ).fetchall()
         return tuple(self._from_row(row) for row in rows)
 
     def close(self) -> None:
-        self._connection.close()
+        with self._lock:
+            self._connection.close()
 
     @staticmethod
     def _from_row(row: sqlite3.Row) -> OrchestrationEvent:

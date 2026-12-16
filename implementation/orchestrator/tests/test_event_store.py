@@ -192,3 +192,24 @@ def test_two_file_store_connections_wait_through_short_write_contention(tmp_path
     finally:
         first.close()
         second.close()
+
+def test_cross_thread_shared_store_serializes_concurrent_writes(tmp_path) -> None:
+    """MCP worker threads share this append-only event store instance."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    store = SQLiteOrchestrationEventStore(tmp_path / "mcp-worker-events.sqlite3")
+    gate = Barrier(8)
+
+    def write(i: int) -> None:
+        gate.wait(timeout=5)
+        store.append_event(event(event_id=f"thread-{i}", second=i))
+
+    try:
+        with ThreadPoolExecutor(max_workers=8) as workers:
+            results = [workers.submit(write, i) for i in range(8)]
+            for result in results:
+                result.result(timeout=10)
+        assert len(store.list_by_execution("exec-1")) == 8
+    finally:
+        store.close()
