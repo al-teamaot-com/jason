@@ -10065,10 +10065,19 @@ def _owners_v2_browser_flow():
     runtime = _owners_v2_source_runtime()
     if runtime.authority() is not True:
         raise PermissionError("OWNER_V2_STANDING_AUTHORITY_NOT_ADOPTED")
+    # The Jason MCP API's resource application is NOT its authenticated
+    # ChatGPT OAuth client. Browser MFA must use the reviewed existing
+    # confidential client whose azp claim matches the MCP Owner token.
+    # A missing client binding must fail closed; never substitute the
+    # resource/audience application or a guessed OAuth client.
+    browser_client = os.environ.get(
+        "JASON_OWNER_V2_BROWSER_CLIENT_ID", "").strip()
+    if not browser_client or browser_client == JASON_ENTRA_CLIENT_ID:
+        raise PermissionError("OWNER_V2_BROWSER_CLIENT_NOT_CONFIGURED")
     return build_owner_v2_msal_browser_flow(
         runtime=runtime, settings=RuntimeSettings.from_env(),
         signed_entra_tokens=_entra_token_verifier,
-        oauth_client_id=JASON_ENTRA_CLIENT_ID,
+        oauth_client_id=browser_client,
         oauth_scope=JASON_OAUTH_REQUEST_SCOPE,
     )
 
