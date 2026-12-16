@@ -171,12 +171,14 @@ def discover(
             if not msg.get("has_attachments") and not any(k in str(msg.get("subject") or "").casefold() for k in keywords):
                 continue
             detailed = read(mailbox=mailbox, message_id=mid)
-            if detailed.get("mailbox") != mailbox or not isinstance(detailed.get("item"), dict):
+            if (detailed.get("mailbox") != mailbox or not isinstance(detailed.get("item"), dict)
+                    or detailed["item"].get("id", mid) != mid):
                 raise ValueError("provider exact message read violated mailbox boundary")
             attachment_data = attachments(mailbox=mailbox, message_id=mid, page_size=25)
-            if attachment_data.get("mailbox") != mailbox or not isinstance(attachment_data.get("items"), list):
+            if (attachment_data.get("mailbox") != mailbox or attachment_data.get("message_id", mid) != mid
+                    or not isinstance(attachment_data.get("items"), list)):
                 raise ValueError("provider attachment metadata violated mailbox boundary")
-            if len(attachment_data["items"]) >= 25:
+            if len(attachment_data["items"]) >= 25 or attachment_data.get("has_more"):
                 deferred += 1  # bounded attachment metadata may be incomplete
                 continue
             files = [a for a in attachment_data["items"] if not a.get("is_inline") and
@@ -221,6 +223,9 @@ def discover(
                             or not re.fullmatch(r"[0-9a-f]{64}", digest["sha256"])):
                         raise ValueError("governed attachment hash mismatch")
                     entry.update(sha256=digest["sha256"], hash_status="verified")
+                    if is_invoice and p.get("invoice_filing", {}).get("enabled") is True:
+                        entry["attachment_id"] = aid
+                        entry["size_bytes"] = digest.get("size_bytes")
                 verified_files.append(entry)
             if files and all(f["hash_status"] == "verified" for f in verified_files):
                 hashed_documents += 1
@@ -262,6 +267,11 @@ def discover(
                 } if is_invoice else None),
                 "attachment_metadata": verified_files,
             }
+            if is_invoice and p.get("invoice_filing", {}).get("enabled") is True:
+                record["canonical_invoice_handoff"].update(
+                    bill_to_legal_owner=facts["bill_to_legal_owner"],
+                    window_key=_digest(mailbox, start, end),
+                )
             items.append(record)
         next_cursor = result.get("next_page_cursor")
         if next_cursor:

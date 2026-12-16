@@ -137,6 +137,7 @@ class HttpTransport(Protocol):
         headers: Mapping[str, str],
         params: Mapping[str, Any] | None = None,
         json: Mapping[str, Any] | None = None,
+        binary_body: bytes | None = None,
         timeout_seconds: float = 30.0,
         response_metadata: MutableMapping[str, str] | None = None,
     ) -> Any: ...

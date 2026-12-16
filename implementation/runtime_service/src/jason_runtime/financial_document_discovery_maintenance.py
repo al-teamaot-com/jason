@@ -123,7 +123,9 @@ class FinancialDocumentDiscoveryMaintenance:
                  verify_mapping_evidence: Callable[[Mapping[str, Any]], bool],
                  verify_canonical_destination: Callable[[Mapping[str, Any]], bool],
                  extract_identity: Callable[[Mapping[str, Any], list[Mapping[str, Any]]], Mapping[str, Any]] = explicit_message_document_facts,
+                 invoice_filing: Any | None = None,
                  now: Callable[[], datetime] = lambda: datetime.now(timezone.utc)) -> None:
+        self.invoice_filing = invoice_filing
         self.reads = reads
         self.policy_path = Path(policy_path)
         self.state = state
@@ -157,14 +159,26 @@ class FinancialDocumentDiscoveryMaintenance:
         )
         if result["coverage_complete"] is not True:
             raise RuntimeError("financial discovery incomplete; no authoritative report")
-        run_date = datetime.fromisoformat(start.replace("Z", "+00:00")).date().isoformat()
+        begin = datetime.fromisoformat(start.replace("Z", "+00:00"))
+        run_date = begin.astimezone(timezone.utc).date().isoformat()
         projection = read_daily_business_discovery_report(
             state=self.state, run_date=run_date, mailbox=service["mailbox"])
-        return {"coverage_complete": True,
-                "scanned": result["scanned"],
-                "verified_business": projection["business_document_count"],
-                "audit_chain_verified": projection["audit_chain_verified"],
-                "complete_window_summaries": len(projection["complete_window_summaries"])}
+        summary = {
+            "coverage_complete": True, "scanned": result["scanned"],
+            "verified_business": projection["business_document_count"],
+            "audit_chain_verified": projection["audit_chain_verified"],
+            "complete_window_summaries": len(projection["complete_window_summaries"]),
+        }
+
+        # Optional governed consumer. Keep existing production composition
+        # observe-only until independent transfer and create authority exists.
+        filing = policy.get("invoice_filing", {})
+        if filing.get("enabled") is True:
+            if self.invoice_filing is None:
+                raise PermissionError("governed invoice filing is unavailable")
+            summary["invoice_filing"] = self.invoice_filing.file_window(
+                state=self.state, policy=policy, run_date=run_date, report=result)
+        return summary
 
     def tick(self) -> bool:
         policy = self._policy()

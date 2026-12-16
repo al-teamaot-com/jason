@@ -279,6 +279,7 @@ class MicrosoftGraphMailboxReader:
         return {
             "mailbox": mailbox.strip().casefold(),
             "message_id": message_id.strip(),
+            **({"has_more": True} if response.get("@odata.nextLink") else {}),
             "items": items,
             "count": len(items),
             "content_exposed": False,
@@ -298,6 +299,24 @@ class MicrosoftGraphMailboxReader:
         Never return or persist content bytes; oversized, linked and malformed
         attachments fail closed. The existing tenant-bound token is reused.
         """
+        data = self._embedded_file(
+            microsoft_tenant_id=microsoft_tenant_id, mailbox=mailbox,
+            message_id=message_id, attachment_id=attachment_id, max_bytes=max_bytes,
+        )
+        return {
+            "mailbox": mailbox.strip().casefold(),
+            "message_id": message_id.strip(),
+            "attachment_id": attachment_id.strip(),
+            "sha256": hashlib.sha256(data).hexdigest(),
+            "size_bytes": len(data),
+            "content_exposed": False,
+        }
+
+    def _embedded_file(self, *, microsoft_tenant_id: str, mailbox: str,
+                       message_id: str, attachment_id: str, max_bytes: int) -> bytes:
+        """Connector-internal bytes only. Never include in a read projection."""
+        if message_id.strip() in {".", ".."} or attachment_id.strip() in {".", ".."}:
+            raise ValueError("invalid Graph item reference")
         if not 1 <= max_bytes <= 8 * 1024 * 1024 or isinstance(max_bytes, bool):
             raise ValueError("attachment hash max_bytes must be 1-8388608")
         if not microsoft_tenant_id.strip() or not mailbox.strip() or "@" not in mailbox:
@@ -348,14 +367,7 @@ class MicrosoftGraphMailboxReader:
             raise ConnectorTransportError("invalid attachment encoding") from exc
         if len(data) > max_bytes:
             raise ConnectorTransportError("decoded attachment exceeds hashing limit")
-        return {
-            "mailbox": mailbox.strip().casefold(),
-            "message_id": message_id.strip(),
-            "attachment_id": attachment_id.strip(),
-            "sha256": hashlib.sha256(data).hexdigest(),
-            "size_bytes": len(data),
-            "content_exposed": False,
-        }
+        return data
 
     def _get(
         self,
