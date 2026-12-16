@@ -135,7 +135,7 @@ def build_owner_v2_msal_browser_flow(
         },
         ),
     )
-    # This cert must correspond to the existing Jason Entra OAuth client ID.
+    # This cert must match the configured ChatGPT OAuth client (azp), not Jason API resource audience.
     # No fallback to a different Graph app or an arbitrary public-client flow.
     credential = source.resolve("owner_v2.browser_oauth")
     app = default_msal_application_factory(
