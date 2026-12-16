@@ -1,6 +1,6 @@
 {
   "schema_version": "2.0",
-  "policy_version": "aot-registry-approval-20261216-owner-autotask-v1",
+  "policy_version": "aot-registry-approval-20261128-v1",
   "enabled": true,
   "organizations": {
     "aot": {
@@ -57,42 +57,6 @@
             "human",
             "service"
           ]
-        },
-        {
-          "id": "autotask-owner-generic",
-          "approval_classes": [
-            "owner"
-          ],
-          "risk_levels": [
-            "high"
-          ],
-          "data_classifications": [
-            "internal"
-          ],
-          "permission_modes": [
-            "execute"
-          ],
-          "requester_kinds": [
-            "human"
-          ],
-          "owner_self_approval": true,
-          "registry_metadata": {
-            "resource_types": [
-              "service_entity,service_catalog,autotask"
-            ],
-            "operation": [
-              "mutate"
-            ],
-            "read_only": [
-              "false"
-            ],
-            "write_capability": [
-              "true"
-            ],
-            "mcp_action_enabled": [
-              "true"
-            ]
-          }
         }
       ],
       "service_requesters": {
