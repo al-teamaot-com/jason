@@ -5,7 +5,9 @@ factory is lazy and resolves no provider credential until an authorized call.
 """
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from connectors.autotask.owners_api_v2_adapter import AutotaskOwnersApiV2
@@ -104,6 +106,32 @@ def build_owners_api_v2_runtime(
     )
 
 
+def _browser_approle_paths(settings) -> tuple[Path, Path]:
+    """Use the dedicated V2 mount only. Never fall back to the Graph AppRole."""
+    directory = Path(os.getenv("JASON_OWNER_V2_BROWSER_OPENBAO_DIR", ""))
+    if not directory.is_absolute():
+        raise PermissionError("OWNER_V2_BROWSER_APPROLE_NOT_CONFIGURED")
+
+    role, secret = directory / "role_id", directory / "secret_id"
+    graph_role = settings.microsoft_openbao_role_id_path
+    graph_secret = settings.microsoft_openbao_secret_id_path
+    try:
+        for path in (role, secret):
+            if (not path.is_file() or path.resolve(strict=True) != path
+                    or path.samefile(graph_role) or path.samefile(graph_secret)):
+                raise ValueError
+        # Separate mounts can still project the very same AppRole. Compare
+        # public RoleIDs only. The shared SecretID must never be read here.
+        browser_id = role.read_bytes().strip()
+        graph_id = graph_role.read_bytes().strip()
+        if (role.samefile(secret) or not browser_id or not graph_id
+                or browser_id == graph_id):
+            raise ValueError
+    except (OSError, RuntimeError, ValueError):
+        raise PermissionError("OWNER_V2_BROWSER_APPROLE_NOT_ISOLATED") from None
+    return role, secret
+
+
 def build_owner_v2_msal_browser_flow(
     *, runtime: OwnersApiV2Runtime, settings, signed_entra_tokens,
     oauth_client_id: str, oauth_scope: str,
@@ -116,26 +144,24 @@ def build_owner_v2_msal_browser_flow(
     )
     from connectors.microsoft_graph.token import default_msal_application_factory
     from jason_runtime.owners_api_v2_oauth import OwnerV2BrowserOAuth
+    role, secret = _browser_approle_paths(settings)
     source = OpenBaoMicrosoftCredentialSource(
         secrets=OpenBaoSecretResolver(
             base_url=settings.openbao_url,
-            role_id_path=settings.microsoft_openbao_role_id_path,
-            secret_id_path=settings.microsoft_openbao_secret_id_path,
-        # Limit this browser-only resolver to its exact approved certificate
-        # alias. Other Microsoft Graph aliases are not credentials for the
-        # ChatGPT Jason OAuth client and must not be used as a fallback.
-        mappings={
-            "owner_v2.browser_oauth": (
-                "secret/data/connectors/microsoft-graph/"
-                "production/owner-v2-browser-oauth"
-            ),
-        },
-        allowed_fields={
-            "owner_v2.browser_oauth": frozenset({
-                "private_key_pem", "certificate_pem",
-                "certificate_thumbprint", "generation",
-            }),
-        },
+            role_id_path=role,
+            secret_id_path=secret,
+            mappings={
+                "owner_v2.browser_oauth": (
+                    "secret/data/connectors/microsoft-graph/"
+                    "production/owner-v2-browser-oauth"
+                ),
+            },
+            allowed_fields={
+                "owner_v2.browser_oauth": frozenset({
+                    "private_key_pem", "certificate_pem",
+                    "certificate_thumbprint", "generation",
+                }),
+            },
         ),
     )
     # This cert must match the configured ChatGPT OAuth client (azp), not Jason API resource audience.
