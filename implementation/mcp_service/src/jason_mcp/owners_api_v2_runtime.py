@@ -12,7 +12,7 @@ from connectors.autotask.owners_api_v2_adapter import AutotaskOwnersApiV2
 from connectors.core.http_transport import UrlLibJsonHttpTransport
 from connectors.core.openbao_secrets import OpenBaoSecretResolver
 from jason_runtime.owners_api_v2 import OwnerAdminModeGateway
-from jason_runtime.owners_api_v2_audit import OwnerV2DurableAudit
+from jason_runtime.owners_api_v2_audit import OwnerV2DurableAudit, OwnerV2SerializedEvents
 from jason_runtime.owners_api_v2_authority import RootCustodiedOwnerV2Authority
 from jason_runtime.owners_api_v2_bridge import OwnerV2SessionBridge
 from jason_runtime.owners_api_v2_handoff import OwnerV2MfaBrowserHandoff
@@ -56,7 +56,10 @@ def build_owners_api_v2_runtime(
     *, settings, signed_entra_tokens, owner_groups,
 ) -> OwnersApiV2Runtime:
     authority = RootCustodiedOwnerV2Authority()
-    events = SQLiteOrchestrationEventStore(settings.orchestration_events_db)
+    # The shared event-store module is Root-integrity-pinned. Wrap its one V2
+    # connection instead of modifying the journal or introducing new storage.
+    events = OwnerV2SerializedEvents(
+        SQLiteOrchestrationEventStore(settings.orchestration_events_db))
     audit = OwnerV2DurableAudit(events)
     fresh_mfa = FreshEntraMfaStepUp(
         signed_tokens=signed_entra_tokens, spent_proofs=events,

@@ -7,6 +7,7 @@ its retention/tamper-evidence controls before any elevated activation.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from threading import RLock
 from typing import Any, Mapping
 from uuid import UUID, uuid4
 
@@ -17,6 +18,35 @@ _AUDIT_KEYS = frozenset({
     "tenant_id", "user_oid", "oauth_client", "expires_at", "provider",
     "operation_id", "error_type", "request_id",
 })
+
+
+class OwnerV2SerializedEvents:
+    """Serialize only V2 access to the already-adopted event-store instance.
+
+    Do not alter the integrity-pinned shared journal implementation, schema,
+    transaction rules, or other consumers. This lock protects the one
+    process-cached connection from simultaneous V2 MCP worker threads.
+    """
+
+    def __init__(self, events: OrchestrationEventStore) -> None:
+        self._events = events
+        self._lock = RLock()
+
+    def append_event(self, event: OrchestrationEvent) -> None:
+        with self._lock:
+            self._events.append_event(event)
+
+    def get(self, event_id: str) -> OrchestrationEvent | None:
+        with self._lock:
+            return self._events.get(event_id)
+
+    def list_by_execution(self, execution_id: str) -> tuple[OrchestrationEvent, ...]:
+        with self._lock:
+            return self._events.list_by_execution(execution_id)
+
+    def list_by_correlation(self, correlation_id: str) -> tuple[OrchestrationEvent, ...]:
+        with self._lock:
+            return self._events.list_by_correlation(correlation_id)
 
 
 @dataclass(frozen=True, slots=True)

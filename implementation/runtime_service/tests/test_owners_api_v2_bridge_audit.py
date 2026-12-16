@@ -226,3 +226,34 @@ def test_interactive_reactivation_never_leaves_two_live_owner_sessions():
     assert len(gateway._leases) == 0
     with pytest.raises(PermissionError, match="ACTIVATION_REQUIRED"):
         bridge.discover(bearer_token="signed-al", provider_name="autotask")
+
+def test_owner_v2_serialized_events_survive_concurrent_mcp_workers(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from orchestrator.event_store import OrchestrationEvent
+    from jason_runtime.owners_api_v2_audit import OwnerV2SerializedEvents
+
+    underlying = SQLiteOrchestrationEventStore(tmp_path / "v2-workers.sqlite3")
+    events = OwnerV2SerializedEvents(underlying)
+    barrier = Barrier(8)
+
+    def write(i):
+        barrier.wait(timeout=5)
+        events.append_event(OrchestrationEvent(
+            event_type="owner_v2.audit.requested",
+            execution_id="owner-v2-worker-test",
+            correlation_id=str(i),
+            organization_id="aot",
+            principal_id="owner-test",
+            capability_name="owners-api-v2",
+            stage="test",
+        ))
+
+    try:
+        with ThreadPoolExecutor(max_workers=8) as workers:
+            results = [workers.submit(write, i) for i in range(8)]
+            for result in results:
+                result.result(timeout=10)
+        assert len(events.list_by_execution("owner-v2-worker-test")) == 8
+    finally:
+        underlying.close()
