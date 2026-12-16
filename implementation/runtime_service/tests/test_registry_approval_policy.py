@@ -498,3 +498,27 @@ def test_owner_self_approval_rejects_multistep_self_grant(tmp_path):
     with pytest.raises(PermissionError, match='requester cannot approve'):
         click(env, signed(env, plan, approver='requester-a'))
     assert not env.provider.calls
+
+
+def test_human_mcp_worker_thread_issues_signed_owner_teams_plan(tmp_path):
+    """Real durable issuer is constructed on main then called on MCP worker."""
+    from concurrent.futures import ThreadPoolExecutor
+    env, delivery, issuer, request, _ = setup_registry(tmp_path, second=False)
+    doc = policy_doc()
+    org = doc['organizations']['org']
+    org['role_members']['supervisor'] = ['requester-a']
+    org['routes'][0]['requester_kinds'] = ['human']
+    org['routes'][0]['owner_self_approval'] = True
+    write_policy(env.policy, doc)
+    human = replace(request, principal_id='requester-a', requester_kind='human')
+    with ThreadPoolExecutor(max_workers=1) as workers:
+        issued = workers.submit(
+            issuer.submit_plan, requests=(human,), identity=identity(),
+            title='Exact action', summary='Signed Teams decision', production=True,
+        ).result(timeout=10)
+    assert issued['status'] == 'awaiting_approval'
+    assert len(delivery.requests) == 1 and not env.provider.calls
+    plan = env.handler.proposals.require(issued['approval_id'])
+    assert click(env, signed(env, plan, approver='requester-a'))['plan_status'] == 'queued'
+    assert env.handler.plan_runner.tick()
+    assert len(env.provider.calls) == 1

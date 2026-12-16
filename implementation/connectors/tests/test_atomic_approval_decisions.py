@@ -180,3 +180,35 @@ def test_sqlite_expiry_denies_inconsistent_pending_row_with_existing_receipt(tmp
         )
     assert repo.get(item.approval_id).status is ApprovalRequestStatus.PENDING
     repo.close()
+
+def test_shared_sqlite_repository_is_safe_across_mcp_worker_threads(tmp_path):
+    """An MCP request runs on another thread; one-use approval remains atomic."""
+    repo = SQLiteApprovalRequestRepository(tmp_path / "universal.db")
+    initial = request()
+    repo.put(initial)
+    service = ApprovalRequestService(repo, Authority())
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fetched = pool.submit(repo.get, initial.approval_id).result()
+        assert fetched == initial
+        assert pool.submit(repo.list_all).result() == (initial,)
+        barrier = Barrier(2)
+
+        def decide(actor):
+            barrier.wait(timeout=5)
+            try:
+                accepted = service.accept_response(response(actor), now=NOW)
+                return ("accepted", accepted.status)
+            except ValueError:
+                return ("stale", None)
+
+        a = pool.submit(decide, "approver-a")
+        b = pool.submit(decide, "approver-b")
+        assert sorted([a.result(), b.result()]) == [
+            ("accepted", "approved"), ("stale", None)
+        ]
+        readback = pool.submit(repo.accepted_decision, initial.approval_id).result()
+        assert readback is not None and readback.status == "approved"
+
+    assert repo.get(initial.approval_id).status is ApprovalRequestStatus.APPROVED
+    repo.close()
