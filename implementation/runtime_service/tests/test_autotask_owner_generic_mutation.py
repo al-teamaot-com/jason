@@ -7,6 +7,7 @@ import pytest
 from connectors.autotask.dynamic_schema_mutation import (
     compile_generic_mutation,
     validate_live_generic_mutation,
+    udf_values_match,
 )
 from connectors.core.contracts import (
     ConnectorContext, ConnectorRequest, ConnectorTransportError,
@@ -308,7 +309,8 @@ def test_field_not_visible_on_readback_is_not_reported_as_verified():
         c.execute_governed_execution(c.prepare_governed_execution(
             request("update", {"id": 77, "name": "After"})
         ))
-    assert c._audit.events[-1][0] == "connector.mutation.accepted"
+    assert c._audit.events[-1][0] == "connector.mutation.verification_pending"
+    assert [x[0] for x in c._audit.events].count("connector.mutation.accepted") == 1
 
 
 def test_put_requires_explicit_clear_and_patch_preserves_omitted_values():
@@ -348,9 +350,10 @@ def test_accepted_create_timeout_preserves_receipt_without_second_post():
         c.execute_governed_execution(c.prepare_governed_execution(
             request("create", {"name": "New", "parentID": 1})))
     assert len([x for x in c._transport.calls if x["method"] == "POST"]) == 1
-    assert c._audit.events[-1][1]["resourceId"] == 123
+    assert c._audit.events[-2][1]["resourceId"] == 123
     assert [x[0] for x in c._audit.events] == [
         "connector.mutation.requested", "connector.mutation.accepted",
+        "connector.mutation.verification_pending",
     ]
 
 
@@ -397,3 +400,112 @@ def test_generic_owner_profile_is_independent_of_procurement(monkeypatch):
     assert capabilities.get(
         capability_name="service.product.create", version="1.0"
     ).lifecycle_status is CapabilityLifecycle.BUILDING
+
+
+@pytest.mark.parametrize("actual,expected,kind,matches", [
+    ("500.0000", "500", "double", True),
+    ("0.0010", "0.001", 4, True),
+    ("0.0011", "0.0010", 4, False),
+    ("9007199254740993.0000", "9007199254740992", 4, False),
+    ("NaN", "NaN", 4, False), ("Infinity", "Infinity", 4, False),
+    (True, "1", 4, False), (None, "", 4, False),
+    ("", "", 4, True), (None, None, 4, True),
+    ("500.0000", "500", "string", False),
+    ("00123", "123", "string", False),
+    ("500.0000", "500", None, False),
+    ("12/16/2026", "2026-12-16", "date", True),
+    ("16/12/2026", "2026-12-16", 2, True),
+    ("12/11/2026", "2026-12-11", 2, False),
+    ("2026-12-11T00:00:00.000Z", "2026-12-11", 2, True),
+    ("2026-12-11T01:00:00Z", "2026-12-11", 2, False),
+    ("2026-02-30", "2026-02-30", 2, False),
+])
+def test_udf_comparison_preserves_precision_and_does_not_guess(actual, expected, kind, matches):
+    assert udf_values_match(actual, expected, {"type": kind}) is matches
+
+
+@pytest.mark.parametrize("operation", ["create", "update"])
+def test_generic_write_verifies_provider_normalized_udfs_using_live_metadata(operation):
+    class Typed(Transport):
+        def request(self, **kw):
+            if kw["url"].endswith("/entityInformation/userDefinedFields"):
+                self.calls.append(kw)
+                return {"fields": [{"name": "Unit Rate", "type": "double"},
+                                   {"name": "Cutoff", "type": "date"}]}
+            result = super().request(**kw)
+            if kw["method"] == "GET" and "/NewWidgets/" in kw["url"] and "item" in result:
+                result["item"]["userDefinedFields"] = [
+                    {"name": "Unit Rate", "value": "0.0010"},
+                    {"name": "Cutoff", "value": "2026-12-16T00:00:00Z"},
+                ]
+            return result
+
+    c = connector(Typed(info={"info": {**INFO["info"], "hasUserDefinedFields": True}}))
+    body = {"userDefinedFields": [{"name": "Unit Rate", "value": "0.001"},
+                                  {"name": "Cutoff", "value": "2026-12-16"}]}
+    body.update({"name": "New", "parentID": 1} if operation == "create" else {"id": 77})
+    result = c.execute_governed_execution(c.prepare_governed_execution(request(operation, body)))
+    assert result.data["jasonVerification"]["readbackVerified"] is True
+    assert len([x for x in c._transport.calls if x["method"] != "GET"]) == 1
+
+
+@pytest.mark.parametrize("status,indeterminate", [(400, False), (500, True)])
+def test_write_error_retains_safe_diagnostics_without_changing_uncertain_outcome(status, indeterminate):
+    from orchestrator.service import ProviderOutcomeIndeterminate
+
+    class Rejected(Transport):
+        def request(self, **kw):
+            if kw["method"] == "PATCH":
+                self.calls.append(kw)
+                raise ConnectorTransportError(
+                    "raw secret", status_code=status,
+                    provider_error_message="Invalid field; password: private-value",
+                )
+            return super().request(**kw)
+
+    c = connector(Rejected())
+    error = ProviderOutcomeIndeterminate if indeterminate else ConnectorTransportError
+    with pytest.raises(error):
+        c.execute_governed_execution(c.prepare_governed_execution(
+            request("update", {"id": 77, "name": "After"})))
+    event, details = c._audit.events[-1]
+    assert event == "connector.mutation.failed"
+    assert details["http_status"] == status
+    assert details["provider_error_message"] == "Invalid field; password: [REDACTED]"
+    assert "raw secret" not in str(details) and "private-value" not in str(details)
+    assert len([x for x in c._transport.calls if x["method"] == "PATCH"]) == 1
+
+
+@pytest.mark.parametrize("observed,metadata", [
+    ([{"name": "Rate", "value": "0.0011"}], {"fields": [{"name": "Rate", "type": "double"}]}),
+    ([{"name": "Rate", "value": "0.0010"}] * 2, {"fields": [{"name": "Rate", "type": "double"}]}),
+    ([{"name": "Rate", "value": "0.0010"}], {"fields": []}),
+    ([{"name": "Rate", "value": "0.0010"}], {"fields": [{"name": "Rate", "type": "double"}] * 2}),
+])
+def test_readback_rejects_changed_or_ambiguous_udfs(observed, metadata):
+    with pytest.raises(ValueError):
+        AutotaskProductionProcurementConnector._verify_fields(
+            {"id": 77, "userDefinedFields": observed},
+            {"userDefinedFields": [{"name": "Rate", "value": "0.001"}]}, 77, metadata)
+
+
+def test_readback_transport_failure_keeps_receipt_and_safe_diagnostics():
+    class Delayed(Transport):
+        def request(self, **kw):
+            if kw["url"].endswith("/NewWidgets/123"):
+                raise ConnectorTransportError(
+                    "raw private error", status_code=503,
+                    provider_error_message="Read unavailable", provider_trace_id="trace-123")
+            return super().request(**kw)
+
+    c = connector(Delayed())
+    with pytest.raises(AutotaskReadbackPending):
+        c.execute_governed_execution(c.prepare_governed_execution(
+            request("create", {"name": "New", "parentID": 1})))
+    accepted = [d for event, d in c._audit.events if event == "connector.mutation.accepted"]
+    assert accepted[0]["resourceId"] == 123 and len(accepted) == 1
+    event, details = c._audit.events[-1]
+    assert event == "connector.mutation.verification_pending"
+    assert details["http_status"] == 503 and details["provider_trace_id"] == "trace-123"
+    assert "raw private error" not in str(details)
+    assert len([x for x in c._transport.calls if x["method"] == "POST"]) == 1

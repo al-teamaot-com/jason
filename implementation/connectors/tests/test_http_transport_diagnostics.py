@@ -6,6 +6,7 @@ from connectors.core.http_transport import (
     _bounded_text,
     _provider_error_fields,
     _redact_diagnostic_text,
+    transport_error_diagnostics,
 )
 
 
@@ -29,6 +30,36 @@ def test_provider_error_fields_extract_nested_error_object() -> None:
         "provider_error_param": "model",
         "provider_error_message": "No credits remain.",
     }
+
+
+def test_autotask_error_array_is_bounded_redacted_and_scalar_only():
+    fields = _provider_error_fields(json.dumps({"errors": [
+        "Invalid UDF", {"password": "never-retain-object"},
+        "password: secret-value", "x" * 800, "last", "excluded",
+    ]}).encode())
+    message = fields["provider_error_message"]
+    assert message.startswith("Invalid UDF; password: [REDACTED]; ")
+    assert len(message) <= 503
+    assert "secret-value" not in message
+    assert "never-retain-object" not in message
+    assert "excluded" not in message
+
+
+def test_transport_audit_diagnostics_never_copy_raw_exception_or_extra_fields():
+    from connectors.core.contracts import ConnectorTransportError
+
+    error = ConnectorTransportError(
+        "raw private exception", status_code=500,
+        provider_error_message="password: secret-value",
+        provider_error_code="Validation", provider_trace_id="trace-123",
+    )
+    error.raw_body = "never-retain-body"
+    assert transport_error_diagnostics(error) == {
+        "http_status": 500, "provider_error_code": "Validation",
+        "provider_error_message": "password: [REDACTED]",
+        "provider_trace_id": "trace-123",
+    }
+    assert transport_error_diagnostics(ValueError("private")) == {}
 
 
 def test_provider_error_fields_extract_top_level_generic_error_shape() -> None:

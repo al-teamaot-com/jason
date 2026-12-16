@@ -112,6 +112,12 @@ def _provider_error_fields(raw: bytes) -> dict[str, str | None]:
             "provider_error_message": None,
         }
 
+    messages = candidate.get("errors")
+    array_message = None
+    if isinstance(messages, list):
+        safe_messages = [_bounded_text(message) for message in messages[:5]
+                         if isinstance(message, str)]
+        array_message = "; ".join(message for message in safe_messages if message) or None
     return {
         "provider_error_type": _bounded_text(
             candidate.get("type") or candidate.get("error_type")
@@ -127,8 +133,28 @@ def _provider_error_fields(raw: bytes) -> dict[str, str | None]:
             or candidate.get("detail")
             or candidate.get("error_description")
             or candidate.get("description")
+            or array_message
         ),
     }
+
+
+def transport_error_diagnostics(error: Exception) -> dict[str, Any]:
+    """Copy only bounded, redacted transport diagnostics into governed audit.
+
+    Preserve an indeterminate write's evidence without exposing exception text,
+    HTTP bodies, headers, or credentials and without permitting another write.
+    """
+    if not isinstance(error, ConnectorTransportError):
+        return {}
+    result: dict[str, Any] = {}
+    if type(error.status_code) is int and 100 <= error.status_code <= 599:
+        result["http_status"] = error.status_code
+    for field in ("provider_error_type", "provider_error_code", "provider_error_param",
+                  "provider_error_message", "provider_trace_id"):
+        value = _bounded_text(getattr(error, field, None))
+        if value is not None:
+            result[field] = value
+    return result
 
 
 def _provider_trace_id(headers: Any) -> str | None:
