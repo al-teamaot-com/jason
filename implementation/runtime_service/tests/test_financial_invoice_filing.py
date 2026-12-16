@@ -184,7 +184,7 @@ class FilingTests(unittest.TestCase):
             result = {"coverage_complete": self.complete, "items": [
                 {"id": self.mid, "sender": self.sender, "has_attachments": True, "subject": "Invoice"}]}
         elif capability.endswith("message.read"):
-            result = {"item": {"id": args["message_id"], "body": self.body}}
+            result = {"item": {"id": args["message_id"], "body": self.body, "sender": self.sender}}
         elif capability.endswith("attachment.search"):
             result = {"message_id": args["message_id"], "items": [
                 {"id": "a1", "name": "original.pdf", "is_inline": False, "size": len(PDF)}] * self.count}
@@ -197,6 +197,42 @@ class FilingTests(unittest.TestCase):
     def run_window(self):
         self.path.write_text(json.dumps(self.cfg))
         return self.worker.run_once(**WINDOW).get("invoice_filing")
+
+    def use_table(self):
+        self.cfg["vendor_mappings"][0].update(
+            billing_name="Example US", billing_account_sha256=sha256(b"SYN-123").hexdigest())
+        self.body = ("Dear Example Owner, attached is your invoice from Example US. "
+                     "Account Number : SYN-123 INVOICE NUMBER INVOICE DATE PO NUMBER AMOUNT "
+                     "A-001 01/12/2026")
+        self.parse.return_value = ("Invoice\nInvoice #: A-001\nInvoice Date: 12-Jan-2026\n"
+                                   "Customer #: SYN-123\nExample Inc\nSold To: Example Owner")
+        self.approve_fixture()
+        self.worker.invoice_filing = self.filer
+
+    def test_verified_billing_table_compares_pdf_independently(self):
+        self.use_table()
+        self.assertEqual(self.run_window()["filed"], 1)
+        self.assertEqual(self.run_window()["reused"], 1)
+        self.assertNotIn("SYN-123", repr(self.events) + repr(self.plans))
+
+    def test_different_customer_table_excluded_before_hash(self):
+        self.use_table()
+        self.body = self.body.replace("SYN-123", "OTHER")
+        with patch.object(self.graph, "request", side_effect=AssertionError):
+            self.assertEqual(self.run_window()["filed"], 0)
+        self.assertFalse(self.plans)
+
+    def test_account_pdf_mismatch_held(self):
+        self.use_table()
+        self.parse.return_value = self.parse.return_value.replace("SYN-123", "OTHER")
+        self.assertEqual(self.run_window()["review"], 1)
+        self.assertFalse(self.graph.writes)
+
+    def test_two_distinct_rows_never_pick_the_first(self):
+        self.use_table()
+        self.body += " INVOICE NUMBER INVOICE DATE AMOUNT A-002 01/12/2026"
+        self.assertEqual(self.run_window()["filed"], 0)
+        self.assertFalse(self.plans)
 
     def test_create_and_idempotent_repeat_and_resend(self):
         self.assertEqual(self.run_window()["filed"], 1)
@@ -419,13 +455,22 @@ class ScheduledGraph(Graph):
 
     def request(self, *, method, url, headers, **kw):
         if "/users/" in url:
-            assert method == "GET" and "/users/finance%40example.invalid/messages" in url
+            mailbox = unquote(url.split("/users/")[1].split("/")[0])
+            assert method == "GET" and mailbox in getattr(self, "mailboxes", [MAIL])
+            if url.endswith("/messages") and hasattr(self, "searched"):
+                self.searched.append(mailbox)
+                if mailbox == getattr(self, "failed_mailbox", None):
+                    raise PermissionError("mailbox unavailable")
+                if mailbox not in self.with_invoice:
+                    return {"value": []}
+            if mailbox == getattr(self, "changed_mailbox", None):
+                self.attachment = PDF.replace(b"synthetic", b"different")
             assert headers["Authorization"] == "Bearer fake"
             message = {"id": "message", "subject": "Invoice", "hasAttachments": True,
                        "receivedDateTime": "2026-12-14T14:00:00Z",
                        "from": {"emailAddress": {"address": "billing@example.invalid"}}}
             if url.endswith("/messages"):
-                assert kw["params"]["$filter"] == (
+                assert kw["params"]["$filter"].replace("Z", "+00:00") == (
                     "receivedDateTime ge 2026-12-14T05:00:00+00:00 and "
                     "receivedDateTime le 2026-12-15T05:00:00+00:00")
                 return {"value": [message]}
@@ -548,6 +593,59 @@ class ScheduledInvoiceTests(unittest.TestCase):
         self.assertNotIn(InvoiceFiling.capability, {c.capability_name for c in self.app.capabilities.list_all()})
         self.assertNotIn(InvoiceFiling.capability, self.app.governed_orchestrator._invoker.registered_capabilities())
         self.assertFalse(self.graph.writes)
+
+    def use_mailboxes(self, count=19):
+        import os
+        boxes = [f"billing{n:02d}@example.invalid" for n in range(count)]
+        self.graph.mailboxes, self.graph.searched = boxes, []
+        self.graph.with_invoice = (boxes[0], boxes[-1])
+        self.policy["approved_mailboxes"] = boxes
+        service = self.policy["service_identity"]
+        del service["mailbox"]
+        service["approved_mailboxes_sha256"] = sha256("\n".join(boxes).encode()).hexdigest()
+        digest = sha256(self.state._canonical_event_bytes(self.policy)).hexdigest()
+        self.promotions.put(replace(self.approval, approval_id="test-mailboxes",
+                                    policy_id="invoice-filing:" + digest))
+        os.environ["JASON_MICROSOFT_MAIL_APPROVED_MAILBOXES"] = ",".join(boxes)
+        return boxes
+
+    def test_every_approved_mailbox_and_only_one_upload(self):
+        boxes = self.use_mailboxes()
+        result = self.worker().run_once(**WINDOW)
+        self.assertEqual(self.graph.searched, boxes)
+        self.assertEqual(result["complete_window_summaries"], 19)
+        self.assertEqual(result["invoice_filing"]["filed"], 1)
+        self.assertEqual(result["invoice_filing"]["reused"], 1)
+        self.assertEqual(self.graph.writes, ["folder", "upload"])
+
+    def test_one_unavailable_mailbox_does_not_hide_others_or_allow_uploads(self):
+        boxes = self.use_mailboxes(3)
+        self.graph.failed_mailbox = boxes[1]
+        with self.assertRaises(PermissionError):
+            self.worker().tick()
+        self.assertEqual(self.graph.searched, boxes)
+        self.assertFalse(self.graph.writes)
+
+    def test_conflicting_copies_in_two_mailboxes_require_review_before_upload(self):
+        boxes = self.use_mailboxes(2)
+        self.graph.changed_mailbox = boxes[1]
+        result = self.worker().run_once(**WINDOW)
+        self.assertEqual(result["invoice_filing"]["review"], 2)
+        self.assertFalse(self.graph.writes)
+
+    def test_mailbox_digest_and_graph_scope_must_both_match(self):
+        import os
+        from jason_runtime.provider_reads import runtime_finance_mail_service_scopes_from_env
+        boxes = self.use_mailboxes(2)
+        self.path.write_text(json.dumps(self.policy))
+        os.environ["JASON_MICROSOFT_MAIL_APPROVED_MAILBOXES"] = boxes[0]
+        with self.assertRaises(ValueError):
+            runtime_finance_mail_service_scopes_from_env()
+        boxes.append("elsewhere@example.invalid")
+        os.environ["JASON_MICROSOFT_MAIL_APPROVED_MAILBOXES"] = ",".join(boxes)
+        self.path.write_text(json.dumps(self.policy))
+        with self.assertRaises(ValueError):
+            runtime_finance_mail_service_scopes_from_env()
 
     def test_tick_through_authority_resolution_and_readback(self):
         from datetime import timedelta

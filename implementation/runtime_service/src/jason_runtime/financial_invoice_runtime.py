@@ -18,6 +18,7 @@ from kernel.execution_providers import (
     ProviderLifecycle, ProviderLimits, ProviderStewardship, ProviderType,
 )
 from .autonomy_worker_runtime import GovernedAutonomyActionPort, PlaybookScope
+from .financial_document_discovery import finance_service_scope
 from .financial_invoice_filing import InvoiceFiling
 from .financial_statement_process import CONFIG, load_config
 from .microsoft_sharepoint_write import build_microsoft_sharepoint_runtime
@@ -79,10 +80,9 @@ def bind_invoice_filing(*, policy, policy_path, state, reads, mail, promotion_db
     service = policy["service_identity"]
     factory = reads.request_factory
     if (mail is None or not mail.service_scopes or cfg.get("schema_version") != 1
-            or policy["approved_mailboxes"] != [service["mailbox"]]
             or factory.principal.principal_id != service["subject_id"]
             or factory.principal.organization_id != "aot" or reads.client_id != service["client_id"]
-            or mail.service_scopes().get(service["subject_id"]) != dict(service, enabled=True)):
+            or mail.service_scopes().get(service["subject_id"]) != finance_service_scope(policy)):
         raise PermissionError("exact financial mail service required")
     digest = sha256(state._canonical_event_bytes(policy)).hexdigest()
     scope = PlaybookScope("financial_invoice_filing", "1.0", "invoice-filing:" + digest,

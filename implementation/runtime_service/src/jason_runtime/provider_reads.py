@@ -384,7 +384,7 @@ def runtime_finance_mail_service_scopes_from_env():
     if not path:
         return {}
     import json
-    import re
+    from .financial_document_discovery import finance_service_scope
 
     value = json.loads(Path(path).read_text())
     if not isinstance(value, dict) or value.get("schema_version") != 1:
@@ -396,21 +396,18 @@ def runtime_finance_mail_service_scopes_from_env():
     if not isinstance(identity, dict):
         raise ValueError("financial mail service identity policy missing")
     required = ("subject_id", "microsoft_tenant_id", "microsoft_object_id",
-                "client_id", "mailbox")
+                "client_id")
     if any(not isinstance(identity.get(k), str) or not identity[k].strip()
            for k in required):
         raise ValueError("incomplete financial mail service identity policy")
-    mailbox = identity["mailbox"]
-    mailboxes = value.get("approved_mailboxes")
-    if (not isinstance(mailboxes, list) or mailboxes != [mailbox]
-            or mailbox != mailbox.strip().casefold()
-            or not re.fullmatch(r"[^@\s]+@[^@\s]+", mailbox)
-            or not identity["subject_id"].startswith("jason-")
+    scope = finance_service_scope(value)
+    if (not identity["subject_id"].startswith("jason-")
             or any(c in identity["subject_id"] for c in ("*", "?", " "))):
-        raise ValueError("finance scope must name one exact approved AOT mailbox")
-    if mailbox not in runtime_approved_mailboxes_from_env():
+        raise ValueError("exact approved finance service identity required")
+    approved = runtime_approved_mailboxes_from_env()
+    if not set(value["approved_mailboxes"]).issubset(approved):
         raise ValueError("finance mailbox not in existing Graph approved-mailbox scope")
-    return {identity["subject_id"]: {**identity, "enabled": enabled}}
+    return {identity["subject_id"]: scope}
 
 
 def runtime_approved_mailboxes_from_env() -> frozenset[str]:

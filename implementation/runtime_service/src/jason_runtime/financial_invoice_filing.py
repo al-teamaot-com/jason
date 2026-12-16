@@ -19,10 +19,10 @@ from urllib.parse import quote, urlsplit
 from connectors.core.contracts import ConnectorRequest, ConnectorResult, ConnectorTransportError
 from connectors.microsoft_graph.sharepoint_files import FileCreateIndeterminate
 from .financial_document_discovery import (
-    _digest, read_daily_business_discovery_report, validate_policy, verified_business_vendor,
+    _digest, finance_service_scope, read_daily_business_discovery_report, validate_policy, verified_business_vendor,
 )
 from .financial_document_discovery_maintenance import (
-    _FIELD_RE, explicit_message_document_facts, reviewed_mapping_evidence,
+    _FIELD_RE, account_invoice_facts, explicit_message_document_facts, reviewed_mapping_evidence,
 )
 from .financial_statement_maintenance import extract_pdf_text
 
@@ -59,7 +59,7 @@ def _filename(template, vendor, issued, number):
                            lambda m: tokens[m.group()], template))
 
 
-def _pdf_matches(data, handoff):
+def _pdf_matches(data, handoff, mapping=None):
     _check(data.startswith(b"%PDF-") and data.rstrip().endswith(b"%%EOF"), "invalid_pdf")
     try:
         text = extract_pdf_text(data, require_complete=True)
@@ -69,10 +69,14 @@ def _pdf_matches(data, handoff):
         raise InvoiceReview("unreadable_pdf") from None
     _check(not re.search(r"(?i)\b(?:credit memo|credit note|pro forma|quotation|estimate|"
                          r"packing slip|purchase order only|not an invoice)\b", text), "document_type")
-    for key in ("vendor", "bill_to", "invoice_number", "invoice_date"):
-        values = {v.strip().casefold() for v in _FIELD_RE[key].findall(text)}
-        _check(len(values) == 1, "ambiguous_pdf")
-    facts = explicit_message_document_facts({"body": text}, [])
+    if mapping and mapping.get("billing_account_sha256"):
+        facts = account_invoice_facts(text, mapping, pdf=True)
+        _check(facts, "ambiguous_pdf")
+    else:
+        for key in ("vendor", "bill_to", "invoice_number", "invoice_date"):
+            values = {v.strip().casefold() for v in _FIELD_RE[key].findall(text)}
+            _check(len(values) == 1, "ambiguous_pdf")
+        facts = explicit_message_document_facts({"body": text}, [])
     for k in ("vendor_name", "bill_to_legal_owner", "invoice_number", "invoice_date"):
         _check(facts.get(k, "").casefold() == handoff[k].casefold(), "pdf_mismatch")
 
@@ -116,7 +120,8 @@ class InvoiceFiling:
         config = policy["invoice_filing"]
         service = policy["service_identity"]
         ctx = self.mail_context
-        mailbox = service["mailbox"]
+        finance_service_scope(policy)
+        boxes = policy["approved_mailboxes"]
         dest = policy["canonical_invoice"]
         drive = _identifier(config["drive_id"])
         root_id = _identifier(config["root_id"])
@@ -124,7 +129,7 @@ class InvoiceFiling:
                 or config.get("schema_version") != 1 or digest != self.policy_sha256
                 or service["subject_id"] != ctx.principal_id or service["client_id"] != ctx.client_id
                 or ctx.requester_kind != "service" or ctx.organization_id != "aot"
-                or mailbox not in policy["approved_mailboxes"] or mailbox != report.get("mailbox")
+                or (report.get("mailboxes") != boxes and report.get("mailbox") not in boxes)
                 or dest.get("provider_readback_ref") != f"sharepoint:drive:{drive}:folder:{root_id}"
                 or dest["year_folder_strategy"] != "invoice_issue_year"
                 or ctx.mode != "observe" or ctx.capability != "microsoft_graph.mail.attachment.hash.read"
@@ -134,13 +139,13 @@ class InvoiceFiling:
             values = config.get(field)
             _check(isinstance(values, list) and values
                    and all(isinstance(v, str) and v.strip() for v in values), "missing_restrictions")
-        saved = read_daily_business_discovery_report(state=state, run_date=run_date, mailbox=mailbox)
-        summaries = saved["complete_window_summaries"]
-        _check(any(all(s.get(k) == report[k] for k in ("window_start", "window_end"))
-                   for s in summaries), "missing_window")
-        window_key = _digest(mailbox, report["window_start"], report["window_end"])
+        saved = read_daily_business_discovery_report(state=state, run_date=run_date)
+        covered = {s["mailbox"] for s in saved["complete_window_summaries"]
+                   if all(s.get(k) == report[k] for k in ("window_start", "window_end"))}
+        _check(set(boxes) <= covered, "missing_window")
         return {d["source_key"]: d for d in saved["business_documents"]
-                if (d.get("canonical_invoice_handoff") or {}).get("window_key") == window_key}
+                if d["mailbox"] in boxes and (d.get("canonical_invoice_handoff") or {}).get("window_key")
+                == _digest(d["mailbox"], report["window_start"], report["window_end"])}
 
     def file_window(self, *, state, policy, run_date, report):
         if report.get("coverage_complete") is not True or report.get("report_status") != "complete":
@@ -207,7 +212,7 @@ class InvoiceFiling:
         # source identifiers and paths can never substitute for this record.
         docs = self._verified_window(policy, args["run_date"], args)
         doc = docs.get(args["source_key"])
-        if not doc or doc["document_type"] != "invoice":
+        if not doc or doc["document_type"] != "invoice" or doc["mailbox"] != args.get("mailbox"):
             raise PermissionError("verified invoice evidence required")
         plan, transfer = self._prepare(doc, policy, args["run_date"], args)
         if plan != args:
@@ -332,7 +337,7 @@ class InvoiceFiling:
                 ConnectorRequest(context=self.mail_context, arguments=source),
                 action=action, tenant_id=tenant, expected_sha256=digest)
             _check(len(data) == size and sha256(data).hexdigest() == digest, "source_changed")
-            _pdf_matches(data, h)
+            _pdf_matches(data, h, mapping)
             root = at(root_path, None, "folder", cfg["root_id"])
             year = at(year_path, root, "folder")
             year_items = children(year)

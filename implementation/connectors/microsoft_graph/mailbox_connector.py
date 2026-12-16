@@ -73,7 +73,8 @@ class MicrosoftGraphMailboxConnector:
             raise ConnectorAuthorizationError(
                 "The requested mailbox is not approved for governed mail read."
             )
-        if service_scope is not None and mailbox != service_scope.get("mailbox"):
+        if service_scope is not None and mailbox != service_scope.get("mailbox") and not (
+                isinstance(service_scope.get("mailboxes"), tuple) and mailbox in service_scope["mailboxes"]):
             raise ConnectorAuthorizationError(
                 "Financial service mailbox outside exact approved identity scope."
             )

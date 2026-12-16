@@ -20,6 +20,26 @@ _CANONICAL_REQUIRED = {"site_url", "library", "invoice_root", "year_folder_strat
                        "filename_template"}
 
 
+def finance_service_scope(policy: Mapping[str, Any]) -> dict[str, Any]:
+    """Accept the original single mailbox or an exact manifest-bound list."""
+    service = policy.get("service_identity")
+    boxes = policy.get("approved_mailboxes")
+    if (not isinstance(service, dict) or "mailboxes" in service
+            or not isinstance(boxes, list) or not 1 <= len(boxes) <= 100
+            or any(not isinstance(m, str) or m != m.strip().casefold()
+                   or not re.fullmatch(r"[^@\s,*?]+@[^@\s,*?]+", m) for m in boxes)):
+        raise ValueError("exact approved finance mailboxes required")
+    if "approved_mailboxes_sha256" not in service:
+        if boxes != [service.get("mailbox")]:
+            raise ValueError("one exact approved finance mailbox required")
+        return dict(service, enabled=policy["enabled"])
+    digest = hashlib.sha256("\n".join(boxes).encode("utf-8")).hexdigest()
+    if ("mailbox" in service or boxes != sorted(set(boxes))
+            or service["approved_mailboxes_sha256"] != digest):
+        raise ValueError("exact approved finance mailbox list changed")
+    return dict(service, enabled=policy["enabled"], mailboxes=tuple(boxes))
+
+
 def validate_policy(policy: Mapping[str, Any]) -> dict[str, Any]:
     """Reject unverified identity claims and invalid operational configuration."""
     if policy.get("schema_version") != 1 or type(policy.get("enabled")) is not bool:
@@ -197,6 +217,12 @@ def discover(
                     or not verify_mapping_evidence(mapping)):
                 deferred += 1
                 continue
+            if is_invoice and mapping.get("billing_account_sha256"):
+                sender = str(msg.get("sender") or "").casefold()
+                if (not sender or sender != str(detailed["item"].get("sender") or "").casefold()
+                        or sender not in {s.casefold() for s in mapping.get("billing_senders", [])}):
+                    deferred += 1
+                    continue
             if is_invoice and (verify_canonical_destination is None
                     or not verify_canonical_destination(p["canonical_invoice"])):
                 deferred += 1
