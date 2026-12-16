@@ -807,6 +807,69 @@ class AutotaskProductionProcurementConnector(AutotaskProcurementMutationConnecto
         return self._owner_call(request, prepared, entity=selected.tag,
                                 operation=selected.operation_id, verify=verify)
 
+    def _swagger_write_preflight(self, *, contract, prepared, selected):
+        """Share existing exact-target/replacement validation before PUT/DELETE."""
+        if selected.method not in {"PUT", "DELETE"}:
+            return
+        target = selected.path_args.get("id") or (selected.body or {}).get("id")
+        before = self._swagger_item(contract, prepared, selected, target)
+        if (target is not None and not selected.singleton
+                and (type(before.get("id")) is not int or before["id"] != target)):
+            raise PermissionError("AUTOTASK_REPLACEMENT_TARGET_UNVERIFIED")
+        if selected.method == "PUT":
+            require_complete_replacement(
+                before, selected.body or {}, read_only=selected.read_only_fields)
+
+    def _swagger_write_readback(self, *, contract, prepared, selected, response):
+        """Read the exact vendor item after a completed V2 write, without replay.
+
+        Reuse the same item/field/deletion verification as the governed path.
+        This method performs GET verification only; no provider mutation or
+        approval is issued from it. Unknown command semantics fail closed.
+        """
+        if selected.is_read or selected.method == "GET":
+            raise PermissionError("AUTOTASK_COMMAND_REQUIRES_INDEPENDENT_READBACK")
+        target = selected.path_args.get("id") or (selected.body or {}).get("id")
+        if selected.member_field:
+            parent = self._swagger_item(contract, prepared, selected, target)
+            values = parent.get(selected.member_field)
+            if (not isinstance(values, list)
+                    or any(type(v) is not int or v < 1 for v in values)
+                    or len(set(values)) != len(values)):
+                raise ValueError("AUTOTASK_MEMBER_READBACK_INVALID")
+            actual = set(values)
+            if selected.method == "POST":
+                items = (selected.body or {}).get("items")
+                if (not isinstance(items, list) or not items
+                        or any(type(v) is not int or v < 1 for v in items)
+                        or not set(items) <= actual):
+                    raise ValueError("AUTOTASK_MEMBER_ADD_READBACK_MISMATCH")
+            elif selected.method == "DELETE":
+                key = selected.template.rsplit("/", 1)[-1].strip("{}")
+                member = selected.path_args.get(key)
+                if type(member) is not int or member < 1 or member in actual:
+                    raise ValueError("AUTOTASK_MEMBER_DELETE_READBACK_MISMATCH")
+            else:
+                raise PermissionError("AUTOTASK_MEMBER_METHOD_UNSUPPORTED")
+            return {"readbackVerified": True, "resourceId": target,
+                    "fieldsVerified": [selected.member_field], "fieldsNotVerified": []}
+        if selected.method == "POST":
+            target = self._id(response)
+        elif (selected.method != "DELETE" and
+              any(key in response for key in ("itemId", "itemID", "id"))):
+            returned = self._id(response)
+            if target is not None and returned != target:
+                raise ValueError("AUTOTASK_SWAGGER_RESPONSE_ID_MISMATCH")
+            target = returned
+        def read():
+            return self._swagger_item(contract, prepared, selected, target)
+        if selected.method == "DELETE":
+            return self._verify_deleted(read, target)
+        proof = self._verify_fields(
+            read(), selected.body or {}, None if selected.singleton else target)
+        proof["resourceId"] = target
+        return proof
+
     def _execute_swagger(self, execution: ProviderPreparedExecution) -> ConnectorResult:
         opaque = execution.opaque
         if not isinstance(opaque, _PreparedAutotaskProcurement):
@@ -850,12 +913,8 @@ class AutotaskProductionProcurementConnector(AutotaskProcurementMutationConnecto
         if selected.member_field:
             return self._change_members(request, prepared, contract, selected, target)
         if selected.method in {"PUT", "DELETE"}:
-            before = self._swagger_item(contract, prepared, selected, target)
-            if (target is not None and not selected.singleton
-                    and (type(before.get("id")) is not int or before["id"] != target)):
-                raise PermissionError("AUTOTASK_REPLACEMENT_TARGET_UNVERIFIED")
-            if selected.method == "PUT":
-                require_complete_replacement(before, selected.body or {}, read_only=selected.read_only_fields)
+            self._swagger_write_preflight(
+                contract=contract, prepared=prepared, selected=selected)
 
         def verify(response):
             if selected.method == "GET":
