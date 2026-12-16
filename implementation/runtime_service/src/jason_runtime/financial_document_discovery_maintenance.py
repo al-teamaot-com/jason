@@ -113,8 +113,17 @@ def account_invoice_facts(text, mapping, *, pdf=False):
                 or re.search(r"\b(?:credit note|credit memo|quotation|not an invoice|pro forma)\b", plain, re.I)):
             return {}
         accounts = re.findall(r"\bAccount Number\s*:\s*([A-Za-z0-9-]+)(?=\s|$)", plain, re.I)
-        rows = re.findall(r"\bInvoice Number Invoice Date (?:PO Number )?Amount "
-                          r"([A-Za-z0-9-]{2,64}) (\d{1,2}/\d{1,2}/\d{4})\b", plain, re.I)
+        tables = re.split(r"\bInvoice Number Invoice Date (?:PO Number )?Amount ", plain, flags=re.I)
+        if len(tables) < 2:
+            return {}
+        # Some notices repeat a one-row table in the preview and body.
+        # Require one unambiguous row per copy and identical identifiers.
+        rows = []
+        for table in tables[1:]:
+            matches = re.findall(r"\b([A-Za-z0-9-]{2,64}) (\d{1,2}/\d{1,2}/\d{4})\b", table)
+            if len(matches) != 1 or not table.startswith(" ".join(matches[0])):
+                return {}
+            rows.append(matches[0])
         numbers, dates = [a for a, _ in rows], [b for _, b in rows]
         fmt = "%m/%d/%Y"
     if ({sha256(a.encode()).hexdigest() for a in accounts} != {digest}
