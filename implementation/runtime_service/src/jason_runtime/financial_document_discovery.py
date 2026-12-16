@@ -29,6 +29,11 @@ def finance_service_scope(policy: Mapping[str, Any]) -> dict[str, Any]:
             or any(not isinstance(m, str) or m != m.strip().casefold()
                    or not re.fullmatch(r"[^@\s,*?]+@[^@\s,*?]+", m) for m in boxes)):
         raise ValueError("exact approved finance mailboxes required")
+    # The existing service binding and invoice promotion digest cover these
+    # trust anchors. Request arguments cannot select a sealer or a public key.
+    if "microsoft_arc" in service:
+        from connectors.microsoft_graph.microsoft_arc import validate_arc_policy
+        validate_arc_policy(service["microsoft_arc"])
     if "approved_mailboxes_sha256" not in service:
         if boxes != [service.get("mailbox")]:
             raise ValueError("one exact approved finance mailbox required")
