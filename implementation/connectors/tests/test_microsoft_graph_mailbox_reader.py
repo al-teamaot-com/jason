@@ -385,7 +385,28 @@ def test_attachment_sha256_reads_bounded_embedded_file_only():
     assert transport.calls[0]["url"].endswith("/messages/msg-1/attachments/attachment-1")
     assert len(transport.calls) == 2
     assert "contentBytes" not in transport.calls[0]["params"]["$select"]
-    assert "contentBytes" in transport.calls[1]["params"]["$select"]
+    assert transport.calls[1]["params"] == {}
+
+
+def test_attachment_hash_uses_documented_exact_item_get_without_selecting_derived_content():
+    import base64
+    import hashlib
+
+    payload = b"synthetic attachment"
+    class GraphTransport(Transport):
+        def request(self, **kwargs):
+            params = kwargs.get("params") or {}
+            if "contentBytes" in params.get("$select", ""):
+                raise AssertionError("Graph base attachment cannot select a derived property")
+            return super().request(**kwargs)
+    transport = GraphTransport({"@odata.type": "#microsoft.graph.fileAttachment",
+        "id": "attachment-1", "name": "synthetic.pdf", "size": len(payload), "isInline": False,
+        "contentBytes": base64.b64encode(payload).decode("ascii")})
+    result = MicrosoftGraphMailboxReader(tokens=Tokens(), transport=transport).attachment_hash(
+        microsoft_tenant_id="tenant-1", mailbox="buyer@example.invalid",
+        message_id="msg-1", attachment_id="attachment-1")
+    assert result["sha256"] == hashlib.sha256(payload).hexdigest()
+    assert result["content_exposed"] is False
 
 
 @pytest.mark.parametrize("response", [
