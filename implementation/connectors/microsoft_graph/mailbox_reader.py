@@ -309,7 +309,10 @@ class MicrosoftGraphMailboxReader:
             raise ConnectorTransportError("attachment exceeds hashing limit or lacks valid size")
         response = self._get(
             tenant_id=microsoft_tenant_id.strip(), path=path,
-            params={"$select": "id,name,size,isInline,contentBytes"},
+            # contentBytes belongs to the derived fileAttachment type. Graph
+            # can reject it in $select on the base attachment endpoint. The
+            # documented exact-item GET returns that property without $select.
+            params={},
         )
         if response.get("size") != size:
             raise ConnectorTransportError("attachment changed during hashing")
