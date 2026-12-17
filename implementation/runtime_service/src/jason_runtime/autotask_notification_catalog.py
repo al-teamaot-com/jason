@@ -1,17 +1,24 @@
 """Read-only reference catalog for owner-authorized Autotask template snapshots.
 
-No browser access, provider dispatch, approval, or production DB selection occurs
-here. The caller supplies an existing, authorized SQLite connection. Catalog
-presence/active status is never message or recipient authorization.
+No browser access, provider dispatch, approval, database, or live writer occurs
+here. A trusted existing communications configuration supplies a versioned JSON
+snapshot and exact digest. Presence/active status is never send authorization.
 """
 from __future__ import annotations
 
 import hashlib
 import json
-import sqlite3
+import copy
+import re
+from pathlib import Path
 from dataclasses import dataclass
 from datetime import date
 from typing import Any, Mapping, Sequence
+
+REFERENCE_POLICY_FILE = "autotask_reference_catalog_policy.json"
+REFERENCE_CATALOG_FILE = "autotask_notification_reference.json"
+MAX_REFERENCE_BYTES = 8 * 1024 * 1024
+
 
 
 class NotificationCatalogError(ValueError):
@@ -82,7 +89,7 @@ def _validated_snapshot(snapshot: Mapping[str, Any], expected_categories: Sequen
             _require(type(index) is int and index >= 0 and index not in rows[group], "duplicate or invalid source row")
             rows[group].add(index)
         # Source content is data only. Never accept imported dispatch or approval claims.
-        record = dict(entry)
+        record = copy.deepcopy(entry)
         record["dispatchVerified"] = False
         records[key] = record
     _require(summary.get("uniqueTemplateIds") == len(records), "unique ID count mismatch")
@@ -102,60 +109,92 @@ def _record_digest(record: Mapping[str, Any]) -> str:
     return _digest(material)
 
 
-class AutotaskNotificationCatalog:
-    """Transactional import and candidate lookup, not a sending interface."""
+def _unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        _require(key not in result, "duplicate JSON key")
+        result[key] = value
+    return result
 
-    def __init__(self, connection: sqlite3.Connection):
-        self._db = connection
-        # Caller must explicitly supply the existing authorized store. No path,
-        # connection factory, scheduler, env, production startup, or live writer.
-        self._db.execute("""CREATE TABLE IF NOT EXISTS autotask_notification_catalog (
-            template_id INTEGER PRIMARY KEY, entity_group TEXT NOT NULL,
-            active INTEGER NOT NULL CHECK(active IN (0,1)), present INTEGER NOT NULL CHECK(present IN (0,1)),
-            record_digest TEXT NOT NULL, record_json TEXT NOT NULL, capture_date TEXT NOT NULL)""")
+
+def _read_json_bytes(path: Path, *, limit: int) -> tuple[dict[str, Any], bytes]:
+    try:
+        _require(path.is_file() and not path.is_symlink(), "invalid reference configuration file")
+        with path.open("rb") as stream:
+            raw = stream.read(limit + 1)
+        _require(len(raw) <= limit, "reference configuration exceeds size limit")
+        payload = json.loads(raw, object_pairs_hook=_unique_object)
+    except (OSError, ValueError, UnicodeError) as exc:
+        raise NotificationCatalogError("reference configuration could not be read") from exc
+    _require(isinstance(payload, dict), "configuration root must be an object")
+    return payload, raw
+
+
+class AutotaskNotificationCatalog:
+    """Validated in-memory view of a JSON snapshot; no persistence side effects."""
+
+    def __init__(self):
+        self._records: dict[int, dict[str, Any]] = {}
+        self._capture_date: str | None = None
+        self.snapshot_sha256: str | None = None
 
     def import_snapshot(self, snapshot: Mapping[str, Any], *, expected_categories: Sequence[str]) -> CatalogDelta:
         records = _validated_snapshot(snapshot, expected_categories)
         capture_date = snapshot["captureDate"]
-        self._db.execute("SAVEPOINT autotask_catalog_import")
-        try:
-            old = {r[0]: (r[1], r[2], r[3]) for r in self._db.execute("SELECT template_id, present, record_digest, capture_date FROM autotask_notification_catalog")}
-            _require(not old or capture_date >= max(v[2] for v in old.values()), "older snapshot rejected")
-            added, changed, removed, unchanged = [], [], [], []
-            for key, record in sorted(records.items()):
-                fingerprint = _record_digest(record)
-                prior = old.get(key)
-                if prior is None or prior[0] == 0:
-                    added.append(key)
-                elif prior[1] == fingerprint:
-                    unchanged.append(key)
-                    continue
-                else:
-                    changed.append(key)
-                self._db.execute("""INSERT INTO autotask_notification_catalog VALUES (?, ?, ?, 1, ?, ?, ?)
-                    ON CONFLICT(template_id) DO UPDATE SET entity_group=excluded.entity_group, active=excluded.active,
-                    present=1, record_digest=excluded.record_digest, record_json=excluded.record_json,
-                    capture_date=excluded.capture_date""", (key, record["group"], int(record["metadata"]["active"]), fingerprint, _canonical(record), capture_date))
-            for key, prior in sorted(old.items()):
-                if prior[0] and key not in records:
-                    removed.append(key)
-                    self._db.execute("UPDATE autotask_notification_catalog SET present=0, capture_date=? WHERE template_id=?", (capture_date, key))
-            # Monotonic capture date also advances unchanged historical rows.
-            self._db.execute("UPDATE autotask_notification_catalog SET capture_date=? WHERE capture_date<?", (capture_date, capture_date))
-            self._db.execute("RELEASE autotask_catalog_import")
-        except BaseException:
-            self._db.execute("ROLLBACK TO autotask_catalog_import")
-            self._db.execute("RELEASE autotask_catalog_import")
-            raise
+        _require(self._capture_date is None or capture_date >= self._capture_date, "older snapshot rejected")
+        old = self._records
+        added = sorted(records.keys() - old.keys())
+        removed = sorted(old.keys() - records.keys())
+        changed = []
+        unchanged = []
+        for key in sorted(records.keys() & old.keys()):
+            (unchanged if _record_digest(records[key]) == _record_digest(old[key]) else changed).append(key)
+        # Atomic replacement after complete validation; missing IDs have no
+        # candidate visibility. The original reviewed JSON remains the archive.
+        self._records = records
+        self._capture_date = capture_date
+        self.snapshot_sha256 = None
         return CatalogDelta(tuple(added), tuple(changed), tuple(removed), tuple(unchanged))
+
+    @property
+    def record_count(self) -> int:
+        return len(self._records)
+
+    def reload_config(self, policy_path: Path) -> CatalogDelta:
+        """Load a reviewed existing communications config/digest pair, fail closed.
+
+        The policy path must be injected by trusted runtime composition, never
+        supplied by a caller's query. Disabled, missing, malformed or changed
+        bytes reject; there is no database or provider side effect. Each caller
+        must discard a previous view on a failed reload and must not send.
+        """
+        try:
+            policy_path = Path(policy_path)
+            policy, _ = _read_json_bytes(policy_path, limit=65536)
+            _require(type(policy.get("version")) is int and policy.get("version") == 1 and policy.get("enabled") is True, "reference catalog disabled or unsupported")
+            _require(policy.get("catalog_filename") == REFERENCE_CATALOG_FILE, "unexpected reference catalog filename")
+            expected = policy.get("snapshot_sha256")
+            _require(isinstance(expected, str) and re.fullmatch(r"[a-f0-9]{64}", expected) is not None, "exact snapshot digest required")
+            categories = policy.get("expected_categories")
+            _require(isinstance(categories, list) and all(isinstance(g, str) for g in categories) and len(set(categories)) == len(categories), "expected categories required")
+            snapshot, raw = _read_json_bytes(policy_path.parent / REFERENCE_CATALOG_FILE, limit=MAX_REFERENCE_BYTES)
+            _require(hashlib.sha256(raw).hexdigest() == expected, "snapshot digest mismatch")
+            delta = self.import_snapshot(snapshot, expected_categories=categories)
+            self.snapshot_sha256 = expected
+            return delta
+        except (NotificationCatalogError, TypeError, KeyError, AttributeError):
+            self._records = {}
+            self.snapshot_sha256 = None
+            raise NotificationCatalogError("reference catalog unavailable or untrusted")
 
     def candidates(self, *, entity_group: str, event: str | None, query: str = "") -> tuple[dict[str, Any], ...]:
         _require(isinstance(entity_group, str) and bool(entity_group.strip()), "exact entity group required")
         _require(event is None or isinstance(event, str) and bool(event.strip()), "event must be explicit or unassociated")
         _require(isinstance(query, str), "invalid query")
         matches = []
-        for (raw,) in self._db.execute("SELECT record_json FROM autotask_notification_catalog WHERE entity_group=? AND present=1 AND active=1 ORDER BY template_id", (entity_group,)):
-            r = json.loads(raw)
+        for _, r in sorted(self._records.items()):
+            if r["group"] != entity_group or r["metadata"]["active"] is not True:
+                continue
             if r["bodyStatus"] != "html_extracted":
                 continue
             events = r["associatedEventCandidates"]
@@ -165,7 +204,7 @@ class AutotaskNotificationCatalog:
             if query.casefold() not in (m["name"] + " " + str(m.get("description", ""))).casefold():
                 continue
             matches.append({"template_id": r["id"], "entity_group": r["group"], "name": m["name"],
-                            "description": m.get("description", ""), "events": events,
+                            "description": m.get("description", ""), "events": list(events),
                             "workflow_rule_count": int(m["rules"]), "updated": m["updated"],
                             "reference_only": True, "send_authorized": False})
         return tuple(matches)
@@ -179,8 +218,7 @@ class AutotaskNotificationCatalog:
         """
         _require(isinstance(listings, Mapping) and set(listings) == set(expected_categories) and bool(listings), "incomplete listing categories")
         known: dict[tuple[str, str], list[dict[str, Any]]] = {}
-        for (raw,) in self._db.execute("SELECT record_json FROM autotask_notification_catalog WHERE present=1"):
-            r = json.loads(raw)
+        for r in self._records.values():
             known.setdefault((r["group"], r["metadata"]["name"]), []).append(r)
         incoming: dict[tuple[str, str], list[tuple[int, Mapping[str, Any]]]] = {}
         for group, rows in listings.items():
