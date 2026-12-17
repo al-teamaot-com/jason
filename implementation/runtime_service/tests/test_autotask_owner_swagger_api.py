@@ -214,7 +214,7 @@ def test_special_put_is_provider_accepted_not_falsely_verified():
     assert "ephemeral-test-secret" not in repr(plan.parameters)
     with pytest.raises(AutotaskReadbackPending):
         c.execute_governed_execution(plan)
-    assert c._audit.events[-1][0] == "connector.mutation.accepted"
+    assert c._audit.events[-1][0] == "connector.mutation.verification_pending"
     assert len([x for x in c._transport.calls if x["method"] == "PUT"]) == 1
 
 
@@ -253,6 +253,38 @@ def test_collection_update_reads_documented_item_and_protects_omissions(method):
     assert proof["resourceId"] == 77 and proof["readbackVerified"]
     assert proof["verificationKind"] == "provider_write_verified"
     assert c._transport.calls[-1]["url"].endswith("/Widgets/77")
+
+
+def test_swagger_write_uses_live_udf_type_for_normalized_readback():
+    class Widgets(Transport):
+        def request(self, **kw):
+            self.calls.append(kw)
+            if kw["url"].endswith("/entityInformation/userDefinedFields"):
+                return {"fields": [{"name": "Unit Rate", "type": "double"}]}
+            if "/entityInformation" in kw["url"]:
+                return {"fields": [], "info": {}}
+            if kw["url"].endswith("/Widgets/77"):
+                return {"item": {"id": 77, "userDefinedFields": [
+                    {"name": "Unit Rate", "value": "0.0010"}]}}
+            if kw["method"] == "PATCH":
+                return {"itemId": 77}
+            return super().request(**kw)
+
+    c = make_connector()
+    c._transport = Widgets()
+    c.mock_spec["paths"]["/V1.0/Widgets"] = {"patch": {
+        "operationId": "Widgets_Change", "tags": ["Widgets"],
+        "parameters": [{"name": "model", "in": "body", "schema": {"type": "object"}}]}}
+    c.mock_spec["paths"]["/V1.0/Widgets/{id}"] = {"get": {
+        "operationId": "Widgets_Read", "tags": ["Widgets"],
+        "parameters": [{"name": "id", "in": "path", "type": "integer"}]}}
+    response = c.execute_governed_execution(c.prepare_governed_execution(owner_request(
+        "Widgets_Change", payload={"id": 77, "userDefinedFields": [
+            {"name": "Unit Rate", "value": "0.001"}]})))
+    assert response.data["jasonVerification"]["readbackVerified"] is True
+    assert any(x["url"].endswith("/Widgets/entityInformation/userDefinedFields")
+               for x in c._transport.calls)
+    assert len([x for x in c._transport.calls if x["method"] == "PATCH"]) == 1
 
 
 def test_live_swagger_route_drift_denies_before_write():
@@ -404,7 +436,7 @@ def test_underlying_get_command_is_never_replayed_or_marked_as_a_read():
     with pytest.raises(AutotaskReadbackPending):
         c.execute_governed_execution(plan)
     assert len([q for q in c._transport.calls if q["url"].endswith("/Approve")]) == 1
-    assert c._audit.events[-1][0] == "connector.mutation.accepted"
+    assert c._audit.events[-1][0] == "connector.mutation.verification_pending"
 
 
 def test_provider_shaped_singleton_and_recipient_array_use_exact_parent_readback():

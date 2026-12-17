@@ -11,7 +11,7 @@ from uuid import UUID
 
 from connectors.autotask.connector import AutotaskConnector
 from connectors.autotask.dynamic_schema_mutation import (
-    require_complete_replacement, validate_live_generic_mutation,
+    require_complete_replacement, validate_live_generic_mutation, udf_values_match,
 )
 from connectors.autotask.swagger_operation import is_query, resolve_swagger_operation
 from connectors.autotask.impersonating_connector import TrustedPrincipalBindingResolver
@@ -669,13 +669,18 @@ class AutotaskProductionProcurementConnector(AutotaskProcurementMutationConnecto
             )
         except Exception as exc:
             status = getattr(exc, "status_code", None)
-            if verify is not None and not (
-                isinstance(status, int) and 400 <= status < 500 and status != 408
-            ):
-                raise ProviderOutcomeIndeterminate("Autotask write outcome unknown") from exc
-            self._audit_mutation_event("connector.mutation.failed", request,
-                                       error_type=type(exc).__name__)
-            raise
+            try:
+                self._audit_mutation_event("connector.mutation.failed", request,
+                                           error_type=type(exc).__name__,
+                                           transport_error=exc)
+            finally:
+                # A diagnostic sink failure must not change the write's outcome
+                # classification or make an uncertain consumed action retryable.
+                if verify is not None and not (
+                    isinstance(status, int) and 400 <= status < 500 and status != 408
+                ):
+                    raise ProviderOutcomeIndeterminate("Autotask write outcome unknown") from exc
+                raise exc
         if response is None:
             response = {}
         if verify is None:
@@ -707,7 +712,12 @@ class AutotaskProductionProcurementConnector(AutotaskProcurementMutationConnecto
                 proof["verificationKind"] = "provider_write_verified"
                 self._audit_mutation_event("connector.mutation.completed", request)
             except Exception as exc:
-                raise AutotaskReadbackPending("Autotask accepted, verification pending") from exc
+                try:
+                    self._audit_mutation_event("connector.mutation.verification_pending", request,
+                                               error_type=type(exc).__name__,
+                                               transport_error=exc)
+                finally:
+                    raise AutotaskReadbackPending("Autotask accepted, verification pending") from exc
         proof.update(entity=entity, operation=operation, providerAccepted=True)
         return ConnectorResult(
             capability=OWNER_GENERIC_PROVIDER_OPERATION, provider=self.provider_name,
@@ -715,7 +725,7 @@ class AutotaskProductionProcurementConnector(AutotaskProcurementMutationConnecto
         )
 
     @staticmethod
-    def _verify_fields(observed, body, target):
+    def _verify_fields(observed, body, target, udf_metadata=None):
         if target is not None and (type(observed.get("id")) is not int or observed["id"] != target):
             raise ValueError("AUTOTASK_GENERIC_READBACK_ID_MISMATCH")
         checked = []
@@ -726,10 +736,28 @@ class AutotaskProductionProcurementConnector(AutotaskProcurementMutationConnecto
                 raise ValueError("AUTOTASK_GENERIC_READBACK_FIELD_MISSING")
             actual = observed[field]
             if field == "userDefinedFields" and isinstance(expected, list):
+                if not isinstance(actual, list) or any(
+                    not isinstance(item, Mapping) or not isinstance(item.get("name"), str)
+                    or "value" not in item for item in actual
+                ):
+                    raise ValueError("AUTOTASK_GENERIC_UDF_READBACK_MISMATCH")
+                definitions = None
+                if udf_metadata is not None:
+                    entries = udf_metadata.get("fields")
+                    if not isinstance(entries, list) or any(
+                        not isinstance(item, Mapping) or not isinstance(item.get("name"), str)
+                        for item in entries
+                    ):
+                        raise ValueError("AUTOTASK_GENERIC_UDF_SCHEMA_UNVERIFIED")
+                    definitions = {item["name"]: item for item in entries}
+                    if len(definitions) != len(entries):
+                        raise ValueError("AUTOTASK_GENERIC_UDF_SCHEMA_AMBIGUOUS")
                 by_name = {item["name"]: item["value"] for item in actual}
                 if len(by_name) != len(actual) or not expected or any(
-                    item["name"] not in by_name or by_name[item["name"]] != item["value"]
-                    or isinstance(by_name[item["name"]], bool) != isinstance(item["value"], bool)
+                    item["name"] not in by_name
+                    or (definitions is not None and item["name"] not in definitions)
+                    or not udf_values_match(by_name[item["name"]], item["value"],
+                                            (definitions or {}).get(item["name"], {}))
                     for item in expected
                 ):
                     raise ValueError("AUTOTASK_GENERIC_UDF_READBACK_MISMATCH")
@@ -849,6 +877,9 @@ class AutotaskProductionProcurementConnector(AutotaskProcurementMutationConnecto
                                     operation=selected.operation_id)
         if selected.member_field:
             return self._change_members(request, prepared, contract, selected, target)
+        udf_metadata = None
+        if "userDefinedFields" in (selected.body or {}):
+            _, _, udf_metadata = self._generic_metadata(prepared, selected.tag, selected.body)
         if selected.method in {"PUT", "DELETE"}:
             before = self._swagger_item(contract, prepared, selected, target)
             if (target is not None and not selected.singleton
@@ -874,7 +905,8 @@ class AutotaskProductionProcurementConnector(AutotaskProcurementMutationConnecto
                 return self._swagger_item(contract, prepared, selected, resource_id)
             if selected.method == "DELETE":
                 return self._verify_deleted(read, resource_id)
-            proof = self._verify_fields(read(), selected.body or {}, None if selected.singleton else resource_id)
+            proof = self._verify_fields(read(), selected.body or {},
+                                        None if selected.singleton else resource_id, udf_metadata)
             proof["resourceId"] = resource_id
             return proof
 
@@ -982,7 +1014,7 @@ class AutotaskProductionProcurementConnector(AutotaskProcurementMutationConnecto
                 return self._readback(prepared, entity, target)
             if operation == "delete":
                 return self._verify_deleted(read, target)
-            return self._verify_fields(read(), prepared.json, target)
+            return self._verify_fields(read(), prepared.json, target, udf_metadata)
 
         return self._owner_call(request, prepared, entity=entity, operation=operation, verify=verify)
 

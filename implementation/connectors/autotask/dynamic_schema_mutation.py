@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
+from datetime import date, datetime
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 _ENTITY = re.compile(r"[A-Z][A-Za-z0-9]{1,79}\Z")
@@ -20,6 +22,60 @@ _PERMISSION = {
     "replace": ("canUpdate", "userAccessForUpdate"),
     "delete": ("canDelete", "userAccessForDelete"),
 }
+
+
+def _udf_date(value: object) -> date | None:
+    """Accept ISO or unambiguous calendar dates; never guess a user locale."""
+    if not isinstance(value, str) or len(value) > 64:
+        return None
+    try:
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+            return date.fromisoformat(value)
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}T00:00:00(?:\.0+)?(?:Z|\+00:00)?", value):
+            return datetime.fromisoformat(value.replace("Z", "+00:00")).date()
+    except ValueError:
+        return None
+    candidates = set()
+    if re.fullmatch(r"\d{1,2}/\d{1,2}/\d{4}", value):
+        for pattern in ("%m/%d/%Y", "%d/%m/%Y"):
+            try:
+                candidates.add(datetime.strptime(value, pattern).date())
+            except ValueError:
+                pass
+    return next(iter(candidates)) if len(candidates) == 1 else None
+
+
+def udf_values_match(actual: object, expected: object, definition: Mapping[str, Any]) -> bool:
+    """Verify provider-normalized values using the tenant's live UDF type.
+
+    No rounding or float arithmetic: fractional per-unit rates retain their
+    complete precision. Unknown/text types and blank/null values stay exact.
+    """
+    if actual is None or expected is None or isinstance(actual, bool) or isinstance(expected, bool):
+        return type(actual) is type(expected) and actual == expected
+    if actual == "" or expected == "":
+        return type(actual) is type(expected) and actual == expected
+    kind = definition.get("type", definition.get("dataType"))
+    if isinstance(kind, str):
+        kind = kind.casefold()
+    if kind in (4, "double", "decimal", "integer", "numeric"):
+        def number(value):
+            if not isinstance(value, (str, int, float, Decimal)):
+                return None
+            text = str(value)
+            if len(text) > 128 or not re.fullmatch(r"[+-]?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]{1,6})?", text):
+                return None
+            try:
+                parsed = Decimal(text)
+                return parsed if parsed.is_finite() else None
+            except InvalidOperation:
+                return None
+        left, right = number(actual), number(expected)
+        return left is not None and right is not None and left == right
+    if kind in (2, "date", "datetime"):
+        left, right = _udf_date(actual), _udf_date(expected)
+        return left is not None and right is not None and left == right
+    return type(actual) is type(expected) and actual == expected
 
 
 def _positive_id(value: object) -> int:

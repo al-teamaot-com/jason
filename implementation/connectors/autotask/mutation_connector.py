@@ -93,6 +93,7 @@ class AutotaskMutationConnector(AutotaskImpersonatingConnector):
         request: ConnectorRequest,
         *,
         error_type: str | None = None,
+        transport_error: Exception | None = None,
     ) -> None:
         details: dict[str, Any] = {
             "provider": self.provider_name,
@@ -100,6 +101,10 @@ class AutotaskMutationConnector(AutotaskImpersonatingConnector):
         }
         if error_type:
             details["error_type"] = error_type
+        if transport_error is not None:
+            from connectors.core.http_transport import transport_error_diagnostics
+
+            details.update(transport_error_diagnostics(transport_error))
         self._audit.record(event_type, request.context, details)
 
     def execute(self, request: ConnectorRequest) -> ConnectorResult:
