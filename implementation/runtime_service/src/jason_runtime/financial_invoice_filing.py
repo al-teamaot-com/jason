@@ -18,6 +18,7 @@ from urllib.parse import quote, urlsplit
 
 from connectors.core.contracts import ConnectorRequest, ConnectorResult, ConnectorTransportError
 from connectors.microsoft_graph.sharepoint_files import FileCreateIndeterminate
+from .document_matching import find_duplicate_document
 from .financial_document_discovery import (
     _digest, finance_service_scope, read_daily_business_discovery_report, validate_policy, verified_business_vendor,
 )
@@ -59,14 +60,18 @@ def _filename(template, vendor, issued, number):
                            lambda m: tokens[m.group()], template))
 
 
-def _pdf_matches(data, handoff, mapping=None):
+def _pdf_text(data):
     _check(data.startswith(b"%PDF-") and data.rstrip().endswith(b"%%EOF"), "invalid_pdf")
     try:
-        text = extract_pdf_text(data, require_complete=True)
+        return extract_pdf_text(data, require_complete=True)
     except ImportError:
         raise RuntimeError("PDF reader not installed") from None
     except Exception:
         raise InvoiceReview("unreadable_pdf") from None
+
+
+def _pdf_matches(data, handoff, mapping=None):
+    text = _pdf_text(data)
     _check(not re.search(r"(?i)\b(?:credit memo|credit note|pro forma|quotation|estimate|"
                          r"packing slip|purchase order only|not an invoice)\b", text), "document_type")
     if mapping and mapping.get("billing_account_sha256"):
@@ -79,6 +84,7 @@ def _pdf_matches(data, handoff, mapping=None):
         facts = explicit_message_document_facts({"body": text}, [])
     for k in ("vendor_name", "bill_to_legal_owner", "invoice_number", "invoice_date"):
         _check(facts.get(k, "").casefold() == handoff[k].casefold(), "pdf_mismatch")
+    return text
 
 
 @dataclass(frozen=True)
@@ -340,8 +346,54 @@ class InvoiceFiling:
                 ConnectorRequest(context=self.mail_context, arguments=source),
                 action=action, tenant_id=tenant, expected_sha256=digest)
             _check(len(data) == size and sha256(data).hexdigest() == digest, "source_changed")
-            _pdf_matches(data, h, mapping)
             root = at(root_path, None, "folder", cfg["root_id"])
+
+            # Search the entire authorized invoice root before creating any
+            # folder or file. This finds an exact copy even in another year or
+            # vendor folder and regardless of filename. Other SharePoint sites
+            # require their own independently authorized roots.
+            scanned_items = {}
+
+            def list_scoped(*, site_id, drive_id, folder_id):
+                if site_id != dest["site_url"] or drive_id != drive or folder_id is None:
+                    raise PermissionError("duplicate check scope changed")
+                values = children(folder_id)
+                for value in values:
+                    scanned_items[value["id"]] = (folder_id, value)
+                return {"site_id": site_id, "drive_id": drive_id,
+                        "items": values, "coverage_complete": True}
+
+            def read_scoped(*, site_id, drive_id, item_id):
+                if site_id != dest["site_url"] or drive_id != drive or item_id not in scanned_items:
+                    raise PermissionError("duplicate check item is outside the authorized root")
+                return self.files.download_file(**scope, item_id=item_id)
+
+            duplicate = find_duplicate_document(
+                source=data, roots=[(dest["site_url"], drive, root)], scopes_complete=True,
+                list_children=list_scoped, read_content=read_scoped,
+                max_items=cfg.get("duplicate_check_max_items", 10000),
+                max_depth=cfg.get("duplicate_check_max_depth", 12),
+            )
+            _check(duplicate.status != "incomplete", "duplicate_check_incomplete")
+            if duplicate.status == "duplicate":
+                item_id = duplicate.item[2]
+                parent, entry = scanned_items[item_id]
+                existing = [json.loads(r[0]) for r in state.db.execute(
+                    "SELECT metadata_json FROM financial_statement_events "
+                    "WHERE event_type='invoice_verified' AND (json_extract(metadata_json,'$.invoice_key')=? "
+                    "OR json_extract(metadata_json,'$.sha256')=?)", (identity, digest))]
+                _check(all(row["invoice_key"] == identity and row["drive_id"] == drive
+                           and row["item_id"] == item_id
+                           and row.get("stored_sha256", row["sha256"]) == digest
+                           for row in existing), "conflicting_receipt")
+                if not any(row["source_key"] == doc["source_key"] for row in existing):
+                    event("readback_verified", item_id=item_id, parent_id=parent, name=entry["name"])
+                    state.event_once(run_date, datetime.now(timezone.utc), "invoice_verified",
+                                     {**ref, "item_id": item_id, "parent_id": parent,
+                                      "name": entry["name"], "stored_sha256": digest})
+                return "reused"
+
+            source_text = _pdf_matches(data, h, mapping)
             year = at(year_path, root, "folder")
             year_items = children(year)
             _check(not any("file" in x and (number.casefold() in x["name"].casefold()
@@ -353,8 +405,8 @@ class InvoiceFiling:
                 "SELECT metadata_json FROM financial_statement_events "
                 "WHERE event_type='invoice_verified' AND (json_extract(metadata_json,'$.invoice_key')=? "
                 "OR json_extract(metadata_json,'$.sha256')=?)", (identity, digest))]
-            _check(all(row["invoice_key"] == identity and row["sha256"] == digest
-                       and row["drive_id"] == drive for row in previous), "conflicting_receipt")
+            _check(all(row["invoice_key"] == identity and row["drive_id"] == drive
+                       for row in previous), "conflicting_receipt")
             if not folders:
                 _check(not previous, "missing_filed_folder")
                 at(year_path, root, "folder", year)
@@ -373,18 +425,46 @@ class InvoiceFiling:
             matches = []
             for entry in children(parent):
                 _check("file" in entry and type(entry.get("size")) is int, "ambiguous_archive")
-                same = entry["size"] == size and sha256(self.files.download_file(
-                    **scope, item_id=entry["id"])).hexdigest() == digest
+                # Filenames can differ for the same invoice. Inspect the
+                # existing PDF rather than assuming a different name is new.
+                is_pdf = entry["name"].casefold().endswith(".pdf")
+                stored = (self.files.download_file(**scope, item_id=entry["id"])
+                          if is_pdf or entry["size"] == size else None)
+                if stored is not None:
+                    _check(len(stored) == entry["size"], "archive_changed")
+                same = stored is not None and sha256(stored).hexdigest() == digest
+                if is_pdf and not same:
+                    try:
+                        archived_text = _pdf_text(stored)
+                    except InvoiceReview:
+                        raise InvoiceReview("archive_unreadable") from None
+                    numbers = {v.strip().casefold() for v in _FIELD_RE["invoice_number"].findall(archived_text)}
+                    _check(numbers, "archive_unreadable")
+                    if number.casefold() in numbers:
+                        _check(len(numbers) == 1, "invoice_collision")
+                        try:
+                            _pdf_matches(stored, h, mapping)
+                        except InvoiceReview:
+                            raise InvoiceReview("invoice_collision") from None
+                        # Different PDF encodings are equivalent only when
+                        # all extracted document text agrees. Similar line
+                        # items alone are common on recurring invoices.
+                        _check(" ".join(source_text.split()) == " ".join(archived_text.split()),
+                               "invoice_collision")
+                        same = True
                 if same:
-                    matches.append(entry)
+                    matches.append((entry, sha256(stored).hexdigest()))
                 else:
                     legacy = entry["name"].casefold()
                     _check(legacy not in {name.casefold(), str(att["name"]).casefold()}
                            and number.casefold() not in legacy, "invoice_collision")
             _check(len(matches) <= 1, "duplicate_archive")
             if matches:
-                item_id, stored_name = matches[0]["id"], _segment(matches[0]["name"])
-                _check(all(row["item_id"] == item_id for row in previous), "item_changed")
+                item, stored_digest = matches[0]
+                item_id, stored_name = item["id"], _segment(item["name"])
+                _check(all(row["item_id"] == item_id
+                           and row.get("stored_sha256", row["sha256"]) == stored_digest
+                           for row in previous), "item_changed")
                 result = "reused"
             else:
                 _check(not previous, "missing_or_changed_file")
@@ -400,16 +480,17 @@ class InvoiceFiling:
                     # Never retry a PUT blindly. Confirm a racing or lost response
                     # by exact path and full content before accepting it.
                     item_id = at(file_path, parent, "file")
-                result, stored_name = "filed", name
+                result, stored_name, stored_digest = "filed", name, digest
             at(vendor_path, year, "folder", parent)
             at(vendor_path + "/" + stored_name, parent, "file", item_id)
             saved = self.files.download_file(**scope, item_id=item_id)
-            _check(sha256(saved).hexdigest() == digest, "readback_mismatch")
+            _check(sha256(saved).hexdigest() == stored_digest, "readback_mismatch")
             if not any(r["source_key"] == doc["source_key"] for r in previous):
                 # Confirm canonical sink delivery before marking local success.
                 event("readback_verified", item_id=item_id, parent_id=parent, name=stored_name)
                 state.event_once(run_date, datetime.now(timezone.utc), "invoice_verified",
-                                 {**ref, "item_id": item_id, "parent_id": parent, "name": stored_name})
+                                 {**ref, "item_id": item_id, "parent_id": parent,
+                                  "name": stored_name, "stored_sha256": stored_digest})
             return result
 
         return plan, transfer

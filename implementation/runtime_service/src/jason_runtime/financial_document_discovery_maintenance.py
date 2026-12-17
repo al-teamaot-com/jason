@@ -196,8 +196,10 @@ class FinancialDocumentDiscoveryMaintenance:
                  verify_canonical_destination: Callable[[Mapping[str, Any]], bool],
                  extract_identity: Callable[[Mapping[str, Any], list[Mapping[str, Any]]], Mapping[str, Any]] = explicit_message_document_facts,
                  invoice_filing: Any | None = None,
+                 vendor_review: Any | None = None,
                  now: Callable[[], datetime] = lambda: datetime.now(timezone.utc)) -> None:
         self.invoice_filing = invoice_filing
+        self.vendor_review = vendor_review
         self.reads = reads
         self.policy_path = Path(policy_path)
         self.state = state
@@ -215,6 +217,9 @@ class FinancialDocumentDiscoveryMaintenance:
         policy = self._policy()
         if policy["enabled"] is not True:
             raise PermissionError("financial document discovery is disabled")
+        review_enabled = policy.get("vendor_review", {}).get("enabled") is True
+        if review_enabled and not callable(getattr(self.vendor_review, "issue_candidates", None)):
+            raise PermissionError("governed vendor confirmation is unavailable")
         service = policy.get("service_identity")
         if (not isinstance(service, Mapping)
                 or getattr(self.reads, "client_id", None) != service.get("client_id")
@@ -226,6 +231,7 @@ class FinancialDocumentDiscoveryMaintenance:
         begin = datetime.fromisoformat(start.replace("Z", "+00:00"))
         run_date = begin.astimezone(timezone.utc).date().isoformat()
         results = []
+        candidates: list[dict[str, Any]] | None = [] if review_enabled else None
         failure = None
         for mailbox in boxes:
             try:
@@ -236,6 +242,7 @@ class FinancialDocumentDiscoveryMaintenance:
                         message, files, policy, self.extract_identity),
                     verify_mapping_evidence=self.verify_mapping_evidence,
                     verify_canonical_destination=self.verify_canonical_destination,
+                    vendor_review_candidates=candidates,
                 )
                 if report["coverage_complete"] is not True:
                     raise RuntimeError("financial discovery incomplete; no authoritative report")
@@ -255,6 +262,11 @@ class FinancialDocumentDiscoveryMaintenance:
             "complete_window_summaries": sum(
                 row["mailbox"] in boxes for row in projection["complete_window_summaries"]),
         }
+        if review_enabled:
+            # Do not notify anyone until the entire configured mailbox window
+            # completed. Unknown and personal content is not written to audit.
+            summary["vendor_review"] = self.vendor_review.issue_candidates(
+                policy=policy, candidates=tuple(candidates))
         # One decision across the entire window. Never let inbox order pick
         # the winner when two versions of one invoice disagree.
         result = {"window_start": start, "window_end": end, "mailboxes": boxes,

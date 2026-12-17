@@ -264,6 +264,49 @@ class FilingTests(unittest.TestCase):
         self.assertEqual(self.run_window()["reused"], 1)
         self.assertFalse(self.graph.writes)
 
+    def test_different_pdf_encoding_with_same_invoice_text_reuses_existing(self):
+        archived = b"%PDF-1.7\nre-exported\n%%EOF"
+        self.graph.add(PATH, "folder", "year")
+        self.graph.add(PATH + "/unrelated-name.pdf", "legacy", "folder", archived)
+        self.parse.side_effect = lambda data, **_: TEXT + "\nItem: monthly service\nTotal: $15.00"
+
+        self.assertEqual(self.run_window()["reused"], 1)
+        self.assertEqual(self.run_window()["reused"], 1)
+        self.assertFalse(self.graph.writes)
+        stored = self.state.db.execute(
+            "SELECT metadata_json FROM financial_statement_events WHERE event_type='invoice_verified'"
+        ).fetchone()
+        receipt = json.loads(stored[0])
+        self.assertEqual(receipt["sha256"], sha256(PDF).hexdigest())
+        self.assertEqual(receipt["stored_sha256"], sha256(archived).hexdigest())
+
+    def test_same_invoice_number_with_different_details_is_held(self):
+        archived = b"%PDF-1.7\ndifferent\n%%EOF"
+        self.graph.add(PATH, "folder", "year")
+        self.graph.add(PATH + "/old-name.pdf", "legacy", "folder", archived)
+        self.parse.side_effect = lambda data, **_: TEXT + (
+            "\nItem: service\nTotal: $20.00" if data == archived else "\nItem: service\nTotal: $15.00")
+
+        self.assertEqual(self.run_window()["review"], 1)
+        self.assertFalse(self.graph.writes)
+
+    def test_matching_items_with_a_different_invoice_number_are_not_duplicates(self):
+        archived = b"%PDF-1.7\nother-invoice\n%%EOF"
+        self.graph.add(PATH, "folder", "year")
+        self.graph.add(PATH + "/old-name.pdf", "legacy", "folder", archived)
+        self.parse.side_effect = lambda data, **_: (
+            TEXT.replace("A-001", "A-002") if data == archived else TEXT
+        ) + "\nItem: monthly service\nTotal: $15.00"
+
+        self.assertEqual(self.run_window()["filed"], 1)
+        self.assertEqual(self.graph.writes, ["upload"])
+
+    def test_unreadable_existing_pdf_does_not_allow_a_duplicate_upload(self):
+        self.graph.add(PATH, "folder", "year")
+        self.graph.add(PATH + "/unknown-name.pdf", "legacy", "folder", b"unreadable")
+        self.assertEqual(self.run_window()["review"], 1)
+        self.assertFalse(self.graph.writes)
+
     def test_collision_preserves_existing(self):
         self.graph.add(PATH, "folder", "year")
         self.graph.add(PATH + "/invoice_A-001.pdf", "legacy", "folder", b"other")
@@ -365,7 +408,13 @@ class FilingTests(unittest.TestCase):
 
     def test_no_new_folder_for_file_in_year_root(self):
         self.graph.add("Invoices/2026/old_A-001.pdf", "old", "year", PDF)
-        self.assertEqual(self.run_window()["review"], 1)
+        self.assertEqual(self.run_window()["reused"], 1)
+        self.assertFalse(self.graph.writes)
+
+    def test_identical_file_elsewhere_in_invoice_archive_is_not_filed_again(self):
+        self.graph.add("Invoices/2024", "older", "invoice-root-id-123456")
+        self.graph.add("Invoices/2024/other-name.pdf", "already-filed", "older", PDF)
+        self.assertEqual(self.run_window()["reused"], 1)
         self.assertFalse(self.graph.writes)
 
     def test_disabled(self):

@@ -61,6 +61,9 @@ def validate_policy(policy: Mapping[str, Any]) -> dict[str, Any]:
         raise ValueError("detection rules require configured nonempty string lists")
     if any(not ext.startswith(".") for ext in rules["allowed_extensions"]):
         raise ValueError("file extensions require leading dot")
+    review = policy.get("vendor_review")
+    if review is not None and (not isinstance(review, dict) or type(review.get("enabled")) is not bool):
+        raise ValueError("vendor review must be explicitly enabled or disabled")
     hash_limit = rules.get("max_attachment_hash_bytes", 4 * 1024 * 1024)
     if (isinstance(hash_limit, bool) or not isinstance(hash_limit, int)
             or not 1 <= hash_limit <= 8 * 1024 * 1024):
@@ -154,6 +157,7 @@ def discover(
     verify_mapping_evidence: Callable[[Mapping[str, Any]], bool] | None = None,
     verify_canonical_destination: Callable[[Mapping[str, Any]], bool] | None = None,
     hash_attachment: Callable[..., Mapping[str, Any]] | None = None,
+    vendor_review_candidates: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Produce bounded, privacy-safe report; audit only positively verified business items.
 
@@ -177,6 +181,7 @@ def discover(
     types = set(rules["document_types"])
     scanned = eligible = deferred = hashed_documents = 0
     items: list[dict[str, Any]] = []
+    pending_vendor_reviews: list[dict[str, Any]] = []
     seen_messages: set[str] = set()
     visited_pages: set[str] = set()
     cursor = None
@@ -220,6 +225,39 @@ def discover(
                        else verified_business_account(facts, p))
             if (mapping is None or verify_mapping_evidence is None
                     or not verify_mapping_evidence(mapping)):
+                # Unknown documents remain unfiled and out of the financial
+                # audit. A narrowly scoped, in-memory review candidate may be
+                # handed to the existing confirmation flow only when the
+                # email explicitly identifies an approved AOT billing entity.
+                review = p.get("vendor_review", {})
+                owners = p.get("invoice_filing", {}).get("business_owners", [])
+                item = detailed["item"]
+                sender = str(msg.get("sender") or "").strip().casefold()
+                to = item.get("to_recipients")
+                cc = item.get("cc_recipients")
+                if (vendor_review_candidates is not None and is_invoice and mapping is None
+                        and isinstance(review, Mapping) and review.get("enabled") is True
+                        and isinstance(owners, list)
+                        and sum(isinstance(owner, str) and bool(owner.strip()) and owner.strip().casefold()
+                                == str(facts.get("bill_to_legal_owner") or "").strip().casefold()
+                                for owner in owners) == 1
+                        and all(isinstance(facts.get(k), str) and facts[k].strip()
+                                for k in ("vendor_name", "invoice_number", "invoice_date"))
+                        and item.get("sender_verified") is True and sender
+                        and sender == str(item.get("sender") or "").strip().casefold()
+                        and isinstance(to, list) and isinstance(cc, list)
+                        and mailbox.casefold() in {str(v).strip().casefold() for v in [*to, *cc]}
+                        and len(files) == 1 and str(files[0].get("name") or "").casefold().endswith(".pdf")
+                        and isinstance(files[0].get("id"), str) and files[0]["id"].strip()):
+                    pending_vendor_reviews.append({
+                        "mailbox": mailbox, "message_id": mid,
+                        "attachment_id": files[0]["id"], "sender": sender,
+                        "vendor_name": facts["vendor_name"],
+                        "bill_to_legal_owner": facts["bill_to_legal_owner"],
+                        "invoice_number": facts["invoice_number"],
+                        "invoice_date": facts["invoice_date"],
+                        "window_start": start, "window_end": end,
+                    })
                 deferred += 1
                 continue
             filing = is_invoice and p.get("invoice_filing", {}).get("enabled") is True
@@ -322,6 +360,8 @@ def discover(
         complete = result.get("coverage_complete") is True
         break
     # Never commit an incomplete or unverified scan as the daily audit report.
+    if complete and vendor_review_candidates is not None:
+        vendor_review_candidates.extend(pending_vendor_reviews)
     if state is not None and complete:
         for record in items:
             state.event_once(
@@ -409,6 +449,7 @@ def discover_via_governed_reads(
     verify_mapping_evidence: Callable[[Mapping[str, Any]], bool],
     verify_canonical_destination: Callable[[Mapping[str, Any]], bool],
     state: Any | None = None,
+    vendor_review_candidates: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Use Jason's existing Central Orchestrator read port, never direct Graph.
 
@@ -436,6 +477,7 @@ def discover_via_governed_reads(
         extract_identity=extract_identity,
         verify_mapping_evidence=verify_mapping_evidence,
         verify_canonical_destination=verify_canonical_destination,
+        vendor_review_candidates=vendor_review_candidates,
         state=state,
         page_size=rules.get("daily_scan", {}).get("page_size", 50),
         max_pages=rules.get("daily_scan", {}).get("max_pages", 40),
