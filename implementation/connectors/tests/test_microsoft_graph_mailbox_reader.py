@@ -407,6 +407,10 @@ def test_attachment_hash_uses_documented_exact_item_get_without_selecting_derive
         message_id="msg-1", attachment_id="attachment-1")
     assert result["sha256"] == hashlib.sha256(payload).hexdigest()
     assert result["content_exposed"] is False
+    # Both reads must refer to the same exact attachment, not a list or another file.
+    assert len(transport.calls) == 2
+    assert transport.calls[0]["url"] == transport.calls[1]["url"]
+    assert transport.calls[1]["params"] == {}
 
 
 @pytest.mark.parametrize("response", [
