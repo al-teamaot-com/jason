@@ -124,3 +124,48 @@ def test_safe_failure_code_survives_orchestration_without_exception_text(
     assert result.reason_codes == ("capability_invocation_failed",)
     assert expected_code in repr(audit.events)
     assert str(error) not in repr(result) + repr(audit.events)
+
+
+def test_graph_failure_audit_keeps_only_safe_machine_diagnostics():
+    from dataclasses import replace
+    trace = "a1234567-1234-4567-89ab-0123456789ab"
+
+    class GraphResolution(Resolution):
+        def resolve(self, request):
+            return replace(
+                super().resolve(request),
+                selected_provider_id="microsoft_graph",
+                eligible_provider_ids=("microsoft_graph",),
+            )
+
+    audit = Audit()
+    failure = ConnectorTransportError(
+        "private provider exception", status_code=400, service="graph.microsoft.com",
+        provider_error_code="ErrorInvalidIdMalformed", provider_trace_id=trace,
+        provider_error_message="private invoice contents", request_kind="binary",
+    )
+    result = CentralOrchestrator(
+        resolution=GraphResolution(), invoker=FailingInvoker(failure), audit=audit,
+    ).execute(replace(_request(), capability_name="communication.mail.attachment.hash.read"))
+    event = next(p for name, p in audit.events if name == "orchestration.capability.failed")
+    assert result.error_code == "PROVIDER_HTTP_STATUS_400"
+    assert result.status is OrchestrationStatus.FAILED
+    assert event["provider_error_code"] == "ErrorInvalidIdMalformed"
+    assert event["provider_trace_id"] == trace
+    assert event["provider_request_kind"] == "binary"
+    assert "private" not in repr(audit.events)
+    assert "private" not in repr(result)
+    assert trace not in repr(result)
+
+
+def test_graph_failure_diagnostics_do_not_persist_untrusted_fields():
+    from orchestrator.service import _provider_failure_audit_fields
+    failure = ConnectorTransportError(
+        "private", status_code=400, service="graph.microsoft.com",
+        provider_error_code="untrusted-sensitive-value", provider_trace_id="not-a-uuid-private",
+        provider_error_message="private message", request_kind="private-unknown",
+    )
+    assert _provider_failure_audit_fields(failure, "microsoft_graph") == {
+        "provider_error_code": "unclassified",
+    }
+    assert _provider_failure_audit_fields(failure, "quickbooks") == {}

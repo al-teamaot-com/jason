@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import re
 from time import monotonic
 from typing import Any, Mapping, Protocol
 
@@ -35,6 +36,40 @@ from .information_authorization import (
 
 
 _PROVIDER_EXECUTION_SECONDS_METADATA = "provider_maximum_execution_seconds"
+
+# Provider error bodies and arbitrary strings never enter the orchestration
+# journal. Graph's documented request-id is a UUID; only known machine codes
+# and fixed transport kinds are retained for governed incident correlation.
+_GRAPH_DIAGNOSTIC_CODES = frozenset({
+    "BadRequest", "InvalidRequest", "Request_BadRequest",
+    "ErrorInvalidIdMalformed", "ErrorInvalidId", "ErrorInvalidAttachmentId",
+    "ErrorInvalidAttachment", "ErrorAttachmentNotFound", "ErrorInvalidRequest",
+    "ErrorInvalidProperty", "ErrorInvalidPropertySet", "ErrorInvalidOperation",
+    "ErrorItemNotFound", "ResourceNotFound", "Request_ResourceNotFound",
+    "ErrorAccessDenied", "InvalidAuthenticationToken", "Authorization_RequestDenied",
+    "MailboxNotEnabledForRESTAPI", "ErrorInvalidMailbox", "ErrorInvalidUser",
+    "ErrorInvalidParameter", "ErrorInvalidArgument", "ErrorInvalidRecipients",
+    "ErrorInternalServerError", "ServiceUnavailable", "TooManyRequests",
+    "ErrorMimeContentConversionFailed", "ErrorMessageSizeExceeded",
+})
+
+
+def _provider_failure_audit_fields(exc: Exception, provider_id: str | None) -> dict[str, str]:
+    if provider_id != "microsoft_graph" or getattr(exc, "service", None) != "graph.microsoft.com":
+        return {}
+    result: dict[str, str] = {}
+    code = getattr(exc, "provider_error_code", None)
+    if isinstance(code, str):
+        result["provider_error_code"] = code if code in _GRAPH_DIAGNOSTIC_CODES else "unclassified"
+    trace = getattr(exc, "provider_trace_id", None)
+    if isinstance(trace, str) and re.fullmatch(
+        r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", trace
+    ):
+        result["provider_trace_id"] = trace.lower()
+    kind = getattr(exc, "request_kind", None)
+    if kind in ("json", "binary"):
+        result["provider_request_kind"] = kind
+    return result
 
 
 class OrchestrationAuditSink(Protocol):
@@ -681,6 +716,7 @@ class CentralOrchestrator:
                 details={
                     "error_code": result.error_code,
                     "provider_id": resolution.selected_provider_id,
+                    **_provider_failure_audit_fields(exc, resolution.selected_provider_id),
                     "duration_ms": duration_ms,
                     "status": result.status.value,
                     "intent_fingerprint": intent_fingerprint,
