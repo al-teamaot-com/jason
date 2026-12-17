@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import html
+from hashlib import sha256
 import json
 from pathlib import Path
 import re
@@ -16,7 +17,7 @@ from typing import Any, Callable, Mapping
 from zoneinfo import ZoneInfo
 
 from .financial_document_discovery import (
-    discover_via_governed_reads, read_daily_business_discovery_report,
+    discover_via_governed_reads, finance_service_scope, read_daily_business_discovery_report,
     validate_policy,
 )
 from .financial_statement_maintenance import classify_statement
@@ -80,6 +81,77 @@ def explicit_message_document_facts(message: Mapping[str, Any], _attachments: li
             "legal_owner": owner, "document_date": f"{identity.year:04d}-{identity.month:02d}"}
 
 
+def account_invoice_facts(text, mapping, *, pdf=False):
+    """Corroborate tabular notices with an independently reviewed billing account.
+
+    The sender alone never identifies the account. Return only invoice identity,
+    never the account number, raw message or PDF text.
+    """
+    digest = mapping.get("billing_account_sha256")
+    label = mapping.get("billing_name")
+    if (not isinstance(text, str) or len(text) > 64000 or not isinstance(label, str)
+            or not label.strip() or not isinstance(digest, str)
+            or not re.fullmatch("[0-9a-f]{64}", digest) or not reviewed_mapping_evidence(mapping)):
+        return {}
+    owner, vendor = mapping["legal_owner"], mapping["vendor_name"]
+    if pdf:
+        lines = {" ".join(line.split()).casefold() for line in text.splitlines()}
+        if vendor.casefold() not in lines:
+            return {}
+        accounts = re.findall(r"(?im)^\s*customer\s*#:\s*([A-Za-z0-9-]+)\s*$", text)
+        owners = re.findall(r"(?im)^\s*sold to:\s*([^\r\n]+)", text)
+        if {s.strip().casefold() for s in owners} != {owner.casefold()}:
+            return {}
+        numbers = re.findall(r"(?im)^\s*invoice\s*#:\s*([A-Za-z0-9-]{2,64})\s*$", text)
+        dates = re.findall(r"(?im)^\s*invoice date:\s*([^\r\n]+)", text)
+        fmt = "%d-%b-%Y"
+    else:
+        plain = html.unescape(re.sub(r"<[^>]*>", " ", text)).translate(str.maketrans("*_|", "   "))
+        plain = " ".join(plain.split())
+        if (not re.search(r"\bDear " + re.escape(owner) + r"\s*,", plain, re.I)
+                or not re.search(r"\binvoice from " + re.escape(label) + r"(?=\. | |$)", plain, re.I)
+                or re.search(r"\b(?:credit note|credit memo|quotation|not an invoice|pro forma)\b", plain, re.I)):
+            return {}
+        accounts = re.findall(r"\bAccount Number\s*:\s*([A-Za-z0-9-]+)(?=\s|$)", plain, re.I)
+        tables = re.split(r"\bInvoice Number Invoice Date (?:PO Number )?Amount ", plain, flags=re.I)
+        if len(tables) < 2:
+            return {}
+        # Some notices repeat a one-row table in the preview and body.
+        # Require one unambiguous row per copy and identical identifiers.
+        rows = []
+        for table in tables[1:]:
+            matches = re.findall(r"\b([A-Za-z0-9-]{2,64}) (\d{1,2}/\d{1,2}/\d{4})\b", table)
+            if len(matches) != 1 or not table.startswith(" ".join(matches[0])):
+                return {}
+            rows.append(matches[0])
+        numbers, dates = [a for a, _ in rows], [b for _, b in rows]
+        fmt = "%m/%d/%Y"
+    if ({sha256(a.encode()).hexdigest() for a in accounts} != {digest}
+            or len(set(numbers)) != 1 or len(set(dates)) != 1):
+        return {}
+    try:
+        issued = datetime.strptime(dates[0].strip(), fmt).date().isoformat()
+    except ValueError:
+        return {}
+    return {"document_type": "invoice", "vendor_name": vendor, "bill_to_legal_owner": owner,
+            "invoice_number": numbers[0], "invoice_date": issued}
+
+
+def _message_facts(message, files, policy, default):
+    """Account-bound rules apply only to the exact configured billing sender."""
+    sender = message.get("sender")
+    if not sender or policy.get("invoice_filing", {}).get("enabled") is not True:
+        return default(message, files)
+    rules = [m for m in policy.get("vendor_mappings", []) if m.get("billing_account_sha256")
+             and sender.casefold() in {s.casefold() for s in m.get("billing_senders", [])}]
+    if not rules:
+        return default(message, files)
+    if len(files) != 1 or not str(files[0].get("name", "")).lower().endswith(".pdf"):
+        return {}
+    matches = [facts for rule in rules if (facts := account_invoice_facts(message.get("body"), rule))]
+    return matches[0] if len(matches) == 1 else {}
+
+
 def reviewed_mapping_evidence(mapping: Mapping[str, Any]) -> bool:
     """Accept only mappings backed by two independently checked sources.
 
@@ -123,7 +195,9 @@ class FinancialDocumentDiscoveryMaintenance:
                  verify_mapping_evidence: Callable[[Mapping[str, Any]], bool],
                  verify_canonical_destination: Callable[[Mapping[str, Any]], bool],
                  extract_identity: Callable[[Mapping[str, Any], list[Mapping[str, Any]]], Mapping[str, Any]] = explicit_message_document_facts,
+                 invoice_filing: Any | None = None,
                  now: Callable[[], datetime] = lambda: datetime.now(timezone.utc)) -> None:
+        self.invoice_filing = invoice_filing
         self.reads = reads
         self.policy_path = Path(policy_path)
         self.state = state
@@ -143,28 +217,56 @@ class FinancialDocumentDiscoveryMaintenance:
             raise PermissionError("financial document discovery is disabled")
         service = policy.get("service_identity")
         if (not isinstance(service, Mapping)
-                or service.get("mailbox") != policy["approved_mailboxes"][0]
                 or getattr(self.reads, "client_id", None) != service.get("client_id")
                 or getattr(getattr(self.reads, "request_factory", None), "principal", None) is None
                 or self.reads.request_factory.principal.principal_id != service.get("subject_id")):
             raise PermissionError("financial mail service identity scope not installed")
-        result = discover_via_governed_reads(
-            reads=self.reads, policy=policy, mailbox=service["mailbox"],
-            start=start, end=end, state=self.state,
-            extract_identity=self.extract_identity,
-            verify_mapping_evidence=self.verify_mapping_evidence,
-            verify_canonical_destination=self.verify_canonical_destination,
-        )
-        if result["coverage_complete"] is not True:
-            raise RuntimeError("financial discovery incomplete; no authoritative report")
-        run_date = datetime.fromisoformat(start.replace("Z", "+00:00")).date().isoformat()
+        finance_service_scope(policy)
+        boxes = policy["approved_mailboxes"]
+        begin = datetime.fromisoformat(start.replace("Z", "+00:00"))
+        run_date = begin.astimezone(timezone.utc).date().isoformat()
+        results = []
+        failure = None
+        for mailbox in boxes:
+            try:
+                report = discover_via_governed_reads(
+                    reads=self.reads, policy=policy, mailbox=mailbox,
+                    start=start, end=end, state=self.state,
+                    extract_identity=lambda message, files: _message_facts(
+                        message, files, policy, self.extract_identity),
+                    verify_mapping_evidence=self.verify_mapping_evidence,
+                    verify_canonical_destination=self.verify_canonical_destination,
+                )
+                if report["coverage_complete"] is not True:
+                    raise RuntimeError("financial discovery incomplete; no authoritative report")
+                results.append(report)
+            except Exception as exc:
+                # Keep checking the other approved mailboxes. No writes until
+                # every source in this window has returned a complete result.
+                failure = failure or exc
+        if failure is not None:
+            raise failure
         projection = read_daily_business_discovery_report(
-            state=self.state, run_date=run_date, mailbox=service["mailbox"])
-        return {"coverage_complete": True,
-                "scanned": result["scanned"],
-                "verified_business": projection["business_document_count"],
-                "audit_chain_verified": projection["audit_chain_verified"],
-                "complete_window_summaries": len(projection["complete_window_summaries"])}
+            state=self.state, run_date=run_date, mailbox=boxes[0] if len(boxes) == 1 else None)
+        summary = {
+            "coverage_complete": True, "scanned": sum(r["scanned"] for r in results),
+            "verified_business": sum(d["mailbox"] in boxes for d in projection["business_documents"]),
+            "audit_chain_verified": projection["audit_chain_verified"],
+            "complete_window_summaries": sum(
+                row["mailbox"] in boxes for row in projection["complete_window_summaries"]),
+        }
+        # One decision across the entire window. Never let inbox order pick
+        # the winner when two versions of one invoice disagree.
+        result = {"window_start": start, "window_end": end, "mailboxes": boxes,
+                  "coverage_complete": True, "report_status": "complete",
+                  "business_documents": [d for r in results for d in r["business_documents"]]}
+        filing = policy.get("invoice_filing", {})
+        if filing.get("enabled") is True:
+            if self.invoice_filing is None:
+                raise PermissionError("governed invoice filing is unavailable")
+            summary["invoice_filing"] = self.invoice_filing.file_window(
+                state=self.state, policy=policy, run_date=run_date, report=result)
+        return summary
 
     def tick(self) -> bool:
         policy = self._policy()

@@ -5,11 +5,83 @@ from datetime import date
 import base64
 import binascii
 import hashlib
+import re
 from time import sleep
 from typing import Any, Callable, Mapping, Protocol
 from urllib.parse import parse_qsl, quote, unquote, urlsplit
 
 from connectors.core.contracts import ConnectorTransportError, HttpTransport
+
+
+def _exchange_sender_verified(message: Mapping[str, Any], address: str, *,
+                              microsoft_arc: Mapping[str, Any] | None = None) -> bool:
+    """Accept direct EOP delivery or a policy-bound Microsoft ARC override.
+
+    Called on a direct Graph result, never a caller-supplied verdict. Deployment
+    requires a tenant-verified Exchange header firewall and some routing chains
+    will be deferred. Never release raw transport headers to the caller.
+    """
+    headers = message.get("internetMessageHeaders")
+    if (message.get("isDraft") is not False or not isinstance(headers, list)
+            or not 1 <= len(headers) <= 512 or not isinstance(address, str)
+            or not re.fullmatch(r"[^\s@]+@[A-Za-z0-9.-]+", address)):
+        return False
+    sender = message.get("sender")
+    sender = sender.get("emailAddress") if isinstance(sender, Mapping) else None
+    if (not isinstance(sender, Mapping)
+            or str(sender.get("address", "")).casefold() != address.casefold()):
+        return False
+    domain = address.casefold().split("@")[1]
+    fields = {}
+    ingress = []
+    size = 0
+    for index, row in enumerate(headers):
+        if not isinstance(row, Mapping):
+            return False
+        name, value = row.get("name"), row.get("value")
+        if (not isinstance(name, str) or not isinstance(value, str)
+                or not re.fullmatch(r"[!-9;-~]{1,128}", name)):
+            return False
+        size += len(name) + len(value)
+        if size > 256 * 1024 or re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]|\r(?!\n)|\n(?![ \t])", value):
+            return False
+        name = name.lower()
+        value = " ".join(value.lower().split())
+        if name == "received":
+            edge = re.search(r"\bby ([a-z0-9.-]+\.mail\.protection\.outlook\.com) ", value)
+            if edge:
+                ingress.append((index, edge[1]))
+        if name in {"authentication-results", "x-ms-exchange-organization-authsource",
+                    "x-ms-exchange-organization-authas", "x-ms-exchange-organization-messagedirectionality"}:
+            if name in fields:
+                return False
+            fields[name] = (index, value)
+    position, verdict = fields.get("authentication-results", (-1, ""))
+    source = fields.get("x-ms-exchange-organization-authsource", (0, ""))[1]
+    if (not ingress or not source or not 0 <= position < ingress[0][0]
+            or fields.get("x-ms-exchange-organization-authas", (0, ""))[1] != "anonymous"
+            or fields.get("x-ms-exchange-organization-messagedirectionality", (0, ""))[1] != "incoming"):
+        return False
+    if len(ingress) == 2 and microsoft_arc is not None:
+        from .microsoft_arc import verified_override
+        return verified_override(message, address, microsoft_arc, ingress, position, source)
+    if (len(ingress) != 1 or source != ingress[0][1]
+            or re.search(r"\breason\s*=\s*130\b", verdict)):
+        return False
+    # Do not accept pass tokens embedded in comments, quoted data, repeated
+    # methods or different domains. Fail closed on a nonstandard result.
+    verdict = re.sub(r"\([^()]*\)", " ", verdict)
+    if any(char in verdict for char in '()"\\'):
+        return False
+    parts = [" ".join(x.split()) for x in verdict.split(";") if x.strip()]
+    def passes(method, prop, expected):
+        rows = [r for r in parts if r.startswith(method + "=")]
+        return (len(rows) == 1 and rows[0].startswith(method + "=pass ")
+                and re.findall(r"(?:^| )" + re.escape(prop) + r"=([^ ]+)", rows[0]) == [expected]
+                and len(re.findall(r"(?:^| )" + method + "=", " ".join(parts))) == 1)
+    return (passes("dkim", "header.d", domain) and passes("dmarc", "header.from", domain)
+            and [r.split(" ", 1)[0] for r in parts if r.startswith("compauth=")] == ["compauth=pass"]
+            and len(re.findall(r"(?:^| )compauth=", " ".join(parts))) == 1)
 
 
 class TenantApplicationTokenProvider(Protocol):
@@ -47,6 +119,7 @@ class MicrosoftGraphMailboxReader:
         received_before: str | None = None,
         search_text: str | None = None,
         page_cursor: str | None = None,
+        exclusive_end: bool = False,
     ) -> Mapping[str, Any]:
         tenant = microsoft_tenant_id.strip()
         mailbox_address = mailbox.strip()
@@ -69,7 +142,8 @@ class MicrosoftGraphMailboxReader:
         if received_after:
             filters.append(f"receivedDateTime ge {received_after.strip()}")
         if received_before:
-            filters.append(f"receivedDateTime le {received_before.strip()}")
+            op = "lt" if exclusive_end else "le"
+            filters.append(f"receivedDateTime {op} {received_before.strip()}")
 
         params: dict[str, Any] = {
             "$top": maximum,
@@ -189,6 +263,8 @@ class MicrosoftGraphMailboxReader:
         microsoft_tenant_id: str,
         mailbox: str,
         message_id: str,
+        verify_sender: bool = False,
+        microsoft_arc: Mapping[str, Any] | None = None,
     ) -> Mapping[str, Any]:
         tenant = microsoft_tenant_id.strip()
         mailbox_address = mailbox.strip()
@@ -206,13 +282,19 @@ class MicrosoftGraphMailboxReader:
             ),
             params={
                 "$select": (
-                    "id,subject,from,toRecipients,ccRecipients,receivedDateTime,"
+                    ("sender,isDraft,internetMessageHeaders," if verify_sender else "")
+                    + "id,subject,from,toRecipients,ccRecipients,receivedDateTime,"
                     "sentDateTime,hasAttachments,internetMessageId,conversationId,"
                     "body,bodyPreview,parentFolderId"
                 )
             },
         )
         item = dict(self._project_message(response, include_body=True))
+        if verify_sender:
+            item["sender_verified"] = (
+                durable_id == response.get("id")
+                and _exchange_sender_verified(response, item.get("sender"), microsoft_arc=microsoft_arc)
+            )
         folder_id = item.get("folder_id")
         if folder_id:
             folder = self._get(
@@ -279,6 +361,7 @@ class MicrosoftGraphMailboxReader:
         return {
             "mailbox": mailbox.strip().casefold(),
             "message_id": message_id.strip(),
+            **({"has_more": True} if response.get("@odata.nextLink") else {}),
             "items": items,
             "count": len(items),
             "content_exposed": False,
@@ -298,6 +381,24 @@ class MicrosoftGraphMailboxReader:
         Never return or persist content bytes; oversized, linked and malformed
         attachments fail closed. The existing tenant-bound token is reused.
         """
+        data = self._embedded_file(
+            microsoft_tenant_id=microsoft_tenant_id, mailbox=mailbox,
+            message_id=message_id, attachment_id=attachment_id, max_bytes=max_bytes,
+        )
+        return {
+            "mailbox": mailbox.strip().casefold(),
+            "message_id": message_id.strip(),
+            "attachment_id": attachment_id.strip(),
+            "sha256": hashlib.sha256(data).hexdigest(),
+            "size_bytes": len(data),
+            "content_exposed": False,
+        }
+
+    def _embedded_file(self, *, microsoft_tenant_id: str, mailbox: str,
+                       message_id: str, attachment_id: str, max_bytes: int) -> bytes:
+        """Connector-internal bytes only. Never include in a read projection."""
+        if message_id.strip() in {".", ".."} or attachment_id.strip() in {".", ".."}:
+            raise ValueError("invalid Graph item reference")
         if not 1 <= max_bytes <= 8 * 1024 * 1024 or isinstance(max_bytes, bool):
             raise ValueError("attachment hash max_bytes must be 1-8388608")
         if not microsoft_tenant_id.strip() or not mailbox.strip() or "@" not in mailbox:
@@ -348,14 +449,7 @@ class MicrosoftGraphMailboxReader:
             raise ConnectorTransportError("invalid attachment encoding") from exc
         if len(data) > max_bytes:
             raise ConnectorTransportError("decoded attachment exceeds hashing limit")
-        return {
-            "mailbox": mailbox.strip().casefold(),
-            "message_id": message_id.strip(),
-            "attachment_id": attachment_id.strip(),
-            "sha256": hashlib.sha256(data).hexdigest(),
-            "size_bytes": len(data),
-            "content_exposed": False,
-        }
+        return data
 
     def _get(
         self,
