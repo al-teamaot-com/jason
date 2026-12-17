@@ -300,3 +300,101 @@ def test_enabled_review_without_existing_confirmation_service_fails_before_reads
     with pytest.raises(PermissionError, match="confirmation is unavailable"):
         m.run_once(start="2026-12-08T05:00:00Z", end="2026-12-09T05:00:00Z")
     assert reads.calls == []
+
+
+def test_approved_recipient_vendor_is_recognized_on_recheck(tmp_path):
+    from connectors.src.jason_connectors.approval_requests import (
+        ApprovalDecision, ApprovalRequestService, ApprovalResponse, InMemoryApprovalRequestRepository,
+    )
+    from jason_runtime.financial_vendor_review import RecipientApprovalAuthority, RecipientVendorReview
+    from jason_runtime.teams_workflow_configuration import TeamsWorkflowConfiguration
+
+    m, reads, state, path = worker(tmp_path)
+    cfg = policy()
+    cfg["vendor_mappings"] = []
+    cfg["vendor_review"] = {"enabled": True}
+    cfg["invoice_filing"] = {"enabled": False, "business_owners": [AOT], "excluded_vendors": []}
+    path.write_text(json.dumps(cfg))
+    original = reads.execute
+    def source(capability, args):
+        result = original(capability, args)
+        data = result["evidence"]["data"]
+        if capability.endswith("message.search"):
+            for row in data["items"]:
+                if row["id"] == "invoice": row["sender"] = "billing@example.invalid"
+        if capability.endswith("message.read") and args["message_id"] == "invoice":
+            data["item"].update(sender="billing@example.invalid", sender_verified=True,
+                                to_recipients=[MAILBOX], cc_recipients=[])
+        return result
+    reads.execute = source
+    binding = SimpleNamespace(status="active", client_id=None, microsoft_tenant_id="tenant-reviewed",
+                              microsoft_object_id="object-test", email_address=MAILBOX,
+                              jason_identity_id="person-recipient")
+    bindings = SimpleNamespace(find_active_by_email=lambda **kw: binding, find=lambda **kw: binding)
+    identities = SimpleNamespace(get=lambda key: SimpleNamespace(
+        identity_id=key, organization_id="aot", identity_type="human", status="active"))
+    approvals = ApprovalRequestService(InMemoryApprovalRequestRepository(), RecipientApprovalAuthority(identities))
+    raw = json.loads((Path(__file__).resolve().parents[3] / "config/communications/teams-workflow-policy-v1.json").read_text())
+    raw["enabled"] = True
+    now = datetime.now(timezone.utc)
+    sent = []
+    m.vendor_review = RecipientVendorReview(
+        approvals, SimpleNamespace(dispatch=lambda spec: sent.append(spec)), bindings, identities,
+        SimpleNamespace(load=lambda: TeamsWorkflowConfiguration.parse(raw)), lambda *_: True,
+        clock=lambda: now)
+    start, end = "2026-12-08T05:00:00Z", "2026-12-09T05:00:00Z"
+    first = m.run_once(start=start, end=end)
+    assert first["vendor_review"]["requested"] == 1 and len(sent) == 1
+    request, = approvals.repository.list_all()
+    approvals.accept_response(ApprovalResponse(
+        approval_id=request.approval_id, organization_id="aot", approver_identity_id="person-recipient",
+        decision=ApprovalDecision.APPROVE, decided_at=now, channel="microsoft_teams",
+        channel_response_id="synthetic-response", authentication_evidence_hash="f" * 64), now=now)
+    second = m.run_once(start=start, end=end)
+    assert second["verified_business"] == 1
+    row = state.db.execute("SELECT metadata_json FROM financial_statement_events "
+                           "WHERE event_type='business_document_discovered'").fetchone()
+    assert json.loads(row[0])["mapping_evidence"].startswith("teams:vendor-confirmation:")
+
+
+def test_approved_window_resumes_once_only_after_verified_invoice_receipt(tmp_path):
+    m, _, state, path = worker(tmp_path)
+    cfg = policy()
+    cfg["invoice_filing"] = {"enabled": True}
+    path.write_text(json.dumps(cfg))
+    window = {"approval_id": "vendorapproval-synthetic", "source_key": "invoice-source",
+              "window_start": "2026-12-08T05:00:00Z", "window_end": "2026-12-09T05:00:00Z"}
+    m.vendor_review = SimpleNamespace(approved_windows=lambda **kw: (window,))
+    m.invoice_filing = SimpleNamespace(policy_sha256="a" * 64)
+    calls = []
+    def run_once(**kwargs):
+        calls.append(kwargs)
+        state.event("2026-12-09", m.now(), "invoice_verified",
+                    {"source_key": "invoice-source", "policy_sha256": "a" * 64})
+    m.run_once = run_once
+    assert m.tick() is True
+    assert calls == [{"start": window["window_start"], "end": window["window_end"]}]
+    assert state.db.execute("SELECT count(*) FROM financial_statement_events "
+                            "WHERE event_type='vendor_review_resumed'").fetchone()[0] == 1
+    m._completed_day = "2026-12-09"
+    assert m.tick() is False
+    assert len(calls) == 1
+
+
+def test_approved_window_without_receipt_retries_without_marking_complete(tmp_path):
+    m, _, state, path = worker(tmp_path)
+    cfg = policy()
+    cfg["invoice_filing"] = {"enabled": True}
+    path.write_text(json.dumps(cfg))
+    m.vendor_review = SimpleNamespace(approved_windows=lambda **kw: ({
+        "approval_id": "vendorapproval-synthetic", "source_key": "invoice-source",
+        "window_start": "2026-12-08T05:00:00Z", "window_end": "2026-12-09T05:00:00Z"},))
+    m.invoice_filing = SimpleNamespace(policy_sha256="a" * 64)
+    calls = []
+    m.run_once = lambda **kwargs: calls.append(kwargs)
+    assert m.tick() is True
+    m._completed_day = "2026-12-09"
+    assert m.tick() is False
+    assert len(calls) == 1
+    assert state.db.execute("SELECT count(*) FROM financial_statement_events "
+                            "WHERE event_type='vendor_review_resumed'").fetchone()[0] == 0

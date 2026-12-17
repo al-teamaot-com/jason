@@ -64,6 +64,24 @@ def validate_policy(policy: Mapping[str, Any]) -> dict[str, Any]:
     review = policy.get("vendor_review")
     if review is not None and (not isinstance(review, dict) or type(review.get("enabled")) is not bool):
         raise ValueError("vendor review must be explicitly enabled or disabled")
+    filing = policy.get("invoice_filing", {})
+    if (isinstance(filing, Mapping) and "require_sharepoint_duplicate_check" in filing
+            and type(filing["require_sharepoint_duplicate_check"]) is not bool):
+        raise ValueError("SharePoint duplicate check must be explicitly enabled or disabled")
+    document_check = policy.get("document_duplicate_check")
+    if document_check is not None:
+        if (not isinstance(document_check, Mapping)
+                or set(document_check) != {"enabled", "max_discovery_age_seconds", "max_items", "max_depth"}
+                or type(document_check["enabled"]) is not bool
+                or type(document_check["max_discovery_age_seconds"]) is not int
+                or not 1 <= document_check["max_discovery_age_seconds"] <= 604800
+                or type(document_check["max_items"]) is not int or not 1 <= document_check["max_items"] <= 100000
+                or type(document_check["max_depth"]) is not int or not 0 <= document_check["max_depth"] <= 128):
+            raise ValueError("invalid bounded document duplicate-check policy")
+        if (document_check["enabled"] and isinstance(filing, Mapping)
+                and filing.get("enabled") is True
+                and filing.get("require_sharepoint_duplicate_check") is not True):
+            raise ValueError("invoice filing must use the enabled SharePoint duplicate check")
     hash_limit = rules.get("max_attachment_hash_bytes", 4 * 1024 * 1024)
     if (isinstance(hash_limit, bool) or not isinstance(hash_limit, int)
             or not 1 <= hash_limit <= 8 * 1024 * 1024):
@@ -130,6 +148,23 @@ def verified_business_vendor(facts: Mapping[str, Any], policy: Mapping[str, Any]
     return matches[0] if len(matches) == 1 else None
 
 
+def resolve_business_vendor(facts: Mapping[str, Any], sender: str, policy: Mapping[str, Any],
+                            approved_lookup: Callable[..., Mapping[str, Any] | None] | None = None):
+    """Preserve reviewed mappings; consult signed recipient decisions only when unknown."""
+    mapping = verified_business_vendor(facts, policy)
+    if mapping is not None or approved_lookup is None:
+        return mapping
+    # A rejected or candidate record is not an unknown vendor. Do not silently
+    # override an existing explicit decision through the recipient workflow.
+    if any(str(row.get("vendor_name", "")).casefold() == str(facts.get("vendor_name", "")).casefold()
+           and str(row.get("legal_owner", "")).casefold() == str(facts.get("bill_to_legal_owner", "")).casefold()
+           for row in policy.get("vendor_mappings", [])):
+        return None
+    if not sender:
+        return None
+    return approved_lookup(facts=facts, sender=sender, policy=policy)
+
+
 def verified_business_account(facts: Mapping[str, Any], policy: Mapping[str, Any]) -> Mapping[str, Any] | None:
     """Match independently extracted document identity, never mailbox or issuer alone."""
     required = ("issuer", "account_type", "last4", "legal_owner")
@@ -158,6 +193,7 @@ def discover(
     verify_canonical_destination: Callable[[Mapping[str, Any]], bool] | None = None,
     hash_attachment: Callable[..., Mapping[str, Any]] | None = None,
     vendor_review_candidates: list[dict[str, Any]] | None = None,
+    approved_vendor_lookup: Callable[..., Mapping[str, Any] | None] | None = None,
 ) -> dict[str, Any]:
     """Produce bounded, privacy-safe report; audit only positively verified business items.
 
@@ -221,7 +257,11 @@ def discover(
                 deferred += 1
                 continue
             is_invoice = doc_type == "invoice"
-            mapping = (verified_business_vendor(facts, p) if is_invoice
+            verified_sender = (str(detailed["item"].get("sender") or "").casefold()
+                               if detailed["item"].get("sender_verified") is True
+                               and str(detailed["item"].get("sender") or "").casefold()
+                               == str(msg.get("sender") or "").casefold() else "")
+            mapping = (resolve_business_vendor(facts, verified_sender, p, approved_vendor_lookup) if is_invoice
                        else verified_business_account(facts, p))
             if (mapping is None or verify_mapping_evidence is None
                     or not verify_mapping_evidence(mapping)):
@@ -450,6 +490,7 @@ def discover_via_governed_reads(
     verify_canonical_destination: Callable[[Mapping[str, Any]], bool],
     state: Any | None = None,
     vendor_review_candidates: list[dict[str, Any]] | None = None,
+    approved_vendor_lookup: Callable[..., Mapping[str, Any] | None] | None = None,
 ) -> dict[str, Any]:
     """Use Jason's existing Central Orchestrator read port, never direct Graph.
 
@@ -478,6 +519,7 @@ def discover_via_governed_reads(
         verify_mapping_evidence=verify_mapping_evidence,
         verify_canonical_destination=verify_canonical_destination,
         vendor_review_candidates=vendor_review_candidates,
+        approved_vendor_lookup=approved_vendor_lookup,
         state=state,
         page_size=rules.get("daily_scan", {}).get("page_size", 50),
         max_pages=rules.get("daily_scan", {}).get("max_pages", 40),

@@ -13,6 +13,7 @@ def test_sharepoint_manifest_is_reusable_and_read_only():
         "knowledge.document.search",
         "knowledge.document.metadata.read",
         "knowledge.document.content.read",
+        "knowledge.document.hash.read",
     }
     assert all(operation.read_only for operation in operations)
     assert not any(operation.operation_id.endswith("write") for operation in operations)

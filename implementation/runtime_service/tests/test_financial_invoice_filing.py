@@ -417,6 +417,39 @@ class FilingTests(unittest.TestCase):
         self.assertEqual(self.run_window()["reused"], 1)
         self.assertFalse(self.graph.writes)
 
+    def test_global_duplicate_holds_before_any_sharepoint_write(self):
+        self.cfg["invoice_filing"]["require_sharepoint_duplicate_check"] = True
+        self.approve_fixture()
+        checker = SimpleNamespace(check_bytes=lambda data: SimpleNamespace(
+            status="duplicate", item=("other-site", "other-drive", "already-filed")))
+        self.worker.invoice_filing = replace(self.filer, document_duplicate_checker=checker,
+            attachment_verifier=SimpleNamespace(verify=lambda **kw: True))
+        result = self.run_window()
+        self.assertEqual(result["duplicate"], 1)
+        self.assertEqual(result["filed"], 0)
+        self.assertFalse(self.graph.writes)
+        self.assertTrue(self.state.verify_event_chain())
+
+    def test_incomplete_global_duplicate_check_never_files(self):
+        self.cfg["invoice_filing"]["require_sharepoint_duplicate_check"] = True
+        self.approve_fixture()
+        self.worker.invoice_filing = replace(
+            self.filer, document_duplicate_checker=SimpleNamespace(
+                check_bytes=lambda data: SimpleNamespace(status="incomplete", item=None)),
+            attachment_verifier=SimpleNamespace(verify=lambda **kw: True))
+        self.assertEqual(self.run_window()["review"], 1)
+        self.assertFalse(self.graph.writes)
+
+    def test_missing_microsoft_attachment_evidence_never_files(self):
+        self.cfg["invoice_filing"]["require_sharepoint_duplicate_check"] = True
+        self.approve_fixture()
+        checker = SimpleNamespace(check_bytes=lambda data: SimpleNamespace(status="not_found"))
+        self.worker.invoice_filing = replace(self.filer, document_duplicate_checker=checker)
+        result = self.run_window()
+        self.assertEqual(result["review"], 1)
+        self.assertEqual(result["exceptions"][0]["reason"], "source_authentication_unverified")
+        self.assertFalse(self.graph.writes)
+
     def test_disabled(self):
         self.cfg["invoice_filing"]["enabled"] = False
         self.assertIsNone(self.run_window())

@@ -209,6 +209,7 @@ class FinancialDocumentDiscoveryMaintenance:
         self.now = now
         self._completed_day: str | None = None
         self._next_attempt_at: datetime | None = None
+        self._vendor_retry_at: dict[str, datetime] = {}
 
     def _policy(self) -> Mapping[str, Any]:
         return validate_policy(json.loads(self.policy_path.read_text()))
@@ -240,9 +241,14 @@ class FinancialDocumentDiscoveryMaintenance:
                     start=start, end=end, state=self.state,
                     extract_identity=lambda message, files: _message_facts(
                         message, files, policy, self.extract_identity),
-                    verify_mapping_evidence=self.verify_mapping_evidence,
+                    verify_mapping_evidence=lambda mapping: (
+                        self.verify_mapping_evidence(mapping) or
+                        (review_enabled and callable(getattr(self.vendor_review, "verify_mapping", None))
+                         and self.vendor_review.verify_mapping(mapping, policy))),
                     verify_canonical_destination=self.verify_canonical_destination,
                     vendor_review_candidates=candidates,
+                    approved_vendor_lookup=(getattr(self.vendor_review, "approved_mapping", None)
+                                            if review_enabled else None),
                 )
                 if report["coverage_complete"] is not True:
                     raise RuntimeError("financial discovery incomplete; no authoritative report")
@@ -280,10 +286,45 @@ class FinancialDocumentDiscoveryMaintenance:
                 state=self.state, policy=policy, run_date=run_date, report=result)
         return summary
 
+    def _resume_approved_vendor(self, policy: Mapping[str, Any]) -> bool:
+        windows = getattr(self.vendor_review, "approved_windows", None)
+        if (not callable(windows) or self.invoice_filing is None
+                or policy.get("invoice_filing", {}).get("enabled") is not True):
+            return False
+        if not self.state.verify_event_chain():
+            raise PermissionError("financial audit chain changed")
+        now = self.now()
+        for window in windows(policy=policy):
+            approval_id, source_key = window["approval_id"], window["source_key"]
+            resume_key = sha256(("vendor-resume:" + approval_id).encode()).hexdigest()
+            complete = self.state.db.execute(
+                "SELECT 1 FROM financial_statement_events WHERE event_type='vendor_review_resumed' "
+                "AND json_extract(metadata_json, '$.source_key')=?", (resume_key,)).fetchone()
+            if complete or (approval_id in self._vendor_retry_at and now < self._vendor_retry_at[approval_id]):
+                continue
+            # Bound retries per approval while allowing other approvals and
+            # the ordinary daily scan to make independent progress.
+            self._vendor_retry_at[approval_id] = now + timedelta(minutes=15)
+            self.run_once(start=window["window_start"], end=window["window_end"])
+            receipt = self.state.db.execute(
+                "SELECT 1 FROM financial_statement_events "
+                "WHERE event_type IN ('invoice_verified','invoice_duplicate') "
+                "AND json_extract(metadata_json, '$.source_key')=? "
+                "AND json_extract(metadata_json, '$.policy_sha256')=? LIMIT 1",
+                (source_key, self.invoice_filing.policy_sha256)).fetchone()
+            if receipt and self.state.verify_event_chain():
+                self.state.event_once(now.astimezone(timezone.utc).date().isoformat(), now,
+                                      "vendor_review_resumed", {"source_key": resume_key})
+                self._vendor_retry_at.pop(approval_id, None)
+            return True
+        return False
+
     def tick(self) -> bool:
         policy = self._policy()
         if policy["enabled"] is not True:
             return False
+        if self._resume_approved_vendor(policy):
+            return True
         local = self.now().astimezone(ZoneInfo(policy["daily_scan"]["timezone"]))
         local_day = local.date().isoformat()
         if local.hour < policy["daily_scan"]["hour"] or self._completed_day == local_day:

@@ -20,7 +20,7 @@ from connectors.core.contracts import ConnectorRequest, ConnectorResult, Connect
 from connectors.microsoft_graph.sharepoint_files import FileCreateIndeterminate
 from .document_matching import find_duplicate_document
 from .financial_document_discovery import (
-    _digest, finance_service_scope, read_daily_business_discovery_report, validate_policy, verified_business_vendor,
+    _digest, finance_service_scope, read_daily_business_discovery_report, validate_policy, resolve_business_vendor,
 )
 from .financial_document_discovery_maintenance import (
     _FIELD_RE, account_invoice_facts, explicit_message_document_facts, reviewed_mapping_evidence,
@@ -103,6 +103,9 @@ class InvoiceFiling:
     audit: Any
     policy_path: Path
     state: Any
+    vendor_review: Any | None = None
+    document_duplicate_checker: Any | None = None
+    attachment_verifier: Any | None = None
 
     capability = "documentation.invoice.file"
     capabilities = frozenset({capability})
@@ -185,6 +188,17 @@ class InvoiceFiling:
                 if result == "review":
                     code = str(data.get("reason", ""))
                     raise InvoiceReview(code if re.fullmatch("[a-z_]{1,40}", code) else "provider_review")
+                if result == "duplicate":
+                    receipt = state.db.execute(
+                        "SELECT 1 FROM financial_statement_events WHERE event_type='invoice_duplicate' "
+                        "AND json_extract(metadata_json,'$.source_key')=? "
+                        "AND json_extract(metadata_json,'$.sha256')=? "
+                        "AND json_extract(metadata_json,'$.policy_sha256')=?",
+                        (key, plan["sha256"], self.policy_sha256)).fetchone()
+                    if not receipt or not state.verify_event_chain():
+                        raise PermissionError("verified duplicate receipt is missing")
+                    outcome["duplicate"] = outcome.get("duplicate", 0) + 1
+                    continue
                 if result not in ("filed", "reused"):
                     raise PermissionError("invoice execution not confirmed")
                 receipt = state.db.execute(
@@ -255,8 +269,13 @@ class InvoiceFiling:
         cfg, dest = policy["invoice_filing"], policy["canonical_invoice"]
         service = policy["service_identity"]
         h = doc["canonical_invoice_handoff"]
-        mapping = verified_business_vendor(h, policy)
-        _check(mapping and reviewed_mapping_evidence(mapping)
+        approved = (getattr(self.vendor_review, "approved_mapping", None)
+                    if policy.get("vendor_review", {}).get("enabled") is True else None)
+        mapping = resolve_business_vendor(h, str(doc.get("sender") or "").casefold(), policy, approved)
+        evidence_ok = (mapping and (reviewed_mapping_evidence(mapping) or
+                       (callable(getattr(self.vendor_review, "verify_mapping", None))
+                        and self.vendor_review.verify_mapping(mapping, policy))))
+        _check(mapping and evidence_ok
                and mapping["vendor_id"] == doc["vendor_id"] == h["vendor_id"]
                and mapping["evidence_ref"] == doc["mapping_evidence"]
                and h["destination"] == dest and h["source_message_id"] == doc["provider_message_id"]
@@ -346,6 +365,30 @@ class InvoiceFiling:
                 ConnectorRequest(context=self.mail_context, arguments=source),
                 action=action, tenant_id=tenant, expected_sha256=digest)
             _check(len(data) == size and sha256(data).hexdigest() == digest, "source_changed")
+            if (policy.get("vendor_review", {}).get("enabled") is True
+                    or cfg.get("require_sharepoint_duplicate_check") is True):
+                verifier = self.attachment_verifier
+                _check(callable(getattr(verifier, "verify", None)) and verifier.verify(
+                    mailbox=source["mailbox"], message_id=source["message_id"],
+                    attachment_id=source["attachment_id"], expected_sha256=digest) is True,
+                    "source_authentication_unverified")
+            if cfg.get("require_sharepoint_duplicate_check") is True:
+                checker = self.document_duplicate_checker
+                _check(callable(getattr(checker, "check_bytes", None)), "duplicate_check_unavailable")
+                checked = checker.check_bytes(data)
+                _check(getattr(checked, "status", None) in {"duplicate", "not_found"},
+                       "duplicate_check_incomplete")
+                if checked.status == "duplicate":
+                    _check(isinstance(checked.item, tuple) and len(checked.item) == 3
+                           and all(isinstance(v, str) and v for v in checked.item),
+                           "duplicate_check_incomplete")
+                    site_id, duplicate_drive, duplicate_item = checked.item
+                    event("duplicate_verified", site_id=site_id, duplicate_drive_id=duplicate_drive,
+                          item_id=duplicate_item)
+                    state.event_once(run_date, datetime.now(timezone.utc), "invoice_duplicate",
+                                     {**ref, "site_id": site_id, "duplicate_drive_id": duplicate_drive,
+                                      "item_id": duplicate_item})
+                    return "duplicate"
             root = at(root_path, None, "folder", cfg["root_id"])
 
             # Search the entire authorized invoice root before creating any

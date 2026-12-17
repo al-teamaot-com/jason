@@ -38,7 +38,8 @@ def find_duplicate_fingerprint(
     *, source_sha256: str, source_size: int,
     roots: Sequence[tuple[str, str, str | None]], scopes_complete: bool,
     list_children: Callable[..., Mapping[str, Any]],
-    read_content: Callable[..., bytes], max_items: int, max_depth: int,
+    read_content: Callable[..., bytes] | None, max_items: int, max_depth: int,
+    read_fingerprint: Callable[..., Mapping[str, Any]] | None = None,
 ) -> DocumentDuplicateResult:
     """Find a byte-identical file without assuming names or formats match.
 
@@ -59,6 +60,8 @@ def find_duplicate_fingerprint(
             or type(max_items) is not int or not 1 <= max_items <= 100000
             or type(max_depth) is not int or not 0 <= max_depth <= 128):
         raise ValueError("invalid bounded duplicate-check inputs")
+    if not callable(read_content) and not callable(read_fingerprint):
+        raise ValueError("governed content or fingerprint reader required")
     if any(not isinstance(root, tuple) or len(root) != 3
            or any(not isinstance(v, str) or not v.strip() for v in root[:2])
            or (root[2] is not None and (not isinstance(root[2], str) or not root[2].strip()))
@@ -116,6 +119,17 @@ def find_duplicate_fingerprint(
             if size != source_size:
                 continue
             try:
+                if read_fingerprint is not None:
+                    result = read_fingerprint(site_id=site, drive_id=drive, item_id=item["id"])
+                    if (not isinstance(result, Mapping) or result.get("site_id") != site
+                            or result.get("drive_id") != drive or result.get("item_id") != item["id"]
+                            or result.get("byte_length") != size
+                            or not isinstance(result.get("sha256"), str)
+                            or re.fullmatch(r"[0-9a-f]{64}", result["sha256"]) is None):
+                        complete = False
+                    elif result["sha256"] == source_sha256:
+                        return DocumentDuplicateResult("duplicate", (site, drive, item["id"]))
+                    continue
                 data = read_content(site_id=site, drive_id=drive, item_id=item["id"])
             except (PermissionError, LookupError, OSError, ValueError, RuntimeError):
                 complete = False
