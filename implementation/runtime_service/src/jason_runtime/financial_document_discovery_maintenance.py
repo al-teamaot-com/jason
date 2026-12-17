@@ -210,6 +210,7 @@ class FinancialDocumentDiscoveryMaintenance:
         self._completed_day: str | None = None
         self._next_attempt_at: datetime | None = None
         self._vendor_retry_at: dict[str, datetime] = {}
+        self._next_vendor_poll_at: datetime | None = None
 
     def _policy(self) -> Mapping[str, Any]:
         return validate_policy(json.loads(self.policy_path.read_text()))
@@ -291,10 +292,19 @@ class FinancialDocumentDiscoveryMaintenance:
         if (not callable(windows) or self.invoice_filing is None
                 or policy.get("invoice_filing", {}).get("enabled") is not True):
             return False
+        now = self.now()
+        # The shared auxiliary loop runs twice per second. Polling approvals
+        # and walking the financial audit chain on every tick would compete
+        # with unrelated production work.
+        if self._next_vendor_poll_at is not None and now < self._next_vendor_poll_at:
+            return False
+        self._next_vendor_poll_at = now + timedelta(seconds=30)
+        approved = windows(policy=policy)
+        if not approved:
+            return False
         if not self.state.verify_event_chain():
             raise PermissionError("financial audit chain changed")
-        now = self.now()
-        for window in windows(policy=policy):
+        for window in approved:
             approval_id, source_key = window["approval_id"], window["source_key"]
             resume_key = sha256(("vendor-resume:" + approval_id).encode()).hexdigest()
             complete = self.state.db.execute(

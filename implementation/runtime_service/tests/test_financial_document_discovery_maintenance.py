@@ -398,3 +398,17 @@ def test_approved_window_without_receipt_retries_without_marking_complete(tmp_pa
     assert len(calls) == 1
     assert state.db.execute("SELECT count(*) FROM financial_statement_events "
                             "WHERE event_type='vendor_review_resumed'").fetchone()[0] == 0
+
+
+def test_recipient_approval_poll_is_bounded_in_shared_auxiliary_loop(tmp_path):
+    m, _, _, path = worker(tmp_path)
+    cfg = policy()
+    cfg["invoice_filing"] = {"enabled": True}
+    path.write_text(json.dumps(cfg))
+    polls = []
+    m.vendor_review = SimpleNamespace(approved_windows=lambda **kw: polls.append(kw) or ())
+    m.invoice_filing = SimpleNamespace(policy_sha256="a" * 64)
+    m._completed_day = "2026-12-09"
+    assert m.tick() is False
+    assert m.tick() is False
+    assert len(polls) == 1
