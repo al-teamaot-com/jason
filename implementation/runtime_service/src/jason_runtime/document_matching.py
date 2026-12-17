@@ -85,7 +85,7 @@ def find_duplicate_fingerprint(
             complete = False
             continue
         if (not isinstance(page, Mapping) or page.get("coverage_complete") is not True
-                or page.get("@odata.nextLink")
+                or page.get("@odata.nextLink") or page.get("next_page_cursor")
                 or not isinstance(page.get("items"), (list, tuple))
                 or page.get("site_id") != site or page.get("drive_id") != drive):
             complete = False

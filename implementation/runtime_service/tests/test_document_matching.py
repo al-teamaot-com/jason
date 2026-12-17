@@ -67,10 +67,11 @@ def test_cycle_or_unread_page_cannot_prove_a_document_is_new():
             ("site", "drive", "folder"): [{"id": "folder", "folder": {}}]}
     assert scan(b"one", tree, {}).status == "incomplete"
 
-    result = find_duplicate_document(
-        source=b"one", roots=[("site", "drive", None)], scopes_complete=True,
-        list_children=lambda **_: {"site_id": "site", "drive_id": "drive", "items": [],
-                                    "coverage_complete": True, "@odata.nextLink": "next"},
-        read_content=lambda **_: b"", max_items=100, max_depth=10,
-    )
-    assert result.status == "incomplete"
+    for continuation in ("@odata.nextLink", "next_page_cursor"):
+        result = find_duplicate_document(
+            source=b"one", roots=[("site", "drive", None)], scopes_complete=True,
+            list_children=lambda **_: {"site_id": "site", "drive_id": "drive", "items": [],
+                                        "coverage_complete": True, continuation: "next"},
+            read_content=lambda **_: b"", max_items=100, max_depth=10,
+        )
+        assert result.status == "incomplete"
