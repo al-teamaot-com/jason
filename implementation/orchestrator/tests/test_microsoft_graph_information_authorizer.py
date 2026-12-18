@@ -208,6 +208,9 @@ def test_financial_service_mail_authorization_only_exact_identity_and_mailbox():
     ):
         assert invoke(**change).information_authorization is None
     scope=scopes["jason-financial-mail-intake"]
+    scope["facts_only"]=True
+    assert invoke().information_authorization is None
+    scope.pop("facts_only")
     scope["enabled"]=False
     assert invoke().information_authorization is None
     scope["enabled"]=True

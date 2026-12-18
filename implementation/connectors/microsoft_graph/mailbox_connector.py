@@ -104,7 +104,8 @@ class MicrosoftGraphMailboxConnector:
                 or action.arguments.get("tenant_id") != tenant_id
                 or any(action.arguments.get(k) != request.arguments.get(k)
                        for k in ("mailbox", "message_id", "attachment_id", "max_bytes"))
-                or not scope or context.requester_kind != "service" or context.mode != "observe"
+                or not scope or scope.get("facts_only") is True
+                or context.requester_kind != "service" or context.mode != "observe"
                 or context.capability != "microsoft_graph.mail.attachment.hash.read"
                 or self._tenant(context, scope) != tenant_id
                 or not re.fullmatch(r"[0-9a-f]{64}", expected_sha256)):
@@ -193,6 +194,9 @@ class MicrosoftGraphMailboxConnector:
             raise ConnectorAuthorizationError(
                 "Nonhuman mail read requires exact approved service mailbox scope."
             )
+        if (scope is not None and scope.get("facts_only") is True
+                and request.context.capability != "microsoft_graph.mail.attachment.document.facts.read"):
+            raise ConnectorAuthorizationError("manual validation allows derived attachment facts only")
         tenant = self._tenant(request.context, scope)
         mailbox = self._mailbox(request, scope)
 

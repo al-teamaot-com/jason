@@ -52,11 +52,36 @@ def attachment_identification_scope(policy: Mapping[str, Any]) -> dict[str, Any]
                                       if isinstance(m, Mapping) and m.get("billing_account_sha256"))}
 
 
+def document_validation_sites(policy: Mapping[str, Any]) -> frozenset[str] | None:
+    """An explicit, non-enforcing search scope; never infer sites from grants."""
+    cfg = policy.get("document_duplicate_check")
+    if cfg is None:
+        return None
+    if not isinstance(cfg, Mapping):
+        raise ValueError("invalid document duplicate-check policy")
+    mode = cfg.get("validation_only", False)
+    if type(mode) is not bool:
+        raise ValueError("validation_only must be boolean")
+    if not mode:
+        if "approved_site_ids" in cfg:
+            raise ValueError("approved site IDs are only for read-only validation")
+        return None
+    sites = cfg.get("approved_site_ids")
+    if (not isinstance(sites, list) or not sites or len(sites) > 100
+            or any(not isinstance(s, str) or not s or s != s.strip()
+                   or any(c.isspace() or c in "*?" for c in s) for s in sites)
+            or len(set(sites)) != len(sites)):
+        raise ValueError("exact distinct approved site IDs required")
+    if cfg.get("enabled") is not True:
+        return None
+    return frozenset(sites)
+
+
 def finance_service_scope(policy: Mapping[str, Any]) -> dict[str, Any]:
     """Accept the original single mailbox or an exact manifest-bound list."""
     service = policy.get("service_identity")
     boxes = policy.get("approved_mailboxes")
-    if (not isinstance(service, dict) or "mailboxes" in service or "attachment_identification" in service
+    if (not isinstance(service, dict) or "mailboxes" in service or "attachment_identification" in service or "facts_only" in service
             or not isinstance(boxes, list) or not 1 <= len(boxes) <= 100
             or any(not isinstance(m, str) or m != m.strip().casefold()
                    or not re.fullmatch(r"[^@\s,*?]+@[^@\s,*?]+", m) for m in boxes)):
@@ -68,15 +93,20 @@ def finance_service_scope(policy: Mapping[str, Any]) -> dict[str, Any]:
         validate_arc_policy(service["microsoft_arc"])
     identification = attachment_identification_scope(policy)
     extra = {"attachment_identification": identification} if identification else {}
+    # A manual validation with financial discovery disabled permits only the
+    # already governed derived attachment facts operation, not mailbox reads.
+    facts_only = not policy["enabled"] and bool(document_validation_sites(policy)) and bool(identification)
+    if facts_only:
+        extra["facts_only"] = True
     if "approved_mailboxes_sha256" not in service:
         if boxes != [service.get("mailbox")]:
             raise ValueError("one exact approved finance mailbox required")
-        return dict(service, enabled=policy["enabled"], **extra)
+        return dict(service, enabled=policy["enabled"] or facts_only, **extra)
     digest = hashlib.sha256("\n".join(boxes).encode("utf-8")).hexdigest()
     if ("mailbox" in service or boxes != sorted(set(boxes))
             or service["approved_mailboxes_sha256"] != digest):
         raise ValueError("exact approved finance mailbox list changed")
-    return dict(service, enabled=policy["enabled"], mailboxes=tuple(boxes), **extra)
+    return dict(service, enabled=policy["enabled"] or facts_only, mailboxes=tuple(boxes), **extra)
 
 
 def validate_policy(policy: Mapping[str, Any]) -> dict[str, Any]:
@@ -105,13 +135,19 @@ def validate_policy(policy: Mapping[str, Any]) -> dict[str, Any]:
     document_check = policy.get("document_duplicate_check")
     if document_check is not None:
         if (not isinstance(document_check, Mapping)
-                or set(document_check) != {"enabled", "max_discovery_age_seconds", "max_items", "max_depth"}
+                or not {"enabled", "max_discovery_age_seconds", "max_items", "max_depth"} <= set(document_check)
+                or set(document_check) - {"enabled", "max_discovery_age_seconds", "max_items", "max_depth",
+                                           "validation_only", "approved_site_ids"}
                 or type(document_check["enabled"]) is not bool
                 or type(document_check["max_discovery_age_seconds"]) is not int
                 or not 1 <= document_check["max_discovery_age_seconds"] <= 604800
                 or type(document_check["max_items"]) is not int or not 1 <= document_check["max_items"] <= 100000
                 or type(document_check["max_depth"]) is not int or not 0 <= document_check["max_depth"] <= 128):
             raise ValueError("invalid bounded document duplicate-check policy")
+        validation_sites = document_validation_sites(policy)
+        if validation_sites and (policy["enabled"] or
+                (isinstance(filing, Mapping) and filing.get("enabled") is True)):
+            raise ValueError("read-only document validation requires discovery and filing disabled")
         if (document_check["enabled"] and isinstance(filing, Mapping)
                 and filing.get("enabled") is True
                 and filing.get("require_sharepoint_duplicate_check") is not True):

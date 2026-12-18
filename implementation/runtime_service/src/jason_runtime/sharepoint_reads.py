@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Callable
 
 from connectors.core.contracts import AuditSink, HttpTransport
 from connectors.microsoft_graph.aot_site_document_policy import AotSharePointSiteDocumentAuthorizer
@@ -100,6 +101,8 @@ class AotSharePointAuthorizingInvoker:
     app_service_principal_id: str
     approved_duplicate_workloads: frozenset[str] = frozenset()
     duplicate_delegate: GovernedConnectorCapabilityInvoker | None = None
+    approved_duplicate_site_ids: frozenset[str] | None = None
+    validation_scope_current: Callable[[], bool] | None = None
 
     def invoke(self, *, request, resolution):
         if (resolution.selected_provider_id != SHAREPOINT_PROVIDER
@@ -118,6 +121,10 @@ class AotSharePointAuthorizingInvoker:
                                             "knowledge.document.hash.read"}
             and self.duplicate_delegate is not None)
         if is_duplicate_workload:
+            if (self.approved_duplicate_site_ids is not None and
+                    (request.arguments.get("site_id") not in self.approved_duplicate_site_ids
+                     or (self.validation_scope_current is not None and not self.validation_scope_current()))):
+                raise PermissionError("SharePoint site outside approved validation scope")
             delegate = self.duplicate_delegate
         else:
             if (request.requester_kind != "human" or request.principal_id not in self.approved_owner_ids
@@ -155,6 +162,8 @@ def build_sharepoint_read_invoker(
     approved_owner_ids: frozenset[str],
     original_identity_bindings: TrustedPrincipalBindingResolver,
     approved_duplicate_workloads: frozenset[str] = frozenset(),
+    approved_duplicate_site_ids: frozenset[str] | None = None,
+    validation_scope_current: Callable[[], bool] | None = None,
     expected_client_id: str = "client-aot-internal",
     expected_domain: str = "teamaot.com",
 ):
@@ -210,6 +219,8 @@ def build_sharepoint_read_invoker(
         app_service_principal_id=record.service_principal_id,
         approved_duplicate_workloads=approved_duplicate_workloads,
         duplicate_delegate=duplicate_invoker,
+        approved_duplicate_site_ids=approved_duplicate_site_ids,
+        validation_scope_current=validation_scope_current,
     )
 
 

@@ -62,6 +62,7 @@ class RuntimeHttpApplication:
     # request dispatch; JasonRuntimeHttpServer.service_actions() owns maintenance.
     maintenance: Any | None = None
     health_probe: Any | None = None
+    document_validation_checker: Any | None = None
 
     max_body_bytes: int = 64 * 1024
     conversation_path: str = "/v1/openclaw/teams/conversation"

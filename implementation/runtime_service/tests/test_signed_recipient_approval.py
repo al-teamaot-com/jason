@@ -25,6 +25,14 @@ NOW = datetime.now(timezone.utc).replace(microsecond=0)
 CHALLENGE = "a" * 48
 
 
+@pytest.fixture(autouse=True)
+def refresh_signed_fixture_time():
+    # Full-suite collection can precede these tests by several minutes.
+    # Keep the synthetic envelope fresh without altering production expiry.
+    global NOW
+    NOW = datetime.now(timezone.utc).replace(microsecond=0)
+
+
 def setup():
     repo = InMemoryApprovalRequestRepository()
     approvals = ApprovalRequestService(repo, SimpleNamespace(can_approve=lambda **kw: True))

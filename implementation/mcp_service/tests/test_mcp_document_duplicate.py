@@ -58,3 +58,20 @@ def test_any_uploaded_file_can_be_checked_without_procurement_flow(monkeypatch):
     ingress.document_duplicate_gate = None
     assert server.check_document_in_sharepoint(encoded)["status"] == "blocked"
     assert server.check_document_in_sharepoint("invalid base64!")["status"] == "blocked"
+
+
+def test_owner_scoped_validation_never_reports_global_absence_or_exports_facts(monkeypatch):
+    checker = SimpleNamespace(
+        check_mail_attachment=lambda **kw: (True, SimpleNamespace(status="not_found")),
+        check_bytes=lambda value: SimpleNamespace(status="not_found"))
+    monkeypatch.setattr(server, "_runtime", lambda: SimpleNamespace(document_validation_checker=checker))
+    monkeypatch.setattr(server, "_authenticated_identity", lambda: ("person", "aot", "entra-oauth-bearer", None))
+    monkeypatch.setattr(server, "_licensed_jason_owner", lambda: ("person", "aot"))
+    reference = dict(mailbox="user@example.invalid", message_id="m", attachment_id="a")
+    result = server.check_document_in_sharepoint(**reference)
+    assert result["status"] == "completed" and result["invoice_identified"] is True
+    assert result["document_status"] == "not_found_in_approved_scope"
+    assert not {"document_facts", "sha256", "source_content_base64"} & set(result)
+    assert server.check_document_in_sharepoint("YWJj", **reference)["status"] == "blocked"
+    monkeypatch.setattr(server, "_licensed_jason_owner", lambda: ("other", "aot"))
+    assert server.check_document_in_sharepoint(**reference)["status"] == "blocked"
