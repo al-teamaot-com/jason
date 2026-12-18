@@ -378,77 +378,142 @@ def test_manifest_declares_all_full_text_search_selectors():
     assert {"search_text", "page_cursor"} <= selectors
 
 
-def test_attachment_sha256_reads_bounded_embedded_file_only():
-    import base64
-    import hashlib
+class AttachmentTransport:
+    """Model the provider contract: collection JSON, exact raw binary, no item JSON."""
+    def __init__(self, rows, data):
+        self.rows = rows
+        self.data = data
+        self.calls = []
 
-    payload = b"an original business test invoice"
-    transport = Transport({
-        "@odata.type": "#microsoft.graph.fileAttachment",
-        "id": "attachment-1", "name": "test.pdf", "size": len(payload),
-        "isInline": False,
-        "contentBytes": base64.b64encode(payload).decode("ascii"),
-    })
-    reader = MicrosoftGraphMailboxReader(tokens=Tokens(), transport=transport)
-    result = reader.attachment_hash(
+    def request(self, **kwargs):
+        self.calls.append(("metadata", kwargs))
+        assert kwargs["method"] == "GET"
+        assert kwargs["url"].endswith("/attachments"), "exact attachment JSON is not supported"
+        assert "contentBytes" not in kwargs["params"]["$select"]
+        assert kwargs["params"]["$top"] == 25
+        return {"value": self.rows}
+
+    def request_bytes(self, **kwargs):
+        self.calls.append(("raw", kwargs))
+        assert kwargs["method"] == "GET"
+        assert kwargs["url"].endswith("/$value")
+        assert kwargs["params"] == {}
+        return self.data
+
+
+def attachment_row(attachment_id="attachment-1", *, size=100, **changes):
+    return {"id": attachment_id, "@odata.type": "#microsoft.graph.fileAttachment",
+            "name": "test.pdf", "contentType": "application/pdf", "size": size,
+            "isInline": False, "lastModifiedDateTime": "2026-01-01T00:00:00Z", **changes}
+
+
+def read_attachment(transport, attachment_id="attachment-1", max_bytes=1024):
+    return MicrosoftGraphMailboxReader(tokens=Tokens(), transport=transport).attachment_hash(
         microsoft_tenant_id="tenant-1", mailbox="buyer@teamaot.com",
-        message_id="msg-1", attachment_id="attachment-1",
+        message_id="msg-1", attachment_id=attachment_id, max_bytes=max_bytes,
     )
+
+
+def test_attachment_sha256_reads_bounded_embedded_file_only():
+    import hashlib
+    payload = b"an original business test invoice"
+    # Provider metadata includes overhead rather than the exact raw length.
+    transport = AttachmentTransport([attachment_row(size=len(payload) + 8)], payload)
+    result = read_attachment(transport)
     assert result["sha256"] == hashlib.sha256(payload).hexdigest()
+    assert result["size_bytes"] == len(payload)
     assert result["content_exposed"] is False
     assert "contentBytes" not in str(result) and "an original" not in str(result)
-    assert transport.calls[0]["url"].endswith("/messages/msg-1/attachments/attachment-1")
-    assert len(transport.calls) == 2
-    assert "contentBytes" not in transport.calls[0]["params"]["$select"]
-    assert transport.calls[1]["params"] == {}
+    assert [kind for kind, _ in transport.calls] == ["metadata", "raw", "metadata"]
+    assert transport.calls[0][1]["url"].endswith("/messages/msg-1/attachments")
+    assert transport.calls[1][1]["url"].endswith("/messages/msg-1/attachments/attachment-1/$value")
+    assert transport.calls[1][1]["max_bytes"] == len(payload) + 8
+    assert transport.calls[0][1] == transport.calls[2][1]
 
 
-def test_attachment_hash_uses_documented_exact_item_get_without_selecting_derived_content():
-    import base64
+def test_attachment_hash_uses_documented_raw_endpoint_when_item_json_rejected():
     import hashlib
+    from connectors.core.contracts import ConnectorTransportError
+
+    class GraphTransport(AttachmentTransport):
+        def request(self, **kwargs):
+            if not kwargs["url"].endswith("/attachments"):
+                raise ConnectorTransportError("provider rejected exact attachment JSON", status_code=400)
+            return super().request(**kwargs)
 
     payload = b"synthetic attachment"
-    class GraphTransport(Transport):
-        def request(self, **kwargs):
-            params = kwargs.get("params") or {}
-            if "contentBytes" in params.get("$select", ""):
-                raise AssertionError("Graph base attachment cannot select a derived property")
-            return super().request(**kwargs)
-    transport = GraphTransport({"@odata.type": "#microsoft.graph.fileAttachment",
-        "id": "attachment-1", "name": "synthetic.pdf", "size": len(payload), "isInline": False,
-        "contentBytes": base64.b64encode(payload).decode("ascii")})
-    result = MicrosoftGraphMailboxReader(tokens=Tokens(), transport=transport).attachment_hash(
-        microsoft_tenant_id="tenant-1", mailbox="buyer@example.invalid",
-        message_id="msg-1", attachment_id="attachment-1")
+    transport = GraphTransport([attachment_row(size=len(payload) + 2)], payload)
+    result = read_attachment(transport)
     assert result["sha256"] == hashlib.sha256(payload).hexdigest()
     assert result["content_exposed"] is False
-    # Both reads must refer to the same exact attachment, not a list or another file.
-    assert len(transport.calls) == 2
-    assert transport.calls[0]["url"] == transport.calls[1]["url"]
-    assert transport.calls[1]["params"] == {}
 
 
-@pytest.mark.parametrize("response", [
-    {"@odata.type": "#microsoft.graph.referenceAttachment", "id": "att", "size": 2, "isInline": False, "contentBytes": "YWI="},
-    {"@odata.type": "#microsoft.graph.fileAttachment", "id": "other", "size": 2, "isInline": False, "contentBytes": "YWI="},
-    {"@odata.type": "#microsoft.graph.fileAttachment", "id": "att", "size": 100, "isInline": False, "contentBytes": "YWI="},
-    {"@odata.type": "#microsoft.graph.fileAttachment", "id": "att", "size": 2, "isInline": True, "contentBytes": "YWI="},
-    {"@odata.type": "#microsoft.graph.fileAttachment", "id": "att", "size": 2, "isInline": False, "contentBytes": "NOT_BASE64!!"},
+@pytest.mark.parametrize("rows", [
+    [attachment_row(**{"@odata.type": "#microsoft.graph.referenceAttachment"})],
+    [attachment_row(**{"@odata.type": "#microsoft.graph.itemAttachment"})],
+    [attachment_row(**{"@odata.type": None})],
+    [attachment_row("other")],
+    [attachment_row(size=100)],
+    [attachment_row(size=2, isInline=True)],
+    [attachment_row(size=2, isInline=None)],
+    [attachment_row(size=True)],
+    [attachment_row(size=2), attachment_row(size=2)],
 ])
-def test_attachment_hash_fails_closed_on_untrusted_provider_content(response):
-    reader = MicrosoftGraphMailboxReader(tokens=Tokens(), transport=Transport(response))
+def test_attachment_hash_fails_closed_on_untrusted_provider_metadata(rows):
+    transport = AttachmentTransport(rows, b"AB")
     with pytest.raises(Exception):
-        reader.attachment_hash(
-            microsoft_tenant_id="tenant-1", mailbox="buyer@teamaot.com",
-            message_id="msg-1", attachment_id="att", max_bytes=20
-        )
+        read_attachment(transport, max_bytes=20)
+    assert all(kind == "metadata" for kind, _ in transport.calls)
+
+
+@pytest.mark.parametrize("payload", [b"too many bytes", "not bytes"])
+def test_attachment_hash_fails_closed_on_untrusted_raw_payload(payload):
+    transport = AttachmentTransport([attachment_row(size=2)], payload)
+    with pytest.raises(Exception, match="invalid|size"):
+        read_attachment(transport, max_bytes=20)
+
+
+def test_attachment_hash_rejects_metadata_changed_after_raw_read():
+    class Changed(AttachmentTransport):
+        def request_bytes(self, **kwargs):
+            result = super().request_bytes(**kwargs)
+            self.rows = [attachment_row(size=3)]
+            return result
+    with pytest.raises(Exception, match="changed"):
+        read_attachment(Changed([attachment_row(size=2)], b"AB"))
+
+
+@pytest.mark.parametrize("cursor", [
+    "https://untrusted.example/v1.0/users/buyer@teamaot.com/messages/msg-1/attachments?$skip=25",
+    "https://graph.microsoft.com/v1.0/users/buyer@teamaot.com/messages/another/attachments?$skip=25",
+    "https://graph.microsoft.com/v1.0/users/buyer@teamaot.com/messages/msg-1/attachments?$skip=25&$select=contentBytes",
+])
+def test_attachment_metadata_continuation_stays_on_exact_message(cursor):
+    class Paged(AttachmentTransport):
+        def request(self, **kwargs):
+            self.calls.append(("metadata", kwargs))
+            return {"value": [], "@odata.nextLink": cursor}
+    t = Paged([], b"AB")
+    with pytest.raises(ValueError):
+        read_attachment(t)
+    assert len(t.calls) == 1
+
+
+def test_attachment_metadata_can_find_exact_file_on_bounded_next_page():
+    cursor = "https://graph.microsoft.com/v1.0/users/buyer@teamaot.com/messages/msg-1/attachments?$skip=25"
+    class Paged(AttachmentTransport):
+        def request(self, **kwargs):
+            self.calls.append(("metadata", kwargs))
+            if kwargs["params"].get("$skip") == "25":
+                return {"value": self.rows}
+            return {"value": [attachment_row("different")], "@odata.nextLink": cursor}
+    t = Paged([attachment_row(size=2)], b"AB")
+    assert read_attachment(t)["size_bytes"] == 2
+    assert [kind for kind, _ in t.calls] == ["metadata", "metadata", "raw", "metadata", "metadata"]
 
 
 def test_attachment_hash_connector_keeps_original_approved_mailbox_boundary():
-    import base64
-    t = Transport({"@odata.type": "#microsoft.graph.fileAttachment",
-                   "id": "att-1", "name": "test.pdf", "isInline": False,
-                   "size": 2, "contentBytes": base64.b64encode(b"AB").decode()})
+    t = AttachmentTransport([attachment_row("att-1", size=2)], b"AB")
     c = MicrosoftGraphMailboxConnector(
         reader=MicrosoftGraphMailboxReader(tokens=Tokens(), transport=t),
         bindings=Bindings(), approved_mailboxes=frozenset({"buyer@teamaot.com"}), audit=Audit()
