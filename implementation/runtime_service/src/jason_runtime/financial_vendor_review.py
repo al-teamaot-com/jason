@@ -125,7 +125,8 @@ def revalidate_vendor_source(reads: Any, candidate: Mapping[str, Any], policy: M
                 and all(facts.get(k) == data[k] for k in
                         ("vendor_name", "bill_to_legal_owner", "invoice_number", "invoice_date"))
                 and attachment_verifier.verify(mailbox=data["mailbox"], message_id=data["message_id"],
-                    attachment_id=data["attachment_id"], expected_sha256=None) is True)
+                    attachment_id=data["attachment_id"], expected_sha256=None,
+                    max_bytes=policy.get("detection_rules", {}).get("max_attachment_hash_bytes", 4 * 1024 * 1024)) is True)
     except (PermissionError, LookupError, OSError, ValueError, RuntimeError):
         return False
 

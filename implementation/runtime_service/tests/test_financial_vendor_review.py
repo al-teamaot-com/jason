@@ -95,12 +95,20 @@ def test_revalidation_reads_original_recipient_and_exact_attachment():
             "body": "Vendor: Example Vendor\nBill To: Sample Company\nInvoice Number: TEST-42\nInvoice Date: 2026-01-01"}
     files = [{"id": candidate["attachment_id"], "name": "invoice.pdf", "is_inline": False}]
     def execute(capability, arguments):
+        if capability == "communication.mail.attachment.hash.read":
+            assert arguments == {k: candidate[k] for k in ("mailbox", "message_id", "attachment_id")} | {"max_bytes": 4 * 1024 * 1024}
+            return {"status":"succeeded", "stage":"completed", "capability":capability,
+                    "provider":"microsoft_graph", "evidence":{"provider":"microsoft_graph",
+                    "provider_capability":"microsoft_graph.mail.attachment.hash.read",
+                    "data":{**{k: candidate[k] for k in ("mailbox","message_id","attachment_id")},
+                            "sha256":"a"*64,"size_bytes":123,"content_exposed":False}}}
         data = ({"mailbox": candidate["mailbox"], "item": item}
                 if capability.endswith("message.read") else
                 {"mailbox": candidate["mailbox"], "message_id": candidate["message_id"], "items": files})
         return {"status": "succeeded", "evidence": {"data": data}}
     reads = SimpleNamespace(execute=execute)
-    verifier = SimpleNamespace(verify=lambda **kwargs: True)
+    from jason_runtime.autonomy_shadow_runtime import GovernedMailboxAttachmentVerifier
+    verifier = GovernedMailboxAttachmentVerifier(reads)
     assert revalidate_vendor_source(reads, candidate, policy) is False
     assert revalidate_vendor_source(reads, candidate, policy, verifier) is True
     files[0]["id"] = "different-file"

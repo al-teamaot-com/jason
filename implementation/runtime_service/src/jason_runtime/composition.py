@@ -3353,7 +3353,9 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
                     reviewed_mapping_evidence, verified_canonical_invoice_destination,
                 )
                 from .financial_statement_maintenance import SQLiteFinancialStatementState
-                from .autonomy_shadow_runtime import GovernedAutonomyReadPort
+                from .autonomy_shadow_runtime import (
+                    GovernedAutonomyReadPort, GovernedMailboxAttachmentVerifier,
+                )
                 from autonomous_remediation.autonomous_principal import (
                     AutonomousPrincipal, AutonomousRequestFactory,
                 )
@@ -3374,6 +3376,13 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
                     request_factory=finance_requests, orchestrator=orchestrator,
                     client_id=service["client_id"],
                     policy_id="aot-financial-document-discovery-read-v1")
+                # The existing exact client-bound observe port supplies native
+                # Graph attachment evidence. The optional injected verifier is
+                # retained for independently composed/tested trusted adapters.
+                finance_attachment_verifier = (
+                    attachment_verifier if attachment_verifier is not None else
+                    GovernedMailboxAttachmentVerifier(finance_reads)
+                )
                 vendor_review = None
                 if (finance_policy.get("vendor_review", {}).get("enabled") is True
                         and vendor_approval_service is not None):
@@ -3408,7 +3417,7 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
                         bindings=durable_bindings, identities=SQLiteIdentityRepository(authority_store),
                         configuration=workflow_configuration,
                         revalidate_source=lambda candidate, policy: revalidate_vendor_source(
-                            finance_reads, candidate, policy, attachment_verifier))
+                            finance_reads, candidate, policy, finance_attachment_verifier))
                 filing = None
                 filing_config = finance_policy.get("invoice_filing", {})
                 if isinstance(filing_config, Mapping) and filing_config.get("enabled") is True:
@@ -3422,7 +3431,7 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
                             providers=providers, invokers=invokers, audit=orchestration_events,
                             transport=http_transport, openbao_url=settings.openbao_url, now=now,
                             vendor_review=vendor_review, document_duplicate_checker=duplicate_checker,
-                            attachment_verifier=attachment_verifier)
+                            attachment_verifier=finance_attachment_verifier)
                     except Exception:
                         # Continue discovery. The consumer refuses to report filing
                         # success without the complete, authorized runtime binding.

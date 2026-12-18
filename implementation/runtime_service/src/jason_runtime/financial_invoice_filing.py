@@ -370,7 +370,7 @@ class InvoiceFiling:
                 verifier = self.attachment_verifier
                 _check(callable(getattr(verifier, "verify", None)) and verifier.verify(
                     mailbox=source["mailbox"], message_id=source["message_id"],
-                    attachment_id=source["attachment_id"], expected_sha256=digest) is True,
+                    attachment_id=source["attachment_id"], expected_sha256=digest, max_bytes=limit) is True,
                     "source_authentication_unverified")
             if cfg.get("require_sharepoint_duplicate_check") is True:
                 checker = self.document_duplicate_checker
