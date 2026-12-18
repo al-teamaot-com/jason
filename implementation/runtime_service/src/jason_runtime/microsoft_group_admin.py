@@ -182,3 +182,36 @@ def build_microsoft_group_admin_openbao_invoker(
         write_tokens=write_tokens, transport=transport,
         entitlement=entitlement, audit=audit,
     )
+
+
+def build_microsoft_mailbox_purpose_invoker(
+    *,
+    boundaries: ClientBoundaryRepository,
+    read_tokens: MicrosoftApplicationTokenProvider,
+    transport: HttpTransport,
+    entitlement,
+    audit: AuditSink,
+) -> GovernedConnectorCapabilityInvoker:
+    """Build a dormant read invoker using existing group-read identity.
+
+    Entitlement is mandatory. Registration, data-release authorization and
+    customer grants remain separate governed runtime responsibilities.
+    """
+    from connectors.microsoft_graph.mailbox_purpose_connector import MicrosoftGraphMailboxPurposeConnector
+
+    if entitlement is None or not callable(getattr(entitlement, "require_entitled", None)):
+        raise ValueError("M365_MAILBOX_PURPOSE_ENTITLEMENT_REQUIRED")
+    tenant_tokens = GovernedTenantApplicationTokenProvider(
+        boundaries=boundaries, tokens=read_tokens,
+        provider_name=READ_PROVIDER, profile_name=READ_PROFILE,
+    )
+    reader = MicrosoftGraphUserDirectoryReader(tokens=tenant_tokens, transport=transport)
+    connector = MicrosoftGraphMailboxPurposeConnector(
+        directory=reader, boundaries=boundaries, audit=audit, entitlement=entitlement,
+    )
+    return GovernedConnectorCapabilityInvoker(
+        connectors={READ_PROVIDER: connector},
+        provider_capability_map={
+            (READ_PROVIDER, "identity.mailbox.purpose.read"): "microsoft_graph.mailbox.purpose.get",
+        },
+    )

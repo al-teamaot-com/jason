@@ -221,3 +221,72 @@ def test_exact_aot_pilot_entitlement_limits_name_owner_and_membership():
             context=replace(ctx,capability="identity.group.member.add"),scope=scope,
             arguments={"verified_group_id":group_id,"verified_member_id":MEMBER_ID},
             operation_name="identity.group.member.add")
+
+
+
+def test_mailbox_purpose_builder_is_dormant_and_requires_entitlement():
+    import pytest
+    from jason_runtime.microsoft_group_admin import build_microsoft_mailbox_purpose_invoker
+
+    boundaries = InMemoryClientBoundaryRepository()
+    transport = BoundedGraphTransport()
+    class Entitlement:
+        def require_entitled(self, *, context, client_id):
+            return None
+
+    invoker = build_microsoft_mailbox_purpose_invoker(
+        boundaries=boundaries, read_tokens=FakeTokens(), transport=transport,
+        entitlement=Entitlement(), audit=FakeAudit(),
+    )
+    assert set(invoker.provider_capability_map) == {
+        ("microsoft_graph_group_read", "identity.mailbox.purpose.read")
+    }
+    assert transport.read_calls == [] and transport.posts.calls == []
+    with pytest.raises(ValueError, match="ENTITLEMENT_REQUIRED"):
+        build_microsoft_mailbox_purpose_invoker(
+            boundaries=boundaries, read_tokens=FakeTokens(), transport=transport,
+            entitlement=None, audit=FakeAudit(),
+        )
+
+
+def test_mailbox_purpose_invoker_uses_client_bound_token_and_read_only_graph():
+    from decimal import Decimal
+    from types import SimpleNamespace
+    from jason_runtime.microsoft_group_admin import build_microsoft_mailbox_purpose_invoker
+    from orchestrator.contracts import OrchestrationMode, OrchestrationRequest
+    from kernel.execution_policy import DataHandlingPolicy, ExecutionBudget
+
+    boundaries, _, read_tokens, _, _ = build()
+    class Transport:
+        def __init__(self): self.calls = []
+        def request(self, **kwargs):
+            self.calls.append(kwargs)
+            return {"value": "shared"}
+    class Entitlement:
+        def require_entitled(self, *, context, client_id):
+            assert context.principal_id == "tech-17"
+            assert client_id == "client-17"
+    transport = Transport()
+    invoker = build_microsoft_mailbox_purpose_invoker(
+        boundaries=boundaries, read_tokens=read_tokens, transport=transport,
+        entitlement=Entitlement(), audit=FakeAudit(),
+    )
+    request = OrchestrationRequest(
+        execution_id="exec-17", correlation_id="correlation-17",
+        principal_id="tech-17", organization_id="aot", client_id="client-17",
+        capability_name="identity.mailbox.purpose.read", capability_version="1.0",
+        requested_mode="deterministic", orchestration_mode=OrchestrationMode.EXECUTE,
+        authority_allowed=True, approval_present=False, risk="low",
+        data_handling=DataHandlingPolicy(classification="internal", hosted_processing_allowed=False),
+        budget=ExecutionBudget(maximum_estimated_cost=Decimal("0")),
+        permission_mode="observe", arguments={"resource_id": OWNER_ID},
+    )
+    result = invoker.invoke(request=request, resolution=SimpleNamespace(
+        selected_provider_id="microsoft_graph_group_read",
+        capability_name="identity.mailbox.purpose.read", metadata={},
+    ))
+    assert result.output["data"]["user_purpose"] == "shared"
+    assert len(transport.calls) == 1
+    assert transport.calls[0]["method"] == "GET"
+    assert transport.calls[0]["url"].endswith("/users/" + OWNER_ID + "/mailboxSettings/userPurpose")
+    assert read_tokens.calls == 1
