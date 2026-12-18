@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
+import re
 from datetime import datetime
 from pathlib import Path
 
@@ -123,6 +125,35 @@ def _denied_envelope(capability_name: str, reason: str) -> InformationAuthorizat
     )
 
 
+_REQUESTER_POLICY_FILE = Path(__file__).with_name("quickbooks_requester_access.json")
+_PRINCIPAL_ID = re.compile(r"person-entra-[0-9a-f]{32}\Z")
+
+
+def load_quickbooks_requester_allowlist(
+    path: Path = _REQUESTER_POLICY_FILE,
+) -> frozenset[str]:
+    """Read the source-controlled finance audience; invalid/missing policy denies all."""
+    try:
+        policy = json.loads(path.read_text(encoding="utf-8"))
+        if (
+            type(policy) is not dict
+            or set(policy) != {"schema_version", "allowed_principals"}
+            or policy["schema_version"] != "1.0"
+            or type(policy["allowed_principals"]) is not list
+        ):
+            return frozenset()
+        identities = policy["allowed_principals"]
+        if (
+            not 1 <= len(identities) <= 50
+            or any(type(p) is not str or _PRINCIPAL_ID.fullmatch(p) is None for p in identities)
+            or len(set(identities)) != len(identities)
+        ):
+            return frozenset()
+        return frozenset(identities)
+    except (OSError, ValueError, TypeError, KeyError):
+        return frozenset()
+
+
 def _allowed_envelope(
     capability_name: str,
     output,
@@ -164,6 +195,7 @@ def _allowed_envelope(
 class QuickBooksInformationAuthorizingInvoker:
     delegate: CapabilityInvoker
     bindings: TrustedPrincipalBindingResolver | None
+    approved_requester_principals: frozenset[str] = frozenset()
 
     def invoke(
         self,
@@ -171,7 +203,6 @@ class QuickBooksInformationAuthorizingInvoker:
         request: OrchestrationRequest,
         resolution: CapabilityResolutionResult,
     ) -> InvocationResult:
-        invocation = self.delegate.invoke(request=request, resolution=resolution)
         binding = (
             self.bindings.find_active_by_jason_identity(
                 jason_identity_id=request.principal_id
@@ -188,21 +219,27 @@ class QuickBooksInformationAuthorizingInvoker:
             and request.requester_kind == "human"
             and request.orchestration_mode is OrchestrationMode.EXECUTE
             and binding is not None
+            and request.principal_id in self.approved_requester_principals
         )
-        authorization = (
-            _allowed_envelope(resolution.capability_name, invocation.output)
-            if requester_authorized
-            else _denied_envelope(
-                resolution.capability_name,
-                "QUICKBOOKS_REQUESTER_AUTHORIZATION_UNVERIFIED",
+        # Deny before connector invocation; no provider data can be fetched.
+        if not requester_authorized:
+            return InvocationResult(
+                output={},
+                attempts=0,
+                information_authorization=_denied_envelope(
+                    resolution.capability_name,
+                    "QUICKBOOKS_FINANCIAL_REQUESTER_DENIED",
+                ),
             )
-        )
+        invocation = self.delegate.invoke(request=request, resolution=resolution)
         return InvocationResult(
             output=dict(invocation.output),
             artifact_references=invocation.artifact_references,
             attempts=invocation.attempts,
             telemetry=invocation.telemetry,
-            information_authorization=authorization,
+            information_authorization=_allowed_envelope(
+                resolution.capability_name, invocation.output
+            ),
         )
 
 
@@ -256,6 +293,7 @@ def build_quickbooks_read_invoker(
     return QuickBooksInformationAuthorizingInvoker(
         delegate=delegate,
         bindings=bindings,
+        approved_requester_principals=load_quickbooks_requester_allowlist(),
     )
 
 

@@ -46,6 +46,14 @@ class AuthorityCapabilityMatcher(Protocol):
     ) -> bool: ...
 
 
+class GroupSubjectResolver(Protocol):
+    """Trusted, injected live directory proof, not a requestor-supplied claim."""
+
+    def subjects_for(
+        self, *, request: AuthorityRequest, identity: IdentityRecord,
+    ) -> tuple[str, ...]: ...
+
+
 class ApprovalRepository(Protocol):
     def get(self, approval_id: str) -> ApprovalRecord | None: ...
 
@@ -75,6 +83,7 @@ class IdentityAuthorityService:
     approvals: ApprovalRepository
     contexts: ContextRepository | None = None
     capability_matcher: AuthorityCapabilityMatcher | None = None
+    group_subject_resolver: GroupSubjectResolver | None = None
     audit: AuthorityAuditSink | None = None
     context_lifetime: timedelta = timedelta(minutes=5)
     clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc)
@@ -99,17 +108,52 @@ class IdentityAuthorityService:
             ))
 
         policy_subject = f"organization:{request.organization_id}"
+        try:
+            verified_groups = (
+                self.group_subject_resolver.subjects_for(
+                    request=request, identity=identity,
+                )
+                if self.group_subject_resolver is not None else ()
+            )
+        except Exception:
+            # Unavailable/denied directory reads never grant group authority.
+            return self._finalize(request, AuthorityDecision(
+                AuthorityOutcome.DENIED, ("GROUP_MEMBERSHIP_UNVERIFIED",),
+            ))
+        if verified_groups:
+            from uuid import UUID
+            if (not isinstance(verified_groups, tuple)
+                    or request.authentication_assurance != "entra-oauth-bearer"
+                    or request.client_id is not None
+                    or identity.identity_type != "human"
+                    or len(verified_groups) > 4
+                    or len(verified_groups) != len(set(verified_groups))):
+                return self._finalize(request, AuthorityDecision(
+                    AuthorityOutcome.DENIED, ("VERIFIED_GROUP_CONTEXT_INVALID",),
+                ))
+            for group in verified_groups:
+                try:
+                    if (not isinstance(group, str)
+                            or not group.startswith("group:entra:")
+                            or str(UUID(group[len("group:entra:"):])) != group[len("group:entra:"):]):
+                        raise ValueError("invalid Entra group subject")
+                except (ValueError, TypeError, AttributeError):
+                    return self._finalize(request, AuthorityDecision(
+                        AuthorityOutcome.DENIED, ("VERIFIED_GROUP_CONTEXT_INVALID",),
+                    ))
 
         grants_by_id = {
             grant.grant_id: grant
-            for subject_id in (request.principal_id, policy_subject)
+            for subject_id in (
+                request.principal_id, policy_subject, *verified_groups
+            )
             for grant in self.grants.list_for_subject(subject_id)
         }
 
         candidates = tuple(
             grant
             for grant in grants_by_id.values()
-            if self._grant_matches(grant, request, now)
+            if self._grant_matches(grant, request, now, verified_groups)
         )
         if not candidates:
             return self._finalize(request, AuthorityDecision(
@@ -173,6 +217,7 @@ class IdentityAuthorityService:
         grant: AuthorityGrant,
         request: AuthorityRequest,
         now: datetime,
+        verified_groups: tuple[str, ...] = (),
     ) -> bool:
         if grant.status != "active":
             return False
@@ -186,6 +231,10 @@ class IdentityAuthorityService:
             )
 
         if not capability_matches:
+            return False
+        if (grant.subject_id in verified_groups
+                and grant.approval_required is not True):
+            # A group grant never eliminates per-action human approval.
             return False
 
         if (

@@ -6641,6 +6641,8 @@ def test_retired_mode_exact_mcp_decision_required_before_mutation(tmp_path, monk
     monkeypatch.setattr(owner,"read_retired_release_policy",lambda:policy)
     monkeypatch.setattr(owner,"read_normal_deployment_freeze",lambda:False)
     monkeypatch.setattr(owner,"read_normal_release_approval_channel",lambda:"legacy_oauth_owner")
+    # The issuer imported this native reader directly; mock both bindings.
+    monkeypatch.setattr(issuer,"read_normal_release_approval_channel",lambda:"legacy_oauth_owner")
     monkeypatch.setattr(issuer,"read_retired_release_policy",lambda:policy)
     monkeypatch.setattr(owner,"read_pinned_root_owner_public_key",lambda _:signer.public_key())
     receipt=queue_release_approval_request(

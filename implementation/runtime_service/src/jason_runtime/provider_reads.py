@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+from typing import Callable
 from datetime import datetime
 from pathlib import Path
 
@@ -64,6 +65,8 @@ from orchestrator.provider_read_capability_catalog import (
     COMMUNICATION_MAIL_MESSAGE_SEARCH,
     COMMUNICATION_MAIL_MESSAGE_READ,
     COMMUNICATION_MAIL_ATTACHMENT_SEARCH,
+    COMMUNICATION_MAIL_ATTACHMENT_HASH_READ,
+    COMMUNICATION_MAIL_ATTACHMENT_DOCUMENT_FACTS_READ,
     IT_GLUE_CAPABILITIES,
     IT_GLUE_PROVIDER,
     MICROSOFT_GRAPH_CAPABILITIES,
@@ -199,6 +202,8 @@ _PROVIDER_CAPABILITY_MAP = {
     (MICROSOFT_GRAPH_PROVIDER, COMMUNICATION_MAIL_MESSAGE_SEARCH): "microsoft_graph.mail.message.search",
     (MICROSOFT_GRAPH_PROVIDER, COMMUNICATION_MAIL_MESSAGE_READ): "microsoft_graph.mail.message.read",
     (MICROSOFT_GRAPH_PROVIDER, COMMUNICATION_MAIL_ATTACHMENT_SEARCH): "microsoft_graph.mail.attachment.search",
+    (MICROSOFT_GRAPH_PROVIDER, COMMUNICATION_MAIL_ATTACHMENT_HASH_READ): "microsoft_graph.mail.attachment.hash.read",
+    (MICROSOFT_GRAPH_PROVIDER, COMMUNICATION_MAIL_ATTACHMENT_DOCUMENT_FACTS_READ): "microsoft_graph.mail.attachment.document.facts.read",
     (MICROSOFT_GRAPH_PROVIDER, IDENTITY_AUTHENTICATION_METHODS_READ): "microsoft_graph.authentication_methods.list",
     (MICROSOFT_GRAPH_PROVIDER, IDENTITY_CONDITIONAL_ACCESS_SEARCH): "microsoft_graph.conditional_access.list",
     (MICROSOFT_GRAPH_PROVIDER, IDENTITY_DIRECTORY_ROLE_SEARCH): "microsoft_graph.directory_roles.list",
@@ -244,6 +249,7 @@ def register_provider_read_runtime_foundation(
     providers: ExecutionProviderRegistryService,
     integration_broker: IntegrationBroker,
     now: datetime,
+    attachment_document_facts_enabled: bool = False,
 ) -> None:
     """Register provider-read contracts and apply only an explicit activation profile."""
 
@@ -258,6 +264,7 @@ def register_provider_read_runtime_foundation(
     apply_provider_read_activation_from_env(
         capabilities=capabilities,
         providers=providers,
+        attachment_document_facts_enabled=attachment_document_facts_enabled,
     )
 
 
@@ -370,6 +377,43 @@ def runtime_microsoft_mail_from_env(*, transport: HttpTransport):
     )
 
 
+def runtime_finance_mail_service_scopes_from_env():
+    """Existing finance configuration narrows service mail access; never grants it.
+
+    Re-read versioned config per operation. A live JKD-001 identity and exact
+    observe grant are independent, required authority. Missing config denies
+    service information release.
+    """
+    path = os.getenv("JASON_FINANCIAL_DOCUMENT_DISCOVERY_POLICY_PATH", "").strip()
+    if not path:
+        return {}
+    import json
+    from .financial_document_discovery import finance_service_scope
+
+    value = json.loads(Path(path).read_text())
+    if not isinstance(value, dict) or value.get("schema_version") != 1:
+        raise ValueError("invalid finance mailbox policy schema")
+    enabled = value.get("enabled")
+    if type(enabled) is not bool:
+        raise ValueError("financial discovery policy must explicitly enable/disable")
+    identity = value.get("service_identity")
+    if not isinstance(identity, dict):
+        raise ValueError("financial mail service identity policy missing")
+    required = ("subject_id", "microsoft_tenant_id", "microsoft_object_id",
+                "client_id")
+    if any(not isinstance(identity.get(k), str) or not identity[k].strip()
+           for k in required):
+        raise ValueError("incomplete financial mail service identity policy")
+    scope = finance_service_scope(value)
+    if (not identity["subject_id"].startswith("jason-")
+            or any(c in identity["subject_id"] for c in ("*", "?", " "))):
+        raise ValueError("exact approved finance service identity required")
+    approved = runtime_approved_mailboxes_from_env()
+    if not set(value["approved_mailboxes"]).issubset(approved):
+        raise ValueError("finance mailbox not in existing Graph approved-mailbox scope")
+    return {identity["subject_id"]: scope}
+
+
 def runtime_approved_mailboxes_from_env() -> frozenset[str]:
     raw = os.getenv(_RUNTIME_MICROSOFT_MAILBOXES_ENV, "")
     return frozenset(
@@ -412,6 +456,7 @@ def build_provider_read_invoker(
     it_glue_secrets: SecretResolver | None = None,
     autotask_secrets: SecretResolver | None = None,
     bindings: TrustedPrincipalBindingResolver | None = None,
+    on_mailbox_ready: Callable[[MicrosoftGraphMailboxConnector], None] | None = None,
 ) -> CapabilityInvoker:
     """Compose governed provider reads plus Datto automation evidence reads.
 
@@ -469,12 +514,18 @@ def build_provider_read_invoker(
             bindings=raw_microsoft_bindings, audit=audit,
         )
         microsoft_mail = runtime_microsoft_mail_from_env(transport=transport)
+        from .financial_document_discovery_maintenance import attachment_document_facts
         mailbox_connector = MicrosoftGraphMailboxConnector(
             reader=microsoft_mail.reader,
             bindings=raw_microsoft_bindings,
             approved_mailboxes=runtime_approved_mailboxes_from_env(),
+            service_scopes=runtime_finance_mail_service_scopes_from_env,
+            document_facts=attachment_document_facts,
             audit=audit,
         )
+        if on_mailbox_ready is not None:
+            on_mailbox_ready(mailbox_connector)
+
         class _MicrosoftCompositeConnector:
             provider_name = MICROSOFT_GRAPH_PROVIDER
             capabilities = (
@@ -506,6 +557,8 @@ def build_provider_read_invoker(
     governed_provider_reads: CapabilityInvoker = MicrosoftGraphInformationAuthorizer(
         delegate=autotask_authorized,
         bindings=effective_bindings,
+        service_bindings=raw_microsoft_bindings,
+        service_scopes=runtime_finance_mail_service_scopes_from_env,
     )
 
     standard_capabilities = (

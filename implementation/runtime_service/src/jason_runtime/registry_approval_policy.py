@@ -19,6 +19,7 @@ COMMON = {'role_members', 'disabled_principals', 'max_risk',
           'production_allowed', 'request_retention_allowed', 'max_ttl_seconds'}
 ROUTE_KEYS = {'id', 'approval_classes', 'risk_levels', 'data_classifications',
               'permission_modes', 'registry_metadata', 'requester_kinds'}
+OWNER_SELF_OPTION = {'owner_self_approval'}
 
 
 def _keys(value, expected, *, optional=frozenset()):
@@ -83,7 +84,14 @@ def validate_document(data):
             raise ValueError('bounded registry approval routes required')
         route_ids = set()
         for route in routes:
-            _keys(route, ROUTE_KEYS)
+            _keys(route, ROUTE_KEYS, optional=OWNER_SELF_OPTION)
+            if 'owner_self_approval' in route:
+                if type(route['owner_self_approval']) is not bool:
+                    raise ValueError('owner self approval must be an explicit boolean')
+                if route['owner_self_approval'] and (
+                        route['approval_classes'] != ['owner']
+                        or route['requester_kinds'] != ['human']):
+                    raise ValueError('owner self approval requires a human Owner-only route')
             if not _text(route['id']) or route['id'] in route_ids:
                 raise ValueError('duplicate or invalid approval route')
             route_ids.add(route['id'])
@@ -153,7 +161,17 @@ def route_candidates(policy, route, requester):
     roles = {role for klass in route['approval_classes'] for role in policy['class_roles'][klass]}
     candidates = {actor for role in roles for actor in policy['role_members'][role]}
     candidates.difference_update(policy['disabled_principals'])
-    candidates.discard(requester)
+    # An explicitly reviewed Owner-only route may require the same human to
+    # request and sign the exact Teams approval. No other requester or route
+    # gains self approval. The signed callback, JKD grant, and provider service
+    # identity remain mandatory, and this policy never executes a write.
+    owner_roles = policy['class_roles'].get('owner', ())
+    owner_members = {actor for role in owner_roles
+                     for actor in policy['role_members'][role]}
+    if not (route.get('owner_self_approval') is True
+            and route['approval_classes'] == ['owner']
+            and requester in owner_members):
+        candidates.discard(requester)
     if not candidates:
         raise PermissionError('no available configured approver for registered action')
     return tuple(sorted(candidates))

@@ -59,6 +59,9 @@ RETIRED_MANAGER_REFRESH_SOURCES = frozenset({
     "docs/operations/Retired-Release-Manager-Native-Refresh-20261201.md",
 })
 RETIRED_MANAGER_ADVANCE_SOURCES = frozenset(RETIRED_MANAGER_REFRESH_SOURCES | {
+    # Existing reviewed immutable escrow proves the active Owner pause was
+    # legitimately retired; absence alone never authorizes controller work.
+    "config/operations/engineering-postpause-review-v1.json",
     "config/production-release-channel-teams-only-candidate.json",
     "implementation/kernel/signed_owner_release_v2.py",
     "tools/scoped_backport_coordinated_root.py",
@@ -75,12 +78,18 @@ RETIRED_MANAGER_ADVANCE_SOURCES = frozenset(RETIRED_MANAGER_REFRESH_SOURCES | {
 RELEASE_CHANNEL_POLICY_ACTION = "ADOPT-EXACT-NORMAL-RELEASE-CHANNEL"
 RELEASE_CHANNEL_POLICY_TARGET = Path(
     "/etc/jason-owner-release/normal-release-policy/deployment.json")
-RELEASE_CHANNEL_POLICY_SOURCE = "config/production-release-channel-teams-only-candidate.json"
+RELEASE_CHANNEL_POLICY_SOURCE = "config/production-release-channel-owner-reviewed-candidate.json"
 RELEASE_CHANNEL_POLICY_LEDGER = Path("/var/lib/jason-owner-release/normal-release-channel-adoption")
+ROOT_FIRST_TRUST_LAUNCHER_SOURCE = "tools/owner_objective_first_trust_bootstrap_once.py"
+ROOT_FIRST_TRUST_LAUNCHER_TARGET = Path(
+    "/usr/local/lib/jason/owner-objective/first-trust-bootstrap-once.py")
+ROOT_FIRST_TRUST_LAUNCHER_PREVIOUS_SHA256 = (
+    "167f276e8b5e26aaa9aa9612b4e46acc67099808cb1d54ee14554bc96e90ae91")
 RELEASE_CHANNEL_POLICY_SOURCES = frozenset({
     "tools/pmv4_e_engineering_manager_install.py",
     "config/jason-owner-authorization-profile.json",
     RELEASE_CHANNEL_POLICY_SOURCE,
+    ROOT_FIRST_TRUST_LAUNCHER_SOURCE,
     "implementation/kernel/signed_owner_release_v2.py",
     "tools/tests/test_normal_release_channel_activation.py",
     "docs/operations/Retired-Release-Manager-Native-Refresh-20261201.md",
@@ -1048,6 +1057,10 @@ RETENTION_SCHEDULER_SOURCE_FILES = frozenset(RETENTION_SOURCE_FILES | {
     "tools/scoped_backport_coordinated_root.py",
 })
 
+RETENTION_MAINTENANCE_SOURCE_FILES = frozenset(RETENTION_SOURCE_FILES | {
+    "config/operations/rollback-retention-maintenance-v1.json",
+})
+
 
 def source_review(candidate, p, *, recovery=False, baseline=BASELINE, source_files=SOURCE_FILES,
                   supporting_files=frozenset(), operation_profile=None,
@@ -1073,6 +1086,7 @@ def source_review(candidate, p, *, recovery=False, baseline=BASELINE, source_fil
         # hash-bound source, configuration and authenticated execution scope.
         need(((operation_profile == "rollback-retention-v1" and set(source_files) == RETENTION_SOURCE_FILES)
               or (operation_profile == "rollback-retention-scheduler-v1" and set(source_files) == RETENTION_SCHEDULER_SOURCE_FILES)
+              or (operation_profile == "rollback-retention-maintenance-v1" and set(source_files) == RETENTION_MAINTENANCE_SOURCE_FILES)
               or (operation_profile == "engineering-retirement-v1" and set(source_files) == RETIRE_SOURCE_FILES)
               or (operation_profile == "retired-manager-refresh-v1" and set(source_files) == RETIRED_MANAGER_REFRESH_SOURCES)
               or (operation_profile == "retired-manager-advance-v2" and set(source_files) == RETIRED_MANAGER_ADVANCE_SOURCES)
@@ -2038,16 +2052,29 @@ REVIEWED_WORKER_PROTECTED_SOURCE_PATHS = frozenset({
     "infrastructure/pmv4-e-engineering-manager/systemd/jason-pmv4-engineering.service",
     "config/release-breaker-self-recovery-policy.json",
 })
+# A previously governed retired-controller release changed this client; the
+# worker successor reviews its EXACT source bytes but never installs the client.
+# A later client change remains protected and fails closed.
+REVIEWED_WORKER_EXISTING_CLIENT = "tools/pmv4_e_engineering_manager_client.py"
+REVIEWED_WORKER_EXISTING_CLIENT_SHA256 = "41f7c7b543722d7beda73ced869588e1a5bc3abe4d9ce2323fa620ed42393ba5"
+
 def review_reviewed_worker_delta(git,candidate):
     git("merge-base", "--is-ancestor", REVIEWED_WORKER_BASELINE,candidate)
     changed=set(git("diff","--no-renames","--name-only",REVIEWED_WORKER_BASELINE,candidate).decode().splitlines())
     need(REVIEWED_WORKER_SCOPE_FILES <= changed,"REVIEWED_WORKER_DELTA_INCOMPLETE")
-    excluded=changed-REVIEWED_WORKER_SCOPE_FILES
+    reviewed=set(REVIEWED_WORKER_SCOPE_FILES)
+    excluded=changed-reviewed
+    if REVIEWED_WORKER_EXISTING_CLIENT in excluded:
+        need(sha256(git("show",candidate+":"+REVIEWED_WORKER_EXISTING_CLIENT)).hexdigest()
+             == REVIEWED_WORKER_EXISTING_CLIENT_SHA256,
+             "REVIEWED_WORKER_PROTECTED_SOURCE_DRIFT")
+        reviewed.add(REVIEWED_WORKER_EXISTING_CLIENT)
+        excluded.remove(REVIEWED_WORKER_EXISTING_CLIENT)
     need(not (excluded & REVIEWED_WORKER_PROTECTED_SOURCE_PATHS)
          and not any(path.startswith("infrastructure/pmv4-e-engineering-manager/")
                      for path in excluded),"REVIEWED_WORKER_PROTECTED_SOURCE_DRIFT")
     return {"baseline":REVIEWED_WORKER_BASELINE,"candidate":candidate,
-            "reviewed_source_paths":sorted(REVIEWED_WORKER_SCOPE_FILES),
+            "reviewed_source_paths":sorted(reviewed),
             "excluded_source_paths":sorted(excluded)}
 
 CLOSED_LOOP_BASELINES = (CLOSED_LOOP_BASELINE, BREAKER_CUSTODY_BASELINE, WATCHDOG_RECOVERY_BASELINE, NORMAL_MANAGER_BASELINE, POST_RETIREMENT_MANAGER_BASELINE, REVIEWED_WORKER_BASELINE)
@@ -3716,7 +3743,59 @@ class EngineeringRetirement(NativeAdapter):
         return json.loads(self.command(
             ["/usr/bin/python3","-I","-B","-c",script],130))
 
-    def retirement_control_bytes(self):
+    def verified_retired_pause_escrow(self):
+        # A separately accepted Owner retirement removed this active pause.
+        # Use its already reviewed, hash-pinned escrow and signed Root lineage,
+        # not an inferred absence or a recreated historical control.
+        raw = self.code["config/operations/engineering-postpause-review-v1.json"]
+        profile = json.loads(raw)
+        escrow = Path(profile["escrow_original_path"])
+        receipt_path = Path(profile["escrow_record_path"])
+        need(profile.get("schema_version") == "1.0"
+             and profile.get("mode") == "retired_owner_pause_review_only"
+             and profile.get("require_active_pause_absent") is True
+             and profile.get("active_pause_path") == str(PAUSE)
+             and not os.path.lexists(PAUSE)
+             and escrow.parent == PAUSE.parent / "owner-pause-retired"
+             and receipt_path == escrow.with_suffix(".retirement-receipt.json")
+             and escrow.name == profile.get("original_pause_sha256", "") + ".json"
+             and profile.get("production_authority") is False
+             and profile.get("provider_writes") is False,
+             "RETIRED_MANAGER_PAUSE_ESCROW_PROFILE_OR_LIVE_STATE")
+        original = self.p["read"](escrow, 1000, 0o600)
+        record = self.p["read"](receipt_path, 1000, 0o600)
+        retirement_raw = self.p["read"](RETIRE_RECEIPT, 0, 0o444)
+        need(digest(original) == profile["original_pause_sha256"]
+             and digest(record) == profile["pause_retirement_record_sha256"]
+             and digest(retirement_raw) == profile["accepted_retirement_sha256"],
+             "RETIRED_MANAGER_PAUSE_ESCROW_HASH_OR_ROOT_RETIREMENT")
+        pause = json.loads(original)
+        receipt = json.loads(record)
+        retirement = json.loads(retirement_raw)
+        need(retirement.get("state") == "accepted"
+             and pause.get("schema_version") == "1.0"
+             and pause.get("status") == "paused_by_owner"
+             and pause.get("scope", {}).get("action")
+                == "TEMPORARY_OWNER_ENGINEERING_PAUSE_FOR_TEAMS_RELEASE"
+             and pause.get("scope", {}).get("owner_identity")
+                == "verified_licensed_jason_owner"
+             and receipt.get("action")
+                == "RETIRE_EXACT_OWNER_ENGINEERING_PAUSE_AFTER_VERIFIED_TEAMS_COMPLETION"
+             and receipt.get("original_sha256") == digest(original)
+             and receipt.get("pause_scope_sha256") == pause.get("scope_sha256")
+             and receipt.get("original_pause_path") == str(PAUSE)
+             and receipt.get("preserved_original_path") == str(escrow)
+             and receipt.get("accepted_root_engineering_retirement_sha256")
+                == digest(retirement_raw)
+             and receipt.get("root_release_status") == "verified_component_release"
+             and receipt.get("completion_release_id") == profile["verified_release_id"]
+             and receipt.get("root_retirement_altered") is False
+             and receipt.get("engineering_services_activated") is False
+             and receipt.get("production_release_performed") is False,
+             "RETIRED_MANAGER_PAUSE_ESCROW_RECEIPT_INVALID")
+        return True
+
+    def retirement_control_bytes(self, *, signed_retired_watchdog_only=False):
         # Historical freeze files are no longer mandatory after the signed
         # normal-release retirement. Missing is an exact state, not an approval.
         # The live coordinated release controller independently verifies the
@@ -3724,9 +3803,12 @@ class EngineeringRetirement(NativeAdapter):
         values={}
         for path,(uid,mode,_) in self.p["CONTROLS"].items():
             if not os.path.lexists(path):
-                need(path.name=="production-deployment-freeze",
-                     "RETIREMENT_REQUIRED_CONTROL_MISSING:"+path.name)
-                values[str(path)]="absent"
+                if path == PAUSE and signed_retired_watchdog_only:
+                    self.verified_retired_pause_escrow()
+                else:
+                    need(path.name == "production-deployment-freeze",
+                         "RETIREMENT_REQUIRED_CONTROL_MISSING:"+path.name)
+                values[str(path)] = "absent"
                 continue
             need(not path.is_symlink(),
                  "RETIREMENT_CONTROL_ALIAS:"+path.name)
@@ -3785,9 +3867,13 @@ class EngineeringRetirement(NativeAdapter):
         need(result.get("revision")==LKG
              and re.fullmatch(r"[0-9a-f]{64}",str(result.get("coordinated_readback_sha256",""))) is not None,
              "RETIREMENT_NATIVE_COORDINATED_HEALTH_DENIED")
-        controls=self.retirement_control_bytes()
+        controls=self.retirement_control_bytes(
+            signed_retired_watchdog_only=signed_retired_watchdog_only)
         pause=snapshot(PAUSE)
-        need(pause is not None and controls.get(str(PAUSE))==digest(pause[0]),
+        need((pause is not None and
+              controls.get(str(PAUSE)) == digest(pause[0]))
+             or (signed_retired_watchdog_only and pause is None and
+                 controls.get(str(PAUSE)) == "absent"),
              "RETIREMENT_PAUSE_CONTROL_UNPINNED")
         native=Path('/opt/jason/current/tools/production_drift_guard.py')
         need(digest(self.p["read"](native,0))==self.p["PINNED"][str(native)],
@@ -4496,7 +4582,10 @@ class RetiredManagerRefresh(EngineeringRetirement):
              and routing["artifact_sources"]["jason_self_heal_watchdog.py"]["sha256"]
                  == self.scope["protected_health_watchdog_digest"],
              "RETIRED_MANAGER_POSTFLIGHT_SIGNED_ROUTING")
-        self.control_timers()
+        if (self.scope or {}).get("advance_kind") == "pinned_controller_only":
+            self.wait_signed_controller_service_idle(self.control_timers)
+        else:
+            self.control_timers()
         result=self.coordinated_release_proof()
         need(result.get("schema_version")=="3.0"
              and result.get("source_sha")==self.scope["coordinated_source_sha"],
@@ -4527,10 +4616,41 @@ class RetiredManagerRefresh(EngineeringRetirement):
              and not os.path.lexists(self.receipt_path),
              "RETIRED_MANAGER_ROLLBACK_READBACK_FAILED")
 
+    def wait_signed_controller_service_idle(self, proof):
+        """Retry *only* a naturally finishing, known Root release worker.
+
+        The ordinary preflight still denies busy services. After the Owner has
+        signed the *exact* scope, an every-minute recovery invocation can begin
+        while re-attesting live state. Do not restart/cancel it or waive any
+        other preflight or receipt check. Strictly bound the wait to 90 seconds.
+        """
+        deadline = time.monotonic() + 90
+        prefix = "ENGINEERING_MANAGER_INSTALL_RETIRED_MANAGER_RELEASE_TRANSACTION_BUSY:"
+        while True:
+            try:
+                return proof()
+            except PermissionError as exc:
+                reason = str(exc)
+                if not reason.startswith(prefix):
+                    raise
+                name = reason[len(prefix):]
+                if name not in self.SERVICES_TO_DRAIN:
+                    raise
+                row = self.properties(name, False)
+                need(row.get("LoadState") == "loaded"
+                     and row.get("UnitFileState") == "static"
+                     and row.get("ActiveState") in ("active", "activating", "deactivating")
+                     and time.monotonic() < deadline,
+                     "RETIRED_MANAGER_RELEASE_TRANSACTION_BUSY_NOT_TRANSIENT:" + name)
+                time.sleep(2)
+
     def resume_timers(self):
         self.systemctl(["start", *self.LISTENERS])
         self.systemctl(["start", TIMERS[1]])
-        self.control_timers()
+        if (self.scope or {}).get("advance_kind") == "pinned_controller_only":
+            self.wait_signed_controller_service_idle(self.control_timers)
+        else:
+            self.control_timers()
 
     def wait_quiescent_readers(self):
         deadline=time.monotonic()+90
@@ -4543,11 +4663,23 @@ class RetiredManagerRefresh(EngineeringRetirement):
                  and time.monotonic()<deadline,
                  "RETIRED_MANAGER_WATCHDOG_DID_NOT_EXIT_NATURALLY")
             time.sleep(2)
+        # Stopping the listener prevents *new* jobs, but it does not
+        # synchronously terminate a request worker already running when
+        # cutover began. Give only these two known static Root services the
+        # remaining bounded quiescence window to finish naturally. Never
+        # force-stop them or extend the original watchdog deadline.
         for name in self.SERVICES_TO_DRAIN:
-            row=self.properties(name,False)
-            need(row.get("ActiveState")=="inactive"
-                 and row.get("MainPID","0") in ("","0"),
-                 "RETIRED_MANAGER_RELEASE_SERVICE_BUSY_DURING_CUTOVER")
+            while True:
+                row=self.properties(name,False)
+                if (row.get("ActiveState")=="inactive"
+                        and row.get("MainPID","0") in ("","0")):
+                    break
+                need(row.get("LoadState")=="loaded"
+                     and row.get("UnitFileState")=="static"
+                     and row.get("ActiveState") in ("active","activating","deactivating")
+                     and time.monotonic()<deadline,
+                     "RETIRED_MANAGER_RELEASE_SERVICE_BUSY_DURING_CUTOVER")
+                time.sleep(2)
 
     def apply_refresh(self, plan, scope_sha):
         need(scope_sha==digest(canon(plan)),
@@ -4563,7 +4695,13 @@ class RetiredManagerRefresh(EngineeringRetirement):
                                source_files=self.reviewed_source_files(),
                                operation_profile=self.source_profile())==self.code,
                  "RETIRED_MANAGER_SOURCE_CHANGED_AFTER_OWNER_APPROVAL")
-            need(self.inspect_refresh()==plan,
+            # A scheduled recovery tick may overlap this post-OAuth
+            # re-attestation. Wait for the exact known static worker to exit
+            # naturally; never accept a changed signed scope or unknown state.
+            observed = (self.wait_signed_controller_service_idle(self.inspect_refresh)
+                        if plan.get("advance_kind") == "pinned_controller_only"
+                        else self.inspect_refresh())
+            need(observed==plan,
                  "RETIRED_MANAGER_SCOPE_CHANGED_AFTER_OWNER_APPROVAL")
             self.n["directory"](STATE,0o700)
             self.directory.mkdir(mode=0o700)
@@ -4862,9 +5000,20 @@ class RetiredManagerAdvance(RetiredManagerRefresh):
                   digest(new_proof).encode() + b'"') in updated_installer,
              "RETIRED_MANAGER_OWNER_PROOF_PIN_STALE")
         new_client = self.code["tools/" + CLIENT]
-        need(digest(new_runner) != required_runner
-             or digest(new_client) != required_client,
-             "RETIRED_MANAGER_RUNNER_AND_CLIENT_SOURCE_IDENTICAL")
+        # The signed Root controller transaction may advance the pinned
+        # coordinator while preserving an already-correct host. Neither case
+        # manufactures a runner/client change: verifier, dispatch, reconciler
+        # and routing remain byte-identical and hash-bound to the signed scope.
+        controller_only = (digest(new_runner) == required_runner
+                           and digest(new_client) == required_client)
+        if controller_only:
+            need(digest(new_coordinator) != digest(before[COORDINATED_COORDINATOR][0])
+                 and new_proof == before[COORDINATED_NORMAL_OWNER_PROOF][0]
+                 and new_dispatch == before[COORDINATED_NATIVE_DISPATCH][0]
+                 and new_reconciler == original_reconciler
+                 and new_runner == before[LIB / "release_manager_host_runner.py"][0]
+                 and new_client == before[LIB / CLIENT][0],
+                 "RETIRED_MANAGER_CONTROLLER_ONLY_SCOPE")
         after = {
             ROOT / "manager_guard.py": image(
                 self.code["tools/pmv4_e_engineering_manager_guard.py"], 0, 0o444),
@@ -4884,7 +5033,7 @@ class RetiredManagerAdvance(RetiredManagerRefresh):
         # Root proof, dispatcher, reconciler and policy bytes untouched.
         need(any(after[path] != before[path] for path in targets),
              "RETIRED_MANAGER_NOOP_OR_TARGET_UNEXPECTED")
-        need(snapshot(PAUSE) is not None,
+        need(snapshot(PAUSE) is not None or self.verified_retired_pause_escrow(),
              "RETIRED_MANAGER_OWNER_PAUSE_REQUIRED")
         scope = {
             "schema_version": "1.0",
@@ -4907,6 +5056,8 @@ class RetiredManagerAdvance(RetiredManagerRefresh):
             "new_native_reconciler_sha256": digest(new_reconciler),
             "new_native_dispatch_sha256": digest(new_dispatch),
             "old_host_sha256": pin,
+            **({"old_coordinator_sha256": digest(before[COORDINATED_COORDINATOR][0]),
+                "advance_kind": "pinned_controller_only"} if controller_only else {}),
             "root_policy_before_sha256": digest(raw_policy),
             "root_policy_after_sha256": digest(proposed_policy),
             "required_owner_oid": self.required_owner_oid(),
@@ -4967,6 +5118,14 @@ class RetiredManagerAdvance(RetiredManagerRefresh):
             "rollback_authorized": True, "provider_writes": False,
             "production_authority": False,
         }
+        if self.scope.get("advance_kind") == "pinned_controller_only":
+            row.update(
+                advance_kind="pinned_controller_only",
+                previous_host_sha256=self.scope["old_host_sha256"],
+                host_sha256=self.scope["new_host_sha256"],
+                previous_coordinator_sha256=self.scope["old_coordinator_sha256"],
+                coordinator_sha256=self.scope["new_coordinator_sha256"],
+            )
         self.g["validate_manager_advance"](row, previous, previous_raw,
                                            retirement, retirement_raw)
         return canon(row)
@@ -5195,10 +5354,10 @@ def normal_release_channel_images(before, source, reader):
          set(current) in ({"schema_version","production_freeze"},
                           {"schema_version","production_freeze","release_approval_channel"})
          and candidate == {"schema_version":"1.0","production_freeze":False,
-                            "release_approval_channel":"signed_teams_owner_only"}
+                            "release_approval_channel":"legacy_oauth_owner"}
          and current["production_freeze"] is False
          and current.get("release_approval_channel","legacy_oauth_owner")
-                 == "legacy_oauth_owner"
+                 == "signed_teams_owner_only"
          and before[0] != source,
          "NORMAL_CHANNEL_ONLY_REVIEWED_TRANSITION")
     return image(source,0,0o644)
@@ -5251,6 +5410,19 @@ def normal_release_channel_installed_reader(p):
     return state["channel"]
 
 
+def normal_release_first_trust_images(code):
+    """Fixed, previously Root-sealed first-trust launcher, no arbitrary path."""
+    old = snapshot(ROOT_FIRST_TRUST_LAUNCHER_TARGET)
+    need(old is not None and old[1:] == (0,0,0o444)
+         and digest(old[0]) == ROOT_FIRST_TRUST_LAUNCHER_PREVIOUS_SHA256,
+         "NORMAL_CHANNEL_ORIGINAL_LAUNCHER_CHANGED")
+    raw = code[ROOT_FIRST_TRUST_LAUNCHER_SOURCE]
+    need(isinstance(raw,bytes) and 1024 < len(raw) <= 1000000
+         and digest(raw) != digest(old[0]),
+         "NORMAL_CHANNEL_REVIEWED_LAUNCHER_INVALID")
+    return old, image(raw,0,0o444)
+
+
 def run_normal_release_channel_policy(args,n,p):
     """One exact registered deployment-JSON transition in the existing native Root path.
 
@@ -5273,6 +5445,11 @@ def run_normal_release_channel_policy(args,n,p):
         before_raw=p["read"](directory/"before-deployment.json",0,0o400)
         before=image(before_raw,0,0o644)
         after=normal_release_channel_images(before,candidate,verified_reader)
+        old_launcher_raw=p["read"](directory/"before-launcher.py",0,0o400)
+        launcher_before=image(old_launcher_raw,0,0o444)
+        need(digest(old_launcher_raw)==ROOT_FIRST_TRUST_LAUNCHER_PREVIOUS_SHA256,
+             "NORMAL_CHANNEL_RECOVERY_ORIGINAL_LAUNCHER")
+        launcher_after=image(code[ROOT_FIRST_TRUST_LAUNCHER_SOURCE],0,0o444)
         scope=approval.get("scope")
         need(isinstance(scope,dict) and scope.get("action")==RELEASE_CHANNEL_POLICY_ACTION
              and scope.get("policy",{}).get("candidate_sha")==args.candidate
@@ -5280,6 +5457,10 @@ def run_normal_release_channel_policy(args,n,p):
              and scope.get("target")==str(target)
              and scope.get("before")==describe(before)
              and scope.get("after")==describe(after)
+             and scope.get("root_launcher")=={
+                 "target":str(ROOT_FIRST_TRUST_LAUNCHER_TARGET),
+                 "before":describe(launcher_before),
+                 "after":describe(launcher_after)}
              and approval.get("scope_sha256")==digest(canon(scope))
              and (args.scope_sha is None or args.scope_sha==approval["scope_sha256"])
              and not os.path.lexists(directory/"result.json"),
@@ -5290,8 +5471,17 @@ def run_normal_release_channel_policy(args,n,p):
                 replace_exact(target,after,before,p["rename_noreplace"])
             else:
                 need(current==before,"NORMAL_CHANNEL_RECOVERY_FOREIGN_BYTES")
-            need(snapshot(target)==before,"NORMAL_CHANNEL_RECOVERY_NOT_VERIFIED")
-            need(normal_release_channel_installed_reader(p)=="legacy_oauth_owner",
+            current_launcher=snapshot(ROOT_FIRST_TRUST_LAUNCHER_TARGET)
+            if current_launcher==launcher_after:
+                replace_exact(ROOT_FIRST_TRUST_LAUNCHER_TARGET,
+                              launcher_after,launcher_before,p["rename_noreplace"])
+            else:
+                need(current_launcher==launcher_before,
+                     "NORMAL_CHANNEL_RECOVERY_FOREIGN_LAUNCHER")
+            need(snapshot(target)==before
+                 and snapshot(ROOT_FIRST_TRUST_LAUNCHER_TARGET)==launcher_before,
+                 "NORMAL_CHANNEL_RECOVERY_NOT_VERIFIED")
+            need(normal_release_channel_installed_reader(p)=="signed_teams_owner_only",
                  "NORMAL_CHANNEL_RECOVERY_ROOT_READBACK")
             n["write"](directory/"result.json",canon({
                 "status":"normal_release_channel_rollback_verified",
@@ -5305,6 +5495,7 @@ def run_normal_release_channel_policy(args,n,p):
     def inspect():
         before=snapshot(target)
         after=normal_release_channel_images(before,candidate,verified_reader)
+        launcher_before,launcher_after=normal_release_first_trust_images(code)
         # Both independent installed native owner verifiers are identical to
         # the protected reviewed source, not substituted by this transaction.
         coordinated=snapshot(COORDINATED_NORMAL_OWNER_PROOF)
@@ -5317,15 +5508,20 @@ def run_normal_release_channel_policy(args,n,p):
         pins=json.loads(policy[0]).get("file_sha256",{})
         need(pins.get("normal_owner_proof")==digest(proof),
              "NORMAL_CHANNEL_ROOT_PROOF_PIN")
-        need(normal_release_channel_installed_reader(p)=="legacy_oauth_owner",
+        need(normal_release_channel_installed_reader(p)=="signed_teams_owner_only",
              "NORMAL_CHANNEL_BASELINE_ROOT_READBACK")
         health=normal_release_channel_health(p)
         hold=p["read"](MANAGER/"auto-promotion-incident-hold",1000,0o664)
         scope={
             "schema_version":"1.0","action":RELEASE_CHANNEL_POLICY_ACTION,
             "policy":{"candidate_sha":args.candidate,"rollback_sha":LKG},
-            "target":str(target),"installation_targets":[str(target)],
+            "target":str(target),"installation_targets":[
+                str(target),str(ROOT_FIRST_TRUST_LAUNCHER_TARGET)],
             "before":describe(before),"after":describe(after),
+            "root_launcher":{
+                "target":str(ROOT_FIRST_TRUST_LAUNCHER_TARGET),
+                "before":describe(launcher_before),
+                "after":describe(launcher_after)},
             "owner_policy_sha256":digest(code[OWNER_PROFILE_SOURCE]),
             "required_owner_oid":expected_owner,
             "reviewed_source_sha256":{k:digest(v) for k,v in sorted(code.items())},
@@ -5333,17 +5529,17 @@ def run_normal_release_channel_policy(args,n,p):
             "coordinated_policy_sha256":digest(policy[0]),
             "incident_hold_sha256":digest(hold),
             "protected_health":health,
-            "new_release_approval_channel":"signed_teams_owner_only",
+            "new_release_approval_channel":"legacy_oauth_owner",
             "preserve_production_freeze":False,
             "service_restarts_allowed":False,"provider_writes":False,
             "production_release_approved":False,"standing_authority":False,
             "rollback_authorized":True,
             "rollback":"Restore exact original Root deployment JSON after a bounded failed or interrupted policy activation; preserve release history, Owner evidence and incident hold.",
         }
-        return scope,before,after
+        return scope,before,after,launcher_before,launcher_after
 
     with n["locks"]():
-        scope,before,after=inspect()
+        scope,before,after,launcher_before,launcher_after=inspect()
     scope_sha=digest(canon(scope))
     if not args.apply:
         print(json.dumps({"status":"normal_release_channel_exact_preflight_passed",
@@ -5358,7 +5554,8 @@ def run_normal_release_channel_policy(args,n,p):
          "NORMAL_CHANNEL_REVIEWED_SOURCE_CHANGED")
     with n["locks"]():
         need(not os.path.lexists(directory),"NORMAL_CHANNEL_ALREADY_ATTEMPTED")
-        need(inspect()==(scope,before,after),"NORMAL_CHANNEL_CHANGED_AFTER_OWNER")
+        need(inspect()==(scope,before,after,launcher_before,launcher_after),
+             "NORMAL_CHANNEL_CHANGED_AFTER_OWNER")
         root=RELEASE_CHANNEL_POLICY_LEDGER
         n["directory"](root.parent,0o700)
         if not os.path.lexists(root):
@@ -5369,6 +5566,7 @@ def run_normal_release_channel_policy(args,n,p):
         n["sync_dir"](root)
         n["directory"](directory,0o700)
         n["write"](directory/"before-deployment.json",before[0],0o400)
+        n["write"](directory/"before-launcher.py",launcher_before[0],0o400)
         n["write"](directory/"approval.json",canon({
             "scope":scope,"scope_sha256":scope_sha,
             "owner_oid":owner,"approved_at":stamp()}),0o400)
@@ -5382,10 +5580,16 @@ def run_normal_release_channel_policy(args,n,p):
                  ==scope["incident_hold_sha256"],
                  "NORMAL_CHANNEL_INCIDENT_HOLD_CHANGED")
             cleanup_staged(target,[before,after])
+            cleanup_staged(ROOT_FIRST_TRUST_LAUNCHER_TARGET,
+                           [launcher_before,launcher_after])
             mutation_attempted=True
+            replace_exact(ROOT_FIRST_TRUST_LAUNCHER_TARGET,
+                          launcher_before,launcher_after,p["rename_noreplace"])
             replace_exact(target,before,after,p["rename_noreplace"])
-            need(snapshot(target)==after,"NORMAL_CHANNEL_AFTER_IMAGE")
-            need(normal_release_channel_installed_reader(p)=="signed_teams_owner_only",
+            need(snapshot(target)==after
+                 and snapshot(ROOT_FIRST_TRUST_LAUNCHER_TARGET)==launcher_after,
+                 "NORMAL_CHANNEL_AFTER_IMAGE")
+            need(normal_release_channel_installed_reader(p)=="legacy_oauth_owner",
                  "NORMAL_CHANNEL_ROOT_NOT_ENFORCING")
             need(normal_release_channel_health(p)==scope["protected_health"],
                  "NORMAL_CHANNEL_POSTMUTATION_HEALTH")
@@ -5398,8 +5602,17 @@ def run_normal_release_channel_policy(args,n,p):
                     replace_exact(target,after,before,p["rename_noreplace"])
                 else:
                     need(current==before,"NORMAL_CHANNEL_FOREIGN_ROLLBACK_BYTES")
-                need(snapshot(target)==before,"NORMAL_CHANNEL_ROLLBACK_MISMATCH")
-                need(normal_release_channel_installed_reader(p)=="legacy_oauth_owner",
+                current_launcher=snapshot(ROOT_FIRST_TRUST_LAUNCHER_TARGET)
+                if current_launcher==launcher_after:
+                    replace_exact(ROOT_FIRST_TRUST_LAUNCHER_TARGET,
+                                  launcher_after,launcher_before,p["rename_noreplace"])
+                else:
+                    need(current_launcher==launcher_before,
+                         "NORMAL_CHANNEL_FOREIGN_LAUNCHER_ROLLBACK")
+                need(snapshot(target)==before
+                     and snapshot(ROOT_FIRST_TRUST_LAUNCHER_TARGET)==launcher_before,
+                     "NORMAL_CHANNEL_ROLLBACK_MISMATCH")
+                need(normal_release_channel_installed_reader(p)=="signed_teams_owner_only",
                      "NORMAL_CHANNEL_ROLLBACK_ROOT_READBACK")
                 n["write"](directory/"result.json",canon({
                     "status":"normal_release_channel_rollback_verified",
@@ -5410,6 +5623,8 @@ def run_normal_release_channel_policy(args,n,p):
             "status":"normal_release_channel_activated_verified",
             "scope_sha256":scope_sha,"source_sha":args.candidate,
             "before_sha256":digest(before[0]),"after_sha256":digest(after[0]),
+            "before_launcher_sha256":digest(launcher_before[0]),
+            "after_launcher_sha256":digest(launcher_after[0]),
             "provider_writes":False,"production_release_approved":False,
             "service_restarts":0}),0o400)
         print(json.dumps({"status":"normal_release_channel_activated_verified",
@@ -5438,6 +5653,7 @@ def main():
     successor.add_argument("--normal-release-channel",action="store_true")
     successor.add_argument("--rollback-retention",action="store_true")
     successor.add_argument("--rollback-retention-scheduler",action="store_true")
+    successor.add_argument("--rollback-retention-maintenance",action="store_true")
     cli.add_argument("--release-id")
     cli.add_argument("--retained-sibling-successor",action="store_true")
     cli.add_argument("--retention-resume-source")
@@ -5488,6 +5704,24 @@ def main():
          or a.activate_retirement or a.recover_retirement or a.restore_failed_activation),
          "FAILED_RETENTION_RECONCILIATION_NO_REMOVAL")
     n,p = native()
+    if a.rollback_retention_maintenance:
+        need(a.release_id is None and not any((
+             a.retained_sibling_successor, a.retention_resume_source is not None,
+             a.reserve_capacity, a.assess_capacity, a.reconcile_capacity_binding,
+             a.reconcile_failed_retention_source is not None, a.recover_binding_fault,
+             a.retire_production_freeze, a.retry_retirement, a.recover,
+             a.verify_activation, a.activate_retirement, a.recover_retirement,
+             a.restore_failed_activation, a.reservation_source is not None
+        )) and bool(a.scope_sha) == bool(a.apply or a.resume),
+             "ROLLBACK_MAINTENANCE_EXACT_ACTION_ONLY")
+        code = source_review(a.candidate, p, source_files=RETENTION_MAINTENANCE_SOURCE_FILES,
+                             operation_profile="rollback-retention-maintenance-v1")
+        planner = load(code["tools/rollback_retention_plan.py"],
+                       REPO/"tools/rollback_retention_plan.py")
+        runner = load(code["tools/rollback_retention_native.py"],
+                      REPO/"tools/rollback_retention_native.py")
+        runner["run_independent_rollback_maintenance"](a,n,p,code,planner)
+        return
     if a.normal_release_channel:
         need(not any((a.retire_engineering,a.retire_production_freeze,
             a.rollback_retention,a.rollback_retention_scheduler,a.retry_retirement,

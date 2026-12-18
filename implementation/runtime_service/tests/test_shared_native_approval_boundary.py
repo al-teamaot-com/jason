@@ -334,3 +334,71 @@ def test_expired_preintent_receipt_closes_consumed_step_without_replay(tmp_path,
     evidence=ledger.evidence(child)
     assert evidence["state"]=="failed" and json.loads(evidence["result_json"])["output"]==receipt
     assert not env.provider.calls and len(root.delivered)==1 and root.admit_attempts==1
+
+
+def test_native_independent_handoff_quiets_repeated_20_second_polls_and_preserves_ordinary_work():
+    """Only the already claimed external Root handoff pauses; no other approval queue does."""
+    from jason_runtime.universal_plan_continuation import UniversalPlanContinuationMaintenance
+    from datetime import datetime, timezone
+    approval = "planapproval-pending-root"
+    ordinary = "planapproval-ordinary"
+    now = [NOW]
+    expires_at = NOW + timedelta(minutes=10)
+    progress = {
+        approval: {"state": "indeterminate", "updated_at": NOW.isoformat(),
+                   "reason_code": "native_independent_handoff_pending"},
+        ordinary: {"state": "indeterminate", "updated_at": NOW.isoformat(),
+                   "reason_code": "historical_verified_receipt_pending"},
+    }
+    class Requests:
+        def candidate_ids(self, *, limit=32, include_indeterminate=False):
+            return (approval, ordinary) if include_indeterminate else ()
+        def progress(self, approval_id):
+            return progress[approval_id]
+        def steps(self, approval_id):
+            return ("root",) if approval_id == approval else ("ordinary",)
+    runner = UniversalPlanContinuationMaintenance(
+        service=None, proposals=SimpleNamespace(require=lambda _: SimpleNamespace(
+            scope=SimpleNamespace(expires_at=expires_at))),
+        requests=Requests(), continuation=None, policy=None, execution_ledger=None,
+        clock=lambda: now[0], native_plan_selector=lambda steps: steps == ("root",),
+        historical_native_receipt=lambda _: None,
+        readonly_recovery_selector=lambda steps: steps == ("ordinary",),
+        historical_readonly_receipt=lambda _: None)
+    attempted = []
+    runner.process = attempted.append
+    for seconds in range(20, 600, 20):
+        now[0] = NOW + timedelta(seconds=seconds)
+        assert runner.tick() is True
+        assert attempted[-1] == ordinary
+        assert approval not in attempted
+    # A persisted exact expiry, not a fresh vote or a new Root request,
+    # permits one historical recovery pass after the independent window.
+    now[0] = expires_at + timedelta(seconds=20)
+    assert runner.tick() is True
+    assert attempted[-1] == approval
+    assert attempted.count(approval) == 1
+
+
+def test_native_pending_handoff_result_persists_distinct_nonretry_reason(tmp_path):
+    env, root, ordinary, request, issuer, registry = native_env(tmp_path)
+    approval = issue(issuer, request)["approval_id"]
+    assert click(env, signed(env, env.handler.proposals.require(approval)))["plan_status"] == "queued"
+    runner = env.handler.plan_runner
+    invoked = []
+    def pending_execute(**kwargs):
+        invoked.append(kwargs["approval_id"])
+        return SimpleNamespace(reason_codes=("provider_outcome_indeterminate",),
+                               error_code="NATIVE_INDEPENDENT_HANDOFF_PENDING",
+                               status=SimpleNamespace(value="failed"))
+    runner.continuation = SimpleNamespace(execute=pending_execute)
+    runner.native_plan_selector = lambda steps: requires_native_enrollment(steps, registry)
+    runner.historical_native_receipt = lambda _: pytest.fail("no historical readback before expiry")
+    assert runner.tick() is True
+    assert len(invoked) == 1
+    assert runner.requests.progress(approval)["reason_code"] == "native_independent_handoff_pending"
+    for seconds in range(20, 120, 20):
+        runner.clock = lambda seconds=seconds: NOW + timedelta(seconds=seconds)
+        assert runner.tick() is False
+    assert len(invoked) == 1
+    assert len(root.delivered) == 1

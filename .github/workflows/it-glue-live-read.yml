@@ -7,6 +7,12 @@ on:
       - 'implementation/connectors/provider_resource_adapters.py'
       - 'implementation/connectors/tests/test_it_glue_operations.py'
       - 'implementation/connectors/tests/test_it_glue_secret_contract.py'
+      - 'implementation/connectors/tests/test_it_glue_*.py'
+      - 'implementation/runtime_service/src/jason_runtime/it_glue_record_management.py'
+      - 'implementation/runtime_service/tests/test_it_glue_record_management.py'
+      - 'config/integrations/it-glue-governed-write-activation.json'
+      - 'tools/scoped_backport_coordinated_host.py'
+      - 'tools/tests/test_it_glue_coordinated_release_activation.py'
       - 'implementation/connectors/tests/test_provider_resource_adapters.py'
       - 'tools/it_glue_live_read.py'
       - '.github/workflows/it-glue-live-read.yml'
@@ -16,6 +22,12 @@ on:
       - 'implementation/connectors/provider_resource_adapters.py'
       - 'implementation/connectors/tests/test_it_glue_operations.py'
       - 'implementation/connectors/tests/test_it_glue_secret_contract.py'
+      - 'implementation/connectors/tests/test_it_glue_*.py'
+      - 'implementation/runtime_service/src/jason_runtime/it_glue_record_management.py'
+      - 'implementation/runtime_service/tests/test_it_glue_record_management.py'
+      - 'config/integrations/it-glue-governed-write-activation.json'
+      - 'tools/scoped_backport_coordinated_host.py'
+      - 'tools/tests/test_it_glue_coordinated_release_activation.py'
       - 'implementation/connectors/tests/test_provider_resource_adapters.py'
       - 'tools/it_glue_live_read.py'
       - '.github/workflows/it-glue-live-read.yml'
@@ -28,7 +40,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: python -m pip install pytest
+      - run: python -m pip install pytest 'cryptography>=50,<51' 'jsonschema>=4.23,<5'
       - name: Compile IT Glue live-read boundary
         run: |
           python -m py_compile implementation/connectors/it_glue/connector.py
@@ -41,6 +53,14 @@ jobs:
           python -m pytest implementation/connectors/tests/test_it_glue_operations.py -q
           python -m pytest implementation/connectors/tests/test_it_glue_secret_contract.py -q
           python -m pytest implementation/connectors/tests/test_provider_resource_adapters.py -q
+      - name: Verify governed IT Glue CRUD and release boundaries without provider writes
+        env:
+          PYTHONPATH: .:implementation:implementation/runtime_service/src
+        run: |
+          python -m pytest implementation/connectors/tests/test_it_glue_*.py implementation/runtime_service/tests/test_it_glue_record_management.py implementation/orchestrator/tests/test_it_glue_jason_managed_information_authorizer.py implementation/orchestrator/tests/test_execution_plan_binding.py implementation/orchestrator/tests/test_governed_execution_replay.py -q
+          # The coordinated release-activation tests belong to the separate #3044 release scope.
+          # Keep this API-only branch on existing shared release-regression tests.
+          python -m pytest tools/tests/test_scoped_backport_coordinated_host.py tools/tests/test_scoped_backport_coordinated.py tools/tests/test_mail_read_same_image_scoped_release.py -q
       - name: Verify credential-safe live-read preflight
         run: |
           python tools/it_glue_live_read.py > /tmp/itglue-live-preflight.json

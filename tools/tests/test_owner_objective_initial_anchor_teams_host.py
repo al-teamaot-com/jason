@@ -58,11 +58,45 @@ def fake_native(test_case,tmp_path,monkeypatch):
                         events.append(("persist-original-intent",path,row)))
     monkeypatch.setattr(host,"_path",lambda plan,suffix:
                         tmp_path/(plan.digest+"."+suffix+".json"))
+    monkeypatch.setattr(host,"_publish_consumed_handoff",lambda plan,reference:
+                        events.append("quiesce-and-publish-original-handoff"))
     monkeypatch.setattr(host,"_apply_retained_initial",lambda plan:
                         events.append("exact-existing-root-transaction")
                         or "initial_anchor_admission_verified")
     monkeypatch.setattr(host,"_native_root_readback",lambda plan,claim:None)
     return host,plan,ref,events
+
+
+@pytest.mark.parametrize("fault", ["none", "worker_running", "changed_root", "unhealthy_consumer", "journal_not_resumed"])
+def test_original_consumed_noeffect_rollback_requires_exact_unchanged_readback(fake_native, monkeypatch, fault):
+    host, plan, reference, events = fake_native
+    host._initial_row = {"fixture": "retained_original_teams"}
+    host._initial_recovery = True
+    monkeypatch.setattr(host, "_retained", lambda _: events.append("original_signed_claim"))
+    monkeypatch.setattr(host, "ready", lambda _: False)
+    monkeypatch.setattr(native.old, "state", lambda unit: "active" if fault == "worker_running" else "inactive")
+    def root_files(*args, **kwargs):
+        events.append("root_files")
+        if fault == "changed_root":
+            raise PermissionError("EXACT_ROOT_IMAGE_DRIFT")
+    def consumers(*args, **kwargs):
+        events.append("original_consumers")
+        if fault == "unhealthy_consumer":
+            raise PermissionError("ORIGINAL_CONSUMER_DRIFT")
+    monkeypatch.setattr(host, "verify_files", root_files)
+    monkeypatch.setattr(host, "verify_consumers", consumers)
+    monkeypatch.setattr(host, "verify_native", lambda *a, **kw: events.append("native_before_image"))
+    def journal():
+        events.append("journal_resumed_readback")
+        if fault == "journal_not_resumed":
+            raise PermissionError("EXACT_ADMISSION_NOT_RESTORED")
+    monkeypatch.setattr(host, "_journal", lambda _: SimpleNamespace(assert_restored=journal))
+    if fault == "none":
+        assert host._verified_unapplied_original(plan) is True
+        assert events[-4:] == ["root_files", "original_consumers", "native_before_image", "journal_resumed_readback"]
+    else:
+        with pytest.raises(PermissionError):
+            host._verified_unapplied_original(plan)
 
 
 def test_original_teams_reuses_existing_root_transaction_only_after_immutable_journal(
@@ -77,6 +111,11 @@ def test_original_teams_reuses_existing_root_transaction_only_after_immutable_jo
         i for i,v in enumerate(events) if isinstance(v,tuple)
         and v[0]=="persist-original-intent")
     assert events.index("complete-original-teams-claim")>events.index(
+        "exact-existing-root-transaction")
+    assert events.index("quiesce-and-publish-original-handoff") > next(
+        i for i, value in enumerate(events) if isinstance(value, tuple)
+        and value[0] == "persist-original-intent")
+    assert events.index("quiesce-and-publish-original-handoff") < events.index(
         "exact-existing-root-transaction")
     assert events[-1]=="release-original-lock"
     intent=next(v[2] for v in events if isinstance(v,tuple) and v[0]=="write-original-consumed")
@@ -164,3 +203,241 @@ def test_foreign_first_root_source_evidence_denied_before_owner_claim(
         host.apply_teams(plan)
     assert "verify-claim" not in events
     assert "exact-existing-root-transaction" not in events
+
+
+from copy import deepcopy
+from datetime import timedelta
+from test_pmv4_teams_objective_admission import case as gateway_case, NOW
+from test_owner_objective_initial_anchor import initial_args
+
+
+@pytest.fixture
+def completed_teams_initial(gateway_case, tmp_path, monkeypatch):
+    """Actual typed initial plan and Ed25519 canonical claim in disposable stores."""
+    from tools import owner_objective_maintenance_anchor as fixed
+    from tools.pmv4_teams_objective_store import RootObjectiveStore
+    ledger = tmp_path / "native-ledger"
+    ledger.mkdir()
+    monkeypatch.setattr(p, "LEDGER", ledger)
+    args = initial_args()
+    owner_raw = (Path(__file__).resolve().parents[2] /
+                 "config/jason-owner-authorization-profile.json").read_bytes()
+    args["evidence"]["unchanged_files"][str(p.OWNER_POLICY)] = p.hash_bytes(owner_raw)
+    plan = p.build_initial_anchor_plan(**args)
+    profile = signed.reviewed_profile(plan)
+    enrolled, envelope, sign, verify = gateway_case
+    material = deepcopy(enrolled["material"])
+    material["requests"] = [{**material["requests"][0], **profile.expected_steps()[0],
+                             "principal_id": p.SERVICE}]
+    material["scope"].update(policy_digest=profile.policy_digest,
+        allowed_capabilities=[signed.CONTRACT[0]],
+        expires_at=(NOW + timedelta(minutes=10)).isoformat())
+    ports = dict(verify.ports, policy_digest=profile.policy_digest,
+        allowed_components=frozenset({signed.COMPONENT}), registered_profiles=(profile,))
+    registry = {k: ports[k] for k in ("policy_digest", "allowed_components", "registered_profiles")}
+    root = tmp_path / "canonical-original-store"
+    root.mkdir(mode=0o700)
+    store = RootObjectiveStore(root=root, production=False)
+    aid = enrolled["approval_id"]
+    staged = store.stage(approval_id=aid, material=material, at=NOW-timedelta(seconds=10),
+        allowed_requesters=frozenset({p.SERVICE}), native_preflight=lambda _: True, **registry)
+    store.record_delivery(approval_id=aid, provider_message_id=enrolled["provider_message_id"], **registry)
+    envelope["interaction"]["selections"]["card_challenge"] = staged["card_instance_challenge"]
+    sign()
+    store.claim(approval_id=aid, step_index=0, signed_envelope=envelope,
+        at=NOW, verify_ports=ports, native_preflight=lambda *_: True)
+    decision = signed.SignedInitialAnchorDecision(store=store, approval_id=aid,
+        signed_envelope=envelope, verify_ports=ports, clock=lambda: NOW)
+    reference, outcome = decision.retained(plan)
+    assert outcome is None
+    row = signed.teams_initial_anchor_intent(plan=plan, reference=reference,
+                                             accepted_at=NOW.isoformat())
+    def path(suffix):
+        return ledger / (plan.digest + "." + suffix + ".json")
+    def save(target, value):
+        target.write_bytes(p.canonical(value))
+    save(path("intent"), row)
+    consumed = ledger / (aid + ".initial-teams-consumed.json")
+    save(consumed, row)
+    ready = dict(scope_sha256=plan.digest, reference=reference,
+                 status="initial_anchor_loaded_verified", consumer_readbacks={})
+    save(path("initial-ready"), ready)
+    # Run the original native terminal constructor with disposable effect ports.
+    events = []
+    finish = SimpleNamespace(ready=lambda _: True, start_consumers=lambda _: None,
+        verify_files=lambda *a, **kw: None, verify_consumers=lambda *a, **kw: None,
+        verify_native=lambda _, *, restoring: events.append(restoring), resume_refresh=lambda: None,
+        _journal=lambda _: SimpleNamespace(resume=lambda: None, assert_restored=lambda: None),
+        _path=lambda _, suffix: path(suffix), _record=save, _retained=lambda _: reference)
+    assert native.old.InitialAnchorHost._finish(finish, plan) == "initial_anchor_admission_verified"
+    assert events == [False]
+    decision.complete(plan, native_readback=lambda claim: dict(status="verified",
+        **{k: claim[k] for k in ("approval_id", "plan_fingerprint", "step_index", "claim_id")},
+        candidate_sha=plan.source_sha, scope_sha256=plan.digest,
+        manifest_sha256=p.initial_anchor_offer(plan)["manifest_sha256"]))
+    observed = {f.path: f.after for f in plan.files if f.path in p.REFRESH_TARGETS}
+    before = json.loads(next(f.before for f in plan.files if f.path == p.CONFIG))
+    pins = {"independently_verified_fixture": True}
+    context_calls = []
+    # Historical predecessor must select the independently installed anchor.
+    # The disposable root fixture substitutes this precise trusted module.
+    monkeypatch.setattr(native.old.RefreshHost, "_installed_original_anchor", lambda self: fixed)
+    monkeypatch.setattr(fixed, "verify_anchor", lambda: (pins, p))
+    def context(module, actual_pins, *, retained_config=None):
+        assert module is p and actual_pins is pins and retained_config == before
+        context_calls.append(retained_config)
+        return before, store, ports
+    monkeypatch.setattr(fixed, "context", context)
+    # The sealed historical verifier checks the two fixed installed native
+    # directories before loading the pre-existing signed Teams reference.
+    # Keep the disposable fixture fail-closed for every other Root path.
+    permitted = frozenset({ledger, native.old.NATIVE, native.old.NATIVE / "tools"})
+    monkeypatch.setattr(native.old, "root_dir", lambda x: None if x in permitted else pytest.fail("outside fixture"))
+    reads = []
+    def read(target, uid, mode, **kwargs):
+        reads.append((target, uid, mode))
+        if target == p.OWNER_POLICY:
+            assert (uid, mode) == (0, 0o444)
+            return owner_raw
+        if target == signed.RELEASE_POLICY:
+            assert (uid, mode) == (0, 0o644)
+            return b'{"schema_version":"1.0","production_freeze":false,"release_approval_channel":"signed_teams_owner_only"}'
+        assert target.parent == ledger and (uid, mode) == (0, 0o400)
+        return target.read_bytes()
+    monkeypatch.setattr(native.old, "read", read)
+    for name in ("claim", "stage", "record_delivery", "complete_from_native_readback",
+                 "complete_verified_rollback"):
+        monkeypatch.setattr(store, name, lambda *a, **kw: pytest.fail("historical read attempted an effect"))
+    host = native.old.RefreshHost(p, plan.source_sha, plan.source_sha)
+    return dict(host=host, plan=plan, row=row, reference=reference, observed=observed,
+        ledger=ledger, consumed=consumed, path=path, save=save, store=store,
+        envelope=envelope, ports=ports, reads=reads, context_calls=context_calls)
+
+
+def test_real_completed_teams_initial_is_a_verified_refresh_predecessor(completed_teams_initial):
+    case = completed_teams_initial
+    assert case["host"].predecessor(case["observed"]) == case["plan"].digest
+    assert case["context_calls"]
+    assert case["host"]._verified_emergency_lineage_hashes == {}
+    assert case["store"].status(approval_id=case["reference"]["approval_id"])["state"] == "verified_complete"
+
+
+def test_completed_teams_history_survives_authenticated_owner_channel_migration(
+    completed_teams_initial, monkeypatch,
+):
+    """Historical signed readback must not demand today's Teams-only channel."""
+    case = completed_teams_initial
+    monkeypatch.setattr(signed, "require_installed_signed_teams_only_channel",
+                        lambda: pytest.fail("historical proof tried to use new Teams admission"))
+    assert case["host"].predecessor(case["observed"]) == case["plan"].digest
+    assert not any(path == signed.RELEASE_POLICY for path, *_ in case["reads"])
+    assert case["store"].status(approval_id=case["reference"]["approval_id"])["state"] == "verified_complete"
+
+
+@pytest.mark.parametrize("fault", [
+    "missing_consumption", "changed_consumption", "swapped_claim", "legacy_relabel",
+    "foreign_owner", "changed_scope", "missing_signature", "tampered_signature",
+    "missing_terminal_claim", "changed_terminal_claim", "changed_native_result",
+    "missing_native_ready", "current_owner_revoked", "current_owner_policy_changed",
+    "current_bytes_changed",
+])
+def test_initial_teams_predecessor_denies_changed_original_evidence(
+    completed_teams_initial, monkeypatch, fault,
+):
+    c = completed_teams_initial
+    row = deepcopy(c["row"])
+    store_path = c["store"]._plan(c["reference"]["approval_id"])
+    def replace_store(name, edit):
+        target = store_path / name
+        value = json.loads(target.read_bytes())
+        edit(value)
+        target.chmod(0o600)
+        target.write_bytes(p.canonical(value))
+        target.chmod(0o400)
+    if fault == "missing_consumption":
+        c["consumed"].unlink()
+    elif fault == "changed_consumption":
+        row["accepted_at"] = (NOW + timedelta(seconds=1)).isoformat()
+        c["save"](c["consumed"], row)
+    elif fault == "swapped_claim":
+        row["original_claim"]["claim_id"] = "0" * 64
+        c["save"](c["path"]("intent"), row)
+        c["save"](c["consumed"], row)
+    elif fault == "legacy_relabel":
+        row["authority_kind"] = "verified_initial_owner_exact_release"
+        c["save"](c["path"]("intent"), row)
+    elif fault == "foreign_owner":
+        row["owner_oid"] = "foreign"
+        c["save"](c["path"]("intent"), row)
+    elif fault == "changed_scope":
+        row["scope"]["source_sha"] = "0" * 40
+        c["save"](c["path"]("intent"), row)
+    elif fault == "missing_signature":
+        (store_path / "verified-decision.json").unlink()
+    elif fault == "tampered_signature":
+        replace_store("verified-decision.json",
+            lambda value: value["signed_envelope"]["interaction"].update(decision="deny"))
+    elif fault == "missing_terminal_claim":
+        (store_path / "outcome-0.json").unlink()
+    elif fault == "changed_terminal_claim":
+        replace_store("outcome-0.json", lambda value: value.update(scope_sha256="0" * 64))
+    elif fault == "changed_native_result":
+        result = json.loads(c["path"]("result").read_bytes())
+        result["reference"]["claim_id"] = "0" * 64
+        c["save"](c["path"]("result"), result)
+    elif fault == "missing_native_ready":
+        c["path"]("initial-ready").unlink()
+    elif fault == "current_owner_revoked":
+        c["ports"]["current_owner_identity"] = lambda *_: None
+    elif fault == "current_owner_policy_changed":
+        read = native.old.read
+        monkeypatch.setattr(native.old, "read", lambda path, *a, **kw:
+            read(path, *a, **kw) + b"\n" if path == p.OWNER_POLICY else read(path, *a, **kw))
+    elif fault == "current_bytes_changed":
+        c["observed"][p.TRUSTED / p.FINANCE_LORI_WORKER] += b"\n# drift\n"
+    with pytest.raises((PermissionError, ValueError, FileNotFoundError, KeyError)):
+        c["host"].predecessor(c["observed"])
+
+
+def test_retained_signed_handoff_rechecks_original_bundle_at_second_root_gate(
+        test_case, tmp_path, monkeypatch):
+    """Both original-source gates must select c69, never the new review stage."""
+    from tools import owner_objective_maintenance_anchor as fixed
+    plan,profile,store,claim,seen,options=test_case
+    reference=signed.retained_original_claim(**options)
+    row=signed.teams_initial_anchor_intent(
+        plan=plan,reference=reference,accepted_at="2026-12-12T09:00:00+00:00")
+    monkeypatch.setattr(native.os.path,"lexists",
+                        lambda path:str(path).endswith(".initial-teams-consumed.json"))
+    before_config=next(file.before for file in plan.files if file.path==p.CONFIG)
+    def read(path,uid,mode,maximum=1_000_000,empty=False,*,fixed_read=False):
+        if path==p.CONFIG:return before_config
+        if path.name.endswith(".initial-teams-consumed.json"):return p.canonical(row)
+        pytest.fail("unexpected Root file read")
+    monkeypatch.setattr(native.old,"read",read)
+    native_store=SimpleNamespace(
+        reviewed_offer=lambda component:dict(scope=plan.scope(),
+             profile=profile.material(),profile_sha256=profile.sha256),
+        _plan=lambda approval_id:tmp_path,
+        _read=lambda path:{"signed_envelope":{"test":True}})
+    monkeypatch.setattr(fixed,"context",lambda *args,**kwargs:(
+        {"operations":["approval-infrastructure"],"policy_digest":profile.policy_digest},
+        native_store,{}))
+    monkeypatch.setattr(native.signed,"sealed_initial_source_recovery",
+                        lambda **kwargs:{"schema_version":"fixed-original-test"})
+    monkeypatch.setattr(native.signed,"admission",lambda source:None)
+    monkeypatch.setattr(native.signed,"SignedInitialAnchorDecision",
+                        lambda **kwargs:SimpleNamespace(approval_id=reference["approval_id"]))
+    class SourceReached(Exception):pass
+    captured=[]
+    def bound(*args,**kwargs):
+        captured.append((args,kwargs))
+        raise SourceReached
+    monkeypatch.setattr(native.old,"verify_bundle",bound)
+    with pytest.raises(SourceReached):
+        native.dispatch_initial_teams_handoff(p,{"schema_version":"1.0"},
+               {"scope_sha256":plan.digest,"reference":reference})
+    assert captured==[((plan.source_sha,plan.reviewed_sha),dict(
+        initial_anchor=True,recovery_scope=plan.digest,
+        recovery_approval_id=reference["approval_id"],
+        original_signed_recovery=True))]

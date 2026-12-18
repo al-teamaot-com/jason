@@ -21,6 +21,7 @@ from orchestrator.provider_read_capability_catalog import (
     IT_GLUE_CAPABILITIES,
     IT_GLUE_PROVIDER,
     MICROSOFT_GRAPH_CAPABILITIES,
+    COMMUNICATION_MAIL_ATTACHMENT_DOCUMENT_FACTS_READ,
     MICROSOFT_GRAPH_DIRECTORY_CAPABILITIES,
     MICROSOFT_GRAPH_MAIL_CAPABILITIES,
     MICROSOFT_GRAPH_PROVIDER,
@@ -162,7 +163,7 @@ _V5_EXPECTED_PROVIDER_CATALOGS = {
 _V6_EXPECTED_PROVIDER_CATALOGS = {
     IT_GLUE_PROVIDER: IT_GLUE_CAPABILITIES,
     AUTOTASK_PROVIDER: _AUTOTASK_PRE_CONTRACT_CAPABILITIES,
-    MICROSOFT_GRAPH_PROVIDER: MICROSOFT_GRAPH_CAPABILITIES,
+    MICROSOFT_GRAPH_PROVIDER: MICROSOFT_GRAPH_CAPABILITIES - frozenset({COMMUNICATION_MAIL_ATTACHMENT_DOCUMENT_FACTS_READ}),
 }
 _AUTOTASK_PRE_RESOURCE_CAPABILITIES = _V10_AUTOTASK_CAPABILITIES - frozenset({
     SERVICE_RESOURCE_SEARCH, SERVICE_RESOURCE_READ,
@@ -174,12 +175,12 @@ _AUTOTASK_PRE_ATTACHMENT_CAPABILITIES = _AUTOTASK_PRE_RESOURCE_CAPABILITIES - fr
 _V7_EXPECTED_PROVIDER_CATALOGS = {
     IT_GLUE_PROVIDER: IT_GLUE_CAPABILITIES,
     AUTOTASK_PROVIDER: _AUTOTASK_PRE_ATTACHMENT_CAPABILITIES,
-    MICROSOFT_GRAPH_PROVIDER: MICROSOFT_GRAPH_CAPABILITIES,
+    MICROSOFT_GRAPH_PROVIDER: MICROSOFT_GRAPH_CAPABILITIES - frozenset({COMMUNICATION_MAIL_ATTACHMENT_DOCUMENT_FACTS_READ}),
 }
 _V8_EXPECTED_PROVIDER_CATALOGS = {
     IT_GLUE_PROVIDER: IT_GLUE_CAPABILITIES,
     AUTOTASK_PROVIDER: _AUTOTASK_PRE_RESOURCE_CAPABILITIES,
-    MICROSOFT_GRAPH_PROVIDER: MICROSOFT_GRAPH_CAPABILITIES,
+    MICROSOFT_GRAPH_PROVIDER: MICROSOFT_GRAPH_CAPABILITIES - frozenset({COMMUNICATION_MAIL_ATTACHMENT_DOCUMENT_FACTS_READ}),
 }
 _PROCUREMENT_BILLING_READ_CAPABILITIES = frozenset({
     SERVICE_INVOICE_SEARCH,
@@ -195,17 +196,17 @@ _V9_AUTOTASK_CAPABILITIES = _V10_AUTOTASK_CAPABILITIES - _PROCUREMENT_BILLING_RE
 _V9_EXPECTED_PROVIDER_CATALOGS = {
     IT_GLUE_PROVIDER: IT_GLUE_CAPABILITIES,
     AUTOTASK_PROVIDER: _V9_AUTOTASK_CAPABILITIES,
-    MICROSOFT_GRAPH_PROVIDER: MICROSOFT_GRAPH_CAPABILITIES,
+    MICROSOFT_GRAPH_PROVIDER: MICROSOFT_GRAPH_CAPABILITIES - frozenset({COMMUNICATION_MAIL_ATTACHMENT_DOCUMENT_FACTS_READ}),
 }
 _V10_EXPECTED_PROVIDER_CATALOGS = {
     IT_GLUE_PROVIDER: IT_GLUE_CAPABILITIES,
     AUTOTASK_PROVIDER: _V10_AUTOTASK_CAPABILITIES,
-    MICROSOFT_GRAPH_PROVIDER: MICROSOFT_GRAPH_CAPABILITIES,
+    MICROSOFT_GRAPH_PROVIDER: MICROSOFT_GRAPH_CAPABILITIES - frozenset({COMMUNICATION_MAIL_ATTACHMENT_DOCUMENT_FACTS_READ}),
 }
 _V11_EXPECTED_PROVIDER_CATALOGS = {
     IT_GLUE_PROVIDER: IT_GLUE_CAPABILITIES,
     AUTOTASK_PROVIDER: AUTOTASK_CAPABILITIES,
-    MICROSOFT_GRAPH_PROVIDER: MICROSOFT_GRAPH_CAPABILITIES,
+    MICROSOFT_GRAPH_PROVIDER: MICROSOFT_GRAPH_CAPABILITIES - frozenset({COMMUNICATION_MAIL_ATTACHMENT_DOCUMENT_FACTS_READ}),
 }
 
 # Kept for compatibility with existing tests/importers that inspect the current v3
@@ -438,6 +439,7 @@ def apply_provider_read_activation_profile(
     capabilities: CapabilityRegistryService,
     providers: ExecutionProviderRegistryService,
     profile: str | None,
+    attachment_document_facts_enabled: bool = False,
 ) -> ProviderReadActivationState:
     """Activate a proven governed provider-read surface or remain fail-closed."""
 
@@ -509,6 +511,18 @@ def apply_provider_read_activation_profile(
             )
         approved_capabilities, provider_capabilities, expected_catalogs = profile_contract
 
+    if attachment_document_facts_enabled:
+        # Configuration is an opt-in, never an observe grant. Legacy catalog
+        # profiles remain unchanged unless the validated intake policy opts in.
+        graph = provider_capabilities.get(MICROSOFT_GRAPH_PROVIDER, frozenset())
+        if "communication.mail.attachment.hash.read" not in graph:
+            raise ProviderReadActivationError("document facts require an active mailbox profile")
+        extra = frozenset({COMMUNICATION_MAIL_ATTACHMENT_DOCUMENT_FACTS_READ})
+        expected_catalogs = {**expected_catalogs, MICROSOFT_GRAPH_PROVIDER:
+                             expected_catalogs[MICROSOFT_GRAPH_PROVIDER] | extra}
+        provider_capabilities = {**provider_capabilities, MICROSOFT_GRAPH_PROVIDER: graph | extra}
+        approved_capabilities = approved_capabilities | extra
+
     _validate_exact_provider_read_contract(
         capabilities=capabilities,
         providers=providers,
@@ -555,9 +569,11 @@ def apply_provider_read_activation_from_env(
     *,
     capabilities: CapabilityRegistryService,
     providers: ExecutionProviderRegistryService,
+    attachment_document_facts_enabled: bool = False,
 ) -> ProviderReadActivationState:
     return apply_provider_read_activation_profile(
         capabilities=capabilities,
         providers=providers,
         profile=os.getenv(PROVIDER_READ_ACTIVATION_ENV, ""),
+        attachment_document_facts_enabled=attachment_document_facts_enabled,
     )

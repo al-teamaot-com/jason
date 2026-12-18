@@ -1,0 +1,8 @@
+{
+  "schema_version": "1.0",
+  "allowed_principals": [
+    "person-entra-bee80bdcffb04c50b453c09d4d411f5f",
+    "person-entra-9f9fa80fe7564fe5ace69bbd2e81d1ba",
+    "person-entra-c2e079ac67da4dc59ada78a1ad887fe0"
+  ]
+}

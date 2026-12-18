@@ -13,6 +13,7 @@ SHAREPOINT_CAPABILITIES = frozenset({
     "knowledge.document.search",
     "knowledge.document.metadata.read",
     "knowledge.document.content.read",
+    "knowledge.document.hash.read",
 })
 
 
@@ -31,6 +32,9 @@ def register_sharepoint_read_foundation(
         ("knowledge.document.content.read", "Read Approved SharePoint Document",
          "knowledge_document", "read", "site_id,drive_id,item_id",
          "SharePoint content separately authorized sensitive file"),
+        ("knowledge.document.hash.read", "Compare SharePoint Document Content",
+         "knowledge_document", "read", "site_id,drive_id,item_id",
+         "SharePoint exact document fingerprint without content disclosure"),
     )
     for name, display, resource, op, selectors, hints in definitions:
         capabilities.register(_read_capability(

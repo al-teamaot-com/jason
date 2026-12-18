@@ -24,10 +24,11 @@ from connectors.it_glue.create_claim_store import SQLiteItGlueCreationClaimStore
 from connectors.it_glue.governed_record_write import (
     CAPABILITIES as PROVIDER_CAPABILITIES,
     PROFILE_ENV, PROFILE_VALUE, CONTENT_PROFILE_VALUE,
-    ATTACHMENT_PROFILE_VALUE, NOTES_PROFILE_VALUE, ItGlueGovernedRecordWriter,
+    ATTACHMENT_PROFILE_VALUE, NOTES_PROFILE_VALUE, CRUD_PROFILE_VALUE,
+    ItGlueGovernedRecordWriter,
 )
 from kernel.capabilities import (
-    CapabilityLifecycle, CapabilityRegistryService, IdempotencyBehavior,
+    CapabilityLifecycle, CapabilityRegistryService, CapabilityRisk, IdempotencyBehavior,
 )
 from kernel.client_boundaries import ClientBoundaryRepository, BoundaryStatus
 from kernel.execution_providers import (
@@ -56,7 +57,7 @@ MSA_GATE_PROFILE = "active-contract-psa-v1"
 MSA_POLICY_PATH_ENV = "JASON_ITGLUE_MSA_POLICY_FILE"
 MSA_READER_ID_ENV = "JASON_ITGLUE_MSA_READER_PRINCIPAL_ID"
 
-CANONICAL_CAPABILITIES = {
+LEGACY_CANONICAL_CAPABILITIES = {
     "documentation.flexible.asset.create": "it_glue.flexible_asset.create",
     "documentation.flexible.asset.update": "it_glue.flexible_asset.update",
     "documentation.document.create": "it_glue.document.create",
@@ -69,12 +70,24 @@ CANONICAL_CAPABILITIES = {
     "documentation.configuration.create": "it_glue.configuration.create",
     "documentation.configuration.update": "it_glue.configuration.update",
 }
+CRUD_CANONICAL_CAPABILITIES = {
+    "documentation.document.delete": "it_glue.document.delete",
+    "documentation.flexible.asset.delete": "it_glue.flexible_asset.delete",
+    "documentation.flexible.asset.type.create": "it_glue.flexible_asset.type.create",
+    "documentation.flexible.asset.type.update": "it_glue.flexible_asset.type.update",
+    "documentation.flexible.asset.type.delete": "it_glue.flexible_asset.type.delete",
+    "documentation.flexible.asset.field.create": "it_glue.flexible_asset.field.create",
+    "documentation.flexible.asset.field.update": "it_glue.flexible_asset.field.update",
+    "documentation.flexible.asset.field.delete": "it_glue.flexible_asset.field.delete",
+}
+CANONICAL_CAPABILITIES = {**LEGACY_CANONICAL_CAPABILITIES, **CRUD_CANONICAL_CAPABILITIES}
+NOTES_CANONICAL_CAPABILITIES = frozenset(LEGACY_CANONICAL_CAPABILITIES)
 BASE_CANONICAL_CAPABILITIES = frozenset({
     "documentation.flexible.asset.create", "documentation.flexible.asset.update",
     "documentation.document.create", "documentation.document.update",
     "documentation.configuration.create",
 })
-ATTACHMENT_CANONICAL_CAPABILITIES = frozenset(CANONICAL_CAPABILITIES).difference({
+ATTACHMENT_CANONICAL_CAPABILITIES = NOTES_CANONICAL_CAPABILITIES.difference({
     "documentation.configuration.update",
 })
 CONTENT_CANONICAL_CAPABILITIES = ATTACHMENT_CANONICAL_CAPABILITIES.difference({
@@ -90,6 +103,8 @@ def _enabled_capabilities(profile: str) -> frozenset[str]:
     if profile == ATTACHMENT_PROFILE_VALUE:
         return ATTACHMENT_CANONICAL_CAPABILITIES
     if profile == NOTES_PROFILE_VALUE:
+        return NOTES_CANONICAL_CAPABILITIES
+    if profile == CRUD_PROFILE_VALUE:
         return frozenset(CANONICAL_CAPABILITIES)
     raise ItGlueWriteActivationError("IT_GLUE_WRITE_PROFILE_NOT_APPROVED")
 
@@ -126,6 +141,33 @@ class ValidatedClientItGlueWriteAuthority:
     bindings: TrustedPrincipalBindingResolver
     boundaries: ClientBoundaryRepository
     msa_verifier: CurrentMsaClientVerifier | None = None
+
+    def require_schema_authorized(self, context: ConnectorContext) -> None:
+        """Account-wide templates require an unscoped AOT human binding.
+
+        This is an additional scope guard, never a permission grant. The central
+        authority service still requires the exact schema capability and an
+        Owner-approved J-102 plan. A client-scoped grant cannot authorize an
+        account-wide template through a convenient organization selector.
+        """
+        binding = self.bindings.find_active_by_jason_identity(
+            jason_identity_id=context.principal_id)
+        # The trusted binding comes from the existing verified Microsoft issuer;
+        # JKD-001 enforces exact organization/capability/client=None authority.
+        # Schema management does not depend on a second Owner-policy mount.
+        if (context.organization_id != "aot"
+                or context.client_id is not None or context.mode != "execute"
+                or context.requester_kind != "human"
+                or context.capability not in {
+                    native for canonical, native in CRUD_CANONICAL_CAPABILITIES.items()
+                    if ".type." in canonical or ".field." in canonical}
+                or context.principal_id.startswith("jason-autonomy")
+                or getattr(binding, "client_id", "missing") is not None
+                or getattr(binding, "status", None) != "active"
+                or getattr(binding, "jason_identity_id", None) != context.principal_id
+                or not getattr(binding, "microsoft_tenant_id", None)
+                or not getattr(binding, "microsoft_object_id", None)):
+            raise ConnectorAuthorizationError("IT_GLUE_ACCOUNT_SCHEMA_AUTHORITY_REQUIRED")
 
     def require_authorized(self, context: ConnectorContext) -> None:
         if not context.principal_id or not context.client_id:
@@ -264,18 +306,25 @@ def current_msa_write_gate_from_environment(
 
 def _definition(*, now: datetime, name: str):
     create = name.endswith(".create")
+    schema = ".flexible.asset.type." in name or ".flexible.asset.field." in name
+    delete = name.endswith(".delete")
     original = _mutation_capability(
         now=now,
         capability_name=name,
         display_name="IT Glue: " + name.split(".", 1)[1].replace(".", " ").title(),
-        business_purpose="Create or update one explicitly authorized client IT Glue record.",
+        business_purpose=("Maintain one explicitly authorized account-wide IT Glue schema."
+                          if schema else "Mutate one explicitly authorized client IT Glue record."),
         resource_types=(
+            "documentation_flexible_asset_type" if ".flexible.asset.type." in name else
+            "documentation_flexible_asset_field" if ".flexible.asset.field." in name else
             "documentation_document_section" if ".document.section." in name else
             "documentation_document_image" if ".document.image." in name else
             "documentation_attachment" if ".attachment." in name else
-            "documentation_flexible_asset,documentation_document,documentation_configuration"
+            "documentation_flexible_asset" if ".flexible.asset." in name else
+            "documentation_document" if ".document." in name else
+            "documentation_configuration"
         ),
-        operation="create" if create else "update",
+        operation="create" if create else "delete" if delete else "update",
         idempotency_behavior=(
             IdempotencyBehavior.NON_IDEMPOTENT
             if create else IdempotencyBehavior.CONDITIONALLY_IDEMPOTENT
@@ -289,9 +338,30 @@ def _definition(*, now: datetime, name: str):
         "mcp_action_enabled": "true",
         "mcp_tool_name": "execute_governed_capability",
         "activation_state": "source_only_disabled_by_default",
-        "pilot_scope": "exact_client_validated_boundary_only",
+        "pilot_scope": "account_schema_exact_authority" if schema else "exact_client_validated_boundary_only",
+        "mutation_scope": "account_schema" if schema else "client_record",
+        "mutation_impact": "destructive" if delete else "schema_change" if schema else "routine_documentation",
     })
-    return replace(original, metadata=metadata)
+    # Preserve all existing approval requirements. The new profile distinguishes
+    # bounded routine record edits from deletion and account-wide schema impact.
+    risk = original.risk_level
+    if os.getenv(PROFILE_ENV, "").strip() == CRUD_PROFILE_VALUE:
+        risk = CapabilityRisk.HIGH if schema or delete else CapabilityRisk.MEDIUM
+        if not schema:
+            metadata["client_context_selector"] = "jason_client_id"
+            metadata["selector_keys"] = "jason_client_id,resource_id,request_id"
+            if delete:
+                metadata["selector_keys"] += ",confirm_resource_id,delete_requested"
+    return replace(original, metadata=metadata, risk_level=risk,
+        client_isolation_required=not schema,
+        evidence=replace(original.evidence, verification_requirements=(
+            "authenticated active requester and exact write capability grant",
+            "Jason service identity through the separate writer AppRole",
+            "exact approved J-102 plan and current client or account scope",
+            "independent provider readback of the intended durable state",
+        )),
+        stewardship=replace(original.stewardship,
+            authoritative_change_sources=("IT Glue API developer specification",)))
 
 
 def _provider(*, now: datetime) -> ExecutionProvider:
@@ -358,7 +428,8 @@ def register_it_glue_write_foundation(*, capabilities: CapabilityRegistryService
         if (current.lifecycle_status != CapabilityLifecycle.BUILDING
                 or current.maximum_attempts != 1
                 or not current.approval.required
-                or not current.client_isolation_required
+                or current.client_isolation_required != (
+                    ".flexible.asset.type." not in name and ".flexible.asset.field." not in name)
                 or current.metadata.get("mcp_action_enabled") != "true"):
             raise ItGlueWriteActivationError("IT_GLUE_WRITE_AUTHORITY_CONTRACT_DRIFT")
     # Exact-release profile is necessary but not sufficient: credentials,
@@ -386,7 +457,7 @@ def build_it_glue_write_invoker(*, openbao_url: str,
                                 claims_path: Path = WRITE_CLAIMS_PATH,
                                 base_url: str = "https://api.itglue.com") -> CapabilityInvoker:
     profile = os.getenv(PROFILE_ENV, "").strip()
-    if profile not in {PROFILE_VALUE, CONTENT_PROFILE_VALUE, ATTACHMENT_PROFILE_VALUE, NOTES_PROFILE_VALUE}:
+    if profile not in {PROFILE_VALUE, CONTENT_PROFILE_VALUE, ATTACHMENT_PROFILE_VALUE, NOTES_PROFILE_VALUE, CRUD_PROFILE_VALUE}:
         raise ItGlueWriteActivationError("IT_GLUE_WRITE_PROFILE_DISABLED")
     if bindings is None or boundaries is None:
         raise ItGlueWriteActivationError("IT_GLUE_TRUSTED_IDENTITY_AND_MAPPING_REQUIRED")

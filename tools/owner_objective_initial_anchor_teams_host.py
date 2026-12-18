@@ -91,7 +91,85 @@ class TeamsInitialAnchorHost(old.InitialAnchorHost):
                  "RECOVERY_CANNOT_EXECUTE_NEW_PRODUCTION_EFFECT")
         return reference
 
-    def apply_teams(self, plan):
+    def pause_refresh(self):
+        # The fixed bootstrap owns the anchor lock. A periodic receipt may
+        # have started this exact executor after the last idle observation;
+        # stop it only under the durable original signed transaction.
+        plan, _ = signed.restore_teams_initial_anchor_intent(self._initial_row)
+        self._retained(plan)
+        old.systemctl("stop", self.p.UNITS[1], self.p.UNITS[0])
+        need(all(old.state(unit) == "inactive" for unit in self.p.UNITS),
+             "ORIGINAL_EXECUTOR_NOT_QUIESCENT")
+
+    def _publish_consumed_handoff(self, plan, reference):
+        self._retained(plan)
+        self.pause_refresh()
+        body = dict(scope_sha256=plan.digest, reference=reference)
+        raw = self.p.canonical(body)
+        if os.path.lexists(self.p.ANCHOR_HANDOFF):
+            need(old.read(self.p.ANCHOR_HANDOFF, 0, 0o400) == raw,
+                 "ORIGINAL_TEAMS_HANDOFF_CHANGED")
+        else:
+            old.write_root(self.p.ANCHOR_HANDOFF, None, raw, 0o400)
+
+    def _settle_initial_receipts(self, plan):
+        # Both existing issuers are stopped by the original transaction now.
+        # Drain only this claim's genuine receipt through the existing worker;
+        # foreign packets remain for the unchanged empty-spool fence to deny.
+        self._retained(plan)
+        need(all(old.state(unit) == "inactive" for unit in self.p.UNITS)
+             and all(not self._consumer_exact(plan, name)[1]["running"]
+                     for name in self.p.INITIAL_ANCHOR_CONSUMERS),
+             "ORIGINAL_RECEIPT_ISSUERS_NOT_QUIESCENT")
+        from tools import owner_objective_root_worker as worker
+        from tools.pmv4_teams_objective_admission import canonical
+        # Keep the independently pinned original worker/store/signer in the
+        # canonical namespace. Only this exact signed queue implementation is
+        # loaded separately; its receipt dispatch still calls that original.
+        import importlib.util
+        import sys
+        path = Path(__file__).with_name("owner_objective_root_worker.py")
+        expected = next(file.after for file in plan.files if file.path ==
+                        self.p.TRUSTED / "tools/owner_objective_root_worker.py")
+        raw = old.read(path, 0, 0o444)
+        need(raw == expected, "ORIGINAL_RECEIPT_QUEUE_SOURCE_CHANGED")
+        name = "_jason_initial_signed_receipt_queue"
+        spec = importlib.util.spec_from_file_location(name, path)
+        need(spec is not None and spec.loader is not None,
+             "ORIGINAL_RECEIPT_QUEUE_LOADER")
+        queue = importlib.util.module_from_spec(spec)
+        prior = sys.modules.get(name)
+        sys.modules[name] = queue
+        try:
+            exec(compile(raw, str(path), "exec"), queue.__dict__)
+        finally:
+            if prior is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = prior
+        config = json.loads(next(file.before for file in plan.files
+                                 if file.path == self.p.CONFIG))
+        profile = signed.reviewed_profile(plan)
+        offer = self._decision.store.reviewed_offer(signed.COMPONENT)
+        need(offer is not None and offer["scope"] == plan.scope()
+             and offer["profile_sha256"] == profile.sha256,
+             "ORIGINAL_RECEIPT_REVIEW_CHANGED")
+        handler = worker.ApprovalInfrastructureObjective(offer, config)
+        operations = worker.RegisteredNativeOperations((
+            worker.NativeOperationBinding(profile, handler),))
+        ports = dict(self._decision.verify_ports,
+                     registered_profiles=(profile,),
+                     allowed_components=frozenset({signed.COMPONENT}))
+        context = (self._decision.store, operations, ports, {}, canonical)
+        receipt = dict(approval_id=self._decision.approval_id, step_index=0,
+                       signed_envelope=self._decision.signed_envelope)
+        for _ in range(128):
+            if not queue.drain_one(config, context, spool=self.p.SPOOL,
+                    private=self.p.PRIVATE, results_directory=self.p.RESULTS,
+                    processed_directory=self.p.PRIVATE / "processed", receipt=receipt):
+                break
+
+    def apply_teams(self, plan=None, *, handoff=None):
         """One Root source-pinned original Teams release and exact transaction."""
         with self.lock():
             verified=signed.sealed_initial_source_admission(
@@ -100,7 +178,11 @@ class TeamsInitialAnchorHost(old.InitialAnchorHost):
                  "INDEPENDENT_INSTALLED_ROOT_SOURCE_CHANGED")
             signed.admission(verified)
             signed.require_installed_signed_teams_only_channel()
-            need(self.inspect()==plan,"ROOT_CURRENT_BEFORE_IMAGE_CHANGED")
+            current = self.inspect()
+            need(plan is None or current == plan, "ROOT_CURRENT_BEFORE_IMAGE_CHANGED")
+            plan = current
+            need(not os.path.lexists(self.p.ANCHOR_HANDOFF),
+                 "PREEXISTING_ROOT_HANDOFF_REQUIRES_RECOVERY")
             offer=self.p.initial_anchor_offer(plan)
             raw=self.p.canonical(offer)
             need(old.read(self.p.INITIAL_ANCHOR_OFFER,0,0o444,
@@ -120,6 +202,9 @@ class TeamsInitialAnchorHost(old.InitialAnchorHost):
                     and self.inspect()==plan
                     and not os.path.lexists(self._path(plan,"intent"))))
             reference_fields(reference)
+            need(handoff is None or handoff == dict(
+                scope_sha256=plan.digest, reference=reference),
+                "ORIGINAL_TEAMS_CLAIM_CHANGED")
             at=self.clock()
             row=signed.teams_initial_anchor_intent(
                 plan=plan,reference=reference,accepted_at=at.isoformat())
@@ -131,6 +216,7 @@ class TeamsInitialAnchorHost(old.InitialAnchorHost):
                            self.p.canonical(row),0o400)
             self._record(self._path(plan,"intent"),row)
             self._initial_row=row
+            self._publish_consumed_handoff(plan, reference)
             result=self._apply_retained_initial(plan)
             need(result=="initial_anchor_admission_verified",
                  "LIVE_NATIVE_ROOT_NOT_VERIFIED")
@@ -166,6 +252,25 @@ class TeamsInitialAnchorHost(old.InitialAnchorHost):
             "manifest_sha256":self.p.initial_anchor_offer(plan)["manifest_sha256"],
         }
 
+    def _verified_unapplied_original(self, plan):
+        """Close a consumed claim only when its exact original host was never changed.
+
+        This is a rollback readback, not a new action or permission to discard
+        any unknown journal reservation. The original admission was already
+        resumed by its independently verified, same-claim CAS recovery.
+        """
+        self._retained(plan)
+        need(not self.ready(plan)
+             and not any(os.path.lexists(d) for d in plan.directories)
+             and old.state(self.p.UNITS[0]) == "inactive"
+             and old.state(self.p.UNITS[1]) == "inactive",
+             "ORIGINAL_UNAPPLIED_ROOT_AND_EXECUTOR_REQUIRED")
+        self.verify_files(plan, after=False)
+        self.verify_consumers(plan, after=False, healthy=True)
+        self.verify_native(plan, restoring=True)
+        self._journal(plan).assert_restored()  # no deletion or fake terminal event
+        return True
+
     def recover_teams(self, approval_id):
         """Only original signed claimed intent; no new Owner approval issuance."""
         with self.lock():
@@ -187,13 +292,35 @@ class TeamsInitialAnchorHost(old.InitialAnchorHost):
                               maximum=16_000_000)==self.p.canonical(row),
                      "ORIGINAL_SIGNED_INTENT_TERMINAL_CHANGED")
                 result=json.loads(old.read(terminal,0,0o400))
+                if (result.get("status") == "initial_anchor_admission_rollback_verified"
+                        and old.state(self.p.UNITS[1]) == "inactive"):
+                    self._verified_unapplied_original(plan)
+                    return "initial_anchor_admission_rollback_verified"
                 return self._terminal_readback(plan,reference,result)
             # Recovery cannot execute a new action; it can only finish the
             # exact previously authorized ready state or roll back originals.
             self._record(self._path(plan,"intent"),row)
+            self._publish_consumed_handoff(plan, reference)
             self._retire_offer(plan)
             if self.ready(plan):
                 return self._finish(plan)
+            # A previously claimed and durably paused bootstrap can fail
+            # before changing any Root file. Do not re-enter an unnecessary
+            # journal drain merely to prove the unchanged original state.
+            unchanged = (not self.ready(plan)
+                and old.state(self.p.UNITS[0]) == "inactive"
+                and old.state(self.p.UNITS[1]) == "inactive"
+                and not any(os.path.lexists(d) for d in plan.directories)
+                and all((old.read(f.path, f.uid, f.mode)
+                         if os.path.lexists(f.path) else None) == f.before
+                        for f in plan.files))
+            if unchanged:
+                self._verified_unapplied_original(plan)
+                self._record(self._path(plan, "result"), dict(
+                    scope_sha256=plan.digest,
+                    status="initial_anchor_admission_rollback_verified",
+                    reference=reference))
+                return "initial_anchor_admission_rollback_verified"
             return self.rollback(plan)
 
 def review_initial_anchor(candidate, reviewed, rollback):
@@ -239,6 +366,40 @@ def initial_anchor_exact_before(p, pins, requested_scope):
                                 initial_anchor=True)
     host=old.InitialAnchorHost(root_plan,offer["scope"]["source_sha"],
                               offer["scope"]["reviewed_sha"])
+    # The live V1 worker may be evaluating its OWN just-approved execute
+    # packet. Select that one original signed plan from Root custody and
+    # canonical running state; this is not a new claim or execution authority.
+    import sqlite3
+    pending=[]
+    with sqlite3.connect("file:"+str(p.APPROVAL_DB)+"?mode=ro",uri=True,timeout=3) as db:
+        for directory in store.root.iterdir():
+            aid=directory.name
+            if (re.fullmatch(r"planapproval-objective-[0-9a-f]{32}",aid) is None
+                    or not (directory/"verified-decision.json").is_file()
+                    or (directory/"claim-0.json").exists()):
+                continue
+            original=store._read(directory/"enrollment.json")
+            requests=original.get("material",{}).get("requests")
+            if not isinstance(requests,list) or len(requests)!=1:
+                continue
+            args=requests[0].get("arguments",{})
+            if (args.get("scope_sha256")!=requested_scope
+                    or args.get("action_id")!=p.INITIAL_ANCHOR_ACTION
+                    or args.get("scope_schema_id")!=p.INITIAL_ANCHOR_SCHEMA
+                    or args.get("native_profile_sha256")!=offer["profile_sha256"]):
+                continue
+            progress=db.execute("SELECT state,progress_json FROM universal_plan_progress "
+                                "WHERE approval_id=?",(aid,)).fetchone()
+            if progress and progress[0]=="running":
+                details=json.loads(progress[1])
+                need(details.get("completed_steps")==0 and
+                     details.get("current_execution_id")==aid+"-0",
+                     "ORIGINAL_SIGNED_PREFLIGHT_STATE")
+                pending.append(aid)
+    need(len(pending)<=1,"ORIGINAL_SIGNED_PREFLIGHT_AMBIGUOUS")
+    host._native_teams_review=True
+    host._initial_preflight_own_id=pending[0] if pending else None
+    host._initial_preflight_scope=requested_scope
     with host.lock():
         plan=host.inspect()
         profile=signed.reviewed_profile(plan)
@@ -354,7 +515,8 @@ def dispatch_initial_teams_handoff(p,pins,body):
     root_plan=old.verify_bundle(
         scope["source_sha"],scope["reviewed_sha"],initial_anchor=True,
         recovery_scope=(body["scope_sha256"] if recovering else None),
-        recovery_approval_id=(reference["approval_id"] if recovering else None))
+        recovery_approval_id=(reference["approval_id"] if recovering else None),
+        original_signed_recovery=recovering)
     host=TeamsInitialAnchorHost(
         root_plan,scope["source_sha"],scope["reviewed_sha"],
         decision=decision,pinned_generation=source)
@@ -366,12 +528,10 @@ def dispatch_initial_teams_handoff(p,pins,body):
     if recovering:
         result=host.recover_teams(reference["approval_id"])
     else:
-        with host.lock():
-            plan=host.inspect()
-            need(plan.scope()==scope and
-                 signed.reviewed_profile(plan).material()==review["profile"],
-                 "ROOT_PREMUTATION_TEAM_SCOPE_CHANGED")
-        result=host.apply_teams(plan)
+        # apply_teams owns the fresh inspection and original authorization in
+        # one host lock. It compares this exact signed handoff before consuming
+        # intent, and publishes transport only after executor quiescence.
+        result=host.apply_teams(handoff=body)
     need(result in ("initial_anchor_admission_verified",
                     "initial_anchor_admission_rollback_verified"),
          "ROOT_TERMINAL_EXACT_INITIAL_EFFECT_MISSING")
@@ -391,6 +551,7 @@ def dispatch_initial_teams_handoff(p,pins,body):
         # Failure must not be recorded as a successful Root upgrade. The
         # exact original rollback must be independently rechecked under
         # the same Root lock before the canonical store marks it terminal.
+        paused_unapplied = False
         with host.lock():
             plan,prior=signed.restore_teams_initial_anchor_intent(
                 host._initial_row)
@@ -401,7 +562,14 @@ def dispatch_initial_teams_handoff(p,pins,body):
                 "status":"initial_anchor_admission_rollback_verified",
                 "reference":prior},
                 "ROOT_EXACT_SIGNED_TEAMS_ROLLBACK_RECEIPT")
-            host._terminal_readback(plan,prior,receipt)
+            if recovering and old.state(p.UNITS[1]) == "inactive":
+                # The exact old Root watcher was temporarily paused by this
+                # already-consumed signed release; no changed Root images may
+                # be accepted as a no-effect rollback.
+                host._verified_unapplied_original(plan)
+                paused_unapplied = True
+            else:
+                host._terminal_readback(plan,prior,receipt)
             raw=old.read(recorded,0,0o400)
             digest=p.hash_bytes(raw)
             def exact_claim(claim):
@@ -419,12 +587,28 @@ def dispatch_initial_teams_handoff(p,pins,body):
     # Only the Root-installed fixed launcher may unlink the transport
     # handoff, and only after the original Root journal is terminal and
     # the canonical approval store has a verified original result.
-    current=json.loads(fixed.pinned_bytes(p.ANCHOR_HANDOFF,0o400))
-    need(current==body,"ORIGINAL_TEAMS_HANDOFF_CHANGED")
     status=store.status(approval_id=reference["approval_id"])
     need(status["state"] in ("verified_complete","verified_rolled_back"),
          "ROOT_CANONICAL_SIGNED_CLAIM_NOT_TERMINAL")
-    p.ANCHOR_HANDOFF.unlink()
-    old.sync(p.ANCHOR_HANDOFF.parent)
+    if os.path.lexists(p.ANCHOR_HANDOFF):
+        current=json.loads(fixed.pinned_bytes(p.ANCHOR_HANDOFF,0o400))
+        need(current==body,"ORIGINAL_TEAMS_HANDOFF_CHANGED")
+        p.ANCHOR_HANDOFF.unlink()
+        old.sync(p.ANCHOR_HANDOFF.parent)
+    else:
+        # A prior successful cleanup can precede a lost terminal response.
+        # recover_teams already verified the original native terminal images
+        # and journal; canonical completion above binds the same signed claim.
+        need(recovering,"ORIGINAL_TEAMS_HANDOFF_MISSING")
+    if result == "initial_anchor_admission_rollback_verified" and paused_unapplied:
+        # Restore exactly the pre-release listener only AFTER the verified
+        # no-effect receipt is terminal and the stale signed handoff is gone.
+        need(old.state(p.UNITS[0]) == "inactive"
+             and old.state(p.UNITS[1]) == "inactive",
+             "ORIGINAL_PAUSED_EXECUTOR_CHANGED")
+        old.systemctl("start", p.UNITS[1])
+        need(old.state(p.UNITS[1]) == "active", "ORIGINAL_LISTENER_NOT_RESTORED")
+        with host.lock():
+            host._terminal_readback(plan, prior, receipt)
     return {"status":result,"scope_sha256":body["scope_sha256"],
             "original_teams":True}

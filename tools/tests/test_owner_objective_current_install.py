@@ -36,6 +36,31 @@ def fixture():
     return args
 
 
+def test_reviewed_files_reuse_only_identical_pinned_inputs(monkeypatch):
+    from tools import owner_objective_current_install as installer
+
+    candidate, other = "a" * 40, "b" * 40
+    reads = []
+    def show(command, spec):
+        assert command == "show"
+        reads.append(spec)
+        return spec.encode()
+
+    monkeypatch.setattr(installer, "git", show)
+    host = installer.Host(p, candidate, candidate)
+    for _ in range(2):
+        assert host._reviewed_files(("x", "y", "x"), "SOURCE_BYTES") == {
+            name: (candidate + ":" + name).encode() for name in ("x", "y")}
+    assert reads == [candidate + ":x", candidate + ":y"] * 2
+
+    with pytest.raises(PermissionError, match="SOURCE_BYTES"):
+        installer.Host(p, candidate, other)._reviewed_files(("x",), "SOURCE_BYTES")
+    assert reads[-2:] == [candidate + ":x", other + ":x"]
+    with pytest.raises(PermissionError, match="SOURCE_BYTES"):
+        installer.Host(p, "main", "main")._reviewed_files(("x",), "SOURCE_BYTES")
+    assert len(reads) == 6
+
+
 def test_exact_activation_scope_and_source_pins():
     args=fixture();old=deepcopy(args["observed"])
     plan=p.build_plan(**args)
@@ -652,6 +677,90 @@ def test_closure_refresh_rejects_unreviewed_baseline(fault):
         obs[p.REGISTRATION]=p.canonical(reg)
     else:args["source"]={n:obs[p.TRUSTED/n] for n in p.TRUSTED_FILES}
     with pytest.raises(PermissionError):p.build_refresh_plan(**args)
+
+
+@pytest.mark.parametrize("ready,fault", [
+    (ready, fault) for ready in (False, True) for fault in (None, "native", "drift", "authority")
+] + [(True, "worker"), (True, "receipt")])
+def test_refresh_recovery_checks_live_state_before_recording(tmp_path, monkeypatch, ready, fault):
+    from tools import owner_objective_current_install as installer
+    from tools import scoped_backport_four_unit_drift_reconcile as guard
+
+    plan = p.build_refresh_plan(**refresh_fixture())
+    host = installer.RefreshHost(p, plan.source_sha, plan.reviewed_sha)
+    monkeypatch.setattr(p, "LEDGER", tmp_path)
+    images = {f.path: f.after if ready else f.before for f in plan.files}
+    if ready:
+        receipt = tmp_path / (plan.digest + ".ready.json")
+        images[receipt] = p.canonical(dict(scope_sha256="0"*64 if fault == "receipt" else plan.digest,
+                                            status="refresh_ready_verified"))
+        receipt.write_bytes(images[receipt])
+    events = []
+    monkeypatch.setattr(installer, "read", lambda path, *a, **kw: images[path])
+    monkeypatch.setattr(host, "preserved", lambda cfg: ({}, () if fault == "authority" else plan.grants))
+    monkeypatch.setattr(host, "native_observation", lambda: {} if fault == "native" else plan.evidence["native"])
+    monkeypatch.setattr(guard, "eval_guard", lambda _: dict(status="pass", problems=["drift"] if fault == "drift" else []))
+    monkeypatch.setattr(host, "pause_refresh", lambda: pytest.fail("unnecessary pause"))
+    monkeypatch.setattr(host, "apply_file", lambda _: pytest.fail("unexpected file replacement"))
+    monkeypatch.setattr(host, "resume_refresh", lambda: events.append("resumed"))
+    monkeypatch.setattr(host, "record_result", lambda plan, status: events.append(status))
+
+    def worker(*argv, **kwargs):
+        assert argv[-1] == "--verify-only" and ready
+        events.append("worker")
+        if fault == "worker":
+            return b'{"status":"unverified"}'
+        return p.canonical(dict(status="native_approval_worker_verified", source_sha=plan.source_sha,
+                                policy_digest=plan.evidence["policy_digest"]))
+
+    monkeypatch.setattr(installer, "run", worker)
+    if fault:
+        code = {"native": "NATIVE_OR_PLAN_CHANGED", "drift": "INDEPENDENT_DRIFT",
+                "authority": "AUTHORITY_CHANGED", "worker": "ROOT_WORKER_READBACK",
+                "receipt": "READY_SCOPE"}[fault]
+        with pytest.raises(PermissionError, match=code):
+            host.recover_refresh(plan)
+        expected = ["worker"] if fault == "worker" else []
+        assert events == expected
+        return
+    outcome = "refresh_verified_recovered" if ready else "refresh_interrupted_rollback_verified"
+    assert host.recover_refresh(plan) == outcome
+    assert events == (["worker"] if ready else []) + ["resumed", outcome]
+
+
+def test_refresh_recovery_resumes_partial_rollback_without_rewriting_files(tmp_path, monkeypatch):
+    from tools import owner_objective_current_install as installer
+
+    plan = p.build_refresh_plan(**refresh_fixture())
+    host = installer.RefreshHost(p, plan.source_sha, plan.reviewed_sha)
+    monkeypatch.setattr(p, "LEDGER", tmp_path)
+    images = {f.path: f.after for f in plan.files}
+    changes = [f.path for f in reversed(plan.files) if f.before != f.after]
+    writes, results = [], []
+
+    def restore(file):
+        assert images[file.path] == file.before
+        images[file.path] = file.after
+        writes.append(file.path)
+        if len(writes) == 1:
+            raise RuntimeError("interrupted after restore")
+
+    def verify(plan, *, after):
+        assert not after and images == {f.path: f.before for f in plan.files}
+        results.append("verified")
+
+    monkeypatch.setattr(installer, "read", lambda path, *a: images[path])
+    monkeypatch.setattr(host, "apply_file", restore)
+    monkeypatch.setattr(host, "pause_refresh", lambda: None)
+    monkeypatch.setattr(host, "verify_refresh", verify)
+    monkeypatch.setattr(host, "resume_refresh", lambda: results.append("resumed"))
+    monkeypatch.setattr(host, "record_result", lambda plan, status: results.append(status))
+    with pytest.raises(RuntimeError, match="interrupted after restore"):
+        host.recover_refresh(plan)
+    assert not results
+    host.recover_refresh(plan)
+    assert writes == changes
+    assert results == ["verified", "resumed", "refresh_interrupted_rollback_verified"]
 
 
 class RefreshPort(Host):
