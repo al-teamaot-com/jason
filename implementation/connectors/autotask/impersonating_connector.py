@@ -919,11 +919,16 @@ class AutotaskImpersonatingConnector(AutotaskConnector):
         if email is None:
             raise PermissionError("AUTOTASK_TRUSTED_PRINCIPAL_BINDING_REQUIRED")
 
-        resource_id = self._resolve_impersonation_resource_id(
-            prepared=prepared,
-            email=email,
-            constraints=request.context.principal_attributes,
-        )
+        constraints = request.context.principal_attributes
+        if "parity_resource_id" in constraints:
+            resource_id = self._resolve_impersonation_resource_id(
+                prepared=prepared, email=email, constraints=constraints,
+            )
+        else:
+            # Preserve the original lookup contract for existing read controls.
+            resource_id = self._resolve_impersonation_resource_id(
+                prepared=prepared, email=email,
+            )
         headers = dict(prepared.headers)
         headers["ImpersonationResourceId"] = str(resource_id)
         return PreparedRequest(
