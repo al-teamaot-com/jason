@@ -4,6 +4,11 @@
   "approved_mailboxes": [
     "lori@teamaot.com"
   ],
+  "attachment_identification": {
+    "enabled": false,
+    "mailboxes": [],
+    "invoice_keywords": ["invoice"]
+  },
   "account_mappings": [],
   "daily_scan": {
     "timezone": "America/New_York",

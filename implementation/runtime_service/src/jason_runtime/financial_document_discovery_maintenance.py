@@ -81,6 +81,62 @@ def explicit_message_document_facts(message: Mapping[str, Any], _attachments: li
             "legal_owner": owner, "document_date": f"{identity.year:04d}-{identity.month:02d}"}
 
 
+def explicit_invoice_document_facts(text: str) -> dict[str, Any]:
+    """Shared strict labeled invoice identity for discovery and filing."""
+    if (not text or len(text) > 64000 or re.search(
+            r"(?i)\b(?:credit memo|credit note|pro forma|quotation|estimate|"
+            r"packing slip|purchase order only|not an invoice)\b", text)):
+        return {}
+    for key in ("vendor", "bill_to", "invoice_number", "invoice_date"):
+        if len({v.strip().casefold() for v in _FIELD_RE[key].findall(text)}) != 1:
+            return {}
+    facts = explicit_message_document_facts({"body": html.escape(text)}, [])
+    return facts if facts.get("document_type") == "invoice" else {}
+
+
+def attachment_document_facts(data: bytes, scope: Mapping[str, Any]) -> dict[str, Any]:
+    """In-memory derivation through the existing bounded PDF reader only."""
+    from .financial_statement_maintenance import extract_pdf_text
+    if not data.startswith(b"%PDF-") or not data.rstrip().endswith(b"%%EOF"):
+        return {}
+    try:
+        text = extract_pdf_text(data, require_complete=True)
+        if re.search(r"(?i)\b(?:credit memo|credit note|pro forma|quotation|estimate|"
+                     r"packing slip|purchase order only|not an invoice)\b", text):
+            return {}
+        rules = [m for m in scope.get("account_mappings", ()) if scope.get("verified_sender") in
+                 {str(s).casefold() for s in m.get("billing_senders", [])}]
+        if rules:
+            # Do not bypass account-specific proof just because a PDF also has
+            # generic labels. Reuse configured, independently verified rules.
+            matches = [v for m in rules if (v := account_invoice_facts(text, m, pdf=True))]
+            facts = matches[0] if len(matches) == 1 else {}
+        else:
+            facts = explicit_invoice_document_facts(text)
+    except ImportError:
+        # Missing infrastructure is not a negative classification.
+        raise RuntimeError("PDF reader not installed") from None
+    except Exception:
+        # Never surface PDF/parser messages which may include document content.
+        return {}
+    if (not facts or any(not v.strip() or any(ord(c) < 32 or ord(c) == 127 for c in v)
+                         for v in facts.values())
+            or sum(v.strip().casefold() == facts["bill_to_legal_owner"].casefold()
+                   for v in scope["business_owners"]) != 1
+            or any(v.strip().casefold() in facts["vendor_name"].casefold()
+                   for v in scope["excluded_vendors"])):
+        return {}
+    return facts
+
+
+def attachment_body_allows_fallback(message: Mapping[str, Any]) -> bool:
+    """Do not override incomplete or conflicting labeled identity in a message."""
+    body = message.get("body")
+    raw = body.get("content") if isinstance(body, Mapping) else body
+    text = html.unescape(re.sub(r"<[^>]*>", "\n", str(raw or "")))
+    return len(text) <= 64000 and not any(pattern.search(text) for pattern in _FIELD_RE.values())
+
+
 def account_invoice_facts(text, mapping, *, pdf=False):
     """Corroborate tabular notices with an independently reviewed billing account.
 
@@ -196,8 +252,10 @@ class FinancialDocumentDiscoveryMaintenance:
                  verify_canonical_destination: Callable[[Mapping[str, Any]], bool],
                  extract_identity: Callable[[Mapping[str, Any], list[Mapping[str, Any]]], Mapping[str, Any]] = explicit_message_document_facts,
                  invoice_filing: Any | None = None,
+                 vendor_review: Any | None = None,
                  now: Callable[[], datetime] = lambda: datetime.now(timezone.utc)) -> None:
         self.invoice_filing = invoice_filing
+        self.vendor_review = vendor_review
         self.reads = reads
         self.policy_path = Path(policy_path)
         self.state = state
@@ -207,6 +265,8 @@ class FinancialDocumentDiscoveryMaintenance:
         self.now = now
         self._completed_day: str | None = None
         self._next_attempt_at: datetime | None = None
+        self._vendor_retry_at: dict[str, datetime] = {}
+        self._next_vendor_poll_at: datetime | None = None
 
     def _policy(self) -> Mapping[str, Any]:
         return validate_policy(json.loads(self.policy_path.read_text()))
@@ -215,6 +275,9 @@ class FinancialDocumentDiscoveryMaintenance:
         policy = self._policy()
         if policy["enabled"] is not True:
             raise PermissionError("financial document discovery is disabled")
+        review_enabled = policy.get("vendor_review", {}).get("enabled") is True
+        if review_enabled and not callable(getattr(self.vendor_review, "issue_candidates", None)):
+            raise PermissionError("governed vendor confirmation is unavailable")
         service = policy.get("service_identity")
         if (not isinstance(service, Mapping)
                 or getattr(self.reads, "client_id", None) != service.get("client_id")
@@ -226,6 +289,7 @@ class FinancialDocumentDiscoveryMaintenance:
         begin = datetime.fromisoformat(start.replace("Z", "+00:00"))
         run_date = begin.astimezone(timezone.utc).date().isoformat()
         results = []
+        candidates: list[dict[str, Any]] | None = [] if review_enabled else None
         failure = None
         for mailbox in boxes:
             try:
@@ -234,8 +298,14 @@ class FinancialDocumentDiscoveryMaintenance:
                     start=start, end=end, state=self.state,
                     extract_identity=lambda message, files: _message_facts(
                         message, files, policy, self.extract_identity),
-                    verify_mapping_evidence=self.verify_mapping_evidence,
+                    verify_mapping_evidence=lambda mapping: (
+                        self.verify_mapping_evidence(mapping) or
+                        (review_enabled and callable(getattr(self.vendor_review, "verify_mapping", None))
+                         and self.vendor_review.verify_mapping(mapping, policy))),
                     verify_canonical_destination=self.verify_canonical_destination,
+                    vendor_review_candidates=candidates,
+                    approved_vendor_lookup=(getattr(self.vendor_review, "approved_mapping", None)
+                                            if review_enabled else None),
                 )
                 if report["coverage_complete"] is not True:
                     raise RuntimeError("financial discovery incomplete; no authoritative report")
@@ -255,6 +325,11 @@ class FinancialDocumentDiscoveryMaintenance:
             "complete_window_summaries": sum(
                 row["mailbox"] in boxes for row in projection["complete_window_summaries"]),
         }
+        if review_enabled:
+            # Do not notify anyone until the entire configured mailbox window
+            # completed. Unknown and personal content is not written to audit.
+            summary["vendor_review"] = self.vendor_review.issue_candidates(
+                policy=policy, candidates=tuple(candidates))
         # One decision across the entire window. Never let inbox order pick
         # the winner when two versions of one invoice disagree.
         result = {"window_start": start, "window_end": end, "mailboxes": boxes,
@@ -268,10 +343,54 @@ class FinancialDocumentDiscoveryMaintenance:
                 state=self.state, policy=policy, run_date=run_date, report=result)
         return summary
 
+    def _resume_approved_vendor(self, policy: Mapping[str, Any]) -> bool:
+        windows = getattr(self.vendor_review, "approved_windows", None)
+        if (not callable(windows) or self.invoice_filing is None
+                or policy.get("invoice_filing", {}).get("enabled") is not True):
+            return False
+        now = self.now()
+        # The shared auxiliary loop runs twice per second. Polling approvals
+        # and walking the financial audit chain on every tick would compete
+        # with unrelated production work.
+        if self._next_vendor_poll_at is not None and now < self._next_vendor_poll_at:
+            return False
+        self._next_vendor_poll_at = now + timedelta(seconds=30)
+        approved = windows(policy=policy)
+        if not approved:
+            return False
+        if not self.state.verify_event_chain():
+            raise PermissionError("financial audit chain changed")
+        for window in approved:
+            approval_id, source_key = window["approval_id"], window["source_key"]
+            resume_key = sha256(("vendor-resume:" + approval_id).encode()).hexdigest()
+            complete = self.state.db.execute(
+                "SELECT 1 FROM financial_statement_events WHERE event_type='vendor_review_resumed' "
+                "AND json_extract(metadata_json, '$.source_key')=?", (resume_key,)).fetchone()
+            if complete or (approval_id in self._vendor_retry_at and now < self._vendor_retry_at[approval_id]):
+                continue
+            # Bound retries per approval while allowing other approvals and
+            # the ordinary daily scan to make independent progress.
+            self._vendor_retry_at[approval_id] = now + timedelta(minutes=15)
+            self.run_once(start=window["window_start"], end=window["window_end"])
+            receipt = self.state.db.execute(
+                "SELECT 1 FROM financial_statement_events "
+                "WHERE event_type IN ('invoice_verified','invoice_duplicate') "
+                "AND json_extract(metadata_json, '$.source_key')=? "
+                "AND json_extract(metadata_json, '$.policy_sha256')=? LIMIT 1",
+                (source_key, self.invoice_filing.policy_sha256)).fetchone()
+            if receipt and self.state.verify_event_chain():
+                self.state.event_once(now.astimezone(timezone.utc).date().isoformat(), now,
+                                      "vendor_review_resumed", {"source_key": resume_key})
+                self._vendor_retry_at.pop(approval_id, None)
+            return True
+        return False
+
     def tick(self) -> bool:
         policy = self._policy()
         if policy["enabled"] is not True:
             return False
+        if self._resume_approved_vendor(policy):
+            return True
         local = self.now().astimezone(ZoneInfo(policy["daily_scan"]["timezone"]))
         local_day = local.date().isoformat()
         if local.hour < policy["daily_scan"]["hour"] or self._completed_day == local_day:

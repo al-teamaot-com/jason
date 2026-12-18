@@ -549,4 +549,19 @@ class MicrosoftGraphMailboxReader:
                 projected["body_type"] = body.get("contentType")
                 projected["body"] = body.get("content")
             projected["body_preview"] = item.get("bodyPreview")
+            # Only expose recipient addresses returned on the exact message
+            # read. A search result is not sufficient to select a human
+            # recipient, and display names are never identity evidence.
+            for graph_name, field in (("toRecipients", "to_recipients"),
+                                      ("ccRecipients", "cc_recipients")):
+                recipients = item.get(graph_name)
+                if isinstance(recipients, list):
+                    projected[field] = [
+                        address
+                        for entry in recipients if isinstance(entry, Mapping)
+                        for email in [entry.get("emailAddress")]
+                        if isinstance(email, Mapping)
+                        for address in [email.get("address")]
+                        if isinstance(address, str) and address.strip()
+                    ]
         return projected

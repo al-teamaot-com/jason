@@ -9084,6 +9084,83 @@ def constant_contact_excel_readback(work_id: str) -> dict[str, Any]:
 
 
 @mcp.tool()
+def check_document_in_sharepoint(source_content_base64: str = "", mailbox: str = "",
+                                 message_id: str = "", attachment_id: str = "") -> dict[str, Any]:
+    """Check the exact original file bytes in SharePoint before processing any document.
+
+    Supply the original attachment as base64; a filename or model-generated
+    digest is insufficient. An incomplete search must never be treated as new.
+    In separately configured Owner-only read-only validation, an exact governed
+    mail attachment reference may be supplied instead of bytes. No mail or
+    SharePoint contents, invoice details, or fingerprints are returned.
+    """
+    import base64
+    import binascii
+    try:
+        app = _runtime()
+        validation = getattr(app, "document_validation_checker", None)
+        # Validate the pre-existing Owner before generic identity resolution;
+        # a denied caller must not trigger generic JIT enrollment.
+        owner = _licensed_jason_owner() if validation is not None else None
+        principal, organization, _, client = _authenticated_identity()
+        if organization != "aot" or client is not None:
+            raise PermissionError("AOT document requester required")
+        reference = {"mailbox": mailbox, "message_id": message_id, "attachment_id": attachment_id}
+        by_reference = any(reference.values())
+        if validation is not None:
+            if owner != (principal, organization):
+                raise PermissionError("verified AOT Owner required")
+            if by_reference:
+                if source_content_base64 or not all(isinstance(v, str) and v.strip() for v in reference.values()):
+                    raise ValueError("supply exactly one document source")
+                identified, checked = validation.check_mail_attachment(**reference)
+                if not identified:
+                    return {"status": "blocked", "invoice_identified": False,
+                            "error_code": "attachment_identity_unconfirmed"}
+            else:
+                identified = None
+                if not isinstance(source_content_base64, str) or len(source_content_base64) > 12 * 1024 * 1024:
+                    raise ValueError("original document is required")
+                source = base64.b64decode(source_content_base64, validate=True)
+                if not 1 <= len(source) <= 8 * 1024 * 1024:
+                    raise ValueError("original document is required")
+                checked = validation.check_bytes(source)
+            result = {"status": "blocked", "error_code": "duplicate_check_incomplete"}
+            if checked.status == "duplicate":
+                result = {"status": "completed", "document_status": "duplicate"}
+            elif checked.status == "not_found":
+                result = {"status": "completed", "document_status": "not_found_in_approved_scope",
+                          "reply": {"text": "Not found within the approved SharePoint sites searched. "
+                                            "Sites outside this scope were not checked."}}
+            if identified is not None:
+                result["invoice_identified"] = identified
+            return result
+        if by_reference:
+            raise PermissionError("mail attachment validation not configured")
+        if not isinstance(source_content_base64, str) or len(source_content_base64) > 12 * 1024 * 1024:
+            raise ValueError("original document is required")
+        source = base64.b64decode(source_content_base64, validate=True)
+        if not 1 <= len(source) <= 8 * 1024 * 1024:
+            raise ValueError("original document is required")
+        governed = getattr(getattr(app, "ingress", None), "ingress", None)
+        gate = getattr(governed, "document_duplicate_gate", None)
+        if getattr(governed, "document_duplicate_check_required", False) is not True or gate is None:
+            raise PermissionError("governed document duplicate check unavailable")
+        checked = gate.duplicates.check_bytes(source)
+        if checked.status == "duplicate":
+            return {"status": "completed", "document_status": "duplicate",
+                    "reply": {"text": "This document is already in SharePoint. No further processing is needed."}}
+        if checked.status == "not_found":
+            return {"status": "completed", "document_status": "not_found",
+                    "reply": {"text": "I did not find this document in SharePoint."}}
+    except (PermissionError, ValueError, TypeError, binascii.Error, OSError, RuntimeError, AttributeError):
+        pass
+    return {"status": "blocked", "error_code": "duplicate_check_incomplete",
+            "reply": {"text": "I could not complete the SharePoint duplicate check. "
+                              "The document has not been processed."}}
+
+
+@mcp.tool()
 def process_procurement_invoice(
     vendor_name: str,
     invoice_number: str,
@@ -9096,6 +9173,7 @@ def process_procurement_invoice(
     tax: str = "0",
     fees: str = "0",
     source_capture_sha256: str = "",
+    source_content_base64: str = "",
 ) -> dict[str, Any]:
     """Process a vendor invoice through AOT's fixed Jason procurement workflow.
 
@@ -9105,26 +9183,54 @@ def process_procurement_invoice(
     procurement review card to the authenticated requester's Microsoft Teams.
     Spending-limit and owner-approval policy are enforced later by that fixed
     workflow. Each line must contain a verified unit_cost and enough product
-    identity to review.
+    identity to review. When duplicate checking is enabled, provide the exact
+    original attachment bytes in source_content_base64 before processing.
     """
     tenant_id, object_id = _authenticated_microsoft_transport_identity()
     reference = str(source_reference or "").strip()
     vendor = str(vendor_name or "").strip()
     invoice = str(invoice_number or "").strip()
+    flow = _runtime_procurement_flow()
+    actual_digest = str(source_capture_sha256 or "").strip()
+    if getattr(flow, "document_duplicate_check_required", False) is True:
+        import base64
+        import binascii
+        try:
+            _, organization, _, client = _authenticated_identity()
+            if organization != "aot" or client is not None:
+                raise PermissionError("AOT document requester required")
+            if not isinstance(source_content_base64, str) or len(source_content_base64) > 12 * 1024 * 1024:
+                raise ValueError("original document is required")
+            source = base64.b64decode(source_content_base64, validate=True)
+            if not 1 <= len(source) <= 8 * 1024 * 1024:
+                raise ValueError("original document is required")
+            actual_digest = hashlib.sha256(source).hexdigest()
+            if source_capture_sha256 and source_capture_sha256.casefold() != actual_digest:
+                raise ValueError("source fingerprint changed")
+            checker = getattr(flow, "document_duplicate_checker", None)
+            if checker is None:
+                raise PermissionError("governed duplicate check unavailable")
+            checked = checker.check_bytes(source)
+        except (PermissionError, ValueError, TypeError, binascii.Error, OSError, RuntimeError):
+            return {"status": "blocked", "error_code": "duplicate_check_incomplete",
+                    "reply": {"text": "I could not complete the SharePoint duplicate check. "
+                                      "The document has not been processed."}}
+        if getattr(checked, "status", None) == "duplicate":
+            return {"status": "completed", "document_status": "duplicate",
+                    "reply": {"text": "This document is already in SharePoint. "
+                                      "No further processing is needed."}}
+        if getattr(checked, "status", None) != "not_found":
+            return {"status": "blocked", "error_code": "duplicate_check_incomplete",
+                    "reply": {"text": "I could not complete the SharePoint duplicate check. "
+                                      "The document has not been processed."}}
     if not reference or not vendor or not invoice:
-        return {
-            "status": "rejected",
-            "error_code": "procurement_invoice_identity_required",
-        }
+        return {"status": "rejected", "error_code": "procurement_invoice_identity_required"}
     if not isinstance(lines, list) or not lines or not all(isinstance(x, Mapping) for x in lines):
-        return {
-            "status": "rejected",
-            "error_code": "procurement_invoice_lines_required",
-        }
+        return {"status": "rejected", "error_code": "procurement_invoice_lines_required"}
     normalized: dict[str, Any] = {
         "source_kind": "vendor_invoice",
         "source_reference": reference,
-        "source_capture_sha256": str(source_capture_sha256 or "").strip(),
+        "source_capture_sha256": actual_digest,
         "source_captured_at": datetime.now(timezone.utc).isoformat(),
         "source_acquisition": "document_extraction",
         "source_confidence": "document_verified",
@@ -9144,7 +9250,6 @@ def process_procurement_invoice(
     for key, value in optional.items():
         if str(value or "").strip():
             normalized[key] = str(value).strip()
-    flow = _runtime_procurement_flow()
     try:
         result = flow.handle_vendor_document(
             normalized=normalized,

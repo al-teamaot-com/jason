@@ -102,6 +102,21 @@ def test_read_message_requires_exact_durable_message():
     assert result["item"]["body"] == "ETA is Sep 30"
 
 
+def test_exact_message_read_preserves_recipient_addresses():
+    transport = Transport({
+        "id": "msg-1",
+        "from": {"emailAddress": {"address": "vendor@example.com"}},
+        "toRecipients": [{"emailAddress": {"name": "Buyer", "address": "buyer@teamaot.com"}}],
+        "ccRecipients": [{"emailAddress": {"address": "accounting@teamaot.com"}}],
+    })
+    reader = MicrosoftGraphMailboxReader(tokens=Tokens(), transport=transport)
+    item = reader.read_message(microsoft_tenant_id="tenant-1", mailbox="buyer@teamaot.com",
+                               message_id="msg-1")["item"]
+    assert item["to_recipients"] == ["buyer@teamaot.com"]
+    assert item["cc_recipients"] == ["accounting@teamaot.com"]
+    assert "toRecipients" in transport.calls[0]["params"]["$select"]
+
+
 def test_attachment_search_exposes_metadata_not_content():
     transport = Transport({
         "value": [{
@@ -555,6 +570,10 @@ def test_service_mail_read_never_fetches_nonapproved_mailbox_or_missing_scope():
     assert t.calls == []
     allowed = connector(scope).execute(req("buyer@teamaot.com"))
     assert allowed.data["mailbox"] == "buyer@teamaot.com"
+    assert len(t.calls) == 1
+    scope["jason-financial-mail-intake"]["facts_only"] = True
+    with pytest.raises(Exception, match="derived attachment facts only"):
+        connector(scope).execute(req("buyer@teamaot.com"))
     assert len(t.calls) == 1
 
 

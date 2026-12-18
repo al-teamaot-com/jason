@@ -72,7 +72,9 @@ def _register(filing, capabilities, providers, invokers, now):
 
 
 def bind_invoice_filing(*, policy, policy_path, state, reads, mail, promotion_db,
-                        providers, invokers, audit, transport, openbao_url, now):
+                        providers, invokers, audit, transport, openbao_url, now,
+                        vendor_review=None, document_duplicate_checker=None,
+                        attachment_verifier=None):
     """No grant creation, provider writes, credential retrieval or independent scheduler."""
     cfg = policy.get("invoice_filing", {})
     if policy["enabled"] is not True or cfg.get("enabled") is not True:
@@ -134,7 +136,9 @@ def bind_invoice_filing(*, policy, policy_path, state, reads, mail, promotion_db
             mode="observe", requester_kind="service")
         filing = InvoiceFiling(mail=mail, mail_context=context, files=runtime.files,
             policy_sha256=digest, actions=actions, scope=scope, audit=audit,
-            policy_path=policy_path, state=state)
+            policy_path=policy_path, state=state, vendor_review=vendor_review,
+            document_duplicate_checker=document_duplicate_checker,
+            attachment_verifier=attachment_verifier)
         _register(filing, factory.capabilities, providers, invokers, now)
         cleanup.pop_all()
         return filing

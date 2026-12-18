@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from jason_runtime.autonomy_shadow_runtime import (
-    GovernedAutonomyReadPort,
+    GovernedAutonomyReadPort, GovernedMailboxAttachmentVerifier,
     ShadowAutonomyMaintenance,
     SQLiteShadowAssessmentStore,
 )
@@ -54,6 +54,73 @@ def test_governed_read_port_uses_workload_request_factory_and_orchestrator():
     assert factory.calls[0]["capability_name"] == "service.ticket.search"
     assert factory.calls[0]["policy_id"] == "autonomous-shadow-read-v1"
     assert len(orchestrator.requests) == 1
+
+
+_ATTACHMENT_SCOPE = {"mailbox": "recipient@example.invalid", "message_id": "message-1",
+                     "attachment_id": "attachment-1"}
+_ATTACHMENT_CAPABILITY = "communication.mail.attachment.hash.read"
+
+
+def _attachment_result():
+    return {"status": "succeeded", "stage": "completed", "capability": _ATTACHMENT_CAPABILITY,
+            "provider": "microsoft_graph", "evidence": {
+                "provider": "microsoft_graph", "provider_capability": "microsoft_graph.mail.attachment.hash.read",
+                "data": {**_ATTACHMENT_SCOPE, "sha256": "a" * 64,
+                         "size_bytes": 123, "content_exposed": False}}}
+
+
+def test_attachment_verifier_uses_the_exact_client_bound_governed_read_port():
+    calls = []
+    class ClientFactory:
+        def build_observe(self, **kwargs):
+            calls.append(kwargs)
+            return SimpleNamespace(**kwargs, execution_id="execution-1", correlation_id="corr-1")
+    class GraphOrchestrator:
+        def execute(self, request):
+            return SimpleNamespace(status=SimpleNamespace(value="succeeded"),
+                stage=SimpleNamespace(value="completed"), capability_name=request.capability_name,
+                provider_id="microsoft_graph", reason_codes=(), error_code=None,
+                correlation_id=request.correlation_id, execution_id=request.execution_id,
+                output=_attachment_result()["evidence"])
+    verifier = GovernedMailboxAttachmentVerifier(
+        GovernedAutonomyReadPort(request_factory=ClientFactory(), orchestrator=GraphOrchestrator(),
+                                 client_id="client-1", policy_id="existing-policy"))
+    assert verifier.verify(**_ATTACHMENT_SCOPE, expected_sha256="a" * 64, max_bytes=1000)
+    assert calls[0] == {"capability_name": _ATTACHMENT_CAPABILITY,
+                        "arguments": {**_ATTACHMENT_SCOPE, "max_bytes": 1000},
+                        "client_id": "client-1", "policy_id":"existing-policy"}
+    assert not verifier.verify(**_ATTACHMENT_SCOPE, expected_sha256="b" * 64, max_bytes=1000)
+    assert verifier.verify(**_ATTACHMENT_SCOPE, expected_sha256=None, max_bytes=1000)
+
+
+@pytest.mark.parametrize("where,key,value", [
+    ("result","status","failed"), ("result","stage","invoking"),
+    ("result","capability","communication.mail.message.read"), ("result","provider","other"),
+    ("evidence","provider","other"), ("evidence","provider_capability","microsoft_graph.mail.message.read"),
+    ("data","mailbox","other@example.invalid"), ("data","message_id","other-message"),
+    ("data","attachment_id","other-file"), ("data","content_exposed",True),
+    ("data","size_bytes",0), ("data","size_bytes",1001), ("data","size_bytes",True),
+    ("data","sha256","not-a-digest"), ("data","content","unexpected"),
+])
+def test_attachment_verifier_fails_closed_on_untrusted_or_incomplete_evidence(where,key,value):
+    result = _attachment_result()
+    target = result if where == "result" else result["evidence"] if where == "evidence" else result["evidence"]["data"]
+    target[key] = value
+    verifier = GovernedMailboxAttachmentVerifier(SimpleNamespace(execute=lambda *args: result))
+    assert not verifier.verify(**_ATTACHMENT_SCOPE, expected_sha256=None, max_bytes=1000)
+
+
+def test_attachment_verifier_invalid_input_and_provider_denial_are_fail_closed():
+    calls = []
+    def denied(*args):
+        calls.append(args)
+        raise PermissionError("service authority denied")
+    verifier = GovernedMailboxAttachmentVerifier(SimpleNamespace(execute=denied))
+    assert not verifier.verify(**_ATTACHMENT_SCOPE, expected_sha256="bad", max_bytes=1000)
+    assert not verifier.verify(**_ATTACHMENT_SCOPE, expected_sha256=None, max_bytes=True)
+    assert not calls
+    assert not verifier.verify(**_ATTACHMENT_SCOPE, expected_sha256=None, max_bytes=1000)
+    assert len(calls)==1
 
 
 @dataclass(frozen=True)
