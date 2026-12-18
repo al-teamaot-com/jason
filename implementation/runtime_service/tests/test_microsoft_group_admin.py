@@ -314,3 +314,54 @@ def test_authorized_mailbox_builder_requires_existing_identity_and_context_autho
         **kwargs, bindings=Bindings(), authority_context=Authority())
     assert invoker.delegate.connectors["microsoft_graph_group_read"].entitlement is kwargs["entitlement"]
     assert kwargs["transport"].read_calls == []
+
+
+
+def test_authorized_mailbox_invocation_reuses_exact_client_context():
+    from decimal import Decimal
+    from types import SimpleNamespace
+    import pytest
+    from jason_runtime.microsoft_group_admin import build_authorized_microsoft_mailbox_purpose_invoker
+    from orchestrator.authority import JKD001MailboxPurposeEntitlement
+    from orchestrator.contracts import OrchestrationMode, OrchestrationRequest
+    from kernel.execution_policy import DataHandlingPolicy, ExecutionBudget
+
+    boundaries, _, read_tokens, _, _ = build()
+    class Transport:
+        def __init__(self): self.calls = []
+        def request(self, **kwargs):
+            self.calls.append(kwargs)
+            return {"value": "shared"}
+    class Bindings:
+        def find_active_by_jason_identity(self, *, jason_identity_id):
+            return SimpleNamespace(status="active", jason_identity_id="tech-17", client_id=None)
+    class Validator:
+        def validate(self, req):
+            return SimpleNamespace(valid=(req.context_id == "ctx-17"
+                and req.client_id == "client-17" and req.capability == "identity.mailbox.purpose.read"))
+    class Authority:
+        def validate(self, request):
+            return None if request.authority_context_id == "ctx-17" and request.client_id == "client-17" else "DENIED"
+    transport, validator = Transport(), Validator()
+    invoker = build_authorized_microsoft_mailbox_purpose_invoker(
+        boundaries=boundaries, read_tokens=read_tokens, transport=transport,
+        entitlement=JKD001MailboxPurposeEntitlement(validator), audit=FakeAudit(),
+        bindings=Bindings(), authority_context=Authority(),
+    )
+    req = OrchestrationRequest(
+        execution_id="exec-17", correlation_id="corr-17", principal_id="tech-17",
+        organization_id="aot", client_id="client-17", capability_name="identity.mailbox.purpose.read",
+        capability_version="1.0", requested_mode="deterministic", orchestration_mode=OrchestrationMode.EXECUTE,
+        authority_allowed=True, authority_context_id="ctx-17", approval_present=False, risk="low",
+        data_handling=DataHandlingPolicy(classification="internal", hosted_processing_allowed=False),
+        budget=ExecutionBudget(maximum_estimated_cost=Decimal("0")), permission_mode="observe",
+        arguments={"resource_id": OWNER_ID},
+    )
+    resolution = SimpleNamespace(selected_provider_id="microsoft_graph_group_read",
+                                 capability_name="identity.mailbox.purpose.read", metadata={})
+    result = invoker.invoke(request=req, resolution=resolution)
+    assert result.output["data"]["user_purpose"] == "shared"
+    assert len(transport.calls) == 1
+    with pytest.raises(PermissionError):
+        invoker.invoke(request=replace(req, client_id="other"), resolution=resolution)
+    assert len(transport.calls) == 1
