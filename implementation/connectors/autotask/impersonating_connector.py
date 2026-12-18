@@ -485,7 +485,9 @@ class AutotaskImpersonatingConnector(AutotaskConnector):
             if candidate_email != email:
                 continue
             active = item.get("isActive")
-            if active is False or active == 0:
+            # Unknown or malformed lifecycle state cannot establish an active
+            # provider identity. Accept only the provider's positive values.
+            if active is not True and not (type(active) is int and active == 1):
                 continue
             try:
                 resource_id = int(item.get("id"))
