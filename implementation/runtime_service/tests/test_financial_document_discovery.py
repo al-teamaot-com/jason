@@ -650,3 +650,15 @@ def test_attachment_identification_reuses_configured_account_evidence_without_re
                                   "Invoice Date: 2026-12-08", "Customer #: WRONG"])
     f.row["size"] = len(f.graph.raw)
     assert f.connector.execute(ConnectorRequest(f.ctx, f.selectors)).data == {**f.selectors, "content_exposed": False}
+
+
+
+def test_missing_attachment_pdf_reader_is_unavailable_not_unclassified(monkeypatch):
+    from jason_runtime import financial_statement_maintenance
+    from jason_runtime.financial_document_discovery_maintenance import attachment_document_facts
+    def missing(*_args, **_kw):
+        raise ImportError("private parser diagnostic")
+    monkeypatch.setattr(financial_statement_maintenance, "extract_pdf_text", missing)
+    with pytest.raises(RuntimeError, match="PDF reader not installed") as error:
+        attachment_document_facts(b"%PDF-1.7\n%%EOF", {})
+    assert "private parser diagnostic" not in str(error.value)

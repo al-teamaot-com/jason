@@ -113,6 +113,9 @@ def attachment_document_facts(data: bytes, scope: Mapping[str, Any]) -> dict[str
             facts = matches[0] if len(matches) == 1 else {}
         else:
             facts = explicit_invoice_document_facts(text)
+    except ImportError:
+        # Missing infrastructure is not a negative classification.
+        raise RuntimeError("PDF reader not installed") from None
     except Exception:
         # Never surface PDF/parser messages which may include document content.
         return {}
