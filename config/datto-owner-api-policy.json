@@ -1,0 +1,14 @@
+{
+  "schema_version": "1.0",
+  "policy_id": "aot-jason-datto-owner-api-v1",
+  "enabled": false,
+  "organization_id": "aot",
+  "microsoft_tenant_id": "f7054323-d52b-4863-8c2f-1898f0b6077c",
+  "bound_owner_policy_id": "aot-jason-owner-exact-entra-v1",
+  "owner_group_name": "AOT_Jason_Owners",
+  "owner_group_object_id": "214d9ad6-848c-46e4-8e9e-4e2e0a625f02",
+  "capability": "platform.api.operation",
+  "provider": "datto_rmm",
+  "approval_required": true,
+  "provider_execution_uses_jason_service_identity": true
+}
