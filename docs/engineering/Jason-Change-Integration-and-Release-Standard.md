@@ -74,7 +74,7 @@ The selected release SHA is immutable for that release attempt even if additiona
 
 ### 5. Serialized production release lane
 
-Production source promotions SHALL use one logical release lane.
+Production source promotions SHALL use one logical release lane. The native coordinator is preferred; the administrator-led maintenance procedure in `docs/operations/PMV3-Minimal-Production-Release.md` may execute an independently reviewed exact configuration/component release the native coordinator does not represent, using the same locks, one exact authenticated Owner decision, authoritative evidence, and rollback. It is not a second unattended promoter or authority to bypass a real safety denial. The procedure does not become effective merely because a source draft exists.
 
 The GitHub production-release preflight uses the concurrency group `jason-production-release` with `cancel-in-progress: false`. A newer release request must wait for the current release preflight/promotion sequence rather than superseding it.
 

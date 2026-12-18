@@ -129,8 +129,13 @@ def evaluate_preprod_boundary(
     if playbook_id not in entries:
         reasons.append("PLAYBOOK_NOT_CANONICAL_SOURCE")
     else:
-        case = next((row for row in manifest.get("cases", ())
-                     if isinstance(row, Mapping) and row.get("playbook_id") == playbook_id), None)
+        matching_cases = [
+            row for row in manifest.get("cases", ())
+            if isinstance(row, Mapping) and row.get("playbook_id") == playbook_id
+        ]
+        if len(matching_cases) > 1:
+            reasons.append("DUPLICATE_PLAYBOOK_CASE")
+        case = matching_cases[0] if matching_cases else None
         if not isinstance(case, Mapping):
             reasons.append("EXACT_PLAYBOOK_CASE_NOT_PRESENT")
         else:

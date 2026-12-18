@@ -21,6 +21,11 @@ CAPABILITIES = (RESTORE, VERIFY)
 PROVIDER = "jason_owner_objective_root"
 
 
+class NativeIndependentHandoffPending(ProviderOutcomeIndeterminate):
+    """An original Root claim awaits its separately authenticated executor."""
+    error_code = "NATIVE_INDEPENDENT_HANDOFF_PENDING"
+
+
 def register_objective_actions(*, capabilities, providers, now):
     prototype = _apply_capability(now)
     for name in CAPABILITIES:
@@ -191,6 +196,8 @@ class ObjectiveRootInvoker:
                                          step_index=index, signed_envelope=signed)
         except (TimeoutError, PermissionError, OSError, ValueError) as exc:
             if isinstance(exc, ObjectiveRootRequestDenied) and exc.execution_state == "not_started":
+                if exc.reason_code == "OBJECTIVE_INITIAL_SIGNED_TEAMS_ROOT_PENDING":
+                    raise NativeIndependentHandoffPending("independently authenticated Root handoff pending") from exc
                 raise ProviderOutcomeIndeterminate("independent Root proof confirms no native action started") from exc
             try:
                 result = self.root_client.call("readback", approval_id=parent,
@@ -206,13 +213,20 @@ class ObjectiveRootInvoker:
             result = self.root_client.call("readback", approval_id=parent,
                                          step_index=index, signed_envelope=signed)
         except ObjectiveRootRequestDenied as exc:
+            if exc.reason_code == "OBJECTIVE_INITIAL_SIGNED_TEAMS_ROOT_PENDING":
+                raise NativeIndependentHandoffPending("independently authenticated Root handoff pending") from exc
             if exc.execution_state != "not_started":
                 raise ProviderOutcomeIndeterminate("native effect remains uncertain") from exc
             # A fresh Root-owned denial proves there is no native claim and no
             # effect was possible. Perform the first native execution under the
             # SAME canonical consumed claim and original human decision.
-            result = self.root_client.call("execute", approval_id=parent,
-                                         step_index=index, signed_envelope=signed)
+            try:
+                result = self.root_client.call("execute", approval_id=parent,
+                                             step_index=index, signed_envelope=signed)
+            except ObjectiveRootRequestDenied as denied:
+                if denied.reason_code == "OBJECTIVE_INITIAL_SIGNED_TEAMS_ROOT_PENDING":
+                    raise NativeIndependentHandoffPending("independently authenticated Root handoff pending") from denied
+                raise
         self._verify_outcome(request, parent, index, result)
         return result
 

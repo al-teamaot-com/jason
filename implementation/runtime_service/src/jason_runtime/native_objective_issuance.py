@@ -168,13 +168,20 @@ def _root_policy_material(value):
                 raise ValueError("bounded policy bytes")
             materials[field] = material
         meta = json.loads(materials["manifest_b64"])
+        if not isinstance(meta, dict):
+            raise ValueError("exact reviewed policy manifest")
         meta_policy = meta["policy"]
-        if (not isinstance(meta, dict)
+        enabled_digest_field = (
+            "enabled_sha256"
+            if meta.get("schema_version") == "jason-autotask-owner-group-activation-review-v1"
+            else "enabled_pilot_sha256"
+        )
+        if (not isinstance(meta_policy, dict)
                 or meta.get("execution_approval_required") is not True
                 or meta.get("independent_exact_signed_owner_evidence_required") is not True
                 or meta.get("standing_authority") is not False
                 or meta_policy.get("disabled_sha256") != sha256(materials["disabled_b64"]).hexdigest()
-                or meta_policy.get("enabled_pilot_sha256") != sha256(materials["enabled_b64"]).hexdigest()):
+                or meta_policy.get(enabled_digest_field) != sha256(materials["enabled_b64"]).hexdigest()):
             raise ValueError("exact reviewed policy manifest")
     except (ValueError, TypeError, KeyError, UnicodeError, RecursionError,
             binascii.Error) as exc:

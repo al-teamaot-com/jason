@@ -84,6 +84,18 @@ protected-readback snapshots** for advisory status. Missing, invalid, or
 unreadable evidence remains explicitly unknown; the board never uses these
 snapshots to grant an owner approval, close the breaker, or deploy anything.
 
+The coordinator uses the existing Root-published protected-readback snapshot
+as a higher-fidelity **advisory** production observation when it is later than
+repository documentation, verifying exact last-known-good and revalidated
+revision identity before displaying it. Freshness is based on the original
+Root revalidation time and current drift evidence: old revalidation remains
+`revalidation_required` even when the last known-good revision is known.
+When hosted on Jason, this existing renderer embeds a bounded host-provenance
+marker that the **unchanged**, hash-pinned documentation publisher carries to
+issue #526. GitHub-only refreshes preserve that later observation, expire
+stale breaker/drift assertions, and never obtain deployment authority.
+No new service or change to the immutable original publisher is required.
+
 Production documentation closeout is an accepted release gate. Failure to
 publish is not a reason to bypass that gate: the release must fail closed,
 preserve its rollback evidence, and report a separately remediable publication

@@ -131,12 +131,20 @@ def _provider_error_fields(raw: bytes) -> dict[str, str | None]:
     }
 
 
-def _provider_trace_id(headers: Any) -> str | None:
+def _provider_trace_id(headers: Any, service: str | None = None) -> str | None:
     """Return only an allowlisted provider trace identifier from response headers."""
 
     if headers is None:
         return None
     try:
+        if service == "graph.microsoft.com":
+            import re
+            raw = headers.get("request-id")
+            if isinstance(raw, str) and re.fullmatch(
+                r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", raw
+            ):
+                return raw.lower()
+            return None
         raw = headers.get("intuit_tid")
     except AttributeError:
         return None
@@ -154,6 +162,11 @@ def _http_service(url: str) -> str | None:
     return hostname.strip().lower() if hostname else None
 
 
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, hdrs, newurl):
+        return None
+
+
 class UrlLibJsonHttpTransport:
     """Small reusable JSON HTTP transport for governed connectors.
 
@@ -169,6 +182,7 @@ class UrlLibJsonHttpTransport:
         headers: Mapping[str, str],
         params: Mapping[str, Any] | None = None,
         json: Mapping[str, Any] | None = None,
+        binary_body: bytes | None = None,
         timeout_seconds: float = 30.0,
         response_metadata: MutableMapping[str, str] | None = None,
     ) -> Any:
@@ -180,7 +194,12 @@ class UrlLibJsonHttpTransport:
             )
             target = f"{target}{'&' if '?' in target else '?'}{query}"
 
-        payload = None
+        if binary_body is not None and (
+            json is not None or method.upper().strip() != "PUT"
+            or not isinstance(binary_body, bytes) or not 0 < len(binary_body) <= 8 * 1024 * 1024
+        ):
+            raise ValueError("expected one bounded binary PUT body")
+        payload = binary_body
         request_headers = {str(key): str(value) for key, value in headers.items()}
         if json is not None:
             payload = json_module.dumps(dict(json), separators=(",", ":")).encode("utf-8")
@@ -196,8 +215,12 @@ class UrlLibJsonHttpTransport:
         effective_timeout = bounded_transport_timeout(timeout_seconds)
         deadline_limited = effective_timeout < timeout_seconds
         try:
-            with urlopen(request, timeout=effective_timeout) as response:
-                provider_trace_id = _provider_trace_id(response.headers)
+            # A preauthenticated binary upload must never follow a redirect.
+            open_request = urlopen if binary_body is None else build_opener(_NoRedirect).open
+            with open_request(request, timeout=effective_timeout) as response:
+                if binary_body is not None and response.status != 201:
+                    raise ConnectorTransportError("binary create was not confirmed")
+                provider_trace_id = _provider_trace_id(response.headers, _http_service(url))
                 if provider_trace_id and response_metadata is not None:
                     response_metadata["provider_trace_id"] = provider_trace_id
                 raw = response.read()
@@ -208,7 +231,7 @@ class UrlLibJsonHttpTransport:
                 raw_error = b""
 
             provider_fields = _provider_error_fields(raw_error)
-            provider_trace_id = _provider_trace_id(exc.headers)
+            provider_trace_id = _provider_trace_id(exc.headers, _http_service(url))
             if provider_trace_id and response_metadata is not None:
                 response_metadata["provider_trace_id"] = provider_trace_id
 
@@ -218,6 +241,7 @@ class UrlLibJsonHttpTransport:
                 retry_after_seconds=_retry_after_seconds(exc.headers),
                 service=_http_service(url),
                 provider_trace_id=provider_trace_id,
+                request_kind="json",
                 **provider_fields,
             ) from exc
         except (TimeoutError, SocketTimeout) as exc:
@@ -269,10 +293,6 @@ class UrlLibJsonHttpTransport:
             )
             target = f"{target}{'&' if '?' in target else '?'}{query}"
 
-        class _NoRedirect(HTTPRedirectHandler):
-            def redirect_request(self, req, fp, code, msg, hdrs, newurl):
-                return None
-
         opener = build_opener(_NoRedirect)
         original_host = (_http_service(target) or "").casefold()
         current = target
@@ -310,11 +330,27 @@ class UrlLibJsonHttpTransport:
                     )
                     current = next_url
                     continue
+                service = _http_service(current)
+                diagnostics = {}
+                if service == "graph.microsoft.com":
+                    # Reuse the bounded JSON error-code extractor for Graph.
+                    # Do not retain error text, headers, or the response body.
+                    # Preserve existing non-Graph binary failure handling.
+                    try:
+                        raw_error = exc.read(_MAX_PROVIDER_ERROR_BODY_BYTES)
+                    except Exception:
+                        raw_error = b""
+                    diagnostics = {
+                        "provider_error_code": _provider_error_fields(raw_error)["provider_error_code"],
+                        "provider_trace_id": _provider_trace_id(exc.headers, service),
+                        "request_kind": "binary",
+                    }
                 raise ConnectorTransportError(
                     f"HTTP transport failed with status {exc.code}",
                     status_code=int(exc.code),
                     retry_after_seconds=_retry_after_seconds(exc.headers),
-                    service=_http_service(current),
+                    service=service,
+                    **diagnostics,
                 ) from exc
             except (TimeoutError, SocketTimeout) as exc:
                 if deadline_limited:

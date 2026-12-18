@@ -112,6 +112,54 @@ def test_daily_run_moves_verified_statement_and_second_run_is_idempotent(tmp_pat
     assert second["already_canonical"] == 1
 
 
+
+def test_amex_november_already_in_correct_folder_renames_once_and_skips_duplicate(tmp_path, monkeypatch):
+    client = FakeSharePoint()
+    client.items.update({
+        "issuer": {"id": "issuer", "name": "American Express", "folder": {}, "parentReference": {"id": "canonical"}},
+        "account": {"id": "account", "name": "Business Gold 41003", "folder": {}, "parentReference": {"id": "issuer"}},
+        "year": {"id": "year", "name": "2026", "folder": {}, "parentReference": {"id": "account"}},
+        "amex-existing": {"id": "amex-existing", "name": "2026-11-15.pdf", "file": {}, "parentReference": {"id": "year"}},
+        "amex-duplicate": {"id": "amex-duplicate", "name": "mail-copy.pdf", "file": {}, "parentReference": {"id": "drop"}},
+    })
+    client.children = {
+        "root": ["drop", "canonical"], "drop": ["amex-duplicate"],
+        "canonical": ["issuer"], "issuer": ["account"], "account": ["year"],
+        "year": ["amex-existing"],
+    }
+    # Sanitized structural features independently verified in the existing
+    # November 15 Amex statement. No private statement contents in source.
+    statement = (b"American Express\nAccount Ending 9-41003\nClosing Date 11/15/26\n"
+                 b"Receipt for payment\nCard reference 2019\nCard reference 2027")
+    client.data = {"amex-existing": statement, "amex-duplicate": statement}
+    monkeypatch.setattr(mod, "extract_pdf_text", lambda data: data.decode())
+    state = SQLiteFinancialStatementState(tmp_path / "state.sqlite3")
+    now = datetime(2026, 12, 7, 10, 0, tzinfo=timezone.utc)
+    worker = FinancialStatementMaintenance(
+        client=client, state=state, tenant_id="tenant", drive_id="drive",
+        now=lambda: now, audit=FakeAudit(),
+    )
+
+    first = worker.run_once(now=now)
+    assert first["success"] is True
+    assert first["moved"] == 1 and first["duplicates"] == 1
+    assert client.moves == [("amex-existing", "year", "AmericanExpress-1003-112026.pdf")]
+    assert client.created == 0
+    assert len(client.data) == 2
+    second = worker.run_once(now=now)
+    assert second["success"] is True
+    assert second["moved"] == 0 and second["already_canonical"] == 1
+    assert second["duplicates"] == 1
+    assert len(client.moves) == 1 and len(client.data) == 2
+    assert state.verify_event_chain()
+
+
+def test_receipt_without_statement_period_is_not_treated_as_financial_statement():
+    assert classify_statement(
+        "American Express\nReceipt of payment\nAccount Ending 9-41003\nPaid 11/15/26"
+    ) is None
+
+
 def test_tick_waits_until_0500_eastern_and_runs_once(tmp_path, monkeypatch):
     client = FakeSharePoint()
     monkeypatch.setattr(mod, "extract_pdf_text", lambda data: data.decode())

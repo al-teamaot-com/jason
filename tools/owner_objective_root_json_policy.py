@@ -67,12 +67,21 @@ def exact_registry(raw, policy_id):
         reg = root_json.RegisteredPolicy(row["policy_id"], Path(row["target"]),
                                          row["consumer"], row["maximum_bytes"])
         need(row["policy_id"] not in seen and row["validator"] in
-             {"teams.workflow.v1"} and isinstance(row["protected_services"], list)
+             {"teams.workflow.v1", "autotask.owner.group.v1"}
+             and isinstance(row["protected_services"], list)
              and 1 <= len(row["protected_services"]) <= 12
              and len(set(row["protected_services"])) == len(row["protected_services"])
              and row["consumer"] not in row["protected_services"]
              and all(isinstance(name, str) and re.fullmatch(r"jason-[a-z0-9-]+|openbao", name)
                      for name in row["protected_services"]), "REGISTRY_ENTRY")
+        if row["validator"] == "autotask.owner.group.v1":
+            need(row["policy_id"] == "aot-jason-autotask-owner-group-v1"
+                 and row["target"] ==
+                    "/etc/jason-owner-release/coordinated-readback/autotask-owner-group-authority.json"
+                 and row["consumer"] == "jason-runtime"
+                 and row["maximum_bytes"] <= 4096
+                 and "jason-mcp-pilot" in row["protected_services"],
+                 "AUTOTASK_OWNER_GROUP_EXACT_TARGET")
         seen.add(reg.policy_id)
     need(policy_id in seen, "UNREGISTERED_POLICY")
     return next(row for row in doc["policies"] if row["policy_id"] == policy_id)
@@ -84,22 +93,47 @@ def reviewed_bundle(entry, bundle):
     manifest, disabled, enabled = [raw64(bundle[k]) for k in
                                    ("manifest_b64", "disabled_b64", "enabled_b64")]
     meta = json.loads(manifest)
+    need(isinstance(meta, dict), "MANIFEST_OBJECT")
+    group_policy = entry["validator"] == "autotask.owner.group.v1"
+    expected_manifest = ("jason-autotask-owner-group-activation-review-v1"
+                         if group_policy else
+                         "jason-universal-teams-policy-activation-review-v1")
+    expected_hash_field = ("enabled_sha256" if group_policy else
+                           "enabled_pilot_sha256")
+    expected_internal = not group_policy
+    settings = meta.get("policy") if isinstance(meta.get("policy"), dict) else {}
     need(isinstance(meta, dict) and meta.get("schema_version") ==
-         "jason-universal-teams-policy-activation-review-v1" and
+         expected_manifest and
          meta.get("execution_approval_required") is True and
          meta.get("independent_exact_signed_owner_evidence_required") is True and
          meta.get("standing_authority") is False and
          meta.get("provider_writes_prior_to_approval_allowed") is False and
-         meta.get("allowed_running_service_to_restart_only_if_approved") == entry["consumer"] and
-         meta.get("policy", {}).get("destination") == entry["target"] and
-         meta["policy"].get("required_uid") == 0 and
-         meta["policy"].get("required_gid") == 0 and
-         meta["policy"].get("required_mode") == "0444" and
-         meta["policy"].get("internal_canary_only") is True and
-         meta["policy"].get("approval_authority_is_not_modified") is True and
-         meta["policy"].get("disabled_sha256") == sha(disabled) and
-         meta["policy"].get("enabled_pilot_sha256") == sha(enabled),
+         meta.get("allowed_running_service_to_restart_only_if_approved") ==
+             entry["consumer"] and
+         settings.get("destination") == entry["target"] and
+         settings.get("required_uid") == 0 and
+         settings.get("required_gid") == 0 and
+         settings.get("required_mode") == "0444" and
+         settings.get("internal_canary_only") is expected_internal and
+         settings.get("approval_authority_is_not_modified") is True and
+         settings.get("disabled_sha256") == sha(disabled) and
+         settings.get(expected_hash_field) == sha(enabled),
          "EXACT_REVIEWED_MANIFEST")
+    if group_policy:
+        try:
+            before, after = json.loads(disabled), json.loads(enabled)
+        except (TypeError, ValueError) as exc:
+            raise PermissionError("ROOT_JSON_OBJECTIVE_AUTOTASK_GROUP_JSON") from exc
+        need(isinstance(before, dict) and isinstance(after, dict)
+             and before.get("enabled") is False
+             and after.get("enabled") is True
+             and {k: v for k, v in before.items() if k != "enabled"} ==
+                 {k: v for k, v in after.items() if k != "enabled"}
+             and after.get("policy_id") == entry["policy_id"]
+             and after.get("capability") == "service.entity.mutate"
+             and after.get("approval_required") is True
+             and after.get("provider_execution_uses_jason_service_identity") is True,
+             "AUTOTASK_GROUP_EXACT_DISABLED_ENABLED_PAIR")
     review = root_json.ReviewedPolicy(
         root_json.RegisteredPolicy(entry["policy_id"], Path(entry["target"]),
                                    entry["consumer"], entry["maximum_bytes"]),
@@ -168,13 +202,29 @@ def profile(plan):
                 scope_sha256=plan.digest, manifest_sha256=plan.digest,
                 action_id=ACTION, scope_schema_id=SCHEMA,
                 selection_policy_sha256=sha(p.canonical(plan.bundle)))
-    return ReviewedNativeProfile(
-        COMPONENT, cfg["policy_digest"], "Activate reviewed Root JSON workflow policy",
-        "Install disabled policy; restart only the existing Runtime once; activate exact "
-        "reviewed internal pilot; verify live effective file and protected peers. "
-        "Policy=" + r.registration.policy_id + "; manifest=" + r.manifest_sha256 + ".",
+    group = plan.registry["validator"] == "autotask.owner.group.v1"
+    purpose = ("Activate approved AOT Autotask Owner-group eligibility policy" if group
+               else "Activate reviewed Root JSON workflow policy")
+    explanation = (
+        ("Install disabled Root group policy, restart only Runtime once, enable exact "
+         "AOT_Jason_Owners member eligibility for governed Autotask API actions, "
+         "and verify the effective file and protected peers. Every provider mutation "
+         "still requires its own authorization. " if group else
+         "Install disabled policy; restart only the existing Runtime once; activate exact "
+         "reviewed internal pilot; verify live effective file and protected peers. ")
+        + "Policy=" + r.registration.policy_id + "; manifest=" + r.manifest_sha256 + "."
+    )
+    risk = (
+        "Changes Owner-group eligibility, NOT Autotask service-account permissions, "
+        "customer rights or approval controls; no provider write or new service. "
+        "Restore reviewed disabled group policy on failure." if group else
         "No new approval/sender, permission, provider write, client change, image "
-        "release or Ticket Core mutation. Restore reviewed disabled policy on failure.",
+        "release or Ticket Core mutation. Restore reviewed disabled policy on failure."
+    )
+    return ReviewedNativeProfile(
+        COMPONENT, cfg["policy_digest"], purpose,
+        explanation,
+        risk,
         (dict(capability_name=CONTRACT[0], capability_version=CONTRACT[1],
               arguments=args),), maximum_lifetime_seconds=900)
 
@@ -185,7 +235,19 @@ class SignedRootJsonPolicyDecision(a.SignedAuthorityEnrollmentDecision):
     _admission = staticmethod(admission)
 
 
-def _policy_probe_script():
+def _policy_probe_script(registration):
+    if registration["validator"] == "autotask.owner.group.v1":
+        path = repr(registration["target"])
+        return (
+            "import hashlib,json\n"
+            "from pathlib import Path\n"
+            "from jason_runtime.autotask_owner_group_policy import validate_group_policy\n"
+            "raw=Path(" + path + ").read_bytes()\n"
+            "doc=json.loads(raw)\n"
+            "policy=validate_group_policy(doc)\n"
+            "print(json.dumps({'sha256':hashlib.sha256(raw).hexdigest(),"
+            "'enabled':policy.enabled},sort_keys=True))\n"
+        )
     return (
         "import hashlib,json,sys\n"
         "from jason_runtime.teams_workflow_configuration import TeamsWorkflowConfiguration,"
@@ -231,10 +293,22 @@ class RootJsonPolicyHost(ticket.TicketCoreReleaseHost):
         return observed
 
     def _validate_live_policy(self, raw, registration):
-        need(registration["validator"] == "teams.workflow.v1" and
-             registration["consumer"] == "jason-runtime",
+        need(registration["consumer"] == "jason-runtime",
              "REGISTERED_RUNTIME_PARSER")
-        script = (
+        if registration["validator"] == "autotask.owner.group.v1":
+            script = (
+                "import hashlib,json,sys\n"
+                "from jason_runtime.autotask_owner_group_policy import validate_group_policy\n"
+                "raw=sys.stdin.buffer.read(4097)\n"
+                "assert 0<len(raw)<=4096\n"
+                "policy=validate_group_policy(json.loads(raw))\n"
+                "print(json.dumps({'raw_sha256':hashlib.sha256(raw).hexdigest(),"
+                "'enabled':policy.enabled}))\n"
+            )
+        else:
+            need(registration["validator"] == "teams.workflow.v1",
+                 "REGISTERED_RUNTIME_PARSER")
+            script = (
             "import hashlib,json,sys\n"
             "from jason_runtime.teams_workflow_configuration import TeamsWorkflowConfiguration\n"
             "raw=sys.stdin.buffer.read(131073)\n"
@@ -261,6 +335,14 @@ class RootJsonPolicyHost(ticket.TicketCoreReleaseHost):
              isinstance(bundle.get("policy_id"), str), "POLICY_SELECTION")
         entry = self._registry(bundle["policy_id"])
         review = reviewed_bundle(entry, bundle)
+        if entry["validator"] == "autotask.owner.group.v1":
+            expected = json.loads(install.git(
+                "show", self.candidate + ":config/autotask-owner-group-authority.json"
+            ))
+            need(json.loads(review.enabled) == expected and
+                 review.registration.target.name ==
+                    "autotask-owner-group-authority.json",
+                 "AUTOTASK_OWNER_GROUP_BOUND_TO_REVIEWED_SOURCE")
         self._validate_live_policy(review.disabled, entry)
         self._validate_live_policy(review.enabled, entry)
         need(root_json._verified_existing(review.registration.target,
@@ -315,7 +397,7 @@ class RootJsonPolicyHost(ticket.TicketCoreReleaseHost):
     def _effective(self, plan, name):
         need(name == plan.review().registration.consumer, "REGISTERED_CONSUMER")
         response = json.loads(self._docker("exec", "--user", "1000:1000",
-            name, "python3", "-B", "-c", _policy_probe_script(), timeout=25))
+            name, "python3", "-B", "-c", _policy_probe_script(plan.registry), timeout=25))
         need(type(response.get("enabled")) is bool, "EFFECTIVE_POLICY_STATE")
         return response["sha256"]
 
@@ -431,6 +513,45 @@ def _recover_policy(plan, host, reference):
     return "disabled_rollback_verified"
 
 
+def _publication_schema_validator(registration):
+    if registration["validator"] == "autotask.owner.group.v1":
+        from uuid import UUID
+        fields = {
+            "schema_version", "policy_id", "enabled", "organization_id",
+            "microsoft_tenant_id", "bound_owner_policy_id",
+            "owner_group_name", "owner_group_object_id", "capability",
+            "approval_required", "provider_execution_uses_jason_service_identity",
+        }
+        def validate(row):
+            need(isinstance(row, dict) and set(row) == fields
+                 and row["schema_version"] == "1.0"
+                 and row["policy_id"] == registration["policy_id"]
+                 and type(row["enabled"]) is bool
+                 and row["organization_id"] == "aot"
+                 and row["bound_owner_policy_id"] == "aot-jason-owner-exact-entra-v1"
+                 and row["capability"] == "service.entity.mutate"
+                 and row["approval_required"] is True
+                 and row["provider_execution_uses_jason_service_identity"] is True
+                 and isinstance(row["owner_group_name"], str)
+                 and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{2,79}",
+                                  row["owner_group_name"]) is not None,
+                 "AUTOTASK_OWNER_GROUP_SCHEMA")
+            for name in ("microsoft_tenant_id", "owner_group_object_id"):
+                value = row[name]
+                try:
+                    correct = isinstance(value, str) and str(UUID(value)) == value
+                    correct = correct and UUID(value).int != 0
+                except (ValueError, TypeError, AttributeError):
+                    correct = False
+                need(correct, "AUTOTASK_OWNER_GROUP_UUID")
+        return validate
+    return lambda row: root_json.need(
+        set(row) == {"schema_version", "policy_version", "enabled",
+                     "calendar", "reminder_business_minutes",
+                     "escalation_business_minutes", "fallback_email",
+                     "events", "templates"}, "TEAMS_WORKFLOW_SCHEMA")
+
+
 def dispatch_publication_handoff(pins, body):
     """The unchanged root executor supplies a signed retained Teams claim.
 
@@ -491,11 +612,7 @@ def dispatch_publication_handoff(pins, body):
             review = plan.review()
             outcome = root_json.apply_reviewed_policy(
             review,
-            schema_validator=lambda row: root_json.need(
-                set(row) == {"schema_version", "policy_version", "enabled",
-                  "calendar", "reminder_business_minutes",
-                  "escalation_business_minutes", "fallback_email",
-                  "events", "templates"}, "TEAMS_WORKFLOW_SCHEMA"),
+            schema_validator=_publication_schema_validator(plan.registry),
             verify_signed_claim=lambda manifest: reference["claim_id"]
                 if manifest == review.manifest_sha256 else
                 (_ for _ in ()).throw(PermissionError("EXACT_MANIFEST_MISMATCH")),

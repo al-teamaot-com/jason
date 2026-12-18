@@ -262,7 +262,20 @@ class UniversalTeamsApprovalInteractionFlow:
                 'organization_id': original.organization_id, 'channel_response_id': channel_response_id},
             decided_at=now)
         if response.approver_identity_id == original.principal_id:
-            raise PermissionError('requester cannot approve their own universal plan')
+            # The sole licensed Owner may explicitly request and separately
+            # sign an exact, single-step plan only on an Owner-only route
+            # whose policy expressly permits it. Generic self approval, service
+            # requests, multi-step plans, and all unsigned votes remain denied.
+            if (self.policy is None or not self.policy.is_registry_policy()
+                    or original.requester_kind != 'human'
+                    or original.permission_mode != 'execute'
+                    or len(self.requests.steps(approval_id)) != 1
+                    or response.approver_identity_id not in self.policy.candidates(
+                        organization_id=original.organization_id,
+                        capability=original.capability_name,
+                        requester_id=original.principal_id,
+                        requested_mode=original.permission_mode)):
+                raise PermissionError('requester cannot approve their own universal plan')
         # The human must be authorized for every reviewed step, not just the first.
         for step in self.requests.steps(approval_id):
             if self.policy is not None:

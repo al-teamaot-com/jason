@@ -94,10 +94,11 @@ def descriptor(row, *, now, policy, retained_point=False):
     max_archive = policy["maximum_archive_bytes_per_container"]
     name = row.get("Name", "")[1:]
     m = NAME.fullmatch(name)
-    # Newer scoped rollback names are valid retained points. Keep the legacy
-    # admission format for retirement targets until their recovery-reference
-    # schemas have been separately reconciled. No caller-selected name.
-    if m is None and policy["schema_version"] == "2.0" and retained_point:
+    # V2 retains the existing exact age, source, archive-size and stopped-state
+    # gates for newer scoped names. Native execution separately verifies all
+    # Root references, surviving service receipts, archive/cold restoration,
+    # immutable Owner scope and current Docker identity before removal.
+    if m is None and policy["schema_version"] == "2.0":
         m = ROLE_NAME.fullmatch(name)
     if m is None:
         return None

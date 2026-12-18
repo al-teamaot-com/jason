@@ -68,6 +68,7 @@ class GovernedSharePointConnector:
         "knowledge.document.search",
         "knowledge.document.metadata.read",
         "knowledge.document.content.read",
+        "knowledge.document.hash.read",
     })
 
     _required = {
@@ -75,6 +76,7 @@ class GovernedSharePointConnector:
         "knowledge.document.search": frozenset({"site_id", "drive_id"}),
         "knowledge.document.metadata.read": frozenset({"site_id", "drive_id", "item_id"}),
         "knowledge.document.content.read": frozenset({"site_id", "drive_id", "item_id"}),
+        "knowledge.document.hash.read": frozenset({"site_id", "drive_id", "item_id"}),
     }
 
     def _tenant(self, context: ConnectorContext) -> str:
@@ -138,9 +140,16 @@ class GovernedSharePointConnector:
         args = request.arguments
         allowed = self._required[operation]
         optional = frozenset({"folder_id"}) if operation == "knowledge.document.search" else frozenset()
+        if operation in {"knowledge.library.search", "knowledge.document.search"}:
+            optional |= {"_complete_listing"}
         if not isinstance(args, Mapping) or set(args) - (allowed | optional) or not allowed.issubset(args):
             raise ValueError("Exact document selectors required; arbitrary Graph arguments are prohibited")
-        for key in allowed | optional:
+        full_listing = args.get("_complete_listing", False)
+        if "_complete_listing" in args and (full_listing is not True
+                or request.context.requester_kind != "service"
+                or "aot-document-duplicate-check-v1" not in request.context.policy_ids):
+            raise PermissionError("complete listing is restricted to the approved duplicate workload")
+        for key in (allowed | optional) - {"_complete_listing"}:
             if key in args and (not isinstance(args[key], str) or not args[key]):
                 raise ValueError("Document selector must be a nonempty string")
 
@@ -171,14 +180,21 @@ class GovernedSharePointConnector:
         })
         if operation == "knowledge.library.search":
             data: Mapping[str, Any] = self.reader.list_libraries(
-                tenant_id=tenant_id, site_id=site_id)
+                tenant_id=tenant_id, site_id=site_id, **({"all_pages": True} if full_listing else {}))
         elif operation == "knowledge.document.search":
             data = self.reader.list_children(
                 tenant_id=tenant_id, site_id=site_id, drive_id=drive_id,
-                folder_id=args.get("folder_id"))
+                folder_id=args.get("folder_id"), **({"all_pages": True} if full_listing else {}))
         elif operation == "knowledge.document.metadata.read":
             data = {"item": self.reader.read_metadata(
                 tenant_id=tenant_id, site_id=site_id, drive_id=drive_id, item_id=item_id)}
+        elif operation == "knowledge.document.hash.read":
+            # Hash inside the existing bounded provider adapter. No document
+            # contents are returned or released to an agent or requester.
+            contents = self.reader.read_bytes(
+                tenant_id=tenant_id, site_id=site_id, drive_id=drive_id, item_id=item_id, all_pages=True)
+            data = {"sha256": hashlib.sha256(contents).hexdigest(), "byte_length": len(contents),
+                    "site_id": site_id, "drive_id": drive_id, "item_id": item_id}
         else:
             # This can only be activated with an explicit document-content release
             # classification and bounded evidence handling in the orchestrator.

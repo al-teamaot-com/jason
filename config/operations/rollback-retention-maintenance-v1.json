@@ -1,0 +1,11 @@
+{
+  "schema_version": "1.0",
+  "retain_newest_per_category": 2,
+  "exact_removals": 29,
+  "minimum_stopped_age_days": 0,
+  "maximum_archive_bytes_per_container": 1073741824,
+  "archive_and_cold_restore_required": true,
+  "exact_authenticated_owner_approval_required": true,
+  "preserve_images_and_volumes": true,
+  "original_container_id_recreation_supported": false
+}

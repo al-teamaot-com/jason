@@ -91,8 +91,17 @@ class SQLitePlaybookAutonomyApprovalStore:
     );
     """
 
-    def __init__(self, path: str | Path) -> None:
+    def __init__(self, path: str | Path, *, read_only: bool = False) -> None:
         self.path = Path(path)
+        if read_only:
+            # Auxiliary consumers must see revocation without provisioning,
+            # migrating or changing the permissions of the owner's store.
+            if self.path.is_symlink() or not self.path.is_file():
+                raise PermissionError("existing promotion store required")
+            self._connection = sqlite3.connect(
+                self.path.absolute().as_uri() + "?mode=ro", uri=True, isolation_level=None)
+            self._connection.row_factory = sqlite3.Row
+            return
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._connection = sqlite3.connect(str(self.path), timeout=10.0, isolation_level=None)
         self._connection.row_factory = sqlite3.Row

@@ -21,9 +21,10 @@ class MicrosoftSharePointRuntime:
 
 def build_microsoft_sharepoint_runtime(*, boundary_db: Path, openbao_url: str,
                                        role_id_path: Path, secret_id_path: Path,
-                                       transport: UrlLibJsonHttpTransport) -> MicrosoftSharePointRuntime:
+                                       transport: UrlLibJsonHttpTransport,
+                                       read_only_boundary: bool = False) -> MicrosoftSharePointRuntime:
     """Build an isolated SharePoint writer; missing consent/secret fails closed."""
-    store = SQLiteClientBoundaryStore(boundary_db)
+    store = SQLiteClientBoundaryStore(boundary_db, read_only=read_only_boundary)
     boundaries = SQLiteClientBoundaryRepository(store)
     secrets = OpenBaoSecretResolver(base_url=openbao_url, role_id_path=role_id_path, secret_id_path=secret_id_path)
     credentials = OpenBaoMicrosoftCredentialSource(secrets=secrets)

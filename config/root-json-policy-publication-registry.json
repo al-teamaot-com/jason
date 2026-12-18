@@ -13,6 +13,19 @@
         "jason-pmv4-ticket-core",
         "openbao"
       ]
+    },
+    {
+      "policy_id": "aot-jason-autotask-owner-group-v1",
+      "target": "/etc/jason-owner-release/coordinated-readback/autotask-owner-group-authority.json",
+      "consumer": "jason-runtime",
+      "validator": "autotask.owner.group.v1",
+      "maximum_bytes": 4096,
+      "protected_services": [
+        "jason-mcp-pilot",
+        "jason-teams-gateway",
+        "jason-pmv4-ticket-core",
+        "openbao"
+      ]
     }
   ]
 }

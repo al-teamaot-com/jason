@@ -149,7 +149,7 @@ def test_reservation_is_minimum_delta_and_preserves_every_other_setting():
     assert before["max_stopped_rollback_containers"]==27
     assert p.reserve_capacity(before,inventory_count=26,free_slots=2,policy=RESERVATION)["max_stopped_rollback_containers"]==28
 
-@pytest.mark.parametrize("limit,count,slots",[(35,35,1),(33,33,3),(27,27,3),(27,25,2),(27,28,1),(27,27,True),(27,-1,2)])
+@pytest.mark.parametrize("limit,count,slots",[(37,37,1),(36,36,2),(35,35,3),(33,33,4),(27,27,3),(27,25,2),(27,28,1),(27,27,True),(27,-1,2)])
 def test_reservation_cannot_exceed_ceiling_or_reserve_unnecessary_slots(limit,count,slots):
     with pytest.raises(PermissionError):
         p.reserve_capacity({"max_stopped_rollback_containers":limit},inventory_count=count,free_slots=slots,policy=RESERVATION)
@@ -157,7 +157,7 @@ def test_reservation_cannot_exceed_ceiling_or_reserve_unnecessary_slots(limit,co
 def test_configured_canary_one_slot_maintains_native_limit_until_separate_exact_owner_approval():
     # The reviewed configuration is a ceiling, not a change to Root's live
     # desired policy, an Owner consent, or permission to remove a container.
-    assert RESERVATION["maximum_stopped_rollback_containers"] == 35
+    assert RESERVATION["maximum_stopped_rollback_containers"] == 37
     assert RESERVATION["maximum_increase_per_transaction"] == 2
     assert p.reserve_capacity({"max_stopped_rollback_containers":33},inventory_count=33,free_slots=2,policy=RESERVATION)["max_stopped_rollback_containers"] == 35
     assert RESERVATION["exact_authenticated_owner_approval_required"] is True
@@ -170,8 +170,18 @@ def test_configured_canary_one_slot_maintains_native_limit_until_separate_exact_
                                   policy=RESERVATION)
     assert proposed == {**live,"max_stopped_rollback_containers":35}
     assert live["max_stopped_rollback_containers"] == 34
+    # One separately authorized slot is allowed by configuration, never applied here.
+    current = {**live, "max_stopped_rollback_containers": 35}
+    assert p.reserve_capacity(current, inventory_count=35, free_slots=1,
+                              policy=RESERVATION) == {**current, "max_stopped_rollback_containers": 36}
+    assert current["max_stopped_rollback_containers"] == 35
+    # The separately approved MCP-only release permits one more slot, never more.
+    current_36 = {**live, "max_stopped_rollback_containers": 36}
+    assert p.reserve_capacity(current_36, inventory_count=36, free_slots=1,
+                              policy=RESERVATION) == {**current_36, "max_stopped_rollback_containers": 37}
+    assert current_36["max_stopped_rollback_containers"] == 36
     with pytest.raises(PermissionError, match="RESERVATION_CEILING_OR_UNNEEDED"):
-        p.reserve_capacity(live, inventory_count=34, free_slots=2,
+        p.reserve_capacity(live, inventory_count=34, free_slots=3,
                            policy=RESERVATION)
 
 
@@ -443,3 +453,62 @@ def test_reviewed_native_operations_share_source_continuity_guard():
     assert native.count('planner["verify_source_continuity"]')==2
     assert 'PROTECTED_SOURCE_ADVANCED' not in schedule
     assert 'PROTECTED_SOURCE_ADVANCED' in native  # unrelated older modes stay strict
+
+
+def _v2_scoped_row(date, index, *, role="runtime", stopped=None):
+    r = row(role, date, index, image=format(index % 16, "x"))
+    r["Name"] = f"/jason-{role}-rollback-scoped-pmv4c-{index:012x}"
+    r["Created"] = f"{date[:4]}-{date[4:6]}-{date[6:]}T12:00:00Z"
+    if stopped is not None:
+        r["State"]["FinishedAt"] = stopped
+    return r
+
+
+def test_v2_scoped_historical_names_preserve_verified_service_floor():
+    old = [_v2_scoped_row("20261110", 51), _v2_scoped_row("20261111", 52)]
+    survivors = [_v2_scoped_row("20261125", 53), _v2_scoped_row("20261126", 54)]
+    proofs = {r["Id"]: verified(r) for r in survivors}
+    result = verified_plan(old + survivors, proofs, free_slots=2)
+    assert [item["target"]["id"] for item in result["retirements"]] == [r["Id"] for r in old]
+    assert all(item["cold_restore_required"] is True for item in result["retirements"])
+    assert all(set(item["retained_verified_receipts"]) == set(proofs) for item in result["retirements"])
+    assert set(result["after_names"]) == {r["Name"][1:] for r in survivors}
+    assert result["original_docker_id_recreation_supported"] is False
+    # V1 remains unchanged: a newer scoped spelling is not a V1 retirement target.
+    assert p.descriptor(old[0], now=NOW, policy=POLICY) is None
+
+
+def test_v2_scoped_reference_denial_does_not_retire_foreign_target():
+    old = [_v2_scoped_row("20261110", 61), _v2_scoped_row("20261111", 62)]
+    survivors = [_v2_scoped_row("20261125", 63), _v2_scoped_row("20261126", 64)]
+    proofs = {r["Id"]: verified(r) for r in survivors}
+    first = p.descriptor(old[0], now=NOW, policy=V2)
+    assert first is not None and p.unexpected_references(
+        {"active_rollback_plan": first["id"]}, first, allow_historical_inventory=True)
+    with pytest.raises(PermissionError, match="INSUFFICIENT_VERIFIED_HISTORICAL_POINTS"):
+        verified_plan(old + survivors, proofs, free_slots=2, excluded_ids={old[0]["Id"]})
+    allowed = verified_plan(old + survivors, proofs, free_slots=1, excluded_ids={old[0]["Id"]})
+    assert [x["target"]["id"] for x in allowed["retirements"]] == [old[1]["Id"]]
+
+
+@pytest.mark.parametrize("change", ["recent_created", "recent_stopped", "malformed_created",
+    "source_missing", "running", "named_volume", "auto_remove", "archive_oversize", "malformed_name"])
+def test_v2_scoped_target_fail_closed_for_unsafe_evidence(change):
+    r = _v2_scoped_row("20261110", 71)
+    if change == "recent_created": r["Created"] = "2026-11-26T12:00:00Z"
+    elif change == "recent_stopped": r["State"]["FinishedAt"] = "2026-11-26T12:00:00Z"
+    elif change == "malformed_created": r.pop("Created")
+    elif change == "source_missing": r["Config"]["Labels"].clear()
+    elif change == "running": r["State"]["Running"] = True
+    elif change == "named_volume": r["Mounts"] = [{"Type": "volume"}]
+    elif change == "auto_remove": r["HostConfig"]["AutoRemove"] = True
+    elif change == "archive_oversize": r["SizeRootFs"] = V2["maximum_archive_bytes_per_container"]
+    elif change == "malformed_name": r["Name"] = "/jason-runtime-rollback-../foreign"
+    assert p.descriptor(r, now=NOW, policy=V2) is None
+
+
+def test_v2_scoped_missing_second_verified_recovery_point_denies_retirement():
+    old = [_v2_scoped_row("20261110", 81), _v2_scoped_row("20261111", 82)]
+    survivors = [_v2_scoped_row("20261125", 83), _v2_scoped_row("20261126", 84)]
+    with pytest.raises(PermissionError, match="INSUFFICIENT_VERIFIED_HISTORICAL_POINTS"):
+        verified_plan(old + survivors, {survivors[0]["Id"]: verified(survivors[0])}, free_slots=2)

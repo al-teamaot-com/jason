@@ -631,6 +631,25 @@ When complete, document the implementation, tests, capability changes, and remai
 
 ---
 
+### TODO-OPS-015 — Monthly client address and location confirmation
+
+- **Priority:** P2
+- **Status:** Proposed
+- **Risk level:** Moderate
+- **Idea:** Establish a monthly process to confirm the current physical/service addresses and locations of active AOT clients, including multiple locations where applicable.
+- **Why it matters:** Reliable client locations support accurate service delivery and reduce reliance on stale or inconsistent records.
+- **Why not now:** The monthly process, authoritative confirmation sources, and operational verification have not yet been established.
+- **Prerequisites:** Identify active clients and locations; reuse existing authorized Autotask, IT Glue, and other suitable records; identify reliable evidence for confirming current addresses; and reuse an existing permitted scheduler, workflow, and audit record where practical.
+- **Autonomous engineering readiness:** Not reviewed
+- **Approved scope:** Record and evaluate this to-do. Existing authorization and client communication policies continue to govern any future client outreach or changes to records.
+- **Authority basis:** AOT Owner requested this to-do on 2026-12-16. The request does not itself establish a live schedule or authorize production deployment.
+- **Required capabilities:** Monthly review of in-scope clients and their locations; evidence-backed confirmation of each address; last-confirmed date and source; visibility of missing, conflicting, or unconfirmed addresses; and follow-up through the existing governed workflow. Matching two internal systems alone must not be treated as proof that an address is still current.
+- **Acceptance test:** Demonstrate a monthly review, including a client with multiple locations, that records which addresses were confirmed and when, identifies those needing follow-up, handles authorized corrections or outreach through existing policies, and produces a usable staff-facing result. Verify an actual completed review before marking this item implemented.
+- **Open questions:** Which existing sources or client-confirmation methods are authoritative for each location, and how should unresolved exceptions be routed?
+- **Decision owner:** AOT Owner / Technology Steward
+- **Review trigger:** Review through the existing TODO process as soon as the appropriate sources and workflow can be identified.
+- **Related idea:** [Client/account master-data reconciliation](https://github.com/al-teamaot-com/jason/issues/877#issuecomment-5981613306).
+
 ## Internal knowledge and documentation controls
 
 ### TODO-KNOW-001 — AOT-wide IT Glue internal knowledge scope
@@ -693,6 +712,35 @@ When complete, document the implementation, tests, capability changes, and remai
 - **Decision owner:** Jason Governance Authority / Technology Steward
 - **Review trigger:** Complete typed-override acceptance and then standardize lifecycle cards/delivery evidence.
 - **Implementation evidence:** Jason Release Manager release-18f9e070c9e674d8 reached closed; production SHA 18f9e070c9e674d88bedc097b88875fd40d082b9.
+### TODO-COMM-008 — Complete reusable Microsoft Teams integration
+
+- **Priority:** P1
+- **Status:** Proposed — Owner expanded scope 2026-12-10
+- **Risk level:** High overall; determine risk and authority separately for each operation.
+- **Idea:** Provide one reusable, governed Teams integration that can understand a request and fulfill it through the supported Microsoft Teams and related Microsoft 365 capabilities we may need now or in the future. Live user presence is the initial identified gap, not the boundary of this item.
+- **Why it matters:** Avoid spending weeks adding individual features or creating separate one-off scripts, workflows, or services whenever a new Teams need arises.
+- **Required approach:** Inventory the complete relevant provider capability surface, reuse the existing Jason/Microsoft 365 connectors and shared runtime, and describe supported operations, schemas, routing, permissions, and limits in the existing configuration/capability registry. Reuse existing mechanisms before adding the smallest necessary shared implementation.
+- **Coverage to assess and support where the provider and approved access allow:**
+  - User presence and context: availability/activity, status messages, profiles, identity resolution, and relevant availability information.
+  - Conversations and messaging: one-to-one/group chats, teams/channels/threads, search/history, sending/replying/editing/deleting, mentions, reactions, formatting, attachments, and delivery/read information where available.
+  - Teams and channel management: discovery, creation/configuration, membership/roles, lifecycle, moderation, and applicable administrative controls.
+  - Files and shared content: discover/read/upload/update/share Teams-associated files through the existing SharePoint/OneDrive integration and its own access boundaries.
+  - Meetings and calendars: scheduling/updates, invitations, meeting information, participation/attendance, meeting chat, recordings, transcripts, and other supported meeting artifacts.
+  - Interactive work: rich messages/cards, notifications, approvals, information requests, and continuation through the existing shared Teams workflow and approval services.
+  - Calling and media: supported voice/video/calling and related controls; reuse the existing Teams voice workstream rather than introducing a second implementation.
+  - Events and operational support: supported change notifications/subscriptions, pagination, batching, throttling/retries, error interpretation, and evidence/readback using existing infrastructure.
+- **Coverage record:** For each feature family and operation, record its native API/connector support, required delegated/application permissions, licensing/tenant prerequisites, read/write risk, available implementation, and actual verification state. Explicitly identify unsupported or provider-restricted features; do not claim that every Teams UI feature has an API.
+- **Future extension rule:** An additional operation already supported by the shared mechanism should be enabled through validated configuration/registry metadata, not a new feature-specific project or application rebuild. A genuinely missing mechanism requires a bounded shared change. Do not expose unrestricted arbitrary API calls or allow configuration to grant itself authority.
+- **Why not now:** Current connected Teams tools omit live presence, and complete capability/permission coverage has not been verified. This item records the requested P1 outcome for prioritization.
+- **Prerequisites:** Existing Entra identity resolution, reusable Microsoft 365 adapters, typed capability schemas, approved provider permissions, and existing identity, audience/client isolation, audit, approval, and release controls.
+- **Autonomous engineering readiness:** Not reviewed
+- **Approved scope:** Record the expanded P1 backlog objective. This entry does not authorize implementation, broad permission grants, messaging, destructive administration, or production activation.
+- **Authority basis:** Al requested Teams user-status visibility as P1 on 2026-12-10, then explicitly expanded the same item to include any/all Teams features we could need in the future and avoid repeated individual feature projects.
+- **Acceptance test:** Verify the coverage inventory and actual per-operation state; demonstrate live presence plus representative authorized messaging, file, meeting, and membership operations through the same governed request path. Prove a further supported operation can be added through the existing validated configuration/registry mechanism. Test permission/client boundaries and provider limits, and verify actual provider results. Do not mark full coverage complete while supported in-scope operations remain unavailable or unverified.
+- **Relationship to existing roadmap:** Reuse TODO-COMM-004 for Teams interaction/approvals and TODO-CONN-004 for Teams connection/security foundations. TODO-COMMS-004 continues to own the Teams voice-conversation work package; this item owns complete coverage and reusable access, without duplicating those workstreams.
+- **Decision owner:** AOT Owner / Al Davis
+- **Review trigger:** Prioritization of P1 Teams integration work, or discovery of another missing Teams operation.
+
 ### TODO-COMM-003 — Secure client portal messaging
 
 - **Priority:** P2

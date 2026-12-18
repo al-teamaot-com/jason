@@ -593,6 +593,72 @@ class DevelopmentReleaseCoordinatorTests(unittest.TestCase):
                 main,
             )
 
+    def test_native_root_readback_overrides_older_docs_with_fresh_guard(self):
+        from datetime import datetime, timezone
+        now = datetime(2026, 10, 18, 11, 5, tzinfo=timezone.utc)
+        sha = "b" * 40
+        document = {"revision": "a" * 40, "observed_at": "2026-10-17T11:00:00Z",
+                    "status": "revalidation_required"}
+        control = {
+            "last_revalidation": {"complete": True, "revision": sha, "host_revision": sha,
+                                  "host_release": "/opt/jason/releases/" + sha,
+                                  "observed_at": "2026-10-18T11:00:00Z"},
+            "last_known_good_revision": sha,
+            "circuit_breaker": {"state": "closed", "revalidated_revision": sha},
+            "desired_state_drift_status": "pass",
+            "desired_state_drift_problem_count": 0,
+            "desired_state_drift_observed_at": "2026-10-18T11:04:00Z",
+        }
+        fresh = coordinator.native_production_advisory(
+            document, control, now=now, max_age_minutes=30)
+        self.assertEqual(fresh["revision"], sha)
+        self.assertEqual(fresh["status"], "aligned_and_healthy")
+        self.assertEqual(fresh["source"], "native_host_revalidation_advisory")
+        old = coordinator.native_production_advisory(
+            document, control,
+            now=datetime(2026, 10, 18, 12, tzinfo=timezone.utc), max_age_minutes=30)
+        self.assertEqual(old["revision"], sha)
+        self.assertEqual(old["status"], "revalidation_required")
+        self.assertNotEqual(old["freshness"], "fresh")
+        mismatched = {**control, "last_known_good_revision": "c" * 40}
+        self.assertEqual(coordinator.native_production_advisory(
+            document, mismatched, now=now, max_age_minutes=30), document)
+        missing_drift = {**control, "desired_state_drift_status": "unknown"}
+        self.assertNotEqual(coordinator.native_production_advisory(
+            document, missing_drift, now=now, max_age_minutes=30)["status"],
+            "aligned_and_healthy")
+
+    def test_native_host_render_attaches_advisory_marker_without_authority(self):
+        board = {
+            "generated_at": "2026-10-18T11:05:00Z", "main_sha": "main",
+            "production": {"source": "native_host_revalidation_advisory",
+                           "revision": "b" * 40, "status": "revalidation_required"},
+            "preproduction": {"configured": True}, "release_control": {},
+            "release_attention": "none", "development_recommendation": "none",
+            "pr_states": [], "older_open_pr_count": 0, "overlaps": [],
+            "support": [], "todos": [], "production_policy": {},
+            "autonomous_repair_policy": {}, "support_autonomy_policy": {},
+            "todo_autonomy_policy": {},
+        }
+        result = coordinator.render(board)
+        self.assertIn(coordinator.HOST_PRODUCTION_REPORT_MARKER, result)
+        self.assertIn("native Root-protected last revalidation", result)
+        board["production"].pop("source")
+        self.assertNotIn(coordinator.HOST_PRODUCTION_REPORT_MARKER,
+                         coordinator.render(board))
+
+    def test_equal_timestamp_preserves_host_provenance(self):
+        from datetime import datetime, timezone
+        now = datetime(2026, 10, 18, 11, 5, tzinfo=timezone.utc)
+        observed = "2026-10-18T11:00:00+00:00"
+        host = self._board_observation("b" * 40, observed, host=True)
+        later_source_event = self._board_observation("b" * 40, observed)
+        merged = coordinator.preserve_newer_host_board_observation(
+            later_source_event, host, now=now,
+        )
+        self.assertIn(coordinator.HOST_PRODUCTION_REPORT_MARKER, merged)
+        self.assertIn("fresh host observation (5.0 minutes old)", merged)
+
     def test_newer_main_observation_supersedes_host_marker(self):
         from datetime import datetime, timezone
         now = datetime(2026, 10, 18, 11, 15, tzinfo=timezone.utc)
@@ -626,6 +692,38 @@ class DevelopmentReleaseCoordinatorTests(unittest.TestCase):
         self.assertEqual(len(api.writes), 1)
         self.assertEqual(api.writes[0][0], "/issues/526")
         self.assertIn("Production revision:** `" + "b" * 40 + "`", api.writes[0][1]["body"])
+
+    def test_real_publication_sequence_preserves_then_expires_host_evidence(self):
+        from datetime import datetime, timezone
+        class FakeApi:
+            token = "test-token"
+            def __init__(self, body):
+                self.body = body
+                self.writes = 0
+            def request(self, path, method="GET", payload=None):
+                if method == "GET":
+                    return {"body": self.body}
+                self.body = payload["body"]
+                self.writes += 1
+                return {}
+        at = "2026-10-18T11:00:00+00:00"
+        host = self._board_observation("b" * 40, at, host=True)
+        same_source = self._board_observation("b" * 40, at)
+        stale_main = self._board_observation("a" * 40, "2026-10-17T11:00:00+00:00")
+        api = FakeApi(host)
+        coordinator.publish(api, 526, same_source,
+                            now=datetime(2026, 10, 18, 11, 5, tzinfo=timezone.utc))
+        self.assertIn(coordinator.HOST_PRODUCTION_REPORT_MARKER, api.body)
+        coordinator.publish(api, 526, stale_main,
+                            now=datetime(2026, 10, 18, 11, 15, tzinfo=timezone.utc))
+        self.assertIn("Production revision:** `" + "b" * 40 + "`", api.body)
+        self.assertIn("fresh host observation (15.0 minutes old)", api.body)
+        coordinator.publish(api, 526, stale_main,
+                            now=datetime(2026, 10, 18, 12, 0, tzinfo=timezone.utc))
+        self.assertIn("Production revision:** `" + "b" * 40 + "`", api.body)
+        self.assertIn("Production health:** revalidation_required", api.body)
+        self.assertIn("Production circuit breaker:** unknown (host evidence stale)", api.body)
+        self.assertEqual(api.writes, 3)
 
     def test_sensitive_overlap_paths(self):
         self.assertTrue(coordinator.sensitive("implementation/runtime/app.py"))

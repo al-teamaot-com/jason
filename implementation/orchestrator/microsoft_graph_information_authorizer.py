@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Any, Callable, Mapping, Protocol
 
 from kernel.resolution import CapabilityResolutionResult
 
@@ -19,6 +19,7 @@ from .provider_health_canary_policy import (
 )
 from .provider_read_capability_catalog import (
     MICROSOFT_GRAPH_CAPABILITIES,
+    COMMUNICATION_MAIL_ATTACHMENT_DOCUMENT_FACTS_READ,
     MICROSOFT_GRAPH_MAIL_CAPABILITIES,
     MICROSOFT_GRAPH_PROVIDER,
 )
@@ -46,6 +47,50 @@ def _trusted_requester_proven(
         and request.permission_mode == "observe"
         and request.requester_kind == "human"
         and request.orchestration_mode is OrchestrationMode.EXECUTE
+    )
+
+
+def _trusted_scoped_service_mail_request(
+    *, request: OrchestrationRequest, bindings: TrustedPrincipalBindingResolver | None,
+    scopes: Mapping[str, Mapping[str, Any]],
+) -> bool:
+    """Require independently authorized service + exact mailbox + binding.
+
+    This does not grant mail authority or override existing human Graph scope.
+    Service credentials alone never suffice to release data.
+    """
+    if (request.requester_kind != "service"
+            or request.capability_name not in MICROSOFT_GRAPH_MAIL_CAPABILITIES
+            or request.organization_id != "aot"
+            or not request.authority_allowed
+            or not request.authority_context_id
+            or request.permission_mode != "observe"
+            or request.orchestration_mode is not OrchestrationMode.EXECUTE
+            or bindings is None):
+        return False
+    scope = scopes.get(request.principal_id)
+    if not isinstance(scope, Mapping) or scope.get("enabled") is not True:
+        return False
+    requested_mailbox = request.arguments.get("mailbox")
+    if not isinstance(requested_mailbox, str):
+        return False
+    mailbox = requested_mailbox.strip().casefold()
+    matches = mailbox == scope.get("mailbox") or (
+        isinstance(scope.get("mailboxes"), tuple) and mailbox in scope["mailboxes"])
+    if request.capability_name == COMMUNICATION_MAIL_ATTACHMENT_DOCUMENT_FACTS_READ:
+        matches = matches and mailbox in scope.get("attachment_identification", {}).get("mailboxes", ())
+    if not matches or request.client_id != scope.get("client_id"):
+        return False
+    binding = bindings.find_active_by_jason_identity(
+        jason_identity_id=request.principal_id
+    )
+    return bool(
+        binding is not None
+        and getattr(binding, "status", "") == "active"
+        and getattr(binding, "jason_identity_id", "") == request.principal_id
+        and getattr(binding, "microsoft_tenant_id", "") == scope.get("microsoft_tenant_id")
+        and getattr(binding, "microsoft_object_id", "") == scope.get("microsoft_object_id")
+        and getattr(binding, "client_id", None) == scope.get("client_id")
     )
 
 
@@ -132,6 +177,10 @@ class MicrosoftGraphInformationAuthorizer:
 
     delegate: CapabilityInvoker
     bindings: TrustedPrincipalBindingResolver | None = None
+    # Service principals have no user directory email; use the existing raw,
+    # unique Microsoft/Jason binding store, never the human email enricher.
+    service_bindings: TrustedPrincipalBindingResolver | None = None
+    service_scopes: Callable[[], Mapping[str, Mapping[str, Any]]] | None = None
 
     def invoke(
         self,
@@ -139,7 +188,18 @@ class MicrosoftGraphInformationAuthorizer:
         request: OrchestrationRequest,
         resolution: CapabilityResolutionResult,
     ) -> InvocationResult:
+        facts_read = resolution.capability_name == COMMUNICATION_MAIL_ATTACHMENT_DOCUMENT_FACTS_READ
+        def trusted_service():
+            return _trusted_scoped_service_mail_request(
+                request=request, bindings=self.service_bindings,
+                scopes=(self.service_scopes() if self.service_scopes else {}),
+            )
+        if facts_read and (request.capability_name != resolution.capability_name
+                or resolution.selected_provider_id != MICROSOFT_GRAPH_PROVIDER or not trusted_service()):
+            raise PermissionError("attachment document identity requires approved business intake")
         invocation = self.delegate.invoke(request=request, resolution=resolution)
+        if facts_read and not trusted_service():
+            raise PermissionError("attachment document identity intake scope changed")
         provider_id = (resolution.selected_provider_id or "").strip()
         if provider_id != MICROSOFT_GRAPH_PROVIDER:
             return invocation
@@ -157,6 +217,17 @@ class MicrosoftGraphInformationAuthorizer:
         ):
             authorization = _canary_authorized_envelope(
                 capability_name=resolution.capability_name,
+            )
+        elif (request.requester_kind == "service"
+                and _trusted_scoped_service_mail_request(
+                    request=request,
+                    bindings=self.service_bindings,
+                    scopes=(self.service_scopes() if self.service_scopes else {}),
+                )):
+            sensitivity = assess_sensitive_evidence(invocation.output)
+            authorization = _authorized_envelope(
+                capability_name=resolution.capability_name,
+                sensitive=sensitivity.sensitive,
             )
         elif _trusted_requester_proven(
             request=request,

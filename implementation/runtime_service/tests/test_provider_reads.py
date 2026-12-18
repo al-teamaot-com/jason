@@ -240,3 +240,36 @@ def test_runtime_composition_wires_provider_reads_without_a_second_ai_brain() ->
     assert "model" not in provider_reads.casefold()
     assert "it_glue.readonly" not in composition
     assert "autotask.readonly" not in composition
+
+
+def test_financial_service_scope_policy_is_disabled_and_narrowing_only(monkeypatch, tmp_path):
+    import json
+    from jason_runtime.provider_reads import runtime_finance_mail_service_scopes_from_env
+    path = tmp_path/"finance.json"
+    cfg = {
+        "schema_version": 1, "enabled":False,
+        "approved_mailboxes":["buyer@teamaot.com"],
+        "service_identity":{
+            "subject_id":"jason-financial-mail-intake",
+            "microsoft_tenant_id":"tenant-1", "microsoft_object_id":"service-principal-1",
+            "client_id":"client-aot-internal", "mailbox":"buyer@teamaot.com",
+        },
+    }
+    monkeypatch.setenv("JASON_FINANCIAL_DOCUMENT_DISCOVERY_POLICY_PATH",str(path))
+    monkeypatch.setenv("JASON_MICROSOFT_MAIL_APPROVED_MAILBOXES",
+                       "buyer@teamaot.com,other@teamaot.com")
+    path.write_text(json.dumps(cfg))
+    result=runtime_finance_mail_service_scopes_from_env()
+    assert result["jason-financial-mail-intake"]["enabled"] is False
+    cfg["enabled"]=True
+    path.write_text(json.dumps(cfg))
+    assert runtime_finance_mail_service_scopes_from_env()["jason-financial-mail-intake"]["enabled"] is True
+    cfg["service_identity"]["mailbox"]="other@teamaot.com"
+    path.write_text(json.dumps(cfg))
+    with pytest.raises(ValueError,match="exact approved"):
+        runtime_finance_mail_service_scopes_from_env()
+    cfg["approved_mailboxes"]=["other@teamaot.com"]
+    monkeypatch.setenv("JASON_MICROSOFT_MAIL_APPROVED_MAILBOXES","buyer@teamaot.com")
+    path.write_text(json.dumps(cfg))
+    with pytest.raises(ValueError,match="existing Graph"):
+        runtime_finance_mail_service_scopes_from_env()

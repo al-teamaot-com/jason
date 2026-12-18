@@ -57,6 +57,7 @@ class RuntimeHttpApplication:
     capabilities: Any | None = None
     microsoft_identity_bindings: Any | None = None
     microsoft_user_directory: Any | None = None
+    microsoft_owner_group_reader: Any | None = None
     # Same-thread bounded maintenance hook. The HTTP layer never invokes it from
     # request dispatch; JasonRuntimeHttpServer.service_actions() owns maintenance.
     maintenance: Any | None = None

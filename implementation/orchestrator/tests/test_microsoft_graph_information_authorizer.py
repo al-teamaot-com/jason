@@ -164,3 +164,62 @@ def test_missing_positive_authority_context_does_not_upgrade_release():
     )
 
     assert invocation.information_authorization is None
+
+
+def test_financial_service_mail_authorization_only_exact_identity_and_mailbox():
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    binding = SimpleNamespace(status="active",
+        microsoft_tenant_id="tenant-1", microsoft_object_id="service-principal-1",
+        jason_identity_id="jason-financial-mail-intake",
+        client_id="client-aot-internal",
+    )
+    class ServiceBindings:
+        def find_active_by_jason_identity(self, *, jason_identity_id):
+            return binding if jason_identity_id == "jason-financial-mail-intake" else None
+
+    scopes = {"jason-financial-mail-intake": {
+        "enabled":True, "microsoft_tenant_id":"tenant-1",
+        "microsoft_object_id":"service-principal-1",
+        "client_id":"client-aot-internal", "mailbox":"buyer@teamaot.com",
+    }}
+    def invoke(**changes):
+        values = dict(requester_kind="service",
+            principal_id="jason-financial-mail-intake",
+            client_id="client-aot-internal",
+            arguments={"mailbox":"buyer@teamaot.com"})
+        values.update(changes)
+        req = replace(request(COMMUNICATION_MAIL_MESSAGE_SEARCH), **values)
+        return MicrosoftGraphInformationAuthorizer(
+            delegate=Delegate({"provider":MICROSOFT_GRAPH_PROVIDER,
+                               "data":{"items":[{"id":"mail-1"}]}}),
+            bindings=Bindings(None), service_bindings=ServiceBindings(),
+            service_scopes=lambda: scopes,
+        ).invoke(request=req,resolution=resolution(COMMUNICATION_MAIL_MESSAGE_SEARCH))
+    assert invoke().information_authorization.require_allowed(InformationAction.RELEASE).allowed
+    for change in (
+        {"arguments":{"mailbox":"other@teamaot.com"}},
+        {"client_id":"client-b"},
+        {"authority_allowed":False},
+        {"authority_context_id":None},
+        {"permission_mode":"execute"},
+        {"requester_kind":"agent"},
+    ):
+        assert invoke(**change).information_authorization is None
+    scope=scopes["jason-financial-mail-intake"]
+    scope["enabled"]=False
+    assert invoke().information_authorization is None
+    scope["enabled"]=True
+    scope["microsoft_object_id"]="different-object"
+    assert invoke().information_authorization is None
+    # Even a bound service cannot get the generic Entra directory read.
+    generic_req=replace(request(IDENTITY_USER_READ),
+        requester_kind="service", principal_id="jason-financial-mail-intake",
+        client_id="client-aot-internal",arguments={"mailbox":"buyer@teamaot.com"})
+    auth=MicrosoftGraphInformationAuthorizer(
+        delegate=Delegate({"provider":MICROSOFT_GRAPH_PROVIDER,"data":{"item":{}}}),
+        bindings=Bindings(None),service_bindings=ServiceBindings(),
+        service_scopes=lambda: scopes,
+    )
+    assert auth.invoke(request=generic_req,resolution=resolution(IDENTITY_USER_READ)).information_authorization is None

@@ -91,6 +91,7 @@ class GovernedConnectorCapabilityInvoker:
                 mode=request.permission_mode,
                 policy_ids=tuple(request.policy_ids),
                 principal_attributes=dict(request.principal_attributes),
+                requester_kind=request.requester_kind,
             ),
             arguments=request.arguments,
         )

@@ -971,3 +971,73 @@ def test_ordinary_workflow_does_not_receive_signed_envelope_by_default():
     ))
     assert result["status"] == "completed"
     assert "signed_envelope" not in approval.calls[0]
+
+
+def test_registered_approval_route_may_require_authenticated_original_envelope():
+    class SignedRoute(ApprovalFlow):
+        def requires_signed_envelope(self, approval_id):
+            return approval_id.startswith("vendorapproval-")
+
+    approval = SignedRoute()
+    flow = GovernedOpenClawTeamsConversationIngress(
+        authenticator=Authenticator(), replay=Replay(), audit=Audit(), flow=Flow(),
+        allowed_machine_identities=frozenset({"machine:openclaw-jason"}), approval_flow=approval,
+    )
+    original = envelope(interaction={
+        "kind": "approval.submit", "approval_id": "vendorapproval-test-1",
+        "decision": "approve", "channel_response_id": "teams-message-1",
+    })
+    assert flow.handle(original)["status"] == "completed"
+    assert approval.calls[0]["signed_envelope"] == original
+
+
+def test_signed_teams_document_stops_before_processing_for_duplicate_or_uncertain_search():
+    from types import SimpleNamespace
+    class Procurement:
+        def __init__(self): self.calls = []
+        def handle_vendor_document_text(self, **kwargs):
+            self.calls.append(kwargs)
+            return {"status": "completed", "document_status": "processed"}
+
+    document = {"name": "synthetic.pdf", "content_type": "application/pdf",
+                "size": 8, "sha256": "a" * 64, "extracted_text": "synthetic invoice",
+                "source_id": "test-file"}
+    for status, expected, calls in (("duplicate", "completed", 0),
+                                    ("incomplete", "blocked", 0),
+                                    ("not_found", "completed", 1)):
+        procurement = Procurement()
+        gate = SimpleNamespace(check=lambda **kw: SimpleNamespace(status=status))
+        flow = GovernedOpenClawTeamsConversationIngress(
+            authenticator=Authenticator(), replay=Replay(), audit=Audit(), flow=Flow(),
+            allowed_machine_identities=frozenset({"machine:openclaw-jason"}),
+            procurement_flow=procurement, document_duplicate_gate=gate,
+            document_duplicate_check_required=True,
+        )
+        result = flow.handle(envelope(documents=[document]))
+        assert result["status"] == expected
+        assert len(procurement.calls) == calls
+        if status == "duplicate":
+            assert result["document_status"] == "duplicate"
+
+
+def test_generic_or_scanned_teams_attachment_is_checked_before_any_processing():
+    from types import SimpleNamespace
+    for content_type, extracted_text in (("application/octet-stream", ""), ("application/pdf", "")):
+        document = {"name": "synthetic.file", "content_type": content_type,
+                    "size": 8, "sha256": "a" * 64, "extracted_text": extracted_text,
+                    "source_id": "test-file"}
+        for status in ("duplicate", "not_found", "incomplete"):
+            gate = SimpleNamespace(check=lambda **kw: SimpleNamespace(status=status))
+            flow = GovernedOpenClawTeamsConversationIngress(
+                authenticator=Authenticator(), replay=Replay(), audit=Audit(), flow=Flow(),
+                allowed_machine_identities=frozenset({"machine:openclaw-jason"}),
+                document_duplicate_gate=gate, document_duplicate_check_required=True)
+            result = flow.handle(envelope(documents=[document]))
+            if status == "duplicate":
+                assert result["document_status"] == "duplicate"
+            elif status == "incomplete":
+                assert result["status"] == "blocked"
+            elif content_type == "application/octet-stream":
+                assert result["document_status"] == "not_found"
+            else:
+                assert result["error_code"] == "document_text_unavailable"

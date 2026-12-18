@@ -99,6 +99,18 @@ class UniversalPlanContinuationMaintenance:
                 if (not progress or progress["state"]!="indeterminate"
                         or now<datetime.fromisoformat(progress["updated_at"])+timedelta(seconds=15)):
                     continue
+                # Root's separately authenticated first-trust installer owns
+                # an already claimed independent handoff. Do not wake its
+                # watched executor with repeated receipt/readback/execute
+                # packets while that signed, bounded handoff may still run.
+                # Once expired, the historical receipt path may reconcile a
+                # verified result; it cannot renew or execute the expired plan.
+                if progress.get("reason_code") == "native_independent_handoff_pending":
+                    try:
+                        if now < self.proposals.require(approval_id).scope.expires_at:
+                            continue
+                    except (PermissionError, LookupError, ValueError):
+                        continue
                 try:
                     steps=self.requests.steps(approval_id)
                     recoverable=(native_reader and self.native_plan_selector(steps) is True
@@ -137,7 +149,18 @@ class UniversalPlanContinuationMaintenance:
                 or self.clock() >= accepted.expires_at or self.clock() >= proposal.scope.expires_at):
             raise PermissionError('plan approval expired or exceeds configured lifetime')
         if accepted.decided_by == proposal.requester_id:
-            raise PermissionError('requester cannot approve their own plan')
+            # Recheck the explicitly configured, human Owner-only exception
+            # on every continuation and recovery. Signed Teams evidence and
+            # the exact registered capability remain mandatory.
+            if (not self.policy.is_registry_policy() or len(steps) != 1
+                    or steps[0].requester_kind != 'human'
+                    or steps[0].permission_mode != 'execute'
+                    or accepted.decided_by not in self.policy.candidates(
+                        organization_id=steps[0].organization_id,
+                        capability=steps[0].capability_name,
+                        requester_id=steps[0].principal_id,
+                        requested_mode=steps[0].permission_mode)):
+                raise PermissionError('requester cannot approve their own plan')
         checker=self.service.teams_flow.approval_service.authority
         for step in steps:
             self.policy.assert_request_allowed(step, required=step.requester_kind == 'service', pinned=True)
@@ -446,8 +469,14 @@ class UniversalPlanContinuationMaintenance:
                 if "provider_outcome_indeterminate" in getattr(result, "reason_codes", ()):
                     # Preserve the original canonical consumed claim. A native
                     # readback can reconcile it; no second vote or blind retry.
+                    # An independently claimed Root handoff must first be
+                    # allowed to complete without the polling worker waking
+                    # the same watched executor again.
+                    reason = ("native_independent_handoff_pending"
+                        if getattr(result, "error_code", None) == "NATIVE_INDEPENDENT_HANDOFF_PENDING"
+                        else "native_readback_required")
                     self._progress(approval_id, "indeterminate", completed=completed,
-                        execution_id=current_execution_id, reason="native_readback_required")
+                        execution_id=current_execution_id, reason=reason)
                     return
                 if result.status.value == "succeeded" and is_ticket_work_mutation(resumed):
                     stage = "ticket_closeout"
@@ -473,9 +502,11 @@ class UniversalPlanContinuationMaintenance:
                                 parent_approval_id=approval_id, plan_fingerprint=proposal.plan_fingerprint)
                         except Exception:
                             logger.warning("Ticket completion claim remains held after failed cleanup", exc_info=True)
-            state='indeterminate' if stage in ('step_execution', 'native_readback', 'historical_readback', 'ticket_closeout') else 'blocked'
+            pending = getattr(exc, "error_code", None) == "NATIVE_INDEPENDENT_HANDOFF_PENDING"
+            state='indeterminate' if pending or stage in ('step_execution', 'native_readback', 'historical_readback', 'ticket_closeout') else 'blocked'
             self._progress(approval_id,state,completed=completed,execution_id=current_execution_id,
-                           reason=stage+'_'+type(exc).__name__)
+                           reason=("native_independent_handoff_pending" if pending
+                                   else stage+'_'+type(exc).__name__))
 
 
     def _finish_ticket(self, original, approval_id, proposal):

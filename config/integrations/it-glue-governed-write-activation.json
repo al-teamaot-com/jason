@@ -1,0 +1,6 @@
+{
+  "schema_version": "1.0",
+  "provider": "it_glue_write",
+  "profile": "governed-records-crud-v5",
+  "enabled": true
+}
