@@ -1,0 +1,6 @@
+{
+  "schema_version": "1.0",
+  "profile": "aot-autotask-catalog-service-identity-v1",
+  "component": "jason-runtime",
+  "catalog_auth_mode": "jason_managed"
+}

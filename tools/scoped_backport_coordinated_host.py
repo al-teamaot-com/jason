@@ -71,6 +71,20 @@ IT_GLUE_WRITE_BINDS = tuple(("bind", str(IT_GLUE_WRITE_HOST / key),
                               IT_GLUE_WRITE_DEST + "/" + key, False)
                              for key in ("role_id", "secret_id"))
 
+# Source-bound activation of the existing catalog execution identity setting.
+# This admits no requester grants, provider writes, extra targets or mounts.
+CATALOG_IDENTITY_PROFILE = "aot-autotask-catalog-service-identity-v1"
+CATALOG_IDENTITY_SOURCE = "config/autotask-catalog-service-identity.json"
+CATALOG_IDENTITY_RUNTIME = "implementation/runtime_service/src/jason_runtime/autotask_procurement.py"
+CATALOG_IDENTITY_ENV_KEY = "JASON_AUTOTASK_CATALOG_AUTH_MODE"
+CATALOG_IDENTITY_PATHS = frozenset({
+    CATALOG_IDENTITY_SOURCE,
+    CATALOG_IDENTITY_RUNTIME,
+    "implementation/runtime_service/tests/test_autotask_catalog_service_identity.py",
+    "implementation/orchestrator/tests/test_execution_plan_binding.py",
+    "docs/engineering/reviews/CATALOG_SERVICE_IDENTITY_20261117.md",
+})
+
 
 # Exact Phase 1 configuration activation. Never a generic environment or
 # provider-grant port; the Root-owned live image remains read-only.
@@ -651,6 +665,69 @@ def config_fingerprint(item: Mapping, *, environment: Mapping | None = None,
     })
 
 
+def catalog_identity_environment(repo: Path, manifest: Mapping) -> dict[str, dict[str, str]]:
+    """Admit only the exact reviewed Runtime catalog identity activation.
+
+    The activation declaration must be changed in this projection and match
+    protected main byte-for-byte. The candidate connector must also match the
+    reviewed implementation. Existing exact release approval and provider
+    authorization remain separate; this function supplies one setting only.
+    """
+    m = co.validate_manifest(manifest)
+    if (m["schema_version"] != "3.0"
+            or m["profile"] != CATALOG_IDENTITY_PROFILE
+            or m["standing_authority"] is not False
+            or m["provider_writes_allowed"] is not False
+            or [t["name"] for t in m["targets"]] != ["jason-runtime"]
+            or len(m["projections"]) != 1):
+        deny("CATALOG_IDENTITY_RELEASE_SCOPE")
+    projection = m["projections"][m["targets"][0]["projection"]]
+    paths = set(projection["changed_files"])
+    if CATALOG_IDENTITY_SOURCE not in paths or not paths <= CATALOG_IDENTITY_PATHS:
+        deny("CATALOG_IDENTITY_CHANGED_PATHS")
+
+    def exact_blob(revision: str, path: str, limit: int) -> bytes:
+        try:
+            raw = co._git(repo, "show", revision + ":" + path)
+            if not 0 < len(raw) <= limit:
+                raise ValueError("unbounded catalog source")
+            return raw
+        except (ValueError, TypeError, subprocess.CalledProcessError):
+            deny("CATALOG_IDENTITY_SOURCE_NOT_PINNED")
+
+    candidate = projection["candidate_sha"]
+    reviewed = m["protected_main_sha"]
+    raw = exact_blob(candidate, CATALOG_IDENTITY_SOURCE, 4096)
+    if raw != exact_blob(reviewed, CATALOG_IDENTITY_SOURCE, 4096):
+        deny("CATALOG_IDENTITY_DECLARATION_DRIFT")
+
+    def unique_pairs(pairs):
+        values = {}
+        for key, value in pairs:
+            if key in values:
+                raise ValueError("duplicate catalog configuration key")
+            values[key] = value
+        return values
+
+    try:
+        declaration = json.loads(raw, object_pairs_hook=unique_pairs)
+    except (ValueError, TypeError):
+        deny("CATALOG_IDENTITY_CONFIGURATION")
+    if declaration != {
+        "schema_version": "1.0",
+        "profile": CATALOG_IDENTITY_PROFILE,
+        "component": "jason-runtime",
+        "catalog_auth_mode": "jason_managed",
+    }:
+        deny("CATALOG_IDENTITY_CONFIGURATION")
+    if (exact_blob(candidate, CATALOG_IDENTITY_RUNTIME, 131072)
+            != exact_blob(reviewed, CATALOG_IDENTITY_RUNTIME, 131072)):
+        deny("CATALOG_IDENTITY_IMPLEMENTATION_DRIFT")
+    return {"jason-runtime": {
+        CATALOG_IDENTITY_ENV_KEY: declaration["catalog_auth_mode"],
+    }}
+
+
 def owner_uat_environment(repo: Path, manifest: Mapping, *, now: datetime) -> dict[str, dict[str, str]]:
     """Admit only the source-pinned nonexecuting canary, never arbitrary env or mounts."""
     projections = manifest["projections"]
@@ -1138,6 +1215,8 @@ class CoordinatedHost(NativeScopedBackportHost):
                         or info.st_gid != 1000 or stat.S_IMODE(info.st_mode) != 0o640
                         or info.st_nlink != 1 or not 0 < info.st_size <= 8192):
                     deny("MAIL_READ_OPENBAO_CREDENTIAL_CUSTODY")
+        elif manifest["profile"] == CATALOG_IDENTITY_PROFILE:
+            self.canary_environment = catalog_identity_environment(self.repo, manifest)
         elif manifest["profile"] == FINANCE_LORI_PROFILE:
             self.canary_environment = finance_lori_policy_environment(self.repo, manifest)
         elif manifest["standing_authority"] is True:
