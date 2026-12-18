@@ -290,3 +290,27 @@ def test_mailbox_purpose_invoker_uses_client_bound_token_and_read_only_graph():
     assert transport.calls[0]["method"] == "GET"
     assert transport.calls[0]["url"].endswith("/users/" + OWNER_ID + "/mailboxSettings/userPurpose")
     assert read_tokens.calls == 1
+
+
+
+def test_authorized_mailbox_builder_requires_existing_identity_and_context_authority():
+    import pytest
+    from jason_runtime.microsoft_group_admin import build_authorized_microsoft_mailbox_purpose_invoker
+
+    boundaries = InMemoryClientBoundaryRepository()
+    class Entitlement:
+        def require_entitled(self, *, context, client_id): pass
+    class Bindings:
+        def find_active_by_jason_identity(self, *, jason_identity_id): return None
+    class Authority:
+        def validate(self, request): return None
+    kwargs = dict(boundaries=boundaries, read_tokens=FakeTokens(), transport=BoundedGraphTransport(),
+                  entitlement=Entitlement(), audit=FakeAudit())
+    with pytest.raises(ValueError, match="AUTHORITY_REQUIRED"):
+        build_authorized_microsoft_mailbox_purpose_invoker(**kwargs, bindings=None, authority_context=Authority())
+    with pytest.raises(ValueError, match="AUTHORITY_REQUIRED"):
+        build_authorized_microsoft_mailbox_purpose_invoker(**kwargs, bindings=Bindings(), authority_context=None)
+    invoker = build_authorized_microsoft_mailbox_purpose_invoker(
+        **kwargs, bindings=Bindings(), authority_context=Authority())
+    assert invoker.delegate.connectors["microsoft_graph_group_read"].entitlement is kwargs["entitlement"]
+    assert kwargs["transport"].read_calls == []
