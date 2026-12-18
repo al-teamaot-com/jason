@@ -71,6 +71,9 @@ def _trusted_scoped_service_mail_request(
     scope = scopes.get(request.principal_id)
     if not isinstance(scope, Mapping) or scope.get("enabled") is not True:
         return False
+    if (scope.get("facts_only") is True
+            and request.capability_name != COMMUNICATION_MAIL_ATTACHMENT_DOCUMENT_FACTS_READ):
+        return False
     requested_mailbox = request.arguments.get("mailbox")
     if not isinstance(requested_mailbox, str):
         return False

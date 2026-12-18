@@ -23,8 +23,49 @@ class GovernedSharePointDuplicateCheck:
     max_items: int
     max_depth: int
     now: Any = lambda: datetime.now(timezone.utc)
+    approved_site_ids: frozenset[str] | None = None
+    attachment_reads: Any = None
+    validation_scope_current: Any = None
+
+    def _scope_current(self) -> bool:
+        return (self.validation_scope_current is None or self.validation_scope_current())
+
+    def check_mail_attachment(self, **reference: str) -> tuple[bool, DocumentDuplicateResult]:
+        """Use authenticated, derived Graph facts and a trusted byte fingerprint."""
+        import re
+        if (not self.approved_site_ids or not self._scope_current() or self.attachment_reads is None
+                or set(reference) != {"mailbox", "message_id", "attachment_id"}
+                or any(not isinstance(v, str) or not v.strip() for v in reference.values())):
+            raise PermissionError("exact governed attachment reference required")
+        capability = "communication.mail.attachment.document.facts.read"
+        outcome = self.attachment_reads.execute(capability, reference)
+        if not self._scope_current():
+            raise PermissionError("document validation configuration changed")
+        evidence = outcome.get("evidence") if isinstance(outcome, Mapping) else None
+        if (not isinstance(evidence, Mapping) or outcome.get("status") != "succeeded"
+                or outcome.get("stage") != "completed" or outcome.get("capability") != capability
+                or outcome.get("provider") != "microsoft_graph" or evidence.get("provider") != "microsoft_graph"
+                or evidence.get("provider_capability") != "microsoft_graph.mail.attachment.document.facts.read"):
+            raise PermissionError("governed attachment identification unavailable")
+        data = evidence.get("data")
+        if (not isinstance(data, Mapping) or data.get("content_exposed") is not False
+                or any(data.get(k) != v for k, v in reference.items())):
+            raise PermissionError("attachment identification scope mismatch")
+        if set(data) == {*reference, "content_exposed"}:
+            return False, DocumentDuplicateResult("incomplete")
+        facts, digest, size = data.get("document_facts"), data.get("sha256"), data.get("size_bytes")
+        if (set(data) != {*reference, "content_exposed", "document_facts", "sha256", "size_bytes"}
+                or not isinstance(facts, Mapping) or facts.get("document_type") != "invoice"
+                or set(facts) != {"document_type", "vendor_name", "bill_to_legal_owner", "invoice_number", "invoice_date"}
+                or any(not isinstance(v, str) or not v.strip() or len(v) > 120 for v in facts.values())
+                or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                or type(size) is not int or not 1 <= size <= 8 * 1024 * 1024):
+            raise ValueError("invalid governed attachment identity evidence")
+        return True, self.check_verified_capture(source_sha256=digest, source_size=size)
 
     def _read(self, capability: str, arguments: Mapping[str, Any]) -> Mapping[str, Any]:
+        if not self._scope_current():
+            raise PermissionError("document validation configuration changed")
         response = self.reads.execute(capability, dict(arguments))
         if (not isinstance(response, Mapping) or response.get("status") != "succeeded"
                 or not isinstance(response.get("evidence"), Mapping)
@@ -43,6 +84,8 @@ class GovernedSharePointDuplicateCheck:
 
         A hash supplied directly by a user or language model is not evidence.
         """
+        if not self._scope_current():
+            return DocumentDuplicateResult("incomplete")
         if type(self.max_discovery_age_seconds) is not int or self.max_discovery_age_seconds < 1:
             raise ValueError("bounded discovery freshness is required")
         try:
@@ -68,8 +111,13 @@ class GovernedSharePointDuplicateCheck:
             return DocumentDuplicateResult("incomplete")
 
         roots = []
-        complete = True
+        scope = self.approved_site_ids
+        if scope is not None and not scope:
+            return DocumentDuplicateResult("incomplete")
+        complete = scope is None or scope <= {row[0] for row in snapshot}
         for site_id, enabled, _, _ in snapshot:
+            if scope is not None and site_id not in scope:
+                continue
             if enabled != 1:
                 complete = False
                 continue
@@ -113,6 +161,8 @@ class GovernedSharePointDuplicateCheck:
             roots=roots, scopes_complete=complete, list_children=list_children,
             read_content=None, read_fingerprint=read_fingerprint,
             max_items=self.max_items, max_depth=self.max_depth)
+        if not self._scope_current():
+            return DocumentDuplicateResult("incomplete")
         if result.status != "not_found":
             return result
         # Do not report a negative if discovery or any site switch changed
