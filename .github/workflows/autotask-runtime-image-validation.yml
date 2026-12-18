@@ -7,6 +7,7 @@ on:
       - .github/workflows/autotask-runtime-image-validation.yml
 permissions:
   contents: read
+  actions: read
 jobs:
   isolated-image:
     runs-on: ubuntu-latest
@@ -40,3 +41,46 @@ jobs:
             runtime-image.tar.gz.sha256
           retention-days: 7
           if-no-files-found: error
+      - name: Download exact previously verified candidate
+        uses: actions/download-artifact@v4
+        with:
+          name: autotask-contract-read-runtime-fa72a10
+          run-id: 50304410459
+          github-token: ${{ github.token }}
+          path: /tmp/exact-contract-reader
+      - name: Load and check exact candidate
+        run: |
+          cd /tmp/exact-contract-reader
+          echo "d07264d05d00f4a8c76cddaa101eea28e655f815f8ca32ee158f0b7d6ef7d79e  runtime-image.tar.gz" | sha256sum -c
+          gzip -dc runtime-image.tar.gz | docker load
+          test "$(docker image inspect jason-contract-read-validation:fa72a10 --format '{{.Id}}')" = 'sha256:e6ac1c16f2953d153941c4c6c971061dde881523bc1c1a27e64d4578a651362e'
+      - name: Check out runtime baseline for isolated reconstruction
+        uses: actions/checkout@v4
+        with:
+          ref: d81b7d2c66974408d55851a16073f5dbb46a7e5a
+          path: baseline-reconstruction
+          persist-credentials: false
+      - name: Build reconstructed baseline
+        working-directory: baseline-reconstruction
+        run: |
+          python3 -c 'from pathlib import Path; p=Path("infrastructure/jason-runtime/Dockerfile"); s=p.read_text(); old="      /app/implementation/runtime_service "+chr(92); new="      /app/implementation/runtime_service boto3==1.45.1 botocore==1.45.1 "+chr(92); assert s.count(old)==1; p.write_text(s.replace(old,new))'
+          docker build --build-arg PYTHON_BASE_IMAGE=python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 -f infrastructure/jason-runtime/Dockerfile -t isolated-contract-baseline .
+      - name: Rehearse existing replacement helper failure and restoration
+        run: |
+          set -eu
+          live="isolated-contract-baseline-${GITHUB_RUN_ID}"
+          previous="${live}-rollback"
+          cleanup() { docker rm -f "$live" "$previous" >/dev/null 2>&1 || true; }
+          trap cleanup EXIT
+          docker run -d --name "$live" --network none --read-only --cap-drop ALL --security-opt no-new-privileges --entrypoint python isolated-contract-baseline -c 'import time; time.sleep(300)' >/dev/null
+          original_id="$(docker inspect "$live" --format '{{.Id}}')"
+          original_image="$(docker inspect "$live" --format '{{.Image}}')"
+          set +e
+          PYTHONPATH=. python3 -m tools.deploy_live_container --live "$live" --rollback "$previous" --image sha256:e6ac1c16f2953d153941c4c6c971061dde881523bc1c1a27e64d4578a651362e --source-revision fa72a10eac3274b81933b96e832c996d92e8f82a --health-url http://127.0.0.1:9/ --health-attempts 1 --health-interval 0
+          result="$?"
+          set -e
+          test "$result" -ne 0
+          test "$(docker inspect "$live" --format '{{.Id}}')" = "$original_id"
+          test "$(docker inspect "$live" --format '{{.Image}}')" = "$original_image"
+          test "$(docker inspect "$live" --format '{{.State.Running}}')" = true
+          echo "ISOLATED_FAILURE_ROLLBACK_ORIGINAL_CONTAINER_RESTORED"
