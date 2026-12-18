@@ -1770,6 +1770,8 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
     duplicate_switch = os.getenv("JASON_DOCUMENT_DUPLICATE_CHECK_REQUIRED", "") == "true"
     document_duplicate_required = duplicate_switch
     duplicate_workloads = frozenset()
+    validation_sites = None
+    validation_scope_current = None
     if maintenance_profile != "ticket_worker" and finance_policy_path:
         try:
             path = Path(finance_policy_path)
@@ -1784,12 +1786,21 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
                 and isinstance(raw_duplicate, Mapping)
                 and raw_duplicate.get("enabled") is True)
             document_duplicate_required = document_duplicate_required or policy_requires_duplicate
-            from .financial_document_discovery import validate_policy, finance_service_scope
+            from .financial_document_discovery import validate_policy, finance_service_scope, document_validation_sites
             finance_effective_policy = validate_policy(raw_finance_policy)
-            if policy_requires_duplicate:
+            validation_sites = document_validation_sites(finance_effective_policy)
+            if validation_sites:
+                def validation_scope_current():
+                    try:
+                        return json.loads(Path(finance_policy_path).read_text()) == raw_finance_policy
+                    except (OSError, ValueError, TypeError):
+                        return False
+            if policy_requires_duplicate or validation_sites:
                 finance_service_scope(finance_effective_policy)
                 service = finance_effective_policy["service_identity"]
-                if duplicate_switch and service["microsoft_tenant_id"] == sharepoint_tenant:
+                if (service["microsoft_tenant_id"] == sharepoint_tenant
+                        and ((duplicate_switch and policy_requires_duplicate) or
+                             (validation_sites and not document_duplicate_required))):
                     duplicate_workloads = frozenset({service["subject_id"]})
         except (OSError, ValueError, KeyError, TypeError, PermissionError):
             import logging
@@ -1837,7 +1848,7 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
         integration_broker=integration_broker,
         now=now,
         attachment_document_facts_enabled=bool(finance_effective_policy and
-            finance_effective_policy.get("enabled") is True and
+            (finance_effective_policy.get("enabled") is True or validation_sites) and
             (finance_effective_policy.get("attachment_identification") or {}).get("enabled") is True),
     )
     it_glue_write_activation = register_it_glue_write_foundation(
@@ -2282,6 +2293,8 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
             approved_owner_ids=frozenset(approval_owner_identities()),
             original_identity_bindings=source_authorization_bindings,
             approved_duplicate_workloads=duplicate_workloads,
+            approved_duplicate_site_ids=validation_sites,
+            validation_scope_current=validation_scope_current,
         )
         if sharepoint_active else None
     )
@@ -2875,7 +2888,8 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
         )
     workflow_approval_routes = dict(teams_workflow_approval_handlers or {})
     duplicate_checker = None
-    if document_duplicate_required and sharepoint_active and duplicate_workloads:
+    document_validation_checker = None
+    if (document_duplicate_required or validation_sites) and sharepoint_active and duplicate_workloads:
         try:
             # Reuse the already installed site switches and the existing
             # service identity. Do not grant provider or authority access.
@@ -2899,10 +2913,20 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
                 request_factory=duplicate_requests, orchestrator=orchestrator, client_id=None,
                 policy_id="aot-document-duplicate-check-v1")
             cfg = finance_effective_policy["document_duplicate_check"]
-            duplicate_checker = GovernedSharePointDuplicateCheck(
+            checker = GovernedSharePointDuplicateCheck(
                 registry=SharePointSiteAccess(str(sharepoint_state_db), tenant_id=sharepoint_tenant),
                 reads=duplicate_reads, max_discovery_age_seconds=cfg["max_discovery_age_seconds"],
-                max_items=cfg["max_items"], max_depth=cfg["max_depth"])
+                max_items=cfg["max_items"], max_depth=cfg["max_depth"],
+                approved_site_ids=validation_sites,
+                validation_scope_current=validation_scope_current,
+                attachment_reads=GovernedAutonomyReadPort(
+                    request_factory=duplicate_requests, orchestrator=orchestrator,
+                    client_id=service["client_id"], policy_id="aot-financial-document-discovery-read-v1")
+                if validation_sites else None)
+            if validation_sites:
+                document_validation_checker = checker
+            else:
+                duplicate_checker = checker
         except (OSError, ValueError, KeyError, TypeError, PermissionError, sqlite3.Error):
             import logging
             logging.getLogger(__name__).error("SharePoint duplicate check is required but unavailable")
@@ -3878,4 +3902,5 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
         microsoft_owner_group_reader=microsoft_directory.owner_groups,
         maintenance=autonomy_maintenance,
         health_probe=health_probe,
+        document_validation_checker=document_validation_checker,
     )

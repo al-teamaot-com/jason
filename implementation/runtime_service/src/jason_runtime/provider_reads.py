@@ -404,6 +404,10 @@ def runtime_finance_mail_service_scopes_from_env():
     if any(not isinstance(identity.get(k), str) or not identity[k].strip()
            for k in required):
         raise ValueError("incomplete financial mail service identity policy")
+    # The manual-only scope may not activate an invalid policy or scheduling.
+    if isinstance(value.get("document_duplicate_check"), dict) and value["document_duplicate_check"].get("validation_only") is True:
+        from .financial_document_discovery import validate_policy
+        validate_policy(value)
     scope = finance_service_scope(value)
     if (not identity["subject_id"].startswith("jason-")
             or any(c in identity["subject_id"] for c in ("*", "?", " "))):
