@@ -9,9 +9,16 @@ This v13 path is dormant until its immutable activation profile is selected.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import datetime
+import json
+import math
 import os
 import re
 from typing import Any
+from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
+
+from connectors.core.connector_base import PreparedRequest
 
 DYNAMIC_READ_PROFILE = "itglue-autotask-entra-dynamic-schema-read-catalog-v13"
 _ENTITY_NAME = re.compile(r"[A-Z][A-Za-z0-9]{1,79}\Z")
@@ -73,19 +80,105 @@ def restricted_contract_id(*, entity: str, info: Mapping[str, Any],
     selected = query.get("IncludeFields")
     if selected is not None and (
         not isinstance(selected, list) or "contractID" not in selected
-        or not set(selected).issubset(restricted_contract_visible_fields(entity))
+        or any(not isinstance(k, str) or k not in restricted_contract_visible_fields(entity)
+               for k in selected)
     ):
         return None
     clauses = query.get("filter")
-    if not isinstance(clauses, list):
+    allowed = restricted_contract_visible_fields(entity)
+    if not isinstance(clauses, list) or any(
+        not isinstance(c, Mapping) or not isinstance(c.get("field"), str)
+        or c["field"] not in allowed for c in clauses
+    ):
+        return None  # Hidden fields must not be usable as filter oracles.
+    matches = [c for c in clauses if c["field"] == "contractID"]
+    if len(matches) != 1 or matches[0].get("op") != "eq":
         return None
-    matches = [c for c in clauses if isinstance(c, Mapping)
-               and c.get("field") == "contractID"
-               and c.get("op") == "eq"
-               and type(c.get("value")) is int and c["value"] > 0]
-    if len(matches) != 1:
-        return None
-    return matches[0]["value"]
+    value = matches[0].get("value")
+    return value if type(value) is int and value > 0 else None
+
+
+def _valid_contract_value(field: str, value: object) -> bool:
+    if field in {"startDate", "endDate"}:
+        if value is None:
+            return True
+        if not isinstance(value, str) or not 10 <= len(value) <= 40:
+            return False
+        try:
+            datetime.fromisoformat(value)
+        except ValueError:
+            return False
+        return True
+    if field == "units":
+        return type(value) is int or (type(value) is float and math.isfinite(value))
+    return type(value) is int and value > 0
+
+
+@dataclass(frozen=True, kw_only=True)
+class RestrictedContractQuery(PreparedRequest):
+    """Carry the actual live parent proof on this request only."""
+
+    entity: str
+    contract_id: int
+
+    def project_page(self, payload: Mapping[str, Any], *, first: bool) -> dict[str, Any]:
+        rows = payload.get("items") if isinstance(payload, Mapping) else None
+        if (not isinstance(rows, list) or not self.params
+                or len(rows) > json.loads(self.params["search"])["MaxRecords"]):
+            raise PermissionError("AUTOTASK_RESTRICTED_CONTRACT_ROW_SCOPE_MISMATCH")
+        allowed = restricted_contract_visible_fields(self.entity)
+        projected = []
+        for row in rows:
+            if (not isinstance(row, Mapping) or "id" not in row
+                    or row.get("contractID") != self.contract_id
+                    or any(not _valid_contract_value(k, v) for k, v in row.items() if k in allowed)):
+                raise PermissionError("AUTOTASK_RESTRICTED_CONTRACT_ROW_SCOPE_MISMATCH")
+            projected.append({k: v for k, v in row.items() if k in allowed})
+
+        if len({row["id"] for row in projected}) != len(projected):
+            raise PermissionError("AUTOTASK_RESTRICTED_CONTRACT_DUPLICATE_ROW")
+        # Rebuild the envelope. Never forward provider extensions or caller-like
+        # jasonPagination data. The bounded search generates its own telemetry.
+        if first and "pageDetails" not in payload:
+            return {"items": projected}
+        details = payload.get("pageDetails")
+        if not isinstance(details, Mapping) or "nextPageUrl" not in details:
+            raise PermissionError("AUTOTASK_RESTRICTED_CONTRACT_PAGE_INVALID")
+        safe = {}
+        for k in ("count", "requestCount"):
+            if k in details:
+                if type(details[k]) is not int or details[k] < 0:
+                    raise PermissionError("AUTOTASK_RESTRICTED_CONTRACT_PAGE_INVALID")
+                safe[k] = details[k]
+        if safe.get("count", len(rows)) != len(rows):
+            raise PermissionError("AUTOTASK_RESTRICTED_CONTRACT_PAGE_INVALID")
+        nxt = details["nextPageUrl"]
+        if nxt is not None:
+            if not rows or not isinstance(nxt, str):
+                raise PermissionError("AUTOTASK_RESTRICTED_CONTRACT_CONTINUATION_INVALID")
+            safe["nextPageUrl"] = self._continuation(nxt)  # Internal only.
+        return {"items": projected, "pageDetails": safe}
+
+    def _continuation(self, url: str) -> str:
+        # Existing origin/root validation also runs immediately before the GET.
+        try:
+            start = urlsplit(self.url)
+            target = urlsplit(urljoin(self.url, url.strip()))
+            args = parse_qs(target.query, strict_parsing=True, keep_blank_values=True,
+                            max_num_fields=2)
+            if (target.scheme != start.scheme or target.netloc != start.netloc
+                    or target.path.lower() != start.path.lower() + "/next"
+                    or target.fragment or not self.params or set(args) != {"paging", "search"}
+                    or not args["paging"][0]):
+                raise ValueError
+            # Reuse only the paging parameter. Send the original verified search.
+            original = self.params["search"]
+            if json.dumps(json.loads(args["search"][0]), sort_keys=True) != json.dumps(
+                    json.loads(original), sort_keys=True):
+                raise ValueError
+            return self.url + "/next?" + urlencode({"paging": args["paging"][0], "search": original})
+        except (KeyError, TypeError, ValueError, RecursionError):
+            raise PermissionError("AUTOTASK_RESTRICTED_CONTRACT_CONTINUATION_INVALID") from None
 
 
 def proven_queryable_fields(
