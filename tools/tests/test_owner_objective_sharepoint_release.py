@@ -9,9 +9,9 @@ from tools import sharepoint_install_package as package
 from tools.tests.test_sharepoint_install_package import baseline, container
 
 
-def scope():
+def scope(mode="scheduled"):
     return package.native_release_review_scope(
-        source_sha="c" * 40, baseline=baseline(),
+        source_sha="c" * 40, baseline=baseline(), mode=mode,
         runtime_before=container(), grafana_before=container(),
         root_policy_before={
             "schema_version": "1.0",
@@ -39,7 +39,7 @@ class PrivateRootPort:
         self.scope = signed_scope
         self.reference = reference
         self.admitted = True
-        self.states = {s: "original" for s in root.STEPS}
+        self.states = {s: "original" for s in root.scope_steps(signed_scope)}
         self.events = []
         self.intent = None
         self.fail_step = None
@@ -428,6 +428,9 @@ def test_exact_reviewed_source_bindings_pin_site_compose_units(monkeypatch):
     values = {name: (source / name).read_bytes() for name in (
         root.SOURCE_READER, root.SOURCE_COMPOSE,
         root.SOURCE_SERVICE, root.SOURCE_TIMER)}
+    reader = json.loads(values[root.SOURCE_READER])
+    reader["activation_mode"] = "scheduled"
+    values[root.SOURCE_READER] = json.dumps(reader).encode()
     result = root.reviewed_site_control_sources(review, values.__getitem__)
     assert result["reader"]["site_id"] == review["exact_site_id"]
     assert set(result["files_sha256"]) == set(values)
@@ -523,7 +526,7 @@ def test_exact_root_policy_physical_bytes_match_signed_review_projection():
         binding = root.RootPolicyBinding.observed(
             lambda path, uid, mode, fixed_read=False: images[path])
     reviewed = package.native_release_review_scope(
-        source_sha="c" * 40, baseline=baseline(),
+        source_sha="c" * 40, baseline=baseline(), mode="scheduled",
         runtime_before=container(), grafana_before=container(),
         root_policy_before=prior,
         candidate_runtime_image="sha256:" + "d" * 64,
@@ -775,3 +778,81 @@ def test_grafana_native_same_image_retained_clone_requires_actual_image_and_read
                 current_inspect=lambda name:changed,
                 local_image_inspect=lambda image:{"Id":original_image})
     assert seen == [args]
+
+def test_manual_scope_has_no_timer_or_grafana_effect_and_requires_live_acceptance():
+    sample = scope("manual")
+    assert root.scope_steps(sample) == root.MANUAL_STEPS
+    assert "discovery_timer" not in root.MANUAL_STEPS
+    assert "grafana_controls" not in root.MANUAL_STEPS
+    assert root.intent_material(sample, REFERENCE)["steps"] == list(root.MANUAL_STEPS)
+    for change in (
+        {"activation_mode": "scheduled"},
+        {"discovery_timer": "*-*-* 04:30:00 America/New_York"},
+        {"root_policy_additions": {"allowed_running_containers": [package.CONTAINER],
+                                  "allowed_system_units": [package.TIMER]}},
+    ):
+        invalid = dict(sample, **change)
+        with pytest.raises(PermissionError):
+            root.validate_scope(invalid)
+    port = PrivateRootPort(sample, REFERENCE)
+    port.final_acceptance_valid = lambda scope, reference: False
+    with pytest.raises(PermissionError, match="MANUAL_READER_LIVE_ACCEPTANCE_REQUIRED"):
+        root.transact_exact(sample, REFERENCE, io=port)
+    assert set(port.states.values()) == {"original"}
+    assert "apply:discovery_timer" not in port.events
+    assert "apply:grafana_controls" not in port.events
+    port = PrivateRootPort(sample, REFERENCE)
+    port.final_acceptance_valid = lambda scope, reference: True
+    result = root.transact_exact(sample, REFERENCE, io=port)
+    assert result["steps"] == list(root.MANUAL_STEPS)
+    assert set(port.states.values()) == {"installed"}
+
+
+def test_manual_reader_scope_is_bound_to_exact_configuration():
+    from pathlib import Path
+    source = Path(__file__).resolve().parents[2]
+    values = {name: (source / name).read_bytes() for name in (
+        root.SOURCE_READER, root.SOURCE_COMPOSE, root.SOURCE_SERVICE, root.SOURCE_TIMER)}
+    assert root.reviewed_site_control_sources(scope("manual"), values.__getitem__)["reader"]["activation_mode"] == "manual"
+    with pytest.raises(PermissionError, match="REVIEWED_AOT_SITE_CONFIG"):
+        root.reviewed_site_control_sources(scope("scheduled"), values.__getitem__)
+
+def test_manual_discovery_uses_existing_exact_nonroot_sidecar_only():
+    review = scope("manual")
+    sidecar = root.FixedSharePointSidecar(review["candidate_sidecar_image"], review["source_sha"])
+    item = {"Name": "/jason-sharepoint-site-control", "Id": "8" * 64,
+            "Image": sidecar.image_id, "State": {"Running": True},
+            "Config": {"Labels": {"com.docker.compose.project": "jason-sharepoint-site-control",
+                                  "com.docker.compose.service": "sharepoint-site-control"}}}
+    calls = []
+    def capture(*args):
+        calls.append(args)
+        return "SHAREPOINT_DISCOVERY_SUCCEEDED sites_seen=2"
+    kwargs = dict(inspect=lambda name: deepcopy(item), capture=capture,
+                  image_inspect=lambda image: {"Id": image, "Config": {"Labels": {
+                      "org.opencontainers.image.revision": sidecar.source_sha}}})
+    assert sidecar.discover_once(review, **kwargs)
+    assert calls == [("/usr/bin/docker", "exec", "--user", "1000:1000", item["Id"],
+                      "python", "/app/tools/sharepoint_site_access_service.py", "discover")]
+    with pytest.raises(PermissionError, match="EXACT_MANUAL_DISCOVERY_SCOPE"):
+        sidecar.discover_once(scope("scheduled"), **kwargs)
+    with pytest.raises(PermissionError, match="MANUAL_DISCOVERY_READBACK_REQUIRED"):
+        sidecar.discover_once(review, **dict(kwargs, capture=lambda *args: "unverified"))
+
+
+def test_manual_root_policy_binding_preserves_every_existing_unit():
+    from tools import owner_objective_current_install_plan as p
+    from hashlib import sha256
+    prior = {"schema_version": "1.0", "allowed_running_containers": ["prior"],
+             "allowed_system_units": ["prior.timer"]}
+    raw = (json.dumps(prior, indent=2, sort_keys=True) + "\n").encode()
+    native = (json.dumps({"schema_version": "3.0", "per_release_review_required": True,
+              "file_sha256": {"desired_state": sha256(raw).hexdigest()}},
+              indent=2, sort_keys=True) + "\n").encode()
+    images = {p.HOST_POLICY: raw, p.NATIVE_POLICY: native}
+    binding = root.RootPolicyBinding.observed(
+        lambda path, uid, mode, fixed_read=False: images[path], mode="manual")
+    assert binding.signed_policy_matches(scope("manual"))
+    assert json.loads(binding.desired_after)["allowed_system_units"] == prior["allowed_system_units"]
+    with pytest.raises(PermissionError):
+        binding.signed_policy_matches(scope("scheduled"))

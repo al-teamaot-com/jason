@@ -48,6 +48,7 @@ def test_native_release_scope_is_inert_and_exact():
     old = deepcopy((before_runtime, before_grafana, before_policy))
     base = baseline()
     result = package.native_release_review_scope(
+        mode="scheduled",
         source_sha="c" * 40,
         baseline=base,
         runtime_before=before_runtime,
@@ -82,6 +83,7 @@ def test_native_release_scope_is_inert_and_exact():
     assert "Env" not in result and "HostConfig" not in result
     assert "SECRET_FIXTURE" not in json.dumps(result)
     assert result == package.native_release_review_scope(
+        mode="scheduled",
         source_sha="c" * 40, baseline=base,
         runtime_before=before_runtime, grafana_before=before_grafana,
         root_policy_before=before_policy,
@@ -106,6 +108,7 @@ def test_native_review_scope_denies_conflicts_before_release(change):
         "allowed_system_units": ["existing.timer"],
     }
     kwargs = {
+        "mode": "scheduled",
         "source_sha": "c" * 40,
         "baseline": base,
         "runtime_before": runtime,
@@ -201,22 +204,22 @@ def test_unknown_service_and_changed_rollback_fail_closed():
 def test_policy_adds_only_own_entries_and_denies_stale_rollback():
     before = {"schema_version": "1.0", "allowed_running_containers": ["keep-container"],
               "allowed_system_units": ["keep.timer"], "unrelated": {"preserve": True}}
-    change = package.policy_changes(before)
+    change = package.policy_changes(before, mode="scheduled")
     assert change["after"]["unrelated"] == before["unrelated"]
     assert change["after"]["allowed_running_containers"] == ["keep-container", package.CONTAINER]
     assert change["after"]["allowed_system_units"] == ["keep.timer", package.SERVICE, package.TIMER]
-    assert package.rollback_policy(change["after"], change) == before
-    assert package.policy_changes(change["after"])["additions"] == {
+    assert package.rollback_policy(change["after"], change, mode="scheduled") == before
+    assert package.policy_changes(change["after"], mode="scheduled")["additions"] == {
         "allowed_running_containers": [], "allowed_system_units": []}
     newer = deepcopy(change["after"])
     newer["allowed_system_units"].append("later-accepted.timer")
     with pytest.raises(package.PackageDenied, match="POLICY_CHANGED"):
-        package.rollback_policy(newer, change)
+        package.rollback_policy(newer, change, mode="scheduled")
     assert newer["allowed_system_units"][-1] == "later-accepted.timer"
 
 
 def test_plan_is_one_exact_site_and_contains_no_fabricated_authority():
-    plan = package.installation_plan("a" * 40, baseline())
+    plan = package.installation_plan("a" * 40, baseline(), mode="scheduled")
     site = plan["initial_site_request"]
     assert site["site_id"] == package.SITE and site["desired_enabled"] is True
     assert site["other_initial_sites_enabled"] == []
@@ -413,6 +416,7 @@ def test_exact_signed_native_rollback_review_denies_foreign_changes(tamper):
     runtime_image = "sha256:" + "d" * 64
     sidecar_image = "sha256:" + "e" * 64
     scope = package.native_release_review_scope(
+        mode="scheduled",
         source_sha="c" * 40, baseline=base,
         runtime_before=original_runtime, grafana_before=original_grafana,
         root_policy_before=root_policy,
@@ -422,7 +426,7 @@ def test_exact_signed_native_rollback_review_denies_foreign_changes(tamper):
         original_runtime, role="jason-runtime", candidate_image=runtime_image)
     now_grafana = package.container_projection(
         original_grafana, role="jason-grafana")
-    now_policy = package.policy_changes(root_policy)["after"]
+    now_policy = package.policy_changes(root_policy, mode="scheduled")["after"]
     if tamper == "runtime":
         now_runtime["Cmd"] = ["foreign"]
     elif tamper == "grafana":
@@ -456,3 +460,45 @@ def test_exact_signed_native_rollback_review_denies_foreign_changes(tamper):
     assert rollback["production_changes_performed"] is False
     assert rollback["scope_sha256"] == package.digest(package.canonical(scope))
     assert (original_runtime, original_grafana, root_policy) == original
+
+def test_default_manual_review_and_rollback_leave_schedules_and_grafana_unchanged():
+    assert package.READER["activation_mode"] == "manual"
+    base = baseline()
+    before = container()
+    policy = {"schema_version": "1.0", "allowed_running_containers": ["existing"],
+              "allowed_system_units": ["existing.timer"]}
+    runtime_image = "sha256:" + "d" * 64
+    sidecar_image = "sha256:" + "e" * 64
+    args = dict(source_sha="c" * 40, baseline=base, runtime_before=before,
+                grafana_before=before, root_policy_before=policy,
+                candidate_runtime_image=runtime_image, candidate_sidecar_image=sidecar_image)
+    reviewed = package.native_release_review_scope(**args)
+    assert reviewed["activation_mode"] == "manual"
+    assert reviewed["discovery_timer"] is None
+    assert reviewed["root_policy_additions"]["allowed_system_units"] == []
+    assert reviewed["before_sha256"]["grafana"] == reviewed["after_sha256"]["grafana"]
+    assert reviewed["exact_site_id"] == package.SITE
+    assert not reviewed["native_release_admitted"] and not reviewed["site_approval_applied"]
+    plan = package.installation_plan(args["source_sha"], base)
+    assert plan["daily_discovery"] == {"on_calendar": None, "new_sites_enabled": False,
+                                       "timer_enabled_last": False}
+    assert plan["grafana_environment_delta"] == {}
+    assert plan["grafana_create_only_uids"] == []
+    assert plan["initial_site_request"]["other_initial_sites_enabled"] == []
+    assert plan["installation_steps"][-1]["action"] == "accept_manual_reader"
+    assert "unchanged_grafana_and_schedules" in plan["required_live_evidence"]
+    delta = package.policy_changes(policy)
+    assert delta["after"]["allowed_system_units"] == policy["allowed_system_units"]
+    rollback = package.native_release_rollback_review(
+        signed_scope=reviewed, baseline=base, runtime_before=before,
+        grafana_before=before, root_policy_before=policy,
+        runtime_current=package.container_projection(before, role="jason-runtime",
+                                                      candidate_image=runtime_image),
+        grafana_current=before, root_policy_current=delta["after"],
+        candidate_runtime_image=runtime_image, candidate_sidecar_image=sidecar_image)
+    assert rollback["disable_exact_discovery_timer_first"] is None
+    assert rollback["remove_only_transaction_created_grafana_uids"] == []
+    assert rollback["root_policy_original"] == policy
+    assert rollback["retain_site_registry_and_audit"]
+    with pytest.raises(package.PackageDenied, match="ACTIVATION_MODE"):
+        package.native_release_review_scope(**args, mode="anything-else")

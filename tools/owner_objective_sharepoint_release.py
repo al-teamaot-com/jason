@@ -30,6 +30,7 @@ STEPS = (
     "accounting_site",
     "discovery_timer",
 )
+MANUAL_STEPS = tuple(step for step in STEPS if step not in ("grafana_controls", "discovery_timer"))
 PRESERVE_ON_ROLLBACK = frozenset((
     "site_registry",
     "client_boundary_database",
@@ -65,7 +66,7 @@ def validate_scope(scope):
         "rollback_sha", "installation_plan_sha256",
         "candidate_runtime_image", "candidate_sidecar_image",
         "before_sha256", "after_sha256", "exact_site_id", "exact_site_url",
-        "root_policy_additions", "discovery_timer",
+        "root_policy_additions", "discovery_timer", "activation_mode",
         "owner_signed_exact_action_required",
         "root_source_and_image_attestation_required",
         "private_before_images_and_journal_required",
@@ -93,6 +94,8 @@ def validate_scope(scope):
          "EXACT_COMPONENT_IMAGES")
     need(SHA64.fullmatch(scope["installation_plan_sha256"] or ""),
          "INSTALLATION_PLAN_SHA")
+    need(scope["activation_mode"] in ("manual", "scheduled"), "ACTIVATION_MODE")
+    scheduled = scope["activation_mode"] == "scheduled"
     hashes = {"runtime", "grafana", "root_policy_canonical"}
     need(set(scope["before_sha256"]) == hashes
          and set(scope["after_sha256"]) == hashes
@@ -100,16 +103,17 @@ def validate_scope(scope):
                  for phase in ("before_sha256", "after_sha256")
                  for v in scope[phase].values())
          and all(scope["before_sha256"][k] != scope["after_sha256"][k]
-                 for k in hashes),
+                 for k in hashes - {"grafana"})
+         and (scope["before_sha256"]["grafana"] != scope["after_sha256"]["grafana"]) == scheduled,
          "BEFORE_AFTER_FINGERPRINTS")
     need(scope["root_policy_additions"] == {
         "allowed_running_containers": ["jason-sharepoint-site-control"],
         "allowed_system_units": [
             "jason-sharepoint-discovery.service",
             "jason-sharepoint-discovery.timer",
-        ],
-    }, "ONLY_THREE_PROTECTED_POLICY_ENTRIES")
-    need(scope["discovery_timer"] == "*-*-* 04:30:00 America/New_York"
+        ] if scheduled else [],
+    }, "EXACT_PROTECTED_POLICY_ENTRIES")
+    need(scope["discovery_timer"] == ("*-*-* 04:30:00 America/New_York" if scheduled else None)
          and isinstance(scope["exact_site_id"], str)
          and scope["exact_site_id"].startswith("absolnet.sharepoint.com,")
          and scope["exact_site_url"] ==
@@ -132,6 +136,10 @@ def validate_scope(scope):
     ):
         need(scope[name] is False, "REVIEW_CANNOT_GRANT_PRODUCTION")
     return scope
+
+
+def scope_steps(scope):
+    return STEPS if validate_scope(scope)["activation_mode"] == "scheduled" else MANUAL_STEPS
 
 
 @dataclass(frozen=True)
@@ -184,6 +192,11 @@ def profile(plan):
          and isinstance(cfg.get("policy_digest"), str)
          and SHA64.fullmatch(cfg["policy_digest"]),
          "INSTALLED_OWNER_NATIVE_REGISTRATION")
+    selected_effects = (
+        "Grafana controls and 04:30 discovery timer last. "
+        if plan.reviewed_scope["activation_mode"] == "scheduled"
+        else "One manual discovery; no Grafana changes or scheduled units. "
+    )
     args = {
         "component_id": COMPONENT,
         "candidate_sha": plan.source_sha,
@@ -199,8 +212,7 @@ def profile(plan):
         "Install exact AOT SharePoint reader through existing Root",
         "One signed Root action, exact source " + plan.source_sha +
         ", exact scope " + plan.digest + ". Add only one SharePoint "
-        "sidecar, reader profile, specified Root policy entries, "
-        "Grafana controls and 04:30 discovery timer last. "
+        "sidecar, reader profile, specified Root policy entries. " + selected_effects +
         "Every new site starts disabled; only AOT Accounting is requested. "
         "Preserve unrelated services and shared financial/authority data. "
         "Reverse only transaction-owned changes after independent readback. "
@@ -279,7 +291,8 @@ class RootPolicyBinding:
     native_after: bytes
 
     @classmethod
-    def observed(cls, read):
+    def observed(cls, read, *, mode="scheduled"):
+        need(mode in ("manual", "scheduled"), "ACTIVATION_MODE")
         from tools import owner_objective_current_install_plan as p
         from tools.owner_objective_root_breaker_timer_release import exact_native_desired_pin_after
         from tools import owner_objective_current_install as install
@@ -290,7 +303,7 @@ class RootPolicyBinding:
              "ROOT_POLICY_SCHEMA")
         for key, required in (
             ("allowed_running_containers", (ROOT_POLICY_CONTAINER,)),
-            ("allowed_system_units", ROOT_SYSTEM_UNITS),
+            ("allowed_system_units", ROOT_SYSTEM_UNITS if mode == "scheduled" else ()),
         ):
             old = doc.get(key)
             need(isinstance(old, list) and all(isinstance(x, str) for x in old)
@@ -323,10 +336,10 @@ class RootPolicyBinding:
              "PROTECTED_ROOT_BYTES_DO_NOT_MATCH_REVIEWED_SCOPE")
         old, new = json.loads(self.desired_before), json.loads(self.desired_after)
         need(set(old) == set(new)
-             and set(new["allowed_system_units"]) ==
-             set(old["allowed_system_units"]) | set(ROOT_SYSTEM_UNITS)
-             and set(new["allowed_running_containers"]) ==
-             set(old["allowed_running_containers"]) | {ROOT_POLICY_CONTAINER}
+             and new["allowed_system_units"] == old["allowed_system_units"] +
+             reviewed_scope["root_policy_additions"]["allowed_system_units"]
+             and new["allowed_running_containers"] == old["allowed_running_containers"] +
+             reviewed_scope["root_policy_additions"]["allowed_running_containers"]
              and all(old[key] == new[key] for key in old if key not in (
                  "allowed_system_units", "allowed_running_containers")),
              "PROTECTED_ROOT_POLICY_EXCEEDS_SIGNED_ADDITIONS")
@@ -397,7 +410,8 @@ def reviewed_site_control_sources(scope, read_git_blob):
     need(type(reader) is dict
          and set(reader) == {"tenant_id", "application_id", "service_principal_id",
                              "site_id", "site_url", "allowed_hosts",
-                             "activation_profile", "client_id"}
+                             "activation_profile", "client_id", "activation_mode"}
+         and reader["activation_mode"] == scope["activation_mode"]
          and reader["site_id"] == scope["exact_site_id"]
          and reader["site_url"] == scope["exact_site_url"]
          and reader["client_id"] == "client-aot-internal"
@@ -414,7 +428,8 @@ def reviewed_site_control_sources(scope, read_git_blob):
          and "NoNewPrivileges=yes\n" in service
          and "OnCalendar=*-*-* 04:30:00 America/New_York\n" in timer
          and "Unit=jason-sharepoint-discovery.service\n" in timer
-         and scope["discovery_timer"] == "*-*-* 04:30:00 America/New_York",
+         and scope["discovery_timer"] == ("*-*-* 04:30:00 America/New_York"
+                                             if scope["activation_mode"] == "scheduled" else None),
          "EXACT_REVIEWED_DISCOVERY_UNITS")
     # Docker Compose resolves the actual YAML and mounts, and the fixed native
     # host independently checks the JSON shape before even staging a plan.
@@ -700,6 +715,36 @@ class FixedSharePointSidecar:
         need(self.state(inspect) == "installed",
              "EXACT_SIDECAR_LIVE_IDENTITY_READBACK")
 
+    def discover_once(self, scope, *, inspect, capture, image_inspect):
+        """Invoke the existing metadata discovery in the exact running sidecar.
+
+        This is only a fixed effect for the independently admitted native host.
+        Discovery refreshes the retained private registry, never enables a site.
+        The native transaction must still verify the registry and site decision.
+        """
+        validate_scope(scope)
+        need(scope["activation_mode"] == "manual"
+             and scope["source_sha"] == self.source_sha
+             and scope["candidate_sidecar_image"] == self.image_id,
+             "EXACT_MANUAL_DISCOVERY_SCOPE")
+        self.image_attested(image_inspect)
+        need(self.state(inspect) == "installed", "EXACT_SIDECAR_NOT_RUNNING")
+        item = inspect("jason-sharepoint-site-control")
+        need(type(item) is dict and SHA64.fullmatch(item.get("Id", ""))
+             and item.get("Image") == self.image_id,
+             "EXACT_SIDECAR_ID_CHANGED")
+        result = capture("/usr/bin/docker", "exec", "--user", "1000:1000",
+                         item["Id"], "python", "/app/tools/sharepoint_site_access_service.py",
+                         "discover")
+        need(type(result) is str
+             and re.fullmatch(r"SHAREPOINT_DISCOVERY_SUCCEEDED sites_seen=[1-9][0-9]*",
+                              result.strip()) is not None,
+             "MANUAL_DISCOVERY_READBACK_REQUIRED")
+        need(self.state(inspect) == "installed"
+             and inspect("jason-sharepoint-site-control").get("Id") == item["Id"],
+             "EXACT_SIDECAR_CHANGED_DURING_DISCOVERY")
+        return True
+
     def rollback(self, *, inspect, run):
         status = self.state(inspect)
         need(status in ("original", "installed", "partial"),
@@ -858,7 +903,7 @@ def intent_material(scope, reference):
         "scope_sha256": digest(canonical(scope)),
         "scope": scope,
         "original_signed_teams_claim": reference,
-        "steps": list(STEPS),
+        "steps": list(scope_steps(scope)),
         "shared_state_restore_forbidden": sorted(PRESERVE_ON_ROLLBACK),
     }
 
@@ -871,11 +916,12 @@ def rollback_exact(scope, reference, *, io, completed_steps):
     retained immutable intent; unknown outcomes are inspected, not retried.
     """
     plan = intent_material(scope, reference)
+    steps = scope_steps(scope)
     need(io.original_intent() == plan, "ORIGINAL_SIGNED_INTENT_CHANGED")
     need(type(completed_steps) is tuple
          and len(set(completed_steps)) == len(completed_steps)
-         and all(step in STEPS for step in completed_steps)
-         and tuple(STEPS[:len(completed_steps)]) == completed_steps,
+         and all(step in steps for step in completed_steps)
+         and tuple(steps[:len(completed_steps)]) == completed_steps,
          "RETAINED_FORWARD_STEPS_CHANGED")
     io.check_original_root_generation()
     restored = []
@@ -905,6 +951,7 @@ def rollback_exact(scope, reference, *, io, completed_steps):
 def transact_exact(scope, reference, *, io):
     """The existing Root controller owns the signed decision and transaction."""
     plan = intent_material(scope, reference)
+    steps = scope_steps(scope)
     need(io.independently_admitted_action(ACTION, SCHEMA)
          and io.signed_original_owner_claim(reference)
          and io.exact_root_scope_current(scope)
@@ -916,7 +963,7 @@ def transact_exact(scope, reference, *, io):
     need(io.original_intent() == plan, "DURABLE_INTENT_BEFORE_EFFECTS")
     completed = []
     try:
-        for step in STEPS:
+        for step in steps:
             need(io.current_step_is_original(step),
                  "FOREIGN_OR_PREEXISTING_STEP")
             io.apply_exact(step, scope)
@@ -924,18 +971,21 @@ def transact_exact(scope, reference, *, io):
                  "PROVIDER_OR_HOST_READBACK_REQUIRED")
             io.record_forward_exact(step, digest(canonical(plan)))
             completed.append(step)
+        if scope["activation_mode"] == "manual":
+            need(io.final_acceptance_valid(scope, reference) is True,
+                 "MANUAL_READER_LIVE_ACCEPTANCE_REQUIRED")
         io.verify_protected_peers_and_drift()
         return {
             "status": "sharepoint_native_release_verified",
             "scope_sha256": digest(canonical(scope)),
             "original_signed_claim": reference,
-            "steps": list(STEPS),
+            "steps": list(steps),
         }
     except BaseException:
         # Unknown last-step result may already have committed. Inspect it
         # before rollback; never blindly replay a financial/provider mutation.
-        if len(completed) < len(STEPS):
-            pending = STEPS[len(completed)]
+        if len(completed) < len(steps):
+            pending = steps[len(completed)]
             observed = io.inspect_exact(pending)
             need(observed in ("original", "installed", "partial"),
                  "INDETERMINATE_HOST_EFFECT_HUMAN_ESCALATION")
@@ -954,16 +1004,17 @@ def recover_exact(scope, reference, *, io):
     for a completed release. All installed effects must form a forward prefix.
     """
     plan = intent_material(scope, reference)
+    steps = scope_steps(scope)
     need(io.original_intent() == plan, "RETAINED_ORIGINAL_INTENT_REQUIRED")
     io.check_original_root_generation()
-    observed = tuple(io.inspect_exact(step) for step in STEPS)
+    observed = tuple(io.inspect_exact(step) for step in steps)
     need(all(state in ("original", "installed", "partial") for state in observed),
          "RECOVERY_UNKNOWN_OR_FOREIGN_STATE")
-    completed = tuple(step for step, state in zip(STEPS, observed)
+    completed = tuple(step for step, state in zip(steps, observed)
                       if state in ("installed", "partial"))
-    need(completed == STEPS[:len(completed)],
+    need(completed == steps[:len(completed)],
          "RECOVERY_PARTIAL_EFFECTS_NOT_FORWARD_PREFIX")
-    if len(completed) == len(STEPS):
+    if len(completed) == len(steps):
         # Full appearance alone is insufficient. A separately verified
         # actual-site/timer/peer/audit closeout must accompany live success.
         if io.final_acceptance_valid(scope, reference) is True:
