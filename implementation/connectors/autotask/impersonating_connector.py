@@ -628,10 +628,11 @@ class AutotaskImpersonatingConnector(AutotaskConnector):
             **{k: v for k, v in kwargs.items() if k != "params"},
         )
         rows = payload.get("items") if isinstance(payload, Mapping) else None
-        details = payload.get("pageDetails", {}) if isinstance(payload, Mapping) else {}
+        details = payload.get("pageDetails") if isinstance(payload, Mapping) else None
         if (not isinstance(rows, list) or len(rows) != 1
-                or not isinstance(details, Mapping) or details.get("nextPageUrl") is not None
-                or type(details.get("count", 1)) is not int or details.get("count", 1) != 1
+                or not isinstance(details, Mapping) or "nextPageUrl" not in details
+                or details["nextPageUrl"] is not None
+                or type(details.get("count")) is not int or details["count"] != 1
                 or not isinstance(rows[0], Mapping)
                 or type(rows[0].get("id")) is not int
                 or rows[0]["id"] != contract_id

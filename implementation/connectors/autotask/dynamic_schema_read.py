@@ -12,7 +12,6 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 import json
-import math
 import os
 import re
 from typing import Any
@@ -98,10 +97,13 @@ def restricted_contract_id(*, entity: str, info: Mapping[str, Any],
     return value if type(value) is int and value > 0 else None
 
 
+_OPTIONAL_LINKS = frozenset({"contractServiceID", "contractServiceBundleID"})
+
+
 def _valid_contract_value(field: str, value: object) -> bool:
+    if value is None:
+        return field in _OPTIONAL_LINKS
     if field in {"startDate", "endDate"}:
-        if value is None:
-            return True
         if not isinstance(value, str) or not 10 <= len(value) <= 40:
             return False
         try:
@@ -110,7 +112,7 @@ def _valid_contract_value(field: str, value: object) -> bool:
             return False
         return True
     if field == "units":
-        return type(value) is int or (type(value) is float and math.isfinite(value))
+        return type(value) is int
     return type(value) is int and value > 0
 
 
@@ -121,26 +123,31 @@ class RestrictedContractQuery(PreparedRequest):
     entity: str
     contract_id: int
 
-    def project_page(self, payload: Mapping[str, Any], *, first: bool) -> dict[str, Any]:
+    def project_page(self, payload: Mapping[str, Any], *, previous_id: int = 0) -> dict[str, Any]:
         rows = payload.get("items") if isinstance(payload, Mapping) else None
-        if (not isinstance(rows, list) or not self.params
-                or len(rows) > json.loads(self.params["search"])["MaxRecords"]):
+        search = json.loads(self.params["search"])
+        if not isinstance(rows, list) or len(rows) > search["MaxRecords"]:
             raise PermissionError("AUTOTASK_RESTRICTED_CONTRACT_ROW_SCOPE_MISMATCH")
         allowed = restricted_contract_visible_fields(self.entity)
+        required = allowed.intersection(search.get("IncludeFields", allowed)) - _OPTIONAL_LINKS
+        for clause in search["filter"]:
+            if clause["field"] == "id" and clause["op"] == "gt":
+                if type(clause.get("value")) is not int:
+                    raise PermissionError("AUTOTASK_RESTRICTED_CONTRACT_CURSOR_INVALID")
+                previous_id = max(previous_id, clause["value"])
         projected = []
         for row in rows:
-            if (not isinstance(row, Mapping) or "id" not in row
+            if (not isinstance(row, Mapping) or not required.issubset(row)
                     or row.get("contractID") != self.contract_id
                     or any(not _valid_contract_value(k, v) for k, v in row.items() if k in allowed)):
                 raise PermissionError("AUTOTASK_RESTRICTED_CONTRACT_ROW_SCOPE_MISMATCH")
+            if row["id"] <= previous_id:
+                raise PermissionError("AUTOTASK_RESTRICTED_CONTRACT_CURSOR_INVALID")
+            previous_id = row["id"]
             projected.append({k: v for k, v in row.items() if k in allowed})
 
-        if len({row["id"] for row in projected}) != len(projected):
-            raise PermissionError("AUTOTASK_RESTRICTED_CONTRACT_DUPLICATE_ROW")
         # Rebuild the envelope. Never forward provider extensions or caller-like
         # jasonPagination data. The bounded search generates its own telemetry.
-        if first and "pageDetails" not in payload:
-            return {"items": projected}
         details = payload.get("pageDetails")
         if not isinstance(details, Mapping) or "nextPageUrl" not in details:
             raise PermissionError("AUTOTASK_RESTRICTED_CONTRACT_PAGE_INVALID")
@@ -150,7 +157,7 @@ class RestrictedContractQuery(PreparedRequest):
                 if type(details[k]) is not int or details[k] < 0:
                     raise PermissionError("AUTOTASK_RESTRICTED_CONTRACT_PAGE_INVALID")
                 safe[k] = details[k]
-        if safe.get("count", len(rows)) != len(rows):
+        if safe.get("count") != len(rows):
             raise PermissionError("AUTOTASK_RESTRICTED_CONTRACT_PAGE_INVALID")
         nxt = details["nextPageUrl"]
         if nxt is not None:

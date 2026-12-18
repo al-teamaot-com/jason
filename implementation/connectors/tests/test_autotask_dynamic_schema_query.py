@@ -339,12 +339,17 @@ class ContractScopedTransport(Transport):
         url = kwargs["url"]
         if url.endswith("/Contracts/query"):
             self.requests.append((url, kwargs.get("params")))
-            return {"items": [{"id": 42, "companyID": 311}]} if self.parent_exists else {"items": []}
+            rows = [{"id": 42, "companyID": 311}] if self.parent_exists else []
+            return {"items": rows, "pageDetails": {"count": len(rows), "nextPageUrl": None}}
         if url.endswith(("/ContractServices/query", "/ContractServiceUnits/query",
                          "/ContractServiceBundles/query", "/ContractServiceBundleUnits/query")):
             self.requests.append((url, kwargs.get("params")))
-            return {"items": [{"id": 9, "contractID": 99 if self.cross_contract else 42,
-                                "serviceID": 48, "unitPrice": 12345, "unitCost": 1234}]}
+            row = {"id": 9, "contractID": 99 if self.cross_contract else 42,
+                   "unitPrice": 12345, "unitCost": 1234}
+            row["serviceBundleID" if "Bundle" in url else "serviceID"] = 48
+            if "Units" in url:
+                row.update(units=2, startDate="2026-01-01", endDate="2026-01-31")
+            return {"items": [row], "pageDetails": {"count": 1, "nextPageUrl": None}}
         return super().request(**kwargs)
 
 
@@ -437,7 +442,8 @@ class ContractPages(ContractScopedTransport):
         if "/query/next?" in url:
             self.requests.append((url, kwargs.get("params")))
             return self.second
-        if url.endswith(("/ContractServices/query", "/ContractServiceUnits/query")):
+        if url.endswith(("/ContractServices/query", "/ContractServiceUnits/query",
+                         "/ContractServiceBundleUnits/query")):
             self.requests.append((url, kwargs.get("params")))
             if self.second is not None:
                 search = json.loads(kwargs["params"]["search"])
@@ -455,7 +461,7 @@ class ContractPages(ContractScopedTransport):
 
 
 def _page(row_id):
-    return {"items": [{"id": row_id, "contractID": 42, "unitCost": 3}],
+    return {"items": [{"id": row_id, "contractID": 42, "serviceID": 48, "unitCost": 3}],
             "pageDetails": {"count": 1, "requestCount": 2, "nextPageUrl": None,
                             "prevPageUrl": "private", "nested": {"unitPrice": 17}},
             "jasonPagination": {"pagesFetched": "spoofed", "unitPrice": 17},
@@ -464,17 +470,19 @@ def _page(row_id):
 
 def test_restricted_contract_projects_entire_envelope_without_provider_metadata():
     page = _page(9)
-    del page["pageDetails"]
     result = connector(ContractPages(page)).execute(
         request("ContractServices", filters={"contractID": 42}, select=["contractID"]))
-    assert result.data == {"items": [{"id": 9, "contractID": 42}]}
+    assert result.data["items"] == [{"id": 9, "contractID": 42}]
+    assert set(result.data) == {"items", "pageDetails", "jasonPagination"}
+    assert "unitPrice" not in json.dumps(result.data)
 
 
 def test_restricted_contract_pagination_preserves_bounded_counts_without_provider_urls():
     t = ContractPages(_page(9), _page(10))
     result = connector(t).execute(request("ContractServices", filters={"contractID": 42}, page_size=2))
     assert result.data == {
-        "items": [{"id": 9, "contractID": 42}, {"id": 10, "contractID": 42}],
+        "items": [{"id": 9, "contractID": 42, "serviceID": 48},
+                  {"id": 10, "contractID": 42, "serviceID": 48}],
         "pageDetails": {"count": 1, "requestCount": 2, "hasNextPage": False},
         "jasonPagination": {"pagesFetched": 2, "itemCount": 2, "requestedMaxRecords": 2,
                             "requestedLimitSatisfied": True},
@@ -516,11 +524,13 @@ def test_restricted_contract_invalid_second_page_never_releases_partial_results(
 
 
 @pytest.mark.parametrize("field,value", [
-    ("units", {"price": 5}), ("units", True), ("units", float("nan")),
+    ("units", {"price": 5}), ("units", True), ("units", float("nan")), ("units", 2.5),
+    ("startDate", None), ("endDate", None), ("serviceID", None),
     ("startDate", "unitPrice:17"), ("endDate", [17]), ("serviceID", {"unitPrice": 17}),
 ])
 def test_restricted_contract_rejects_invalid_visible_values(field, value):
     page = _page(9)
+    page["items"][0].update(units=2, startDate="2026-01-01", endDate="2026-01-31")
     page["items"][0][field] = value
     with pytest.raises(PermissionError, match="ROW_SCOPE_MISMATCH"):
         connector(ContractPages(page)).execute(request("ContractServiceUnits", filters={"contractID": 42}))
@@ -528,8 +538,8 @@ def test_restricted_contract_rejects_invalid_visible_values(field, value):
 
 def test_restricted_contract_unit_values_and_dates_survive_projection():
     page = _page(9)
-    row = {"id": 9, "contractID": 42, "units": 2.5, "serviceID": 22,
-           "startDate": "2026-01-01T00:00:00Z", "endDate": None}
+    row = {"id": 9, "contractID": 42, "units": 2, "serviceID": 22, "contractServiceID": None,
+           "startDate": "2026-01-01T00:00:00Z", "endDate": "2026-01-31T23:59:59Z"}
     page["items"][0].update(row)
     result = connector(ContractPages(page)).execute(request("ContractServiceUnits", filters={"contractID": 42}))
     assert result.data["items"] == [row]
@@ -559,7 +569,7 @@ def test_restricted_contract_rejects_paged_parent_before_reading_children():
 
 def test_restricted_contract_never_silently_truncates_an_overfull_page():
     page = _page(10)
-    page["items"].append({"id": 11, "contractID": 42})
+    page["items"].append({"id": 11, "contractID": 42, "serviceID": 48})
     page["pageDetails"]["count"] = 2
     with pytest.raises(PermissionError, match="PAGE_INVALID"):
         connector(ContractPages(_page(9), page)).execute(
@@ -575,3 +585,51 @@ def test_contract_metadata_rechecked_for_each_query_on_shared_connector():
     with pytest.raises(PermissionError, match="QUERY_NOT_AUTHORIZED"):
         client.execute(req)
     assert sum(url.endswith("/ContractServices/query") for url, _ in t.requests) == 1
+
+
+@pytest.mark.parametrize("field", ["serviceID", "units", "startDate", "endDate"])
+@pytest.mark.parametrize("selected", [False, True])
+def test_restricted_contract_requires_every_requested_mandatory_value(field, selected):
+    page = _page(9)
+    page["items"][0].update(units=2, startDate="2026-01-01", endDate="2026-01-31")
+    del page["items"][0][field]
+    transport = ContractPages(page)
+    if field != "serviceID":
+        transport.fields.append({"name": field, "isQueryable": True})
+    extra = {"select": ["contractID", field]} if selected else {}
+    with pytest.raises(PermissionError, match="ROW_SCOPE_MISMATCH"):
+        connector(transport).execute(request("ContractServiceUnits", filters={"contractID": 42}, **extra))
+
+
+def test_restricted_contract_bundle_units_nullable_link_and_integer_count():
+    page = _page(9)
+    page["items"][0].update(serviceBundleID=12, units=0, startDate="2026-01-01",
+                            endDate="2026-01-31", contractServiceBundleID=None)
+    result = connector(ContractPages(page)).execute(
+        request("ContractServiceBundleUnits", filters={"contractID": 42}))
+    assert result.data["items"][0]["contractServiceBundleID"] is None
+    assert result.data["items"][0]["units"] == 0
+    assert "unitCost" not in json.dumps(result.data)
+
+
+@pytest.mark.parametrize("missing", ["pageDetails", "nextPageUrl", "count"])
+def test_restricted_first_page_needs_explicit_completion_evidence(missing):
+    page = _page(9)
+    if missing == "pageDetails":
+        del page[missing]
+    else:
+        del page["pageDetails"][missing]
+    with pytest.raises(PermissionError, match="PAGE_INVALID"):
+        connector(ContractPages(page)).execute(request("ContractServices", filters={"contractID": 42}))
+
+
+@pytest.mark.parametrize("mode", ["cursor", "within", "across"])
+def test_restricted_contract_must_advance_requested_cursor_and_page_order(mode):
+    first = _page(9)
+    if mode == "within":
+        first["items"].extend(_page(8)["items"])
+        first["pageDetails"]["count"] = 2
+    t = ContractPages(first, _page(8) if mode == "across" else None)
+    with pytest.raises(PermissionError, match="CURSOR_INVALID"):
+        connector(t).execute(request("ContractServices", filters={"contractID": 42},
+                                     after_resource_id=9 if mode == "cursor" else 7, page_size=2))

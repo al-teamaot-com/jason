@@ -200,7 +200,7 @@ class AutotaskConnector(ConnectorBase):
         requested_limit: int,
     ) -> tuple[Mapping[str, Any], int]:
         if isinstance(prepared, RestrictedContractQuery):
-            first_payload = prepared.project_page(first_payload, first=True)
+            first_payload = prepared.project_page(first_payload)
         first_items = first_payload.get("items")
         first_page_details = first_payload.get("pageDetails")
 
@@ -249,7 +249,9 @@ class AutotaskConnector(ConnectorBase):
             page_count += 1
 
             if isinstance(prepared, RestrictedContractQuery):
-                current_payload = prepared.project_page(current_payload, first=False)
+                current_payload = prepared.project_page(
+                    current_payload, previous_id=aggregated[-1]["id"],
+                )
                 if len(current_payload["items"]) > requested_limit - len(aggregated):
                     raise PermissionError("AUTOTASK_RESTRICTED_CONTRACT_PAGE_INVALID")
             page_items = current_payload.get("items")
@@ -274,8 +276,6 @@ class AutotaskConnector(ConnectorBase):
         if isinstance(prepared, RestrictedContractQuery):
             details = combined["pageDetails"]
             details["hasNextPage"] = details.pop("nextPageUrl", None) is not None
-            if len({row["id"] for row in aggregated}) != len(aggregated):
-                raise PermissionError("AUTOTASK_RESTRICTED_CONTRACT_DUPLICATE_ROW")
 
         combined["jasonPagination"] = {
             "pagesFetched": page_count,
