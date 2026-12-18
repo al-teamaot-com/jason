@@ -199,6 +199,19 @@ def test_aot_workload_content_requires_specific_document_release():
     assert reader.calls == [] and audit.calls == []
 
 
+def test_authorized_fingerprint_never_returns_document_content():
+    from hashlib import sha256
+    connector, reader, _, _, _ = make_service_connector()
+    result = connector.execute(ConnectorRequest(
+        context=org_context("knowledge.document.hash.read"),
+        arguments={"site_id": "site", "drive_id": "drive", "item_id": "document"},
+    ))
+    assert result.data == {"site_id": "site", "drive_id": "drive", "item_id": "document",
+                           "byte_length": len(b"test approved evidence"),
+                           "sha256": sha256(b"test approved evidence").hexdigest()}
+    assert "content_b64" not in result.data
+
+
 @pytest.mark.parametrize("profile_update", [
     {"status": "revoked"},
     {"organization_id": "another-org"},

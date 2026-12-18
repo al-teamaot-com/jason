@@ -22,6 +22,7 @@ class MicrosoftGraphMailboxConnector:
     approved_mailboxes: FrozenSet[str]
     audit: AuditSink
     service_scopes: Callable[[], Mapping[str, Mapping[str, Any]]] | None = None
+    document_facts: Callable[[bytes, Mapping[str, Any]], Mapping[str, Any]] | None = None
 
     provider_name = "microsoft_graph"
     capabilities = frozenset(
@@ -30,6 +31,7 @@ class MicrosoftGraphMailboxConnector:
             "microsoft_graph.mail.message.read",
             "microsoft_graph.mail.attachment.search",
             "microsoft_graph.mail.attachment.hash.read",
+            "microsoft_graph.mail.attachment.document.facts.read",
         }
     )
 
@@ -117,6 +119,62 @@ class MicrosoftGraphMailboxConnector:
             raise ConnectorAuthorizationError("source attachment changed")
         return data
 
+    def _document_identity(self, request, tenant, mailbox, scope):
+        """Inspect only an explicitly configured business intake document, in memory."""
+        import hashlib
+        cfg = scope.get("attachment_identification", {}) if scope else {}
+        args = request.arguments
+        if (request.context.requester_kind != "service" or mailbox not in cfg.get("mailboxes", ())
+                or not callable(self.document_facts) or set(args) != {"mailbox", "message_id", "attachment_id"}
+                or any(not isinstance(v, str) or not v.strip() for v in args.values())):
+            raise ConnectorAuthorizationError("exact business attachment intake scope required")
+        mid, aid = args["message_id"], args["attachment_id"]
+        result = {"mailbox": mailbox, "message_id": mid, "attachment_id": aid,
+                  "content_exposed": False}
+        message = self.reader.read_message(microsoft_tenant_id=tenant, mailbox=mailbox,
+                    message_id=mid, verify_sender=True, microsoft_arc=scope.get("microsoft_arc"))
+        item = message.get("item", {})
+        if (message.get("mailbox") != mailbox or item.get("id") != mid
+                or item.get("sender_verified") is not True or not item.get("sender")
+                or not isinstance(item.get("to_recipients"), list) or not isinstance(item.get("cc_recipients"), list)
+                or mailbox not in {str(v).strip().casefold() for v in
+                                   [*item["to_recipients"], *item["cc_recipients"]]}):
+            return result
+        page = self.reader.attachment_metadata(microsoft_tenant_id=tenant, mailbox=mailbox,
+                    message_id=mid, maximum_records=25)
+        rows = page.get("items")
+        if (page.get("mailbox") != mailbox or page.get("message_id") != mid
+                or page.get("has_more") or not isinstance(rows, list) or len(rows) >= 25
+                or any(not isinstance(row, Mapping) or type(row.get("is_inline")) is not bool for row in rows)):
+            return result
+        files = [row for row in rows if row["is_inline"] is False]
+        if len(files) != 1:
+            return result
+        file = files[0]
+        name = str(file.get("name") or "").casefold()
+        if (file.get("id") != aid or not name.endswith(".pdf")
+                or str(file.get("content_type") or "").casefold() != "application/pdf"
+                or type(file.get("size")) is not int or not 0 < file["size"] <= cfg["max_bytes"]
+                or not any(k in str(item.get("subject") or "").casefold() or k in name
+                           for k in cfg["invoice_keywords"])):
+            return result
+        data = self.reader._embedded_file(microsoft_tenant_id=tenant, mailbox=mailbox,
+                    message_id=mid, attachment_id=aid, max_bytes=cfg["max_bytes"])
+        facts = self.document_facts(data, dict(cfg, verified_sender=str(item["sender"]).casefold()))
+        # This remains a projection, not a general-purpose content read.
+        keys = {"document_type", "vendor_name", "bill_to_legal_owner", "invoice_number", "invoice_date"}
+        if (not isinstance(facts, Mapping) or set(facts) != keys or facts["document_type"] != "invoice"
+                or any(not isinstance(v, str) or not v or len(v) > 120 for v in facts.values())
+                or sum(o.strip().casefold() == facts["bill_to_legal_owner"].casefold()
+                       for o in cfg["business_owners"]) != 1
+                or any(v.strip().casefold() in facts["vendor_name"].casefold()
+                       for v in cfg["excluded_vendors"])):
+            return result
+        if self.service_scopes is None or self.service_scopes().get(request.context.principal_id) != scope:
+            raise ConnectorAuthorizationError("attachment document intake scope changed")
+        return dict(result, document_facts=dict(facts), sha256=hashlib.sha256(data).hexdigest(),
+                    size_bytes=len(data))
+
     def execute(self, request: ConnectorRequest) -> ConnectorResult:
         require_capability(request, self.capabilities)
         scopes = self.service_scopes() if self.service_scopes is not None else {}
@@ -189,6 +247,8 @@ class MicrosoftGraphMailboxConnector:
                 **({"verify_sender": True, "microsoft_arc": scope.get("microsoft_arc")}
                    if scope is not None else {}),
             )
+        elif capability == "microsoft_graph.mail.attachment.document.facts.read":
+            data = self._document_identity(request, tenant, mailbox, scope)
         elif capability == "microsoft_graph.mail.attachment.hash.read":
             data = self.reader.attachment_hash(
                 microsoft_tenant_id=tenant,

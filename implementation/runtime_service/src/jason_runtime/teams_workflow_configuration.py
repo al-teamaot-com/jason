@@ -89,6 +89,26 @@ class BusinessCalendar:
             current += timedelta(days=1)
         return int(seconds // 60)
 
+    def add_minutes(self, start: datetime, minutes: int) -> datetime:
+        """Advance by configured business time, including holidays and DST."""
+        self._aware(start)
+        if type(minutes) is not int or not 1 <= minutes <= 525600:
+            raise TeamsConfigurationError("invalid business interval")
+        cursor = start.astimezone(timezone.utc)
+        day = cursor.astimezone(self.zone).date()
+        remaining = minutes * 60
+        for _ in range(3661):
+            if day.weekday() in self.weekdays and day not in self.holidays:
+                opening = datetime.combine(day, self.opens, self.zone).astimezone(timezone.utc)
+                closing = datetime.combine(day, self.closes, self.zone).astimezone(timezone.utc)
+                begin = max(cursor, opening)
+                available = max(0.0, (closing - begin).total_seconds())
+                if remaining <= available:
+                    return begin + timedelta(seconds=remaining)
+                remaining -= available
+            day += timedelta(days=1)
+        raise TeamsConfigurationError("business interval exceeds supported calendar")
+
 
 @dataclass(frozen=True)
 class TeamsWorkflowConfiguration:

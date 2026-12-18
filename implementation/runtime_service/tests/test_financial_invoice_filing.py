@@ -267,6 +267,49 @@ class FilingTests(unittest.TestCase):
         self.assertEqual(self.run_window()["reused"], 1)
         self.assertFalse(self.graph.writes)
 
+    def test_different_pdf_encoding_with_same_invoice_text_reuses_existing(self):
+        archived = b"%PDF-1.7\nre-exported\n%%EOF"
+        self.graph.add(PATH, "folder", "year")
+        self.graph.add(PATH + "/unrelated-name.pdf", "legacy", "folder", archived)
+        self.parse.side_effect = lambda data, **_: TEXT + "\nItem: monthly service\nTotal: $15.00"
+
+        self.assertEqual(self.run_window()["reused"], 1)
+        self.assertEqual(self.run_window()["reused"], 1)
+        self.assertFalse(self.graph.writes)
+        stored = self.state.db.execute(
+            "SELECT metadata_json FROM financial_statement_events WHERE event_type='invoice_verified'"
+        ).fetchone()
+        receipt = json.loads(stored[0])
+        self.assertEqual(receipt["sha256"], sha256(PDF).hexdigest())
+        self.assertEqual(receipt["stored_sha256"], sha256(archived).hexdigest())
+
+    def test_same_invoice_number_with_different_details_is_held(self):
+        archived = b"%PDF-1.7\ndifferent\n%%EOF"
+        self.graph.add(PATH, "folder", "year")
+        self.graph.add(PATH + "/old-name.pdf", "legacy", "folder", archived)
+        self.parse.side_effect = lambda data, **_: TEXT + (
+            "\nItem: service\nTotal: $20.00" if data == archived else "\nItem: service\nTotal: $15.00")
+
+        self.assertEqual(self.run_window()["review"], 1)
+        self.assertFalse(self.graph.writes)
+
+    def test_matching_items_with_a_different_invoice_number_are_not_duplicates(self):
+        archived = b"%PDF-1.7\nother-invoice\n%%EOF"
+        self.graph.add(PATH, "folder", "year")
+        self.graph.add(PATH + "/old-name.pdf", "legacy", "folder", archived)
+        self.parse.side_effect = lambda data, **_: (
+            TEXT.replace("A-001", "A-002") if data == archived else TEXT
+        ) + "\nItem: monthly service\nTotal: $15.00"
+
+        self.assertEqual(self.run_window()["filed"], 1)
+        self.assertEqual(self.graph.writes, ["upload"])
+
+    def test_unreadable_existing_pdf_does_not_allow_a_duplicate_upload(self):
+        self.graph.add(PATH, "folder", "year")
+        self.graph.add(PATH + "/unknown-name.pdf", "legacy", "folder", b"unreadable")
+        self.assertEqual(self.run_window()["review"], 1)
+        self.assertFalse(self.graph.writes)
+
     def test_collision_preserves_existing(self):
         self.graph.add(PATH, "folder", "year")
         self.graph.add(PATH + "/invoice_A-001.pdf", "legacy", "folder", b"other")
@@ -368,7 +411,46 @@ class FilingTests(unittest.TestCase):
 
     def test_no_new_folder_for_file_in_year_root(self):
         self.graph.add("Invoices/2026/old_A-001.pdf", "old", "year", PDF)
+        self.assertEqual(self.run_window()["reused"], 1)
+        self.assertFalse(self.graph.writes)
+
+    def test_identical_file_elsewhere_in_invoice_archive_is_not_filed_again(self):
+        self.graph.add("Invoices/2024", "older", "invoice-root-id-123456")
+        self.graph.add("Invoices/2024/other-name.pdf", "already-filed", "older", PDF)
+        self.assertEqual(self.run_window()["reused"], 1)
+        self.assertFalse(self.graph.writes)
+
+    def test_global_duplicate_holds_before_any_sharepoint_write(self):
+        self.cfg["invoice_filing"]["require_sharepoint_duplicate_check"] = True
+        self.approve_fixture()
+        checker = SimpleNamespace(check_bytes=lambda data: SimpleNamespace(
+            status="duplicate", item=("other-site", "other-drive", "already-filed")))
+        self.worker.invoice_filing = replace(self.filer, document_duplicate_checker=checker,
+            attachment_verifier=SimpleNamespace(verify=lambda **kw: True))
+        result = self.run_window()
+        self.assertEqual(result["duplicate"], 1)
+        self.assertEqual(result["filed"], 0)
+        self.assertFalse(self.graph.writes)
+        self.assertTrue(self.state.verify_event_chain())
+
+    def test_incomplete_global_duplicate_check_never_files(self):
+        self.cfg["invoice_filing"]["require_sharepoint_duplicate_check"] = True
+        self.approve_fixture()
+        self.worker.invoice_filing = replace(
+            self.filer, document_duplicate_checker=SimpleNamespace(
+                check_bytes=lambda data: SimpleNamespace(status="incomplete", item=None)),
+            attachment_verifier=SimpleNamespace(verify=lambda **kw: True))
         self.assertEqual(self.run_window()["review"], 1)
+        self.assertFalse(self.graph.writes)
+
+    def test_missing_microsoft_attachment_evidence_never_files(self):
+        self.cfg["invoice_filing"]["require_sharepoint_duplicate_check"] = True
+        self.approve_fixture()
+        checker = SimpleNamespace(check_bytes=lambda data: SimpleNamespace(status="not_found"))
+        self.worker.invoice_filing = replace(self.filer, document_duplicate_checker=checker)
+        result = self.run_window()
+        self.assertEqual(result["review"], 1)
+        self.assertEqual(result["exceptions"][0]["reason"], "source_authentication_unverified")
         self.assertFalse(self.graph.writes)
 
     def test_disabled(self):
@@ -546,13 +628,14 @@ class ScheduledGraph(Graph):
                 return {"value": [message]}
             if url.endswith("/message"):
                 assert "internetMessageHeaders" in kw["params"]["$select"]
-                return dict(message, body={"contentType": "text", "content": TEXT},
+                return dict(message, body={"contentType": "text", "content": getattr(self, "message_body", TEXT)},
+                            toRecipients=[{"emailAddress": {"address": mailbox}}], ccRecipients=[],
                             internetMessageId=getattr(self, "internet_id", None),
                             isDraft=False, sender=message["from"],
                             internetMessageHeaders=getattr(self, "transport_headers", ingress_headers()))
             if url.endswith("/message/attachments"):
                 return {"value": [{"id": "a1", "name": "original.pdf", "isInline": False,
-                                    "@odata.type": "#microsoft.graph.fileAttachment",
+                                    "@odata.type": "#microsoft.graph.fileAttachment", "contentType": "application/pdf",
                                     "size": len(self.attachment) + 8}]}
         return super().request(method=method, url=url, headers=headers, **kw)
 
@@ -641,7 +724,7 @@ class ScheduledInvoiceTests(unittest.TestCase):
         self.grants = SQLiteAuthorityGrantRepository(identities)
         service = SQLiteIdentityRepository(identities)
         service.put(IdentityRecord(SUBJECT, "service", "aot"))
-        for name in (*MICROSOFT_GRAPH_MAIL_CAPABILITIES, InvoiceFiling.capability):
+        for name in (*(MICROSOFT_GRAPH_MAIL_CAPABILITIES - {"communication.mail.attachment.document.facts.read"}), InvoiceFiling.capability):
             write = name == InvoiceFiling.capability
             self.grants.put(AuthorityGrant(grant_id=name, subject_id=SUBJECT, capability=name,
                 organization_id="aot", client_id="internal", approval_required=write,
@@ -761,6 +844,38 @@ class ScheduledInvoiceTests(unittest.TestCase):
         self.path.write_text(json.dumps(self.policy))
         with self.assertRaises(ValueError):
             runtime_finance_mail_service_scopes_from_env()
+
+    def test_attachment_identification_through_real_authority_resolution_and_runtime(self):
+        import pytest
+        pytest.importorskip("pypdf")
+        from kernel.identity_authority import AuthorityGrant, PermissionMode
+        from test_financial_document_discovery import _synthetic_pdf
+        self.policy["attachment_identification"] = {
+            "enabled": True, "mailboxes": [MAIL], "invoice_keywords": ["invoice"]}
+        self.policy["invoice_filing"]["enabled"] = False
+        self.graph.message_body = "Please see attached."
+        self.graph.attachment = _synthetic_pdf(TEXT.splitlines() + ["PRIVATE DETAILS"])
+        capability = "communication.mail.attachment.document.facts.read"
+        args = {"mailbox": MAIL, "message_id": "message", "attachment_id": "a1"}
+        worker = self.worker()
+        # An activated catalog and existing hashes do not grant content inspection.
+        from autonomous_remediation.autonomous_principal import AutonomousAuthorityError
+        with patch.object(self.graph, "request_bytes", side_effect=AssertionError), self.assertRaisesRegex(AutonomousAuthorityError, "NO_MATCHING_AUTHORITY_GRANT"):
+            worker.reads.execute(capability, args)
+        self.grants.put(AuthorityGrant(grant_id=capability, subject_id=SUBJECT, capability=capability,
+            organization_id="aot", client_id="internal", approval_required=False, permission=PermissionMode.OBSERVE))
+        worker = self.worker()
+        verified = worker.reads.execute(capability, args)
+        self.assertEqual(verified["status"], "succeeded", (verified["stage"], verified["reason_codes"]))
+        facts = verified["evidence"]["data"]
+        self.assertEqual(facts["document_facts"]["invoice_number"], "A-001")
+        self.assertEqual(facts["sha256"], sha256(self.graph.attachment).hexdigest())
+        self.assertNotIn("PRIVATE DETAILS", json.dumps(verified))
+        self.assertFalse(facts["content_exposed"])
+        result = worker.run_once(**WINDOW)
+        self.assertEqual(result["verified_business"], 1)
+        self.assertFalse(self.graph.writes)
+        self.assertTrue(self.state.verify_event_chain())
 
     def test_tick_through_authority_resolution_and_readback(self):
         from datetime import timedelta
