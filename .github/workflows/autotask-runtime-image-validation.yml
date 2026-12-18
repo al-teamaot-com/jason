@@ -19,7 +19,22 @@ jobs:
       - name: Confirm candidate
         run: test "$(git rev-parse HEAD)" = fa72a10eac3274b81933b96e832c996d92e8f82a
       - name: Build disposable runtime image
-        run: docker build -f infrastructure/jason-runtime/Dockerfile -t jason-contract-read-validation .
+        run: docker build --build-arg PYTHON_BASE_IMAGE=python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 -f infrastructure/jason-runtime/Dockerfile -t jason-contract-read-validation:fa72a10 .
       - name: Verify isolated read gate inside image
         run: |
-          docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges -e JASON_PROVIDER_READ_ACTIVATION_PROFILE=itglue-autotask-entra-dynamic-schema-read-catalog-v13 jason-contract-read-validation python -c 'import os; from connectors.autotask.dynamic_schema_read import restricted_contract_id; i={"canQuery":True,"userAccessForQuery":"Restricted"}; q={"filter":[{"field":"contractID","op":"eq","value":123}]}; assert os.getuid()==1000; assert restricted_contract_id(entity="ContractServices", info=i, query=q)==123; assert restricted_contract_id(entity="Other", info=i, query=q) is None; assert restricted_contract_id(entity="ContractServices", info=i, query={"filter":[]}) is None; print("isolated_candidate_runtime_read_gate_pass")'
+          docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges -e JASON_PROVIDER_READ_ACTIVATION_PROFILE=itglue-autotask-entra-dynamic-schema-read-catalog-v13 jason-contract-read-validation:fa72a10 python -c 'import os; from connectors.autotask.dynamic_schema_read import restricted_contract_id; i={"canQuery":True,"userAccessForQuery":"Restricted"}; q={"filter":[{"field":"contractID","op":"eq","value":123}]}; assert os.getuid()==1000; assert restricted_contract_id(entity="ContractServices", info=i, query=q)==123; assert restricted_contract_id(entity="Other", info=i, query=q) is None; assert restricted_contract_id(entity="ContractServices", info=i, query={"filter":[]}) is None; print("isolated_candidate_runtime_read_gate_pass")'
+      - name: Retain exact tested image and fingerprints
+        run: |
+          docker image inspect jason-contract-read-validation:fa72a10 --format '{{.Id}}' > runtime-image-id.txt
+          docker save jason-contract-read-validation:fa72a10 | gzip -1 > runtime-image.tar.gz
+          sha256sum runtime-image.tar.gz > runtime-image.tar.gz.sha256
+          cat runtime-image-id.txt runtime-image.tar.gz.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: autotask-contract-read-runtime-fa72a10
+          path: |
+            runtime-image-id.txt
+            runtime-image.tar.gz
+            runtime-image.tar.gz.sha256
+          retention-days: 7
+          if-no-files-found: error
