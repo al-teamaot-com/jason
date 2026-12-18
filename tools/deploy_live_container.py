@@ -6,11 +6,13 @@ import argparse
 import json
 import os
 import re
+import sqlite3
+import stat
 import subprocess
 import sys
 import time
 from typing import Any, Callable, Mapping, NamedTuple
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from hashlib import sha256
 
 if __package__:
@@ -347,6 +349,53 @@ def _parse_readonly_bind(
     return source, destination
 
 
+# Existing AOT statement-maintenance audit state, reused by the read-only
+# Lori discovery profile. No new database, writer, service or arbitrary mounts.
+FINANCIAL_AUDIT_DIR = Path("/var/lib/jason/financial-statements")
+FINANCIAL_AUDIT_DB = FINANCIAL_AUDIT_DIR / "maintenance.sqlite3"
+FINANCIAL_AUDIT_POLICY = "/app/config/financial-document-discovery-v1.json"
+FINANCIAL_AUDIT_UID = 1000
+FINANCIAL_AUDIT_GID = 1000
+
+
+def _verify_financial_audit_state() -> None:
+    directory, database = FINANCIAL_AUDIT_DIR, FINANCIAL_AUDIT_DB
+    if (not directory.is_dir() or directory.is_symlink()
+            or not database.is_file() or database.is_symlink()
+            or directory.stat().st_uid != FINANCIAL_AUDIT_UID
+            or directory.stat().st_gid != FINANCIAL_AUDIT_GID
+            or stat.S_IMODE(directory.stat().st_mode) != 0o700
+            or database.stat().st_uid != FINANCIAL_AUDIT_UID
+            or database.stat().st_gid != FINANCIAL_AUDIT_GID
+            or stat.S_IMODE(database.stat().st_mode) != 0o600
+            or database.stat().st_nlink != 1):
+        raise ValueError("FINANCIAL_AUDIT_EXISTING_STATE_CUSTODY_REQUIRED")
+    try:
+        with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=3) as db:
+            tables = {row[0] for row in db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND "
+                "name IN ('financial_statement_events','financial_statement_runs')")}
+            valid = db.execute("PRAGMA quick_check").fetchone() == ("ok",)
+            columns = {
+                table: {row[1] for row in db.execute("PRAGMA table_info(" + table + ")")}
+                for table in ("financial_statement_events", "financial_statement_runs")
+            }
+    except (sqlite3.DatabaseError, OSError) as exc:
+        raise ValueError("FINANCIAL_AUDIT_EXISTING_STATE_INVALID") from exc
+    expected = {
+        "financial_statement_events": {
+            "event_id", "recorded_at", "run_date", "event_type",
+            "metadata_json", "previous_sha256", "event_sha256",
+        },
+        "financial_statement_runs": {
+            "run_date", "started_at", "completed_at", "summary_json",
+        },
+    }
+    if (tables != set(expected) or not valid
+            or any(not fields <= columns[name] for name, fields in expected.items())):
+        raise ValueError("FINANCIAL_AUDIT_EXISTING_SCHEMA_REQUIRED")
+
+
 def _health(name: str, url: str, attempts: int, interval: float,
             runtime: str = "python") -> None:
     if runtime == "python":
@@ -399,6 +448,7 @@ def _build_create_command(
     harden: bool,
     set_env: tuple[str, ...] = (),
     additional_readonly_binds: tuple[str, ...] = (),
+    financial_audit_state_bind: bool = False,
     omit_readonly_bind_destinations: tuple[str, ...] = (),
     pmv4_owner_projection: bool = False,
     omit_pmv4_owner_projection: bool = False,
@@ -536,6 +586,24 @@ def _build_create_command(
             "--mount",
             f"type=bind,src={source},dst={destination},readonly",
         ]
+
+    if financial_audit_state_bind:
+        # This exact writable bind is restricted to the existing audited Lori
+        # Runtime profile, never an arbitrary path, secret or other component.
+        dest = str(FINANCIAL_AUDIT_DIR)
+        if (live != "jason-runtime"
+                or env_map.get("JASON_FINANCIAL_DOCUMENT_DISCOVERY_POLICY_PATH")
+                    != FINANCIAL_AUDIT_POLICY
+                or env_map.get("JASON_FINANCIAL_STATEMENT_STATE_DB")
+                    != str(FINANCIAL_AUDIT_DB)
+                or dest in additional_destinations):
+            raise ValueError("FINANCIAL_AUDIT_EXACT_RUNTIME_PROFILE_REQUIRED")
+        _verify_financial_audit_state()
+        existing = existing_mounts.get(dest)
+        if existing is not None and existing != (dest, True):
+            raise ValueError("FINANCIAL_AUDIT_MOUNT_CONFLICT")
+        if existing is None:
+            args += ["--mount", f"type=bind,src={dest},dst={dest}"]
 
     if pmv4_owner_projection:
         if (not harden
@@ -698,6 +766,11 @@ def main(argv=None, *, lifecycle=None) -> int:
         help="Add one read-only bind mount as absolute SOURCE:DESTINATION.",
     )
     parser.add_argument(
+        "--add-financial-audit-state-bind",
+        action="store_true",
+        help="Reuse only the existing verified finance audit state in the exact Lori Runtime profile.",
+    )
+    parser.add_argument(
         "--omit-owner-release-signer-bind-on-rollback",
         action="store_true",
         help="Remove only the exact owner signer private mount when deploying the rollback image.",
@@ -774,6 +847,7 @@ def main(argv=None, *, lifecycle=None) -> int:
         harden=args.harden,
         set_env=tuple(args.set_env),
         additional_readonly_binds=tuple(args.add_readonly_bind),
+        financial_audit_state_bind=args.add_financial_audit_state_bind,
         omit_readonly_bind_destinations=(
             ((SIGNER_DESTINATION,) if args.omit_owner_release_signer_bind_on_rollback else ())
             + (GROUP_MOUNT_DESTINATIONS if args.omit_microsoft_group_binds_on_rollback else ())
