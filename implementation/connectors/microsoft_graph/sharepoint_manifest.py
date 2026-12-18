@@ -78,6 +78,14 @@ def build_sharepoint_read_manifest() -> IntegrationManifest:
                         read_only=True,
                         selector_names=("site_id", "drive_id", "item_id"),
                     ),
+                    IntegrationOperation(
+                        operation_id="knowledge.document.hash.read",
+                        kind=OperationKind.READ,
+                        capability_name="knowledge.document.hash.read",
+                        description="Compute an exact bounded fingerprint without releasing document content.",
+                        read_only=True,
+                        selector_names=("site_id", "drive_id", "item_id"),
+                    ),
                 ),
                 observations=(
                     ResourceObservation("document_metadata", "Source, version, size and bounded information."),

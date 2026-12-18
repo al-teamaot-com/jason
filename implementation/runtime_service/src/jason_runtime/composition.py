@@ -1617,8 +1617,9 @@ def _shadow_processes_targeted_wakes(settings: RuntimeSettings) -> bool:
 def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile: str = "all",
                               health_probe=None, universal_approval_handler=None,
         teams_workflow_approval_handlers: Mapping[str, Any] | None = None,
-        native_approval_boundary=None
+        native_approval_boundary=None, attachment_verifier=None
         ) -> RuntimeHttpApplication | TicketWorkerComponentRuntime:
+    import json
     settings.validate()
     if maintenance_profile not in {"all", "ticket_worker", "auxiliary"}:
         raise ValueError("unknown maintenance profile")
@@ -1761,6 +1762,38 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
         "JASON_SHAREPOINT_OPENBAO_SECRET_ID_PATH",
         "/run/jason-secrets/openbao/sharepoint/secret-id"))
     sharepoint_tenant = os.getenv("JASON_SHAREPOINT_AOT_TENANT_ID", "").strip()
+    # The same explicitly enabled financial policy is used in both HTTP and
+    # auxiliary processes. A missing provider must leave the check required,
+    # not silently allow a document to continue through procurement.
+    finance_policy_path = os.getenv("JASON_FINANCIAL_DOCUMENT_DISCOVERY_POLICY_PATH", "").strip()
+    finance_effective_policy = None
+    duplicate_switch = os.getenv("JASON_DOCUMENT_DUPLICATE_CHECK_REQUIRED", "") == "true"
+    document_duplicate_required = duplicate_switch
+    duplicate_workloads = frozenset()
+    if maintenance_profile != "ticket_worker" and finance_policy_path:
+        try:
+            path = Path(finance_policy_path)
+            if not path.is_absolute() or not path.is_file():
+                raise ValueError("financial policy mount unavailable")
+            raw_finance_policy = json.loads(path.read_text())
+            if not isinstance(raw_finance_policy, Mapping):
+                raise ValueError("financial policy must be an object")
+            raw_duplicate = raw_finance_policy.get("document_duplicate_check", {})
+            policy_requires_duplicate = (
+                raw_finance_policy.get("enabled") is True
+                and isinstance(raw_duplicate, Mapping)
+                and raw_duplicate.get("enabled") is True)
+            document_duplicate_required = document_duplicate_required or policy_requires_duplicate
+            from .financial_document_discovery import validate_policy, finance_service_scope
+            finance_effective_policy = validate_policy(raw_finance_policy)
+            if policy_requires_duplicate:
+                finance_service_scope(finance_effective_policy)
+                service = finance_effective_policy["service_identity"]
+                if duplicate_switch and service["microsoft_tenant_id"] == sharepoint_tenant:
+                    duplicate_workloads = frozenset({service["subject_id"]})
+        except (OSError, ValueError, KeyError, TypeError, PermissionError):
+            import logging
+            logging.getLogger(__name__).error("Financial document policy unavailable or invalid")
     sharepoint_boundary_approved = False
     if sharepoint_profile and sharepoint_boundary_db.is_file() and sharepoint_tenant:
         sharepoint_boundaries = SQLiteClientBoundaryRepository(
@@ -1803,6 +1836,9 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
         providers=providers,
         integration_broker=integration_broker,
         now=now,
+        attachment_document_facts_enabled=bool(finance_effective_policy and
+            finance_effective_policy.get("enabled") is True and
+            (finance_effective_policy.get("attachment_identification") or {}).get("enabled") is True),
     )
     it_glue_write_activation = register_it_glue_write_foundation(
         capabilities=capabilities, providers=providers, now=now,
@@ -2245,6 +2281,7 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
             audit=ConnectorEventAudit(orchestration_events),
             approved_owner_ids=frozenset(approval_owner_identities()),
             original_identity_bindings=source_authorization_bindings,
+            approved_duplicate_workloads=duplicate_workloads,
         )
         if sharepoint_active else None
     )
@@ -2836,6 +2873,74 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
             governed_execution_ledger=governed_execution_ledger,
             capabilities=capabilities,
         )
+    workflow_approval_routes = dict(teams_workflow_approval_handlers or {})
+    duplicate_checker = None
+    if document_duplicate_required and sharepoint_active and duplicate_workloads:
+        try:
+            # Reuse the already installed site switches and the existing
+            # service identity. Do not grant provider or authority access.
+            import sqlite3
+            with sqlite3.connect(sharepoint_state_db.as_uri() + "?mode=ro", uri=True) as db:
+                site_tables = {row[0] for row in db.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name IN "
+                    "('sharepoint_sites','sharepoint_site_audit','sharepoint_discovery_runs')")}
+            if site_tables != {"sharepoint_sites", "sharepoint_site_audit", "sharepoint_discovery_runs"}:
+                raise ValueError("existing SharePoint site registry incomplete")
+            from connectors.microsoft_graph.site_access_registry import SharePointSiteAccess
+            from .autonomy_shadow_runtime import GovernedAutonomyReadPort
+            from .sharepoint_duplicate_check import GovernedSharePointDuplicateCheck
+            from autonomous_remediation.autonomous_principal import AutonomousPrincipal, AutonomousRequestFactory
+            service = finance_effective_policy["service_identity"]
+            duplicate_requests = AutonomousRequestFactory(
+                principal=AutonomousPrincipal(principal_id=service["subject_id"], organization_id="aot"),
+                authority=identity_authority, capabilities=capabilities, approvals=approval_repository,
+                execution_ledger=governed_execution_ledger, promotion_store=None)
+            duplicate_reads = GovernedAutonomyReadPort(
+                request_factory=duplicate_requests, orchestrator=orchestrator, client_id=None,
+                policy_id="aot-document-duplicate-check-v1")
+            cfg = finance_effective_policy["document_duplicate_check"]
+            duplicate_checker = GovernedSharePointDuplicateCheck(
+                registry=SharePointSiteAccess(str(sharepoint_state_db), tenant_id=sharepoint_tenant),
+                reads=duplicate_reads, max_discovery_age_seconds=cfg["max_discovery_age_seconds"],
+                max_items=cfg["max_items"], max_depth=cfg["max_depth"])
+        except (OSError, ValueError, KeyError, TypeError, PermissionError, sqlite3.Error):
+            import logging
+            logging.getLogger(__name__).error("SharePoint duplicate check is required but unavailable")
+
+    vendor_approval_service = None
+    if (finance_effective_policy is not None
+            and finance_effective_policy.get("enabled") is True
+            and finance_effective_policy.get("vendor_review", {}).get("enabled") is True
+            and workflow_configuration is not None and universal_approval_handler is not None
+            and settings.universal_approval_mode == "enforced"):
+        from .financial_vendor_review import CAPABILITY as VENDOR_REVIEW_CAPABILITY, PREFIX as VENDOR_REVIEW_PREFIX
+        from .financial_vendor_review import RecipientApprovalAuthority
+        from .teams_communication_service import ExistingTeamsApprovalReceiptHandler
+        from .universal_teams_approval import SignedTeamsApprovalEvidenceVerifier
+        if VENDOR_REVIEW_PREFIX in workflow_approval_routes:
+            raise ValueError("duplicate reserved vendor approval route")
+        try:
+            shared_requests = universal_approval_handler.service.teams_flow.approval_service.repository
+            if not all(callable(getattr(shared_requests, method, None)) for method in
+                       ("get", "put", "list_all", "transition_pending", "accepted_decision")):
+                raise ValueError("canonical approval repository unavailable")
+            vendor_approval_service = ApprovalRequestService(
+                repository=shared_requests,
+                authority=RecipientApprovalAuthority(SQLiteIdentityRepository(authority_store)))
+            workflow_approval_routes[VENDOR_REVIEW_PREFIX] = ExistingTeamsApprovalReceiptHandler(
+                bindings=durable_bindings, identities=SQLiteIdentityRepository(authority_store),
+                approval_service=vendor_approval_service,
+                allowed_capabilities=frozenset({VENDOR_REVIEW_CAPABILITY}),
+                approval_prefix=VENDOR_REVIEW_PREFIX,
+                signed_verifier=SignedTeamsApprovalEvidenceVerifier(
+                    authenticator=teams_authenticator,
+                    allowed_machine_identities=settings.allowed_machine_identities,
+                    allowed_approval_prefixes=(VENDOR_REVIEW_PREFIX,),
+                    allowed_selection_keys=frozenset({"card_challenge"})))
+        except (AttributeError, ValueError, TypeError):
+            vendor_approval_service = None
+            import logging
+            logging.getLogger(__name__).error("Vendor confirmation requires the existing approval repository")
     native_invoker = None
     if native_approval_boundary is not None:
         # This is an internal composition port for a separately reviewed,
@@ -3173,6 +3278,8 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
             parts_ledger=SQLitePartsLifecycleLedger(settings.procurement_parts_evidence_db),
             structured_client=hosted_conversation_client or ollama_client,
             inventory_location_id=settings.procurement_inventory_location_id,
+            document_duplicate_checker=duplicate_checker,
+            document_duplicate_check_required=document_duplicate_required,
         )
         from .universal_teams_approval import SignedTeamsApprovalEvidenceVerifier
         procurement_approval_flow = ProcurementApprovalInteractionFlow(
@@ -3224,7 +3331,6 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
     # owner promotion binds the exact filing policy and dedicated writer.
     financial_mail_discovery_maintenance = None
     if maintenance_profile == "auxiliary":
-        finance_policy_path = os.getenv("JASON_FINANCIAL_DOCUMENT_DISCOVERY_POLICY_PATH", "").strip()
         finance_state_path = os.getenv("JASON_FINANCIAL_STATEMENT_STATE_DB", "").strip()
         if finance_policy_path and finance_state_path:
             try:
@@ -3250,7 +3356,9 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
                     reviewed_mapping_evidence, verified_canonical_invoice_destination,
                 )
                 from .financial_statement_maintenance import SQLiteFinancialStatementState
-                from .autonomy_shadow_runtime import GovernedAutonomyReadPort
+                from .autonomy_shadow_runtime import (
+                    GovernedAutonomyReadPort, GovernedMailboxAttachmentVerifier,
+                )
                 from autonomous_remediation.autonomous_principal import (
                     AutonomousPrincipal, AutonomousRequestFactory,
                 )
@@ -3271,6 +3379,48 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
                     request_factory=finance_requests, orchestrator=orchestrator,
                     client_id=service["client_id"],
                     policy_id="aot-financial-document-discovery-read-v1")
+                # The existing exact client-bound observe port supplies native
+                # Graph attachment evidence. The optional injected verifier is
+                # retained for independently composed/tested trusted adapters.
+                finance_attachment_verifier = (
+                    attachment_verifier if attachment_verifier is not None else
+                    GovernedMailboxAttachmentVerifier(finance_reads)
+                )
+                vendor_review = None
+                if (finance_policy.get("vendor_review", {}).get("enabled") is True
+                        and vendor_approval_service is not None):
+                    from communication.audience.engine import AudiencePolicyEngine
+                    from .financial_vendor_review import (
+                        RecipientVendorReview, RecipientVendorRouteAuthority,
+                        RecipientVendorSendAuthority, revalidate_vendor_source,
+                    )
+                    from .teams_communication_service import ExistingTeamsGatewayTransport, JasonTeamsCommunicationService
+                    from .universal_interaction.service import (
+                        ExistingApprovalGuard, OrchestrationInteractionJournal, UniversalInteractionService,
+                    )
+                    from .universal_interaction.teams import ExistingTeamsInteractionAdapter
+                    def current_finance_policy():
+                        return validate_policy(json.loads(Path(finance_policy_path).read_text()))
+                    vendor_sender = JasonTeamsCommunicationService(
+                        transport=ExistingTeamsGatewayTransport(
+                            gateway_url=settings.teams_gateway_internal_url,
+                            token_file=settings.teams_proactive_token_file),
+                        bindings=durable_bindings, identities=SQLiteIdentityRepository(authority_store),
+                        workflow_authority=RecipientVendorSendAuthority(current_finance_policy),
+                        approval_requests=vendor_approval_service.repository, audience=AudiencePolicyEngine())
+                    vendor_interactions = UniversalInteractionService(
+                        authority=RecipientVendorRouteAuthority(vendor_approval_service, current_finance_policy),
+                        channels={"teams": ExistingTeamsInteractionAdapter(
+                            sender=vendor_sender, approval_callbacks_registered=True)},
+                        audit=OrchestrationInteractionJournal(orchestration_events),
+                        approvals=ExistingApprovalGuard(vendor_approval_service.repository),
+                        approval_dispatch_enabled=True)
+                    vendor_review = RecipientVendorReview(
+                        approvals=vendor_approval_service, interactions=vendor_interactions,
+                        bindings=durable_bindings, identities=SQLiteIdentityRepository(authority_store),
+                        configuration=workflow_configuration,
+                        revalidate_source=lambda candidate, policy: revalidate_vendor_source(
+                            finance_reads, candidate, policy, finance_attachment_verifier))
                 filing = None
                 filing_config = finance_policy.get("invoice_filing", {})
                 if isinstance(filing_config, Mapping) and filing_config.get("enabled") is True:
@@ -3282,7 +3432,9 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
                             mail=finance_mail[0] if len(finance_mail) == 1 else None,
                             promotion_db=settings.autonomy_promotion_db,
                             providers=providers, invokers=invokers, audit=orchestration_events,
-                            transport=http_transport, openbao_url=settings.openbao_url, now=now)
+                            transport=http_transport, openbao_url=settings.openbao_url, now=now,
+                            vendor_review=vendor_review, document_duplicate_checker=duplicate_checker,
+                            attachment_verifier=finance_attachment_verifier)
                     except Exception:
                         # Continue discovery. The consumer refuses to report filing
                         # success without the complete, authorized runtime binding.
@@ -3290,7 +3442,7 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
                         logging.getLogger(__name__).error("Financial invoice filing activation refused")
                 financial_mail_discovery_maintenance = FinancialDocumentDiscoveryMaintenance(
                     reads=finance_reads, policy_path=Path(finance_policy_path),
-                    state=finance_state, invoice_filing=filing,
+                    state=finance_state, invoice_filing=filing, vendor_review=vendor_review,
                     verify_mapping_evidence=reviewed_mapping_evidence,
                     verify_canonical_destination=verified_canonical_invoice_destination,
                 )
@@ -3388,7 +3540,6 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
     # There is no provider execution/host approval consumer for its capability.
     # Off by default; it never changes release/procurement/playbook behavior.
     owner_uat_maintenance = None
-    workflow_approval_routes = dict(teams_workflow_approval_handlers or {})
     if settings.owner_uat_mode == "nonexecuting_test_only":
         from communication.audience.engine import AudiencePolicyEngine
         from .teams_communication_service import (
@@ -3480,6 +3631,10 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
         workflow_routes=workflow_approval_routes,
     )
 
+    duplicate_gate = None
+    if duplicate_checker is not None:
+        from .sharepoint_duplicate_check import TeamsDocumentDuplicateGate
+        duplicate_gate = TeamsDocumentDuplicateGate(identity_binder=identity_binder, duplicates=duplicate_checker)
     governed_ingress = GovernedOpenClawTeamsConversationIngress(
         authenticator=teams_authenticator,
         replay=SQLiteReplayStore(settings.replay_db),
@@ -3489,6 +3644,8 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
         approval_flow=approval_interaction_flow,
         procurement_flow=procurement_teams_flow,
         billing_disposition_flow=billing_disposition_flow,
+        document_duplicate_gate=duplicate_gate,
+        document_duplicate_check_required=document_duplicate_required,
     )
     shadow_autonomy_maintenance = build_autonomy_shadow_maintenance(
         enabled=settings.autonomy_shadow_enabled,

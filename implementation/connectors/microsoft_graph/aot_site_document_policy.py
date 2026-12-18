@@ -22,6 +22,7 @@ class AotSharePointSiteDocumentAuthorizer:
     site_access: SharePointSiteAccess
     approved_service_principals: frozenset[str]
     content_release: ExactContentRelease
+    hash_release: ExactContentRelease | None = None
 
     _metadata_operations = frozenset({
         "knowledge.library.search",
@@ -42,6 +43,11 @@ class AotSharePointSiteDocumentAuthorizer:
             return False
         if operation in self._metadata_operations:
             return True
+        if operation == "knowledge.document.hash.read":
+            return (self.hash_release is not None and self.hash_release.authorized(
+                principal_id=principal_id, organization_id=organization_id,
+                client_id=client_id, tenant_id=tenant_id, operation=operation,
+                site_id=site_id, drive_id=drive_id, item_id=item_id) is True)
         if operation != "knowledge.document.content.read":
             return False
         return self.content_release.authorized(

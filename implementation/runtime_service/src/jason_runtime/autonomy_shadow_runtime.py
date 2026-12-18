@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import time
 from dataclasses import asdict
@@ -81,6 +82,55 @@ class GovernedAutonomyReadPort:
                 else {}
             ),
         }
+
+
+class GovernedMailboxAttachmentVerifier:
+    """Verify exact bounded Graph attachment bytes through an existing scoped read port.
+
+    This is attachment evidence, not sender authentication or permission to
+    retrieve content. The caller still establishes verified source identity and
+    document/business ownership. No provider client, new grant, or raw bytes.
+    """
+
+    def __init__(self, reads: GovernedAutonomyReadPort) -> None:
+        self.reads = reads
+
+    def verify(self, *, mailbox: str, message_id: str, attachment_id: str,
+               expected_sha256: str | None, max_bytes: int = 4 * 1024 * 1024) -> bool:
+        selectors = {"mailbox": mailbox, "message_id": message_id,
+                     "attachment_id": attachment_id}
+        if (any(not isinstance(v, str) or not v or v != v.strip()
+                for v in selectors.values())
+                or mailbox != mailbox.casefold() or "@" not in mailbox
+                or type(max_bytes) is not int or not 1 <= max_bytes <= 8 * 1024 * 1024
+                or (expected_sha256 is not None and
+                    (not isinstance(expected_sha256, str) or
+                     re.fullmatch(r"[0-9a-f]{64}", expected_sha256) is None))):
+            return False
+        capability = "communication.mail.attachment.hash.read"
+        try:
+            result = self.reads.execute(capability, {**selectors, "max_bytes": max_bytes})
+            if (not isinstance(result, Mapping) or result.get("status") != "succeeded"
+                    or result.get("stage") != "completed" or result.get("capability") != capability
+                    or result.get("provider") != "microsoft_graph"
+                    or not isinstance(result.get("evidence"), Mapping)):
+                return False
+            evidence = result["evidence"]
+            data = evidence.get("data")
+            if (evidence.get("provider") != "microsoft_graph"
+                    or evidence.get("provider_capability") != "microsoft_graph.mail.attachment.hash.read"
+                    or not isinstance(data, Mapping)
+                    or set(data) != {*selectors, "sha256", "size_bytes", "content_exposed"}
+                    or any(data.get(k) != v for k, v in selectors.items())
+                    or data.get("content_exposed") is not False
+                    or type(data.get("size_bytes")) is not int
+                    or not 0 < data["size_bytes"] <= max_bytes):
+                return False
+            digest = data.get("sha256")
+            return (isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest) is not None
+                    and (expected_sha256 is None or digest == expected_sha256))
+        except (PermissionError, LookupError, OSError, ValueError, RuntimeError, TypeError):
+            return False
 
 
 class SQLiteShadowAssessmentStore:

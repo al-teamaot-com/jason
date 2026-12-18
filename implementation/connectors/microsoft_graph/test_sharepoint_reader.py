@@ -101,6 +101,40 @@ def test_rejects_pagination():
     with pytest.raises(Exception):
         MicrosoftGraphSharePointReader(Tokens(), tr).list_libraries(tenant_id=TENANT, site_id="site-id")
 
+
+def test_complete_listing_follows_only_same_graph_path_and_exposes_remote_items():
+    tr = Transport()
+    def request(**kw):
+        url = kw["url"]
+        if url.endswith("/drives"):
+            return {"value": [{"id": "first", "driveType": "documentLibrary"}],
+                    "@odata.nextLink": url + "?$skiptoken=next"}
+        if "/drives?$skiptoken=next" in url:
+            return {"value": [{"id": "drive-id", "driveType": "documentLibrary"}]}
+        if url.endswith("/children"):
+            return {"value": [{"id": "one", "folder": {}, "parentReference": {"driveId": "drive-id"}}],
+                    "@odata.nextLink": url + "?$skiptoken=next"}
+        if "/children?$skiptoken=next" in url:
+            return {"value": [{"id": "shortcut", "file": {}, "remoteItem": {"id": "remote"},
+                               "parentReference": {"driveId": "drive-id"}}]}
+        raise AssertionError(url)
+    tr.request = request
+    reader = MicrosoftGraphSharePointReader(Tokens(), tr, max_items=1)
+    assert len(reader.list_libraries(tenant_id=TENANT, site_id="site-id", all_pages=True)["items"]) == 2
+    items = reader.list_children(tenant_id=TENANT, site_id="site-id", drive_id="drive-id", all_pages=True)["items"]
+    assert [item["id"] for item in items] == ["one", "shortcut"]
+    assert items[1]["remoteItem"] == {"id": "remote"}
+
+
+@pytest.mark.parametrize("next_url", ["https://evil.invalid/v1.0/sites/site-id/drives?skip=x",
+    "https://graph.microsoft.com/v1.0/sites/another/drives?skip=x"])
+def test_complete_listing_rejects_untrusted_continuation(next_url):
+    tr = Transport()
+    tr.request = lambda **kw: {"value": [], "@odata.nextLink": next_url}
+    with pytest.raises(Exception):
+        MicrosoftGraphSharePointReader(Tokens(), tr).list_libraries(
+            tenant_id=TENANT, site_id="site-id", all_pages=True)
+
 def test_rejects_large_file_before_download():
     tr = Transport()
     old = tr.request

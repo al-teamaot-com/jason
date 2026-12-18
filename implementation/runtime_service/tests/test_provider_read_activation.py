@@ -401,9 +401,15 @@ def test_mail_reads_remain_dormant_in_v5_and_activate_only_in_v6() -> None:
         profile=PROVIDER_READ_ENTRA_PROCUREMENT_MAIL_CATALOG_PROFILE,
     )
     assert v6.enabled is True
-    assert MICROSOFT_GRAPH_MAIL_CAPABILITIES.issubset(
-        set(v6.capability_names)
-    )
+    new_read = "communication.mail.attachment.document.facts.read"
+    assert (MICROSOFT_GRAPH_MAIL_CAPABILITIES - {new_read}).issubset(set(v6.capability_names))
+    assert capabilities.get(capability_name=new_read, version="1.0").lifecycle_status is CapabilityLifecycle.PILOT
+    assert new_read not in v6.capability_names
+    new_caps, new_providers = _registries()
+    opted_in = apply_provider_read_activation_profile(capabilities=new_caps, providers=new_providers,
+        profile=PROVIDER_READ_ENTRA_PROCUREMENT_MAIL_CATALOG_PROFILE, attachment_document_facts_enabled=True)
+    assert set(opted_in.capability_names) == set(v6.capability_names) | {new_read}
+    assert new_caps.get(capability_name=new_read, version="1.0").lifecycle_status is CapabilityLifecycle.ACTIVE
     assert set(v6.capability_names) == set(
         PROVIDER_READ_ENTRA_PROCUREMENT_MAIL_CATALOG_CAPABILITIES
     )

@@ -340,13 +340,14 @@ class OpenClawTeamsConversationEnvelope:
                     size = int(raw.get("size"))
                 except Exception as exc:
                     raise ValueError("conversation document size is invalid") from exc
-                if not name or len(name) > 255 or content_type != "application/pdf":
+                if not name or len(name) > 255 or content_type not in ("application/pdf", "application/octet-stream"):
                     raise ValueError("conversation document metadata is invalid")
                 if not 1 <= size <= 6 * 1024 * 1024:
                     raise ValueError("conversation document size is invalid")
                 if len(digest) != 64 or any(ch not in "0123456789abcdef" for ch in digest):
                     raise ValueError("conversation document digest is invalid")
-                if not text or len(text) > 48_000 or len(source_id) > 256:
+                if ((content_type == "application/octet-stream" and text)
+                        or len(text) > 48_000 or len(source_id) > 256):
                     raise ValueError("conversation document evidence is invalid")
                 parsed_documents.append({
                     "name": name, "content_type": content_type, "size": size,
@@ -488,6 +489,8 @@ class GovernedOpenClawTeamsConversationIngress:
     approval_flow: GovernedApprovalInteractionFlow | None = None
     procurement_flow: GovernedProcurementInteractionFlow | None = None
     billing_disposition_flow: GovernedBillingDispositionInteractionFlow | None = None
+    document_duplicate_gate: Any | None = None
+    document_duplicate_check_required: bool = False
     max_clock_skew_seconds: int = 60
 
     def handle(self, envelope: Mapping[str, Any]) -> dict[str, Any]:
@@ -598,9 +601,11 @@ class GovernedOpenClawTeamsConversationIngress:
                         channel_response_id=parsed.approval_submit.channel_response_id,
                         decided_at=parsed.issued_at,
                         **({'signed_envelope': envelope}
-                           if parsed.approval_submit.approval_id.startswith((
+                           if (parsed.approval_submit.approval_id.startswith((
                                'planapproval-', 'relapproval-', 'owneruatapproval-'
-                           )) else {}),
+                           )) or (callable(getattr(self.approval_flow, 'requires_signed_envelope', None))
+                                  and self.approval_flow.requires_signed_envelope(
+                                      parsed.approval_submit.approval_id) is True)) else {}),
                     )
                 )
             except PermissionError as error:
@@ -711,7 +716,7 @@ class GovernedOpenClawTeamsConversationIngress:
         if parsed.documents or parsed.procurement_submit is not None or (
             procurement_url is not None and self.procurement_flow is not None
         ):
-            if self.procurement_flow is None:
+            if self.procurement_flow is None and not parsed.documents:
                 return self._reject(
                     request_id=parsed.request_id,
                     correlation_id=parsed.correlation_id,
@@ -726,6 +731,43 @@ class GovernedOpenClawTeamsConversationIngress:
                         raise ProcurementFlowError(
                             "Send one invoice or quote PDF per Teams message for deterministic processing."
                         )
+                    if self.document_duplicate_check_required:
+                        if self.document_duplicate_gate is None:
+                            raise PermissionError("governed document duplicate check unavailable")
+                        checked = self.document_duplicate_gate.check(
+                            microsoft_tenant_id=parsed.microsoft_tenant_id,
+                            microsoft_object_id=parsed.microsoft_object_id,
+                            conversation_id=parsed.conversation_id,
+                            message_id=parsed.message_id,
+                            document=parsed.documents[0],
+                        )
+                        if getattr(checked, "status", None) == "duplicate":
+                            return {"request_id": parsed.request_id,
+                                    "correlation_id": parsed.correlation_id,
+                                    "status": "completed", "document_status": "duplicate",
+                                    "reply": {"text": "This document is already in SharePoint. "
+                                                       "No further processing is needed."}}
+                        if getattr(checked, "status", None) != "not_found":
+                            return {"request_id": parsed.request_id,
+                                    "correlation_id": parsed.correlation_id,
+                                    "status": "blocked", "error_code": "duplicate_check_incomplete",
+                                    "reply": {"text": "I could not complete the SharePoint duplicate check. "
+                                                       "The document has not been processed."}}
+                    if parsed.documents[0]["content_type"] != "application/pdf":
+                        if not self.document_duplicate_check_required:
+                            raise PermissionError("governed document duplicate check unavailable")
+                        return {"request_id": parsed.request_id,
+                                "correlation_id": parsed.correlation_id,
+                                "status": "completed", "document_status": "not_found",
+                                "reply": {"text": "I did not find this document in SharePoint."}}
+                    if not parsed.documents[0]["extracted_text"]:
+                        return {"request_id": parsed.request_id,
+                                "correlation_id": parsed.correlation_id,
+                                "status": "blocked", "error_code": "document_text_unavailable",
+                                "reply": {"text": "I could not read the document. "
+                                                   "It has not been processed."}}
+                    if self.procurement_flow is None:
+                        raise PermissionError("procurement interaction unavailable")
                     procurement_result = dict(
                         self.procurement_flow.handle_vendor_document_text(
                             document=parsed.documents[0],

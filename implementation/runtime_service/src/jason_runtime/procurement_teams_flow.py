@@ -1267,6 +1267,8 @@ class ProcurementTeamsFlow:
     workflow_configuration: Any | None = None
     parts_ledger: SQLitePartsLifecycleLedger | None = None
     structured_client: Any | None = None
+    document_duplicate_checker: Any | None = None
+    document_duplicate_check_required: bool = False
     inventory_location_id: int = 1
     ship_to_name: str = "Atlantic Office Technologies"
     ship_to_address1: str = "1202 W Little Creek Rd"
@@ -3551,6 +3553,7 @@ class ApprovalInteractionDispatcher:
 
     def __post_init__(self):
         reserved = ("relapproval-", "planapproval-", "procapproval-")
+        registered = []
         for prefix, route in self.workflow_routes.items():
             if (not isinstance(prefix, str)
                     or not prefix.endswith("approval-")
@@ -3559,6 +3562,20 @@ class ApprovalInteractionDispatcher:
                     or any(prefix.startswith(p) or p.startswith(prefix) for p in reserved)
                     or not callable(getattr(route, "handle", None))):
                 raise ValueError("invalid or overlapping Teams approval workflow route")
+            if any(prefix.startswith(other) or other.startswith(prefix) for other in registered):
+                raise ValueError("overlapping Teams approval workflow routes")
+            registered.append(prefix)
+
+    def requires_signed_envelope(self, approval_id: str) -> bool:
+        """Registered workflows may request the original authenticated ingress.
+
+        The route must still independently verify the envelope and authorize
+        the signed recipient; this method does not authenticate the response.
+        """
+        for prefix, handler in self.workflow_routes.items():
+            if approval_id.startswith(prefix):
+                return getattr(handler, "requires_signed_envelope", False) is True
+        return False
 
     def handle(self, *, approval_id: str, **kwargs):
         if approval_id.startswith("relapproval-"):

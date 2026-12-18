@@ -52,6 +52,19 @@ def test_holidays_and_dst_use_the_configured_local_calendar():
         p.calendar.is_open(datetime(2026, 11, 23))
 
 
+def test_expiration_adds_business_minutes_across_dst_and_holidays():
+    raw = json.loads(POLICY.read_text())
+    raw["enabled"] = True
+    raw["calendar"]["holidays"] = ["2026-11-02"]
+    calendar = TeamsWorkflowConfiguration.parse(raw).calendar
+    start = instant("2026-10-30T17:30:00-04:00")
+    end = calendar.add_minutes(start, 60)
+    assert end == instant("2026-11-03T08:30:00-05:00")
+    assert calendar.minutes_between(start, end) == 60
+    with pytest.raises(TeamsConfigurationError):
+        calendar.add_minutes(start, 0)
+
+
 def card():
     return SimpleNamespace(capability='procurement.submission.execute', requested_mode='purchase',
         approval_id='procapproval-test', card_instance_challenge='a'*48,
