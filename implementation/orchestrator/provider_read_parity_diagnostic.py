@@ -23,32 +23,13 @@ class BoundReadPort:
     read: Callable[[str, Mapping[str, Any]], Mapping[str, Any]]
 
 
-def compare_governed_read_visibility(
-    *,
-    authorized: BoundReadPort,
-    restricted: BoundReadPort,
-    capability_name: str,
-    provider_id: str,
-    arguments: Mapping[str, Any],
-    expected_record_id: int,
-    capability_registry: Any,
-) -> Mapping[str, str]:
-    """Compare read outcomes; never return records or grant permissions.
-
-    An empty result is *not* treated as an authorization denial. The caller
-    must independently validate both authenticated bindings, provider-side
-    restrictions, source scope, and evidence before treating any comparison as
-    acceptance proof. This function is not a production activation gate.
-    """
-    if (not isinstance(authorized, BoundReadPort)
-            or not isinstance(restricted, BoundReadPort)
-            or not callable(authorized.read) or not callable(restricted.read)
-            or not isinstance(authorized.principal_id, str)
-            or not isinstance(restricted.principal_id, str)
-            or not authorized.principal_id.strip()
-            or not restricted.principal_id.strip()
-            or authorized.principal_id.strip() == restricted.principal_id.strip()):
-        raise ReadParityDiagnosticError("distinct_bound_requesters_required")
+def observe_governed_read(
+    *, port: BoundReadPort, capability_name: str, provider_id: str,
+    arguments: Mapping[str, Any], expected_record_id: int, capability_registry: Any,
+    restricted: bool, billable_control_id: int | None = None,
+    restricted_resource_id: int | None = None,
+) -> str:
+    """Observe a single request in its own authentication context. Never return a row."""
     if (not isinstance(capability_name, str) or not capability_name.strip()
             or not isinstance(provider_id, str) or not provider_id.strip()
             or type(expected_record_id) is not int or expected_record_id < 1
@@ -80,54 +61,137 @@ def compare_governed_read_visibility(
             or metadata.get("provider_neutral") != "true"):
         raise ReadParityDiagnosticError("read_capability_not_verified")
 
-    def call(port: BoundReadPort) -> Mapping[str, Any]:
-        try:
-            result = port.read(capability_name, dict(args))
-        except Exception:
-            raise ReadParityDiagnosticError("governed_read_exception") from None
-        if not isinstance(result, Mapping):
-            raise ReadParityDiagnosticError("invalid_governed_response")
-        if result.get("provider") != provider_id or result.get("capability") != capability_name:
-            raise ReadParityDiagnosticError("response_provenance_mismatch")
-        return result
-
-    positive = call(authorized)
-    if positive.get("status") != "succeeded" or positive.get("error_code") is not None:
-        raise ReadParityDiagnosticError("authorized_read_not_successful")
-    evidence = positive.get("evidence")
-    data = evidence.get("data") if isinstance(evidence, Mapping) else None
-    if not isinstance(data, Mapping):
-        raise ReadParityDiagnosticError("authorized_evidence_missing")
-    items = data.get("items")
-    if items is None and isinstance(data.get("item"), Mapping):
-        items = [data["item"]]
-    if (not isinstance(items, list) or len(items) > args.get("page_size", 1)
-            or any(not isinstance(item, Mapping) for item in items)
-            or not any(type(item.get("id")) is int and item["id"] == expected_record_id for item in items)):
-        raise ReadParityDiagnosticError("authorized_record_not_observed")
-
-    negative = call(restricted)
-    status = negative.get("status")
-    evidence = negative.get("evidence")
-    if status == "denied":
+    if billable_control_id is not None and (
+        "ticket_id" not in args or type(billable_control_id) is not int
+        or billable_control_id < 1 or billable_control_id == expected_record_id
+        or type(restricted_resource_id) is not int or restricted_resource_id < 1
+    ):
+        raise ReadParityDiagnosticError("invalid_control")
+    try:
+        result = port.read(capability_name, dict(args))
+    except Exception:
+        raise ReadParityDiagnosticError("governed_read_exception") from None
+    if not isinstance(result, Mapping) or result.get("capability") != capability_name:
+        raise ReadParityDiagnosticError("response_provenance_mismatch")
+    evidence = result.get("evidence")
+    if result.get("status") == "denied" and restricted:
         if evidence not in (None, {}):
             raise ReadParityDiagnosticError("denial_contains_evidence")
-        observation = "denied"
-    elif status == "succeeded" and negative.get("error_code") is None:
-        data = evidence.get("data") if isinstance(evidence, Mapping) else None
-        if not isinstance(data, Mapping):
-            raise ReadParityDiagnosticError("restricted_evidence_missing")
-        items = data.get("items")
-        if items is None and "item" in data:
-            items = [] if data["item"] is None else [data["item"]]
-        if (not isinstance(items, list) or len(items) > args.get("page_size", 1)
-                or any(not isinstance(item, Mapping) for item in items)):
-            raise ReadParityDiagnosticError("restricted_evidence_invalid")
-        observation = ("record_visible" if any(
-            type(item.get("id")) is int and item["id"] == expected_record_id
-            for item in items
-        ) else "not_observed_in_bounded_result")
-    else:
-        observation = "inconclusive"
-    return {"authorized_observation": "record_observed", "restricted_observation": observation,
+        if result.get("provider") is None:
+            return "local_denial"
+        if result["provider"] == provider_id:
+            return "denied"
+    if result.get("provider") != provider_id:
+        raise ReadParityDiagnosticError("response_provenance_mismatch")
+    if result.get("status") != "succeeded" or result.get("error_code") is not None:
+        return "inconclusive"
+    data = evidence.get("data") if isinstance(evidence, Mapping) else None
+    if not isinstance(data, Mapping) or ("items" in data) == ("item" in data):
+        raise ReadParityDiagnosticError("invalid_evidence")
+    items = data.get("items")
+    if "item" in data:
+        items = [] if data["item"] is None else [data["item"]]
+    if not isinstance(items, list) or len(items) > args.get("page_size", 1):
+        raise ReadParityDiagnosticError("invalid_page")
+    rows = {}
+    for item in items:
+        if (not isinstance(item, Mapping) or type(item.get("id")) is not int
+                or item["id"] <= 0 or item["id"] in rows
+                or ("resource_id" in args and item["id"] != args["resource_id"])
+                or ("company_id" in args and "resource_id" in args and "companyID" not in item)
+                or ("ticket_id" in args and
+                    (type(item.get("ticketID")) is not int or item["ticketID"] != args["ticket_id"]))
+                or ("companyID" in item and "company_id" in args and
+                    (type(item["companyID"]) is not int or item["companyID"] != args["company_id"]))):
+            raise ReadParityDiagnosticError("invalid_row_scope")
+        rows[item["id"]] = item
+
+    if restricted and expected_record_id in rows:
+        return "record_visible"
+    if billable_control_id is not None:
+        # Without a matching billable control, an empty, failed or partial
+        # page is not evidence of selective filtering. Own time is exempt.
+        if any(type(row.get("isNonBillable")) is not bool
+               or type(row.get("resourceID")) is not int or row["resourceID"] < 1
+               for row in items):
+            return "inconclusive"
+        if restricted and any(row["isNonBillable"] and row["resourceID"] != restricted_resource_id
+                              for row in items):
+            return "unexpected_visibility"
+        page = data.get("pageDetails")
+        control = rows.get(billable_control_id)
+        pagination = data.get("jasonPagination")
+        if (not isinstance(page, Mapping) or page.get("nextPageUrl") is not None
+                or page.get("prevPageUrl") is not None
+                or type(page.get("count")) is not int or page["count"] != len(items)
+                or len(items) >= args.get("page_size", 1)
+                or not isinstance(pagination, Mapping)
+                or type(pagination.get("pagesFetched")) is not int or pagination["pagesFetched"] != 1
+                or type(pagination.get("itemCount")) is not int or pagination["itemCount"] != len(items)
+                or type(pagination.get("requestedMaxRecords")) is not int
+                or pagination["requestedMaxRecords"] != args["page_size"]
+                or pagination.get("requestedLimitSatisfied") is not False or data.get("_bounded")
+                or not control or control["isNonBillable"]
+                or control["resourceID"] == restricted_resource_id):
+            return "inconclusive"
+        if restricted:
+            return "control_visible_target_absent"
+        target = rows.get(expected_record_id)
+        if not target or not target["isNonBillable"] or target["resourceID"] == restricted_resource_id:
+            return "inconclusive"
+    if not restricted and expected_record_id in rows:
+        return "record_observed"
+    if restricted and rows and restricted_resource_id is not None:
+        return "unexpected_visibility"
+    return "not_observed_in_bounded_result"
+
+
+def compare_observations(positive: str, negative: str) -> Mapping[str, str]:
+    if positive != "record_observed":
+        raise ReadParityDiagnosticError("authorized_record_not_observed")
+    if negative not in RESTRICTED_OUTCOMES:
+        raise ReadParityDiagnosticError("invalid_observation")
+    return {"authorized_observation": positive, "restricted_observation": negative,
             "permission_parity": "not_proven"}
+
+
+RESTRICTED_OUTCOMES = (
+    "denied", "local_denial", "record_visible", "not_observed_in_bounded_result",
+    "control_visible_target_absent", "unexpected_visibility", "inconclusive",
+)
+
+
+def compare_governed_read_visibility(
+    *,
+    authorized: BoundReadPort,
+    restricted: BoundReadPort,
+    capability_name: str,
+    provider_id: str,
+    arguments: Mapping[str, Any],
+    expected_record_id: int,
+    capability_registry: Any,
+) -> Mapping[str, str]:
+    """Compare read outcomes; never return records or grant permissions.
+
+    An empty result is *not* treated as an authorization denial. The caller
+    must independently validate both authenticated bindings, provider-side
+    restrictions, source scope, and evidence before treating any comparison as
+    acceptance proof. This function is not a production activation gate.
+    """
+    if (not isinstance(authorized, BoundReadPort)
+            or not isinstance(restricted, BoundReadPort)
+            or not callable(authorized.read) or not callable(restricted.read)
+            or not isinstance(authorized.principal_id, str)
+            or not isinstance(restricted.principal_id, str)
+            or not authorized.principal_id.strip()
+            or not restricted.principal_id.strip()
+            or authorized.principal_id.strip() == restricted.principal_id.strip()):
+        raise ReadParityDiagnosticError("distinct_bound_requesters_required")
+    options = dict(capability_name=capability_name, provider_id=provider_id,
+                   arguments=arguments, expected_record_id=expected_record_id,
+                   capability_registry=capability_registry)
+    positive = observe_governed_read(port=authorized, restricted=False, **options)
+    if positive != "record_observed":
+        raise ReadParityDiagnosticError("authorized_record_not_observed")
+    negative = observe_governed_read(port=restricted, restricted=True, **options)
+    return compare_observations(positive, negative)

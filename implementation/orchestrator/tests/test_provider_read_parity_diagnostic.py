@@ -37,7 +37,7 @@ def run(positive=None, negative=None, **overrides):
         return read
 
     options = dict(
-        authorized=BoundReadPort("owner", reader("owner", positive or result(item={"id": 4, "private": "secret"}))),
+        authorized=BoundReadPort("owner", reader("owner", positive or result(item={"id": 4, "companyID": 3, "private": "secret"}))),
         restricted=BoundReadPort("staff", reader("staff", negative or result(status="denied", evidence={}))),
         capability_name="service.contract.read", provider_id="autotask",
         arguments={"company_id": 3, "resource_id": 4}, expected_record_id=4,
@@ -63,7 +63,7 @@ def test_empty_is_not_misclassified_as_denial():
 
 
 def test_visible_record_is_reported_without_releasing_content():
-    outcome, _ = run(negative=result(item={"id": 4, "private": "other secret"}))
+    outcome, _ = run(negative=result(item={"id": 4, "companyID": 3, "private": "other secret"}))
     assert outcome["restricted_observation"] == "record_visible"
     assert "secret" not in repr(outcome)
 
@@ -125,8 +125,8 @@ def test_time_entry_search_does_not_treat_missing_entry_as_denial():
                 "provider": "autotask", "error_code": None, "evidence": {"data": {"items": items}}}
 
     outcome = compare_governed_read_visibility(
-        authorized=BoundReadPort("owner", lambda *_: ticket_result([{"id": 91, "internalNotes": "private"}])),
-        restricted=BoundReadPort("staff", lambda *_: ticket_result([{"id": 92}])),
+        authorized=BoundReadPort("owner", lambda *_: ticket_result([{"id": 91, "ticketID": 7, "internalNotes": "private"}])),
+        restricted=BoundReadPort("staff", lambda *_: ticket_result([{"id": 92, "ticketID": 7}])),
         capability_name="service.ticket.time.entry.search", provider_id="autotask",
         arguments={"company_id": 3, "ticket_id": 7, "page_size": 5}, expected_record_id=91,
         capability_registry=TicketRegistry(),
