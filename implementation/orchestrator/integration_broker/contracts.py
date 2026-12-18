@@ -22,6 +22,7 @@ class OperationKind(str, Enum):
     LIST = "list"
     CREATE = "create"
     UPDATE = "update"
+    DELETE = "delete"
     EXECUTE = "execute"
 
 
