@@ -7,7 +7,6 @@ on:
       - .github/workflows/autotask-runtime-image-validation.yml
 permissions:
   contents: read
-  actions: read
 jobs:
   isolated-image:
     runs-on: ubuntu-latest
@@ -15,45 +14,54 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: fa72a10eac3274b81933b96e832c996d92e8f82a
+          ref: 5e4a210ec5a74b09b4b38e1a1733d24a37064aa6
           persist-credentials: false
       - name: Confirm candidate
-        run: test "$(git rev-parse HEAD)" = fa72a10eac3274b81933b96e832c996d92e8f82a
+        run: test "$(git rev-parse HEAD)" = 5e4a210ec5a74b09b4b38e1a1733d24a37064aa6
       - name: Build isolated runtime with baseline AWS dependencies
         run: |
           python3 -c 'from pathlib import Path; p=Path("infrastructure/jason-runtime/Dockerfile"); s=p.read_text(); old="      /app/implementation/runtime_service "+chr(92); new="      /app/implementation/runtime_service boto3==1.45.1 botocore==1.45.1 "+chr(92); assert s.count(old)==1; p.write_text(s.replace(old,new))'
-          docker build --label org.opencontainers.image.revision=fa72a10eac3274b81933b96e832c996d92e8f82a --build-arg PYTHON_BASE_IMAGE=python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 -f infrastructure/jason-runtime/Dockerfile -t jason-contract-read-validation:fa72a10 .
+          docker build --label org.opencontainers.image.revision=5e4a210ec5a74b09b4b38e1a1733d24a37064aa6 --build-arg PYTHON_BASE_IMAGE=python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 -f infrastructure/jason-runtime/Dockerfile -t jason-contract-read-validation:5e4a210 .
       - name: Verify isolated read gate inside image
         run: |
-          docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges -e JASON_PROVIDER_READ_ACTIVATION_PROFILE=itglue-autotask-entra-dynamic-schema-read-catalog-v13 jason-contract-read-validation:fa72a10 python -c 'import os; from connectors.autotask.dynamic_schema_read import restricted_contract_id; i={"canQuery":True,"userAccessForQuery":"Restricted"}; q={"filter":[{"field":"contractID","op":"eq","value":123}]}; assert os.getuid()==1000; assert restricted_contract_id(entity="ContractServices", info=i, query=q)==123; assert restricted_contract_id(entity="Other", info=i, query=q) is None; assert restricted_contract_id(entity="ContractServices", info=i, query={"filter":[]}) is None; print("isolated_candidate_runtime_read_gate_pass")'
+          docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges -e JASON_PROVIDER_READ_ACTIVATION_PROFILE=itglue-autotask-entra-dynamic-schema-read-catalog-v13 jason-contract-read-validation:5e4a210 python -c 'import os; from connectors.autotask.dynamic_schema_read import restricted_contract_id; i={"canQuery":True,"userAccessForQuery":"Restricted"}; q={"filter":[{"field":"contractID","op":"eq","value":123}]}; assert os.getuid()==1000; assert restricted_contract_id(entity="ContractServices", info=i, query=q)==123; assert restricted_contract_id(entity="Other", info=i, query=q) is None; assert restricted_contract_id(entity="ContractServices", info=i, query={"filter":[]}) is None; print("isolated_candidate_runtime_read_gate_pass")'
       - name: Retain exact tested image and fingerprints
         run: |
-          docker image inspect jason-contract-read-validation:fa72a10 --format '{{.Id}}' > runtime-image-id.txt
-          docker save jason-contract-read-validation:fa72a10 | gzip -1 > runtime-image.tar.gz
+          docker image inspect jason-contract-read-validation:5e4a210 --format '{{.Id}}' > runtime-image-id.txt
+          docker save jason-contract-read-validation:5e4a210 | gzip -1 > runtime-image.tar.gz
           sha256sum runtime-image.tar.gz > runtime-image.tar.gz.sha256
           cat runtime-image-id.txt runtime-image.tar.gz.sha256
-      - uses: actions/upload-artifact@v4
-        with:
-          name: autotask-contract-read-runtime-fa72a10
-          path: |
-            runtime-image-id.txt
-            runtime-image.tar.gz
-            runtime-image.tar.gz.sha256
-          retention-days: 7
-          if-no-files-found: error
-      - name: Download exact previously verified candidate
-        uses: actions/download-artifact@v4
-        with:
-          name: autotask-contract-read-runtime-fa72a10
-          run-id: 50304410459
-          github-token: ${{ github.token }}
-          path: /tmp/exact-contract-reader
-      - name: Load and check exact candidate
+          sha256sum -c runtime-image.tar.gz.sha256
+          docker image rm jason-contract-read-validation:5e4a210
+          docker load -i runtime-image.tar.gz
+          test "$(docker image inspect jason-contract-read-validation:5e4a210 --format '{{.Id}}')" = "$(cat runtime-image-id.txt)"
+      - name: Check corrected disclosure boundary in reloaded image
         run: |
-          cd /tmp/exact-contract-reader
-          echo "d07264d05d00f4a8c76cddaa101eea28e655f815f8ca32ee158f0b7d6ef7d79e  runtime-image.tar.gz" | sha256sum -c
-          gzip -dc runtime-image.tar.gz | docker load
-          test "$(docker image inspect jason-contract-read-validation:fa72a10 --format '{{.Id}}')" = 'sha256:e6ac1c16f2953d153941c4c6c971061dde881523bc1c1a27e64d4578a651362e'
+          docker run --rm -i --network none --read-only --cap-drop ALL --security-opt no-new-privileges "$(cat runtime-image-id.txt)" python - <<'PY'
+          import json, os
+          from connectors.autotask.dynamic_schema_read import RestrictedContractQuery
+          from connectors.autotask.connector import AutotaskConnector
+          assert os.getuid() == 1000
+          q = RestrictedContractQuery(method="GET", url="https://test.invalid/V1.0/ContractServices/query",
+              headers={}, params={"search": json.dumps({"MaxRecords": 2, "filter": [{"field": "contractID", "op": "eq", "value": 42}]})},
+              entity="ContractServices", contract_id=42)
+          c = AutotaskConnector(secrets=None, transport=None, audit=None)
+          def read(row):
+              payload = {"items": [row], "unexpected_test_field": {"unitPrice": 17},
+                         "pageDetails": {"count": 1, "nextPageUrl": None, "nested": {"unitPrice": 17}},
+                         "jasonPagination": {"unitPrice": 17}}
+              return c._complete_bounded_search(prepared=q, first_payload=payload, requested_limit=2)[0]
+          r = read({"id": 9, "contractID": 42, "unitPrice": 17})
+          assert r["items"] == [{"id": 9, "contractID": 42}]
+          assert "unitPrice" not in json.dumps(r) and r["jasonPagination"]["pagesFetched"] == 1
+          for row in ({"id": 1, "contractID": 43}, {"id": 1, "contractID": 42, "serviceID": {"unitPrice": 17}}):
+              try:
+                  read(row)
+              except PermissionError:
+                  continue
+              raise AssertionError("unsafe row accepted")
+          print("RELOADED_IMAGE_RESTRICTED_ENVELOPE_PASS")
+          PY
       - name: Check out runtime baseline for isolated reconstruction
         uses: actions/checkout@v4
         with:
@@ -75,12 +83,27 @@ jobs:
           docker run -d --name "$live" --network none --read-only --cap-drop ALL --security-opt no-new-privileges --entrypoint python isolated-contract-baseline -c 'import time; time.sleep(300)' >/dev/null
           original_id="$(docker inspect "$live" --format '{{.Id}}')"
           original_image="$(docker inspect "$live" --format '{{.Image}}')"
+          echo "RECONSTRUCTED_BASELINE=$original_image"
           set +e
-          PYTHONPATH=. python3 -m tools.deploy_live_container --live "$live" --rollback "$previous" --image sha256:e6ac1c16f2953d153941c4c6c971061dde881523bc1c1a27e64d4578a651362e --source-revision fa72a10eac3274b81933b96e832c996d92e8f82a --health-url http://127.0.0.1:9/ --health-attempts 1 --health-interval 0
+          PYTHONPATH=. python3 -m tools.deploy_live_container --live "$live" --rollback "$previous" --image "$(cat runtime-image-id.txt)" --source-revision 5e4a210ec5a74b09b4b38e1a1733d24a37064aa6 --health-url http://127.0.0.1:9/ --health-attempts 1 --health-interval 0 > /tmp/rehearsal.log 2>&1
           result="$?"
           set -e
+          cat /tmp/rehearsal.log
           test "$result" -ne 0
+          grep -Fxq 'PREFLIGHT=PASS' /tmp/rehearsal.log
+          grep -Fxq 'HEALTH_ATTEMPT=1 RESULT=WAIT' /tmp/rehearsal.log
+          grep -Fxq 'ROLLBACK=ATTEMPTED' /tmp/rehearsal.log
           test "$(docker inspect "$live" --format '{{.Id}}')" = "$original_id"
           test "$(docker inspect "$live" --format '{{.Image}}')" = "$original_image"
           test "$(docker inspect "$live" --format '{{.State.Running}}')" = true
           echo "ISOLATED_FAILURE_ROLLBACK_ORIGINAL_CONTAINER_RESTORED"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: autotask-contract-read-runtime-5e4a210
+          path: |
+            runtime-image-id.txt
+            runtime-image.tar.gz
+            runtime-image.tar.gz.sha256
+          retention-days: 7
+          if-no-files-found: error
