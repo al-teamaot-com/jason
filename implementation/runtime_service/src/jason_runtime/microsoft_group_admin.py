@@ -215,3 +215,22 @@ def build_microsoft_mailbox_purpose_invoker(
             (READ_PROVIDER, "identity.mailbox.purpose.read"): "microsoft_graph.mailbox.purpose.get",
         },
     )
+
+
+
+def build_authorized_microsoft_mailbox_purpose_invoker(
+    *, boundaries, read_tokens, transport, entitlement, audit, bindings, authority_context,
+):
+    """Compose existing client entitlement and information-release checks without registration."""
+    from orchestrator.microsoft_graph_information_authorizer import MicrosoftMailboxPurposeInformationAuthorizer
+
+    if (bindings is None or not callable(getattr(bindings, "find_active_by_jason_identity", None))
+            or authority_context is None or not callable(getattr(authority_context, "validate", None))):
+        raise ValueError("M365_MAILBOX_PURPOSE_AUTHORITY_REQUIRED")
+    delegate = build_microsoft_mailbox_purpose_invoker(
+        boundaries=boundaries, read_tokens=read_tokens, transport=transport,
+        entitlement=entitlement, audit=audit,
+    )
+    return MicrosoftMailboxPurposeInformationAuthorizer(
+        delegate=delegate, bindings=bindings, authority_context=authority_context,
+    )
