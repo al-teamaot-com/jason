@@ -628,13 +628,14 @@ class ScheduledGraph(Graph):
                 return {"value": [message]}
             if url.endswith("/message"):
                 assert "internetMessageHeaders" in kw["params"]["$select"]
-                return dict(message, body={"contentType": "text", "content": TEXT},
+                return dict(message, body={"contentType": "text", "content": getattr(self, "message_body", TEXT)},
+                            toRecipients=[{"emailAddress": {"address": mailbox}}], ccRecipients=[],
                             internetMessageId=getattr(self, "internet_id", None),
                             isDraft=False, sender=message["from"],
                             internetMessageHeaders=getattr(self, "transport_headers", ingress_headers()))
             if url.endswith("/message/attachments"):
                 return {"value": [{"id": "a1", "name": "original.pdf", "isInline": False,
-                                    "@odata.type": "#microsoft.graph.fileAttachment",
+                                    "@odata.type": "#microsoft.graph.fileAttachment", "contentType": "application/pdf",
                                     "size": len(self.attachment) + 8}]}
         return super().request(method=method, url=url, headers=headers, **kw)
 
@@ -723,7 +724,7 @@ class ScheduledInvoiceTests(unittest.TestCase):
         self.grants = SQLiteAuthorityGrantRepository(identities)
         service = SQLiteIdentityRepository(identities)
         service.put(IdentityRecord(SUBJECT, "service", "aot"))
-        for name in (*MICROSOFT_GRAPH_MAIL_CAPABILITIES, InvoiceFiling.capability):
+        for name in (*(MICROSOFT_GRAPH_MAIL_CAPABILITIES - {"communication.mail.attachment.document.facts.read"}), InvoiceFiling.capability):
             write = name == InvoiceFiling.capability
             self.grants.put(AuthorityGrant(grant_id=name, subject_id=SUBJECT, capability=name,
                 organization_id="aot", client_id="internal", approval_required=write,
@@ -843,6 +844,38 @@ class ScheduledInvoiceTests(unittest.TestCase):
         self.path.write_text(json.dumps(self.policy))
         with self.assertRaises(ValueError):
             runtime_finance_mail_service_scopes_from_env()
+
+    def test_attachment_identification_through_real_authority_resolution_and_runtime(self):
+        import pytest
+        pytest.importorskip("pypdf")
+        from kernel.identity_authority import AuthorityGrant, PermissionMode
+        from test_financial_document_discovery import _synthetic_pdf
+        self.policy["attachment_identification"] = {
+            "enabled": True, "mailboxes": [MAIL], "invoice_keywords": ["invoice"]}
+        self.policy["invoice_filing"]["enabled"] = False
+        self.graph.message_body = "Please see attached."
+        self.graph.attachment = _synthetic_pdf(TEXT.splitlines() + ["PRIVATE DETAILS"])
+        capability = "communication.mail.attachment.document.facts.read"
+        args = {"mailbox": MAIL, "message_id": "message", "attachment_id": "a1"}
+        worker = self.worker()
+        # An activated catalog and existing hashes do not grant content inspection.
+        from autonomous_remediation.autonomous_principal import AutonomousAuthorityError
+        with patch.object(self.graph, "request_bytes", side_effect=AssertionError), self.assertRaisesRegex(AutonomousAuthorityError, "NO_MATCHING_AUTHORITY_GRANT"):
+            worker.reads.execute(capability, args)
+        self.grants.put(AuthorityGrant(grant_id=capability, subject_id=SUBJECT, capability=capability,
+            organization_id="aot", client_id="internal", approval_required=False, permission=PermissionMode.OBSERVE))
+        worker = self.worker()
+        verified = worker.reads.execute(capability, args)
+        self.assertEqual(verified["status"], "succeeded", (verified["stage"], verified["reason_codes"]))
+        facts = verified["evidence"]["data"]
+        self.assertEqual(facts["document_facts"]["invoice_number"], "A-001")
+        self.assertEqual(facts["sha256"], sha256(self.graph.attachment).hexdigest())
+        self.assertNotIn("PRIVATE DETAILS", json.dumps(verified))
+        self.assertFalse(facts["content_exposed"])
+        result = worker.run_once(**WINDOW)
+        self.assertEqual(result["verified_business"], 1)
+        self.assertFalse(self.graph.writes)
+        self.assertTrue(self.state.verify_event_chain())
 
     def test_tick_through_authority_resolution_and_readback(self):
         from datetime import timedelta

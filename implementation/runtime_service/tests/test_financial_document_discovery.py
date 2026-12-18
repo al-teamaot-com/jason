@@ -428,3 +428,225 @@ def test_cross_connection_audit_dedup_is_atomic_with_existing_sqlite(tmp_path):
         "SELECT count(*) FROM financial_statement_events"
     ).fetchone()[0] == 1
     assert two.verify_event_chain()
+
+def _synthetic_pdf(lines):
+    # A valid one-page text PDF; no third-party generator or production data.
+    cmds = ["BT /F1 12 Tf 30 740 Td"]
+    for i, line in enumerate(lines):
+        if i:
+            cmds.append("0 -20 Td")
+        cmds.append("(" + line.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)") + ") Tj")
+    stream = ("\n".join([*cmds, "ET"]) + "\n").encode("ascii")
+    objects = [b"<< /Type /Catalog /Pages 2 0 R >>",
+               b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+               b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+               b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+               b"<< /Length " + str(len(stream)).encode() + b" >>\nstream\n" + stream + b"endstream"]
+    pdf, offsets = b"%PDF-1.7\n", []
+    for i, obj in enumerate(objects, 1):
+        offsets.append(len(pdf))
+        pdf += f"{i} 0 obj\n".encode() + obj + b"\nendobj\n"
+    xref = len(pdf)
+    pdf += b"xref\n0 6\n0000000000 65535 f \n"
+    pdf += b"".join(f"{offset:010d} 00000 n \n".encode() for offset in offsets)
+    return pdf + f"trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode()
+
+
+def _attachment_fixture(lines=None):
+    from dataclasses import replace
+    from hashlib import sha256
+    from types import SimpleNamespace as NS
+    from connectors.core.contracts import ConnectorContext, ConnectorRequest
+    from connectors.microsoft_graph.mailbox_reader import MicrosoftGraphMailboxReader
+    from connectors.microsoft_graph.mailbox_connector import MicrosoftGraphMailboxConnector
+    from jason_runtime.financial_document_discovery import finance_service_scope
+    from jason_runtime.financial_document_discovery_maintenance import attachment_document_facts
+
+    p = policy()
+    box = p["approved_mailboxes"][0]
+    sender, owner = "billing@example.invalid", "Sample Company"
+    p["service_identity"] = dict(subject_id="service-test", mailbox=box, client_id="internal",
+                                 microsoft_tenant_id="tenant", microsoft_object_id="object")
+    p["invoice_filing"] = {"enabled": True, "business_owners": [owner], "excluded_vendors": ["Excluded"]}
+    p["attachment_identification"] = {"enabled": True, "mailboxes": [box], "invoice_keywords": ["invoice"]}
+    p["vendor_review"] = {"enabled": True}
+    p["vendor_mappings"] = [dict(vendor_name="Sample Vendor", vendor_id="vendor-1",
+        legal_owner=owner, evidence_ref="qbo:vendor:vendor-1+autotask:vendor-1",
+        verification_status="verified", billing_senders=[sender])]
+    default = ["Vendor: Sample Vendor", "Bill To: Sample Company", "Invoice Number: EX-42",
+               "Invoice Date: 2026-12-08", "PRIVATE LINE ITEM AND PAYMENT DATA"]
+    pdf = _synthetic_pdf(lines or default)
+    edge = "edge.mail.protection.outlook.com"
+    message = {"id": "message-1", "subject": "Invoice attached", "hasAttachments": True,
+        "from": {"emailAddress": {"address": sender}}, "sender": {"emailAddress": {"address": sender}},
+        "toRecipients": [{"emailAddress": {"address": box}}], "ccRecipients": [],
+        "isDraft": False, "receivedDateTime": "2026-12-08T12:00:00Z",
+        "body": {"contentType": "text", "content": "Please see attached."},
+        "internetMessageHeaders": [{"name": k, "value": v} for k, v in [
+            ("Authentication-Results", "dkim=pass header.d=example.invalid; dmarc=pass header.from=example.invalid; compauth=pass"),
+            ("Received", "from example.invalid by " + edge + " with SMTP"),
+            ("X-MS-Exchange-Organization-AuthSource", edge),
+            ("X-MS-Exchange-Organization-AuthAs", "Anonymous"),
+            ("X-MS-Exchange-Organization-MessageDirectionality", "Incoming")]]}
+    row = {"id": "file-1", "name": "invoice.pdf", "isInline": False, "contentType": "application/pdf",
+           "size": len(pdf), "@odata.type": "#microsoft.graph.fileAttachment"}
+    class Graph:
+        def __init__(self):
+            self.calls, self.rows, self.more, self.raw = [], [row], False, pdf
+        def request(self, *, method, url, params, **kw):
+            assert method == "GET"
+            self.calls.append(url)
+            if url.endswith("/attachments"):
+                return {"value": self.rows, **({"@odata.nextLink": "unfollowed"} if self.more else {})}
+            return {"value": [message]} if url.endswith("/messages") else message
+        def request_bytes(self, *, method, url, max_bytes, **kw):
+            assert method == "GET" and url.endswith("/attachments/file-1/$value")
+            assert max_bytes >= len(self.raw)
+            self.calls.append(url)
+            return self.raw
+    graph = Graph()
+    binding = NS(status="active", client_id="internal", microsoft_tenant_id="tenant", microsoft_object_id="object")
+    connector = MicrosoftGraphMailboxConnector(
+        reader=MicrosoftGraphMailboxReader(tokens=NS(access_token_for_tenant=lambda **_: "synthetic"),transport=graph),
+        bindings=NS(find_active_by_jason_identity=lambda **_: binding), approved_mailboxes=frozenset({box}),
+        audit=NS(record=lambda *_: None), service_scopes=lambda: {"service-test": finance_service_scope(p)},
+        document_facts=attachment_document_facts)
+    ctx = ConnectorContext(correlation_id="corr-test", principal_id="service-test", organization_id="aot",
+        client_id="internal", capability="microsoft_graph.mail.attachment.document.facts.read",
+        mode="observe", requester_kind="service")
+    selectors = {"mailbox": box, "message_id": "message-1", "attachment_id": "file-1"}
+    def execute(capability, arguments):
+        provider_capability = "microsoft_graph." + capability.removeprefix("communication.")
+        data = connector.execute(ConnectorRequest(replace(ctx, capability=provider_capability), arguments)).data
+        return {"status": "succeeded", "stage": "completed", "capability": capability, "provider": "microsoft_graph",
+            "evidence": {"provider": "microsoft_graph", "provider_capability": provider_capability, "data": data}}
+    return NS(p=p, box=box, sender=sender, graph=graph, message=message, row=row, pdf=pdf,
+              digest=sha256(pdf).hexdigest(), connector=connector, ctx=ctx, selectors=selectors,
+              reads=NS(execute=execute))
+
+
+def _scan_attachment_fixture(f, **kw):
+    from jason_runtime.financial_document_discovery_maintenance import explicit_message_document_facts
+    return discover_via_governed_reads(reads=f.reads, policy=f.p, mailbox=f.box,
+        start="2026-12-08T00:00:00Z", end="2026-12-09T00:00:00Z",
+        extract_identity=explicit_message_document_facts, verify_mapping_evidence=lambda _: True,
+        verify_canonical_destination=lambda _: True, **kw)
+
+
+def test_attachment_only_invoice_identified_using_actual_pdf_reader_and_graph_transport():
+    pytest.importorskip("pypdf")
+    f = _attachment_fixture()
+    result = _scan_attachment_fixture(f)
+    assert result["verified_business"] == 1
+    record, = result["business_documents"]
+    assert record["invoice_number"] == "EX-42"
+    assert record["vendor"] == "Sample Vendor"
+    assert record["attachment_metadata"][0]["sha256"] == f.digest
+    assert record["document_date"] == "2026-12-08"
+    assert sum(url.endswith("/$value") for url in f.graph.calls) == 2
+    assert "PRIVATE LINE ITEM" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("lines", [
+    ["Vendor: Sample Vendor", "Bill To: Private Individual", "Invoice Number: EX-42", "Invoice Date: 2026-12-08"],
+    ["Vendor: Sample Vendor", "Bill To: Sample Company", "Bill To: Private Individual", "Invoice Number: EX-42", "Invoice Date: 2026-12-08"],
+    ["Vendor: Excluded", "Bill To: Sample Company", "Invoice Number: EX-42", "Invoice Date: 2026-12-08"],
+    ["Vendor: Sample Vendor", "Bill To: Sample Company", "Invoice Number: EX-42", "Invoice Date: 2026-12-08", "Credit memo"],
+    ["Vendor: Sample Vendor", "Bill To: Sample Company", "Invoice Number: EX-42", "Invoice Date: 2026-12-08", "Invoice Number: EX-43"],
+])
+def test_attachment_nonbusiness_or_ambiguous_pdf_returns_no_facts_or_hash(lines):
+    pytest.importorskip("pypdf")
+    from connectors.core.contracts import ConnectorRequest
+    f = _attachment_fixture(lines)
+    projection = f.connector.execute(ConnectorRequest(f.ctx, f.selectors)).data
+    assert projection == {**f.selectors, "content_exposed": False}
+    candidates = []
+    result = _scan_attachment_fixture(f, vendor_review_candidates=candidates)
+    assert result["verified_business"] == 0 and not candidates
+    assert "Private Individual" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("change", ["unverified", "wrong_recipient", "no_hint", "extra_file", "paged", "too_large", "mime"])
+def test_attachment_privacy_preconditions_stop_before_binary_fetch(change):
+    from connectors.core.contracts import ConnectorRequest
+    f = _attachment_fixture()
+    if change == "unverified":
+        f.message["isDraft"] = True
+    elif change == "wrong_recipient":
+        f.message["toRecipients"] = [{"emailAddress": {"address": "else@example.invalid"}}]
+    elif change == "no_hint":
+        f.message["subject"], f.row["name"] = "Other", "other.pdf"
+    elif change == "extra_file":
+        f.graph.rows.append(dict(f.row, id="file-2"))
+    elif change == "paged":
+        f.graph.more = True
+    elif change == "too_large":
+        f.row["size"] = 8388609
+    else:
+        f.row["contentType"] = "application/octet-stream"
+    assert f.connector.execute(ConnectorRequest(f.ctx, f.selectors)).data == {**f.selectors, "content_exposed": False}
+    assert not any(url.endswith("/$value") for url in f.graph.calls)
+
+
+def test_attachment_identification_default_disabled_and_exact_scope():
+    from dataclasses import replace
+    from connectors.core.contracts import ConnectorRequest, ConnectorAuthorizationError
+    f = _attachment_fixture()
+    for ctx in [replace(f.ctx, requester_kind="human"), replace(f.ctx, client_id="other")]:
+        with pytest.raises(ConnectorAuthorizationError):
+            f.connector.execute(ConnectorRequest(ctx, f.selectors))
+    f.p["attachment_identification"]["enabled"] = False
+    with pytest.raises(ConnectorAuthorizationError):
+        f.connector.execute(ConnectorRequest(f.ctx, f.selectors))
+    assert not f.graph.calls
+    assert _scan_attachment_fixture(f)["verified_business"] == 0
+    assert not any(url.endswith("/$value") for url in f.graph.calls)
+    f.p["attachment_identification"]["mailboxes"] = ["other@example.invalid"]
+    with pytest.raises(ValueError, match="intake selectors"):
+        validate_policy(f.p)
+
+
+def test_attachment_only_unknown_vendor_revalidation_binds_exact_pdf():
+    pytest.importorskip("pypdf")
+    from jason_runtime.financial_vendor_review import revalidate_vendor_source
+    from jason_runtime.autonomy_shadow_runtime import GovernedMailboxAttachmentVerifier
+    f = _attachment_fixture()
+    f.p["vendor_mappings"] = []
+    candidates = []
+    result = _scan_attachment_fixture(f, vendor_review_candidates=candidates)
+    assert result["verified_business"] == 0
+    candidate, = candidates
+    assert candidate["attachment_sha256"] == f.digest and candidate["invoice_number"] == "EX-42"
+    assert "PRIVATE LINE ITEM" not in json.dumps(candidate)
+    verifier = GovernedMailboxAttachmentVerifier(f.reads)
+    assert revalidate_vendor_source(f.reads, candidate, f.p, verifier)
+    f.graph.raw = _synthetic_pdf(["Vendor: Sample Vendor", "Bill To: Sample Company",
+                                  "Invoice Number: EX-42", "Invoice Date: 2026-12-08", "CHANGED"])
+    f.row["size"] = len(f.graph.raw)
+    assert not revalidate_vendor_source(f.reads, candidate, f.p, verifier)
+
+
+def test_incomplete_or_conflicting_body_does_not_fall_back_to_attachment():
+    f = _attachment_fixture()
+    f.message["body"]["content"] = "Bill To: Another Business"
+    assert _scan_attachment_fixture(f)["verified_business"] == 0
+    assert not any(url.endswith("/$value") for url in f.graph.calls)
+
+def test_attachment_identification_reuses_configured_account_evidence_without_releasing_account():
+    pytest.importorskip("pypdf")
+    from hashlib import sha256
+    from connectors.core.contracts import ConnectorRequest
+    account = "SYN-ACCOUNT-001"
+    f = _attachment_fixture(["Sample Vendor", "Sold To: Sample Company", "Customer #: " + account,
+                             "Invoice #: EX-42", "Invoice Date: 08-Dec-2026"])
+    f.p["vendor_mappings"][0].update(billing_account_sha256=sha256(account.encode()).hexdigest(),
+                                     billing_name="Sample Vendor")
+    projection = f.connector.execute(ConnectorRequest(f.ctx, f.selectors)).data
+    assert projection["document_facts"]["invoice_number"] == "EX-42"
+    assert account not in json.dumps(projection)
+    assert _scan_attachment_fixture(f)["verified_business"] == 1
+    # A labeled PDF cannot bypass the independently required account proof.
+    f.graph.raw = _synthetic_pdf(["Vendor: Sample Vendor", "Bill To: Sample Company", "Invoice Number: EX-42",
+                                  "Invoice Date: 2026-12-08", "Customer #: WRONG"])
+    f.row["size"] = len(f.graph.raw)
+    assert f.connector.execute(ConnectorRequest(f.ctx, f.selectors)).data == {**f.selectors, "content_exposed": False}

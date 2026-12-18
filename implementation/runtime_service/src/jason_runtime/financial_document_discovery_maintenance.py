@@ -81,6 +81,59 @@ def explicit_message_document_facts(message: Mapping[str, Any], _attachments: li
             "legal_owner": owner, "document_date": f"{identity.year:04d}-{identity.month:02d}"}
 
 
+def explicit_invoice_document_facts(text: str) -> dict[str, Any]:
+    """Shared strict labeled invoice identity for discovery and filing."""
+    if (not text or len(text) > 64000 or re.search(
+            r"(?i)\b(?:credit memo|credit note|pro forma|quotation|estimate|"
+            r"packing slip|purchase order only|not an invoice)\b", text)):
+        return {}
+    for key in ("vendor", "bill_to", "invoice_number", "invoice_date"):
+        if len({v.strip().casefold() for v in _FIELD_RE[key].findall(text)}) != 1:
+            return {}
+    facts = explicit_message_document_facts({"body": html.escape(text)}, [])
+    return facts if facts.get("document_type") == "invoice" else {}
+
+
+def attachment_document_facts(data: bytes, scope: Mapping[str, Any]) -> dict[str, Any]:
+    """In-memory derivation through the existing bounded PDF reader only."""
+    from .financial_statement_maintenance import extract_pdf_text
+    if not data.startswith(b"%PDF-") or not data.rstrip().endswith(b"%%EOF"):
+        return {}
+    try:
+        text = extract_pdf_text(data, require_complete=True)
+        if re.search(r"(?i)\b(?:credit memo|credit note|pro forma|quotation|estimate|"
+                     r"packing slip|purchase order only|not an invoice)\b", text):
+            return {}
+        rules = [m for m in scope.get("account_mappings", ()) if scope.get("verified_sender") in
+                 {str(s).casefold() for s in m.get("billing_senders", [])}]
+        if rules:
+            # Do not bypass account-specific proof just because a PDF also has
+            # generic labels. Reuse configured, independently verified rules.
+            matches = [v for m in rules if (v := account_invoice_facts(text, m, pdf=True))]
+            facts = matches[0] if len(matches) == 1 else {}
+        else:
+            facts = explicit_invoice_document_facts(text)
+    except Exception:
+        # Never surface PDF/parser messages which may include document content.
+        return {}
+    if (not facts or any(not v.strip() or any(ord(c) < 32 or ord(c) == 127 for c in v)
+                         for v in facts.values())
+            or sum(v.strip().casefold() == facts["bill_to_legal_owner"].casefold()
+                   for v in scope["business_owners"]) != 1
+            or any(v.strip().casefold() in facts["vendor_name"].casefold()
+                   for v in scope["excluded_vendors"])):
+        return {}
+    return facts
+
+
+def attachment_body_allows_fallback(message: Mapping[str, Any]) -> bool:
+    """Do not override incomplete or conflicting labeled identity in a message."""
+    body = message.get("body")
+    raw = body.get("content") if isinstance(body, Mapping) else body
+    text = html.unescape(re.sub(r"<[^>]*>", "\n", str(raw or "")))
+    return len(text) <= 64000 and not any(pattern.search(text) for pattern in _FIELD_RE.values())
+
+
 def account_invoice_facts(text, mapping, *, pdf=False):
     """Corroborate tabular notices with an independently reviewed billing account.
 

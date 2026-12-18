@@ -23,7 +23,7 @@ from .financial_document_discovery import (
     _digest, finance_service_scope, read_daily_business_discovery_report, validate_policy, resolve_business_vendor,
 )
 from .financial_document_discovery_maintenance import (
-    _FIELD_RE, account_invoice_facts, explicit_message_document_facts, reviewed_mapping_evidence,
+    _FIELD_RE, account_invoice_facts, explicit_invoice_document_facts, reviewed_mapping_evidence,
 )
 from .financial_statement_maintenance import extract_pdf_text
 
@@ -78,10 +78,8 @@ def _pdf_matches(data, handoff, mapping=None):
         facts = account_invoice_facts(text, mapping, pdf=True)
         _check(facts, "ambiguous_pdf")
     else:
-        for key in ("vendor", "bill_to", "invoice_number", "invoice_date"):
-            values = {v.strip().casefold() for v in _FIELD_RE[key].findall(text)}
-            _check(len(values) == 1, "ambiguous_pdf")
-        facts = explicit_message_document_facts({"body": text}, [])
+        facts = explicit_invoice_document_facts(text)
+        _check(facts, "ambiguous_pdf")
     for k in ("vendor_name", "bill_to_legal_owner", "invoice_number", "invoice_date"):
         _check(facts.get(k, "").casefold() == handoff[k].casefold(), "pdf_mismatch")
     return text

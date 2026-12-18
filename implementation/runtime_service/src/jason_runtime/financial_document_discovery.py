@@ -20,11 +20,43 @@ _CANONICAL_REQUIRED = {"site_url", "library", "invoice_root", "year_folder_strat
                        "filename_template"}
 
 
+def attachment_identification_scope(policy: Mapping[str, Any]) -> dict[str, Any]:
+    """Narrow, separately reviewed business-intake configuration, off by default."""
+    cfg = policy.get("attachment_identification")
+    if cfg is None:
+        return {}
+    if (not isinstance(cfg, Mapping) or set(cfg) != {"enabled", "mailboxes", "invoice_keywords"}
+            or type(cfg["enabled"]) is not bool):
+        raise ValueError("invalid attachment identification policy")
+    boxes, keywords = cfg["mailboxes"], cfg["invoice_keywords"]
+    if (not isinstance(boxes, list) or any(not isinstance(b, str) for b in boxes)
+            or len(boxes) != len(set(boxes)) or not set(boxes) <= set(policy["approved_mailboxes"])
+            or not isinstance(keywords, list) or any(not isinstance(k, str) or not k.strip()
+                or k != k.strip().casefold() or len(k) > 64 for k in keywords)):
+        raise ValueError("invalid attachment identification intake selectors")
+    if not cfg["enabled"]:
+        return {}
+    filing, rules = policy.get("invoice_filing", {}), policy["detection_rules"]
+    owners, excluded = filing.get("business_owners"), filing.get("excluded_vendors")
+    limit = rules.get("max_attachment_hash_bytes", 4194304)
+    if (not boxes or not keywords or not isinstance(owners, list) or not owners
+            or not isinstance(excluded, list)
+            or any(not isinstance(v, str) or not v.strip() for v in [*owners, *excluded])
+            or len({v.strip().casefold() for v in owners}) != len(owners)
+            or "invoice" not in rules["document_types"] or ".pdf" not in rules["allowed_extensions"]
+            or type(limit) is not int or not 1 <= limit <= 8388608):
+        raise ValueError("attachment identification requires bounded invoice intake and business owners")
+    return {"mailboxes": tuple(boxes), "invoice_keywords": tuple(keywords),
+            "business_owners": tuple(owners), "excluded_vendors": tuple(excluded), "max_bytes": limit,
+            "account_mappings": tuple(dict(m) for m in policy.get("vendor_mappings", [])
+                                      if isinstance(m, Mapping) and m.get("billing_account_sha256"))}
+
+
 def finance_service_scope(policy: Mapping[str, Any]) -> dict[str, Any]:
     """Accept the original single mailbox or an exact manifest-bound list."""
     service = policy.get("service_identity")
     boxes = policy.get("approved_mailboxes")
-    if (not isinstance(service, dict) or "mailboxes" in service
+    if (not isinstance(service, dict) or "mailboxes" in service or "attachment_identification" in service
             or not isinstance(boxes, list) or not 1 <= len(boxes) <= 100
             or any(not isinstance(m, str) or m != m.strip().casefold()
                    or not re.fullmatch(r"[^@\s,*?]+@[^@\s,*?]+", m) for m in boxes)):
@@ -34,15 +66,17 @@ def finance_service_scope(policy: Mapping[str, Any]) -> dict[str, Any]:
     if "microsoft_arc" in service:
         from connectors.microsoft_graph.microsoft_arc import validate_arc_policy
         validate_arc_policy(service["microsoft_arc"])
+    identification = attachment_identification_scope(policy)
+    extra = {"attachment_identification": identification} if identification else {}
     if "approved_mailboxes_sha256" not in service:
         if boxes != [service.get("mailbox")]:
             raise ValueError("one exact approved finance mailbox required")
-        return dict(service, enabled=policy["enabled"])
+        return dict(service, enabled=policy["enabled"], **extra)
     digest = hashlib.sha256("\n".join(boxes).encode("utf-8")).hexdigest()
     if ("mailbox" in service or boxes != sorted(set(boxes))
             or service["approved_mailboxes_sha256"] != digest):
         raise ValueError("exact approved finance mailbox list changed")
-    return dict(service, enabled=policy["enabled"], mailboxes=tuple(boxes))
+    return dict(service, enabled=policy["enabled"], mailboxes=tuple(boxes), **extra)
 
 
 def validate_policy(policy: Mapping[str, Any]) -> dict[str, Any]:
@@ -129,6 +163,7 @@ def validate_policy(policy: Mapping[str, Any]) -> dict[str, Any]:
         raise ValueError("canonical invoice location must be configured")
     if not all(isinstance(dest[k], str) and dest[k].strip() for k in _CANONICAL_REQUIRED):
         raise ValueError("canonical invoice destination fields must be nonempty")
+    attachment_identification_scope(policy)
     # Config changes remain subject to existing reviewed/authorized policy.
     # Never freeze a mutable filename template in application source.
     return dict(policy)
@@ -182,6 +217,55 @@ def _digest(*parts: str) -> str:
     return hashlib.sha256(json.dumps(parts, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
+def read_attachment_identity(*, invoke, policy, mailbox, message, files):
+    """Accept only the exact governed, minimized projection for an intake candidate."""
+    from .financial_document_discovery_maintenance import attachment_body_allows_fallback
+    cfg = attachment_identification_scope(policy)
+    if (mailbox not in cfg.get("mailboxes", ()) or len(files) != 1
+            or not attachment_body_allows_fallback(message)
+            or message.get("sender_verified") is not True or not message.get("sender")
+            or not isinstance(message.get("id"), str) or not message["id"]
+            or not isinstance(message.get("to_recipients"), list)
+            or not isinstance(message.get("cc_recipients"), list)
+            or mailbox not in {str(v).strip().casefold() for v in
+                               [*message["to_recipients"], *message["cc_recipients"]]}):
+        return None
+    att = files[0]
+    name = str(att.get("name") or "").casefold()
+    if (not name.endswith(".pdf") or att.get("is_inline") is not False
+            or not isinstance(att.get("id"), str) or not att["id"]
+            or str(att.get("content_type") or "").casefold() != "application/pdf"
+            or type(att.get("size")) is not int or not 0 < att["size"] <= cfg["max_bytes"]
+            or not any(k in name or k in str(message.get("subject") or "").casefold()
+                       for k in cfg["invoice_keywords"])):
+        return None
+    args = {"mailbox": mailbox, "message_id": message["id"], "attachment_id": att["id"]}
+    result = invoke("communication.mail.attachment.document.facts.read", **args)
+    if (not isinstance(result, Mapping) or any(result.get(k) != v for k, v in args.items())
+            or result.get("content_exposed") is not False):
+        raise ValueError("governed attachment identity scope mismatch")
+    if set(result) == {*args, "content_exposed"}:
+        return None
+    facts, digest, size = result.get("document_facts"), result.get("sha256"), result.get("size_bytes")
+    keys = {"document_type", "vendor_name", "bill_to_legal_owner", "invoice_number", "invoice_date"}
+    if (set(result) != {*args, "content_exposed", "document_facts", "sha256", "size_bytes"}
+            or not isinstance(facts, Mapping) or set(facts) != keys or facts["document_type"] != "invoice"
+            or any(not isinstance(v, str) or not v.strip() or len(v) > 120 for v in facts.values())
+            or sum(o.strip().casefold() == facts["bill_to_legal_owner"].casefold()
+                   for o in cfg["business_owners"]) != 1
+            or any(v.strip().casefold() in facts["vendor_name"].casefold() for v in cfg["excluded_vendors"])
+            or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+            or type(size) is not int or not 0 < size <= min(cfg["max_bytes"], att["size"])
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.\-/]{1,63}", facts["invoice_number"])):
+        raise ValueError("invalid governed document identity projection")
+    try:
+        if datetime.strptime(facts["invoice_date"], "%Y-%m-%d").date().isoformat() != facts["invoice_date"]:
+            raise ValueError
+    except ValueError:
+        raise ValueError("invalid governed invoice date") from None
+    return dict(facts), digest
+
+
 def discover(
     *, policy: Mapping[str, Any], mailbox: str, start: str, end: str,
     search: Callable[..., Mapping[str, Any]],
@@ -194,6 +278,7 @@ def discover(
     hash_attachment: Callable[..., Mapping[str, Any]] | None = None,
     vendor_review_candidates: list[dict[str, Any]] | None = None,
     approved_vendor_lookup: Callable[..., Mapping[str, Any] | None] | None = None,
+    attachment_identity: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     """Produce bounded, privacy-safe report; audit only positively verified business items.
 
@@ -252,6 +337,19 @@ def discover(
             # The extractor must provide independently corroborated identity facts.
             # No business/personal document contents or unknown candidates enter audit.
             facts = extract_identity(detailed["item"], files)
+            identity_hash = None
+            if not facts and attachment_identity is not None and mailbox in attachment_identification_scope(p).get("mailboxes", ()):
+                item = detailed["item"]
+                if (item.get("sender_verified") is True and item.get("sender")
+                        and str(item["sender"]).casefold() == str(msg.get("sender") or "").casefold()
+                        and all(isinstance(a, Mapping) and type(a.get("is_inline")) is bool
+                                for a in attachment_data["items"])
+                        and len([a for a in attachment_data["items"] if a["is_inline"] is False]) == 1):
+                    derived = attachment_identity(policy=p, mailbox=mailbox, message=item, files=files)
+                    if derived is not None:
+                        facts, identity_hash = derived
+                        if hash_attachment is None:
+                            raise PermissionError("attachment identification requires governed independent hash verification")
             doc_type = facts.get("document_type")
             if doc_type not in types:
                 deferred += 1
@@ -297,6 +395,7 @@ def discover(
                         "invoice_number": facts["invoice_number"],
                         "invoice_date": facts["invoice_date"],
                         "window_start": start, "window_end": end,
+                        **({"attachment_sha256": identity_hash} if identity_hash else {}),
                     })
                 deferred += 1
                 continue
@@ -314,8 +413,9 @@ def discover(
                     or not verify_canonical_destination(p["canonical_invoice"])):
                 deferred += 1
                 continue
-            # Compute a byte hash only *after* independent AOT ownership
-            # verification. Never retrieve unknown/personal attachment content.
+            # Existing hash reads still require independently verified ownership.
+            # Attachment-derived identity uses a separate opt-in business intake
+            # read; its exact fingerprint must match the independent hash.
             verified_files = []
             for att in files:
                 entry = {"name": att.get("name"), "size": att.get("size"),
@@ -335,6 +435,8 @@ def discover(
                             or not isinstance(digest.get("sha256"), str)
                             or not re.fullmatch(r"[0-9a-f]{64}", digest["sha256"])):
                         raise ValueError("governed attachment hash mismatch")
+                    if identity_hash is not None and digest["sha256"] != identity_hash:
+                        raise ValueError("attachment changed after governed document identification")
                     entry.update(sha256=digest["sha256"], hash_status="verified")
                     if is_invoice and p.get("invoice_filing", {}).get("enabled") is True:
                         entry["attachment_id"] = aid
@@ -501,6 +603,12 @@ def discover_via_governed_reads(
         if not isinstance(outcome, Mapping) or outcome.get("status") != "succeeded":
             raise PermissionError("governed financial mailbox read not authorized")
         evidence = outcome.get("evidence")
+        if capability == "communication.mail.attachment.document.facts.read" and (
+                outcome.get("stage") != "completed" or outcome.get("capability") != capability
+                or outcome.get("provider") != "microsoft_graph" or not isinstance(evidence, Mapping)
+                or evidence.get("provider") != "microsoft_graph"
+                or evidence.get("provider_capability") != "microsoft_graph.mail.attachment.document.facts.read"):
+            raise PermissionError("attachment identification did not return governed Graph evidence")
         data = evidence.get("data") if isinstance(evidence, Mapping) else None
         if not isinstance(data, Mapping):
             raise ValueError("governed mail read did not return a data mapping")
@@ -516,6 +624,7 @@ def discover_via_governed_reads(
         attachments=lambda **kw: invoke("communication.mail.attachment.search", **kw),
         hash_attachment=lambda **kw: invoke("communication.mail.attachment.hash.read", **kw),
         extract_identity=extract_identity,
+        attachment_identity=lambda **kw: read_attachment_identity(invoke=invoke, **kw),
         verify_mapping_evidence=verify_mapping_evidence,
         verify_canonical_destination=verify_canonical_destination,
         vendor_review_candidates=vendor_review_candidates,

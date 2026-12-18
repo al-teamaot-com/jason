@@ -116,3 +116,22 @@ def test_revalidation_reads_original_recipient_and_exact_attachment():
     files[0]["id"] = candidate["attachment_id"]
     item["to_recipients"] = ["different@example.invalid"]
     assert revalidate_vendor_source(reads, candidate, policy, verifier) is False
+
+
+def test_attachment_review_is_bound_to_digest_and_remains_separate_from_filing():
+    review, policy, candidate, calls = setup()
+    policy["attachment_identification"] = {"enabled": True, "mailboxes": [candidate["mailbox"]],
+                                           "invoice_keywords": ["invoice"]}
+    policy["detection_rules"] = {"document_types": ["invoice"], "allowed_extensions": [".pdf"]}
+    candidate["attachment_sha256"] = "a" * 64
+    assert review.issue_candidates(policy=policy, candidates=(candidate,))["requested"] == 1
+    request, = review.approvals.repository.list_all()
+    assert request.metadata["attachment_sha256"] == "a" * 64
+    assert review.approved_mapping(facts=candidate, sender=candidate["sender"], policy=policy) is None
+    approve(review, request)
+    assert review.approved_mapping(facts=candidate, sender=candidate["sender"], policy=policy)
+    changed = dict(candidate, attachment_sha256="b" * 64)
+    assert review.issue_candidates(policy=policy, candidates=(changed,))["requested"] == 1
+    assert len(calls) == 2
+    policy["attachment_identification"]["enabled"] = False
+    assert review.approved_mapping(facts=candidate, sender=candidate["sender"], policy=policy) is None

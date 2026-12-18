@@ -66,6 +66,7 @@ from orchestrator.provider_read_capability_catalog import (
     COMMUNICATION_MAIL_MESSAGE_READ,
     COMMUNICATION_MAIL_ATTACHMENT_SEARCH,
     COMMUNICATION_MAIL_ATTACHMENT_HASH_READ,
+    COMMUNICATION_MAIL_ATTACHMENT_DOCUMENT_FACTS_READ,
     IT_GLUE_CAPABILITIES,
     IT_GLUE_PROVIDER,
     MICROSOFT_GRAPH_CAPABILITIES,
@@ -202,6 +203,7 @@ _PROVIDER_CAPABILITY_MAP = {
     (MICROSOFT_GRAPH_PROVIDER, COMMUNICATION_MAIL_MESSAGE_READ): "microsoft_graph.mail.message.read",
     (MICROSOFT_GRAPH_PROVIDER, COMMUNICATION_MAIL_ATTACHMENT_SEARCH): "microsoft_graph.mail.attachment.search",
     (MICROSOFT_GRAPH_PROVIDER, COMMUNICATION_MAIL_ATTACHMENT_HASH_READ): "microsoft_graph.mail.attachment.hash.read",
+    (MICROSOFT_GRAPH_PROVIDER, COMMUNICATION_MAIL_ATTACHMENT_DOCUMENT_FACTS_READ): "microsoft_graph.mail.attachment.document.facts.read",
     (MICROSOFT_GRAPH_PROVIDER, IDENTITY_AUTHENTICATION_METHODS_READ): "microsoft_graph.authentication_methods.list",
     (MICROSOFT_GRAPH_PROVIDER, IDENTITY_CONDITIONAL_ACCESS_SEARCH): "microsoft_graph.conditional_access.list",
     (MICROSOFT_GRAPH_PROVIDER, IDENTITY_DIRECTORY_ROLE_SEARCH): "microsoft_graph.directory_roles.list",
@@ -247,6 +249,7 @@ def register_provider_read_runtime_foundation(
     providers: ExecutionProviderRegistryService,
     integration_broker: IntegrationBroker,
     now: datetime,
+    attachment_document_facts_enabled: bool = False,
 ) -> None:
     """Register provider-read contracts and apply only an explicit activation profile."""
 
@@ -261,6 +264,7 @@ def register_provider_read_runtime_foundation(
     apply_provider_read_activation_from_env(
         capabilities=capabilities,
         providers=providers,
+        attachment_document_facts_enabled=attachment_document_facts_enabled,
     )
 
 
@@ -510,11 +514,13 @@ def build_provider_read_invoker(
             bindings=raw_microsoft_bindings, audit=audit,
         )
         microsoft_mail = runtime_microsoft_mail_from_env(transport=transport)
+        from .financial_document_discovery_maintenance import attachment_document_facts
         mailbox_connector = MicrosoftGraphMailboxConnector(
             reader=microsoft_mail.reader,
             bindings=raw_microsoft_bindings,
             approved_mailboxes=runtime_approved_mailboxes_from_env(),
             service_scopes=runtime_finance_mail_service_scopes_from_env,
+            document_facts=attachment_document_facts,
             audit=audit,
         )
         if on_mailbox_ready is not None:

@@ -1836,6 +1836,9 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
         providers=providers,
         integration_broker=integration_broker,
         now=now,
+        attachment_document_facts_enabled=bool(finance_effective_policy and
+            finance_effective_policy.get("enabled") is True and
+            (finance_effective_policy.get("attachment_identification") or {}).get("enabled") is True),
     )
     it_glue_write_activation = register_it_glue_write_foundation(
         capabilities=capabilities, providers=providers, now=now,

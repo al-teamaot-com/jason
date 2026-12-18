@@ -47,12 +47,19 @@ def _scope(policy: Mapping[str, Any]) -> str:
 
 
 def _candidate(value: Mapping[str, Any], policy: Mapping[str, Any]) -> dict[str, str]:
-    if not isinstance(value, Mapping) or set(value) != set(FIELDS):
+    if not isinstance(value, Mapping) or set(value) not in (set(FIELDS), set(FIELDS) | {"attachment_sha256"}):
         raise ValueError("complete source evidence required")
     if any(not isinstance(value[k], str) or not value[k].strip() or value[k] != value[k].strip()
            or len(value[k]) > 1024 for k in FIELDS):
         raise ValueError("invalid source evidence")
     data = {key: value[key] for key in FIELDS}
+    if "attachment_sha256" in value:
+        from .financial_document_discovery import attachment_identification_scope
+        if (not isinstance(value["attachment_sha256"], str)
+                or not re.fullmatch(r"[0-9a-f]{64}", value["attachment_sha256"])
+                or data["mailbox"] not in attachment_identification_scope(policy).get("mailboxes", ())):
+            raise PermissionError("attachment identity scope or fingerprint is invalid")
+        data["attachment_sha256"] = value["attachment_sha256"]
     owners = policy.get("invoice_filing", {}).get("business_owners", [])
     excluded = policy.get("invoice_filing", {}).get("excluded_vendors", [])
     if (data["mailbox"] not in policy.get("approved_mailboxes", [])
@@ -98,6 +105,12 @@ def revalidate_vendor_source(reads: Any, candidate: Mapping[str, Any], policy: M
                     or not isinstance(result.get("evidence"), Mapping)
                     or not isinstance(result["evidence"].get("data"), Mapping)):
                 raise PermissionError("governed source read failed")
+            if capability == "communication.mail.attachment.document.facts.read" and (
+                    result.get("stage") != "completed" or result.get("capability") != capability
+                    or result.get("provider") != "microsoft_graph"
+                    or result["evidence"].get("provider") != "microsoft_graph"
+                    or result["evidence"].get("provider_capability") != "microsoft_graph.mail.attachment.document.facts.read"):
+                raise PermissionError("attachment identification did not return governed Graph evidence")
             return result["evidence"]["data"]
         args = {"mailbox": data["mailbox"], "message_id": data["message_id"]}
         message = read("communication.mail.message.read", args)
@@ -118,6 +131,18 @@ def revalidate_vendor_source(reads: Any, candidate: Mapping[str, Any], policy: M
         eligible = [f for f in files if isinstance(f, Mapping) and not f.get("is_inline")
                     and str(f.get("name") or "").casefold().endswith(".pdf")]
         facts = explicit_message_document_facts(item, eligible)
+        if "attachment_sha256" in data:
+            from .financial_document_discovery import read_attachment_identity
+            if facts or any(not isinstance(f, Mapping) or type(f.get("is_inline")) is not bool for f in files):
+                return False
+            if len([f for f in files if f["is_inline"] is False]) != 1:
+                return False
+            derived = read_attachment_identity(
+                invoke=lambda capability, **kw: read(capability, kw), policy=policy,
+                mailbox=data["mailbox"], message=item, files=eligible)
+            if derived is None or derived[1] != data["attachment_sha256"]:
+                return False
+            facts = derived[0]
         if not callable(getattr(attachment_verifier, "verify", None)):
             return False
         return (len(eligible) == 1 and eligible[0].get("id") == data["attachment_id"]
@@ -125,7 +150,7 @@ def revalidate_vendor_source(reads: Any, candidate: Mapping[str, Any], policy: M
                 and all(facts.get(k) == data[k] for k in
                         ("vendor_name", "bill_to_legal_owner", "invoice_number", "invoice_date"))
                 and attachment_verifier.verify(mailbox=data["mailbox"], message_id=data["message_id"],
-                    attachment_id=data["attachment_id"], expected_sha256=None,
+                    attachment_id=data["attachment_id"], expected_sha256=data.get("attachment_sha256"),
                     max_bytes=policy.get("detection_rules", {}).get("max_attachment_hash_bytes", 4 * 1024 * 1024)) is True)
     except (PermissionError, LookupError, OSError, ValueError, RuntimeError):
         return False
@@ -227,7 +252,7 @@ class RecipientVendorReview:
                     or request.metadata.get("scope_sha256") != scope):
                 continue
             try:
-                data = _candidate({key: request.metadata[key] for key in FIELDS}, policy)
+                data = _candidate({key: request.metadata[key] for key in (*FIELDS, "attachment_sha256") if key in request.metadata}, policy)
                 binding = self._recipient(data["mailbox"], policy["service_identity"]["microsoft_tenant_id"])
                 material = {**data, "scope": scope, "recipient_id": binding.jason_identity_id}
                 fingerprint = _digest(material)
@@ -238,7 +263,7 @@ class RecipientVendorReview:
                         or request.correlation_id != "vendor-review:" + fingerprint
                         or request.authorized_approver_ids != (binding.jason_identity_id,)
                         or request.presentation != _presentation(data)
-                        or set(request.metadata) != set(FIELDS) | {"scope_sha256", "candidate_sha256",
+                        or set(request.metadata) != set(data) | {"scope_sha256", "candidate_sha256",
                             "card_instance_challenge", "card_instance_challenge_sha256"}
                         or len(request.evidence_references) != 1
                         or request.evidence_references[0].content_sha256 != fingerprint
@@ -279,7 +304,7 @@ class RecipientVendorReview:
             if request.status is not ApprovalRequestStatus.APPROVED or request.capability != CAPABILITY:
                 continue
             try:
-                data = _candidate({key: request.metadata[key] for key in FIELDS}, policy)
+                data = _candidate({key: request.metadata[key] for key in (*FIELDS, "attachment_sha256") if key in request.metadata}, policy)
                 mapping = self.approved_mapping(facts=data, sender=data["sender"], policy=policy)
                 if mapping is None:
                     continue
@@ -309,7 +334,7 @@ class RecipientVendorRouteAuthority:
                 or len(request.authorized_approver_ids) != 1
                 or spec.workflow != WORKFLOW or spec.kind is not InteractionKind.APPROVAL):
             raise PermissionError("vendor confirmation route is not authorized")
-        data = _candidate({key: request.metadata[key] for key in FIELDS}, current)
+        data = _candidate({key: request.metadata[key] for key in (*FIELDS, "attachment_sha256") if key in request.metadata}, current)
         fingerprint = _digest({**data, "scope": _scope(current),
                                "recipient_id": request.authorized_approver_ids[0]})
         if (request.approval_id != PREFIX + fingerprint[:32]
