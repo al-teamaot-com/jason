@@ -8,7 +8,7 @@ from dataclasses import dataclass, replace
 from typing import Any, Mapping, Protocol
 
 from connectors.core.connector_base import PreparedRequest
-from connectors.core.contracts import ConnectorRequest
+from connectors.core.contracts import ConnectorRequest, RequesterAuthorizationUnproven
 
 from .connector import AutotaskConnector
 from .dynamic_schema_read import (
@@ -888,7 +888,7 @@ class AutotaskImpersonatingConnector(AutotaskConnector):
             # authorization tests against the exact production entity.
             if (mode != AUTOTASK_AUTH_MODE_IMPERSONATED
                     or os.getenv("JASON_AUTOTASK_TIME_ENTRY_NATIVE_READ_PROVEN", "") != "verified"):
-                raise PermissionError("AUTOTASK_TIME_ENTRY_REQUESTER_PERMISSION_NOT_PROVEN")
+                raise RequesterAuthorizationUnproven("AUTOTASK_TIME_ENTRY_REQUESTER_PERMISSION_NOT_PROVEN")
         if mode == AUTOTASK_AUTH_MODE_JASON_MANAGED:
             return prepared
 
