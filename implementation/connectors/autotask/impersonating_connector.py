@@ -15,7 +15,7 @@ from .dynamic_schema_read import (
     dynamic_generic_entity_eligible,
     proven_queryable_fields,
     restricted_contract_id,
-    restricted_contract_visible_fields,
+    RestrictedContractQuery,
 )
 from .operations import APPROVED_AUTOTASK_ENTITIES
 
@@ -628,7 +628,10 @@ class AutotaskImpersonatingConnector(AutotaskConnector):
             **{k: v for k, v in kwargs.items() if k != "params"},
         )
         rows = payload.get("items") if isinstance(payload, Mapping) else None
+        details = payload.get("pageDetails", {}) if isinstance(payload, Mapping) else {}
         if (not isinstance(rows, list) or len(rows) != 1
+                or not isinstance(details, Mapping) or details.get("nextPageUrl") is not None
+                or type(details.get("count", 1)) is not int or details.get("count", 1) != 1
                 or not isinstance(rows[0], Mapping)
                 or type(rows[0].get("id")) is not int
                 or rows[0]["id"] != contract_id
@@ -636,48 +639,12 @@ class AutotaskImpersonatingConnector(AutotaskConnector):
                 or rows[0]["companyID"] < 1):
             raise PermissionError("AUTOTASK_RESTRICTED_CONTRACT_PARENT_UNVERIFIED")
 
-    @staticmethod
-    def _verify_restricted_contract_rows(request: ConnectorRequest, result):
-        """Deny any unscoped or cross-contract child row before disclosure."""
-        if request.arguments.get("jason_dynamic_schema_read") is not True:
-            return result
-        entity = request.arguments.get("entity")
-        if entity not in {"ContractServices", "ContractServiceUnits",
-                          "ContractServiceBundles", "ContractServiceBundleUnits"}:
-            return result
-        search = json.loads(request.arguments["search"])
-        parent = restricted_contract_id(
-            entity=entity,
-            info={"canQuery": True, "userAccessForQuery": "Restricted"},
-            query=search,
-        )
-        if parent is None:
-            return result  # All-access queries keep their existing behavior.
-        rows = result.data.get("items") if isinstance(result.data, Mapping) else None
-        if not isinstance(rows, list) or any(
-            not isinstance(row, Mapping)
-            or type(row.get("id")) is not int
-            or type(row.get("contractID")) is not int
-            or row["contractID"] != parent
-            for row in rows
-        ):
-            raise PermissionError("AUTOTASK_RESTRICTED_CONTRACT_ROW_SCOPE_MISMATCH")
-        # This conditional path is for dependency inventory, not customer
-        # pricing/cost data. Redact even when the provider ignores projection.
-        allowed = restricted_contract_visible_fields(entity)
-        projected = [{k: v for k, v in row.items() if k in allowed} for row in rows]
-        return type(result)(
-            capability=result.capability, provider=result.provider,
-            data={**result.data, "items": projected},
-            evidence_ids=result.evidence_ids, warnings=result.warnings,
-        )
-
     def _verify_dynamic_schema_query(
         self,
         *,
         request: ConnectorRequest,
         prepared: PreparedRequest,
-    ) -> None:
+    ) -> PreparedRequest:
         """Require actual provider query rights and field schema on EVERY read.
 
         The v13 dynamic route may never trust a public entity name, a cached
@@ -756,6 +723,11 @@ class AutotaskImpersonatingConnector(AutotaskConnector):
             entity=entity, entity_metadata=info,
             field_metadata=fields, query=search,
         )
+        if restricted_parent is not None:
+            return RestrictedContractQuery(
+                **vars(prepared), entity=entity, contract_id=restricted_parent,
+            )
+        return prepared
 
     @staticmethod
     def _project_dynamic_selection(request: ConnectorRequest, result):
@@ -815,7 +787,6 @@ class AutotaskImpersonatingConnector(AutotaskConnector):
             )
         if request.context.capability not in self._ATTACHMENT_READ_OPERATIONS:
             result = self._project_dynamic_selection(request, super().execute(request))
-            result = self._verify_restricted_contract_rows(request, result)
             return self._verify_generic_exact_entity_result(request, result)
         self._verify_attachment_ticket_company(request)
         result = super().execute(request)
@@ -865,7 +836,7 @@ class AutotaskImpersonatingConnector(AutotaskConnector):
         if request.context.capability == "autotask.entity.query":
             entity = request.arguments.get("entity")
             if request.arguments.get("jason_dynamic_schema_read") is True:
-                self._verify_dynamic_schema_query(
+                prepared = self._verify_dynamic_schema_query(
                     request=request, prepared=prepared,
                 )
             elif (isinstance(entity, str)
