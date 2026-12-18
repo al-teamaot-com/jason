@@ -745,6 +745,39 @@ class FixedSharePointSidecar:
              "EXACT_SIDECAR_CHANGED_DURING_DISCOVERY")
         return True
 
+    def site_readback(self, scope, *, inspect, capture, image_inspect,
+                      apply_original_root_receipt=False):
+        """Existing sidecar's exact-site administrative service, no HTTP spoofing."""
+        validate_scope(scope)
+        need(scope["activation_mode"] == "manual"
+             and scope["source_sha"] == self.source_sha
+             and scope["candidate_sidecar_image"] == self.image_id
+             and type(apply_original_root_receipt) is bool,
+             "EXACT_MANUAL_SITE_SCOPE")
+        self.image_attested(image_inspect)
+        need(self.state(inspect) == "installed", "EXACT_SIDECAR_NOT_RUNNING")
+        item = inspect("jason-sharepoint-site-control")
+        need(type(item) is dict and SHA64.fullmatch(item.get("Id", ""))
+             and item.get("Image") == self.image_id, "EXACT_SIDECAR_ID_CHANGED")
+        action = "apply-root-site-decision" if apply_original_root_receipt else "root-site-status"
+        raw = capture("/usr/bin/docker", "exec", "--user", "1000:1000", item["Id"],
+                      "python", "/app/tools/sharepoint_site_access_service.py", action)
+        need(type(raw) is str and 0 < len(raw) <= 8192, "EXACT_SITE_READBACK_SIZE")
+        value = json.loads(raw)
+        need(type(value) is dict and set(value) == {
+            "site_id", "site_url", "revision", "enabled", "enabled_site_count"}
+            and value["site_id"] == scope["exact_site_id"]
+            and value["site_url"] == scope["exact_site_url"]
+            and type(value["revision"]) is int and value["revision"] > 0
+            and type(value["enabled"]) is bool
+            and type(value["enabled_site_count"]) is int
+            and value["enabled_site_count"] == int(value["enabled"]),
+            "ONLY_EXACT_ACCOUNTING_SITE")
+        need(self.state(inspect) == "installed"
+             and inspect("jason-sharepoint-site-control").get("Id") == item["Id"],
+             "EXACT_SIDECAR_CHANGED_DURING_SITE_READBACK")
+        return value
+
     def rollback(self, *, inspect, run):
         status = self.state(inspect)
         need(status in ("original", "installed", "partial"),
@@ -759,6 +792,37 @@ class FixedSharePointSidecar:
         need(self.state(inspect) == "original",
              "EXACT_SIDECAR_ROLLBACK_READBACK_MISSING")
         # Retain the named site-state volume, audit, and credential references.
+
+
+def exact_site_receipt(plan, reference, reader, before, *, rollback=False):
+    """Pure serialized transport; does not verify or grant any authority.
+
+    A concrete trusted host may publish these bytes only after the original
+    SignedSharePointDecision is independently checked, a retained immutable
+    intent exists, and the Root transaction lock is held.
+    """
+    need(type(plan) is SignedSharePointPlan and type(rollback) is bool,
+         "EXACT_ORIGINAL_SITE_PLAN")
+    plan.scope()
+    scope = plan.reviewed_scope
+    need(scope["activation_mode"] == "manual"
+         and reader["activation_mode"] == "manual"
+         and reader["site_id"] == scope["exact_site_id"]
+         and reader["site_url"] == scope["exact_site_url"]
+         and before["site_id"] == scope["exact_site_id"]
+         and before["site_url"] == scope["exact_site_url"]
+         and before["enabled"] is rollback
+         and before["enabled_site_count"] == int(rollback)
+         and type(before["revision"]) is int and before["revision"] > 0,
+         "EXACT_SITE_BEFORE")
+    return canonical({
+        "schema_version": "1.0", "action": ACTION,
+        "scope_sha256": plan.digest, "source_sha": plan.source_sha,
+        "original_claim": signed_reference(reference),
+        "tenant_id": reader["tenant_id"], "site_id": reader["site_id"],
+        "site_url": reader["site_url"], "enabled": not rollback,
+        "expected_revision": before["revision"],
+    })
 
 
 class FixedLinkedDiscoverySystemd:

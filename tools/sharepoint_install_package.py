@@ -50,6 +50,8 @@ MOUNTS = [
 FIXED_FILES = (
     READER_CONFIG,
     "tools/sharepoint_install_package.py",
+    "tools/owner_objective_sharepoint_release.py",
+    "tools/tests/test_owner_objective_sharepoint_release.py",
     "tools/sharepoint_boundary_bootstrap.py",
     "tools/sharepoint_release_preflight.py",
     "tools/sharepoint_site_access_service.py",

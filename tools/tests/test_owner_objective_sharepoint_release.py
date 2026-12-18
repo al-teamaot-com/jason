@@ -856,3 +856,49 @@ def test_manual_root_policy_binding_preserves_every_existing_unit():
     assert json.loads(binding.desired_after)["allowed_system_units"] == prior["allowed_system_units"]
     with pytest.raises(PermissionError):
         binding.signed_policy_matches(scope("scheduled"))
+
+
+def test_exact_site_receipt_binds_original_signed_plan_and_cas():
+    review = scope("manual")
+    plan = root.SignedSharePointPlan(
+        source_sha=review["source_sha"], reviewed_sha=review["source_sha"],
+        rollback_sha=review["rollback_sha"], owner_policy=b'{}',
+        native_config=b'{}', reviewed_scope=review)
+    reader = dict(package.READER)
+    before = {"site_id": review["exact_site_id"], "site_url": review["exact_site_url"],
+              "revision": 1, "enabled": False, "enabled_site_count": 0}
+    receipt = json.loads(root.exact_site_receipt(plan, REFERENCE, reader, before))
+    assert receipt["scope_sha256"] == plan.digest
+    assert receipt["original_claim"] == REFERENCE
+    assert receipt["enabled"] is True and receipt["expected_revision"] == 1
+    installed = dict(before, revision=2, enabled=True, enabled_site_count=1)
+    rollback = json.loads(root.exact_site_receipt(plan, REFERENCE, reader, installed, rollback=True))
+    assert rollback["scope_sha256"] == plan.digest and rollback["enabled"] is False
+    assert rollback["expected_revision"] == 2
+    with pytest.raises(PermissionError):
+        root.exact_site_receipt(plan, REFERENCE, reader, dict(before, enabled_site_count=1))
+
+
+def test_fixed_sidecar_site_readback_pins_exact_image_container_and_site():
+    review = scope("manual")
+    sidecar = root.FixedSharePointSidecar(review["candidate_sidecar_image"], review["source_sha"])
+    container = {"Name": "/jason-sharepoint-site-control", "Id": "8" * 64,
+                 "Image": sidecar.image_id, "State": {"Running": True},
+                 "Config": {"Labels": {"com.docker.compose.project": "jason-sharepoint-site-control",
+                                       "com.docker.compose.service": "sharepoint-site-control"}}}
+    value = {"site_id": review["exact_site_id"], "site_url": review["exact_site_url"],
+             "revision": 1, "enabled": False, "enabled_site_count": 0}
+    calls = []
+    def capture(*args):
+        calls.append(args)
+        return json.dumps(value)
+    kwargs = dict(inspect=lambda name: deepcopy(container), capture=capture,
+                  image_inspect=lambda image: {"Id": image, "Config": {"Labels": {
+                      "org.opencontainers.image.revision": sidecar.source_sha}}})
+    assert sidecar.site_readback(review, **kwargs) == value
+    assert calls[-1][-1] == "root-site-status"
+    assert sidecar.site_readback(review, **kwargs, apply_original_root_receipt=True) == value
+    assert calls[-1][-1] == "apply-root-site-decision"
+    value["enabled_site_count"] = 1
+    with pytest.raises(PermissionError, match="ONLY_EXACT_ACCOUNTING_SITE"):
+        sidecar.site_readback(review, **kwargs)

@@ -92,6 +92,26 @@ readback; it has no Docker HEALTHCHECK and none is invented.
    native drift. Install the exact daily **04:30 America/New_York** units and
    enable the timer last. A manual discovery run is not proof of a scheduled run.
 
+## Manual-only first reader validation
+
+The existing reviewed reader configuration now selects `activation_mode: manual`.
+This exact scope excludes Grafana changes, discovery service/timer installation,
+filing and additional site approvals. Reuse the existing sidecar's discovery once;
+verify the current completed discovery and only the configured Accounting site.
+The scheduled profile remains separate and is not part of the initial release.
+
+The site-control HTTP path still denies mutations without its existing signed
+authorization integration. For the manual Root transaction, the existing trusted
+Root executor must verify the original signed Teams action, retain its exact
+intent, and publish its scope-bound site-decision receipt only through the
+sidecar's pre-existing root-owned read-only control mount. The sidecar uses its
+existing site administration and compare-and-set audit; it does not grant a
+site on the basis of a Grafana username, a caller-supplied reference, or a
+discovery result. Rollback may reverse only the original audited decision at its
+expected revision. A source receipt builder or isolated image is not production
+authority; the live signed Root host implementation must still be independently
+admitted and verified before issuing a release offer.
+
 ## Native release boundary
 
 The existing root objective pilot registers only documentation actions and the
