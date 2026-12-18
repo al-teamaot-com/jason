@@ -12,7 +12,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from decimal import Decimal
 from kernel.identity_authority import AuthorityOutcome, AuthorityRequest, PermissionMode
-from typing import Any
+from typing import Any, Mapping
 from uuid import uuid4
 
 from connectors.constant_contact.governed_import import (
@@ -63,17 +63,21 @@ class ConstantContactImportWorkflow:
             raise ImportAuthorizationError("Requester lacks governed contact-read permission")
         return binding.jason_identity_id
 
-    def preview(self, *, identity, workbook: bytes, list_ids: tuple[str, ...]):
+    def preview(self, *, identity, workbook: bytes, list_ids: tuple[str, ...],
+                filename: str = "contacts.xlsx",
+                column_mapping: Mapping[str, str] | None = None):
         requester_id = self._requester(identity)
+        options = {}
+        if filename != "contacts.xlsx" or column_mapping is not None:
+            options = {"filename": filename, "column_mapping": column_mapping}
         return self.connector.create_preview(
-            requester_id=requester_id,
-            workbook=workbook,
-            list_ids=list_ids,
+            requester_id=requester_id, workbook=workbook, list_ids=list_ids, **options,
         )
 
     def preview_attachment(
         self, *, identity, workbook_base64: str, source_sha256: str,
         source_reference: str, filename: str, list_ids: tuple[str, ...],
+        column_mapping: Mapping[str, str] | None = None,
     ) -> dict[str, object]:
         # Permission before parsing or contacting the provider; handoff
         # metadata never supplies requester identity or approval.
@@ -81,9 +85,11 @@ class ConstantContactImportWorkflow:
         evidence = verify_excel_handoff(
             workbook_base64=workbook_base64, source_sha256=source_sha256,
             source_reference=source_reference, filename=filename,
+            column_mapping=column_mapping,
         )
         summary = self.preview(
             identity=identity, workbook=evidence.workbook, list_ids=list_ids,
+            filename=filename, column_mapping=column_mapping,
         )
         return {
             "status": "preview_unapproved",

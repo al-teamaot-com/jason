@@ -307,3 +307,31 @@ def test_source_sha_is_bound_to_canonical_import_plan(tmp_path):
     from connectors.constant_contact.governed_import import canonical_import_arguments
     assert len(work.source_sha256) == 64
     assert canonical_import_arguments(work)["source_sha256"] == work.source_sha256
+
+
+def test_mapped_csv_reuses_existing_provider_preview_and_bound_work(tmp_path):
+    engine, provider, store, claims, approval = make_service(tmp_path)
+    raw = (
+        "Email Address,Opt In,Consent Receipt,First Name\n"
+        "one@example.com,explicit,signed consent receipt,One\n"
+    ).encode("utf-8")
+    preview = engine.create_preview(
+        requester_id="aot-technician", workbook=raw, list_ids=(LIST_ID,),
+        filename="contacts.csv",
+        column_mapping={
+            "Email Address": "email",
+            "Opt In": "marketing_consent",
+            "Consent Receipt": "consent_evidence",
+            "First Name": "first_name",
+        },
+    )
+    assert preview.contact_count == 1
+    assert all(call["method"] == "GET" for call in provider.calls)
+    work = store.load_for_requester(
+        work_id=preview.work_id, requester_id="aot-technician",
+    )
+    assert work.source_sha256 == __import__("hashlib").sha256(raw).hexdigest()
+    assert work.specification.payload["import_data"] == [
+        {"email": "one@example.com", "first_name": "One"}
+    ]
+    assert work.approval_id is None
