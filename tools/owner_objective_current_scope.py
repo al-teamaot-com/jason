@@ -158,7 +158,7 @@ def anchor_source_declarations(entry_bytes, base_files):
     _anchor_declaration_need(set(found) == {"MAINTENANCE_ACTION_SCOPES", "ANCHOR_EXTENSION_FILES"}, "SOURCE_DECLARATIONS")
     actions = found["MAINTENANCE_ACTION_SCOPES"]
     extensions = found["ANCHOR_EXTENSION_FILES"]
-    _anchor_declaration_need(isinstance(actions, tuple) and 3 <= len(actions) <= 12, "ACTION_CATALOGUE")
+    _anchor_declaration_need(isinstance(actions, tuple) and 3 <= len(actions) <= 13, "ACTION_CATALOGUE")
     pairs = set()
     for row in actions:
         _anchor_declaration_need(isinstance(row, dict) and set(row) in (

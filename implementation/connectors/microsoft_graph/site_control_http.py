@@ -18,7 +18,7 @@ from .site_access_admin import GovernedSiteAccessAdministration
 
 def make_handler(*, administration: GovernedSiteAccessAdministration,
                  service_token: str, allowed_grafana_owners: frozenset[str],
-                 approval_verifier: Callable[[str, str, bool], bool]):
+                 approval_verifier: Callable[[str, str, bool, int, str], bool]):
     if not service_token or len(service_token) < 32 or not allowed_grafana_owners:
         raise ValueError("Exact Grafana control identity must be provisioned")
     if approval_verifier is None:
@@ -88,7 +88,8 @@ def make_handler(*, administration: GovernedSiteAccessAdministration,
                         or type(body["expected_revision"]) is not int
                         or not isinstance(reason, str) or not reason.strip()):
                     raise ValueError("Invalid site decision")
-                if not approval_verifier(actor, site_id, enabled):
+                if not approval_verifier(actor, site_id, enabled,
+                                         body["expected_revision"], reason):
                     raise PermissionError("Site decision lacks exact authorized approval")
                 result = administration.change_site_access(
                     authenticated_principal=actor, site_id=site_id, enabled=enabled,

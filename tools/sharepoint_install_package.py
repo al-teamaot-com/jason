@@ -50,11 +50,14 @@ MOUNTS = [
 FIXED_FILES = (
     READER_CONFIG,
     "tools/sharepoint_install_package.py",
+    "tools/owner_objective_sharepoint_release.py",
+    "tools/tests/test_owner_objective_sharepoint_release.py",
     "tools/sharepoint_boundary_bootstrap.py",
     "tools/sharepoint_release_preflight.py",
     "tools/sharepoint_site_access_service.py",
     "tools/sharepoint_grafana_install.py",
     "tools/tests/test_sharepoint_install_package.py",
+    "tools/tests/test_sharepoint_site_access_service_authorization.py",
     "implementation/connectors/core/openbao_secrets.py",
     "implementation/kernel/client_boundaries/sqlite.py",
     "implementation/kernel/tests/test_client_boundaries_sqlite.py",
@@ -103,14 +106,21 @@ def initial_site_request():
     }
 
 
-def policy_changes(before):
-    """Compute only three additive policy entries, preserving the whole policy."""
+def activation_mode(mode=None):
+    mode = READER["activation_mode"] if mode is None else mode
+    need(mode in ("manual", "scheduled"), "ACTIVATION_MODE")
+    return mode
+
+
+def policy_changes(before, *, mode=None):
+    """Add only the policy entries required by the selected reader profile."""
+    mode = activation_mode(mode)
     after = deepcopy(before)
     need(before.get("schema_version") == "1.0", "POLICY_SCHEMA")
     additions = {}
     for key, values in (
         ("allowed_running_containers", [CONTAINER]),
-        ("allowed_system_units", [SERVICE, TIMER]),
+        ("allowed_system_units", [SERVICE, TIMER] if mode == "scheduled" else []),
     ):
         old = before.get(key)
         need(isinstance(old, list) and all(type(x) is str for x in old)
@@ -120,10 +130,10 @@ def policy_changes(before):
     return {"before": deepcopy(before), "after": after, "additions": additions}
 
 
-def rollback_policy(current, change):
+def rollback_policy(current, change, *, mode=None):
     # Never overwrite a newer accepted production policy with a stale backup.
     need(current == change["after"], "POLICY_CHANGED_SINCE_INSTALL")
-    need(policy_changes(change["before"]) == change, "POLICY_ROLLBACK_MATERIAL")
+    need(policy_changes(change["before"], mode=mode) == change, "POLICY_ROLLBACK_MATERIAL")
     return deepcopy(change["before"])
 
 
@@ -180,7 +190,7 @@ def rollback_container(current, before, installed):
 
 def native_release_review_scope(*, source_sha, baseline, runtime_before,
                                 grafana_before, root_policy_before,
-                                candidate_runtime_image, candidate_sidecar_image):
+                                candidate_runtime_image, candidate_sidecar_image, mode=None):
     """Pure exact-action material for the EXISTING signed Root controller.
 
     This does not enroll an action, grant authority, stage a native release,
@@ -188,7 +198,9 @@ def native_release_review_scope(*, source_sha, baseline, runtime_before,
     independently source/CI-attest both images, capture private before-images,
     validate its installed action registry and obtain one exact Owner decision.
     """
-    plan = installation_plan(source_sha, baseline)
+    mode = activation_mode(mode)
+    scheduled = mode == "scheduled"
+    plan = installation_plan(source_sha, baseline, mode=mode)
     need(source_sha != baseline["runtime_source"], "CANDIDATE_IS_LIVE_SOURCE")
     need(isinstance(candidate_runtime_image, str)
          and IMAGE.fullmatch(candidate_runtime_image), "RUNTIME_IMAGE_ID")
@@ -197,15 +209,16 @@ def native_release_review_scope(*, source_sha, baseline, runtime_before,
     need(candidate_runtime_image != candidate_sidecar_image,
          "COMPONENT_IMAGE_ISOLATION")
 
-    policy_delta = policy_changes(root_policy_before)
+    policy_delta = policy_changes(root_policy_before, mode=mode)
     need(policy_delta["additions"] == {
         "allowed_running_containers": [CONTAINER],
-        "allowed_system_units": [SERVICE, TIMER],
+        "allowed_system_units": [SERVICE, TIMER] if scheduled else [],
     }, "PROTECTED_POLICY_TARGETS_ALREADY_PRESENT")
     runtime_after = container_projection(
         runtime_before, role="jason-runtime",
         candidate_image=candidate_runtime_image)
-    grafana_after = container_projection(grafana_before, role="jason-grafana")
+    grafana_after = (container_projection(grafana_before, role="jason-grafana")
+                     if scheduled else deepcopy(grafana_before))
     need(runtime_before["Image"] == baseline["runtime_image"],
          "RUNTIME_BEFORE_IMAGE_CHANGED")
     need(grafana_after["Image"] == grafana_before["Image"],
@@ -250,6 +263,7 @@ def native_release_review_scope(*, source_sha, baseline, runtime_before,
             "grafana": fingerprint(grafana_after),
             "root_policy_canonical": fingerprint(policy_delta["after"]),
         },
+        "activation_mode": mode,
         "exact_site_id": target["site_id"],
         "exact_site_url": target["site_url"],
         "root_policy_additions": policy_delta["additions"],
@@ -270,7 +284,70 @@ def native_release_review_scope(*, source_sha, baseline, runtime_before,
     }
 
 
-def installation_plan(source_sha, baseline):
+def native_release_rollback_review(*, signed_scope, baseline,
+                                   runtime_before, grafana_before,
+                                   root_policy_before, runtime_current,
+                                   grafana_current, root_policy_current,
+                                   candidate_runtime_image,
+                                   candidate_sidecar_image):
+    """CAS-bound inverse of one exact signed review scope, never an installer.
+
+    The installed native Root handler must separately check its original
+    signed Owner claim and durable intent, disable its exact timer first,
+    verify retained original containers and source-linked images, and perform
+    only the reviewed effects. This function changes no live state or stores.
+    """
+    mode = activation_mode(signed_scope["activation_mode"])
+    scheduled = mode == "scheduled"
+    reviewed = native_release_review_scope(
+        source_sha=signed_scope["source_sha"], baseline=baseline,
+        runtime_before=runtime_before, grafana_before=grafana_before,
+        root_policy_before=root_policy_before,
+        candidate_runtime_image=candidate_runtime_image,
+        candidate_sidecar_image=candidate_sidecar_image, mode=mode,
+    )
+    need(reviewed == signed_scope, "ORIGINAL_SIGNED_SCOPE_CHANGED")
+    projected_runtime = container_projection(
+        runtime_before, role="jason-runtime",
+        candidate_image=candidate_runtime_image,
+    )
+    projected_grafana = (container_projection(grafana_before, role="jason-grafana")
+                         if scheduled else deepcopy(grafana_before))
+    projected_policy = policy_changes(root_policy_before, mode=mode)["after"]
+    need(runtime_current == projected_runtime, "RUNTIME_FOREIGN_CHANGE")
+    need(grafana_current == projected_grafana, "GRAFANA_FOREIGN_CHANGE")
+    need(root_policy_current == projected_policy, "ROOT_POLICY_FOREIGN_CHANGE")
+    return {
+        "schema_version": "1.0",
+        "action": signed_scope["action"],
+        "scope_schema_id": signed_scope["scope_schema_id"],
+        "source_sha": signed_scope["source_sha"],
+        "scope_sha256": digest(canonical(signed_scope)),
+        "disable_exact_discovery_timer_first": TIMER if scheduled else None,
+        "runtime_original": rollback_container(
+            runtime_current, runtime_before, projected_runtime,
+        ),
+        "grafana_original": rollback_container(
+            grafana_current, grafana_before, projected_grafana,
+        ),
+        "root_policy_original": rollback_policy(
+            root_policy_current, policy_changes(root_policy_before, mode=mode), mode=mode,
+        ),
+        "remove_only_transaction_owned_sidecar": CONTAINER,
+        "remove_only_transaction_created_grafana_uids": [
+            "jason-sharepoint-control", "jason-sharepoint-site-access"
+        ] if scheduled else [],
+        "retain_site_registry_and_audit": True,
+        "retain_client_boundary_database": True,
+        "retain_private_credential_material": True,
+        "foreign_changes_require_escalation": True,
+        "production_changes_performed": False,
+    }
+
+
+def installation_plan(source_sha, baseline, *, mode=None):
+    mode = activation_mode(mode)
+    scheduled = mode == "scheduled"
     need(isinstance(source_sha, str) and SHA.fullmatch(source_sha), "EXACT_SOURCE_SHA")
     need(set(baseline) == {"runtime_image", "mcp_image", "runtime_source", "observed_at"},
          "BASELINE_FIELDS")
@@ -299,8 +376,20 @@ def installation_plan(source_sha, baseline):
         "Preserve all later site decisions, audit events and authority grants; restore neither the site database nor the authority database from a whole-file backup.",
         "Revalidate protected peers, original freeze/hold, native drift and observability; retain all receipts and report unresolved rollback conflicts.",
     ]
+    if not scheduled:
+        steps = [
+            ("seal_before_images", "Seal exact protected policy and Runtime before-images; independently verify source, CI, freeze, rollback and Owner proof. Confirm Grafana and system schedules remain unchanged."),
+            ("admit_exact_policy_delta", "Add only the site-control container to the existing protected policy; do not add discovery units."),
+            *steps[2:4],
+            ("discover_disabled_sites", "Deploy the exact sidecar and invoke its existing discovery once, without installing or enabling any timer or unit. Confirm all newly discovered sites start disabled."),
+            steps[6],
+            steps[5],
+            ("accept_manual_reader", "Verify governed permitted reads, disabled/cross-tenant denials, protected peers and drift. Do not enable schedules or modify Grafana."),
+        ]
+        rollback = [rollback[1], "Remove only the new site-control container; retain private state and audit. Do not change systemd units or Grafana.", *rollback[4:]]
     return {
         "schema_version": "1.0", "kind": "sharepoint_install_rollback_review_package",
+        "activation_mode": mode,
         "repository": "al-teamaot-com/jason", "source_sha": source_sha,
         "production_authority": False, "production_ready": False,
         "production_changes_performed": False,
@@ -312,11 +401,11 @@ def installation_plan(source_sha, baseline):
                    "allowed_hosts": HOSTS},
         "initial_site_request": initial_site_request(),
         "runtime_environment_delta": ENV, "runtime_mount_delta": MOUNTS,
-        "grafana_environment_delta": {"GF_DATAPROXY_SEND_USER_HEADER": "true"},
-        "grafana_create_only_uids": ["jason-sharepoint-control", "jason-sharepoint-site-access"],
+        "grafana_environment_delta": {"GF_DATAPROXY_SEND_USER_HEADER": "true"} if scheduled else {},
+        "grafana_create_only_uids": ["jason-sharepoint-control", "jason-sharepoint-site-access"] if scheduled else [],
         "grafana_existing_uid_policy": "deny_conflict_or_reuse_without_modification; never overwrite an unrecoverable stored secret",
-        "daily_discovery": {"on_calendar": "*-*-* 04:30:00 America/New_York",
-                            "new_sites_enabled": False, "timer_enabled_last": True},
+        "daily_discovery": {"on_calendar": "*-*-* 04:30:00 America/New_York" if scheduled else None,
+                            "new_sites_enabled": False, "timer_enabled_last": scheduled},
         "installation_steps": [{"order": i, "action": action, "requirements": requirements}
                                for i, (action, requirements) in enumerate(steps, 1)],
         "rollback_steps": [{"order": i, "requirements": text}
@@ -327,8 +416,10 @@ def installation_plan(source_sha, baseline):
         "required_live_evidence": ["current_source_and_CI", "root_policy_before_image",
             "native_runtime_projection_admission", "independent_owner_site_decision",
             "app_only_Graph_site_identity", "validated_boundary_readback",
-            "governed_MCP_read_and_denials", "authenticated_Grafana_round_trip",
-            "timer_triggered_real_discovery", "protected_peers_and_rollback_readback"],
+            "governed_MCP_read_and_denials",
+            *(["authenticated_Grafana_round_trip", "timer_triggered_real_discovery"] if scheduled
+              else ["manual_discovery_readback", "unchanged_grafana_and_schedules"]),
+            "protected_peers_and_rollback_readback"],
     }
 
 

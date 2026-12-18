@@ -182,6 +182,18 @@ class SharePointSiteAccess:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    def last_site_access_change(self, site_id: str) -> dict | None:
+        """Read the last audited decision for exact revision-bound recovery."""
+        with self._connect() as db:
+            row = db.execute(
+                """SELECT actor,old_enabled,new_enabled,revision
+                     FROM sharepoint_site_audit
+                    WHERE tenant_id=? AND site_id=? AND event='site_access_changed'
+                    ORDER BY id DESC LIMIT 1""",
+                (self.tenant_id, _valid(site_id)),
+            ).fetchone()
+        return dict(row) if row else None
+
     def last_discovery(self) -> dict | None:
         with self._connect() as db:
             row = db.execute(

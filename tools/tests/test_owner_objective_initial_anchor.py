@@ -287,3 +287,33 @@ def test_distinct_native_release_receipt_denied_when_not_exactly_bound(mutation)
         effective['manifest_sha256'] = 'bad'
     with pytest.raises(PermissionError):
         p.build_initial_anchor_plan(**args)
+
+
+def test_exact_sharepoint_action_slot_requires_independent_signed_generation():
+    from tools.owner_objective_current_scope import anchor_source_declarations, ANCHOR_FILES
+    source = (Path(__file__).resolve().parents[2] /
+              "tools/owner_objective_maintenance_anchor.py").read_bytes()
+    actions, files = anchor_source_declarations(source, ANCHOR_FILES)
+    assert len(actions) == 13
+    assert sum(row["action_id"] == "INSTALL-EXACT-SHAREPOINT-READER"
+               for row in actions) == 1
+    assert "tools/owner_objective_sharepoint_release.py" in files
+    assert len(files) <= 64
+    # The declaration count is not a Root grant; the installed signed
+    # generation pins/action contracts are still required before execute.
+    assert actions[-1] == {
+        "action_id": "INSTALL-EXACT-SHAREPOINT-READER",
+        "scope_schema_id": "sharepoint-reader-native-release-v1",
+        "title": "Install exact AOT SharePoint site reader",
+        "component_id": "coordinated-release",
+        "capability_name": "release.production.native.promote",
+        "capability_version": "2.0.0",
+    }
+    marker = b"\n)\nANCHOR_EXTENSION_FILES = ("
+    assert source.count(marker) == 1
+    extra = (b'    {"action_id": "UNREVIEWED-ROOT-ACTION", '
+             b'"scope_schema_id": "unreviewed-root-v1", '
+             b'"title": "Unreviewed extra action"},\n')
+    tampered = source.replace(marker, b"\n"+extra+b")\nANCHOR_EXTENSION_FILES = (")
+    with pytest.raises(PermissionError, match="ANCHOR_SUCCESSOR_ACTION_CATALOGUE"):
+        anchor_source_declarations(tampered, ANCHOR_FILES)

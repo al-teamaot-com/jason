@@ -72,10 +72,45 @@ replacement production runtime image.
    Create only datasource `jason-sharepoint-control` and dashboard
    `jason-sharepoint-site-access`. Existing conflicting UIDs deny admission.
    Never overwrite an existing secure datasource token that cannot be recovered.
+The two discovery unit file sources are staged under the existing sealed
+Root-writable /etc/jason-owner-release/sharepoint-control directory and
+registered via systemd's existing link operation. Do not add unrestricted
+write access to /etc/systemd/system, use transient privileged units, or
+install arbitrary service files. Independently read back both exact linked
+FragmentPath values; enable only the timer after all acceptance gates pass.
+Reverse the exact links and retained file images under the original signed
+Root transaction on rollback. The local sidecar build must label its
+immutable image with the exact reviewed source commit; live admission checks
+that label against the actual Docker image ID, not only a package description.
+Runtime uses the existing retained native clone helper with a fixed,
+pre-existing local named volume. Grafana retains its exact image and must
+pass the fixed host-local /api/health response plus signed configuration
+readback; it has no Docker HEALTHCHECK and none is invented.
+
 8. Prove live MCP reads, Owner Grafana round trip, immediate revoke, forbidden
    site/tenant denials, unchanged Ticket Core and protected peers, logging and
    native drift. Install the exact daily **04:30 America/New_York** units and
    enable the timer last. A manual discovery run is not proof of a scheduled run.
+
+## Manual-only first reader validation
+
+The existing reviewed reader configuration now selects `activation_mode: manual`.
+This exact scope excludes Grafana changes, discovery service/timer installation,
+filing and additional site approvals. Reuse the existing sidecar's discovery once;
+verify the current completed discovery and only the configured Accounting site.
+The scheduled profile remains separate and is not part of the initial release.
+
+The site-control HTTP path still denies mutations without its existing signed
+authorization integration. For the manual Root transaction, the existing trusted
+Root executor must verify the original signed Teams action, retain its exact
+intent, and publish its scope-bound site-decision receipt only through the
+sidecar's pre-existing root-owned read-only control mount. The sidecar uses its
+existing site administration and compare-and-set audit; it does not grant a
+site on the basis of a Grafana username, a caller-supplied reference, or a
+discovery result. Rollback may reverse only the original audited decision at its
+expected revision. A source receipt builder or isolated image is not production
+authority; the live signed Root host implementation must still be independently
+admitted and verified before issuing a release offer.
 
 ## Native release boundary
 

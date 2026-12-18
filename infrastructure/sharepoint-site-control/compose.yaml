@@ -9,6 +9,7 @@ services:
       dockerfile: infrastructure/sharepoint-site-control/Dockerfile
       args:
         JASON_RUNTIME_BASE_IMAGE: ${JASON_SHAREPOINT_RUNTIME_BASE_DIGEST:?immutable approved runtime image digest required}
+        JASON_SOURCE_REVISION: ${JASON_SHAREPOINT_SOURCE_REVISION:?exact reviewed SharePoint source revision required}
 
 networks:
   observability:

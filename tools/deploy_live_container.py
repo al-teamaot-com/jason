@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from pathlib import Path
 import os
 import re
 import subprocess
@@ -399,6 +400,7 @@ def _build_create_command(
     harden: bool,
     set_env: tuple[str, ...] = (),
     additional_readonly_binds: tuple[str, ...] = (),
+    trusted_named_volumes: tuple[tuple[str, str, bool], ...] = (),
     omit_readonly_bind_destinations: tuple[str, ...] = (),
     pmv4_owner_projection: bool = False,
     omit_pmv4_owner_projection: bool = False,
@@ -537,6 +539,43 @@ def _build_create_command(
             f"type=bind,src={source},dst={destination},readonly",
         ]
 
+    # Trusted programmatic Root lifecycle only: a preexisting local named
+    # volume may be added without a shell-generated bind to Docker's private
+    # volume backing path. This is deliberately NOT an arbitrary CLI flag.
+    volume_destinations: set[str] = set()
+    for entry in trusted_named_volumes:
+        if (type(entry) is not tuple or len(entry) != 3
+                or not isinstance(entry[0], str)
+                or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{1,127}", entry[0]) is None
+                or not isinstance(entry[1], str)
+                or not entry[1].startswith("/")
+                or ".." in Path(entry[1]).parts
+                or type(entry[2]) is not bool):
+            raise ValueError("trusted named-volume tuple invalid")
+        name, destination, readonly = entry
+        if destination in volume_destinations or destination in additional_destinations:
+            raise ValueError("duplicate named-volume target")
+        volume_destinations.add(destination)
+        existing = [m for m in projected.get("Mounts") or []
+                    if m.get("Destination") == destination]
+        if existing:
+            if (len(existing) != 1 or existing[0].get("Type") != "volume"
+                    or existing[0].get("Name") != name
+                    or bool(existing[0].get("RW")) == readonly):
+                raise ValueError("trusted named-volume conflicts with existing mount")
+            continue
+        rows = json.loads(_output(["docker", "volume", "inspect", name]))
+        if (not isinstance(rows, list) or len(rows) != 1
+                or rows[0].get("Name") != name
+                or rows[0].get("Driver") != "local"
+                or rows[0].get("Scope") != "local"
+                or rows[0].get("Options") not in ({}, None)):
+            raise ValueError("trusted preexisting local volume required")
+        spec = f"type=volume,src={name},dst={destination}"
+        if readonly:
+            spec += ",readonly"
+        args.extend(["--mount", spec])
+
     if pmv4_owner_projection:
         if (not harden
                 or "JASON_PMV4_OWNER_ISSUER_ENABLED=true" not in set_env
@@ -661,11 +700,17 @@ class DeploymentLifecycle(NamedTuple):
             raise ValueError("caller readiness requires retained group rollback")
 
 
-def main(argv=None, *, lifecycle=None) -> int:
+def main(argv=None, *, lifecycle=None, trusted_named_volumes=()) -> int:
     if lifecycle is not None:
         if type(lifecycle) is not DeploymentLifecycle:
             raise TypeError("exact trusted deployment lifecycle required")
         lifecycle.validate()
+    if trusted_named_volumes and (
+        type(lifecycle) is not DeploymentLifecycle
+        or lifecycle.caller_owns_rollback is not True
+        or type(trusted_named_volumes) is not tuple
+    ):
+        raise PermissionError("trusted named volume requires native retained release")
     parser = argparse.ArgumentParser()
     parser.add_argument("--live", required=True)
     parser.add_argument("--image", required=True)
@@ -774,6 +819,7 @@ def main(argv=None, *, lifecycle=None) -> int:
         harden=args.harden,
         set_env=tuple(args.set_env),
         additional_readonly_binds=tuple(args.add_readonly_bind),
+        trusted_named_volumes=trusted_named_volumes,
         omit_readonly_bind_destinations=(
             ((SIGNER_DESTINATION,) if args.omit_owner_release_signer_bind_on_rollback else ())
             + (GROUP_MOUNT_DESTINATIONS if args.omit_microsoft_group_binds_on_rollback else ())
