@@ -158,7 +158,7 @@ def anchor_source_declarations(entry_bytes, base_files):
     _anchor_declaration_need(set(found) == {"MAINTENANCE_ACTION_SCOPES", "ANCHOR_EXTENSION_FILES"}, "SOURCE_DECLARATIONS")
     actions = found["MAINTENANCE_ACTION_SCOPES"]
     extensions = found["ANCHOR_EXTENSION_FILES"]
-    _anchor_declaration_need(isinstance(actions, tuple) and 3 <= len(actions) <= 12, "ACTION_CATALOGUE")
+    _anchor_declaration_need(isinstance(actions, tuple) and 3 <= len(actions) <= 13, "ACTION_CATALOGUE")
     pairs = set()
     for row in actions:
         _anchor_declaration_need(isinstance(row, dict) and set(row) in (
@@ -178,7 +178,7 @@ def anchor_source_declarations(entry_bytes, base_files):
         _anchor_declaration_need(pair not in pairs, "DUPLICATE_ACTION")
         pairs.add(pair)
     _anchor_declaration_need(ANCHOR_REQUIRED_ACTIONS <= pairs and isinstance(extensions, tuple) and len(set(extensions)) == len(extensions)
-         and ANCHOR_SUCCESSOR_IMPLEMENTATION in extensions and len(extensions) <= 32, "REQUIRED_RECOVERY_ACTIONS")
+         and ANCHOR_SUCCESSOR_IMPLEMENTATION in extensions and len(extensions) <= 33, "REQUIRED_RECOVERY_ACTIONS")
     names = tuple(sorted(set(base_files) | {_anchor_source_file_name(name) for name in extensions}))
     _anchor_declaration_need(len(names) <= ANCHOR_DECLARATION_MAX_FILES, "CLOSURE_BOUND")
     return tuple(dict(row) for row in actions), names
