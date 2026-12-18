@@ -4090,11 +4090,15 @@ def main():
             print(json.dumps(dict(status=result, scope_sha256=args.scope)), flush=True)
             return
         if args.review_initial_teams or args.preflight_initial_teams:
-            from tools.owner_objective_initial_anchor_teams import reviewed_profile
             if args.review_initial_teams:
                 host._initial_review_rollback = args.rollback
             with host.lock():
+                # Inspection selects and verifies the independently installed
+                # Root store before importing the staged signed Teams source.
+                # An early import caches the staged store and correctly fails
+                # its installed-file identity check.
                 plan=host.inspect()
+                from tools.owner_objective_initial_anchor_teams import reviewed_profile
                 profile=reviewed_profile(plan)
                 raw=read(p.INITIAL_ANCHOR_OFFER,0,0o444,
                          maximum=p.INITIAL_ANCHOR_OFFER_MAX_BYTES)
