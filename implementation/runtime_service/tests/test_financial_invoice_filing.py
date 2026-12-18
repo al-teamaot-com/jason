@@ -1,5 +1,4 @@
 """No provider, mailbox, or live database. Exercise the existing worker and real connectors."""
-from base64 import b64encode
 from dataclasses import replace
 from hashlib import sha256
 import json
@@ -89,11 +88,11 @@ class Graph:
                 raise ConnectorTransportError("ambiguous")
             return item
         assert headers["Authorization"] == "Bearer fake"
-        if "/attachments/" in url:
-            assert method == "GET" and url.endswith("/attachments/a1")
-            return {"id": "a1", "name": "original.pdf", "@odata.type": "#microsoft.graph.fileAttachment",
-                    "size": len(self.attachment), "isInline": False,
-                    "contentBytes": b64encode(self.attachment).decode()}
+        if url.endswith("/attachments"):
+            assert method == "GET" and "contentBytes" not in kw["params"]["$select"]
+            return {"value": [{"id": "a1", "name": "original.pdf",
+                               "@odata.type": "#microsoft.graph.fileAttachment",
+                               "size": len(self.attachment) + 8, "isInline": False}]}
         assert "/drives/drive/" in url
         if "/root:/" in url:
             return self.items[unquote(url.split("/root:/")[1])]
@@ -115,7 +114,11 @@ class Graph:
         return item
 
     def request_bytes(self, *, method, url, **kw):
-        assert method == "GET" and url.endswith("/content")
+        assert method == "GET"
+        if url.endswith("/attachments/a1/$value"):
+            assert kw["max_bytes"] <= len(self.attachment) + 8
+            return self.attachment
+        assert url.endswith("/content")
         assert kw["max_bytes"] <= 15 * 1024**2
         return b"corrupt" if self.corrupt else self.content[url.split("/")[-2]]
 
@@ -549,7 +552,8 @@ class ScheduledGraph(Graph):
                             internetMessageHeaders=getattr(self, "transport_headers", ingress_headers()))
             if url.endswith("/message/attachments"):
                 return {"value": [{"id": "a1", "name": "original.pdf", "isInline": False,
-                                    "size": len(self.attachment)}]}
+                                    "@odata.type": "#microsoft.graph.fileAttachment",
+                                    "size": len(self.attachment) + 8}]}
         return super().request(method=method, url=url, headers=headers, **kw)
 
 
