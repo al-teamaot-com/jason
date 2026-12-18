@@ -1,0 +1,15 @@
+# Exact-scoped MSA client-boundary action in the EXISTING Jason runtime.
+# The standalone Grafana data source remains read-only and never receives
+# these root-owned canonical approval and client-boundary write files.
+# Only include as an exact-SHA protected Owner/Teams-approved release.
+services:
+  jason-runtime:
+    environment:
+      JASON_ITGLUE_MSA_MAPPING_RUNTIME_PROFILE: teams-exact-boundary-v1
+      JASON_ITGLUE_MSA_POLICY_FILE: /run/jason-config/itglue-msa-policy.json
+      JASON_ITGLUE_MSA_OWNER_IDENTITY_ID: ${JASON_ITGLUE_MSA_OWNER_IDENTITY_ID:?exact approved AOT Owner Entra identity required}
+      JASON_ITGLUE_MSA_REQUESTER_SERVICE_IDENTITY_ID: ${JASON_ITGLUE_MSA_REQUESTER_SERVICE_IDENTITY_ID:?separate enrolled Jason service requester required}
+      JASON_ITGLUE_MSA_OWNER_GRAFANA_LOGIN: ${JASON_ITGLUE_MSA_OWNER_GRAFANA_LOGIN:?trusted server Grafana login required}
+      JASON_ITGLUE_MSA_READER_PRINCIPAL_ID: ${JASON_ITGLUE_MSA_READER_PRINCIPAL_ID:?approved provider-read service identity required}
+    volumes:
+      - ${JASON_ITGLUE_MSA_POLICY_HOST_FILE:?exact approved MSA category and status policy required}:/run/jason-config/itglue-msa-policy.json:ro

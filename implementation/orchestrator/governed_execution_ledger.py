@@ -170,6 +170,29 @@ class SQLiteGovernedExecutionLedger:
             c.commit()
             return ApprovalReservation(approval_id,fp,idem,request.execution_id,True,expires_at)
 
+    def require_original_approved_plan(self, request: OrchestrationRequest) -> tuple[str, str]:
+        """Read the exact parent Teams plan of an already reserved JKD step.
+
+        This is not approval authority. It binds the executable child to the
+        existing immutable parent and exact original plan fingerprint, without
+        trusting an argument, browser value, or a guessed parent identifier.
+        """
+        row, _ = self._validated_row(request)
+        parent = str(row["parent_approval_id"] or "")
+        fingerprint = str(row["approved_plan_fingerprint"] or "")
+        if (not re.fullmatch(r"planapproval-[A-Za-z0-9][A-Za-z0-9._:-]{7,114}", parent)
+                or not re.fullmatch(r"[0-9a-f]{64}", fingerprint)
+                or row["request_id"] != request.execution_id
+                or not re.fullmatch(r"planstep-[0-9a-f]{64}", str(request.approval_id))
+                or row["state"] not in {"reserved", "consumed"}):
+            raise PermissionError("approved plan child has no exact canonical parent")
+        expected = "planstep-" + sha256(
+            (parent + "|" + request.execution_id + "|" + fingerprint).encode()
+        ).hexdigest()
+        if expected != request.approval_id:
+            raise PermissionError("planstep child id not bound to original parent")
+        return parent, fingerprint
+
     def check_intent(self, request: OrchestrationRequest) -> IntentCheck:
         row, fp = self._validated_row(request)
         if row['state'] == 'succeeded' and row['result_json']:

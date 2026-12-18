@@ -12,6 +12,14 @@ tools/*
 !infrastructure/jason-mcp/
 !infrastructure/jason-mcp/Dockerfile
 
+# Only the reviewed files for the isolated read-only IT Glue MSA control
+# image. Do not copy Grafana credentials, host-specific config or runbooks.
+!infrastructure/itglue-msa-mapping/
+infrastructure/itglue-msa-mapping/*
+!infrastructure/itglue-msa-mapping/Dockerfile
+!infrastructure/itglue-msa-mapping/server.py
+!infrastructure/itglue-msa-mapping/policy.json
+
 implementation/**/.venv/
 implementation/**/.venv/**
 implementation/**/__pycache__/
