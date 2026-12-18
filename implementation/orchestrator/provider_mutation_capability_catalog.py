@@ -31,6 +31,8 @@ SERVICE_SERVICE_CREATE = "service.service.create"
 SERVICE_SERVICE_UPDATE = "service.service.update"
 SERVICE_SERVICE_BUNDLE_CREATE = "service.service.bundle.create"
 SERVICE_SERVICE_BUNDLE_UPDATE = "service.service.bundle.update"
+SERVICE_SERVICE_BUNDLE_MEMBERSHIP_CREATE = "service.service.bundle.membership.create"
+SERVICE_SERVICE_BUNDLE_MEMBERSHIP_DELETE = "service.service.bundle.membership.delete"
 SERVICE_OPPORTUNITY_CREATE = "service.opportunity.create"
 SERVICE_QUOTE_LOCATION_CREATE = "service.quote.location.create"
 SERVICE_QUOTE_CREATE = "service.quote.create"
@@ -60,6 +62,8 @@ AUTOTASK_MUTATION_CAPABILITIES = frozenset(
         SERVICE_SERVICE_UPDATE,
         SERVICE_SERVICE_BUNDLE_CREATE,
         SERVICE_SERVICE_BUNDLE_UPDATE,
+        SERVICE_SERVICE_BUNDLE_MEMBERSHIP_CREATE,
+        SERVICE_SERVICE_BUNDLE_MEMBERSHIP_DELETE,
         SERVICE_OPPORTUNITY_CREATE,
         SERVICE_QUOTE_LOCATION_CREATE,
         SERVICE_QUOTE_CREATE,
@@ -340,6 +344,24 @@ def autotask_mutation_capability_definitions(
             business_purpose="Apply a bounded approved update to one Autotask service bundle catalog record.",
             resource_types="service_bundle,catalog_item",
             operation="update",
+            idempotency_behavior=IdempotencyBehavior.CONDITIONALLY_IDEMPOTENT,
+        ),
+        _mutation_capability(
+            now=now,
+            capability_name=SERVICE_SERVICE_BUNDLE_MEMBERSHIP_CREATE,
+            display_name="Add Service Bundle Component",
+            business_purpose="Add one approved native ServiceBundleService relationship with exact parent and component.",
+            resource_types="service_bundle_component,service_bundle",
+            operation="create",
+            idempotency_behavior=IdempotencyBehavior.NON_IDEMPOTENT,
+        ),
+        _mutation_capability(
+            now=now,
+            capability_name=SERVICE_SERVICE_BUNDLE_MEMBERSHIP_DELETE,
+            display_name="Remove Service Bundle Component",
+            business_purpose="Remove one exact approved native ServiceBundleService relationship with price and membership readback.",
+            resource_types="service_bundle_component,service_bundle",
+            operation="delete",
             idempotency_behavior=IdempotencyBehavior.CONDITIONALLY_IDEMPOTENT,
         ),
         _mutation_capability(
