@@ -2,8 +2,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import date
-import base64
-import binascii
 import hashlib
 from time import sleep
 from typing import Any, Callable, Mapping, Protocol
@@ -147,16 +145,20 @@ class MicrosoftGraphMailboxReader:
         cursor: str,
         mailbox: str,
         expected: Mapping[str, Any],
+        *,
+        expected_path: str | None = None,
     ) -> dict[str, Any]:
         parsed = urlsplit(cursor)
         path = f"/v1.0/users/{mailbox.casefold()}/messages"
+        path_matches = (unquote(parsed.path).casefold() == path if expected_path is None
+                        else unquote(parsed.path) == expected_path)
         if (
             parsed.scheme != "https"
             or parsed.hostname != "graph.microsoft.com"
             or parsed.port is not None
             or parsed.username is not None
             or parsed.password is not None
-            or unquote(parsed.path).casefold() != path
+            or not path_matches
             or parsed.fragment
         ):
             raise ValueError("mail continuation must stay in the same approved mailbox")
@@ -244,16 +246,9 @@ class MicrosoftGraphMailboxReader:
         maximum = int(maximum_records)
         if not 1 <= maximum <= 25:
             raise ValueError("attachment page_size must be between 1 and 25")
-        response = self._get(
-            tenant_id=microsoft_tenant_id.strip(),
-            path=(
-                f"/users/{quote(mailbox.strip(), safe='')}/messages/"
-                f"{quote(message_id.strip(), safe='')}/attachments"
-            ),
-            params={
-                "$top": maximum,
-                "$select": "id,name,contentType,size,isInline,lastModifiedDateTime",
-            },
+        response = self._attachment_page(
+            tenant_id=microsoft_tenant_id.strip(), mailbox=mailbox.strip(),
+            message_id=message_id.strip(), maximum=maximum,
         )
         values = response.get("value")
         if not isinstance(values, list):
@@ -284,6 +279,49 @@ class MicrosoftGraphMailboxReader:
             "content_exposed": False,
         }
 
+    def _attachment_page(self, *, tenant_id: str, mailbox: str,
+                         message_id: str, maximum: int,
+                         cursor: str | None = None) -> Mapping[str, Any]:
+        path = (f"/users/{quote(mailbox, safe='')}/messages/"
+                f"{quote(message_id, safe='')}/attachments")
+        params = {"$top": maximum,
+                  "$select": "id,name,contentType,size,isInline,lastModifiedDateTime"}
+        if cursor is not None:
+            params = self._validate_page_cursor(
+                cursor, mailbox, params, expected_path=f"/v1.0{unquote(path)}",
+            )
+        return self._get(tenant_id=tenant_id, path=path, params=params)
+
+    def _exact_attachment_metadata(self, *, tenant_id: str, mailbox: str,
+                                   message_id: str, attachment_id: str) -> Mapping[str, Any]:
+        # Collection metadata is the existing bounded, working Graph read.
+        # Never follow a cursor outside this exact message or scan indefinitely.
+        cursor = None
+        seen = set()
+        for _ in range(4):
+            response = self._attachment_page(
+                tenant_id=tenant_id, mailbox=mailbox, message_id=message_id,
+                maximum=25, cursor=cursor,
+            )
+            rows = response.get("value")
+            if (not isinstance(rows, list) or len(rows) > 25
+                    or any(not isinstance(row, Mapping) for row in rows)):
+                raise ConnectorTransportError("invalid attachment metadata page")
+            matches = [row for row in rows if row.get("id") == attachment_id]
+            if len(matches) > 1:
+                raise ConnectorTransportError("duplicate attachment identity")
+            if matches:
+                return {key: matches[0].get(key) for key in
+                        ("id", "@odata.type", "name", "contentType", "size",
+                         "isInline", "lastModifiedDateTime")}
+            cursor = response.get("@odata.nextLink")
+            if cursor is None:
+                break
+            if not isinstance(cursor, str) or cursor in seen:
+                raise ConnectorTransportError("invalid attachment continuation")
+            seen.add(cursor)
+        raise ConnectorTransportError("exact attachment not found in bounded metadata")
+
     def attachment_hash(
         self,
         *,
@@ -298,56 +336,10 @@ class MicrosoftGraphMailboxReader:
         Never return or persist content bytes; oversized, linked and malformed
         attachments fail closed. The existing tenant-bound token is reused.
         """
-        if not 1 <= max_bytes <= 8 * 1024 * 1024 or isinstance(max_bytes, bool):
-            raise ValueError("attachment hash max_bytes must be 1-8388608")
-        if not microsoft_tenant_id.strip() or not mailbox.strip() or "@" not in mailbox:
-            raise ValueError("tenant and exact mailbox required")
-        if not message_id.strip() or not attachment_id.strip():
-            raise ValueError("exact message and attachment IDs required")
-        path = (
-            f"/users/{quote(mailbox.strip(), safe='')}/messages/"
-            f"{quote(message_id.strip(), safe='')}/attachments/"
-            f"{quote(attachment_id.strip(), safe='')}"
+        data = self._embedded_file(
+            microsoft_tenant_id=microsoft_tenant_id, mailbox=mailbox,
+            message_id=message_id, attachment_id=attachment_id, max_bytes=max_bytes,
         )
-        # Check small metadata *before* requesting a potentially large payload.
-        meta = self._get(
-            tenant_id=microsoft_tenant_id.strip(), path=path,
-            params={"$select": "id,name,size,isInline"},
-        )
-        if str(meta.get("id") or "") != attachment_id.strip():
-            raise ConnectorTransportError("attachment identity mismatch")
-        if str(meta.get("@odata.type") or "") != "#microsoft.graph.fileAttachment":
-            raise ConnectorTransportError("only embedded file attachments can be hashed")
-        if meta.get("isInline") is not False:
-            raise ConnectorTransportError("inline or unknown attachment is not eligible")
-        size = meta.get("size")
-        if not isinstance(size, int) or isinstance(size, bool) or size > max_bytes or size < 0:
-            raise ConnectorTransportError("attachment exceeds hashing limit or lacks valid size")
-        response = self._get(
-            tenant_id=microsoft_tenant_id.strip(), path=path,
-            params={"$select": "id,name,size,isInline,contentBytes"},
-        )
-        if response.get("size") != size:
-            raise ConnectorTransportError("attachment changed during hashing")
-        if str(response.get("id") or "") != attachment_id.strip():
-            raise ConnectorTransportError("attachment identity mismatch")
-        attachment_type = str(response.get("@odata.type") or "")
-        if attachment_type != "#microsoft.graph.fileAttachment":
-            raise ConnectorTransportError("only embedded file attachments can be hashed")
-        if response.get("isInline") is not False:
-            raise ConnectorTransportError("inline or unknown attachment is not eligible")
-        size = response.get("size")
-        if not isinstance(size, int) or isinstance(size, bool) or size > max_bytes or size < 0:
-            raise ConnectorTransportError("attachment exceeds hashing limit or lacks valid size")
-        content = response.get("contentBytes")
-        if not isinstance(content, str) or len(content) > ((max_bytes + 2) // 3) * 4 + 12:
-            raise ConnectorTransportError("attachment content unavailable or too large")
-        try:
-            data = base64.b64decode(content, validate=True)
-        except (binascii.Error, ValueError) as exc:
-            raise ConnectorTransportError("invalid attachment encoding") from exc
-        if len(data) > max_bytes:
-            raise ConnectorTransportError("decoded attachment exceeds hashing limit")
         return {
             "mailbox": mailbox.strip().casefold(),
             "message_id": message_id.strip(),
@@ -357,6 +349,45 @@ class MicrosoftGraphMailboxReader:
             "content_exposed": False,
         }
 
+    def _embedded_file(self, *, microsoft_tenant_id: str, mailbox: str,
+                       message_id: str, attachment_id: str, max_bytes: int) -> bytes:
+        """Connector-internal bytes only. Never include in a read projection."""
+        if message_id.strip() in {".", ".."} or attachment_id.strip() in {".", ".."}:
+            raise ValueError("invalid Graph item reference")
+        if not 1 <= max_bytes <= 8 * 1024 * 1024 or isinstance(max_bytes, bool):
+            raise ValueError("attachment hash max_bytes must be 1-8388608")
+        if not microsoft_tenant_id.strip() or not mailbox.strip() or "@" not in mailbox:
+            raise ValueError("tenant and exact mailbox required")
+        if not message_id.strip() or not attachment_id.strip():
+            raise ValueError("exact message and attachment IDs required")
+        tenant, address, message, attachment = (
+            microsoft_tenant_id.strip(), mailbox.strip(), message_id.strip(), attachment_id.strip(),
+        )
+        selectors = dict(tenant_id=tenant, mailbox=address, message_id=message,
+                         attachment_id=attachment)
+        meta = self._exact_attachment_metadata(**selectors)
+        if meta.get("@odata.type") != "#microsoft.graph.fileAttachment":
+            raise ConnectorTransportError("only embedded file attachments can be hashed")
+        if meta.get("isInline") is not False:
+            raise ConnectorTransportError("inline or unknown attachment is not eligible")
+        size = meta.get("size")
+        if not isinstance(size, int) or isinstance(size, bool) or size > max_bytes or size < 0:
+            raise ConnectorTransportError("attachment exceeds hashing limit or lacks valid size")
+        # Graph's documented raw file endpoint avoids exact-item JSON $select
+        # and base64. The shared bounded binary transport never returns content
+        # through this connector's read projection.
+        path = (f"/users/{quote(address, safe='')}/messages/{quote(message, safe='')}"
+                f"/attachments/{quote(attachment, safe='')}/$value")
+        data = self._get_response(tenant_id=tenant, path=path, params={},
+                                  max_bytes=min(max_bytes, max(1, size)))
+        if not isinstance(data, bytes) or len(data) > max_bytes or len(data) > size:
+            raise ConnectorTransportError("raw attachment exceeds verified size or is invalid")
+        # Graph metadata size can include overhead; compare the same metadata
+        # snapshot before/after rather than requiring byte length == Graph size.
+        if self._exact_attachment_metadata(**selectors) != meta:
+            raise ConnectorTransportError("attachment changed during hashing")
+        return data
+
     def _get(
         self,
         *,
@@ -364,6 +395,12 @@ class MicrosoftGraphMailboxReader:
         path: str,
         params: Mapping[str, Any],
     ) -> Mapping[str, Any]:
+        return self._get_response(tenant_id=tenant_id, path=path, params=params)
+
+    def _get_response(
+        self, *, tenant_id: str, path: str, params: Mapping[str, Any],
+        max_bytes: int | None = None,
+    ) -> Any:
         if not tenant_id:
             raise ValueError("Microsoft tenant identifier is required")
         token = self.tokens.access_token_for_tenant(
@@ -374,13 +411,14 @@ class MicrosoftGraphMailboxReader:
 
         for attempt in range(1, self.max_attempts + 1):
             try:
-                return self.transport.request(
-                    method="GET",
-                    url=f"{self.base_url.rstrip('/')}{path}",
+                request = dict(
+                    method="GET", url=f"{self.base_url.rstrip('/')}{path}",
                     headers={"Authorization": f"Bearer {token.strip()}"},
-                    params=params,
-                    timeout_seconds=self.timeout_seconds,
+                    params=params, timeout_seconds=self.timeout_seconds,
                 )
+                if max_bytes is not None:
+                    return self.transport.request_bytes(**request, max_bytes=max_bytes)
+                return self.transport.request(**request)
             except ConnectorTransportError as error:
                 if error.status_code != 429 or attempt >= self.max_attempts:
                     raise
