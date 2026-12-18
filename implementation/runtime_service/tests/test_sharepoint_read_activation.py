@@ -160,3 +160,32 @@ def test_only_exact_authorized_service_can_obtain_internal_fingerprint():
         with pytest.raises(PermissionError):
             invoker.invoke(request=invalid, resolution=resolution)
     assert len(internal.calls) == 1
+
+
+
+def test_manual_validation_service_cannot_read_unapproved_site():
+    regular, internal = Delegate(), Delegate()
+    invoker = AotSharePointAuthorizingInvoker(
+        delegate=regular, approved_owner_ids=frozenset({"verified-owner"}),
+        original_identity_bindings=Binding(), app_service_principal_id="jason-app-sp",
+        approved_duplicate_workloads=frozenset({"document-service"}), duplicate_delegate=internal,
+        approved_duplicate_site_ids=frozenset({"approved-site"}))
+    resolution = SimpleNamespace(selected_provider_id=SHAREPOINT_PROVIDER)
+    for capability in ("knowledge.library.search", "knowledge.document.search", "knowledge.document.hash.read"):
+        with pytest.raises(PermissionError):
+            invoker.invoke(request=FakeRequest(principal_id="document-service", requester_kind="service",
+                policy_ids=("aot-document-duplicate-check-v1",), capability_name=capability,
+                arguments={"site_id": "unapproved-site"}), resolution=resolution)
+    assert not internal.calls and not regular.calls
+    invoker.invoke(request=FakeRequest(principal_id="document-service", requester_kind="service",
+        policy_ids=("aot-document-duplicate-check-v1",), arguments={"site_id": "approved-site"}),
+        resolution=resolution)
+    assert len(internal.calls) == 1
+
+    from dataclasses import replace
+    revoked = replace(invoker, validation_scope_current=lambda: False)
+    with pytest.raises(PermissionError):
+        revoked.invoke(request=FakeRequest(principal_id="document-service", requester_kind="service",
+            policy_ids=("aot-document-duplicate-check-v1",), arguments={"site_id": "approved-site"}),
+            resolution=resolution)
+    assert len(internal.calls) == 1

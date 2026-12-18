@@ -571,6 +571,10 @@ def test_service_mail_read_never_fetches_nonapproved_mailbox_or_missing_scope():
     allowed = connector(scope).execute(req("buyer@teamaot.com"))
     assert allowed.data["mailbox"] == "buyer@teamaot.com"
     assert len(t.calls) == 1
+    scope["jason-financial-mail-intake"]["facts_only"] = True
+    with pytest.raises(Exception, match="derived attachment facts only"):
+        connector(scope).execute(req("buyer@teamaot.com"))
+    assert len(t.calls) == 1
 
 
 def test_service_mail_bind_identity_and_client_must_match_before_graph_call():

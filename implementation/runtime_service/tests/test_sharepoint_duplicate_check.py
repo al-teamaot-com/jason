@@ -120,3 +120,51 @@ def test_teams_gate_checks_authenticated_aot_requester_before_search():
     bad = TeamsDocumentDuplicateGate(SimpleNamespace(bind=lambda evidence: None), checker(reads=Reads()))
     with pytest.raises(PermissionError):
         bad.check(**args)
+
+
+def test_scoped_absence_searches_only_approved_enabled_sites():
+    from dataclasses import replace
+    registry, reads = Registry(), Reads()
+    registry.rows[0]["enabled"] = 0
+    scoped = replace(checker(registry, reads), approved_site_ids=frozenset({"site-b"}))
+    assert scoped.check_bytes(b"not found").status == "not_found"
+    assert scoped.check_bytes(reads.file).status == "duplicate"
+    assert {args["site_id"] for _, args in reads.calls} == {"site-b"}
+    registry.rows[1]["enabled"] = 0
+    reads.calls.clear()
+    assert scoped.check_bytes(b"not found").status == "incomplete"
+    assert not reads.calls
+    assert replace(scoped, approved_site_ids=frozenset({"never-discovered"})).check_bytes(b"new").status == "incomplete"
+    registry.rows[1]["enabled"] = 1
+    reads.continuation = True
+    assert scoped.check_bytes(b"new").status == "incomplete"
+
+
+def test_attachment_validation_uses_only_trusted_provider_fingerprint():
+    from dataclasses import replace
+    reads = Reads()
+    reference = {"mailbox": "user@example.invalid", "message_id": "m", "attachment_id": "a"}
+    data = dict(reference, content_exposed=False, sha256=sha256(reads.file).hexdigest(),
+                size_bytes=len(reads.file),
+                document_facts={"document_type": "invoice", "vendor_name": "Vendor",
+                                "bill_to_legal_owner": "Business", "invoice_number": "INV-1",
+                                "invoice_date": "2026-01-02"})
+    def mail_read(capability, arguments):
+        assert capability == "communication.mail.attachment.document.facts.read"
+        assert arguments == reference
+        return {"status": "succeeded", "stage": "completed", "capability": capability,
+                "provider": "microsoft_graph",
+                "evidence": {"provider": "microsoft_graph",
+                             "provider_capability": "microsoft_graph.mail.attachment.document.facts.read",
+                             "data": data}}
+    scoped = replace(checker(reads=reads), approved_site_ids=frozenset({"site-b"}),
+                     attachment_reads=SimpleNamespace(execute=mail_read))
+    identified, result = scoped.check_mail_attachment(**reference)
+    assert identified and result.status == "duplicate"
+    data["content_exposed"] = True
+    with pytest.raises(PermissionError):
+        scoped.check_mail_attachment(**reference)
+    data.clear()
+    data.update(reference, content_exposed=False)
+    identified, result = scoped.check_mail_attachment(**reference)
+    assert not identified and result.status == "incomplete"
