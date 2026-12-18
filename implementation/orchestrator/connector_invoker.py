@@ -92,7 +92,7 @@ class GovernedConnectorCapabilityInvoker:
                 policy_ids=tuple(request.policy_ids),
                 principal_attributes=dict(request.principal_attributes),
                 requester_kind=request.requester_kind,
-                authority_context_id=request.authority_context_id,
+                authority_context_id=getattr(request, "authority_context_id", None),
             ),
             arguments=request.arguments,
         )
