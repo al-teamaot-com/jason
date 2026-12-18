@@ -202,3 +202,97 @@ def test_http_transport_preserves_intuit_trace_id_on_http_error(monkeypatch) -> 
     assert metadata == {"provider_trace_id": "intuit-error-trace-456"}
     assert "must-not-be-captured" not in str(captured.value.__dict__)
     assert "secret-token" not in str(captured.value.__dict__)
+
+
+def test_shared_binary_http_error_retains_bounded_graph_code_and_request_id(monkeypatch) -> None:
+    from io import BytesIO
+    from urllib.error import HTTPError
+    import pytest
+    from connectors.core import http_transport
+    from connectors.core.contracts import ConnectorTransportError
+    from connectors.core.http_transport import UrlLibJsonHttpTransport
+
+    trace = "a1234567-1234-4567-89ab-0123456789ab"
+    error = HTTPError(
+        url="https://graph.microsoft.com/v1.0/synthetic",
+        code=400,
+        msg="Bad Request",
+        hdrs={"request-id": trace, "X-Internal-Secret": "private-header"},
+        fp=BytesIO(b'{"error":{"code":"ErrorInvalidIdMalformed","message":"private-message"}}'),
+    )
+
+    class Opener:
+        def open(self, request, timeout):
+            raise error
+
+    monkeypatch.setattr(http_transport, "build_opener", lambda *handlers: Opener())
+    with pytest.raises(ConnectorTransportError) as captured:
+        UrlLibJsonHttpTransport().request_bytes(
+            method="GET", url="https://graph.microsoft.com/v1.0/synthetic",
+            headers={"Authorization": "Bearer private-token"}, max_bytes=1024,
+        )
+
+    failure = captured.value
+    assert failure.error_code == "PROVIDER_HTTP_STATUS_400"
+    assert failure.provider_error_code == "ErrorInvalidIdMalformed"
+    assert failure.provider_trace_id == trace
+    assert failure.request_kind == "binary"
+    assert failure.provider_error_message is None
+    assert "private-header" not in repr(failure.__dict__)
+    assert "private-message" not in repr(failure.__dict__)
+    assert "private-token" not in repr(failure.__dict__)
+
+
+def test_json_graph_error_retains_request_kind_and_only_uuid_trace(monkeypatch) -> None:
+    from io import BytesIO
+    from urllib.error import HTTPError
+    import pytest
+    from connectors.core import http_transport
+    from connectors.core.contracts import ConnectorTransportError
+    from connectors.core.http_transport import UrlLibJsonHttpTransport, _provider_trace_id
+
+    trace = "a1234567-1234-4567-89ab-0123456789ab"
+    error = HTTPError(
+        url="https://graph.microsoft.com/v1.0/synthetic", code=400, msg="Bad Request",
+        hdrs={"request-id": trace}, fp=BytesIO(b'{"error":{"code":"BadRequest"}}'),
+    )
+    monkeypatch.setattr(http_transport, "urlopen", lambda request, timeout: (_ for _ in ()).throw(error))
+    with pytest.raises(ConnectorTransportError) as captured:
+        UrlLibJsonHttpTransport().request(
+            method="GET", url="https://graph.microsoft.com/v1.0/synthetic",
+            headers={"Authorization": "Bearer private-token"},
+        )
+    assert captured.value.request_kind == "json"
+    assert captured.value.provider_trace_id == trace
+    assert _provider_trace_id({"request-id": "private-token"}, "graph.microsoft.com") is None
+    assert _provider_trace_id({"request-id": trace}, "other.invalid") is None
+
+
+def test_other_binary_provider_error_path_is_unchanged(monkeypatch) -> None:
+    from io import BytesIO
+    from urllib.error import HTTPError
+    import pytest
+    from connectors.core import http_transport
+    from connectors.core.contracts import ConnectorTransportError
+    from connectors.core.http_transport import UrlLibJsonHttpTransport
+
+    class UnreadableError(HTTPError):
+        def read(self, *args):
+            pytest.fail("non-Graph binary error body must not be read")
+
+    class Opener:
+        def open(self, request, timeout):
+            raise UnreadableError("https://other.invalid/file", 400, "Bad Request",
+                                  {"request-id": "a1234567-1234-4567-89ab-0123456789ab"},
+                                  BytesIO(b'private body'))
+
+    monkeypatch.setattr(http_transport, "build_opener", lambda *handlers: Opener())
+    with pytest.raises(ConnectorTransportError) as captured:
+        UrlLibJsonHttpTransport().request_bytes(
+            method="GET", url="https://other.invalid/file",
+            headers={"Authorization": "Bearer private-token"}, max_bytes=1024,
+        )
+    assert captured.value.error_code == "PROVIDER_HTTP_STATUS_400"
+    assert captured.value.provider_trace_id is None
+    assert captured.value.provider_error_code is None
+    assert captured.value.request_kind is None

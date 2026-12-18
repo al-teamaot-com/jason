@@ -131,12 +131,20 @@ def _provider_error_fields(raw: bytes) -> dict[str, str | None]:
     }
 
 
-def _provider_trace_id(headers: Any) -> str | None:
+def _provider_trace_id(headers: Any, service: str | None = None) -> str | None:
     """Return only an allowlisted provider trace identifier from response headers."""
 
     if headers is None:
         return None
     try:
+        if service == "graph.microsoft.com":
+            import re
+            raw = headers.get("request-id")
+            if isinstance(raw, str) and re.fullmatch(
+                r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", raw
+            ):
+                return raw.lower()
+            return None
         raw = headers.get("intuit_tid")
     except AttributeError:
         return None
@@ -197,7 +205,7 @@ class UrlLibJsonHttpTransport:
         deadline_limited = effective_timeout < timeout_seconds
         try:
             with urlopen(request, timeout=effective_timeout) as response:
-                provider_trace_id = _provider_trace_id(response.headers)
+                provider_trace_id = _provider_trace_id(response.headers, _http_service(url))
                 if provider_trace_id and response_metadata is not None:
                     response_metadata["provider_trace_id"] = provider_trace_id
                 raw = response.read()
@@ -208,7 +216,7 @@ class UrlLibJsonHttpTransport:
                 raw_error = b""
 
             provider_fields = _provider_error_fields(raw_error)
-            provider_trace_id = _provider_trace_id(exc.headers)
+            provider_trace_id = _provider_trace_id(exc.headers, _http_service(url))
             if provider_trace_id and response_metadata is not None:
                 response_metadata["provider_trace_id"] = provider_trace_id
 
@@ -218,6 +226,7 @@ class UrlLibJsonHttpTransport:
                 retry_after_seconds=_retry_after_seconds(exc.headers),
                 service=_http_service(url),
                 provider_trace_id=provider_trace_id,
+                request_kind="json",
                 **provider_fields,
             ) from exc
         except (TimeoutError, SocketTimeout) as exc:
@@ -310,11 +319,27 @@ class UrlLibJsonHttpTransport:
                     )
                     current = next_url
                     continue
+                service = _http_service(current)
+                diagnostics = {}
+                if service == "graph.microsoft.com":
+                    # Reuse the bounded JSON error-code extractor for Graph.
+                    # Do not retain error text, headers, or the response body.
+                    # Preserve existing non-Graph binary failure handling.
+                    try:
+                        raw_error = exc.read(_MAX_PROVIDER_ERROR_BODY_BYTES)
+                    except Exception:
+                        raw_error = b""
+                    diagnostics = {
+                        "provider_error_code": _provider_error_fields(raw_error)["provider_error_code"],
+                        "provider_trace_id": _provider_trace_id(exc.headers, service),
+                        "request_kind": "binary",
+                    }
                 raise ConnectorTransportError(
                     f"HTTP transport failed with status {exc.code}",
                     status_code=int(exc.code),
                     retry_after_seconds=_retry_after_seconds(exc.headers),
-                    service=_http_service(current),
+                    service=service,
+                    **diagnostics,
                 ) from exc
             except (TimeoutError, SocketTimeout) as exc:
                 if deadline_limited:
