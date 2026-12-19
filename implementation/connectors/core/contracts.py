@@ -105,6 +105,7 @@ class ConnectorContext:
     policy_ids: tuple[str, ...] = ()
     principal_attributes: Mapping[str, str] = field(default_factory=dict)
     requester_kind: str = "human"
+    authority_context_id: str | None = None
 
 
 @dataclass(frozen=True)
