@@ -21,6 +21,12 @@ class ConnectorAuthorizationError(ConnectorError):
     error_code = "CONNECTOR_AUTHORIZATION_DENIED"
 
 
+class RequesterAuthorizationUnproven(PermissionError):
+    """Requester entitlement could not be proven; do not release provider data."""
+
+    error_code = "REQUESTER_AUTHORIZATION_UNPROVEN"
+
+
 class ConnectorConfigurationError(ConnectorError):
     error_code = "CONNECTOR_CONFIGURATION_ERROR"
 
