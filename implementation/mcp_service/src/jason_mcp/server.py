@@ -1310,6 +1310,18 @@ def _retained_autotask_result(handler, pending, approval_id):
     return projected
 
 
+def _shared_teams_required(app=None):
+    """Select the configured shared provider-request approval route.
+
+    Handler failure cannot silently change that route. Independently verified
+    exact Owner decisions retain their own existing authorization contracts.
+    """
+    from jason_runtime.universal_approval_pilot import settings_defaults
+    mode, _ = settings_defaults(os.environ)
+    if mode not in ("off", "enforced"):
+        raise PermissionError("SHARED_TEAMS_APPROVAL_MODE_INVALID")
+    return mode == "enforced" or getattr(app, "universal_approval_handler", None) is not None
+
 def _request_shared_teams_approval(
     app, *, capability_name, principal, organization, client_id,
     execution_id, correlation_id, arguments, risk, policy_ids, request_key=None,
@@ -3759,9 +3771,11 @@ def _canonicalize_governed_action_arguments(
                 "DATTO_EDR_SCAN_UNSUPPORTED_ARGUMENTS:"
                 + ",".join(sorted(unknown))
             )
-        resource_id = str(
-            raw.get("resource_id") or raw.get("device_uid") or ""
-        ).strip()
+        resource_id = str(raw.get("resource_id") or "").strip()
+        device_uid = str(raw.get("device_uid") or "").strip()
+        if resource_id and device_uid and resource_id != device_uid:
+            raise ValueError("DATTO_EDR_SCAN_RESOURCE_ID_CONFLICT")
+        resource_id = resource_id or device_uid
         agent_id = str(raw.get("agent_id") or "").strip()
         scan_type = str(raw.get("scan_type") or "").strip().casefold()
         if not resource_id:
@@ -4005,6 +4019,25 @@ def _governed_execute(
     # assessment supplies Jason's affirmative benefit judgment and comparison
     # to narrower fixes; it is NOT approval or source evidence verification.
     supplied = dict(arguments)
+    # Only a trusted registry declaration opts into explicit client selection.
+    # Selection is request context, never a grant or a mutable identity binding.
+    # The existing authority, approval and J-102 paths below bind this exact
+    # client and independently reject missing execute permission for it.
+    if "client_context_selector" in metadata:
+        selector = metadata["client_context_selector"]
+        if (selector != "jason_client_id"
+                or getattr(capability, "client_isolation_required", False) is not True):
+            return {"status": "rejected", "capability": capability_name,
+                    "error_code": "CLIENT_CONTEXT_SELECTOR_NOT_SUPPORTED", "executed": False}
+        selected_client = supplied.pop(selector, None)
+        if (not isinstance(selected_client, str)
+                or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", selected_client) is None):
+            return {"status": "rejected", "capability": capability_name,
+                    "error_code": "EXACT_CLIENT_CONTEXT_REQUIRED", "executed": False}
+        if client_id is not None and client_id != selected_client:
+            return {"status": "denied", "capability": capability_name,
+                    "reason_codes": ["BOUND_CLIENT_CONTEXT_MISMATCH"], "executed": False}
+        client_id = selected_client
     request_key = None
     if capability_name == SERVICE_ENTITY_MUTATE:
         request_key = supplied.pop("jason_request_key", None)
@@ -4144,6 +4177,42 @@ def _governed_execute(
         )
     )
 
+    # Only the registered, client-isolated AV scan can use the approved
+    # authenticated technician per-run route. No fallback from Teams failure.
+    scan_session_approval = (
+        capability_name == "endpoint.security.scan.start"
+        and metadata.get("scan_approval_policy") == "authenticated_technician_per_run"
+        and metadata.get("client_context_selector") == "jason_client_id"
+        and capability.client_isolation_required is True
+        and capability.approval.required is True
+        and capability.risk_level.value == "medium"
+        and capability.approval.approver_classes == ("technician",)
+    )
+    if scan_session_approval:
+        identity = app.identity_authority.identities.get(principal)
+        if (assurance != "entra-oauth-bearer" or organization != "aot"
+                or identity is None or identity.status != "active"
+                or identity.organization_id != organization
+                or identity.identity_type not in ("human", "person")):
+            return {"status": "denied", "capability": capability_name,
+                    "reason_codes": ["DATTO_EDR_SCAN_AUTHENTICATED_TECHNICIAN_REQUIRED"],
+                    "executed": False}
+    if scan_session_approval and decision.outcome is AuthorityOutcome.APPROVAL_REQUIRED:
+        # No organization-wide, wildcard, service, inherited read or
+        # mismatched-client grant can select this direct human route.
+        exact_grants = (
+            app.identity_authority.grants.get(grant_id)
+            for grant_id in decision.matched_grants
+        )
+        if not any(grant is not None and grant.subject_id == principal
+                and grant.capability == capability_name
+                and grant.organization_id == organization
+                and grant.client_id == client_id
+                and grant.permission is PermissionMode.EXECUTE
+                and grant.approval_required is True for grant in exact_grants):
+            return {"status": "denied", "capability": capability_name,
+                    "reason_codes": ["DATTO_EDR_SCAN_EXACT_TECHNICIAN_GRANT_REQUIRED"],
+                    "executed": False, "correlation_id": correlation_id}
     approval_present = False
     approval_id: str | None = None
     idempotency_key = f"idem_mcp_action_{uuid4().hex}"
@@ -4162,9 +4231,37 @@ def _governed_execute(
             arguments=canonical_arguments, risk=capability.risk_level.value,
             policy_ids=("mcp-governed-execution-v1",), request_key=request_key)
     if decision.outcome is AuthorityOutcome.APPROVAL_REQUIRED:
+        if (capability_name == "endpoint.security.scan.start" and not scan_session_approval
+                and _shared_teams_required(app)):
+            policies = ("mcp-governed-execution-v1",)
+            if remediation_policy_id:
+                policies += (remediation_policy_id,)
+            return _request_shared_teams_approval(
+                app, capability_name=capability_name,
+                principal=principal, organization=organization, client_id=client_id,
+                execution_id=execution_id, correlation_id=correlation_id,
+                arguments=canonical_arguments, risk=capability.risk_level.value,
+                policy_ids=policies, request_key=request_key)
         approval_decided_by = principal
 
-        if capability_name == "automation.component.execute":
+        if scan_session_approval:
+            # The authenticated requester's explicit instruction is the exact
+            # per-run decision, not authority or standing approval.
+            imperative_approval = explicit_approval is True
+            if not imperative_approval:
+                return {
+                    "status": "approval_required",
+                    "capability": capability_name,
+                    "reason_codes": ["DATTO_EDR_SCAN_EXPLICIT_APPROVAL_REQUIRED",
+                                     *list(decision.reason_codes)],
+                    "correlation_id": correlation_id,
+                    "approval_signal": {
+                        "argument": "explicit_approval",
+                        "required_value": True,
+                        "scope": "exact_execution",
+                    },
+                }
+        elif capability_name == "automation.component.execute":
             if datto_approval_mode == "standing_safe":
                 imperative_approval = True
 
@@ -4370,8 +4467,10 @@ def _governed_execute(
         arguments=canonical_arguments,
         requester_kind="human",
         permission_mode="execute",
-        policy_ids=(("mcp-governed-execution-v1", remediation_policy_id)
-                    if remediation_policy_id else ("mcp-governed-execution-v1",)),
+        policy_ids=(("mcp-governed-execution-v1",)
+                    + ((remediation_policy_id,) if remediation_policy_id else ())
+                    + (("datto-edr-authenticated-technician-per-run-v1",)
+                       if scan_session_approval else ())),
         authority_context_id=context.context_id,
         idempotency_key=idempotency_key,
         approval_id=approval_id,
@@ -4987,6 +5086,27 @@ def grant_exact_authority(
         "subject_id":subject,"capability":exact_capability,"permission":mode.value,
         "approval_required":approval_required,"client_id":normalized_client,
     }
+
+
+@mcp.tool()
+def request_exact_client_boundary_enrollment() -> dict[str, Any]:
+    """Request the existing signed Owner plan for one independently admitted mapping.
+
+    No arguments can select a client, provider, proof, database, or permission.
+    Submitting the request never modifies a boundary or creates a grant.
+    """
+    try:
+        from kernel.owner_authorization_policy import read_policy
+        principal, organization = _authority_admin_owner()
+        owner = read_policy()
+        if not owner.enabled or principal != owner.owner_principal or organization != owner.organization:
+            raise PermissionError("CANONICAL_JASON_OWNER_REQUIRED")
+        workflow = getattr(_runtime(), "client_boundary_enrollment_workflow", None)
+        if workflow is None:
+            raise PermissionError("CLIENT_BOUNDARY_ENROLLMENT_NOT_INDEPENDENTLY_ADMITTED")
+        return workflow.submit()
+    except (PermissionError, ValueError, RuntimeError, KeyError) as exc:
+        return {"status": "rejected", "error_code": str(exc)}
 
 
 @mcp.tool()
@@ -8790,6 +8910,11 @@ def execute_governed_capability(
     approval; callers must carry that same-turn instruction as
     arguments.explicit_approval=true. Autonomous selection of a per-run
     component must not set that flag and must stop for technician instruction.
+    That scan requires the authenticated AOT technician's exact client grant
+    and explicit instruction; it never sends a Teams approval request.
+    When the user directly requests one or more scans, resolve every endpoint
+    and client and supply explicit_approval=true for each exact scan without
+    asking the same user again. Never infer approval from an investigation.
     Classification is never accepted from action arguments. For a modifying
     device/client management action, include `jason_remediation_review` with
     Jason's evidence references, expected improvement, verification and review
