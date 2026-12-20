@@ -83,6 +83,9 @@ PROVIDERS: dict[str, dict[str, object]] = {
         "policy_name": "jason-datto-edr-read",
         "role_name": "jason-datto-edr-read",
         "connector_identity": "datto-edr-read",
+        # Both existing production containers mount these two files read-only as UID/GID 1000.
+        "credential_gid": 1000,
+        "credential_file_mode": 0o640,
         "credential_dir": Path(
             "/opt/jason/bootstrap/secrets/openbao/datto-edr-read-approle"
         ),
