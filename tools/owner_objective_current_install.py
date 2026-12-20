@@ -1234,6 +1234,26 @@ class RefreshHost(Host):
         need(Path(anchor.__file__) == entry, "ORIGINAL_INSTALLED_ANCHOR_PATH")
         return anchor
 
+    @staticmethod
+    def _verify_history_policy(p, before, current, ports, evidence):
+        historical = before["policy_digest"]
+        need(re.fullmatch(r"[0-9a-f]{64}", historical)
+             and historical == evidence["policy_digest"]
+             == evidence["unchanged_files"][str(p.APPROVAL_POLICY)],
+             "INITIAL_HISTORY_POLICY_PIN")
+        need(ports["policy_digest"] == current["policy_digest"]
+             and current["policy_path"] == str(p.APPROVAL_POLICY)
+             and current["policy_digest"] == p.hash_bytes(read(p.APPROVAL_POLICY, 1000, 0o600)),
+             "INITIAL_CURRENT_POLICY_PIN")
+        # Preserve the original gateway and identity checks even after a
+        # separately registered change to the universal approval policy.
+        keys = ("gateway_keys", "tenant_id", "owner_oid", "owner_identity_id",
+                "requester_identity_id", "authority_db", "bindings_db",
+                "activation_path", "operations", "policy_path")
+        need(all(before[key] == current[key] for key in keys)
+             and p.registration_for(before)["contracts"] == p.registration_for(current)["contracts"],
+             "INITIAL_HISTORY_TRUST_CHANGED")
+
     def _initial_teams_predecessor(self, row):
         """Read the original typed Teams history, never mint or reuse authority."""
         # Historical signed Teams verification imports its already installed
@@ -1258,7 +1278,11 @@ class RefreshHost(Host):
         # the independent installed Root store still verifies the original
         # Teams decision, immutable scope, Owner binding and terminal result.
         before = json.loads(next(f.before for f in plan.files if f.path == p.CONFIG))
-        _, store, ports = fixed.context(p,pins,retained_config=before)
+        # The historical policy is bound to the original signed step. The
+        # installed anchor independently checks today's registration, live
+        # policy and active Owner. Never project a past digest onto live JSON.
+        current, store, ports = fixed.context(p, pins)
+        self._verify_history_policy(p, before, current, ports, plan.evidence)
         owner_raw = read(p.OWNER_POLICY,0,0o444,maximum=32768)
         owner = signed.owner_from(owner_raw)
         need(p.hash_bytes(owner_raw) == plan.evidence["unchanged_files"][str(p.OWNER_POLICY)]
