@@ -3808,9 +3808,11 @@ def _canonicalize_governed_action_arguments(
                 "DATTO_EDR_SCAN_UNSUPPORTED_ARGUMENTS:"
                 + ",".join(sorted(unknown))
             )
-        resource_id = str(
-            raw.get("resource_id") or raw.get("device_uid") or ""
-        ).strip()
+        resource_id = str(raw.get("resource_id") or "").strip()
+        device_uid = str(raw.get("device_uid") or "").strip()
+        if resource_id and device_uid and resource_id != device_uid:
+            raise ValueError("DATTO_EDR_SCAN_RESOURCE_ID_CONFLICT")
+        resource_id = resource_id or device_uid
         agent_id = str(raw.get("agent_id") or "").strip()
         scan_type = str(raw.get("scan_type") or "").strip().casefold()
         if not resource_id:
@@ -4435,6 +4437,13 @@ def _governed_execute(
             # Separate exact-action approval: never infer an approval merely
             # from discovery, a plan, or standing technician authority.
             imperative_approval = explicit_approval is True
+        elif (capability_name == "endpoint.security.scan.start"
+              and metadata.get("scan_approval_policy") == "per_run"):
+            # Match DRMM per-run behavior: no implicit approval solely from a
+            # capability invocation. Shared signed approval, when enforced,
+            # has already been handled above and is never bypassed here.
+            imperative_approval = (explicit_approval is True
+                                   and assurance == "entra-oauth-bearer")
         elif capability_name == "automation.component.execute":
             if datto_approval_mode == "standing_safe":
                 imperative_approval = True
