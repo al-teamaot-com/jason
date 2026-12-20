@@ -163,6 +163,54 @@ class SQLiteClientBoundaryRepository:
     def __init__(self, store: SQLiteClientBoundaryStore) -> None:
         self._store = store
 
+    def list_mapping_history(self, *, client_id: str, provider: str,
+                             external_tenant_id: str) -> tuple[ClientBoundary, ...]:
+        """Exact forward-or-reverse history, without active-only filtering."""
+        rows = self._store.connection.execute(
+            "SELECT * FROM client_boundaries WHERE provider = ? "
+            "AND (client_id = ? OR external_tenant_id = ?) ORDER BY id",
+            (provider, client_id, external_tenant_id),
+        ).fetchall()
+        return tuple(_boundary_from_row(row) for row in rows)
+
+    def commit_create_only(self, boundary: ClientBoundary,
+                           transaction: OnboardingTransaction) -> None:
+        """Atomic persistence for an already governed, validated whole-org enrollment.
+
+        Reject all prior mappings, including inactive history. This repository
+        operation conveys no authorization; the admitted caller must verify it.
+        Use a dedicated connection, never share a surrounding transaction.
+        """
+        if (boundary.status is not BoundaryStatus.VALIDATED
+                or transaction.status is not TransactionStatus.COMPLETED
+                or boundary.consent_transaction_id != transaction.id
+                or boundary.external_scope_ids or boundary.offboarded_at is not None
+                or boundary.last_error_code is not None
+                or transaction.last_error_code is not None
+                or boundary.validated_at is None or boundary.consented_at is None
+                or transaction.completed_at is None
+                or any(getattr(boundary, key) != getattr(transaction, key) for key in (
+                    "client_id", "provider", "primary_domain", "profile", "application_id",
+                    "external_tenant_id"))):
+            raise BoundaryConflictError("Staged validated boundary and completed transaction must match.")
+        db = self._store.connection
+        if db.in_transaction:
+            raise RuntimeError("Create-only enrollment requires a dedicated transaction.")
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            if self.list_mapping_history(client_id=boundary.client_id, provider=boundary.provider,
+                                         external_tenant_id=boundary.external_tenant_id):
+                raise BoundaryConflictError("Existing or historical mapping requires a separate review.")
+            db.execute("INSERT INTO onboarding_transactions VALUES (" + ",".join(["?"] * 14) + ")",
+                       _transaction_values(transaction))
+            db.execute("INSERT INTO client_boundaries VALUES (" + ",".join(["?"] * 16) + ")",
+                       _boundary_values(boundary))
+            if (self.find_active_for_client(client_id=boundary.client_id, provider=boundary.provider) != boundary
+                    or self.find_active_for_external_tenant(provider=boundary.provider,
+                        external_tenant_id=boundary.external_tenant_id) != boundary
+                    or SQLiteOnboardingTransactionRepository(self._store).get(transaction.id) != transaction):
+                raise BoundaryConflictError("Enrollment transaction readback failed.")
+
     def add(self, boundary: ClientBoundary) -> None:
         with self._store.connection:
             self._assert_no_active_conflict(boundary)
