@@ -28,6 +28,12 @@ import time
 
 BUNDLE = Path(__file__).resolve().parents[1]
 ROOT_EMERGENCY_LINEAGE = Path("/var/lib/jason-owner-release/objectives/emergency-3file-owner-approved-20261208")
+# Immutable historical evidence, never a grant or a default for future releases.
+ADMIN_AUDIT = Path("/var/lib/jason/openclaw/release-manager/root-operator-approvals/"
+                   "release-53dc118dd77b76ac-administrator-led.json")
+ADMIN_AUDIT_SHA256 = "088a1ab1842e7d731d39f2e5db03ef38c64073cdbf9cb634f579d96c6b6a5bce"
+ADMIN_PACKET_SHA256 = "579ab8cc8d8b42158a6666ca87f33fd482ed3f92c205f3225791e87c53bcb436"
+ADMIN_MESSAGE_SHA256 = "d9c0fbba109f8d64d0a48a53d969239e1495296abcd6d0726688349dc08e1979"
 REPO = Path("/var/lib/jason-scoped-backport/coordinated/source.git")
 NATIVE = Path("/usr/local/lib/jason/scoped-backport")
 AL = ("/usr/sbin/runuser","-u","al","--")
@@ -157,6 +163,53 @@ def read(path, uid, mode, maximum=1_000_000, empty=False, *, fixed_read=False):
         raw=stream.read(maximum+1)
     need(len(raw)==m.st_size,"FILE_CHANGED")
     return raw
+
+
+
+def _read_policy_audit():
+    # The release-manager ancestor is service-owned. Require the fixed Root
+    # directory, private file identity and the independently reviewed byte pin.
+    directory = ADMIN_AUDIT.parent.lstat()
+    need(stat.S_ISDIR(directory.st_mode) and directory.st_uid == directory.st_gid == 0
+         and stat.S_IMODE(directory.st_mode) == 0o700, "ADMIN_AUDIT_DIRECTORY")
+    mode = stat.S_IMODE(ADMIN_AUDIT.lstat().st_mode)
+    need(mode in (0o400, 0o600), "ADMIN_AUDIT_MODE")
+    raw = read(ADMIN_AUDIT, 0, mode, fixed_read=True, maximum=262144)
+    need(sha256(raw).hexdigest() == ADMIN_AUDIT_SHA256, "ADMIN_AUDIT_PIN")
+    return raw
+
+
+def _verify_policy_transition(p, observed, targets):
+    """Reconstruct both prior JSON images without changing the live files."""
+    audit = json.loads(_read_policy_audit())
+    need(ADMIN_AUDIT.name == audit["release_id"] + "-administrator-led.json"
+         and audit["packet_sha256"] == ADMIN_PACKET_SHA256
+         and audit["owner_entra_id"] == p.OWNER_OID
+         and p.hash_bytes(str(audit["owner_message_id"]).encode()) == ADMIN_MESSAGE_SHA256
+         and audit["native_eligibility_not_claimed"] is True
+         and audit["native_approval_registration_verified"] is True
+         and audit["status"] == "deployed_pending_provider_write_canary",
+         "ADMIN_POLICY_HISTORY")
+    paths = (p.CONFIG, p.REGISTRATION)
+    live = p.hash_bytes(read(p.APPROVAL_POLICY, 1000, 0o600))
+    original = audit["original_policy_hashes"]
+    replacement = audit["replacement_policy_hashes"]
+    need(type(original) is dict and type(replacement) is dict
+         and len(original) == 3 and original.keys() == replacement.keys()
+         and all(isinstance(v, str) for v in (*original.values(), *replacement.values()))
+         and len(set(replacement.values())) == 3
+         and set(replacement.values()) == {live, *(p.hash_bytes(observed[f]) for f in paths)},
+         "ADMIN_POLICY_AFTER")
+    prior = original[next(k for k in replacement if replacement[k] == live)]
+    need(re.fullmatch(r"[0-9a-f]{64}", prior) and prior != live, "ADMIN_POLICY_BEFORE")
+    for path in paths:
+        raw = observed[path]
+        old = targets[path]["after_sha256"]
+        key = next(k for k in replacement if replacement[k] == p.hash_bytes(raw))
+        need(original[key] == old and json.loads(raw)["policy_digest"] == live
+             and raw.count(live.encode()) == 1
+             and p.hash_bytes(raw.replace(live.encode(), prior.encode())) == old,
+             "ADMIN_POLICY_ONLY_DIGEST_CHANGED")
 
 
 def sync(path):
@@ -1170,10 +1223,15 @@ class RefreshHost(Host):
                          and re.fullmatch(r"[0-9a-f]{64}", target[key])
                          for key in ("before_sha256", "after_sha256"))
                  and target["before_sha256"] != target["after_sha256"]
-                 and target["after_sha256"] == p.hash_bytes(observed[path]),
+                 and (path in (p.CONFIG, p.REGISTRATION)
+                      or target["after_sha256"] == p.hash_bytes(observed[path])),
                  "EMERGENCY_LINEAGE_EXACT_FILES")
             targets_by_path[path] = target
         need(set(targets_by_path) == expected, "EMERGENCY_LINEAGE_TARGET_SET")
+        changed = {f for f in expected if targets_by_path[f]["after_sha256"] != p.hash_bytes(observed[f])}
+        if changed:
+            need(changed == {p.CONFIG, p.REGISTRATION}, "EMERGENCY_LINEAGE_EXACT_FILES")
+            _verify_policy_transition(p, observed, targets_by_path)
         candidates = []
         for path in p.LEDGER.iterdir():
             match = re.fullmatch(r"([0-9a-f]{64})\.intent\.json", path.name)
@@ -1213,6 +1271,7 @@ class RefreshHost(Host):
             candidates.append(scope_key)
         need(len(candidates) == 1, "EMERGENCY_LINEAGE_UNIQUE_PREDECESSOR")
         return candidates[0], {
+            **({str(ADMIN_AUDIT): ADMIN_AUDIT_SHA256} if changed else {}),
             str(intent_path): p.hash_bytes(intent_raw),
             str(result_path): p.hash_bytes(result_raw),
         }
@@ -3713,6 +3772,9 @@ class InitialAnchorHost(RefreshHost):
                  "INITIAL_ORIGINAL_ENROLLMENT_CHANGED")
         for name, digest in plan.evidence["unchanged_files"].items():
             path = Path(name)
+            if path == ADMIN_AUDIT:
+                need(p.hash_bytes(_read_policy_audit()) == digest, "INITIAL_PROTECTED_AUTHORITY_CHANGED")
+                continue
             if path == p.EXECUTOR_UNIT:
                 file = next(file for file in plan.files if file.path == path)
                 need(read(path, 0, 0o644) in (file.before, file.after), "INITIAL_EXECUTOR_CHANGED")
