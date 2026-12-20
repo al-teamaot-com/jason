@@ -327,3 +327,81 @@ def test_policy_history_rejects_changed_evidence(policy_change, fault):
         seal()
     with pytest.raises((PermissionError, FileNotFoundError)):
         host.RefreshHost(plan, "c"*40, "c"*40).predecessor(case["observed"], allow_emergency=True)
+
+def test_initial_history_scope():
+    assert host._NATIVE_MATCH in host.REFRESH_PROBE
+    assert "verify_component_history" not in host.REFRESH_PROBE
+    for probe in (host.INITIAL_READONLY_NATIVE_PROBE, host.INITIAL_PROTECTED_NATIVE_PROBE):
+        compile(probe, "<probe>", "exec")
+        assert probe.startswith(host._INITIAL_HISTORY)
+        assert probe.count(": verify_component_history()") == 1
+
+
+@pytest.mark.parametrize("fault", [
+    None, "directory", "journal", "missing", "changed", "previous", "prior", "live", "pin",
+])
+def test_initial_component_history(fault):
+    import hashlib
+    import re
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    encode, digest = plan.canonical, plan.hash_bytes
+    folder = MagicMock()
+    folder.resolve.return_value = folder
+    folder.lstat.return_value = SimpleNamespace(st_mode=0o40755 if fault == "directory" else 0o40700,
+                                               st_uid=0, st_gid=0)
+    folder.__truediv__.side_effect = str
+    journal = {"outcome": "production_components_verified"}
+    files = {"journal": encode(journal)}
+    states = [{"release_id": rid, "manifest_sha256": digest(rid.encode())}
+              for rid in ("native", "release-53dc118dd77b76ac", "release-d81b7d2c66974408",
+                          "release-449ddb77c7ff9521")]
+    rows = []
+    for i, state in enumerate(states[1:], 1):
+        rid = state["release_id"]
+        previous = digest(encode(states[i-1]))
+        packet = digest(str(i).encode())
+        record = dict(state, native_eligibility_not_claimed=True)
+        if i == 1:
+            record.update(previous_release_id="native", previous_readback_sha256=previous,
+                          root_component_readback_sha256=digest(encode(state)),
+                          owner_message_id=i, packet_sha256=packet)
+        else:
+            if i == 2 and fault == "previous":
+                previous = "wrong"
+            record.update(original_readback_sha256=previous, review_packet_sha256=packet,
+                          owner_teams_message_id=i)
+            if i == 3:
+                record.update(original_component_readback=states[1 if fault == "prior" else 2],
+                              new_readback_sha256=digest(encode(state)))
+        name = rid + "-administrator-led.json"
+        files[name] = encode(record)
+        rows.append([rid, digest(files[name]), packet, str(i), previous, state["manifest_sha256"]])
+        if i == 2 and fault == "missing":
+            del files[name]
+        if i == 2 and fault == "changed":
+            files[name] += b" "
+    live = encode(states[-1])
+    proof = ["native", digest(files["journal"]), rows, digest(live)]
+    if fault == "journal":
+        files["journal"] += b" "
+    if fault == "live":
+        live += b" "
+
+    def read(path, mode, maximum):
+        assert mode == 0o600
+        return files[path]
+
+    scope = dict(hashlib=hashlib, json=json, Path=lambda _: folder, w=SimpleNamespace(root_read=read),
+                 l=SimpleNamespace(readback=SimpleNamespace(READBACK="live", _root_read=lambda _: live)),
+                 journal="journal", j=journal, m=states[0], effective=states[-1])
+    source = host._INITIAL_HISTORY
+    if fault != "pin":
+        source = re.sub(r"== '[0-9a-f]{64}'", "== '" + digest(encode(proof)) + "'", source)
+    exec(source, scope)
+    if fault is None:
+        scope["verify_component_history"]()
+    else:
+        with pytest.raises(KeyError if fault == "missing" else PermissionError):
+            scope["verify_component_history"]()
