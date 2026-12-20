@@ -200,9 +200,9 @@ def test_technician_profile_preserves_legacy_until_explicitly_selected(monkeypat
     scoped = _capability_definition(now=datetime.now(timezone.utc), scoped=True)
     assert scoped.approval.required and scoped.client_isolation_required
     assert scoped.tenant_isolation_required
-    assert scoped.approval.approver_classes == ("owner", "technician")
+    assert scoped.approval.approver_classes == ("technician",)
     assert scoped.metadata["client_context_selector"] == "jason_client_id"
-    assert scoped.metadata["scan_approval_policy"] == "per_run"
+    assert scoped.metadata["scan_approval_policy"] == "authenticated_technician_per_run"
     assert scoped.metadata["conversation_authenticated_imperative_is_approval"] == "false"
 
 

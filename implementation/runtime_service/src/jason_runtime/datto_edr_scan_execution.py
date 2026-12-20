@@ -123,7 +123,7 @@ def _capability_definition(*, now: datetime, scoped: bool = False) -> Capability
         output_schema_reference="schema://jason/endpoint-security-scan-start-result/1.0",
         invoking_roles=frozenset({"orchestrator"}),
         approval=CapabilityApproval(
-            required=True, approver_classes=("owner", "technician") if scoped else ("owner",),
+            required=True, approver_classes=("technician",) if scoped else ("owner",),
         ),
         evidence=CapabilityEvidence(
             required=True,
@@ -193,7 +193,7 @@ def _capability_definition(*, now: datetime, scoped: bool = False) -> Capability
             "pilot_scope": ("exact_client_validated_edr_organization" if scoped
                             else "aot_exact_endpoint_exact_agent"),
             **({"client_context_selector": "jason_client_id",
-                "scan_approval_policy": "per_run"} if scoped else {}),
+                "scan_approval_policy": "authenticated_technician_per_run"} if scoped else {}),
             "logical_secret": DATTO_EDR_EXECUTION_LOGICAL_SECRET,
             "activation_state": "datto_edr_scan_source_only_not_activated",
         },

@@ -4303,7 +4303,27 @@ def _governed_execute(
                     "DATTO_COMPONENT_STANDING_APPROVAL_STALE"
                 )
 
-    shared_approval = _shared_teams_required(app)
+    # Only the registered, client-isolated AV scan can use the approved
+    # authenticated technician per-run route. No fallback from Teams failure.
+    scan_session_approval = (
+        capability_name == "endpoint.security.scan.start"
+        and metadata.get("scan_approval_policy") == "authenticated_technician_per_run"
+        and metadata.get("client_context_selector") == "jason_client_id"
+        and capability.client_isolation_required is True
+        and capability.approval.required is True
+        and capability.risk_level.value == "medium"
+        and capability.approval.approver_classes == ("technician",)
+    )
+    if scan_session_approval:
+        identity = app.identity_authority.identities.get(principal)
+        if (assurance != "entra-oauth-bearer" or organization != "aot"
+                or identity is None or identity.status != "active"
+                or identity.organization_id != organization
+                or identity.identity_type not in ("human", "person")):
+            return {"status": "denied", "capability": capability_name,
+                    "reason_codes": ["DATTO_EDR_SCAN_AUTHENTICATED_TECHNICIAN_REQUIRED"],
+                    "executed": False}
+    shared_approval = _shared_teams_required(app) and not scan_session_approval
     remediation_policy_id: str | None = None
     remediation_impact: str | None = None
     pending_disruption_decision = False
@@ -4392,6 +4412,22 @@ def _governed_execute(
         and canonical_arguments.get("jason_policy_class")
         in {"ticket_work_start", "ticket_work_handoff"}
     )
+    if scan_session_approval and decision.outcome is AuthorityOutcome.APPROVAL_REQUIRED:
+        # No organization-wide, wildcard, service, inherited read or
+        # mismatched-client grant can select this direct human route.
+        exact_grants = (
+            app.identity_authority.grants.get(grant_id)
+            for grant_id in decision.matched_grants
+        )
+        if not any(grant is not None and grant.subject_id == principal
+                and grant.capability == capability_name
+                and grant.organization_id == organization
+                and grant.client_id == client_id
+                and grant.permission is PermissionMode.EXECUTE
+                and grant.approval_required is True for grant in exact_grants):
+            return {"status": "denied", "capability": capability_name,
+                    "reason_codes": ["DATTO_EDR_SCAN_EXACT_TECHNICIAN_GRANT_REQUIRED"],
+                    "executed": False, "correlation_id": correlation_id}
     if pending_disruption_decision and (
             decision.outcome is not AuthorityOutcome.APPROVAL_REQUIRED or standing_policy):
         return {
@@ -4437,13 +4473,23 @@ def _governed_execute(
             # Separate exact-action approval: never infer an approval merely
             # from discovery, a plan, or standing technician authority.
             imperative_approval = explicit_approval is True
-        elif (capability_name == "endpoint.security.scan.start"
-              and metadata.get("scan_approval_policy") == "per_run"):
-            # Match DRMM per-run behavior: no implicit approval solely from a
-            # capability invocation. Shared signed approval, when enforced,
-            # has already been handled above and is never bypassed here.
-            imperative_approval = (explicit_approval is True
-                                   and assurance == "entra-oauth-bearer")
+        elif scan_session_approval:
+            # The authenticated requester's explicit instruction is the exact
+            # per-run decision, not authority or standing approval.
+            imperative_approval = explicit_approval is True
+            if not imperative_approval:
+                return {
+                    "status": "approval_required",
+                    "capability": capability_name,
+                    "reason_codes": ["DATTO_EDR_SCAN_EXPLICIT_APPROVAL_REQUIRED",
+                                     *list(decision.reason_codes)],
+                    "correlation_id": correlation_id,
+                    "approval_signal": {
+                        "argument": "explicit_approval",
+                        "required_value": True,
+                        "scope": "exact_execution",
+                    },
+                }
         elif capability_name == "automation.component.execute":
             if datto_approval_mode == "standing_safe":
                 imperative_approval = True
@@ -4650,8 +4696,10 @@ def _governed_execute(
         arguments=canonical_arguments,
         requester_kind="human",
         permission_mode="execute",
-        policy_ids=(("mcp-governed-execution-v1", remediation_policy_id)
-                    if remediation_policy_id else ("mcp-governed-execution-v1",)),
+        policy_ids=(("mcp-governed-execution-v1",)
+                    + ((remediation_policy_id,) if remediation_policy_id else ())
+                    + (("datto-edr-authenticated-technician-per-run-v1",)
+                       if scan_session_approval else ())),
         authority_context_id=context.context_id,
         idempotency_key=idempotency_key,
         approval_id=approval_id,
@@ -9363,7 +9411,13 @@ def execute_governed_capability(
     requiring human approval enters the canonical Teams request path; chat
     text and explicit_approval flags never authorize execution. A missing
     approved route or unavailable handler blocks safely. The explicit_approval
-    flag is retained only for separately governed legacy-mode compatibility.
+    flag is retained for separately governed legacy-mode compatibility and
+    the registered client-isolated Datto AV Quick/Full scan per-run route.
+    That scan requires the authenticated AOT technician's exact client grant
+    and explicit instruction; it never sends a Teams approval request.
+    When the user directly requests one or more scans, resolve every endpoint
+    and client and supply explicit_approval=true for each exact scan without
+    asking the same user again. Never infer approval from an investigation.
     Classification is never accepted from action arguments. For a modifying
     device/client management action, include `jason_remediation_review` with
     Jason's evidence references, expected improvement, verification and review
