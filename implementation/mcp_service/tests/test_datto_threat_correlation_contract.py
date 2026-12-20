@@ -1,3 +1,5 @@
+import pytest
+
 from jason_mcp import server
 
 
@@ -381,8 +383,14 @@ def test_scoped_scan_shared_approval_never_falls_back_to_explicit_chat(monkeypat
     assert pending[0].client_id == "test-client" and not pending[0].approval_present
 
 
-def test_scoped_scan_no_grant_or_cross_client_cannot_approve(monkeypatch, tmp_path):
-    calls, pending = _install_scoped_scan_authority(monkeypatch, tmp_path, grant_client="other-client")
+@pytest.mark.parametrize("settings", [
+    {"with_grant": False},
+    {"grant_client": None},
+    {"grant_client": "other-client"},
+    {"bound_client": "other-client"},
+])
+def test_scoped_scan_no_grant_or_cross_client_cannot_approve(monkeypatch, tmp_path, settings):
+    calls, pending = _install_scoped_scan_authority(monkeypatch, tmp_path, **settings)
     result = server._governed_execute(capability_name="endpoint.security.scan.start",
                                 arguments=_scoped_scan_args(), explicit_approval=True)
     assert result["status"] == "denied"
