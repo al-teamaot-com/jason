@@ -2094,11 +2094,6 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
         transport=http_transport,
         audit=ConnectorEventAudit(orchestration_events),
     )
-    datto_edr_scan_invoker = build_datto_edr_scan_invoker(
-        openbao_url=settings.openbao_url,
-        transport=http_transport,
-        audit=ConnectorEventAudit(orchestration_events),
-    )
     site_variable_invoker = build_site_variable_invoker(
         openbao_url=settings.openbao_url,
         transport=http_transport,
@@ -2160,6 +2155,12 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
 
     provider_boundary_store = SQLiteClientBoundaryStore(microsoft_boundary_db)
     provider_boundaries = SQLiteClientBoundaryRepository(provider_boundary_store)
+    datto_edr_scan_invoker = build_datto_edr_scan_invoker(
+        openbao_url=settings.openbao_url,
+        transport=http_transport,
+        audit=ConnectorEventAudit(orchestration_events),
+        boundaries=provider_boundaries,
+    )
     if settings.backup_net_access_profile == "full_access":
         backup_net_role_id_path = (
             settings.backup_net_full_access_openbao_role_id_path
@@ -2569,6 +2570,15 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
         if native_approval_boundary is not None:
             universal_approval_handler.plan_runner.native_handoff_recovery = (
                 universal_approval_handler.recover_native_handoffs)
+    from .client_boundary_enrollment_policy import compose_enrollment
+    boundary_enrollment_workflow, boundary_enrollment_readback, boundary_action_invokers = (
+        compose_enrollment(boundary_db=microsoft_boundary_db, native_boundary=native_approval_boundary,
+            handler=universal_approval_handler, authority=identity_authority,
+            capabilities=capabilities, providers=providers, approvals=approval_repository,
+            execution_ledger=governed_execution_ledger, invokers=invokers,
+            orchestrator=orchestrator, now=now, approval_mode=settings.universal_approval_mode))
+    if universal_approval_handler is not None:
+        _bind_local_action_recovery(universal_approval_handler.plan_runner, boundary_action_invokers)
     constant_contact_import_workflow = None
     if constant_contact_import_invoker is not None:
         from .constant_contact_import_workflow import ConstantContactImportWorkflow
@@ -3312,6 +3322,8 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
         governed_orchestrator=orchestrator,
         universal_approval_handler=universal_approval_handler,
         native_approval_readback=native_approval_readback,
+        client_boundary_enrollment_workflow=boundary_enrollment_workflow,
+        client_boundary_enrollment_readback=boundary_enrollment_readback,
         constant_contact_import_workflow=constant_contact_import_workflow,
         constant_contact_reconciliation_worker=constant_contact_reconciliation_worker,
         identity_authority=identity_authority,
@@ -3322,3 +3334,36 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
         maintenance=autonomy_maintenance,
         health_probe=health_probe,
     )
+
+
+def _bind_local_action_recovery(runner, action_invokers):
+    """One read-only recovery map admits mixed local plans without replacing other ports."""
+    if not action_invokers:
+        return
+    bound = dict(action_invokers)
+    previous_selector = runner.readonly_recovery_selector
+    previous_receipt = runner.historical_readonly_receipt
+    previous_readback = runner.indeterminate_readback
+
+    def selected(steps):
+        if steps and all(step.capability_name in bound for step in steps):
+            return True
+        return bool(previous_selector is not None and previous_selector(steps))
+
+    def historical(request):
+        invoker = bound.get(request.capability_name)
+        if invoker is not None:
+            return invoker.historical_receipt(request)
+        return previous_receipt(request) if previous_receipt is not None else None
+
+    def readback(request):
+        invoker = bound.get(request.capability_name)
+        if invoker is not None:
+            return invoker.readback(request)
+        if previous_readback is None:
+            raise PermissionError("no independent readback for this approved plan")
+        return previous_readback(request)
+
+    runner.readonly_recovery_selector = selected
+    runner.historical_readonly_receipt = historical
+    runner.indeterminate_readback = readback

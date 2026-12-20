@@ -44,6 +44,8 @@ class RuntimeHttpApplication:
     universal_approval_handler: Any | None = None
     # Passive native contract readback. It never registers or grants authority.
     native_approval_readback: Any | None = None
+    client_boundary_enrollment_workflow: Any | None = None
+    client_boundary_enrollment_readback: Any | None = None
     # A source-only, trusted in-process preview/approval/readback service.
     # Not exposed as an unauthenticated HTTP route; inactive by default.
     constant_contact_import_workflow: Any | None = None
@@ -86,6 +88,8 @@ class RuntimeHttpApplication:
                 result["ticket_worker"] = dict(worker)
             if self.native_approval_readback is not None:
                 result["native_approval"] = dict(self.native_approval_readback())
+            if self.client_boundary_enrollment_readback is not None:
+                result["client_boundary_enrollment"] = dict(self.client_boundary_enrollment_readback())
             return HttpResponse(200 if status == "ok" else 503, result)
 
         if request_path != self.conversation_path:

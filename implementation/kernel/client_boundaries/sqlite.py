@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import stat
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -79,8 +80,53 @@ class SQLiteClientBoundaryStore:
     It never stores provider credentials, access tokens, certificates, or secret material.
     """
 
-    def __init__(self, path: str | Path) -> None:
+    def __init__(self, path: str | Path, *, read_only: bool = False,
+                 existing_only: bool = False) -> None:
         self.path = Path(path)
+        if read_only:
+            # Reader processes must not create, migrate or chmod authority
+            # state. Never use immutable=1: subsequent revocations must
+            # remain visible through the live database connection.
+            if self.path.is_symlink() or not self.path.is_file():
+                raise PermissionError("READ_ONLY_BOUNDARY_DATABASE_NOT_REGULAR")
+            self.connection = sqlite3.connect(
+                self.path.absolute().as_uri() + "?mode=ro",
+                uri=True, check_same_thread=False,
+            )
+            try:
+                self.connection.execute("PRAGMA query_only = ON")
+                self.connection.execute("PRAGMA foreign_keys = ON")
+                self._validate_read_only_schema()
+            except BaseException:
+                self.connection.close()
+                raise
+            return
+        if existing_only:
+            # A governed enrollment must not create, migrate, chmod, replace or
+            # acquire custody of an authority database. Preserve existing UID0
+            # separation: only the current runtime owner may use this writer.
+            before = self.path.lstat()
+            if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1
+                    or before.st_uid != os.geteuid() or stat.S_IMODE(before.st_mode) != 0o600):
+                raise PermissionError("EXISTING_BOUNDARY_WRITER_CUSTODY_INVALID")
+            for parent in self.path.absolute().parents:
+                info = parent.lstat()
+                if (not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0, os.geteuid())
+                        or info.st_mode & 0o022):
+                    raise PermissionError("EXISTING_BOUNDARY_WRITER_PARENT_CUSTODY_INVALID")
+            self.connection = sqlite3.connect(self.path.absolute().as_uri() + "?mode=rw",
+                                              uri=True, check_same_thread=False)
+            try:
+                after = self.path.lstat()
+                if (after.st_dev, after.st_ino, after.st_uid, after.st_mode, after.st_nlink) != (
+                        before.st_dev, before.st_ino, before.st_uid, before.st_mode, before.st_nlink):
+                    raise PermissionError("EXISTING_BOUNDARY_WRITER_IDENTITY_CHANGED")
+                self.connection.execute("PRAGMA foreign_keys = ON")
+                self._validate_read_only_schema()
+            except BaseException:
+                self.connection.close()
+                raise
+            return
         self.path.parent.mkdir(parents=True, exist_ok=True)
         # MCP synchronous tools are dispatched through worker threads while
         # the runtime is process-cached. Allow this durable connection to be
@@ -95,6 +141,34 @@ class SQLiteClientBoundaryStore:
         self._migrate_schema()
         self.connection.commit()
         os.chmod(self.path, 0o600)
+
+    def _validate_read_only_schema(self) -> None:
+        # Positional row decoders depend on the established column order.
+        # A stale schema is a release/authority-owner problem, not permission
+        # for a read-only consumer to perform an implicit migration.
+        expected = {
+            "client_boundaries": (
+                "id", "client_id", "provider", "external_tenant_id",
+                "primary_domain", "profile", "application_id", "status",
+                "consent_transaction_id", "created_at", "consented_at",
+                "validated_at", "service_principal_id", "last_error_code",
+                "offboarded_at", "external_scope_ids",
+            ),
+            "onboarding_transactions": (
+                "id", "client_id", "provider", "primary_domain", "profile",
+                "application_id", "correlation_id", "nonce", "status",
+                "created_at", "expires_at", "completed_at",
+                "external_tenant_id", "last_error_code",
+            ),
+        }
+        for table, names in expected.items():
+            actual = tuple(
+                str(row[1]) for row in self.connection.execute(
+                    "PRAGMA table_info(" + table + ")"
+                )
+            )
+            if actual != names:
+                raise PermissionError("READ_ONLY_BOUNDARY_SCHEMA_NOT_CURRENT")
 
     def _migrate_schema(self) -> None:
         columns = {
@@ -116,6 +190,54 @@ class SQLiteClientBoundaryStore:
 class SQLiteClientBoundaryRepository:
     def __init__(self, store: SQLiteClientBoundaryStore) -> None:
         self._store = store
+
+    def list_mapping_history(self, *, client_id: str, provider: str,
+                             external_tenant_id: str) -> tuple[ClientBoundary, ...]:
+        """Exact forward-or-reverse history, without active-only filtering."""
+        rows = self._store.connection.execute(
+            "SELECT * FROM client_boundaries WHERE provider = ? "
+            "AND (client_id = ? OR external_tenant_id = ?) ORDER BY id",
+            (provider, client_id, external_tenant_id),
+        ).fetchall()
+        return tuple(_boundary_from_row(row) for row in rows)
+
+    def commit_create_only(self, boundary: ClientBoundary,
+                           transaction: OnboardingTransaction) -> None:
+        """Atomic persistence for an already governed, validated whole-org enrollment.
+
+        Reject all prior mappings, including inactive history. This repository
+        operation conveys no authorization; the admitted caller must verify it.
+        Use a dedicated connection, never share a surrounding transaction.
+        """
+        if (boundary.status is not BoundaryStatus.VALIDATED
+                or transaction.status is not TransactionStatus.COMPLETED
+                or boundary.consent_transaction_id != transaction.id
+                or boundary.external_scope_ids or boundary.offboarded_at is not None
+                or boundary.last_error_code is not None
+                or transaction.last_error_code is not None
+                or boundary.validated_at is None or boundary.consented_at is None
+                or transaction.completed_at is None
+                or any(getattr(boundary, key) != getattr(transaction, key) for key in (
+                    "client_id", "provider", "primary_domain", "profile", "application_id",
+                    "external_tenant_id"))):
+            raise BoundaryConflictError("Staged validated boundary and completed transaction must match.")
+        db = self._store.connection
+        if db.in_transaction:
+            raise RuntimeError("Create-only enrollment requires a dedicated transaction.")
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            if self.list_mapping_history(client_id=boundary.client_id, provider=boundary.provider,
+                                         external_tenant_id=boundary.external_tenant_id):
+                raise BoundaryConflictError("Existing or historical mapping requires a separate review.")
+            db.execute("INSERT INTO onboarding_transactions VALUES (" + ",".join(["?"] * 14) + ")",
+                       _transaction_values(transaction))
+            db.execute("INSERT INTO client_boundaries VALUES (" + ",".join(["?"] * 16) + ")",
+                       _boundary_values(boundary))
+            if (self.find_active_for_client(client_id=boundary.client_id, provider=boundary.provider) != boundary
+                    or self.find_active_for_external_tenant(provider=boundary.provider,
+                        external_tenant_id=boundary.external_tenant_id) != boundary
+                    or SQLiteOnboardingTransactionRepository(self._store).get(transaction.id) != transaction):
+                raise BoundaryConflictError("Enrollment transaction readback failed.")
 
     def add(self, boundary: ClientBoundary) -> None:
         with self._store.connection:
