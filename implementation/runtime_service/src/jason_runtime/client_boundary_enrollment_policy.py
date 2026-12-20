@@ -112,8 +112,8 @@ def _record(result, capability, provider, provider_capability):
             or not isinstance(result.get("evidence"), Mapping)):
         raise PermissionError("governed provider proof unavailable or changed")
     evidence = result["evidence"]
-    if (evidence.get("provider") not in (None, provider)
-            or evidence.get("provider_capability") not in (None, provider_capability)):
+    if (evidence.get("provider") != provider
+            or evidence.get("provider_capability") != provider_capability):
         raise PermissionError("provider proof provenance mismatch")
     return evidence
 
@@ -153,7 +153,7 @@ class DattoEdrMappingVerifier:
                 or rows[0].get("companyName") != p.company_name or rows[0].get("isActive") is not True):
             raise PermissionError("Autotask company identity is not exact and active")
         rmm = _record(self.reads.execute(_CAPS[1], {"resource_id": p.resource_id}),
-                      _CAPS[1], "datto_rmm", "datto_rmm.device.read").get("record")
+                      _CAPS[1], "datto_rmm", "datto_rmm.device.get").get("record")
         if (not isinstance(rmm, Mapping) or _alias(rmm, ("resource_id", "uid", "deviceUid")) != p.resource_id
                 or _alias(rmm, ("hostname", "hostName", "name")).casefold() != p.hostname.casefold()
                 or _alias(rmm, ("siteUid", "site_uid", "site_id")) != p.site_id

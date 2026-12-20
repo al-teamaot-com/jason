@@ -33,8 +33,8 @@ class ProofTests(unittest.TestCase):
         self.responses = {
             "service.company.search": self.result("service.company.search", "autotask", "autotask.company.search",
                 {"data": {"items": [{"id": 0, "companyName": "Fixture Company", "isActive": True}]}}),
-            "endpoint.device.read": self.result("endpoint.device.read", "datto_rmm", "datto_rmm.device.read",
-                {"record": {"resource_id": "dev-1", "hostname": "PC-1", "siteUid": "rmm-site", "site": "Fixture Site"}}),
+            "endpoint.device.read": self.result("endpoint.device.read", "datto_rmm", "datto_rmm.device.get",
+                {"record": {"resource_id": "dev-1", "hostname": "PC-1", "site_id": "rmm-site", "site": "Fixture Site"}}),
             "endpoint.security.status.read": self.result("endpoint.security.status.read", "datto_edr", "datto_edr.endpoint.status.read",
                 {"data": {"match_count": 1, "resolved": True, "resource_matches": [
                     {"resource_id": "dev-1", "agent_id": "agent-1", "hostname": "PC-1", "organization_id": "edr-org",
@@ -76,7 +76,7 @@ class ProofTests(unittest.TestCase):
         self.assertEqual(len(self.calls), 1)
 
     def test_rmm_site_conflict_rejected(self):
-        self.responses["endpoint.device.read"]["evidence"]["record"]["site_id"] = "other"
+        self.responses["endpoint.device.read"]["evidence"]["record"]["siteUid"] = "other"
         with self.assertRaises(PermissionError): self.verifier()(self.mapping)
         self.assertEqual(len(self.calls), 2)
 
@@ -87,6 +87,13 @@ class ProofTests(unittest.TestCase):
             row[field] = value
             with self.assertRaises(PermissionError): self.verifier()(self.mapping)
             row[field] = before
+
+    def test_rmm_connector_operation_must_match_device_get(self):
+        result = self.responses["endpoint.device.read"]
+        for operation in ("datto_rmm.device.read", None):
+            result["evidence"]["provider_capability"] = operation
+            with self.assertRaises(PermissionError):
+                self.verifier()(self.mapping)
 
     def test_untrusted_provider_result_rejected(self):
         self.responses["endpoint.device.read"]["provider"] = "foreign-provider"
