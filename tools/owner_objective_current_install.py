@@ -2040,11 +2040,64 @@ with r:
 """
 
 
-# Reuse the existing installed release/journal/peer verification unchanged.
+# Reuse the installed native journal and live peer verification.
 # A rollback restores the old contracts and preserves any late original native
 # request, so its readback intentionally does not require that request's state
 # to remain equal to the earlier review.
-INITIAL_PROTECTED_NATIVE_PROBE = REFRESH_PROBE.split(
+# Fixed historical inputs, not authority for a new deployment. Bind the
+# ordered journal, audit bytes, approval references and verified readback
+# together. Never accept "latest", caller-selected files or a partial chain.
+_INITIAL_HISTORY = """def verify_component_history():
+    import stat
+    def require(ok):
+        if not ok:
+            raise PermissionError('INITIAL_COMPONENT_HISTORY_MISMATCH')
+    def digest(raw):
+        return hashlib.sha256(raw).hexdigest()
+    def canonical(obj):
+        return json.dumps(obj, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()
+    folder = Path('/var/lib/jason/openclaw/release-manager/root-operator-approvals')
+    meta = folder.lstat()
+    require(folder.resolve(strict=True) == folder and stat.S_ISDIR(meta.st_mode)
+            and meta.st_uid == meta.st_gid == 0 and stat.S_IMODE(meta.st_mode) == 0o700)
+    journal_raw = w.root_read(journal, 0o600, maximum=16384)
+    require(json.loads(journal_raw) == j and j['outcome'] == 'production_components_verified')
+    rows = []
+    for rid in ('release-53dc118dd77b76ac', 'release-d81b7d2c66974408', 'release-449ddb77c7ff9521'):
+        raw = w.root_read(folder / (rid + '-administrator-led.json'), 0o600, maximum=262144)
+        record = json.loads(raw)
+        require(record['release_id'] == rid and record['native_eligibility_not_claimed'] is True)
+        if not rows:
+            require(record['previous_release_id'] == m['release_id'])
+            previous = record['previous_readback_sha256']
+            packet, message = record['packet_sha256'], record['owner_message_id']
+            first_result = record['root_component_readback_sha256']
+        else:
+            previous = record['original_readback_sha256']
+            packet, message = record['review_packet_sha256'], record['owner_teams_message_id']
+            if len(rows) == 1:
+                require(previous == first_result)
+            else:
+                prior = record['original_component_readback']
+                require(prior['release_id'] == rows[-1][0] and prior['manifest_sha256'] == rows[-1][-1]
+                        and digest(canonical(prior)) == previous)
+        rows.append([rid, digest(raw), packet, str(message), previous, record['manifest_sha256']])
+    live = l.readback._root_read(l.readback.READBACK)
+    require(json.loads(live) == effective and effective['release_id'] == rows[-1][0]
+            and effective['manifest_sha256'] == rows[-1][-1]
+            and record['new_readback_sha256'] == digest(live))
+    proof = [m['release_id'], digest(journal_raw), rows, digest(live)]
+    require(digest(canonical(proof)) == 'de92aba695e9f4b3a58bb5deb60710c0bc2c10339e68c419bbff4b123dd871ea')
+"""
+# Only initial inspection and its matching recovery projection may consume
+# this evidence. Leave REFRESH_PROBE and the native journal unchanged.
+_NATIVE_MATCH = "if j['outcome']=='production_components_verified':assert effective['release_id']==m['release_id']"
+need(REFRESH_PROBE.count(_NATIVE_MATCH) == 1, "INITIAL_NATIVE_MATCH_SITE")
+_INITIAL_SNAPSHOT = _INITIAL_HISTORY + REFRESH_PROBE.replace(
+    _NATIVE_MATCH, "if j['outcome']=='production_components_verified':\n"
+    "        if effective['release_id'] != m['release_id']: verify_component_history()", 1)
+
+INITIAL_PROTECTED_NATIVE_PROBE = _INITIAL_SNAPSHOT.split(
     "cfg=json.loads(w.root_read(w.CONFIG,0o600))", 1)[0] + """names=sorted(set(l.co.TARGET_ORDER)|set(l.co.ALWAYS_PROTECTED))
 peers={n:l.peer_snapshot(l.required_container(n),n) for n in names}
 assert all(row['running'] and not row['oom'] for n,row in peers.items() if n!='jason-pmv4-shadow-gateway')
@@ -2206,7 +2259,7 @@ def verified_exact_two_revoked(store,directory,status,auth,machines,cfg):
 """
 
 need(REFRESH_PROBE.count("store=RootObjectiveStore()") == 1, "INITIAL_FIXED_READBACK_PROBE")
-INITIAL_READONLY_NATIVE_PROBE = REFRESH_PROBE.replace("store=RootObjectiveStore()",
+INITIAL_READONLY_NATIVE_PROBE = _INITIAL_SNAPSHOT.replace("store=RootObjectiveStore()",
     "import fcntl,stat\nfrom contextlib import contextmanager\n" +
     INITIAL_READONLY_ROOT_STORE_CLASS + INITIAL_UNDELIVERED_PLAN_PROBE +
     INITIAL_EXACT_REVOKED_PROBE + "store=ReadOnlyStore()", 1).replace(
