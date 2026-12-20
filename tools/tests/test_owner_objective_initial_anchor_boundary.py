@@ -1382,6 +1382,9 @@ def test_fixed_bootstrap_recognizes_real_signed_canonical_plan(
 
 @pytest.mark.parametrize("change,allowed", (
     ("expired_unsigned", True),
+    ("unreviewed_bytes", False),
+    ("missing_transition", False),
+    ("wrong_live_policy", False),
     ("not_expired", False),
     ("wrong_original_service", False),
     ("wrong_delivery_fingerprint", False),
@@ -1391,8 +1394,9 @@ def test_fixed_bootstrap_recognizes_real_signed_canonical_plan(
     ("canonical_proposal_present", False),
     ("wrong_original_policy", False),
 ))
+@pytest.mark.parametrize("historical", (False, True))
 def test_expired_root_delivery_without_canonical_record_is_inert_only(
-    tmp_path, monkeypatch, change, allowed
+    tmp_path, monkeypatch, change, allowed, historical
 ):
     """No Root/canonical record is deleted or inferred as Owner authorization."""
     import hashlib
@@ -1483,11 +1487,25 @@ def test_expired_root_delivery_without_canonical_record_is_inert_only(
                         lambda *a, **kw: json.dumps(snapshot).encode())
     before = {file.name: file.read_bytes() for file in folder.iterdir()}
     host = install.InitialAnchorHost(p, "e" * 40, "e" * 40)
+    unchanged = {}
+    if historical:
+        current = "a" * 64
+        config.write_text(json.dumps({"policy_digest": current}))
+        audit = dict(original_policy_hashes={"policy": digest},
+                     replacement_policy_hashes={"policy": current if change != "wrong_live_policy" else "b"*64})
+        monkeypatch.setattr(install, "_read_policy_audit", lambda: json.dumps(audit).encode())
+        if change != "unreviewed_bytes":
+            monkeypatch.setattr(install, "_PRIOR_ENROLLMENTS",
+                                {snapshot[approval_id]["records"]["enrollment.json"]})
+        if change != "missing_transition":
+            unchanged[str(install.ADMIN_AUDIT)] = install.ADMIN_AUDIT_SHA256
+    elif change in ("unreviewed_bytes", "missing_transition", "wrong_live_policy"):
+        allowed = True  # Current policy requires no historical proof.
     if allowed:
-        assert host._settled(snapshot) == snapshot
+        assert host._settled(snapshot, unchanged=unchanged) == snapshot
     else:
         with pytest.raises(PermissionError):
-            host._settled(snapshot)
+            host._settled(snapshot, unchanged=unchanged)
     assert {file.name: file.read_bytes() for file in folder.iterdir()} == before
 
 
