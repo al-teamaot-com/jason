@@ -154,6 +154,24 @@ def test_sensitive_variable_name_redacts_ordinary_sibling_value():
     assert sanitized["variables"][1]["value"] == "normal operational text"
 
 
+def test_masked_variable_metadata_redacts_value_but_retains_nonsecret_fields():
+    source = {"variables": [
+        {"id": 11, "name": "Description", "masked": False, "value": "visible"},
+        {"id": 12, "name": "TestPrivate", "masked": True, "value": "short-hidden"},
+        {"id": 13, "name": "TestPrivate2", "isMasked": True, "value": "other-hidden"},
+        {"id": 14, "name": "StringFlag", "masked": "true", "value": "ordinary"},
+    ]}
+    sanitized = sanitize_evidence_tree(source)
+    rows = sanitized["variables"]
+    assert rows[0]["value"] == "visible"
+    assert rows[1]["value"] == REDACTED
+    assert rows[2]["value"] == REDACTED
+    assert rows[3]["value"] == "ordinary"
+    assert [row["id"] for row in rows] == [11, 12, 13, 14]
+    assert rows[1]["name"] == "TestPrivate"
+    assert source["variables"][1]["value"] == "short-hidden"
+
+
 def test_sensitive_key_metadata_redacts_sibling_value():
     source = {
         "setting": {

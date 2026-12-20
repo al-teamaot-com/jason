@@ -108,6 +108,7 @@ jobs:
               tools/tests/test_owner_objective_anchor_successor.py \
               tools/tests/test_owner_objective_json_policy.py \
               tools/tests/test_autotask_owner_root_json_publication.py \
+              tools/tests/test_datto_owner_root_json_publication.py \
               tools/tests/test_owner_objective_json_prepare.py \
               tools/tests/test_owner_objective_json_binding_probe.py \
               tools/tests/test_owner_objective_json_ticket_hosting.py \
