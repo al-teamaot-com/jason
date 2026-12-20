@@ -179,6 +179,29 @@ def _read_policy_audit():
     return raw
 
 
+# Only the four reviewed unsigned enrollments can use the prior policy.
+# These hashes identify historical evidence and confer no execution rights.
+_PRIOR_ENROLLMENTS = frozenset({
+    "8a27151d543cc488dd93757368b5ca242a009d81935401b41e021070e7120c83",
+    "4a164d3ccc03846dde8bc025313a06d1d823a7b6d51515167c5583432389276e",
+    "9e2e7a972ba152a10095822cc365e20a6a6b4c399d9929d4c0e11533551e11ea",
+    "cd9f417c2ca84a20349f0c02c72584196ff76227e481085aa807320b5c642158",
+})
+
+
+def _orphan_policy_matches(recorded, live, enrollment_hash, unchanged):
+    if recorded == live:
+        return True
+    if (enrollment_hash not in _PRIOR_ENROLLMENTS or not unchanged
+            or unchanged.get(str(ADMIN_AUDIT)) != ADMIN_AUDIT_SHA256):
+        return False
+    # The predecessor verified this exact transition. Recheck its pinned bytes
+    # both at inspection and at the final settlement before mutation.
+    audit = json.loads(_read_policy_audit())
+    keys = [k for k, v in audit["replacement_policy_hashes"].items() if v == live]
+    return len(keys) == 1 and audit["original_policy_hashes"][keys[0]] == recorded
+
+
 def _verify_policy_transition(p, observed, targets):
     """Reconstruct both prior JSON images without changing the live files."""
     audit = json.loads(_read_policy_audit())
@@ -2958,7 +2981,7 @@ class InitialAnchorHost(RefreshHost):
         need(len(matches) == 1, "INITIAL_EXACT_SUCCESSFUL_ENROLLMENT")
         return matches[0]
 
-    def _settled(self, expected):
+    def _settled(self, expected, *, unchanged=None):
         p = self.p
         self._initial_own_delivery_id = None
         own_delivery_id = None
@@ -3457,8 +3480,9 @@ class InitialAnchorHost(RefreshHost):
                      and scope.get("organization_id") == "aot"
                      and scope.get("allowed_clients") == []
                      and scope.get("production_allowed") is True
-                     and scope.get("policy_digest") ==
-                         json.loads(read(p.CONFIG, 0, 0o600))["policy_digest"]
+                     and _orphan_policy_matches(
+                         scope.get("policy_digest"), json.loads(read(p.CONFIG, 0, 0o600))["policy_digest"],
+                         snapshot["records"]["enrollment.json"], unchanged)
                      and scope.get("allowed_capabilities") ==
                          [step.get("capability_name")]
                      and step.get("capability_name") in native_names
@@ -3714,7 +3738,7 @@ class InitialAnchorHost(RefreshHost):
         self._detect_fixed_bootstrap_claim(pins)
         native = self.native_observation()
         self._verify_native_component_release(native["effective"], consumers)
-        self._settled(native["retained_plans"])
+        self._settled(native["retained_plans"], unchanged=unchanged)
         native = self._native_before_own_delivery(native)
         evidence = dict(predecessor_scope=predecessor, policy_digest=cfg["policy_digest"],
             unchanged_files=unchanged, native=native, gates=self.gates(), enrollment_scope=enrollment,
@@ -3897,7 +3921,8 @@ class InitialAnchorHost(RefreshHost):
             need(not self._consumer_exact(plan, name)[1]["running"], "INITIAL_CONSUMER_NOT_STOPPED")
         self._settle_initial_receipts(plan)
         if forward:
-            self._settled(plan.evidence["native"]["retained_plans"])
+            self._settled(plan.evidence["native"]["retained_plans"],
+                          unchanged=plan.evidence["unchanged_files"])
 
     def _mutation_fence(self, plan):
         """Do not switch contracts while an old issuer/executor can still run."""
