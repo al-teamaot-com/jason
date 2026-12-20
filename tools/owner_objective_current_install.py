@@ -1254,7 +1254,7 @@ class RefreshHost(Host):
              and p.registration_for(before)["contracts"] == p.registration_for(current)["contracts"],
              "INITIAL_HISTORY_TRUST_CHANGED")
 
-    def _initial_teams_predecessor(self, row):
+    def _initial_teams_predecessor(self, row, *, observed_config=None):
         """Read the original typed Teams history, never mint or reuse authority."""
         # Historical signed Teams verification imports its already installed
         # native transport. An isolated sealed installer omits that namespace;
@@ -1278,11 +1278,14 @@ class RefreshHost(Host):
         # the independent installed Root store still verifies the original
         # Teams decision, immutable scope, Owner binding and terminal result.
         before = json.loads(next(f.before for f in plan.files if f.path == p.CONFIG))
-        # The historical policy is bound to the original signed step. The
-        # installed anchor independently checks today's registration, live
-        # policy and active Owner. Never project a past digest onto live JSON.
-        current, store, ports = fixed.context(p, pins)
-        self._verify_history_policy(p, before, current, ports, plan.evidence)
+        if observed_config is None or before["policy_digest"] == observed_config["policy_digest"]:
+            _, store, ports = fixed.context(p, pins, retained_config=before)
+        else:
+            # Only a separately registered transition can select the live
+            # context. Never retry a failed signature or policy check.
+            current, store, ports = fixed.context(p, pins)
+            need(current == observed_config, "INITIAL_CURRENT_CONFIG_CHANGED")
+            self._verify_history_policy(p, before, current, ports, plan.evidence)
         owner_raw = read(p.OWNER_POLICY,0,0o444,maximum=32768)
         owner = signed.owner_from(owner_raw)
         need(p.hash_bytes(owner_raw) == plan.evidence["unchanged_files"][str(p.OWNER_POLICY)]
@@ -1319,7 +1322,7 @@ class RefreshHost(Host):
             if initial_action:
                 original_teams = row.get("authority_kind") == "verified_original_teams_initial_anchor"
                 if original_teams:
-                    initial_plan, reference, outcome = self._initial_teams_predecessor(row)
+                    initial_plan, reference, outcome = self._initial_teams_predecessor(row, observed_config=config)
                 else:
                     # Historical MCP records retain their original typed verifier.
                     # Neither family may be relabelled as the other's authority.
