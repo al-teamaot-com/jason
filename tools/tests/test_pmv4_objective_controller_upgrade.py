@@ -40,6 +40,11 @@ def controller(tmp_path, monkeypatch, request):
                      prior_release_id=manifest["release_id"], release_policy_sha256="e"*64)
     else:
         plan = make_plan()
+        if selection == "helper":
+            policy = json.loads(plan.files[1].before)
+            policy["file_sha256"]["native_deploy"] = sha256(b"prior helper").hexdigest()
+            plan = native.upgrade.plan_upgrade("a"*40, "b"*40, b"prior helper",
+                b"prior helper", b"new helper", json.dumps(policy).encode(), helper=True)
         manifest = {"release_id": "release-" + "a"*16}
         scope = dict(plan.scope(), installer_sha="c"*40, reviewed_sha="d"*40,
                      prior_release_id=manifest["release_id"], release_policy_sha256="e"*64)
@@ -87,9 +92,9 @@ def controller(tmp_path, monkeypatch, request):
     def raw(path, **_):
         return json.loads(path.read_text())
     def git(*args):
-        if args == ("show",scope["rollback_sha"]+":"+native.SOURCE):
+        if args == ("show",scope["rollback_sha"]+":"+native.source_for(scope)):
             return plan.files[0].before
-        if args == ("show",scope["candidate_sha"]+":"+native.SOURCE):
+        if args == ("show",scope["candidate_sha"]+":"+native.source_for(scope)):
             return plan.files[0].after
         if args == ("show",scope["installer_sha"]+":"+binding.SOURCE):
             return Path(binding.__file__).read_bytes()
@@ -97,7 +102,7 @@ def controller(tmp_path, monkeypatch, request):
     monkeypatch.setattr(handler,"_verify_source",lambda **kw: None)
     monkeypatch.setattr(native,"LEDGER",ledger)
     monkeypatch.setattr(native,"terminal_offer",lambda:(host,manifest))
-    monkeypatch.setattr(native,"make_plan",lambda *_:plan)
+    monkeypatch.setattr(native,"make_plan",lambda *_, **kw:plan)
     monkeypatch.setattr(native,"maintenance_scope",lambda *_:scope)
     monkeypatch.setattr(native,"state",lambda _:listener[0])
     monkeypatch.setattr(native,"set_triggers",lambda cmd:listener.__setitem__(
@@ -128,7 +133,7 @@ def controller(tmp_path, monkeypatch, request):
         host=host,manifest=manifest)
 
 
-@pytest.mark.parametrize("controller", ["repair", "finance_v2"], indirect=True)
+@pytest.mark.parametrize("controller", ["repair", "finance_v2", "helper"], indirect=True)
 def test_real_native_binding_uses_original_teams_claim_and_exact_readback(controller):
     c=controller
     assert c.handler.preflight(step_index=0,after_attempt=False)
@@ -161,6 +166,7 @@ def test_changed_reviewed_step_never_enters_native_transaction(controller):
     assert not c.votes and not c.writes
 
 
+@pytest.mark.parametrize("controller", ["repair", "helper"], indirect=True)
 def test_native_fault_rolls_back_without_second_decision(controller,monkeypatch):
     c=controller
     original=native.atomic_exact_root_file
@@ -275,7 +281,7 @@ def interrupted_controller(controller, case, monkeypatch, tmp_path):
     return c
 
 
-@pytest.mark.parametrize("controller", ["repair", "finance_v2"], indirect=True)
+@pytest.mark.parametrize("controller", ["repair", "finance_v2", "helper"], indirect=True)
 def test_interrupted_controller_restores_original_files_from_same_teams_claim(interrupted_controller):
     c = interrupted_controller
     # The actual retained-claim verifier checks the originally signed plan even
@@ -288,7 +294,7 @@ def test_interrupted_controller_restores_original_files_from_same_teams_claim(in
     assert c.handler.recover_interrupted() is False
 
 
-@pytest.mark.parametrize("controller", ["repair", "finance_v2"], indirect=True)
+@pytest.mark.parametrize("controller", ["repair", "finance_v2", "helper"], indirect=True)
 @pytest.mark.parametrize("fault", ["missing_version", "unknown_version", "changed_version"])
 def test_recovery_rejects_changed_or_missing_original_version(interrupted_controller, fault):
     c = interrupted_controller

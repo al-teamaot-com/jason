@@ -48,6 +48,17 @@ REQUEST = "jason-scoped-backport-requests.service"
 RECOVERY = "jason-scoped-backport-recovery.service"
 TRIGGERS = ("jason-scoped-backport-requests.path", "jason-scoped-backport-recovery.timer")
 SOURCE = "tools/scoped_backport_coordinated_host.py"
+HELPER_SOURCE = "tools/deploy_live_container.py"
+
+
+def source_for(scope):
+    if scope["action"] == upgrade.HELPER_ACTION:
+        return HELPER_SOURCE
+    if scope["action"] != upgrade.ACTION:
+        deny("CONTROLLER_UPGRADE_TARGET")
+    return SOURCE
+
+
 BUNDLE_FILES = (
     "tools/scoped_backport_controller_upgrade_root.py",
     "tools/scoped_backport_controller_upgrade.py",
@@ -86,7 +97,7 @@ def verified_source(installer: str, reviewed: str, candidate: str, rollback: str
             deny("CONTROLLER_UPGRADE_INSTALLER_BYTES_CHANGED")
 
 
-def verified_teams_source(installer: str, reviewed: str, candidate: str, rollback: str, *, historical=False) -> None:
+def verified_teams_source(installer: str, reviewed: str, candidate: str, rollback: str, *, historical=False, helper=False) -> None:
     """Separate the installed trust anchor from each later exact reviewed repair.
 
     No new source can execute as Root. The existing installed helpers remain
@@ -112,7 +123,8 @@ def verified_teams_source(installer: str, reviewed: str, candidate: str, rollbac
         require_sha(remote[0], "CONTROLLER_UPGRADE_PROTECTED_MAIN")
         git("merge-base", "--is-ancestor", installer, remote[0])
         git("merge-base", "--is-ancestor", candidate, remote[0])
-        if git("log", "--format=", "--name-only", candidate + ".." + remote[0], "--", SOURCE).strip():
+        if git("log", "--format=", "--name-only", candidate + ".." + remote[0], "--",
+               HELPER_SOURCE if helper else SOURCE).strip():
             deny("CONTROLLER_UPGRADE_REVIEWED_SOURCE_CHANGED")
         require_ci_green(reviewed)
     source = Path(__file__).absolute().parents[1]
@@ -222,12 +234,16 @@ def verify_files(plan: upgrade.Upgrade, rolled_back: bool) -> None:
         deny("CONTROLLER_UPGRADE_POLICY_READBACK")
 
 
-def make_plan(candidate: str, rollback: str) -> upgrade.Upgrade:
+def make_plan(candidate: str, rollback: str, *, helper=False) -> upgrade.Upgrade:
     live.verify_installed_policy()
+    source, path = (HELPER_SOURCE, live.NATIVE) if helper else (SOURCE, live.INSTALLED)
+    if helper and live.trusted_bytes(live.FILES["native_projection"]) != git(
+            "show", candidate + ":tools/pmv4_mcp_projection.py"):
+        deny("CONTROLLER_UPGRADE_PROJECTION_MISMATCH")
     return upgrade.plan_upgrade(
-        candidate, rollback, live.exact_file(live.INSTALLED, uid=0, mode=0o444),
-        git("show", rollback + ":" + SOURCE), git("show", candidate + ":" + SOURCE),
-        live.exact_file(live.POLICY, uid=0, mode=0o600),
+        candidate, rollback, live.exact_file(path, uid=0, mode=0o444),
+        git("show", rollback + ":" + source), git("show", candidate + ":" + source),
+        live.exact_file(live.POLICY, uid=0, mode=0o600), helper=helper,
     )
 
 
@@ -260,6 +276,8 @@ def consumption_path(approval_id):
 
 def apply(plan, scope, proof, host, manifest):
     """Historical bearer-bound entry; its proof verifier is unchanged."""
+    if scope["action"] != upgrade.ACTION or plan.scope()["action"] != upgrade.ACTION:
+        deny("CONTROLLER_UPGRADE_TEAMS_REQUIRED")
     return _apply_native(plan, scope, host, manifest,
                          authorize=lambda current: (verify_decision(current, scope, proof, host), None))
 
@@ -275,7 +293,8 @@ def _apply_native(plan, scope, host, manifest, *, authorize):
 
         def revalidate():
             _, current = terminal_offer()
-            current_plan = make_plan(plan.candidate_sha, plan.rollback_sha)
+            current_plan = make_plan(plan.candidate_sha, plan.rollback_sha,
+                                     **({"helper": True} if source_for(scope) == HELPER_SOURCE else {}))
             if maintenance_scope(current_plan, scope["installer_sha"], scope["reviewed_sha"], current) != scope:
                 deny("CONTROLLER_UPGRADE_LIVE_SCOPE_CHANGED")
             return current_plan
@@ -353,6 +372,9 @@ def recover(installer, reviewed, candidate, rollback, scope_hash):
         scope = row["scope"]
         if row["scope_sha256"] != scope_hash or digest(scope) != scope_hash:
             deny("CONTROLLER_UPGRADE_RECOVERY_SCOPE")
+        target_source = source_for(scope)
+        if target_source == HELPER_SOURCE and row.get("authority_kind") != "verified_original_teams_plan":
+            deny("CONTROLLER_UPGRADE_TEAMS_REQUIRED")
         if row.get("authority_kind") == "verified_original_teams_plan":
             from tools import scoped_backport_coordinated as co
             reference = row.get("teams_claim")
@@ -404,8 +426,8 @@ def recover(installer, reviewed, candidate, rollback, scope_hash):
         old_controller, old_policy = [base64.b64decode(raw, validate=True)
                                       for raw in row["before_images"]]
         plan = upgrade.plan_upgrade(
-            candidate, rollback, old_controller, git("show", rollback + ":" + SOURCE),
-            git("show", candidate + ":" + SOURCE), old_policy,
+            candidate, rollback, old_controller, git("show", rollback + ":" + target_source),
+            git("show", candidate + ":" + target_source), old_policy, helper=target_source == HELPER_SOURCE,
         )
         offer = live.active_staged_offer()
         if offer is None or maintenance_scope(plan, installer, reviewed, offer["manifest"]) != scope:

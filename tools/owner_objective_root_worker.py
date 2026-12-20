@@ -999,12 +999,15 @@ def process(message: dict, config: dict, context) -> dict:
         # respect to application/authority policy. No request selects code,
         # file paths, grants, scope bytes or an approval decision.
         controller_version = config.get("controller_contract_version", "1.0.0")
+        helper = controller_version == "1.0.0" and (
+            message.get("action_id"), message.get("scope_schema_id")) == (
+            "UPGRADE-COORDINATED-DEPLOY-HELPER", "coordinated-deploy-helper-v1")
         exact_v2 = (message.get("action_id"), message.get("scope_schema_id")) == (
             "ENABLE-EXACT-LORI-FINANCE-NATIVE-RELEASE-PROFILE",
             "finance-lori-controller-source-extension-v1")
         if ((set(message)&prepare_selectors != prepare_selectors
              if controller_version == "2.0.0"
-             else bool(set(message)&prepare_selectors))
+             else bool(set(message)&prepare_selectors) and not helper)
                 or (controller_version == "2.0.0" and not exact_v2)
                 or message["component_id"] != "coordinated-controller"
                 or config.get("controller_reviewed_offers") is not True
@@ -1015,6 +1018,8 @@ def process(message: dict, config: dict, context) -> dict:
         from tools.pmv4_objective_controller_upgrade import prepare_reviewed_scope
         options = ({"contract_version": controller_version}
                    if controller_version == "2.0.0" else {})
+        if helper:
+            options["helper"] = True
         scope, profile = prepare_reviewed_scope(installer_sha=config["source_sha"],
             candidate_sha=message["candidate_sha"], reviewed_sha=message["reviewed_sha"],
             rollback_sha=message["rollback_sha"], policy_digest=ports["policy_digest"],
