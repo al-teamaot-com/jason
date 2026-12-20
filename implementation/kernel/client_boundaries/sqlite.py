@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import stat
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -79,7 +80,8 @@ class SQLiteClientBoundaryStore:
     It never stores provider credentials, access tokens, certificates, or secret material.
     """
 
-    def __init__(self, path: str | Path, *, read_only: bool = False) -> None:
+    def __init__(self, path: str | Path, *, read_only: bool = False,
+                 existing_only: bool = False) -> None:
         self.path = Path(path)
         if read_only:
             # Reader processes must not create, migrate or chmod authority
@@ -93,6 +95,32 @@ class SQLiteClientBoundaryStore:
             )
             try:
                 self.connection.execute("PRAGMA query_only = ON")
+                self.connection.execute("PRAGMA foreign_keys = ON")
+                self._validate_read_only_schema()
+            except BaseException:
+                self.connection.close()
+                raise
+            return
+        if existing_only:
+            # A governed enrollment must not create, migrate, chmod, replace or
+            # acquire custody of an authority database. Preserve existing UID0
+            # separation: only the current runtime owner may use this writer.
+            before = self.path.lstat()
+            if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1
+                    or before.st_uid != os.geteuid() or stat.S_IMODE(before.st_mode) != 0o600):
+                raise PermissionError("EXISTING_BOUNDARY_WRITER_CUSTODY_INVALID")
+            for parent in self.path.absolute().parents:
+                info = parent.lstat()
+                if (not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0, os.geteuid())
+                        or info.st_mode & 0o022):
+                    raise PermissionError("EXISTING_BOUNDARY_WRITER_PARENT_CUSTODY_INVALID")
+            self.connection = sqlite3.connect(self.path.absolute().as_uri() + "?mode=rw",
+                                              uri=True, check_same_thread=False)
+            try:
+                after = self.path.lstat()
+                if (after.st_dev, after.st_ino, after.st_uid, after.st_mode, after.st_nlink) != (
+                        before.st_dev, before.st_ino, before.st_uid, before.st_mode, before.st_nlink):
+                    raise PermissionError("EXISTING_BOUNDARY_WRITER_IDENTITY_CHANGED")
                 self.connection.execute("PRAGMA foreign_keys = ON")
                 self._validate_read_only_schema()
             except BaseException:

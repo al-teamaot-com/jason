@@ -59,6 +59,7 @@ def environment(tmp_path):
     env.mapping = WholeOrganizationMapping("client-fixture", "provider-fixture", "org-exact",
         "example.test", "whole-org-read", "existing-app")
     env.live = env.mapping
+    env.policy_digest = "a" * 64
     env.writer_opens = 0
     env.identities.put(IdentityRecord("worker", "service", "org"))
     env.bindings.put(MicrosoftIdentityBinding("tenant", "object-approver-a", "approver-a", client_id=None))
@@ -113,7 +114,7 @@ def environment(tmp_path):
 
     invoker = BoundaryEnrollmentInvoker(lambda: env.handler, authority, env.execution_ledger,
         lambda: env.owner, lambda: env.mapping, lambda scope: env.live,
-        reader, writer, clock=lambda: env.now)
+        reader, writer, lambda: env.policy_digest, clock=lambda: env.now)
     executor.invoker = invoker
     env.invoker, env.executor, env.reader = invoker, executor, reader
     env.handler.plan_runner.readonly_recovery_selector = (
@@ -145,7 +146,7 @@ def test_existing_signed_plan_creates_one_exact_boundary(tmp_path):
         assert transactions.get(boundary.consent_transaction_id).correlation_id.startswith("boundary-enrollment-")
 
 
-@pytest.mark.parametrize("failure", ["denied", "scope", "provider", "owner", "unconsumed"])
+@pytest.mark.parametrize("failure", ["denied", "scope", "policy", "provider", "owner", "unconsumed"])
 def test_missing_or_changed_authority_and_proof_cannot_open_writer(tmp_path, failure):
     env = environment(tmp_path)
     result = env.workflow.submit()
@@ -153,6 +154,8 @@ def test_missing_or_changed_authority_and_proof_cannot_open_writer(tmp_path, fai
     click(env, signed(env, plan, decision="deny" if failure == "denied" else "approve"))
     if failure == "scope":
         env.mapping = replace(env.mapping, external_tenant_id="changed")
+    elif failure == "policy":
+        env.policy_digest = "b" * 64
     elif failure == "provider":
         env.live = replace(env.live, external_tenant_id="changed")
     elif failure == "owner":

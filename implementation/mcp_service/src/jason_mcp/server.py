@@ -5285,6 +5285,27 @@ def grant_exact_authority(
 
 
 @mcp.tool()
+def request_exact_client_boundary_enrollment() -> dict[str, Any]:
+    """Request the existing signed Owner plan for one independently admitted mapping.
+
+    No arguments can select a client, provider, proof, database, or permission.
+    Submitting the request never modifies a boundary or creates a grant.
+    """
+    try:
+        from kernel.owner_authorization_policy import read_policy
+        principal, organization = _authority_admin_owner()
+        owner = read_policy()
+        if not owner.enabled or principal != owner.owner_principal or organization != owner.organization:
+            raise PermissionError("CANONICAL_JASON_OWNER_REQUIRED")
+        workflow = getattr(_runtime(), "client_boundary_enrollment_workflow", None)
+        if workflow is None:
+            raise PermissionError("CLIENT_BOUNDARY_ENROLLMENT_NOT_INDEPENDENTLY_ADMITTED")
+        return workflow.submit()
+    except (PermissionError, ValueError, RuntimeError, KeyError) as exc:
+        return {"status": "rejected", "error_code": str(exc)}
+
+
+@mcp.tool()
 def revoke_exact_authority_grant(grant_id: str) -> dict[str, Any]:
     """Request signed Owner Teams approval to revoke one exact finite grant."""
     try:

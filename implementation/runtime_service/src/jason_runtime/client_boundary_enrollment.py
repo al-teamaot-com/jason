@@ -1,9 +1,8 @@
 """Create-only provider mapping action using Jason's existing signed plan verifier.
 
-Source component only. It has no public request path, store opener, grant,
-policy writer, or deployment hook. The independently reviewed composition must
-provide an exact admitted scope, a live provider-proof port, and the existing
-boundary repository under its existing custody before registering this action.
+The independently reviewed composition provides an exact admitted scope, a
+live governed provider-proof port, and the existing boundary repository. This
+module has no grant, policy writer, or deployment hook.
 """
 from __future__ import annotations
 
@@ -81,7 +80,15 @@ class BoundaryEnrollmentInvoker:
     verify_live_mapping: Callable[[WholeOrganizationMapping], WholeOrganizationMapping]
     open_reader: Callable
     open_writer: Callable
+    admitted_policy_digest: Callable[[], str | None]
     clock: Callable = lambda: datetime.now(timezone.utc)
+
+    def scope_arguments(self, scope):
+        digest = self.admitted_policy_digest()
+        if (type(digest) is not str or len(digest) != 64
+                or any(c not in "0123456789abcdef" for c in digest)):
+            raise PermissionError("independently admitted policy digest required")
+        return {**asdict(scope), "enrollment_policy_sha256": digest}
 
     def _scope(self, request):
         scope = self.admitted_scope()
@@ -91,7 +98,7 @@ class BoundaryEnrollmentInvoker:
                 or request.capability_name != CAPABILITY or request.capability_version != "1.0.0"
                 or request.client_id is not None or request.requester_kind != "service"
                 or request.permission_mode != "execute" or request.risk != "critical"
-                or dict(request.arguments) != asdict(scope)):
+                or dict(request.arguments) != self.scope_arguments(scope)):
             raise PermissionError("exact independently admitted client boundary scope required")
         return scope
 
@@ -101,7 +108,7 @@ class BoundaryEnrollmentInvoker:
             clock=self.clock).verify(request, historical=historical)
 
     def _plan(self, request, scope):
-        material = asdict(scope)
+        material = dict(request.arguments)
         key = _digest(material)
         return ExecutionPlan(principal_id=request.principal_id, organization_id=request.organization_id,
             client_id=None, canonical_capability=CAPABILITY, selected_provider_id=PROVIDER,
@@ -225,7 +232,7 @@ class BoundaryEnrollmentWorkflow:
             capability_name=CAPABILITY, capability_version="1.0.0", requested_mode="deterministic",
             orchestration_mode=OrchestrationMode.EXECUTE, authority_allowed=False, approval_present=False,
             risk="critical", data_handling=DataHandlingPolicy("internal", False, retention_allowed=True),
-            budget=ExecutionBudget(Decimal("0"), maximum_attempts=1), arguments=asdict(scope),
+            budget=ExecutionBudget(Decimal("0"), maximum_attempts=1), arguments=self.invoker.scope_arguments(scope),
             client_id=None, requester_kind="service", permission_mode="execute", idempotency_key=request_id)
         self.invoker._scope(request)
         self.invoker._verify_provider(scope)

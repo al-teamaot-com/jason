@@ -3059,6 +3059,14 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
             authority=identity_authority, capabilities=capabilities, providers=providers,
             execution_ledger=governed_execution_ledger, invokers=invokers, now=now))
     local_action_invokers.update(json_action_invokers)
+    from .client_boundary_enrollment_policy import compose_enrollment
+    boundary_enrollment_workflow, boundary_enrollment_readback, boundary_action_invokers = (
+        compose_enrollment(boundary_db=microsoft_boundary_db, native_boundary=native_approval_boundary,
+            handler=universal_approval_handler, authority=identity_authority,
+            capabilities=capabilities, providers=providers, approvals=approval_repository,
+            execution_ledger=governed_execution_ledger, invokers=invokers,
+            orchestrator=orchestrator, now=now, approval_mode=settings.universal_approval_mode))
+    local_action_invokers.update(boundary_action_invokers)
     if universal_approval_handler is not None:
         _bind_local_action_recovery(universal_approval_handler.plan_runner, local_action_invokers)
     constant_contact_import_workflow = None
@@ -3892,6 +3900,8 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
         native_approval_readback=native_approval_readback,
         authority_grant_workflow=authority_grant_workflow,
         authority_grant_enrollment_readback=authority_grant_enrollment_readback,
+        client_boundary_enrollment_workflow=boundary_enrollment_workflow,
+        client_boundary_enrollment_readback=boundary_enrollment_readback,
         json_playbook_admin_workflow=json_playbook_admin_workflow,
         json_playbook_admin_enrollment_readback=json_playbook_admin_readback,
         constant_contact_import_workflow=constant_contact_import_workflow,

@@ -102,6 +102,17 @@ class CreateOnlyEnrollmentTests(unittest.TestCase):
             SQLiteClientBoundaryRepository(reader).commit_create_only(staged.boundary, staged.transaction)
         self.assertIsNone(self.transactions.get(staged.transaction.id))
 
+    def test_existing_only_writer_does_not_create_or_repair_database(self):
+        missing = self.path.with_name("missing.sqlite3")
+        with self.assertRaises(FileNotFoundError):
+            SQLiteClientBoundaryStore(missing, existing_only=True)
+        self.assertFalse(missing.exists())
+        self.path.chmod(0o644)
+        with self.assertRaises(PermissionError):
+            SQLiteClientBoundaryStore(self.path, existing_only=True)
+        self.assertEqual(self.path.stat().st_mode & 0o777, 0o644)
+        self.path.chmod(0o600)
+
     def test_no_wildcard_or_unbounded_scope(self):
         for value in ("*", "?", "tenant/child", "", " client-fixture", "a" * 257):
             with self.assertRaises(ValueError):
