@@ -2389,11 +2389,6 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
         transport=http_transport,
         audit=ConnectorEventAudit(orchestration_events),
     )
-    datto_edr_scan_invoker = build_datto_edr_scan_invoker(
-        openbao_url=settings.openbao_url,
-        transport=http_transport,
-        audit=ConnectorEventAudit(orchestration_events),
-    )
     site_variable_invoker = build_site_variable_invoker(
         openbao_url=settings.openbao_url,
         transport=http_transport,
@@ -2455,6 +2450,12 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
 
     provider_boundary_store = SQLiteClientBoundaryStore(microsoft_boundary_db)
     provider_boundaries = SQLiteClientBoundaryRepository(provider_boundary_store)
+    datto_edr_scan_invoker = build_datto_edr_scan_invoker(
+        openbao_url=settings.openbao_url,
+        transport=http_transport,
+        audit=ConnectorEventAudit(orchestration_events),
+        boundaries=provider_boundaries,
+    )
     it_glue_msa_verifier = (
         current_msa_write_gate_from_environment(
             openbao_url=settings.openbao_url,
