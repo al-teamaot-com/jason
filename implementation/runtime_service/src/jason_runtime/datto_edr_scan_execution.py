@@ -18,6 +18,7 @@ from connectors.core.contracts import (
     SecretResolver,
 )
 from connectors.core.openbao_secrets import OpenBaoSecretResolver
+from kernel.client_boundaries import BoundaryStatus, ClientBoundaryRepository
 from kernel.capabilities import (
     CapabilityApproval,
     CapabilityDefinition,
@@ -52,6 +53,8 @@ DATTO_EDR_EXECUTION_LOGICAL_SECRET = "datto_edr.execution"
 
 DATTO_EDR_SCAN_PROFILE_ENV = "JASON_DATTO_EDR_SCAN_MCP_PROFILE"
 DATTO_EDR_SCAN_PROFILE = "owner-av-scan-v1"
+DATTO_EDR_TECHNICIAN_SCAN_PROFILE = "technician-av-scan-v2"
+DATTO_EDR_BOUNDARY_PROVIDER = "datto_edr"
 
 DEFAULT_ROLE_ID_PATH = Path("/run/jason-secrets/openbao/datto-edr/role_id")
 DEFAULT_SECRET_ID_PATH = Path("/run/jason-secrets/openbao/datto-edr/secret_id")
@@ -94,7 +97,14 @@ class DattoEdrScanActivationState:
     capability_names: tuple[str, ...]
 
 
-def _capability_definition(*, now: datetime) -> CapabilityDefinition:
+def _configured_scan_profile() -> str:
+    profile = os.getenv(DATTO_EDR_SCAN_PROFILE_ENV, "").strip().casefold()
+    if profile and profile not in {DATTO_EDR_SCAN_PROFILE, DATTO_EDR_TECHNICIAN_SCAN_PROFILE}:
+        raise DattoEdrScanActivationError("unsupported Datto EDR scan MCP profile")
+    return profile
+
+
+def _capability_definition(*, now: datetime, scoped: bool = False) -> CapabilityDefinition:
     return CapabilityDefinition(
         capability_name=ENDPOINT_SECURITY_SCAN_START,
         version="1.0",
@@ -112,7 +122,9 @@ def _capability_definition(*, now: datetime) -> CapabilityDefinition:
         input_schema_reference="schema://jason/endpoint-security-scan-start/1.0",
         output_schema_reference="schema://jason/endpoint-security-scan-start-result/1.0",
         invoking_roles=frozenset({"orchestrator"}),
-        approval=CapabilityApproval(required=True, approver_classes=("owner",)),
+        approval=CapabilityApproval(
+            required=True, approver_classes=("owner", "technician") if scoped else ("owner",),
+        ),
         evidence=CapabilityEvidence(
             required=True,
             requirements=(
@@ -125,6 +137,7 @@ def _capability_definition(*, now: datetime) -> CapabilityDefinition:
             ),
             verification_requirements=(
                 "agent belongs to exact endpoint UID",
+                *(("provider organization matches the validated exact client boundary",) if scoped else ()),
                 "Datto AV is licensed and enabled",
                 "no AV scan is already in progress",
                 "last AV scan is at least one hour old",
@@ -146,7 +159,7 @@ def _capability_definition(*, now: datetime) -> CapabilityDefinition:
             "type substitution, retry, or direct-provider fallback."
         ),
         tenant_isolation_required=True,
-        client_isolation_required=False,
+        client_isolation_required=scoped,
         stewardship=CapabilityStewardship(
             steward="technology-steward",
             business_justification=(
@@ -172,11 +185,15 @@ def _capability_definition(*, now: datetime) -> CapabilityDefinition:
             "write_capability": "true",
             "resource_types": "endpoint_security,endpoint",
             "operation": "scan_start",
-            "selector_keys": "resource_id,agent_id,scan_type",
+            "selector_keys": ("jason_client_id,resource_id,agent_id,scan_type" if scoped
+                              else "resource_id,agent_id,scan_type"),
             "mcp_action_enabled": "true",
             "mcp_tool_name": "execute_governed_capability",
-            "conversation_authenticated_imperative_is_approval": "true",
-            "pilot_scope": "aot_exact_endpoint_exact_agent",
+            "conversation_authenticated_imperative_is_approval": "false" if scoped else "true",
+            "pilot_scope": ("exact_client_validated_edr_organization" if scoped
+                            else "aot_exact_endpoint_exact_agent"),
+            **({"client_context_selector": "jason_client_id",
+                "scan_approval_policy": "per_run"} if scoped else {}),
             "logical_secret": DATTO_EDR_EXECUTION_LOGICAL_SECRET,
             "activation_state": "datto_edr_scan_source_only_not_activated",
         },
@@ -229,13 +246,12 @@ def register_datto_edr_scan_runtime_foundation(
     providers: ExecutionProviderRegistryService,
     now: datetime,
 ) -> DattoEdrScanActivationState:
-    capabilities.register(_capability_definition(now=now))
+    profile = _configured_scan_profile()
+    capabilities.register(_capability_definition(
+        now=now, scoped=profile == DATTO_EDR_TECHNICIAN_SCAN_PROFILE))
     providers.register(_provider(now=now))
-    profile = os.getenv(DATTO_EDR_SCAN_PROFILE_ENV, "").strip().casefold()
     if not profile:
         return DattoEdrScanActivationState("", False, (), ())
-    if profile != DATTO_EDR_SCAN_PROFILE:
-        raise DattoEdrScanActivationError("unsupported Datto EDR scan MCP profile")
     capabilities.set_lifecycle(
         capability_name=ENDPOINT_SECURITY_SCAN_START,
         version="1.0",
@@ -285,6 +301,7 @@ class _PreparedDattoEdrScan:
     payload: Mapping[str, Any]
     api_url: str
     api_token: str
+    client_organization_id: str | None = None
 
 
 class DattoEdrScanConnector:
@@ -297,10 +314,37 @@ class DattoEdrScanConnector:
         secrets: SecretResolver,
         transport: HttpTransport,
         audit: AuditSink,
+        boundaries: ClientBoundaryRepository | None = None,
+        scoped: bool = False,
     ) -> None:
         self._secrets = secrets
         self._transport = transport
         self._audit = audit
+        self._boundaries = boundaries
+        self._scoped = scoped
+
+    def _client_organization_id(self, context: ConnectorContext) -> str | None:
+        if not self._scoped:
+            return None
+        client_id = context.client_id
+        if context.organization_id != "aot" or not client_id or self._boundaries is None:
+            raise ConnectorAuthorizationError("DATTO_EDR_EXACT_CLIENT_BOUNDARY_REQUIRED")
+        boundary = self._boundaries.find_active_for_client(
+            client_id=client_id, provider=DATTO_EDR_BOUNDARY_PROVIDER)
+        if (boundary is None or boundary.status != BoundaryStatus.VALIDATED
+                or boundary.client_id != client_id or boundary.provider != DATTO_EDR_BOUNDARY_PROVIDER
+                or boundary.validated_at is None or not boundary.external_tenant_id.strip()
+                or boundary.external_scope_ids):
+            # Only independently validated whole-organization boundaries are
+            # supported. A location-scoped mapping must not widen to the org.
+            raise ConnectorAuthorizationError("DATTO_EDR_VALIDATED_ORGANIZATION_BOUNDARY_REQUIRED")
+        reverse = self._boundaries.find_active_for_external_tenant(
+            provider=DATTO_EDR_BOUNDARY_PROVIDER,
+            external_tenant_id=boundary.external_tenant_id)
+        if (reverse is None or reverse.id != boundary.id or reverse.client_id != client_id
+                or reverse.status != BoundaryStatus.VALIDATED):
+            raise ConnectorAuthorizationError("DATTO_EDR_ORGANIZATION_BOUNDARY_CONFLICT")
+        return boundary.external_tenant_id
 
     def prepare_governed_execution(
         self, request: ConnectorRequest
@@ -320,6 +364,7 @@ class DattoEdrScanConnector:
         if set(request.arguments) - {"resource_id", "agent_id", "scan_type"}:
             raise ValueError("unsupported Datto EDR scan arguments")
 
+        client_organization_id = self._client_organization_id(request.context)
         credentials = self._secrets.resolve(
             DATTO_EDR_EXECUTION_LOGICAL_SECRET, request.context
         )
@@ -328,8 +373,11 @@ class DattoEdrScanConnector:
         if not api_url or not api_token:
             raise ValueError("Datto EDR credential is incomplete")
 
+        where = {"id": agent_id}
+        if client_organization_id is not None:
+            where["organizationId"] = client_organization_id
         filter_json = json.dumps(
-            {"where": {"id": agent_id}, "limit": 2},
+            {"where": where, "limit": 2},
             separators=(",", ":"),
         )
         before = self._transport.request(
@@ -347,6 +395,8 @@ class DattoEdrScanConnector:
             raise DattoEdrScanVerificationError("agent pre-read ID mismatch")
         if str(agent.get("deviceId") or "") != resource_id:
             raise DattoEdrScanVerificationError("agent pre-read device UID mismatch")
+        if client_organization_id is not None and str(agent.get("organizationId") or "") != client_organization_id:
+            raise DattoEdrScanVerificationError("agent pre-read client organization mismatch")
         if agent.get("hasAvLicense") is not True or agent.get("dattoAvEnabled") is not True:
             raise DattoEdrScanVerificationError("Datto AV is not licensed and enabled")
         if str(agent.get("scanStatus") or "").casefold() == "in-progress":
@@ -386,6 +436,9 @@ class DattoEdrScanConnector:
                 "resource_id": resource_id,
                 "agent_id": agent_id,
                 "scan_type": scan_type,
+                **({"client_id": request.context.client_id,
+                    "edr_organization_id": client_organization_id}
+                   if client_organization_id is not None else {}),
             },
             symbolic_resolutions={},
             opaque=_PreparedDattoEdrScan(
@@ -398,6 +451,7 @@ class DattoEdrScanConnector:
                 payload=payload,
                 api_url=api_url,
                 api_token=api_token,
+                client_organization_id=client_organization_id,
             ),
         )
 
@@ -423,6 +477,12 @@ class DattoEdrScanConnector:
             "agent_id": opaque.agent_id,
             "scan_type": opaque.scan_type,
         }
+        current_organization_id = self._client_organization_id(request.context)
+        if current_organization_id != opaque.client_organization_id:
+            raise ConnectorAuthorizationError("DATTO_EDR_ORGANIZATION_BOUNDARY_CHANGED")
+        if current_organization_id is not None:
+            expected_parameters.update({"client_id": request.context.client_id,
+                                        "edr_organization_id": current_organization_id})
         if expected_parameters != dict(prepared_execution.parameters):
             raise PermissionError("prepared Datto EDR scan parameters changed")
 
@@ -483,7 +543,11 @@ def build_datto_edr_scan_invoker(
     openbao_url: str,
     transport: HttpTransport,
     audit: AuditSink,
+    boundaries: ClientBoundaryRepository | None = None,
 ) -> CapabilityInvoker:
+    scoped = _configured_scan_profile() == DATTO_EDR_TECHNICIAN_SCAN_PROFILE
+    if scoped and boundaries is None:
+        raise DattoEdrScanActivationError("technician scan profile requires the existing client boundary repository")
     secrets = OpenBaoSecretResolver(
         base_url=openbao_url,
         role_id_path=DEFAULT_ROLE_ID_PATH,
@@ -493,6 +557,8 @@ def build_datto_edr_scan_invoker(
         secrets=secrets,
         transport=transport,
         audit=audit,
+        boundaries=boundaries,
+        scoped=scoped,
     )
     return GovernedConnectorCapabilityInvoker(
         connectors={DATTO_EDR_SCAN_PROVIDER: connector},
