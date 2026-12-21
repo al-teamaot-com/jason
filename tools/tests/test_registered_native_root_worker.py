@@ -177,6 +177,13 @@ def test_prepare_is_review_only_and_rejects_unregistered_authority(tmp_path, mon
         assert store.reviewed_offer("coordinated-controller")["scope"]==scope
         assert calls==[dict(installer_sha="a"*40,candidate_sha="b"*40,reviewed_sha="e"*40,
                             rollback_sha="c"*40,policy_digest="d"*64)]
+        helper = dict(msg, action_id="UPGRADE-COORDINATED-DEPLOY-HELPER",
+                      scope_schema_id="coordinated-deploy-helper-v1")
+        with pytest.raises(PermissionError, match="NOT_REGISTERED"):
+            worker.process(dict(helper, scope_schema_id="wrong"), config, ctx)
+        assert len(calls) == 1
+        worker.process(helper, config, ctx)
+        assert calls[-1] == dict(calls[0], helper=True)
         assert not list(Path(temp).glob("planapproval-*"))
 
 

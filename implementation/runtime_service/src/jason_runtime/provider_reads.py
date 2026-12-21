@@ -554,9 +554,11 @@ def build_provider_read_invoker(
         delegate=canonical,
         bindings=effective_bindings,
     )
+    from .client_boundary_enrollment_policy import enrollment_company_scope
     autotask_authorized = AutotaskImpersonationInformationAuthorizer(
         delegate=source_authorized,
         bindings=effective_bindings,
+        enrollment_company=enrollment_company_scope,
     )
     governed_provider_reads: CapabilityInvoker = MicrosoftGraphInformationAuthorizer(
         delegate=autotask_authorized,
