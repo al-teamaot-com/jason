@@ -173,3 +173,16 @@ def test_unadmitted_scope_is_inert(tmp_path):
     with pytest.raises(PermissionError, match="not enrolled"):
         env.workflow.submit()
     assert current(env) is None and env.writer_opens == 0
+
+
+@pytest.mark.parametrize("seconds, writes", [(1, 0), (900, 1)])
+def test_separately_admitted_mapping_authority_must_remain_current(tmp_path, seconds, writes):
+    env = environment(tmp_path)
+    original = env.grants.get(CAPABILITY + ":worker")
+    env.grants.revoke(original.grant_id)
+    env.grants.put(replace(original, grant_id="independently-approved-fixture",
+                           effective_from=env.now, effective_until=env.now + timedelta(seconds=seconds)))
+    approve(env, env.workflow.submit())
+    assert env.grants.get(original.grant_id).status == "revoked"
+    assert env.writer_opens == writes
+    assert bool(current(env)) == bool(writes)
