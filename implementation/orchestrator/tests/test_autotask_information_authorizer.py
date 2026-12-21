@@ -873,3 +873,9 @@ def test_enrollment_releases_only_one_configured_active_company(monkeypatch):
                     {"pageDetails": None}):
         denied = invoke(output=dict(raw, data=dict(raw["data"], **changes)))
         assert not denied.information_authorization.require_allowed(InformationAction.RELEASE).allowed
+    for changes in ({"provider": "other"}, {"provider_capability": "autotask.company.read"}):
+        denied = invoke(output=dict(raw, **changes))
+        assert not denied.information_authorization.require_allowed(InformationAction.RELEASE).allowed
+    unconfigured = AutotaskImpersonationInformationAuthorizer(delegate=_Delegate(raw))
+    denied = unconfigured.invoke(request=request, resolution=_resolution(cap))
+    assert not denied.information_authorization.require_allowed(InformationAction.RELEASE).allowed
