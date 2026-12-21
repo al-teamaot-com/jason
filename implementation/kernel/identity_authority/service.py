@@ -88,6 +88,9 @@ class IdentityAuthorityService:
     context_lifetime: timedelta = timedelta(minutes=5)
     clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc)
 
+    # Separate opt-in for exact client grants. Organization resolvers retain their boundary.
+    client_group_subject_resolver: GroupSubjectResolver | None = None
+
     def evaluate(self, request: AuthorityRequest) -> AuthorityDecision:
         now = self._now()
         identity = self.identities.get(request.principal_id)
@@ -109,11 +112,13 @@ class IdentityAuthorityService:
 
         policy_subject = f"organization:{request.organization_id}"
         try:
+            resolver = (self.group_subject_resolver if request.client_id is None
+                        else self.client_group_subject_resolver)
             verified_groups = (
-                self.group_subject_resolver.subjects_for(
+                resolver.subjects_for(
                     request=request, identity=identity,
                 )
-                if self.group_subject_resolver is not None else ()
+                if resolver is not None else ()
             )
         except Exception:
             # Unavailable/denied directory reads never grant group authority.
@@ -124,7 +129,10 @@ class IdentityAuthorityService:
             from uuid import UUID
             if (not isinstance(verified_groups, tuple)
                     or request.authentication_assurance != "entra-oauth-bearer"
-                    or request.client_id is not None
+                    or (request.client_id is not None and (not isinstance(request.client_id, str)
+                        or not request.client_id.strip() or request.client_id.strip() != request.client_id
+                        or request.requested_mode is not PermissionMode.EXECUTE
+                        or any(c in request.client_id for c in "*?[]")))
                     or identity.identity_type != "human"
                     or len(verified_groups) > 4
                     or len(verified_groups) != len(set(verified_groups))):
@@ -224,6 +232,9 @@ class IdentityAuthorityService:
 
         capability_matches = grant.capability == request.capability
 
+        if grant.subject_id in verified_groups and request.client_id is not None:
+            if not capability_matches or grant.permission is not PermissionMode.EXECUTE:
+                return False
         if not capability_matches and self.capability_matcher is not None:
             capability_matches = self.capability_matcher.matches(
                 grant=grant,
