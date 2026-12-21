@@ -105,6 +105,14 @@ def load_installed_policy():
         raise PermissionError("boundary enrollment policy unavailable or invalid") from exc
 
 
+def enrollment_company_scope(client_id: str) -> tuple[int, str] | None:
+    """Resolve the exact client from the existing root-owned proof policy."""
+    policy = load_installed_policy()
+    if policy is None or not policy.enabled or policy.mapping.client_id != client_id:
+        return None
+    return policy.proof.company_id, policy.proof.company_name
+
+
 def _record(result, capability, provider, provider_capability):
     if (not isinstance(result, Mapping) or result.get("status") != "succeeded"
             or result.get("stage") != "completed" or result.get("capability") != capability
