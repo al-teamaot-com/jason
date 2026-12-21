@@ -485,3 +485,18 @@ def test_disabled_example_covers_all_four_existing_activity_grant_contracts():
         assert name in catalog
         definition = replace(catalog[name], lifecycle_status=CapabilityLifecycle.ACTIVE)
         assert reviewed.allows(definition, permission, "service"), (name, definition.metadata)
+
+
+def test_new_signed_lease_does_not_overwrite_revoked_authority(tmp_path):
+    env = environment(tmp_path)
+    first = create(env)
+    approve(env, first)
+    approve(env, env.workflow.revoke(grant_id=first["grant_id"]))
+    second = create(env)
+    assert second["grant_id"] != first["grant_id"]
+    assert env.grants.get(second["grant_id"]) is None
+    approve(env, second)
+    assert env.grants.get(first["grant_id"]).status == "revoked"
+    renewed = env.grants.get(second["grant_id"])
+    assert renewed.status == "active" and renewed.client_id == "client-test"
+    assert renewed.effective_until - renewed.effective_from == timedelta(minutes=30)
