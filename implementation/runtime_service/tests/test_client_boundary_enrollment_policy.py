@@ -75,6 +75,17 @@ class ProofTests(unittest.TestCase):
         with self.assertRaises(PermissionError): self.verifier()(self.mapping)
         self.assertEqual(len(self.calls), 1)
 
+    def test_company_scope_requires_current_enabled_client(self):
+        from unittest.mock import patch
+        from jason_runtime.client_boundary_enrollment_policy import enrollment_company_scope
+        with patch("jason_runtime.client_boundary_enrollment_policy.load_installed_policy") as read:
+            read.return_value = self.policy
+            self.assertEqual(enrollment_company_scope("client-fixture"), (0, "Fixture Company"))
+            self.assertIsNone(enrollment_company_scope("foreign"))
+            for policy in (None, replace(self.policy, enabled=False)):
+                read.return_value = policy
+                self.assertIsNone(enrollment_company_scope("client-fixture"))
+
     def test_rmm_site_conflict_rejected(self):
         self.responses["endpoint.device.read"]["evidence"]["record"]["siteUid"] = "other"
         with self.assertRaises(PermissionError): self.verifier()(self.mapping)

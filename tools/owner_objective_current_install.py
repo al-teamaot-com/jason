@@ -28,6 +28,12 @@ import time
 
 BUNDLE = Path(__file__).resolve().parents[1]
 ROOT_EMERGENCY_LINEAGE = Path("/var/lib/jason-owner-release/objectives/emergency-3file-owner-approved-20261208")
+# Immutable historical evidence, never a grant or a default for future releases.
+ADMIN_AUDIT = Path("/var/lib/jason/openclaw/release-manager/root-operator-approvals/"
+                   "release-53dc118dd77b76ac-administrator-led.json")
+ADMIN_AUDIT_SHA256 = "088a1ab1842e7d731d39f2e5db03ef38c64073cdbf9cb634f579d96c6b6a5bce"
+ADMIN_PACKET_SHA256 = "579ab8cc8d8b42158a6666ca87f33fd482ed3f92c205f3225791e87c53bcb436"
+ADMIN_MESSAGE_SHA256 = "d9c0fbba109f8d64d0a48a53d969239e1495296abcd6d0726688349dc08e1979"
 REPO = Path("/var/lib/jason-scoped-backport/coordinated/source.git")
 NATIVE = Path("/usr/local/lib/jason/scoped-backport")
 AL = ("/usr/sbin/runuser","-u","al","--")
@@ -157,6 +163,76 @@ def read(path, uid, mode, maximum=1_000_000, empty=False, *, fixed_read=False):
         raw=stream.read(maximum+1)
     need(len(raw)==m.st_size,"FILE_CHANGED")
     return raw
+
+
+
+def _read_policy_audit():
+    # The release-manager ancestor is service-owned. Require the fixed Root
+    # directory, private file identity and the independently reviewed byte pin.
+    directory = ADMIN_AUDIT.parent.lstat()
+    need(stat.S_ISDIR(directory.st_mode) and directory.st_uid == directory.st_gid == 0
+         and stat.S_IMODE(directory.st_mode) == 0o700, "ADMIN_AUDIT_DIRECTORY")
+    mode = stat.S_IMODE(ADMIN_AUDIT.lstat().st_mode)
+    need(mode in (0o400, 0o600), "ADMIN_AUDIT_MODE")
+    raw = read(ADMIN_AUDIT, 0, mode, fixed_read=True, maximum=262144)
+    need(sha256(raw).hexdigest() == ADMIN_AUDIT_SHA256, "ADMIN_AUDIT_PIN")
+    return raw
+
+
+# Only the four reviewed unsigned enrollments can use the prior policy.
+# These hashes identify historical evidence and confer no execution rights.
+_PRIOR_ENROLLMENTS = frozenset({
+    "8a27151d543cc488dd93757368b5ca242a009d81935401b41e021070e7120c83",
+    "4a164d3ccc03846dde8bc025313a06d1d823a7b6d51515167c5583432389276e",
+    "9e2e7a972ba152a10095822cc365e20a6a6b4c399d9929d4c0e11533551e11ea",
+    "cd9f417c2ca84a20349f0c02c72584196ff76227e481085aa807320b5c642158",
+})
+
+
+def _orphan_policy_matches(recorded, live, enrollment_hash, unchanged):
+    if recorded == live:
+        return True
+    if (enrollment_hash not in _PRIOR_ENROLLMENTS or not unchanged
+            or unchanged.get(str(ADMIN_AUDIT)) != ADMIN_AUDIT_SHA256):
+        return False
+    # The predecessor verified this exact transition. Recheck its pinned bytes
+    # both at inspection and at the final settlement before mutation.
+    audit = json.loads(_read_policy_audit())
+    keys = [k for k, v in audit["replacement_policy_hashes"].items() if v == live]
+    return len(keys) == 1 and audit["original_policy_hashes"][keys[0]] == recorded
+
+
+def _verify_policy_transition(p, observed, targets):
+    """Reconstruct both prior JSON images without changing the live files."""
+    audit = json.loads(_read_policy_audit())
+    need(ADMIN_AUDIT.name == audit["release_id"] + "-administrator-led.json"
+         and audit["packet_sha256"] == ADMIN_PACKET_SHA256
+         and audit["owner_entra_id"] == p.OWNER_OID
+         and p.hash_bytes(str(audit["owner_message_id"]).encode()) == ADMIN_MESSAGE_SHA256
+         and audit["native_eligibility_not_claimed"] is True
+         and audit["native_approval_registration_verified"] is True
+         and audit["status"] == "deployed_pending_provider_write_canary",
+         "ADMIN_POLICY_HISTORY")
+    paths = (p.CONFIG, p.REGISTRATION)
+    live = p.hash_bytes(read(p.APPROVAL_POLICY, 1000, 0o600))
+    original = audit["original_policy_hashes"]
+    replacement = audit["replacement_policy_hashes"]
+    need(type(original) is dict and type(replacement) is dict
+         and len(original) == 3 and original.keys() == replacement.keys()
+         and all(isinstance(v, str) for v in (*original.values(), *replacement.values()))
+         and len(set(replacement.values())) == 3
+         and set(replacement.values()) == {live, *(p.hash_bytes(observed[f]) for f in paths)},
+         "ADMIN_POLICY_AFTER")
+    prior = original[next(k for k in replacement if replacement[k] == live)]
+    need(re.fullmatch(r"[0-9a-f]{64}", prior) and prior != live, "ADMIN_POLICY_BEFORE")
+    for path in paths:
+        raw = observed[path]
+        old = targets[path]["after_sha256"]
+        key = next(k for k in replacement if replacement[k] == p.hash_bytes(raw))
+        need(original[key] == old and json.loads(raw)["policy_digest"] == live
+             and raw.count(live.encode()) == 1
+             and p.hash_bytes(raw.replace(live.encode(), prior.encode())) == old,
+             "ADMIN_POLICY_ONLY_DIGEST_CHANGED")
 
 
 def sync(path):
@@ -1170,10 +1246,15 @@ class RefreshHost(Host):
                          and re.fullmatch(r"[0-9a-f]{64}", target[key])
                          for key in ("before_sha256", "after_sha256"))
                  and target["before_sha256"] != target["after_sha256"]
-                 and target["after_sha256"] == p.hash_bytes(observed[path]),
+                 and (path in (p.CONFIG, p.REGISTRATION)
+                      or target["after_sha256"] == p.hash_bytes(observed[path])),
                  "EMERGENCY_LINEAGE_EXACT_FILES")
             targets_by_path[path] = target
         need(set(targets_by_path) == expected, "EMERGENCY_LINEAGE_TARGET_SET")
+        changed = {f for f in expected if targets_by_path[f]["after_sha256"] != p.hash_bytes(observed[f])}
+        if changed:
+            need(changed == {p.CONFIG, p.REGISTRATION}, "EMERGENCY_LINEAGE_EXACT_FILES")
+            _verify_policy_transition(p, observed, targets_by_path)
         candidates = []
         for path in p.LEDGER.iterdir():
             match = re.fullmatch(r"([0-9a-f]{64})\.intent\.json", path.name)
@@ -1213,6 +1294,7 @@ class RefreshHost(Host):
             candidates.append(scope_key)
         need(len(candidates) == 1, "EMERGENCY_LINEAGE_UNIQUE_PREDECESSOR")
         return candidates[0], {
+            **({str(ADMIN_AUDIT): ADMIN_AUDIT_SHA256} if changed else {}),
             str(intent_path): p.hash_bytes(intent_raw),
             str(result_path): p.hash_bytes(result_raw),
         }
@@ -1234,7 +1316,27 @@ class RefreshHost(Host):
         need(Path(anchor.__file__) == entry, "ORIGINAL_INSTALLED_ANCHOR_PATH")
         return anchor
 
-    def _initial_teams_predecessor(self, row):
+    @staticmethod
+    def _verify_history_policy(p, before, current, ports, evidence):
+        historical = before["policy_digest"]
+        need(re.fullmatch(r"[0-9a-f]{64}", historical)
+             and historical == evidence["policy_digest"]
+             == evidence["unchanged_files"][str(p.APPROVAL_POLICY)],
+             "INITIAL_HISTORY_POLICY_PIN")
+        need(ports["policy_digest"] == current["policy_digest"]
+             and current["policy_path"] == str(p.APPROVAL_POLICY)
+             and current["policy_digest"] == p.hash_bytes(read(p.APPROVAL_POLICY, 1000, 0o600)),
+             "INITIAL_CURRENT_POLICY_PIN")
+        # Preserve the original gateway and identity checks even after a
+        # separately registered change to the universal approval policy.
+        keys = ("gateway_keys", "tenant_id", "owner_oid", "owner_identity_id",
+                "requester_identity_id", "authority_db", "bindings_db",
+                "activation_path", "operations", "policy_path")
+        need(all(before[key] == current[key] for key in keys)
+             and p.registration_for(before)["contracts"] == p.registration_for(current)["contracts"],
+             "INITIAL_HISTORY_TRUST_CHANGED")
+
+    def _initial_teams_predecessor(self, row, *, observed_config=None):
         """Read the original typed Teams history, never mint or reuse authority."""
         # Historical signed Teams verification imports its already installed
         # native transport. An isolated sealed installer omits that namespace;
@@ -1258,7 +1360,14 @@ class RefreshHost(Host):
         # the independent installed Root store still verifies the original
         # Teams decision, immutable scope, Owner binding and terminal result.
         before = json.loads(next(f.before for f in plan.files if f.path == p.CONFIG))
-        _, store, ports = fixed.context(p,pins,retained_config=before)
+        if observed_config is None or before["policy_digest"] == observed_config["policy_digest"]:
+            _, store, ports = fixed.context(p, pins, retained_config=before)
+        else:
+            # Only a separately registered transition can select the live
+            # context. Never retry a failed signature or policy check.
+            current, store, ports = fixed.context(p, pins)
+            need(current == observed_config, "INITIAL_CURRENT_CONFIG_CHANGED")
+            self._verify_history_policy(p, before, current, ports, plan.evidence)
         owner_raw = read(p.OWNER_POLICY,0,0o444,maximum=32768)
         owner = signed.owner_from(owner_raw)
         need(p.hash_bytes(owner_raw) == plan.evidence["unchanged_files"][str(p.OWNER_POLICY)]
@@ -1295,7 +1404,7 @@ class RefreshHost(Host):
             if initial_action:
                 original_teams = row.get("authority_kind") == "verified_original_teams_initial_anchor"
                 if original_teams:
-                    initial_plan, reference, outcome = self._initial_teams_predecessor(row)
+                    initial_plan, reference, outcome = self._initial_teams_predecessor(row, observed_config=config)
                 else:
                     # Historical MCP records retain their original typed verifier.
                     # Neither family may be relabelled as the other's authority.
@@ -1954,11 +2063,64 @@ with r:
 """
 
 
-# Reuse the existing installed release/journal/peer verification unchanged.
+# Reuse the installed native journal and live peer verification.
 # A rollback restores the old contracts and preserves any late original native
 # request, so its readback intentionally does not require that request's state
 # to remain equal to the earlier review.
-INITIAL_PROTECTED_NATIVE_PROBE = REFRESH_PROBE.split(
+# Fixed historical inputs, not authority for a new deployment. Bind the
+# ordered journal, audit bytes, approval references and verified readback
+# together. Never accept "latest", caller-selected files or a partial chain.
+_INITIAL_HISTORY = """def verify_component_history():
+    import stat
+    def require(ok):
+        if not ok:
+            raise PermissionError('INITIAL_COMPONENT_HISTORY_MISMATCH')
+    def digest(raw):
+        return hashlib.sha256(raw).hexdigest()
+    def canonical(obj):
+        return json.dumps(obj, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()
+    folder = Path('/var/lib/jason/openclaw/release-manager/root-operator-approvals')
+    meta = folder.lstat()
+    require(folder.resolve(strict=True) == folder and stat.S_ISDIR(meta.st_mode)
+            and meta.st_uid == meta.st_gid == 0 and stat.S_IMODE(meta.st_mode) == 0o700)
+    journal_raw = w.root_read(journal, 0o600, maximum=16384)
+    require(json.loads(journal_raw) == j and j['outcome'] == 'production_components_verified')
+    rows = []
+    for rid in ('release-53dc118dd77b76ac', 'release-d81b7d2c66974408', 'release-449ddb77c7ff9521'):
+        raw = w.root_read(folder / (rid + '-administrator-led.json'), 0o600, maximum=262144)
+        record = json.loads(raw)
+        require(record['release_id'] == rid and record['native_eligibility_not_claimed'] is True)
+        if not rows:
+            require(record['previous_release_id'] == m['release_id'])
+            previous = record['previous_readback_sha256']
+            packet, message = record['packet_sha256'], record['owner_message_id']
+            first_result = record['root_component_readback_sha256']
+        else:
+            previous = record['original_readback_sha256']
+            packet, message = record['review_packet_sha256'], record['owner_teams_message_id']
+            if len(rows) == 1:
+                require(previous == first_result)
+            else:
+                prior = record['original_component_readback']
+                require(prior['release_id'] == rows[-1][0] and prior['manifest_sha256'] == rows[-1][-1]
+                        and digest(canonical(prior)) == previous)
+        rows.append([rid, digest(raw), packet, str(message), previous, record['manifest_sha256']])
+    live = l.readback._root_read(l.readback.READBACK)
+    require(json.loads(live) == effective and effective['release_id'] == rows[-1][0]
+            and effective['manifest_sha256'] == rows[-1][-1]
+            and record['new_readback_sha256'] == digest(live))
+    proof = [m['release_id'], digest(journal_raw), rows, digest(live)]
+    require(digest(canonical(proof)) == 'de92aba695e9f4b3a58bb5deb60710c0bc2c10339e68c419bbff4b123dd871ea')
+"""
+# Only initial inspection and its matching recovery projection may consume
+# this evidence. Leave REFRESH_PROBE and the native journal unchanged.
+_NATIVE_MATCH = "if j['outcome']=='production_components_verified':assert effective['release_id']==m['release_id']"
+need(REFRESH_PROBE.count(_NATIVE_MATCH) == 1, "INITIAL_NATIVE_MATCH_SITE")
+_INITIAL_SNAPSHOT = _INITIAL_HISTORY + REFRESH_PROBE.replace(
+    _NATIVE_MATCH, "if j['outcome']=='production_components_verified':\n"
+    "        if effective['release_id'] != m['release_id']: verify_component_history()", 1)
+
+INITIAL_PROTECTED_NATIVE_PROBE = _INITIAL_SNAPSHOT.split(
     "cfg=json.loads(w.root_read(w.CONFIG,0o600))", 1)[0] + """names=sorted(set(l.co.TARGET_ORDER)|set(l.co.ALWAYS_PROTECTED))
 peers={n:l.peer_snapshot(l.required_container(n),n) for n in names}
 assert all(row['running'] and not row['oom'] for n,row in peers.items() if n!='jason-pmv4-shadow-gateway')
@@ -2120,7 +2282,7 @@ def verified_exact_two_revoked(store,directory,status,auth,machines,cfg):
 """
 
 need(REFRESH_PROBE.count("store=RootObjectiveStore()") == 1, "INITIAL_FIXED_READBACK_PROBE")
-INITIAL_READONLY_NATIVE_PROBE = REFRESH_PROBE.replace("store=RootObjectiveStore()",
+INITIAL_READONLY_NATIVE_PROBE = _INITIAL_SNAPSHOT.replace("store=RootObjectiveStore()",
     "import fcntl,stat\nfrom contextlib import contextmanager\n" +
     INITIAL_READONLY_ROOT_STORE_CLASS + INITIAL_UNDELIVERED_PLAN_PROBE +
     INITIAL_EXACT_REVOKED_PROBE + "store=ReadOnlyStore()", 1).replace(
@@ -2819,7 +2981,7 @@ class InitialAnchorHost(RefreshHost):
         need(len(matches) == 1, "INITIAL_EXACT_SUCCESSFUL_ENROLLMENT")
         return matches[0]
 
-    def _settled(self, expected):
+    def _settled(self, expected, *, unchanged=None):
         p = self.p
         self._initial_own_delivery_id = None
         own_delivery_id = None
@@ -3318,8 +3480,9 @@ class InitialAnchorHost(RefreshHost):
                      and scope.get("organization_id") == "aot"
                      and scope.get("allowed_clients") == []
                      and scope.get("production_allowed") is True
-                     and scope.get("policy_digest") ==
-                         json.loads(read(p.CONFIG, 0, 0o600))["policy_digest"]
+                     and _orphan_policy_matches(
+                         scope.get("policy_digest"), json.loads(read(p.CONFIG, 0, 0o600))["policy_digest"],
+                         snapshot["records"]["enrollment.json"], unchanged)
                      and scope.get("allowed_capabilities") ==
                          [step.get("capability_name")]
                      and step.get("capability_name") in native_names
@@ -3575,7 +3738,7 @@ class InitialAnchorHost(RefreshHost):
         self._detect_fixed_bootstrap_claim(pins)
         native = self.native_observation()
         self._verify_native_component_release(native["effective"], consumers)
-        self._settled(native["retained_plans"])
+        self._settled(native["retained_plans"], unchanged=unchanged)
         native = self._native_before_own_delivery(native)
         evidence = dict(predecessor_scope=predecessor, policy_digest=cfg["policy_digest"],
             unchanged_files=unchanged, native=native, gates=self.gates(), enrollment_scope=enrollment,
@@ -3686,6 +3849,9 @@ class InitialAnchorHost(RefreshHost):
                  "INITIAL_ORIGINAL_ENROLLMENT_CHANGED")
         for name, digest in plan.evidence["unchanged_files"].items():
             path = Path(name)
+            if path == ADMIN_AUDIT:
+                need(p.hash_bytes(_read_policy_audit()) == digest, "INITIAL_PROTECTED_AUTHORITY_CHANGED")
+                continue
             if path == p.EXECUTOR_UNIT:
                 file = next(file for file in plan.files if file.path == path)
                 need(read(path, 0, 0o644) in (file.before, file.after), "INITIAL_EXECUTOR_CHANGED")
@@ -3755,7 +3921,8 @@ class InitialAnchorHost(RefreshHost):
             need(not self._consumer_exact(plan, name)[1]["running"], "INITIAL_CONSUMER_NOT_STOPPED")
         self._settle_initial_receipts(plan)
         if forward:
-            self._settled(plan.evidence["native"]["retained_plans"])
+            self._settled(plan.evidence["native"]["retained_plans"],
+                          unchanged=plan.evidence["unchanged_files"])
 
     def _mutation_fence(self, plan):
         """Do not switch contracts while an old issuer/executor can still run."""

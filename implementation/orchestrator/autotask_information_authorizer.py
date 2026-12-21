@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import os
-from typing import Any, Mapping, Protocol
+from typing import Any, Callable, Mapping, Protocol
 
 from connectors.autotask.impersonating_connector import (
     AUTOTASK_AUTH_MODE_IMPERSONATED,
@@ -374,6 +374,7 @@ class AutotaskImpersonationInformationAuthorizer:
 
     delegate: CapabilityInvoker
     bindings: TrustedPrincipalBindingResolver | None = None
+    enrollment_company: Callable[[str], tuple[int, str] | None] | None = None
 
     def invoke(
         self,
@@ -417,6 +418,45 @@ class AutotaskImpersonationInformationAuthorizer:
                     or request.organization_id != "aot"
                 ):
                     return invocation
+            if (resolution.capability_name == SERVICE_COMPANY_SEARCH
+                    and request.policy_ids == ("client-boundary-enrollment-proof-v1",)):
+                if (self.enrollment_company is None or not request.client_id
+                        or request.capability_name != SERVICE_COMPANY_SEARCH
+                        or request.organization_id != "aot" or request.requester_kind != "service"
+                        or request.principal_id != _AUTONOMOUS_SHADOW_PRINCIPAL
+                        or request.orchestration_mode is not OrchestrationMode.EXECUTE
+                        or request.permission_mode != "observe" or not request.authority_allowed
+                        or not request.authority_context_id):
+                    return invocation
+                scope = self.enrollment_company(request.client_id)
+                if scope is None:
+                    return invocation
+                company_id, name = scope
+                if (request.arguments != {"name": name, "page_size": 2}
+                        or type(request.arguments["page_size"]) is not int):
+                    return invocation
+                output = invocation.output
+                data = output.get("data") if isinstance(output, Mapping) else None
+                rows = data.get("items") if isinstance(data, Mapping) else None
+                page = data.get("pageDetails") if isinstance(data, Mapping) else None
+                if (not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], Mapping)
+                        or output.get("provider") != AUTOTASK_PROVIDER
+                        or output.get("provider_capability") != "autotask.company.search"
+                        or not isinstance(page, Mapping) or page.get("nextPageUrl")
+                        or type(page.get("count")) is not int or page["count"] != 1
+                        or type(rows[0].get("id")) is not int or rows[0]["id"] != company_id
+                        or rows[0].get("companyName") != name or rows[0].get("isActive") is not True):
+                    return invocation
+                # No raw address, billing, metadata or attachment fields leave this proof.
+                return InvocationResult(
+                    output={"provider": AUTOTASK_PROVIDER, "provider_capability": "autotask.company.search",
+                            "data": {"items": [{"id": company_id, "companyName": name, "isActive": True}]}},
+                    attempts=invocation.attempts, telemetry=invocation.telemetry,
+                    information_authorization=_authorized_autotask_envelope(
+                        capability_name=SERVICE_COMPANY_SEARCH, sensitive=False,
+                        basis=("jason_managed", "jkd001_authority_context",
+                               "central_orchestrator_governed_read", "client-boundary-enrollment-proof-v1")),
+                )
             if (
                 is_provider_health_canary_request(
                     request=request,
