@@ -837,3 +837,39 @@ def test_vulscan_notification_empty_history_requires_exact_bounded_ticket_query(
             request=request, resolution=_resolution(SERVICE_NOTIFICATION_HISTORY_SEARCH),
         ).information_authorization.require_allowed(InformationAction.RELEASE)
         assert decision.allowed is False
+
+
+def test_enrollment_releases_only_one_configured_active_company(monkeypatch):
+    from dataclasses import replace
+    from orchestrator.provider_read_capability_catalog import SERVICE_COMPANY_SEARCH as cap
+
+    monkeypatch.setenv(AUTOTASK_REQUESTER_AUTH_MODE_ENV, AUTOTASK_AUTH_MODE_JASON_MANAGED)
+    request = replace(_request(cap, principal_id="jason-autonomy-worker", requester_kind="service",
+                      policy_ids=("client-boundary-enrollment-proof-v1",)),
+                      client_id="fixture", arguments={"name": "Fixture", "page_size": 2})
+    row = {"id": 0, "companyName": "Fixture", "isActive": True}
+    raw = {"provider": "autotask", "provider_capability": "autotask.company.search",
+           "data": {"items": [dict(row, address1="private")], "pageDetails": {"count": 1}}}
+
+    def invoke(req=request, output=raw):
+        return AutotaskImpersonationInformationAuthorizer(
+            delegate=_Delegate(output),
+            enrollment_company=lambda client: (0, "Fixture") if client == "fixture" else None,
+        ).invoke(request=req, resolution=_resolution(cap))
+
+    result = invoke()
+    assert result.information_authorization.require_allowed(InformationAction.RELEASE).allowed
+    assert result.output == dict(raw, data={"items": [row]})
+    for changes in ({"principal_id": "other"}, {"client_id": "foreign"}, {"organization_id": "other"},
+                    {"policy_ids": ()}, {"permission_mode": "execute"}, {"authority_allowed": False},
+                    {"authority_context_id": None}, {"requester_kind": "human"},
+                    {"arguments": {"name": "Other", "page_size": 2}},
+                    {"arguments": dict(request.arguments, extra=True)}):
+        denied = invoke(replace(request, **changes))
+        assert not denied.information_authorization.require_allowed(InformationAction.RELEASE).allowed
+    for changes in ({"items": [dict(row, id=False)]}, {"items": [dict(row, id=1)]},
+                    {"items": [dict(row, companyName="Other")]}, {"items": [dict(row, isActive=False)]},
+                    {"items": [row, row]}, {"items": []}, {"pageDetails": {"count": 1, "nextPageUrl": "more"}},
+                    {"pageDetails": None}):
+        denied = invoke(output=dict(raw, data=dict(raw["data"], **changes)))
+        assert not denied.information_authorization.require_allowed(InformationAction.RELEASE).allowed
