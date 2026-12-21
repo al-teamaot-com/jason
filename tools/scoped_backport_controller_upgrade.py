@@ -12,10 +12,11 @@ import json
 from pathlib import Path
 from typing import Callable
 
-from tools.scoped_backport_coordinated_host import INSTALLED, POLICY, REUSABLE_POLICY_FIELDS
+from tools.scoped_backport_coordinated_host import INSTALLED, NATIVE, POLICY, REUSABLE_POLICY_FIELDS
 from tools.scoped_backport_release import deny, digest, require_sha
 
 ACTION = "upgrade_coordinated_controller_only"
+HELPER_ACTION = "upgrade_coordinated_deploy_helper_only"
 
 
 @dataclass(frozen=True)
@@ -34,7 +35,7 @@ class Upgrade:
 
     def scope(self) -> dict:
         return {
-            "action": ACTION,
+            "action": HELPER_ACTION if self.files[0].path == NATIVE else ACTION,
             "candidate_sha": self.candidate_sha,
             "rollback_sha": self.rollback_sha,
             "files": [
@@ -59,6 +60,7 @@ def plan_upgrade(
     rollback_controller: bytes,
     candidate_controller: bytes,
     installed_policy: bytes,
+    *, helper: bool = False,
 ) -> Upgrade:
     """Bind the replacement and exact rollback bytes without repinning readers."""
     require_sha(candidate_sha, "CONTROLLER_UPGRADE_CANDIDATE")
@@ -72,18 +74,19 @@ def plan_upgrade(
             or not isinstance(policy["file_sha256"], dict)):
         deny("CONTROLLER_UPGRADE_POLICY_INVALID")
 
+    key, path = ("native_deploy", NATIVE) if helper else ("host", INSTALLED)
     before_pin = sha256(installed_controller).hexdigest()
     after_pin = sha256(candidate_controller).hexdigest()
-    if (policy["file_sha256"].get("host") != before_pin
+    if (policy["file_sha256"].get(key) != before_pin
             or installed_policy.count(before_pin.encode()) != 1
             or before_pin == after_pin):
         deny("CONTROLLER_UPGRADE_HOST_PIN_MISMATCH")
     proposed = installed_policy.replace(before_pin.encode(), after_pin.encode(), 1)
-    expected = dict(policy, file_sha256={**policy["file_sha256"], "host": after_pin})
+    expected = dict(policy, file_sha256={**policy["file_sha256"], key: after_pin})
     if json.loads(proposed) != expected:
         deny("CONTROLLER_UPGRADE_POLICY_DELTA")
     return Upgrade(candidate_sha, rollback_sha, (
-        RootFile(INSTALLED, 0o444, installed_controller, candidate_controller),
+        RootFile(path, 0o444, installed_controller, candidate_controller),
         RootFile(POLICY, 0o600, installed_policy, proposed),
     ))
 

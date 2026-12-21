@@ -260,3 +260,42 @@ def test_verified_scoped_predecessor_checks_unchanged_peers(monkeypatch, change)
     else:
         with pytest.raises(ScopedBackportDenied):
             root.verify_successful_predecessor(manifest, journal)
+
+
+def test_helper_only_changes_native_pin_and_requires_matching_dependency(monkeypatch):
+    from tools import scoped_backport_controller_upgrade_root as root
+    from tools import pmv4_objective_controller_upgrade as binding
+    policy = json.loads(make_plan().files[1].before)
+    policy["file_sha256"]["native_deploy"] = sha256(b"old").hexdigest()
+    old = json.dumps(policy).encode()
+    data = {upgrade.NATIVE: b"old", upgrade.POLICY: old}
+    monkeypatch.setattr(root.live, "verify_installed_policy", lambda: policy)
+    monkeypatch.setattr(root.live, "exact_file", lambda path, **kw: data[path])
+    monkeypatch.setattr(root.live, "trusted_bytes", lambda path: b"projection")
+    src = {"a"*40+":tools/deploy_live_container.py": b"new",
+           "b"*40+":tools/deploy_live_container.py": b"old",
+           "a"*40+":tools/pmv4_mcp_projection.py": b"projection"}
+    monkeypatch.setattr(root, "git", lambda op, ref: src[ref])
+    plan = root.make_plan("a"*40, "b"*40, helper=True)
+    assert [f.path for f in plan.files] == [upgrade.NATIVE, upgrade.POLICY]
+    expected = deepcopy(policy)
+    expected["file_sha256"]["native_deploy"] = sha256(b"new").hexdigest()
+    assert json.loads(plan.files[1].after) == expected
+    assert plan.files[1].before == old
+    scope = dict(plan.scope(), installer_sha="c"*40, reviewed_sha="d"*40,
+                 release_policy_sha256="e"*64, prior_release_id="release-"+"f"*16)
+    assert scope["action"] == upgrade.HELPER_ACTION
+    assert binding.profile_for(scope, "f"*64).expected_steps()[0]["arguments"]["scope_sha256"] == root.digest(scope)
+    with pytest.raises(PermissionError):
+        binding.profile_for(scope, "f"*64, contract_version=binding.FINANCE_VERSION)
+    with pytest.raises(ScopedBackportDenied, match="TEAMS_REQUIRED"):
+        root.apply(plan, scope, None, None, None)
+    scope["files"][0]["path"] = str(upgrade.INSTALLED)
+    with pytest.raises(PermissionError):
+        binding.profile_for(scope, "f"*64)
+    data[upgrade.NATIVE] = b"other"
+    with pytest.raises(ScopedBackportDenied, match="ROLLBACK_MISMATCH"):
+        root.make_plan("a"*40, "b"*40, helper=True)
+    src["a"*40+":tools/pmv4_mcp_projection.py"] = b"different"
+    with pytest.raises(ScopedBackportDenied, match="PROJECTION_MISMATCH"):
+        root.make_plan("a"*40, "b"*40, helper=True)

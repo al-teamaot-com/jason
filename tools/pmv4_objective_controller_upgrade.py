@@ -69,7 +69,17 @@ def _finance_v2_scope(scope):
 
 
 def profile_for(scope, policy_digest, *, contract_version=VERSION):
-    need(isinstance(scope, dict) and scope.get("action") == upgrade.ACTION,
+    helper = isinstance(scope, dict) and scope.get("action") == upgrade.HELPER_ACTION
+    if helper:
+        files = scope.get("files")
+        need(contract_version == VERSION and isinstance(files, list) and len(files) == 2
+             and all(isinstance(f, dict) and f.get("path") == str(path) and f.get("mode") == mode
+                     and f.get("before_sha256") != f.get("after_sha256")
+                     and all(re.fullmatch("[0-9a-f]{64}", str(f.get(k, "")))
+                             for k in ("before_sha256", "after_sha256"))
+                     for f, (path, mode) in zip(files, ((upgrade.NATIVE, "0444"), (upgrade.POLICY, "0600")))),
+             "CONTROLLER_HELPER_EXACT_SCOPE")
+    need(isinstance(scope, dict) and (helper or scope.get("action") == upgrade.ACTION),
          "CONTROLLER_MAINTENANCE_ACTION")
     for name in ("candidate_sha", "rollback_sha", "installer_sha", "reviewed_sha"):
         require_sha(scope.get(name), "CONTROLLER_MAINTENANCE_" + name.upper())
@@ -88,10 +98,13 @@ def profile_for(scope, policy_digest, *, contract_version=VERSION):
         arguments.update(action_id=FINANCE_ACTION, scope_schema_id=FINANCE_SCOPE_SCHEMA)
     return ReviewedNativeProfile(
         COMPONENT, policy_digest,
-        ("Install the reviewed Lori-only Root release profile"
+        ("Repair the coordinated deployment rollback helper" if helper else
+         "Install the reviewed Lori-only Root release profile"
          if contract_version == FINANCE_VERSION else
          "Repair the coordinated release controller"),
-        ("Replace only the exact reviewed Lori-specific controller source and its pinned "
+        ("Replace only the reviewed deployment helper and its policy hash. Pause and restore "
+         "the two existing release listeners, verify peers and restore both files on failure."
+         if helper else "Replace only the exact reviewed Lori-specific controller source and its pinned "
          "file digest; pause and restore the two existing release listeners under the "
          "native lock, verify protected peers and exact rollback on failure."
          if contract_version == FINANCE_VERSION else
@@ -112,11 +125,13 @@ def profile_for(scope, policy_digest, *, contract_version=VERSION):
 
 
 def prepare_reviewed_scope(*, installer_sha, candidate_sha, reviewed_sha, rollback_sha,
-                           policy_digest, contract_version=VERSION):
+                           policy_digest, contract_version=VERSION, helper=False):
     """Prepare only Root-derived exact material, never authority."""
-    native.verified_teams_source(installer_sha, reviewed_sha, candidate_sha, rollback_sha)
+    need(not helper or contract_version == VERSION, "CONTROLLER_HELPER_VERSION")
+    options = {"helper": True} if helper else {}
+    native.verified_teams_source(installer_sha, reviewed_sha, candidate_sha, rollback_sha, **options)
     host, manifest = native.terminal_offer()
-    plan = native.make_plan(candidate_sha, rollback_sha)
+    plan = native.make_plan(candidate_sha, rollback_sha, **options)
     scope = native.maintenance_scope(plan, installer_sha, reviewed_sha, manifest)
     action = ControllerUpgradeObjective(scope, policy_digest, contract_version=contract_version)
     # Verify the actual installed handler, lock-independent live baseline, and
@@ -151,6 +166,7 @@ class ControllerUpgradeObjective:
     def __init__(self, scope, policy_digest, *, contract_version=VERSION):
         self._scope = deepcopy(scope)
         self._contract_version = contract_version
+        self._options = {"helper": True} if scope.get("action") == upgrade.HELPER_ACTION else {}
         self.profile = profile_for(self._scope, policy_digest, contract_version=contract_version)
 
     def _verify_source(self, *, historical=False):
@@ -159,7 +175,7 @@ class ControllerUpgradeObjective:
              "CONTROLLER_MAINTENANCE_INSTALLED_ROOT_REQUIRED")
         s = self._scope
         native.verified_teams_source(s["installer_sha"], s["reviewed_sha"],
-                                     s["candidate_sha"], s["rollback_sha"], historical=historical)
+                                     s["candidate_sha"], s["rollback_sha"], historical=historical, **self._options)
         need(native.live.trusted_bytes(ENTRY) ==
              native.git("show", s["installer_sha"] + ":" + SOURCE),
              "CONTROLLER_MAINTENANCE_HANDLER_SOURCE_CHANGED")
@@ -168,7 +184,7 @@ class ControllerUpgradeObjective:
         self._verify_source()
         s = self._scope
         host, manifest = native.terminal_offer()
-        plan = native.make_plan(s["candidate_sha"], s["rollback_sha"])
+        plan = native.make_plan(s["candidate_sha"], s["rollback_sha"], **self._options)
         need(native.maintenance_scope(plan, s["installer_sha"], s["reviewed_sha"], manifest)
              == s, "CONTROLLER_MAINTENANCE_SCOPE_CHANGED")
         intent, result = native.attempt_paths(digest(s))
@@ -250,10 +266,11 @@ class ControllerUpgradeObjective:
         need(isinstance(before, list) and len(before) == 2,
              "CONTROLLER_MAINTENANCE_BEFORE_IMAGES")
         old_controller, old_policy = [base64.b64decode(x, validate=True) for x in before]
+        source = native.source_for(scope)
         plan = upgrade.plan_upgrade(
             scope["candidate_sha"], scope["rollback_sha"], old_controller,
-            native.git("show", scope["rollback_sha"] + ":" + native.SOURCE),
-            native.git("show", scope["candidate_sha"] + ":" + native.SOURCE), old_policy)
+            native.git("show", scope["rollback_sha"] + ":" + source),
+            native.git("show", scope["candidate_sha"] + ":" + source), old_policy, **self._options)
         host, manifest = native.terminal_offer()
         with host.release_lock(manifest):
             need(native.maintenance_scope(plan, scope["installer_sha"], scope["reviewed_sha"],
