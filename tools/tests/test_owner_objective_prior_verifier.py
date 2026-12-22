@@ -98,7 +98,7 @@ sys.path[:0] = [str(root / name) for name in (
     "implementation/cap-007/src")]
 import pytest
 result = pytest.main(["-q", "-p", "no:cacheprovider", "--import-mode=importlib",
-                      "-c", str(root.parent / "pytest.ini"), "--confcutdir", str(root),
+                      "-c", str(root.parent / "pytest.ini"), "--noconftest", "--confcutdir", str(root),
                       str(root / "tools/tests/prior_verifier_cases.py")])
 for name, module in tuple(sys.modules.items()):
     if name.split(".")[0] in {"tools", "kernel", "orchestrator", "jason_openclaw",

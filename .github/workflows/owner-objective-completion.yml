@@ -61,7 +61,7 @@ jobs:
           cd "$RUNNER_TEMP"
           PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 "$RUNNER_TEMP/prior-verifier-venv/bin/python" -I -B -m pytest -q \
             -p no:cacheprovider --import-mode=importlib -c "$RUNNER_TEMP/prior-verifier.ini" \
-            --confcutdir "$GITHUB_WORKSPACE/tools/tests" "$GITHUB_WORKSPACE/tools/tests/test_owner_objective_prior_verifier.py"
+            --noconftest --confcutdir "$GITHUB_WORKSPACE/tools/tests" "$GITHUB_WORKSPACE/tools/tests/test_owner_objective_prior_verifier.py"
       - name: Install disposable test dependencies
         run: |
           python -m pip install -q pytest PyYAML jsonschema
