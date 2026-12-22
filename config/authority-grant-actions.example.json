@@ -1,0 +1,46 @@
+{
+  "schema_version": "1.0",
+  "policy_version": "finite-client-authority-source-proposal-v1",
+  "enabled": false,
+  "maximum_grant_seconds": 1800,
+  "subject_kinds": [
+    "service"
+  ],
+  "target_routes": [
+    {
+      "permission": "observe",
+      "risk_levels": [
+        "low",
+        "medium"
+      ],
+      "registry_metadata": {
+        "read_only": [
+          "true"
+        ],
+        "resource_types": [
+          "service_ticket,ticket",
+          "service_ticket_note,ticket_note,ticket"
+        ]
+      }
+    },
+    {
+      "permission": "execute",
+      "risk_levels": [
+        "high"
+      ],
+      "registry_metadata": {
+        "write_capability": [
+          "true"
+        ],
+        "resource_types": [
+          "service_ticket,ticket",
+          "service_ticket_note,ticket_note"
+        ],
+        "operation": [
+          "create",
+          "update"
+        ]
+      }
+    }
+  ]
+}
