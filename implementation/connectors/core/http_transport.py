@@ -174,6 +174,8 @@ class UrlLibJsonHttpTransport:
     in raised errors. HTTP response bodies are decoded only as JSON objects.
     """
 
+    follow_json_redirects = True
+
     def request(
         self,
         *,
@@ -216,7 +218,7 @@ class UrlLibJsonHttpTransport:
         deadline_limited = effective_timeout < timeout_seconds
         try:
             # A preauthenticated binary upload must never follow a redirect.
-            open_request = urlopen if binary_body is None else build_opener(_NoRedirect).open
+            open_request = urlopen if binary_body is None and self.follow_json_redirects else build_opener(_NoRedirect).open
             with open_request(request, timeout=effective_timeout) as response:
                 if binary_body is not None and response.status != 201:
                     raise ConnectorTransportError("binary create was not confirmed")

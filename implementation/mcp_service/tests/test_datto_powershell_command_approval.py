@@ -1,6 +1,15 @@
 from types import SimpleNamespace
 
+import pytest
+
 from jason_mcp import server
+
+
+@pytest.fixture(autouse=True)
+def isolated_ledger(monkeypatch, tmp_path):
+    ledger = server.SQLiteGovernedExecutionLedger(str(tmp_path / "approvals.sqlite3"))
+    ledger.initialize()
+    monkeypatch.setattr(server, "_governed_execution_ledger", lambda: ledger)
 
 
 UID = "8a1c153c-feee-41c5-9c9b-58a48e0214fe"
@@ -38,6 +47,14 @@ def set_scope(monkeypatch):
 
 
 def install_runtime(monkeypatch):
+    def catalog(*, capability_name, arguments):
+        assert capability_name == "automation.component.search"
+        return {"status": "succeeded", "evidence": {"data": {
+            "discovery_complete": True,
+            "resource_matches": [{"resource_id": UID, "name": NAME}],
+        }}}
+
+    monkeypatch.setattr(server, "_governed_read", catalog)
     approvals = []
     orchestrator_calls = []
 
