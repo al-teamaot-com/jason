@@ -314,6 +314,71 @@ def completed_teams_initial(gateway_case, tmp_path, monkeypatch):
         envelope=envelope, ports=ports, reads=reads, context_calls=context_calls)
 
 
+@pytest.mark.parametrize("fault", [
+    None, "maintenance_downgrade", "release_downgrade", "both_downgraded",
+    "controller_upgrade", "gateway", "extra_operation",
+    "missing_signature", "altered_signature", "revoked_owner", "wrong_policy",
+])
+def test_signed_upgrade_history_after_policy_change(completed_teams_initial, monkeypatch, fault):
+    """Exercise the original signed decision with a separately pinned current policy."""
+    from tools import owner_objective_maintenance_anchor as fixed
+
+    case = completed_teams_initial
+    current = json.loads(case["observed"][p.CONFIG])
+    policy = b"new independently registered policy"
+    current["policy_digest"] = p.hash_bytes(policy)
+    ports = dict(case["ports"], policy_digest=current["policy_digest"])
+    if fault in ("maintenance_downgrade", "both_downgraded"):
+        current["maintenance_contract_version"] = "1.0.0"
+    if fault in ("release_downgrade", "both_downgraded"):
+        current["production_release_contract_version"] = "1.0.0"
+    elif fault == "controller_upgrade":
+        current["controller_contract_version"] = "2.0.0"
+    elif fault == "gateway":
+        current["gateway_keys"] = []
+    elif fault == "extra_operation":
+        current["operations"].append("unauthorized")
+    elif fault in ("missing_signature", "altered_signature"):
+        path = case["store"]._plan(case["reference"]["approval_id"]) / "verified-decision.json"
+        if fault == "missing_signature":
+            path.unlink()
+        else:
+            decision = json.loads(path.read_bytes())
+            decision["signed_envelope"]["interaction"]["decision"] = "deny"
+            path.chmod(0o600)
+            case["save"](path, decision)
+            path.chmod(0o400)
+    elif fault == "revoked_owner":
+        ports["current_owner_identity"] = lambda *_: None
+    elif fault == "wrong_policy":
+        policy = b"unregistered"
+    original_read = native.old.read
+
+    def read(path, uid, mode, **kwargs):
+        if path == p.APPROVAL_POLICY:
+            assert (uid, mode) == (1000, 0o600)
+            return policy
+        return original_read(path, uid, mode, **kwargs)
+
+    monkeypatch.setattr(native.old, "read", read)
+    monkeypatch.setattr(fixed, "context", lambda module, pins: (current, case["store"], ports))
+
+    def verify():
+        return case["host"]._initial_teams_predecessor(case["row"], observed_config=current)
+
+    if fault is None:
+        plan, reference, outcome = verify()
+        assert plan == case["plan"] and reference == case["reference"]
+        assert outcome["status"] == "verified" and outcome["scope_sha256"] == plan.digest
+    elif fault in ("maintenance_downgrade", "release_downgrade", "both_downgraded",
+                   "gateway", "extra_operation"):
+        with pytest.raises(PermissionError, match="INITIAL_HISTORY_TRUST_CHANGED"):
+            verify()
+    else:
+        with pytest.raises((PermissionError, FileNotFoundError, ValueError)):
+            verify()
+
+
 def test_real_completed_teams_initial_is_a_verified_refresh_predecessor(completed_teams_initial):
     case = completed_teams_initial
     assert case["host"].predecessor(case["observed"]) == case["plan"].digest
