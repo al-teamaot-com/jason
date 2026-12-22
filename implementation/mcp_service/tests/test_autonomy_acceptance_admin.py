@@ -11,6 +11,9 @@ from autonomous_remediation.playbook_autonomy_approval import (
 from jason_mcp import server
 
 
+pytestmark = pytest.mark.usefixtures("legacy_owner_installation")
+
+
 class Audit:
     def __init__(self):
         self.events = []
