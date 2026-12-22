@@ -12,9 +12,6 @@ from kernel.identity_authority import (
 )
 
 
-pytestmark = pytest.mark.usefixtures("legacy_owner_installation")
-
-
 @pytest.fixture(autouse=True, params=("off", "enforced"))
 def shared_request_mode_preserves_authenticated_decision_contract(request, monkeypatch):
     # Shared provider-request routing does not invalidate a separate existing

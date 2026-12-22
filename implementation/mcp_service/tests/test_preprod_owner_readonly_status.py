@@ -8,9 +8,6 @@ OWNER_OID = "bee80bdc-ffb0-4c50-b453-c09d4d411f5f"
 OWNER_PRINCIPAL = "person-entra-bee80bdcffb04c50b453c09d4d411f5f"
 
 
-pytestmark = pytest.mark.usefixtures("legacy_owner_installation")
-
-
 def configure(monkeypatch, *, principal=OWNER_PRINCIPAL, oid=OWNER_OID,
               tenant=TENANT, assurance="entra-oauth-bearer", client_id=None):
     monkeypatch.setattr(server, "_authenticated_write_identity",

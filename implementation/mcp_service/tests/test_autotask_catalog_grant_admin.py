@@ -14,9 +14,6 @@ from kernel.identity_authority import (
 )
 
 
-pytestmark = pytest.mark.usefixtures("legacy_owner_installation")
-
-
 class Audit:
     def __init__(self):
         self.events = []

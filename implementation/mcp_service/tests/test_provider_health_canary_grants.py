@@ -1,14 +1,9 @@
 from types import SimpleNamespace
 
-import pytest
-
 from jason_mcp import server
 from kernel.identity_authority import (
     IdentityRecord, InMemoryAuthorityGrantRepository, InMemoryIdentityRepository
 )
-
-
-pytestmark = pytest.mark.usefixtures("legacy_owner_installation")
 
 
 class Audit:

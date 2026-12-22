@@ -88,7 +88,6 @@ def test_unknown_profile_denied(monkeypatch):
         server._authority_admin_owner()
 
 
-@pytest.mark.usefixtures("legacy_owner_installation")
 def test_legacy_profile_not_silently_switched_to_licensed_owner(monkeypatch):
     authenticated(monkeypatch, profile="", installed=False)
     with pytest.raises(PermissionError, match="AUTHORITY_GRANT_ADMIN_OWNER_REQUIRED"):
