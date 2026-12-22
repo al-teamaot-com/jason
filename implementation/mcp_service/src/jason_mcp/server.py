@@ -5040,52 +5040,25 @@ def grant_exact_authority(
     permission: str = "execute",
     approval_required: bool = True,
     client_id: str | None = None,
+    duration_seconds: int | None = None,
+    additional_grants: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Owner-only: add one exact authority grant; execute grants always require approval."""
+    """Request signed Owner Teams approval for one exact finite client grant.
+
+    Authenticated MCP ownership permits requesting a decision, never granting
+    authority. The existing Teams plan worker performs the approved change.
+    """
     try:
-        admin, organization = _authority_admin_owner()
         app = _runtime()
-        subject = _authority_grant_subject(app, subject_id, organization)
-        exact_capability = _exact_authority_capability(app, capability)
-        normalized_client = None if client_id is None or not str(client_id).strip() else str(client_id).strip()
-        if normalized_client is not None and any(x in normalized_client for x in ("*","?","[","]")):
-            raise ValueError("AUTHORITY_GRANT_EXACT_CLIENT_REQUIRED")
-        mode = _authority_permission(permission, approval_required)
-        grant_id = _authority_grant_id(
-            subject=subject, capability=exact_capability, organization=organization,
-            client_id=normalized_client, permission=mode, approval_required=approval_required,
-        )
-        repo = app.identity_authority.grants
-        candidate = AuthorityGrant(
-            grant_id=grant_id, subject_id=subject, capability=exact_capability,
-            organization_id=organization, client_id=normalized_client, permission=mode,
-            approval_required=approval_required, status="active",
-        )
-        existing = repo.get(grant_id)
-        if existing is not None:
-            if existing == candidate:
-                return {
-                    "status":"succeeded","idempotent":True,"grant_id":grant_id,
-                    "subject_id":subject,"capability":exact_capability,"permission":mode.value,
-                    "approval_required":approval_required,"client_id":normalized_client,
-                }
-            raise ValueError("AUTHORITY_GRANT_ID_CONFLICT")
-        _authority_grant_audit(
-            app=app,event_type="authority.grant.create.requested",admin_principal=admin,
-            organization=organization,capability=exact_capability,grant_id=grant_id,
-        )
-        repo.put(candidate)
-        _authority_grant_audit(
-            app=app,event_type="authority.grant.created",admin_principal=admin,
-            organization=organization,capability=exact_capability,grant_id=grant_id,
-        )
-    except (PermissionError, ValueError, RuntimeError) as exc:
-        return {"status":"rejected","error_code":str(exc)}
-    return {
-        "status":"succeeded","idempotent":False,"grant_id":grant_id,
-        "subject_id":subject,"capability":exact_capability,"permission":mode.value,
-        "approval_required":approval_required,"client_id":normalized_client,
-    }
+        _authority_admin_owner()
+        workflow = getattr(app, "authority_grant_workflow", None)
+        if workflow is None:
+            raise PermissionError("AUTHORITY_TEAMS_ENROLLMENT_NOT_INSTALLED")
+        return workflow.create(subject_id=subject_id, capability=capability,
+            permission=permission, approval_required=approval_required,
+            client_id=client_id, duration_seconds=duration_seconds, additional_grants=additional_grants)
+    except (PermissionError, ValueError, RuntimeError, KeyError) as exc:
+        return {"status": "rejected", "error_code": str(exc)}
 
 
 @mcp.tool()
@@ -5111,36 +5084,16 @@ def request_exact_client_boundary_enrollment() -> dict[str, Any]:
 
 @mcp.tool()
 def revoke_exact_authority_grant(grant_id: str) -> dict[str, Any]:
-    """Owner-only: revoke one exact Jason authority grant by grant ID."""
+    """Request signed Owner Teams approval to revoke one exact finite grant."""
     try:
-        admin, organization = _authority_admin_owner()
         app = _runtime()
-        requested = str(grant_id or "").strip()
-        if not requested:
-            raise ValueError("AUTHORITY_GRANT_ID_REQUIRED")
-        repo = app.identity_authority.grants
-        current = repo.get(requested)
-        if current is None:
-            raise ValueError("AUTHORITY_GRANT_NOT_FOUND")
-        if current.organization_id != organization:
-            raise PermissionError("AUTHORITY_GRANT_ORGANIZATION_MISMATCH")
-        _authority_grant_audit(
-            app=app,event_type="authority.grant.revoke.requested",admin_principal=admin,
-            organization=organization,capability=current.capability,grant_id=requested,
-        )
-        revoked = repo.revoke(requested)
-        if revoked is None:
-            raise ValueError("AUTHORITY_GRANT_NOT_FOUND")
-        _authority_grant_audit(
-            app=app,event_type="authority.grant.revoked",admin_principal=admin,
-            organization=organization,capability=revoked.capability,grant_id=requested,
-        )
-    except (PermissionError, ValueError, RuntimeError) as exc:
-        return {"status":"rejected","error_code":str(exc)}
-    return {
-        "status":"succeeded","grant_id":revoked.grant_id,"subject_id":revoked.subject_id,
-        "capability":revoked.capability,"status_after":revoked.status,
-    }
+        _authority_admin_owner()
+        workflow = getattr(app, "authority_grant_workflow", None)
+        if workflow is None:
+            raise PermissionError("AUTHORITY_TEAMS_ENROLLMENT_NOT_INSTALLED")
+        return workflow.revoke(grant_id=grant_id)
+    except (PermissionError, ValueError, RuntimeError, KeyError) as exc:
+        return {"status": "rejected", "error_code": str(exc)}
 
 
 def _active_autonomous_ticket_worker_promotion():
@@ -9255,6 +9208,7 @@ async def healthz(_request):
     actions = _active_action_capabilities()
     runtime = _runtime()
     native_readback = getattr(runtime, "native_approval_readback", None)
+    enrollment_readback = getattr(runtime, "authority_grant_enrollment_readback", None)
 
     return JSONResponse(
         {
@@ -9270,6 +9224,8 @@ async def healthz(_request):
             "mcp_path": "/mcp",
             **({"native_approval": dict(native_readback())}
                if native_readback is not None else {}),
+            **({"authority_grant_enrollment": dict(enrollment_readback())}
+               if enrollment_readback is not None else {}),
         }
     )
 
@@ -9755,9 +9711,30 @@ app.add_middleware(
 )
 
 
+def prepare_partner_pilot(**settings):
+    """Explicit trusted startup hook only. No environment-triggered activation."""
+    from jason_mcp.partner_pilot import HostedPilot
+    from orchestrator.partner_callback import CALLBACK
+    from urllib.parse import urlsplit
+
+    url = urlsplit(JASON_RESOURCE_URL)
+    if (url.scheme != "https" or url.netloc not in transport_security.allowed_hosts
+            or url.path != "/mcp" or url.query or url.fragment
+            or settings["application_id"].lower() == JASON_ENTRA_CLIENT_ID.lower()):
+        raise ValueError("Partner pilot requires the dedicated application and approved MCP origin")
+    return HostedPilot(app, home=JASON_ENTRA_TENANT_ID,
+                       redirect="https://" + url.netloc + CALLBACK, **settings)
+
+
 def main() -> None:
     import uvicorn
 
+    import sys
+    from jason_mcp.partner_activation import activate
+    try:
+        activate(sys.modules[__name__])
+    except Exception:
+        logger.error("Partner pilot unavailable; existing host configuration retained")
     uvicorn.run(
         app,
         host="0.0.0.0",
