@@ -4,6 +4,8 @@ on:
     paths:
       - 'tools/*objective*'
       - 'tools/tests/test_*objective*'
+      - 'tools/tests/prior_verifier_cases.py'
+      - 'tools/tests/administrator_history_fixture.py'
       - 'tools/tests/test_registered_native_root_worker.py'
       - 'tools/tests/test_registered_native_release_selection.py'
       - 'tools/tests/test_controller_dependency_closure.py'
@@ -51,6 +53,32 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      - name: Frozen prior-verifier proof (no candidate imports)
+        run: |
+          set -euo pipefail
+          # Freeze the outer driver too. A candidate must not control whether
+          # the independent recovery scenarios actually run.
+          driver_revision=59aa4a873fdef165f964e9e106f18e543227ceea
+          driver_sha256=6aa2e74caee6923e5c90c521634e61901e8d747e9896e0bd4817aaf3cda0397a
+          driver_path=tools/tests/test_owner_objective_prior_verifier.py
+          frozen="$RUNNER_TEMP/prior-verifier-source"
+          mkdir -m 0700 "$frozen"
+          git -C "$frozen" init --quiet --template=
+          # A data-only object store, never a checkout of candidate code.
+          git --no-replace-objects -C "$frozen" fetch --quiet --no-tags --no-write-fetch-head "$GITHUB_WORKSPACE" "$driver_revision"
+          mkdir -p "$frozen/tools/tests"
+          git --no-replace-objects -C "$frozen" cat-file blob "$driver_revision:$driver_path" > "$frozen/$driver_path"
+          printf '%s  %s\n' "$driver_sha256" "$frozen/$driver_path" | sha256sum --check --strict -
+          # Refuse a changed candidate driver instead of silently certifying it
+          # with an old proof. Any deliberate pin advance needs independent review.
+          git --no-replace-objects -C "$GITHUB_WORKSPACE" cat-file blob "HEAD:$driver_path" | cmp - "$frozen/$driver_path"
+          python -m venv "$RUNNER_TEMP/prior-verifier-venv"
+          "$RUNNER_TEMP/prior-verifier-venv/bin/python" -m pip install -q pytest cryptography PyYAML jsonschema
+          printf '[pytest]\n' > "$RUNNER_TEMP/prior-verifier.ini"
+          cd "$RUNNER_TEMP"
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 "$RUNNER_TEMP/prior-verifier-venv/bin/python" -I -B -m pytest -q \
+            -p no:cacheprovider --import-mode=importlib -c "$RUNNER_TEMP/prior-verifier.ini" \
+            --noconftest --confcutdir "$frozen/tools/tests" "$frozen/$driver_path"
       - name: Install disposable test dependencies
         run: |
           python -m pip install -q pytest PyYAML jsonschema

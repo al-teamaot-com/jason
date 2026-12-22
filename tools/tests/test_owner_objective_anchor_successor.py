@@ -78,6 +78,10 @@ def integrated_host(case, tmp_path, monkeypatch):
     verifier. Only native observations, UID custody and reviewed Git reads are
     supplied by the fixture; transaction and recovery methods are unmodified.
     """
+    return make_private_host(case, tmp_path, monkeypatch)
+
+
+def make_private_host(case, tmp_path, monkeypatch, *, prior=None):
     from tools import owner_objective_maintenance_anchor as anchor
     from tools import owner_objective_root_worker as worker
     args = plan_args()
@@ -101,10 +105,23 @@ def integrated_host(case, tmp_path, monkeypatch):
             if parent == tmp_path: break
             parent.chmod(0o755)
         path.write_bytes(raw); path.chmod(mode)
-    seed(s.BOOTSTRAP_PINS, args["bootstrap_pins"], 0o400)
-    seed(p.ANCHOR_CONFIG, args["before_pins"], 0o400)
     bootstrap_source = dict(args["source"])
     bootstrap_source[s.ENTRY] = bootstrap_source[s.ENTRY].removesuffix(SUCCESSOR_SUFFIX)
+    if prior is not None:
+        # Model an already independently admitted prior generation. Only
+        # disposable selectors are seeded, never a production enrollment.
+        bootstrap_source = prior.bootstrap
+        args["bootstrap_pins"] = p.canonical(dict(schema_version="1.0", source_sha="4" * 40,
+            files_sha256={k: p.hash_bytes(v) for k, v in bootstrap_source.items()}))
+        pins = dict(json.loads(args["before_pins"]), generation_id="3" * 40 + "-" + "a" * 24,
+            bootstrap_sha256=p.hash_bytes(args["bootstrap_pins"]),
+            files_sha256={k: p.hash_bytes(v) for k, v in prior.source.items()})
+        args["before_pins"] = p.canonical(pins)
+        for name, raw in prior.source.items():
+            seed(s.generation_root(pins) / name, raw, 0o444)
+        monkeypatch.setattr(anchor, "__file__", str(s.generation_root(pins) / s.ENTRY))
+    seed(s.BOOTSTRAP_PINS, args["bootstrap_pins"], 0o400)
+    seed(p.ANCHOR_CONFIG, args["before_pins"], 0o400)
     for name, raw in bootstrap_source.items(): seed(s.BOOTSTRAP_ROOT / name, raw, 0o444)
     cfg = json.loads(args["native_config"])
     unit = ("[Service]\nProtectSystem=strict\nRestart=on-failure\nReadWritePaths="
@@ -191,20 +208,23 @@ def integrated_host(case, tmp_path, monkeypatch):
         def preserved(self, config):
             assert config == cfg
             return {str(p.EXECUTOR_UNIT): p.hash_bytes(read(p.EXECUTOR_UNIT, 0, 0o644))}, []
-        def native_observation(self): return deepcopy(native)
+        def native_observation(self):
+            return super().native_observation() if prior is not None else deepcopy(native)
         def gates(self): return deepcopy(gates)
     def factory(candidate, reviewed):
         host = PrivateNativeHost(candidate, reviewed); hosts.append(host); return host
     monkeypatch.setattr(s, "AnchorSuccessorHost", factory)
-    plan = factory(args["source_sha"], args["reviewed_sha"]).inspect()
-    decision, clock, ports = make_signed(case, tmp_path, plan)
-    store = decision.store; shared.update(store=store, ports=ports)
     def run(*argv, **kwargs):
+        if prior is not None and argv[3] == "-c":
+            return prior.observe(*argv[4:])
         assert locked[0] and argv == ("/usr/bin/python3", "-I", "-B", str(plan.target / s.ENTRY), "generation-proof")
         assert kwargs == {"timeout": 180}
         event("candidate-proof")
         return p.canonical(s.generation_proof(json.loads(read(p.ANCHOR_CONFIG, 0, 0o400))))
     monkeypatch.setattr(s.install, "run", run)
+    plan = factory(args["source_sha"], args["reviewed_sha"]).inspect()
+    decision, clock, ports = make_signed(case, tmp_path, plan)
+    store = decision.store; shared.update(store=store, ports=ports)
     monkeypatch.setattr(worker, "admitted_maintenance_pairs", lambda: frozenset(
         (row["action_id"], row["scope_schema_id"]) for row in anchor.maintenance_catalogue(verified()[0])["actions"]))
     original_init = RootObjectiveStore.__init__
