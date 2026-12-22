@@ -78,8 +78,9 @@ class Scope:
                 and self.final_map_sha256 == digest(canonical(after["files_sha256"]))
                 and self.observer_map_sha256 not in (digest(canonical(before["files_sha256"])), self.final_map_sha256),
                 "EXACT_CLOSURES")
-        require(all(x in after["admitted_actions"] for x in before["admitted_actions"]),
-                "PRESERVE_ACTIONS")
+        require(isinstance(before["admitted_actions"], list)
+                and after["admitted_actions"] == before["admitted_actions"],
+                "EXACT_UNCHANGED_ACTIONS")
         require(self.before_pins == canonical(before) and self.after_pins == canonical(after),
                 "CANONICAL_SELECTORS")
         return self
@@ -152,6 +153,14 @@ class Host(Protocol):
     def quiesce(self, scope: Scope) -> None: ...
     def stage_exact_final(self, scope: Scope) -> None: ...
     def verify_staged(self, scope: Scope) -> None: ...
+    def verify_rollback_staging(self, scope: Scope) -> None:
+        """Read-only check: absent or fully verified exact staging in original custody.
+
+        A foreign, partial, unaccounted-for, or unverifiable target must deny
+        recovery even before selector selection. Never remove or adopt foreign
+        bytes or mark an incident resolved merely because the selector is old.
+        """
+        ...
     def compare_and_select(self, before: bytes, after: bytes) -> None: ...
     def verify_selected_cold(self, scope: Scope) -> None: ...
     def retain_terminal_once(self, status: str) -> None: ...
@@ -174,6 +183,7 @@ def _rollback(host: Host, scope: Scope, intent: Intent) -> str:
     require(current in (scope.before_pins, scope.after_pins), "FOREIGN_SELECTOR")
     host.quiesce(scope)
     host.verify_baseline(scope)
+    host.verify_rollback_staging(scope)
     if current == scope.after_pins:
         host.verify_staged(scope)
         host.compare_and_select(scope.after_pins, scope.before_pins)
@@ -236,6 +246,7 @@ def recover_trial(host: Host, scope: Scope) -> str:
         if status == "rolled_back":
             require(host.selector() == scope.before_pins, "ROLLBACK_SELECTOR_CHANGED")
             host.verify_baseline(scope)
+            host.verify_rollback_staging(scope)
             host.restore_listener(scope)
             return status
         require(status is None, "UNKNOWN_TERMINAL")

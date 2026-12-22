@@ -119,6 +119,12 @@ class Fixture:
         require(self.good_stage and (self.p/"stage").read_bytes() == scope.final_map_sha256.encode(),
                 "STAGED_CLOSURE")
 
+    def verify_rollback_staging(self, scope):
+        path = self.p/"stage"
+        if os.path.lexists(path):
+            require(path.is_file() and not path.is_symlink(), "FOREIGN_STAGE")
+            self.verify_staged(scope)
+
     def compare_and_select(self, before, after):
         require(self.locked and self.selector() == before
                 and (self.p/"listener").read_bytes() == b"inactive", "FOREIGN_SELECTOR")
@@ -191,6 +197,16 @@ class ContractTest(unittest.TestCase):
         with self.assertRaises(Denied): execute_trial(self.host, bad)
         self.assert_before_unmodified()
 
+    def test_admission_must_not_expand_or_change_action_catalogue(self):
+        for actions in (["retained", "extra"], ["extra"], [], "retained"):
+            with self.subTest(actions=actions):
+                pins = json.loads(self.scope.after_pins)
+                pins["admitted_actions"] = actions
+                bad = replace(self.scope, after_pins=canonical(pins))
+                with self.assertRaisesRegex(Denied, "EXACT_UNCHANGED_ACTIONS"):
+                    bad.validate()
+                self.assert_before_unmodified()
+
     def test_cold_recovery_before_selection(self):
         self.host.fault = "after_stage"
         with self.assertRaises(Crash): execute_trial(self.host, self.scope)
@@ -241,6 +257,27 @@ class ContractTest(unittest.TestCase):
         with self.assertRaises(Denied): recover_trial(self.cold(), self.scope)
         self.assertEqual(self.host.selector(), self.scope.after_pins)
         self.assertIsNone(self.host.terminal())
+
+    def test_foreign_stage_before_selection_keeps_incident_quiesced(self):
+        self.host.fault = "after_stage"
+        with self.assertRaises(Crash): execute_trial(self.host, self.scope)
+        self.host._atomic("stage", b"FOREIGN")
+        with self.assertRaises(Denied): recover_trial(self.cold(), self.scope)
+        self.assertEqual(self.host.selector(), self.scope.before_pins)
+        self.assertEqual((self.host.p/"stage").read_bytes(), b"FOREIGN")
+        self.assertIsNone(self.host.terminal())
+        self.assertEqual((self.host.p/"listener").read_bytes(), b"inactive")
+
+    def test_rolled_back_terminal_does_not_restore_listener_on_stage_drift(self):
+        self.host.fault = "after_stage"
+        with self.assertRaises(Crash): execute_trial(self.host, self.scope)
+        cold = self.cold()
+        cold.fault = "after_terminal"
+        with self.assertRaises(Crash): recover_trial(cold, self.scope)
+        self.assertEqual(cold.terminal(), "rolled_back")
+        self.host._atomic("stage", b"FOREIGN")
+        with self.assertRaises(Denied): recover_trial(self.cold(), self.scope)
+        self.assertEqual((self.host.p/"listener").read_bytes(), b"inactive")
 
     def test_cold_recovery_after_durable_intent(self):
         self.host.fault = "after_intent"
