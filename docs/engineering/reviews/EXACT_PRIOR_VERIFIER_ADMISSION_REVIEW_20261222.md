@@ -108,3 +108,53 @@ Please assess the minimal lawful resolution:
 
 Do not treat a clean documentation check as executable migration approval.
 No source or production modification is requested from the reviewer.
+
+## Follow-up: admissibility of existing non-admin authenticated sign-in
+
+The isolated admission/recovery transaction contract on #3188 (commit
+118d87cd9f653135e8c9b695a803506bdc36a8da) passed its 17 fixture tests and
+independent code/security reviews. It has no production host adapter or
+approval issuer. Review receipts do not establish either.
+
+Read-only evidence from the existing deployed installation:
+
+- The independent Microsoft Teams connector fetches actual message objects
+  with verified Entra author IDs matching the root-published Owner policy;
+  its current logged-in profile matches the regular licensed Owner. The
+  authoritative binding readback has exactly one active unscoped matching
+  regular Owner binding. The admin identity has no Owner authority.
+- This externally authenticated Teams connector output is not a
+  cryptographically authenticated Root input. The currently registered
+  Graph credentials have directory/mail logical scopes; no live direct
+  Teams message reader on the host has yet been established. Do not export
+  tokens, grant Graph permissions, or turn caller JSON into approval.
+- The installed independently pinned identity-verification helper
+  `owner_signer_recovery.py` matches SHA256
+  24d3632a4b0aa60851a1c82ccb15539eb823dd26afa5a1a2cc8c7afc54d72153.
+  Its `jwt_owner` verifies Microsoft signature, issuer, audience, token
+  validity, tenant, object ID and Jason.Read scope. The legacy helper
+  accepts both the regular Owner and the historical admin identity.
+  **It must not be called as a production operation or taken as sufficient
+  authorization.** A separately reviewed caller would have to enforce
+  the current exact regular Owner policy and active unscoped binding,
+  explicitly deny the historical admin identity, and bind a fresh exact
+  decision to the complete administrative packet. The existing recovery
+  prompt and operation are unrelated; do not reuse them or the existing
+  scoped-release signer.
+
+The Owner authorized review of this non-admin alternative only, not
+production installation or an authority amendment.
+
+**Specific independent judgment requested:** Under JES-009/010 and PMv3
+administrator-led maintenance, does a separately reviewed one-use fresh
+non-admin Entra device-code proof plus exact decision in the authenticated
+session satisfy the decision channel requirement for this administrative
+scope, *if expressly authorized* as such? Or must the decision itself be
+captured by an independently authenticated Teams/Jason channel, with a
+trusted transport that Root can verify? Distinguish identity verification
+from approval, and identify any explicit policy adoption necessary before
+implementing/enrolling a live adapter. Specify the smallest authentic
+decision transport that avoids new standing grants, token export,
+untrusted file/flag input, or native receipt substitution. If no current
+approved route can supply this exact decision, say so. No login, code
+modification, authority amendment, or production action is requested.
