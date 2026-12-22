@@ -19,9 +19,20 @@ from jason_runtime.authority_grant_actions import (
 )
 from jason_runtime.universal_teams_approval import build_universal_teams_approval_runtime
 from jason_runtime.universal_plan_issuance import UniversalPlanIssuer
-from test_registry_approval_policy import cap
+from orchestrator.provider_mutation_capability_catalog import autotask_mutation_capability_definitions
 from test_universal_plan_issuance import Delivery
 from test_universal_teams_approval_runtime import NOW, setup, signed, click
+
+# Same capability fixture as the recovered runtime tests; kept local to this
+# test module so the independently deployed MCP source does not require other test suites.
+def cap(name, **changes):
+    base = autotask_mutation_capability_definitions(now=NOW)[0]
+    value = replace(base, capability_name=name, lifecycle_status=CapabilityLifecycle.ACTIVE,
+        display_name='Review registered record change', risk_level=CapabilityRisk.MEDIUM,
+        metadata={'write_capability':'true','read_only':'false','resource_types':'reviewed_record',
+                  'operation':'change'}, client_isolation_required=True)
+    return replace(value, **changes)
+
 
 TARGET = "service.ticket.search"
 WRITE = "service.ticket.update"
