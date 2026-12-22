@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import base64
 from datetime import datetime, timezone
+from hashlib import sha256
 import json
 import os
 import re
@@ -38,7 +39,7 @@ from tools import scoped_backport_coordinated_host as live
 from tools import scoped_backport_coordinated_root as dispatcher
 from tools import scoped_backport_controller_upgrade as upgrade
 from tools.scoped_backport_four_unit_drift_reconcile import (
-    atomic_exact_root_file,
+    atomic_exact_root_file, release_operator_uid,
     require_ci_green, restore_attempted_root_files,
 )
 from tools.scoped_backport_release import deny, digest, require_hash, require_sha
@@ -198,13 +199,208 @@ def terminal_offer():
     return host, manifest
 
 
-def maintenance_scope(plan, installer, reviewed, manifest):
+def _prior_decision(prior, journal):
+    """Historical evidence only. Never consume or reissue a decision."""
+    aid = journal.get("approval_id")
+    if journal.get("authority_kind") == "verified_original_teams_plan":
+        ref = journal.get("teams_claim")
+        if (not isinstance(aid, str) or not re.fullmatch(r"planapproval-(?:objective-)?[0-9a-f]{32}", aid)
+                or journal.get("teams_claim_consumed") is not True
+                or not isinstance(ref, dict) or ref.get("approval_id") != aid):
+            deny("CONTROLLER_UPGRADE_PRIOR_TEAMS")
+        from tools import owner_objective_root_worker as worker
+        from tools.pmv4_teams_objective_store import RootObjectiveStore
+        store = RootObjectiveStore()
+        folder = store._plan(aid)
+        if not (folder / "root-plan.lock").is_file():
+            deny("CONTROLLER_UPGRADE_PRIOR_LOCK")
+        config = json.loads(worker.root_read(worker.CONFIG, 0o600))
+        auth, machines = worker.gateway_verifier(config, worker.verify_code_closure(config))
+        signed = store._read(folder / "verified-decision.json")["signed_envelope"]
+        claim, result = store.historical_native_claim(approval_id=aid, step_index=ref["step_index"],
+            signed_envelope=signed, authenticator=auth, allowed_machine_identities=machines)
+        if (not result or result["status"] != "verified"
+                or live.co.teams_reference(claim, capability=live.co.TEAMS_RELEASE_CAPABILITY,
+                    arguments=live.co.teams_release_arguments(prior)) != ref):
+            deny("CONTROLLER_UPGRADE_PRIOR_TEAMS_RESULT")
+        return
+    if (any(k in journal for k in ("authority_kind", "teams_claim", "teams_claim_consumed"))
+            or not isinstance(aid, str) or not live.APPROVAL.fullmatch(aid)):
+        deny("CONTROLLER_UPGRADE_PRIOR_AUTHORITY")
+    live.trusted_directory(consumption_path(aid).parent)
+    live.root_directory(consumption_path(aid).parent)
+    receipt = live.root_json(consumption_path(aid), max_size=4096)
+    if (receipt.get("schema_version") != "2.0" or receipt.get("one_use") is not True
+            or receipt.get("approval_id") != aid or receipt.get("release_id") != prior["release_id"]):
+        deny("CONTROLLER_UPGRADE_PRIOR_CONSUMPTION")
+    folder = dispatcher.AUTH / "owner-approvals"
+    uid = release_operator_uid()
+    info = folder.lstat()
+    if folder.is_symlink() or not folder.is_dir() or info.st_uid != uid or info.st_mode & 0o077:
+        deny("CONTROLLER_UPGRADE_PRIOR_DIRECTORY")
+    envelope = json.loads(live.exact_file(folder / (prior["release_id"] + ".json"),
+                                          uid=uid, mode=0o600, max_size=32768))
+    if (envelope.get("release_id") != prior["release_id"] or envelope.get("candidate_sha") != prior["candidate_sha"]
+            or envelope.get("manifest_sha256") != digest(prior)
+            or envelope.get("standing_authority") is not prior["standing_authority"]
+            or envelope.get("provider_mutations_approved") is not False
+            or not isinstance(envelope.get("signed_owner_proof"), dict)):
+        deny("CONTROLLER_UPGRADE_PRIOR_ENVELOPE")
+    signed = verify_exact_owner_release(envelope["signed_owner_proof"],
+        public_key=read_pinned_root_owner_public_key(live.TRUST_KEY),
+        expected_candidate_sha=prior["candidate_sha"], expected_rollback_sha=prior["rollback_sha"],
+        expected_release_id=prior["release_id"], expected_scope_sha256=prior["scope_sha256"],
+        expected_manifest_sha256=digest(prior), expected_release_policy_sha256=prior["release_policy_sha256"],
+        at=datetime.fromisoformat(receipt["consumed_at"]))
+    if signed["approval_id"] != aid:
+        deny("CONTROLLER_UPGRADE_PRIOR_DECISION")
+
+
+def _require_idle_release():
+    """Check release plans only. The maintenance claim can hold its own lock."""
+    from tools.pmv4_teams_objective_admission import timestamp
+    from tools.pmv4_teams_objective_store import RootObjectiveStore
+    store = RootObjectiveStore()
+    now = datetime.now(timezone.utc)
+    for path in store.root.iterdir():
+        if not path.name.startswith("planapproval-"):
+            continue
+        enrollment = store._read(store._plan(path.name) / "enrollment.json")
+        steps = enrollment["material"]["requests"]
+        if enrollment.get("approval_id") != path.name or not isinstance(steps, list) or not steps:
+            deny("CONTROLLER_UPGRADE_PLAN_IDENTITY")
+        if not any(step["capability_name"] == live.co.TEAMS_RELEASE_CAPABILITY
+                   or step["arguments"].get("component_id") == live.co.TEAMS_RELEASE_COMPONENT
+                   for step in steps):
+            continue
+        if not (path / "root-plan.lock").is_file():
+            deny("CONTROLLER_UPGRADE_RELEASE_LOCK")
+        state = store.status(approval_id=path.name)["state"]
+        if state in ("verified_complete", "verified_not_started", "verified_rolled_back"):
+            continue
+        if (any(path.glob("claim-*.json")) or (state != "revoked"
+                and now < timestamp(enrollment["material"]["scope"]["expires_at"]))):
+            deny("CONTROLLER_UPGRADE_PENDING_RELEASE_PLAN")
+
+
+def _historical_helper_baseline(host, m, profile, path, current):
+    """A completed original transaction followed by exact administrator receipts.
+    No native promotion or staged/unsigned fallback may consume this evidence.
+    """
+    from tools import owner_objective_root_worker as worker
+    require_normal_deployment_enabled(live.FREEZE.parent, m["release_policy_sha256"])
+    offer = live.active_staged_offer()
+    if (m["schema_version"] != "3.0" or not offer or offer["manifest"] != m
+            or offer["profile"] != profile or offer["review_source_sha"] != host.active_review_sha
+            or current["release_policy_sha256"] != m["release_policy_sha256"]):
+        deny("CONTROLLER_UPGRADE_HISTORY_OFFER")
+    live.trusted_directory(path.parent)
+    live.root_directory(path.parent)
+    raw = worker.root_read(path, 0o600, maximum=16384)
+    journal = live.root_json(path)
+    if (json.loads(raw) != journal or journal.get("release_id") != m["release_id"]
+            or journal.get("manifest_sha256") != digest(m) or journal.get("scope_sha256") != m["scope_sha256"]
+            or journal.get("outcome") != "production_components_verified"
+            or journal.get("mutation_attempted") is not True):
+        deny("CONTROLLER_UPGRADE_HISTORY_JOURNAL")
+    history = worker.verified_maintenance_history(m["release_id"], sha256(raw).hexdigest(), current)
+    _prior_decision(m, journal)
+    _require_idle_release()
+    peers = {}
+    for name, component in current["components"].items():
+        snapshot = live.peer_snapshot(live.required_container(name), name)
+        if (snapshot["id"] != component["container_id"] or snapshot["image"] != component["image_id"]
+                or snapshot["running"] is not True or snapshot["oom"] is not False):
+            deny("CONTROLLER_UPGRADE_HISTORY_COMPONENT")
+        peers[name] = snapshot
+    requests = dispatcher.AUTH / "requests"
+    if (requests.is_symlink() or any(p.suffix == ".json" for p in requests.iterdir())
+            or live.active_staged_offer() != offer or live.readback.verify_live() != current):
+        deny("CONTROLLER_UPGRADE_HISTORY_BUSY_OR_CHANGED")
+    return host, m, dict(prior_release_id=current["release_id"], offer_sha256=digest(offer),
+                         administrator_history_sha256=history, readback_sha256=digest(current),
+                         peer_snapshot_sha256=digest(peers))
+
+
+def review_baseline(*, helper=False):
+    """Only a helper repair can precede a staged, still unsigned promotion."""
+    if not helper:
+        return (*terminal_offer(), None)
+    host, m, profile = dispatcher.load_installed()
+    path = host._journal_path(m)
+    if os.path.lexists(path):
+        from tools import owner_objective_root_worker as worker
+        current = live.readback.verify_live()
+        if current and worker.maintenance_pair(m["release_id"], current["release_id"]):
+            return _historical_helper_baseline(host, m, profile, path, current)
+        # Never fall back from a failed journal check to staged admission.
+        return (*terminal_offer(), None)
+    offer = live.active_staged_offer()
+    if (m["schema_version"] != "3.0" or not offer or offer["manifest"] != m
+            or offer["profile"] != profile or offer["review_source_sha"] != host.active_review_sha):
+        deny("CONTROLLER_UPGRADE_STAGE_CHANGED")
+    require_normal_deployment_enabled(live.FREEZE.parent, m["release_policy_sha256"])
+    live.trusted_directory(path.parent)
+    live.root_directory(path.parent)
+    host.deny_unresolved_attempt(m)
+    current = live.readback.verify_live()
+    if (not current or current["release_id"] == m["release_id"]
+            or current.get("release_policy_sha256") != m["release_policy_sha256"]):
+        deny("CONTROLLER_UPGRADE_STAGE_BASELINE")
+    # Resolve exactly the running release. Never select the most recent file,
+    # use a different completed journal, or treat the staged ID as completed.
+    name = current["release_id"] + ".json"
+    live.trusted_directory(live.PRIVATE / "offers")
+    live.root_directory(live.PRIVATE / "offers")
+    if not (live.PRIVATE / "offers" / name).is_file() or not (path.parent / name).is_file():
+        deny("CONTROLLER_UPGRADE_LIVE_RECEIPT_REQUIRED")
+    prior = live.validate_staged_offer(live.root_json(
+        live.PRIVATE / "offers" / name, max_size=2_000_000))["manifest"]
+    journal = live.root_json(path.parent / name)
+    if (journal.get("schema_version") != "2.0"
+            or prior["release_policy_sha256"] != current["release_policy_sha256"]
+            or prior["release_id"] != current["release_id"] or journal.get("release_id") != prior["release_id"]
+            or journal.get("manifest_sha256") != digest(prior)
+            or journal.get("scope_sha256") != prior["scope_sha256"]
+            or journal.get("outcome") != "production_components_verified"):
+        deny("CONTROLLER_UPGRADE_PRIOR_RECEIPT")
+    _prior_decision(prior, journal)
+    verify_successful_predecessor(prior, journal)
+    for target in m["targets"]:
+        service = target["name"]
+        item = live.required_container(service)
+        live.assert_healthy(item, service)
+        if (not live.exact_original(item, target)
+                or current["components"][service] != dict(container_id=target["rollback_container_id"],
+                    revision=target["rollback_revision"], image_id=target["rollback_image"])
+                or live.inspect_container(host._rollback_name(service, m)) is not None):
+            deny("CONTROLLER_UPGRADE_ORIGINAL_CHANGED")
+    _require_idle_release()
+    requests = dispatcher.AUTH / "requests"
+    approvals = dispatcher.AUTH / "owner-approvals"
+    if (requests.is_symlink() or approvals.is_symlink() or not approvals.is_dir()
+            or any(p.suffix == ".json" for p in requests.iterdir())
+            or os.path.lexists(approvals / path.name) or os.path.lexists(path)
+            or live.active_staged_offer() != offer or live.readback.verify_live() != current):
+        deny("CONTROLLER_UPGRADE_STAGE_BUSY_OR_CHANGED")
+    return host, m, dict(prior_release_id=current["release_id"], offer_sha256=digest(offer),
+                         receipt_sha256=digest(journal), readback_sha256=digest(current))
+
+
+def maintenance_scope(plan, installer, reviewed, manifest, staged=None):
     mode = read_retired_release_policy()
     if mode is None:
         deny("CONTROLLER_UPGRADE_NORMAL_POLICY_REQUIRED")
     require_normal_deployment_enabled(live.FREEZE.parent, mode)
-    return dict(plan.scope(), installer_sha=installer, reviewed_sha=reviewed,
-                prior_release_id=manifest["release_id"], release_policy_sha256=mode)
+    scope = dict(plan.scope(), installer_sha=installer, reviewed_sha=reviewed,
+                 prior_release_id=manifest["release_id"], release_policy_sha256=mode)
+    if staged is not None:
+        active = live.active_staged_offer()
+        if (scope["action"] != upgrade.HELPER_ACTION or not active or active["manifest"] != manifest
+                or digest(active) != staged["offer_sha256"] or mode != manifest["release_policy_sha256"]):
+            deny("CONTROLLER_UPGRADE_STAGED_SCOPE")
+        scope.update(prior_release_id=staged["prior_release_id"], staged_baseline=staged)
+    return scope
 
 
 def state(unit: str) -> str:
@@ -292,10 +488,11 @@ def _apply_native(plan, scope, host, manifest, *, authorize):
             deny("CONTROLLER_UPGRADE_UNEXPECTED_TRIGGER_BASELINE")
 
         def revalidate():
-            _, current = terminal_offer()
+            _, current, baseline = review_baseline(helper=source_for(scope) == HELPER_SOURCE)
             current_plan = make_plan(plan.candidate_sha, plan.rollback_sha,
                                      **({"helper": True} if source_for(scope) == HELPER_SOURCE else {}))
-            if maintenance_scope(current_plan, scope["installer_sha"], scope["reviewed_sha"], current) != scope:
+            if maintenance_scope(current_plan, scope["installer_sha"], scope["reviewed_sha"],
+                                 current, baseline) != scope:
                 deny("CONTROLLER_UPGRADE_LIVE_SCOPE_CHANGED")
             return current_plan
 
@@ -305,6 +502,10 @@ def _apply_native(plan, scope, host, manifest, *, authorize):
         def claim(current):
             nonlocal triggers_touched
             approval_id, teams_claim = authorize(current)
+            if "staged_baseline" in scope:
+                if teams_claim is None:
+                    deny("CONTROLLER_UPGRADE_TEAMS_REQUIRED")
+                revalidate()
             if not os.path.lexists(LEDGER):
                 LEDGER.mkdir(mode=0o700)
             live.root_directory(LEDGER)
@@ -342,7 +543,8 @@ def _apply_native(plan, scope, host, manifest, *, authorize):
             verify_files(current, rolled_back)
             host.verify_protected_unchanged(protected)
             live.readback.verify_live()
-            if maintenance_scope(current, scope["installer_sha"], scope["reviewed_sha"], manifest) != scope:
+            if maintenance_scope(current, scope["installer_sha"], scope["reviewed_sha"],
+                                 manifest, scope.get("staged_baseline")) != scope:
                 deny("CONTROLLER_UPGRADE_POLICY_CHANGED")
             live.atomic_root_json(result, {
                 "status": "controller_rollback_verified" if rolled_back else "controller_installed_verified",
@@ -430,7 +632,8 @@ def recover(installer, reviewed, candidate, rollback, scope_hash):
             git("show", candidate + ":" + target_source), old_policy, helper=target_source == HELPER_SOURCE,
         )
         offer = live.active_staged_offer()
-        if offer is None or maintenance_scope(plan, installer, reviewed, offer["manifest"]) != scope:
+        if offer is None or maintenance_scope(
+                plan, installer, reviewed, offer["manifest"], scope.get("staged_baseline")) != scope:
             deny("CONTROLLER_UPGRADE_RECOVERY_SCOPE_CHANGED")
         # Validate every before/after identity before touching either file.
         for item in plan.files:

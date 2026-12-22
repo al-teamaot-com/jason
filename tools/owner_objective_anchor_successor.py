@@ -392,7 +392,7 @@ import os
 import stat
 
 
-class AnchorSuccessorHost(install.RefreshHost):
+class AnchorSuccessorHost(install.MaintenanceRefreshHost):
     """Fixed existing listener and ledger; no arbitrary target or process port."""
     def __init__(self,candidate,reviewed):
         super().__init__(p,candidate,reviewed)

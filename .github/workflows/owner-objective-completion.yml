@@ -79,6 +79,8 @@ jobs:
               tools/tests/test_registered_native_root_worker.py \
               tools/tests/test_pmv4_objective_documentation.py \
               tools/tests/test_pmv4_objective_controller_upgrade.py \
+              tools/tests/test_administrator_history.py \
+              tools/tests/test_staged_helper_review.py \
               tools/tests/test_pmv4_objective_coordinated_release.py \
               tools/tests/test_scoped_backport_controller_upgrade.py \
               tools/tests/test_scoped_backport_coordinated.py \

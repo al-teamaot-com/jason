@@ -59,6 +59,106 @@ def root_read(path: Path, mode=0o444, maximum=2000000, empty_ok=False, *, uid=0)
     return raw
 
 
+# Historical evidence only. The first three receipts are bound by the original
+# journal + audit byte commitment. The fourth binds the independently checked
+# Teams decision (including the exact packet), policies and both readbacks.
+# These commitments identify one past transition, never authority to deploy.
+_HISTORY_ROOT = Path("/var/lib/jason/openclaw/release-manager/root-operator-approvals")
+_HISTORY_PREFIX = "de92aba695e9f4b3a58bb5deb60710c0bc2c10339e68c419bbff4b123dd871ea"
+_HISTORY_DECISION = "ade5c7fb76419a54bfeec8f17cce4d6bafce5c86d8d9c60d90a7e38db972b8f2"
+_HISTORY_POLICY = "2bf7e6f853a907f052c2086422adf532ca265de0b0d44926bb88b37125510215"
+_HISTORY_LIVE = "ddad11c6a362a37bde0a9226000d8562cd22edd4b279c8930ce3ac1c8fa4fd02"
+
+
+_HISTORY_PAIR = "a7faee61f15337c3bd8115c31737d70e6aa09271f580a59522e92315f3959d9a"
+_HISTORY_IDS = ("release-53dc118dd77b76ac", "release-d81b7d2c66974408", "release-449ddb77c7ff9521")
+
+
+def maintenance_pair(native_id, live_id):
+    return (all(isinstance(v, str) and re.fullmatch(r"release-[0-9a-f]{16}", v) for v in (native_id, live_id))
+            and sha256((native_id + ":" + live_id).encode()).hexdigest() == _HISTORY_PAIR)
+
+
+def verified_maintenance_history(native_id, journal_sha256, current):
+    """Read only fixed Root receipts. Never infer completion from a public mirror."""
+    try:
+        return _check_maintenance_history(native_id, journal_sha256, current)
+    except (KeyError, TypeError, AttributeError, ValueError, OSError, RuntimeError) as exc:
+        raise PermissionError("MAINTENANCE_COMPONENT_HISTORY_MISMATCH") from exc
+
+
+def _check_maintenance_history(native_id, journal_sha256, current):
+    def require(condition):
+        if not condition:
+            raise PermissionError("MAINTENANCE_COMPONENT_HISTORY_MISMATCH")
+
+    def digest(value):
+        return sha256(json.dumps(value, sort_keys=True, separators=(",", ":"),
+                                 allow_nan=False).encode()).hexdigest()
+
+    def unique(pairs):
+        result = dict(pairs)
+        require(len(result) == len(pairs))
+        return result
+
+    def receipt(rid):
+        raw = root_read(_HISTORY_ROOT / (rid + "-administrator-led.json"), 0o600, maximum=262144)
+        row = json.loads(raw, object_pairs_hook=unique)
+        require(row["release_id"] == rid and row["native_eligibility_not_claimed"] is True)
+        return row, sha256(raw).hexdigest()
+
+    require(maintenance_pair(native_id, current["release_id"]) and digest(current) == _HISTORY_LIVE)
+    info = _HISTORY_ROOT.lstat()
+    require(_HISTORY_ROOT.resolve(strict=True) == _HISTORY_ROOT and stat.S_ISDIR(info.st_mode)
+            and info.st_uid == info.st_gid == 0 and stat.S_IMODE(info.st_mode) == 0o700)
+    rows = []
+    for rid in _HISTORY_IDS:
+        row, raw_hash = receipt(rid)
+        if not rows:
+            require(row["previous_release_id"] == native_id)
+            previous, packet, message = (row["previous_readback_sha256"], row["packet_sha256"],
+                                          row["owner_message_id"])
+            first = row["root_component_readback_sha256"]
+        else:
+            previous, packet, message = (row["original_readback_sha256"], row["review_packet_sha256"],
+                                          row["owner_teams_message_id"])
+            if len(rows) == 1:
+                require(previous == first)
+            else:
+                prior = row["original_component_readback"]
+                require(prior["release_id"] == rows[-1][0] and prior["manifest_sha256"] == rows[-1][-1]
+                        and digest(prior) == previous)
+        rows.append([rid, raw_hash, packet, str(message), previous, row["manifest_sha256"]])
+    last_hash = row["new_readback_sha256"]
+    require(digest([native_id, journal_sha256, rows, last_hash]) == _HISTORY_PREFIX)
+    final, fingerprint = receipt(current["release_id"])
+    decision = {k: final[k] for k in ("owner_entra_id", "owner_message_url", "owner_message_id",
+        "owner_message_time", "owner_decision_channel", "packet_sha256", "release_id", "content")}
+    policies = {k: dict(before=final["original_policy_hashes"][k], after=v)
+                for k, v in final["replacement_policy_hashes"].items()}
+    require(digest(decision) == _HISTORY_DECISION
+            and policies.keys() == final["original_policy_hashes"].keys()
+            and digest([policies, final["protected_source_prs"]]) == _HISTORY_POLICY)
+    previous = final["original_component_readback"]
+    gateway = final["protected_peers"]["jason-teams-gateway"]
+    peer = current["components"]["jason-teams-gateway"]
+    require(peer == previous["components"]["jason-teams-gateway"]
+            and gateway["id"] == peer["container_id"] and gateway["image"] == peer["image_id"]
+            and gateway["running"] is True and gateway["oom"] is False and gateway["status"] == "running")
+    require(final["schema_version"] == "1.0" and final["kind"] == "administrator-led"
+            and final["native_approval_registration_verified"] is True
+            and final["status"] == "deployed_pending_provider_write_canary"
+            and final["previous_release_id"] == previous["release_id"] == rows[-1][0]
+            and previous["manifest_sha256"] == rows[-1][-1]
+            and digest(previous) == final["previous_readback_sha256"] == last_hash
+            and final["original_components"] == previous["components"]
+            and final["root_component_readback_sha256"] == _HISTORY_LIVE
+            and current == dict(previous, release_id=final["release_id"],
+                                manifest_sha256=final["manifest_sha256"], scope_sha256=final["manifest_sha256"],
+                                components=final["new_components"]))
+    return digest([_HISTORY_PREFIX, fingerprint, _HISTORY_LIVE])
+
+
 def load_verified(path: Path, name: str, expected: str):
     raw = root_read(path)
     if sha256(raw).hexdigest() != expected:

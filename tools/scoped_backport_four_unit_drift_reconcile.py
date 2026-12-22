@@ -376,12 +376,16 @@ def inspect(*, source_sha: str, reviewed_sha: str) -> dict:
             "before": original, "policy": proposal, "upgrade": upgrade}
 
 
+def release_operator_uid():
+    return pwd.getpwnam("al").pw_uid
+
+
 @contextmanager
 def production_lock():
     fd = os.open(LOCK, os.O_RDONLY | os.O_NOFOLLOW)
     try:
         meta = os.fstat(fd)
-        need(stat.S_ISREG(meta.st_mode) and meta.st_uid == pwd.getpwnam("al").pw_uid,
+        need(stat.S_ISREG(meta.st_mode) and meta.st_uid == release_operator_uid(),
              "TRANSACTION_LOCK_UNTRUSTED")
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         yield

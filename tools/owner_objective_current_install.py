@@ -1163,8 +1163,11 @@ class RefreshHost(Host):
     verification; it retains every queued signed decision.
     """
     def native_observation(self):
+        return self._observe_native(REFRESH_PROBE)
+
+    def _observe_native(self, probe):
         own=getattr(self,"_own_refresh",None)
-        observed=json.loads(run("/usr/bin/python3","-I","-B","-c",REFRESH_PROBE,
+        observed=json.loads(run("/usr/bin/python3","-I","-B","-c",probe,
                                json.dumps(own,sort_keys=True),timeout=120))
         records=observed.pop("own_plan_records")
         if own is None:
@@ -2121,6 +2124,32 @@ _INITIAL_HISTORY = """def verify_component_history():
 # this evidence. Leave REFRESH_PROBE and the native journal unchanged.
 _NATIVE_MATCH = "if j['outcome']=='production_components_verified':assert effective['release_id']==m['release_id']"
 need(REFRESH_PROBE.count(_NATIVE_MATCH) == 1, "INITIAL_NATIVE_MATCH_SITE")
+# Only the independent successor and trusted-closure refresh review this
+# history. The ordinary refresh, enrollment and initial probes remain strict.
+# The sealed parent validates the private chain before exposing an observation.
+_MAINTENANCE_PROBE = REFRESH_PROBE.replace(_NATIVE_MATCH, """if j['outcome']=='production_components_verified':
+        if effective['release_id']!=m['release_id']:
+            raw=w.root_read(journal,0o600,maximum=16384)
+            if json.loads(raw)!=j or j['release_id']!=m['release_id']:
+                raise PermissionError('MAINTENANCE_JOURNAL_CHANGED')
+            history=hashlib.sha256(raw).hexdigest()""", 1).replace(
+    "try:journal.lstat()", "history=None\ntry:journal.lstat()", 1).replace(
+    "dict(effective=effective,", "dict(history=history,effective=effective,", 1)
+need(_MAINTENANCE_PROBE.count("history=None") == 1 and _MAINTENANCE_PROBE.count("history=history") == 1,
+     "MAINTENANCE_PROBE_HISTORY_SITE")
+
+
+class MaintenanceRefreshHost(RefreshHost):
+    def native_observation(self):
+        from tools.owner_objective_root_worker import verified_maintenance_history
+        observed = self._observe_native(_MAINTENANCE_PROBE)
+        history = observed.pop("history")
+        if history is not None:
+            observed["administrator_history_sha256"] = verified_maintenance_history(
+                observed["staged_release"], history, observed["effective"])
+        return observed
+
+
 _INITIAL_SNAPSHOT = _INITIAL_HISTORY + REFRESH_PROBE.replace(
     _NATIVE_MATCH, "if j['outcome']=='production_components_verified':\n"
     "        if effective['release_id'] != m['release_id']: verify_component_history()", 1)
