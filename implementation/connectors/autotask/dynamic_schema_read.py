@@ -9,9 +9,15 @@ This v13 path is dormant until its immutable activation profile is selected.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import datetime
+import json
 import os
 import re
 from typing import Any
+from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
+
+from connectors.core.connector_base import PreparedRequest
 
 DYNAMIC_READ_PROFILE = "itglue-autotask-entra-dynamic-schema-read-catalog-v13"
 _ENTITY_NAME = re.compile(r"[A-Z][A-Za-z0-9]{1,79}\Z")
@@ -43,6 +49,145 @@ def dynamic_generic_entity_eligible(entity: object) -> bool:
     )
 
 
+# Conditional API access is NOT general permission. Only these child entities
+# may enter the exact-parent proof path. Other Restricted entities stay denied.
+_CONTRACT_SCOPED_ENTITIES = frozenset({
+    "ContractServices", "ContractServiceUnits",
+    "ContractServiceBundles", "ContractServiceBundleUnits",
+})
+
+_CONTRACT_SCOPED_READ_FIELDS = {
+    "ContractServices": frozenset({"id", "contractID", "serviceID"}),
+    "ContractServiceUnits": frozenset({"id", "contractID", "contractServiceID", "serviceID", "units", "startDate", "endDate"}),
+    "ContractServiceBundles": frozenset({"id", "contractID", "serviceBundleID"}),
+    "ContractServiceBundleUnits": frozenset({"id", "contractID", "contractServiceBundleID", "serviceBundleID", "units", "startDate", "endDate"}),
+}
+
+
+def restricted_contract_visible_fields(entity: str) -> frozenset[str]:
+    return _CONTRACT_SCOPED_READ_FIELDS.get(entity, frozenset())
+
+
+def restricted_contract_id(*, entity: str, info: Mapping[str, Any],
+                           query: Mapping[str, Any]) -> int | None:
+    """Require one exact contract parent; never allow broad Restricted reads."""
+    if entity not in _CONTRACT_SCOPED_ENTITIES or (
+        info.get("canQuery") is not True
+        or info.get("userAccessForQuery") != "Restricted"
+    ):
+        return None
+    selected = query.get("IncludeFields")
+    if selected is not None and (
+        not isinstance(selected, list) or "contractID" not in selected
+        or any(not isinstance(k, str) or k not in restricted_contract_visible_fields(entity)
+               for k in selected)
+    ):
+        return None
+    clauses = query.get("filter")
+    allowed = restricted_contract_visible_fields(entity)
+    if not isinstance(clauses, list) or any(
+        not isinstance(c, Mapping) or not isinstance(c.get("field"), str)
+        or c["field"] not in allowed for c in clauses
+    ):
+        return None  # Hidden fields must not be usable as filter oracles.
+    matches = [c for c in clauses if c["field"] == "contractID"]
+    if len(matches) != 1 or matches[0].get("op") != "eq":
+        return None
+    value = matches[0].get("value")
+    return value if type(value) is int and value > 0 else None
+
+
+_OPTIONAL_LINKS = frozenset({"contractServiceID", "contractServiceBundleID"})
+
+
+def _valid_contract_value(field: str, value: object) -> bool:
+    if value is None:
+        return field in _OPTIONAL_LINKS
+    if field in {"startDate", "endDate"}:
+        if not isinstance(value, str) or not 10 <= len(value) <= 40:
+            return False
+        try:
+            datetime.fromisoformat(value)
+        except ValueError:
+            return False
+        return True
+    if field == "units":
+        return type(value) is int
+    return type(value) is int and value > 0
+
+
+@dataclass(frozen=True, kw_only=True)
+class RestrictedContractQuery(PreparedRequest):
+    """Carry the actual live parent proof on this request only."""
+
+    entity: str
+    contract_id: int
+
+    def project_page(self, payload: Mapping[str, Any], *, previous_id: int = 0) -> dict[str, Any]:
+        rows = payload.get("items") if isinstance(payload, Mapping) else None
+        search = json.loads(self.params["search"])
+        if not isinstance(rows, list) or len(rows) > search["MaxRecords"]:
+            raise PermissionError("AUTOTASK_RESTRICTED_CONTRACT_ROW_SCOPE_MISMATCH")
+        allowed = restricted_contract_visible_fields(self.entity)
+        required = allowed.intersection(search.get("IncludeFields", allowed)) - _OPTIONAL_LINKS
+        for clause in search["filter"]:
+            if clause["field"] == "id" and clause["op"] == "gt":
+                if type(clause.get("value")) is not int:
+                    raise PermissionError("AUTOTASK_RESTRICTED_CONTRACT_CURSOR_INVALID")
+                previous_id = max(previous_id, clause["value"])
+        projected = []
+        for row in rows:
+            if (not isinstance(row, Mapping) or not required.issubset(row)
+                    or row.get("contractID") != self.contract_id
+                    or any(not _valid_contract_value(k, v) for k, v in row.items() if k in allowed)):
+                raise PermissionError("AUTOTASK_RESTRICTED_CONTRACT_ROW_SCOPE_MISMATCH")
+            if row["id"] <= previous_id:
+                raise PermissionError("AUTOTASK_RESTRICTED_CONTRACT_CURSOR_INVALID")
+            previous_id = row["id"]
+            projected.append({k: v for k, v in row.items() if k in allowed})
+
+        # Rebuild the envelope. Never forward provider extensions or caller-like
+        # jasonPagination data. The bounded search generates its own telemetry.
+        details = payload.get("pageDetails")
+        if not isinstance(details, Mapping) or "nextPageUrl" not in details:
+            raise PermissionError("AUTOTASK_RESTRICTED_CONTRACT_PAGE_INVALID")
+        safe = {}
+        for k in ("count", "requestCount"):
+            if k in details:
+                if type(details[k]) is not int or details[k] < 0:
+                    raise PermissionError("AUTOTASK_RESTRICTED_CONTRACT_PAGE_INVALID")
+                safe[k] = details[k]
+        if safe.get("count") != len(rows):
+            raise PermissionError("AUTOTASK_RESTRICTED_CONTRACT_PAGE_INVALID")
+        nxt = details["nextPageUrl"]
+        if nxt is not None:
+            if not rows or not isinstance(nxt, str):
+                raise PermissionError("AUTOTASK_RESTRICTED_CONTRACT_CONTINUATION_INVALID")
+            safe["nextPageUrl"] = self._continuation(nxt)  # Internal only.
+        return {"items": projected, "pageDetails": safe}
+
+    def _continuation(self, url: str) -> str:
+        # Existing origin/root validation also runs immediately before the GET.
+        try:
+            start = urlsplit(self.url)
+            target = urlsplit(urljoin(self.url, url.strip()))
+            args = parse_qs(target.query, strict_parsing=True, keep_blank_values=True,
+                            max_num_fields=2)
+            if (target.scheme != start.scheme or target.netloc != start.netloc
+                    or target.path.lower() != start.path.lower() + "/next"
+                    or target.fragment or not self.params or set(args) != {"paging", "search"}
+                    or not args["paging"][0]):
+                raise ValueError
+            # Reuse only the paging parameter. Send the original verified search.
+            original = self.params["search"]
+            if json.dumps(json.loads(args["search"][0]), sort_keys=True) != json.dumps(
+                    json.loads(original), sort_keys=True):
+                raise ValueError
+            return self.url + "/next?" + urlencode({"paging": args["paging"][0], "search": original})
+        except (KeyError, TypeError, ValueError, RecursionError):
+            raise PermissionError("AUTOTASK_RESTRICTED_CONTRACT_CONTINUATION_INVALID") from None
+
+
 def proven_queryable_fields(
     *,
     entity: str,
@@ -69,7 +214,8 @@ def proven_queryable_fields(
     if (not isinstance(metadata_name, str)
             or not _ENTITY_NAME.fullmatch(metadata_name)
             or info.get("canQuery") is not True
-            or info.get("userAccessForQuery") != "All"):
+            or (info.get("userAccessForQuery") != "All"
+                and restricted_contract_id(entity=entity, info=info, query=query) is None)):
         raise PermissionError("AUTOTASK_DYNAMIC_PROVIDER_QUERY_NOT_AUTHORIZED")
     raw_fields = field_metadata.get("fields")
     if (not isinstance(raw_fields, list) or not 1 <= len(raw_fields) <= 500
