@@ -56,7 +56,9 @@ class TeamsHost(FakeHost):
             capability=co.TEAMS_RELEASE_CAPABILITY, arguments=co.teams_release_arguments(m))
     def record_intent(self,m,d,b):
         super().record_intent(m,d,b)
-        self.journal = dict(d, manifest_sha256=digest(m), scope_sha256=m["scope_sha256"])
+        self.journal = dict(d, manifest_sha256=digest(m), scope_sha256=m["scope_sha256"],
+            protected_before=dict(b), previous_readback={"release_id": "original"},
+            mutation_attempted=False, status="intent_durable_no_mutation")
     def consume_teams_claim(self,m,r):
         self.verify_teams_claim(m,r)
         self.event("teams_consume")
@@ -74,7 +76,10 @@ class TeamsHost(FakeHost):
         return journal["approval_id"] in self.consumed
     def record_outcome(self,m,outcome,error=""):
         super().record_outcome(m,outcome,error)
-        self.journal["outcome"] = outcome
+        self.journal.update(outcome=outcome,status="outcome_recorded")
+    def promote_exact_target(self,m,t):
+        self.journal["mutation_attempted"] = True
+        return super().promote_exact_target(m,t)
 
 
 def test_native_release_signed_claim_and_verified_completion(release_case,monkeypatch):
@@ -228,6 +233,79 @@ def test_expired_unattempted_claim_retains_failure_and_never_reopens(release_cas
     # Even an unexpected wall-clock rollback cannot reopen a terminal claim.
     with pytest.raises(TeamsObjectiveDenied,match="TERMINAL_NO_EFFECT"):
         store.claim(**args,readback_only=True)
-    with pytest.raises(TeamsObjectiveDenied,match="TERMINAL_NO_EFFECT"):
-        store.complete_from_native_readback(approval_id=aid,step_index=0,
-                                             native_readback=lambda c:pytest.fail("readback executed"))
+    assert store.complete_from_native_readback(approval_id=aid,step_index=0,
+        native_readback=lambda c:pytest.fail("readback executed")) == record
+
+
+@pytest.mark.parametrize("failure", ["before_effects", "during_effects", "interrupted"])
+def test_consumed_native_failure_settles_original_plan_without_replay(release_case, monkeypatch, failure):
+    from types import SimpleNamespace
+    store, m, p, adapter, claim, args = release_case
+    fault = ("enter_freeze" if failure == "before_effects" else
+             "promote_" + m["targets"][-1]["name"] if failure == "during_effects" else "verify_steady")
+    host = TeamsHost(store, m, claim, (fault,))
+    monkeypatch.setattr(adapter, "_offer", lambda **kw: (host, m, p))
+    monkeypatch.setattr(host, "_frozen", lambda _: host.frozen or pytest.fail("policy changed"), raising=False)
+    monkeypatch.setattr(binding.live.readback, "read", lambda: host.journal["previous_readback"])
+    monkeypatch.setattr(binding.live.readback, "verify_live", lambda: {"release_id": "original"})
+    monkeypatch.setattr(binding, "datetime", SimpleNamespace(now=lambda _: NOW+timedelta(seconds=5)))
+    with pytest.raises(RuntimeError):
+        adapter.execute(claim, reauthorize=lambda: store.claim(**args, readback_only=True))
+    if failure == "interrupted":
+        assert host.journal["outcome"] == "recovery_required"
+        monkeypatch.setattr(host, "_bound", lambda _: None, raising=False)
+        # Run the EXISTING host recovery algorithm on disposable native ports.
+        recovered = binding.live.CoordinatedHost.recover(host, m)
+        assert recovered["status"] == "interrupted_rollback_verified_breaker_open"
+        assert host.breaker
+    expected = "verified_not_started" if failure == "before_effects" else "verified_rolled_back"
+    native_before = deepcopy(host.journal)
+    mutations_before = [event for event in host.events if event.startswith(("promote_", "restore_", "teams_consume"))]
+    decision_before = (host.directory/"verified-decision.json").read_bytes()
+    store = RootObjectiveStore(root=store.root, production=False)
+    outcome = store.complete_from_native_readback(approval_id=claim["approval_id"], step_index=0,
+        native_readback=adapter.readback)
+    assert outcome["status"] == expected
+    assert outcome["native_result_sha256"] == digest(native_before)
+    assert outcome["verified_at"] == (NOW+timedelta(seconds=5)).isoformat()
+    assert store.status(approval_id=claim["approval_id"])["state"] == expected
+    assert store.status(approval_id=claim["approval_id"])["completed_steps"] == 0
+    ports = args["verify_ports"]
+    read = dict(approval_id=claim["approval_id"], step_index=0,
+        signed_envelope=args["signed_envelope"], authenticator=ports["authenticator"],
+        allowed_machine_identities=ports["allowed_machine_identities"])
+    for _ in range(3):
+        assert store.historical_native_claim(**read)[1] == outcome
+    with pytest.raises(TeamsObjectiveDenied, match="TERMINAL_NO_EFFECT"):
+        store.claim(**args, readback_only=True)
+    assert (host.directory/"verified-decision.json").read_bytes() == decision_before
+    assert host.journal == native_before
+    assert [event for event in host.events if event.startswith(("promote_", "restore_", "teams_consume"))] == mutations_before
+    assert host.events.count("teams_consume") == 1
+    assert host.live == {t["name"]: t["rollback_image"] for t in m["targets"]}
+
+
+@pytest.mark.parametrize("fault", ["unresolved", "changed_claim", "unconsumed", "changed_live", "changed_peers", "changed_readback", "missing_live_readback", "mutation_claimed_no_effect"])
+def test_native_terminal_readback_requires_exact_original_state(release_case, monkeypatch, fault):
+    store, m, p, adapter, claim, args = release_case
+    host = TeamsHost(store, m, claim, ("enter_freeze",))
+    monkeypatch.setattr(adapter, "_offer", lambda **kw: (host, m, p))
+    monkeypatch.setattr(host, "_frozen", lambda _: host.frozen or pytest.fail("policy changed"), raising=False)
+    monkeypatch.setattr(binding.live.readback, "read", lambda: host.journal["previous_readback"])
+    monkeypatch.setattr(binding.live.readback, "verify_live", lambda: {"release_id": "original"})
+    with pytest.raises(RuntimeError):
+        adapter.execute(claim, reauthorize=lambda: store.claim(**args, readback_only=True))
+    if fault == "unresolved": host.journal["outcome"] = "recovery_required"
+    elif fault == "changed_claim": host.journal["teams_claim"] = {**host.journal["teams_claim"], "claim_id": "0"*64}
+    elif fault == "unconsumed": host.consumed.clear()
+    elif fault == "changed_live": host.live[m["targets"][0]["name"]] = "foreign"
+    elif fault == "changed_peers": host.peers[next(iter(host.peers))] = "changed"
+    elif fault == "changed_readback": monkeypatch.setattr(binding.live.readback, "read", lambda: {"release_id": "foreign"})
+    elif fault == "missing_live_readback": monkeypatch.setattr(binding.live.readback, "verify_live", lambda: None)
+    elif fault == "mutation_claimed_no_effect": host.journal["mutation_attempted"] = True
+    with pytest.raises((PermissionError, AssertionError)):
+        store.complete_from_native_readback(approval_id=claim["approval_id"], step_index=0,
+            native_readback=adapter.readback)
+    assert store.status(approval_id=claim["approval_id"])["state"] == "indeterminate"
+    assert not list(host.directory.glob("not-started-*.json"))
+    assert not list(host.directory.glob("rolled-back-*.json"))
