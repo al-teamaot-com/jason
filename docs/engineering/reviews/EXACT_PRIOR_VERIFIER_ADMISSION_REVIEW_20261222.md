@@ -158,3 +158,73 @@ decision transport that avoids new standing grants, token export,
 untrusted file/flag input, or native receipt substitution. If no current
 approved route can supply this exact decision, say so. No login, code
 modification, authority amendment, or production action is requested.
+
+## Follow-up: Owner-selected Teams administrative handoff
+
+The Owner has explicitly selected the existing Teams policy and an exact
+one-use administrative evidence handoff, not a device-code policy exception
+and not an operational approval. The corrected isolated handoff and recovery
+contract on #3188 at f14267e5df84af7fc08cbc02f5035df85d8a40cd passed 26
+fixture tests: direct message/Owner/tenant, edit/deletion, original expiry,
+channel/operator and packet binding, replay and interrupted recovery. It
+still has no trusted host or issuer.
+
+Read-only data reconstruction matches the actual root-published original
+bootstrap and selector hashes and all 45 live immutable bootstrap file
+hashes. The static proposed final-only selector has all 46 exact reviewed
+protected-source file hashes; its action catalogue is byte-equivalent to the
+original 12 actions. The static selector proposal is not an eligible
+operational packet; Root custody, live observation, source, gates, the full
+scope and admission/recovery executable require independent review.
+
+### Proposed concrete evidence trust boundary for decision
+
+1. From a separately reviewed, independently sealed read-only observer and
+   immutable source, the fixed administrative review procedure produces the
+   precise operational packet and its digest with actual before/after,
+   preserved protected observations, original listener, locks, exact
+   rollback and original Owner policy/binding. It records the exact
+   authorized conversation, initial approval window and designated existing
+   local administrator in the immutable handoff digest.
+2. The regular Owner posts the **exact** packet plus handoff digest decision
+   into that existing approved Teams conversation. The designated authorized
+   administrator independently obtains the actual Microsoft message through
+   the existing authorized Teams readback, verifies the regular Owner's
+   actual tenant/object identity and active unscoped binding, message ID,
+   conversation, unedited/undeleted original content, time and unexpired
+   window. An independent connector readback may corroborate; not a pasted
+   message, screenshot, caller JSON or generated native receipt.
+3. The separately enrolled, fixed local administrator-to-Root procedure
+   requires the designated existing administrator's authenticated local
+   administrative session, records its actual audit identity and explicitly
+   attested direct Microsoft observation, and seals the **exact** complete
+   evidence and scope in a distinct Root-custody one-use administrative
+   record. The proposed trust is the established accountable administrator's
+   direct provider readback and trusted session as authorized by PMv3, not
+   the intrinsic cryptographic authenticity of a serialized connector
+   response. No unprivileged input alone suffices. No new credential or
+   service; no generic Root action. The trusted handoff and executable
+   custody procedure must themselves be explicitly independently reviewed
+   and admitted before action.
+4. Under both existing release/anchor locks, the fixed executable rechecks
+   exact original root custody, active Owner binding, sealed operator
+   evidence, source and observer, protected history, actual safety gates,
+   absence of other jobs/unresolved intents, original scope and freshness;
+   retains durable one-use intent before staging any immutable final
+   generation; selects the pins last; cold readback and exact rollback
+   follow the separately reviewed administrative recovery contract (not
+   native signed Teams intent). Do not overwrite foreign state. Preserve
+   original receipts, immutable bootstrap, other jobs and application
+   components. Failure to establish trust or readback means no effect.
+
+**Targeted admission review request:** Is this exact trust model of
+administrator-attested independent direct Teams readback via the existing
+designated administrator's authenticated local session valid under the
+already adopted PMv3 administrator-led contract, or does it require a
+separate protected authority amendment or additional trusted direct
+provider transport? Identify *specific mandatory* Root session/custody
+evidence and review/negative tests for the executable handoff, including
+how the genuine Microsoft decision must get to the Root boundary without
+accepting unauthenticated caller bytes. Do not silently equate a Root-owned
+user-supplied file with a verified provider message or accept shell
+confirmation alone. No action, code edits, approval or deployment requested.
