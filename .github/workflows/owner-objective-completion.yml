@@ -4,6 +4,8 @@ on:
     paths:
       - 'tools/*objective*'
       - 'tools/tests/test_*objective*'
+      - 'tools/tests/prior_verifier_cases.py'
+      - 'tools/tests/administrator_history_fixture.py'
       - 'tools/tests/test_registered_native_root_worker.py'
       - 'tools/tests/test_ticket_core_*.py'
       - 'tools/tests/test_deploy_retained_lifecycle.py'
@@ -45,6 +47,15 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      - name: Frozen prior-verifier proof (no candidate imports)
+        run: |
+          python -m venv "$RUNNER_TEMP/prior-verifier-venv"
+          "$RUNNER_TEMP/prior-verifier-venv/bin/python" -m pip install -q pytest cryptography PyYAML jsonschema
+          printf '[pytest]\n' > "$RUNNER_TEMP/prior-verifier.ini"
+          cd "$RUNNER_TEMP"
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 "$RUNNER_TEMP/prior-verifier-venv/bin/python" -I -B -m pytest -q \
+            -p no:cacheprovider --import-mode=importlib -c "$RUNNER_TEMP/prior-verifier.ini" \
+            --confcutdir "$GITHUB_WORKSPACE/tools/tests" "$GITHUB_WORKSPACE/tools/tests/test_owner_objective_prior_verifier.py"
       - name: Install disposable test dependencies
         run: |
           python -m pip install -q pytest PyYAML jsonschema

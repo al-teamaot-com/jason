@@ -468,37 +468,3 @@ def test_existing_recovery_action_contract_cannot_be_relabelled():
     args["before_pins"] = p.canonical(before)
     with pytest.raises(PermissionError, match="PRESERVE_EXISTING_ACTION_CONTRACTS"):
         s.build_plan(**args)
-
-
-def test_separately_reviewed_prior_source(tmp_path):
-    """Run the signed recovery fixture in a clean interpreter on prior code."""
-    import subprocess
-    import sys
-    from functools import lru_cache
-    from tools import owner_objective_prior_verifier as v
-
-    repo = Path(__file__).resolve().parents[2]
-
-    @lru_cache(None)
-    def read(ref, name):
-        return subprocess.check_output(
-            ["git", "--no-replace-objects", "cat-file", "blob", ref + ":" + name], cwd=repo)
-
-    source = v.project(read)
-    for ref, path in ((v.BASE, v.WORKER), (v.HISTORY, v.INSTALL), (v.BASE, v.SUCCESSOR)):
-        with pytest.raises(PermissionError, match="PRIOR_VERIFIER_SOURCE_MISMATCH"):
-            v.project(lambda sha, name: read(sha, name) + (b" " if (sha, name) == (ref, path) else b""))
-    for name, raw in source.items():
-        compile(raw, name, "exec")
-        for folder, data in (("prior", raw), ("original", read(v.BASE, name))):
-            target = tmp_path / folder / name
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(data)
-    # Only the frozen prior code is added to the child import path. The
-    # proposed successor remains data throughout pre-ready recovery.
-    env = dict(os.environ, PYTEST_DISABLE_PLUGIN_AUTOLOAD="1")
-    paths = [os.path.abspath(entry) for entry in env.get("PYTHONPATH", "").split(os.pathsep) if entry]
-    env["PYTHONPATH"] = os.pathsep.join([str(tmp_path / "prior"), str(repo), *paths])
-    subprocess.run([sys.executable, "-B", "-m", "pytest", "-q", "-p", "no:cacheprovider",
-                    str(repo / "tools/tests/prior_verifier_cases.py")],
-                   check=True, cwd=tmp_path, env=env, timeout=180)
