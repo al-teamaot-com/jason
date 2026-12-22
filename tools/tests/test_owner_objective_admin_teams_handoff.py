@@ -57,6 +57,21 @@ class HandoffTest(unittest.TestCase):
                 (self.msg, replace(self.scope, decision_opened_at=11), 25)):
             with self.assertRaises(Denied): self.verify(msg, scope, now)
 
+    def test_original_message_cannot_extend_expired_handoff(self):
+        self.assertEqual(self.verify(now=25).expires, 100)
+        extended = replace(self.scope, decision_expires_at=1000)
+        self.assertNotEqual(extended.decision_fingerprint, self.scope.decision_fingerprint)
+        with self.assertRaises(Denied): self.verify(self.msg, extended, now=200)
+
+    def test_original_message_cannot_change_opening_or_channel_or_operator(self):
+        for changed in (replace(self.scope, decision_opened_at=2),
+                        replace(self.scope, conversation_id="other"),
+                        replace(self.scope, designated_local_admin="other")):
+            self.assertNotEqual(changed.decision_fingerprint, self.scope.decision_fingerprint)
+            evidence = replace(self.msg, conversation_id=changed.conversation_id,
+                               observed_by_local_admin=changed.designated_local_admin)
+            with self.assertRaises(Denied): self.verify(evidence, changed)
+
     def test_exact_provider_message_identity_changes_audit_binding(self):
         self.assertNotEqual(self.verify().evidence_sha256,
                             self.verify(replace(self.msg, message_id="other-fixture-message")).evidence_sha256)
