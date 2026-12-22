@@ -65,3 +65,46 @@ are requested in this PR. A review of this document by itself does not
 certify any not-yet-implemented or not-reviewed executable migration.
 Please return a specific supported path or a bounded design/negative
 test finding, not merely a generic clean source-review receipt.
+
+## Follow-up: exact source identity and protected ancestry (P1 accepted; unresolved)
+
+The separately reviewed one-use migration from the P1 finding is necessary.
+There is an additional specific constraint: the unchanged schema-3 generation
+pins contain a source SHA and generation ID bound to that SHA; they have no
+field to distinguish an offline projection from a real Git revision. The
+ordinary subsequent successor review requires the incumbent source SHA to be
+an ancestor of the proposed protected source.
+
+An isolated Git object holding the actual three-file projection on the
+original baseline has been verified to contain exactly the 45-file projected
+map; it is **not** an ancestor of 35d959339bf683077dcc23f0041fba6389f2ad0e.
+No published or protected revision acceptance is asserted for that object.
+Do not label the projected bytes as the original baseline or current main, or
+create an ancestry-only merge.
+
+Please assess the minimal lawful resolution:
+
+1. Is a **final-generation-only**, independently authenticated one-use
+   administrative migration admissible under the existing maintenance
+   contract? The offline independently reviewed prior would remain an
+   independent, separately sealed **read-only observation verifier**, never
+   a selected generation, never an approval issuer, and never a substitute
+   Git identity. A separately reviewed migration authority would validate
+   the actual historical observations and the exact final protected source
+   and complete before/after/rollback inventory independently, with
+   immutable bootstrap and all normal safety gates unchanged. It would
+   require its own authenticated exact Owner decision, durable intent,
+   locks, rollback, and independent cold-start verification. This is a
+   design question, not permission to bypass the current verifier.
+2. If the existing contract cannot support that, identify whether an actual
+   protected source-history integration or an explicit separately reviewed
+   authority/provenance contract change is unavoidable. Identify the
+   specific contract or check and why.
+3. Explain what needs to be implemented and tested to prove that the
+   procedure cannot admit a change beyond the exact final generation,
+   falsely attribute historical evidence, select a projection under a
+   mismatched source SHA, mint an approval, or continue after a safety
+   failure.
+
+Do not treat a clean documentation check as executable migration approval.
+No source or production modification is requested from the reviewer.
