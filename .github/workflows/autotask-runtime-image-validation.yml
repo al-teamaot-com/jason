@@ -20,7 +20,7 @@ jobs:
         run: test "$(git rev-parse HEAD)" = 05669ea859e00c929290642fc6608f65e4548341
       - name: Build isolated runtime with baseline AWS dependencies
         run: |
-          python3 -c 'from pathlib import Path; p=Path("infrastructure/jason-runtime/Dockerfile"); s=p.read_text(); old="      /app/implementation/runtime_service "+chr(92); new="      /app/implementation/runtime_service boto3==1.45.1 botocore==1.45.1 "+chr(92); assert s.count(old)==1; p.write_text(s.replace(old,new))'
+          python3 -c 'from pathlib import Path; p=Path("infrastructure/jason-runtime/Dockerfile"); s=p.read_text(); old="      /app/implementation/runtime_service "+chr(92); new="      /app/implementation/runtime_service boto3==1.45.1 botocore==1.45.1 s3transfer==0.19.4 "+chr(92); assert s.count(old)==1; p.write_text(s.replace(old,new))'
           docker build --label org.opencontainers.image.revision=05669ea859e00c929290642fc6608f65e4548341 --build-arg PYTHON_BASE_IMAGE=python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 -f infrastructure/jason-runtime/Dockerfile -t jason-contract-read-validation:05669ea .
       - name: Verify isolated read gate inside image
         run: |
@@ -89,7 +89,7 @@ jobs:
       - name: Build reconstructed baseline
         working-directory: baseline-reconstruction
         run: |
-          python3 -c 'from pathlib import Path; p=Path("infrastructure/jason-runtime/Dockerfile"); s=p.read_text(); old="      /app/implementation/runtime_service "+chr(92); new="      /app/implementation/runtime_service boto3==1.45.1 botocore==1.45.1 "+chr(92); assert s.count(old)==1; p.write_text(s.replace(old,new))'
+          python3 -c 'from pathlib import Path; p=Path("infrastructure/jason-runtime/Dockerfile"); s=p.read_text(); old="      /app/implementation/runtime_service "+chr(92); new="      /app/implementation/runtime_service boto3==1.45.1 botocore==1.45.1 s3transfer==0.19.4 "+chr(92); assert s.count(old)==1; p.write_text(s.replace(old,new))'
           docker build --build-arg PYTHON_BASE_IMAGE=python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 -f infrastructure/jason-runtime/Dockerfile -t isolated-contract-baseline .
       - name: Check out existing protected rollback implementation
         uses: actions/checkout@v4
