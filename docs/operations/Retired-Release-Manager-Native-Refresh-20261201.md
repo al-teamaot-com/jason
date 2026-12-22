@@ -203,3 +203,10 @@ Owner proof. It is **not eligible for another first attempt** under the
 same release ID. A fresh governed release offer must have its own exact
 manifest/rollback, checked capacity and newly authenticated Teams decision.
 Do not delete or rewrite the historical transaction to make it eligible.
+
+
+## December 12 Owner directive: restore signed Entra Owner release channel
+
+The Owner explicitly superseded the Teams-exclusive release requirement for Autotask Full Owner API #3080. The existing native `--normal-release-channel` profile can publish the reverse exact policy image: root-owned `deployment.json` changes from `signed_teams_owner_only` to `legacy_oauth_owner`, with `production_freeze=false` unchanged. The same fixed, two-target Root transaction also replaces the exact previously pinned first-trust launcher with the reviewed Entra Owner-capable launcher; it preserves the original launcher's bytes in the same Root rollback ledger. A new immutable candidate source retains the historical Teams candidate for audit.
+
+This transition retains the same protected-main CI attestation, original canonical Entra Owner identity, exact reviewed two-file scope, Root locks, compare-and-swap before/after images, common rollback and independent installed Root reader. No provider mutation, service restart, standing grant or release activation is permitted by this policy transaction. Old Teams approvals and expired MCP receipts cannot be reused. The separate first-trust Root installer must admit a newly issued, signed, exact one-use Owner MCP proof only after the effective channel has changed, followed by production readback. Until both gates are updated, the live Teams restriction remains effective.

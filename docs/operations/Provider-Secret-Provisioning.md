@@ -81,7 +81,7 @@ If the secret does not exist, `update` fails closed and instructs the operator t
 
 This rotates the OpenBao AppRole SecretID without changing the provider API credential. The new SecretID is installed before the previous SecretID accessor is revoked. Provider KV data is not rewritten.
 
-RoleID/SecretID material remains root-owned and mode `0600`. Rotation metadata is refreshed with a new 90-day review/expiry point.
+RoleID/SecretID material remains root-owned with the documented provider-specific restricted file mode (default `0600`). Rotation metadata is refreshed with a new 90-day review/expiry point.
 
 ### `deactivate`
 
@@ -176,6 +176,9 @@ Runtime identity:
 - policy: `jason-datto-edr-read`
 - AppRole: `jason-datto-edr-read`
 - protected artifacts: `/opt/jason/bootstrap/secrets/openbao/datto-edr-read-approle/`
+- credential directory: root-only `0700`; credential files: `root:1000`, `0640`, matching the existing read-only production mounts for Runtime and MCP (no world access).
+
+After an authorized identity rotation, verify the host AppRole and the actual files mounted by both running components as the application identity. Atomic file replacement can leave an individual Docker file bind on the previous inode. If stale, use the existing protected host release lock and separately approved same-container remount/restart; verify unchanged component identities and health, then prove a live governed Datto read. Do not rotate again merely because a running mount is stale.
 
 The provider-generated Datto EDR API token is durable only inside OpenBao. The
 runtime receives it only after a short-lived AppRole login and must not print,

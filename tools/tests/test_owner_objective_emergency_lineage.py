@@ -217,7 +217,7 @@ def test_signed_plan_preserves_and_rechecks_both_emergency_file_hashes(emergency
         "unchanged_files": h._verified_emergency_lineage_hashes,
         "freeze_sha256": "f" * 64,
     })
-    only_read = SimpleNamespace(p=plan, _freeze=lambda: "f" * 64,
+    only_read = SimpleNamespace(p=plan, _freeze=lambda *, retained: "f" * 64,
                                 _owner=lambda _: None)
     host.InitialAnchorHost._protected(only_read, bound)
     assert len(bound.evidence["unchanged_files"]) == 2
@@ -225,3 +225,183 @@ def test_signed_plan_preserves_and_rechecks_both_emergency_file_hashes(emergency
     path.write_bytes(b"tampered")
     with pytest.raises(PermissionError, match="INITIAL_PROTECTED_AUTHORITY_CHANGED"):
         host.InitialAnchorHost._protected(only_read, bound)
+
+
+@pytest.fixture
+def policy_change(emergency, monkeypatch):
+    from types import SimpleNamespace
+    case = emergency
+    old, new = plan.hash_bytes(b"prior"), plan.hash_bytes(b"current")
+    policy = case["root"] / "policy.json"
+    policy.write_bytes(b"current")
+    monkeypatch.setattr(plan, "APPROVAL_POLICY", policy)
+    # Separate policy from the fixture's protected ledger reader.
+    reader = host.read
+    def local(path, uid, mode, **kw):
+        if path == policy:
+            assert (uid, mode) == (1000, 0o600)
+            return policy.read_bytes()
+        return reader(path, uid, mode, **kw)
+    monkeypatch.setattr(host, "read", local)
+    before, after = {"policy": old}, {"policy": new}
+    for path in (plan.CONFIG, plan.REGISTRATION):
+        data = dict(source_sha="b"*40, policy_digest=old, enabled=True, name=path.name)
+        before[path.name] = plan.hash_bytes(plan.canonical(data))
+        data["policy_digest"] = new
+        case["observed"][path] = plan.canonical(data)
+        after[path.name] = plan.hash_bytes(case["observed"][path])
+        target = next(t for t in case["repair_intent"]["targets"] if t["path"] == str(path))
+        target["after_sha256"] = before[path.name]
+    write_repair(case, "intent", case["repair_intent"])
+    folder = case["root"].parent / "audit"
+    folder.mkdir(mode=0o700)
+    path = folder / "release-test-administrator-led.json"
+    monkeypatch.setattr(host, "ADMIN_AUDIT", path)
+    monkeypatch.setattr(host, "ADMIN_MESSAGE_SHA256", plan.hash_bytes(b"test-message"))
+    lstat = Path.lstat
+    def metadata(f):
+        if f == folder:
+            return SimpleNamespace(st_mode=0o40700, st_uid=0, st_gid=0)
+        return lstat(f)
+    monkeypatch.setattr(Path, "lstat", metadata)
+    audit = dict(release_id="release-test", packet_sha256=host.ADMIN_PACKET_SHA256,
+                 owner_entra_id=plan.OWNER_OID, owner_message_id="test-message",
+                 native_eligibility_not_claimed=True, native_approval_registration_verified=True,
+                 status="deployed_pending_provider_write_canary",
+                 original_policy_hashes=before, replacement_policy_hashes=after)
+    def seal():
+        path.write_bytes(plan.canonical(audit))
+        path.chmod(0o600)
+        monkeypatch.setattr(host, "ADMIN_AUDIT_SHA256", plan.hash_bytes(path.read_bytes()))
+    seal()
+    return case, audit, path, seal
+
+
+def test_policy_transition_is_history_only_and_rechecked(policy_change):
+    from types import SimpleNamespace
+    case, _, path, _ = policy_change
+    h = host.RefreshHost(plan, "c"*40, "c"*40)
+    with pytest.raises(PermissionError, match="REFRESH_EXACT_PREDECESSOR"):
+        h.predecessor(case["observed"])
+    assert h.predecessor(case["observed"], allow_emergency=True) == case["key"]
+    hashes = h._verified_emergency_lineage_hashes
+    assert hashes[str(path)] == host.ADMIN_AUDIT_SHA256 and len(hashes) == 3
+    bound = SimpleNamespace(evidence=dict(enrollment_records={}, prior_initial_results={},
+                                         unchanged_files=hashes, freeze_sha256="f"*64))
+    probe = SimpleNamespace(p=plan, _freeze=lambda *, retained: "f"*64, _owner=lambda _: None)
+    host.InitialAnchorHost._protected(probe, bound)
+    path.write_bytes(b"changed")
+    with pytest.raises(PermissionError, match="ADMIN_AUDIT_PIN"):
+        host.InitialAnchorHost._protected(probe, bound)
+
+
+@pytest.mark.parametrize("fault", [
+    "missing", "mode", "tamper", "worker", "policy", "extra_change", "old", "new", "parent",
+    "owner_entra_id", "owner_message_id", "packet_sha256", "release_id", "status",
+    "native_eligibility_not_claimed", "native_approval_registration_verified",
+])
+def test_policy_history_rejects_changed_evidence(policy_change, fault):
+    case, audit, path, seal = policy_change
+    if fault == "missing":
+        path.unlink()
+    elif fault == "mode":
+        path.chmod(0o644)
+    elif fault == "tamper":
+        path.write_bytes(b"changed")
+    elif fault == "worker":
+        case["observed"][plan.TRUSTED / "tools/owner_objective_root_worker.py"] += b"!"
+    elif fault == "policy":
+        plan.APPROVAL_POLICY.write_bytes(b"changed")
+    elif fault == "parent":
+        case["native_result_path"].unlink()
+    else:
+        if fault == "extra_change":
+            changed = case["observed"][plan.CONFIG].replace(b"true", b"false")
+            case["observed"][plan.CONFIG] = changed
+            audit["replacement_policy_hashes"][plan.CONFIG.name] = plan.hash_bytes(changed)
+        elif fault in ("old", "new"):
+            key = "original_policy_hashes" if fault == "old" else "replacement_policy_hashes"
+            audit[key][plan.REGISTRATION.name] = "0"*64
+        else:
+            audit[fault] = "different" if isinstance(audit[fault], str) else False
+        seal()
+    with pytest.raises((PermissionError, FileNotFoundError)):
+        host.RefreshHost(plan, "c"*40, "c"*40).predecessor(case["observed"], allow_emergency=True)
+
+def test_initial_history_scope():
+    assert host._NATIVE_MATCH in host.REFRESH_PROBE
+    assert "verify_component_history" not in host.REFRESH_PROBE
+    for probe in (host.INITIAL_READONLY_NATIVE_PROBE, host.INITIAL_PROTECTED_NATIVE_PROBE):
+        compile(probe, "<probe>", "exec")
+        assert probe.startswith(host._INITIAL_HISTORY)
+        assert probe.count(": verify_component_history()") == 1
+
+
+@pytest.mark.parametrize("fault", [
+    None, "directory", "journal", "missing", "changed", "previous", "prior", "live", "pin",
+])
+def test_initial_component_history(fault):
+    import hashlib
+    import re
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    encode, digest = plan.canonical, plan.hash_bytes
+    folder = MagicMock()
+    folder.resolve.return_value = folder
+    folder.lstat.return_value = SimpleNamespace(st_mode=0o40755 if fault == "directory" else 0o40700,
+                                               st_uid=0, st_gid=0)
+    folder.__truediv__.side_effect = str
+    journal = {"outcome": "production_components_verified"}
+    files = {"journal": encode(journal)}
+    states = [{"release_id": rid, "manifest_sha256": digest(rid.encode())}
+              for rid in ("native", "release-53dc118dd77b76ac", "release-d81b7d2c66974408",
+                          "release-449ddb77c7ff9521")]
+    rows = []
+    for i, state in enumerate(states[1:], 1):
+        rid = state["release_id"]
+        previous = digest(encode(states[i-1]))
+        packet = digest(str(i).encode())
+        record = dict(state, native_eligibility_not_claimed=True)
+        if i == 1:
+            record.update(previous_release_id="native", previous_readback_sha256=previous,
+                          root_component_readback_sha256=digest(encode(state)),
+                          owner_message_id=i, packet_sha256=packet)
+        else:
+            if i == 2 and fault == "previous":
+                previous = "wrong"
+            record.update(original_readback_sha256=previous, review_packet_sha256=packet,
+                          owner_teams_message_id=i)
+            if i == 3:
+                record.update(original_component_readback=states[1 if fault == "prior" else 2],
+                              new_readback_sha256=digest(encode(state)))
+        name = rid + "-administrator-led.json"
+        files[name] = encode(record)
+        rows.append([rid, digest(files[name]), packet, str(i), previous, state["manifest_sha256"]])
+        if i == 2 and fault == "missing":
+            del files[name]
+        if i == 2 and fault == "changed":
+            files[name] += b" "
+    live = encode(states[-1])
+    proof = ["native", digest(files["journal"]), rows, digest(live)]
+    if fault == "journal":
+        files["journal"] += b" "
+    if fault == "live":
+        live += b" "
+
+    def read(path, mode, maximum):
+        assert mode == 0o600
+        return files[path]
+
+    scope = dict(hashlib=hashlib, json=json, Path=lambda _: folder, w=SimpleNamespace(root_read=read),
+                 l=SimpleNamespace(readback=SimpleNamespace(READBACK="live", _root_read=lambda _: live)),
+                 journal="journal", j=journal, m=states[0], effective=states[-1])
+    source = host._INITIAL_HISTORY
+    if fault != "pin":
+        source = re.sub(r"== '[0-9a-f]{64}'", "== '" + digest(encode(proof)) + "'", source)
+    exec(source, scope)
+    if fault is None:
+        scope["verify_component_history"]()
+    else:
+        with pytest.raises(KeyError if fault == "missing" else PermissionError):
+            scope["verify_component_history"]()

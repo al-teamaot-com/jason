@@ -1,4 +1,5 @@
 """Initial trust is a new exact transaction, never a consumed enrollment retry."""
+import ast
 from copy import deepcopy
 import json
 from pathlib import Path
@@ -187,6 +188,37 @@ def test_shared_declaration_parser_preserves_successor_validation_exactly():
     assert successor.source_declarations(raw) == p.anchor_source_declarations(raw, p.ANCHOR_FILES)
     with pytest.raises(PermissionError, match="ANCHOR_SUCCESSOR_REQUIRED_RECOVERY_ACTIONS"):
         successor.source_declarations(raw.replace(b"UPGRADE-EXACT-INDEPENDENT-MAINTENANCE-ANCHOR", b"UNREVIEWED-OTHER-ACTION"))
+
+
+def test_shared_parser_accepts_only_one_bounded_successor_action_and_planner_extension():
+    raw = (Path(__file__).resolve().parents[2] / p.ANCHOR_ENTRY).read_bytes()
+    declarations = {node.targets[0].id: ast.literal_eval(node.value)
+                    for node in ast.parse(raw).body if isinstance(node, ast.Assign)
+                    and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
+                    and node.targets[0].id in ("MAINTENANCE_ACTION_SCOPES", "ANCHOR_EXTENSION_FILES")}
+    original_actions, original_extensions = (declarations[key] for key in
+                                             ("MAINTENANCE_ACTION_SCOPES", "ANCHOR_EXTENSION_FILES"))
+    # Only the declaration envelope grows. Actual actions and permissions are
+    # still selected by the exact signed generation and its pinned source.
+    actions = original_actions + tuple({"action_id": f"TEST-EXACT-ACTION-{i}",
+        "scope_schema_id": f"test-exact-action-{i}", "title": "Isolated test"}
+        for i in range(13 - len(original_actions)))
+    extensions = original_extensions + tuple(f"tools/isolated_test_planner_{i}.py"
+        for i in range(33 - len(original_extensions)))
+    def source(a, e):
+        return (f"MAINTENANCE_ACTION_SCOPES = {a!r}\n"
+                f"ANCHOR_EXTENSION_FILES = {e!r}\n").encode()
+    declared, names = successor.source_declarations(source(actions, extensions))
+    assert declared == actions and len(declared) == 13
+    assert len(extensions) == 33 and set(extensions) <= set(names)
+    assert len(names) <= p.ANCHOR_DECLARATION_MAX_FILES
+    with pytest.raises(PermissionError, match="ANCHOR_SUCCESSOR_ACTION_CATALOGUE"):
+        successor.source_declarations(source(actions + ({"action_id": "TEST-OVER-LIMIT",
+            "scope_schema_id": "test-over-limit", "title": "Over bound"},), extensions))
+    with pytest.raises(PermissionError, match="ANCHOR_SUCCESSOR_REQUIRED_RECOVERY_ACTIONS"):
+        successor.source_declarations(source(actions, extensions + ("tools/over_bound.py",)))
+    with pytest.raises(PermissionError, match="ANCHOR_SUCCESSOR_DUPLICATE_ACTION"):
+        successor.source_declarations(source(actions[:-1] + (actions[0],), extensions))
 
 
 @pytest.mark.parametrize("fault", ["launcher", "sandbox", "privileges", "restart", "duplicate", "generation_present"])

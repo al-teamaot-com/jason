@@ -238,6 +238,7 @@ const PROCUREMENT_DOCUMENT_MAX_COUNT = 3;
 
 function teamsFileAttachments(activity) {
   const attachments = Array.isArray(activity?.attachments) ? activity.attachments : [];
+  const genericDocumentCheck = process.env.JASON_DOCUMENT_DUPLICATE_CHECK_REQUIRED === "true";
   return attachments.filter((attachment) => {
     const contentType = String(attachment?.contentType ?? "").toLowerCase();
     const content = attachment?.content;
@@ -247,7 +248,7 @@ function teamsFileAttachments(activity) {
     return contentType === "application/vnd.microsoft.teams.file.download.info"
       && Boolean(downloadUrl)
       && Boolean(name)
-      && (fileType === "pdf" || String(name).toLowerCase().endsWith(".pdf"));
+      && (genericDocumentCheck || fileType === "pdf" || String(name).toLowerCase().endsWith(".pdf"));
   });
 }
 
@@ -317,12 +318,22 @@ async function acquireProcurementDocuments(activity) {
     }
     const bytes = await readBoundedResponse(response, PROCUREMENT_DOCUMENT_MAX_BYTES);
     const name = nonBlank(attachment.name) ?? `invoice-${index + 1}.pdf`;
+    const pdf = String(content.fileType ?? "").toLowerCase() === "pdf"
+      || String(name).toLowerCase().endsWith(".pdf");
+    let extractedText = "";
+    if (pdf) {
+      try {
+        extractedText = extractPdfText(bytes, index);
+      } catch (error) {
+        if (process.env.JASON_DOCUMENT_DUPLICATE_CHECK_REQUIRED !== "true") throw error;
+      }
+    }
     documents.push({
       name,
-      content_type: "application/pdf",
+      content_type: pdf ? "application/pdf" : "application/octet-stream",
       size: bytes.length,
       sha256: createHash("sha256").update(bytes).digest("hex"),
-      extracted_text: extractPdfText(bytes, index),
+      extracted_text: extractedText,
       source_id: nonBlank(content.uniqueId) ?? nonBlank(attachment.id) ?? "",
     });
   }

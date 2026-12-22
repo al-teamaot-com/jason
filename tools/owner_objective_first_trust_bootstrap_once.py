@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One-use, independently authenticated Root handoff for original signed Teams first trust.
+"""One-use independently authenticated Root handoff for signed Owner first trust.
 
 This is an inert source artifact until an authorized administrator seals the
 exact protected-main byte image at ROOT_ENTRY. It neither issues approval nor
@@ -29,6 +29,7 @@ SOURCE_NAME = "tools/owner_objective_first_trust_bootstrap_once.py"
 HEX40 = re.compile(r"[0-9a-f]{40}\Z")
 HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 APPROVAL = re.compile(r"planapproval-(?:objective-)?[0-9a-f]{32}\Z")
+MCP_APPROVAL = re.compile(r"owner-mcp-[0-9a-f]{32}\Z")
 STAGED_FILE_COUNT = 51
 
 
@@ -278,6 +279,58 @@ def original_receipts_only(runtime, body):
     return not any((p.SPOOL / "staging").iterdir())
 
 
+def mcp_claim(runtime, *, candidate, scope_sha256, approval_id):
+    """Independently check Root policy, offer and signed Entra Owner proof before login."""
+    install, p, anchor, _, _, _ = runtime
+    need(MCP_APPROVAL.fullmatch(approval_id) is not None
+         and HEX64.fullmatch(scope_sha256) is not None,
+         "EXACT_MCP_APPROVAL_ARGUMENTS")
+    pins, original = anchor.verify_anchor()
+    need(pins.get("schema_version") == "1.0" and original.ANCHOR == p.ANCHOR,
+         "ORIGINAL_ROOT_ANCHOR")
+    sealed = install.verify_bundle(candidate, candidate, initial_anchor=True)
+    operator = install.InitialAnchorHost(sealed, candidate, candidate)
+    with operator.lock():
+        plan = operator.inspect()
+        need(plan.digest == scope_sha256, "CURRENT_SCOPE_CHANGED")
+        policy = json.loads(install.read(
+            Path("/etc/jason-owner-release/normal-release-policy/deployment.json"),
+            0, 0o644, maximum=4096))
+        need(policy == {"schema_version":"1.0", "production_freeze":False,
+                        "release_approval_channel":"legacy_oauth_owner"},
+             "OWNER_OAUTH_ROOT_POLICY_REQUIRED")
+        offer = p.canonical(p.initial_anchor_offer(plan))
+        need(install.read(p.INITIAL_ANCHOR_OFFER, 0, 0o444,
+                          maximum=p.INITIAL_ANCHOR_OFFER_MAX_BYTES) == offer,
+             "OWNER_OAUTH_ORIGINAL_OFFER")
+        envelope = json.loads(install.read(
+            p.initial_anchor_receipt_path(plan.digest, approval_id),
+            1000, 0o600, maximum=32768))
+        signed = p.validate_initial_anchor_receipt(plan, envelope)
+        consumed = {path.name.removesuffix(".initial-consumed.json")
+                    for path in p.LEDGER.glob("owner-mcp-*.initial-consumed.json")}
+        operator._verify_proof(plan, signed,
+                               at=datetime.now(timezone.utc), consumed_ids=consumed)
+    return operator, plan
+
+
+def execute_mcp(runtime, candidate, scope_sha256, approval_id, *, owner_auth):
+    """Use the existing signed one-use Root transaction, never a Teams claim."""
+    operator, plan = mcp_claim(runtime, candidate=candidate,
+                               scope_sha256=scope_sha256, approval_id=approval_id)
+    need(sys.stdin.isatty() and sys.stdout.isatty(),
+         "OWNER_INTERACTIVE_AUTH_REQUIRED")
+    print("ACTION=ADMIT-EXACT-INITIAL-INDEPENDENT-ANCHOR", flush=True)
+    print("SOURCE_SHA=" + candidate, flush=True)
+    print("SCOPE_SHA256=" + scope_sha256, flush=True)
+    print("ENTRA_SIGNED_OWNER_APPROVAL=" + approval_id, flush=True)
+    owner_auth()
+    # Root rechecks the current policy, pinned before-images, fresh signed
+    # approval and immutable scope while holding the existing native lock.
+    result = operator.apply_initial(plan, approval_id)
+    return {"status":result, "scope_sha256":scope_sha256, "owner_mcp":True}
+
+
 def execute(runtime, candidate, scope_sha256, approval_id, *, owner_auth):
     p, anchor, host, body = original_claim(
         runtime, candidate=candidate, scope_sha256=scope_sha256,
@@ -350,8 +403,17 @@ def execute(runtime, candidate, scope_sha256, approval_id, *, owner_auth):
 
 
 
-def recover(runtime, candidate, scope_sha256, approval_id):
-    """Recover ONLY an already durably consumed original Teams Root intent."""
+def recover(runtime, candidate, scope_sha256, approval_id, *, original_candidate=None,
+            owner_auth=None):
+    """Recover an already consumed, sealed original claim, never authorize new work."""
+    original_candidate = candidate if original_candidate is None else original_candidate
+    need(HEX40.fullmatch(original_candidate) is not None, "ORIGINAL_SOURCE_REQUIRED")
+    if original_candidate != candidate:
+        # A corrected recovery implementation is independently reviewed on
+        # protected main. Its source may not replace or re-sign the old action.
+        require_protected_main(candidate)
+        need(sys.stdin.isatty() and sys.stdout.isatty() and callable(owner_auth),
+             "OWNER_INTERACTIVE_AUTH_REQUIRED")
     install, p, anchor, signed, host, reference_fields = runtime
     need(APPROVAL.fullmatch(approval_id) is not None
          and HEX64.fullmatch(scope_sha256) is not None,
@@ -359,13 +421,15 @@ def recover(runtime, candidate, scope_sha256, approval_id):
     path = p.LEDGER / (approval_id + ".initial-teams-consumed.json")
     row = json.loads(install.read(path, 0, 0o400, maximum=16_000_000))
     prior, reference = signed.restore_teams_initial_anchor_intent(row)
-    need(prior.source_sha == prior.reviewed_sha == candidate
+    need(prior.source_sha == prior.reviewed_sha == original_candidate
          and prior.digest == scope_sha256
          and reference_fields(reference)["approval_id"] == approval_id,
          "ORIGINAL_CONSUMED_SIGNED_INTENT_CHANGED")
     signed.sealed_initial_source_recovery(
-        candidate_sha=candidate, reviewed_sha=candidate,
+        candidate_sha=original_candidate, reviewed_sha=original_candidate,
         scope_sha256=scope_sha256, approval_id=approval_id)
+    if original_candidate != candidate:
+        owner_auth()  # Existing independently pinned Entra Owner; no new grant.
     with anchor.exclusive(p):
         pins, original = anchor.verify_anchor()
         need(pins.get("schema_version") in ("1.0", "3.0")
@@ -385,6 +449,7 @@ def main(argv=None):
     parser.add_argument("--candidate", required=True)
     parser.add_argument("--scope", required=True)
     parser.add_argument("--approval-id")
+    parser.add_argument("--original-candidate")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--inspect", action="store_true")
     mode.add_argument("--apply", action="store_true")
@@ -394,11 +459,53 @@ def main(argv=None):
          and HEX64.fullmatch(args.scope) is not None, "EXACT_SOURCE_AND_SCOPE")
     if args.apply or args.recover:
         need(args.approval_id is not None, "ORIGINAL_TEAMS_APPROVAL_REQUIRED")
+        need(APPROVAL.fullmatch(args.approval_id) is not None
+             or MCP_APPROVAL.fullmatch(args.approval_id) is not None,
+             "TRUSTED_SIGNED_OWNER_APPROVAL_REQUIRED")
     else:
         need(args.approval_id is None, "INSPECT_NEVER_USES_APPROVAL")
+    need(args.original_candidate is None or args.recover, "ORIGINAL_SOURCE_RECOVERY_ONLY")
     runtime = root_source(args.candidate, recovery=args.recover)
     if args.recover:
-        outcome = recover(runtime, args.candidate, args.scope, args.approval_id)
+        if MCP_APPROVAL.fullmatch(args.approval_id):
+            original_candidate = args.original_candidate or args.candidate
+            corrected = original_candidate != args.candidate
+            if corrected:
+                require_protected_main(args.candidate)
+                need(sys.stdin.isatty() and sys.stdout.isatty(), "OWNER_INTERACTIVE_AUTH_REQUIRED")
+                from tools.scoped_backport_four_unit_drift_reconcile import owner_sign_in
+            install, p, _, _, _, _ = runtime
+            consumed = p.LEDGER / (args.approval_id + ".initial-consumed.json")
+            recorded = json.loads(install.read(consumed, 0, 0o400, maximum=16_000_000))
+            original, reference = p.restore_initial_anchor_intent(recorded)
+            need(original.digest == args.scope
+                 and original.source_sha == original.reviewed_sha == original_candidate
+                 and reference["approval_id"] == args.approval_id,
+                 "MCP_RECOVERY_RETAINED_SCOPE_REQUIRED")
+            if corrected:
+                install.verify_bundle(args.candidate, args.candidate, initial_anchor=True)
+                sealed = install.verify_bundle(
+                    original_candidate, original_candidate, initial_anchor=True,
+                    recovery_scope=args.scope, recovery_approval_id=args.approval_id,
+                    original_mcp_recovery=True)
+            else:
+                sealed = install.verify_bundle(args.candidate, args.candidate, initial_anchor=True)
+            operator = install.InitialAnchorHost(sealed, original_candidate, original_candidate)
+            if corrected:
+                owner_sign_in()
+                outcome = operator.recover_initial(args.approval_id, unchanged_only=True)
+            else:
+                outcome = operator.recover_initial(args.approval_id)
+            print(json.dumps({"status":outcome, "scope_sha256":args.scope,
+                              "owner_mcp":True}, sort_keys=True))
+            return
+        if args.original_candidate is not None and args.original_candidate != args.candidate:
+            from tools.scoped_backport_four_unit_drift_reconcile import owner_sign_in
+        else:
+            owner_sign_in = None
+        outcome = recover(runtime, args.candidate, args.scope, args.approval_id,
+                          original_candidate=args.original_candidate,
+                          owner_auth=owner_sign_in)
         print(json.dumps(outcome, sort_keys=True))
         return
     if args.inspect:
@@ -410,15 +517,29 @@ def main(argv=None):
         with operator.lock():
             plan = operator.inspect()
         need(plan.digest == args.scope, "CURRENT_SCOPE_CHANGED")
+        effective = json.loads(install.read(
+            Path("/etc/jason-owner-release/normal-release-policy/deployment.json"),
+            0, 0o644, maximum=4096))
+        need(type(effective) is dict
+             and effective.get("schema_version") == "1.0"
+             and effective.get("production_freeze") is False
+             and effective.get("release_approval_channel") in (
+                 "legacy_oauth_owner", "signed_teams_owner_only"),
+             "ROOT_RELEASE_POLICY_INVALID")
         print(json.dumps({"status":"reviewed_not_activated",
                           "scope_sha256":plan.digest,
                           "candidate_sha":plan.source_sha,
-                          "signed_teams_required":True,
+                          "signed_teams_required":(
+                              effective["release_approval_channel"] == "signed_teams_owner_only"),
                           "activation":False}, sort_keys=True))
         return
     from tools.scoped_backport_four_unit_drift_reconcile import owner_sign_in
-    result = execute(runtime, args.candidate, args.scope, args.approval_id,
-                     owner_auth=owner_sign_in)
+    if MCP_APPROVAL.fullmatch(args.approval_id):
+        result = execute_mcp(runtime, args.candidate, args.scope,
+                             args.approval_id, owner_auth=owner_sign_in)
+    else:
+        result = execute(runtime, args.candidate, args.scope, args.approval_id,
+                         owner_auth=owner_sign_in)
     print(json.dumps(result, sort_keys=True))
 
 

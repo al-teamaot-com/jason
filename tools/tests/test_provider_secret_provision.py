@@ -4,6 +4,7 @@ from pathlib import Path
 
 from tools.provider_secret_provision import (
     PROVIDERS,
+    credential_permissions,
     provider_policy_text,
 )
 
@@ -394,6 +395,7 @@ def test_datto_edr_contract_uses_dedicated_readonly_identity() -> None:
     assert Path(spec["credential_dir"]) == Path(
         "/opt/jason/bootstrap/secrets/openbao/datto-edr-read-approle"
     )
+    assert credential_permissions("datto_edr") == (0, 1000, 0o700, 0o640)
 
 
 

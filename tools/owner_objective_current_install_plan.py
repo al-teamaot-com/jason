@@ -936,6 +936,15 @@ class InitialAnchorPlan:
         before = json.loads(next(file.before for file in self.files if file.path == CONFIG))
         after = json.loads(next(file.after for file in self.files if file.path == CONFIG))
         selected = json.loads(next(file.after for file in self.files if file.path == ANCHOR_CONFIG))
+        governed = scope_effect(self.evidence["journal_admission"])
+        # The original consumed c69 Teams Root claim signed the predecessor
+        # journal descriptor. Preserve that exact historical scope for recovery;
+        # new source reviews retain the current safe historical-unknown policy.
+        if self.source_sha == self.reviewed_sha == "c69c4498547fd2e6922f5fef1211b58142a425bf":
+            need(governed["admitted_work"] ==
+                 "reconcile-durable-outcomes-and-retain-unchanged-original-30m-quiet-unknowns",
+                 "ORIGINAL_SIGNED_JOURNAL_DESCRIPTOR_CHANGED")
+            governed = dict(governed, admitted_work="finish-and-reconcile-original-durable-outcomes")
         return dict(action=INITIAL_ANCHOR_ACTION, scope_schema_id=INITIAL_ANCHOR_SCHEMA,
             source_sha=self.source_sha, reviewed_sha=self.reviewed_sha,
             files=[file.scope() for file in self.files],
@@ -948,7 +957,7 @@ class InitialAnchorPlan:
             canonical_database=str(APPROVAL_DB), activation_ledger=str(LEDGER),
             temporarily_paused_listeners=[UNITS[1]],
             reload_same_containers=list(INITIAL_ANCHOR_CONSUMERS),
-            governed_admission=scope_effect(self.evidence["journal_admission"]),
+            governed_admission=governed,
             production_container_replacement_allowed=False,
             production_image_or_configuration_changes_allowed=False,
             provider_mutations_allowed=False, authority_grant_changes_allowed=False,

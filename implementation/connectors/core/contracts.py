@@ -54,6 +54,7 @@ class ConnectorTransportError(ConnectorError):
         provider_error_param: str | None = None,
         provider_error_message: str | None = None,
         provider_trace_id: str | None = None,
+        request_kind: str | None = None,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
@@ -64,6 +65,7 @@ class ConnectorTransportError(ConnectorError):
         self.provider_error_param = provider_error_param
         self.provider_error_message = provider_error_message
         self.provider_trace_id = provider_trace_id
+        self.request_kind = request_kind if request_kind in ("json", "binary") else None
         if status_code is not None and type(self) is ConnectorTransportError:
             if 100 <= status_code <= 599:
                 self.error_code = f"PROVIDER_HTTP_STATUS_{status_code}"
@@ -137,6 +139,7 @@ class HttpTransport(Protocol):
         headers: Mapping[str, str],
         params: Mapping[str, Any] | None = None,
         json: Mapping[str, Any] | None = None,
+        binary_body: bytes | None = None,
         timeout_seconds: float = 30.0,
         response_metadata: MutableMapping[str, str] | None = None,
     ) -> Any: ...

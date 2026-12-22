@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Callable
 
 from connectors.core.contracts import AuditSink, HttpTransport
 from connectors.microsoft_graph.aot_site_document_policy import AotSharePointSiteDocumentAuthorizer
@@ -55,6 +56,15 @@ class _NoContentRelease:
         return False
 
 
+@dataclass(frozen=True)
+class _InternalFingerprintRelease:
+    app_service_principal_id: str
+
+    def authorized(self, *, principal_id, organization_id, client_id, operation, **kwargs):
+        return (principal_id == self.app_service_principal_id and organization_id == "aot"
+                and client_id is None and operation == "knowledge.document.hash.read")
+
+
 def _information_policy(capability: str) -> InformationAuthorizationEnvelope:
     # Exact-document financial content is DENIED until separately authorized.
     metadata = capability != "knowledge.document.content.read"
@@ -89,29 +99,53 @@ class AotSharePointAuthorizingInvoker:
     approved_owner_ids: frozenset[str]
     original_identity_bindings: TrustedPrincipalBindingResolver
     app_service_principal_id: str
+    approved_duplicate_workloads: frozenset[str] = frozenset()
+    duplicate_delegate: GovernedConnectorCapabilityInvoker | None = None
+    approved_duplicate_site_ids: frozenset[str] | None = None
+    validation_scope_current: Callable[[], bool] | None = None
 
     def invoke(self, *, request, resolution):
         if (resolution.selected_provider_id != SHAREPOINT_PROVIDER
                 or request.capability_name not in SHAREPOINT_CAPABILITIES
                 or request.organization_id != "aot"
                 or request.client_id is not None
-                or request.requester_kind != "human"
                 or request.permission_mode != "observe"
                 or request.orchestration_mode is not OrchestrationMode.EXECUTE
                 or not request.authority_allowed
-                or not request.authority_context_id
-                or request.principal_id not in self.approved_owner_ids):
-            raise PermissionError("SharePoint AOT Owner governed read required")
-        requester_binding = self.original_identity_bindings.find_active_by_jason_identity(
-            jason_identity_id=request.principal_id)
-        if requester_binding is None:
-            raise PermissionError("SharePoint requester identity not verified")
+                or not request.authority_context_id):
+            raise PermissionError("SharePoint governed read required")
+        is_duplicate_workload = (request.requester_kind == "service"
+            and request.principal_id in self.approved_duplicate_workloads
+            and "aot-document-duplicate-check-v1" in request.policy_ids
+            and request.capability_name in {"knowledge.library.search", "knowledge.document.search",
+                                            "knowledge.document.hash.read"}
+            and self.duplicate_delegate is not None)
+        if is_duplicate_workload:
+            if (self.approved_duplicate_site_ids is not None and
+                    (request.arguments.get("site_id") not in self.approved_duplicate_site_ids
+                     or (self.validation_scope_current is not None and not self.validation_scope_current()))):
+                raise PermissionError("SharePoint site outside approved validation scope")
+            delegate = self.duplicate_delegate
+        else:
+            if (request.requester_kind != "human" or request.principal_id not in self.approved_owner_ids
+                    or request.capability_name == "knowledge.document.hash.read"):
+                raise PermissionError("SharePoint AOT Owner governed read required")
+            requester_binding = self.original_identity_bindings.find_active_by_jason_identity(
+                jason_identity_id=request.principal_id)
+            if requester_binding is None:
+                raise PermissionError("SharePoint requester identity not verified")
+            delegate = self.delegate
         # User identity authorizes the read but NEVER becomes Graph credentials.
+        if "_complete_listing" in request.arguments:
+            raise PermissionError("caller cannot select provider pagination controls")
+        app_arguments = dict(request.arguments)
+        if is_duplicate_workload and request.capability_name in {"knowledge.library.search", "knowledge.document.search"}:
+            app_arguments["_complete_listing"] = True
         app_request = replace(
             request, principal_id=self.app_service_principal_id,
-            requester_kind="service",
+            requester_kind="service", arguments=app_arguments,
         )
-        invoked = self.delegate.invoke(request=app_request, resolution=resolution)
+        invoked = delegate.invoke(request=app_request, resolution=resolution)
         return InvocationResult(
             output=dict(invoked.output),
             artifact_references=invoked.artifact_references,
@@ -127,6 +161,9 @@ def build_sharepoint_read_invoker(
     tenant_id: str, transport: HttpTransport, audit: AuditSink,
     approved_owner_ids: frozenset[str],
     original_identity_bindings: TrustedPrincipalBindingResolver,
+    approved_duplicate_workloads: frozenset[str] = frozenset(),
+    approved_duplicate_site_ids: frozenset[str] | None = None,
+    validation_scope_current: Callable[[], bool] | None = None,
     expected_client_id: str = "client-aot-internal",
     expected_domain: str = "teamaot.com",
 ):
@@ -164,10 +201,26 @@ def build_sharepoint_read_invoker(
         provider_capability_map={(SHAREPOINT_PROVIDER, name): name
                                  for name in SHAREPOINT_CAPABILITIES},
     )
+    duplicate_invoker = None
+    if approved_duplicate_workloads:
+        duplicate_connector = replace(connector, authorizer=AotSharePointSiteDocumentAuthorizer(
+            site_access=manager.site_access,
+            approved_service_principals=frozenset({record.service_principal_id}),
+            content_release=_NoContentRelease(),
+            hash_release=_InternalFingerprintRelease(record.service_principal_id),
+        ))
+        duplicate_invoker = GovernedConnectorCapabilityInvoker(
+            connectors={SHAREPOINT_PROVIDER: duplicate_connector},
+            provider_capability_map={(SHAREPOINT_PROVIDER, name): name for name in SHAREPOINT_CAPABILITIES},
+        )
     return AotSharePointAuthorizingInvoker(
         delegate=invoker, approved_owner_ids=approved_owner_ids,
         original_identity_bindings=original_identity_bindings,
         app_service_principal_id=record.service_principal_id,
+        approved_duplicate_workloads=approved_duplicate_workloads,
+        duplicate_delegate=duplicate_invoker,
+        approved_duplicate_site_ids=approved_duplicate_site_ids,
+        validation_scope_current=validation_scope_current,
     )
 
 

@@ -20,6 +20,7 @@ def test_metadata_requires_enabled_site_and_specific_aot_service(tmp_path):
     assert p.authorized(operation="knowledge.document.search",**request)
     assert p.authorized(operation="knowledge.library.search",**request)
     assert not p.authorized(operation="knowledge.document.content.read",**request)
+    assert not p.authorized(operation="knowledge.document.hash.read",**request)
     assert p.authorized(operation="knowledge.document.content.read",
                         **{**request,"item_id":"allowed-document"})
     assert not p.authorized(operation="knowledge.document.search",

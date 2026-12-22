@@ -182,3 +182,22 @@ def test_duplicate_json_keys_fail_closed_before_root_release(monkeypatch):
     monkeypatch.setattr(host.co, "_git", source)
     with pytest.raises(ScopedBackportDenied, match="FINANCE_LORI_POLICY_SOURCE_NOT_PINNED"):
         host.finance_lori_policy_environment(Path("/unused"), m)
+
+
+@pytest.mark.parametrize("mode", ["nested_only", "both", "already_on", "other_mailbox"])
+def test_discovery_does_not_activate_attachment_identification(monkeypatch, mode):
+    m = _manifest()
+    old, new = _policy_pair()
+    old, new = deepcopy(old), deepcopy(new)
+    if mode == "other_mailbox":
+        for policy in (old, new):
+            policy["attachment_identification"]["mailboxes"] = ["someone-else@teamaot.com"]
+    else:
+        new["attachment_identification"]["enabled"] = True
+        if mode == "nested_only":
+            new["enabled"] = False
+        if mode == "already_on":
+            old["attachment_identification"]["enabled"] = True
+    _git(monkeypatch, m, old, new)
+    with pytest.raises(ScopedBackportDenied, match="FINANCE_LORI_POLICY_"):
+        host.finance_lori_policy_environment(Path("/unused"), m)

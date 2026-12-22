@@ -310,6 +310,19 @@ def test_generic_expense_vote_cannot_override_procurement_or_release_routes():
         dispatcher.handle(approval_id="relapproval-controlled")
 
 
+def test_registered_callback_opt_in_receives_signed_evidence_without_broadening_legacy_routes():
+    from jason_runtime.procurement_teams_flow import ApprovalInteractionDispatcher
+    signed=SimpleNamespace(handle=lambda **kw: None, requires_signed_envelope=True)
+    plain=SimpleNamespace(handle=lambda **kw: None)
+    dispatcher=ApprovalInteractionDispatcher(
+        procurement=None, fallback=None,
+        workflow_routes={"vendorapproval-": signed, "expenseapproval-": plain},
+    )
+    assert dispatcher.requires_signed_envelope("vendorapproval-123") is True
+    assert dispatcher.requires_signed_envelope("expenseapproval-123") is False
+    assert dispatcher.requires_signed_envelope("unregisteredapproval-123") is False
+
+
 def test_expense_wrong_actor_scope_selection_and_decision_fail_closed():
     from connectors.src.jason_connectors.approval_requests import (
         ApprovalRequestService, InMemoryApprovalRequestRepository,

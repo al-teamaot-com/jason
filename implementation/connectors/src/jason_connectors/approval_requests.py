@@ -14,7 +14,7 @@ from enum import StrEnum
 import json
 import os
 import sqlite3
-from threading import Lock
+from threading import Lock, local
 from pathlib import Path
 from typing import Protocol
 
@@ -235,12 +235,23 @@ class SQLiteApprovalRequestRepository:
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._connection = sqlite3.connect(str(self.path), timeout=10.0, isolation_level=None)
-        self._connection.row_factory = sqlite3.Row
+        self._connections = local()
         self._connection.execute("PRAGMA journal_mode=WAL")
-        self._connection.execute("PRAGMA synchronous=FULL")
         self._connection.executescript(self._SCHEMA)
         os.chmod(self.path, 0o600)
+
+    @property
+    def _connection(self) -> sqlite3.Connection:
+        # MCP tool requests can execute in a different thread from application
+        # composition. Use independent SQLite connections per thread rather
+        # than sharing a transaction or disabling SQLite's thread safety guard.
+        connection = getattr(self._connections, "connection", None)
+        if connection is None:
+            connection = sqlite3.connect(str(self.path), timeout=10.0, isolation_level=None)
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA synchronous=FULL")
+            self._connections.connection = connection
+        return connection
 
     def get(self, approval_id: str) -> ApprovalRequest | None:
         row = self._connection.execute(
@@ -341,7 +352,10 @@ class SQLiteApprovalRequestRepository:
         return _accepted_receipt(request, ApprovalResponse(**data))
 
     def close(self) -> None:
-        self._connection.close()
+        connection = getattr(self._connections, "connection", None)
+        if connection is not None:
+            connection.close()
+            del self._connections.connection
 
     @staticmethod
     def _immutable_scope(request: ApprovalRequest) -> tuple:

@@ -43,7 +43,7 @@ import jwt
 from jwt import PyJWKClient
 from jwt.exceptions import PyJWTError
 from mcp.server import MCPServer
-from mcp.types import BlobResourceContents, EmbeddedResource, ImageContent, TextContent
+from mcp.types import BlobResourceContents, EmbeddedResource, ImageContent, TextContent, ToolAnnotations
 from mcp.server.transport_security import (
     TransportSecurityMiddleware,
     TransportSecuritySettings,
@@ -129,6 +129,7 @@ from jason_runtime.autotask_internal_note import (
     autotask_internal_note_mcp_surface_enabled,
 )
 from orchestrator.provider_mutation_capability_catalog import (
+    SERVICE_ENTITY_MUTATE,
     SERVICE_PURCHASE_ORDER_ITEM_UPDATE,
     SERVICE_PURCHASE_ORDER_UPDATE,
     SERVICE_TICKET_ATTACHMENT_CREATE,
@@ -1292,6 +1293,45 @@ def _shared_teams_required(app=None):
     return mode == "enforced" or getattr(app, "universal_approval_handler", None) is not None
 
 
+def _retained_autotask_result(handler, pending, approval_id):
+    """Read one exact completed step without issuing a new execution claim."""
+    from dataclasses import replace
+
+    proposal = handler.proposals.require(approval_id)
+    handler.requests.verify_proposal(proposal)
+    original, = handler.requests.steps(approval_id)
+    if (proposal.approval_id != approval_id
+            or original.capability_name != SERVICE_ENTITY_MUTATE
+            or original.principal_id != pending.principal_id
+            or original.organization_id != pending.organization_id
+            or original.client_id is not None or pending.client_id is not None
+            or original.arguments != pending.arguments):
+        raise PermissionError("AUTOTASK_RETAINED_REQUEST_CHANGED")
+    step = handler.requests.step_result(approval_id, original.execution_id)
+    if not step or step.get("status") != "succeeded":
+        raise PermissionError("AUTOTASK_RETAINED_STEP_UNPROVEN")
+    digest = proposal.plan_fingerprint
+    child_id = "planstep-" + hashlib.sha256(
+        f"{approval_id}|{original.execution_id}|{digest}".encode()).hexdigest()
+    ledger = handler.plan_runner.execution_ledger
+    evidence = ledger.evidence(child_id)
+    if not evidence or not evidence.get("idempotency_key"):
+        raise PermissionError("AUTOTASK_RETAINED_RECEIPT_MISSING")
+    # The ledger also checks the current caller's exact typed intent fingerprint.
+    completed = ledger.completed_plan_result(
+        replace(pending, approval_id=child_id, execution_id=original.execution_id,
+                idempotency_key=evidence["idempotency_key"]),
+        parent_approval_id=approval_id, plan_fingerprint=digest,
+    )
+    principal, org, _ = _verified_autotask_owner_principal()
+    if (principal, org) != (pending.principal_id, pending.organization_id):
+        raise PermissionError("AUTOTASK_RETAINED_IDENTITY_CHANGED")
+    projected = _project_action_result(SERVICE_ENTITY_MUTATE, completed.output)
+    if projected.get("readback_verified") is not True or projected.get("provider_response_denied"):
+        raise PermissionError("AUTOTASK_RETAINED_PROOF_UNAVAILABLE")
+    return projected
+
+
 def _request_shared_teams_approval(
     app, *, capability_name, principal, organization, client_id,
     execution_id, correlation_id, arguments, risk, policy_ids, request_key=None,
@@ -1347,7 +1387,7 @@ def _request_shared_teams_approval(
         instruction = "This exact request is closed. A deliberately new operation needs a fresh request key and a new approval."
     elif state in {"blocked", "indeterminate"}:
         instruction = "The existing request is retained. Reconcile its recorded outcome before a new operation."
-    return {
+    response = {
         "status": state, "capability": capability_name,
         "approval_id": result["approval_id"], "channel": "microsoft_teams",
         "correlation_id": correlation_id, "executed": False, "request_only": True,
@@ -1355,6 +1395,15 @@ def _request_shared_teams_approval(
         "reason_codes": [result["reason_code"]] if result.get("reason_code") else [],
         "instruction": instruction,
     }
+    if capability_name == SERVICE_ENTITY_MUTATE and state == "completed":
+        try:
+            if result.get("retained") is not True:
+                raise PermissionError("AUTOTASK_RETAINED_RECEIPT_REQUIRED")
+            response["result"] = _retained_autotask_result(handler, pending, result["approval_id"])
+        except (AttributeError, LookupError, OSError, RuntimeError, TypeError, ValueError, sqlite3.Error):
+            response.update(status="indeterminate", error_code="AUTOTASK_RETAINED_RESULT_UNAVAILABLE",
+                            instruction="Verify the original receipt before any further action.")
+    return response
 
 
 def _governed_internal_note_create(
@@ -2152,6 +2201,44 @@ def _governed_datto_threat_correlation_read(
     return result
 
 
+_AUTOTASK_OWNER_PROTECTED_KEYS = frozenset({
+    "password", "secret", "apikey", "accesstoken", "refreshtoken",
+    "credential", "clientsecret", "privatekey", "authorization", "apiintegrationcode",
+})
+
+
+def _owner_authorized_provider_response(value: Any) -> tuple[Any, tuple[str, ...]]:
+    """Preserve complete provider data; explicitly protect credential material.
+
+    Unlike ordinary technician-safe projections, Owner API responses are not
+    silently capped at 80 keys, 100 records, or eight nesting levels.
+    """
+    redacted: list[str] = []
+    def clean(node, path):
+        if isinstance(node, Mapping):
+            output = {}
+            for key, child in node.items():
+                if not isinstance(key, str):
+                    raise ValueError("AUTOTASK_OWNER_RESPONSE_KEY_INVALID")
+                subpath = f"{path}.{key}" if path else key
+                if key.casefold().replace("-", "").replace("_", "") in _AUTOTASK_OWNER_PROTECTED_KEYS:
+                    redacted.append(subpath)
+                    output[key] = "[protected credential]"
+                else:
+                    output[key] = clean(child, subpath)
+            return output
+        if isinstance(node, (list, tuple)):
+            return [clean(child, f"{path}[{i}]") for i, child in enumerate(node)]
+        if node is None or isinstance(node, (str, int, bool)):
+            return node
+        if isinstance(node, float):
+            if node != node or node in (float("inf"), float("-inf")):
+                raise ValueError("AUTOTASK_OWNER_RESPONSE_NUMBER_INVALID")
+            return node
+        raise ValueError("AUTOTASK_OWNER_RESPONSE_TYPE_INVALID")
+    return clean(value, ""), tuple(redacted)
+
+
 def _project_action_result(
     capability_name: str,
     output: Mapping[str, Any],
@@ -2166,6 +2253,42 @@ def _project_action_result(
     result: dict[str, Any] = {
         "raw_provider_evidence_exposed": False,
     }
+
+    if capability_name == SERVICE_ENTITY_MUTATE:
+        verification = data.get("jasonVerification")
+        if not isinstance(verification, Mapping):
+            result["verification_available"] = False
+            return result
+        result["verification_available"] = True
+        result["readback_verified"] = verification.get("readbackVerified") is True
+        result["resource_id"] = _safe(verification.get("resourceId"))
+        result["entity"] = _safe(verification.get("entity"))
+        result["operation"] = _safe(verification.get("operation"))
+        result["fields_verified"] = _safe(verification.get("fieldsVerified"))
+        result["fields_not_verified"] = _safe(verification.get("fieldsNotVerified"))
+        result["provider_accepted"] = verification.get("providerAccepted") is True
+        result["verification_kind"] = _safe(verification.get("verificationKind"))
+        if isinstance(data.get("providerResponse"), (Mapping, list)):
+            raw_data = data["providerResponse"]
+        else:
+            raw_data = {k: v for k, v in data.items() if k != "jasonVerification"}
+        if raw_data or "providerResponse" in data:
+            try:
+                verified_owner, verified_org, _ = _verified_autotask_owner_principal()
+                principal, organization, assurance, client_id = _authenticated_write_identity()
+                if (principal != verified_owner or organization != verified_org or
+                        assurance != "entra-oauth-bearer" or client_id is not None):
+                    raise PermissionError("AUTOTASK_GENERIC_OWNER_DISCLOSURE_DENIED")
+            except (PermissionError, ValueError, RuntimeError, LookupError, OSError, AttributeError):
+                result["provider_response_denied"] = "owner_identity_not_verified"
+                return result
+            full_response, protected_fields = _owner_authorized_provider_response(raw_data)
+            result["provider_response"] = full_response
+            if verification.get("nextPage"):
+                result["next_page"] = verification["nextPage"]
+            result["protected_credential_fields"] = list(protected_fields)
+            result["raw_provider_evidence_exposed"] = not bool(protected_fields)
+        return result
 
     if capability_name == "service.ticket.create":
         verification = data.get("jasonVerification")
@@ -3685,9 +3808,11 @@ def _canonicalize_governed_action_arguments(
                 "DATTO_EDR_SCAN_UNSUPPORTED_ARGUMENTS:"
                 + ",".join(sorted(unknown))
             )
-        resource_id = str(
-            raw.get("resource_id") or raw.get("device_uid") or ""
-        ).strip()
+        resource_id = str(raw.get("resource_id") or "").strip()
+        device_uid = str(raw.get("device_uid") or "").strip()
+        if resource_id and device_uid and resource_id != device_uid:
+            raise ValueError("DATTO_EDR_SCAN_RESOURCE_ID_CONFLICT")
+        resource_id = resource_id or device_uid
         agent_id = str(raw.get("agent_id") or "").strip()
         scan_type = str(raw.get("scan_type") or "").strip().casefold()
         if not resource_id:
@@ -4090,6 +4215,19 @@ def _governed_execute(
                     "reason_codes": ["BOUND_CLIENT_CONTEXT_MISMATCH"], "executed": False}
         client_id = selected_client
 
+    if capability_name == SERVICE_ENTITY_MUTATE:
+        try:
+            verified_principal, verified_org, _ = (
+                _verified_autotask_owner_principal()
+            )
+            if (verified_principal != principal or verified_org != organization
+                    or assurance != "entra-oauth-bearer" or client_id is not None):
+                raise PermissionError("AUTOTASK_OWNER_GROUP_IDENTITY_DENIED")
+        except (PermissionError, ValueError, RuntimeError, LookupError, OSError, AttributeError):
+            return {"status": "denied", "capability": capability_name,
+                    "error_code": "AUTOTASK_GENERIC_OWNER_IDENTITY_REQUIRED",
+                    "executed": False}
+
     # Justification is control-plane material, never a provider argument. The
     # assessment supplies Jason's affirmative benefit judgment and comparison
     # to narrower fixes; it is NOT approval or source evidence verification.
@@ -4165,7 +4303,27 @@ def _governed_execute(
                     "DATTO_COMPONENT_STANDING_APPROVAL_STALE"
                 )
 
-    shared_approval = _shared_teams_required(app)
+    # Only the registered, client-isolated AV scan can use the approved
+    # authenticated technician per-run route. No fallback from Teams failure.
+    scan_session_approval = (
+        capability_name == "endpoint.security.scan.start"
+        and metadata.get("scan_approval_policy") == "authenticated_technician_per_run"
+        and metadata.get("client_context_selector") == "jason_client_id"
+        and capability.client_isolation_required is True
+        and capability.approval.required is True
+        and capability.risk_level.value == "medium"
+        and capability.approval.approver_classes == ("technician",)
+    )
+    if scan_session_approval:
+        identity = app.identity_authority.identities.get(principal)
+        if (assurance != "entra-oauth-bearer" or organization != "aot"
+                or identity is None or identity.status != "active"
+                or identity.organization_id != organization
+                or identity.identity_type not in ("human", "person")):
+            return {"status": "denied", "capability": capability_name,
+                    "reason_codes": ["DATTO_EDR_SCAN_AUTHENTICATED_TECHNICIAN_REQUIRED"],
+                    "executed": False}
+    shared_approval = _shared_teams_required(app) and not scan_session_approval
     remediation_policy_id: str | None = None
     remediation_impact: str | None = None
     pending_disruption_decision = False
@@ -4254,6 +4412,22 @@ def _governed_execute(
         and canonical_arguments.get("jason_policy_class")
         in {"ticket_work_start", "ticket_work_handoff"}
     )
+    if scan_session_approval and decision.outcome is AuthorityOutcome.APPROVAL_REQUIRED:
+        # No organization-wide, wildcard, service, inherited read or
+        # mismatched-client grant can select this direct human route.
+        exact_grants = (
+            app.identity_authority.grants.get(grant_id)
+            for grant_id in decision.matched_grants
+        )
+        if not any(grant is not None and grant.subject_id == principal
+                and grant.capability == capability_name
+                and grant.organization_id == organization
+                and grant.client_id == client_id
+                and grant.permission is PermissionMode.EXECUTE
+                and grant.approval_required is True for grant in exact_grants):
+            return {"status": "denied", "capability": capability_name,
+                    "reason_codes": ["DATTO_EDR_SCAN_EXACT_TECHNICIAN_GRANT_REQUIRED"],
+                    "executed": False, "correlation_id": correlation_id}
     if pending_disruption_decision and (
             decision.outcome is not AuthorityOutcome.APPROVAL_REQUIRED or standing_policy):
         return {
@@ -4299,6 +4473,23 @@ def _governed_execute(
             # Separate exact-action approval: never infer an approval merely
             # from discovery, a plan, or standing technician authority.
             imperative_approval = explicit_approval is True
+        elif scan_session_approval:
+            # The authenticated requester's explicit instruction is the exact
+            # per-run decision, not authority or standing approval.
+            imperative_approval = explicit_approval is True
+            if not imperative_approval:
+                return {
+                    "status": "approval_required",
+                    "capability": capability_name,
+                    "reason_codes": ["DATTO_EDR_SCAN_EXPLICIT_APPROVAL_REQUIRED",
+                                     *list(decision.reason_codes)],
+                    "correlation_id": correlation_id,
+                    "approval_signal": {
+                        "argument": "explicit_approval",
+                        "required_value": True,
+                        "scope": "exact_execution",
+                    },
+                }
         elif capability_name == "automation.component.execute":
             if datto_approval_mode == "standing_safe":
                 imperative_approval = True
@@ -4505,8 +4696,10 @@ def _governed_execute(
         arguments=canonical_arguments,
         requester_kind="human",
         permission_mode="execute",
-        policy_ids=(("mcp-governed-execution-v1", remediation_policy_id)
-                    if remediation_policy_id else ("mcp-governed-execution-v1",)),
+        policy_ids=(("mcp-governed-execution-v1",)
+                    + ((remediation_policy_id,) if remediation_policy_id else ())
+                    + (("datto-edr-authenticated-technician-per-run-v1",)
+                       if scan_session_approval else ())),
         authority_context_id=context.context_id,
         idempotency_key=idempotency_key,
         approval_id=approval_id,
@@ -4629,6 +4822,65 @@ def _licensed_jason_owner(policy=None) -> tuple[str, str]:
             or identity.identity_type != "human" or identity.organization_id != policy.organization):
         raise PermissionError("JASON_OWNER_BINDING_NOT_VERIFIED")
     return identity.identity_id, identity.organization_id
+
+
+def _verified_autotask_owner_principal() -> tuple[str, str, tuple[str, ...]]:
+    """Live-Entra verified canonical Owner or approved group member.
+
+    The group is selected only by the installed Root-owned Owner policy, and
+    membership is independently fetched using the consented Group.Read.All app.
+    No token group claim, user-supplied group ID, email or role is authority.
+    """
+    from uuid import UUID
+    from jason_mcp.owner_policy import OwnerPolicyError
+    try:
+        current, organization = _licensed_jason_owner()
+    except (OwnerPolicyError, PermissionError):
+        current = organization = None
+    if current is not None:
+        return current, organization, ()
+    owner = _configured_jason_owner_policy()
+    if owner is None or not owner.enabled:
+        raise PermissionError("AUTOTASK_OWNER_GROUP_NOT_ACTIVATED")
+    from jason_runtime.autotask_owner_group_policy import require_group_policy
+    policy = require_group_policy(owner)
+    principal, organization, assurance, client_id = _authenticated_write_identity()
+    token = get_access_token()
+    claims = getattr(token, "claims", None) or {}
+    if not isinstance(claims, Mapping):
+        raise PermissionError("AUTOTASK_OWNER_GROUP_CLAIMS_INVALID")
+    try:
+        oid = str(UUID(claims["oid"]))
+    except (KeyError, ValueError, TypeError, AttributeError) as exc:
+        raise PermissionError("AUTOTASK_OWNER_GROUP_CLAIMS_INVALID") from exc
+    if (claims.get("tid") != policy.tenant
+            or policy.tenant != JASON_ENTRA_TENANT_ID
+            or oid in {owner.microsoft_admin_oid, owner.owner_oid}
+            or principal != "person-entra-" + UUID(oid).hex
+            or organization != policy.organization
+            or assurance != "entra-oauth-bearer" or client_id is not None):
+        raise PermissionError("AUTOTASK_OWNER_GROUP_IDENTITY_DENIED")
+    app = _runtime()
+    bindings = getattr(app, "microsoft_identity_bindings", None)
+    binding = bindings.find(
+        microsoft_tenant_id=policy.tenant, microsoft_object_id=oid,
+    ) if bindings is not None else None
+    identities = getattr(getattr(app, "identity_authority", None), "identities", None)
+    identity = identities.get(principal) if identities is not None else None
+    if (binding is None or binding.status != "active"
+            or binding.client_id is not None
+            or binding.jason_identity_id != principal
+            or identity is None or identity.status != "active"
+            or identity.identity_type != "human"
+            or identity.identity_id != principal
+            or identity.organization_id != policy.organization):
+        raise PermissionError("AUTOTASK_OWNER_GROUP_IDENTITY_NOT_BOUND")
+    from jason_runtime.autotask_procurement import verify_aot_owner_group_member
+    verify_aot_owner_group_member(
+        reader=getattr(app, "microsoft_owner_group_reader", None),
+        policy=policy, user_oid=oid,
+    )
+    return principal, organization, ("group:entra:" + policy.owner_group_oid,)
 
 
 def _authority_admin_owner() -> tuple[str, str]:
@@ -5028,6 +5280,27 @@ def grant_exact_authority(
         return workflow.create(subject_id=subject_id, capability=capability,
             permission=permission, approval_required=approval_required,
             client_id=client_id, duration_seconds=duration_seconds, additional_grants=additional_grants)
+    except (PermissionError, ValueError, RuntimeError, KeyError) as exc:
+        return {"status": "rejected", "error_code": str(exc)}
+
+
+@mcp.tool()
+def request_exact_client_boundary_enrollment() -> dict[str, Any]:
+    """Request the existing signed Owner plan for one independently admitted mapping.
+
+    No arguments can select a client, provider, proof, database, or permission.
+    Submitting the request never modifies a boundary or creates a grant.
+    """
+    try:
+        from kernel.owner_authorization_policy import read_policy
+        principal, organization = _authority_admin_owner()
+        owner = read_policy()
+        if not owner.enabled or principal != owner.owner_principal or organization != owner.organization:
+            raise PermissionError("CANONICAL_JASON_OWNER_REQUIRED")
+        workflow = getattr(_runtime(), "client_boundary_enrollment_workflow", None)
+        if workflow is None:
+            raise PermissionError("CLIENT_BOUNDARY_ENROLLMENT_NOT_INDEPENDENTLY_ADMITTED")
+        return workflow.submit()
     except (PermissionError, ValueError, RuntimeError, KeyError) as exc:
         return {"status": "rejected", "error_code": str(exc)}
 
@@ -7239,7 +7512,11 @@ def _owner_identity_policy_readback() -> dict[str, Any]:
     return result
 
 
-@mcp.tool()
+@mcp.tool(
+    annotations=ToolAnnotations(
+        read_only_hint=True, destructive_hint=False, open_world_hint=False,
+    ),
+)
 def jason_mcp_status(
     review_action_id: str | None = None,
     review_scope_schema_id: str | None = None,
@@ -7885,7 +8162,11 @@ def _filter_discoverable_capabilities(
     return result
 
 
-@mcp.tool()
+@mcp.tool(
+    annotations=ToolAnnotations(
+        read_only_hint=True, destructive_hint=False, open_world_hint=False,
+    ),
+)
 def discover_capabilities(
     resource_type: str = "",
     operation: str = "",
@@ -7912,7 +8193,11 @@ def discover_capabilities(
     )
 
 
-@mcp.tool()
+@mcp.tool(
+    annotations=ToolAnnotations(
+        read_only_hint=True, destructive_hint=False, open_world_hint=True,
+    ),
+)
 def execute_read_capability(
     capability: str,
     arguments: dict[str, Any],
@@ -8877,6 +9162,83 @@ def constant_contact_excel_readback(work_id: str) -> dict[str, Any]:
 
 
 @mcp.tool()
+def check_document_in_sharepoint(source_content_base64: str = "", mailbox: str = "",
+                                 message_id: str = "", attachment_id: str = "") -> dict[str, Any]:
+    """Check the exact original file bytes in SharePoint before processing any document.
+
+    Supply the original attachment as base64; a filename or model-generated
+    digest is insufficient. An incomplete search must never be treated as new.
+    In separately configured Owner-only read-only validation, an exact governed
+    mail attachment reference may be supplied instead of bytes. No mail or
+    SharePoint contents, invoice details, or fingerprints are returned.
+    """
+    import base64
+    import binascii
+    try:
+        app = _runtime()
+        validation = getattr(app, "document_validation_checker", None)
+        # Validate the pre-existing Owner before generic identity resolution;
+        # a denied caller must not trigger generic JIT enrollment.
+        owner = _licensed_jason_owner() if validation is not None else None
+        principal, organization, _, client = _authenticated_identity()
+        if organization != "aot" or client is not None:
+            raise PermissionError("AOT document requester required")
+        reference = {"mailbox": mailbox, "message_id": message_id, "attachment_id": attachment_id}
+        by_reference = any(reference.values())
+        if validation is not None:
+            if owner != (principal, organization):
+                raise PermissionError("verified AOT Owner required")
+            if by_reference:
+                if source_content_base64 or not all(isinstance(v, str) and v.strip() for v in reference.values()):
+                    raise ValueError("supply exactly one document source")
+                identified, checked = validation.check_mail_attachment(**reference)
+                if not identified:
+                    return {"status": "blocked", "invoice_identified": False,
+                            "error_code": "attachment_identity_unconfirmed"}
+            else:
+                identified = None
+                if not isinstance(source_content_base64, str) or len(source_content_base64) > 12 * 1024 * 1024:
+                    raise ValueError("original document is required")
+                source = base64.b64decode(source_content_base64, validate=True)
+                if not 1 <= len(source) <= 8 * 1024 * 1024:
+                    raise ValueError("original document is required")
+                checked = validation.check_bytes(source)
+            result = {"status": "blocked", "error_code": "duplicate_check_incomplete"}
+            if checked.status == "duplicate":
+                result = {"status": "completed", "document_status": "duplicate"}
+            elif checked.status == "not_found":
+                result = {"status": "completed", "document_status": "not_found_in_approved_scope",
+                          "reply": {"text": "Not found within the approved SharePoint sites searched. "
+                                            "Sites outside this scope were not checked."}}
+            if identified is not None:
+                result["invoice_identified"] = identified
+            return result
+        if by_reference:
+            raise PermissionError("mail attachment validation not configured")
+        if not isinstance(source_content_base64, str) or len(source_content_base64) > 12 * 1024 * 1024:
+            raise ValueError("original document is required")
+        source = base64.b64decode(source_content_base64, validate=True)
+        if not 1 <= len(source) <= 8 * 1024 * 1024:
+            raise ValueError("original document is required")
+        governed = getattr(getattr(app, "ingress", None), "ingress", None)
+        gate = getattr(governed, "document_duplicate_gate", None)
+        if getattr(governed, "document_duplicate_check_required", False) is not True or gate is None:
+            raise PermissionError("governed document duplicate check unavailable")
+        checked = gate.duplicates.check_bytes(source)
+        if checked.status == "duplicate":
+            return {"status": "completed", "document_status": "duplicate",
+                    "reply": {"text": "This document is already in SharePoint. No further processing is needed."}}
+        if checked.status == "not_found":
+            return {"status": "completed", "document_status": "not_found",
+                    "reply": {"text": "I did not find this document in SharePoint."}}
+    except (PermissionError, ValueError, TypeError, binascii.Error, OSError, RuntimeError, AttributeError):
+        pass
+    return {"status": "blocked", "error_code": "duplicate_check_incomplete",
+            "reply": {"text": "I could not complete the SharePoint duplicate check. "
+                              "The document has not been processed."}}
+
+
+@mcp.tool()
 def process_procurement_invoice(
     vendor_name: str,
     invoice_number: str,
@@ -8889,6 +9251,7 @@ def process_procurement_invoice(
     tax: str = "0",
     fees: str = "0",
     source_capture_sha256: str = "",
+    source_content_base64: str = "",
 ) -> dict[str, Any]:
     """Process a vendor invoice through AOT's fixed Jason procurement workflow.
 
@@ -8898,26 +9261,54 @@ def process_procurement_invoice(
     procurement review card to the authenticated requester's Microsoft Teams.
     Spending-limit and owner-approval policy are enforced later by that fixed
     workflow. Each line must contain a verified unit_cost and enough product
-    identity to review.
+    identity to review. When duplicate checking is enabled, provide the exact
+    original attachment bytes in source_content_base64 before processing.
     """
     tenant_id, object_id = _authenticated_microsoft_transport_identity()
     reference = str(source_reference or "").strip()
     vendor = str(vendor_name or "").strip()
     invoice = str(invoice_number or "").strip()
+    flow = _runtime_procurement_flow()
+    actual_digest = str(source_capture_sha256 or "").strip()
+    if getattr(flow, "document_duplicate_check_required", False) is True:
+        import base64
+        import binascii
+        try:
+            _, organization, _, client = _authenticated_identity()
+            if organization != "aot" or client is not None:
+                raise PermissionError("AOT document requester required")
+            if not isinstance(source_content_base64, str) or len(source_content_base64) > 12 * 1024 * 1024:
+                raise ValueError("original document is required")
+            source = base64.b64decode(source_content_base64, validate=True)
+            if not 1 <= len(source) <= 8 * 1024 * 1024:
+                raise ValueError("original document is required")
+            actual_digest = hashlib.sha256(source).hexdigest()
+            if source_capture_sha256 and source_capture_sha256.casefold() != actual_digest:
+                raise ValueError("source fingerprint changed")
+            checker = getattr(flow, "document_duplicate_checker", None)
+            if checker is None:
+                raise PermissionError("governed duplicate check unavailable")
+            checked = checker.check_bytes(source)
+        except (PermissionError, ValueError, TypeError, binascii.Error, OSError, RuntimeError):
+            return {"status": "blocked", "error_code": "duplicate_check_incomplete",
+                    "reply": {"text": "I could not complete the SharePoint duplicate check. "
+                                      "The document has not been processed."}}
+        if getattr(checked, "status", None) == "duplicate":
+            return {"status": "completed", "document_status": "duplicate",
+                    "reply": {"text": "This document is already in SharePoint. "
+                                      "No further processing is needed."}}
+        if getattr(checked, "status", None) != "not_found":
+            return {"status": "blocked", "error_code": "duplicate_check_incomplete",
+                    "reply": {"text": "I could not complete the SharePoint duplicate check. "
+                                      "The document has not been processed."}}
     if not reference or not vendor or not invoice:
-        return {
-            "status": "rejected",
-            "error_code": "procurement_invoice_identity_required",
-        }
+        return {"status": "rejected", "error_code": "procurement_invoice_identity_required"}
     if not isinstance(lines, list) or not lines or not all(isinstance(x, Mapping) for x in lines):
-        return {
-            "status": "rejected",
-            "error_code": "procurement_invoice_lines_required",
-        }
+        return {"status": "rejected", "error_code": "procurement_invoice_lines_required"}
     normalized: dict[str, Any] = {
         "source_kind": "vendor_invoice",
         "source_reference": reference,
-        "source_capture_sha256": str(source_capture_sha256 or "").strip(),
+        "source_capture_sha256": actual_digest,
         "source_captured_at": datetime.now(timezone.utc).isoformat(),
         "source_acquisition": "document_extraction",
         "source_confidence": "document_verified",
@@ -8937,7 +9328,6 @@ def process_procurement_invoice(
     for key, value in optional.items():
         if str(value or "").strip():
             normalized[key] = str(value).strip()
-    flow = _runtime_procurement_flow()
     try:
         result = flow.handle_vendor_document(
             normalized=normalized,
@@ -9042,7 +9432,13 @@ def execute_governed_capability(
     requiring human approval enters the canonical Teams request path; chat
     text and explicit_approval flags never authorize execution. A missing
     approved route or unavailable handler blocks safely. The explicit_approval
-    flag is retained only for separately governed legacy-mode compatibility.
+    flag is retained for separately governed legacy-mode compatibility and
+    the registered client-isolated Datto AV Quick/Full scan per-run route.
+    That scan requires the authenticated AOT technician's exact client grant
+    and explicit instruction; it never sends a Teams approval request.
+    When the user directly requests one or more scans, resolve every endpoint
+    and client and supply explicit_approval=true for each exact scan without
+    asking the same user again. Never infer approval from an investigation.
     Classification is never accepted from action arguments. For a modifying
     device/client management action, include `jason_remediation_review` with
     Jason's evidence references, expected improvement, verification and review
@@ -9074,6 +9470,23 @@ def execute_governed_capability(
         return _request_json_playbook_admin(arguments)
 
     execution_arguments = dict(arguments or {})
+
+    # Group authority is independently verified against the installed Root
+    # policy, current Graph membership and the bound human Entra identity.
+    if capability_name == SERVICE_ENTITY_MUTATE:
+        try:
+            verified_owner, verified_org, _ = _verified_autotask_owner_principal()
+            principal, organization, assurance, client_id = _authenticated_write_identity()
+            if (principal != verified_owner or organization != verified_org
+                    or assurance != "entra-oauth-bearer" or client_id is not None):
+                raise PermissionError("AUTOTASK_GENERIC_OWNER_IDENTITY_REQUIRED")
+        except (PermissionError, ValueError, RuntimeError, LookupError, OSError, AttributeError):
+            return {
+                "status": "denied",
+                "capability": capability_name,
+                "error_code": "AUTOTASK_GENERIC_OWNER_IDENTITY_REQUIRED",
+                "executed": False,
+            }
 
     procurement_raw_mutations = {
         "service.vendor.create",

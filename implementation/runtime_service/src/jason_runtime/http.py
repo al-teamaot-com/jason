@@ -47,6 +47,8 @@ class RuntimeHttpApplication:
     # Not exposed as an unauthenticated HTTP route; inactive by default.
     authority_grant_workflow: Any | None = None
     authority_grant_enrollment_readback: Any | None = None
+    client_boundary_enrollment_workflow: Any | None = None
+    client_boundary_enrollment_readback: Any | None = None
     json_playbook_admin_workflow: Any | None = None
     json_playbook_admin_enrollment_readback: Any | None = None
     constant_contact_import_workflow: Any | None = None
@@ -57,10 +59,12 @@ class RuntimeHttpApplication:
     capabilities: Any | None = None
     microsoft_identity_bindings: Any | None = None
     microsoft_user_directory: Any | None = None
+    microsoft_owner_group_reader: Any | None = None
     # Same-thread bounded maintenance hook. The HTTP layer never invokes it from
     # request dispatch; JasonRuntimeHttpServer.service_actions() owns maintenance.
     maintenance: Any | None = None
     health_probe: Any | None = None
+    document_validation_checker: Any | None = None
 
     max_body_bytes: int = 64 * 1024
     conversation_path: str = "/v1/openclaw/teams/conversation"
@@ -90,6 +94,8 @@ class RuntimeHttpApplication:
                 result["native_approval"] = dict(self.native_approval_readback())
             if self.authority_grant_enrollment_readback is not None:
                 result["authority_grant_enrollment"] = dict(self.authority_grant_enrollment_readback())
+            if self.client_boundary_enrollment_readback is not None:
+                result["client_boundary_enrollment"] = dict(self.client_boundary_enrollment_readback())
             if self.json_playbook_admin_enrollment_readback is not None:
                 result["json_playbook_admin_enrollment"] = dict(self.json_playbook_admin_enrollment_readback())
             return HttpResponse(200 if status == "ok" else 503, result)

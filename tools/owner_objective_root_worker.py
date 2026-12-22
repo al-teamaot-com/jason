@@ -999,12 +999,15 @@ def process(message: dict, config: dict, context) -> dict:
         # respect to application/authority policy. No request selects code,
         # file paths, grants, scope bytes or an approval decision.
         controller_version = config.get("controller_contract_version", "1.0.0")
+        helper = controller_version == "1.0.0" and (
+            message.get("action_id"), message.get("scope_schema_id")) == (
+            "UPGRADE-COORDINATED-DEPLOY-HELPER", "coordinated-deploy-helper-v1")
         exact_v2 = (message.get("action_id"), message.get("scope_schema_id")) == (
             "ENABLE-EXACT-LORI-FINANCE-NATIVE-RELEASE-PROFILE",
             "finance-lori-controller-source-extension-v1")
         if ((set(message)&prepare_selectors != prepare_selectors
              if controller_version == "2.0.0"
-             else bool(set(message)&prepare_selectors))
+             else bool(set(message)&prepare_selectors) and not helper)
                 or (controller_version == "2.0.0" and not exact_v2)
                 or message["component_id"] != "coordinated-controller"
                 or config.get("controller_reviewed_offers") is not True
@@ -1015,6 +1018,8 @@ def process(message: dict, config: dict, context) -> dict:
         from tools.pmv4_objective_controller_upgrade import prepare_reviewed_scope
         options = ({"contract_version": controller_version}
                    if controller_version == "2.0.0" else {})
+        if helper:
+            options["helper"] = True
         scope, profile = prepare_reviewed_scope(installer_sha=config["source_sha"],
             candidate_sha=message["candidate_sha"], reviewed_sha=message["reviewed_sha"],
             rollback_sha=message["rollback_sha"], policy_digest=ports["policy_digest"],
@@ -1236,11 +1241,11 @@ def open_directory_no_links(path):
 def drain_one(config, context, *, spool=SPOOL, private=PRIVATE,
               request_uid=1000, result_uid=0, results_directory=None,
               processed_directory=None, receipt=None):
-    """One bounded packet through the original validation and audit pipeline.
+    """Drain a bounded queue snapshot through existing validation and audit.
 
     The native first-trust transaction may select only an already signed
-    claim's exact read-only receipt. This internal selector is never accepted
-    from a spool message or CLI; every other packet remains untouched.
+    claim's exact read-only receipt. That internal selector processes only
+    one matching packet; it is never accepted from a spool message or CLI.
     """
     import fcntl
     dispatch = process
@@ -1284,6 +1289,7 @@ def drain_one(config, context, *, spool=SPOOL, private=PRIVATE,
             files = sorted(os.listdir(requests))
             if len(files) > 128:
                 raise PermissionError("OBJECTIVE_ROOT_QUEUE_OVER_LIMIT")
+            processed_any = False
             for name in files:
                 identifier = name.removesuffix(".json")
                 if name != identifier + ".json" or not _ID.fullmatch(identifier):
@@ -1351,8 +1357,10 @@ def drain_one(config, context, *, spool=SPOOL, private=PRIVATE,
                 os.unlink(name, dir_fd=requests)
                 os.fsync(requests)
                 print(json.dumps({"request_id": identifier, "status": "processed"}))
-                return True
-            return False
+                processed_any = True
+                if receipt is not None:
+                    return True
+            return processed_any
         finally:
             for fd in handles.values():
                 os.close(fd)

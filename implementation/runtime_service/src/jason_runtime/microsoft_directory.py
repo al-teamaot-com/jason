@@ -9,6 +9,8 @@ from connectors.microsoft_graph.openbao_credentials import OpenBaoMicrosoftCrede
 from connectors.microsoft_graph.tenant_tokens import GovernedTenantApplicationTokenProvider
 from connectors.microsoft_graph.token import MsalCertificateTokenProvider, default_msal_application_factory
 from connectors.microsoft_graph.user_directory import MicrosoftGraphUserDirectoryReader
+from connectors.microsoft_graph.group_reader import MicrosoftGraphGroupReader
+from connectors.microsoft_graph.group_executor import READ_PROVIDER, READ_PROFILE
 from kernel.client_boundaries import SQLiteClientBoundaryRepository, SQLiteClientBoundaryStore
 
 
@@ -16,6 +18,7 @@ from kernel.client_boundaries import SQLiteClientBoundaryRepository, SQLiteClien
 class MicrosoftDirectoryRuntime:
     store: SQLiteClientBoundaryStore
     directory: MicrosoftGraphUserDirectoryReader
+    owner_groups: MicrosoftGraphGroupReader | None = None
 
 
 def build_microsoft_directory_runtime(
@@ -64,4 +67,31 @@ def build_microsoft_directory_runtime(
         tokens=tenant_tokens,
         transport=transport,
     )
-    return MicrosoftDirectoryRuntime(store=store, directory=directory)
+    # Reuse the existing independently consented Microsoft Graph group-read
+    # profile and OpenBao role. Constructing the reader is inert: no token is
+    # requested until the verified Owner policy requires a membership read.
+    group_secrets = OpenBaoSecretResolver(
+        base_url=openbao_url,
+        role_id_path=Path("/run/jason-secrets/openbao/microsoft-group-read/role_id"),
+        secret_id_path=Path("/run/jason-secrets/openbao/microsoft-group-read/secret_id"),
+    )
+    group_tokens = MsalCertificateTokenProvider(
+        boundaries=boundaries,
+        credentials=OpenBaoMicrosoftCredentialSource(secrets=group_secrets),
+        application_factory=default_msal_application_factory,
+        logical_secret="microsoft_graph.group_read",
+        provider_name=READ_PROVIDER, profile_name=READ_PROFILE,
+    )
+    scoped_group_tokens = GovernedTenantApplicationTokenProvider(
+        boundaries=boundaries, tokens=group_tokens,
+        provider_name=READ_PROVIDER, profile_name=READ_PROFILE,
+    )
+    owner_groups = MicrosoftGraphGroupReader(
+        tokens=scoped_group_tokens, transport=transport,
+        users=MicrosoftGraphUserDirectoryReader(
+            tokens=scoped_group_tokens, transport=transport,
+        ),
+    )
+    return MicrosoftDirectoryRuntime(
+        store=store, directory=directory, owner_groups=owner_groups,
+    )

@@ -269,18 +269,24 @@ class ExistingTeamsApprovalReceiptHandler:
     approval_service: Any
     allowed_capabilities: frozenset[str]
     approval_prefix: str
+    signed_verifier: Any | None = None
+
+    @property
+    def requires_signed_envelope(self) -> bool:
+        return self.signed_verifier is not None
 
     def handle(self, *, approval_id: str, decision: str,
                microsoft_tenant_id: str, microsoft_object_id: str,
                conversation_id: str, channel_response_id: str,
-               decided_at: Any, selections: Mapping[str, str] | None = None):
+               decided_at: Any, selections: Mapping[str, str] | None = None,
+               signed_envelope: Mapping[str, Any] | None = None):
         from connectors.src.jason_connectors.approval_requests import (
             ApprovalDecision, ApprovalResponse,
         )
         if (not self.approval_prefix or not approval_id.startswith(self.approval_prefix)
                 or not self.allowed_capabilities):
             raise PermissionError("approval route or workflow capability not authorized")
-        if selections:
+        if self.signed_verifier is None and selections:
             raise PermissionError("approval selections cannot change stored request")
         if not all(isinstance(v, str) and v.strip() for v in (
                 microsoft_tenant_id, microsoft_object_id, conversation_id,
@@ -289,6 +295,35 @@ class ExistingTeamsApprovalReceiptHandler:
         request = self.approval_service.repository.get(approval_id)
         if request is None or request.capability not in self.allowed_capabilities:
             raise PermissionError("approval is not a registered workflow request")
+        evidence_hash = None
+        if self.signed_verifier is not None:
+            import hashlib
+            import hmac
+            import json
+            if not isinstance(signed_envelope, Mapping):
+                raise PermissionError("signed Teams decision required")
+            token = json.dumps(dict(signed_envelope), separators=(",", ":"), ensure_ascii=False)
+            _, parsed = self.signed_verifier.parse(token)
+            submit = parsed.approval_submit
+            if (submit is None or submit.approval_id != approval_id or submit.decision != decision
+                    or parsed.microsoft_tenant_id != microsoft_tenant_id
+                    or parsed.microsoft_object_id != microsoft_object_id
+                    or parsed.conversation_id != conversation_id or parsed.issued_at != decided_at
+                    or submit.channel_response_id != channel_response_id):
+                raise PermissionError("signed Teams decision differs from callback")
+            challenge = request.metadata.get("card_instance_challenge")
+            proof = request.metadata.get("card_instance_challenge_sha256")
+            if (not isinstance(challenge, str) or re.fullmatch(r"[0-9a-f]{48}", challenge) is None
+                    or not isinstance(proof, str)
+                    or not hmac.compare_digest(hashlib.sha256(challenge.encode("ascii")).hexdigest(), proof)
+                    or dict(selections or {}) != {"card_challenge": challenge}
+                    or dict(submit.selections) != {"card_challenge": challenge}):
+                raise PermissionError("decision is not bound to the original approval card")
+            principal = self.signed_verifier.verify(token)
+            if (principal.tenant_id != microsoft_tenant_id or principal.object_id != microsoft_object_id
+                    or re.fullmatch(r"[0-9a-f]{64}", principal.authentication_evidence_hash or "") is None):
+                raise PermissionError("signed Teams principal is invalid")
+            evidence_hash = principal.authentication_evidence_hash
         binding = self.bindings.find(
             microsoft_tenant_id=microsoft_tenant_id,
             microsoft_object_id=microsoft_object_id,
@@ -314,6 +349,7 @@ class ExistingTeamsApprovalReceiptHandler:
                 decided_at=decided_at,
                 channel="microsoft_teams",
                 channel_response_id=channel_response_id,
+                authentication_evidence_hash=evidence_hash,
             ),
             # Signed callback event time cannot override the server clock.
             # A valid but delayed/replayed Teams click must not revive expiry.

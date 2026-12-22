@@ -19,6 +19,7 @@ from orchestrator.provider_read_capability_catalog import (
     COMMUNICATION_MAIL_MESSAGE_READ,
     COMMUNICATION_MAIL_ATTACHMENT_SEARCH,
     COMMUNICATION_MAIL_ATTACHMENT_HASH_READ,
+    COMMUNICATION_MAIL_ATTACHMENT_DOCUMENT_FACTS_READ,
     MICROSOFT_GRAPH_PROVIDER,
 )
 
@@ -79,6 +80,7 @@ def build_microsoft_graph_manifest() -> IntegrationManifest:
                     IntegrationOperation(operation_id="communication.mail.message.search",kind=OperationKind.SEARCH,capability_name=COMMUNICATION_MAIL_MESSAGE_SEARCH,description="Search indexed sender, subject, and message-body content with governed continuation.",read_only=True,selector_names=("mailbox","sender","received_after","received_before","page_size","search_text","page_cursor"),collection_supported=True),
                     IntegrationOperation(operation_id="communication.mail.message.read",kind=OperationKind.READ,capability_name=COMMUNICATION_MAIL_MESSAGE_READ,description="Read one exact approved mailbox message.",read_only=True,selector_names=("mailbox","message_id")),
                     IntegrationOperation(operation_id="communication.mail.attachment.search",kind=OperationKind.SEARCH,capability_name=COMMUNICATION_MAIL_ATTACHMENT_SEARCH,description="Read attachment metadata without attachment content.",read_only=True,selector_names=("mailbox","message_id","page_size"),collection_supported=True),
+                    IntegrationOperation(operation_id="communication.mail.attachment.document.facts.read",kind=OperationKind.READ,capability_name=COMMUNICATION_MAIL_ATTACHMENT_DOCUMENT_FACTS_READ,description="Return only bounded document identity facts from approved business intake.",read_only=True,selector_names=("mailbox","message_id","attachment_id")),
                     IntegrationOperation(operation_id="communication.mail.attachment.hash.read",kind=OperationKind.READ,capability_name=COMMUNICATION_MAIL_ATTACHMENT_HASH_READ,description="Compute one bounded embedded attachment SHA-256 without returning content.",read_only=True,selector_names=("mailbox","message_id","attachment_id","max_bytes")),
                 ),
                 observations=(ResourceObservation("mail_evidence","Subject, sender, timestamps, body for exact read, and attachment metadata."),),

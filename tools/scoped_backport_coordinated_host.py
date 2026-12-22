@@ -857,8 +857,17 @@ def finance_lori_policy_environment(repo: Path, manifest: Mapping) -> dict[str, 
     reviewed_bytes, reviewed = exact_blob(m["protected_main_sha"])
     # Exact serialized content, not merely equivalent parsed JSON: no
     # unrelated whitespace, duplicate-key, mapping or mailbox change.
-    if (old_bytes.count(b'"enabled": false') != 1
-            or new_bytes != old_bytes.replace(b'"enabled": false', b'"enabled": true', 1)
+    # Attachment identification has its own disabled flag. Check the one
+    # enabled flag in reverse, independent of JSON key order. The parsed
+    # object check below still requires only the top-level change.
+    attachments = old.get("attachment_identification", {})
+    if (not isinstance(attachments, dict)
+            or ("attachment_identification" in old and attachments != {
+                "enabled": False, "mailboxes": [], "invoice_keywords": ["invoice"]})
+            or attachments.get("enabled", False) is not False
+            or old_bytes.count(b'"enabled": false') != 1 + int(bool(attachments))
+            or new_bytes.count(b'"enabled": true') != 1
+            or old_bytes != new_bytes.replace(b'"enabled": true', b'"enabled": false', 1)
             or reviewed_bytes != new_bytes):
         deny("FINANCE_LORI_POLICY_BYTES_NOT_EXACT")
     if (old.get("schema_version") != 1

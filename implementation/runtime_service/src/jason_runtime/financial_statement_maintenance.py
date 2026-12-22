@@ -220,15 +220,22 @@ class SQLiteFinancialStatementState:
             )
 
 
-def extract_pdf_text(data: bytes) -> str:
+def extract_pdf_text(data: bytes, *, require_complete: bool = False) -> str:
     from pypdf import PdfReader
     reader = PdfReader(io.BytesIO(data))
+    if require_complete and (reader.is_encrypted or not 1 <= len(reader.pages) <= 12):
+        raise ValueError("incomplete financial PDF")
     chunks = []
     for page in reader.pages[:12]:
         text = page.extract_text() or ""
+        if require_complete and not text.strip():
+            raise ValueError("financial PDF requires manual inspection")
         if text:
             chunks.append(text)
-    return "\n".join(chunks)[:120000]
+    result = "\n".join(chunks)
+    if require_complete and len(result) > 64000:
+        raise ValueError("financial PDF exceeds inspection limit")
+    return result[:120000]
 
 
 def classify_statement(text: str) -> StatementIdentity | None:

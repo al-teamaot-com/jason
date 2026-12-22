@@ -1,3 +1,5 @@
+import pytest
+
 from jason_mcp import server
 
 
@@ -287,3 +289,138 @@ def test_edr_scan_projection_hides_provider_payload():
         "provider_accepted": True,
         "readback_required": True,
     }
+
+
+def test_edr_scan_rejects_conflicting_device_alias():
+    import pytest
+    with pytest.raises(ValueError, match="DATTO_EDR_SCAN_RESOURCE_ID_CONFLICT"):
+        server._canonicalize_governed_action_arguments(
+            "endpoint.security.scan.start",
+            {"resource_id": "one", "device_uid": "two", "agent_id": "agent",
+             "scan_type": "full"},
+        )
+
+
+def _install_scoped_scan_authority(monkeypatch, tmp_path, *, grant_client="test-client",
+                                  shared=False, bound_client=None, with_grant=True,
+                                  assurance="entra-oauth-bearer", scoped=True,
+                                  grant_approval_required=True, principal="verified-technician",
+                                  org_grant=False):
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from jason_runtime.datto_edr_scan_execution import _capability_definition
+    from kernel.identity_authority import (
+        AuthorityGrant, IdentityAuthorityService, IdentityRecord, PermissionMode,
+        InMemoryApprovalRepository, InMemoryAuthorityGrantRepository, InMemoryIdentityRepository,
+    )
+    capability = _capability_definition(now=datetime.now(timezone.utc), scoped=scoped)
+    identities, grants, approvals = (InMemoryIdentityRepository(),
+        InMemoryAuthorityGrantRepository(), InMemoryApprovalRepository())
+    name = "endpoint.security.scan.start"
+    identities.put(IdentityRecord(principal, "human", "aot"))
+    if with_grant:
+        grants.put(AuthorityGrant("scan-grant", "organization:aot" if org_grant else principal,
+                                  name, "aot", grant_client,
+                                  PermissionMode.EXECUTE, approval_required=grant_approval_required))
+    authority = IdentityAuthorityService(identities, grants, approvals)
+    calls, pending = [], []
+    def execute(request):
+        calls.append(request)
+        return SimpleNamespace(status=SimpleNamespace(value="succeeded"),
+            stage=SimpleNamespace(value="completed"), capability_name=name,
+            provider_id="datto_edr_scan_execution", reason_codes=(), error_code=None,
+            correlation_id=request.correlation_id, attempts=1, output={"data": {"status":"accepted"}})
+    app = SimpleNamespace(capabilities=SimpleNamespace(get_current=lambda **_: capability),
+                          identity_authority=authority,
+                          governed_orchestrator=SimpleNamespace(execute=execute))
+    if shared:
+        def issue(*, request, identity, reuse_intent, request_key):
+            pending.append(request)
+            return {"approval_id": "disposable-scan-approval", "delivered": True}
+        app.universal_approval_handler = SimpleNamespace(request_approval=issue)
+    ledger = server.SQLiteGovernedExecutionLedger(str(tmp_path / "edr-approval.sqlite3"))
+    ledger.initialize()
+    monkeypatch.setattr(server, "_governed_execution_ledger", lambda: ledger)
+    monkeypatch.setattr(server, "_runtime", lambda: app)
+    monkeypatch.setattr(server, "_authenticated_write_identity", lambda: (
+        principal, "aot", assurance, bound_client))
+    monkeypatch.setattr(server, "_authenticated_microsoft_transport_identity",
+                        lambda: ("verified-tenant", "verified-object"))
+    monkeypatch.setattr(server, "_shared_teams_required", lambda app=None: shared)
+    return calls, pending
+
+
+def _scoped_scan_args():
+    return {"jason_client_id": "test-client", "resource_id": "disposable-device",
+            "agent_id": "disposable-agent", "scan_type": "full",
+            "jason_remediation_review": {
+                "decision": "recommend", "target_id": "disposable-device",
+                "problem": "Confirm antivirus protection after an investigated alert.",
+                "evidence_refs": ["corr_disposable_alert"],
+                "expected_improvement": "Verify the endpoint with an exact antivirus scan.",
+                "verification": "Check provider scan status and history.",
+                "narrower_options": [],
+            }}
+
+
+def test_scoped_scan_explicit_approval_only_for_exact_technician_request(monkeypatch, tmp_path):
+    calls, pending = _install_scoped_scan_authority(monkeypatch, tmp_path)
+    args = _scoped_scan_args()
+    blocked = server._governed_execute(capability_name="endpoint.security.scan.start", arguments=args)
+    assert blocked["status"] in {"approval_required", "rejected"}
+    assert calls == [] and pending == []
+    accepted = server._governed_execute(capability_name="endpoint.security.scan.start",
+                                        arguments=args, explicit_approval=True)
+    assert accepted["status"] == "succeeded"
+    assert len(calls) == 1 and calls[0].client_id == "test-client"
+    assert calls[0].arguments == {"resource_id": "disposable-device",
+                                  "agent_id": "disposable-agent", "scan_type": "full"}
+    assert calls[0].approval_present and calls[0].approval_id
+
+
+@pytest.mark.parametrize("scan_type", ["quick", "full"])
+@pytest.mark.parametrize("principal", ["verified-technician", "other-aot-staff"])
+def test_scoped_scan_uses_exact_session_approval_with_shared_teams_enforced(monkeypatch, tmp_path, scan_type, principal):
+    calls, pending = _install_scoped_scan_authority(monkeypatch, tmp_path, shared=True, principal=principal)
+    args = dict(_scoped_scan_args(), scan_type=scan_type)
+    result = server._governed_execute(capability_name="endpoint.security.scan.start",
+                                    arguments=args)
+    assert result["status"] in {"approval_required", "rejected"}
+    assert not calls and not pending
+    accepted = server._governed_execute(capability_name="endpoint.security.scan.start",
+                                      arguments=args, explicit_approval=True)
+    assert accepted["status"] == "succeeded"
+    assert len(calls) == 1 and not pending
+    assert calls[0].arguments["scan_type"] == scan_type
+    assert calls[0].client_id == "test-client" and calls[0].approval_present
+    assert calls[0].approval_id
+    assert "datto-edr-authenticated-technician-per-run-v1" in calls[0].policy_ids
+
+
+@pytest.mark.parametrize("settings", [
+    {"with_grant": False},
+    {"grant_client": None},
+    {"grant_client": "other-client"},
+    {"bound_client": "other-client"},
+    {"assurance": "service-token"},
+    {"grant_approval_required": False},
+    {"org_grant": True},
+])
+def test_scoped_scan_no_grant_or_cross_client_cannot_approve(monkeypatch, tmp_path, settings):
+    calls, pending = _install_scoped_scan_authority(monkeypatch, tmp_path, shared=True, **settings)
+    result = server._governed_execute(capability_name="endpoint.security.scan.start",
+                                arguments=_scoped_scan_args(), explicit_approval=True)
+    assert result["status"] == "denied"
+    assert not calls and not pending
+
+
+def test_legacy_edr_scan_does_not_bypass_shared_teams(monkeypatch, tmp_path):
+    calls, pending = _install_scoped_scan_authority(monkeypatch, tmp_path,
+                                                    grant_client=None, scoped=False, shared=True)
+    args = _scoped_scan_args()
+    args.pop("jason_client_id")
+    result = server._governed_execute(capability_name="endpoint.security.scan.start",
+                                      arguments=args, explicit_approval=True)
+    assert result["status"] == "awaiting_approval"
+    assert not calls and len(pending) == 1
+    assert not pending[0].approval_present
