@@ -681,7 +681,7 @@ def test_closure_refresh_rejects_unreviewed_baseline(fault):
 
 @pytest.mark.parametrize("ready,fault", [
     (ready, fault) for ready in (False, True) for fault in (None, "native", "drift", "authority")
-] + [(True, "worker"), (True, "receipt")])
+] + [(True, "worker"), (True, "receipt"), (True, "missing")])
 def test_refresh_recovery_checks_live_state_before_recording(tmp_path, monkeypatch, ready, fault):
     from tools import owner_objective_current_install as installer
     from tools import scoped_backport_four_unit_drift_reconcile as guard
@@ -695,7 +695,10 @@ def test_refresh_recovery_checks_live_state_before_recording(tmp_path, monkeypat
         images[receipt] = p.canonical(dict(scope_sha256="0"*64 if fault == "receipt" else plan.digest,
                                             status="refresh_ready_verified"))
         receipt.write_bytes(images[receipt])
+    if fault == "missing":
+        del images[p.CONFIG]
     events = []
+    monkeypatch.setattr(installer.os.path, "lexists", images.__contains__)
     monkeypatch.setattr(installer, "read", lambda path, *a, **kw: images[path])
     monkeypatch.setattr(host, "preserved", lambda cfg: ({}, () if fault == "authority" else plan.grants))
     monkeypatch.setattr(host, "native_observation", lambda: {} if fault == "native" else plan.evidence["native"])
@@ -717,7 +720,7 @@ def test_refresh_recovery_checks_live_state_before_recording(tmp_path, monkeypat
     if fault:
         code = {"native": "NATIVE_OR_PLAN_CHANGED", "drift": "INDEPENDENT_DRIFT",
                 "authority": "AUTHORITY_CHANGED", "worker": "ROOT_WORKER_READBACK",
-                "receipt": "READY_SCOPE"}[fault]
+                "receipt": "READY_SCOPE", "missing": "REFRESH_REQUIRED_FILE_MISSING"}[fault]
         with pytest.raises(PermissionError, match=code):
             host.recover_refresh(plan)
         expected = ["worker"] if fault == "worker" else []
@@ -749,6 +752,7 @@ def test_refresh_recovery_resumes_partial_rollback_without_rewriting_files(tmp_p
         assert not after and images == {f.path: f.before for f in plan.files}
         results.append("verified")
 
+    monkeypatch.setattr(installer.os.path, "lexists", images.__contains__)
     monkeypatch.setattr(installer, "read", lambda path, *a: images[path])
     monkeypatch.setattr(host, "apply_file", restore)
     monkeypatch.setattr(host, "pause_refresh", lambda: None)
