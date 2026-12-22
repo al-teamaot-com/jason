@@ -44,6 +44,8 @@ class RuntimeHttpApplication:
     universal_approval_handler: Any | None = None
     # Passive native contract readback. It never registers or grants authority.
     native_approval_readback: Any | None = None
+    authority_grant_workflow: Any | None = None
+    authority_grant_enrollment_readback: Any | None = None
     client_boundary_enrollment_workflow: Any | None = None
     client_boundary_enrollment_readback: Any | None = None
     # A source-only, trusted in-process preview/approval/readback service.
@@ -88,6 +90,8 @@ class RuntimeHttpApplication:
                 result["ticket_worker"] = dict(worker)
             if self.native_approval_readback is not None:
                 result["native_approval"] = dict(self.native_approval_readback())
+            if self.authority_grant_enrollment_readback is not None:
+                result["authority_grant_enrollment"] = dict(self.authority_grant_enrollment_readback())
             if self.client_boundary_enrollment_readback is not None:
                 result["client_boundary_enrollment"] = dict(self.client_boundary_enrollment_readback())
             return HttpResponse(200 if status == "ok" else 503, result)
