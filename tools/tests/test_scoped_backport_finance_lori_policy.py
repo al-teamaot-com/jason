@@ -49,14 +49,16 @@ def _git(monkeypatch, m, old, new, reviewed=None):
     monkeypatch.setattr(host.co, "_git", show)
 
 
-def test_lori_policy_only_one_reviewed_change_and_one_runtime_env(monkeypatch):
+def test_lori_policy_only_one_reviewed_change_and_exact_existing_audit_bind(monkeypatch):
     m = _manifest()
     old, new = _policy_pair()
     _git(monkeypatch, m, old, new)
     result = host.finance_lori_policy_environment(Path("/unused"), m)
     assert result == {"jason-runtime": {
         "JASON_FINANCIAL_DOCUMENT_DISCOVERY_POLICY_PATH":
-            "/app/config/financial-document-discovery-v1.json"
+            "/app/config/financial-document-discovery-v1.json",
+        "JASON_FINANCIAL_STATEMENT_STATE_DB":
+            "/var/lib/jason/financial-statements/maintenance.sqlite3",
     }}
     h = host.CoordinatedHost()
     h.active_offer = m
@@ -64,18 +66,18 @@ def test_lori_policy_only_one_reviewed_change_and_one_runtime_env(monkeypatch):
     monkeypatch.setattr(h, "_require_root_trust", lambda: None)
     monkeypatch.setattr(h, "_locked", lambda: None)
     args = h._args(m, m["targets"][0])
-    assert args.count("--set-env") == 1
-    assert args[args.index("--set-env") + 1] == (
-        "JASON_FINANCIAL_DOCUMENT_DISCOVERY_POLICY_PATH=/app/config/financial-document-discovery-v1.json"
-    )
+    assert args.count("--set-env") == 2
+    assert "JASON_FINANCIAL_DOCUMENT_DISCOVERY_POLICY_PATH=/app/config/financial-document-discovery-v1.json" in args
+    assert "JASON_FINANCIAL_STATEMENT_STATE_DB=/var/lib/jason/financial-statements/maintenance.sqlite3" in args
+    assert args.count("--add-financial-audit-state-bind") == 1
     assert "--add-readonly-bind" not in args
-    # Config fingerprint is intentionally different by exactly the approved env.
+    # Config fingerprint includes only the exact preexisting dedicated audit mount and two env entries.
     from tools.tests.test_scoped_backport_coordinated_host import container
     target = m["targets"][0]
     snapshot = container("jason-runtime", target["rollback_image"],
                          target["rollback_revision"], target["rollback_container_id"])
-    assert host.config_fingerprint(snapshot, environment=result["jason-runtime"]) != (
-        host.config_fingerprint(snapshot))
+    assert host.config_fingerprint(snapshot, environment=result["jason-runtime"],
+        extra_mount=host.FINANCE_AUDIT_BIND) != host.config_fingerprint(snapshot)
 
 
 @pytest.mark.parametrize("change", [
@@ -179,4 +181,23 @@ def test_duplicate_json_keys_fail_closed_before_root_release(monkeypatch):
         return raw.replace(b'"enabled": true', b'"enabled": true, "enabled": true', 1)
     monkeypatch.setattr(host.co, "_git", source)
     with pytest.raises(ScopedBackportDenied, match="FINANCE_LORI_POLICY_SOURCE_NOT_PINNED"):
+        host.finance_lori_policy_environment(Path("/unused"), m)
+
+
+@pytest.mark.parametrize("mode", ["nested_only", "both", "already_on", "other_mailbox"])
+def test_discovery_does_not_activate_attachment_identification(monkeypatch, mode):
+    m = _manifest()
+    old, new = _policy_pair()
+    old, new = deepcopy(old), deepcopy(new)
+    if mode == "other_mailbox":
+        for policy in (old, new):
+            policy["attachment_identification"]["mailboxes"] = ["someone-else@teamaot.com"]
+    else:
+        new["attachment_identification"]["enabled"] = True
+        if mode == "nested_only":
+            new["enabled"] = False
+        if mode == "already_on":
+            old["attachment_identification"]["enabled"] = True
+    _git(monkeypatch, m, old, new)
+    with pytest.raises(ScopedBackportDenied, match="FINANCE_LORI_POLICY_"):
         host.finance_lori_policy_environment(Path("/unused"), m)

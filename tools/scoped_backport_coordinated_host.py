@@ -83,6 +83,12 @@ FINANCE_LORI_TENANT = "f7054323-d52b-4863-8c2f-1898f0b6077c"
 FINANCE_LORI_OBJECT = "9c1f68eb-97b3-4952-9d8b-839e1820c29e"
 FINANCE_LORI_ENV_KEY = "JASON_FINANCIAL_DOCUMENT_DISCOVERY_POLICY_PATH"
 FINANCE_LORI_IMAGE_PATH = "/app/config/financial-document-discovery-v1.json"
+# Reuse the existing financial-statement maintenance audit state and tables,
+# without introducing a second database, service, identity or scheduler.
+FINANCE_AUDIT_DIR = "/var/lib/jason/financial-statements"
+FINANCE_AUDIT_DB = FINANCE_AUDIT_DIR + "/maintenance.sqlite3"
+FINANCE_AUDIT_ENV_KEY = "JASON_FINANCIAL_STATEMENT_STATE_DB"
+FINANCE_AUDIT_BIND = ("bind", FINANCE_AUDIT_DIR, FINANCE_AUDIT_DIR, True)
 
 
 # These exact paths are part of the independently reviewed installation.
@@ -809,7 +815,10 @@ def finance_lori_policy_environment(repo: Path, manifest: Mapping) -> dict[str, 
     The candidate and protected-main policy blobs must be identical, and the
     one changed configuration field must be the enable bit. All existing
     identity/tenant/ownership/mapping constraints remain immutable.
-    No additional container target, mount, or environment key is admitted.
+    The only additional mount is the existing dedicated financial-statement
+    maintenance audit directory, writable by the Runtime's UID1000. The
+    independently pinned native deploy helper verifies its prior 0600 SQLite
+    state/schema before any release effect. No arbitrary paths or grants.
     """
     m = co.validate_manifest(manifest)
     if (m["schema_version"] != "3.0"
@@ -848,8 +857,17 @@ def finance_lori_policy_environment(repo: Path, manifest: Mapping) -> dict[str, 
     reviewed_bytes, reviewed = exact_blob(m["protected_main_sha"])
     # Exact serialized content, not merely equivalent parsed JSON: no
     # unrelated whitespace, duplicate-key, mapping or mailbox change.
-    if (old_bytes.count(b'"enabled": false') != 1
-            or new_bytes != old_bytes.replace(b'"enabled": false', b'"enabled": true', 1)
+    # Attachment identification has its own disabled flag. Check the one
+    # enabled flag in reverse, independent of JSON key order. The parsed
+    # object check below still requires only the top-level change.
+    attachments = old.get("attachment_identification", {})
+    if (not isinstance(attachments, dict)
+            or ("attachment_identification" in old and attachments != {
+                "enabled": False, "mailboxes": [], "invoice_keywords": ["invoice"]})
+            or attachments.get("enabled", False) is not False
+            or old_bytes.count(b'"enabled": false') != 1 + int(bool(attachments))
+            or new_bytes.count(b'"enabled": true') != 1
+            or old_bytes != new_bytes.replace(b'"enabled": true', b'"enabled": false', 1)
             or reviewed_bytes != new_bytes):
         deny("FINANCE_LORI_POLICY_BYTES_NOT_EXACT")
     if (old.get("schema_version") != 1
@@ -866,7 +884,10 @@ def finance_lori_policy_environment(repo: Path, manifest: Mapping) -> dict[str, 
             or new != dict(old, enabled=True)
             or reviewed != new):
         deny("FINANCE_LORI_POLICY_IDENTITY_OR_CONTENT_DRIFT")
-    return {"jason-runtime": {FINANCE_LORI_ENV_KEY: FINANCE_LORI_IMAGE_PATH}}
+    return {"jason-runtime": {
+        FINANCE_LORI_ENV_KEY: FINANCE_LORI_IMAGE_PATH,
+        FINANCE_AUDIT_ENV_KEY: FINANCE_AUDIT_DB,
+    }}
 
 
 def exact_original(item: Mapping, target: Mapping) -> bool:
@@ -1057,6 +1078,10 @@ class CoordinatedHost(NativeScopedBackportHost):
             for binding in activation_mounts:
                 if extra_mount_required(mounts, binding, error="COORDINATED_IT_GLUE_WRITER_MOUNT_CONFLICT"):
                     args.extend(("--add-readonly-bind", binding[1] + ":" + binding[2]))
+        if m["profile"] == FINANCE_LORI_PROFILE:
+            # Fixed existing dedicated audit directory only. The helper checks
+            # owner, mode, schema, identity and mount collision independently.
+            args.append("--add-financial-audit-state-bind")
         if m["profile"] == co.MAIL_PROFILE:
             mounts = [(row["Type"], row["Source"], row["Destination"], row["RW"])
                       for row in required_container(name).get("Mounts", [])]
@@ -1165,7 +1190,9 @@ class CoordinatedHost(NativeScopedBackportHost):
             environment = self.canary_environment.get(name)
             self.candidate_configs[name] = config_fingerprint(
                 item, environment=environment,
-                extra_mount=OWNER_UAT_BIND if environment and "JASON_OWNER_UAT_MODE" in environment else None,
+                extra_mount=(FINANCE_AUDIT_BIND if manifest["profile"] == FINANCE_LORI_PROFILE
+                             else OWNER_UAT_BIND if environment and "JASON_OWNER_UAT_MODE" in environment
+                             else None),
                 extra_mounts=(co.mail_readonly_bindings(manifest)
                               if manifest["profile"] == co.MAIL_PROFILE
                               else self.activation_mounts.get(name, ())),
