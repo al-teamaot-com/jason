@@ -1,0 +1,233 @@
+"""Read-only host observation for the reviewed, exceptional anchor migration.
+
+Not an installer, decision issuer, recovery command, or admitted Root entrypoint.
+Run only after independent review and exact administrative custody of this file.
+The observer closure is never selected, installed in an anchor generation, or
+used to authorize itself. No candidate code is imported as the active anchor.
+The only temporary writes are an isolated /run observer and the already
+existing protected Git object's normal review fetch; both locks are retained
+during observation. No system unit, provider, receipt, policy or selector write.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+
+BASE = "44b4e954626283db4ae31b5ef6f29d62a09d292b"
+SOURCE = "35d959339bf683077dcc23f0041fba6389f2ad0e"
+REVIEW = "465bd9f184da129086d38ea6ebcb904a194fe077"  # same Git tree as SOURCE
+CLOSURE_REVIEW = "56ee221f6175b78df170677a6c53d97d45c41fbb"
+BOOT_HASH = "b16332b89fb35229ef73e7681354b7cd4b0c31c07368d602986da20cb58a3fe4"
+BEFORE_HASH = "559254d767deb49135dffe4870dd476ff1c2aa59aa44afa6cfbf34012cab1884"
+BASE_MAP = "16e86043bef34446269e25089dd174caab8a16df2b0c860ea3ece79b975ecc3b"
+OBSERVER_MAP = "610fd0ab37b5a85ecd56dd9d05ba07177215baeb8e4f4050d09b07abcc805448"
+FINAL_MAP = "c5109aa142c14bddd5f1c14c824aabee48dd9c1ade53b2df73feef493d1446f7"
+PROJECTOR = "tools/owner_objective_prior_verifier.py"
+PROJECTOR_HASH = "e4461ef162c23d0727718f9f7a6e9e527e0e9d3523e33dbce592ec4faaf44490"
+ROOT = Path("/usr/local/lib/jason/owner-objective/anchor")
+CONTROL = Path("/etc/jason-owner-release")
+NATIVE = Path("/usr/local/lib/jason/scoped-backport")
+BOOTSTRAP = CONTROL / "owner-objective-maintenance-bootstrap.json"
+SELECTOR = CONTROL / "owner-objective-maintenance-anchor.json"
+ENTRY = "tools/owner_objective_maintenance_anchor.py"
+PROBE = """
+import json,sys
+from pathlib import Path
+sys.path[:0]=[sys.argv[1],'/usr/local/lib/jason/scoped-backport']
+from tools import owner_objective_current_install_plan as p
+from tools import owner_objective_current_install as install
+from tools.owner_objective_anchor_successor import AnchorSuccessorHost
+host=AnchorSuccessorHost(sys.argv[2],sys.argv[3])
+cfg=json.loads(install.read(p.CONFIG,0,0o600))
+print(json.dumps(dict(protected_files=host._protected(cfg),
+    native=host.native_observation(),gates=host.gates()),sort_keys=True))
+"""
+
+
+def need(ok, code):
+    if not ok:
+        raise PermissionError("ADMIN_LIVE_REVIEW_" + code)
+
+
+def canonical(obj):
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"),
+                      allow_nan=False).encode()
+
+
+def digest(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def file_map(files):
+    return {name: digest(raw) for name, raw in sorted(files.items())}
+
+
+def relative_path(name):
+    p = Path(name)
+    need(not p.is_absolute() and ".." not in p.parts and p.suffix == ".py"
+         and p.parts[0] in ("tools", "implementation") and str(p) == name,
+         "PATH")
+    return p
+
+
+def require_map(files, expected, count):
+    need(len(files) == count and digest(canonical(file_map(files))) == expected,
+         "INDEPENDENT_CLOSURE")
+    for name, raw in files.items():
+        relative_path(name)
+        need(0 < len(raw) <= 1_000_000, "SOURCE_SIZE")
+    need(sum(map(len, files.values())) <= 8_000_000, "CLOSURE_SIZE")
+
+
+def root_directory(path):
+    for p in (path, *path.parents):
+        m = p.lstat()
+        need(stat.S_ISDIR(m.st_mode) and m.st_uid == m.st_gid == 0 and
+             not m.st_mode & 0o022, "ROOT_DIRECTORY")
+
+
+def read_root(path, mode):
+    root_directory(path.parent)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as f:
+        m = os.fstat(f.fileno())
+        need(stat.S_ISREG(m.st_mode) and m.st_uid == m.st_gid == 0 and
+             m.st_nlink == 1 and stat.S_IMODE(m.st_mode) == mode,
+             "ROOT_FILE")
+        raw = f.read(1_000_001)
+        need(len(raw) <= 1_000_000, "ROOT_FILE_SIZE")
+        return raw
+
+
+def check_original():
+    boot, active = read_root(BOOTSTRAP, 0o400), read_root(SELECTOR, 0o400)
+    need(digest(boot) == BOOT_HASH and digest(active) == BEFORE_HASH,
+         "EXACT_ORIGINAL_PINS")
+    b, a = json.loads(boot), json.loads(active)
+    need(b["source_sha"] == a["source_sha"] == BASE and
+         a["generation_id"] == "bootstrap" and
+         a["bootstrap_sha256"] == BOOT_HASH and
+         b["files_sha256"] == a["files_sha256"], "ORIGINAL_IDENTITY")
+    verify_tree(ROOT, b["files_sha256"], BASE_MAP, 45)
+    return boot, active
+
+
+def verify_tree(root, pins, expected, count):
+    root_directory(root)
+    actual_paths = list(root.rglob("*"))
+    need(not any(p.is_symlink() for p in actual_paths), "FOREIGN_SYMLINK")
+    need({str(p.relative_to(root)) for p in actual_paths if not p.is_dir()}
+         == set(pins), "FOREIGN_CLOSURE")
+    files = {name: read_root(root / relative_path(name), 0o444) for name in pins}
+    require_map(files, expected, count)
+    need(file_map(files) == pins, "FILE_PIN_CHANGED")
+
+
+def project_observer(install):
+    # This exact protected-source, independently reviewed helper is data-only.
+    # It cannot write, select, or authorize. Its resulting map independently
+    # pins every projected byte before any observer import.
+    raw = install.git("show", SOURCE + ":" + PROJECTOR)
+    need(digest(raw) == PROJECTOR_HASH, "PROJECTOR_CHANGED")
+    ns = {"__name__": "_exact_readonly_projector"}
+    exec(compile(raw, PROJECTOR, "exec"), ns)
+    files = ns["project"](lambda rev, name: install.git("show", rev + ":" + name))
+    require_map(files, OBSERVER_MAP, 45)
+    return files
+
+
+def observe(install):
+    files = project_observer(install)
+    root_directory(Path("/run"))
+    with tempfile.TemporaryDirectory(prefix="jason-exact-admin-review-", dir="/run") as d:
+        root = Path(d)
+        for name, raw in sorted(files.items()):
+            target = root / relative_path(name)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with target.open("xb") as f:
+                f.write(raw)
+            target.chmod(0o444)
+        verify_tree(root, file_map(files), OBSERVER_MAP, 45)
+        process = subprocess.run(
+            ["/usr/bin/python3", "-I", "-B", "-c", PROBE, str(root), SOURCE, REVIEW],
+            cwd="/", capture_output=True, timeout=240, check=False,
+            env={"PATH": "/usr/bin:/bin", "HOME": "/root", "LANG": "C.UTF-8"})
+        need(process.returncode == 0 and 0 < len(process.stdout) <= 8_000_000,
+             "INDEPENDENT_NATIVE_OBSERVATION")
+        verify_tree(root, file_map(files), OBSERVER_MAP, 45)
+        result = json.loads(process.stdout)
+    need(set(result) == {"protected_files", "native", "gates"} and
+         isinstance(result["protected_files"], dict) and
+         isinstance(result["native"], dict) and isinstance(result["gates"], dict),
+         "OBSERVATION_SCHEMA")
+    return result
+
+
+def inspect():
+    need(os.geteuid() == 0 and sys.flags.isolated and sys.dont_write_bytecode,
+         "ISOLATED_ADMIN_REVIEW_REQUIRED")
+    boot, active = check_original()
+    # Only after checking every original bootstrap byte independently, import
+    # the existing installed trusted verifier.
+    sys.path[:0] = [str(ROOT), str(NATIVE)]
+    from tools import owner_objective_maintenance_anchor as anchor
+    pins, p = anchor.verify_anchor()
+    from tools import owner_objective_current_install as install
+    from tools import owner_objective_anchor_successor as successor
+    need(pins == json.loads(active) and not anchor.RECOVERY_ONLY,
+         "SELECTED_VERIFIER")
+    host = install.Host(p, SOURCE, REVIEW)
+    with anchor.exclusive(p), host.lock():
+        need(check_original() == (boot, active), "ORIGINAL_CHANGED")
+        need(not os.path.lexists(p.ANCHOR_HANDOFF) and
+             install.state(p.UNITS[0]) == "inactive" and
+             install.state(p.UNITS[1]) == "active", "NATIVE_BUSY_OR_UNAVAILABLE")
+        cfg, _, _ = anchor.context(p, pins)
+        anchor.verify_review_source(p, SOURCE, REVIEW)
+        install.git("merge-base", "--is-ancestor", BASE, SOURCE)
+        _, names = successor.source_declarations(install.git("show", SOURCE + ":" + ENTRY))
+        final = {name: install.git("show", SOURCE + ":" + name) for name in names}
+        require_map(final, FINAL_MAP, 46)
+        need(all(raw == install.git("show", CLOSURE_REVIEW + ":" + name)
+                 for name, raw in final.items()), "EXACT_INDEPENDENT_CLOSURE_REVIEW")
+        evidence = observe(install)
+        need(evidence["gates"] == host.gates(), "GATES_CHANGED")
+        generation = successor.generation_id_for(SOURCE, REVIEW, active, final, evidence)
+        target = successor.GENERATIONS / generation
+        need(not os.path.lexists(target), "GENERATION_ALREADY_PRESENT")
+        owner_raw = install.read(p.OWNER_POLICY, 0, 0o444)
+        native_raw = install.read(p.CONFIG, 0, 0o600)
+        need(json.loads(native_raw) == cfg, "OWNER_REGISTRATION_CHANGED")
+        plan = successor.build_plan(source_sha=SOURCE, reviewed_sha=REVIEW,
+            before_pins=active, bootstrap_pins=boot, owner_policy=owner_raw,
+            native_config=native_raw, source=final,
+            staged_before={name: None for name in names}, evidence=evidence)
+        need(plan.target == target and check_original() == (boot, active),
+             "PLAN_OR_ORIGINAL_CHANGED")
+        need(not os.path.lexists(p.ANCHOR_HANDOFF) and
+             install.state(p.UNITS[0]) == "inactive" and
+             install.state(p.UNITS[1]) == "active", "NATIVE_BUSY_OR_UNAVAILABLE")
+        # Print only scope fingerprints and sanitized copies of the selector
+        # identity. The evidence is observed but does not grant authority.
+        return dict(status="read_only_live_review", execution_eligible=False,
+            source_sha=SOURCE, reviewed_sha=REVIEW, closure_review_sha=CLOSURE_REVIEW,
+            bootstrap_sha256=BOOT_HASH, before_pins_sha256=BEFORE_HASH,
+            after_pins_sha256=digest(plan.after_pins),
+            observer_map_sha256=OBSERVER_MAP, final_map_sha256=FINAL_MAP,
+            observed_protected_sha256=digest(canonical(evidence)),
+            native_review_scope_sha256=plan.digest, generation_id=generation,
+            owner_policy_sha256=digest(owner_raw), listener_before="active",
+            original_selector_preserved=True, provider_writes=False,
+            native_receipt_issued=False, authority_created=False)
+
+
+if __name__ == "__main__":
+    # No alternate command, arbitrary path, caller payload, install or recovery.
+    need(len(sys.argv) == 1, "NO_ARGUMENTS")
+    print(json.dumps(inspect(), sort_keys=True))
