@@ -21,7 +21,7 @@ import tempfile
 
 BASE = "44b4e954626283db4ae31b5ef6f29d62a09d292b"
 SOURCE = "35d959339bf683077dcc23f0041fba6389f2ad0e"
-REVIEW = "465bd9f184da129086d38ea6ebcb904a194fe077"  # same Git tree as SOURCE
+REVIEW = SOURCE  # installed attestor requires exact protected Main-push CI
 CLOSURE_REVIEW = "56ee221f6175b78df170677a6c53d97d45c41fbb"
 BOOT_HASH = "b16332b89fb35229ef73e7681354b7cd4b0c31c07368d602986da20cb58a3fe4"
 BEFORE_HASH = "559254d767deb49135dffe4870dd476ff1c2aa59aa44afa6cfbf34012cab1884"
