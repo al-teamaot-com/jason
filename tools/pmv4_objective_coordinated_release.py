@@ -7,6 +7,7 @@ remain owned by the existing coordinated release controller.
 from __future__ import annotations
 
 from copy import deepcopy
+from datetime import datetime, timezone
 import os
 from pathlib import Path
 import sys
@@ -21,14 +22,22 @@ from tools.scoped_backport_release import digest
 ENTRY = Path("/usr/local/lib/jason/owner-objective/trusted/tools/pmv4_objective_coordinated_release.py")
 
 
-def profile_for(manifest, native_profile, policy_digest):
+def profile_for(manifest, native_profile, policy_digest, *, component_id=co.TEAMS_RELEASE_COMPONENT, contract_version="1.0.0"):
     m = co.validate_manifest(manifest)
     co.validate_profile(native_profile, m)
-    args = co.teams_release_arguments(m)
+    if contract_version == "1.0.0":
+        need(component_id == co.TEAMS_RELEASE_COMPONENT, "COORDINATED_RELEASE_LEGACY_COMPONENT")
+        # Root closure refresh precedes native controller maintenance. Preserve
+        # the installed V1 ABI until the separately approved native upgrade.
+        args = co.teams_release_arguments(m)
+    else:
+        need(contract_version == "2.0.0" and callable(getattr(co, "teams_claim_contract", None)),
+             "COORDINATED_RELEASE_REGISTERED_NATIVE_CLOSURE_REQUIRED")
+        args = co.teams_release_arguments(m, component_id=component_id, version=contract_version)
     targets = ", ".join(row["name"] for row in m["targets"])
     peers = ", ".join(m["protected_services"])
     return ReviewedNativeProfile(
-        co.TEAMS_RELEASE_COMPONENT, policy_digest,
+        component_id, policy_digest,
         "Deploy the exact reviewed Jason release",
         "Replace only these reviewed components: " + targets +
         ". Verify each component and native release readback; restore the exact "
@@ -36,15 +45,17 @@ def profile_for(manifest, native_profile, policy_digest):
         "Protected components: " + peers + ". No provider data writes, "
         "new grants, standing authority or release policy changes.",
         ({"capability_name": co.TEAMS_RELEASE_CAPABILITY,
-          "capability_version": "1.0.0", "arguments": args},),
+          "capability_version": contract_version, "arguments": args},),
         maximum_lifetime_seconds=900)
 
 
 class CoordinatedReleaseObjective:
-    def __init__(self, manifest, native_profile, policy_digest):
+    def __init__(self, manifest, native_profile, policy_digest, *,
+                 component_id=co.TEAMS_RELEASE_COMPONENT, contract_version="1.0.0"):
         self._manifest = deepcopy(manifest)
         self._native_profile = deepcopy(native_profile)
-        self.profile = profile_for(self._manifest, self._native_profile, policy_digest)
+        self.profile = profile_for(self._manifest, self._native_profile, policy_digest,
+                                   component_id=component_id, contract_version=contract_version)
 
     def _offer(self, *, before_attempt):
         need(os.geteuid() == 0 and sys.flags.isolated == 1
@@ -82,8 +93,9 @@ class CoordinatedReleaseObjective:
              {k: claim["step_material"].get(k) for k in
               ("capability_name", "capability_version", "arguments")} ==
              self.profile.expected_steps()[0], "COORDINATED_RELEASE_OBJECTIVE_EXACT_STEP")
+        step = self.profile.steps[0]
         return co.teams_reference(claim, capability=co.TEAMS_RELEASE_CAPABILITY,
-                                  arguments=co.teams_release_arguments(self._manifest))
+                                  arguments=step["arguments"], version=step["capability_version"])
 
     def prove_unattempted(self, claim):
         """A claimed release may still be before its durable native intent.
@@ -140,17 +152,40 @@ class CoordinatedReleaseObjective:
         with host.release_lock(m):
             host._require_current_staged_scope()
             journal = host._journal(m)
-            need(journal.get("outcome") == "production_components_verified"
-                 and journal.get("authority_kind") == "verified_original_teams_plan"
+            need(journal.get("authority_kind") == "verified_original_teams_plan"
                  and journal.get("teams_claim") == reference
                  and journal.get("approval_id") == reference["approval_id"]
                  and journal.get("manifest_sha256") == digest(m)
                  and journal.get("scope_sha256") == m["scope_sha256"]
                  and host.authorization_consumed(m, journal),
                  "COORDINATED_RELEASE_OBJECTIVE_READBACK")
-            maintenance.verify_successful_predecessor(m, journal)
-        return {"status": "verified",
-                **{k: reference[k] for k in
-                   ("approval_id", "plan_fingerprint", "step_index", "claim_id")},
+            common = {**{k: reference[k] for k in
+                ("approval_id", "plan_fingerprint", "step_index", "claim_id")},
                 "candidate_sha": m["candidate_sha"], "scope_sha256": m["scope_sha256"],
                 "manifest_sha256": digest(m)}
+            outcome = journal.get("outcome")
+            if outcome == "production_components_verified":
+                maintenance.verify_successful_predecessor(m, journal)
+                return dict(status="verified", **common)
+            need(journal.get("status") == "outcome_recorded"
+                 and outcome in ("rollback_verified", "failed_before_mutation")
+                 and type(journal.get("mutation_attempted")) is bool
+                 and (outcome != "failed_before_mutation" or journal["mutation_attempted"] is False),
+                 "COORDINATED_RELEASE_OBJECTIVE_TERMINAL_REQUIRED")
+            # Observe an already-resolved native transaction only. Recovery
+            # remains in the original host recovery worker; this port cannot
+            # restore, promote, consume again or clear a breaker. Independently
+            # recheck exact original containers/configuration, protected peers,
+            # policy and native receipt before settling the canonical failure.
+            host.verify_rollback(m)
+            need(set(journal["protected_before"]) == set(m["protected_services"]),
+                 "COORDINATED_RELEASE_OBJECTIVE_PROTECTED_SCOPE")
+            host.verify_protected_unchanged(journal["protected_before"])
+            host._frozen(m)
+            need(live.readback.read() == journal["previous_readback"]
+                 and live.readback.verify_live() is not None,
+                 "COORDINATED_RELEASE_OBJECTIVE_ORIGINAL_READBACK")
+            return dict(status=("verified_rolled_back" if outcome == "rollback_verified"
+                                else "verified_not_started"), **common,
+                native_result_sha256=digest(journal),
+                verified_at=datetime.now(timezone.utc).isoformat())
