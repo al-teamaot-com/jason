@@ -201,3 +201,68 @@ def test_discovery_does_not_activate_attachment_identification(monkeypatch, mode
     _git(monkeypatch, m, old, new)
     with pytest.raises(ScopedBackportDenied, match="FINANCE_LORI_POLICY_"):
         host.finance_lori_policy_environment(Path("/unused"), m)
+
+
+def _legacy_exact_policy_pair():
+    current = Path(host.FINANCE_LORI_SOURCE).read_bytes()
+    disabled_block = (b'  "attachment_identification": {\n'
+                      b'    "enabled": false,\n'
+                      b'    "mailboxes": [],\n'
+                      b'    "invoice_keywords": ["invoice"]\n'
+                      b'  },\n')
+    assert current.count(disabled_block) == 1
+    prior = current.replace(b'"enabled": true', b'"enabled": false', 1).replace(disabled_block, b"", 1)
+    return prior, current
+
+
+def _raw_git(monkeypatch, m, old, new, reviewed):
+    def show(_repo, *args):
+        assert args[0] == "show" and args[1].endswith(":" + host.FINANCE_LORI_SOURCE)
+        revision = args[1].split(":")[0]
+        return {
+            m["projections"]["shared-core"]["rollback_sha"]: old,
+            m["projections"]["shared-core"]["candidate_sha"]: new,
+            m["protected_main_sha"]: reviewed,
+        }[revision]
+    monkeypatch.setattr(host.co, "_git", show)
+
+
+def test_legacy_rollback_admits_only_exact_disabled_attachment_block(monkeypatch):
+    m = _manifest()
+    old, new = _legacy_exact_policy_pair()
+    assert "attachment_identification" not in json.loads(old)
+    assert json.loads(new)["attachment_identification"]["enabled"] is False
+    _raw_git(monkeypatch, m, old, new, new)
+    result = host.finance_lori_policy_environment(Path("/unused"), m)
+    assert result == {"jason-runtime": {
+        host.FINANCE_LORI_ENV_KEY: host.FINANCE_LORI_IMAGE_PATH,
+        host.FINANCE_AUDIT_ENV_KEY: host.FINANCE_AUDIT_DB,
+    }}
+
+
+@pytest.mark.parametrize("change", [
+    "active_attachment", "attachment_mailbox", "different_attachment_keyword",
+    "other_mailbox", "schedule", "extra_key", "whitespace", "different_review",
+])
+def test_legacy_rollback_denies_any_other_difference(monkeypatch, change):
+    m = _manifest()
+    old, current = _legacy_exact_policy_pair()
+    replacements = {
+        "active_attachment": (b'    "enabled": false,', b'    "enabled": true,'),
+        "attachment_mailbox": (b'"mailboxes": []', b'"mailboxes": ["other@teamaot.com"]'),
+        "different_attachment_keyword": (b'["invoice"]', b'["statement"]'),
+        "other_mailbox": (b'lori@teamaot.com', b'al@teamaot.com'),
+        "schedule": (b'"hour": 17', b'"hour": 5'),
+        "extra_key": (b'"schema_version": 1,', b'"schema_version": 1, "extra": false,'),
+        "whitespace": (b'    "enabled": false,', b'     "enabled": false,'),
+    }
+    if change == "different_review":
+        new, reviewed = current, current + b" "
+    else:
+        before, after = replacements[change]
+        assert before in current
+        new = current.replace(before, after)
+        reviewed = new
+    _raw_git(monkeypatch, m, old, new, reviewed)
+    with pytest.raises(ScopedBackportDenied, match="FINANCE_LORI_POLICY_"):
+        host.finance_lori_policy_environment(Path("/unused"), m)
