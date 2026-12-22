@@ -130,9 +130,9 @@ def prepare_reviewed_scope(*, installer_sha, candidate_sha, reviewed_sha, rollba
     need(not helper or contract_version == VERSION, "CONTROLLER_HELPER_VERSION")
     options = {"helper": True} if helper else {}
     native.verified_teams_source(installer_sha, reviewed_sha, candidate_sha, rollback_sha, **options)
-    host, manifest = native.terminal_offer()
+    host, manifest, baseline = native.review_baseline(**options)
     plan = native.make_plan(candidate_sha, rollback_sha, **options)
-    scope = native.maintenance_scope(plan, installer_sha, reviewed_sha, manifest)
+    scope = native.maintenance_scope(plan, installer_sha, reviewed_sha, manifest, baseline)
     action = ControllerUpgradeObjective(scope, policy_digest, contract_version=contract_version)
     # Verify the actual installed handler, lock-independent live baseline, and
     # no previous attempt before retaining or presenting a new offer.
@@ -183,9 +183,9 @@ class ControllerUpgradeObjective:
     def _offer(self):
         self._verify_source()
         s = self._scope
-        host, manifest = native.terminal_offer()
+        host, manifest, baseline = native.review_baseline(**self._options)
         plan = native.make_plan(s["candidate_sha"], s["rollback_sha"], **self._options)
-        need(native.maintenance_scope(plan, s["installer_sha"], s["reviewed_sha"], manifest)
+        need(native.maintenance_scope(plan, s["installer_sha"], s["reviewed_sha"], manifest, baseline)
              == s, "CONTROLLER_MAINTENANCE_SCOPE_CHANGED")
         intent, result = native.attempt_paths(digest(s))
         need(not os.path.lexists(intent) and not os.path.lexists(result),
@@ -271,10 +271,11 @@ class ControllerUpgradeObjective:
             scope["candidate_sha"], scope["rollback_sha"], old_controller,
             native.git("show", scope["rollback_sha"] + ":" + source),
             native.git("show", scope["candidate_sha"] + ":" + source), old_policy, **self._options)
-        host, manifest = native.terminal_offer()
+        host, manifest, _ = native.review_baseline(**self._options)
         with host.release_lock(manifest):
-            need(native.maintenance_scope(plan, scope["installer_sha"], scope["reviewed_sha"],
-                                          manifest) == scope,
+            _, current, baseline = native.review_baseline(**self._options)
+            need(current == manifest and native.maintenance_scope(
+                plan, scope["installer_sha"], scope["reviewed_sha"], current, baseline) == scope,
                  "CONTROLLER_MAINTENANCE_READBACK_SCOPE")
             native.verify_files(plan, False)
             host.verify_protected_unchanged(row["protected_before"])

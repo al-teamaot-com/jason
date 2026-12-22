@@ -101,7 +101,7 @@ def controller(tmp_path, monkeypatch, request):
         raise AssertionError(args)
     monkeypatch.setattr(handler,"_verify_source",lambda **kw: None)
     monkeypatch.setattr(native,"LEDGER",ledger)
-    monkeypatch.setattr(native,"terminal_offer",lambda:(host,manifest))
+    monkeypatch.setattr(native,"review_baseline",lambda **kw:(host,manifest,None))
     monkeypatch.setattr(native,"make_plan",lambda *_, **kw:plan)
     monkeypatch.setattr(native,"maintenance_scope",lambda *_:scope)
     monkeypatch.setattr(native,"state",lambda _:listener[0])
