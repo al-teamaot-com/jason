@@ -13,6 +13,10 @@ def fixture_map(files):
 
 
 class LiveReviewTests(unittest.TestCase):
+    def test_ci_reference_is_protected_main_and_closure_review_is_separate(self):
+        self.assertEqual(live.REVIEW, live.SOURCE)
+        self.assertNotEqual(live.CLOSURE_REVIEW, live.SOURCE)
+
     def test_map_cannot_substitute_a_byte(self):
         files = {"tools/a.py": b"one", "implementation/b.py": b"two"}
         pin = fixture_map(files)
