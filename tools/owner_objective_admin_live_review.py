@@ -157,7 +157,7 @@ def observe(install):
         process = subprocess.run(
             ["/usr/bin/python3", "-I", "-B", "-c", PROBE, str(root), SOURCE, REVIEW],
             cwd="/", capture_output=True, timeout=240, check=False,
-            env={"PATH": "/usr/bin:/bin", "HOME": "/root", "LANG": "C.UTF-8"})
+            env={"PATH": "/usr/bin:/bin:/usr/sbin", "HOME": "/root", "LANG": "C.UTF-8"})
         need(process.returncode == 0 and 0 < len(process.stdout) <= 8_000_000,
              "INDEPENDENT_NATIVE_OBSERVATION")
         verify_tree(root, file_map(files), OBSERVER_MAP, 45)

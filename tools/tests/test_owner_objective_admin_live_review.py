@@ -17,6 +17,19 @@ class LiveReviewTests(unittest.TestCase):
         self.assertEqual(live.REVIEW, live.SOURCE)
         self.assertNotEqual(live.CLOSURE_REVIEW, live.SOURCE)
 
+    def test_observer_uses_fixed_system_path_for_native_runuser(self):
+        with patch.object(live, "project_observer", return_value={}), \
+             patch.object(live, "root_directory"), \
+             patch.object(live, "verify_tree"), \
+             patch.object(live.tempfile, "TemporaryDirectory",
+                          return_value=tempfile.TemporaryDirectory()), \
+             patch.object(live.subprocess, "run") as run:
+            run.return_value.returncode = 1
+            with self.assertRaisesRegex(PermissionError, "INDEPENDENT_NATIVE_OBSERVATION"):
+                live.observe(None)
+            self.assertEqual(run.call_args.kwargs["env"], {
+                "PATH": "/usr/bin:/bin:/usr/sbin", "HOME": "/root", "LANG": "C.UTF-8"})
+
     def test_map_cannot_substitute_a_byte(self):
         files = {"tools/a.py": b"one", "implementation/b.py": b"two"}
         pin = fixture_map(files)
