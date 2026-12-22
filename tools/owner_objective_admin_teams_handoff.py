@@ -25,9 +25,24 @@ class TeamsScope:
     decision_expires_at: int
 
     @property
+    def decision_fingerprint(self):
+        # The Owner's message binds the original immutable window and the
+        # approved channel/administrator, not merely the underlying packet.
+        self.validate()
+        return digest(canonical({
+            "kind": "administrative_teams_handoff_v1",
+            "scope_sha256": self.packet.fingerprint,
+            "tenant": self.actual_tenant,
+            "conversation_id": self.conversation_id,
+            "designated_local_admin": self.designated_local_admin,
+            "decision_opened_at": self.decision_opened_at,
+            "decision_expires_at": self.decision_expires_at,
+        }))
+
+    @property
     def decision_text(self):
-        # Exact one-use packet binding, not a generic approval.
-        return "APPROVE EXACT ONE-USE ADMINISTRATIVE ADMISSION " + self.packet.fingerprint
+        return ("APPROVE EXACT ONE-USE ADMINISTRATIVE ADMISSION "
+                + self.packet.fingerprint + " HANDOFF " + self.decision_fingerprint)
 
     def validate(self):
         self.packet.validate()
@@ -91,6 +106,7 @@ def validate_authenticated_admin_readback(
     fingerprint = digest(canonical({
         "authority_kind": "independent_administrative_teams_readback",
         "scope_sha256": scope.packet.fingerprint,
+        "handoff_sha256": scope.decision_fingerprint,
         "tenant": evidence.tenant,
         "conversation_id": evidence.conversation_id,
         "administrator": evidence.observed_by_local_admin,
