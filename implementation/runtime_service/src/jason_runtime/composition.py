@@ -2570,6 +2570,33 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
         if native_approval_boundary is not None:
             universal_approval_handler.plan_runner.native_handoff_recovery = (
                 universal_approval_handler.recover_native_handoffs)
+    local_action_invokers = {}
+    authority_grant_workflow = None
+    from .authority_grant_actions import (
+        load_installed_policy, register_actions, AuthorityGrantInvoker, AuthorityGrantWorkflow, ACTIONS,
+    )
+    authority_action_policy = load_installed_policy()
+    if authority_action_policy is not None and authority_action_policy.enabled:
+        if (universal_approval_handler is None or universal_approval_handler.issuer is None
+                or settings.universal_approval_mode != "enforced"):
+            raise PermissionError("authority enrollment requires the existing enforced Teams service")
+        from kernel.owner_authorization_policy import read_policy as read_owner_policy
+        owner_policy = read_owner_policy()
+        if not owner_policy.enabled:
+            raise PermissionError("canonical Owner policy is not enabled")
+        register_actions(capabilities=capabilities, providers=providers, now=now, policy=authority_action_policy)
+        grant_invoker = AuthorityGrantInvoker(lambda: universal_approval_handler,
+            identity_authority, capabilities, governed_execution_ledger)
+        for name in ACTIONS:
+            invokers.register(name, grant_invoker)
+        local_action_invokers.update({name: grant_invoker for name in ACTIONS})
+        from autonomous_remediation.autonomous_principal import AutonomousPrincipal
+        authority_grant_workflow = AuthorityGrantWorkflow(universal_approval_handler.issuer,
+            grant_invoker, AutonomousPrincipal())
+    from .authority_grant_readback import build_enrollment_readback
+    authority_grant_enrollment_readback = build_enrollment_readback(
+        policy=authority_action_policy, workflow=authority_grant_workflow,
+        capabilities=capabilities, handler=universal_approval_handler)
     from .client_boundary_enrollment_policy import compose_enrollment
     boundary_enrollment_workflow, boundary_enrollment_readback, boundary_action_invokers = (
         compose_enrollment(boundary_db=microsoft_boundary_db, native_boundary=native_approval_boundary,
@@ -2577,8 +2604,9 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
             capabilities=capabilities, providers=providers, approvals=approval_repository,
             execution_ledger=governed_execution_ledger, invokers=invokers,
             orchestrator=orchestrator, now=now, approval_mode=settings.universal_approval_mode))
+    local_action_invokers.update(boundary_action_invokers)
     if universal_approval_handler is not None:
-        _bind_local_action_recovery(universal_approval_handler.plan_runner, boundary_action_invokers)
+        _bind_local_action_recovery(universal_approval_handler.plan_runner, local_action_invokers)
     constant_contact_import_workflow = None
     if constant_contact_import_invoker is not None:
         from .constant_contact_import_workflow import ConstantContactImportWorkflow
@@ -3322,6 +3350,8 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
         governed_orchestrator=orchestrator,
         universal_approval_handler=universal_approval_handler,
         native_approval_readback=native_approval_readback,
+        authority_grant_workflow=authority_grant_workflow,
+        authority_grant_enrollment_readback=authority_grant_enrollment_readback,
         client_boundary_enrollment_workflow=boundary_enrollment_workflow,
         client_boundary_enrollment_readback=boundary_enrollment_readback,
         constant_contact_import_workflow=constant_contact_import_workflow,
