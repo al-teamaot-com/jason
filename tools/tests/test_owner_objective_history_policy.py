@@ -29,7 +29,8 @@ class HistoryPolicyTests(TestCase):
     def verify(self, raw=b"current"):
         with patch.object(install, "read", return_value=raw) as reader:
             install.RefreshHost._verify_history_policy(
-                self.p, self.before, self.current, self.ports, self.evidence)
+                self.p, self.before, self.current, self.ports, self.evidence,
+                signed_scope={"native_contracts_before": ["v1"], "native_contracts_after": ["v1"]})
             reader.assert_called_once_with(self.p.APPROVAL_POLICY, 1000, 0o600)
 
     def test_separately_pinned_policy_change(self):

@@ -1317,7 +1317,7 @@ class RefreshHost(Host):
         return anchor
 
     @staticmethod
-    def _verify_history_policy(p, before, current, ports, evidence):
+    def _verify_history_policy(p, before, current, ports, evidence, *, signed_scope):
         historical = before["policy_digest"]
         need(re.fullmatch(r"[0-9a-f]{64}", historical)
              and historical == evidence["policy_digest"]
@@ -1332,8 +1332,12 @@ class RefreshHost(Host):
         keys = ("gateway_keys", "tenant_id", "owner_oid", "owner_identity_id",
                 "requester_identity_id", "authority_db", "bindings_db",
                 "activation_path", "operations", "policy_path")
+        # The reconstructed Teams plan binds both sides of the upgrade.
+        # Compare each registration to its own signed version, including
+        # the unchanged controller. The retained decision is verified below.
         need(all(before[key] == current[key] for key in keys)
-             and p.registration_for(before)["contracts"] == p.registration_for(current)["contracts"],
+             and p.registration_for(before)["contracts"] == signed_scope["native_contracts_before"]
+             and p.registration_for(current)["contracts"] == signed_scope["native_contracts_after"],
              "INITIAL_HISTORY_TRUST_CHANGED")
 
     def _initial_teams_predecessor(self, row, *, observed_config=None):
@@ -1367,7 +1371,8 @@ class RefreshHost(Host):
             # context. Never retry a failed signature or policy check.
             current, store, ports = fixed.context(p, pins)
             need(current == observed_config, "INITIAL_CURRENT_CONFIG_CHANGED")
-            self._verify_history_policy(p, before, current, ports, plan.evidence)
+            self._verify_history_policy(p, before, current, ports, plan.evidence,
+                                        signed_scope=plan.scope())
         owner_raw = read(p.OWNER_POLICY,0,0o444,maximum=32768)
         owner = signed.owner_from(owner_raw)
         need(p.hash_bytes(owner_raw) == plan.evidence["unchanged_files"][str(p.OWNER_POLICY)]
