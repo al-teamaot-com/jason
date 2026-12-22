@@ -70,14 +70,9 @@ def build_microsoft_directory_runtime(
     # Reuse the existing independently consented Microsoft Graph group-read
     # profile and OpenBao role. Constructing the reader is inert: no token is
     # requested until the verified Owner policy requires a membership read.
-    group_secrets = OpenBaoSecretResolver(
-        base_url=openbao_url,
-        role_id_path=Path("/run/jason-secrets/openbao/microsoft-group-read/role_id"),
-        secret_id_path=Path("/run/jason-secrets/openbao/microsoft-group-read/secret_id"),
-    )
     group_tokens = MsalCertificateTokenProvider(
         boundaries=boundaries,
-        credentials=OpenBaoMicrosoftCredentialSource(secrets=group_secrets),
+        credentials=group_read_credentials(openbao_url),
         application_factory=default_msal_application_factory,
         logical_secret="microsoft_graph.group_read",
         provider_name=READ_PROVIDER, profile_name=READ_PROFILE,
@@ -95,3 +90,12 @@ def build_microsoft_directory_runtime(
     return MicrosoftDirectoryRuntime(
         store=store, directory=directory, owner_groups=owner_groups,
     )
+
+
+def group_read_credentials(openbao_url: str) -> OpenBaoMicrosoftCredentialSource:
+    group_secrets = OpenBaoSecretResolver(
+        base_url=openbao_url,
+        role_id_path=Path("/run/jason-secrets/openbao/microsoft-group-read/role_id"),
+        secret_id_path=Path("/run/jason-secrets/openbao/microsoft-group-read/secret_id"),
+    )
+    return OpenBaoMicrosoftCredentialSource(secrets=group_secrets)

@@ -162,12 +162,19 @@ def _http_service(url: str) -> str | None:
     return hostname.strip().lower() if hostname else None
 
 
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, hdrs, newurl):
+        return None
+
+
 class UrlLibJsonHttpTransport:
     """Small reusable JSON HTTP transport for governed connectors.
 
     Provider credentials remain in caller-supplied headers and are never included
     in raised errors. HTTP response bodies are decoded only as JSON objects.
     """
+
+    follow_json_redirects = True
 
     def request(
         self,
@@ -204,7 +211,8 @@ class UrlLibJsonHttpTransport:
         effective_timeout = bounded_transport_timeout(timeout_seconds)
         deadline_limited = effective_timeout < timeout_seconds
         try:
-            with urlopen(request, timeout=effective_timeout) as response:
+            open_request = urlopen if self.follow_json_redirects else build_opener(_NoRedirect).open
+            with open_request(request, timeout=effective_timeout) as response:
                 provider_trace_id = _provider_trace_id(response.headers, _http_service(url))
                 if provider_trace_id and response_metadata is not None:
                     response_metadata["provider_trace_id"] = provider_trace_id
