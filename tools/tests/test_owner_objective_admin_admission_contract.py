@@ -185,6 +185,63 @@ class ContractTest(unittest.TestCase):
         with self.assertRaises(Denied): execute_trial(self.host, self.scope)
         self.assert_before_unmodified()
 
+    def test_false_writer_success_does_not_stage_or_pause(self):
+        # Reproduces the contract's missing durable readback: the writer
+        # could return normally even though the retained original was wrong.
+        def damaged(intent):
+            wrong = replace(intent, decision=replace(intent.decision, evidence_sha256="4"*64))
+            self.host._once("intent", canonical(asdict(wrong)))
+        self.host.retain_intent_once = damaged
+        with self.assertRaisesRegex(Denied, "DURABLE_ORIGINAL_INTENT_CHANGED"):
+            execute_trial(self.host, self.scope)
+        self.assertEqual(self.host.selector(), self.scope.before_pins)
+        self.assertEqual((self.host.p/"listener").read_bytes(), b"active")
+        self.assertFalse((self.host.p/"stage").exists())
+        self.assertIsNone(self.host.terminal())
+
+    def test_retained_proof_must_reauthenticate_before_effects(self):
+        original = self.host.proof
+        self.host.authenticate = lambda scope, retained: (
+            original if retained is None else replace(original, evidence_sha256="4"*64))
+        with self.assertRaisesRegex(Denied, "RETAINED_DECISION_CHANGED"):
+            execute_trial(self.host, self.scope)
+        self.assertEqual(self.host.selector(), self.scope.before_pins)
+        self.assertEqual((self.host.p/"listener").read_bytes(), b"active")
+        self.assertFalse((self.host.p/"stage").exists())
+
+    def test_intent_drift_during_staging_blocks_selection_and_rollback(self):
+        stage = self.host.stage_exact_final
+        def changed(scope):
+            stage(scope)
+            original = self.host.read_intent()
+            self.host._atomic("intent", canonical(asdict(replace(original, consumed_at=21))))
+        self.host.stage_exact_final = changed
+        with self.assertRaisesRegex(Denied, "DURABLE_ORIGINAL_INTENT_CHANGED"):
+            execute_trial(self.host, self.scope)
+        self.assertEqual(self.host.selector(), self.scope.before_pins)
+        self.assertEqual((self.host.p/"listener").read_bytes(), b"inactive")
+        self.assertIsNone(self.host.terminal())
+
+    def test_missing_terminal_readback_refuses_listener_restore(self):
+        self.host.retain_terminal_once = lambda status: None
+        with self.assertRaisesRegex(Denied, "DURABLE_TERMINAL_READBACK"):
+            execute_trial(self.host, self.scope)
+        self.assertEqual(self.host.selector(), self.scope.after_pins)
+        self.assertEqual((self.host.p/"listener").read_bytes(), b"inactive")
+        self.assertIsNone(self.host.terminal())
+        # No committed terminal: original cold rollback remains available.
+        self.assertEqual(recover_trial(self.cold(), self.scope), "rolled_back")
+        self.assertEqual(self.host.selector(), self.scope.before_pins)
+
+    def test_rollback_terminal_readback_refuses_listener_restore(self):
+        self.host.good_readback = False
+        self.host.retain_terminal_once = lambda status: None
+        with self.assertRaisesRegex(Denied, "DURABLE_TERMINAL_READBACK"):
+            execute_trial(self.host, self.scope)
+        self.assertEqual(self.host.selector(), self.scope.before_pins)
+        self.assertEqual((self.host.p/"listener").read_bytes(), b"inactive")
+        self.assertIsNone(self.host.terminal())
+
     def test_tampered_source_and_history_and_open_gate(self):
         for attr in ("good_source", "good_history", "good_gates", "good_baseline"):
             setattr(self.host, attr, False)

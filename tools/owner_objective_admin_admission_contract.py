@@ -122,6 +122,7 @@ class VerifiedDecision:
                 and self.owner_oid == scope.owner_oid and bool(self.message_id)
                 and hex_digest(self.evidence_sha256) and self.decision == "approve"
                 and type(self.issued) is int and type(self.expires) is int
+                and type(consumed_at) is int
                 and self.issued <= consumed_at < self.expires, "EXACT_AUTHENTICATED_DECISION")
 
 
@@ -147,9 +148,13 @@ class Host(Protocol):
     def authenticate(self, scope: Scope, *, retained: Intent | None) -> VerifiedDecision: ...
     def selector(self) -> bytes: ...
     def verify_baseline(self, scope: Scope) -> None: ...
-    def read_intent(self) -> Intent | None: ...
+    def read_intent(self) -> Intent | None:
+        """Read the actual durable original record under custody, never a cache."""
+        ...
     def retain_intent_once(self, intent: Intent) -> None: ...
-    def terminal(self) -> str | None: ...
+    def terminal(self) -> str | None:
+        """Independently read the actual durable terminal bound to the original intent."""
+        ...
     def quiesce(self, scope: Scope) -> None: ...
     def stage_exact_final(self, scope: Scope) -> None: ...
     def verify_staged(self, scope: Scope) -> None: ...
@@ -167,14 +172,27 @@ class Host(Protocol):
     def restore_listener(self, scope: Scope) -> None: ...
 
 
-def _verify_retained(host: Host, scope: Scope, intent: Intent) -> None:
+def _verify_original_intent(host: Host, scope: Scope, intent: Intent) -> None:
+    require(host.read_intent() == intent, "DURABLE_ORIGINAL_INTENT_CHANGED")
     require(intent.scope_sha256 == scope.fingerprint, "RETAINED_SCOPE_CHANGED")
-    # Recovery reauthenticates the same original decision, never a new approval.
+    # Reauthenticate the same original durable decision, never a new approval.
     actual = host.authenticate(scope, retained=intent)
     require(actual == intent.decision, "RETAINED_DECISION_CHANGED")
     actual.require_exact(scope, intent.consumed_at)
+
+
+def _verify_retained(host: Host, scope: Scope, intent: Intent) -> None:
+    _verify_original_intent(host, scope, intent)
     host.verify_source_and_observer(scope)
     host.verify_gates_and_history(scope, recovery=True)
+
+
+def _restore_after_terminal(host: Host, scope: Scope, intent: Intent, status: str) -> None:
+    # Never restart the listener after a claimed write until the actual
+    # original intent and terminal record are independently reread.
+    _verify_original_intent(host, scope, intent)
+    require(host.terminal() == status, "DURABLE_TERMINAL_READBACK")
+    host.restore_listener(scope)
 
 
 def _rollback(host: Host, scope: Scope, intent: Intent) -> str:
@@ -190,8 +208,9 @@ def _rollback(host: Host, scope: Scope, intent: Intent) -> str:
     require(host.selector() == scope.before_pins, "ROLLBACK_SELECTOR")
     host.verify_baseline(scope)
     host.verify_gates_and_history(scope, recovery=True)
+    _verify_original_intent(host, scope, intent)
     host.retain_terminal_once("rolled_back")
-    host.restore_listener(scope)
+    _restore_after_terminal(host, scope, intent, "rolled_back")
     return "rolled_back"
 
 
@@ -210,6 +229,10 @@ def execute_trial(host: Host, scope: Scope) -> str:
         intent = Intent(scope.fingerprint, decision, consumed_at)
         # Atomic, durable one-use record before any staging, selection or pause.
         host.retain_intent_once(intent)
+        # A return from the writer is not evidence that the original decision
+        # was durably retained. Fail before effects if readback/auth disagrees.
+        _verify_original_intent(host, scope, intent)
+        decision.require_exact(scope, host.now())
         # If interrupted (BaseException/process death), a cold invocation uses
         # recover_trial and never attempts a second forward admission.
         try:
@@ -218,14 +241,16 @@ def execute_trial(host: Host, scope: Scope) -> str:
             host.verify_staged(scope)
             host.verify_source_and_observer(scope)
             host.verify_gates_and_history(scope, recovery=False)
+            _verify_original_intent(host, scope, intent)
             decision.require_exact(scope, host.now())
             host.compare_and_select(scope.before_pins, scope.after_pins)
             host.verify_selected_cold(scope)
             host.verify_gates_and_history(scope, recovery=False)
+            _verify_original_intent(host, scope, intent)
         except Exception:
             return _rollback(host, scope, intent)
         host.retain_terminal_once("verified")
-        host.restore_listener(scope)
+        _restore_after_terminal(host, scope, intent, "verified")
         return "verified"
 
 
@@ -241,13 +266,13 @@ def recover_trial(host: Host, scope: Scope) -> str:
             require(host.selector() == scope.after_pins, "VERIFIED_SELECTOR_CHANGED")
             host.verify_staged(scope)
             host.verify_selected_cold(scope)
-            host.restore_listener(scope)
+            _restore_after_terminal(host, scope, intent, status)
             return status
         if status == "rolled_back":
             require(host.selector() == scope.before_pins, "ROLLBACK_SELECTOR_CHANGED")
             host.verify_baseline(scope)
             host.verify_rollback_staging(scope)
-            host.restore_listener(scope)
+            _restore_after_terminal(host, scope, intent, status)
             return status
         require(status is None, "UNKNOWN_TERMINAL")
         return _rollback(host, scope, intent)
