@@ -6,6 +6,7 @@ Changing this configuration never grants provider, deployment, or financial auth
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 import math
 import subprocess
 import tempfile
@@ -36,6 +37,27 @@ class ConfiguredReasoningClient:
         self.completed_client = None
         self.completed_seconds = None
 
+    def _role_client(self, config, request):
+        """Select only a bounded local model for an exact existing contract."""
+        from .support_repair_reasoning import _search_schema, _local_edit_schema, _acceptance_schema
+        from orchestrator.model_runtime_adapter import (ModelRuntimeAdapter,
+            ollama_extended_generation_schema, validate_extended_local_result)
+        from orchestrator.ollama_reasoning import OllamaStructuredJsonClient
+        roles = config["role_models"]
+        schemas = {"search_plan": _search_schema(), "edit_plan": _local_edit_schema(),
+                   "acceptance_review": _acceptance_schema()}
+        kind = next((key for key, schema in schemas.items() if request.get("schema") == schema), None)
+        adapter = self.clients.get("local")
+        if (kind is None or not isinstance(adapter, ModelRuntimeAdapter)
+                or adapter.schema_adapter is not ollama_extended_generation_schema
+                or adapter.result_adapter is not validate_extended_local_result
+                or not isinstance(adapter.client, OllamaStructuredJsonClient)
+                or adapter.client.base_url.rstrip("/") != "http://jason-ollama:11434"
+                or adapter.client.output_token_limit != 4096
+                or adapter.client.context_tokens != 32768):
+            raise ReasoningDeferred("local role route not provisioned")
+        return replace(adapter, client=replace(adapter.client, model=roles[kind]))
+
     def complete(self, **request):
         self.completed_backend = None
         self.completed_client = None
@@ -43,17 +65,25 @@ class ConfiguredReasoningClient:
         try:
             config = json.loads(self.config_path.read_text(encoding="utf-8"))
             if (not isinstance(config, dict)
-                    or set(config) != {"enabled", "backend", "retry_seconds"}
+                    or set(config) not in ({"enabled", "backend", "retry_seconds"},
+                                           {"enabled", "backend", "retry_seconds", "role_models"})
                     or type(config["enabled"]) is not bool
                     or config["backend"] not in {"local", "openai_api", "codex_subscription"}
                     or type(config["retry_seconds"]) is not int
                     or not 60 <= config["retry_seconds"] <= 86400):
                 raise ValueError("invalid engineering reasoning settings")
+            if "role_models" in config:
+                roles = config["role_models"]
+                if (config["backend"] != "local" or not isinstance(roles, dict)
+                        or set(roles) != {"search_plan", "edit_plan", "acceptance_review"}
+                        or any(model not in ("qwen3.5:4b", "qwen3.5:9b") for model in roles.values())):
+                    raise ValueError("invalid local role settings")
         except (OSError, ValueError, TypeError, KeyError) as exc:
             raise ReasoningDeferred("invalid reasoning configuration") from exc
         backend = config["backend"]
         if not config["enabled"] or self.clients.get(backend) is None:
             raise ReasoningDeferred("configured route disabled or not authorized")
+        selected = self._role_client(config, request) if "role_models" in config else self.clients[backend]
         pause_path = self.state_dir / (backend + ".json")
         try:
             if pause_path.exists():
@@ -67,7 +97,7 @@ class ConfiguredReasoningClient:
             raise ReasoningDeferred("invalid provider pause state") from exc
         started = time.monotonic()
         try:
-            result = self.clients[backend].complete(**request)
+            result = selected.complete(**request)
         except (ConnectorTransportError, ReasoningDeferred) as exc:
             delay = config["retry_seconds"]
             if isinstance(exc, ConnectorTransportError):
@@ -77,7 +107,7 @@ class ConfiguredReasoningClient:
             raise ReasoningDeferred("configured provider unavailable") from exc
         pause_path.unlink(missing_ok=True)
         self.completed_backend = backend
-        self.completed_client = self.clients[backend]
+        self.completed_client = selected
         self.completed_seconds = round(time.monotonic() - started, 3)
         return result
 
