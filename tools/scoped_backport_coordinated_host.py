@@ -122,13 +122,21 @@ RETENTION_REVIEW_FILES = {
 }
 
 
+RELEASE_LIFECYCLE_FILES = {
+    "release_selection": INSTALL / "implementation/kernel/native_release_selection.py",
+    "source_admission": INSTALL / "tools/manual_release_scope.py",
+}
+
+
 def installed_file_closure(policy):
-    keys=set(policy["file_sha256"])
-    base=set(FILES)
-    if keys==base:
+    keys = set(policy["file_sha256"])
+    if keys == set(FILES):
         return FILES
-    if policy["schema_version"]=="3.0" and keys==base|set(RETENTION_REVIEW_FILES):
-        return {**FILES,**RETENTION_REVIEW_FILES}
+    if policy["schema_version"] == "3.0":
+        for optional in (RETENTION_REVIEW_FILES, RELEASE_LIFECYCLE_FILES,
+                         {**RETENTION_REVIEW_FILES, **RELEASE_LIFECYCLE_FILES}):
+            if keys == set(FILES) | set(optional):
+                return {**FILES, **optional}
     deny("COORDINATED_INSTALL_CLOSURE")
 
 
@@ -813,8 +821,9 @@ def finance_lori_policy_environment(repo: Path, manifest: Mapping) -> dict[str, 
     """Admit exactly the already reviewed *disabled to enabled* Lori policy.
 
     The candidate and protected-main policy blobs must be identical, and the
-    one changed configuration field must be the enable bit. All existing
-    identity/tenant/ownership/mapping constraints remain immutable.
+    only changed existing configuration field must be the enable bit.
+    Legacy rollback bytes may also lack the exact inactive attachment block.
+    All existing identity/tenant/ownership/mapping constraints remain immutable.
     The only additional mount is the existing dedicated financial-statement
     maintenance audit directory, writable by the Runtime's UID1000. The
     independently pinned native deploy helper verifies its prior 0600 SQLite
@@ -859,15 +868,32 @@ def finance_lori_policy_environment(repo: Path, manifest: Mapping) -> dict[str, 
     # unrelated whitespace, duplicate-key, mapping or mailbox change.
     # Attachment identification has its own disabled flag. Check the one
     # enabled flag in reverse, independent of JSON key order. The parsed
-    # object check below still requires only the top-level change.
+    # object check below allows only the top-level change and the exact
+    # legacy inactive-block compatibility case.
     attachments = old.get("attachment_identification", {})
+    disabled_attachments = {"enabled": False, "mailboxes": [], "invoice_keywords": ["invoice"]}
+    reversed_bytes = new_bytes.replace(b'"enabled": true', b'"enabled": false', 1)
+    expected_new = dict(old, enabled=True)
+    # Legacy rollback policy predates the disabled attachment feature. Admit
+    # only its exact canonical inactive block, not a reserialization, a
+    # changed existing setting, or any additional policy difference.
+    if ("attachment_identification" not in old
+            and new.get("attachment_identification") == disabled_attachments):
+        block = (b'  "attachment_identification": {\n'
+                 b'    "enabled": false,\n'
+                 b'    "mailboxes": [],\n'
+                 b'    "invoice_keywords": ["invoice"]\n'
+                 b'  },\n')
+        if reversed_bytes.count(block) != 1:
+            deny("FINANCE_LORI_POLICY_BYTES_NOT_EXACT")
+        reversed_bytes = reversed_bytes.replace(block, b"", 1)
+        expected_new["attachment_identification"] = disabled_attachments
     if (not isinstance(attachments, dict)
-            or ("attachment_identification" in old and attachments != {
-                "enabled": False, "mailboxes": [], "invoice_keywords": ["invoice"]})
+            or ("attachment_identification" in old and attachments != disabled_attachments)
             or attachments.get("enabled", False) is not False
             or old_bytes.count(b'"enabled": false') != 1 + int(bool(attachments))
             or new_bytes.count(b'"enabled": true') != 1
-            or old_bytes != new_bytes.replace(b'"enabled": true', b'"enabled": false', 1)
+            or old_bytes != reversed_bytes
             or reviewed_bytes != new_bytes):
         deny("FINANCE_LORI_POLICY_BYTES_NOT_EXACT")
     if (old.get("schema_version") != 1
@@ -881,7 +907,7 @@ def finance_lori_policy_environment(repo: Path, manifest: Mapping) -> dict[str, 
             or old["service_identity"].get("client_id") != FINANCE_LORI_CLIENT
             or old["service_identity"].get("microsoft_tenant_id") != FINANCE_LORI_TENANT
             or old["service_identity"].get("microsoft_object_id") != FINANCE_LORI_OBJECT
-            or new != dict(old, enabled=True)
+            or new != expected_new
             or reviewed != new):
         deny("FINANCE_LORI_POLICY_IDENTITY_OR_CONTENT_DRIFT")
     return {"jason-runtime": {
@@ -1324,9 +1350,14 @@ class CoordinatedHost(NativeScopedBackportHost):
         trusted_directory(directory)
         root_directory(TEAMS_OBJECTIVES)
         root_directory(directory)
+        index = reference.get("step_index")
+        if type(index) is not int or not 0 <= index < 12:
+            deny("COORDINATED_TEAMS_REFERENCE")
+        original = root_json(directory / ("claim-" + str(index) + ".json"), max_size=196608)
+        version, arguments = co.teams_claim_contract(manifest, original)
         return co.retained_teams_claim(reference,
             read_record=lambda name: root_json(directory / name, max_size=196608),
-            capability=co.TEAMS_RELEASE_CAPABILITY, arguments=co.teams_release_arguments(manifest))
+            capability=co.TEAMS_RELEASE_CAPABILITY, arguments=arguments, version=version)
 
     def consume_teams_claim(self, manifest: Mapping, reference: Mapping) -> None:
         self._bound(manifest)

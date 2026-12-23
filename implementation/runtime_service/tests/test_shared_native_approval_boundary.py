@@ -279,9 +279,9 @@ def test_indeterminate_native_after_expiry_recovers_only_existing_receipt(tmp_pa
     assert not env.provider.calls and len(root.delivered)==1 and root.admit_attempts==1
 
 
-@pytest.mark.parametrize("terminal",["verified_not_started","verified_rolled_back"])
+@pytest.mark.parametrize("terminal",["verified_not_started","verified_rolled_back","failed_before_effects"])
 @pytest.mark.parametrize("crash",["none","after_ledger","after_step"])
-def test_expired_preintent_receipt_closes_consumed_step_without_replay(tmp_path,monkeypatch,crash,terminal):
+def test_native_terminal_receipt_closes_consumed_step_without_replay(tmp_path,monkeypatch,crash,terminal):
     from orchestrator.execution_plan import ExecutionPlan
     env,root,ordinary,request,issuer,registry=native_env(tmp_path,exact_hashes=True)
     parent=issue(issuer,request)["approval_id"]
@@ -303,7 +303,8 @@ def test_expired_preintent_receipt_closes_consumed_step_without_replay(tmp_path,
         resource_identifier=original.arguments["component_id"],normalized_path="/owner-objectives/"+parent+"/steps/0",
         normalized_payload=dict(original.arguments))
     ledger.authorize_execution_plan(claimed,plan)
-    later=proposal.scope.expires_at+timedelta(seconds=30)
+    later = (NOW+timedelta(seconds=30) if terminal == "failed_before_effects"
+             else proposal.scope.expires_at+timedelta(seconds=30))
     runner.clock=lambda:later
     runner.requests.record_progress(parent,state="indeterminate",now=NOW,
         current_execution_id=original.execution_id,reason_code="native_readback_required")
@@ -315,6 +316,9 @@ def test_expired_preintent_receipt_closes_consumed_step_without_replay(tmp_path,
     if terminal=="verified_rolled_back":
         receipt.update(status=terminal,native_result_sha256="a"*64)
         receipt.pop("scope_expires_at")
+    elif terminal == "failed_before_effects":
+        receipt["native_result_sha256"] = "a"*64
+        assert later < proposal.scope.expires_at
     runner.historical_native_receipt=lambda actual: receipt if actual==claimed else pytest.fail("changed claim")
     # Unknown or changed no-effect evidence must not touch the retained ledger.
     for key,value in (("scope_sha256","0"*64),("verified_at",(NOW-timedelta(days=1)).isoformat()),("plan_fingerprint","0"*64)):
@@ -328,7 +332,10 @@ def test_expired_preintent_receipt_closes_consumed_step_without_replay(tmp_path,
         if crash=="after_step":
             runner.requests.record_step_result(parent,result,now=later)
     assert runner.tick()
-    assert runner.requests.progress(parent)["reason_code"]==("native_verified_rolled_back" if terminal=="verified_rolled_back" else "native_expired_verified_not_started")
+    expected_reason = ("native_verified_rolled_back" if terminal == "verified_rolled_back" else
+                       "native_verified_not_started" if terminal == "failed_before_effects" else
+                       "native_expired_verified_not_started")
+    assert runner.requests.progress(parent)["reason_code"] == expected_reason
     assert runner.requests.progress(parent)["state"]=="blocked"
     assert runner.requests.step_result(parent,original.execution_id)["status"]=="failed"
     evidence=ledger.evidence(child)

@@ -20,6 +20,7 @@ from kernel.execution_policy import DataHandlingPolicy, ExecutionBudget
 from .approval_plan_scope import ApprovedPlanScope, ProposedPlanStep, require_plan_scope
 from .contracts import ArtifactReference, OrchestrationMode, OrchestrationRequest
 from .teams_plan_grant_bridge import ServerOwnedPlanProposal
+from .governed_execution_ledger import NATIVE_NO_EFFECT_REASONS
 
 _RISK = {'low': 0, 'medium': 1, 'high': 2, 'critical': 3}
 _SENSITIVE = re.compile(r'(^|_)(password|secret|token|credential|authorization|api_key|private_key)($|_)', re.I)
@@ -369,7 +370,7 @@ class PlanRequestRepository:
                 continue
             progress_doc = json.loads(progress) if progress else {}
             reason = progress_doc.get("reason_code","")
-            if state=="blocked" and reason in ("native_expired_verified_not_started","native_verified_rolled_back"):
+            if state=="blocked" and reason in NATIVE_NO_EFFECT_REASONS:
                 # Only a retained exact terminal step result can release a
                 # scheduling slot. This changes no execution authority.
                 row=db.execute("SELECT result_json FROM universal_plan_step_results "

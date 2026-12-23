@@ -1,8 +1,8 @@
 {
-  "candidate_sha": "05669ea859e00c929290642fc6608f65e4548341",
-  "manifest_sha256": "b185fb709b46c3c5aaba8830e2e732eeb65020d2f3087d75c1c164d93f6b4d47",
+  "candidate_sha": "8108ec98aea6d80ce2b3c6fe7742b45b5e43497d",
+  "manifest_sha256": "50c4019aaa96275503e53d180970a81aa6b3edb3fcceb37ccc691d4b8cb2f9c7",
   "production_authority": false,
-  "profile": "aot-autotask-contract-scoped-read-v1",
+  "profile": "microsoft-partner-licensing-read-v1",
   "schema_version": "3.0",
-  "scope_sha256": "e6d5b5002c5470e2dc9a96f8422b070b14fc790cf04f252ef3a2d5ee13e84488"
+  "scope_sha256": "984c5a66a3ee318c0461d9cb5b46de5c0c1dd281df64852bdc25377546b0d06c"
 }

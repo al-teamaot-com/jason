@@ -10310,9 +10310,30 @@ app.add_middleware(
 )
 
 
+def prepare_partner_pilot(**settings):
+    """Explicit trusted startup hook only. No environment-triggered activation."""
+    from jason_mcp.partner_pilot import HostedPilot
+    from orchestrator.partner_callback import CALLBACK
+    from urllib.parse import urlsplit
+
+    url = urlsplit(JASON_RESOURCE_URL)
+    if (url.scheme != "https" or url.netloc not in transport_security.allowed_hosts
+            or url.path != "/mcp" or url.query or url.fragment
+            or settings["application_id"].lower() == JASON_ENTRA_CLIENT_ID.lower()):
+        raise ValueError("Partner pilot requires the dedicated application and approved MCP origin")
+    return HostedPilot(app, home=JASON_ENTRA_TENANT_ID,
+                       redirect="https://" + url.netloc + CALLBACK, **settings)
+
+
 def main() -> None:
     import uvicorn
 
+    import sys
+    from jason_mcp.partner_activation import activate
+    try:
+        activate(sys.modules[__name__])
+    except Exception:
+        logger.error("Partner pilot unavailable; existing host configuration retained")
     uvicorn.run(
         app,
         host="0.0.0.0",
