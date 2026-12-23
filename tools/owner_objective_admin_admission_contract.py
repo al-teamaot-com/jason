@@ -204,6 +204,10 @@ def _rollback(host: Host, scope: Scope, intent: Intent) -> str:
     host.verify_rollback_staging(scope)
     if current == scope.after_pins:
         host.verify_staged(scope)
+        # Recovery must preserve the same original authorization through
+        # quiescing and staging verification, not merely detect its loss
+        # after the selector changes. Original consumption, not new expiry.
+        _verify_original_intent(host, scope, intent)
         host.compare_and_select(scope.after_pins, scope.before_pins)
     require(host.selector() == scope.before_pins, "ROLLBACK_SELECTOR")
     host.verify_baseline(scope)

@@ -307,6 +307,28 @@ class ContractTest(unittest.TestCase):
         self.assertEqual(self.host.selector(), self.scope.after_pins)
         self.assertIsNone(self.host.terminal())
 
+    def test_rollback_intent_drift_before_selection_never_changes_selector(self):
+        # Independent review P2: loss of the original durable intent during
+        # quiescing/staging verification must deny the rollback effect itself.
+        for point in ("quiesce", "verify_staged"):
+            with self.subTest(point=point), tempfile.TemporaryDirectory() as directory:
+                original = Fixture(directory, self.scope, initialize=True)
+                original.fault = "after_selection"
+                with self.assertRaises(Crash):
+                    execute_trial(original, self.scope)
+                cold = Fixture(directory, self.scope)
+                method = getattr(cold, point)
+                def changed(scope):
+                    method(scope)
+                    retained = cold.read_intent()
+                    cold._atomic("intent", canonical(asdict(replace(retained, consumed_at=21))))
+                setattr(cold, point, changed)
+                with self.assertRaisesRegex(Denied, "DURABLE_ORIGINAL_INTENT_CHANGED"):
+                    recover_trial(cold, self.scope)
+                self.assertEqual(cold.selector(), self.scope.after_pins)
+                self.assertEqual((cold.p/"listener").read_bytes(), b"inactive")
+                self.assertIsNone(cold.terminal())
+
     def test_foreign_stage_never_rolled_back(self):
         self.host.fault = "after_selection"
         with self.assertRaises(Crash): execute_trial(self.host, self.scope)
