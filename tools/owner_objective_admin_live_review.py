@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
 import sys
@@ -31,6 +32,7 @@ FINAL_MAP = "c5109aa142c14bddd5f1c14c824aabee48dd9c1ade53b2df73feef493d1446f7"
 PROJECTOR = "tools/owner_objective_prior_verifier.py"
 PROJECTOR_HASH = "e4461ef162c23d0727718f9f7a6e9e527e0e9d3523e33dbce592ec4faaf44490"
 ROOT = Path("/usr/local/lib/jason/owner-objective/anchor")
+GENERATIONS = Path("/usr/local/lib/jason/owner-objective/anchor-generations")
 CONTROL = Path("/etc/jason-owner-release")
 NATIVE = Path("/usr/local/lib/jason/scoped-backport")
 BOOTSTRAP = CONTROL / "owner-objective-maintenance-bootstrap.json"
@@ -105,16 +107,20 @@ def read_root(path, mode):
         return raw
 
 
-def check_original():
-    boot, active = read_root(BOOTSTRAP, 0o400), read_root(SELECTOR, 0o400)
-    need(digest(boot) == BOOT_HASH and digest(active) == BEFORE_HASH,
+def verify_original_inventory(boot, before_pins):
+    need(digest(boot) == BOOT_HASH and digest(before_pins) == BEFORE_HASH,
          "EXACT_ORIGINAL_PINS")
-    b, a = json.loads(boot), json.loads(active)
+    b, a = json.loads(boot), json.loads(before_pins)
     need(b["source_sha"] == a["source_sha"] == BASE and
          a["generation_id"] == "bootstrap" and
          a["bootstrap_sha256"] == BOOT_HASH and
          b["files_sha256"] == a["files_sha256"], "ORIGINAL_IDENTITY")
     verify_tree(ROOT, b["files_sha256"], BASE_MAP, 45)
+
+
+def check_original():
+    boot, active = read_root(BOOTSTRAP, 0o400), read_root(SELECTOR, 0o400)
+    verify_original_inventory(boot, active)
     return boot, active
 
 
@@ -127,6 +133,69 @@ def verify_tree(root, pins, expected, count):
     files = {name: read_root(root / relative_path(name), 0o444) for name in pins}
     require_map(files, expected, count)
     need(file_map(files) == pins, "FILE_PIN_CHANGED")
+
+
+def exact_selector_pair(before_pins, after_pins):
+    before, after = json.loads(before_pins), json.loads(after_pins)
+    fields = {"schema_version", "source_sha", "files_sha256", "admitted_actions",
+              "generation_id", "bootstrap_sha256"}
+    need(set(before) == set(after) == fields
+         and before["schema_version"] == after["schema_version"] == "3.0"
+         and before_pins == canonical(before) and after_pins == canonical(after),
+         "CANONICAL_SELECTORS")
+    need(isinstance(before["admitted_actions"], list)
+         and before["admitted_actions"] == after["admitted_actions"],
+         "EXACT_UNCHANGED_ACTIONS")
+    need(digest(before_pins) == BEFORE_HASH
+         and before["source_sha"] == BASE and before["generation_id"] == "bootstrap"
+         and after["source_sha"] == SOURCE
+         and isinstance(after["generation_id"], str)
+         and re.fullmatch(re.escape(SOURCE) + r"-[0-9a-f]{24}", after["generation_id"])
+         and len(after["files_sha256"]) == 46
+         and digest(canonical(after["files_sha256"])) == FINAL_MAP
+         and before["bootstrap_sha256"] == after["bootstrap_sha256"] == BOOT_HASH,
+         "EXACT_ADMIN_SCOPE")
+    return before, after
+
+
+def observe_retained_generation(before_pins, after_pins):
+    """Read-only cold custody observation for a future admitted recovery Host.
+
+    Its exact selector pair must come from the independently authenticated
+    original retained administrative intent, under BOTH existing locks. This
+    does not authenticate that intent, issue a decision or confer authority.
+    Never import the selected candidate or projection to inspect custody.
+    No path argument, repair, cleanup or generic recovery command is provided.
+    """
+    _, after = exact_selector_pair(before_pins, after_pins)
+    boot = read_root(BOOTSTRAP, 0o400)
+    verify_original_inventory(boot, before_pins)
+    active = read_root(SELECTOR, 0o400)
+    need(active in (before_pins, after_pins), "FOREIGN_SELECTOR")
+    root_directory(GENERATIONS)
+    need(stat.S_IMODE(GENERATIONS.lstat().st_mode) == 0o755,
+         "INDEPENDENT_GENERATION_DIRECTORY_REQUIRED")
+    target = GENERATIONS / after["generation_id"]
+    if not os.path.lexists(target):
+        need(active == before_pins, "SELECTED_GENERATION_ABSENT")
+        stage = "absent"
+    else:
+        verify_tree(target, after["files_sha256"], FINAL_MAP, 46)
+        parents = {parent for name in after["files_sha256"]
+                   for parent in (target / relative_path(name)).parents
+                   if parent == target or target in parent.parents}
+        actual_dirs = {target, *(p for p in target.rglob("*") if p.is_dir())}
+        need(actual_dirs == parents, "FOREIGN_GENERATION_DIRECTORY")
+        for directory in actual_dirs:
+            root_directory(directory)
+            need(stat.S_IMODE(directory.lstat().st_mode) == 0o755,
+                 "GENERATION_DIRECTORY_MODE")
+        stage = "exact"
+    need(read_root(BOOTSTRAP, 0o400) == boot
+         and read_root(SELECTOR, 0o400) == active, "RECOVERY_CUSTODY_CHANGED")
+    return dict(selector="before" if active == before_pins else "after",
+                staging=stage, generation_id=after["generation_id"],
+                selected_pins_sha256=digest(active), authority_created=False)
 
 
 def project_observer(install):
@@ -191,17 +260,7 @@ def administrative_scope_fingerprint(*, before_pins, after_pins, owner_raw, cfg,
     them. Actual identity, policy, provenance and safety are checked by the
     surrounding installed verifiers before this function is called.
     """
-    before, after = json.loads(before_pins), json.loads(after_pins)
-    need(before_pins == canonical(before) and after_pins == canonical(after),
-         "CANONICAL_SELECTORS")
-    need(isinstance(before["admitted_actions"], list)
-         and before["admitted_actions"] == after["admitted_actions"],
-         "EXACT_UNCHANGED_ACTIONS")
-    need(digest(before_pins) == BEFORE_HASH
-         and digest(canonical(after["files_sha256"])) == FINAL_MAP
-         and before["source_sha"] == BASE and after["source_sha"] == SOURCE
-         and before["bootstrap_sha256"] == after["bootstrap_sha256"] == BOOT_HASH,
-         "EXACT_ADMIN_SCOPE")
+    exact_selector_pair(before_pins, after_pins)
     need(bool(cfg["tenant_id"]) and bool(cfg["owner_oid"]), "ADMIN_SCOPE_OWNER")
     return digest(canonical({
         "kind": "administrative_final_generation_admission_v1",

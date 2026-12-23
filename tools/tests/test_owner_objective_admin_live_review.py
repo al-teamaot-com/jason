@@ -142,6 +142,95 @@ class LiveReviewTests(unittest.TestCase):
             with self.assertRaisesRegex(PermissionError, "EXACT_ORIGINAL_PINS"):
                 live.check_original()
 
+    def test_cold_generation_custody_before_and_after_selection(self):
+        # All files are disposable; no real Root identity, auth or selector write.
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            base = tmp / "anchor"
+            generations = tmp / "anchor-generations"
+            generations.mkdir(mode=0o755)
+            generations.chmod(0o755)
+            boot_path, selector = tmp / "bootstrap.json", tmp / "selector.json"
+            old_files = {f"tools/module_{i}.py": f"# original {i}\n".encode()
+                         for i in range(45)}
+            final_files = dict(old_files, **{"implementation/new.py": b"# reviewed\n"})
+            def stage(root, files):
+                for name, raw in files.items():
+                    p = root / name
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    if p.exists():
+                        self.assertEqual(p.read_bytes(), raw)
+                    else:
+                        p.write_bytes(raw)
+                    p.chmod(0o444)
+                for p in (root, *(q for q in root.rglob("*") if q.is_dir())):
+                    p.chmod(0o755)
+            stage(base, old_files)
+            boot = live.canonical(dict(schema_version="1.0", source_sha="1"*40,
+                                       files_sha256=live.file_map(old_files)))
+            boot_path.write_bytes(boot)
+            old = dict(schema_version="3.0",source_sha="1"*40,
+                       files_sha256=live.file_map(old_files),admitted_actions=["retained"],
+                       generation_id="bootstrap",bootstrap_sha256=live.digest(boot))
+            new = dict(old,source_sha="2"*40,files_sha256=live.file_map(final_files),
+                       generation_id="2"*40+"-"+"0"*24)
+            before, after = live.canonical(old), live.canonical(new)
+            target = generations / new["generation_id"]
+            def read_fixture(path, mode):
+                # Fixture uses actual file bytes and modes but never claims Root trust.
+                self.assertFalse(path.is_symlink())
+                return path.read_bytes()
+            with patch.multiple(live, ROOT=base, GENERATIONS=generations,
+                                BOOTSTRAP=boot_path, SELECTOR=selector,
+                                BASE=old["source_sha"], SOURCE=new["source_sha"],
+                                BOOT_HASH=live.digest(boot), BEFORE_HASH=live.digest(before),
+                                BASE_MAP=fixture_map(old_files), FINAL_MAP=fixture_map(final_files)), \
+                 patch.object(live, "root_directory", lambda path: None), \
+                 patch.object(live, "read_root", read_fixture):
+                selector.write_bytes(before)
+                observed = live.observe_retained_generation(before, after)
+                self.assertEqual((observed["selector"], observed["staging"]), ("before","absent"))
+                self.assertFalse(observed["authority_created"])
+                selector.write_bytes(after)
+                with self.assertRaisesRegex(PermissionError, "SELECTED_GENERATION_ABSENT"):
+                    live.observe_retained_generation(before, after)
+                stage(target, final_files)
+                self.assertEqual(live.observe_retained_generation(before, after)["selector"], "after")
+                selector.write_bytes(before)
+                self.assertEqual(live.observe_retained_generation(before, after)["staging"], "exact")
+                # Custody refusal has no write/cleanup effect; preserve foreign state.
+                foreign = target / "foreign-empty-directory"
+                foreign.mkdir()
+                with self.assertRaisesRegex(PermissionError, "FOREIGN_GENERATION_DIRECTORY"):
+                    live.observe_retained_generation(before, after)
+                self.assertTrue(foreign.is_dir())
+                foreign.rmdir()
+                (target / "tools").chmod(0o777)
+                with self.assertRaisesRegex(PermissionError, "GENERATION_DIRECTORY_MODE"):
+                    live.observe_retained_generation(before, after)
+                (target / "tools").chmod(0o755)
+                file = target / "implementation/new.py"
+                file.unlink()
+                with self.assertRaisesRegex(PermissionError, "FOREIGN_CLOSURE"):
+                    live.observe_retained_generation(before, after)
+                self.assertFalse(file.exists())
+                stage(target, final_files)
+                selector.write_bytes(b"foreign-selector")
+                with self.assertRaisesRegex(PermissionError, "FOREIGN_SELECTOR"):
+                    live.observe_retained_generation(before, after)
+                self.assertEqual(selector.read_bytes(), b"foreign-selector")
+                selector.write_bytes(after)
+                invalid = live.canonical(dict(new, generation_id="../foreign"))
+                with self.assertRaisesRegex(PermissionError, "EXACT_ADMIN_SCOPE"):
+                    live.observe_retained_generation(before, invalid)
+                tampered = base / "tools/module_0.py"
+                tampered.chmod(0o644)
+                tampered.write_bytes(b"tampered-original")
+                tampered.chmod(0o444)
+                with self.assertRaisesRegex(PermissionError, "INDEPENDENT_CLOSURE"):
+                    live.observe_retained_generation(before, after)
+                self.assertEqual(selector.read_bytes(), after)
+
     def test_cli_does_not_accept_install_or_recovery_mode(self):
         for argument in ("apply", "recover", "/some/caller/input"):
             r = subprocess.run(["python3", "-I", "-B", str(Path(live.__file__)), argument],
