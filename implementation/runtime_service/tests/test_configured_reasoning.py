@@ -368,3 +368,54 @@ def test_existing_worker_autonomously_recovers_validation_and_provider_pause(tmp
     assert len(list((spool / "reasoning" / "requests").glob("*.json"))) == 3
     assert len(list((spool / "reasoning" / "responses").glob("*.json"))) == 3
     assert git("status", "--porcelain") == ""
+
+
+@pytest.mark.parametrize("kind,model", [
+    ("search_plan", "qwen3.5:4b"), ("edit_plan", "qwen3.5:9b"),
+    ("acceptance_review", "qwen3.5:4b"),
+])
+def test_local_role_selection(tmp_path, monkeypatch, kind, model):
+    from jason_runtime import support_repair_reasoning as reasoning
+    from orchestrator.ollama_reasoning import OllamaStructuredJsonClient
+    from orchestrator.model_runtime_adapter import (
+        ModelRuntimeAdapter, ollama_extended_generation_schema,
+        validate_extended_local_result,
+    )
+    path = tmp_path / "config.json"
+    settings = {"enabled": True, "backend": "local", "retry_seconds": 60,
+                "role_models": {"search_plan": "qwen3.5:4b",
+                                "edit_plan": "qwen3.5:9b",
+                                "acceptance_review": "qwen3.5:4b"}}
+    path.write_text(json.dumps(settings))
+    local = ModelRuntimeAdapter(
+        OllamaStructuredJsonClient(Mock(), "qwen3.5:4b",
+                                   output_token_limit=4096, context_tokens=32768),
+        ollama_extended_generation_schema, validate_extended_local_result)
+    called = []
+    def complete(self, **kwargs):
+        called.append(self.model)
+        return {"fixture": True}
+    monkeypatch.setattr(ModelRuntimeAdapter, "complete", complete)
+    hosted = Mock()
+    route = ConfiguredReasoningClient(path, tmp_path / "pause",
+                                      {"local": local, "openai_api": hosted})
+    schemas = {"search_plan": reasoning._search_schema(),
+               "edit_plan": reasoning._local_edit_schema(),
+               "acceptance_review": reasoning._acceptance_schema()}
+    assert route.complete(schema=schemas[kind]) == {"fixture": True}
+    assert called == [model]
+    assert route.completed_client.model == model
+    assert local.model == "qwen3.5:4b"
+    with pytest.raises(ReasoningDeferred):
+        route.complete(schema={})
+    settings["role_models"][kind] = "unapproved"
+    path.write_text(json.dumps(settings))
+    with pytest.raises(ReasoningDeferred):
+        route.complete(schema=schemas[kind])
+    settings["role_models"][kind] = model
+    settings["backend"] = "openai_api"
+    path.write_text(json.dumps(settings))
+    with pytest.raises(ReasoningDeferred):
+        route.complete(schema=schemas[kind])
+    assert called == [model]
+    hosted.complete.assert_not_called()
