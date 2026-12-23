@@ -169,6 +169,55 @@ def observe(install):
     return result
 
 
+def verify_executor_custody(p, successor, install):
+    """Carry forward the existing native successor's service/directory gate."""
+    unit = install.read(p.EXECUTOR_UNIT, 0, 0o644)
+    need(unit.count(("ReadWritePaths=" + str(successor.GENERATIONS) + "\n").encode()) == 1
+         and unit.count(("ExecStart=/usr/bin/python3 -I -B " + str(ROOT / ENTRY) + "\n").encode()) == 1
+         and b"ProtectSystem=strict\n" in unit and b"Restart=on-failure\n" in unit,
+         "INDEPENDENT_GENERATION_SERVICE_ADMISSION_REQUIRED")
+    install.root_dir(successor.GENERATIONS)
+    need(stat.S_IMODE(successor.GENERATIONS.lstat().st_mode) == 0o755,
+         "INDEPENDENT_GENERATION_DIRECTORY_REQUIRED")
+    return digest(unit)
+
+
+def administrative_scope_fingerprint(*, before_pins, after_pins, owner_raw, cfg, evidence):
+    """Exact read-only administrative packet digest; not a native decision.
+
+    The standalone Root observation runner must not import a separate
+    review-branch helper to hash the packet. Keep this wire representation
+    identical to Scope.fingerprint; the isolated conformance test compares
+    them. Actual identity, policy, provenance and safety are checked by the
+    surrounding installed verifiers before this function is called.
+    """
+    before, after = json.loads(before_pins), json.loads(after_pins)
+    need(before_pins == canonical(before) and after_pins == canonical(after),
+         "CANONICAL_SELECTORS")
+    need(isinstance(before["admitted_actions"], list)
+         and before["admitted_actions"] == after["admitted_actions"],
+         "EXACT_UNCHANGED_ACTIONS")
+    need(digest(before_pins) == BEFORE_HASH
+         and digest(canonical(after["files_sha256"])) == FINAL_MAP
+         and before["source_sha"] == BASE and after["source_sha"] == SOURCE
+         and before["bootstrap_sha256"] == after["bootstrap_sha256"] == BOOT_HASH,
+         "EXACT_ADMIN_SCOPE")
+    need(bool(cfg["tenant_id"]) and bool(cfg["owner_oid"]), "ADMIN_SCOPE_OWNER")
+    return digest(canonical({
+        "kind": "administrative_final_generation_admission_v1",
+        "source_sha": SOURCE, "reviewed_sha": REVIEW,
+        "bootstrap_sha256": BOOT_HASH,
+        "observer_map_sha256": OBSERVER_MAP, "final_map_sha256": FINAL_MAP,
+        "protected_observation_sha256": digest(canonical(evidence)),
+        "before_pins_sha256": digest(before_pins),
+        "after_pins_sha256": digest(after_pins),
+        "owner_policy_sha256": digest(owner_raw),
+        "tenant": cfg["tenant_id"], "owner_oid": cfg["owner_oid"],
+        "listener_before": "active", "observer_selected": False,
+        "provider_writes": False,
+    }))
+
+
 def inspect():
     need(os.geteuid() == 0 and sys.flags.isolated and sys.dont_write_bytecode,
          "ISOLATED_ADMIN_REVIEW_REQUIRED")
@@ -188,6 +237,7 @@ def inspect():
         need(not os.path.lexists(p.ANCHOR_HANDOFF) and
              install.state(p.UNITS[0]) == "inactive" and
              install.state(p.UNITS[1]) == "active", "NATIVE_BUSY_OR_UNAVAILABLE")
+        executor_pin = verify_executor_custody(p, successor, install)
         cfg, _, _ = anchor.context(p, pins)
         anchor.verify_review_source(p, SOURCE, REVIEW)
         install.git("merge-base", "--is-ancestor", BASE, SOURCE)
@@ -198,6 +248,8 @@ def inspect():
                  for name, raw in final.items()), "EXACT_INDEPENDENT_CLOSURE_REVIEW")
         evidence = observe(install)
         need(evidence["gates"] == host.gates(), "GATES_CHANGED")
+        need(evidence["protected_files"].get(str(p.EXECUTOR_UNIT)) == executor_pin,
+             "EXECUTOR_OBSERVATION_CHANGED")
         generation = successor.generation_id_for(SOURCE, REVIEW, active, final, evidence)
         target = successor.GENERATIONS / generation
         need(not os.path.lexists(target), "GENERATION_ALREADY_PRESENT")
@@ -210,9 +262,14 @@ def inspect():
             staged_before={name: None for name in names}, evidence=evidence)
         need(plan.target == target and check_original() == (boot, active),
              "PLAN_OR_ORIGINAL_CHANGED")
+        need(verify_executor_custody(p, successor, install) == executor_pin,
+             "EXECUTOR_CUSTODY_CHANGED")
         need(not os.path.lexists(p.ANCHOR_HANDOFF) and
              install.state(p.UNITS[0]) == "inactive" and
              install.state(p.UNITS[1]) == "active", "NATIVE_BUSY_OR_UNAVAILABLE")
+        administrative_digest = administrative_scope_fingerprint(
+            before_pins=active, after_pins=plan.after_pins, owner_raw=owner_raw,
+            cfg=cfg, evidence=evidence)
         # Print only scope fingerprints and sanitized copies of the selector
         # identity. The evidence is observed but does not grant authority.
         return dict(status="read_only_live_review", execution_eligible=False,
@@ -222,6 +279,7 @@ def inspect():
             observer_map_sha256=OBSERVER_MAP, final_map_sha256=FINAL_MAP,
             observed_protected_sha256=digest(canonical(evidence)),
             native_review_scope_sha256=plan.digest, generation_id=generation,
+            administrative_scope_sha256=administrative_digest,
             owner_policy_sha256=digest(owner_raw), listener_before="active",
             original_selector_preserved=True, provider_writes=False,
             native_receipt_issued=False, authority_created=False)
