@@ -8,10 +8,11 @@ Untrusted connector bytes, stdin or a caller-supplied declaration of trust must
 never be treated as that admission. The fixture tests do not prove this transport.
 """
 from __future__ import annotations
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
+import json
 from .owner_objective_admin_admission_contract import (
-    Scope, VerifiedDecision, canonical, digest, require,
+    Intent, Scope, VerifiedDecision, canonical, digest, require,
 )
 
 
@@ -123,3 +124,67 @@ def validate_authenticated_admin_readback(
         scope.decision_expires_at, "approve")
     proof.require_exact(scope.packet, now)
     return proof
+
+
+def retained_readback_material(scope: TeamsScope, evidence: AdministrativeReadback,
+                               intent: Intent) -> bytes:
+    """Canonical original material for the future atomic administrative intent.
+
+    Not a seal, signature, issuer or trusted storage operation. The independently
+    admitted Host must authenticate the real provider observation and preserve
+    this entire record together with its original intent atomically, under both
+    locks, before any effect. The caller cannot establish that trust by providing
+    this byte representation.
+    """
+    require(type(intent.consumed_at) is int
+            and intent.scope_sha256 == scope.packet.fingerprint,
+            "RETAINED_HANDOFF_SCOPE")
+    proof = validate_authenticated_admin_readback(scope, evidence, now=intent.consumed_at)
+    require(proof == intent.decision, "RETAINED_HANDOFF_DECISION")
+    packet = asdict(scope.packet)
+    # Preserve the selectors verbatim as UTF-8 text. Scope.validate already
+    # requires their canonical exact byte representations.
+    for name in ("before_pins", "after_pins"):
+        packet[name] = packet[name].decode("utf-8")
+    return canonical({
+        "authority_kind": "independent_administrative_teams_readback",
+        "record_version": 1,
+        "packet": packet,
+        "handoff": {
+            "actual_tenant": scope.actual_tenant,
+            "conversation_id": scope.conversation_id,
+            "designated_local_admin": scope.designated_local_admin,
+            "decision_opened_at": scope.decision_opened_at,
+            "decision_expires_at": scope.decision_expires_at,
+            "handoff_sha256": scope.decision_fingerprint,
+        },
+        "original_readback": asdict(evidence),
+        "original_intent": asdict(intent),
+    })
+
+
+def verify_retained_readback_material(scope: TeamsScope, intent: Intent,
+                                      raw: bytes) -> VerifiedDecision:
+    """Check original material AFTER independently verified Root custody.
+
+    Scope and intent must come from the independently retained original
+    administrative transaction, not the parsed record or a new approval.
+    This is a consistency check only; it neither authenticates the transport
+    nor grants permission to load a record from an arbitrary path. A recovery
+    Host must independently verify original custody and current authority,
+    then rederive the exact original decision at its original consumption time.
+    No current-time renewal or replacement Microsoft message is accepted.
+    """
+    require(type(raw) is bytes and 0 < len(raw) <= 1_000_000,
+            "RETAINED_HANDOFF_SIZE")
+    try:
+        row = json.loads(raw)
+        require(isinstance(row, dict), "RETAINED_HANDOFF_RECORD")
+        values = row.get("original_readback")
+        require(isinstance(values, dict), "RETAINED_HANDOFF_RECORD")
+        evidence = AdministrativeReadback(**values)
+        rebuilt = retained_readback_material(scope, evidence, intent)
+    except (TypeError, ValueError, KeyError, AttributeError):
+        require(False, "RETAINED_HANDOFF_RECORD")
+    require(raw == rebuilt, "RETAINED_HANDOFF_MATERIAL_CHANGED")
+    return intent.decision
