@@ -93,6 +93,38 @@ class MicrosoftGraphUserDirectoryReader:
             raise PermissionError("Microsoft Graph user identity did not match requested object")
         return self._project_user(response)
 
+    def read_mailbox_purpose(
+        self,
+        *,
+        microsoft_tenant_id: str,
+        microsoft_object_id: str,
+    ) -> str:
+        """Read a mailbox's purpose through an already authorized tenant token.
+
+        The caller must resolve and authorize the customer boundary and supply a
+        verified directory object ID. This method grants no permission and is not
+        exposed as a governed capability by itself.
+        """
+        from uuid import UUID
+
+        tenant_id = microsoft_tenant_id.strip()
+        if not tenant_id:
+            raise ValueError("Microsoft tenant identifier is required")
+        try:
+            object_id = str(UUID(microsoft_object_id.strip()))
+        except (AttributeError, ValueError) as error:
+            raise ValueError("Microsoft user object identifier must be a UUID") from error
+
+        response = self._request(
+            token=self._token_for_tenant(tenant_id),
+            url=f"{self.base_url.rstrip('/')}/users/{object_id}/mailboxSettings/userPurpose",
+            params={},
+        )
+        purpose = response.get("value") if isinstance(response, Mapping) else None
+        if purpose not in ("user", "linked", "shared", "room", "equipment", "others", "unknownFutureValue"):
+            raise ConnectorTransportError("Microsoft Graph mailbox purpose returned an unexpected value")
+        return purpose
+
     def search_users(
         self,
         *,

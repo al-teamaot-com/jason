@@ -141,3 +141,29 @@ def test_persistent_graph_throttling_remains_fail_closed_after_bound():
 
     assert raised.value.status_code == 429
     assert len(transport.calls) == 3
+
+
+def test_mailbox_purpose_access_denial_is_not_interpreted_as_a_type():
+    failure = ConnectorTransportError("Access denied", status_code=403)
+    transport = Transport([failure])
+    directory = MicrosoftGraphUserDirectoryReader(tokens=Tokens(), transport=transport)
+    with pytest.raises(ConnectorTransportError) as raised:
+        directory.read_mailbox_purpose(
+            microsoft_tenant_id="tenant-1",
+            microsoft_object_id="33333333-3333-4333-8333-333333333333",
+        )
+    assert raised.value is failure
+    assert len(transport.calls) == 1
+
+
+def test_mailbox_purpose_respects_existing_throttle_retry():
+    transport = Transport([
+        ConnectorTransportError("Throttled", status_code=429, retry_after_seconds=0),
+        {"value": "shared"},
+    ])
+    directory = MicrosoftGraphUserDirectoryReader(tokens=Tokens(), transport=transport)
+    assert directory.read_mailbox_purpose(
+        microsoft_tenant_id="tenant-1",
+        microsoft_object_id="33333333-3333-4333-8333-333333333333",
+    ) == "shared"
+    assert len(transport.calls) == 2
