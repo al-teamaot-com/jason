@@ -40,8 +40,9 @@ def test_time_entry_fails_closed_before_transport_in_jason_managed(monkeypatch):
         def invoke(self,**kwargs):
             return InvocationResult(output={"data":{"items":[{"id":1,"hoursWorked":4}]}})
     authorizer=AutotaskImpersonationInformationAuthorizer(delegate=Delegate(),bindings=None)
-    with pytest.raises(PermissionError,match="PERMISSION_NOT_PROVEN"):
+    with pytest.raises(PermissionError,match="PERMISSION_NOT_PROVEN") as blocked:
         authorizer.invoke(request=SimpleNamespace(),resolution=SimpleNamespace(selected_provider_id="autotask",capability_name=SERVICE_TICKET_TIME_ENTRY_SEARCH))
+    assert blocked.value.error_code == "REQUESTER_AUTHORIZATION_UNPROVEN"
 
 class _LaborSecrets:
     def resolve(self, name, context):
@@ -91,6 +92,18 @@ def _time_request(*, company=827, principal="technician"):
             {"company_id":company,"ticket_id":143168,"page_size":10},
         ),
     )
+
+def test_unproven_connector_guard_reports_reason_without_querying_time_entries(monkeypatch):
+    monkeypatch.setenv("JASON_AUTOTASK_REQUESTER_AUTH_MODE", "jason_managed")
+    monkeypatch.delenv("JASON_AUTOTASK_TIME_ENTRY_NATIVE_READ_PROVEN", raising=False)
+    transport = _LaborTransport()
+    connector = AutotaskImpersonatingConnector(
+        secrets=_LaborSecrets(), transport=transport, audit=_LaborAudit(), bindings=_LaborBindings(),
+    )
+    with pytest.raises(PermissionError, match="PERMISSION_NOT_PROVEN") as blocked:
+        connector.execute(_time_request())
+    assert blocked.value.error_code == "REQUESTER_AUTHORIZATION_UNPROVEN"
+    assert not any(path.endswith("/V1.0/TimeEntries/query") for path in transport.paths)
 
 def test_labor_native_path_requires_verified_ticket_company(monkeypatch):
     monkeypatch.setenv("JASON_AUTOTASK_REQUESTER_AUTH_MODE","impersonated")
