@@ -292,6 +292,7 @@ from .autotask_procurement import (
     AUTOTASK_PROCUREMENT_PROFILE_ENV,
     owner_generic_enabled,
     AutotaskOwnerGroupSubjectResolver,
+    ClientTechnicianGroupResolver,
     ensure_owner_group_autotask_authority,
     build_autotask_procurement_invoker,
     register_autotask_procurement_invoker,
@@ -1967,9 +1968,14 @@ def build_runtime_application(settings: RuntimeSettings, *, maintenance_profile:
                 privileged_policy.admin_approver_binding[1]
             ).hex,
         })
+    authority_grants = SQLiteAuthorityGrantRepository(authority_store)
     identity_authority = IdentityAuthorityService(
         identities=identity_repository,
-        grants=SQLiteAuthorityGrantRepository(authority_store),
+        grants=authority_grants,
+        client_group_subject_resolver=ClientTechnicianGroupResolver(
+            reader=microsoft_directory.owner_groups, bindings=bindings,
+            capabilities=capabilities, grants=authority_grants,
+        ),
         approvals=approval_repository,
         contexts=authority_store,
         audit=authority_store,

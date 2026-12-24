@@ -300,3 +300,64 @@ def test_signed_approval_resume_rechecks_live_group_and_fails_on_revocation():
                              request_id="req-owner-group-2"),
             authentication_assurance="botframework-authenticated",
         )
+
+
+@pytest.mark.parametrize("operation", ["endpoint.security.scan.start", "fixture.second.action"])
+def test_client_group_needs_live_identity_exact_grant_and_isolated_capability(monkeypatch, operation):
+    from dataclasses import replace
+    from datetime import datetime, timedelta, timezone
+    from kernel.capabilities import CapabilityLifecycle
+    from kernel.identity_authority import ApprovalRecord
+
+    a = authority_case(with_resolver=False)
+    group = group_policy_module.TechnicianGroup(installed_policy().tenant, "aot", GROUP, "Technicians")
+    monkeypatch.setattr(group_policy_module, "read_technician_group", lambda owner: group)
+    reader = FakeGroups(group_name="Technicians")
+    cap = SimpleNamespace(capability_name=operation, lifecycle_status=CapabilityLifecycle.ACTIVE,
+        client_isolation_required=True, tenant_isolation_required=True, approval=SimpleNamespace(required=True),
+        metadata={"write_capability": "true", "mcp_action_enabled": "true", "client_context_selector": "jason_client_id"})
+    a.client_group_subject_resolver = autotask_procurement.ClientTechnicianGroupResolver(
+        reader=reader, bindings=FakeBindings(), grants=a.grants,
+        capabilities=SimpleNamespace(get_current=lambda **kwargs: cap))
+    req = replace(request(client_id="client-one"), capability=operation)
+    grant = AuthorityGrant("exact-client", "group:entra:" + GROUP, operation, "aot", "client-one",
+                           PermissionMode.EXECUTE, approval_required=True)
+    assert a.evaluate(req).outcome == AuthorityOutcome.DENIED
+    for changes in ({"client_id": None}, {"client_id": "client-two"}, {"capability": "other"},
+                    {"approval_required": False}, {"status": "revoked"},
+                    {"effective_until": datetime.now(timezone.utc) - timedelta(seconds=1)}):
+        a.grants.put(replace(grant, **changes))
+        assert a.evaluate(req).outcome == AuthorityOutcome.DENIED
+    a.grants.put(grant)
+    assert a.evaluate(replace(req, client_id="client-two")).outcome == AuthorityOutcome.DENIED
+    assert a.evaluate(replace(req, authentication_assurance="service")).outcome == AuthorityOutcome.DENIED
+    cap.client_isolation_required = False
+    assert a.evaluate(req).outcome == AuthorityOutcome.DENIED
+    cap.client_isolation_required = True
+    assert a.evaluate(req).outcome == AuthorityOutcome.APPROVAL_REQUIRED
+    now = datetime.now(timezone.utc)
+    a.approvals.put(ApprovalRecord("approved", req.request_id, operation, "aot", "client-one", MEMBER,
+                                   "approved", "reviewer", now, now + timedelta(minutes=1)))
+    approved = replace(req, approval_id="approved")
+    assert a.evaluate(approved).outcome == AuthorityOutcome.ALLOWED
+    reader.member = False
+    assert a.evaluate(approved).outcome == AuthorityOutcome.DENIED
+    reader.member = True
+    reader.enabled = False
+    assert a.evaluate(approved).outcome == AuthorityOutcome.DENIED
+
+
+def test_technician_group_absent_or_wrong_tenant_fails_closed(monkeypatch, tmp_path):
+    monkeypatch.setattr(group_policy_module, "POLICY_PATH", tmp_path / "profile.json")
+    def missing(path):
+        try:
+            raise FileNotFoundError(2, "not installed", str(path))
+        except FileNotFoundError as exc:
+            raise PermissionError from exc
+    monkeypatch.setattr(group_policy_module, "_read_trusted_policy", missing)
+    assert group_policy_module.read_technician_group(canonical_owner()) is None
+    monkeypatch.setattr(group_policy_module, "_read_trusted_policy", lambda path: {
+        "schema_version": "1.0", "organization_id": "aot", "microsoft_tenant_id": "other",
+        "group_id": GROUP, "group_name": "Technicians"})
+    with pytest.raises(PermissionError):
+        group_policy_module.read_technician_group(canonical_owner())

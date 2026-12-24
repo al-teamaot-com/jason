@@ -86,9 +86,8 @@ def _no_duplicate_keys(pairs):
     return obj
 
 
-def read_group_policy(path: Path | None = None) -> OwnerGroupPolicy:
+def _read_trusted_policy(chosen: Path) -> dict:
     """Read one immutably installed Root file; no request or env override."""
-    chosen = POLICY_PATH if path is None else Path(path)
     try:
         for parent in chosen.parents:
             mode = parent.lstat()
@@ -107,11 +106,42 @@ def read_group_policy(path: Path | None = None) -> OwnerGroupPolicy:
             data = stream.read(4097)
         if len(data) != metadata.st_size:
             raise PermissionError("AUTOTASK_OWNER_GROUP_POLICY_CHANGED")
-        return validate_group_policy(json.loads(data, object_pairs_hook=_no_duplicate_keys))
+        return json.loads(data, object_pairs_hook=_no_duplicate_keys)
     except FileNotFoundError as exc:
         raise PermissionError("AUTOTASK_OWNER_GROUP_POLICY_NOT_INSTALLED") from exc
     except (OSError, UnicodeError, ValueError, TypeError) as exc:
         raise PermissionError("AUTOTASK_OWNER_GROUP_POLICY_INVALID") from exc
+
+
+def read_group_policy(path: Path | None = None) -> OwnerGroupPolicy:
+    return validate_group_policy(_read_trusted_policy(POLICY_PATH if path is None else Path(path)))
+
+
+@dataclass(frozen=True, slots=True)
+class TechnicianGroup:
+    tenant: str
+    organization: str
+    group_id: str
+    group_name: str
+
+
+def read_technician_group(owner: OwnerPolicy) -> TechnicianGroup | None:
+    # An independently installed identity binding only. Never create a grant here.
+    path = POLICY_PATH.with_name("technician-group.json")
+    try:
+        doc = _read_trusted_policy(path)
+    except PermissionError as exc:
+        if isinstance(exc.__cause__, FileNotFoundError) and exc.__cause__.filename == str(path):
+            return None
+        raise
+    if (not isinstance(doc, dict) or set(doc) != {
+            "schema_version", "organization_id", "microsoft_tenant_id", "group_id", "group_name"}
+            or doc["schema_version"] != "1.0" or not owner.enabled
+            or doc["organization_id"] != owner.organization or doc["microsoft_tenant_id"] != owner.tenant
+            or not isinstance(doc["group_name"], str) or not doc["group_name"].strip()
+            or _canonical_uuid(doc["group_id"]) in {owner.owner_oid, owner.microsoft_admin_oid}):
+        raise PermissionError("TECHNICIAN_GROUP_INVALID")
+    return TechnicianGroup(owner.tenant, owner.organization, doc["group_id"], doc["group_name"])
 
 
 def require_group_policy(owner: OwnerPolicy) -> OwnerGroupPolicy:
