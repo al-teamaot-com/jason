@@ -447,6 +447,60 @@ def register_it_glue_write_foundation(*, capabilities: CapabilityRegistryService
     return ItGlueWriteActivation(True, profile, tuple(sorted(enabled_names)))
 
 
+
+def build_it_glue_write_operation_manifest(*, capabilities: CapabilityRegistryService,
+                                           activation: ItGlueWriteActivation):
+    """Project already-registered governed actions into the existing broker.
+
+    The broker is descriptive only. This does not register new capabilities,
+    expand a provider permission, or bypass the J-102 mutation path.
+    """
+    from orchestrator.integration_broker import (
+        IntegrationManifest, IntegrationOperation, OperationKind,
+        ResourceDefinition, SelectorDefinition,
+    )
+    if not activation.enabled:
+        raise ItGlueWriteActivationError("IT_GLUE_WRITE_DISCOVERY_REQUIRES_ACTIVATION")
+    grouped = {}
+    for name in activation.capability_names:
+        definition = capabilities.get_current(capability_name=name, allow_pilot=True)
+        metadata = definition.metadata
+        if (definition.lifecycle_status != CapabilityLifecycle.ACTIVE
+                or metadata.get("write_capability") != "true"
+                or metadata.get("pilot_provider") != "it_glue"):
+            raise ItGlueWriteActivationError("IT_GLUE_WRITE_DISCOVERY_CONTRACT_DRIFT")
+        resource = metadata.get("resource_types")
+        operation = metadata.get("operation")
+        if (not isinstance(resource, str) or not resource.startswith("documentation_")
+                or operation not in ("create", "update", "delete")):
+            raise ItGlueWriteActivationError("IT_GLUE_WRITE_DISCOVERY_METADATA_INVALID")
+        kind = {"create": OperationKind.CREATE, "update": OperationKind.UPDATE,
+                "delete": OperationKind.DELETE}[operation]
+        grouped.setdefault(resource, []).append(IntegrationOperation(
+            operation_id=name,
+            kind=kind,
+            capability_name=name,
+            description=("Governed IT Glue " + operation + " for " + resource +
+                         "; requires exact requester authority and approved J-102 plan."),
+            read_only=False,
+            selector_names=() if operation == "create" else ("resource_id",),
+        ))
+    return IntegrationManifest(
+        integration_id="it_glue_governed_write",
+        display_name="IT Glue Governed Actions",
+        manifest_version="1.0",
+        provider_id=PROVIDER_ID,
+        resources=tuple(ResourceDefinition(
+            resource_type=resource,
+            description="Authorized IT Glue resource operations, not arbitrary API access.",
+            operations=tuple(sorted(operations, key=lambda item: item.operation_id)),
+            selectors=(SelectorDefinition(
+                name="resource_id", description="Verified exact provider record identifier.",
+                verified_identity_required=True),),
+        ) for resource, operations in sorted(grouped.items())),
+        metadata={"mode": "governed_write", "authority": "kernel_J102_exact_plan"},
+    )
+
 def build_it_glue_write_invoker(*, openbao_url: str,
                                 transport: HttpTransport, audit: AuditSink,
                                 bindings: TrustedPrincipalBindingResolver,
