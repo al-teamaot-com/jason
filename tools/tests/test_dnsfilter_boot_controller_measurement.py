@@ -89,6 +89,19 @@ class MeasurementTests(unittest.TestCase):
         with patch.object(candidate.os, "read", read):
             with self.assertRaises(candidate.InspectionDenied): self.measure()
 
+    def test_rejects_mutation_after_initial_path_check(self):
+        original = os.stat
+        changed = False
+        def stat_wrapper(path, *args, **kwargs):
+            nonlocal changed
+            result = original(path, *args, **kwargs)
+            if path == "controller" and kwargs.get("dir_fd") is not None and not changed:
+                changed = True
+                self.target.write_bytes(b"changed controller")
+            return result
+        with patch.object(candidate.os, "stat", stat_wrapper):
+            with self.assertRaises(candidate.InspectionDenied): self.measure()
+
     def test_public_entry_fails_closed_for_nonroot(self):
         with patch.object(candidate.os, "geteuid", return_value=1000):
             with self.assertRaises(candidate.InspectionDenied):
