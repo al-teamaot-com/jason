@@ -40,3 +40,23 @@ PR #3192 admission additionally requires a reviewed registered scope, fresh cano
 - Does the proposed recovery avoid premature revocation and preserve service continuity under every failure and interruption?
 - Which exact existing lock, owner authorization and rollback contracts govern Runtime and MCP refresh?
 - What evidence demonstrates safe live DNSFilter reconciliation and feature admission?
+
+
+## Trusted caller and receipt design — proposal, not an installed contract
+
+Reuse an existing root-custodied, authenticated native observation and receipt mechanism only if a source and live-custody review proves it can support this exact operation without broadening its authority. The current component readback is a fixed component-identity contract; the existence of its reader does not prove it accepts boot-controller measurements. The historical Owner-objective root worker is governed by registered exact operations; do not add an arbitrary execution port or reuse an unrelated approval. If no suitable operation is already installed, independently review a narrow source change and the exact protected release/rollback before any activation.
+
+A candidate operation would bind all of the following in the existing trusted registration and root-owned evidence, with precise canonical encoding and no caller-controlled path:
+
+- One operation ID and fixed target, the exact inspector and trusted caller source hashes, relevant policy/registry version, and the existing shared host-transaction lock identity.
+- A fresh, unpredictable request identifier issued by the existing authorized mechanism, an authorized requester/session or an explicitly reviewed scheduled-observation policy, an issued/observed timestamp and expiry, with bounded validity and an explicit rule for future timestamps.
+- The result type (success or denial), fixed target, digest on success, device/inode/owner/group/mode/size and timing metadata needed to interpret it; no credential values, file contents, arbitrary paths, or secrets.
+- Root-origin integrity and custody using the existing installed mechanism's established proof or root-controlled receipt, with source, scope, request ID and observation bound together. Do not treat a user-writable mirror, self-reported root UID, or a cryptographic field without an independently trusted verifier and custody as an authenticated receipt.
+
+The trusted root executor must independently validate the registration, inspector bytes, caller authority, request freshness and bounded input before invocation. It must take the independently verified existing shared lock and fail closed if the lock, current production transaction state, trusted observer or protected control state is unavailable. It should emit an explicit denial rather than a successful empty result. The measurement utility itself cannot authenticate its caller, prove a lock or issue a receipt; its `attested=false` result must never satisfy admission.
+
+The consumer must verify root custody/proof, exact operation, target, caller and inspector hashes, request binding, receipt schema, freshness, non-future time and receipt integrity before treating a result as an observation. Replay policy must distinguish a bounded same-request read-only retry from reuse as authorization: no observation grants a change, and every changed action still requires its own existing approval. Bind the subsequent exact recovery transaction to a newly verified observation and recheck under its own lock before mutation; this narrows but does not eliminate races with actors outside the protected lock. Retain the proof according to existing audit policy without introducing another database, scheduler or standing privileged authority.
+
+No exact installed registration, issuer, receipt schema, lock scope, security review or implementation has yet been verified. Validate those facts before selecting a mechanism; do not convert this proposal into an active root operation by wiring the source-only utility directly into a privileged worker.
+
+Required synthetic tests include wrong or stale scope, replay, changed source/registration, forged/mutable receipt, unauthorized requester, future/expired observation, ambiguous or held lock, concurrent file/directory replacement, denied measurement and recovery interruption. Root-custody integration and independent security review remain mandatory before any production request.
