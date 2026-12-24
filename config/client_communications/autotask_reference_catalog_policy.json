@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "enabled": false,
+  "catalog_filename": "autotask_notification_reference.json",
+  "snapshot_sha256": null,
+  "expected_categories": []
+}
