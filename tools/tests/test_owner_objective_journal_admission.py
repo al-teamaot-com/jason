@@ -331,6 +331,20 @@ def test_aged_original_reservation_is_preserved_through_local_fence(private):
     assert host.state()["pending_outcomes"] == 0
 
 
+@pytest.mark.parametrize("remaining,started,expected", [
+    (32768, 0, True), (32767, 0, False), (32768, 1, False),
+])
+def test_aged_survivor_must_match_entire_reservation(private, remaining, started, expected):
+    host, adapter, _, _ = private
+    host.aged.add("retained")
+    before = [["retained", 32768, 0], ["completed", 100, 1]]
+    row = dict(cycle=1, history=[dict(phase="arming", cycle=1,
+                                      observed=dict(reservations=before))])
+    state = dict(pending_outcomes=0, reservation_count=1,
+                 reservations=[["retained", remaining, started]])
+    assert adapter._historical_only(state, row) is expected
+
+
 def test_unobserved_new_reservation_during_pause_cannot_be_carried(private):
     host, adapter, before, _ = private
     host.admitted()
