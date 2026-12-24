@@ -244,9 +244,14 @@ def test_missing_activation_enablement_or_current_queue_never_executes(
     assert status(c) == expected and not c.requests and not c.legacy_actions.calls
 
 
-def test_unknown_binding_stays_held_and_explicitly_unavailable(handoff_case):
+@pytest.mark.parametrize("unbound_playbook_id", (
+    "backupiq_endpoint_backup",  # Existing out-of-target sentinel.
+    "client_information_request", "low_disk_space",
+    "unexpected_shutdown", "vulscan_missing_patch",
+))
+def test_unknown_binding_stays_held_and_explicitly_unavailable(handoff_case, unbound_playbook_id):
     c = handoff_case()
-    c.row["playbook_id"] = "backupiq_endpoint_backup"
+    c.row["playbook_id"] = unbound_playbook_id
     publish(c.policy.path, [c.row])
     c.worker.tick()
     assert status(c) == "binding_unavailable" and not c.requests and not c.legacy_actions.calls
