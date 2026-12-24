@@ -77,6 +77,10 @@ def _measure_from_directory(root_fd, parts, *, uid, gid, target_mode):
             if (_metadata(os.fstat(original_fd)) != original_meta
                     or _metadata(os.fstat(current)) != original_meta):
                 raise InspectionDenied("directory changed during read")
+        final_fd = os.fstat(fd)
+        final_path = os.stat(parts[-1], dir_fd=current, follow_symlinks=False)
+        if _metadata(final_fd) != _metadata(before) or _metadata(final_path) != _metadata(before):
+            raise InspectionDenied("target changed during verification")
         return {"sha256": digest.hexdigest(), "size": total,
                 "device": before.st_dev, "inode": before.st_ino,
                 "uid": before.st_uid, "gid": before.st_gid,
