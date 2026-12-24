@@ -16,7 +16,7 @@ CAPABILITY = "host.inspection.boot.read"
 ACTION_ID = "INSPECT-EXACT-BOOT-CONTROLLER"
 SCOPE_SCHEMA_ID = "boot-controller-inspection-v1"
 TARGET = "/usr/local/sbin/jason-boot-recovery"
-_HEX64 = re.compile(r"[0-9a-f]{64}\\Z")
+_HEX64 = re.compile(r"[0-9a-f]{64}")
 
 
 def build_profile(*, candidate_sha, rollback_sha, policy_digest, measurement_sha256):
