@@ -120,6 +120,7 @@ from orchestrator.provider_read_capability_catalog import (
     SERVICE_COMPANY_READ,
     SERVICE_CONTRACT_READ,
     SERVICE_CONTRACT_SEARCH,
+    SERVICE_TICKET_TIME_ENTRY_SEARCH,
     SERVICE_TICKET_ATTACHMENT_SEARCH,
     SERVICE_TICKET_ATTACHMENT_READ,
     SERVICE_TICKET_ATTACHMENT_CONTENT_READ,
@@ -1061,6 +1062,7 @@ def _contract_client_context_for_identity(
     bound_client_id: str | None,
     capability_name: str,
     arguments: Mapping[str, Any],
+    parity_review: bool = False,
 ) -> tuple[str | None, ExecutionContext | None]:
     scoped_reads = {
         SERVICE_CONTRACT_SEARCH,
@@ -1071,6 +1073,12 @@ def _contract_client_context_for_identity(
         RESOLUTION_MEMORY_SEARCH,
         RESOLUTION_MEMORY_READ,
     }
+    # The time-entry adapter also requires exact company context. Limit
+    # this additional derivation to authenticated masked reviews. Provider
+    # and information-release proof requirements remain unchanged.
+    labor_review = parity_review and capability_name == SERVICE_TICKET_TIME_ENTRY_SEARCH
+    if labor_review:
+        scoped_reads.add(capability_name)
     if capability_name not in scoped_reads:
         return bound_client_id, None
     raw_company_id = arguments.get("company_id")
@@ -1089,7 +1097,7 @@ def _contract_client_context_for_identity(
     # existing exact observe grant; other sensitive client-scoped read families
     # retain their Owner-only selection rule.
     if (
-        capability_name in {SERVICE_CONTRACT_SEARCH, SERVICE_CONTRACT_READ}
+        (labor_review or capability_name in {SERVICE_CONTRACT_SEARCH, SERVICE_CONTRACT_READ})
         and principal not in approval_owner_identities()
     ):
         app = _runtime()
@@ -1192,6 +1200,17 @@ def _governed_read(
         assurance,
         client_id,
     ) = _authenticated_identity()
+    return _governed_read_for_bound_subject(
+        principal=principal, organization=organization, assurance=assurance,
+        client_id=client_id, capability_name=capability_name, arguments=arguments,
+    )
+
+
+def _governed_read_for_bound_subject(
+    *, principal: str, organization: str, assurance: str, client_id: str | None,
+    capability_name: str, arguments: Mapping[str, Any],
+    parity_constraints: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
     # Reject an explicit cross-client selector before issuing a governed read.
     # A pre-bound client identity must never use a different company_id,
     # including when the provider happens to return matching-looking rows.
@@ -1217,7 +1236,12 @@ def _governed_read(
         bound_client_id=client_id,
         capability_name=capability_name,
         arguments=arguments,
+        parity_review=parity_constraints is not None,
     )
+    if parity_constraints is not None and arguments.get("company_id") is not None and (
+        client_id != str(arguments["company_id"]) or derived_context is None
+    ):
+        return {"status": "denied", "capability": capability_name}
     return _governed_read_for_identity(
         principal=principal,
         organization=organization,
@@ -1226,6 +1250,7 @@ def _governed_read(
         capability_name=capability_name,
         arguments=arguments,
         preauthorized_context=derived_context,
+        parity_constraints=parity_constraints,
     )
 
 
@@ -1693,6 +1718,7 @@ def _governed_read_for_identity(
     capability_name: str,
     arguments: Mapping[str, Any],
     preauthorized_context: ExecutionContext | None = None,
+    parity_constraints: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     app = _runtime()
 
@@ -1778,6 +1804,7 @@ def _governed_read_for_identity(
         requester_kind="human",
         permission_mode="observe",
         policy_ids=("mcp-read-pilot-v1",),
+        principal_attributes=dict(parity_constraints or {}),
         authority_context_id=context.context_id,
     )
 
@@ -8235,6 +8262,9 @@ def execute_read_capability(
         }
 
     read_arguments = dict(arguments or {})
+    if "read_parity_diagnostic" in read_arguments:
+        from .read_parity import run
+        return run(capability_name, read_arguments)
 
     if capability_name == "automation.job.output.read":
         selector_bundle = read_arguments.get(
