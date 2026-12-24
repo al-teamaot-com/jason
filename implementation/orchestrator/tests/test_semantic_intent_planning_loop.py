@@ -34,6 +34,36 @@ class SequencedReasoner:
         return turn
 
 
+def test_revisiting_query_reads_it_again_after_same_view_was_replaced():
+    class Reader:
+        def __init__(self):
+            self.queries = []
+
+        def read(self, *, request, intent):
+            self.queries.append(request.query["query"])
+            return {"items": (request.query["query"],)}
+
+    class Reasoner:
+        def __init__(self):
+            self.calls = 0
+
+        def next_turn(self, *, context, **kwargs):
+            self.calls += 1
+            if self.calls <= 3:
+                query = ("alpha", "beta", "alpha")[self.calls - 1]
+                return PlanningTurn(
+                    status="request_context",
+                    context_request=PlanningContextRequest(view="semantic_knowledge", query={"query": query}),
+                )
+            assert context["semantic_knowledge"]["items"] == ("alpha",)
+            return PlanningTurn(status="declare_gap", gap_summary="fixture complete")
+
+    reader = Reader()
+    result = BoundedSemanticIntentPlanningLoop(reasoner=Reasoner(), context_reader=reader).plan(intent={})
+    assert reader.queries == ["alpha", "beta", "alpha"]
+    assert result.context_requests_used == 3
+
+
 def test_loop_can_inspect_governed_context_then_propose_registered_capability_plan():
     reasoner = SequencedReasoner([
         PlanningTurn(
