@@ -54,3 +54,20 @@ def test_mcp_rejects_when_pilot_inactive_without_workbook_echo(monkeypatch):
     )
     assert result == {"status": "denied", "error_code": "constant_contact_not_authorized"}
     assert "secret-raw-base64" not in str(result)
+
+
+def test_mcp_mapping_passed_as_configuration_not_permission(monkeypatch):
+    flow = FakeWorkflow()
+    monkeypatch.setattr(server, "_authenticated_microsoft_transport_identity",
+                        lambda: ("tenant", "person"))
+    monkeypatch.setattr(server, "_constant_contact_import_workflow", lambda: flow)
+    result = server.constant_contact_excel_preview(
+        workbook_base64="dGhpcy1pcy1mYXBwZWQtYnl0ZXM=",
+        source_sha256="a" * 64,
+        source_reference="chatgpt:attachment:csv-1", filename="contacts.csv",
+        list_ids=["11111111-2222-3333-4444-555555555555"],
+        column_mapping={"Email Address": "email"},
+    )
+    assert result["status"] == "preview_unapproved"
+    assert flow.calls[0][1]["column_mapping"] == {"Email Address": "email"}
+    assert flow.calls[0][1]["identity"].authentication_assurance == "entra-oauth-bearer"

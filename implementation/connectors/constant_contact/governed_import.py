@@ -32,7 +32,7 @@ from .import_ledger import SQLiteImportActivityLedger
 from .import_preflight import ImportPreflight
 from .import_work_store import EncryptedImportWorkStore, StoredImportWork
 from .provider_evidence import ConstantContactProviderEvidence
-from .xlsx_preflight import preview_xlsx
+from .structured_contact_preflight import preview_contact_file
 
 PROVIDER = "constant_contact"
 CAPABILITY = "marketing.contact.import"
@@ -123,11 +123,13 @@ class GovernedConstantContactImportConnector:
 
     def create_preview(
         self, *, requester_id: str, workbook: bytes, list_ids: tuple[str, ...],
+        filename: str = "contacts.xlsx", column_mapping: Mapping[str, str] | None = None,
     ) -> PreparedImportSummary:
         """Read-only preparation with real provider evidence, no approval issued."""
         if not requester_id.strip():
             raise ImportAuthorizationError("Authenticated import requester required")
-        preview = preview_xlsx(workbook)
+        preview = preview_contact_file(workbook, filename=filename,
+                                       column_mapping=column_mapping)
         if preview.rejected:
             raise ImportContractError("Import preview contains rejected rows")
         spec = build_specification(preview, list_ids=list_ids)
