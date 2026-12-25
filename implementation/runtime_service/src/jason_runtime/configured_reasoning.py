@@ -6,7 +6,10 @@ Changing this configuration never grants provider, deployment, or financial auth
 from __future__ import annotations
 
 import json
+from dataclasses import asdict, dataclass, replace
 import math
+import os
+import signal
 import subprocess
 import tempfile
 import time
@@ -24,36 +27,124 @@ from orchestrator.model_runtime_adapter import (
 from jason_runtime.support_repair_reasoning import ReasoningDeferred, _atomic_json
 
 
+@dataclass(frozen=True)
+class WeeklyAllowanceReservation:
+    """Trusted, atomically committed upper bounds in provider allowance basis points.
+
+    All totals include this request and other outstanding reservations. The
+    provider adapter must retain the charge on unknown outcomes and prove
+    included-only enforcement, not merely OAuth or an observed percentage.
+    """
+    observed_at: int
+    weekly_resets_at: int
+    short_resets_at: int
+    autonomous_committed_bps: int
+    weekly_committed_bps: int
+    short_committed_bps: int
+    request_weekly_bps: int
+    request_short_bps: int
+    included_only: bool
+
+    def permits(self, *, now: float, autonomous_percent: int,
+                emergency_reserve_percent: int) -> bool:
+        values = (self.observed_at, self.weekly_resets_at, self.short_resets_at,
+                  self.autonomous_committed_bps, self.weekly_committed_bps,
+                  self.short_committed_bps, self.request_weekly_bps,
+                  self.request_short_bps, autonomous_percent, emergency_reserve_percent)
+        if any(type(value) is not int for value in values):
+            return False
+        if type(now) not in (int, float) or not math.isfinite(now):
+            return False
+        return (
+            self.included_only is True
+            and 1 <= autonomous_percent <= 30
+            and 10 <= emergency_reserve_percent <= 100 - autonomous_percent
+            and 0 <= now - self.observed_at <= 60
+            and self.observed_at < self.weekly_resets_at
+            and self.observed_at < self.short_resets_at
+            and now < min(self.weekly_resets_at, self.short_resets_at)
+            and 0 < self.request_weekly_bps <= self.autonomous_committed_bps
+            <= autonomous_percent * 100
+            and self.autonomous_committed_bps <= self.weekly_committed_bps
+            <= (100 - emergency_reserve_percent) * 100
+            and 0 < self.request_short_bps <= self.short_committed_bps <= 10000
+        )
+
+
 class ConfiguredReasoningClient:
     """Reload the selected route before each request; never fall back implicitly."""
 
-    def __init__(self, config_path: Path, state_dir: Path, clients: Mapping[str, Any], *, now=time.time):
+    def __init__(self, config_path: Path, state_dir: Path, clients: Mapping[str, Any], *,
+                 now=time.time, reserve_subscription=None):
         self.config_path = Path(config_path)
         self.state_dir = Path(state_dir)
         self.clients = dict(clients)
         self.now = now
+        self.reserve_subscription = reserve_subscription
         self.completed_backend = None
         self.completed_client = None
         self.completed_seconds = None
+        self.completed_reservation = None
+
+    def _role_client(self, config, request):
+        """Select only a bounded local model for an exact existing contract."""
+        from .support_repair_reasoning import _search_schema, _local_edit_schema, _acceptance_schema
+        from orchestrator.model_runtime_adapter import (ModelRuntimeAdapter,
+            ollama_extended_generation_schema, validate_extended_local_result)
+        from orchestrator.ollama_reasoning import OllamaStructuredJsonClient
+        roles = config["role_models"]
+        schemas = {"search_plan": _search_schema(), "edit_plan": _local_edit_schema(),
+                   "acceptance_review": _acceptance_schema()}
+        kind = next((key for key, schema in schemas.items() if request.get("schema") == schema), None)
+        adapter = self.clients.get("local")
+        if (kind is None or not isinstance(adapter, ModelRuntimeAdapter)
+                or adapter.schema_adapter is not ollama_extended_generation_schema
+                or adapter.result_adapter is not validate_extended_local_result
+                or not isinstance(adapter.client, OllamaStructuredJsonClient)
+                or adapter.client.base_url.rstrip("/") != "http://jason-ollama:11434"
+                or adapter.client.output_token_limit != 4096
+                or adapter.client.context_tokens != 32768):
+            raise ReasoningDeferred("local role route not provisioned")
+        return replace(adapter, client=replace(adapter.client, model=roles[kind]))
 
     def complete(self, **request):
         self.completed_backend = None
         self.completed_client = None
         self.completed_seconds = None
+        self.completed_reservation = None
         try:
             config = json.loads(self.config_path.read_text(encoding="utf-8"))
             if (not isinstance(config, dict)
-                    or set(config) != {"enabled", "backend", "retry_seconds"}
+                    or not {"enabled", "backend", "retry_seconds"} <= set(config)
+                    or not set(config) <= {"enabled", "backend", "retry_seconds",
+                                           "role_models", "weekly_budget"}
                     or type(config["enabled"]) is not bool
                     or config["backend"] not in {"local", "openai_api", "codex_subscription"}
                     or type(config["retry_seconds"]) is not int
                     or not 60 <= config["retry_seconds"] <= 86400):
                 raise ValueError("invalid engineering reasoning settings")
+            if "weekly_budget" in config:
+                budget = config["weekly_budget"]
+                if (not isinstance(budget, dict)
+                        or set(budget) != {"autonomous_percent", "emergency_reserve_percent"}
+                        or any(type(value) is not int for value in budget.values())
+                        or not 1 <= budget["autonomous_percent"] <= 30
+                        or not 10 <= budget["emergency_reserve_percent"]
+                        <= 100 - budget["autonomous_percent"]
+                        or config["backend"] == "openai_api"):
+                    raise ValueError("invalid weekly subscription budget")
+            if "role_models" in config:
+                roles = config["role_models"]
+                if (config["backend"] != "local" or not isinstance(roles, dict)
+                        or set(roles) != {"search_plan", "edit_plan", "acceptance_review"}
+                        or any(model not in ("qwen3.5:4b", "qwen3.5:9b") for model in roles.values())):
+                    raise ValueError("invalid local role settings")
         except (OSError, ValueError, TypeError, KeyError) as exc:
             raise ReasoningDeferred("invalid reasoning configuration") from exc
         backend = config["backend"]
         if not config["enabled"] or self.clients.get(backend) is None:
             raise ReasoningDeferred("configured route disabled or not authorized")
+        selected = self._role_client(config, request) if "role_models" in config else self.clients[backend]
         pause_path = self.state_dir / (backend + ".json")
         try:
             if pause_path.exists():
@@ -65,9 +156,26 @@ class ConfiguredReasoningClient:
                     raise ReasoningDeferred("configured route cooling down")
         except (OSError, ValueError, TypeError, KeyError) as exc:
             raise ReasoningDeferred("invalid provider pause state") from exc
+        # Local inference does not consume the ChatGPT subscription allowance.
+        # The configured limit is policy, not authority to spend: the separately
+        # provisioned adapter must make an atomic, durable reservation bound to
+        # this exact request and guarantee no credits or metered API overflow.
+        # Never call a model to discover whether it can be called for free.
+        reservation = None
+        if "weekly_budget" in config and backend == "codex_subscription":
+            if self.reserve_subscription is None:
+                raise ReasoningDeferred("weekly allowance reservation unavailable")
+            try:
+                reservation = self.reserve_subscription(selected, request, dict(config["weekly_budget"]))
+                allowed = (type(reservation) is WeeklyAllowanceReservation
+                           and reservation.permits(now=self.now(), **config["weekly_budget"]))
+            except Exception as exc:
+                raise ReasoningDeferred("weekly allowance reservation unavailable") from exc
+            if not allowed:
+                raise ReasoningDeferred("weekly allowance or included-only protection unavailable")
         started = time.monotonic()
         try:
-            result = self.clients[backend].complete(**request)
+            result = selected.complete(**request)
         except (ConnectorTransportError, ReasoningDeferred) as exc:
             delay = config["retry_seconds"]
             if isinstance(exc, ConnectorTransportError):
@@ -77,7 +185,8 @@ class ConfiguredReasoningClient:
             raise ReasoningDeferred("configured provider unavailable") from exc
         pause_path.unlink(missing_ok=True)
         self.completed_backend = backend
-        self.completed_client = self.clients[backend]
+        self.completed_client = selected
+        self.completed_reservation = reservation
         self.completed_seconds = round(time.monotonic() - started, 3)
         return result
 
@@ -86,9 +195,54 @@ class ConfiguredReasoningClient:
             return None
         evidence = {"backend": self.completed_backend,
                     "duration_seconds": self.completed_seconds}
+        if self.completed_reservation is not None:
+            evidence["weekly_allowance"] = asdict(self.completed_reservation)
         if isinstance(self.completed_client, CodexSubscriptionClient):
             evidence["usage"] = dict(self.completed_client.last_usage)
         return evidence
+
+
+def _codex_allowance_readback(result: Mapping[str, Any], *, now: int):
+    """Normalize a provider rate-limit read, never a spending reservation."""
+    try:
+        if type(now) is not int or not isinstance(result, dict):
+            raise ValueError("invalid readback")
+        bucket = result["rateLimits"]
+        buckets = result.get("rateLimitsByLimitId")
+        if buckets is not None:
+            if not isinstance(buckets, dict) or buckets.get("codex") != bucket:
+                raise ValueError("ambiguous Codex bucket")
+        if not isinstance(bucket, dict) or bucket.get("limitId") != "codex":
+            raise ValueError("unknown allowance bucket")
+        windows = {}
+        for name in ("primary", "secondary"):
+            window = bucket[name]
+            duration = window["windowDurationMins"]
+            used = window["usedPercent"]
+            resets = window["resetsAt"]
+            if (type(duration) is not int or duration not in (300, 10080)
+                    or duration in windows or type(used) is not int
+                    or not 0 <= used <= 100 or type(resets) is not int
+                    or not now < resets <= now + duration * 60):
+                raise ValueError("invalid allowance window")
+            windows[duration] = (used, resets)
+        short_used, short_reset = windows[300]
+        weekly_used, weekly_reset = windows[10080]
+        credits = bucket.get("credits")
+        credit_status = "unknown"
+        if isinstance(credits, dict):
+            if credits.get("unlimited") is True or credits.get("hasCredits") is True:
+                credit_status = "available"
+            elif credits.get("unlimited") is False and credits.get("hasCredits") is False:
+                credit_status = "none_reported"
+        reached = bucket.get("rateLimitReachedType")
+        return {"observed_at": now, "weekly_used_percent": weekly_used,
+                "weekly_resets_at": weekly_reset, "short_used_percent": short_used,
+                "short_resets_at": short_reset, "workspace_credit_status": credit_status,
+                "provider_limit_reached": reached is not None,
+                "dispatch_authorized": False}
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ReasoningDeferred("provider allowance readback invalid or unavailable") from exc
 
 
 class CodexSubscriptionClient:
@@ -105,6 +259,71 @@ class CodexSubscriptionClient:
         self.model = model
         self.run = run
         self.last_usage = {}
+
+    def read_allowance(self):
+        """Read the documented app-server account limits; never start a turn.
+
+        Diagnostic only; no per-request upper bound, atomic reservation or
+        provider-enforced credit prohibition is implied by the result.
+        """
+        with tempfile.TemporaryDirectory(dir=self.scratch) as directory:
+            env = {"PATH": "/usr/bin:/bin", "HOME": directory,
+                   "CODEX_HOME": str(self.auth_home), "LANG": "C.UTF-8"}
+            try:
+                with subprocess.Popen(
+                    ["/usr/bin/timeout", "--kill-after=2s", "10", self.executable,
+                     "app-server", "--listen", "stdio://", "-c", "analytics.enabled=false"],
+                    cwd=directory, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL, start_new_session=True,
+                ) as process:
+                    def send(message):
+                        process.stdin.write((json.dumps(message) + "\n").encode())
+                        process.stdin.flush()
+
+                    def response(identifier):
+                        # Bound both response size and unsolicited notifications.
+                        for _ in range(32):
+                            line = process.stdout.readline(65537)
+                            if not line or len(line) > 65536 or not line.endswith(b"\n"):
+                                raise ValueError("invalid or missing app-server response")
+                            message = json.loads(line)
+                            if not isinstance(message, dict):
+                                raise ValueError("invalid app-server response")
+                            if "id" not in message and isinstance(message.get("method"), str):
+                                continue
+                            if (type(message.get("id")) is not int or message["id"] != identifier
+                                    or "error" in message or not isinstance(message.get("result"), dict)):
+                                raise ValueError("unexpected app-server response")
+                            return message["result"]
+                        raise ValueError("app-server response not received")
+
+                    try:
+                        send({"id": 0, "method": "initialize",
+                              "params": {"clientInfo": {"name": "jason_allowance_readback",
+                                                         "version": "1.0"}}})
+                        response(0)
+                        send({"method": "initialized"})
+                        send({"id": 1, "method": "account/read",
+                              "params": {"refreshToken": False}})
+                        account = response(1).get("account")
+                        if not isinstance(account, dict) or account.get("type") != "chatgpt":
+                            raise ValueError("subscription authentication unavailable")
+                        send({"id": 2, "method": "account/rateLimits/read"})
+                        result = response(2)
+                        return _codex_allowance_readback(result, now=int(time.time()))
+                    finally:
+                        # Stop the disposable read process, not the installed service.
+                        process.stdin.close()
+                        try:
+                            process.wait(timeout=1)
+                        except subprocess.TimeoutExpired:
+                            try:
+                                os.killpg(process.pid, signal.SIGKILL)
+                            except ProcessLookupError:
+                                pass
+                            process.wait(timeout=2)
+            except (OSError, ValueError, TypeError, subprocess.TimeoutExpired) as exc:
+                raise ReasoningDeferred("Codex allowance readback unavailable") from exc
 
     def complete(self, *, system, user, schema, max_output_tokens=160):
         self.last_usage = {}
@@ -172,7 +391,7 @@ class CodexSubscriptionClient:
 
 
 def compose_engineering_reasoner(local_client, *, spool: Path, environment: Mapping[str, str],
-                                api_client=None):
+                                api_client=None, reserve_subscription=None):
     """Opt into JAR in the existing maintenance loop, with separately provisioned routes.
 
     No configuration path means the unchanged local-only production route.
@@ -200,4 +419,6 @@ def compose_engineering_reasoner(local_client, *, spool: Path, environment: Mapp
         except (OSError, ValueError):
             # Unavailable provisioning must not enable an alternative billing route.
             pass
-    return ConfiguredReasoningClient(Path(config_path), spool / "reasoning" / "provider-pause", clients)
+    return ConfiguredReasoningClient(Path(config_path), spool / "reasoning" / "provider-pause", clients,
+                                     reserve_subscription=reserve_subscription)
+
