@@ -6,7 +6,7 @@ Changing this configuration never grants provider, deployment, or financial auth
 from __future__ import annotations
 
 import json
-from dataclasses import replace
+from dataclasses import asdict, dataclass, replace
 import math
 import subprocess
 import tempfile
@@ -25,17 +25,64 @@ from orchestrator.model_runtime_adapter import (
 from jason_runtime.support_repair_reasoning import ReasoningDeferred, _atomic_json
 
 
+@dataclass(frozen=True)
+class WeeklyAllowanceReservation:
+    """Trusted, atomically committed upper bounds in provider allowance basis points.
+
+    All totals include this request and other outstanding reservations. The
+    provider adapter must retain the charge on unknown outcomes and prove
+    included-only enforcement, not merely OAuth or an observed percentage.
+    """
+    observed_at: int
+    weekly_resets_at: int
+    short_resets_at: int
+    autonomous_committed_bps: int
+    weekly_committed_bps: int
+    short_committed_bps: int
+    request_weekly_bps: int
+    request_short_bps: int
+    included_only: bool
+
+    def permits(self, *, now: float, autonomous_percent: int,
+                emergency_reserve_percent: int) -> bool:
+        values = (self.observed_at, self.weekly_resets_at, self.short_resets_at,
+                  self.autonomous_committed_bps, self.weekly_committed_bps,
+                  self.short_committed_bps, self.request_weekly_bps,
+                  self.request_short_bps, autonomous_percent, emergency_reserve_percent)
+        if any(type(value) is not int for value in values):
+            return False
+        if type(now) not in (int, float) or not math.isfinite(now):
+            return False
+        return (
+            self.included_only is True
+            and 1 <= autonomous_percent <= 30
+            and 10 <= emergency_reserve_percent <= 100 - autonomous_percent
+            and 0 <= now - self.observed_at <= 60
+            and self.observed_at < self.weekly_resets_at
+            and self.observed_at < self.short_resets_at
+            and now < min(self.weekly_resets_at, self.short_resets_at)
+            and 0 < self.request_weekly_bps <= self.autonomous_committed_bps
+            <= autonomous_percent * 100
+            and self.autonomous_committed_bps <= self.weekly_committed_bps
+            <= (100 - emergency_reserve_percent) * 100
+            and 0 < self.request_short_bps <= self.short_committed_bps <= 10000
+        )
+
+
 class ConfiguredReasoningClient:
     """Reload the selected route before each request; never fall back implicitly."""
 
-    def __init__(self, config_path: Path, state_dir: Path, clients: Mapping[str, Any], *, now=time.time):
+    def __init__(self, config_path: Path, state_dir: Path, clients: Mapping[str, Any], *,
+                 now=time.time, reserve_subscription=None):
         self.config_path = Path(config_path)
         self.state_dir = Path(state_dir)
         self.clients = dict(clients)
         self.now = now
+        self.reserve_subscription = reserve_subscription
         self.completed_backend = None
         self.completed_client = None
         self.completed_seconds = None
+        self.completed_reservation = None
 
     def _role_client(self, config, request):
         """Select only a bounded local model for an exact existing contract."""
@@ -62,16 +109,28 @@ class ConfiguredReasoningClient:
         self.completed_backend = None
         self.completed_client = None
         self.completed_seconds = None
+        self.completed_reservation = None
         try:
             config = json.loads(self.config_path.read_text(encoding="utf-8"))
             if (not isinstance(config, dict)
-                    or set(config) not in ({"enabled", "backend", "retry_seconds"},
-                                           {"enabled", "backend", "retry_seconds", "role_models"})
+                    or not {"enabled", "backend", "retry_seconds"} <= set(config)
+                    or not set(config) <= {"enabled", "backend", "retry_seconds",
+                                           "role_models", "weekly_budget"}
                     or type(config["enabled"]) is not bool
                     or config["backend"] not in {"local", "openai_api", "codex_subscription"}
                     or type(config["retry_seconds"]) is not int
                     or not 60 <= config["retry_seconds"] <= 86400):
                 raise ValueError("invalid engineering reasoning settings")
+            if "weekly_budget" in config:
+                budget = config["weekly_budget"]
+                if (not isinstance(budget, dict)
+                        or set(budget) != {"autonomous_percent", "emergency_reserve_percent"}
+                        or any(type(value) is not int for value in budget.values())
+                        or not 1 <= budget["autonomous_percent"] <= 30
+                        or not 10 <= budget["emergency_reserve_percent"]
+                        <= 100 - budget["autonomous_percent"]
+                        or config["backend"] == "openai_api"):
+                    raise ValueError("invalid weekly subscription budget")
             if "role_models" in config:
                 roles = config["role_models"]
                 if (config["backend"] != "local" or not isinstance(roles, dict)
@@ -95,6 +154,23 @@ class ConfiguredReasoningClient:
                     raise ReasoningDeferred("configured route cooling down")
         except (OSError, ValueError, TypeError, KeyError) as exc:
             raise ReasoningDeferred("invalid provider pause state") from exc
+        # Local inference does not consume the ChatGPT subscription allowance.
+        # The configured limit is policy, not authority to spend: the separately
+        # provisioned adapter must make an atomic, durable reservation bound to
+        # this exact request and guarantee no credits or metered API overflow.
+        # Never call a model to discover whether it can be called for free.
+        reservation = None
+        if "weekly_budget" in config and backend == "codex_subscription":
+            if self.reserve_subscription is None:
+                raise ReasoningDeferred("weekly allowance reservation unavailable")
+            try:
+                reservation = self.reserve_subscription(selected, request, dict(config["weekly_budget"]))
+                allowed = (type(reservation) is WeeklyAllowanceReservation
+                           and reservation.permits(now=self.now(), **config["weekly_budget"]))
+            except Exception as exc:
+                raise ReasoningDeferred("weekly allowance reservation unavailable") from exc
+            if not allowed:
+                raise ReasoningDeferred("weekly allowance or included-only protection unavailable")
         started = time.monotonic()
         try:
             result = selected.complete(**request)
@@ -108,6 +184,7 @@ class ConfiguredReasoningClient:
         pause_path.unlink(missing_ok=True)
         self.completed_backend = backend
         self.completed_client = selected
+        self.completed_reservation = reservation
         self.completed_seconds = round(time.monotonic() - started, 3)
         return result
 
@@ -116,6 +193,8 @@ class ConfiguredReasoningClient:
             return None
         evidence = {"backend": self.completed_backend,
                     "duration_seconds": self.completed_seconds}
+        if self.completed_reservation is not None:
+            evidence["weekly_allowance"] = asdict(self.completed_reservation)
         if isinstance(self.completed_client, CodexSubscriptionClient):
             evidence["usage"] = dict(self.completed_client.last_usage)
         return evidence
@@ -202,7 +281,7 @@ class CodexSubscriptionClient:
 
 
 def compose_engineering_reasoner(local_client, *, spool: Path, environment: Mapping[str, str],
-                                api_client=None):
+                                api_client=None, reserve_subscription=None):
     """Opt into JAR in the existing maintenance loop, with separately provisioned routes.
 
     No configuration path means the unchanged local-only production route.
@@ -230,4 +309,6 @@ def compose_engineering_reasoner(local_client, *, spool: Path, environment: Mapp
         except (OSError, ValueError):
             # Unavailable provisioning must not enable an alternative billing route.
             pass
-    return ConfiguredReasoningClient(Path(config_path), spool / "reasoning" / "provider-pause", clients)
+    return ConfiguredReasoningClient(Path(config_path), spool / "reasoning" / "provider-pause", clients,
+                                     reserve_subscription=reserve_subscription)
+
