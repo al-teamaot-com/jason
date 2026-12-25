@@ -1,5 +1,7 @@
 """Offline tests for the opt-in engineering budget; no provider calls."""
 import json
+import sys
+import time
 import tempfile
 import unittest
 from dataclasses import replace
@@ -8,7 +10,8 @@ from pathlib import Path
 from unittest.mock import Mock
 
 from jason_runtime.configured_reasoning import (
-    ConfiguredReasoningClient, WeeklyAllowanceReservation, compose_engineering_reasoner,
+    CodexSubscriptionClient, ConfiguredReasoningClient, WeeklyAllowanceReservation,
+    _codex_allowance_readback, compose_engineering_reasoner,
 )
 from jason_runtime.support_repair_reasoning import (
     ReasoningDeferred, SupportRepairReasoningMaintenance, _request_id,
@@ -178,6 +181,118 @@ class WeeklyReasoningBudgetTests(unittest.TestCase):
         with self.assertRaises(ReasoningDeferred):
             route.complete()
         self.local.complete.assert_not_called()
+
+
+class CodexAllowanceReadTests(unittest.TestCase):
+    def snapshot(self, now=1000):
+        return {"rateLimits": {"limitId": "codex",
+                "primary": {"usedPercent": 20, "windowDurationMins": 300,
+                            "resetsAt": now + 120},
+                "secondary": {"usedPercent": 35, "windowDurationMins": 10080,
+                              "resetsAt": now + 3600},
+                "credits": {"hasCredits": False, "unlimited": False}}}
+
+    def test_provider_read_is_diagnostic_not_reservation(self):
+        result = self.snapshot()
+        result["rateLimitsByLimitId"] = {"codex": result["rateLimits"]}
+        read = _codex_allowance_readback(result, now=1000)
+        self.assertEqual(read["weekly_used_percent"], 35)
+        self.assertEqual(read["short_used_percent"], 20)
+        self.assertEqual(read["workspace_credit_status"], "none_reported")
+        self.assertIs(read["dispatch_authorized"], False)
+        result["rateLimits"]["credits"] = None
+        self.assertEqual(_codex_allowance_readback(result, now=1000)["workspace_credit_status"], "unknown")
+        result["rateLimits"]["credits"] = {"hasCredits": True, "unlimited": False}
+        self.assertEqual(_codex_allowance_readback(result, now=1000)["workspace_credit_status"], "available")
+
+    def test_windows_identified_by_duration_not_position(self):
+        result = self.snapshot()
+        bucket = result["rateLimits"]
+        bucket["primary"], bucket["secondary"] = bucket["secondary"], bucket["primary"]
+        bucket["rateLimitReachedType"] = "workspaceMemberUsageLimitReached"
+        read = _codex_allowance_readback(result, now=1000)
+        self.assertEqual(read["weekly_used_percent"], 35)
+        self.assertTrue(read["provider_limit_reached"])
+        self.assertFalse(read["dispatch_authorized"])
+
+    def test_ambiguous_missing_or_expired_windows_defer(self):
+        for key, value in (("windowDurationMins", 300), ("usedPercent", True),
+                           ("usedPercent", 101), ("resetsAt", 1000),
+                           ("resetsAt", 1000 + 10080 * 60 + 1)):
+            with self.subTest(key=key, value=value):
+                result = self.snapshot()
+                result["rateLimits"]["secondary"][key] = value
+                with self.assertRaises(ReasoningDeferred):
+                    _codex_allowance_readback(result, now=1000)
+        result = self.snapshot()
+        result["rateLimitsByLimitId"] = {"codex": {}}
+        with self.assertRaises(ReasoningDeferred):
+            _codex_allowance_readback(result, now=1000)
+
+    def run_fixture(self, account_type="chatgpt", bad_result=False):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            log = root / "method-log.json"
+            exe = root / "codex"
+            auth = root / "auth"
+            auth.mkdir()
+            snapshot = self.snapshot(int(time.time()))
+            if bad_result:
+                del snapshot["rateLimits"]["secondary"]
+            script = f"""
+import json, os, sys
+from pathlib import Path
+assert sys.argv[1:4] == ["app-server", "--listen", "stdio://"]
+assert "OPENAI_API_KEY" not in os.environ
+assert os.environ["CODEX_HOME"] == {str(auth)!r}
+log = Path({str(log)!r})
+expected = ["initialize", "initialized", "account/read", "account/rateLimits/read"]
+seen = []
+for line in sys.stdin:
+    m = json.loads(line)
+    method = m["method"]
+    assert method == expected[len(seen)]
+    seen.append(method)
+    log.write_text(json.dumps(seen))
+    if method == "initialized":
+        continue
+    if method == "account/read":
+        assert m["params"] == {{"refreshToken": False}}
+        result = {{"account": {{"type": {account_type!r}, "email": "not-for-output"}}}}
+    elif method == "account/rateLimits/read":
+        result = {snapshot!r}
+    else:
+        result = {{}}
+    print(json.dumps({{"id": m["id"], "result": result}}), flush=True)
+"""
+            exe.write_text("#!" + sys.executable + "\n" + script)
+            exe.chmod(0o700)
+            client = CodexSubscriptionClient(
+                executable=exe, auth_home=auth, scratch=root, timeout_seconds=10)
+            if account_type != "chatgpt" or bad_result:
+                with self.assertRaises(ReasoningDeferred):
+                    client.read_allowance()
+                result = None
+            else:
+                result = client.read_allowance()
+            return result, json.loads(log.read_text())
+
+    def test_real_subprocess_sends_only_read_methods(self):
+        result, seen = self.run_fixture()
+        self.assertEqual(seen, ["initialize", "initialized", "account/read", "account/rateLimits/read"])
+        self.assertEqual(result["weekly_used_percent"], 35)
+        self.assertFalse(result["dispatch_authorized"])
+        self.assertNotIn("email", result)
+
+    def test_non_subscription_account_stops_before_quota_read(self):
+        result, seen = self.run_fixture(account_type="apiKey")
+        self.assertIsNone(result)
+        self.assertEqual(seen, ["initialize", "initialized", "account/read"])
+
+    def test_bad_provider_result_does_not_authorize(self):
+        result, seen = self.run_fixture(bad_result=True)
+        self.assertIsNone(result)
+        self.assertEqual(seen[-1], "account/rateLimits/read")
 
 
 if __name__ == "__main__":

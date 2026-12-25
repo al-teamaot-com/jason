@@ -8,6 +8,8 @@ from __future__ import annotations
 import json
 from dataclasses import asdict, dataclass, replace
 import math
+import os
+import signal
 import subprocess
 import tempfile
 import time
@@ -200,6 +202,49 @@ class ConfiguredReasoningClient:
         return evidence
 
 
+def _codex_allowance_readback(result: Mapping[str, Any], *, now: int):
+    """Normalize a provider rate-limit read, never a spending reservation."""
+    try:
+        if type(now) is not int or not isinstance(result, dict):
+            raise ValueError("invalid readback")
+        bucket = result["rateLimits"]
+        buckets = result.get("rateLimitsByLimitId")
+        if buckets is not None:
+            if not isinstance(buckets, dict) or buckets.get("codex") != bucket:
+                raise ValueError("ambiguous Codex bucket")
+        if not isinstance(bucket, dict) or bucket.get("limitId") != "codex":
+            raise ValueError("unknown allowance bucket")
+        windows = {}
+        for name in ("primary", "secondary"):
+            window = bucket[name]
+            duration = window["windowDurationMins"]
+            used = window["usedPercent"]
+            resets = window["resetsAt"]
+            if (type(duration) is not int or duration not in (300, 10080)
+                    or duration in windows or type(used) is not int
+                    or not 0 <= used <= 100 or type(resets) is not int
+                    or not now < resets <= now + duration * 60):
+                raise ValueError("invalid allowance window")
+            windows[duration] = (used, resets)
+        short_used, short_reset = windows[300]
+        weekly_used, weekly_reset = windows[10080]
+        credits = bucket.get("credits")
+        credit_status = "unknown"
+        if isinstance(credits, dict):
+            if credits.get("unlimited") is True or credits.get("hasCredits") is True:
+                credit_status = "available"
+            elif credits.get("unlimited") is False and credits.get("hasCredits") is False:
+                credit_status = "none_reported"
+        reached = bucket.get("rateLimitReachedType")
+        return {"observed_at": now, "weekly_used_percent": weekly_used,
+                "weekly_resets_at": weekly_reset, "short_used_percent": short_used,
+                "short_resets_at": short_reset, "workspace_credit_status": credit_status,
+                "provider_limit_reached": reached is not None,
+                "dispatch_authorized": False}
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ReasoningDeferred("provider allowance readback invalid or unavailable") from exc
+
+
 class CodexSubscriptionClient:
     """Use the official CLI as a reasoning-only client, not a shell executor."""
 
@@ -214,6 +259,71 @@ class CodexSubscriptionClient:
         self.model = model
         self.run = run
         self.last_usage = {}
+
+    def read_allowance(self):
+        """Read the documented app-server account limits; never start a turn.
+
+        Diagnostic only; no per-request upper bound, atomic reservation or
+        provider-enforced credit prohibition is implied by the result.
+        """
+        with tempfile.TemporaryDirectory(dir=self.scratch) as directory:
+            env = {"PATH": "/usr/bin:/bin", "HOME": directory,
+                   "CODEX_HOME": str(self.auth_home), "LANG": "C.UTF-8"}
+            try:
+                with subprocess.Popen(
+                    ["/usr/bin/timeout", "--kill-after=2s", "10", self.executable,
+                     "app-server", "--listen", "stdio://", "-c", "analytics.enabled=false"],
+                    cwd=directory, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL, start_new_session=True,
+                ) as process:
+                    def send(message):
+                        process.stdin.write((json.dumps(message) + "\n").encode())
+                        process.stdin.flush()
+
+                    def response(identifier):
+                        # Bound both response size and unsolicited notifications.
+                        for _ in range(32):
+                            line = process.stdout.readline(65537)
+                            if not line or len(line) > 65536 or not line.endswith(b"\n"):
+                                raise ValueError("invalid or missing app-server response")
+                            message = json.loads(line)
+                            if not isinstance(message, dict):
+                                raise ValueError("invalid app-server response")
+                            if "id" not in message and isinstance(message.get("method"), str):
+                                continue
+                            if (type(message.get("id")) is not int or message["id"] != identifier
+                                    or "error" in message or not isinstance(message.get("result"), dict)):
+                                raise ValueError("unexpected app-server response")
+                            return message["result"]
+                        raise ValueError("app-server response not received")
+
+                    try:
+                        send({"id": 0, "method": "initialize",
+                              "params": {"clientInfo": {"name": "jason_allowance_readback",
+                                                         "version": "1.0"}}})
+                        response(0)
+                        send({"method": "initialized"})
+                        send({"id": 1, "method": "account/read",
+                              "params": {"refreshToken": False}})
+                        account = response(1).get("account")
+                        if not isinstance(account, dict) or account.get("type") != "chatgpt":
+                            raise ValueError("subscription authentication unavailable")
+                        send({"id": 2, "method": "account/rateLimits/read"})
+                        result = response(2)
+                        return _codex_allowance_readback(result, now=int(time.time()))
+                    finally:
+                        # Stop the disposable read process, not the installed service.
+                        process.stdin.close()
+                        try:
+                            process.wait(timeout=1)
+                        except subprocess.TimeoutExpired:
+                            try:
+                                os.killpg(process.pid, signal.SIGKILL)
+                            except ProcessLookupError:
+                                pass
+                            process.wait(timeout=2)
+            except (OSError, ValueError, TypeError, subprocess.TimeoutExpired) as exc:
+                raise ReasoningDeferred("Codex allowance readback unavailable") from exc
 
     def complete(self, *, system, user, schema, max_output_tokens=160):
         self.last_usage = {}
