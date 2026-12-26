@@ -70,6 +70,7 @@ def _offer(capability: CapabilityDefinition) -> OfferedConversationCapability:
     if selector_keys:
         description_parts.append("Accepted selector keys: " + ", ".join(selector_keys) + ".")
 
+    selector_source_policy = structural.get("selector_source_policy", {})
     selector_required = structural.get("selector_required")
     if selector_required is False:
         description_parts.append(
@@ -91,6 +92,7 @@ def _offer(capability: CapabilityDefinition) -> OfferedConversationCapability:
         input_schema={
             "$ref": capability.input_schema_reference,
             **({"selector_keys": list(selector_keys)} if selector_keys else {}),
+            **({"selector_source_policy": selector_source_policy} if selector_source_policy else {}),
             **(
                 {"selector_required": selector_required}
                 if selector_required is not None
@@ -149,6 +151,11 @@ def _structural_contract(metadata: Mapping[str, str]) -> Mapping[str, object]:
         result["resource_types"] = resource_types
     if selector_keys:
         result["selector_keys"] = selector_keys
+    policy = metadata.get("selector_source_policy", {})
+    if not isinstance(policy, Mapping) or any(k not in selector_keys or v not in ("verified_entity_only", "literal_or_verified") for k, v in policy.items()):
+        raise ValueError("invalid selector source policy")
+    if policy:
+        result["selector_source_policy"] = dict(policy)
     if operation:
         result["operation"] = operation
     if selector_required is not None:
