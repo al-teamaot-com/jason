@@ -91,6 +91,7 @@ class OpenWorldGroundedSelectorResolver:
                 tuple(
                     resource.selector_keys
                 ),
+                tuple(sorted(resource.selector_source_policy)),
             )
 
             if not resource.selector_keys:
@@ -106,6 +107,7 @@ class OpenWorldGroundedSelectorResolver:
         for (
             resource_type,
             selector_keys,
+            source_policy,
         ), resources in grouped.items():
             if not selector_keys:
                 continue
