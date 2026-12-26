@@ -1,10 +1,46 @@
 """Isolated diagnostic only; does not change canonical routing or resource admission."""
-import json, os, urllib.request, time, argparse
+import json, os, urllib.request, time, argparse, sys
 from pathlib import Path
 
-def gate():
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path: sys.path.insert(0, str(REPO_ROOT))
+from tools.isolated_service_common import load_json
+
+POLICY_PATH = REPO_ROOT / 'config/local-benchmark-safety-policy.json'
+POLICY_KEYS = {'schema_version', 'gate_available_mib', 'gate_swap_free_mib',
+               'baseline_available_mib', 'baseline_swap_free_mib',
+               'runtime_available_mib', 'runtime_swap_floor_mib',
+               'max_swap_drop_mib', 'baseline_samples', 'sample_interval_ms'}
+
+def load_policy():
+    """Load a normal-mode policy; a config record cannot grant exceptions."""
+    try:
+        policy = load_json(POLICY_PATH)
+        if set(policy) != POLICY_KEYS or policy['schema_version'] != '1.0':
+            raise ValueError('unexpected policy fields or version')
+        if any(type(policy[key]) is not int for key in POLICY_KEYS - {'schema_version'}):
+            raise ValueError('policy values must be integers')
+        gate_mem, gate_swap = policy['gate_available_mib'], policy['gate_swap_free_mib']
+        if (gate_mem < 3500 or gate_swap < 4090
+                or policy['baseline_available_mib'] < gate_mem
+                or policy['baseline_swap_free_mib'] < gate_swap
+                or policy['runtime_available_mib'] < gate_mem
+                or policy['runtime_swap_floor_mib'] < gate_swap
+                or not 0 <= policy['max_swap_drop_mib'] <= 16
+                or not 100 <= policy['sample_interval_ms'] <= 1000
+                or not 60 <= policy['baseline_samples'] <= 3600
+                or policy['baseline_samples'] * policy['sample_interval_ms'] < 60000):
+            raise ValueError('policy outside normal safety envelope')
+        return policy
+    except (OSError, TypeError, ValueError, KeyError) as exc:
+        raise RuntimeError('invalid or missing benchmark safety policy') from exc
+
+def gate(expected_policy=None):
+    policy = load_policy()
+    if expected_policy is not None and policy != expected_policy:
+        raise RuntimeError('benchmark safety policy changed during run')
     m={l.split(':')[0]:int(l.split()[1])//1024 for l in Path('/proc/meminfo').read_text().splitlines() if l.startswith(('MemAvailable:','SwapFree:'))}
-    if m['MemAvailable']<3500 or m['SwapFree']<4090:
+    if m['MemAvailable']<policy['gate_available_mib'] or m['SwapFree']<policy['gate_swap_free_mib']:
         raise RuntimeError('resource gate: '+json.dumps(m))
     return m
 
@@ -31,3 +67,4 @@ def main():
     gate()
     raise SystemExit('Live execution intentionally not admitted; review resource gate and runner first.')
 if __name__=='__main__':main()
+

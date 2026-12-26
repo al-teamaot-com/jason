@@ -22,11 +22,11 @@ class AbortSignal:
 
 def run(termination_state=None):
     gate() # Original admission remains mandatory.
-    base=baseline()
+    base, policy=baseline()
     for body in matrix():
         if termination_state and termination_state['pending']:
             raise SystemExit(128 + termination_state['pending'])
-        gate()
+        gate(policy)
         threads=body['options']['num_thread']
         env=dict(os.environ,OLLAMA_HOST='127.0.0.1:11435',OLLAMA_MODELS=str(ROOT/'models'),OLLAMA_NO_CLOUD='1',OLLAMA_NUM_PARALLEL='1',OLLAMA_MAX_LOADED_MODELS='1',OLLAMA_MAX_QUEUE='2')
         with socket.socket() as sock:
@@ -50,12 +50,12 @@ def run(termination_state=None):
             started=False
             proc=subprocess.Popen(['nice','-n','15','taskset','-c','0-'+str(threads-1),str(ROOT/'bin/ollama'),'serve'],env=env,stdout=log,stderr=log,start_new_session=True)
             try:
-                monitor=threading.Thread(target=watch,args=(base,stop,abort),daemon=True)
+                monitor=threading.Thread(target=watch,args=(base,stop,abort,policy),daemon=True)
                 monitor.start()
                 started=True
                 for i in range(30):
                     if cancelled.is_set(): raise RuntimeError("watchdog or signal aborted")
-                    gate()
+                    gate(policy)
                     if not leader_alive(proc): raise RuntimeError('server exited')
                     if not owns_listener(proc,11435):
                         time.sleep(1); continue
@@ -65,12 +65,12 @@ def run(termination_state=None):
                 else: raise RuntimeError('server unavailable')
                 for mode in ('cold','warm'):
                     if cancelled.is_set(): raise RuntimeError("watchdog or signal aborted")
-                    gate()
+                    gate(policy)
                     t=time.monotonic()
                     if not owns_listener(proc,11435): raise RuntimeError("listener ownership lost")
                     result=request(proc.pid, 11435, '/api/chat', body, cancelled)
                     if cancelled.is_set(): raise RuntimeError("watchdog or signal aborted")
-                    gate()
+                    gate(policy)
                     answer=json.loads(result['message']['content'])
                     if 'format' in body: Draft202012Validator(body['format']).validate(answer)
                     ok=answer.get('verified') is False and 'missing' in answer.get('reason','').lower()
