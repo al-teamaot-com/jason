@@ -6,8 +6,9 @@ from optimization_probe import gate, matrix
 from jsonschema import Draft202012Validator
 ROOT=Path(__file__).resolve().parent.parent
 URL='http://127.0.0.1:11435'
+LOCAL_OPENER=urllib.request.build_opener(urllib.request.ProxyHandler({}))
 def request(body,timeout=120):
-    with urllib.request.urlopen(urllib.request.Request(URL+'/api/chat',data=json.dumps(body).encode(),headers={'Content-Type':'application/json'}),timeout=timeout) as r:
+    with LOCAL_OPENER.open(urllib.request.Request(URL+'/api/chat',data=json.dumps(body).encode(),headers={'Content-Type':'application/json'}),timeout=timeout) as r:
         return json.load(r)
 def run():
     gate() # Original admission remains mandatory.
@@ -33,9 +34,12 @@ def run():
             def abort():
                 failed.set()
                 cleanup()
-            monitor=threading.Thread(target=watch,args=(base,stop,abort),daemon=True)
-            monitor.start()
+            monitor=None
+            started=False
             try:
+                monitor=threading.Thread(target=watch,args=(base,stop,abort),daemon=True)
+                monitor.start()
+                started=True
                 for i in range(30):
                     if failed.is_set(): raise RuntimeError("watchdog aborted")
                     gate()
@@ -43,7 +47,7 @@ def run():
                     if not owns_listener(proc,11435):
                         time.sleep(1); continue
                     try:
-                        with urllib.request.urlopen(URL+'/api/version',timeout=1): break
+                        with LOCAL_OPENER.open(URL+'/api/version',timeout=1): break
                     except OSError: time.sleep(1)
                 else: raise RuntimeError('server unavailable')
                 for mode in ('cold','warm'):
@@ -61,12 +65,13 @@ def run():
                     if not ok: raise RuntimeError('semantic check failed')
             finally:
                 stop.set()
-                monitor.join(timeout=3)
+                if started:
+                    monitor.join(timeout=3)
                 try:
                     cleanup()
                 finally:
                     proc.wait(timeout=5)
-                if monitor.is_alive(): raise RuntimeError("watchdog did not stop")
+                if started and monitor.is_alive(): raise RuntimeError("watchdog did not stop")
 if __name__=='__main__':
     import sys
     if '--dry-run' in sys.argv:

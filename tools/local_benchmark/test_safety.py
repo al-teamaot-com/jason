@@ -35,6 +35,22 @@ class SafetyTests(unittest.TestCase):
         finally:
             guard.terminate_group(p,.01); p.wait(timeout=5); p.stdout.close()
 
+    def test_watchdog_start_failure_cleans_up(self):
+        p=MagicMock(); calls=[]
+        class Monitor:
+            def __init__(self, **kwargs): pass
+            def start(self): raise RuntimeError("thread startup failed")
+        with patch.multiple(runner,gate=lambda:None,baseline=lambda:None,matrix=lambda:[{"options":{"num_thread":2}}],terminate_group=lambda proc:calls.append(proc)),patch.object(runner.threading,"Thread",Monitor),patch.object(runner.socket,"socket",return_value=nullcontext(MagicMock())),patch.object(runner.subprocess,"Popen",return_value=p),patch("builtins.open",return_value=nullcontext(MagicMock())):
+            with self.assertRaisesRegex(RuntimeError,"thread startup failed"): runner.run()
+        self.assertEqual(calls,[p]); p.wait.assert_called_once_with(timeout=5)
+
+    def test_request_uses_proxy_free_opener(self):
+        response=MagicMock(); response.read.return_value=b"{}"
+        opener=MagicMock(); opener.open.return_value=nullcontext(response)
+        with patch.object(runner,"LOCAL_OPENER",opener), patch.object(runner.urllib.request,"urlopen",side_effect=AssertionError("default opener used")):
+            self.assertEqual(runner.request({}),{})
+        opener.open.assert_called_once()
+
     def test_stuck_monitor_cleanup(self):
         p=MagicMock(); calls=[]
         class Monitor:
