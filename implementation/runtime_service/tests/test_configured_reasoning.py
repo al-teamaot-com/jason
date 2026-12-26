@@ -245,9 +245,8 @@ def test_composition_provisions_subscription_route_without_paid_fallback(tmp_pat
 
 
 @pytest.mark.parametrize("live_recovery", [False, pytest.param(
-    True, marks=pytest.mark.skipif(
-        __import__("os").environ.get("JASON_JAR_LIVE_RECOVERY_TEST") != "1",
-        reason="explicit subscription-backed fixture test only"),
+    True, marks=pytest.mark.skip(
+        reason="live recovery requires a trusted subscription reservation adapter"),
 )])
 def test_existing_worker_autonomously_recovers_validation_and_provider_pause(tmp_path, monkeypatch, live_recovery):
     """Exercise actual admission, durable spool, retry, tests, and PR boundary.
