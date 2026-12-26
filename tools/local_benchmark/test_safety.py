@@ -1,4 +1,5 @@
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -50,6 +51,16 @@ class SafetyTests(unittest.TestCase):
         with patch.object(runner,"LOCAL_OPENER",opener), patch.object(runner.urllib.request,"urlopen",side_effect=AssertionError("default opener used")):
             self.assertEqual(runner.request({}),{})
         opener.open.assert_called_once()
+
+    def test_sigterm_runs_cleanup_and_restores_handler(self):
+        p=MagicMock(); calls=[]; previous=signal.getsignal(signal.SIGTERM)
+        class Monitor:
+            def __init__(self, **kwargs): pass
+            def start(self): os.kill(os.getpid(),signal.SIGTERM)
+        with patch.multiple(runner,gate=lambda:None,baseline=lambda:None,matrix=lambda:[{"options":{"num_thread":2}}],terminate_group=lambda proc:calls.append(proc)),patch.object(runner.threading,"Thread",Monitor),patch.object(runner.socket,"socket",return_value=nullcontext(MagicMock())),patch.object(runner.subprocess,"Popen",return_value=p),patch("builtins.open",return_value=nullcontext(MagicMock())):
+            with self.assertRaises(SystemExit): runner.run_with_termination_handler()
+        self.assertEqual(calls,[p]); p.wait.assert_called_once_with(timeout=5)
+        self.assertIs(signal.getsignal(signal.SIGTERM),previous)
 
     def test_stuck_monitor_cleanup(self):
         p=MagicMock(); calls=[]

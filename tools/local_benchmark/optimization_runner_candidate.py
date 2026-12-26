@@ -20,7 +20,6 @@ def run():
         with socket.socket() as sock:
             sock.bind(('127.0.0.1',11435))
         with open(ROOT/'optimization-serve.log','a') as log:
-            proc=subprocess.Popen(['nice','-n','15','taskset','-c','0-'+str(threads-1),str(ROOT/'bin/ollama'),'serve'],env=env,stdout=log,stderr=log,start_new_session=True)
             stop=threading.Event()
             failed=threading.Event()
             termination_lock=threading.Lock()
@@ -36,6 +35,7 @@ def run():
                 cleanup()
             monitor=None
             started=False
+            proc=subprocess.Popen(['nice','-n','15','taskset','-c','0-'+str(threads-1),str(ROOT/'bin/ollama'),'serve'],env=env,stdout=log,stderr=log,start_new_session=True)
             try:
                 monitor=threading.Thread(target=watch,args=(base,stop,abort),daemon=True)
                 monitor.start()
@@ -72,9 +72,21 @@ def run():
                 finally:
                     proc.wait(timeout=5)
                 if started and monitor.is_alive(): raise RuntimeError("watchdog did not stop")
+def run_with_termination_handler():
+    """Translate SIGTERM to cleanup in the main thread and restore the handler."""
+    previous = signal.getsignal(signal.SIGTERM)
+    def terminate(signum, frame):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        raise SystemExit(128 + signum)
+    signal.signal(signal.SIGTERM, terminate)
+    try:
+        run()
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
 if __name__=='__main__':
     import sys
     if '--dry-run' in sys.argv:
         assert len(list(matrix()))==12
         print('RUNNER_DRY_RUN=PASS')
-    else: run()
+    else: run_with_termination_handler()
