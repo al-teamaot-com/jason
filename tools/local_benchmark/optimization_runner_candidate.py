@@ -90,16 +90,20 @@ def run(termination_state=None):
                 if termination_state is not None and termination_state['pending']:
                     raise SystemExit(128 + termination_state['pending'])
 def run_with_termination_handler():
-    """Record SIGTERM without interrupting process creation or cleanup."""
-    previous = signal.getsignal(signal.SIGTERM)
+    """Record termination signals without interrupting creation or cleanup."""
+    previous = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)}
     state = {'pending': 0}
     def terminate(signum, frame):
         state['pending'] = signum
-    signal.signal(signal.SIGTERM, terminate)
+    installed = []
     try:
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            signal.signal(sig, terminate)
+            installed.append(sig)
         run(state)
     finally:
-        signal.signal(signal.SIGTERM, previous)
+        for sig in reversed(installed):
+            signal.signal(sig, previous[sig])
     if state['pending']:
         raise SystemExit(128 + state['pending'])
 

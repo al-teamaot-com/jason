@@ -190,6 +190,37 @@ server.serve_forever()
                 self.assertEqual(calls, [p]); p.wait.assert_called_once_with(timeout=5)
                 self.assertIs(signal.getsignal(signal.SIGTERM), previous)
 
+    def test_sigint_during_teardown_still_terminates_and_restores_handlers(self):
+        p=MagicMock(); calls=[]
+        previous={s:signal.getsignal(s) for s in (signal.SIGINT,signal.SIGTERM)}
+        class Monitor:
+            def __init__(self, **kwargs): pass
+            def start(self): pass
+            def join(self, timeout): os.kill(os.getpid(),signal.SIGINT)
+            def is_alive(self): return False
+        with patch.multiple(runner,gate=lambda *args:None,baseline=lambda:(None,{}),
+                matrix=lambda:[{'options':{'num_thread':2}}], leader_alive=lambda proc:False,
+                terminate_group=lambda proc:calls.append(proc)), \
+             patch.object(runner.threading,'Thread',Monitor), \
+             patch.object(runner.socket,'socket',return_value=nullcontext(MagicMock())), \
+             patch.object(runner.subprocess,'Popen',return_value=p), \
+             patch('builtins.open',return_value=nullcontext(MagicMock())):
+            with self.assertRaises(SystemExit) as result: runner.run_with_termination_handler()
+        self.assertEqual(result.exception.code,128+signal.SIGINT)
+        self.assertEqual(calls,[p]); p.wait.assert_called_once_with(timeout=5)
+        for sig in previous: self.assertIs(signal.getsignal(sig),previous[sig])
+
+    def test_handler_setup_failure_restores_previously_installed_handler(self):
+        previous=signal.getsignal(signal.SIGTERM)
+        real_signal=signal.signal
+        def install(sig, handler):
+            if sig == signal.SIGINT: raise ValueError('handler setup failed')
+            return real_signal(sig, handler)
+        with patch.object(runner.signal,'signal',side_effect=install):
+            with self.assertRaisesRegex(ValueError,'handler setup failed'):
+                runner.run_with_termination_handler()
+        self.assertIs(signal.getsignal(signal.SIGTERM),previous)
+
     def test_join_error_still_terminates_and_reaps(self):
         p = MagicMock(); calls = []
         class Monitor:
