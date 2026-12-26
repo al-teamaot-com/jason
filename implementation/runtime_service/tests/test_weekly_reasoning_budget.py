@@ -31,7 +31,7 @@ class WeeklyReasoningBudgetTests(unittest.TestCase):
         self.evidence = WeeklyAllowanceReservation(
             observed_at=1000, weekly_resets_at=5000, short_resets_at=2000,
             autonomous_committed_bps=3000, weekly_committed_bps=9000,
-            short_committed_bps=10000, request_weekly_bps=100,
+            short_committed_bps=10000, daily_resets_at=3000, daily_autonomous_committed_bps=428, request_weekly_bps=100,
             request_short_bps=100, included_only=True,
         )
         self.reserve = Mock(return_value=self.evidence)
@@ -55,9 +55,34 @@ class WeeklyReasoningBudgetTests(unittest.TestCase):
         route = self.route()
         self.assertEqual(route.complete(system="fixture"), {"ok": True})
         self.reserve.assert_called_once_with(
-            self.subscription, {"system": "fixture"}, self.settings["weekly_budget"])
+            self.subscription, {"system": "fixture"}, {**self.settings["weekly_budget"], "daily_autonomous_bps": 428})
         self.subscription.complete.assert_called_once_with(system="fixture")
         self.assertEqual(route.completion_evidence()["weekly_allowance"]["weekly_committed_bps"], 9000)
+        self.api.complete.assert_not_called()
+
+    def test_daily_boundary_reset_and_configuration(self):
+        route = self.route()
+        self.assertEqual(route.complete(), {"ok": True})
+        self.reserve.return_value = replace(self.evidence, daily_autonomous_committed_bps=429)
+        with self.assertRaises(ReasoningDeferred):
+            route.complete()
+        self.settings["weekly_budget"]["daily_autonomous_bps"] = 500
+        self.write_config()
+        self.assertEqual(route.complete(), {"ok": True})
+        self.reserve.return_value = replace(self.evidence, daily_resets_at=self.now)
+        with self.assertRaises(ReasoningDeferred):
+            route.complete()
+        self.assertEqual(self.subscription.complete.call_count, 2)
+
+    def test_unbudgeted_subscription_and_paid_api_are_denied(self):
+        for backend in ("codex_subscription", "openai_api"):
+            self.settings.pop("weekly_budget", None)
+            self.settings["backend"] = backend
+            self.write_config()
+            with self.assertRaises(ReasoningDeferred):
+                self.route().complete()
+        self.reserve.assert_not_called()
+        self.subscription.complete.assert_not_called()
         self.api.complete.assert_not_called()
 
     def test_missing_reservation_blocks_without_provider_call(self):

@@ -38,6 +38,8 @@ class WeeklyAllowanceReservation:
     observed_at: int
     weekly_resets_at: int
     short_resets_at: int
+    daily_resets_at: int
+    daily_autonomous_committed_bps: int
     autonomous_committed_bps: int
     weekly_committed_bps: int
     short_committed_bps: int
@@ -46,11 +48,12 @@ class WeeklyAllowanceReservation:
     included_only: bool
 
     def permits(self, *, now: float, autonomous_percent: int,
-                emergency_reserve_percent: int) -> bool:
+                emergency_reserve_percent: int, daily_autonomous_bps: int) -> bool:
         values = (self.observed_at, self.weekly_resets_at, self.short_resets_at,
                   self.autonomous_committed_bps, self.weekly_committed_bps,
                   self.short_committed_bps, self.request_weekly_bps,
-                  self.request_short_bps, autonomous_percent, emergency_reserve_percent)
+                  self.request_short_bps, self.daily_resets_at, self.daily_autonomous_committed_bps,
+                  autonomous_percent, emergency_reserve_percent, daily_autonomous_bps)
         if any(type(value) is not int for value in values):
             return False
         if type(now) not in (int, float) or not math.isfinite(now):
@@ -59,10 +62,14 @@ class WeeklyAllowanceReservation:
             self.included_only is True
             and 1 <= autonomous_percent <= 30
             and 10 <= emergency_reserve_percent <= 100 - autonomous_percent
+            and 1 <= daily_autonomous_bps <= autonomous_percent * 100
             and 0 <= now - self.observed_at <= 60
             and self.observed_at < self.weekly_resets_at
             and self.observed_at < self.short_resets_at
-            and now < min(self.weekly_resets_at, self.short_resets_at)
+            and self.observed_at < self.daily_resets_at <= self.observed_at + 86400
+            and now < min(self.weekly_resets_at, self.short_resets_at, self.daily_resets_at)
+            and self.request_weekly_bps <= self.daily_autonomous_committed_bps <= daily_autonomous_bps
+            and self.daily_autonomous_committed_bps <= self.autonomous_committed_bps
             and 0 < self.request_weekly_bps <= self.autonomous_committed_bps
             <= autonomous_percent * 100
             and self.autonomous_committed_bps <= self.weekly_committed_bps
@@ -123,16 +130,24 @@ class ConfiguredReasoningClient:
                     or type(config["retry_seconds"]) is not int
                     or not 60 <= config["retry_seconds"] <= 86400):
                 raise ValueError("invalid engineering reasoning settings")
+            if config["backend"] == "openai_api":
+                raise ValueError("paid API execution requires separate authorization")
+            if config["backend"] == "codex_subscription" and "weekly_budget" not in config:
+                raise ValueError("subscription budget required")
             if "weekly_budget" in config:
                 budget = config["weekly_budget"]
                 if (not isinstance(budget, dict)
-                        or set(budget) != {"autonomous_percent", "emergency_reserve_percent"}
+                        or not {"autonomous_percent", "emergency_reserve_percent"} <= set(budget)
+                        or not set(budget) <= {"autonomous_percent", "emergency_reserve_percent", "daily_autonomous_bps"}
                         or any(type(value) is not int for value in budget.values())
                         or not 1 <= budget["autonomous_percent"] <= 30
                         or not 10 <= budget["emergency_reserve_percent"]
                         <= 100 - budget["autonomous_percent"]
                         or config["backend"] == "openai_api"):
                     raise ValueError("invalid weekly subscription budget")
+                budget.setdefault("daily_autonomous_bps", budget["autonomous_percent"] * 100 // 7)
+                if not 1 <= budget["daily_autonomous_bps"] <= budget["autonomous_percent"] * 100:
+                    raise ValueError("invalid daily subscription budget")
             if "role_models" in config:
                 roles = config["role_models"]
                 if (config["backend"] != "local" or not isinstance(roles, dict)
