@@ -98,5 +98,42 @@ class SafetyTests(unittest.TestCase):
                 self.assertEqual(calls, [p]); p.wait.assert_called_once_with(timeout=5)
                 self.assertIs(signal.getsignal(signal.SIGTERM), previous)
 
+    def test_join_error_still_terminates_and_reaps(self):
+        p = MagicMock(); calls = []
+        class Monitor:
+            def __init__(self, **kwargs): pass
+            def start(self): pass
+            def join(self, timeout): raise RuntimeError('join failed')
+        with patch.multiple(runner, gate=lambda:None, baseline=lambda:None,
+                matrix=lambda:[{'options':{'num_thread':2}}],
+                leader_alive=lambda proc:False, terminate_group=lambda proc:calls.append(proc)), \
+             patch.object(runner.threading, 'Thread', Monitor), \
+             patch.object(runner.socket, 'socket', return_value=nullcontext(MagicMock())), \
+             patch.object(runner.subprocess, 'Popen', return_value=p), \
+             patch('builtins.open', return_value=nullcontext(MagicMock())):
+            with self.assertRaisesRegex(RuntimeError, 'join failed'): runner.run_with_termination_handler()
+        self.assertEqual(calls, [p]); p.wait.assert_called_once_with(timeout=5)
+
+    def test_termination_escalates_against_real_sigterm_ignoring_child(self):
+        program = ('import signal,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); '
+                   'print("ready",flush=True); time.sleep(30)')
+        p = subprocess.Popen([sys.executable, '-c', program], stdout=subprocess.PIPE,
+                             text=True, start_new_session=True)
+        try:
+            self.assertEqual(p.stdout.readline().strip(), 'ready')
+            guard.terminate_group(p, .05)
+            self.assertEqual(p.wait(timeout=5), -signal.SIGKILL)
+        finally:
+            if p.poll() is None:
+                os.killpg(p.pid, signal.SIGKILL)
+                p.wait(timeout=5)
+            p.stdout.close()
+
+    def test_cli_denies_live_benchmark(self):
+        result = subprocess.run([sys.executable, runner.__file__],
+                                capture_output=True, text=True, timeout=5)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Live benchmark disabled', result.stderr)
+
 if __name__=='__main__': unittest.main()
 

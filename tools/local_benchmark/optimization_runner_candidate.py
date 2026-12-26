@@ -67,12 +67,14 @@ def run(termination_state=None):
                 if termination_state is not None:
                     termination_state['teardown'] = True
                 stop.set()
-                if started:
-                    monitor.join(timeout=3)
                 try:
-                    cleanup()
+                    if started:
+                        monitor.join(timeout=3)
                 finally:
-                    proc.wait(timeout=5)
+                    try:
+                        cleanup()
+                    finally:
+                        proc.wait(timeout=5)
                 if started and monitor.is_alive(): raise RuntimeError("watchdog did not stop")
                 if termination_state is not None and termination_state['pending']:
                     raise SystemExit(128 + signal.SIGTERM)
@@ -99,5 +101,6 @@ if __name__=='__main__':
     if '--dry-run' in sys.argv:
         assert len(list(matrix()))==12
         print('RUNNER_DRY_RUN=PASS')
-    else: run_with_termination_handler()
+    else:
+        raise SystemExit('Live benchmark disabled: independent safety review and admission required')
 
