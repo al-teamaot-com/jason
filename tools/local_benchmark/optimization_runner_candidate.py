@@ -1,15 +1,11 @@
-import json, time, subprocess, os, urllib.request, threading, signal, socket
+import json, time, subprocess, os, threading, signal, socket
 from resource_watchdog import watch, baseline
 from listener_guard import owns_listener, terminate_group, leader_alive
+from request_guard import request
 from pathlib import Path
 from optimization_probe import gate, matrix
 from jsonschema import Draft202012Validator
 ROOT=Path(__file__).resolve().parent.parent
-URL='http://127.0.0.1:11435'
-LOCAL_OPENER=urllib.request.build_opener(urllib.request.ProxyHandler({}))
-def request(body,timeout=120):
-    with LOCAL_OPENER.open(urllib.request.Request(URL+'/api/chat',data=json.dumps(body).encode(),headers={'Content-Type':'application/json'}),timeout=timeout) as r:
-        return json.load(r)
 def run(termination_state=None):
     gate() # Original admission remains mandatory.
     base=baseline()
@@ -47,15 +43,15 @@ def run(termination_state=None):
                     if not owns_listener(proc,11435):
                         time.sleep(1); continue
                     try:
-                        with LOCAL_OPENER.open(URL+'/api/version',timeout=1): break
-                    except OSError: time.sleep(1)
+                        request(proc.pid, 11435, '/api/version', None, failed, timeout=1); break
+                    except (OSError, RuntimeError): time.sleep(1)
                 else: raise RuntimeError('server unavailable')
                 for mode in ('cold','warm'):
                     if failed.is_set(): raise RuntimeError("watchdog aborted")
                     gate()
                     t=time.monotonic()
                     if not owns_listener(proc,11435): raise RuntimeError("listener ownership lost")
-                    result=request(body)
+                    result=request(proc.pid, 11435, '/api/chat', body, failed)
                     if failed.is_set(): raise RuntimeError("watchdog aborted")
                     gate()
                     answer=json.loads(result['message']['content'])

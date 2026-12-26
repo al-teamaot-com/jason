@@ -4,6 +4,9 @@ import socket
 import subprocess
 import sys
 import time
+import tempfile
+import threading
+from pathlib import Path
 import unittest
 from contextlib import nullcontext
 from unittest.mock import MagicMock, patch
@@ -45,12 +48,36 @@ class SafetyTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,"thread startup failed"): runner.run()
         self.assertEqual(calls,[p]); p.wait.assert_called_once_with(timeout=5)
 
-    def test_request_uses_proxy_free_opener(self):
-        response=MagicMock(); response.read.return_value=b"{}"
-        opener=MagicMock(); opener.open.return_value=nullcontext(response)
-        with patch.object(runner,"LOCAL_OPENER",opener), patch.object(runner.urllib.request,"urlopen",side_effect=AssertionError("default opener used")):
-            self.assertEqual(runner.request({}),{})
-        opener.open.assert_called_once()
+    def test_request_requires_actual_connection_owner_before_sending(self):
+        with tempfile.TemporaryDirectory() as directory:
+            marker = Path(directory) / 'received'
+            program = '''
+import http.server, pathlib, sys
+marker = pathlib.Path(sys.argv[1])
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        marker.write_bytes(self.rfile.read(int(self.headers['Content-Length'])))
+        self.send_response(200); self.end_headers(); self.wfile.write(b'{}')
+    def log_message(self, *args): pass
+server = http.server.HTTPServer(('127.0.0.1', 0), Handler)
+print(server.server_port, flush=True)
+server.serve_forever()
+'''
+            p = subprocess.Popen([sys.executable, '-c', program, str(marker)],
+                                 stdout=subprocess.PIPE, text=True, start_new_session=True)
+            other = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'],
+                                     start_new_session=True)
+            try:
+                port = int(p.stdout.readline())
+                with self.assertRaisesRegex(RuntimeError, 'ownership not established'):
+                    runner.request(other.pid, port, '/api/chat', {'private':'payload'}, threading.Event(), timeout=1)
+                self.assertFalse(marker.exists())
+                with patch.dict(os.environ, {'http_proxy':'http://127.0.0.1:1', 'no_proxy':''}):
+                    self.assertEqual(runner.request(p.pid, port, '/api/chat', {'ok':True}, threading.Event(), timeout=3), {})
+                self.assertEqual(marker.read_text(), '{"ok": true}')
+            finally:
+                guard.terminate_group(p, .01); p.wait(timeout=5); p.stdout.close()
+                guard.terminate_group(other, .01); other.wait(timeout=5)
 
     def test_sigterm_runs_cleanup_and_restores_handler(self):
         p=MagicMock(); calls=[]; previous=signal.getsignal(signal.SIGTERM)
