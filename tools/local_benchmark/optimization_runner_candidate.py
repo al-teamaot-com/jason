@@ -10,7 +10,7 @@ LOCAL_OPENER=urllib.request.build_opener(urllib.request.ProxyHandler({}))
 def request(body,timeout=120):
     with LOCAL_OPENER.open(urllib.request.Request(URL+'/api/chat',data=json.dumps(body).encode(),headers={'Content-Type':'application/json'}),timeout=timeout) as r:
         return json.load(r)
-def run():
+def run(termination_state=None):
     gate() # Original admission remains mandatory.
     base=baseline()
     for body in matrix():
@@ -64,6 +64,8 @@ def run():
                     print(json.dumps({'model':body['model'],'options':body['options'],'structured':'format' in body,'mode':mode,'seconds':round(time.monotonic()-t,2),'pass':ok,'eval_count':result.get('eval_count')}),flush=True)
                     if not ok: raise RuntimeError('semantic check failed')
             finally:
+                if termination_state is not None:
+                    termination_state['teardown'] = True
                 stop.set()
                 if started:
                     monitor.join(timeout=3)
@@ -72,15 +74,23 @@ def run():
                 finally:
                     proc.wait(timeout=5)
                 if started and monitor.is_alive(): raise RuntimeError("watchdog did not stop")
+                if termination_state is not None and termination_state['pending']:
+                    raise SystemExit(128 + signal.SIGTERM)
+                if termination_state is not None:
+                    termination_state['teardown'] = False
 def run_with_termination_handler():
     """Translate SIGTERM to cleanup in the main thread and restore the handler."""
     previous = signal.getsignal(signal.SIGTERM)
+    state = {'teardown': False, 'pending': False}
     def terminate(signum, frame):
+        if state['teardown']:
+            state['pending'] = True
+            return
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         raise SystemExit(128 + signum)
     signal.signal(signal.SIGTERM, terminate)
     try:
-        run()
+        run(state)
     finally:
         signal.signal(signal.SIGTERM, previous)
 
@@ -90,3 +100,4 @@ if __name__=='__main__':
         assert len(list(matrix()))==12
         print('RUNNER_DRY_RUN=PASS')
     else: run_with_termination_handler()
+

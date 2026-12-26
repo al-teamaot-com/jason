@@ -73,4 +73,30 @@ class SafetyTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,'watchdog did not stop'): runner.run()
         self.assertEqual(calls,[p]); p.wait.assert_called_once_with(timeout=5)
 
+    def test_sigterm_during_teardown_still_terminates_and_reaps(self):
+        for where in ('join', 'terminate'):
+            with self.subTest(where=where):
+                p = MagicMock(); calls = []
+                previous = signal.getsignal(signal.SIGTERM)
+                class Monitor:
+                    def __init__(self, **kwargs): pass
+                    def start(self): pass
+                    def join(self, timeout):
+                        if where == 'join': os.kill(os.getpid(), signal.SIGTERM)
+                    def is_alive(self): return False
+                def terminate(proc):
+                    calls.append(proc)
+                    if where == 'terminate': os.kill(os.getpid(), signal.SIGTERM)
+                with patch.multiple(runner, gate=lambda:None, baseline=lambda:None,
+                        matrix=lambda:[{'options':{'num_thread':2}}],
+                        leader_alive=lambda proc:False, terminate_group=terminate), \
+                     patch.object(runner.threading, 'Thread', Monitor), \
+                     patch.object(runner.socket, 'socket', return_value=nullcontext(MagicMock())), \
+                     patch.object(runner.subprocess, 'Popen', return_value=p), \
+                     patch('builtins.open', return_value=nullcontext(MagicMock())):
+                    with self.assertRaises(SystemExit): runner.run_with_termination_handler()
+                self.assertEqual(calls, [p]); p.wait.assert_called_once_with(timeout=5)
+                self.assertIs(signal.getsignal(signal.SIGTERM), previous)
+
 if __name__=='__main__': unittest.main()
+
