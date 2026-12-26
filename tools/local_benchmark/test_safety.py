@@ -14,6 +14,15 @@ import listener_guard as guard
 import optimization_runner_candidate as runner
 
 class SafetyTests(unittest.TestCase):
+    def test_signal_flag_cancels_wait_and_preserves_watchdog_cancellation(self):
+        failed = threading.Event(); state = {'pending': 0}
+        abort = runner.AbortSignal(failed, state)
+        self.assertFalse(abort.wait(.01))
+        state['pending'] = signal.SIGTERM
+        self.assertTrue(abort.is_set()); self.assertTrue(abort.wait(.1))
+        state['pending'] = 0; failed.set()
+        self.assertTrue(abort.is_set()); self.assertTrue(abort.wait(.1))
+
     def test_exit_not_reaped(self):
         p = subprocess.Popen([sys.executable, '-c', 'pass'], start_new_session=True)
         try:
@@ -84,10 +93,66 @@ server.serve_forever()
         class Monitor:
             def __init__(self, **kwargs): pass
             def start(self): os.kill(os.getpid(),signal.SIGTERM)
+            def join(self, timeout): pass
+            def is_alive(self): return False
         with patch.multiple(runner,gate=lambda:None,baseline=lambda:None,matrix=lambda:[{"options":{"num_thread":2}}],terminate_group=lambda proc:calls.append(proc)),patch.object(runner.threading,"Thread",Monitor),patch.object(runner.socket,"socket",return_value=nullcontext(MagicMock())),patch.object(runner.subprocess,"Popen",return_value=p),patch("builtins.open",return_value=nullcontext(MagicMock())):
             with self.assertRaises(SystemExit): runner.run_with_termination_handler()
         self.assertEqual(calls,[p]); p.wait.assert_called_once_with(timeout=5)
         self.assertIs(signal.getsignal(signal.SIGTERM),previous)
+
+    def test_sigterm_inside_spawn_does_not_lose_process_handle(self):
+        p=MagicMock(); calls=[]; previous=signal.getsignal(signal.SIGTERM)
+        class Monitor:
+            def __init__(self, **kwargs): pass
+            def start(self): pass
+            def join(self, timeout): pass
+            def is_alive(self): return False
+        def spawn(*args, **kwargs):
+            os.kill(os.getpid(), signal.SIGTERM)
+            return p
+        with patch.multiple(runner, gate=lambda:None, baseline=lambda:None,
+                matrix=lambda:[{'options':{'num_thread':2}}],
+                terminate_group=lambda proc:calls.append(proc)), \
+             patch.object(runner.threading, 'Thread', Monitor), \
+             patch.object(runner.socket, 'socket', return_value=nullcontext(MagicMock())), \
+             patch.object(runner.subprocess, 'Popen', side_effect=spawn), \
+             patch('builtins.open', return_value=nullcontext(MagicMock())):
+            with self.assertRaises(SystemExit): runner.run_with_termination_handler()
+        self.assertEqual(calls, [p]); p.wait.assert_called_once_with(timeout=5)
+        self.assertIs(signal.getsignal(signal.SIGTERM), previous)
+
+    def test_real_child_is_reaped_when_sigterm_arrives_during_spawn(self):
+        real_popen = subprocess.Popen
+        spawned = []
+        class Monitor:
+            def __init__(self, **kwargs): pass
+            def start(self): pass
+            def join(self, timeout): pass
+            def is_alive(self): return False
+        def spawn(*args, **kwargs):
+            proc=real_popen([sys.executable, '-c',
+                'import signal,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); print("ready",flush=True); time.sleep(30)'],
+                stdout=subprocess.PIPE, text=True, start_new_session=True)
+            spawned.append(proc)
+            if proc.stdout.readline().strip() != 'ready': raise RuntimeError('child not ready')
+            os.kill(os.getpid(), signal.SIGTERM)
+            return proc
+        def terminate(proc): guard.terminate_group(proc, .05)
+        try:
+            with patch.multiple(runner, gate=lambda:None, baseline=lambda:None,
+                    matrix=lambda:[{'options':{'num_thread':2}}], terminate_group=terminate), \
+                 patch.object(runner.threading, 'Thread', Monitor), \
+                 patch.object(runner.socket, 'socket', return_value=nullcontext(MagicMock())), \
+                 patch.object(runner.subprocess, 'Popen', side_effect=spawn), \
+                 patch('builtins.open', return_value=nullcontext(MagicMock())):
+                with self.assertRaises(SystemExit): runner.run_with_termination_handler()
+            self.assertEqual(len(spawned), 1)
+            self.assertEqual(spawned[0].returncode, -signal.SIGKILL)
+        finally:
+            for proc in spawned:
+                if proc.poll() is None:
+                    os.killpg(proc.pid, signal.SIGKILL); proc.wait(timeout=5)
+                proc.stdout.close()
 
     def test_stuck_monitor_cleanup(self):
         p=MagicMock(); calls=[]

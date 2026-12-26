@@ -6,10 +6,26 @@ from pathlib import Path
 from optimization_probe import gate, matrix
 from jsonschema import Draft202012Validator
 ROOT=Path(__file__).resolve().parent.parent
+class AbortSignal:
+    """Combine watchdog failure with a signal flag without locking in a handler."""
+    def __init__(self, failed, state):
+        self.failed, self.state = failed, state
+    def is_set(self):
+        return self.failed.is_set() or bool(self.state and self.state['pending'])
+    def wait(self, timeout):
+        deadline = time.monotonic() + timeout
+        while not self.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0: return False
+            self.failed.wait(min(remaining, .05))
+        return True
+
 def run(termination_state=None):
     gate() # Original admission remains mandatory.
     base=baseline()
     for body in matrix():
+        if termination_state and termination_state['pending']:
+            raise SystemExit(128 + termination_state['pending'])
         gate()
         threads=body['options']['num_thread']
         env=dict(os.environ,OLLAMA_HOST='127.0.0.1:11435',OLLAMA_MODELS=str(ROOT/'models'),OLLAMA_NO_CLOUD='1',OLLAMA_NUM_PARALLEL='1',OLLAMA_MAX_LOADED_MODELS='1',OLLAMA_MAX_QUEUE='2')
@@ -18,6 +34,7 @@ def run(termination_state=None):
         with open(ROOT/'optimization-serve.log','a') as log:
             stop=threading.Event()
             failed=threading.Event()
+            cancelled=AbortSignal(failed, termination_state)
             termination_lock=threading.Lock()
             terminated=False
             def cleanup():
@@ -37,22 +54,22 @@ def run(termination_state=None):
                 monitor.start()
                 started=True
                 for i in range(30):
-                    if failed.is_set(): raise RuntimeError("watchdog aborted")
+                    if cancelled.is_set(): raise RuntimeError("watchdog or signal aborted")
                     gate()
                     if not leader_alive(proc): raise RuntimeError('server exited')
                     if not owns_listener(proc,11435):
                         time.sleep(1); continue
                     try:
-                        request(proc.pid, 11435, '/api/version', None, failed, timeout=1); break
+                        request(proc.pid, 11435, '/api/version', None, cancelled, timeout=1); break
                     except (OSError, RuntimeError): time.sleep(1)
                 else: raise RuntimeError('server unavailable')
                 for mode in ('cold','warm'):
-                    if failed.is_set(): raise RuntimeError("watchdog aborted")
+                    if cancelled.is_set(): raise RuntimeError("watchdog or signal aborted")
                     gate()
                     t=time.monotonic()
                     if not owns_listener(proc,11435): raise RuntimeError("listener ownership lost")
-                    result=request(proc.pid, 11435, '/api/chat', body, failed)
-                    if failed.is_set(): raise RuntimeError("watchdog aborted")
+                    result=request(proc.pid, 11435, '/api/chat', body, cancelled)
+                    if cancelled.is_set(): raise RuntimeError("watchdog or signal aborted")
                     gate()
                     answer=json.loads(result['message']['content'])
                     if 'format' in body: Draft202012Validator(body['format']).validate(answer)
@@ -60,8 +77,6 @@ def run(termination_state=None):
                     print(json.dumps({'model':body['model'],'options':body['options'],'structured':'format' in body,'mode':mode,'seconds':round(time.monotonic()-t,2),'pass':ok,'eval_count':result.get('eval_count')}),flush=True)
                     if not ok: raise RuntimeError('semantic check failed')
             finally:
-                if termination_state is not None:
-                    termination_state['teardown'] = True
                 stop.set()
                 try:
                     if started:
@@ -73,24 +88,20 @@ def run(termination_state=None):
                         proc.wait(timeout=5)
                 if started and monitor.is_alive(): raise RuntimeError("watchdog did not stop")
                 if termination_state is not None and termination_state['pending']:
-                    raise SystemExit(128 + signal.SIGTERM)
-                if termination_state is not None:
-                    termination_state['teardown'] = False
+                    raise SystemExit(128 + termination_state['pending'])
 def run_with_termination_handler():
-    """Translate SIGTERM to cleanup in the main thread and restore the handler."""
+    """Record SIGTERM without interrupting process creation or cleanup."""
     previous = signal.getsignal(signal.SIGTERM)
-    state = {'teardown': False, 'pending': False}
+    state = {'pending': 0}
     def terminate(signum, frame):
-        if state['teardown']:
-            state['pending'] = True
-            return
-        signal.signal(signal.SIGTERM, signal.SIG_IGN)
-        raise SystemExit(128 + signum)
+        state['pending'] = signum
     signal.signal(signal.SIGTERM, terminate)
     try:
         run(state)
     finally:
         signal.signal(signal.SIGTERM, previous)
+    if state['pending']:
+        raise SystemExit(128 + state['pending'])
 
 if __name__=='__main__':
     import sys
