@@ -1,0 +1,309 @@
+"""Claim-bound DNSFilter source staging with disposable synthetic credentials."""
+from contextlib import contextmanager
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase, main
+from unittest.mock import patch
+import os
+import shutil
+import subprocess
+import sys
+import textwrap
+import unittest
+
+from tools import provider_secret_lifecycle as lifecycle
+from tools import jason_boot_recovery as boot
+from tools.pmv4_teams_objective_store import RootObjectiveStore, _atomic_json
+
+
+class ClaimBoundSource(TestCase):
+    def setUp(self):
+        self.temp = TemporaryDirectory(prefix='dnsfilter-stage-', dir='/tmp')
+        self.addCleanup(self.temp.cleanup)
+        root = Path(self.temp.name)
+        self.store_dir = root/'objectives'; self.store_dir.mkdir(mode=0o700)
+        self.credential_dir = root/'credentials'; self.credential_dir.mkdir(mode=0o700)
+        self.source = self.credential_dir/'secret-id'
+        self.source.write_text('synthetic-old\n'); self.source.chmod(0o600)
+        role = self.credential_dir/'role-id'; role.write_text('synthetic-role\n'); role.chmod(0o600)
+        self.store = RootObjectiveStore(root=self.store_dir, production=False)
+        self.approval = 'planapproval-'+'1'*32
+        plan = self.store_dir/self.approval; plan.mkdir(mode=0o700)
+        args = {'action_id':'RECOVER-EXACT-DNSFILTER-IDENTITY',
+                'scope_schema_id':'dnsfilter-identity-recovery-v1', 'candidate_sha':'1'*40,
+                'rollback_sha':'2'*40, 'native_profile_sha256':'3'*64,
+                'scope_sha256':'4'*64, 'manifest_sha256':'5'*64}
+        self.claim = {'approval_id':self.approval, 'step_index':0, 'claim_id':'a'*64,
+                      'plan_fingerprint':'b'*64, 'owner_evidence_sha256':'c'*64,
+                      'step_material':{'capability_name':'identity.dnsfilter.recover',
+                                       'capability_version':'1.0.0','arguments':args}}
+        intent = {'schema_version':'1.0','approval_id':self.approval,'step_index':0,
+                  'claim_id':'a'*64,'plan_fingerprint':'b'*64,'owner_evidence_sha256':'c'*64,
+                  'capability_name':'identity.dnsfilter.recover','capability_version':'1.0.0',
+                  **args,'status':'creation_reserved_outcome_unknown'}
+        _atomic_json(plan/'claim-0.json',self.claim)
+        _atomic_json(plan/'dnsfilter-create-intent-0.json',intent)
+        spec = dict(lifecycle.base.PROVIDERS['dnsfilter'], credential_dir=self.credential_dir,
+                    credential_uid=os.getuid(), credential_gid=os.getgid(),
+                    credential_dir_mode=0o700, credential_file_mode=0o600)
+        self.spec_patch = patch.dict(lifecycle.base.PROVIDERS, {'dnsfilter':spec})
+        self.spec_patch.start(); self.addCleanup(self.spec_patch.stop)
+        self.lock_held = False
+        @contextmanager
+        def lock():
+            self.assertFalse(self.lock_held)
+            self.lock_held = True
+            try: yield
+            finally: self.lock_held = False
+        self.lock_patch = patch.object(boot, 'runtime_recovery_transaction', side_effect=lock)
+        self.lock_patch.start(); self.addCleanup(self.lock_patch.stop)
+        self.validation_calls = []
+        def validate(**kwargs):
+            self.assertTrue(self.lock_held)
+            self.validation_calls.append(kwargs['secret_id'])
+            return True
+        self.validation_patch = patch.object(lifecycle, 'verify_dnsfilter_replacement', side_effect=validate)
+        self.validation_patch.start(); self.addCleanup(self.validation_patch.stop)
+        self.auth_calls = 0
+
+    def reauthorize(self):
+        self.assertTrue(self.lock_held)
+        self.auth_calls += 1
+        return {**self.claim, 'already_verified':False, 'readback_only':True}
+
+    def inode(self):
+        info = self.source.stat()
+        return (info.st_dev, info.st_ino)
+
+    def stage(self, **kwargs):
+        return lifecycle.stage_dnsfilter_source_from_claim(store=self.store, claim=self.claim,
+            reauthorize=self.reauthorize, expected_source_identity=self.inode(), **kwargs)
+
+    def test_stage_and_conditional_restore_never_claim_service_rollback(self):
+        result = self.stage(replacement='synthetic-new')
+        self.assertEqual(self.source.read_text(),'synthetic-new\n')
+        self.assertEqual(result['status'],'source_staged_unverified')
+        self.assertFalse(result['old_identity_revoked'])
+        self.assertFalse(result['component_mounts_verified'])
+        snapshot = list(self.credential_dir.glob('.dnsfilter-recovery-*-before'))
+        self.assertEqual(len(snapshot),1)
+        self.assertEqual(snapshot[0].stat().st_mode & 0o777,0o600)
+        self.assertEqual(snapshot[0].read_text(),'synthetic-old\n')
+        result = self.stage(rollback=True)
+        self.assertEqual(self.source.read_text(),'synthetic-old\n')
+        self.assertEqual(result['status'],'source_restored_unverified')
+        self.assertEqual(self.validation_calls,['synthetic-new','synthetic-old'])
+        self.assertFalse(self.lock_held)
+
+    def test_both_mounts_read_under_original_claim_and_host_lock(self):
+        ids = {boot.RUNTIME_CONTAINER:'a'*64, boot.MCP_CONTAINER:'b'*64}
+        seen = []
+        def observe(component, identity):
+            self.assertTrue(self.lock_held)
+            seen.append((component,identity))
+            return component == boot.RUNTIME_CONTAINER
+        with patch.object(boot,'DNSFILTER_SECRET_SOURCE',self.source), \
+             patch.object(boot,'dnsfilter_credential_mount_current',side_effect=observe):
+            result = lifecycle.read_dnsfilter_mounts_from_claim(
+                store=self.store, claim=self.claim, reauthorize=self.reauthorize,
+                expected_source_identity=self.inode(), expected_container_ids=ids)
+        self.assertEqual(result['status'],'mounts_not_current')
+        self.assertTrue(result['runtime_current'])
+        self.assertFalse(result['mcp_current'])
+        self.assertFalse(result['native_receipt_verified'])
+        self.assertFalse(result['old_identity_revoked'])
+        self.assertEqual(seen,[(boot.RUNTIME_CONTAINER,'a'*64),(boot.MCP_CONTAINER,'b'*64)])
+
+    def test_mount_readback_denies_source_drift_and_changed_claim(self):
+        ids = {boot.RUNTIME_CONTAINER:'a'*64, boot.MCP_CONTAINER:'b'*64}
+        changed = []
+        def drift(component, identity):
+            if not changed:
+                other = self.credential_dir/'foreign'
+                other.write_text('foreign\n'); other.replace(self.source)
+                changed.append(True)
+            return True
+        with patch.object(boot,'DNSFILTER_SECRET_SOURCE',self.source), \
+             patch.object(boot,'dnsfilter_credential_mount_current',side_effect=drift):
+            with self.assertRaisesRegex(lifecycle.LifecycleError,'SOURCE_IDENTITY_CHANGED'):
+                lifecycle.read_dnsfilter_mounts_from_claim(
+                    store=self.store, claim=self.claim, reauthorize=self.reauthorize,
+                    expected_source_identity=self.inode(), expected_container_ids=ids)
+        with patch.object(boot,'DNSFILTER_SECRET_SOURCE',self.source):
+            with self.assertRaisesRegex(lifecycle.LifecycleError,'CLAIM_CHANGED'):
+                lifecycle.read_dnsfilter_mounts_from_claim(
+                    store=self.store, claim=self.claim,
+                    reauthorize=lambda:dict(self.claim,claim_id='f'*64),
+                    expected_source_identity=self.inode(), expected_container_ids=ids)
+
+    def test_invalid_replacement_or_old_identity_cannot_replace_source(self):
+        lifecycle.verify_dnsfilter_replacement.side_effect = lambda **_: False
+        with self.assertRaisesRegex(lifecycle.LifecycleError,'NOT_VERIFIED'):
+            self.stage(replacement='synthetic-new')
+        self.assertEqual(self.source.read_text(),'synthetic-old\n')
+        lifecycle.verify_dnsfilter_replacement.side_effect = lambda **_: True
+        self.stage(replacement='synthetic-new')
+        lifecycle.verify_dnsfilter_replacement.side_effect = lambda **_: False
+        with self.assertRaisesRegex(lifecycle.LifecycleError,'NOT_VERIFIED'):
+            self.stage(rollback=True)
+        self.assertEqual(self.source.read_text(),'synthetic-new\n')
+
+    def test_foreign_source_and_reauthorization_denied(self):
+        stale = self.inode()
+        self.source.unlink(); self.source.write_text('foreign\n'); self.source.chmod(0o600)
+        with self.assertRaisesRegex(lifecycle.LifecycleError,'SOURCE_IDENTITY_CHANGED'):
+            lifecycle.stage_dnsfilter_source_from_claim(store=self.store, claim=self.claim,
+                reauthorize=self.reauthorize, expected_source_identity=stale, replacement='synthetic-new')
+        with self.assertRaisesRegex(lifecycle.LifecycleError,'CLAIM_CHANGED'):
+            lifecycle.stage_dnsfilter_source_from_claim(store=self.store, claim=self.claim,
+                reauthorize=lambda:dict(self.claim,claim_id='f'*64), expected_source_identity=self.inode(),
+                replacement='synthetic-new')
+        self.assertEqual(self.source.read_text(),'foreign\n')
+
+    def test_external_source_change_blocks_rollback(self):
+        self.stage(replacement='synthetic-new')
+        self.source.write_text('foreign\n')
+        with self.assertRaisesRegex(lifecycle.LifecycleError,'SOURCE_CHANGED'):
+            self.stage(rollback=True)
+        self.assertEqual(self.source.read_text(),'foreign\n')
+
+    def test_changed_claim_after_snapshot_blocks_replacement(self):
+        def revoked():
+            current = self.reauthorize()
+            if self.auth_calls == 4:
+                current['claim_id'] = 'f'*64
+            return current
+        with self.assertRaisesRegex(lifecycle.LifecycleError,'CLAIM_CHANGED'):
+            lifecycle.stage_dnsfilter_source_from_claim(store=self.store, claim=self.claim,
+                reauthorize=revoked, expected_source_identity=self.inode(), replacement='synthetic-new')
+        self.assertEqual(self.source.read_text(),'synthetic-old\n')
+        self.assertTrue(list(self.credential_dir.glob('.dnsfilter-recovery-*-before')))
+
+    def test_changed_retained_candidate_blocks_replacement(self):
+        def changed():
+            current = self.reauthorize()
+            if self.auth_calls == 3:
+                candidate = next(self.credential_dir.glob('.dnsfilter-recovery-*-candidate'))
+                candidate.write_text('foreign\n')
+            return current
+        with self.assertRaisesRegex(lifecycle.LifecycleError,'RETAINED_IDENTITY_CHANGED'):
+            lifecycle.stage_dnsfilter_source_from_claim(store=self.store, claim=self.claim,
+                reauthorize=changed, expected_source_identity=self.inode(), replacement='synthetic-new')
+        self.assertEqual(self.source.read_text(),'synthetic-old\n')
+
+    def test_failure_after_replace_retains_snapshots_for_conditional_restore(self):
+        real_fsync = os.fsync
+        def fail_after_replace(fd):
+            if self.source.read_bytes() == b'synthetic-new\n':
+                raise OSError('synthetic directory sync failure')
+            return real_fsync(fd)
+        with patch.object(lifecycle.os,'fsync',side_effect=fail_after_replace):
+            with self.assertRaisesRegex(OSError,'synthetic'):
+                self.stage(replacement='synthetic-new')
+        self.assertEqual(self.source.read_text(),'synthetic-new\n')
+        self.assertTrue(list(self.credential_dir.glob('.dnsfilter-recovery-*-before')))
+        self.assertTrue(list(self.credential_dir.glob('.dnsfilter-recovery-*-candidate')))
+        result = self.stage(rollback=True)
+        self.assertEqual(result['status'],'source_restored_unverified')
+        self.assertEqual(self.source.read_text(),'synthetic-old\n')
+
+    def test_each_durable_write_failure_never_revokes_or_claims_success(self):
+        for fail_at in range(1, 8):
+            with self.subTest(fsync=fail_at):
+                case = ClaimBoundSource('test_stage_and_conditional_restore_never_claim_service_rollback')
+                case.setUp()
+                try:
+                    actual_fsync = os.fsync
+                    count = []
+                    def fail_selected(fd):
+                        count.append(fd)
+                        if len(count) == fail_at:
+                            raise OSError('synthetic sync failure')
+                        return actual_fsync(fd)
+                    with patch.object(lifecycle.os,'fsync',side_effect=fail_selected), \
+                         patch.object(lifecycle,'_revoke_secret_id_accessor',
+                                      side_effect=AssertionError('unexpected revocation')) as revoke:
+                        with self.assertRaisesRegex(OSError,'synthetic sync failure'):
+                            case.stage(replacement='synthetic-new')
+                        revoke.assert_not_called()
+                    self.assertEqual(case.source.read_text(),
+                        'synthetic-new\n' if fail_at == 7 else 'synthetic-old\n')
+                    if fail_at == 7:
+                        restored = case.stage(rollback=True)
+                        self.assertEqual(restored['status'],'source_restored_unverified')
+                        self.assertEqual(case.source.read_text(),'synthetic-old\n')
+                finally:
+                    case.doCleanups()
+
+    def test_symlink_or_unsafe_mode_denied(self):
+        self.source.chmod(0o644)
+        with self.assertRaisesRegex(lifecycle.LifecycleError,'FILE_INVALID'):
+            self.stage(replacement='synthetic-new')
+        self.source.unlink(); self.source.symlink_to(self.credential_dir/'role-id')
+        with self.assertRaises(OSError):
+            lifecycle.stage_dnsfilter_source_from_claim(store=self.store, claim=self.claim,
+                reauthorize=self.reauthorize, expected_source_identity=(0,0), replacement='synthetic-new')
+
+
+@unittest.skipUnless(os.environ.get('JASON_TEST_BIND_MOUNTS') == '1',
+                     'requires explicitly enabled disposable mount namespace')
+class InterruptedMountIntegration(TestCase):
+    def test_source_and_each_mount_interruption_restore_without_claiming_completion(self):
+        unshare = shutil.which('unshare')
+        if unshare is None:
+            self.skipTest('unshare unavailable')
+        script = textwrap.dedent('''
+            import os, subprocess
+            from pathlib import Path
+            from unittest.mock import patch
+            from tools import provider_secret_lifecycle as lifecycle
+            from tools.pmv4_teams_objective_store import RootObjectiveStore
+            from tools.tests.test_dnsfilter_claim_bound_source import ClaimBoundSource
+            def command(*args):
+                subprocess.run(args,check=True,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
+            command('mount','--make-rprivate','/')
+            for interruption in ('source','runtime','mcp','verified'):
+                case=ClaimBoundSource('test_stage_and_conditional_restore_never_claim_service_rollback')
+                case.setUp()
+                runtime=case.credential_dir/'synthetic-runtime-mount'
+                mcp=case.credential_dir/'synthetic-mcp-mount'
+                runtime.touch(); mcp.touch()
+                for target in (runtime,mcp): command('mount','--bind',str(case.source),str(target))
+                try:
+                    with patch.object(lifecycle,'_revoke_secret_id_accessor',
+                                      side_effect=AssertionError('premature revocation')):
+                        staged=case.stage(replacement='synthetic-new')
+                        assert staged['status']=='source_staged_unverified'
+                        assert not lifecycle.mounted_file_matches_source(case.source,runtime)
+                        assert not lifecycle.mounted_file_matches_source(case.source,mcp)
+                        if interruption in ('runtime','mcp','verified'):
+                            command('umount',str(runtime)); command('mount','--bind',str(case.source),str(runtime))
+                            assert lifecycle.mounted_file_matches_source(case.source,runtime)
+                            assert not lifecycle.mounted_file_matches_source(case.source,mcp)
+                        if interruption in ('mcp','verified'):
+                            command('umount',str(mcp)); command('mount','--bind',str(case.source),str(mcp))
+                            assert lifecycle.mounted_file_matches_source(case.source,runtime)
+                            assert lifecycle.mounted_file_matches_source(case.source,mcp)
+                        # Reconstruct the existing store as a cold-start fixture.
+                        case.store=RootObjectiveStore(root=case.store_dir,production=False)
+                        restored=case.stage(rollback=True)
+                        assert restored['status']=='source_restored_unverified'
+                        assert not restored['old_identity_revoked']
+                        assert not restored['component_mounts_verified']
+                        for target in (runtime,mcp):
+                            command('umount',str(target)); command('mount','--bind',str(case.source),str(target))
+                            assert lifecycle.mounted_file_matches_source(case.source,target)
+                        assert case.source.read_text()=='synthetic-old\\n'
+                finally:
+                    for target in (runtime,mcp): command('umount',str(target))
+                    case.doCleanups()
+            print('CLAIM_BOUND_INTERRUPTION_FIXTURE=PASS')
+        ''')
+        env = {'PATH':os.defpath, 'LANG':'C.UTF-8', 'PYTHONPATH':os.environ.get('PYTHONPATH','')}
+        result = subprocess.run([unshare,'--user','--map-root-user','--mount',sys.executable,'-B','-c',script],
+                                env=env,capture_output=True,text=True,timeout=30)
+        self.assertEqual(result.returncode,0,result.stderr)
+        self.assertIn('CLAIM_BOUND_INTERRUPTION_FIXTURE=PASS',result.stdout)
+
+
+if __name__ == '__main__': main()

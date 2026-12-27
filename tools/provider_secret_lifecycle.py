@@ -3,8 +3,11 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import hmac
 import json
 import os
+import re
+import secrets
 import stat
 import sys
 from datetime import datetime, timedelta, timezone
@@ -110,6 +113,237 @@ def verify_dnsfilter_replacement(*, address: str, role_id: str, secret_id: str) 
                 valid = False
         token = ""
     return valid
+
+
+def _dnsfilter_claim_guard(store: Any, claim: Mapping[str, Any], reauthorize: Any):
+    """Recheck the original signed claim and its Root-custodied intent."""
+    from tools.pmv4_teams_objective_store import RootObjectiveStore
+    fields = ("approval_id", "step_index", "claim_id", "plan_fingerprint",
+              "owner_evidence_sha256", "step_material")
+    if (not isinstance(store, RootObjectiveStore) or not isinstance(claim, Mapping)
+            or not callable(reauthorize)
+            or any(key not in claim for key in fields)
+            or not isinstance(claim.get("claim_id"), str)
+            or re.fullmatch(r"[0-9a-f]{64}", claim["claim_id"]) is None
+            or type(claim.get("step_index")) is not int or not 0 <= claim["step_index"] < 12):
+        raise LifecycleError("DNSFILTER_CLAIM_INVALID")
+    reference = {key: claim[key] for key in fields}
+    plan = store._plan(reference["approval_id"])
+    index = reference["step_index"]
+    args = reference["step_material"].get("arguments", {}) if isinstance(reference["step_material"], dict) else {}
+    expected_intent = {
+        "schema_version": "1.0", "approval_id": reference["approval_id"],
+        "step_index": index, "claim_id": reference["claim_id"],
+        "plan_fingerprint": reference["plan_fingerprint"],
+        "owner_evidence_sha256": reference["owner_evidence_sha256"],
+        "capability_name": "identity.dnsfilter.recover", "capability_version": "1.0.0",
+        "action_id": "RECOVER-EXACT-DNSFILTER-IDENTITY",
+        "scope_schema_id": "dnsfilter-identity-recovery-v1",
+        "candidate_sha": args.get("candidate_sha"), "rollback_sha": args.get("rollback_sha"),
+        "native_profile_sha256": args.get("native_profile_sha256"),
+        "scope_sha256": args.get("scope_sha256"), "manifest_sha256": args.get("manifest_sha256"),
+        "status": "creation_reserved_outcome_unknown",
+    }
+
+    def authorized() -> None:
+        current = reauthorize()
+        if (not isinstance(current, Mapping) or any(current.get(key) != reference[key] for key in fields)
+                or current.get("already_verified") is True):
+            raise LifecycleError("DNSFILTER_CLAIM_CHANGED")
+        with store._locked(plan):
+            retained = store._read(plan / ("claim-" + str(index) + ".json"))
+            intent = store._read(plan / ("dnsfilter-create-intent-" + str(index) + ".json"))
+            if (retained != reference or intent != expected_intent
+                    or any(plan.glob("not-started-*.json")) or any(plan.glob("rolled-back-*.json"))
+                    or os.path.lexists(plan / ("outcome-" + str(index) + ".json"))):
+                raise LifecycleError("DNSFILTER_ORIGINAL_INTENT_CHANGED")
+
+    return reference, authorized
+
+
+def stage_dnsfilter_source_from_claim(*, store: Any, claim: Mapping[str, Any],
+                                      reauthorize: Any, expected_source_identity: tuple[int, int],
+                                      replacement: str | None = None,
+                                      rollback: bool = False) -> dict[str, Any]:
+    """Stage or conditionally restore the fixed source under the existing host lock.
+
+    Only an installed, independently admitted Root handler may call this. The
+    claim's durable creation intent must already exist. Before-images remain in
+    the existing private credential directory for governed cold reconciliation.
+    The source device/inode must come from independently trusted host evidence;
+    this function does not authenticate that evidence or register a handler.
+    This function never revokes an accessor, refreshes a component, creates a
+    terminal receipt, or claims a successful service rollback.
+    """
+    from tools import jason_boot_recovery as boot
+
+    reference, authorized = _dnsfilter_claim_guard(store, claim, reauthorize)
+    if (type(rollback) is not bool or not isinstance(expected_source_identity, tuple)
+            or len(expected_source_identity) != 2
+            or any(type(value) is not int or value < 0 for value in expected_source_identity)):
+        raise LifecycleError("DNSFILTER_SOURCE_EVIDENCE_INVALID")
+    if not rollback and (not isinstance(replacement, str) or not replacement
+                         or len(replacement) > 2048 or any(ord(c) < 33 or ord(c) > 126 for c in replacement)):
+        raise LifecycleError("DNSFILTER_REPLACEMENT_INVALID")
+    if rollback and replacement is not None:
+        raise LifecycleError("DNSFILTER_ROLLBACK_INPUT_INVALID")
+
+    uid, gid, dir_mode, file_mode = base.credential_permissions("dnsfilter")
+    directory = Path(base.PROVIDERS["dnsfilter"]["credential_dir"])
+    prefix = ".dnsfilter-recovery-" + reference["claim_id"]
+    before_name, candidate_name = prefix + "-before", prefix + "-candidate"
+    with boot.runtime_recovery_transaction():
+        authorized()
+        dfd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            dm = os.fstat(dfd)
+            linked = os.stat(directory, follow_symlinks=False)
+            if (not stat.S_ISDIR(dm.st_mode) or dm.st_uid != uid or dm.st_gid != gid
+                    or stat.S_IMODE(dm.st_mode) != dir_mode or directory.resolve(strict=True) != directory
+                    or (dm.st_dev, dm.st_ino) != (linked.st_dev, linked.st_ino)):
+                raise LifecycleError("DNSFILTER_DIRECTORY_UNTRUSTED")
+
+            def read(name: str, mode: int) -> tuple[bytes, tuple[int, int]]:
+                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
+                try:
+                    info, link = os.fstat(fd), os.stat(name, dir_fd=dfd, follow_symlinks=False)
+                    if (not stat.S_ISREG(info.st_mode) or info.st_uid != uid or info.st_gid != gid
+                            or stat.S_IMODE(info.st_mode) != mode or info.st_nlink != 1
+                            or not 0 < info.st_size <= 2049
+                            or (info.st_dev, info.st_ino) != (link.st_dev, link.st_ino)):
+                        raise LifecycleError("DNSFILTER_PROTECTED_FILE_INVALID")
+                    value = os.read(fd, 2050)
+                    after = os.fstat(fd)
+                    if len(value) != info.st_size or (after.st_size, after.st_mtime_ns, after.st_ctime_ns) != (
+                            info.st_size, info.st_mtime_ns, info.st_ctime_ns):
+                        raise LifecycleError("DNSFILTER_PROTECTED_FILE_CHANGED")
+                    return value, (info.st_dev, info.st_ino)
+                finally:
+                    os.close(fd)
+
+            def create(name: str, value: bytes, mode: int) -> None:
+                fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                             mode, dir_fd=dfd)
+                try:
+                    os.fchmod(fd, mode)
+                    os.fchown(fd, uid, gid)
+                    with os.fdopen(fd, "wb", closefd=False) as stream:
+                        stream.write(value); stream.flush(); os.fsync(stream.fileno())
+                finally:
+                    os.close(fd)
+                os.fsync(dfd)
+
+            role, role_inode = read("role-id", file_mode)
+            current, original_inode = read("secret-id", file_mode)
+            if original_inode != expected_source_identity:
+                raise LifecycleError("DNSFILTER_SOURCE_IDENTITY_CHANGED")
+            if rollback:
+                before, before_inode = read(before_name, 0o600)
+                candidate, candidate_inode = read(candidate_name, 0o600)
+                expected, desired = candidate, before
+            else:
+                expected, desired = current, (replacement + "\n").encode("ascii")
+                if hmac.compare_digest(expected, desired):
+                    raise LifecycleError("DNSFILTER_REPLACEMENT_UNCHANGED")
+            try:
+                role_value, desired_value = role.strip().decode("ascii"), desired.strip().decode("ascii")
+            except UnicodeDecodeError:
+                raise LifecycleError("DNSFILTER_IDENTITY_INVALID") from None
+            if not verify_dnsfilter_replacement(address=base.DEFAULT_ADDRESS, role_id=role_value,
+                                                secret_id=desired_value):
+                raise LifecycleError("DNSFILTER_REPLACEMENT_NOT_VERIFIED")
+            authorized()
+            if not rollback:
+                create(before_name, expected, 0o600)
+                create(candidate_name, desired, 0o600)
+                before, before_inode = read(before_name, 0o600)
+                candidate, candidate_inode = read(candidate_name, 0o600)
+                if not hmac.compare_digest(before, expected) or not hmac.compare_digest(candidate, desired):
+                    raise LifecycleError("DNSFILTER_RETAINED_IDENTITY_CHANGED")
+            latest, latest_inode = read("secret-id", file_mode)
+            if latest_inode != original_inode or not hmac.compare_digest(latest, expected):
+                raise LifecycleError("DNSFILTER_SOURCE_CHANGED")
+            authorized()
+            temp = prefix + "-stage-" + secrets.token_hex(12)
+            created_temp = False
+            try:
+                create(temp, desired, file_mode)
+                created_temp = True
+                latest, latest_inode = read("secret-id", file_mode)
+                if latest_inode != original_inode or not hmac.compare_digest(latest, expected):
+                    raise LifecycleError("DNSFILTER_SOURCE_CHANGED")
+                latest_role, latest_role_inode = read("role-id", file_mode)
+                latest_before, latest_before_inode = read(before_name, 0o600)
+                latest_candidate, latest_candidate_inode = read(candidate_name, 0o600)
+                if (latest_role_inode != role_inode or not hmac.compare_digest(latest_role, role)
+                        or latest_before_inode != before_inode or not hmac.compare_digest(latest_before, before)
+                        or latest_candidate_inode != candidate_inode
+                        or not hmac.compare_digest(latest_candidate, candidate)):
+                    raise LifecycleError("DNSFILTER_RETAINED_IDENTITY_CHANGED")
+                linked = os.stat(directory, follow_symlinks=False)
+                if (dm.st_dev, dm.st_ino) != (linked.st_dev, linked.st_ino):
+                    raise LifecycleError("DNSFILTER_DIRECTORY_CHANGED")
+                authorized()
+                os.replace(temp, "secret-id", src_dir_fd=dfd, dst_dir_fd=dfd)
+                os.fsync(dfd)
+                observed, observed_inode = read("secret-id", file_mode)
+                linked = os.stat(directory, follow_symlinks=False)
+                if (not hmac.compare_digest(observed, desired)
+                        or (dm.st_dev, dm.st_ino) != (linked.st_dev, linked.st_ino)):
+                    raise LifecycleError("DNSFILTER_SOURCE_READBACK_FAILED")
+            finally:
+                if created_temp:
+                    try: os.unlink(temp, dir_fd=dfd)
+                    except FileNotFoundError: pass
+        finally:
+            os.close(dfd)
+    return {"status": "source_restored_unverified" if rollback else "source_staged_unverified",
+            "source_device": observed_inode[0], "source_inode": observed_inode[1],
+            "old_identity_revoked": False, "component_mounts_verified": False}
+
+
+def read_dnsfilter_mounts_from_claim(*, store: Any, claim: Mapping[str, Any],
+                                    reauthorize: Any, expected_source_identity: tuple[int, int],
+                                    expected_container_ids: Mapping[str, str]) -> dict[str, Any]:
+    """Read both fixed mounts under the original claim and existing host locks.
+
+    The trusted handler must independently authenticate the expected source and
+    container identities. This is a mount observation only: it does not prove
+    health, provider behavior, terminal receipt, or authority to revoke.
+    """
+    from tools import jason_boot_recovery as boot
+    _, authorized = _dnsfilter_claim_guard(store, claim, reauthorize)
+    components = (boot.RUNTIME_CONTAINER, boot.MCP_CONTAINER)
+    if (not isinstance(expected_source_identity, tuple) or len(expected_source_identity) != 2
+            or any(type(value) is not int or value < 0 for value in expected_source_identity)
+            or not isinstance(expected_container_ids, Mapping)
+            or set(expected_container_ids) != set(components)
+            or Path(base.PROVIDERS["dnsfilter"]["credential_dir"]) / "secret-id" != boot.DNSFILTER_SECRET_SOURCE):
+        raise LifecycleError("DNSFILTER_MOUNT_EVIDENCE_INVALID")
+
+    def source_id():
+        info = os.lstat(boot.DNSFILTER_SECRET_SOURCE)
+        if not stat.S_ISREG(info.st_mode):
+            raise LifecycleError("DNSFILTER_SOURCE_IDENTITY_CHANGED")
+        return (info.st_dev, info.st_ino)
+
+    with boot.runtime_recovery_transaction():
+        authorized()
+        if source_id() != expected_source_identity:
+            raise LifecycleError("DNSFILTER_SOURCE_IDENTITY_CHANGED")
+        observed = {}
+        for component in components:
+            authorized()
+            observed[component] = boot.dnsfilter_credential_mount_current(
+                component, expected_container_ids[component])
+        authorized()
+        if source_id() != expected_source_identity:
+            raise LifecycleError("DNSFILTER_SOURCE_IDENTITY_CHANGED")
+        return {"status": "mounts_match_unverified" if all(observed.values()) else "mounts_not_current",
+                "runtime_current": observed[boot.RUNTIME_CONTAINER],
+                "mcp_current": observed[boot.MCP_CONTAINER],
+                "service_health_verified": False, "native_receipt_verified": False,
+                "old_identity_revoked": False}
 
 
 def _metadata(provider: str) -> dict[str, Any]:
