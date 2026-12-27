@@ -423,6 +423,8 @@ class RootObjectiveStore:
                  and re.fullmatch(r"[0-9a-f]{64}", args["native_profile_sha256"]) is not None
                  and isinstance(args.get("native_verifier_sha256"), str)
                  and re.fullmatch(r"[0-9a-f]{64}", args["native_verifier_sha256"]) is not None
+                 and isinstance(args.get("source_evidence_sha256"), str)
+                 and re.fullmatch(r"[0-9a-f]{64}", args["source_evidence_sha256"]) is not None
                  and isinstance(args.get("scope_sha256"), str)
                  and re.fullmatch(r"[0-9a-f]{64}", args["scope_sha256"]) is not None
                  and isinstance(args.get("manifest_sha256"), str)

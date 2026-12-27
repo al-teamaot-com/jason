@@ -103,6 +103,11 @@ class ClaimBoundSource(TestCase):
         self.assertEqual(self.source.read_text(), 'synthetic-old\n')
 
     def test_cold_store_stages_only_retained_generated_identity(self):
+        with boot.runtime_recovery_transaction():
+            digest, _ = lifecycle._dnsfilter_source_evidence(self.claim['step_material']['arguments'])
+        self.claim['step_material']['arguments']['source_evidence_sha256'] = digest
+        (self.store_dir/self.approval/'claim-0.json').unlink()
+        _atomic_json(self.store_dir/self.approval/'claim-0.json', self.claim)
         self.custody(('synthetic-new', 'synthetic-accessor'))
         self.store = RootObjectiveStore(root=self.store_dir, production=False)
         with patch.object(lifecycle, '_new_secret_id', side_effect=AssertionError('duplicate creation')), \
@@ -111,6 +116,18 @@ class ClaimBoundSource(TestCase):
         self.assertEqual(result['status'], 'source_staged_unverified')
         self.assertEqual(self.source.read_text(), 'synthetic-new\n')
         self.assertEqual(self.validation_calls, ['synthetic-new'])
+
+    def test_cold_stage_denies_source_evidence_drift(self):
+        with boot.runtime_recovery_transaction():
+            digest, _ = lifecycle._dnsfilter_source_evidence(self.claim['step_material']['arguments'])
+        self.claim['step_material']['arguments']['source_evidence_sha256'] = digest
+        (self.store_dir/self.approval/'claim-0.json').unlink()
+        _atomic_json(self.store_dir/self.approval/'claim-0.json', self.claim)
+        self.custody(('synthetic-new', 'synthetic-accessor'))
+        (self.credential_dir/'role-id').write_text('different-synthetic-role\n')
+        with self.assertRaisesRegex(lifecycle.LifecycleError, 'SOURCE_EVIDENCE_CHANGED'):
+            self.stage(use_retained_identity=True)
+        self.assertEqual(self.source.read_text(), 'synthetic-old\n')
 
     def test_generated_custody_interrupted_writes_fail_closed(self):
         for fail_at in (1, 2):

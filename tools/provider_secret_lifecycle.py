@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import hashlib
 import hmac
 import json
 import os
@@ -167,6 +168,53 @@ def _dnsfilter_claim_guard(store: Any, claim: Mapping[str, Any], reauthorize: An
     return reference, authorized
 
 
+def _dnsfilter_source_evidence(arguments: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
+    """Measure fixed source metadata, not credential contents; caller holds the host lock.
+
+    The returned digest is only evidence for comparison to an independently
+    approved profile. This function is not an approval or an issuance grant.
+    """
+    ids = [arguments.get("runtime_container_id"), arguments.get("mcp_container_id")]
+    if any(not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None for value in ids):
+        raise LifecycleError("DNSFILTER_CLAIMED_COMPONENT_IDENTITIES_REQUIRED")
+    uid, gid, dir_mode, file_mode = base.credential_permissions("dnsfilter")
+    directory = Path(base.PROVIDERS["dnsfilter"]["credential_dir"])
+    dfd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(dfd)
+        linked = os.stat(directory, follow_symlinks=False)
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or info.st_gid != gid
+                or stat.S_IMODE(info.st_mode) != dir_mode or directory.resolve(strict=True) != directory
+                or (info.st_dev, info.st_ino) != (linked.st_dev, linked.st_ino)):
+            raise LifecycleError("DNSFILTER_DIRECTORY_UNTRUSTED")
+        identities = {}
+        for name in ("role-id", "secret-id"):
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
+            try:
+                current = os.fstat(fd)
+                entry = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+                if (not stat.S_ISREG(current.st_mode) or current.st_uid != uid or current.st_gid != gid
+                        or stat.S_IMODE(current.st_mode) != file_mode or current.st_nlink != 1
+                        or not 0 < current.st_size <= 2049
+                        or (current.st_dev, current.st_ino) != (entry.st_dev, entry.st_ino)):
+                    raise LifecycleError("DNSFILTER_PROTECTED_FILE_INVALID")
+                identities[name] = [current.st_dev, current.st_ino, current.st_size,
+                                    current.st_mtime_ns, current.st_ctime_ns]
+            finally:
+                os.close(fd)
+        linked = os.stat(directory, follow_symlinks=False)
+        if (info.st_dev, info.st_ino) != (linked.st_dev, linked.st_ino):
+            raise LifecycleError("DNSFILTER_DIRECTORY_CHANGED")
+    finally:
+        os.close(dfd)
+    evidence = {"schema_version": "1.0", "provider": "dnsfilter.readonly",
+                "runtime_container_id": ids[0], "mcp_container_id": ids[1],
+                "source_identities": identities}
+    encoded = json.dumps(evidence, sort_keys=True, separators=(",", ":"),
+                         ensure_ascii=True, allow_nan=False).encode("ascii")
+    return hashlib.sha256(encoded).hexdigest(), evidence
+
+
 def _dnsfilter_custody(store: Any, claim: Mapping[str, Any], reauthorize: Any,
                        generated: tuple[str, str] | None = None) -> dict[str, str]:
     """Retain or re-read one generated identity; caller holds the host lock.
@@ -292,7 +340,14 @@ def stage_dnsfilter_source_from_claim(*, store: Any, claim: Mapping[str, Any],
     before_name, candidate_name = prefix + "-before", prefix + "-candidate"
     with boot.runtime_recovery_transaction():
         authorized()
+        measured = None
         if use_retained_identity:
+            digest, measured = _dnsfilter_source_evidence(reference["step_material"]["arguments"])
+            expected_evidence = reference["step_material"]["arguments"].get("source_evidence_sha256")
+            if (not isinstance(expected_evidence, str)
+                    or re.fullmatch(r"[0-9a-f]{64}", expected_evidence) is None
+                    or not hmac.compare_digest(digest, expected_evidence)):
+                raise LifecycleError("DNSFILTER_SOURCE_EVIDENCE_CHANGED")
             replacement = _dnsfilter_custody(store, claim, reauthorize)["secret_id"]
         dfd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
@@ -354,6 +409,9 @@ def stage_dnsfilter_source_from_claim(*, store: Any, claim: Mapping[str, Any],
 
             role, role_inode = read("role-id", file_mode)
             current, original_inode = read("secret-id", file_mode)
+            if measured is not None and (list(role_inode) != measured["source_identities"]["role-id"]
+                    or list(original_inode) != measured["source_identities"]["secret-id"]):
+                raise LifecycleError("DNSFILTER_SOURCE_EVIDENCE_CHANGED")
             if original_inode != expected_source_identity:
                 raise LifecycleError("DNSFILTER_SOURCE_IDENTITY_CHANGED")
             if rollback:

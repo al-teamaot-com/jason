@@ -31,6 +31,7 @@ class CreationReservation(TestCase):
                                    'candidate_sha': '1'*40, 'rollback_sha': '2'*40,
                                    'native_profile_sha256': '3'*64,
                                    'native_verifier_sha256': '6'*64,
+                                   'source_evidence_sha256': '7'*64,
                                    'scope_sha256': 'c'*64, 'manifest_sha256': 'd'*64}}
         self.claim = {'approval_id': self.approval, 'step_index': 0,
                       'plan_fingerprint': self.decision.plan_fingerprint,
@@ -82,6 +83,20 @@ class CreationReservation(TestCase):
         self.claim['step_material']['arguments']['action_id'] = 'OTHER'
         (self.plan/'claim-0.json').unlink()
         _atomic_json(self.plan/'claim-0.json', self.claim)
+        with self.assertRaisesRegex(TeamsObjectiveDenied, 'DNSFILTER_EXACT_CLAIM_REQUIRED'):
+            self.reserve()
+        self.assertFalse((self.plan/'dnsfilter-create-intent-0.json').exists())
+
+    def test_missing_source_evidence_denies_reservation(self):
+        self.step['arguments'].pop('source_evidence_sha256')
+        self.claim['claim_id'] = self.decision.claim_id(0, self.step)
+        (self.plan/'claim-0.json').unlink()
+        _atomic_json(self.plan/'claim-0.json', self.claim)
+        self.enrollment_patch.stop()
+        self.enrollment_patch = patch.object(self.store, '_enrollment',
+            return_value={'material': {'requests': [deepcopy(self.step)]}})
+        self.enrollment_patch.start()
+        self.addCleanup(self.enrollment_patch.stop)
         with self.assertRaisesRegex(TeamsObjectiveDenied, 'DNSFILTER_EXACT_CLAIM_REQUIRED'):
             self.reserve()
         self.assertFalse((self.plan/'dnsfilter-create-intent-0.json').exists())
