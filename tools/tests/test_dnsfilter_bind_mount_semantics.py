@@ -17,6 +17,7 @@ class BindMountSemantics(unittest.TestCase):
         fixture = textwrap.dedent('''
             import os, subprocess, tempfile
             from pathlib import Path
+            from tools.provider_secret_lifecycle import mounted_file_matches_source
             def command(*args):
                 subprocess.run(args, check=True, stdout=subprocess.DEVNULL,
                                stderr=subprocess.PIPE, text=True)
@@ -32,16 +33,24 @@ class BindMountSemantics(unittest.TestCase):
                 os.link(source, saved)
                 for target in (runtime, mcp): command('mount', '--bind', str(source), str(target))
                 try:
+                    assert mounted_file_matches_source(source, runtime)
+                    assert mounted_file_matches_source(source, mcp)
                     new.write_text('NEW'); os.replace(new, source)
                     assert (source.read_text(),runtime.read_text(),mcp.read_text()) == ('NEW','OLD','OLD')
                     assert identity(runtime) == identity(mcp) != identity(source)
+                    assert not mounted_file_matches_source(source, runtime)
+                    assert not mounted_file_matches_source(source, mcp)
                     command('umount',str(runtime)); command('mount','--bind',str(source),str(runtime))
                     assert (source.read_text(),runtime.read_text(),mcp.read_text()) == ('NEW','NEW','OLD')
                     assert identity(source) == identity(runtime) != identity(mcp)
+                    assert mounted_file_matches_source(source, runtime)
+                    assert not mounted_file_matches_source(source, mcp)
                     os.replace(saved, source)
                     command('umount',str(runtime)); command('mount','--bind',str(source),str(runtime))
                     assert (source.read_text(),runtime.read_text(),mcp.read_text()) == ('OLD','OLD','OLD')
                     assert identity(source) == identity(runtime) == identity(mcp)
+                    assert mounted_file_matches_source(source, runtime)
+                    assert mounted_file_matches_source(source, mcp)
                     new.write_text('NEW'); os.replace(new, source)
                     for target in (runtime, mcp):
                         command('umount',str(target)); command('mount','--bind',str(source),str(target))

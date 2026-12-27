@@ -5,6 +5,7 @@ import argparse
 import getpass
 import json
 import os
+import stat
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -35,6 +36,41 @@ ACTIONS = (
 
 class LifecycleError(RuntimeError):
     """Safe lifecycle error that must never contain secret values."""
+
+
+def mounted_file_matches_source(source: Path, mounted: Path) -> bool:
+    """Compare the actual mounted inode with its source without reading it.
+
+    The caller must separately establish trusted paths, the container/process
+    identity and its namespace, and hold the existing host transaction lock.
+    A match is not a credential, service-health, or authorization check.
+    """
+    def identity(info: os.stat_result) -> tuple[int, ...]:
+        return (info.st_dev, info.st_ino, info.st_mode, info.st_size,
+                info.st_mtime_ns, info.st_ctime_ns)
+
+    fds: list[int] = []
+    try:
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        for path in (source, mounted):
+            fd = os.open(path, flags)
+            fds.append(fd)
+        before = [os.fstat(fd) for fd in fds]
+        if not all(stat.S_ISREG(info.st_mode) for info in before):
+            return False
+        if (before[0].st_dev, before[0].st_ino) != (before[1].st_dev, before[1].st_ino):
+            return False
+        for path, fd, original in zip((source, mounted), fds, before):
+            if identity(os.fstat(fd)) != identity(original):
+                return False
+            if identity(os.stat(path, follow_symlinks=False)) != identity(original):
+                return False
+        return True
+    except (OSError, ValueError):
+        return False
+    finally:
+        for fd in fds:
+            os.close(fd)
 
 
 def _metadata(provider: str) -> dict[str, Any]:
@@ -156,6 +192,13 @@ def _write_rotation_metadata(provider: str, accessor: str) -> None:
 
 
 def rotate_identity(*, address: str, admin_token: str, provider: str) -> dict[str, Any]:
+    # DNSFilter uses separately bind-mounted files in Runtime and MCP. Replacing
+    # the source inode and revoking the old accessor here can strand both mounts.
+    # Its recovery needs a separately governed, verified host transaction.
+    if provider == "dnsfilter":
+        raise LifecycleError(
+            "DNSFilter identity rotation requires the governed recovery transaction."
+        )
     state = _credential_state(provider)
     if not state["artifacts_complete"]:
         raise LifecycleError("Provider AppRole artifacts are incomplete; use reactivate or create.")
