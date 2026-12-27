@@ -167,10 +167,99 @@ def _dnsfilter_claim_guard(store: Any, claim: Mapping[str, Any], reauthorize: An
     return reference, authorized
 
 
+def _dnsfilter_custody(store: Any, claim: Mapping[str, Any], reauthorize: Any,
+                       generated: tuple[str, str] | None = None) -> dict[str, str]:
+    """Retain or re-read one generated identity; caller holds the host lock.
+
+    The Root creation reservation is mandatory. A partial file is never
+    overwritten or interpreted as permission to create another identity.
+    This helper is internal and its return value must never be logged.
+    """
+    reference, authorized = _dnsfilter_claim_guard(store, claim, reauthorize)
+    authorized()
+    directory = Path(base.PROVIDERS["dnsfilter"]["credential_dir"])
+    uid, gid, mode, _ = base.credential_permissions("dnsfilter")
+    name = ".dnsfilter-recovery-" + reference["claim_id"] + "-generated"
+    dfd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        directory_info = os.fstat(dfd)
+        linked = os.stat(directory, follow_symlinks=False)
+        if (not stat.S_ISDIR(directory_info.st_mode) or directory_info.st_uid != uid
+                or directory_info.st_gid != gid or stat.S_IMODE(directory_info.st_mode) != mode
+                or directory.resolve(strict=True) != directory
+                or (directory_info.st_dev, directory_info.st_ino) != (linked.st_dev, linked.st_ino)):
+            raise LifecycleError("DNSFILTER_DIRECTORY_UNTRUSTED")
+        if generated is not None:
+            if (not isinstance(generated, tuple) or len(generated) != 2
+                    or any(not isinstance(v, str) or not 1 <= len(v) <= 2048
+                           or any(ord(c) < 33 or ord(c) > 126 for c in v) for v in generated)):
+                raise LifecycleError("DNSFILTER_GENERATED_IDENTITY_INVALID")
+            payload = {"schema_version": "1.0", "claim_id": reference["claim_id"],
+                       "secret_id": generated[0], "accessor": generated[1]}
+            data = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("ascii")
+            fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                         0o600, dir_fd=dfd)
+            try:
+                os.fchmod(fd, 0o600)
+                os.fchown(fd, uid, gid)
+                with os.fdopen(fd, "wb", closefd=False) as stream:
+                    stream.write(data)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+            finally:
+                os.close(fd)
+            os.fsync(dfd)
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
+        try:
+            info, link = os.fstat(fd), os.stat(name, dir_fd=dfd, follow_symlinks=False)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != uid or info.st_gid != gid
+                    or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1
+                    or not 0 < info.st_size <= 8192
+                    or (info.st_dev, info.st_ino) != (link.st_dev, link.st_ino)):
+                raise LifecycleError("DNSFILTER_CUSTODY_INVALID")
+            raw = os.read(fd, 8193)
+            after = os.fstat(fd)
+            if (len(raw) != info.st_size or (info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+                    != (after.st_size, after.st_mtime_ns, after.st_ctime_ns)):
+                raise LifecycleError("DNSFILTER_CUSTODY_CHANGED")
+            try:
+                result = json.loads(raw)
+            except (ValueError, UnicodeDecodeError):
+                raise LifecycleError("DNSFILTER_CUSTODY_INVALID") from None
+            if (not isinstance(result, dict) or set(result) != {"schema_version", "claim_id", "secret_id", "accessor"}
+                    or result["schema_version"] != "1.0" or result["claim_id"] != reference["claim_id"]
+                    or any(not isinstance(result[k], str) or not 1 <= len(result[k]) <= 2048
+                           or any(ord(c) < 33 or ord(c) > 126 for c in result[k])
+                           for k in ("secret_id", "accessor"))):
+                raise LifecycleError("DNSFILTER_CUSTODY_INVALID")
+            if json.dumps(result, sort_keys=True, separators=(",", ":")).encode("ascii") != raw:
+                raise LifecycleError("DNSFILTER_CUSTODY_INVALID")
+            os.fsync(fd)
+            os.fsync(dfd)
+            if generated is not None and (result["secret_id"], result["accessor"]) != generated:
+                raise LifecycleError("DNSFILTER_CUSTODY_CHANGED")
+            authorized()
+            linked = os.stat(directory, follow_symlinks=False)
+            latest = os.fstat(fd)
+            entry = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+            if (directory_info.st_dev, directory_info.st_ino) != (linked.st_dev, linked.st_ino):
+                raise LifecycleError("DNSFILTER_DIRECTORY_CHANGED")
+            if ((latest.st_dev, latest.st_ino, latest.st_size, latest.st_mtime_ns, latest.st_ctime_ns)
+                    != (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+                    or (entry.st_dev, entry.st_ino) != (info.st_dev, info.st_ino)):
+                raise LifecycleError("DNSFILTER_CUSTODY_CHANGED")
+            return result
+        finally:
+            os.close(fd)
+    finally:
+        os.close(dfd)
+
+
 def stage_dnsfilter_source_from_claim(*, store: Any, claim: Mapping[str, Any],
                                       reauthorize: Any, expected_source_identity: tuple[int, ...],
                                       replacement: str | None = None,
-                                      rollback: bool = False) -> dict[str, Any]:
+                                      rollback: bool = False,
+                                      use_retained_identity: bool = False) -> dict[str, Any]:
     """Stage or conditionally restore the fixed source under the existing host lock.
 
     Only an installed, independently admitted Root handler may call this. The
@@ -185,11 +274,13 @@ def stage_dnsfilter_source_from_claim(*, store: Any, claim: Mapping[str, Any],
     from tools import jason_boot_recovery as boot
 
     reference, authorized = _dnsfilter_claim_guard(store, claim, reauthorize)
-    if (type(rollback) is not bool or not isinstance(expected_source_identity, tuple)
+    if (type(rollback) is not bool or type(use_retained_identity) is not bool
+            or (use_retained_identity and (rollback or replacement is not None))
+            or not isinstance(expected_source_identity, tuple)
             or len(expected_source_identity) != 5
             or any(type(value) is not int or value < 0 for value in expected_source_identity)):
         raise LifecycleError("DNSFILTER_SOURCE_EVIDENCE_INVALID")
-    if not rollback and (not isinstance(replacement, str) or not replacement
+    if not rollback and not use_retained_identity and (not isinstance(replacement, str) or not replacement
                          or len(replacement) > 2048 or any(ord(c) < 33 or ord(c) > 126 for c in replacement)):
         raise LifecycleError("DNSFILTER_REPLACEMENT_INVALID")
     if rollback and replacement is not None:
@@ -201,6 +292,8 @@ def stage_dnsfilter_source_from_claim(*, store: Any, claim: Mapping[str, Any],
     before_name, candidate_name = prefix + "-before", prefix + "-candidate"
     with boot.runtime_recovery_transaction():
         authorized()
+        if use_retained_identity:
+            replacement = _dnsfilter_custody(store, claim, reauthorize)["secret_id"]
         dfd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             dm = os.fstat(dfd)
@@ -241,6 +334,24 @@ def stage_dnsfilter_source_from_claim(*, store: Any, claim: Mapping[str, Any],
                     os.close(fd)
                 os.fsync(dfd)
 
+            def retain(name: str, value: bytes) -> None:
+                try:
+                    create(name, value, 0o600)
+                except FileExistsError:
+                    retained, retained_inode = read(name, 0o600)
+                    if not hmac.compare_digest(retained, value):
+                        raise LifecycleError("DNSFILTER_RETAINED_IDENTITY_CHANGED") from None
+                    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
+                    try:
+                        info = os.fstat(fd)
+                        if (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
+                                info.st_ctime_ns) != retained_inode:
+                            raise LifecycleError("DNSFILTER_RETAINED_IDENTITY_CHANGED")
+                        os.fsync(fd)
+                    finally:
+                        os.close(fd)
+                    os.fsync(dfd)
+
             role, role_inode = read("role-id", file_mode)
             current, original_inode = read("secret-id", file_mode)
             if original_inode != expected_source_identity:
@@ -262,8 +373,8 @@ def stage_dnsfilter_source_from_claim(*, store: Any, claim: Mapping[str, Any],
                 raise LifecycleError("DNSFILTER_REPLACEMENT_NOT_VERIFIED")
             authorized()
             if not rollback:
-                create(before_name, expected, 0o600)
-                create(candidate_name, desired, 0o600)
+                retain(before_name, expected)
+                retain(candidate_name, desired)
                 before, before_inode = read(before_name, 0o600)
                 candidate, candidate_inode = read(candidate_name, 0o600)
                 if not hmac.compare_digest(before, expected) or not hmac.compare_digest(candidate, desired):

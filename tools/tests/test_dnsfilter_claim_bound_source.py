@@ -86,6 +86,106 @@ class ClaimBoundSource(TestCase):
         return lifecycle.stage_dnsfilter_source_from_claim(store=self.store, claim=self.claim,
             reauthorize=self.reauthorize, expected_source_identity=self.inode(), **kwargs)
 
+    def custody(self, generated=None):
+        with boot.runtime_recovery_transaction():
+            return lifecycle._dnsfilter_custody(self.store, self.claim, self.reauthorize, generated)
+
+    def test_generated_custody_survives_cold_store_and_denies_overwrite(self):
+        generated = ('synthetic-secret-id', 'synthetic-accessor')
+        result = self.custody(generated)
+        self.assertEqual((result['secret_id'], result['accessor']), generated)
+        retained = next(self.credential_dir.glob('.dnsfilter-recovery-*-generated'))
+        self.assertEqual(retained.stat().st_mode & 0o777, 0o600)
+        with self.assertRaises(FileExistsError):
+            self.custody(('other-secret', 'other-accessor'))
+        self.store = RootObjectiveStore(root=self.store_dir, production=False)
+        self.assertEqual(self.custody(), result)
+        self.assertEqual(self.source.read_text(), 'synthetic-old\n')
+
+    def test_cold_store_stages_only_retained_generated_identity(self):
+        self.custody(('synthetic-new', 'synthetic-accessor'))
+        self.store = RootObjectiveStore(root=self.store_dir, production=False)
+        with patch.object(lifecycle, '_new_secret_id', side_effect=AssertionError('duplicate creation')), \
+             patch.object(lifecycle, '_revoke_secret_id_accessor', side_effect=AssertionError('revocation')):
+            result = self.stage(use_retained_identity=True)
+        self.assertEqual(result['status'], 'source_staged_unverified')
+        self.assertEqual(self.source.read_text(), 'synthetic-new\n')
+        self.assertEqual(self.validation_calls, ['synthetic-new'])
+
+    def test_generated_custody_interrupted_writes_fail_closed(self):
+        for fail_at in (1, 2):
+            with self.subTest(fsync=fail_at):
+                case = ClaimBoundSource('test_stage_and_conditional_restore_never_claim_service_rollback')
+                case.setUp()
+                try:
+                    actual_fsync = os.fsync
+                    count = []
+                    def fail(fd):
+                        count.append(fd)
+                        if len(count) == fail_at:
+                            raise OSError('synthetic custody sync failure')
+                        return actual_fsync(fd)
+                    with patch.object(lifecycle.os, 'fsync', side_effect=fail), \
+                         patch.object(lifecycle, '_new_secret_id', side_effect=AssertionError('duplicate creation')), \
+                         patch.object(lifecycle, '_revoke_secret_id_accessor', side_effect=AssertionError('revocation')):
+                        with self.assertRaisesRegex(OSError, 'synthetic custody'):
+                            case.custody(('synthetic-secret-id', 'synthetic-accessor'))
+                        with self.assertRaises(FileExistsError):
+                            case.custody(('other-secret', 'other-accessor'))
+                        case.store = RootObjectiveStore(root=case.store_dir, production=False)
+                        self.assertEqual(case.custody()['accessor'], 'synthetic-accessor')
+                finally:
+                    case.doCleanups()
+
+    def test_generated_custody_rejects_partial_and_wrong_claim(self):
+        path = self.credential_dir / ('.dnsfilter-recovery-' + self.claim['claim_id'] + '-generated')
+        path.write_text('{'); path.chmod(0o600)
+        with self.assertRaisesRegex(lifecycle.LifecycleError, 'CUSTODY_INVALID'):
+            self.custody()
+        path.write_text('{"schema_version":"1.0","claim_id":"wrong",'
+                        '"secret_id":"synthetic","accessor":"synthetic"}')
+        with self.assertRaisesRegex(lifecycle.LifecycleError, 'CUSTODY_INVALID'):
+            self.custody()
+
+    def test_generated_custody_rejects_untrusted_file_and_changed_claim(self):
+        self.custody(('synthetic-new', 'synthetic-accessor'))
+        path = next(self.credential_dir.glob('.dnsfilter-recovery-*-generated'))
+        path.chmod(0o644)
+        with self.assertRaisesRegex(lifecycle.LifecycleError, 'CUSTODY_INVALID'):
+            self.custody()
+        path.unlink()
+        path.symlink_to(self.source)
+        with self.assertRaises(OSError):
+            self.custody()
+        with boot.runtime_recovery_transaction():
+            with self.assertRaisesRegex(lifecycle.LifecycleError, 'CLAIM_CHANGED'):
+                lifecycle._dnsfilter_custody(self.store, self.claim,
+                    lambda: dict(self.claim, claim_id='f'*64))
+
+    def test_snapshot_sync_interruptions_resume_without_duplicate_creation(self):
+        for fail_at in (1, 2, 3, 4):
+            with self.subTest(fsync=fail_at):
+                case = ClaimBoundSource('test_stage_and_conditional_restore_never_claim_service_rollback')
+                case.setUp()
+                try:
+                    actual_fsync = os.fsync
+                    count = []
+                    def fail(fd):
+                        count.append(fd)
+                        if len(count) == fail_at:
+                            raise OSError('synthetic snapshot sync failure')
+                        return actual_fsync(fd)
+                    with patch.object(lifecycle.os, 'fsync', side_effect=fail):
+                        with self.assertRaisesRegex(OSError, 'synthetic snapshot'):
+                            case.stage(replacement='synthetic-new')
+                    case.store = RootObjectiveStore(root=case.store_dir, production=False)
+                    with patch.object(lifecycle, '_new_secret_id', side_effect=AssertionError('duplicate creation')), \
+                         patch.object(lifecycle, '_revoke_secret_id_accessor', side_effect=AssertionError('revocation')):
+                        result = case.stage(replacement='synthetic-new')
+                    self.assertEqual(result['status'], 'source_staged_unverified')
+                    self.assertEqual(case.source.read_text(), 'synthetic-new\n')
+                finally:
+                    case.doCleanups()
     def test_stage_and_conditional_restore_never_claim_service_rollback(self):
         result = self.stage(replacement='synthetic-new')
         self.assertEqual(self.source.read_text(),'synthetic-new\n')
