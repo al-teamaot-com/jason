@@ -367,20 +367,22 @@ def _observe_claimed_dnsfilter_mounts(reference: Mapping[str, Any], authorized: 
             or Path(base.PROVIDERS["dnsfilter"]["credential_dir"]) / "secret-id" != boot.DNSFILTER_SECRET_SOURCE):
         raise LifecycleError("DNSFILTER_CLAIMED_COMPONENT_IDENTITIES_REQUIRED")
 
-    def source_identity():
-        info = os.lstat(boot.DNSFILTER_SECRET_SOURCE)
+    def source_identity(path):
+        info = os.lstat(path)
         if not stat.S_ISREG(info.st_mode):
             raise LifecycleError("DNSFILTER_SOURCE_IDENTITY_CHANGED")
         return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
 
     authorized()
-    source = source_identity()
+    source = source_identity(boot.DNSFILTER_SECRET_SOURCE)
+    role_source = source_identity(boot.DNSFILTER_ROLE_SOURCE)
     for component in (boot.RUNTIME_CONTAINER, boot.MCP_CONTAINER):
         authorized()
         if boot.dnsfilter_credential_mount_current(component, ids[component]) is not True:
             raise LifecycleError("DNSFILTER_MOUNT_NOT_CURRENT")
     authorized()
-    if source_identity() != source:
+    if (source_identity(boot.DNSFILTER_SECRET_SOURCE) != source
+            or source_identity(boot.DNSFILTER_ROLE_SOURCE) != role_source):
         raise LifecycleError("DNSFILTER_SOURCE_IDENTITY_CHANGED")
     return {"schema_version": "1.0", "kind": "dnsfilter-mount-observation",
             "approval_id": reference["approval_id"], "step_index": reference["step_index"],
@@ -390,7 +392,7 @@ def _observe_claimed_dnsfilter_mounts(reference: Mapping[str, Any], authorized: 
             "native_profile_sha256": args["native_profile_sha256"],
             "native_verifier_sha256": args["native_verifier_sha256"],
             "candidate_sha": args["candidate_sha"], "rollback_sha": args["rollback_sha"],
-            "source_identity": source, "container_ids": ids,
+            "source_identity": source, "role_source_identity": role_source, "container_ids": ids,
             "terminal": False}
 
 

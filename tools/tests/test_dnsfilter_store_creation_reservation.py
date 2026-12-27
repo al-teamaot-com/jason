@@ -202,12 +202,14 @@ class SignedCreationReservation(TestCase):
             directory.mkdir(mode=0o700)
             source=directory/'secret-id'
             source.write_text('synthetic-secret\n')
+            role=directory/'role-id'; role.write_text('synthetic-role\n')
             spec=dict(lifecycle.base.PROVIDERS['dnsfilter'],credential_dir=directory)
             def reauthorize():
                 return store.claim(approval_id=approval,step_index=0,signed_envelope=envelope,
                     at=now,verify_ports=ports,native_preflight=lambda *_:True,readback_only=True)
             with patch.dict(lifecycle.base.PROVIDERS,{'dnsfilter':spec}), \
                  patch.object(boot,'DNSFILTER_SECRET_SOURCE',source), \
+                 patch.object(boot,'DNSFILTER_ROLE_SOURCE',role), \
                  patch.object(boot,'runtime_recovery_transaction',return_value=nullcontext()), \
                  patch.object(boot,'dnsfilter_credential_mount_current',return_value=True):
                 recorded=lifecycle.record_dnsfilter_mount_observation(

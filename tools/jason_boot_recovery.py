@@ -53,6 +53,8 @@ STAGED_ROOT = Path("/run/jason-runtime-credentials")
 RUNTIME_SECRETS_ROOT = Path("/run/jason-secrets")
 DNSFILTER_SECRET_SOURCE = Path("/var/lib/jason/runtime-secrets/openbao/dnsfilter-read-approle/secret-id")
 DNSFILTER_SECRET_DESTINATION = "/run/jason-secrets/openbao/dnsfilter/secret_id"
+DNSFILTER_ROLE_SOURCE = Path("/var/lib/jason/runtime-secrets/openbao/dnsfilter-read-approle/role-id")
+DNSFILTER_ROLE_DESTINATION = "/run/jason-secrets/openbao/dnsfilter/role_id"
 
 
 class RecoveryError(RuntimeError):
@@ -320,19 +322,25 @@ def runtime_credential_mounts_current(identity: str) -> bool:
 
 
 def dnsfilter_credential_mount_current(component: str, expected_id: str) -> bool:
-    """Read the actual fixed container mount; caller must hold both host locks.
+    """Read both actual fixed credential mounts; caller must hold both host locks.
 
     This read-only primitive does not establish approval, credential validity,
     independent receipt custody, or component health. The expected container ID
     must come from a separately authenticated, reviewed transaction scope.
     """
+    return (_dnsfilter_fixed_mount_current(component, expected_id, DNSFILTER_SECRET_SOURCE,
+                                            DNSFILTER_SECRET_DESTINATION)
+            and _dnsfilter_fixed_mount_current(component, expected_id, DNSFILTER_ROLE_SOURCE,
+                                                DNSFILTER_ROLE_DESTINATION))
+
+
+def _dnsfilter_fixed_mount_current(component: str, expected_id: str, source: Path, destination: str) -> bool:
+    """Internal fixed-pair probe; not an externally selectable mount API."""
     if component not in (RUNTIME_CONTAINER, MCP_CONTAINER):
         raise RecoveryError("unregistered DNSFilter component")
     if (not isinstance(expected_id, str) or len(expected_id) != 64
             or any(ch not in "0123456789abcdef" for ch in expected_id)):
         raise RecoveryError("invalid DNSFilter component identity")
-    source = DNSFILTER_SECRET_SOURCE
-
     def source_identity():
         info = os.lstat(source)
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_gid != 1000
@@ -356,16 +364,16 @@ def dnsfilter_credential_mount_current(component: str, expected_id: str) -> bool
         if not isinstance(mounts, list):
             raise RecoveryError("DNSFilter mount topology invalid")
         matches = [m for m in mounts if isinstance(m, dict) and
-                   (m.get("Source") == str(source) or m.get("Destination") == DNSFILTER_SECRET_DESTINATION)]
+                   (m.get("Source") == str(source) or m.get("Destination") == destination)]
         if (len(matches) != 1 or matches[0].get("Source") != str(source)
-                or matches[0].get("Destination") != DNSFILTER_SECRET_DESTINATION
+                or matches[0].get("Destination") != destination
                 or matches[0].get("Type") != "bind" or matches[0].get("RW") is not False):
             raise RecoveryError("DNSFilter mount topology invalid")
         return (info.get("Id"), info.get("Image"), state["Pid"], state["StartedAt"], matches[0])
 
     before_source = source_identity()
     before_container = checked_container()
-    mounted = Path("/proc") / str(before_container[2]) / "root" / DNSFILTER_SECRET_DESTINATION.lstrip("/")
+    mounted = Path("/proc") / str(before_container[2]) / "root" / destination.lstrip("/")
 
     def mounted_identity():
         info = os.lstat(mounted)
@@ -403,18 +411,20 @@ def inspect_dnsfilter_mount_receipt_under_plan_lock(claim: dict, receipt: dict) 
     ids = {RUNTIME_CONTAINER: args.get("runtime_container_id"),
            MCP_CONTAINER: args.get("mcp_container_id")}
 
-    def identity():
-        info = os.lstat(DNSFILTER_SECRET_SOURCE)
+    def identity(path):
+        info = os.lstat(path)
         if not stat.S_ISREG(info.st_mode):
             raise RecoveryError("DNSFilter source identity invalid")
         return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
 
     with runtime_recovery_transaction():
-        source = identity()
+        source = identity(DNSFILTER_SECRET_SOURCE)
+        role_source = identity(DNSFILTER_ROLE_SOURCE)
         for component in (RUNTIME_CONTAINER, MCP_CONTAINER):
             if dnsfilter_credential_mount_current(component, ids[component]) is not True:
                 return False
-        if identity() != source:
+        if (identity(DNSFILTER_SECRET_SOURCE) != source
+                or identity(DNSFILTER_ROLE_SOURCE) != role_source):
             raise RecoveryError("DNSFilter source changed during receipt verification")
         try:
             expected = {"schema_version": "1.0", "kind": "dnsfilter-mount-observation",
@@ -425,7 +435,8 @@ def inspect_dnsfilter_mount_receipt_under_plan_lock(claim: dict, receipt: dict) 
                 "native_profile_sha256": args["native_profile_sha256"],
                 "native_verifier_sha256": args["native_verifier_sha256"],
                 "candidate_sha": args["candidate_sha"], "rollback_sha": args["rollback_sha"],
-                "source_identity": source, "container_ids": ids, "terminal": False}
+                "source_identity": source, "role_source_identity": role_source,
+                "container_ids": ids, "terminal": False}
         except KeyError:
             return False
         return receipt == expected

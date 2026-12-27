@@ -28,6 +28,8 @@ class ClaimBoundSource(TestCase):
         self.source = self.credential_dir/'secret-id'
         self.source.write_text('synthetic-old\n'); self.source.chmod(0o600)
         role = self.credential_dir/'role-id'; role.write_text('synthetic-role\n'); role.chmod(0o600)
+        role_patch = patch.object(boot, 'DNSFILTER_ROLE_SOURCE', role)
+        role_patch.start(); self.addCleanup(role_patch.stop)
         self.store = RootObjectiveStore(root=self.store_dir, production=False)
         self.approval = 'planapproval-'+'1'*32
         plan = self.store_dir/self.approval; plan.mkdir(mode=0o700)
@@ -235,6 +237,16 @@ class ClaimBoundSource(TestCase):
                 lifecycle.verify_dnsfilter_mount_observation(store=self.store,claim=self.claim,
                                                             reauthorize=self.reauthorize)
 
+    def test_mount_receipt_rejects_role_source_drift(self):
+        with patch.object(boot,'DNSFILTER_SECRET_SOURCE',self.source), \
+             patch.object(boot,'dnsfilter_credential_mount_current',return_value=True):
+            lifecycle.record_dnsfilter_mount_observation(store=self.store,claim=self.claim,
+                                                        reauthorize=self.reauthorize)
+            (self.credential_dir/'role-id').write_text('synthetic-other-role\n')
+            with self.assertRaisesRegex(lifecycle.LifecycleError,'MOUNT_OBSERVATION_CHANGED'):
+                lifecycle.verify_dnsfilter_mount_observation(store=self.store,claim=self.claim,
+                                                            reauthorize=self.reauthorize)
+
     def test_mount_receipt_denies_tampering_and_changed_claim(self):
         import json
         path=self.store_dir/self.approval/'dnsfilter-mount-observation-0.json'
@@ -418,6 +430,10 @@ class InterruptedMountIntegration(TestCase):
                 runtime=case.credential_dir/'synthetic-runtime-mount'
                 mcp=case.credential_dir/'synthetic-mcp-mount'
                 runtime.touch(); mcp.touch()
+                role=case.credential_dir/'role-id'
+                role_runtime=case.credential_dir/'synthetic-runtime-role'; role_runtime.touch()
+                role_mcp=case.credential_dir/'synthetic-mcp-role'; role_mcp.touch()
+                for target in (role_runtime,role_mcp): command('mount','--bind',str(role),str(target))
                 for target in (runtime,mcp): command('mount','--bind',str(case.source),str(target))
                 try:
                     with patch.object(lifecycle,'_revoke_secret_id_accessor',
@@ -435,6 +451,7 @@ class InterruptedMountIntegration(TestCase):
                             assert lifecycle.mounted_file_matches_source(case.source,runtime)
                             assert lifecycle.mounted_file_matches_source(case.source,mcp)
                         targets={boot.RUNTIME_CONTAINER:runtime,boot.MCP_CONTAINER:mcp}
+                        role_targets={boot.RUNTIME_CONTAINER:role_runtime,boot.MCP_CONTAINER:role_mcp}
                         ids={boot.RUNTIME_CONTAINER:'d'*64,boot.MCP_CONTAINER:'e'*64}
                         actual_mount_check=boot.dnsfilter_credential_mount_current
                         def inspect(component):
@@ -442,20 +459,24 @@ class InterruptedMountIntegration(TestCase):
                                 'Image':'sha256:'+'c'*64,
                                 'State':{'Running':True,'Pid':os.getpid(),'StartedAt':'synthetic'},
                                 'Mounts':[{'Source':str(case.source),
-                                    'Destination':boot.DNSFILTER_SECRET_DESTINATION,'Type':'bind','RW':False}]}
+                                    'Destination':boot.DNSFILTER_SECRET_DESTINATION,'Type':'bind','RW':False},
+                                    {'Source':str(role),'Destination':boot.DNSFILTER_ROLE_DESTINATION,
+                                     'Type':'bind','RW':False}]}
                         real_lstat=os.lstat
                         def synthetic_lstat(path):
                             s=real_lstat(path)
-                            if str(path)!=str(case.source) and not str(path).startswith('/proc/'+str(os.getpid())+'/root/'):
+                            if str(path) not in (str(case.source),str(role)) and not str(path).startswith('/proc/'+str(os.getpid())+'/root/'):
                                 return s
                             # The one-ID user namespace cannot map production UID/GID metadata.
                             return SimpleNamespace(st_dev=s.st_dev,st_ino=s.st_ino,
                                 st_mode=(s.st_mode & ~0o777)|0o640,st_uid=0,st_gid=1000,
                                 st_size=s.st_size,st_mtime_ns=s.st_mtime_ns,st_ctime_ns=s.st_ctime_ns)
                         def actual_component_mount(component,identity):
-                            with patch.object(boot,'DNSFILTER_SECRET_DESTINATION',str(targets[component])):
+                            with patch.object(boot,'DNSFILTER_SECRET_DESTINATION',str(targets[component])), \\
+                                 patch.object(boot,'DNSFILTER_ROLE_DESTINATION',str(role_targets[component])):
                                 return actual_mount_check(component,identity)
                         with patch.object(boot,'DNSFILTER_SECRET_SOURCE',case.source), \\
+                             patch.object(boot,'DNSFILTER_ROLE_SOURCE',role), \\
                              patch.object(boot,'inspect_container',side_effect=inspect), \\
                              patch.object(boot,'dnsfilter_credential_mount_current',side_effect=actual_component_mount), \\
                              patch.object(boot.os,'lstat',side_effect=synthetic_lstat):
@@ -484,7 +505,7 @@ class InterruptedMountIntegration(TestCase):
                             assert lifecycle.mounted_file_matches_source(case.source,target)
                         assert case.source.read_text()=='synthetic-old\\n'
                 finally:
-                    for target in (runtime,mcp): command('umount',str(target))
+                    for target in (runtime,mcp,role_runtime,role_mcp): command('umount',str(target))
                     case.doCleanups()
             print('CLAIM_BOUND_INTERRUPTION_FIXTURE=PASS')
         ''')

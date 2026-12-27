@@ -545,8 +545,9 @@ class RootObjectiveStore:
             expected_fields = {"schema_version", "kind", "approval_id", "step_index", "claim_id",
                 "plan_fingerprint", "owner_evidence_sha256", "scope_sha256", "manifest_sha256",
                 "native_profile_sha256", "native_verifier_sha256", "candidate_sha", "rollback_sha", "source_identity",
-                "container_ids", "terminal"}
+                "role_source_identity", "container_ids", "terminal"}
             source = receipt.get("source_identity")
+            role_source = receipt.get("role_source_identity")
             ids = {"jason-runtime": args.get("runtime_container_id"),
                    "jason-mcp-pilot": args.get("mcp_container_id")}
             need(set(receipt) == expected_fields and receipt.get("schema_version") == "1.0"
@@ -559,6 +560,8 @@ class RootObjectiveStore:
                           "candidate_sha", "rollback_sha"))
                  and isinstance(source, list) and len(source) == 5
                  and all(type(value) is int and value >= 0 for value in source)
+                 and isinstance(role_source, list) and len(role_source) == 5
+                 and all(type(value) is int and value >= 0 for value in role_source)
                  and all(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
                          for value in ids.values()) and receipt.get("container_ids") == ids,
                  "DNSFILTER_NATIVE_MOUNT_RECEIPT_SCOPE")

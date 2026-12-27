@@ -26,19 +26,25 @@ class BindMountSemantics(unittest.TestCase):
             with tempfile.TemporaryDirectory() as directory:
                 root=Path(directory)
                 source, runtime, mcp, saved, new=(root/n for n in ('source','runtime','mcp','saved','new'))
+                role, role_runtime, role_mcp, role_new=(root/n for n in ('role','role-runtime','role-mcp','role-new'))
                 source.write_text('synthetic-old'); source.chmod(0o640)
+                role.write_text('synthetic-role'); role.chmod(0o640)
+                role_runtime.touch(); role_mcp.touch()
                 runtime.touch(); mcp.touch(); os.link(source,saved)
                 ids={boot.RUNTIME_CONTAINER:'a'*64,boot.MCP_CONTAINER:'b'*64}
                 targets={ids[boot.RUNTIME_CONTAINER]:runtime,ids[boot.MCP_CONTAINER]:mcp}
+                role_targets={ids[boot.RUNTIME_CONTAINER]:role_runtime,ids[boot.MCP_CONTAINER]:role_mcp}
                 def inspected(component):
                     return {'Name':'/'+component,'Id':ids[component],'Image':'sha256:'+'c'*64,
                             'State':{'Running':True,'Pid':os.getpid(),'StartedAt':'synthetic'},
                             'Mounts':[{'Source':str(source),'Destination':boot.DNSFILTER_SECRET_DESTINATION,
+                                       'Type':'bind','RW':False},
+                                      {'Source':str(role),'Destination':boot.DNSFILTER_ROLE_DESTINATION,
                                        'Type':'bind','RW':False}]}
                 real_lstat=os.lstat
                 def synthetic_lstat(path):
                     s=real_lstat(path)
-                    if str(path)!=str(source) and not str(path).startswith('/proc/'+str(os.getpid())+'/root/'):
+                    if str(path) not in (str(source),str(role)) and not str(path).startswith('/proc/'+str(os.getpid())+'/root/'):
                         return s
                     # The fixture maps one user and group, so represent the
                     # production source GID as metadata while retaining the
@@ -49,13 +55,16 @@ class BindMountSemantics(unittest.TestCase):
                 def check(expected):
                     actual=[]
                     for c in (boot.RUNTIME_CONTAINER,boot.MCP_CONTAINER):
-                        with patch.object(boot,'DNSFILTER_SECRET_DESTINATION',str(targets[ids[c]])):
+                        with patch.object(boot,'DNSFILTER_SECRET_DESTINATION',str(targets[ids[c]])), \\
+                             patch.object(boot,'DNSFILTER_ROLE_DESTINATION',str(role_targets[ids[c]])):
                             actual.append(boot.dnsfilter_credential_mount_current(c,ids[c]))
                     actual=tuple(actual)
                     assert actual==expected,(actual,expected)
                 for dest in (runtime,mcp): command('mount','--bind',str(source),str(dest))
+                for dest in (role_runtime,role_mcp): command('mount','--bind',str(role),str(dest))
                 try:
                     with patch.object(boot,'DNSFILTER_SECRET_SOURCE',source), \\
+                         patch.object(boot,'DNSFILTER_ROLE_SOURCE',role), \\
                          patch.object(boot,'inspect_container',side_effect=inspected), \\
                          patch.object(boot.os,'lstat',side_effect=synthetic_lstat):
                         check((True,True))
@@ -66,8 +75,14 @@ class BindMountSemantics(unittest.TestCase):
                         os.replace(saved,source)
                         command('umount',str(runtime)); command('mount','--bind',str(source),str(runtime))
                         check((True,True))
+                        role_new.write_text('synthetic-new-role'); role_new.chmod(0o640); os.replace(role_new,role)
+                        check((False,False))
+                        command('umount',str(role_runtime)); command('mount','--bind',str(role),str(role_runtime))
+                        check((True,False))
+                        command('umount',str(role_mcp)); command('mount','--bind',str(role),str(role_mcp))
+                        check((True,True))
                 finally:
-                    for dest in (runtime,mcp): command('umount',str(dest))
+                    for dest in (runtime,mcp,role_runtime,role_mcp): command('umount',str(dest))
             print('HOST_READBACK_FIXTURE=PASS')
         ''')
         result = subprocess.run([unshare,'--user','--map-root-user','--mount',

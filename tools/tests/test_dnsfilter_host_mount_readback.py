@@ -15,6 +15,9 @@ class DNSFilterMountReadback(TestCase):
                      'State':{'Running':True, 'Pid':123, 'StartedAt':'synthetic'},
                      'Mounts':[{'Source':str(boot.DNSFILTER_SECRET_SOURCE),
                                 'Destination':boot.DNSFILTER_SECRET_DESTINATION,
+                                'Type':'bind', 'RW':False},
+                               {'Source':str(boot.DNSFILTER_ROLE_SOURCE),
+                                'Destination':boot.DNSFILTER_ROLE_DESTINATION,
                                 'Type':'bind', 'RW':False}]}
         self.stat = SimpleNamespace(st_dev=7, st_ino=8, st_mode=0o100640, st_uid=0,
                                     st_gid=1000, st_size=10, st_mtime_ns=11, st_ctime_ns=12)
@@ -28,8 +31,10 @@ class DNSFilterMountReadback(TestCase):
         self.assertTrue(boot.dnsfilter_credential_mount_current('jason-runtime', self.cid))
         mounted = Path('/proc/123/root') / boot.DNSFILTER_SECRET_DESTINATION.lstrip('/')
         self.assertIn(mounted, [call.args[0] for call in boot.os.lstat.call_args_list])
+        self.assertIn(Path('/proc/123/root') / boot.DNSFILTER_ROLE_DESTINATION.lstrip('/'),
+                      [call.args[0] for call in boot.os.lstat.call_args_list])
         boot.run.assert_not_called()
-        self.assertEqual(boot.inspect_container.call_count, 2)
+        self.assertEqual(boot.inspect_container.call_count, 4)
 
     def test_stale_inode_reports_not_current(self):
         stale = SimpleNamespace(**{**vars(self.stat), 'st_ino':9})
