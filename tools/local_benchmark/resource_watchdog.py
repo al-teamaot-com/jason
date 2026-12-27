@@ -17,13 +17,19 @@ def safe(base,cur,policy=None):
     p = load_policy() if policy is None else policy
     return cur[0]>=p['runtime_available_mib'] and cur[1]>=max(p['runtime_swap_floor_mib'],base[1]-p['max_swap_drop_mib']) and cur[3]==base[3] and cur[4]==0
 
-def baseline():
+def baseline(abort=None):
     policy=load_policy()
+    if abort is not None and abort.is_set(): raise RuntimeError('baseline cancelled')
     b=sample()
     for _ in range(policy['baseline_samples']):
+        if abort is not None and abort.is_set(): raise RuntimeError('baseline cancelled')
         if load_policy() != policy: raise RuntimeError('benchmark safety policy changed during baseline')
         if not precheck(b,sample(),policy): raise RuntimeError('pre-admission pressure')
-        time.sleep(policy['sample_interval_ms']/1000)
+        delay=policy['sample_interval_ms']/1000
+        if abort is None:
+            time.sleep(delay)
+        elif abort.wait(delay):
+            raise RuntimeError('baseline cancelled')
     if load_policy() != policy: raise RuntimeError('benchmark safety policy changed during baseline')
     if not precheck(b,sample(),policy): raise RuntimeError('pre-admission pressure')
     return b, policy

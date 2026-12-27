@@ -12,8 +12,26 @@ from contextlib import nullcontext
 from unittest.mock import MagicMock, patch
 import listener_guard as guard
 import optimization_runner_candidate as runner
+import resource_watchdog as watchdog
 
 class SafetyTests(unittest.TestCase):
+    def test_signal_during_baseline_stops_before_launch(self):
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            with self.subTest(signal=sig):
+                previous=signal.getsignal(sig)
+                def interrupt(_timeout):
+                    os.kill(os.getpid(), sig)
+                    return True
+                with patch.object(runner,'gate',lambda *args:None), \
+                     patch.object(watchdog,'sample',return_value=(15000,4200,1,2,0)), \
+                     patch.object(runner.AbortSignal,'wait',side_effect=interrupt), \
+                     patch.object(runner.subprocess,'Popen') as spawn:
+                    with self.assertRaises(SystemExit) as result:
+                        runner.run_with_termination_handler()
+                self.assertEqual(result.exception.code,128+sig)
+                spawn.assert_not_called()
+                self.assertIs(signal.getsignal(sig),previous)
+
     def test_signal_flag_cancels_wait_and_preserves_watchdog_cancellation(self):
         failed = threading.Event(); state = {'pending': 0}
         abort = runner.AbortSignal(failed, state)
@@ -53,7 +71,7 @@ class SafetyTests(unittest.TestCase):
         class Monitor:
             def __init__(self, **kwargs): pass
             def start(self): raise RuntimeError("thread startup failed")
-        with patch.multiple(runner,gate=lambda *args:None,baseline=lambda:(None,{}),matrix=lambda:[{"options":{"num_thread":2}}],terminate_group=lambda proc:calls.append(proc)),patch.object(runner.threading,"Thread",Monitor),patch.object(runner.socket,"socket",return_value=nullcontext(MagicMock())),patch.object(runner.subprocess,"Popen",return_value=p),patch("builtins.open",return_value=nullcontext(MagicMock())):
+        with patch.multiple(runner,gate=lambda *args:None,baseline=lambda *args:(None,{}),matrix=lambda:[{"options":{"num_thread":2}}],terminate_group=lambda proc:calls.append(proc)),patch.object(runner.threading,"Thread",Monitor),patch.object(runner.socket,"socket",return_value=nullcontext(MagicMock())),patch.object(runner.subprocess,"Popen",return_value=p),patch("builtins.open",return_value=nullcontext(MagicMock())):
             with self.assertRaisesRegex(RuntimeError,"thread startup failed"): runner.run()
         self.assertEqual(calls,[p]); p.wait.assert_called_once_with(timeout=5)
 
@@ -95,7 +113,7 @@ server.serve_forever()
             def start(self): os.kill(os.getpid(),signal.SIGTERM)
             def join(self, timeout): pass
             def is_alive(self): return False
-        with patch.multiple(runner,gate=lambda *args:None,baseline=lambda:(None,{}),matrix=lambda:[{"options":{"num_thread":2}}],terminate_group=lambda proc:calls.append(proc)),patch.object(runner.threading,"Thread",Monitor),patch.object(runner.socket,"socket",return_value=nullcontext(MagicMock())),patch.object(runner.subprocess,"Popen",return_value=p),patch("builtins.open",return_value=nullcontext(MagicMock())):
+        with patch.multiple(runner,gate=lambda *args:None,baseline=lambda *args:(None,{}),matrix=lambda:[{"options":{"num_thread":2}}],terminate_group=lambda proc:calls.append(proc)),patch.object(runner.threading,"Thread",Monitor),patch.object(runner.socket,"socket",return_value=nullcontext(MagicMock())),patch.object(runner.subprocess,"Popen",return_value=p),patch("builtins.open",return_value=nullcontext(MagicMock())):
             with self.assertRaises(SystemExit): runner.run_with_termination_handler()
         self.assertEqual(calls,[p]); p.wait.assert_called_once_with(timeout=5)
         self.assertIs(signal.getsignal(signal.SIGTERM),previous)
@@ -110,7 +128,7 @@ server.serve_forever()
         def spawn(*args, **kwargs):
             os.kill(os.getpid(), signal.SIGTERM)
             return p
-        with patch.multiple(runner, gate=lambda *args:None, baseline=lambda:(None,{}),
+        with patch.multiple(runner, gate=lambda *args:None, baseline=lambda *args:(None,{}),
                 matrix=lambda:[{'options':{'num_thread':2}}],
                 terminate_group=lambda proc:calls.append(proc)), \
              patch.object(runner.threading, 'Thread', Monitor), \
@@ -139,7 +157,7 @@ server.serve_forever()
             return proc
         def terminate(proc): guard.terminate_group(proc, .05)
         try:
-            with patch.multiple(runner, gate=lambda *args:None, baseline=lambda:(None,{}),
+            with patch.multiple(runner, gate=lambda *args:None, baseline=lambda *args:(None,{}),
                     matrix=lambda:[{'options':{'num_thread':2}}], terminate_group=terminate), \
                  patch.object(runner.threading, 'Thread', Monitor), \
                  patch.object(runner.socket, 'socket', return_value=nullcontext(MagicMock())), \
@@ -161,7 +179,7 @@ server.serve_forever()
             def start(self): self.abort()
             def join(self,timeout): pass
             def is_alive(self): return True
-        with patch.multiple(runner,gate=lambda *args:None,baseline=lambda:(None,{}),matrix=lambda:[{'options':{'num_thread':2}}],terminate_group=lambda proc:calls.append(proc)),patch.object(runner.threading,'Thread',Monitor),patch.object(runner.socket,'socket',return_value=nullcontext(MagicMock())),patch.object(runner.subprocess,'Popen',return_value=p),patch('builtins.open',return_value=nullcontext(MagicMock())):
+        with patch.multiple(runner,gate=lambda *args:None,baseline=lambda *args:(None,{}),matrix=lambda:[{'options':{'num_thread':2}}],terminate_group=lambda proc:calls.append(proc)),patch.object(runner.threading,'Thread',Monitor),patch.object(runner.socket,'socket',return_value=nullcontext(MagicMock())),patch.object(runner.subprocess,'Popen',return_value=p),patch('builtins.open',return_value=nullcontext(MagicMock())):
             with self.assertRaisesRegex(RuntimeError,'watchdog did not stop'): runner.run()
         self.assertEqual(calls,[p]); p.wait.assert_called_once_with(timeout=5)
 
@@ -179,7 +197,7 @@ server.serve_forever()
                 def terminate(proc):
                     calls.append(proc)
                     if where == 'terminate': os.kill(os.getpid(), signal.SIGTERM)
-                with patch.multiple(runner, gate=lambda *args:None, baseline=lambda:(None,{}),
+                with patch.multiple(runner, gate=lambda *args:None, baseline=lambda *args:(None,{}),
                         matrix=lambda:[{'options':{'num_thread':2}}],
                         leader_alive=lambda proc:False, terminate_group=terminate), \
                      patch.object(runner.threading, 'Thread', Monitor), \
@@ -198,7 +216,7 @@ server.serve_forever()
             def start(self): pass
             def join(self, timeout): os.kill(os.getpid(),signal.SIGINT)
             def is_alive(self): return False
-        with patch.multiple(runner,gate=lambda *args:None,baseline=lambda:(None,{}),
+        with patch.multiple(runner,gate=lambda *args:None,baseline=lambda *args:(None,{}),
                 matrix=lambda:[{'options':{'num_thread':2}}], leader_alive=lambda proc:False,
                 terminate_group=lambda proc:calls.append(proc)), \
              patch.object(runner.threading,'Thread',Monitor), \
@@ -227,7 +245,7 @@ server.serve_forever()
             def __init__(self, **kwargs): pass
             def start(self): pass
             def join(self, timeout): raise RuntimeError('join failed')
-        with patch.multiple(runner, gate=lambda *args:None, baseline=lambda:(None,{}),
+        with patch.multiple(runner, gate=lambda *args:None, baseline=lambda *args:(None,{}),
                 matrix=lambda:[{'options':{'num_thread':2}}],
                 leader_alive=lambda proc:False, terminate_group=lambda proc:calls.append(proc)), \
              patch.object(runner.threading, 'Thread', Monitor), \

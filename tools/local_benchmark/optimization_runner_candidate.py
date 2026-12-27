@@ -21,8 +21,15 @@ class AbortSignal:
         return True
 
 def run(termination_state=None):
+    failed=threading.Event()
+    cancelled=AbortSignal(failed, termination_state)
     gate() # Original admission remains mandatory.
-    base, policy=baseline()
+    try:
+        base, policy=baseline(cancelled)
+    except RuntimeError:
+        if termination_state and termination_state['pending']:
+            raise SystemExit(128 + termination_state['pending']) from None
+        raise
     for body in matrix():
         if termination_state and termination_state['pending']:
             raise SystemExit(128 + termination_state['pending'])
@@ -33,8 +40,6 @@ def run(termination_state=None):
             sock.bind(('127.0.0.1',11435))
         with open(ROOT/'optimization-serve.log','a') as log:
             stop=threading.Event()
-            failed=threading.Event()
-            cancelled=AbortSignal(failed, termination_state)
             termination_lock=threading.Lock()
             terminated=False
             def cleanup():
