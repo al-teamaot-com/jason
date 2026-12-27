@@ -5,6 +5,13 @@ def test_policy_is_exact_not_wildcard():
     policy=p.policy_text(); assert 'connectors/*' not in policy and 'providers/*' not in policy
     for spec in p.base.PROVIDERS.values(): assert str(spec['secret_path']) in policy
 
+def test_dnsfilter_issuer_review_policy_has_only_exact_issuance_and_self_revoke():
+    policy=p.dnsfilter_identity_issuer_policy_text()
+    assert policy == ('path "auth/approle/role/jason-dnsfilter-read/secret-id" '
+                      '{ capabilities=["update"] }\n'
+                      'path "auth/token/revoke-self" { capabilities=["update"] }\n')
+    assert '*' not in policy and 'secret-id-accessor' not in policy and 'secret/data/' not in policy
+
 def test_update_rejects_unexpected_before_secret_write():
     try: c.update('openai',{'api_key':'x','evil':'y'},'tester')
     except c.SafeError as e: assert 'Unexpected' in str(e)

@@ -4,6 +4,13 @@ import argparse,json,os,secrets,sys
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from tools import provider_secret_provision as base
+def dnsfilter_identity_issuer_policy_text():
+ # Review material only. No role, token, policy, or service is installed here.
+ # Revoking the prior accessor needs a separately verified and authorized path.
+ return ('path "auth/approle/role/jason-dnsfilter-read/secret-id" '
+         '{ capabilities=["update"] }\n'
+         'path "auth/token/revoke-self" { capabilities=["update"] }\n')
+
 def policy_text():
  lines=[]
  for spec in base.PROVIDERS.values():
