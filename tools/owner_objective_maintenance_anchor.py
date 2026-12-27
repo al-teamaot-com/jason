@@ -74,6 +74,11 @@ MAINTENANCE_ACTION_SCOPES = (
      "title": "Install exactly the approved Root breaker recovery timer pair",
      "component_id": "coordinated-release", "capability_name": "release.production.native.promote",
      "capability_version": "2.0.0"},
+    {"action_id": "RECOVER-EXACT-DNSFILTER-IDENTITY",
+     "scope_schema_id": "dnsfilter-identity-recovery-v1",
+     "title": "Recover the exact DNSFilter identity",
+     "component_id": "dnsfilter-identity-recovery", "capability_name": "identity.dnsfilter.recover",
+     "capability_version": "1.0.0"},
 )
 ANCHOR_EXTENSION_FILES = (
     "tools/owner_objective_authority_enrollment.py",
@@ -613,6 +618,12 @@ def main():
     pins,p=verify_anchor()
     args=sys.argv[1:]
     if pins.get("schema_version")=="3.0":route_bootstrap(p,args)
+    if args == ["dnsfilter-identity-admission"]:
+        from tools.owner_objective_anchor_successor import admitted_action
+        value = admitted_action(pins, "RECOVER-EXACT-DNSFILTER-IDENTITY",
+            "dnsfilter-identity-recovery-v1", contract=("identity.dnsfilter.recover", "1.0.0"),
+            component_id="dnsfilter-identity-recovery")
+        print(json.dumps(value, sort_keys=True)); return
     if len(args) in (1, 3) and args[0] == "production-admission":
         pair = args[1:] if len(args) == 3 else (
             "RELEASE-EXACT-TICKET-CORE-POLICY-CONSUMER", "ticket-core-policy-consumer-release-v1")

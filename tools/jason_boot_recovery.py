@@ -382,6 +382,55 @@ def dnsfilter_credential_mount_current(component: str, expected_id: str) -> bool
     return (before_mount[0], before_mount[1]) == (before_source[0], before_source[1])
 
 
+def inspect_dnsfilter_mount_receipt_under_plan_lock(claim: dict, receipt: dict) -> bool:
+    """Independently re-observe a nonterminal receipt without re-entering the plan store.
+
+    The existing Root store must hold its plan lock and authenticate the exact
+    original signed claim before calling this fixed read-only verifier. This
+    does not prove service health, provider behavior, rollback, or revocation.
+    """
+    if not isinstance(claim, dict) or not isinstance(receipt, dict):
+        return False
+    step = claim.get("step_material")
+    if not isinstance(step, dict) or not isinstance(step.get("arguments"), dict):
+        return False
+    args = step["arguments"]
+    if (step.get("capability_name") != "identity.dnsfilter.recover"
+            or step.get("capability_version") != "1.0.0"
+            or (args.get("action_id"), args.get("scope_schema_id")) !=
+               ("RECOVER-EXACT-DNSFILTER-IDENTITY", "dnsfilter-identity-recovery-v1")):
+        return False
+    ids = {RUNTIME_CONTAINER: args.get("runtime_container_id"),
+           MCP_CONTAINER: args.get("mcp_container_id")}
+
+    def identity():
+        info = os.lstat(DNSFILTER_SECRET_SOURCE)
+        if not stat.S_ISREG(info.st_mode):
+            raise RecoveryError("DNSFilter source identity invalid")
+        return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+
+    with runtime_recovery_transaction():
+        source = identity()
+        for component in (RUNTIME_CONTAINER, MCP_CONTAINER):
+            if dnsfilter_credential_mount_current(component, ids[component]) is not True:
+                return False
+        if identity() != source:
+            raise RecoveryError("DNSFilter source changed during receipt verification")
+        try:
+            expected = {"schema_version": "1.0", "kind": "dnsfilter-mount-observation",
+                "approval_id": claim["approval_id"], "step_index": claim["step_index"],
+                "claim_id": claim["claim_id"], "plan_fingerprint": claim["plan_fingerprint"],
+                "owner_evidence_sha256": claim["owner_evidence_sha256"],
+                "scope_sha256": args["scope_sha256"], "manifest_sha256": args["manifest_sha256"],
+                "native_profile_sha256": args["native_profile_sha256"],
+                "native_verifier_sha256": args["native_verifier_sha256"],
+                "candidate_sha": args["candidate_sha"], "rollback_sha": args["rollback_sha"],
+                "source_identity": source, "container_ids": ids, "terminal": False}
+        except KeyError:
+            return False
+        return receipt == expected
+
+
 def ensure_runtime_credential_mounts() -> None:
     """Recover existing runtime only; never create, remove, or adopt a container."""
     before = inspect_container(RUNTIME_CONTAINER)

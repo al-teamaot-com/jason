@@ -9,11 +9,13 @@ import shutil
 import subprocess
 import sys
 import textwrap
+import threading
 import unittest
 
 from tools import provider_secret_lifecycle as lifecycle
 from tools import jason_boot_recovery as boot
 from tools.pmv4_teams_objective_store import RootObjectiveStore, _atomic_json
+from tools.pmv4_teams_objective_admission import TeamsObjectiveDenied
 
 
 class ClaimBoundSource(TestCase):
@@ -32,7 +34,9 @@ class ClaimBoundSource(TestCase):
         args = {'action_id':'RECOVER-EXACT-DNSFILTER-IDENTITY',
                 'scope_schema_id':'dnsfilter-identity-recovery-v1', 'candidate_sha':'1'*40,
                 'rollback_sha':'2'*40, 'native_profile_sha256':'3'*64,
-                'scope_sha256':'4'*64, 'manifest_sha256':'5'*64}
+                'native_verifier_sha256':'6'*64,
+                'scope_sha256':'4'*64, 'manifest_sha256':'5'*64,
+                'runtime_container_id':'d'*64, 'mcp_container_id':'e'*64}
         self.claim = {'approval_id':self.approval, 'step_index':0, 'claim_id':'a'*64,
                       'plan_fingerprint':'b'*64, 'owner_evidence_sha256':'c'*64,
                       'step_material':{'capability_name':'identity.dnsfilter.recover',
@@ -40,7 +44,8 @@ class ClaimBoundSource(TestCase):
         intent = {'schema_version':'1.0','approval_id':self.approval,'step_index':0,
                   'claim_id':'a'*64,'plan_fingerprint':'b'*64,'owner_evidence_sha256':'c'*64,
                   'capability_name':'identity.dnsfilter.recover','capability_version':'1.0.0',
-                  **args,'status':'creation_reserved_outcome_unknown'}
+                  **{k:v for k,v in args.items() if k not in ('runtime_container_id','mcp_container_id')},
+                  'status':'creation_reserved_outcome_unknown'}
         _atomic_json(plan/'claim-0.json',self.claim)
         _atomic_json(plan/'dnsfilter-create-intent-0.json',intent)
         spec = dict(lifecycle.base.PROVIDERS['dnsfilter'], credential_dir=self.credential_dir,
@@ -135,6 +140,138 @@ class ClaimBoundSource(TestCase):
                     store=self.store, claim=self.claim,
                     reauthorize=lambda:dict(self.claim,claim_id='f'*64),
                     expected_source_identity=self.inode(), expected_container_ids=ids)
+
+    def test_mount_receipt_reobserves_claimed_components_without_terminal_success(self):
+        seen=[]
+        def observe(component, identity):
+            self.assertTrue(self.lock_held)
+            seen.append((component,identity))
+            return True
+        with patch.object(boot,'DNSFILTER_SECRET_SOURCE',self.source), \
+             patch.object(boot,'dnsfilter_credential_mount_current',side_effect=observe):
+            recorded=lifecycle.record_dnsfilter_mount_observation(
+                store=self.store,claim=self.claim,reauthorize=self.reauthorize)
+            checked=lifecycle.verify_dnsfilter_mount_observation(
+                store=self.store,claim=self.claim,reauthorize=self.reauthorize)
+        self.assertEqual(recorded['status'],'mount_observation_recorded_nonterminal')
+        self.assertEqual(checked['status'],'mount_observation_rechecked_nonterminal')
+        self.assertEqual(seen,[(boot.RUNTIME_CONTAINER,'d'*64),(boot.MCP_CONTAINER,'e'*64)]*2)
+        self.assertFalse((self.store_dir/self.approval/'outcome-0.json').exists())
+
+    def test_plan_lock_reentry_fails_closed_without_deadlock_or_mutation(self):
+        plan=self.store_dir/self.approval
+        with self.store._locked(plan):
+            with self.assertRaisesRegex(TeamsObjectiveDenied,'ROOT_PLAN_BUSY'):
+                self.stage(replacement='synthetic-new')
+            with self.assertRaisesRegex(TeamsObjectiveDenied,'ROOT_PLAN_BUSY'):
+                with self.store._locked(plan,nonblocking=True):
+                    pass
+            self.assertEqual(self.auth_calls,0)
+            self.assertEqual(self.source.read_text(),'synthetic-old\n')
+        with self.store._locked(plan,nonblocking=True):
+            pass
+
+    def test_existing_native_completion_callback_cannot_deadlock_on_plan_lock(self):
+        with patch.object(boot,'DNSFILTER_SECRET_SOURCE',self.source), \
+             patch.object(boot,'dnsfilter_credential_mount_current',return_value=True):
+            with self.assertRaisesRegex(TeamsObjectiveDenied,'ROOT_PLAN_BUSY'):
+                self.store.complete_from_native_readback(
+                    approval_id=self.approval,step_index=0,
+                    native_readback=lambda claim: lifecycle.verify_dnsfilter_mount_observation(
+                        store=self.store,claim=claim,reauthorize=self.reauthorize))
+        self.assertFalse((self.store_dir/self.approval/'outcome-0.json').exists())
+
+    def test_real_plan_and_host_lock_contention_fails_without_deadlock(self):
+        from tools.pmv4_host_release_guard import IndependentHostGuard, HostGateDenied
+        old=self.store_dir/'old-host.lock'; new=self.store_dir/'new-host.lock'
+        old.touch(mode=0o600); new.touch(mode=0o600)
+        host_a=IndependentHostGuard(old_lock=old,new_lock=new,production=False)
+        host_b=IndependentHostGuard(old_lock=old,new_lock=new,production=False)
+        host_ready=threading.Event(); plan_ready=threading.Event(); events=[]; errors=[]
+        def host_first():
+            try:
+                with host_a.host_release_transaction():
+                    host_ready.set()
+                    if not plan_ready.wait(2): raise AssertionError('plan lock not acquired')
+                    with self.store._locked(self.store_dir/self.approval):
+                        events.append('host_then_plan')
+            except BaseException as exc:
+                errors.append(exc)
+        def plan_first():
+            try:
+                if not host_ready.wait(2): raise AssertionError('host lock not acquired')
+                with self.store._locked(self.store_dir/self.approval):
+                    plan_ready.set()
+                    try:
+                        with host_b.host_release_transaction():
+                            raise AssertionError('unexpected host lock acquisition')
+                    except HostGateDenied as exc:
+                        if str(exc) != 'PMV4_HOST_TRANSACTION_BUSY': raise
+                        events.append('plan_then_host_denied')
+            except BaseException as exc:
+                errors.append(exc)
+        threads=[threading.Thread(target=host_first,daemon=True),
+                 threading.Thread(target=plan_first,daemon=True)]
+        for thread in threads: thread.start()
+        for thread in threads: thread.join(4)
+        self.assertFalse(any(thread.is_alive() for thread in threads),'lock contention did not resolve')
+        self.assertEqual(errors,[])
+        self.assertCountEqual(events,['plan_then_host_denied','host_then_plan'])
+
+    def test_mount_receipt_denies_mismatch_and_changed_source(self):
+        path=self.store_dir/self.approval/'dnsfilter-mount-observation-0.json'
+        with patch.object(boot,'DNSFILTER_SECRET_SOURCE',self.source), \
+             patch.object(boot,'dnsfilter_credential_mount_current',return_value=False):
+            with self.assertRaisesRegex(lifecycle.LifecycleError,'MOUNT_NOT_CURRENT'):
+                lifecycle.record_dnsfilter_mount_observation(
+                    store=self.store,claim=self.claim,reauthorize=self.reauthorize)
+        self.assertFalse(path.exists())
+        with patch.object(boot,'DNSFILTER_SECRET_SOURCE',self.source), \
+             patch.object(boot,'dnsfilter_credential_mount_current',return_value=True):
+            lifecycle.record_dnsfilter_mount_observation(store=self.store,claim=self.claim,
+                                                        reauthorize=self.reauthorize)
+            self.source.write_text('synthetic-odd\n')
+            with self.assertRaisesRegex(lifecycle.LifecycleError,'MOUNT_OBSERVATION_CHANGED'):
+                lifecycle.verify_dnsfilter_mount_observation(store=self.store,claim=self.claim,
+                                                            reauthorize=self.reauthorize)
+
+    def test_mount_receipt_denies_tampering_and_changed_claim(self):
+        import json
+        path=self.store_dir/self.approval/'dnsfilter-mount-observation-0.json'
+        with patch.object(boot,'DNSFILTER_SECRET_SOURCE',self.source), \
+             patch.object(boot,'dnsfilter_credential_mount_current',return_value=True):
+            lifecycle.record_dnsfilter_mount_observation(store=self.store,claim=self.claim,
+                                                        reauthorize=self.reauthorize)
+            receipt=json.loads(path.read_text())
+            receipt['claim_id']='f'*64
+            path.write_text(json.dumps(receipt))
+            with self.assertRaisesRegex(lifecycle.LifecycleError,'MOUNT_OBSERVATION_CHANGED'):
+                lifecycle.verify_dnsfilter_mount_observation(store=self.store,claim=self.claim,
+                                                            reauthorize=self.reauthorize)
+
+    def test_ambiguous_receipt_write_is_reobserved_and_fsynced_before_reuse(self):
+        path=self.store_dir/self.approval/'dnsfilter-mount-observation-0.json'
+        actual_fsync=os.fsync
+        calls=[]
+        def fail_directory(fd):
+            calls.append(fd)
+            if len(calls)==2: raise OSError('synthetic receipt directory sync failure')
+            return actual_fsync(fd)
+        with patch.object(boot,'DNSFILTER_SECRET_SOURCE',self.source), \
+             patch.object(boot,'dnsfilter_credential_mount_current',return_value=True), \
+             patch.object(lifecycle.os,'fsync',side_effect=fail_directory):
+            with self.assertRaisesRegex(OSError,'synthetic receipt'):
+                lifecycle.record_dnsfilter_mount_observation(store=self.store,claim=self.claim,
+                                                             reauthorize=self.reauthorize)
+        self.assertTrue(path.exists())
+        with patch.object(boot,'DNSFILTER_SECRET_SOURCE',self.source), \
+             patch.object(boot,'dnsfilter_credential_mount_current',return_value=True) as observed, \
+             patch.object(lifecycle.os,'fsync',wraps=actual_fsync) as synced:
+            result=lifecycle.record_dnsfilter_mount_observation(store=self.store,claim=self.claim,
+                                                                reauthorize=self.reauthorize)
+        self.assertEqual(result['status'],'mount_observation_recorded_nonterminal')
+        self.assertEqual(observed.call_count,2)
+        self.assertEqual(synced.call_count,2)
 
     def test_invalid_replacement_or_old_identity_cannot_replace_source(self):
         lifecycle.verify_dnsfilter_replacement.side_effect = lambda **_: False
@@ -266,8 +403,10 @@ class InterruptedMountIntegration(TestCase):
         script = textwrap.dedent('''
             import os, subprocess
             from pathlib import Path
+            from types import SimpleNamespace
             from unittest.mock import patch
             from tools import provider_secret_lifecycle as lifecycle
+            from tools import jason_boot_recovery as boot
             from tools.pmv4_teams_objective_store import RootObjectiveStore
             from tools.tests.test_dnsfilter_claim_bound_source import ClaimBoundSource
             def command(*args):
@@ -295,6 +434,45 @@ class InterruptedMountIntegration(TestCase):
                             command('umount',str(mcp)); command('mount','--bind',str(case.source),str(mcp))
                             assert lifecycle.mounted_file_matches_source(case.source,runtime)
                             assert lifecycle.mounted_file_matches_source(case.source,mcp)
+                        targets={boot.RUNTIME_CONTAINER:runtime,boot.MCP_CONTAINER:mcp}
+                        ids={boot.RUNTIME_CONTAINER:'d'*64,boot.MCP_CONTAINER:'e'*64}
+                        actual_mount_check=boot.dnsfilter_credential_mount_current
+                        def inspect(component):
+                            return {'Name':'/'+component,'Id':ids[component],
+                                'Image':'sha256:'+'c'*64,
+                                'State':{'Running':True,'Pid':os.getpid(),'StartedAt':'synthetic'},
+                                'Mounts':[{'Source':str(case.source),
+                                    'Destination':boot.DNSFILTER_SECRET_DESTINATION,'Type':'bind','RW':False}]}
+                        real_lstat=os.lstat
+                        def synthetic_lstat(path):
+                            s=real_lstat(path)
+                            if str(path)!=str(case.source) and not str(path).startswith('/proc/'+str(os.getpid())+'/root/'):
+                                return s
+                            # The one-ID user namespace cannot map production UID/GID metadata.
+                            return SimpleNamespace(st_dev=s.st_dev,st_ino=s.st_ino,
+                                st_mode=(s.st_mode & ~0o777)|0o640,st_uid=0,st_gid=1000,
+                                st_size=s.st_size,st_mtime_ns=s.st_mtime_ns,st_ctime_ns=s.st_ctime_ns)
+                        def actual_component_mount(component,identity):
+                            with patch.object(boot,'DNSFILTER_SECRET_DESTINATION',str(targets[component])):
+                                return actual_mount_check(component,identity)
+                        with patch.object(boot,'DNSFILTER_SECRET_SOURCE',case.source), \\
+                             patch.object(boot,'inspect_container',side_effect=inspect), \\
+                             patch.object(boot,'dnsfilter_credential_mount_current',side_effect=actual_component_mount), \\
+                             patch.object(boot.os,'lstat',side_effect=synthetic_lstat):
+                            if interruption in ('mcp','verified'):
+                                recorded=lifecycle.record_dnsfilter_mount_observation(
+                                    store=case.store,claim=case.claim,reauthorize=case.reauthorize)
+                                checked=lifecycle.verify_dnsfilter_mount_observation(
+                                    store=case.store,claim=case.claim,reauthorize=case.reauthorize)
+                                assert recorded['status']=='mount_observation_recorded_nonterminal'
+                                assert checked['status']=='mount_observation_rechecked_nonterminal'
+                            else:
+                                try:
+                                    lifecycle.record_dnsfilter_mount_observation(
+                                        store=case.store,claim=case.claim,reauthorize=case.reauthorize)
+                                except lifecycle.LifecycleError as exc:
+                                    assert 'MOUNT_NOT_CURRENT' in str(exc)
+                                else: raise AssertionError('stale mount accepted')
                         # Reconstruct the existing store as a cold-start fixture.
                         case.store=RootObjectiveStore(root=case.store_dir,production=False)
                         restored=case.stage(rollback=True)

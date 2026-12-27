@@ -661,8 +661,11 @@ def anchor_call(operation,*args,selection_policy=None):
     if operation not in ("review","review-authority","review-action",
                          "review-initial-teams","preflight-initial-teams",
                          "preflight","authority-admission","maintenance-catalogue",
-                         "production-admission","review-production","production-preflight"):
+                         "production-admission","review-production","production-preflight",
+                         "dnsfilter-identity-admission"):
         raise PermissionError("OBJECTIVE_MAINTENANCE_ANCHOR_OPERATION")
+    if operation == "dnsfilter-identity-admission" and (args or selection_policy is not None):
+        raise PermissionError("OBJECTIVE_DNSFILTER_ADMISSION_EXACT")
     payload=None
     if selection_policy is not None:
         allowed = (
@@ -707,7 +710,8 @@ def anchor_call(operation,*args,selection_policy=None):
             argv=["/usr/bin/python3","-I","-B",str(verified),
                   "--candidate",candidate,"--reviewed",reviewed,
                   "--preflight-initial-teams","--scope",args[0]]
-    result=subprocess.run(argv,cwd="/",capture_output=True,timeout=180,input=payload)
+    timeout = 10 if operation == "dnsfilter-identity-admission" else 180
+    result=subprocess.run(argv,cwd="/",capture_output=True,timeout=timeout,input=payload)
     if result.returncode!=0 or len(result.stdout)>196608:
         raise PermissionError("OBJECTIVE_MAINTENANCE_ANCHOR_DENIED")
     return json.loads(result.stdout)
@@ -1358,7 +1362,28 @@ def process(message: dict, config: dict, context) -> dict:
             return outcome
         # Only an already existing native claim can reach this read-only port.
         # Its handler cannot execute or reauthorize a mutation.
-        handler = selected(store._enrollment(store._plan(approval_id)))
+        enrollment = store._enrollment(store._plan(approval_id))
+        handler = selected(enrollment)
+        step = claim["step_material"]
+        if (step.get("capability_name"), step.get("capability_version")) == (
+                "identity.dnsfilter.recover", "1.0.0"):
+            # A mount observation is explicitly nonterminal. Only an exact
+            # already-registered profile may reach the fixed native reader;
+            # no requester supplies a verifier, path, status, or callback.
+            from tools.pmv4_teams_objective_admission import resolve_registered_profile
+            profile = resolve_registered_profile(enrollment["material"]["requests"],
+                profiles=actions.profiles, policy_digest=ports["policy_digest"],
+                allowed_components=ports["allowed_components"])
+            expected = profile.expected_steps()
+            if (index != 0 or profile.component_id != "dnsfilter-identity-recovery"
+                    or len(expected) != 1
+                    or {key: step.get(key) for key in ("capability_name", "capability_version", "arguments")}
+                       != expected[0]):
+                raise PermissionError("OBJECTIVE_DNSFILTER_EXACT_RECEIPT_PROFILE")
+            return store.inspect_dnsfilter_mount_receipt(
+                approval_id=approval_id, step_index=index, signed_envelope=message["signed_envelope"],
+                authenticator=ports["authenticator"],
+                allowed_machine_identities=ports["allowed_machine_identities"])
         prove = getattr(handler, "prove_unattempted", None)
         if callable(prove):
             expired = store.complete_expired_unattempted(approval_id=approval_id,

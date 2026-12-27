@@ -105,17 +105,23 @@ class RootObjectiveStore:
         return data
 
     @contextmanager
-    def _locked(self, path: Path):
+    def _locked(self, path: Path, *, nonblocking: bool = False):
         fd = os.open(path / "root-plan.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        acquired = False
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0))
+            except BlockingIOError:
+                raise TeamsObjectiveDenied("TEAMS_OBJECTIVE_ROOT_PLAN_BUSY") from None
+            acquired = True
             m = os.fstat(fd)
             need(stat.S_ISREG(m.st_mode) and m.st_nlink == 1
                  and m.st_uid == os.geteuid() and stat.S_IMODE(m.st_mode) == 0o600,
                  "ROOT_LOCK_IDENTITY")
             yield
         finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            if acquired:
+                fcntl.flock(fd, fcntl.LOCK_UN)
             os.close(fd)
 
     def reviewed_offer(self, component_id):
@@ -415,6 +421,8 @@ class RootObjectiveStore:
                  and args["candidate_sha"] != args["rollback_sha"]
                  and isinstance(args.get("native_profile_sha256"), str)
                  and re.fullmatch(r"[0-9a-f]{64}", args["native_profile_sha256"]) is not None
+                 and isinstance(args.get("native_verifier_sha256"), str)
+                 and re.fullmatch(r"[0-9a-f]{64}", args["native_verifier_sha256"]) is not None
                  and isinstance(args.get("scope_sha256"), str)
                  and re.fullmatch(r"[0-9a-f]{64}", args["scope_sha256"]) is not None
                  and isinstance(args.get("manifest_sha256"), str)
@@ -431,6 +439,7 @@ class RootObjectiveStore:
                       "action_id": args["action_id"], "scope_schema_id": args["scope_schema_id"],
                       "candidate_sha": args["candidate_sha"], "rollback_sha": args["rollback_sha"],
                       "native_profile_sha256": args["native_profile_sha256"],
+                      "native_verifier_sha256": args["native_verifier_sha256"],
                       "scope_sha256": args["scope_sha256"],
                       "manifest_sha256": args["manifest_sha256"],
                       "status": "creation_reserved_outcome_unknown"}
@@ -459,37 +468,134 @@ class RootObjectiveStore:
         Runtime may restart before retaining the verified receipt). Historical
         evidence is not current execution authority. No new step can use it.
         """
-        from tools import scoped_backport_coordinated as co
         path = self._plan(approval_id)
         with self._locked(path):
-            need(type(step_index) is int and 0 <= step_index < 12, "STEP_INDEX")
-            claim = self._read(path / ("claim-" + str(step_index) + ".json"))
+            return self._historical_native_claim_locked(
+                path, approval_id=approval_id, step_index=step_index, signed_envelope=signed_envelope,
+                authenticator=authenticator, allowed_machine_identities=allowed_machine_identities)
+
+    def _historical_native_claim_locked(self, path, *, approval_id, step_index, signed_envelope,
+                                        authenticator, allowed_machine_identities):
+        """Verify retained original evidence while the caller holds the plan lock."""
+        from tools import scoped_backport_coordinated as co
+        need(type(step_index) is int and 0 <= step_index < 12, "STEP_INDEX")
+        claim = self._read(path / ("claim-" + str(step_index) + ".json"))
+        step = claim["step_material"]
+        args = {k:v for k,v in step["arguments"].items() if k != "native_profile_sha256"}
+        reference = co.teams_reference(claim, capability=step["capability_name"],
+                                       arguments=args, version=step["capability_version"])
+        need(reference["approval_id"] == approval_id and reference["step_index"] == step_index,
+             "HISTORICAL_CLAIM_SCOPE")
+        co.retained_teams_claim(reference, read_record=lambda name:self._read(path/name),
+            capability=step["capability_name"], arguments=args, version=step["capability_version"])
+        decision = self._read(path/"verified-decision.json")
+        need(decision["signed_envelope"] == signed_envelope, "ORIGINAL_DECISION_CHANGED")
+        try: machine = authenticator.authenticate(signed_envelope)
+        except Exception as exc: raise TeamsObjectiveDenied("HISTORICAL_GATEWAY_SIGNATURE") from exc
+        need(machine in allowed_machine_identities, "HISTORICAL_GATEWAY_NOT_REGISTERED")
+        target = path / ("outcome-" + str(step_index) + ".json")
+        no_effect = path / ("not-started-" + str(step_index) + ".json")
+        rolled_back = path / ("rolled-back-" + str(step_index) + ".json")
+        need(sum(os.path.lexists(p) for p in (target,no_effect,rolled_back)) <= 1,
+             "NATIVE_CONFLICTING_TERMINAL_RECEIPTS")
+        if os.path.lexists(rolled_back):
+            outcome = self._validate_rolled_back(claim,self._read(rolled_back),decision)
+        elif os.path.lexists(no_effect):
+            outcome = self._validate_not_started(claim, self._read(no_effect),
+                self._enrollment(path), decision)
+        else:
+            outcome = self._validate_outcome(claim,self._read(target)) if os.path.lexists(target) else None
+        return claim, outcome
+
+    def inspect_dnsfilter_mount_receipt(self, *, approval_id, step_index, signed_envelope,
+                                        authenticator, allowed_machine_identities):
+        """Reverify a nonterminal Root receipt; never complete or authorize a step.
+
+        The fixed native reader executes under the plan lock and must use the existing
+        nonblocking host lock without re-entering the plan store.
+        """
+        path = self._plan(approval_id)
+        with self._locked(path):
+            claim, outcome = self._historical_native_claim_locked(
+                path, approval_id=approval_id, step_index=step_index, signed_envelope=signed_envelope,
+                authenticator=authenticator, allowed_machine_identities=allowed_machine_identities)
             step = claim["step_material"]
-            args = {k:v for k,v in step["arguments"].items() if k != "native_profile_sha256"}
-            reference = co.teams_reference(claim, capability=step["capability_name"],
-                                           arguments=args, version=step["capability_version"])
-            need(reference["approval_id"] == approval_id and reference["step_index"] == step_index,
-                 "HISTORICAL_CLAIM_SCOPE")
-            co.retained_teams_claim(reference, read_record=lambda name:self._read(path/name),
-                capability=step["capability_name"], arguments=args, version=step["capability_version"])
-            decision = self._read(path/"verified-decision.json")
-            need(decision["signed_envelope"] == signed_envelope, "ORIGINAL_DECISION_CHANGED")
-            try: machine = authenticator.authenticate(signed_envelope)
-            except Exception as exc: raise TeamsObjectiveDenied("HISTORICAL_GATEWAY_SIGNATURE") from exc
-            need(machine in allowed_machine_identities, "HISTORICAL_GATEWAY_NOT_REGISTERED")
-            target = path / ("outcome-" + str(step_index) + ".json")
-            no_effect = path / ("not-started-" + str(step_index) + ".json")
-            rolled_back = path / ("rolled-back-" + str(step_index) + ".json")
-            need(sum(os.path.lexists(p) for p in (target,no_effect,rolled_back)) <= 1,
-                 "NATIVE_CONFLICTING_TERMINAL_RECEIPTS")
-            if os.path.lexists(rolled_back):
-                outcome = self._validate_rolled_back(claim,self._read(rolled_back),decision)
-            elif os.path.lexists(no_effect):
-                outcome = self._validate_not_started(claim, self._read(no_effect),
-                    self._enrollment(path), decision)
-            else:
-                outcome = self._validate_outcome(claim,self._read(target)) if os.path.lexists(target) else None
-            return claim, outcome
+            args = step["arguments"]
+            need(outcome is None and not os.path.lexists(path / "revoked.json")
+                 and not any(path.glob("rolled-back-*.json")) and not any(path.glob("not-started-*.json"))
+                 and step.get("capability_name") == "identity.dnsfilter.recover"
+                 and step.get("capability_version") == "1.0.0"
+                 and (args.get("action_id"), args.get("scope_schema_id")) ==
+                     ("RECOVER-EXACT-DNSFILTER-IDENTITY", "dnsfilter-identity-recovery-v1"),
+                 "DNSFILTER_RECEIPT_CLAIM_NOT_ACTIVE")
+            intent = self._read(path / ("dnsfilter-create-intent-" + str(step_index) + ".json"))
+            expected_intent = {"schema_version": "1.0", "approval_id": approval_id,
+                "step_index": step_index, "claim_id": claim["claim_id"],
+                "plan_fingerprint": claim["plan_fingerprint"],
+                "owner_evidence_sha256": claim["owner_evidence_sha256"],
+                "capability_name": "identity.dnsfilter.recover", "capability_version": "1.0.0",
+                "action_id": args["action_id"], "scope_schema_id": args["scope_schema_id"],
+                "candidate_sha": args["candidate_sha"], "rollback_sha": args["rollback_sha"],
+                "native_profile_sha256": args["native_profile_sha256"],
+                "native_verifier_sha256": args["native_verifier_sha256"],
+                "scope_sha256": args["scope_sha256"], "manifest_sha256": args["manifest_sha256"],
+                "status": "creation_reserved_outcome_unknown"}
+            need(intent == expected_intent, "DNSFILTER_RECEIPT_INTENT_CHANGED")
+            receipt = self._read(path / ("dnsfilter-mount-observation-" + str(step_index) + ".json"))
+            expected_fields = {"schema_version", "kind", "approval_id", "step_index", "claim_id",
+                "plan_fingerprint", "owner_evidence_sha256", "scope_sha256", "manifest_sha256",
+                "native_profile_sha256", "native_verifier_sha256", "candidate_sha", "rollback_sha", "source_identity",
+                "container_ids", "terminal"}
+            source = receipt.get("source_identity")
+            ids = {"jason-runtime": args.get("runtime_container_id"),
+                   "jason-mcp-pilot": args.get("mcp_container_id")}
+            need(set(receipt) == expected_fields and receipt.get("schema_version") == "1.0"
+                 and receipt.get("kind") == "dnsfilter-mount-observation"
+                 and receipt.get("terminal") is False
+                 and all(receipt.get(key) == claim[key] for key in
+                         ("approval_id", "step_index", "claim_id", "plan_fingerprint", "owner_evidence_sha256"))
+                 and all(receipt.get(key) == args[key] for key in
+                         ("scope_sha256", "manifest_sha256", "native_profile_sha256", "native_verifier_sha256",
+                          "candidate_sha", "rollback_sha"))
+                 and isinstance(source, list) and len(source) == 5
+                 and all(type(value) is int and value >= 0 for value in source)
+                 and all(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+                         for value in ids.values()) and receipt.get("container_ids") == ids,
+                 "DNSFILTER_NATIVE_MOUNT_RECEIPT_SCOPE")
+            from tools import jason_boot_recovery as boot
+            if self.production:
+                from tools import owner_objective_root_worker as worker
+                from tools import dnsfilter_boot_controller_measurement as measurement
+                trusted = Path("/usr/local/lib/jason/owner-objective/trusted")
+                boot_name = "tools/jason_boot_recovery.py"
+                measure_name = "tools/dnsfilter_boot_controller_measurement.py"
+                need(Path(worker.__file__).resolve() == trusted / "tools/owner_objective_root_worker.py"
+                     and Path(boot.__file__).resolve() == trusted / boot_name
+                     and Path(measurement.__file__).resolve() == trusted / measure_name,
+                     "DNSFILTER_NATIVE_VERIFIER_CUSTODY")
+                config = json.loads(worker.root_read(worker.CONFIG, 0o600))
+                files = worker.verify_code_closure(config)
+                verifier_sha = args["native_verifier_sha256"]
+                need(files.get(boot_name) == verifier_sha and measure_name in files
+                     and "tools/owner_objective_root_worker.py" in files,
+                     "DNSFILTER_NATIVE_VERIFIER_CLOSURE")
+                measured = measurement.inspect_boot_controller()
+                need(measured.get("sha256") == verifier_sha, "DNSFILTER_NATIVE_VERIFIER_INSTALLED")
+                # A distinct identity-recovery admission is required. The
+                # current anchor does not yet expose it; an unrelated release
+                # or maintenance admission must never be substituted.
+                admission = worker.anchor_call("dnsfilter-identity-admission")
+                need(admission == {"action_id": "RECOVER-EXACT-DNSFILTER-IDENTITY",
+                     "scope_schema_id": "dnsfilter-identity-recovery-v1",
+                     "capability_name": "identity.dnsfilter.recover", "capability_version": "1.0.0"},
+                     "DNSFILTER_NATIVE_VERIFIER_ADMISSION")
+            try:
+                verified = boot.inspect_dnsfilter_mount_receipt_under_plan_lock(claim, receipt)
+            except Exception as exc:
+                raise TeamsObjectiveDenied("TEAMS_OBJECTIVE_DNSFILTER_NATIVE_MOUNT_RECEIPT_UNVERIFIED") from exc
+            need(verified is True, "DNSFILTER_NATIVE_MOUNT_RECEIPT_UNVERIFIED")
+            return {"status": "dnsfilter_mount_receipt_rechecked_nonterminal",
+                    "approval_id": approval_id, "step_index": step_index, "claim_id": claim["claim_id"]}
 
     @staticmethod
     def _validate_not_started(claim, outcome, enrollment, decision=None):

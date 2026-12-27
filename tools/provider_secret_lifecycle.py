@@ -141,11 +141,17 @@ def _dnsfilter_claim_guard(store: Any, claim: Mapping[str, Any], reauthorize: An
         "scope_schema_id": "dnsfilter-identity-recovery-v1",
         "candidate_sha": args.get("candidate_sha"), "rollback_sha": args.get("rollback_sha"),
         "native_profile_sha256": args.get("native_profile_sha256"),
+        "native_verifier_sha256": args.get("native_verifier_sha256"),
         "scope_sha256": args.get("scope_sha256"), "manifest_sha256": args.get("manifest_sha256"),
         "status": "creation_reserved_outcome_unknown",
     }
 
     def authorized() -> None:
+        # The canonical completion callback already holds this plan lock.
+        # Refuse re-entry before calling reauthorize(), which would otherwise
+        # wait on the same non-reentrant lock indefinitely.
+        with store._locked(plan, nonblocking=True):
+            pass
         current = reauthorize()
         if (not isinstance(current, Mapping) or any(current.get(key) != reference[key] for key in fields)
                 or current.get("already_verified") is True):
@@ -348,6 +354,105 @@ def read_dnsfilter_mounts_from_claim(*, store: Any, claim: Mapping[str, Any],
                 "mcp_current": observed[boot.MCP_CONTAINER],
                 "service_health_verified": False, "native_receipt_verified": False,
                 "old_identity_revoked": False}
+
+
+def _observe_claimed_dnsfilter_mounts(reference: Mapping[str, Any], authorized: Any) -> dict[str, Any]:
+    """Read fixed live mount facts; caller holds the existing host transaction lock."""
+    from tools import jason_boot_recovery as boot
+    args = reference["step_material"]["arguments"]
+    ids = {boot.RUNTIME_CONTAINER: args.get("runtime_container_id"),
+           boot.MCP_CONTAINER: args.get("mcp_container_id")}
+    if (any(not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None
+            for value in ids.values())
+            or Path(base.PROVIDERS["dnsfilter"]["credential_dir"]) / "secret-id" != boot.DNSFILTER_SECRET_SOURCE):
+        raise LifecycleError("DNSFILTER_CLAIMED_COMPONENT_IDENTITIES_REQUIRED")
+
+    def source_identity():
+        info = os.lstat(boot.DNSFILTER_SECRET_SOURCE)
+        if not stat.S_ISREG(info.st_mode):
+            raise LifecycleError("DNSFILTER_SOURCE_IDENTITY_CHANGED")
+        return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+
+    authorized()
+    source = source_identity()
+    for component in (boot.RUNTIME_CONTAINER, boot.MCP_CONTAINER):
+        authorized()
+        if boot.dnsfilter_credential_mount_current(component, ids[component]) is not True:
+            raise LifecycleError("DNSFILTER_MOUNT_NOT_CURRENT")
+    authorized()
+    if source_identity() != source:
+        raise LifecycleError("DNSFILTER_SOURCE_IDENTITY_CHANGED")
+    return {"schema_version": "1.0", "kind": "dnsfilter-mount-observation",
+            "approval_id": reference["approval_id"], "step_index": reference["step_index"],
+            "claim_id": reference["claim_id"], "plan_fingerprint": reference["plan_fingerprint"],
+            "owner_evidence_sha256": reference["owner_evidence_sha256"],
+            "scope_sha256": args["scope_sha256"], "manifest_sha256": args["manifest_sha256"],
+            "native_profile_sha256": args["native_profile_sha256"],
+            "native_verifier_sha256": args["native_verifier_sha256"],
+            "candidate_sha": args["candidate_sha"], "rollback_sha": args["rollback_sha"],
+            "source_identity": source, "container_ids": ids,
+            "terminal": False}
+
+
+def record_dnsfilter_mount_observation(*, store: Any, claim: Mapping[str, Any],
+                                       reauthorize: Any) -> dict[str, Any]:
+    """Retain a nonterminal mount observation in the existing Root plan store.
+
+    The original signed action must itself bind both exact container IDs. This
+    is not a health check, a provider readback, or an authorization to revoke.
+    A separately trusted verifier must re-observe the host before using it.
+    """
+    from tools import jason_boot_recovery as boot
+    from tools.pmv4_teams_objective_store import _atomic_json
+    reference, authorized = _dnsfilter_claim_guard(store, claim, reauthorize)
+    plan = store._plan(reference["approval_id"])
+    path = plan / ("dnsfilter-mount-observation-" + str(reference["step_index"]) + ".json")
+    with boot.runtime_recovery_transaction():
+        observation = _observe_claimed_dnsfilter_mounts(reference, authorized)
+        with store._locked(plan):
+            if (os.path.lexists(plan / "revoked.json")
+                    or any(plan.glob("not-started-*.json")) or any(plan.glob("rolled-back-*.json"))
+                    or os.path.lexists(plan / ("outcome-" + str(reference["step_index"]) + ".json"))
+                    or store._read(plan / ("claim-" + str(reference["step_index"]) + ".json")) != reference):
+                raise LifecycleError("DNSFILTER_CLAIM_CHANGED")
+            if os.path.lexists(path):
+                if store._read(path) != observation:
+                    raise LifecycleError("DNSFILTER_MOUNT_OBSERVATION_CHANGED")
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                try: os.fsync(fd)
+                finally: os.close(fd)
+                fd = os.open(plan, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                try: os.fsync(fd)
+                finally: os.close(fd)
+                if store._read(path) != observation:
+                    raise LifecycleError("DNSFILTER_MOUNT_OBSERVATION_CHANGED")
+            else:
+                _atomic_json(path, observation)
+    return {"status": "mount_observation_recorded_nonterminal", "claim_id": reference["claim_id"]}
+
+
+def verify_dnsfilter_mount_observation(*, store: Any, claim: Mapping[str, Any],
+                                       reauthorize: Any) -> dict[str, Any]:
+    """Re-observe live mounts and compare a retained nonterminal Root record.
+
+    The independent Root verifier must be separately admitted and source-pinned;
+    this source function alone does not establish that trust or prove health,
+    credential validity, rollback, old-accessor status, or terminal success.
+    """
+    from tools import jason_boot_recovery as boot
+    reference, authorized = _dnsfilter_claim_guard(store, claim, reauthorize)
+    plan = store._plan(reference["approval_id"])
+    path = plan / ("dnsfilter-mount-observation-" + str(reference["step_index"]) + ".json")
+    with boot.runtime_recovery_transaction():
+        observation = _observe_claimed_dnsfilter_mounts(reference, authorized)
+        with store._locked(plan):
+            if (os.path.lexists(plan / "revoked.json")
+                    or any(plan.glob("not-started-*.json")) or any(plan.glob("rolled-back-*.json"))
+                    or os.path.lexists(plan / ("outcome-" + str(reference["step_index"]) + ".json"))
+                    or store._read(path) != observation
+                    or store._read(plan / ("claim-" + str(reference["step_index"]) + ".json")) != reference):
+                raise LifecycleError("DNSFILTER_MOUNT_OBSERVATION_CHANGED")
+    return {"status": "mount_observation_rechecked_nonterminal", "claim_id": reference["claim_id"]}
 
 
 def _metadata(provider: str) -> dict[str, Any]:

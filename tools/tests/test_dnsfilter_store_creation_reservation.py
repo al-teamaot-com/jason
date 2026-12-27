@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from datetime import datetime, timezone
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase, main
@@ -29,6 +30,7 @@ class CreationReservation(TestCase):
                                    'scope_schema_id': 'dnsfilter-identity-recovery-v1',
                                    'candidate_sha': '1'*40, 'rollback_sha': '2'*40,
                                    'native_profile_sha256': '3'*64,
+                                   'native_verifier_sha256': '6'*64,
                                    'scope_sha256': 'c'*64, 'manifest_sha256': 'd'*64}}
         self.claim = {'approval_id': self.approval, 'step_index': 0,
                       'plan_fingerprint': self.decision.plan_fingerprint,
@@ -135,17 +137,13 @@ class SignedCreationReservation(TestCase):
         now = datetime(2026, 11, 21, 4, 0, tzinfo=timezone.utc)
         approval = 'planapproval-' + 'a' * 32
         capability = 'identity.dnsfilter.recover'
-        arguments = {'component_id':'native-maintenance', 'candidate_sha':'c'*40,
-                     'rollback_sha':'d'*40, 'scope_sha256':'e'*64, 'manifest_sha256':'f'*64,
-                     'action_id':'RECOVER-EXACT-DNSFILTER-IDENTITY',
-                     'scope_schema_id':'dnsfilter-identity-recovery-v1'}
-        profile = admission.ReviewedNativeProfile(
-            'native-maintenance', 'b'*64, 'Recover DNSFilter identity',
-            'Recover only the approved identity', 'No unrelated operations',
-            ({'capability_name':capability, 'capability_version':'1.0.0',
-              'arguments':arguments},), maximum_lifetime_seconds=3600)
+        from tools.dnsfilter_boot_inspection_profile import build_recovery_profile
+        _, profile = build_recovery_profile(candidate_sha='c'*40,rollback_sha='d'*40,
+            policy_digest='b'*64,native_verifier_sha256='6'*64,source_evidence_sha256='7'*64,
+            runtime_container_id='1'*64,mcp_container_id='2'*64)
+        arguments=profile.material()['steps'][0]['arguments']
         scope = ApprovedPlanScope('plan-'+approval, 'aot', 'b'*64,
-            frozenset({capability}), frozenset(), 3, True, now + timedelta(minutes=30))
+            frozenset({capability}), frozenset(), 3, True, now + timedelta(minutes=10))
         request = OrchestrationRequest('native-step-0', 'objective-test', 'jason-release-manager',
             'aot', capability, '1.0.0', 'deterministic', OrchestrationMode.EXECUTE,
             False, False, 'critical', DataHandlingPolicy('internal', False, retention_allowed=True),
@@ -156,18 +154,18 @@ class SignedCreationReservation(TestCase):
         public = private.public_key().public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo)
         authenticator = Ed25519TransportAuthenticator({'gateway': public}, {'gateway':'registered-gateway'})
         ports = {'authenticator':authenticator, 'allowed_machine_identities':frozenset({'registered-gateway'}),
-                 'policy_digest':'b'*64, 'allowed_components':frozenset({'native-maintenance'}),
+                 'policy_digest':'b'*64, 'allowed_components':frozenset({'dnsfilter-identity-recovery'}),
                  'current_owner_identity':lambda tenant, oid:'person-entra-'+oid.replace('-', ''),
                  'registered_profiles':(profile,)}
         with TemporaryDirectory(prefix='dnsfilter-signed-', dir='/tmp') as temp:
             store = RootObjectiveStore(root=Path(temp), production=False)
             enrollment = store.stage(approval_id=approval, material=material,
                 at=now-timedelta(seconds=10), policy_digest='b'*64,
-                allowed_components=frozenset({'native-maintenance'}),
+                allowed_components=frozenset({'dnsfilter-identity-recovery'}),
                 allowed_requesters=frozenset({'jason-release-manager'}),
                 registered_profiles=(profile,), native_preflight=lambda _:True)
             store.record_delivery(approval_id=approval, provider_message_id='actual-provider-message-1',
-                policy_digest='b'*64, allowed_components=frozenset({'native-maintenance'}),
+                policy_digest='b'*64, allowed_components=frozenset({'dnsfilter-identity-recovery'}),
                 registered_profiles=(profile,))
             envelope = {'kind':'conversation.turn', 'channel':'msteams', 'key_id':'gateway',
                 'issued_at':now.isoformat(), 'expires_at':(now+timedelta(seconds=90)).isoformat(),
@@ -198,6 +196,106 @@ class SignedCreationReservation(TestCase):
             self.assertEqual(intent['scope_sha256'], arguments['scope_sha256'])
             self.assertEqual(intent['native_profile_sha256'], profile.sha256)
             self.assertEqual(intent['owner_evidence_sha256'], claim['owner_evidence_sha256'])
+            from contextlib import nullcontext
+            from tools import jason_boot_recovery as boot, provider_secret_lifecycle as lifecycle
+            directory=Path(temp)/'synthetic-credentials'
+            directory.mkdir(mode=0o700)
+            source=directory/'secret-id'
+            source.write_text('synthetic-secret\n')
+            spec=dict(lifecycle.base.PROVIDERS['dnsfilter'],credential_dir=directory)
+            def reauthorize():
+                return store.claim(approval_id=approval,step_index=0,signed_envelope=envelope,
+                    at=now,verify_ports=ports,native_preflight=lambda *_:True,readback_only=True)
+            with patch.dict(lifecycle.base.PROVIDERS,{'dnsfilter':spec}), \
+                 patch.object(boot,'DNSFILTER_SECRET_SOURCE',source), \
+                 patch.object(boot,'runtime_recovery_transaction',return_value=nullcontext()), \
+                 patch.object(boot,'dnsfilter_credential_mount_current',return_value=True):
+                recorded=lifecycle.record_dnsfilter_mount_observation(
+                    store=store,claim=claim,reauthorize=reauthorize)
+                checked=lifecycle.verify_dnsfilter_mount_observation(
+                    store=store,claim=claim,reauthorize=reauthorize)
+                readback=store.inspect_dnsfilter_mount_receipt(
+                    approval_id=approval,step_index=0,signed_envelope=envelope,
+                    authenticator=authenticator,allowed_machine_identities=frozenset({'registered-gateway'}))
+                receipt_path=Path(temp)/approval/'dnsfilter-mount-observation-0.json'
+                receipt_raw=receipt_path.read_bytes()
+                tampered=json.loads(receipt_raw); tampered['terminal']=True
+                receipt_path.write_text(json.dumps(tampered))
+                with patch.object(boot,'inspect_dnsfilter_mount_receipt_under_plan_lock') as verifier:
+                    with self.assertRaisesRegex(TeamsObjectiveDenied,'NATIVE_MOUNT_RECEIPT_SCOPE'):
+                        store.inspect_dnsfilter_mount_receipt(
+                            approval_id=approval,step_index=0,signed_envelope=envelope,
+                            authenticator=authenticator,allowed_machine_identities=frozenset({'registered-gateway'}))
+                    verifier.assert_not_called()
+                receipt_path.write_bytes(receipt_raw)
+                with self.assertRaises(TypeError):
+                    store.inspect_dnsfilter_mount_receipt(
+                        approval_id=approval,step_index=0,signed_envelope=envelope,
+                        authenticator=authenticator,allowed_machine_identities=frozenset({'registered-gateway'}),
+                        native_inspection=lambda *_:True)
+                from tools import owner_objective_root_worker as worker
+                class ReadOnlyHandler:
+                    def preflight(self, **kwargs): return False
+                    def execute(self, *args, **kwargs): raise AssertionError('unexpected mutation')
+                    def readback(self, *args): raise AssertionError('unexpected terminal readback')
+                handler=ReadOnlyHandler()
+                registry=worker.RegisteredNativeOperations((worker.NativeOperationBinding(profile,handler),))
+                message={'schema_version':'1.0','operation':'receipt','approval_id':approval,
+                         'step_index':0,'signed_envelope':envelope,'observation_id':'1'*32}
+                config={'activation_path':'/unused','source_sha':'source'}
+                with patch.object(worker,'root_read',return_value=b'{"ready":true,"source_sha":"source"}'):
+                    worker_readback=worker.process(message,config,(store,registry,ports,None,admission.canonical))
+                    empty=worker.RegisteredNativeOperations((),allow_empty=True)
+                    with self.assertRaisesRegex(PermissionError,'NATIVE_PROFILE_REGISTRY'):
+                        worker.process(message,config,(store,empty,{**ports,'registered_profiles':()},None,
+                                                       admission.canonical))
+                with patch.object(boot,'inspect_dnsfilter_mount_receipt_under_plan_lock',return_value=False):
+                    with self.assertRaisesRegex(TeamsObjectiveDenied,'NATIVE_MOUNT_RECEIPT_UNVERIFIED'):
+                        store.inspect_dnsfilter_mount_receipt(
+                            approval_id=approval,step_index=0,signed_envelope=envelope,
+                            authenticator=authenticator,allowed_machine_identities=frozenset({'registered-gateway'}))
+                with self.assertRaisesRegex(TeamsObjectiveDenied,'ORIGINAL_DECISION_CHANGED'):
+                    store.inspect_dnsfilter_mount_receipt(
+                        approval_id=approval,step_index=0,signed_envelope=altered,
+                        authenticator=authenticator,allowed_machine_identities=frozenset({'registered-gateway'}))
+                store.production=True
+                try:
+                    with self.assertRaisesRegex(TeamsObjectiveDenied,'NATIVE_VERIFIER_CUSTODY'):
+                        store.inspect_dnsfilter_mount_receipt(
+                            approval_id=approval,step_index=0,signed_envelope=envelope,
+                            authenticator=authenticator,allowed_machine_identities=frozenset({'registered-gateway'}))
+                    from tools import dnsfilter_boot_controller_measurement as measurement
+                    trusted='/usr/local/lib/jason/owner-objective/trusted/'
+                    files={'tools/jason_boot_recovery.py':'6'*64,
+                           'tools/dnsfilter_boot_controller_measurement.py':'7'*64,
+                           'tools/owner_objective_root_worker.py':'8'*64}
+                    with patch.object(worker,'__file__',trusted+'tools/owner_objective_root_worker.py'), \
+                         patch.object(boot,'__file__',trusted+'tools/jason_boot_recovery.py'), \
+                         patch.object(measurement,'__file__',trusted+'tools/dnsfilter_boot_controller_measurement.py'), \
+                         patch.object(worker,'root_read',return_value=b'{}'), \
+                         patch.object(worker,'verify_code_closure',return_value=files), \
+                         patch.object(measurement,'inspect_boot_controller',return_value={'sha256':'6'*64}) as measured, \
+                         patch.object(worker,'anchor_call',side_effect=PermissionError('not admitted')) as anchor_admission, \
+                         patch.object(boot,'inspect_dnsfilter_mount_receipt_under_plan_lock') as verifier:
+                        measured.return_value={'sha256':'f'*64}
+                        with self.assertRaisesRegex(TeamsObjectiveDenied,'NATIVE_VERIFIER_INSTALLED'):
+                            store.inspect_dnsfilter_mount_receipt(
+                                approval_id=approval,step_index=0,signed_envelope=envelope,
+                                authenticator=authenticator,allowed_machine_identities=frozenset({'registered-gateway'}))
+                        anchor_admission.assert_not_called()
+                        measured.return_value={'sha256':'6'*64}
+                        with self.assertRaisesRegex(PermissionError,'not admitted'):
+                            store.inspect_dnsfilter_mount_receipt(
+                                approval_id=approval,step_index=0,signed_envelope=envelope,
+                                authenticator=authenticator,allowed_machine_identities=frozenset({'registered-gateway'}))
+                        verifier.assert_not_called()
+                finally:
+                    store.production=False
+            self.assertEqual(recorded['status'],'mount_observation_recorded_nonterminal')
+            self.assertEqual(checked['status'],'mount_observation_rechecked_nonterminal')
+            self.assertEqual(readback['status'],'dnsfilter_mount_receipt_rechecked_nonterminal')
+            self.assertEqual(worker_readback['status'],'dnsfilter_mount_receipt_rechecked_nonterminal')
+            self.assertEqual(store.status(approval_id=approval)['state'],'indeterminate')
 
 
 if __name__ == '__main__':
