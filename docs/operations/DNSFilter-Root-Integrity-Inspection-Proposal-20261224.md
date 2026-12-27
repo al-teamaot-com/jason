@@ -33,6 +33,43 @@ Before any protected action, obtain independent security and operations review o
 
 PR #3192 admission additionally requires a reviewed registered scope, fresh canonical engineering-claim evidence and current production-health evidence. A green source CI result or this proposal is not admission.
 
+## Mount and interruption contract — source-only proposal
+
+These are required properties of a future implementation, not evidence that a
+trusted executor, credential operation, or rollback has been installed. Reuse
+the existing provider-secret lifecycle, signed objective ledger and host locks;
+do not introduce another privileged worker, token store or bypass. The exact
+reviewed plan must authorize the bounded refresh of both Runtime and MCP, its
+disruption ceiling, evidence, cancellation and rollback before any mutation.
+
+| Stage | Required evidence before advancing | Interruption or failure |
+| --- | --- | --- |
+| Inspect | Fresh root-custodied fixed-target receipt; current registered action and approved scope; existing shared locks; independent protected state and both component/mount identities. | No credential or component mutation. Deny missing, stale, ambiguous or changed evidence. |
+| Prepare | Durable, single-use claim bound to the verified decision, exact role, observed generation and both component identities. Preserve original state and determine whether the prior identity is usable without exposing credential material. | Unknown prior validity is not a rollback promise. Do not retry ambiguous secret creation without reconciliation. |
+| Validate replacement | One scoped new identity authenticates and resolves only the approved read contract; retain the prior identity and durable recovery evidence. | Reject failed or unknown validation; never revoke the prior accessor. Resolve uncertain creation under the existing ledger rather than creating another identity. |
+| Stage and refresh | Under the same governed transaction, stage the verified replacement and perform only the specifically approved bounded component refresh. Independently compare protected source and the actual mounted credential identity for **each** of Runtime and MCP; verify each component's health. | A successful file replacement or one updated mount is insufficient. Keep the previous accessor unrevoked and enter the recorded recovery path. |
+| Verify | Both components use the verified replacement, governed DNSFilter read and the intended bounded reconciliation succeed, and protected state, peer health and drift are independently rechecked. | No finalization or old-accessor revocation. Preserve evidence and recover according to the exact approved transaction. |
+| Finalize | Only after all preceding evidence and the original decision, policy, scope, lock, identity and approval remain current may the transaction finalize or perform any specifically approved old-accessor revocation. | A failed or unknown revocation is recorded and reconciled; do not claim completion or blindly retry. |
+
+Rollback is conditional, not a promise that an old credential still works. If
+the prior identity was independently verified usable and remains unrevoked,
+the approved recovery may restore the previous protected source and both
+component mounts under the same locks, then verify both components and the
+governed read. If the prior identity is invalid, revoked, unknown, or the
+current outcome cannot be established, do not present it as a successful
+rollback or revoke the new identity. Preserve the claim and evidence, hold for
+the existing recovery process, and report the actual affected components.
+
+A disposable Linux user/mount-namespace fixture using **synthetic files**
+demonstrates the file-bind risk: atomically replacing the source leaves both
+old mounts unchanged; refreshing only one produces mixed mounts; restoring
+the saved source and refreshing that one mount restores the fixture; refreshing
+both after a later replacement makes both see the new fixture. This is a
+kernel-level test of the scenario, not proof of live Docker mount topology,
+credential validity, actual component restart safety, transactional rollback,
+or authority to perform any of those actions. The test is explicitly opt-in
+and requires a disposable user/mount namespace.
+
 ## Review questions
 
 - Does an existing installed root mechanism actually support this exact observation and independently authenticated output without broader authority?
