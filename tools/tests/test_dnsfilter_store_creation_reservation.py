@@ -223,6 +223,14 @@ class CreationToCustody(TestCase):
         create.assert_not_called()
         self.assertFalse((self.case.plan/'dnsfilter-create-intent-0.json').exists())
 
+    def test_production_store_cannot_use_caller_supplied_issuer(self):
+        self.case.store.production = True
+        with patch.object(self.lifecycle, '_new_secret_id') as create:
+            with self.assertRaisesRegex(self.lifecycle.LifecycleError, 'ISSUER_AUTHORITY_NOT_ESTABLISHED'):
+                self.create()
+        create.assert_not_called()
+        self.assertFalse((self.case.plan/'dnsfilter-create-intent-0.json').exists())
+
     def test_changed_authority_after_reservation_never_issues(self):
         checks = []
         def changed():

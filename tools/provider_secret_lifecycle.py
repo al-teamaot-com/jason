@@ -698,6 +698,11 @@ def _create_dnsfilter_identity_once(*, store: Any, claim: Mapping[str, Any],
             or not callable(native_preflight) or not isinstance(issuer_token, str)
             or not issuer_token or len(issuer_token) > 8192):
         raise LifecycleError("DNSFILTER_CREATION_INPUT_INVALID")
+    # Until the existing Root composition independently establishes the
+    # issuer's exact authority and protected custody, caller-supplied tokens
+    # are permitted only in isolated, non-production tests.
+    if store.production:
+        raise LifecycleError("DNSFILTER_ISSUER_AUTHORITY_NOT_ESTABLISHED")
     reference = {k: claim[k] for k in fields}
 
     def check_claim() -> None:
