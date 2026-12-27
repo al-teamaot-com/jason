@@ -1,5 +1,6 @@
 """Synthetic integration boundaries; no Root or production enrollment."""
 import unittest
+from copy import deepcopy
 
 from tools.pmv4_teams_objective_admission import (
     ReviewedNativeProfile,
@@ -54,6 +55,28 @@ class InspectionAdmissionBoundaries(unittest.TestCase):
             allowed_components=frozenset({"coordinated-release"}),
         )
         self.assertIs(result, registered)
+
+    def test_registered_inspection_cannot_authorize_identity_recovery(self):
+        inspection = profile("host.inspection.boot.read")
+        recovery = profile("provider.identity.rotate")  # Synthetic contract only.
+        with self.assertRaisesRegex(TeamsObjectiveDenied, "NATIVE_PROFILE_EXACT_MATCH"):
+            resolve_registered_profile(
+                recovery.expected_steps(), profiles=(inspection,),
+                policy_digest="a" * 64,
+                allowed_components=frozenset({"coordinated-release"}),
+            )
+
+    def test_registered_inspection_rejects_changed_artifact_or_scope(self):
+        inspection = profile("host.inspection.boot.read")
+        for key in ("candidate_sha", "rollback_sha", "scope_sha256", "manifest_sha256"):
+            with self.subTest(key=key):
+                steps = deepcopy(inspection.expected_steps())
+                steps[0]["arguments"][key] = "f" * len(steps[0]["arguments"][key])
+                with self.assertRaisesRegex(TeamsObjectiveDenied, "NATIVE_PROFILE_EXACT_MATCH"):
+                    resolve_registered_profile(
+                        steps, profiles=(inspection,), policy_digest="a" * 64,
+                        allowed_components=frozenset({"coordinated-release"}),
+                    )
 
 
 if __name__ == "__main__":
