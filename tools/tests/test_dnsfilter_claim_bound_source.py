@@ -73,7 +73,7 @@ class ClaimBoundSource(TestCase):
 
     def inode(self):
         info = self.source.stat()
-        return (info.st_dev, info.st_ino)
+        return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
     def stage(self, **kwargs):
         return lifecycle.stage_dnsfilter_source_from_claim(store=self.store, claim=self.claim,
@@ -150,7 +150,7 @@ class ClaimBoundSource(TestCase):
 
     def test_foreign_source_and_reauthorization_denied(self):
         stale = self.inode()
-        self.source.unlink(); self.source.write_text('foreign\n'); self.source.chmod(0o600)
+        self.source.write_text('foreign\n')
         with self.assertRaisesRegex(lifecycle.LifecycleError,'SOURCE_IDENTITY_CHANGED'):
             lifecycle.stage_dnsfilter_source_from_claim(store=self.store, claim=self.claim,
                 reauthorize=self.reauthorize, expected_source_identity=stale, replacement='synthetic-new')
@@ -242,7 +242,7 @@ class ClaimBoundSource(TestCase):
         self.source.unlink(); self.source.symlink_to(self.credential_dir/'role-id')
         with self.assertRaises(OSError):
             lifecycle.stage_dnsfilter_source_from_claim(store=self.store, claim=self.claim,
-                reauthorize=self.reauthorize, expected_source_identity=(0,0), replacement='synthetic-new')
+                reauthorize=self.reauthorize, expected_source_identity=(0,0,0,0,0), replacement='synthetic-new')
 
 
 @unittest.skipUnless(os.environ.get('JASON_TEST_BIND_MOUNTS') == '1',

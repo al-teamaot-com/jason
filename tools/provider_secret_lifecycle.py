@@ -162,7 +162,7 @@ def _dnsfilter_claim_guard(store: Any, claim: Mapping[str, Any], reauthorize: An
 
 
 def stage_dnsfilter_source_from_claim(*, store: Any, claim: Mapping[str, Any],
-                                      reauthorize: Any, expected_source_identity: tuple[int, int],
+                                      reauthorize: Any, expected_source_identity: tuple[int, ...],
                                       replacement: str | None = None,
                                       rollback: bool = False) -> dict[str, Any]:
     """Stage or conditionally restore the fixed source under the existing host lock.
@@ -170,7 +170,8 @@ def stage_dnsfilter_source_from_claim(*, store: Any, claim: Mapping[str, Any],
     Only an installed, independently admitted Root handler may call this. The
     claim's durable creation intent must already exist. Before-images remain in
     the existing private credential directory for governed cold reconciliation.
-    The source device/inode must come from independently trusted host evidence;
+    The source device, inode, size, modification time, and change time must
+    come from independently trusted host evidence;
     this function does not authenticate that evidence or register a handler.
     This function never revokes an accessor, refreshes a component, creates a
     terminal receipt, or claims a successful service rollback.
@@ -179,7 +180,7 @@ def stage_dnsfilter_source_from_claim(*, store: Any, claim: Mapping[str, Any],
 
     reference, authorized = _dnsfilter_claim_guard(store, claim, reauthorize)
     if (type(rollback) is not bool or not isinstance(expected_source_identity, tuple)
-            or len(expected_source_identity) != 2
+            or len(expected_source_identity) != 5
             or any(type(value) is not int or value < 0 for value in expected_source_identity)):
         raise LifecycleError("DNSFILTER_SOURCE_EVIDENCE_INVALID")
     if not rollback and (not isinstance(replacement, str) or not replacement
@@ -203,7 +204,7 @@ def stage_dnsfilter_source_from_claim(*, store: Any, claim: Mapping[str, Any],
                     or (dm.st_dev, dm.st_ino) != (linked.st_dev, linked.st_ino)):
                 raise LifecycleError("DNSFILTER_DIRECTORY_UNTRUSTED")
 
-            def read(name: str, mode: int) -> tuple[bytes, tuple[int, int]]:
+            def read(name: str, mode: int) -> tuple[bytes, tuple[int, ...]]:
                 fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
                 try:
                     info, link = os.fstat(fd), os.stat(name, dir_fd=dfd, follow_symlinks=False)
@@ -217,7 +218,8 @@ def stage_dnsfilter_source_from_claim(*, store: Any, claim: Mapping[str, Any],
                     if len(value) != info.st_size or (after.st_size, after.st_mtime_ns, after.st_ctime_ns) != (
                             info.st_size, info.st_mtime_ns, info.st_ctime_ns):
                         raise LifecycleError("DNSFILTER_PROTECTED_FILE_CHANGED")
-                    return value, (info.st_dev, info.st_ino)
+                    return value, (info.st_dev, info.st_ino, info.st_size,
+                                   info.st_mtime_ns, info.st_ctime_ns)
                 finally:
                     os.close(fd)
 
@@ -299,11 +301,13 @@ def stage_dnsfilter_source_from_claim(*, store: Any, claim: Mapping[str, Any],
             os.close(dfd)
     return {"status": "source_restored_unverified" if rollback else "source_staged_unverified",
             "source_device": observed_inode[0], "source_inode": observed_inode[1],
+            "source_size": observed_inode[2], "source_mtime_ns": observed_inode[3],
+            "source_ctime_ns": observed_inode[4],
             "old_identity_revoked": False, "component_mounts_verified": False}
 
 
 def read_dnsfilter_mounts_from_claim(*, store: Any, claim: Mapping[str, Any],
-                                    reauthorize: Any, expected_source_identity: tuple[int, int],
+                                    reauthorize: Any, expected_source_identity: tuple[int, ...],
                                     expected_container_ids: Mapping[str, str]) -> dict[str, Any]:
     """Read both fixed mounts under the original claim and existing host locks.
 
@@ -314,7 +318,7 @@ def read_dnsfilter_mounts_from_claim(*, store: Any, claim: Mapping[str, Any],
     from tools import jason_boot_recovery as boot
     _, authorized = _dnsfilter_claim_guard(store, claim, reauthorize)
     components = (boot.RUNTIME_CONTAINER, boot.MCP_CONTAINER)
-    if (not isinstance(expected_source_identity, tuple) or len(expected_source_identity) != 2
+    if (not isinstance(expected_source_identity, tuple) or len(expected_source_identity) != 5
             or any(type(value) is not int or value < 0 for value in expected_source_identity)
             or not isinstance(expected_container_ids, Mapping)
             or set(expected_container_ids) != set(components)
@@ -325,7 +329,7 @@ def read_dnsfilter_mounts_from_claim(*, store: Any, claim: Mapping[str, Any],
         info = os.lstat(boot.DNSFILTER_SECRET_SOURCE)
         if not stat.S_ISREG(info.st_mode):
             raise LifecycleError("DNSFILTER_SOURCE_IDENTITY_CHANGED")
-        return (info.st_dev, info.st_ino)
+        return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
     with boot.runtime_recovery_transaction():
         authorized()
