@@ -73,6 +73,45 @@ def mounted_file_matches_source(source: Path, mounted: Path) -> bool:
             os.close(fd)
 
 
+def verify_dnsfilter_replacement(*, address: str, role_id: str, secret_id: str) -> bool:
+    """Authenticate a replacement and resolve only the existing DNSFilter read secret.
+
+    This validates the presented identity, not a container mount or approval.
+    The caller supplies protected credentials from the existing Root transaction
+    and must never treat a failed or uncertain verification as permission to revoke.
+    """
+    if any(not isinstance(value, str) or not value.strip() or len(value) > 2048
+           for value in (role_id, secret_id)):
+        return False
+    token = ""
+    valid = False
+    try:
+        login = base.api_request(address, "auth/approle/login", method="POST",
+                                 payload={"role_id": role_id, "secret_id": secret_id})
+        auth = login.get("auth")
+        if isinstance(auth, Mapping) and isinstance(auth.get("client_token"), str):
+            token = auth["client_token"]
+        if token:
+            resolved = base.api_request(address, str(base.PROVIDERS["dnsfilter"]["secret_path"]),
+                                        method="GET", token=token)
+            outer = resolved.get("data")
+            values = outer.get("data") if isinstance(outer, Mapping) else None
+            valid = (isinstance(values, Mapping) and isinstance(values.get("api_key"), str)
+                     and bool(values["api_key"].strip()))
+    except Exception:
+        # Provider errors may contain sensitive material. Return only denial.
+        valid = False
+    finally:
+        if token:
+            try:
+                base.api_request(address, "auth/token/revoke-self", method="POST",
+                                 token=token, payload={}, allow_empty=True)
+            except Exception:
+                valid = False
+        token = ""
+    return valid
+
+
 def _metadata(provider: str) -> dict[str, Any]:
     path = Path(base.PROVIDERS[provider]["credential_dir"]) / "credential-metadata.json"
     if not path.is_file():

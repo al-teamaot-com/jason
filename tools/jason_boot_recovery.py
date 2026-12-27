@@ -51,6 +51,8 @@ COORDINATED_READBACK = Path("/etc/jason-owner-release/coordinated-readback/compo
 HOST_GUARD = Path("/usr/local/lib/jason/scoped-backport/tools/pmv4_host_release_guard.py")
 STAGED_ROOT = Path("/run/jason-runtime-credentials")
 RUNTIME_SECRETS_ROOT = Path("/run/jason-secrets")
+DNSFILTER_SECRET_SOURCE = Path("/var/lib/jason/runtime-secrets/openbao/dnsfilter-read-approle/secret-id")
+DNSFILTER_SECRET_DESTINATION = "/run/jason-secrets/openbao/dnsfilter/secret_id"
 
 
 class RecoveryError(RuntimeError):
@@ -315,6 +317,69 @@ def runtime_credential_mounts_current(identity: str) -> bool:
         return False
     require_ok(result, "runtime credential mount verification failed")
     return True
+
+
+def dnsfilter_credential_mount_current(component: str, expected_id: str) -> bool:
+    """Read the actual fixed container mount; caller must hold both host locks.
+
+    This read-only primitive does not establish approval, credential validity,
+    independent receipt custody, or component health. The expected container ID
+    must come from a separately authenticated, reviewed transaction scope.
+    """
+    if component not in (RUNTIME_CONTAINER, MCP_CONTAINER):
+        raise RecoveryError("unregistered DNSFilter component")
+    if (not isinstance(expected_id, str) or len(expected_id) != 64
+            or any(ch not in "0123456789abcdef" for ch in expected_id)):
+        raise RecoveryError("invalid DNSFilter component identity")
+    source = DNSFILTER_SECRET_SOURCE
+
+    def source_identity():
+        info = os.lstat(source)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_gid != 1000
+                or stat.S_IMODE(info.st_mode) != 0o640 or not 0 < info.st_size <= 16384):
+            raise RecoveryError("DNSFilter credential source identity invalid")
+        return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid,
+                info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+    def checked_container():
+        info = inspect_container(component)
+        state = info.get("State") or {}
+        image = info.get("Image")
+        if (info.get("Name") != "/" + component or info.get("Id") != expected_id
+                or not isinstance(image, str) or not image.startswith("sha256:")
+                or len(image) != 71 or any(ch not in "0123456789abcdef" for ch in image[7:])
+                or state.get("Running") is not True or type(state.get("Pid")) is not int
+                or state["Pid"] <= 0 or not isinstance(state.get("StartedAt"), str)
+                or not state["StartedAt"]):
+            raise RecoveryError("DNSFilter component identity invalid")
+        mounts = info.get("Mounts")
+        if not isinstance(mounts, list):
+            raise RecoveryError("DNSFilter mount topology invalid")
+        matches = [m for m in mounts if isinstance(m, dict) and
+                   (m.get("Source") == str(source) or m.get("Destination") == DNSFILTER_SECRET_DESTINATION)]
+        if (len(matches) != 1 or matches[0].get("Source") != str(source)
+                or matches[0].get("Destination") != DNSFILTER_SECRET_DESTINATION
+                or matches[0].get("Type") != "bind" or matches[0].get("RW") is not False):
+            raise RecoveryError("DNSFilter mount topology invalid")
+        return (info.get("Id"), info.get("Image"), state["Pid"], state["StartedAt"], matches[0])
+
+    before_source = source_identity()
+    before_container = checked_container()
+    mounted = Path("/proc") / str(before_container[2]) / "root" / DNSFILTER_SECRET_DESTINATION.lstrip("/")
+
+    def mounted_identity():
+        info = os.lstat(mounted)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_gid != 1000
+                or stat.S_IMODE(info.st_mode) != 0o640 or not 0 < info.st_size <= 16384):
+            raise RecoveryError("DNSFilter mounted credential identity invalid")
+        return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid,
+                info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+    before_mount = mounted_identity()
+    if (source_identity() != before_source or mounted_identity() != before_mount
+            or checked_container() != before_container):
+        raise RecoveryError("DNSFilter source, mount, or component changed during verification")
+    return (before_mount[0], before_mount[1]) == (before_source[0], before_source[1])
 
 
 def ensure_runtime_credential_mounts() -> None:

@@ -73,5 +73,50 @@ class MountedFileIdentity(unittest.TestCase):
                 self.assertFalse(lifecycle.mounted_file_matches_source(source, source))
 
 
+class ReplacementVerification(unittest.TestCase):
+    def test_scoped_read_succeeds_only_after_login_and_self_revocation(self):
+        calls = []
+        def request(address, path, **kwargs):
+            calls.append((path, kwargs))
+            if path == 'auth/approle/login':
+                return {'auth': {'client_token':'synthetic-token'}}
+            if path == 'secret/data/connectors/dnsfilter/production/read-only':
+                return {'data': {'data': {'api_key':'synthetic-key'}}}
+            if path == 'auth/token/revoke-self':
+                return {}
+            raise AssertionError('unexpected endpoint')
+        with patch.object(lifecycle.base, 'api_request', side_effect=request):
+            self.assertTrue(lifecycle.verify_dnsfilter_replacement(
+                address='http://invalid', role_id='synthetic-role', secret_id='synthetic-secret'))
+        self.assertEqual([row[0] for row in calls], [
+            'auth/approle/login', 'secret/data/connectors/dnsfilter/production/read-only',
+            'auth/token/revoke-self'])
+        self.assertEqual(calls[2][1]['token'], 'synthetic-token')
+
+    def test_failed_or_uncertain_read_and_cleanup_fail_closed(self):
+        for failing in ('login', 'missing-key', 'read', 'revoke'):
+            calls = []
+            def request(address, path, **kwargs):
+                calls.append(path)
+                if path == 'auth/approle/login':
+                    if failing == 'login': raise RuntimeError('synthetic')
+                    return {'auth': {'client_token':'synthetic-token'}}
+                if path == 'auth/token/revoke-self':
+                    if failing == 'revoke': raise RuntimeError('synthetic')
+                    return {}
+                if failing == 'read': raise RuntimeError('synthetic')
+                return {'data': {'data': {} if failing == 'missing-key' else {'api_key':'synthetic'}}}
+            with self.subTest(failing=failing), patch.object(lifecycle.base, 'api_request', side_effect=request):
+                self.assertFalse(lifecycle.verify_dnsfilter_replacement(
+                    address='http://invalid', role_id='synthetic-role', secret_id='synthetic-secret'))
+                if failing != 'login': self.assertEqual(calls[-1], 'auth/token/revoke-self')
+
+    def test_invalid_identity_makes_no_api_call(self):
+        with patch.object(lifecycle.base, 'api_request', side_effect=AssertionError('unexpected')) as api:
+            self.assertFalse(lifecycle.verify_dnsfilter_replacement(
+                address='http://invalid', role_id='', secret_id='synthetic-secret'))
+        api.assert_not_called()
+
+
 if __name__ == '__main__':
     unittest.main()
