@@ -35,7 +35,8 @@ def run(termination_state=None):
             raise SystemExit(128 + termination_state['pending'])
         gate(policy)
         threads=body['options']['num_thread']
-        env=dict(os.environ,OLLAMA_HOST='127.0.0.1:11435',OLLAMA_MODELS=str(ROOT/'models'),OLLAMA_NO_CLOUD='1',OLLAMA_NUM_PARALLEL='1',OLLAMA_MAX_LOADED_MODELS='1',OLLAMA_MAX_QUEUE='2')
+        env={key:os.environ[key] for key in ('HOME','PATH','LANG','LC_ALL','TMPDIR') if key in os.environ}
+        env.update(OLLAMA_HOST='127.0.0.1:11435',OLLAMA_MODELS=str(ROOT/'models'),OLLAMA_NO_CLOUD='1',OLLAMA_NUM_PARALLEL='1',OLLAMA_MAX_LOADED_MODELS='1',OLLAMA_MAX_QUEUE='2')
         with socket.socket() as sock:
             sock.bind(('127.0.0.1',11435))
         with open(ROOT/'optimization-serve.log','a') as log:
@@ -53,6 +54,10 @@ def run(termination_state=None):
                 cleanup()
             monitor=None
             started=False
+            if cancelled.is_set():
+                if termination_state and termination_state['pending']:
+                    raise SystemExit(128 + termination_state['pending'])
+                raise RuntimeError('watchdog aborted before launch')
             proc=subprocess.Popen(['nice','-n','15','taskset','-c','0-'+str(threads-1),str(ROOT/'bin/ollama'),'serve'],env=env,stdout=log,stderr=log,start_new_session=True)
             try:
                 monitor=threading.Thread(target=watch,args=(base,stop,abort,policy),daemon=True)

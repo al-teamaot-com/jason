@@ -32,6 +32,47 @@ class SafetyTests(unittest.TestCase):
                 spawn.assert_not_called()
                 self.assertIs(signal.getsignal(sig),previous)
 
+    def test_signal_after_admission_check_stops_before_launch(self):
+        def gate(*args):
+            if args: os.kill(os.getpid(), signal.SIGTERM)
+        class Monitor:
+            def __init__(self, **kwargs): pass
+            def start(self): pass
+            def join(self, timeout): pass
+            def is_alive(self): return False
+        with patch.multiple(runner, gate=gate, baseline=lambda *args:(None,{}),
+                            matrix=lambda:[{'options':{'num_thread':2}}],
+                            terminate_group=lambda proc:None), \
+             patch.object(runner.threading,'Thread',Monitor), \
+             patch.object(runner.socket,'socket',return_value=nullcontext(MagicMock())), \
+             patch.object(runner.subprocess,'Popen') as spawn, \
+             patch('builtins.open',return_value=nullcontext(MagicMock())):
+            with self.assertRaises(SystemExit): runner.run_with_termination_handler()
+        spawn.assert_not_called()
+
+    def test_child_does_not_inherit_provider_credentials(self):
+        p=MagicMock()
+        class Monitor:
+            def __init__(self, **kwargs): pass
+            def start(self): pass
+            def join(self, timeout): pass
+            def is_alive(self): return False
+        with patch.dict(os.environ, {'OPENAI_API_KEY':'synthetic-test-value'}), \
+             patch.multiple(runner, gate=lambda *args:None, baseline=lambda *args:(None,{}),
+                            matrix=lambda:[{'options':{'num_thread':2}}],
+                            leader_alive=lambda proc:False, terminate_group=lambda proc:None), \
+             patch.object(runner.threading,'Thread',Monitor), \
+             patch.object(runner.socket,'socket',return_value=nullcontext(MagicMock())), \
+             patch.object(runner.subprocess,'Popen',return_value=p) as spawn, \
+             patch('builtins.open',return_value=nullcontext(MagicMock())):
+            with self.assertRaisesRegex(RuntimeError,'server exited'): runner.run()
+        env=spawn.call_args.kwargs['env']
+        self.assertNotIn('OPENAI_API_KEY',env)
+        self.assertEqual(env['OLLAMA_NO_CLOUD'],'1')
+        self.assertEqual(set(env)-{'HOME','PATH','LANG','LC_ALL','TMPDIR'},
+                         {'OLLAMA_HOST','OLLAMA_MODELS','OLLAMA_NO_CLOUD',
+                          'OLLAMA_NUM_PARALLEL','OLLAMA_MAX_LOADED_MODELS','OLLAMA_MAX_QUEUE'})
+
     def test_signal_flag_cancels_wait_and_preserves_watchdog_cancellation(self):
         failed = threading.Event(); state = {'pending': 0}
         abort = runner.AbortSignal(failed, state)
