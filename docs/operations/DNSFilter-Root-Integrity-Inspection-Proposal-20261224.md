@@ -70,6 +70,26 @@ credential validity, actual component restart safety, transactional rollback,
 or authority to perform any of those actions. The test is explicitly opt-in
 and requires a disposable user/mount namespace.
 
+### Existing helper reuse requires an additional failure boundary
+
+The source-only `tools/it_glue_approle_recovery.py` illustrates the existing
+create/validate/stage pattern but is scoped to IT Glue and is not an installed
+DNSFilter recovery operation. Its `rotate_once` catches an exception from
+`_write_private` and attempts to destroy the replacement identity. The write
+can raise **after** `os.replace` has staged the new source, for example when
+the following directory `fsync` fails. A synthetic mocked failure at that
+point left the fixture source on the replacement while the helper attempted
+to destroy that replacement. No credential, provider or live host was used.
+
+Do not reuse that exception path unchanged for DNSFilter. A reviewed shared
+transaction must distinguish proven pre-stage failure from an ambiguous or
+post-stage outcome under its durable claim and lock. In the latter cases it
+must retain the replacement identity until protected-source and both mounted
+component states are independently reconciled; it must not automatically
+revoke an identity that may already be staged or mounted. Validate failure
+injection after rename, directory `fsync`, each component refresh, each
+readback and each ledger write before treating the transaction as ready.
+
 ## Review questions
 
 - Does an existing installed root mechanism actually support this exact observation and independently authenticated output without broader authority?
