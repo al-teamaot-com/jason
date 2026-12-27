@@ -2,7 +2,9 @@
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from datetime import datetime, timezone
+from contextlib import nullcontext
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase, main
@@ -143,6 +145,108 @@ class CreationReservation(TestCase):
         with self.assertRaisesRegex(TeamsObjectiveDenied, 'DNSFILTER_CLAIM_TERMINAL'):
             self.reserve()
         self.assertFalse((self.plan/'dnsfilter-create-intent-0.json').exists())
+
+
+class CreationToCustody(TestCase):
+    def setUp(self):
+        from tools import jason_boot_recovery as boot, provider_secret_lifecycle as lifecycle
+        self.lifecycle = lifecycle
+        self.case = CreationReservation('test_reservation_persists_and_restart_cannot_issue_twice')
+        self.case.setUp()
+        self.addCleanup(self.case.doCleanups)
+        self.directory = self.case.root/'credentials'
+        self.directory.mkdir(mode=0o700)
+        spec = dict(lifecycle.base.PROVIDERS['dnsfilter'], credential_dir=self.directory,
+                    credential_uid=os.getuid(), credential_gid=os.getgid(),
+                    credential_dir_mode=0o700, credential_file_mode=0o600)
+        provider = patch.dict(lifecycle.base.PROVIDERS, {'dnsfilter': spec})
+        provider.start(); self.addCleanup(provider.stop)
+        lock = patch.object(boot, 'runtime_recovery_transaction', side_effect=nullcontext)
+        lock.start(); self.addCleanup(lock.stop)
+
+    def create(self, reauthorize=None):
+        claim = self.case.claim
+        return self.lifecycle._create_dnsfilter_identity_once(
+            store=self.case.store, claim=claim, signed_envelope={}, verify_ports={},
+            native_preflight=lambda _: True,
+            reauthorize=reauthorize or (lambda: dict(claim, already_verified=False)),
+            issuer_token='synthetic-issuer-token')
+
+    def test_one_creation_is_retained_and_never_revokes(self):
+        with patch.object(self.lifecycle, '_new_secret_id', return_value=('synthetic-id', 'synthetic-accessor')) as create, \
+             patch.object(self.lifecycle, '_revoke_secret_id_accessor', side_effect=AssertionError('revocation')):
+            result = self.create()
+            with self.assertRaisesRegex(TeamsObjectiveDenied, 'CREATION_ALREADY_RESERVED'):
+                self.create()
+        self.assertEqual(result['status'], 'identity_retained_unverified')
+        self.assertFalse(result['old_identity_revoked'])
+        self.assertEqual(create.call_count, 1)
+        retained = next(self.directory.glob('.dnsfilter-recovery-*-generated'))
+        self.assertEqual(retained.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(json.loads(retained.read_text())['secret_id'], 'synthetic-id')
+        self.assertNotIn('synthetic-id', str(result))
+
+    def test_interruption_after_creation_cannot_create_again(self):
+        with patch.object(self.lifecycle, '_new_secret_id', return_value=('synthetic-id', 'synthetic-accessor')) as create, \
+             patch.object(self.lifecycle, '_dnsfilter_custody', side_effect=OSError('synthetic interruption')):
+            with self.assertRaisesRegex(OSError, 'synthetic interruption'):
+                self.create()
+            with self.assertRaisesRegex(TeamsObjectiveDenied, 'CREATION_ALREADY_RESERVED'):
+                self.create()
+        self.assertEqual(create.call_count, 1)
+        self.assertFalse(list(self.directory.glob('.dnsfilter-recovery-*-generated')))
+
+    def test_uncertain_issuer_failure_is_sanitized_and_never_retried(self):
+        with patch.object(self.lifecycle, '_new_secret_id', side_effect=RuntimeError('sensitive synthetic response')) as create:
+            with self.assertRaisesRegex(self.lifecycle.LifecycleError, '^DNSFILTER_CREATION_OUTCOME_UNKNOWN$'):
+                self.create()
+            with self.assertRaisesRegex(TeamsObjectiveDenied, 'CREATION_ALREADY_RESERVED'):
+                self.create()
+        self.assertEqual(create.call_count, 1)
+
+    def test_real_issuer_helper_uses_only_fixed_dnsfilter_endpoint(self):
+        response = {'data': {'secret_id': 'synthetic-id', 'secret_id_accessor': 'synthetic-accessor'}}
+        with patch.object(self.lifecycle.base, 'api_request', return_value=response) as request:
+            result = self.create()
+        self.assertEqual(result['status'], 'identity_retained_unverified')
+        self.assertEqual(request.call_count, 1)
+        args, kwargs = request.call_args
+        self.assertEqual(args[0], self.lifecycle.base.DEFAULT_ADDRESS)
+        self.assertEqual(args[1], 'auth/approle/role/jason-dnsfilter-read/secret-id')
+        self.assertEqual(kwargs['method'], 'POST')
+        self.assertEqual(kwargs['token'], 'synthetic-issuer-token')
+
+    def test_changed_claim_denied_before_reservation_or_issuance(self):
+        with patch.object(self.lifecycle, '_new_secret_id') as create:
+            with self.assertRaisesRegex(self.lifecycle.LifecycleError, 'CLAIM_CHANGED'):
+                self.create(reauthorize=lambda: dict(self.case.claim, claim_id='f'*64))
+        create.assert_not_called()
+        self.assertFalse((self.case.plan/'dnsfilter-create-intent-0.json').exists())
+
+    def test_changed_authority_after_reservation_never_issues(self):
+        checks = []
+        def changed():
+            checks.append(True)
+            return dict(self.case.claim, claim_id=('f'*64 if len(checks) > 1 else self.case.claim['claim_id']))
+        with patch.object(self.lifecycle, '_new_secret_id') as create:
+            with self.assertRaisesRegex(self.lifecycle.LifecycleError, 'CLAIM_CHANGED'):
+                self.create(reauthorize=changed)
+            with self.assertRaisesRegex(TeamsObjectiveDenied, 'CREATION_ALREADY_RESERVED'):
+                self.create()
+        create.assert_not_called()
+
+    def test_changed_authority_after_issuance_leaves_outcome_unknown(self):
+        checks = []
+        def changed():
+            checks.append(True)
+            return dict(self.case.claim, claim_id=('f'*64 if len(checks) > 2 else self.case.claim['claim_id']))
+        with patch.object(self.lifecycle, '_new_secret_id', return_value=('synthetic-id', 'synthetic-accessor')) as create:
+            with self.assertRaisesRegex(self.lifecycle.LifecycleError, 'CLAIM_CHANGED'):
+                self.create(reauthorize=changed)
+            with self.assertRaisesRegex(TeamsObjectiveDenied, 'CREATION_ALREADY_RESERVED'):
+                self.create()
+        self.assertEqual(create.call_count, 1)
+        self.assertFalse(list(self.directory.glob('.dnsfilter-recovery-*-generated')))
 
 
 class SignedCreationReservation(TestCase):

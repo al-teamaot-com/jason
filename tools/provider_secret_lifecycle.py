@@ -677,6 +677,56 @@ def _atomic_private_file(
             tmp.unlink()
 
 
+def _create_dnsfilter_identity_once(*, store: Any, claim: Mapping[str, Any],
+                                    signed_envelope: Mapping[str, Any], verify_ports: dict,
+                                    native_preflight: Any, reauthorize: Any,
+                                    issuer_token: str) -> dict[str, Any]:
+    """Reserve, issue once, and retain the result under the original Root claim.
+
+    Internal source-only primitive. An installed, independently admitted native
+    handler must supply a narrowly scoped issuer token from its trusted custody;
+    this function does not acquire that authority or register an operation.
+    An interruption after reservation is ambiguous and must never be retried as
+    another creation. It does not stage, restart, revoke, or report completion.
+    """
+    from tools import jason_boot_recovery as boot
+    from tools.pmv4_teams_objective_store import RootObjectiveStore
+    fields = ("approval_id", "step_index", "claim_id", "plan_fingerprint",
+              "owner_evidence_sha256", "step_material")
+    if (not isinstance(store, RootObjectiveStore) or not isinstance(claim, Mapping)
+            or any(k not in claim for k in fields) or not callable(reauthorize)
+            or not callable(native_preflight) or not isinstance(issuer_token, str)
+            or not issuer_token or len(issuer_token) > 8192):
+        raise LifecycleError("DNSFILTER_CREATION_INPUT_INVALID")
+    reference = {k: claim[k] for k in fields}
+
+    def check_claim() -> None:
+        current = reauthorize()
+        if (not isinstance(current, Mapping) or current.get("already_verified") is True
+                or any(current.get(k) != reference[k] for k in fields)):
+            raise LifecycleError("DNSFILTER_CLAIM_CHANGED")
+
+    with boot.runtime_recovery_transaction():
+        check_claim()
+        intent = store.reserve_dnsfilter_identity_creation(
+            approval_id=reference["approval_id"], step_index=reference["step_index"],
+            signed_envelope=signed_envelope, at=datetime.now(timezone.utc),
+            verify_ports=verify_ports, native_preflight=native_preflight)
+        if intent.get("claim_id") != reference["claim_id"]:
+            raise LifecycleError("DNSFILTER_ORIGINAL_INTENT_CHANGED")
+        check_claim()
+        try:
+            generated = _new_secret_id(address=base.DEFAULT_ADDRESS,
+                                       admin_token=issuer_token, provider="dnsfilter")
+        except Exception:
+            # OpenBao errors can include sensitive response data. Reservation
+            # remains durable and the creation outcome is unknown.
+            raise LifecycleError("DNSFILTER_CREATION_OUTCOME_UNKNOWN") from None
+        _dnsfilter_custody(store, reference, reauthorize, generated)
+    return {"status": "identity_retained_unverified", "claim_id": reference["claim_id"],
+            "old_identity_revoked": False, "component_mounts_verified": False}
+
+
 def _new_secret_id(
     *, address: str, admin_token: str, provider: str
 ) -> tuple[str, str]:
