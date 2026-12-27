@@ -1,5 +1,7 @@
 """Direct lifecycle rotation must not strand DNSFilter file bind mounts."""
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
 from unittest.mock import patch
 from pathlib import Path
 import tempfile
@@ -11,6 +13,17 @@ class DirectDNSFilterRotation(unittest.TestCase):
         with patch.object(lifecycle, '_credential_state', side_effect=AssertionError('unexpected access')):
             with self.assertRaises(lifecycle.LifecycleError):
                 lifecycle.rotate_identity(address='http://invalid', admin_token='synthetic', provider='dnsfilter')
+
+    def test_cli_denies_without_requesting_administrative_credentials(self):
+        with patch.object(lifecycle.getpass, 'getpass', side_effect=AssertionError('unexpected prompt')):
+            with self.assertRaisesRegex(SystemExit, 'governed recovery'):
+                lifecycle.main(['rotate-identity', 'dnsfilter'])
+
+    def test_check_only_reports_denial(self):
+        output = StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(lifecycle.main(['rotate-identity', 'dnsfilter', '--check-only']), 1)
+        self.assertIn('"status": "denied"', output.getvalue())
 
     def test_other_provider_keeps_existing_path(self):
         with patch.object(lifecycle, '_credential_state', return_value={'artifacts_complete': False}) as state:

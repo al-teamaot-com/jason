@@ -467,7 +467,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def _check_only(action: str, provider: str) -> dict[str, Any]:
     spec = base.PROVIDERS[provider]
-    return {
+    result = {
         "provider": provider,
         "action": action,
         "logical_name": spec["logical_name"],
@@ -484,13 +484,19 @@ def _check_only(action: str, provider: str) -> dict[str, Any]:
         "secret_entered": False,
         "status": "pass",
     }
+    if action == "rotate-identity" and provider == "dnsfilter":
+        result.update(status="denied", reason="governed_dnsfilter_recovery_required")
+    return result
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.check_only:
-        print(json.dumps(_check_only(args.action, args.provider), indent=2, sort_keys=True))
-        return 0
+        result = _check_only(args.action, args.provider)
+        print(json.dumps(result, indent=2, sort_keys=True))
+        return 0 if result["status"] == "pass" else 1
+    if args.action == "rotate-identity" and args.provider == "dnsfilter":
+        raise SystemExit("DENIED: DNSFilter identity rotation requires the governed recovery transaction.")
     if os.geteuid() != 0:
         raise SystemExit("DENIED: provider secret lifecycle operations must run as root")
     if args.action in {"create", "update"}:
