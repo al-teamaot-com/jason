@@ -370,6 +370,61 @@ class RootObjectiveStore:
             _atomic_json(target, claim)
             return dict(claim, already_verified=False)
 
+    def reserve_dnsfilter_identity_creation(
+        self, *, approval_id: str, step_index: int, signed_envelope: Mapping[str, Any],
+        at: datetime, verify_ports: dict, native_preflight: Callable[[dict], bool],
+    ) -> dict:
+        """Durably reserve one DNSFilter creation against the original Root claim.
+
+        Only the installed, independently admitted native handler may call this
+        while holding the host transaction locks. This does not perform an effect,
+        attest a host, or provide a recovery receipt. A surviving reservation
+        always denies another creation, including when its outcome is unknown.
+        """
+        path = self._plan(approval_id)
+        need(type(step_index) is int and 0 <= step_index < 12, "STEP_INDEX")
+        with self._locked(path):
+            target = path / ("dnsfilter-create-intent-" + str(step_index) + ".json")
+            need(not os.path.lexists(target), "DNSFILTER_CREATION_ALREADY_RESERVED")
+            need(not any(path.glob("not-started-*.json"))
+                 and not any(path.glob("rolled-back-*.json"))
+                 and not os.path.lexists(path / ("outcome-" + str(step_index) + ".json")),
+                 "DNSFILTER_CLAIM_TERMINAL")
+            claim = self._read(path / ("claim-" + str(step_index) + ".json"))
+            need(os.path.lexists(path / "verified-decision.json"), "DNSFILTER_ORIGINAL_DECISION_REQUIRED")
+            decision = self._decision(path, signed_envelope=signed_envelope,
+                                      at=at, verify_ports=verify_ports)
+            step = claim.get("step_material")
+            need(isinstance(step, dict) and isinstance(step.get("arguments"), dict),
+                 "DNSFILTER_CLAIM_MATERIAL")
+            args = step["arguments"]
+            requests = self._enrollment(path)["material"]["requests"]
+            need(step_index < len(requests) and requests[step_index] == step
+                 and decision.approval_id == approval_id
+                 and claim.get("approval_id") == approval_id and claim.get("step_index") == step_index
+                 and claim.get("plan_fingerprint") == decision.plan_fingerprint
+                 and claim.get("owner_evidence_sha256") == decision.evidence_sha256
+                 and claim.get("claim_id") == decision.claim_id(step_index, step)
+                 and step.get("capability_name") == "identity.dnsfilter.recover"
+                 and step.get("capability_version") == "1.0.0"
+                 and args.get("action_id") == "RECOVER-EXACT-DNSFILTER-IDENTITY"
+                 and args.get("scope_schema_id") == "dnsfilter-identity-recovery-v1"
+                 and isinstance(args.get("scope_sha256"), str)
+                 and re.fullmatch(r"[0-9a-f]{64}", args["scope_sha256"]) is not None
+                 and isinstance(args.get("manifest_sha256"), str)
+                 and re.fullmatch(r"[0-9a-f]{64}", args["manifest_sha256"]) is not None,
+                 "DNSFILTER_EXACT_CLAIM_REQUIRED")
+            need(callable(native_preflight) and native_preflight(claim) is True,
+                 "DNSFILTER_NATIVE_PREFLIGHT")
+            intent = {"schema_version": "1.0", "approval_id": approval_id,
+                      "step_index": step_index, "claim_id": claim["claim_id"],
+                      "plan_fingerprint": claim["plan_fingerprint"],
+                      "scope_sha256": args["scope_sha256"],
+                      "manifest_sha256": args["manifest_sha256"],
+                      "status": "creation_reserved_outcome_unknown"}
+            _atomic_json(target, intent)
+            return intent
+
     @staticmethod
     def _validate_outcome(claim, outcome):
         args = claim["step_material"]["arguments"]
