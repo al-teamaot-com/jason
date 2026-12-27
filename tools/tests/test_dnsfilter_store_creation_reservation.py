@@ -27,6 +27,8 @@ class CreationReservation(TestCase):
         self.step = {'capability_name': 'identity.dnsfilter.recover', 'capability_version': '1.0.0',
                      'arguments': {'action_id': 'RECOVER-EXACT-DNSFILTER-IDENTITY',
                                    'scope_schema_id': 'dnsfilter-identity-recovery-v1',
+                                   'candidate_sha': '1'*40, 'rollback_sha': '2'*40,
+                                   'native_profile_sha256': '3'*64,
                                    'scope_sha256': 'c'*64, 'manifest_sha256': 'd'*64}}
         self.claim = {'approval_id': self.approval, 'step_index': 0,
                       'plan_fingerprint': self.decision.plan_fingerprint,
@@ -194,6 +196,8 @@ class SignedCreationReservation(TestCase):
                 signed_envelope=envelope, at=now, verify_ports=ports, native_preflight=lambda _:True)
             self.assertEqual(intent['claim_id'], claim['claim_id'])
             self.assertEqual(intent['scope_sha256'], arguments['scope_sha256'])
+            self.assertEqual(intent['native_profile_sha256'], profile.sha256)
+            self.assertEqual(intent['owner_evidence_sha256'], claim['owner_evidence_sha256'])
 
 
 if __name__ == '__main__':

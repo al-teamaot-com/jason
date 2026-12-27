@@ -409,6 +409,12 @@ class RootObjectiveStore:
                  and step.get("capability_version") == "1.0.0"
                  and args.get("action_id") == "RECOVER-EXACT-DNSFILTER-IDENTITY"
                  and args.get("scope_schema_id") == "dnsfilter-identity-recovery-v1"
+                 and all(isinstance(args.get(key), str)
+                         and re.fullmatch(r"[0-9a-f]{40}", args[key]) is not None
+                         for key in ("candidate_sha", "rollback_sha"))
+                 and args["candidate_sha"] != args["rollback_sha"]
+                 and isinstance(args.get("native_profile_sha256"), str)
+                 and re.fullmatch(r"[0-9a-f]{64}", args["native_profile_sha256"]) is not None
                  and isinstance(args.get("scope_sha256"), str)
                  and re.fullmatch(r"[0-9a-f]{64}", args["scope_sha256"]) is not None
                  and isinstance(args.get("manifest_sha256"), str)
@@ -419,6 +425,12 @@ class RootObjectiveStore:
             intent = {"schema_version": "1.0", "approval_id": approval_id,
                       "step_index": step_index, "claim_id": claim["claim_id"],
                       "plan_fingerprint": claim["plan_fingerprint"],
+                      "owner_evidence_sha256": claim["owner_evidence_sha256"],
+                      "capability_name": step["capability_name"],
+                      "capability_version": step["capability_version"],
+                      "action_id": args["action_id"], "scope_schema_id": args["scope_schema_id"],
+                      "candidate_sha": args["candidate_sha"], "rollback_sha": args["rollback_sha"],
+                      "native_profile_sha256": args["native_profile_sha256"],
                       "scope_sha256": args["scope_sha256"],
                       "manifest_sha256": args["manifest_sha256"],
                       "status": "creation_reserved_outcome_unknown"}
