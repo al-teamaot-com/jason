@@ -289,14 +289,10 @@ def rotate_once(api: Callable[..., Mapping[str, Any]], *, admin_token: str,
     try:
         _write_private(old, new_sid)
     except Exception:
-        # No protected-file change should leave an unused new SID active.
-        try:
-            _call(api, f"auth/approle/role/{ROLE}/secret-id-accessor/destroy",
-                  method="POST", token=admin_token,
-                  payload={"secret_id_accessor": accessor}, allow_empty=True)
-        except ItGlueIdentityError:
-            pass
-        raise
+        # The write may have replaced the source before a later fsync failed.
+        # Do not revoke an identity that may already be staged or mounted.
+        # The existing one-use claim must remain unresolved for reconciliation.
+        raise ItGlueIdentityError("SOURCE_STAGE_OUTCOME_UNCERTAIN") from None
     confirmed = _protected(old.path)
     if not hmac.compare_digest(confirmed.value, new_sid):
         raise ItGlueIdentityError("SOURCE_SECRET_ID_READBACK_MISMATCH")
