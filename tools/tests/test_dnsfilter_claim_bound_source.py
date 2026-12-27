@@ -160,6 +160,17 @@ class ClaimBoundSource(TestCase):
                 replacement='synthetic-new')
         self.assertEqual(self.source.read_text(),'foreign\n')
 
+    def test_same_inode_and_size_modified_source_is_rejected(self):
+        stale = self.inode()
+        self.source.write_text('synthetic-odd\n')
+        current = self.inode()
+        self.assertEqual(stale[:3],current[:3])
+        self.assertNotEqual(stale,current)
+        with self.assertRaisesRegex(lifecycle.LifecycleError,'SOURCE_IDENTITY_CHANGED'):
+            lifecycle.stage_dnsfilter_source_from_claim(store=self.store, claim=self.claim,
+                reauthorize=self.reauthorize, expected_source_identity=stale, replacement='synthetic-new')
+        self.assertEqual(self.source.read_text(),'synthetic-odd\n')
+
     def test_external_source_change_blocks_rollback(self):
         self.stage(replacement='synthetic-new')
         self.source.write_text('foreign\n')
