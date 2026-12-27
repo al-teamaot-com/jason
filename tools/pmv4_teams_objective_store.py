@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from hashlib import sha256
 import fcntl
+import hmac
 import json
 import os
 from pathlib import Path
@@ -432,6 +433,13 @@ class RootObjectiveStore:
                  "DNSFILTER_EXACT_CLAIM_REQUIRED")
             need(callable(native_preflight) and native_preflight(claim) is True,
                  "DNSFILTER_NATIVE_PREFLIGHT")
+            # The caller must already hold the existing host transaction lock.
+            # This fixed reader, not the preflight callback, supplies the
+            # source facts bound into the original signed action.
+            from tools.provider_secret_lifecycle import _dnsfilter_source_evidence
+            measured_digest, _ = _dnsfilter_source_evidence(args)
+            need(hmac.compare_digest(measured_digest, args["source_evidence_sha256"]),
+                 "DNSFILTER_SOURCE_EVIDENCE_CHANGED")
             intent = {"schema_version": "1.0", "approval_id": approval_id,
                       "step_index": step_index, "claim_id": claim["claim_id"],
                       "plan_fingerprint": claim["plan_fingerprint"],

@@ -46,6 +46,10 @@ class CreationReservation(TestCase):
         self.enrollment_patch = patch.object(self.store, '_enrollment', return_value=enrollment)
         self.enrollment_patch.start()
         self.addCleanup(self.enrollment_patch.stop)
+        self.measure_patch = patch('tools.provider_secret_lifecycle._dnsfilter_source_evidence',
+                                   return_value=('7'*64, {}))
+        self.measure = self.measure_patch.start()
+        self.addCleanup(self.measure_patch.stop)
 
     def reserve(self, preflight=lambda _: True):
         return self.store.reserve_dnsfilter_identity_creation(
@@ -101,6 +105,12 @@ class CreationReservation(TestCase):
             self.reserve()
         self.assertFalse((self.plan/'dnsfilter-create-intent-0.json').exists())
 
+    def test_independent_source_evidence_mismatch_denies_reservation(self):
+        self.measure.return_value = ('8'*64, {})
+        with self.assertRaisesRegex(TeamsObjectiveDenied, 'DNSFILTER_SOURCE_EVIDENCE_CHANGED'):
+            self.reserve()
+        self.assertFalse((self.plan/'dnsfilter-create-intent-0.json').exists())
+
     def test_post_rename_fsync_failure_cannot_allow_replay(self):
         actual_fsync = objective_store.os.fsync
         calls = []
@@ -136,6 +146,12 @@ class CreationReservation(TestCase):
 
 
 class SignedCreationReservation(TestCase):
+    def setUp(self):
+        measurement = patch('tools.provider_secret_lifecycle._dnsfilter_source_evidence',
+                            return_value=('7'*64, {}))
+        measurement.start()
+        self.addCleanup(measurement.stop)
+
     def test_real_signed_original_plan_binds_the_reservation(self):
         import base64
         from datetime import timedelta
