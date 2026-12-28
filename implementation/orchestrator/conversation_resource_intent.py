@@ -124,6 +124,10 @@ class ReasonedResourceInquiryInterpreter:
                 scalar_have_question=self._is_scalar_have_question(
                     text=text, value=value, requested_facts=requested_facts
                 ),
+                collection_scope_selector=(
+                    key.casefold() == "site"
+                    and "site" not in resource_type.casefold().replace("-", "_").split("_")
+                ),
             ):
                 raise ValueError(
                     "resource selector values must be grounded in identifiers explicitly supplied by the human"
@@ -174,19 +178,32 @@ class ReasonedResourceInquiryInterpreter:
         self, *, text: str, value: str, requested_facts: list | tuple
     ) -> bool:
         """Identify a registered scalar fact asked about the named resource."""
+        # Examine the first question clause without treating the rest of a
+        # compound question as part of the fact name.
+        clause = re.split(
+            r"(?:,\s*|\s+)and\s+(?=(?:what|which|is|does|are|can)\b)",
+            text, maxsplit=1, flags=re.IGNORECASE,
+        )[0]
         match = re.fullmatch(
             r"\s*(?:what|which)\s+(?:(?:kind|type)\s+of\s+)?(.+?)\s+does\s+"
             + re.escape(value)
             + r"\s+have\s*[?.!]?\s*",
-            text,
+            clause,
             flags=re.IGNORECASE,
         )
         if match is None:
+            match = re.fullmatch(
+                r"\s*does\s+" + re.escape(value)
+                + r"\s+have\s+(?:(?:a|an|the)\s+)?(.+?)\s*[?.!]?\s*",
+                clause, flags=re.IGNORECASE,
+            )
+        if match is None:
             return False
-        resolver = self.fact_resolver or SemanticFactResolver(
-            legacy_vocabulary=self.fact_vocabulary
+        resolver = self.fact_resolver or (
+            SemanticFactResolver() if self.fact_vocabulary is None
+            else SemanticFactResolver(legacy_vocabulary=self.fact_vocabulary)
         )
-        fact = resolver.resolve(match.group(1))
+        fact = resolver.resolve(match.group(1).rstrip("?.!").strip())
         if fact is None or fact.expected_shape not in {
             "boolean", "capacity", "descriptive_string", "integer_count",
             "private_ip_address", "public_ip_address", "timestamp",
@@ -200,7 +217,8 @@ class ReasonedResourceInquiryInterpreter:
 
     @classmethod
     def _selector_value_is_grounded(
-        cls, *, text: str, value: str, scalar_have_question: bool = False
+        cls, *, text: str, value: str, scalar_have_question: bool = False,
+        collection_scope_selector: bool = False,
     ) -> bool:
         """Require selector values to come from the human text, not authority context.
 
@@ -230,6 +248,7 @@ class ReasonedResourceInquiryInterpreter:
             re.search(actor_pattern, text, flags=re.IGNORECASE)
             and not re.search(named_target, text, flags=re.IGNORECASE)
             and not scalar_have_question
+            and not collection_scope_selector
         ):
             return False
 
