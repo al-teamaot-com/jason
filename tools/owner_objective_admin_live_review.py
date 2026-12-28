@@ -277,7 +277,8 @@ def administrative_scope_fingerprint(*, before_pins, after_pins, owner_raw, cfg,
     }))
 
 
-def inspect():
+def inspect_packet():
+    """Return the observed scope internally; the standalone CLI prints only its summary."""
     need(os.geteuid() == 0 and sys.flags.isolated and sys.dont_write_bytecode,
          "ISOLATED_ADMIN_REVIEW_REQUIRED")
     boot, active = check_original()
@@ -331,7 +332,7 @@ def inspect():
             cfg=cfg, evidence=evidence)
         # Print only scope fingerprints and sanitized copies of the selector
         # identity. The evidence is observed but does not grant authority.
-        return dict(status="read_only_live_review", execution_eligible=False,
+        summary = dict(status="read_only_live_review", execution_eligible=False,
             source_sha=SOURCE, reviewed_sha=REVIEW, closure_review_sha=CLOSURE_REVIEW,
             bootstrap_sha256=BOOT_HASH, before_pins_sha256=BEFORE_HASH,
             after_pins_sha256=digest(plan.after_pins),
@@ -342,9 +343,20 @@ def inspect():
             owner_policy_sha256=digest(owner_raw), listener_before="active",
             original_selector_preserved=True, provider_writes=False,
             native_receipt_issued=False, authority_created=False)
+        packet = dict(source_sha=SOURCE, reviewed_sha=REVIEW,
+            bootstrap_sha256=BOOT_HASH, observer_map_sha256=OBSERVER_MAP,
+            final_map_sha256=FINAL_MAP, protected_observation_sha256=digest(canonical(evidence)),
+            before_pins=active, after_pins=plan.after_pins, tenant=cfg["tenant_id"],
+            owner_oid=cfg["owner_oid"], owner_policy_sha256=digest(owner_raw), listener_before="active")
+        return summary, packet
+
+
+def inspect():
+    return inspect_packet()[0]
 
 
 if __name__ == "__main__":
     # No alternate command, arbitrary path, caller payload, install or recovery.
     need(len(sys.argv) == 1, "NO_ARGUMENTS")
     print(json.dumps(inspect(), sort_keys=True))
+

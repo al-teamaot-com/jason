@@ -1,0 +1,50 @@
+"""Pure fixture checks only; never invoke the actual Root entrypoint."""
+from dataclasses import asdict, replace
+import json
+import unittest
+from unittest.mock import patch
+
+from test_owner_objective_admin_admission_contract import sample_scope
+from tools.owner_objective_admin_admission_contract import Denied, Intent
+from tools.owner_objective_admin_teams_handoff import (
+    AdministrativeReadback, retained_readback_material, validate_authenticated_admin_readback,
+)
+from tools.owner_objective_admin_local_runner import (
+    build_fresh_scope, restore_original_scope, OWNER_CHAT, LOCAL_ADMIN, MAX_WINDOW,
+)
+
+
+class LocalRunnerTests(unittest.TestCase):
+    def setUp(self):
+        self.packet = sample_scope()
+        self.summary = {"status": "read_only_live_review", "authority_created": False,
+                        "execution_eligible": False, "administrative_scope_sha256": self.packet.fingerprint}
+        p = patch("tools.owner_objective_admin_local_runner.EXPECTED_SCOPE", self.packet.fingerprint)
+        p.start(); self.addCleanup(p.stop)
+
+    def test_fresh_packet_only_exact_observed_scope(self):
+        scope = build_fresh_scope(self.summary, asdict(self.packet), 10)
+        self.assertEqual((scope.conversation_id, scope.designated_local_admin), (OWNER_CHAT, LOCAL_ADMIN))
+        self.assertEqual(scope.decision_expires_at - scope.decision_opened_at, MAX_WINDOW)
+        with self.assertRaises(Denied):
+            build_fresh_scope(dict(self.summary, administrative_scope_sha256="0"*64), asdict(self.packet), 10)
+        with self.assertRaises(Denied):
+            build_fresh_scope(dict(self.summary, authority_created=True), asdict(self.packet), 10)
+
+    def test_original_recovery_scope_does_not_reissue_approval(self):
+        teams = build_fresh_scope(self.summary, asdict(self.packet), 1)
+        msg = AdministrativeReadback(self.packet.tenant, OWNER_CHAT, LOCAL_ADMIN, "fixture-message",
+            self.packet.owner_oid, None, teams.decision_text, "1970-01-01T00:00:10Z", None, None, 20)
+        decision = validate_authenticated_admin_readback(teams, msg, now=25)
+        intent = Intent(self.packet.fingerprint, decision, 25)
+        raw = retained_readback_material(teams, msg, intent)
+        row = json.loads(raw)
+        self.assertEqual(restore_original_scope(row), teams)
+        for field, change in (("conversation_id", "wrong"), ("designated_local_admin", "wrong"),
+                              ("decision_expires_at", 99999), ("handoff_sha256", "0"*64)):
+            changed = json.loads(raw); changed["handoff"][field] = change
+            with self.subTest(field=field), self.assertRaises(Denied): restore_original_scope(changed)
+
+
+if __name__ == "__main__":
+    unittest.main()
