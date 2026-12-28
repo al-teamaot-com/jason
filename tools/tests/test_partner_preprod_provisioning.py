@@ -244,3 +244,75 @@ def test_isolated_runtime_resolver_has_no_production_fallback(logical_name, dire
     assert not any(path in DEFAULT_MAPPINGS.values() for path in resolver._mappings.values())
     with pytest.raises(OpenBaoSecretResolutionError, match="Unsupported isolated"):
         partner_preprod_secret_resolver(base_url="http://unused.invalid", logical_name="autotask.write")
+
+
+def test_runtime_launch_has_only_dedicated_mounts(scope):
+    from tools.partner_preprod_provisioning import prepare_runtime_launch, NETWORK, RUNTIME_ROOT
+    launch = dict(image="sha256:" + "a"*64, bind_ipv4="10.12.0.7", port=18080,
+                  openbao_url="https://isolated-bao.example.test:8200",
+                  oauth_scope="https://existing.example.test/mcp/Jason.Read", network=NETWORK,
+                  runtime_config_sha256="b"*64, identity_boundary_sha256="c"*64)
+    plan = prepare_runtime_launch(scope=prepare_scope(**scope), launch=launch,
+                                  reviewed_launch=deepcopy(launch), now=scope["now"])
+    assert not plan["execution_eligible"]
+    m = plan["manifest"]
+    assert m["network"] == NETWORK and m["user"] == "1000:1000"
+    assert m["read_only"] and m["no_new_privileges"]
+    assert m["cap_drop"] == ["ALL"] and m["restart"] == "no"
+    assert m["pull"] == "never" and m["requires_host_enforced_expiry"]
+    assert not m["provider_mutations_allowed"] and not m["production_authority"]
+    assert all(Path(row["source"]).is_relative_to(RUNTIME_ROOT) for row in m["mounts"])
+    assert all(row["read_only"] for row in m["mounts"] if row["target"] != "/var/lib/jason")
+    assert not any("docker.sock" in str(row) for row in m["mounts"])
+    assert len(plan["manifest_sha256"]) == 64
+
+
+@pytest.mark.parametrize("field,value", [
+    ("image", "latest"), ("bind_ipv4", "0.0.0.0"),
+    ("bind_ipv4", "8.8.8.8"), ("port", 80), ("network", "host"),
+    ("openbao_url", "http://user:pass@example.test:8200"),
+    ("oauth_scope", "unreviewed"), ("runtime_config_sha256", "latest"),
+])
+def test_runtime_launch_rejects_unsafe_exact_review(scope, field, value):
+    from tools.partner_preprod_provisioning import prepare_runtime_launch, NETWORK
+    launch = dict(image="sha256:"+"a"*64, bind_ipv4="10.12.0.7", port=18080,
+                  openbao_url="https://isolated-bao.example.test:8200",
+                  oauth_scope="https://existing.example.test/mcp/Jason.Read", network=NETWORK,
+                  runtime_config_sha256="b"*64, identity_boundary_sha256="c"*64)
+    launch[field] = value
+    with pytest.raises(ValueError):
+        prepare_runtime_launch(scope=prepare_scope(**scope), launch=launch,
+                               reviewed_launch=deepcopy(launch), now=scope["now"])
+
+
+def test_runtime_launch_rejects_unreviewed_change(scope):
+    from tools.partner_preprod_provisioning import prepare_runtime_launch, NETWORK
+    launch = dict(image="sha256:"+"a"*64, bind_ipv4="10.12.0.7", port=18080,
+                  openbao_url="https://isolated-bao.example.test:8200",
+                  oauth_scope="https://existing.example.test/mcp/Jason.Read", network=NETWORK,
+                  runtime_config_sha256="b"*64, identity_boundary_sha256="c"*64)
+    reviewed = deepcopy(launch)
+    launch["port"] = 18081
+    with pytest.raises(ValueError, match="EXACT_REVIEWED_RUNTIME_REQUIRED"):
+        prepare_runtime_launch(scope=prepare_scope(**scope), launch=launch,
+                               reviewed_launch=reviewed, now=scope["now"])
+
+
+def test_runtime_launch_digest_pins_exact_scope_and_is_time_stable(scope):
+    from tools.partner_preprod_provisioning import prepare_runtime_launch, NETWORK
+    launch = dict(image="sha256:"+"a"*64, bind_ipv4="10.12.0.7", port=18080,
+                  openbao_url="https://isolated-bao.example.test:8200",
+                  oauth_scope="https://existing.example.test/mcp/Jason.Read", network=NETWORK,
+                  runtime_config_sha256="b"*64, identity_boundary_sha256="c"*64)
+    rendered = prepare_scope(**scope)
+    plan = prepare_runtime_launch(scope=rendered, launch=launch,
+                                  reviewed_launch=deepcopy(launch), now=scope["now"])
+    later = prepare_runtime_launch(scope=rendered, launch=launch,
+                                   reviewed_launch=deepcopy(launch),
+                                   now=scope["now"]+timedelta(seconds=1))
+    assert plan == later
+    changed = deepcopy(rendered)
+    changed["pilot_config"]["clients"][0]["group"] = "00000000-0000-0000-0000-000000000006"
+    other = prepare_runtime_launch(scope=changed, launch=launch,
+                                   reviewed_launch=deepcopy(launch), now=scope["now"])
+    assert plan["manifest_sha256"] != other["manifest_sha256"]

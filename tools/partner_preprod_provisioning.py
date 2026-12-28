@@ -104,3 +104,125 @@ def prepare_scope(*, origin, reviewed_origin, excluded_origins, config,
         "requires_verified_tls_route": True,
         "requires_verified_service_identity": True,
     }
+
+
+# A source-only native launch specification for the independent Root reviewer.
+# This module is intentionally not an executable privileged entrypoint.
+RUNTIME_ROOT = Path("/opt/jason/preprod/isolated-auth")
+CONTAINER = "jason-graph-usercount-preprod"
+NETWORK = CONTAINER
+POLICY_DIR = "/etc/jason-owner-release/coordinated-readback"
+SECRET_ROOT = "/run/jason-preprod-secrets/openbao"
+
+
+def prepare_runtime_launch(*, scope, launch, reviewed_launch, now):
+    """Bind the isolated runtime image, network and mounts to an exact review.
+
+    No claim is accepted as authority here and no Docker/host action is taken.
+    The independently admitted Root handler must verify custody, image,
+    dedicated network/egress and finite lifecycle before using this plan.
+    """
+    import ipaddress
+    import json
+    import re
+    from hashlib import sha256
+
+    require(type(launch) is dict and launch == reviewed_launch
+            and set(launch) == {"image", "bind_ipv4", "port", "openbao_url",
+                                "oauth_scope", "network", "runtime_config_sha256",
+                                "identity_boundary_sha256"},
+            "EXACT_REVIEWED_RUNTIME_REQUIRED")
+    require(type(scope) is dict and scope.get("production_authority") is False
+            and scope.get("provider_mutations_allowed") is False
+            and scope.get("requires_independent_root_admission") is True,
+            "ISOLATED_REVIEWED_SCOPE_REQUIRED")
+    cfg = scope["pilot_config"]
+    origin = cfg["origin"]
+    _origin(origin)
+    require(origin != "https://mcp-jason.teamaot.com"
+            and cfg["credential_profile"] == "isolated-preproduction"
+            and scope["resource_url"] == origin + "/mcp"
+            and scope["callback_url"] == origin + CALLBACK,
+            "EXACT_ISOLATED_RESOURCE_REQUIRED")
+    start, end = (datetime.fromisoformat(cfg[k]) for k in ("start", "end"))
+    require(now.tzinfo is not None and start <= now < end
+            and end - start <= timedelta(hours=1), "PILOT_WINDOW_INVALID")
+    remaining = int((end - now).total_seconds())
+    require(remaining > 0, "PILOT_WINDOW_EXPIRED")
+    require(isinstance(launch["image"], str)
+            and re.fullmatch(r"sha256:[0-9a-f]{64}", launch["image"]),
+            "IMMUTABLE_LOCAL_IMAGE_REQUIRED")
+    bind = ipaddress.IPv4Address(launch["bind_ipv4"])
+    require(str(bind) == launch["bind_ipv4"] and any(
+        bind in ipaddress.IPv4Network(cidr) for cidr in
+        ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")),
+        "EXACT_PRIVATE_RELAY_BIND_REQUIRED")
+    require(type(launch["port"]) is int and 1024 <= launch["port"] <= 65535,
+            "ISOLATED_PORT_REQUIRED")
+    require(launch["network"] == NETWORK, "DEDICATED_NETWORK_REQUIRED")
+    bao = urlsplit(launch["openbao_url"])
+    require(bao.scheme in ("http", "https") and bao.hostname
+            and bao.username is None and bao.password is None
+            and not bao.path and not bao.query and not bao.fragment
+            and bao.port is not None, "REVIEWED_OPENBAO_ORIGIN_REQUIRED")
+    require(isinstance(launch["oauth_scope"], str)
+            and launch["oauth_scope"].endswith("/Jason.Read")
+            and len(launch["oauth_scope"]) < 512
+            and not any(c.isspace() for c in launch["oauth_scope"]),
+            "EXACT_EXISTING_OWNER_OAUTH_SCOPE_REQUIRED")
+
+    require(all(isinstance(launch[k], str) and re.fullmatch(r"[0-9a-f]{64}", launch[k])
+                for k in ("runtime_config_sha256", "identity_boundary_sha256")),
+            "EXACT_CONFIG_AND_BOUNDARY_PINS_REQUIRED")
+    def fingerprint(value):
+        return sha256(json.dumps(value, sort_keys=True, separators=(",", ":"),
+                                 ensure_ascii=True, allow_nan=False).encode()).hexdigest()
+
+    # All host sources are dedicated to this pilot. No caller-supplied mounts,
+    # inherited environment, privileged flags, production paths or socket.
+    mounts = [
+        (RUNTIME_ROOT / "runtime-config" / "partner-validation.json",
+         POLICY_DIR + "/partner-validation.json", True),
+        (RUNTIME_ROOT / "runtime-config" / "jason-owner-authorization-profile.json",
+         POLICY_DIR + "/jason-owner-authorization-profile.json", True),
+        (RUNTIME_ROOT / "runtime-state", "/var/lib/jason", False),
+        (RUNTIME_ROOT / "runtime-projection" / "microsoft-group-read",
+         SECRET_ROOT + "/microsoft-group-read", True),
+        (RUNTIME_ROOT / "runtime-projection" / "autotask-read-only",
+         SECRET_ROOT + "/autotask-read-only", True),
+    ]
+    env = {
+        "JASON_MCP_RESOURCE_URL": origin + "/mcp",
+        "JASON_MCP_OAUTH_ISSUER_URL": origin + "/",
+        "JASON_MCP_OAUTH_REQUEST_SCOPE": launch["oauth_scope"],
+        "JASON_AOT_ADMIN_APPROVER_PROFILE": "jason-owner-v1",
+        "JASON_OPENBAO_URL": launch["openbao_url"],
+    }
+    manifest = {
+        "schema_version": "1.0", "action": "LAUNCH-EXACT-ISOLATED-PARTNER-PILOT",
+        "scope_schema_id": "isolated-partner-pilot-launch-v1",
+        "container": CONTAINER, "image": launch["image"], "pull": "never",
+        "network": NETWORK, "host_bind": str(bind), "host_port": launch["port"],
+        "container_port": 8000, "user": "1000:1000", "read_only": True,
+        "cap_drop": ["ALL"], "no_new_privileges": True, "restart": "no",
+        "mounts": [{"source": str(path), "target": target, "read_only": ro}
+                   for path, target, ro in mounts],
+        "environment": env, "entrypoint": ["jason-mcp"],
+        "expires_at": cfg["end"],
+        "runtime_max_seconds": int((end - start).total_seconds()),
+        "pilot_config_sha256": fingerprint(cfg),
+        "runtime_config_sha256": launch["runtime_config_sha256"],
+        "identity_boundary_sha256": launch["identity_boundary_sha256"],
+        "provider_mutations_allowed": False, "production_authority": False,
+        "requires_independent_root_admission": True,
+        "requires_authenticated_owner_decision": True,
+        "requires_network_and_egress_verification": True,
+        "requires_exact_image_and_mount_custody": True,
+        "requires_isolated_identity_and_boundary_readback": True,
+        "requires_no_ambient_provider_authority": True,
+        "requires_verified_tls_route": True,
+        "requires_host_enforced_expiry": True,
+    }
+    digest = fingerprint(manifest)
+    return {"manifest": manifest, "manifest_sha256": digest,
+            "execution_eligible": False}

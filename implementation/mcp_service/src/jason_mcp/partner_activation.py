@@ -4,6 +4,7 @@ from pathlib import Path
 import sqlite3
 from threading import Lock, Timer
 from uuid import uuid4
+from urllib.parse import urlsplit
 
 from connectors.microsoft_graph.group_reader import canonical_uuid
 from orchestrator.gdap_onboarding import DIRECTORY_READERS
@@ -25,6 +26,30 @@ def _window(config):
     end = datetime.fromisoformat(config["end"])
     require(start <= now < end and (end-start).total_seconds() <= 3600)
     return (end-now).total_seconds()
+
+
+def isolated_transport_origin(resource_url):
+    """Only a current Root-owned exact pilot config can select a separate host.
+
+    Keep the ordinary production and historical development transport policy
+    unchanged; a configured non-production HTTPS resource is fail-closed.
+    """
+    if resource_url in ("https://mcp-jason.teamaot.com/mcp",
+                        "http://127.0.0.1:8000/mcp"):
+        return None
+    config = _config()
+    require(config.get("credential_profile") == "isolated-preproduction")
+    origin = config.get("origin")
+    require(isinstance(origin, str) and resource_url == origin + "/mcp")
+    parsed = urlsplit(origin)
+    require(parsed.scheme == "https" and parsed.hostname
+            and parsed.netloc == parsed.hostname and "." in parsed.hostname
+            and parsed.hostname.isascii() and not parsed.path
+            and not parsed.query and not parsed.fragment
+            and origin == "https://" + parsed.hostname
+            and parsed.hostname != "mcp-jason.teamaot.com")
+    _window(config)
+    return origin
 
 
 def _bindings(config, policy):
@@ -90,7 +115,9 @@ def activate(server):
     policy = server._configured_jason_owner_policy()
     bindings = _bindings(config, policy)
     if config.get("credential_profile") == "isolated-preproduction":
-        require(config["origin"] + "/mcp" == server.JASON_RESOURCE_URL)
+        require(config["origin"] != "https://mcp-jason.teamaot.com"
+                and config["origin"] + "/mcp" == server.JASON_RESOURCE_URL
+                and server.isolated_origin == config["origin"])
     settings = server.RuntimeSettings.from_env()
     _boundary(config, settings)
     pilot = server.prepare_partner_pilot(
@@ -147,6 +174,7 @@ def activate(server):
         timer.daemon = True
         timer.start()
         server.mcp.tool()(partner_license_validation)
+        return True
     except Exception:
         pilot.close()
         raise
