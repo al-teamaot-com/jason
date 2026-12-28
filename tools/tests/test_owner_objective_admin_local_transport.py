@@ -12,7 +12,7 @@ from tools.owner_objective_admin_teams_handoff import (
     retained_readback_material, verify_retained_readback_material,
 )
 from tools.owner_objective_admin_local_transport import (
-    ATTESTATION, _actual_session, _read_graph_decision, _graph_get, validate_session_evidence,
+    ATTESTATION, _actual_session, _read_graph_decision, _graph_get, _read_hidden_token, validate_session_evidence,
 )
 
 
@@ -123,6 +123,40 @@ class LocalTransportTests(unittest.TestCase):
             conn.getresponse.return_value.status=200
             conn.getresponse.return_value.read.return_value=b'{"id":"owner"}'
             self.assertEqual(_graph_get("/v1.0/me?$select=id","fixture_token_"*3),{"id":"owner"})
+
+
+    def test_long_hidden_token_reads_full_real_pty_and_restores_mode(self):
+        import os
+        import pty
+        import termios
+        import threading
+        import time
+        master, slave = pty.openpty()
+        before = termios.tcgetattr(slave)
+        token = "z"*5000
+        try:
+            def supply():
+                # Wait for the actual terminal reader to turn off canonical
+                # mode and echo, then deliver the real long token.
+                for _ in range(500):
+                    mode = termios.tcgetattr(slave)[3]
+                    if not mode & (termios.ICANON | termios.ECHO):
+                        payload=(token+"\n").encode()
+                        while payload:
+                            payload=payload[os.write(master,payload):]
+                        return
+                    time.sleep(.002)
+                os.close(master)
+            worker=threading.Thread(target=supply, daemon=True)
+            worker.start()
+            self.assertEqual(_read_hidden_token(slave),token)
+            worker.join(2)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(termios.tcgetattr(slave),before)
+        finally:
+            os.close(slave)
+            try: os.close(master)
+            except OSError: pass
 
 
 if __name__ == "__main__":

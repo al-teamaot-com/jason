@@ -147,6 +147,36 @@ def _read_graph_decision(scope, token, message_id, uid, session):
     return validate_session_evidence(scope, evidence)
 
 
+def _read_hidden_token(fd: int):
+    # Linux canonical tty input caps a single line at ~4095 bytes. Read a
+    # bounded token in noncanonical mode while disabling echo and restoring
+    # all original terminal attributes even on interruption or invalid input.
+    old = termios.tcgetattr(fd)
+    new = list(old)
+    new[6] = list(old[6])
+    new[3] &= ~(termios.ECHO | termios.ICANON | termios.ECHONL)
+    new[6][termios.VMIN] = 1
+    new[6][termios.VTIME] = 0
+    raw = bytearray()
+    termios.tcsetattr(fd, termios.TCSAFLUSH, new)
+    try:
+        while len(raw) <= 16384:
+            chunk = os.read(fd, min(1024, 16385-len(raw)))
+            require(bool(chunk), "GRAPH_READBACK_TOKEN")
+            line, marker, tail = chunk.partition(b"\n")
+            raw.extend(line)
+            require(len(raw) <= 16384, "GRAPH_READBACK_TOKEN")
+            if marker:
+                require(not tail and re.fullmatch(rb"[!-~]{20,16384}",raw),
+                        "GRAPH_READBACK_TOKEN")
+                return raw.decode("ascii")
+        require(False, "GRAPH_READBACK_TOKEN")
+    finally:
+        # Do not retain this mutable intermediate buffer.
+        raw[:] = b"\0"*len(raw)
+        termios.tcsetattr(fd, termios.TCSAFLUSH, old)
+
+
 class LocalAdministratorTransport:
     """Fixed direct readback; no self-enrollment or interactive message fields."""
 
@@ -162,18 +192,12 @@ class LocalAdministratorTransport:
                 require(locator.endswith("\n"), "GRAPH_MESSAGE_LOCATOR")
                 writer.write("Existing authorized Microsoft Graph delegated read token (hidden; never stored): ")
                 writer.flush()
-                old = termios.tcgetattr(fd)
-                new = list(old)
-                new[3] &= ~termios.ECHO
-                termios.tcsetattr(fd, termios.TCSAFLUSH, new)
                 try:
-                    token = reader.readline(16386)
+                    token = _read_hidden_token(fd)
                 finally:
-                    termios.tcsetattr(fd, termios.TCSAFLUSH, old)
                     writer.write("\n"); writer.flush()
-                require(token.endswith("\n"), "GRAPH_READBACK_TOKEN")
                 try:
-                    evidence = _read_graph_decision(scope, token.removesuffix("\n"),
+                    evidence = _read_graph_decision(scope, token,
                                                     locator.removesuffix("\n"), uid, session)
                 finally:
                     del token
