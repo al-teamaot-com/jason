@@ -21,7 +21,7 @@ import sys
 import tempfile
 
 BASE = "44b4e954626283db4ae31b5ef6f29d62a09d292b"
-SOURCE = "35d959339bf683077dcc23f0041fba6389f2ad0e"
+SOURCE = "45afc9eb6fc36da0816f0a0040e61f46a32261c8"
 REVIEW = SOURCE  # installed attestor requires exact protected Main-push CI
 CLOSURE_REVIEW = "56ee221f6175b78df170677a6c53d97d45c41fbb"
 BOOT_HASH = "b16332b89fb35229ef73e7681354b7cd4b0c31c07368d602986da20cb58a3fe4"
