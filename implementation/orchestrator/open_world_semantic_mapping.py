@@ -38,6 +38,7 @@ class OpenWorldSemanticResolution:
         SemanticFieldBinding,
         ...
     ]
+    candidate_resources: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,11 +78,9 @@ class OpenWorldSemanticMapper:
                 "must be an object"
             )
 
-        information_request = bool(
-            result.get(
-                "information_request"
-            )
-        )
+        information_request = result.get("information_request")
+        if not isinstance(information_request, bool):
+            raise ValueError("open-world information classification must be boolean")
 
         raw_bindings = result.get(
             "bindings",
@@ -103,6 +102,14 @@ class OpenWorldSemanticMapper:
             for item in raw_bindings
         )
 
+        candidates = result.get("candidate_resources", [])
+        if not isinstance(candidates, list) or any(not isinstance(item, str) for item in candidates):
+            raise ValueError("open-world resource candidates must be a list of handles")
+        candidates = tuple(dict.fromkeys(item.strip() for item in candidates if item.strip()))
+        known_handles = {item.resource_handle for item in catalog.resources}
+        if len(candidates) > 4 or not set(candidates).issubset(known_handles):
+            raise ValueError("open-world resource candidates are invalid or exceed the probe bound")
+
         allowed = {
             (
                 resource.resource_handle,
@@ -123,7 +130,7 @@ class OpenWorldSemanticMapper:
 
         if (
             not information_request
-            and bindings
+            and (bindings or candidates)
         ):
             raise ValueError(
                 "non-information resolution cannot "
@@ -135,6 +142,7 @@ class OpenWorldSemanticMapper:
                 information_request
             ),
             bindings=bindings,
+            candidate_resources=candidates,
         )
 
 
@@ -144,6 +152,7 @@ _SCHEMA = {
     "required": [
         "information_request",
         "bindings",
+        "candidate_resources",
     ],
     "properties": {
         "information_request": {
@@ -172,6 +181,11 @@ _SCHEMA = {
                 },
             },
         },
+        "candidate_resources": {
+            "type": "array",
+            "maxItems": 4,
+            "items": {"type": "string"},
+        },
     },
 }
 
@@ -191,6 +205,9 @@ IMPORTANT:
   request into ordinary conversation.
 - bindings may be empty when the current catalog does not yet expose a usable
   field; later governed structural discovery may expand the catalog.
+- For an information request, candidate_resources may name up to four relevant
+  resource handles for bounded structural discovery, even when no field matches.
+  Use only supplied handles; return an empty list if relevance is unclear.
 
 For operational information:
 - inspect the supplied live resource schemas;
@@ -206,6 +223,7 @@ be usable.
 For ordinary non-operational conversation:
 - information_request must be false;
 - bindings must be empty.
+- candidate_resources must be empty.
 
 Return only the structured object required by the schema.
 """.strip()

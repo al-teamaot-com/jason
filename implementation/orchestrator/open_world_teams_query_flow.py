@@ -249,6 +249,7 @@ class OpenWorldTeamsQueryFlow:
                 catalog = self.enricher.enrich(
                     catalog=grounding.catalog,
                     executor=executor,
+                    resource_handles=frozenset(classification.candidate_resources),
                     selector_references=(
                         dict(
                             grounding.enrichment_selectors
