@@ -2,6 +2,10 @@
 import unittest
 from copy import deepcopy
 
+from tools.dnsfilter_boot_inspection_profile import (
+    LIFECYCLE_COMPONENT, build_lifecycle_metadata_profile,
+)
+
 from tools.pmv4_teams_objective_admission import (
     ReviewedNativeProfile,
     TeamsObjectiveDenied,
@@ -77,6 +81,32 @@ class InspectionAdmissionBoundaries(unittest.TestCase):
                         steps, profiles=(inspection,), policy_digest="a" * 64,
                         allowed_components=frozenset({"coordinated-release"}),
                     )
+
+    def test_lifecycle_scope_rejects_altered_inspector_or_operation(self):
+        _, inspection = build_lifecycle_metadata_profile(
+            candidate_sha="1" * 40, rollback_sha="2" * 40,
+            policy_digest="a" * 64, measurement_sha256="b" * 64,
+        )
+        for key, replacement in (("measurement_sha256", "c" * 64),
+                                 ("action_id", "ROTATE-IDENTITY"),
+                                 ("scope_schema_id", "other")):
+            with self.subTest(key=key):
+                steps = deepcopy(inspection.expected_steps())
+                steps[0]["arguments"][key] = replacement
+                with self.assertRaises(TeamsObjectiveDenied):
+                    resolve_registered_profile(steps, profiles=(inspection,),
+                        policy_digest="a" * 64, allowed_components=frozenset({LIFECYCLE_COMPONENT}))
+
+    def test_lifecycle_inspection_does_not_authorize_rotation(self):
+        _, inspection = build_lifecycle_metadata_profile(
+            candidate_sha="1" * 40, rollback_sha="2" * 40,
+            policy_digest="a" * 64, measurement_sha256="b" * 64,
+        )
+        steps = deepcopy(inspection.expected_steps())
+        steps[0]["capability_name"] = "provider.identity.rotate"
+        with self.assertRaises(TeamsObjectiveDenied):
+            resolve_registered_profile(steps, profiles=(inspection,),
+                policy_digest="a" * 64, allowed_components=frozenset({LIFECYCLE_COMPONENT}))
 
 
 if __name__ == "__main__":
