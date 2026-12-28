@@ -95,6 +95,24 @@ def test_literal_recovery_revalidates_whole_human_target(text, expected):
     assert (_recover_literal_resource_observe_read(text=text, inquiry=inquiry) is not None) is expected
 
 
+@pytest.mark.parametrize("subject", ["AOT-50282", "Example-Team-2"])
+def test_kernel_failure_clarifies_actor_shaped_first_turn(subject):
+    from unittest.mock import Mock
+    from orchestrator.conversation_kernel import ConversationKernelError
+    ctx = DynamicConversationContext(conversation_id="c", principal_id="p", organization_id="o")
+    inquiry = SimpleNamespace(permission_mode="observe", execution_mode="deterministic", resource_type="endpoint",
+                              resource_selector={"hostname": subject}, completeness_requirement="sufficient")
+    kernel, interpreter = Mock(), Mock()
+    kernel.interpret.side_effect = ConversationKernelError("fixture")
+    interpreter.interpret.return_value = inquiry
+    service = ConversationExperienceCoordinator(kernel=kernel, fulfillment=Mock(), catalog=Mock(),
+                                                intent_builder=Mock(), resource_interpreter=interpreter)
+    result = service.resolve(text=f"What graphics cards does {subject} have?", context=ctx, principal=object())
+    assert result.decision.outcome == "clarify"
+    assert result.decision.information_needs == ()
+    assert "resource itself" in result.decision.clarification_question
+
+
 class FixedKernel:
     def __init__(self, decision):
         self.decision = decision

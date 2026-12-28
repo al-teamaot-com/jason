@@ -10,7 +10,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 
-from .conversation_resource_intent import _explicit_identifier_mentioned
+from .conversation_resource_intent import (
+    ReasonedResourceInquiryInterpreter,
+    _explicit_identifier_mentioned,
+)
 from .conversation_kernel import (
     ConversationKernel,
     ConversationKernelDecision,
@@ -312,6 +315,15 @@ def _recover_literal_resource_observe_read(
     selector_name, reference = selectors[0]
     if not _explicit_identifier_mentioned(text=clean_text, value=reference):
         return None
+    if not ReasonedResourceInquiryInterpreter._selector_value_is_grounded(
+        text=clean_text, value=reference
+    ):
+        return ConversationKernelDecision(
+            outcome="clarify",
+            clarification_question=(
+                "Do you mean the named resource itself, or resources belonging to it?"
+            ),
+        )
 
     completeness = str(
         getattr(inquiry, "completeness_requirement", "sufficient")
