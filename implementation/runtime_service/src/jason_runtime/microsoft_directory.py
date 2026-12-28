@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from connectors.core.http_transport import UrlLibJsonHttpTransport
-from connectors.core.openbao_secrets import OpenBaoSecretResolver
+from connectors.core.openbao_secrets import OpenBaoSecretResolver, partner_preprod_secret_resolver
 from connectors.microsoft_graph.openbao_credentials import OpenBaoMicrosoftCredentialSource
 from connectors.microsoft_graph.tenant_tokens import GovernedTenantApplicationTokenProvider
 from connectors.microsoft_graph.token import MsalCertificateTokenProvider, default_msal_application_factory
@@ -92,7 +92,13 @@ def build_microsoft_directory_runtime(
     )
 
 
-def group_read_credentials(openbao_url: str) -> OpenBaoMicrosoftCredentialSource:
+def group_read_credentials(
+    openbao_url: str, *, isolated_preproduction: bool = False,
+) -> OpenBaoMicrosoftCredentialSource:
+    if isolated_preproduction:
+        return OpenBaoMicrosoftCredentialSource(secrets=partner_preprod_secret_resolver(
+            base_url=openbao_url, logical_name="microsoft_graph.group_read",
+        ))
     group_secrets = OpenBaoSecretResolver(
         base_url=openbao_url,
         role_id_path=Path("/run/jason-secrets/openbao/microsoft-group-read/role_id"),

@@ -705,3 +705,19 @@ def test_resolution_memory_grounded_signature_executes_as_read_only_evidence():
     assert executor.intents[0].capability_name == "operations.resolution.search"
     assert executor.intents[0].permission_mode == "observe"
     assert set(executor.intents[0].arguments) >= {"category","product","device_role","platform"}
+
+
+def test_prebound_verified_identity_does_not_pollute_remaining_selector_policy():
+    from types import SimpleNamespace
+    entity = ConversationEntity(ref="contract-1", kind="service_contract", canonical_id="contract-77", display_name="Contract 77", provenance="verified provider evidence")
+    context = DynamicConversationContext(conversation_id="c", principal_id="p", organization_id="aot", entities=(entity,), active_entity_refs={"service_contract": "contract-1"})
+    target = SimpleNamespace(
+        operation_ref="contract-read", resource=SimpleNamespace(resource_type="service_contract", selectors=(
+            SimpleNamespace(name="resource_id", verified_identity_required=True),
+            SimpleNamespace(name="company_id", verified_identity_required=False),
+        )), operation=SimpleNamespace(selector_names=("resource_id", "company_id"), description="Read contract", collection_supported=False, capability_name="service.contract.read"),
+    )
+    client = BindingClient({"bindings": [{"argument": "company_id", "source_type": "literal", "source_id": None, "literal": "123"}]})
+    bridge = GovernedInvestigationExecutor(broker=None, grounding=GroundedConversationIntentBuilder(client=client))
+    intent = bridge._build_intent(target=target, human_text="Read contract for company 123", context=context)
+    assert intent.arguments == {"resource_id": "contract-77", "company_id": "123"}

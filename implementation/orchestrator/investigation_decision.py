@@ -137,6 +137,7 @@ class InvestigationDecisionEngine:
         return _validate_decision(
             result=result,
             broker=broker,
+            allowed_refs=allowed_ref_set,
         )
 
 
@@ -246,6 +247,7 @@ def _validate_decision(
     *,
     result: Mapping[str, Any],
     broker: IntegrationBroker,
+    allowed_refs: set[str],
 ) -> InvestigationDecision:
     try:
         kind = InvestigationDecisionKind(
@@ -279,6 +281,11 @@ def _validate_decision(
         if not information_goal:
             raise ValueError(
                 "inspect decision requires information_goal"
+            )
+
+        if operation_ref not in allowed_refs:
+            raise ValueError(
+                "inspect decision references an unavailable operation"
             )
 
         try:
