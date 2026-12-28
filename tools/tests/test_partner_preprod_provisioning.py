@@ -316,3 +316,54 @@ def test_runtime_launch_digest_pins_exact_scope_and_is_time_stable(scope):
     other = prepare_runtime_launch(scope=changed, launch=launch,
                                    reviewed_launch=deepcopy(launch), now=scope["now"])
     assert plan["manifest_sha256"] != other["manifest_sha256"]
+
+
+@pytest.fixture
+def executor_unit():
+    from hashlib import sha256
+    before = (b"[Unit]\nDescription=Existing anchor\n[Service]\nUser=root\n"
+              b"ExecStart=/usr/bin/python3 -I -B /usr/local/lib/jason/owner-objective/"
+              b"anchor/tools/owner_objective_maintenance_anchor.py\n"
+              b"ProtectSystem=strict\nProtectHome=read-only\nNoNewPrivileges=yes\n"
+              b"ReadWritePaths=/etc/jason-owner-release\n"
+              b"ReadWritePaths=/run/docker.sock /var/run/docker.sock\n")
+    return before, sha256(before).hexdigest()
+
+
+def test_exact_executor_single_path_delta(executor_unit):
+    from tools.partner_preprod_provisioning import prepare_executor_path_extension
+    before, pin = executor_unit
+    result = prepare_executor_path_extension(before=before, reviewed_before_sha256=pin)
+    added = b"ReadWritePaths=/opt/jason/preprod/isolated-auth\n"
+    assert result["after"].count(added) == 1
+    assert result["after"].replace(added, b"", 1) == before
+    assert result["before_sha256"] == pin and result["after_sha256"] != pin
+    assert result["requires_independent_root_admission"]
+    assert result["directory_required_before_install"]
+    assert not result["execution_eligible"]
+    assert not result["service_restart_allowed"]
+    assert not result["production_workload_changes_allowed"]
+
+
+@pytest.mark.parametrize("old,new", [
+    (b"ProtectSystem=strict", b"ProtectSystem=false"),
+    (b"ProtectSystem=strict", b"ProtectSystem=strict\nProtectSystem=false"),
+    (b"ProtectHome=read-only", b"ProtectHome=no"),
+    (b"NoNewPrivileges=yes", b"NoNewPrivileges=no"),
+    (b"User=root", b"User=al"),
+    (b"ReadWritePaths=/etc/jason-owner-release", b"ReadWritePaths=/opt"),
+    (b"ReadWritePaths=/etc/jason-owner-release", b"ReadWritePaths=/opt/jason/preprod"),
+    (b"ReadWritePaths=/etc/jason-owner-release", b"ReadWritePaths=/opt/jason/preprod/."),
+    (b"ReadWritePaths=/etc/jason-owner-release", b"ReadWritePaths=/opt/jason/preprod/isolated-auth"),
+    (b"ReadWritePaths=/run/docker.sock /var/run/docker.sock", b"ReadWritePaths=/run/docker.sock"),
+])
+def test_executor_delta_does_not_accept_changed_or_broad_baseline(executor_unit, old, new):
+    from hashlib import sha256
+    from tools.partner_preprod_provisioning import prepare_executor_path_extension
+    before, pin = executor_unit
+    changed = before.replace(old, new, 1)
+    with pytest.raises(ValueError):
+        prepare_executor_path_extension(before=changed, reviewed_before_sha256=pin)
+    with pytest.raises(ValueError):
+        prepare_executor_path_extension(before=changed,
+                                        reviewed_before_sha256=sha256(changed).hexdigest())

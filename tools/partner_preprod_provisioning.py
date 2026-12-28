@@ -226,3 +226,64 @@ def prepare_runtime_launch(*, scope, launch, reviewed_launch, now):
     digest = fingerprint(manifest)
     return {"manifest": manifest, "manifest_sha256": digest,
             "execution_eligible": False}
+
+
+def prepare_executor_path_extension(*, before, reviewed_before_sha256):
+    """Render the sole approved Root executor path delta, without installing it.
+
+    Mirrors the existing native installer byte-substitution contract. The
+    independently admitted installer must recheck exact before bytes, create
+    the dedicated root-owned directory through approved provisioning, retain
+    the before-image, reload without restarting and verify the effective unit.
+    """
+    from hashlib import sha256
+    import re
+
+    marker = b"ReadWritePaths=/run/docker.sock /var/run/docker.sock\n"
+    addition = b"ReadWritePaths=/opt/jason/preprod/isolated-auth\n"
+    entry = (b"ExecStart=/usr/bin/python3 -I -B "
+             b"/usr/local/lib/jason/owner-objective/anchor/tools/"
+             b"owner_objective_maintenance_anchor.py\n")
+    require(type(before) is bytes and 0 < len(before) <= 16384
+            and isinstance(reviewed_before_sha256, str)
+            and re.fullmatch(r"[0-9a-f]{64}", reviewed_before_sha256)
+            and sha256(before).hexdigest() == reviewed_before_sha256,
+            "EXACT_REVIEWED_EXECUTOR_BEFORE_REQUIRED")
+    require(before.count(b"[Service]\n") == 1 and before.count(entry) == 1
+            and before.count(b"ExecStart=") == 1 and before.count(marker) == 1
+            and before.count(b"User=") == before.count(b"User=root\n") == 1
+            and before.count(b"ProtectSystem=") == before.count(b"ProtectSystem=strict\n") == 1
+            and before.count(b"ProtectHome=") == before.count(b"ProtectHome=read-only\n") == 1
+            and before.count(b"NoNewPrivileges=") == before.count(b"NoNewPrivileges=yes\n") == 1
+            and before.index(b"[Service]\n") < before.index(marker)
+            and addition not in before, "EXACT_EXISTING_ROOT_EXECUTOR_REQUIRED")
+    paths = [path for line in before.splitlines()
+             if line.startswith(b"ReadWritePaths=")
+             for path in line.split(b"=", 1)[1].split()]
+    from posixpath import normpath
+    cleaned = [path.lstrip(b"-+") for path in paths]
+    forbidden = {b"/", b"/opt", b"/opt/jason", b"/opt/jason/preprod",
+                 b"/opt/jason/preprod/isolated-auth"}
+    require(all(path.startswith(b"/") and path == normpath(path)
+                and b'"' not in path and b"'" not in path for path in cleaned)
+            and not forbidden & set(cleaned), "NO_EXISTING_OR_BROAD_PILOT_WRITE_SCOPE")
+    after = before.replace(marker, addition + marker, 1)
+    require(after.count(addition) == 1 and after.replace(addition, b"", 1) == before,
+            "EXACT_SINGLE_PATH_DELTA")
+    return {
+        "action": "EXTEND-EXACT-ISOLATED-PARTNER-EXECUTOR-PATH",
+        "scope_schema_id": "isolated-partner-executor-path-v1",
+        "unit": "jason-owner-objective-executor.service",
+        "before_sha256": reviewed_before_sha256,
+        "after_sha256": sha256(after).hexdigest(),
+        "after": after,
+        "added_write_path": str(RUNTIME_ROOT),
+        "directory_required_before_install": True,
+        "requires_independent_root_admission": True,
+        "requires_authenticated_owner_decision": True,
+        "requires_preserved_exact_before_image": True,
+        "requires_effective_systemd_readback": True,
+        "service_restart_allowed": False,
+        "production_workload_changes_allowed": False,
+        "execution_eligible": False,
+    }
