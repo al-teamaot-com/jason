@@ -7,6 +7,7 @@ the fixed HTTPS API supplies the original message. No token is persisted.
 """
 from __future__ import annotations
 
+from dataclasses import asdict, dataclass
 import http.client
 import json
 import os
@@ -19,7 +20,7 @@ import stat
 import sys
 import time
 
-from .owner_objective_admin_admission_contract import require
+from .owner_objective_admin_admission_contract import Intent, Scope, canonical, digest, require
 from .owner_objective_admin_teams_handoff import AdministrativeReadback, TeamsScope
 
 
@@ -59,7 +60,7 @@ def _audit_number(name: str) -> int:
         os.close(fd)
 
 
-def _actual_session(scope: TeamsScope, tty: int):
+def _actual_session(scope, tty: int):
     require(os.geteuid() == 0 and sys.flags.isolated and sys.dont_write_bytecode,
             "ISOLATED_ADMIN_EXECUTOR")
     account = pwd.getpwnam(scope.designated_local_admin)
@@ -205,3 +206,111 @@ class LocalAdministratorTransport:
             return evidence
         finally:
             os.close(fd)
+
+
+# Source-only alternate authority for the exact administrative admission.
+# This is NOT a Teams message, native approval, or general production grant.
+LOCAL_AUTHORITY_KIND = "independent_local_administrator_invocation_v1"
+
+
+@dataclass(frozen=True)
+class LocalAdminScope:
+    packet: Scope
+    designated_local_admin: str
+    decision_opened_at: int
+    decision_expires_at: int
+
+    def validate(self):
+        self.packet.validate()
+        require(type(self.designated_local_admin) is str
+                and bool(self.designated_local_admin)
+                and type(self.decision_opened_at) is int
+                and type(self.decision_expires_at) is int
+                and 0 < self.decision_expires_at - self.decision_opened_at <= 900,
+                "EXACT_LOCAL_ADMIN_WINDOW")
+        return self
+
+
+@dataclass(frozen=True)
+class VerifiedLocalDecision:
+    scope_sha256: str
+    administrator: str
+    local_uid: int
+    local_audit_session: int
+    issued: int
+    expires: int
+    authority_kind: str
+    evidence_sha256: str
+
+    def material(self):
+        return {k: v for k, v in asdict(self).items() if k != "evidence_sha256"}
+
+    def require_exact(self, scope: Scope, consumed_at: int):
+        require(self.scope_sha256 == scope.fingerprint
+                and self.authority_kind == LOCAL_AUTHORITY_KIND
+                and type(self.administrator) is str and bool(self.administrator)
+                and type(self.local_uid) is int and 0 < self.local_uid < _UNSET
+                and type(self.local_audit_session) is int and 0 < self.local_audit_session < _UNSET
+                and type(self.issued) is int and type(self.expires) is int
+                and type(consumed_at) is int
+                and 0 < self.expires - self.issued <= 900
+                and self.issued <= consumed_at < self.expires
+                and self.evidence_sha256 == digest(canonical(self.material())),
+                "EXACT_LOCAL_ADMIN_DECISION")
+
+
+def validate_local_decision(scope, decision, *, now):
+    scope.validate()
+    require(type(decision) is VerifiedLocalDecision, "LOCAL_DECISION_TYPE")
+    account = pwd.getpwnam(scope.designated_local_admin)
+    require(account.pw_name == scope.designated_local_admin
+            and decision.administrator == account.pw_name
+            and decision.local_uid == account.pw_uid
+            and scope.decision_opened_at <= decision.issued
+            and decision.expires == scope.decision_expires_at,
+            "EXACT_LOCAL_ADMIN_ACCOUNT")
+    decision.require_exact(scope.packet, now)
+    return decision
+
+
+class ExactLocalAdministratorInvocation:
+    """Independently admitted Root invocation; no Teams or caller assertion.
+
+    OS-authenticated local admin identity is derived from kernel audit fields,
+    not environment variables. Invocation of this fixed operation is the
+    administrative decision, with no new chat, token or typed confirmation.
+    """
+    def observe(self, scope: LocalAdminScope):
+        scope.validate()
+        fd = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY | os.O_CLOEXEC)
+        try:
+            uid, session = _actual_session(scope, fd)
+            material = dict(scope_sha256=scope.packet.fingerprint,
+                            administrator=scope.designated_local_admin,
+                            local_uid=uid, local_audit_session=session,
+                            issued=int(time.time()), expires=scope.decision_expires_at,
+                            authority_kind=LOCAL_AUTHORITY_KIND)
+            proof = VerifiedLocalDecision(**material, evidence_sha256=digest(canonical(material)))
+            require(_actual_session(scope, fd) == (uid, session), "LOCAL_ADMIN_SESSION_CHANGED")
+            return validate_local_decision(scope, proof, now=int(time.time()))
+        finally:
+            os.close(fd)
+
+
+def retained_local_material(scope, intent):
+    require(type(intent.consumed_at) is int and intent.scope_sha256 == scope.packet.fingerprint,
+            "LOCAL_INTENT_SCOPE")
+    validate_local_decision(scope, intent.decision, now=intent.consumed_at)
+    packet = asdict(scope.packet)
+    for name in ("before_pins", "after_pins"):
+        packet[name] = packet[name].decode("utf-8")
+    return canonical(dict(authority_kind=LOCAL_AUTHORITY_KIND, record_version=1,
+        packet=packet, local_scope=dict(designated_local_admin=scope.designated_local_admin,
+            decision_opened_at=scope.decision_opened_at,
+            decision_expires_at=scope.decision_expires_at), original_intent=asdict(intent)))
+
+
+def verify_retained_local_material(scope, intent, raw):
+    require(type(raw) is bytes and 0 < len(raw) <= 1_000_000
+            and raw == retained_local_material(scope, intent), "LOCAL_INTENT_MATERIAL_CHANGED")
+    return intent.decision

@@ -148,3 +148,37 @@ class NativeHostFixtureTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NativeLocalAuthorityTest(NativeHostFixtureTest):
+    def setUp(self):
+        super().setUp()
+        from tools.owner_objective_admin_local_transport import (
+            LocalAdminScope, VerifiedLocalDecision, LOCAL_AUTHORITY_KIND)
+        from tools.owner_objective_admin_admission_contract import canonical, digest
+        from tools.owner_objective_admin_native_host import ExactLocalAdministrativeHost
+        self.local = LocalAdminScope(self.scope, "fixture-admin", 1, 100)
+        material = dict(scope_sha256=self.scope.fingerprint, administrator="fixture-admin", local_uid=1000,
+                        local_audit_session=100, issued=10, expires=100, authority_kind=LOCAL_AUTHORITY_KIND)
+        self.proof = VerifiedLocalDecision(**material, evidence_sha256=digest(canonical(material)))
+        self.intent = Intent(self.scope.fingerprint, self.proof, 25)
+        original = self.host
+        host = ExactLocalAdministrativeHost.__new__(ExactLocalAdministrativeHost)
+        host.__dict__.update(original.__dict__)
+        host.local = self.local
+        host._fresh_readback = self.proof
+        self.host = host
+
+    def test_intent_wrong_message_denied_before_write(self):
+        # The inherited Teams fixture is not valid local evidence.
+        self.host._fresh_readback = self.msg
+        with self.assertRaises(Denied):
+            self.host.retain_intent_once(self.intent)
+        self.assertEqual(self.host.install.writes, [])
+
+    def test_local_record_cannot_authenticate_as_teams(self):
+        self.host.retain_intent_once(self.intent)
+        team = ExactAdministrativeHost.__new__(ExactAdministrativeHost)
+        team.__dict__.update(self.host.__dict__)
+        with self.assertRaises((Denied, KeyError, TypeError)):
+            team.read_intent()

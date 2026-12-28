@@ -48,3 +48,34 @@ class LocalRunnerTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LocalScopeRunnerTests(LocalRunnerTests):
+    def test_local_scope_binds_exact_observation_without_a_teams_message(self):
+        from dataclasses import asdict
+        from tools.owner_objective_admin_local_runner import build_fresh_local_scope
+        local = build_fresh_local_scope(self.summary, asdict(self.packet), 10)
+        self.assertEqual(local.designated_local_admin, LOCAL_ADMIN)
+        self.assertEqual(local.packet.fingerprint, self.packet.fingerprint)
+        self.assertFalse(hasattr(local, "conversation_id"))
+        self.assertEqual(local.decision_expires_at - local.decision_opened_at, MAX_WINDOW)
+        with self.assertRaises(Denied):
+            build_fresh_local_scope(dict(self.summary, administrative_scope_sha256="0"*64),
+                                    asdict(self.packet), 10)
+        with self.assertRaises(Denied):
+            build_fresh_local_scope(dict(self.summary, authority_created=True), asdict(self.packet), 10)
+
+    def test_local_recovery_refuses_teams_or_changed_scope(self):
+        from tools.owner_objective_admin_local_runner import build_fresh_local_scope, restore_local_scope
+        from tools.owner_objective_admin_local_transport import LOCAL_AUTHORITY_KIND
+        local = build_fresh_local_scope(self.summary, asdict(self.packet), 10)
+        packet = asdict(local.packet)
+        for name in ("before_pins", "after_pins"): packet[name] = packet[name].decode("utf-8")
+        row = {"authority_kind": LOCAL_AUTHORITY_KIND, "record_version": 1, "packet": packet,
+               "local_scope": {"designated_local_admin": LOCAL_ADMIN, "decision_opened_at": 10,
+                               "decision_expires_at": 10 + MAX_WINDOW}}
+        self.assertEqual(restore_local_scope(row), local)
+        with self.assertRaises(Denied):
+            restore_local_scope(dict(row, authority_kind="independent_administrative_teams_readback"))
+        with self.assertRaises(Denied):
+            restore_local_scope(dict(row, local_scope=dict(row["local_scope"], designated_local_admin="other")))

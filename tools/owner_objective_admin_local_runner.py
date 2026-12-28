@@ -1,10 +1,10 @@
 """One-use exact administrator-run transaction candidate; no self-admission.
 
 Independently review and seal the exact source closure in the fixed Root path
-before executing. A local administrator must authenticate, personally post the
-exact decision as the regular Owner in the existing Teams approval chat, and
-supply an existing authorized delegated Graph read token and message locator. This module cannot enroll
-its own source or substitute its audit record for a native signed receipt.
+before executing. The original Teams route remains unchanged. A separate,
+explicit local-administrator invocation route is source-only until independently
+admitted, and cannot substitute its audit record for a native signed receipt.
+Neither route can enroll its own source.
 """
 from __future__ import annotations
 
@@ -17,8 +17,8 @@ import time
 from . import owner_objective_admin_live_review as review
 from .owner_objective_admin_admission_contract import Scope, execute_trial, recover_trial, require
 from .owner_objective_admin_teams_handoff import TeamsScope
-from .owner_objective_admin_native_host import ExactAdministrativeHost, administrative_record_paths
-from .owner_objective_admin_local_transport import _actual_session
+from .owner_objective_admin_native_host import ExactAdministrativeHost, ExactLocalAdministrativeHost, administrative_record_paths
+from .owner_objective_admin_local_transport import _actual_session, LOCAL_AUTHORITY_KIND, LocalAdminScope
 
 
 # Exact read-only Root observation supplied by the designated local administrator.
@@ -132,4 +132,57 @@ def run_recovery():
     _local_ready(teams, fresh=False)
     status = recover_trial(ExactAdministrativeHost(teams), teams.packet)
     return {"status": status, "administrative_scope_sha256": teams.packet.fingerprint,
+            "native_receipt_issued": False, "provider_writes": False}
+
+
+def build_fresh_local_scope(summary, material, now):
+    # Reuse the original independently observed scope check, not a caller
+    # selected source or a relaxed scope hash.
+    packet = build_fresh_scope(summary, material, now).packet
+    return LocalAdminScope(packet, LOCAL_ADMIN, now, now + MAX_WINDOW).validate()
+
+
+def restore_local_scope(record):
+    require(record["authority_kind"] == LOCAL_AUTHORITY_KIND
+            and record["record_version"] == 1, "EXACT_LOCAL_RECORD_KIND")
+    material = dict(record["packet"])
+    for name in ("before_pins", "after_pins"):
+        material[name] = material[name].encode("utf-8")
+    packet = Scope(**material).validate()
+    local = record["local_scope"]
+    require(packet.fingerprint == EXPECTED_SCOPE
+            and local["designated_local_admin"] == LOCAL_ADMIN
+            and local["decision_expires_at"] - local["decision_opened_at"] == MAX_WINDOW,
+            "EXACT_ORIGINAL_LOCAL_SCOPE")
+    return LocalAdminScope(packet, **local).validate()
+
+
+def run_local_fresh():
+    """Source-only candidate: separate independent admission is mandatory.
+
+    The fixed local administrator invokes the exact reviewed operation under
+    an authenticated root terminal. This creates no native Teams receipt and
+    cannot authorize any downstream finance or other production operation.
+    """
+    verify_external_custody()
+    intent_path, terminal_path = administrative_record_paths()
+    require(not os.path.lexists(intent_path) and not os.path.lexists(terminal_path),
+            "ADMIN_USE_ALREADY_CONSUMED")
+    summary, material = review.inspect_packet()
+    local = build_fresh_local_scope(summary, material, int(time.time()))
+    _local_ready(local, fresh=False)
+    status = execute_trial(ExactLocalAdministrativeHost(local), local.packet)
+    return {"status": status, "authority_kind": LOCAL_AUTHORITY_KIND,
+            "administrative_scope_sha256": local.packet.fingerprint,
+            "native_receipt_issued": False, "provider_writes": False}
+
+
+def run_local_recovery():
+    verify_external_custody()
+    intent_path, _ = administrative_record_paths()
+    local = restore_local_scope(json.loads(review.read_root(intent_path, 0o400)))
+    _local_ready(local, fresh=False)
+    status = recover_trial(ExactLocalAdministrativeHost(local), local.packet)
+    return {"status": status, "authority_kind": LOCAL_AUTHORITY_KIND,
+            "administrative_scope_sha256": local.packet.fingerprint,
             "native_receipt_issued": False, "provider_writes": False}

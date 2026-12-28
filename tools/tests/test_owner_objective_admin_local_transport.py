@@ -161,3 +161,64 @@ class LocalTransportTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LocalInvocationAuthorityTests(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        from test_owner_objective_admin_admission_contract import sample_scope
+        from tools.owner_objective_admin_local_transport import LocalAdminScope
+        self.scope = LocalAdminScope(sample_scope(), "fixture-admin", 10, 910)
+
+    def test_only_actual_local_audit_session_can_supply_invocation(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from tools.owner_objective_admin_local_transport import (
+            ExactLocalAdministratorInvocation, LOCAL_AUTHORITY_KIND, validate_local_decision,
+        )
+        from tools.owner_objective_admin_admission_contract import Denied
+        with patch("tools.owner_objective_admin_local_transport.os.open", return_value=91), \
+             patch("tools.owner_objective_admin_local_transport.os.close"), \
+             patch("tools.owner_objective_admin_local_transport._actual_session", return_value=(1000, 444)), \
+             patch("tools.owner_objective_admin_local_transport.time.time", return_value=30), \
+             patch("tools.owner_objective_admin_local_transport.pwd.getpwnam",
+                   return_value=SimpleNamespace(pw_name="fixture-admin", pw_uid=1000)):
+            proof = ExactLocalAdministratorInvocation().observe(self.scope)
+            self.assertEqual(proof.authority_kind, LOCAL_AUTHORITY_KIND)
+            self.assertEqual((proof.local_uid, proof.local_audit_session), (1000, 444))
+            self.assertFalse(hasattr(proof, "message_id"))
+            self.assertEqual(validate_local_decision(self.scope, proof, now=30), proof)
+            with self.assertRaises(Denied):
+                validate_local_decision(self.scope, proof, now=910)
+        with patch("tools.owner_objective_admin_local_transport.os.open", return_value=91), \
+             patch("tools.owner_objective_admin_local_transport.os.close"), \
+             patch("tools.owner_objective_admin_local_transport._actual_session", side_effect=[(1000, 444), (1000, 445)]), \
+             patch("tools.owner_objective_admin_local_transport.time.time", return_value=30):
+            with self.assertRaises(Denied):
+                ExactLocalAdministratorInvocation().observe(self.scope)
+
+    def test_local_record_is_not_a_teams_receipt_and_rejects_mutation(self):
+        from dataclasses import replace
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from tools.owner_objective_admin_local_transport import (
+            VerifiedLocalDecision, LOCAL_AUTHORITY_KIND, retained_local_material,
+            verify_retained_local_material, validate_local_decision)
+        from tools.owner_objective_admin_admission_contract import Intent, canonical, digest, Denied
+        material = dict(scope_sha256=self.scope.packet.fingerprint, administrator="fixture-admin",
+                        local_uid=1000, local_audit_session=444,
+                        issued=30, expires=910, authority_kind=LOCAL_AUTHORITY_KIND)
+        proof = VerifiedLocalDecision(**material, evidence_sha256=digest(canonical(material)))
+        with patch("tools.owner_objective_admin_local_transport.pwd.getpwnam",
+                   return_value=SimpleNamespace(pw_name="fixture-admin", pw_uid=1000)):
+            intent = Intent(self.scope.packet.fingerprint, proof, 31)
+            raw = retained_local_material(self.scope, intent)
+            self.assertEqual(verify_retained_local_material(self.scope, intent, raw), proof)
+            self.assertNotIn(b"message_id", raw)
+            self.assertNotIn(b"native_receipt", raw)
+            for changed in (replace(proof, local_uid=0), replace(proof, local_audit_session=445),
+                            replace(proof, administrator="other"), replace(proof, scope_sha256="a"*64)):
+                with self.subTest(changed=changed), self.assertRaises(Denied):
+                    validate_local_decision(self.scope, changed, now=31)
+            with self.assertRaises(Denied):
+                verify_retained_local_material(self.scope, intent, raw+b" ")

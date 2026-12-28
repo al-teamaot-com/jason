@@ -2,8 +2,8 @@
 
 Review source only. This module is not an enrolled interpreter, installer, or
 approval issuer. It deliberately has no command-line entrypoint. An independently
-admitted administrative transport and fixed executor must supply the Teams scope
-and observe the actual live Microsoft message under the designated admin session.
+admitted administrative transport and fixed executor must supply the exact scope
+and authenticate the explicitly selected authority in the designated admin session.
 No generic path, command, JSON approval input, or native receipt is accepted.
 """
 from __future__ import annotations
@@ -24,6 +24,8 @@ from .owner_objective_admin_teams_handoff import (
 )
 from .owner_objective_admin_local_transport import (
     LocalAdministratorTransport, validate_session_evidence,
+    ExactLocalAdministratorInvocation, LocalAdminScope, VerifiedLocalDecision,
+    validate_local_decision, retained_local_material, verify_retained_local_material,
 )
 
 
@@ -46,16 +48,19 @@ class ExactAdministrativeHost:
         require(os.geteuid() == 0 and sys.flags.isolated and sys.dont_write_bytecode,
                 "EXACT_ISOLATED_ROOT_SESSION")
         teams.validate()
-        scope = teams.packet
+        self.teams = teams
+        self.transport = LocalAdministratorTransport()
+        self._initialize_native(teams.packet)
+
+    def _initialize_native(self, scope: Scope):
         review.exact_selector_pair(scope.before_pins, scope.after_pins)
         require((scope.source_sha, scope.reviewed_sha, scope.bootstrap_sha256,
                  scope.observer_map_sha256, scope.final_map_sha256) ==
                 (review.SOURCE, review.REVIEW, review.BOOT_HASH,
                  review.OBSERVER_MAP, review.FINAL_MAP), "EXACT_REVIEWED_SCOPE")
-        self.teams, self.scope = teams, scope
-        # Do not expose a caller-provided transport that could synthesize
-        # a VerifiedDecision. Actual independent enrollment remains required.
-        self.transport = LocalAdministratorTransport()
+        self.scope = scope
+        # The caller must be an independently admitted fixed entrypoint.
+        # No arbitrary decision or transport is accepted from its arguments.
         self._locked = False
         self._fresh_readback = None
         self._source = None
@@ -308,3 +313,46 @@ class ExactAdministrativeHost:
         if self.install.state(self.p.UNITS[1]) != "active":
             self.install.systemctl("start", self.p.UNITS[1])
         require(self.install.state(self.p.UNITS[1]) == "active", "ADMIN_LISTENER_RESTORED")
+
+
+class ExactLocalAdministrativeHost(ExactAdministrativeHost):
+    """Same Root transaction and records, distinct local authority material."""
+
+    def __init__(self, local: LocalAdminScope):
+        require(os.geteuid() == 0 and sys.flags.isolated and sys.dont_write_bytecode,
+                "EXACT_ISOLATED_ROOT_SESSION")
+        require(type(local) is LocalAdminScope, "EXACT_LOCAL_ADMIN_SCOPE")
+        self.local = local.validate()
+        self.transport = ExactLocalAdministratorInvocation()
+        self._initialize_native(local.packet)
+
+    def authenticate(self, scope: Scope, *, retained: Intent | None):
+        self._same(scope)
+        if retained is not None:
+            require(self.read_intent() == retained, "LOCAL_RETAINED_INTENT_CHANGED")
+            return verify_retained_local_material(self.local, retained, self._read_record(self.intent_path))
+        require(self.read_intent() is None and self.terminal() is None, "ADMIN_ALREADY_CONSUMED")
+        self._fresh_readback = self.transport.observe(self.local)
+        return validate_local_decision(self.local, self._fresh_readback, now=self.now())
+
+    def read_intent(self):
+        self._fence()
+        if not os.path.lexists(self.intent_path):
+            return None
+        raw = self._read_record(self.intent_path)
+        try:
+            row = json.loads(raw)["original_intent"]
+            intent = Intent(row["scope_sha256"], VerifiedLocalDecision(**row["decision"]), row["consumed_at"])
+        except (TypeError, ValueError, KeyError):
+            require(False, "LOCAL_ORIGINAL_RECORD_KIND")
+        verify_retained_local_material(self.local, intent, raw)
+        return intent
+
+    def retain_intent_once(self, intent: Intent):
+        self._fence()
+        require(self._fresh_readback == intent.decision and self.read_intent() is None
+                and self.terminal() is None, "LOCAL_ONE_USE_INTENT")
+        raw = retained_local_material(self.local, intent)
+        require(len(raw) <= 1_000_000, "ADMIN_INTENT_SIZE")
+        self.install.write_root(self.intent_path, None, raw, 0o400)
+        require(self.read_intent() == intent, "ADMIN_INTENT_READBACK")
