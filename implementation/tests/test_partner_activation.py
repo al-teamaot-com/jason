@@ -124,6 +124,14 @@ def test_certificate_matches_only_current_pinned_pair(monkeypatch):
     monkeypatch.setattr(microsoft_directory, "group_read_credentials", lambda url: NS(resolve=resolve))
     settings = NS(openbao_url="https://example.invalid")
     assert act._credential({"thumbprint":pin}, settings).generation == "fixture"
+    isolated_calls = []
+    def isolated_source(url, *, isolated_preproduction=False):
+        isolated_calls.append((url, isolated_preproduction))
+        return NS(resolve=resolve)
+    monkeypatch.setattr(microsoft_directory, "group_read_credentials", isolated_source)
+    assert act._credential({"thumbprint":pin, "credential_profile":"isolated-preproduction"},
+                           settings).generation == "fixture"
+    assert isolated_calls == [(settings.openbao_url, True)]
     with pytest.raises(ValueError):
         act._credential({"thumbprint":"0"*40}, settings)
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
@@ -141,3 +149,75 @@ def test_real_sdk_registration_and_close(activation, monkeypatch):
     names = [tool.name for tool in asyncio.run(sdk.list_tools())]
     assert "partner_license_validation" in names
     assert not api.posts
+
+
+@pytest.mark.parametrize("matches", [True, False])
+def test_isolated_pilot_is_bound_to_reviewed_origin(activation, matches, monkeypatch):
+    api, cfg, tools, callbacks, events, db = activation
+    isolated = "https://isolated.example.test"
+    monkeypatch.setattr(server, "isolated_origin", isolated)
+    monkeypatch.setattr(server, "JASON_RESOURCE_URL", isolated + "/mcp")
+    monkeypatch.setattr(server.transport_security, "allowed_hosts", ["isolated.example.test"])
+    cfg.update(credential_profile="isolated-preproduction",
+               origin=isolated if matches else "https://different.example.invalid")
+    if matches:
+        act.activate(server)
+        assert len(tools) == 1
+    else:
+        with pytest.raises(ValueError):
+            act.activate(server)
+        assert not tools
+        assert all(r.path != CALLBACK for r in server.app.routes)
+    assert not api.posts
+
+
+def test_isolated_transport_uses_exact_current_root_config(activation):
+    _, cfg, *_ = activation
+    origin = "https://isolated.example.test"
+    cfg.update(credential_profile="isolated-preproduction", origin=origin)
+    assert act.isolated_transport_origin(origin + "/mcp") == origin
+    for url in ("https://different.example.test/mcp", origin + "/mcp/",
+                origin + "/mcp?x=y", "http://isolated.example.test/mcp"):
+        with pytest.raises((ValueError, PermissionError)):
+            act.isolated_transport_origin(url)
+    cfg["end"] = datetime.now(timezone.utc).isoformat()
+    with pytest.raises((ValueError, PermissionError)):
+        act.isolated_transport_origin(origin + "/mcp")
+
+
+def test_isolated_transport_cannot_use_production_or_mutable_env(activation):
+    _, cfg, *_ = activation
+    assert act.isolated_transport_origin("https://mcp-jason.teamaot.com/mcp") is None
+    assert act.isolated_transport_origin("http://127.0.0.1:8000/mcp") is None
+    with pytest.raises((ValueError, PermissionError)):
+        act.isolated_transport_origin("https://isolated.example.test/mcp")
+    cfg.update(credential_profile="isolated-preproduction",
+               origin="https://isolated.example.test:8443")
+    with pytest.raises((ValueError, PermissionError)):
+        act.isolated_transport_origin(cfg["origin"] + "/mcp")
+
+
+def test_isolated_main_does_not_listen_without_activation(monkeypatch):
+    import uvicorn
+    monkeypatch.setattr(server, "isolated_origin", "https://isolated.example.test")
+    monkeypatch.setattr(act, "activate", lambda _: None)
+    calls = []
+    monkeypatch.setattr(uvicorn, "run", lambda *args, **kwargs: calls.append(args))
+    with pytest.raises(RuntimeError, match="Isolated partner pilot activation required"):
+        server.main()
+    assert not calls
+    monkeypatch.setattr(act, "activate", lambda _: True)
+    server.main()
+    assert len(calls) == 1
+
+
+
+def test_isolated_config_cannot_activate_production_listener(activation, monkeypatch):
+    _, cfg, tools, *_ = activation
+    monkeypatch.setattr(server, "isolated_origin", None)
+    monkeypatch.setattr(server, "JASON_RESOURCE_URL", "https://mcp-jason.teamaot.com/mcp")
+    cfg.update(credential_profile="isolated-preproduction",
+               origin="https://mcp-jason.teamaot.com")
+    with pytest.raises(ValueError):
+        act.activate(server)
+    assert not tools

@@ -156,6 +156,8 @@ def _write_rotation_metadata(provider: str, accessor: str) -> None:
 
 
 def rotate_identity(*, address: str, admin_token: str, provider: str) -> dict[str, Any]:
+    if base.PROVIDERS[provider].get("environment") == "preproduction":
+        raise LifecycleError("Isolated pilot identities cannot be rotated into a standing credential.")
     state = _credential_state(provider)
     if not state["artifacts_complete"]:
         raise LifecycleError("Provider AppRole artifacts are incomplete; use reactivate or create.")
@@ -296,6 +298,7 @@ def verify(provider: str) -> dict[str, Any]:
     from connectors.core.contracts import ConnectorContext
     from connectors.core.openbao_secrets import (
         OpenBaoSecretResolver, IT_GLUE_WRITE_SHARED_MAPPINGS, IT_GLUE_WRITE_SHARED_FIELDS,
+        DEFAULT_FIELDS, PARTNER_PREPROD_MAPPINGS,
     )
 
     spec = base.PROVIDERS[provider]
@@ -312,6 +315,15 @@ def verify(provider: str) -> dict[str, Any]:
             raise LifecycleError("Unreviewed shared provider credential alias.")
         alias_options = {"mappings": IT_GLUE_WRITE_SHARED_MAPPINGS,
                          "allowed_fields": IT_GLUE_WRITE_SHARED_FIELDS}
+    if spec.get("environment") == "preproduction":
+        logical = spec["logical_name"]
+        if (provider not in {"microsoft_graph_group_read_preprod", "autotask_readonly_preprod"}
+                or spec["secret_path"] != PARTNER_PREPROD_MAPPINGS.get(logical)):
+            raise LifecycleError("Unreviewed preproduction credential mapping.")
+        alias_options = {
+            "mappings": {logical: PARTNER_PREPROD_MAPPINGS[logical]},
+            "allowed_fields": {logical: DEFAULT_FIELDS[logical]},
+        }
     resolver = OpenBaoSecretResolver(
         base_url=base.DEFAULT_ADDRESS,
         role_id_path=directory / "role-id",
@@ -374,9 +386,13 @@ def create_or_update(
         base.require_secret_value_mutation_allowed(provider)
     except base.ProvisionError as exc:
         raise LifecycleError(str(exc)) from None
+    spec = base.PROVIDERS[provider]
+    if spec.get("environment") == "preproduction" and spec.get("create_only_secret") and action != "create":
+        raise LifecycleError("Isolated pilot credentials are create-only.")
+    base.require_isolated_credential_custody(provider)
     current = kv.current_version(
         address,
-        str(base.PROVIDERS[provider]["secret_path"]),
+        str(spec["secret_path"]),
         admin_token,
     )
     if action == "create" and current != 0:
@@ -455,6 +471,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             base.require_secret_value_mutation_allowed(args.provider)
         except base.ProvisionError as exc:
             raise SystemExit(f"DENIED: {exc}") from None
+    try:
+        base.require_isolated_credential_custody(args.provider)
+    except base.ProvisionError as exc:
+        raise SystemExit(f"DENIED: {exc}") from None
     if args.action == "verify":
         print(json.dumps(verify(args.provider), indent=2, sort_keys=True))
         return 0

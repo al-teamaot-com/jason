@@ -55,6 +55,12 @@ IT_GLUE_WRITE_SHARED_FIELDS: Mapping[str, frozenset[str]] = {
     "it_glue.readwrite": frozenset({"api_key"}),
 }
 
+# Explicit isolated resolver maps: never merged into DEFAULT_MAPPINGS.
+PARTNER_PREPROD_MAPPINGS: Mapping[str, str] = {
+    "microsoft_graph.group_read": "secret/data/connectors/microsoft-graph/preproduction/group-read",
+    "autotask.readonly": "secret/data/connectors/autotask/preproduction/read-only",
+}
+
 DEFAULT_MAPPINGS: Mapping[str, str] = {
     "openai.semantic_intent": (
         "secret/data/providers/openai/production/semantic-intent"
@@ -419,3 +425,21 @@ class OpenBaoSecretResolver(SecretResolver):
                 "OpenBao returned an invalid response."
             )
         return parsed
+
+
+def partner_preprod_secret_resolver(*, base_url: str, logical_name: str) -> OpenBaoSecretResolver:
+    """Explicit two-profile isolated resolver; no default production mapping."""
+    projections = {
+        "microsoft_graph.group_read": "microsoft-group-read",
+        "autotask.readonly": "autotask-read-only",
+    }
+    if logical_name not in projections:
+        raise OpenBaoSecretResolutionError("Unsupported isolated partner credential profile.")
+    directory = Path("/run/jason-preprod-secrets/openbao") / projections[logical_name]
+    return OpenBaoSecretResolver(
+        base_url=base_url,
+        role_id_path=directory / "role_id",
+        secret_id_path=directory / "secret_id",
+        mappings={logical_name: PARTNER_PREPROD_MAPPINGS[logical_name]},
+        allowed_fields={logical_name: DEFAULT_FIELDS[logical_name]},
+    )
