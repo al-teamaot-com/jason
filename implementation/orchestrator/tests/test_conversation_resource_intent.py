@@ -219,6 +219,8 @@ def test_language_reasoner_cannot_turn_read_question_into_execute_authority():
         ("Which service catalog services does Jason manage?", "Jason"),
         ("Which devices does Example-Team monitor?", "Example-Team"),
         ("Which backups does Example-Account host?", "Example-Account"),
+        ("What devices does Example-Team have?", "Example-Team"),
+        ("What CPU devices does Example-Team have?", "Example-Team"),
     ),
 )
 def test_collection_actor_is_not_a_grounded_resource_name(question, actor):
@@ -234,6 +236,35 @@ def test_collection_actor_is_not_a_grounded_resource_name(question, actor):
     interpreter = ReasonedResourceInquiryInterpreter(reasoner)
     with pytest.raises(ValueError, match="grounded in identifiers explicitly supplied"):
         interpreter.interpret(text=question, principal=principal())
+
+
+@pytest.mark.parametrize("question", [
+    "What CPU does AOT-50282 have?",
+    "What type of CPU does AOT-50282 have?",
+    "What kind of CPU does AOT-50282 have?",
+])
+def test_registered_scalar_have_question_grounds_exact_target(question):
+    reasoner = Reasoner({
+        "resource_type": "endpoint",
+        "resource_selector": {"hostname": "AOT-50282"},
+        "requested_facts": ["CPU"],
+    })
+    result = ReasonedResourceInquiryInterpreter(reasoner).interpret(
+        text=question, principal=principal()
+    )
+    assert result.resource_selector == {"hostname": "AOT-50282"}
+
+
+def test_scalar_question_cannot_ground_mismatched_selector():
+    reasoner = Reasoner({
+        "resource_type": "endpoint",
+        "resource_selector": {"hostname": "AOT-50282"},
+        "requested_facts": ["CPU"],
+    })
+    with pytest.raises(ValueError, match="grounded in identifiers explicitly supplied"):
+        ReasonedResourceInquiryInterpreter(reasoner).interpret(
+            text="What CPU does AOT-50282-2 have?", principal=principal()
+        )
 
 
 def test_explicit_named_resource_accepts_sentence_terminal_period():

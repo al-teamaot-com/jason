@@ -42,7 +42,7 @@ class OpenWorldSelectorGroundingError(
 class OpenWorldSelectorGrounding:
     catalog: OpenWorldResourceCatalog
     enrichment_selectors: Mapping[
-        tuple[str, str],
+        str,
         str,
     ]
     selectors_by_handle: Mapping[
@@ -91,6 +91,7 @@ class OpenWorldGroundedSelectorResolver:
                 tuple(
                     resource.selector_keys
                 ),
+                tuple(sorted(resource.selector_source_policy)),
             )
 
             if not resource.selector_keys:
@@ -106,6 +107,7 @@ class OpenWorldGroundedSelectorResolver:
         for (
             resource_type,
             selector_keys,
+            source_policy,
         ), resources in grouped.items():
             if not selector_keys:
                 continue
@@ -216,12 +218,7 @@ class OpenWorldGroundedSelectorResolver:
                     resource.resource_handle
                 ] = selector
 
-                enrichment_selectors[
-                    (
-                        resource.resource_type,
-                        resource.capability_name,
-                    )
-                ] = selector
+                enrichment_selectors[resource.resource_handle] = selector
 
         if not eligible:
             raise OpenWorldSelectorGroundingError(

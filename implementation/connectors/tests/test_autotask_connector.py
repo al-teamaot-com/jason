@@ -347,3 +347,60 @@ def test_non_notes_read_remains_single_attempt() -> None:
 
     ticket_requests = [r for r in transport.requests if "/Tickets/12345" in r["url"]]
     assert len(ticket_requests) == 1
+
+@pytest.mark.parametrize("items,details,expected", [
+    ([{"id": 1}], {"nextPageUrl": None}, True),
+    ([], {"nextPageUrl": None}, True),
+    ([{"id": 1}], {}, None),
+    ([{"id": 1}], {"nextPageUrl": ""}, None),
+    ([{"id": 1}, {"id": 2}, {"id": 3}], {"nextPageUrl": None}, None),
+    ([{"id": 1}, {"id": 2}, {"id": 3}, {"id": 4}], {"nextPageUrl": None}, False),
+    ([{"id": 1}, {"id": 2}, {"id": 3}], {"nextPageUrl": "https://webservices3.autotask.net/atservicesrest/V1.0/Tickets/query?page=2"}, False),
+])
+def test_autotask_bounded_search_exposes_only_verified_coverage(items, details, expected):
+    class TerminalTransport(FakeTransport):
+        def request(self, *, method, url, headers, params=None, json=None, timeout_seconds=30.0):
+            if url.endswith("/v1.0/zoneInformation"):
+                return super().request(method=method, url=url, headers=headers, params=params, json=json, timeout_seconds=timeout_seconds)
+            return {"items": items, "pageDetails": details}
+
+    connector = AutotaskConnector(
+        secrets=FakeSecrets(), transport=TerminalTransport("https://webservices3.autotask.net/atservicesrest/"), audit=FakeAudit()
+    )
+    result = connector.execute(_search_request())
+    assert result.coverage_complete is expected
+
+@pytest.mark.parametrize("details,should_succeed", [({"nextPageUrl": None}, True), ({}, False)])
+def test_real_autotask_coverage_reaches_lookup_coordinator(details, should_succeed):
+    from types import SimpleNamespace
+    from orchestrator.connector_invoker import GovernedConnectorCapabilityInvoker
+    from orchestrator.governed_query import DeterministicGovernedQueryEngine, GovernedQueryPlan, QueryField, QueryProjection
+    from orchestrator.open_world_evidence_materialization import OpenWorldEvidenceMaterializer
+    from orchestrator.open_world_execution import OpenWorldExecutionCoordinator, OpenWorldExecutionError
+    from orchestrator.open_world_query_planning import OpenWorldLookup, OpenWorldLookupField, OpenWorldQueryPlan, OpenWorldQuerySource
+    from orchestrator.open_world_schema import DiscoveredField, DiscoveredResourceSchema, OpenWorldResourceCatalog
+
+    class ResponseTransport(FakeTransport):
+        def request(self, *, method, url, headers, params=None, json=None, timeout_seconds=30.0):
+            if url.endswith("/v1.0/zoneInformation"):
+                return super().request(method=method, url=url, headers=headers, params=params, json=json, timeout_seconds=timeout_seconds)
+            return {"items": [{"id": 7, "title": "verified"}], "pageDetails": details}
+
+    connector = AutotaskConnector(secrets=FakeSecrets(), transport=ResponseTransport("https://webservices3.autotask.net/atservicesrest/"), audit=FakeAudit())
+    source = DiscoveredResourceSchema(provider_id="p", capability_name="source.search", resource_type="source", operation="search", collection_supported=True, selector_keys=(), fields=(DiscoveredField("id", "id"),))
+    lookup = DiscoveredResourceSchema(provider_id="autotask", capability_name="autotask.ticket.search", resource_type="ticket", operation="search", collection_supported=True, selector_keys=("id",), fields=(DiscoveredField("title", "title"),), query_filter_bindings=(("id", "eq", "id"),))
+    plan = OpenWorldQueryPlan(sources=(OpenWorldQuerySource("s", source.resource_handle, ("id",)),), relational_plan=GovernedQueryPlan(sources=("s",), projections=(QueryProjection("id", QueryField("s", "id")),)), answer_mode="table", lookups=(OpenWorldLookup("t", lookup.resource_handle, "id", "id", (OpenWorldLookupField("title", "title"),)),))
+    class Executor:
+        def execute(self, intent):
+            if intent.capability_name == "source.search":
+                return SimpleNamespace(status="succeeded", provider_id="p", capability_name=intent.capability_name, execution_id="source", output={"data": {"items": [{"id": 7}]}, "coverage_complete": True})
+            result = connector.execute(_search_request())
+            invocation = GovernedConnectorCapabilityInvoker._invocation_result(result=result, connector=connector, provider_capability="autotask.ticket.search")
+            return SimpleNamespace(status="succeeded", provider_id="autotask", capability_name=intent.capability_name, execution_id="lookup", output=invocation.output)
+    coordinator = OpenWorldExecutionCoordinator(OpenWorldEvidenceMaterializer(), DeterministicGovernedQueryEngine())
+    if should_succeed:
+        result = coordinator.execute(plan=plan, catalog=OpenWorldResourceCatalog(resources=(source, lookup)), executor=Executor())
+        assert result.query_result.rows == ({"id": 7, "title": "verified"},)
+    else:
+        with pytest.raises(OpenWorldExecutionError, match="coverage is not verified"):
+            coordinator.execute(plan=plan, catalog=OpenWorldResourceCatalog(resources=(source, lookup)), executor=Executor())

@@ -36,58 +36,43 @@ class OpenWorldEvidenceMaterializer:
     ) -> VerifiedQueryDataset:
         records = []
         seen = 0
+        coverage = []
+
+        if source.resource_handle != resource.resource_handle:
+            raise OpenWorldEvidenceError("governed evidence resource binding mismatch")
+
+        if not results:
+            raise OpenWorldEvidenceError("governed evidence result is missing")
 
         for result in results:
-            status = str(
-                getattr(
-                    result,
-                    "status",
-                    "",
-                )
-            ).strip().casefold()
+            raw_status = getattr(result, "status", "")
+            status = str(getattr(raw_status, "value", raw_status)).strip().casefold()
 
             if status not in {
                 "succeeded",
                 "success",
                 "completed",
             }:
-                continue
+                raise OpenWorldEvidenceError("governed evidence execution did not succeed")
 
-            result_provider = str(
-                getattr(
-                    result,
-                    "provider_id",
-                    "",
-                )
-            ).strip()
+            result_provider = str(getattr(result, "provider_id", None) or "").strip()
+            result_capability = str(getattr(result, "capability_name", None) or "").strip()
 
-            result_capability = str(
-                getattr(
-                    result,
-                    "capability_name",
-                    "",
-                )
-            ).strip()
-
-            if (
-                result_provider
-                and result_provider
-                != resource.provider_id
-            ):
+            if result_provider != resource.provider_id:
                 raise OpenWorldEvidenceError(
                     "governed evidence provider "
                     "provenance mismatch"
                 )
 
-            if (
-                result_capability
-                and result_capability
-                != resource.capability_name
-            ):
+            if result_capability != resource.capability_name:
                 raise OpenWorldEvidenceError(
                     "governed evidence capability "
                     "provenance mismatch"
                 )
+
+            execution_id = str(getattr(result, "execution_id", None) or "").strip()
+            if not execution_id:
+                raise OpenWorldEvidenceError("governed evidence execution identity is missing")
 
             output = getattr(
                 result,
@@ -99,7 +84,14 @@ class OpenWorldEvidenceMaterializer:
                 output,
                 Mapping,
             ):
-                continue
+                raise OpenWorldEvidenceError("governed evidence output is missing")
+
+            if "data" not in output or output["data"] is None:
+                raise OpenWorldEvidenceError("governed evidence data is missing")
+            complete = output.get("coverage_complete")
+            if complete is not None and type(complete) is not bool:
+                raise OpenWorldEvidenceError("governed evidence coverage is invalid")
+            coverage.append(complete)
 
             data = output.get(
                 "data"
@@ -114,7 +106,9 @@ class OpenWorldEvidenceMaterializer:
                     item,
                     Mapping,
                 ):
-                    continue
+                    raise OpenWorldEvidenceError(
+                        "governed evidence record shape is unsupported"
+                    )
 
                 facts = {}
 
@@ -130,7 +124,9 @@ class OpenWorldEvidenceMaterializer:
                         ] = value
 
                 if not facts:
-                    continue
+                    raise OpenWorldEvidenceError(
+                        "governed evidence record has no requested fields"
+                    )
 
                 local_id = _local_identity(
                     item,
@@ -145,13 +141,10 @@ class OpenWorldEvidenceMaterializer:
                     + local_id
                 )
 
-                execution_id = str(
-                    getattr(
-                        result,
-                        "execution_id",
-                        "execution",
+                if seen >= self.max_records:
+                    raise OpenWorldEvidenceError(
+                        "governed evidence exceeds the complete-result bound"
                     )
-                )
 
                 records.append(
                     VerifiedQueryRecord(
@@ -169,12 +162,6 @@ class OpenWorldEvidenceMaterializer:
 
                 seen += 1
 
-                if seen >= self.max_records:
-                    break
-
-            if seen >= self.max_records:
-                break
-
         return VerifiedQueryDataset(
             alias=source.alias,
             resource_type=(
@@ -182,6 +169,11 @@ class OpenWorldEvidenceMaterializer:
             ),
             records=tuple(
                 records
+            ),
+            coverage_complete=(
+                False if any(item is False for item in coverage)
+                else True if all(item is True for item in coverage)
+                else None
             ),
         )
 
@@ -252,7 +244,7 @@ def _records(
             data
         )
 
-    return ()
+    raise OpenWorldEvidenceError("governed evidence data shape is unsupported")
 
 
 def _resolve_path(
