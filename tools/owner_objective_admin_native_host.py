@@ -13,7 +13,6 @@ import json
 import os
 import sys
 import time
-from typing import Protocol
 
 from . import owner_objective_admin_live_review as review
 from .owner_objective_admin_admission_contract import (
@@ -23,16 +22,9 @@ from .owner_objective_admin_teams_handoff import (
     AdministrativeReadback, TeamsScope, retained_readback_material,
     validate_authenticated_admin_readback, verify_retained_readback_material,
 )
-
-
-class AdmittedAdministrativeTransport(Protocol):
-    """External trust boundary, NOT satisfied by an arbitrary implementation.
-
-    Enrolment must independently establish the fixed executable's custody and
-    its accountable local-admin/direct Microsoft observation mechanism. This
-    protocol alone grants nothing; a connector response or stdin is not proof.
-    """
-    def observe_direct(self, scope: TeamsScope) -> AdministrativeReadback: ...
+from .owner_objective_admin_local_transport import (
+    LocalAdministratorTransport, validate_session_evidence,
+)
 
 
 def administrative_record_paths():
@@ -50,7 +42,7 @@ class ExactAdministrativeHost:
     path/command. Never instantiate against an untrusted approval transport.
     """
 
-    def __init__(self, teams: TeamsScope, transport: AdmittedAdministrativeTransport):
+    def __init__(self, teams: TeamsScope):
         require(os.geteuid() == 0 and sys.flags.isolated and sys.dont_write_bytecode,
                 "EXACT_ISOLATED_ROOT_SESSION")
         teams.validate()
@@ -60,7 +52,10 @@ class ExactAdministrativeHost:
                  scope.observer_map_sha256, scope.final_map_sha256) ==
                 (review.SOURCE, review.REVIEW, review.BOOT_HASH,
                  review.OBSERVER_MAP, review.FINAL_MAP), "EXACT_REVIEWED_SCOPE")
-        self.teams, self.scope, self.transport = teams, scope, transport
+        self.teams, self.scope = teams, scope
+        # Do not expose a caller-provided transport that could synthesize
+        # a VerifiedDecision. Actual independent enrollment remains required.
+        self.transport = LocalAdministratorTransport()
         self._locked = False
         self._fresh_readback = None
         self._source = None
@@ -164,6 +159,7 @@ class ExactAdministrativeHost:
         # Only the separately admitted transport may establish direct readback.
         # This method does not authenticate an arbitrary Python object by itself.
         self._fresh_readback = self.transport.observe_direct(self.teams)
+        validate_session_evidence(self.teams, self._fresh_readback)
         return validate_authenticated_admin_readback(
             self.teams, self._fresh_readback, now=self.now())
 
@@ -188,7 +184,9 @@ class ExactAdministrativeHost:
         if not os.path.lexists(self.intent_path):
             return None
         raw = self._read_record(self.intent_path)
-        row = json.loads(raw)["original_intent"]
+        record = json.loads(raw)
+        validate_session_evidence(self.teams, AdministrativeReadback(**record["original_readback"]))
+        row = record["original_intent"]
         intent = Intent(row["scope_sha256"], VerifiedDecision(**row["decision"]), row["consumed_at"])
         verify_retained_readback_material(self.teams, intent, raw)
         return intent
@@ -197,6 +195,7 @@ class ExactAdministrativeHost:
         self._fence()
         require(self._fresh_readback is not None and self.read_intent() is None
                 and self.terminal() is None, "ADMIN_ONE_USE_INTENT")
+        validate_session_evidence(self.teams, self._fresh_readback)
         raw = retained_readback_material(self.teams, self._fresh_readback, intent)
         require(len(raw) <= 1_000_000, "ADMIN_INTENT_SIZE")
         self.install.write_root(self.intent_path, None, raw, 0o400)

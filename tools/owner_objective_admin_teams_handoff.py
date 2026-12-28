@@ -72,6 +72,13 @@ class AdministrativeReadback:
     edited_at: str | None
     deleted_at: str | None
     observed_at: int
+    # Populated by the independently admitted local administrator transport.
+    # Older isolated contract fixtures can omit the audit observation, but a
+    # live administrative Host must reject that absence.
+    local_uid: int | None = None
+    local_audit_session: int | None = None
+    local_terminal: str | None = None
+    direct_readback_attestation: str | None = None
 
 
 def _epoch(raw: str) -> int:
@@ -118,6 +125,10 @@ def validate_authenticated_admin_readback(
         "observed_at": evidence.observed_at,
         "decision_opened_at": scope.decision_opened_at,
         "decision_expires_at": scope.decision_expires_at,
+        "local_uid": evidence.local_uid,
+        "local_audit_session": evidence.local_audit_session,
+        "local_terminal": evidence.local_terminal,
+        "direct_readback_attestation": evidence.direct_readback_attestation,
     }))
     proof = VerifiedDecision(scope.packet.fingerprint, scope.actual_tenant,
         scope.packet.owner_oid, evidence.message_id, fingerprint, created,
@@ -188,3 +199,4 @@ def verify_retained_readback_material(scope: TeamsScope, intent: Intent,
         require(False, "RETAINED_HANDOFF_RECORD")
     require(raw == rebuilt, "RETAINED_HANDOFF_MATERIAL_CHANGED")
     return intent.decision
+

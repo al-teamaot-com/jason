@@ -12,6 +12,7 @@ from tools.owner_objective_admin_teams_handoff import (
     AdministrativeReadback, TeamsScope, validate_authenticated_admin_readback,
 )
 from tools.owner_objective_admin_native_host import ExactAdministrativeHost, administrative_record_paths
+from tools.owner_objective_admin_local_transport import ATTESTATION
 
 
 class FixtureInstall:
@@ -46,7 +47,12 @@ class NativeHostFixtureTest(unittest.TestCase):
                                 "fixture-admin", 1, 100)
         self.msg = AdministrativeReadback(self.scope.tenant, self.teams.conversation_id,
             self.teams.designated_local_admin, "fixture-message", self.scope.owner_oid,
-            None, self.teams.decision_text, "1970-01-01T00:00:10Z", None, None, 20)
+            None, self.teams.decision_text, "1970-01-01T00:00:10Z", None, None, 20,
+            1000, 100, "/dev/tty", ATTESTATION)
+        account = patch("tools.owner_objective_admin_local_transport.pwd.getpwnam",
+                        return_value=SimpleNamespace(pw_name="fixture-admin", pw_uid=1000))
+        account.start()
+        self.addCleanup(account.stop)
         self.proof = validate_authenticated_admin_readback(self.teams, self.msg, now=25)
         self.intent = Intent(self.scope.fingerprint, self.proof, 25)
         # Bypass real-host construction only in this disposable fixture. No
@@ -90,6 +96,11 @@ class NativeHostFixtureTest(unittest.TestCase):
 
     def test_intent_wrong_message_denied_before_write(self):
         self.host._fresh_readback = replace(self.msg, exact_text="Approved")
+        with self.assertRaises(Denied): self.host.retain_intent_once(self.intent)
+        self.assertEqual(self.host.install.writes, [])
+
+    def test_unattested_local_session_denied_before_write(self):
+        self.host._fresh_readback = replace(self.msg, local_audit_session=None)
         with self.assertRaises(Denied): self.host.retain_intent_once(self.intent)
         self.assertEqual(self.host.install.writes, [])
 
