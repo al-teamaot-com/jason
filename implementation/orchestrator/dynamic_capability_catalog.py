@@ -152,7 +152,7 @@ def _structural_contract(metadata: Mapping[str, str]) -> Mapping[str, object]:
     if selector_keys:
         result["selector_keys"] = selector_keys
     policy = metadata.get("selector_source_policy", {})
-    if not isinstance(policy, Mapping) or any(k not in selector_keys or v not in ("verified_entity_only", "literal_or_verified") for k, v in policy.items()):
+    if not isinstance(policy, Mapping) or any(k not in selector_keys or v not in ("verified_entity_only", "verified_canonical_only", "literal_or_verified") for k, v in policy.items()):
         raise ValueError("invalid selector source policy")
     if policy:
         result["selector_source_policy"] = dict(policy)

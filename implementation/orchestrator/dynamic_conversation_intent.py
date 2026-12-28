@@ -109,6 +109,12 @@ class GroundedConversationIntentBuilder:
                 and str(value).strip()
             )
         }
+        if any(
+            key not in selector_keys
+            or value not in ("literal_or_verified", "verified_entity_only", "verified_canonical_only")
+            for key, value in selector_source_policy.items()
+        ):
+            raise DynamicIntentBindingError("invalid selector source policy")
 
         if not selector_keys:
             # A capability without exposed structural selectors may still receive the
@@ -167,6 +173,10 @@ class GroundedConversationIntentBuilder:
                 item["source_id"]: item["value"]
                 for item in entity_sources
             },
+            entity_source_kinds={
+                item["source_id"]: item["value_kind"]
+                for item in entity_sources
+            },
         )
         # Existing read capabilities use requested_facts as a provider-neutral signal
         # that a resolved resource should be read for the human's information request.
@@ -215,6 +225,7 @@ def _validate_and_dereference(
     selector_keys: set[str],
     selector_source_policy: Mapping[str, str],
     entity_sources: Mapping[str, str],
+    entity_source_kinds: Mapping[str, str],
 ) -> dict[str, Any]:
     raw_bindings = proposal.get("bindings", ())
     if not isinstance(raw_bindings, Sequence) or isinstance(raw_bindings, (str, bytes)):
@@ -241,6 +252,9 @@ def _validate_and_dereference(
             clean_source_id = "" if source_id is None else str(source_id).strip()
             if clean_source_id not in entity_sources:
                 raise DynamicIntentBindingError("entity binding source is not verified")
+            if (selector_source_policy.get(argument) == "verified_canonical_only"
+                    and entity_source_kinds.get(clean_source_id) != "canonical_id"):
+                raise DynamicIntentBindingError("selector requires a verified canonical identity")
             value = entity_sources[clean_source_id]
         elif source_type == "literal":
             if (
@@ -248,7 +262,7 @@ def _validate_and_dereference(
                     argument,
                     "literal_or_verified",
                 )
-                == "verified_entity_only"
+                in ("verified_entity_only", "verified_canonical_only")
             ):
                 raise DynamicIntentBindingError(
                     "selector requires a verified "
