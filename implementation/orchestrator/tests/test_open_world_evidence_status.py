@@ -50,6 +50,24 @@ def test_successful_empty_collection_remains_valid():
     assert OpenWorldEvidenceMaterializer().materialize(source=source(item), resource=item, results=(empty,)).records == ()
 
 
+def test_complete_result_bound_rejects_truncation_instead_of_returning_partial_data():
+    item = resource()
+    exact = result(OrchestrationStatus.SUCCEEDED, {"data": {"items": [{"name": "one"}, {"name": "two"}]}})
+    dataset = OpenWorldEvidenceMaterializer(max_records=2).materialize(source=source(item), resource=item, results=(exact,))
+    assert len(dataset.records) == 2
+    overflow = result(OrchestrationStatus.SUCCEEDED, {"data": {"items": [{"name": "one"}, {"name": "two"}, {"name": "three"}]}})
+    with pytest.raises(OpenWorldEvidenceError, match="complete-result bound"):
+        OpenWorldEvidenceMaterializer(max_records=2).materialize(source=source(item), resource=item, results=(overflow,))
+
+
+def test_complete_result_bound_applies_across_multiple_governed_responses():
+    item = resource()
+    first = result(OrchestrationStatus.SUCCEEDED, {"data": {"items": [{"name": "one"}, {"name": "two"}]}})
+    second = result(OrchestrationStatus.SUCCEEDED, {"data": {"items": [{"name": "three"}]}})
+    with pytest.raises(OpenWorldEvidenceError, match="complete-result bound"):
+        OpenWorldEvidenceMaterializer(max_records=2).materialize(source=source(item), resource=item, results=(first, second))
+
+
 @pytest.mark.parametrize("field,value", [
     ("provider_id", None), ("provider_id", "other-provider"),
     ("capability_name", ""), ("capability_name", "other.search"), ("execution_id", ""),

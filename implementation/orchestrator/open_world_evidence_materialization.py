@@ -132,6 +132,11 @@ class OpenWorldEvidenceMaterializer:
                     + local_id
                 )
 
+                if seen >= self.max_records:
+                    raise OpenWorldEvidenceError(
+                        "governed evidence exceeds the complete-result bound"
+                    )
+
                 records.append(
                     VerifiedQueryRecord(
                         entity_id=entity_id,
@@ -147,12 +152,6 @@ class OpenWorldEvidenceMaterializer:
                 )
 
                 seen += 1
-
-                if seen >= self.max_records:
-                    break
-
-            if seen >= self.max_records:
-                break
 
         return VerifiedQueryDataset(
             alias=source.alias,
