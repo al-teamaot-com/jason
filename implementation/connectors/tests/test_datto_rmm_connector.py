@@ -686,6 +686,7 @@ def test_site_search_completes_provider_collection_by_default(monkeypatch) -> No
     assert len(result.data["sites"]) == 45
     assert result.data["pageDetails"]["count"] == 45
     assert result.data["pageDetails"]["totalCount"] == 45
+    assert result.coverage_complete is True
     assert result.data["pageDetails"]["nextPageUrl"] is None
     assert result.data["discovery_complete"] is True
 

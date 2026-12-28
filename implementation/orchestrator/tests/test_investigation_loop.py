@@ -2,6 +2,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 
+import pytest
+
 from connectors.datto_rmm.capability_manifest import (
     build_datto_rmm_manifest,
 )
@@ -26,6 +28,7 @@ from orchestrator.integration_broker import (
 )
 from orchestrator.investigation_decision import (
     InvestigationDecisionEngine,
+    _eligible_operation_targets,
 )
 from orchestrator.investigation_execution import (
     GovernedInvestigationExecutor,
@@ -289,6 +292,12 @@ def test_loop_has_hard_provider_read_limit():
         item
     )
 
+    alternative_ref = next(
+        target.operation_ref
+        for target in _eligible_operation_targets(broker=item, context=None)
+        if target.operation_ref != operation_ref
+    )
+
     client = SequencedDecisionClient(
         [
             {
@@ -298,7 +307,7 @@ def test_loop_has_hard_provider_read_limit():
             },
             {
                 "decision": "inspect",
-                "operation_ref": operation_ref,
+                "operation_ref": alternative_ref,
                 "information_goal": "Inspect again.",
             },
         ]
@@ -328,6 +337,34 @@ def test_loop_has_hard_provider_read_limit():
     )
 
     assert result.status is InvestigationLoopStatus.EXHAUSTED
+    assert len(executor.intents) == 1
+
+
+def test_loop_rejects_previously_completed_operation():
+    item = broker()
+    operation_ref = endpoint_search_ref(item)
+    client = SequencedDecisionClient([
+        {"decision": "inspect", "operation_ref": operation_ref,
+         "information_goal": "Inspect endpoint."},
+        {"decision": "inspect", "operation_ref": operation_ref,
+         "information_goal": "Inspect again."},
+    ])
+    executor = Executor()
+    loop = BoundedInvestigationLoop(
+        decisions=InvestigationDecisionEngine(client=client),
+        execution=GovernedInvestigationExecutor(
+            broker=item, grounding=GroundedConversationIntentBuilder(client=BindingClient())
+        ),
+        maximum_reads=1,
+    )
+    with pytest.raises(ValueError, match="unavailable operation"):
+        loop.run(
+            human_text="Inspect LAB-WEST-17",
+            context=DynamicConversationContext(
+                conversation_id="conversation-1", principal_id="person-1", organization_id="aot"
+            ),
+            executor=executor,
+        )
     assert len(executor.intents) == 1
 
 
