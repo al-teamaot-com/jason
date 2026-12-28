@@ -124,6 +124,9 @@ class ReasonedResourceInquiryInterpreter:
                 scalar_have_question=self._is_scalar_have_question(
                     text=text, value=value, requested_facts=requested_facts
                 ),
+                collection_scope_selector=(
+                    key.casefold() == "site" and resource_type.casefold() != "site"
+                ),
             ):
                 raise ValueError(
                     "resource selector values must be grounded in identifiers explicitly supplied by the human"
@@ -213,7 +216,8 @@ class ReasonedResourceInquiryInterpreter:
 
     @classmethod
     def _selector_value_is_grounded(
-        cls, *, text: str, value: str, scalar_have_question: bool = False
+        cls, *, text: str, value: str, scalar_have_question: bool = False,
+        collection_scope_selector: bool = False,
     ) -> bool:
         """Require selector values to come from the human text, not authority context.
 
@@ -243,6 +247,7 @@ class ReasonedResourceInquiryInterpreter:
             re.search(actor_pattern, text, flags=re.IGNORECASE)
             and not re.search(named_target, text, flags=re.IGNORECASE)
             and not scalar_have_question
+            and not collection_scope_selector
         ):
             return False
 

@@ -836,3 +836,27 @@ def test_compound_and_yes_no_scalar_questions_keep_exact_resource(question, fact
     reasoner = Reasoner({"resource_type": "endpoint", "resource_selector": {"hostname": "AOT-50282"}, "requested_facts": facts})
     result = ReasonedResourceInquiryInterpreter(reasoner).interpret(text=question, principal=principal())
     assert result.resource_selector == {"hostname": "AOT-50282"}
+
+
+def test_site_selector_can_scope_a_collection_question():
+    reasoner = Reasoner({"resource_type": "endpoint", "resource_selector": {"site": "Customer-B"}, "requested_facts": ["hostname"]})
+    result = ReasonedResourceInquiryInterpreter(reasoner).interpret(
+        text="What devices does Customer-B have?", principal=principal()
+    )
+    assert result.resource_selector == {"site": "Customer-B"}
+
+
+def test_site_resource_actor_does_not_become_a_target():
+    reasoner = Reasoner({"resource_type": "site", "resource_selector": {"site": "Customer-B"}, "requested_facts": ["site"]})
+    with pytest.raises(ValueError, match="grounded in identifiers explicitly supplied"):
+        ReasonedResourceInquiryInterpreter(reasoner).interpret(
+            text="What sites does Customer-B have?", principal=principal()
+        )
+
+
+def test_site_scope_requires_an_exact_human_mention():
+    reasoner = Reasoner({"resource_type": "endpoint", "resource_selector": {"site": "Customer-B"}, "requested_facts": ["hostname"]})
+    with pytest.raises(ValueError, match="grounded in identifiers explicitly supplied"):
+        ReasonedResourceInquiryInterpreter(reasoner).interpret(
+            text="What devices does Customer-B-2 have?", principal=principal()
+        )
