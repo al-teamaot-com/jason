@@ -9930,18 +9930,22 @@ async def entra_oidc_configuration(_request):
     )
 
 
+# The ordinary host allowlist is unchanged. A separate pilot listener must
+# instead prove its exact, time-bounded, Root-owned configuration at startup.
+from jason_mcp.partner_activation import isolated_transport_origin
+isolated_origin = isolated_transport_origin(JASON_RESOURCE_URL)
 transport_security = TransportSecuritySettings(
     enable_dns_rebinding_protection=True,
-    allowed_hosts=[
+    allowed_hosts=([isolated_origin.removeprefix("https://")] if isolated_origin else [
         "mcp-jason.teamaot.com",
         "mcp-jason.teamaot.com:*",
-    ],
-    allowed_origins=[
+    ]),
+    allowed_origins=(["https://chatgpt.com", isolated_origin] if isolated_origin else [
         "https://chatgpt.com",
         "https://chatgpt.com:*",
         "https://mcp-jason.teamaot.com",
         "https://mcp-jason.teamaot.com:*",
-    ],
+    ]),
 )
 
 
@@ -10330,10 +10334,17 @@ def main() -> None:
 
     import sys
     from jason_mcp.partner_activation import activate
-    try:
-        activate(sys.modules[__name__])
-    except Exception:
-        logger.error("Partner pilot unavailable; existing host configuration retained")
+    if isolated_origin is not None:
+        # Never report a healthy isolated listener when the pilot is absent or
+        # its boundary/credential validation failed. Preserve legacy behavior
+        # only for the existing production/historical listener.
+        if activate(sys.modules[__name__]) is not True:
+            raise RuntimeError("Isolated partner pilot activation required")
+    else:
+        try:
+            activate(sys.modules[__name__])
+        except Exception:
+            logger.error("Partner pilot unavailable; existing host configuration retained")
     uvicorn.run(
         app,
         host="0.0.0.0",
