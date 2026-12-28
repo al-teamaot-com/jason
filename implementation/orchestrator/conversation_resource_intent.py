@@ -17,6 +17,18 @@ from .teams_conversation_flow import (
 )
 
 
+def _explicit_identifier_mentioned(*, text: str, value: str) -> bool:
+    """Match a complete human-supplied identifier, including terminal punctuation."""
+    if not text or not value:
+        return False
+    boundary = r"\w.@+:/\\-"
+    pattern = rf"(?<![{boundary}]){re.escape(value)}(?![{boundary}])"
+    if re.search(pattern, text, flags=re.IGNORECASE):
+        return True
+    sentence_text = re.sub(r"(?<=[A-Za-z0-9])\.(?=\s*$)", "", text)
+    return re.search(pattern, sentence_text, flags=re.IGNORECASE) is not None
+
+
 class StructuredResourceInquiryReasoner(Protocol):
     """Interpret human language into provider-neutral resource facts only.
 
@@ -66,8 +78,6 @@ class ReasonedResourceInquiryInterpreter:
             "target_agent",
         }
     )
-    _IDENTIFIER_CHAR_CLASS = r"A-Za-z0-9._:/\\-"
-
     def interpret(
         self,
         *,
@@ -230,16 +240,7 @@ class ReasonedResourceInquiryInterpreter:
         ):
             return False
 
-        boundary = cls._IDENTIFIER_CHAR_CLASS
-        pattern = rf"(?<![{boundary}]){re.escape(value)}(?![{boundary}])"
-        if re.search(pattern, text, flags=re.IGNORECASE):
-            return True
-
-        # The period ending a human sentence is punctuation, not the final
-        # byte of the named target. Do not relax dots *inside* hostnames,
-        # FQDNs, decimals, identifiers, or filename suffixes.
-        sentence_text = re.sub(r"(?<=[A-Za-z0-9])\.(?=\s*$)", "", text)
-        return re.search(pattern, sentence_text, flags=re.IGNORECASE) is not None
+        return _explicit_identifier_mentioned(text=text, value=value)
 
 
 @dataclass(frozen=True, slots=True)

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 
+from .conversation_resource_intent import _explicit_identifier_mentioned
 from .conversation_kernel import (
     ConversationKernel,
     ConversationKernelDecision,
@@ -76,10 +77,16 @@ class ConversationExperienceCoordinator:
         try:
             decision, attempts = self.kernel.interpret(text=text, context=context)
         except ConversationKernelError:
-            decision = _recover_verified_observe_read(
-                text=text,
-                context=context,
-            )
+            if len(_verified_entities_mentioned(text=text, context=context)) > 1:
+                decision = ConversationKernelDecision(
+                    outcome="clarify",
+                    clarification_question="Which resource do you mean? More than one matches that name.",
+                )
+            else:
+                decision = _recover_verified_observe_read(
+                    text=text,
+                    context=context,
+                )
 
             if (
                 decision is None
@@ -303,6 +310,8 @@ def _recover_literal_resource_observe_read(
         return None
 
     selector_name, reference = selectors[0]
+    if not _explicit_identifier_mentioned(text=clean_text, value=reference):
+        return None
 
     completeness = str(
         getattr(inquiry, "completeness_requirement", "sufficient")
@@ -333,6 +342,20 @@ def _recover_literal_resource_observe_read(
 
 
 
+def _verified_entities_mentioned(*, text: str, context: DynamicConversationContext):
+    """Return verified entities whose complete identifier appears in the turn."""
+    clean_text = text.strip()
+    if not clean_text:
+        return ()
+    return tuple(
+        entity for entity in context.entities
+        if any(
+            _explicit_identifier_mentioned(text=clean_text, value=name.strip())
+            for name in (entity.canonical_id, entity.display_name)
+        )
+    )
+
+
 def _recover_verified_observe_read(
     *,
     text: str,
@@ -353,24 +376,12 @@ def _recover_verified_observe_read(
     if not clean_text:
         return None
 
-    folded_text = clean_text.casefold()
-    matches = {}
-
-    for entity in context.entities:
-        verified_names = (
-            entity.canonical_id.strip(),
-            entity.display_name.strip(),
-        )
-        if any(
-            name and name.casefold() in folded_text
-            for name in verified_names
-        ):
-            matches[entity.ref] = entity
+    matches = _verified_entities_mentioned(text=clean_text, context=context)
 
     if len(matches) != 1:
         return None
 
-    entity = next(iter(matches.values()))
+    entity = matches[0]
 
     return ConversationKernelDecision(
         outcome="information",

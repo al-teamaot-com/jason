@@ -17,13 +17,82 @@ from orchestrator.conversation_kernel import (
     ReasoningBackend,
     ValidatedReasoningPool,
 )
-from orchestrator.dynamic_conversation_kernel import DynamicConversationContext
+from orchestrator.dynamic_conversation_kernel import ConversationEntity, DynamicConversationContext
 from orchestrator.information_fulfillment import (
     GovernedInitialFulfillmentPlanner,
     RegistryBackedFulfillmentCatalog,
 )
 from orchestrator.information_need_intent import InformationNeedIntentBuilder
 from orchestrator.teams_conversation_flow import ConversationIntent
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("What CPU does AOT-50282 have?", True),
+    ("Tell me about aot-50282.", True),
+    ("What CPU does AOT-50282-2 have?", False),
+    ("What CPU does AOT-50282.branch have?", False),
+    ("What CPU does XAOT-50282 have?", False),
+    ("What CPU does éAOT-50282 have?", False),
+])
+def test_verified_recovery_matches_whole_identifier(text, expected):
+    from orchestrator.conversation_experience import _recover_verified_observe_read
+    device = ConversationEntity(ref="device-1", kind="endpoint", canonical_id="uuid-1",
+                                display_name="AOT-50282", provenance="fixture")
+    ctx = DynamicConversationContext(conversation_id="c", principal_id="p", organization_id="o", entities=(device,))
+    decision = _recover_verified_observe_read(text=text, context=ctx)
+    assert (decision is not None) is expected
+    if decision is not None:
+        assert decision.information_needs[0].target.reference == "uuid-1"
+
+
+def test_verified_recovery_does_not_choose_between_same_named_entities():
+    from orchestrator.conversation_experience import _recover_verified_observe_read
+    entities = tuple(ConversationEntity(ref=kind, kind=kind, canonical_id=f"{kind}-1", display_name="AOT-50282", provenance="fixture")
+                     for kind in ("endpoint", "organization"))
+    ctx = DynamicConversationContext(conversation_id="c", principal_id="p", organization_id="o", entities=entities)
+    assert _recover_verified_observe_read(text="What graphics cards does AOT-50282 have?", context=ctx) is None
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("Show al@example.com, please.", True),
+    ("Show al@example.com.evil, please.", False),
+    ("Show al@example.com+other, please.", False),
+])
+def test_verified_recovery_does_not_match_email_prefixes(text, expected):
+    from orchestrator.conversation_experience import _recover_verified_observe_read
+    person = ConversationEntity(ref="person", kind="person", canonical_id="person-1",
+                                display_name="al@example.com", provenance="fixture")
+    ctx = DynamicConversationContext(conversation_id="c", principal_id="p", organization_id="o", entities=(person,))
+    assert (_recover_verified_observe_read(text=text, context=ctx) is not None) is expected
+
+
+def test_kernel_failure_clarifies_multiple_verified_targets_before_literal_fallback():
+    from unittest.mock import Mock
+    from orchestrator.conversation_kernel import ConversationKernelError
+    entities = tuple(ConversationEntity(ref=kind, kind=kind, canonical_id=f"{kind}-1", display_name="AOT-50282", provenance="fixture")
+                     for kind in ("endpoint", "organization"))
+    ctx = DynamicConversationContext(conversation_id="c", principal_id="p", organization_id="o", entities=entities)
+    kernel, interpreter = Mock(), Mock()
+    kernel.interpret.side_effect = ConversationKernelError("fixture")
+    service = ConversationExperienceCoordinator(kernel=kernel, fulfillment=Mock(), catalog=Mock(),
+                                                intent_builder=Mock(), resource_interpreter=interpreter)
+    result = service.resolve(text="What graphics cards does AOT-50282 have?", context=ctx, principal=object())
+    assert result.decision.outcome == "clarify"
+    assert result.decision.information_needs == ()
+    assert "Which resource" in result.decision.clarification_question
+    interpreter.interpret.assert_not_called()
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("Show AOT-50282.", True),
+    ("Show AOT-50282-2.", False),
+    ("Show something else.", False),
+])
+def test_literal_recovery_revalidates_whole_human_target(text, expected):
+    from orchestrator.conversation_experience import _recover_literal_resource_observe_read
+    inquiry = SimpleNamespace(permission_mode="observe", execution_mode="deterministic", resource_type="endpoint",
+                              resource_selector={"hostname": "AOT-50282"}, completeness_requirement="sufficient")
+    assert (_recover_literal_resource_observe_read(text=text, inquiry=inquiry) is not None) is expected
 
 
 class FixedKernel:
