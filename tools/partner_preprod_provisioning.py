@@ -39,8 +39,7 @@ def _uuid(value):
 
 
 def prepare_scope(*, origin, reviewed_origin, excluded_origins, config,
-                  reviewed_clients, graph_credentials, autotask_credentials,
-                  now):
+                  reviewed_clients, graph_credentials, now):
     """Render the exact existing pilot config; metadata-only credential checks.
 
     The independent reviewed origin/client values are inputs from the Root plan,
@@ -84,14 +83,13 @@ def prepare_scope(*, origin, reviewed_origin, excluded_origins, config,
     require(now.tzinfo is not None and start.tzinfo is not None and end.tzinfo is not None
             and start <= now < end and end - start <= timedelta(hours=1),
             "PILOT_WINDOW_INVALID")
-    roots = [Path(graph_credentials), Path(autotask_credentials)]
-    for root in roots:
-        require(root.is_absolute() and root == root.resolve(),
-                "ISOLATED_CANONICAL_CREDENTIAL_ROOT")
-    require(roots[0] != roots[1] and roots[0] not in roots[1].parents
-            and roots[1] not in roots[0].parents, "DISTINCT_CREDENTIAL_ROOTS")
-    for root in roots:
-        require(check(root, lifecycle_artifacts=True)["ready"], "ISOLATED_CREDENTIAL_METADATA_NOT_READY")
+    # Graph is the only provider authenticated inside this pilot. Autotask
+    # data is read separately through Jason's existing governed RO capability.
+    # Never copy, expose, or mount its production credential into this runtime.
+    root = Path(graph_credentials)
+    require(root.is_absolute() and root == root.resolve(),
+            "ISOLATED_CANONICAL_CREDENTIAL_ROOT")
+    require(check(root, lifecycle_artifacts=True)["ready"], "ISOLATED_CREDENTIAL_METADATA_NOT_READY")
     return {
         "resource_url": origin + "/mcp",
         "callback_url": origin + CALLBACK,
@@ -188,8 +186,6 @@ def prepare_runtime_launch(*, scope, launch, reviewed_launch, now):
         (RUNTIME_ROOT / "runtime-state", "/var/lib/jason", False),
         (RUNTIME_ROOT / "runtime-projection" / "microsoft-group-read",
          SECRET_ROOT + "/microsoft-group-read", True),
-        (RUNTIME_ROOT / "runtime-projection" / "autotask-read-only",
-         SECRET_ROOT + "/autotask-read-only", True),
     ]
     env = {
         "JASON_MCP_RESOURCE_URL": origin + "/mcp",

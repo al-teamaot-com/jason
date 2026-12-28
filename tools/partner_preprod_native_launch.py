@@ -94,7 +94,7 @@ def profile(plan):
                 manifest_sha256=plan.digest, action_id=ACTION, scope_schema_id=SCHEMA)
     return ReviewedNativeProfile(
         COMPONENT, cfg["policy_digest"], "Launch exact isolated partner pilot",
-        "One bounded read-only isolated Graph and Autotask pilot, with exact "
+        "One bounded read-only isolated Graph pilot, with exact "
         "image, private relay bind, dedicated mounts and expiry. Scope=" + plan.digest,
         "No production mount, provider write, standing credential, service restart "
         "or another container. On failure or expiry remove only the verified "
@@ -139,8 +139,6 @@ def fixed_launch_argv(plan, reference, now):
         (provisioning.RUNTIME_ROOT / "runtime-state", "/var/lib/jason", False),
         (provisioning.RUNTIME_ROOT / "runtime-projection" / "microsoft-group-read",
          provisioning.SECRET_ROOT + "/microsoft-group-read", True),
-        (provisioning.RUNTIME_ROOT / "runtime-projection" / "autotask-read-only",
-         provisioning.SECRET_ROOT + "/autotask-read-only", True),
     ]
     need(m["mounts"] == [dict(source=str(path), target=target, read_only=ro)
                           for path, target, ro in expected_mounts], "EXACT_ISOLATED_MOUNTS")
