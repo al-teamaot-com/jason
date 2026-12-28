@@ -65,6 +65,13 @@ class Tests(unittest.TestCase):
                         {'headers':{'Authorization':'fixture'}}, {'method':'GET'}):
             with self.subTest(changes=changes), self.assertRaises(ValueError): t.request(**(args|changes))
         self.assertFalse(self.s.received.is_set())
+
+    def test_review_transport_never_sends_to_unverified_listener(self):
+        t=LocalReviewTransport(pid=999999999,port=self.s.server_port,abort=self.abort)
+        with self.assertRaisesRegex(RuntimeError,'ownership not established'):
+            t.request(method='POST',url=f'http://127.0.0.1:{self.s.server_port}/api/chat',
+                      headers={'Content-Type':'application/json'},json={'model':'fixture'},timeout_seconds=.1)
+        self.assertFalse(self.s.received.is_set())
     def test_cancel_after_connect_timeout(self):
         self.s.mode='stall'
         def trigger():
