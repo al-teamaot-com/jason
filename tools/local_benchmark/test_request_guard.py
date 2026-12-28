@@ -1,9 +1,15 @@
 import os, threading, unittest, time
 from unittest.mock import MagicMock, patch
 from http.server import HTTPServer, BaseHTTPRequestHandler
-from request_guard import request
+from request_guard import request, LocalReviewTransport
 import request_guard
 class Handler(BaseHTTPRequestHandler):
+    def do_POST(self):
+        self.server.received.set()
+        self.send_response(302 if self.server.mode=='redirect' else 200)
+        self.send_header('Location','http://127.0.0.1:1/')
+        self.end_headers()
+        self.wfile.write(b'{"message":{"content":"{}"}}')
     def do_GET(self):
         self.server.received.set()
         if self.server.mode=='delay': time.sleep(1.25)
@@ -42,6 +48,23 @@ class Tests(unittest.TestCase):
     def test_delayed_success(self):
         self.s.mode='delay'
         self.assertEqual(self.call(timeout=3),{'ok':True})
+
+    def test_review_transport_uses_verified_loopback_and_rejects_redirect(self):
+        t=LocalReviewTransport(pid=os.getpid(),port=self.s.server_port,abort=self.abort)
+        args=dict(method='POST',url=f'http://127.0.0.1:{self.s.server_port}/api/chat',
+                  headers={'Content-Type':'application/json'},json={'model':'fixture'},timeout_seconds=2)
+        self.assertEqual(t.request(**args),{'message':{'content':'{}'}})
+        self.s.mode='redirect'
+        with self.assertRaisesRegex(RuntimeError,'status'): t.request(**args)
+
+    def test_review_transport_rejects_other_destinations_and_headers_before_connect(self):
+        t=LocalReviewTransport(pid=os.getpid(),port=self.s.server_port,abort=self.abort)
+        args=dict(method='POST',url=f'http://127.0.0.1:{self.s.server_port}/api/chat',
+                  headers={'Content-Type':'application/json'},json={'model':'fixture'},timeout_seconds=2)
+        for changes in ({'url':'http://example.test/api/chat'}, {'url':args['url']+'?x=1'},
+                        {'headers':{'Authorization':'fixture'}}, {'method':'GET'}):
+            with self.subTest(changes=changes), self.assertRaises(ValueError): t.request(**(args|changes))
+        self.assertFalse(self.s.received.is_set())
     def test_cancel_after_connect_timeout(self):
         self.s.mode='stall'
         def trigger():
