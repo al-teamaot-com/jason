@@ -101,7 +101,9 @@ class OpenWorldEvidenceMaterializer:
                     item,
                     Mapping,
                 ):
-                    continue
+                    raise OpenWorldEvidenceError(
+                        "governed evidence record shape is unsupported"
+                    )
 
                 facts = {}
 
@@ -117,7 +119,9 @@ class OpenWorldEvidenceMaterializer:
                         ] = value
 
                 if not facts:
-                    continue
+                    raise OpenWorldEvidenceError(
+                        "governed evidence record has no requested fields"
+                    )
 
                 local_id = _local_identity(
                     item,
@@ -230,7 +234,7 @@ def _records(
             data
         )
 
-    return ()
+    raise OpenWorldEvidenceError("governed evidence data shape is unsupported")
 
 
 def _resolve_path(
