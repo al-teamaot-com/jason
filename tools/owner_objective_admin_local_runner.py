@@ -3,7 +3,7 @@
 Independently review and seal the exact source closure in the fixed Root path
 before executing. A local administrator must authenticate, personally post the
 exact decision as the regular Owner in the existing Teams approval chat, and
-independently obtain the original Microsoft readback. This module cannot enroll
+supply an existing authorized delegated Graph read token and message locator. This module cannot enroll
 its own source or substitute its audit record for a native signed receipt.
 """
 from __future__ import annotations
@@ -98,9 +98,9 @@ def _local_ready(teams, *, fresh):
                  os.fdopen(os.dup(fd), "r", encoding="utf-8") as reader:
                 writer.write("Exact protected Root final-generation admission only.\n"
                              "Post this exact message PERSONALLY in the existing Jason Approval Bot Teams chat.\n"
-                             "Independently retrieve the original Microsoft message and metadata.\n"
+                             "Have the original message ID and existing authorized Microsoft Graph delegated read token ready.\n"
                              + teams.decision_text + "\n"
-                             "Type READY only when the direct observation is available; READY is NOT approval: ")
+                             "Type READY only when the message and authorized token are available; READY is NOT approval: ")
                 writer.flush()
                 require(reader.readline(16) == "READY\n", "ADMIN_DIRECT_READBACK_NOT_READY")
             require(_actual_session(teams, fd) == session

@@ -1,4 +1,4 @@
-"""Fixture-only local audit checks; no actual Teams login or Root execution."""
+"""Fixture-only local audit and fixed Graph transport checks; no actual login."""
 from dataclasses import replace
 import stat
 from types import SimpleNamespace
@@ -12,7 +12,7 @@ from tools.owner_objective_admin_teams_handoff import (
     retained_readback_material, verify_retained_readback_material,
 )
 from tools.owner_objective_admin_local_transport import (
-    ATTESTATION, _actual_session, validate_session_evidence,
+    ATTESTATION, _actual_session, _read_graph_decision, _graph_get, validate_session_evidence,
 )
 
 
@@ -65,6 +65,64 @@ class LocalTransportTests(unittest.TestCase):
              patch(prefix+"sys.dont_write_bytecode", True), \
              patch(prefix+"_audit_number", side_effect=[2000, 41]), self.assertRaises(Denied):
             _actual_session(self.scope, 9)
+
+
+    def test_graph_fetches_actor_and_exact_message(self):
+        from copy import deepcopy
+        prefix = "tools.owner_objective_admin_local_transport."
+        message = {"id":"12345", "chatId": self.scope.conversation_id,
+                   "messageType":"message", "lastEditedDateTime":None,
+                   "deletedDateTime":None, "createdDateTime":"1970-01-01T00:00:10Z",
+                   "from":{"application":None, "user":{"id":self.scope.packet.owner_oid,
+                        "tenantId":self.scope.actual_tenant, "userIdentityType":"aadUser"}},
+                   "body":{"contentType":"html", "content":"<div><p>"+self.scope.decision_text+"</p></div>"}}
+        actor = {"id":self.scope.packet.owner_oid}
+        with patch(prefix+"_graph_get", side_effect=[actor,message]) as get, \
+             patch(prefix+"time.time", return_value=20):
+            evidence = _read_graph_decision(self.scope,"fixture_token","12345",1000,41)
+            self.assertEqual(evidence.exact_text,self.scope.decision_text)
+            self.assertEqual(evidence.direct_readback_attestation,ATTESTATION)
+            self.assertEqual([c.args[0] for c in get.call_args_list],
+                ["/v1.0/me?$select=id","/v1.0/me/chats/fixture-chat/messages/12345"])
+            validate_authenticated_admin_readback(self.scope,evidence,now=25)
+        for mutate in (
+            lambda m:m.update(id="bad"),
+            lambda m:m.update(chatId="foreign"),
+            lambda m:m.update(lastEditedDateTime="1970-01-01T00:00:13Z"),
+            lambda m:m.pop("deletedDateTime"),
+            lambda m:m.update(deletedDateTime="1970-01-01T00:00:13Z"),
+            lambda m:m["from"].update(application={"id":"bot"}),
+            lambda m:m["from"]["user"].update(tenantId="foreign"),
+            lambda m:m["from"]["user"].update(id="foreign"),
+            lambda m:m["body"].update(content="<span hidden>"+self.scope.decision_text+"</span>"),
+            lambda m:m["body"].update(content="APPROVED"),
+            lambda m:m.update(onBehalfOf={"id":"foreign"}),
+            lambda m:m.update(attachments=[{"id":"file"}])):
+            modified=deepcopy(message); mutate(modified)
+            with patch(prefix+"_graph_get", side_effect=[actor,modified]), self.assertRaises(Denied):
+                _read_graph_decision(self.scope,"fixture_token","12345",1000,41)
+        with patch(prefix+"_graph_get", return_value={"id":"foreign"}) as get, self.assertRaises(Denied):
+            _read_graph_decision(self.scope,"fixture_token","12345",1000,41)
+        self.assertEqual(get.call_count,1)
+        with patch(prefix+"_graph_get") as get, self.assertRaises(Denied):
+            _read_graph_decision(self.scope,"fixture_token","../foreign",1000,41)
+        get.assert_not_called()
+
+    def test_direct_graph_fetch_rejects_redirect_and_bad_response(self):
+        prefix = "tools.owner_objective_admin_local_transport."
+        with patch(prefix+"ssl.create_default_context") as tls, \
+             patch(prefix+"http.client.HTTPSConnection") as ctor:
+            conn=ctor.return_value
+            conn.getresponse.return_value.status=302
+            with self.assertRaises(Denied):
+                _graph_get("/v1.0/me?$select=id","fixture_token_"*3)
+            ctor.assert_called_once_with("graph.microsoft.com",timeout=15,context=tls.return_value)
+            tls.assert_called_once_with(cafile="/etc/ssl/certs/ca-certificates.crt")
+            conn.request.assert_called_once()
+            conn.close.assert_called_once()
+            conn.getresponse.return_value.status=200
+            conn.getresponse.return_value.read.return_value=b'{"id":"owner"}'
+            self.assertEqual(_graph_get("/v1.0/me?$select=id","fixture_token_"*3),{"id":"owner"})
 
 
 if __name__ == "__main__":
