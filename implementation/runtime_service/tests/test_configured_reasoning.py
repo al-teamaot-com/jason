@@ -425,9 +425,11 @@ def test_local_role_selection(tmp_path, monkeypatch, kind, model):
     assert route.complete(schema=schemas[kind]) == {"fixture": True}
     assert called == [model]
     assert route.completed_client.model == model
+    assert route.completion_evidence()["configured_model"] == model
     assert local.model == "qwen3.5:4b"
     with pytest.raises(ReasoningDeferred):
         route.complete(schema={})
+    assert route.completion_evidence() is None
     settings["role_models"][kind] = "unapproved"
     path.write_text(json.dumps(settings))
     with pytest.raises(ReasoningDeferred):

@@ -92,6 +92,7 @@ class ConfiguredReasoningClient:
         self.completed_client = None
         self.completed_seconds = None
         self.completed_reservation = None
+        self.completed_configured_model = None
 
     def _role_client(self, config, request):
         """Select only a bounded local model for an exact existing contract."""
@@ -119,6 +120,7 @@ class ConfiguredReasoningClient:
         self.completed_client = None
         self.completed_seconds = None
         self.completed_reservation = None
+        self.completed_configured_model = None
         try:
             config = json.loads(self.config_path.read_text(encoding="utf-8"))
             if (not isinstance(config, dict)
@@ -201,6 +203,8 @@ class ConfiguredReasoningClient:
         pause_path.unlink(missing_ok=True)
         self.completed_backend = backend
         self.completed_client = selected
+        if "role_models" in config:
+            self.completed_configured_model = selected.model
         self.completed_reservation = reservation
         self.completed_seconds = round(time.monotonic() - started, 3)
         return result
@@ -210,6 +214,9 @@ class ConfiguredReasoningClient:
             return None
         evidence = {"backend": self.completed_backend,
                     "duration_seconds": self.completed_seconds}
+        if self.completed_configured_model is not None:
+            # Configured tag, not attestation of the served model digest.
+            evidence["configured_model"] = self.completed_configured_model
         if self.completed_reservation is not None:
             evidence["weekly_allowance"] = asdict(self.completed_reservation)
         if isinstance(self.completed_client, CodexSubscriptionClient):
