@@ -26,16 +26,15 @@ def scope(tmp_path):
                    for c, t in approved.items()],
                start=(now-timedelta(seconds=1)).isoformat(),
                end=(now+timedelta(minutes=10)).isoformat())
-    graph, autotask = (tmp_path / name for name in ("graph", "autotask"))
-    for root in (graph, autotask):
-        root.mkdir(mode=0o700)
-        for name in ("role-id", "secret-id"):
-            p = root / name
-            p.write_text("synthetic-placeholder")
-            p.chmod(0o600)
+    graph = tmp_path / "graph"
+    graph.mkdir(mode=0o700)
+    for name in ("role-id", "secret-id"):
+        p = graph / name
+        p.write_text("synthetic-placeholder")
+        p.chmod(0o600)
     return dict(origin=ORIGIN, reviewed_origin=ORIGIN, excluded_origins=[PROD],
                 config=cfg, reviewed_clients=approved, graph_credentials=graph,
-                autotask_credentials=autotask, now=now)
+                now=now)
 
 
 def test_exact_scope_is_only_a_plan(scope):
@@ -98,11 +97,9 @@ def test_invalid_pilot_scope(scope, fault):
         prepare_scope(**scope)
 
 
-@pytest.mark.parametrize("fault", ["same", "missing", "world_readable", "prod", "symlink"])
+@pytest.mark.parametrize("fault", ["missing", "world_readable", "prod", "symlink"])
 def test_bad_credential_metadata(scope, tmp_path, fault):
-    if fault == "same":
-        scope["autotask_credentials"] = scope["graph_credentials"]
-    elif fault == "missing":
+    if fault == "missing":
         (scope["graph_credentials"] / "role-id").unlink()
     elif fault == "world_readable":
         (scope["graph_credentials"] / "secret-id").chmod(0o644)
@@ -265,6 +262,7 @@ def test_runtime_launch_has_only_dedicated_mounts(scope):
     assert all(Path(row["source"]).is_relative_to(RUNTIME_ROOT) for row in m["mounts"])
     assert all(row["read_only"] for row in m["mounts"] if row["target"] != "/var/lib/jason")
     assert not any("docker.sock" in str(row) for row in m["mounts"])
+    assert not any("autotask" in str(row).lower() for row in m["mounts"])
     assert len(plan["manifest_sha256"]) == 64
 
 
