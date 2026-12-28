@@ -7,6 +7,7 @@ import base64
 import json
 import os
 import ssl
+import stat
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -183,7 +184,7 @@ PROVIDERS: dict[str, dict[str, object]] = {
         "role_name": "jason-microsoft-graph-preprod-group-read",
         "connector_identity": "microsoft-graph-preprod-group-read",
         "environment": "preproduction",
-        "credential_dir": Path("/opt/jason/preprod/isolated-auth/openbao/microsoft-graph-group-read"),
+        "credential_dir": Path("/opt/jason-preprod/isolated-auth/openbao/microsoft-graph-group-read"),
     },
     "autotask_readonly_preprod": {
         "create_only_secret": True,
@@ -195,7 +196,7 @@ PROVIDERS: dict[str, dict[str, object]] = {
         "role_name": "jason-autotask-preprod-read",
         "connector_identity": "autotask-preprod-read",
         "environment": "preproduction",
-        "credential_dir": Path("/opt/jason/preprod/isolated-auth/openbao/autotask-read-only"),
+        "credential_dir": Path("/opt/jason-preprod/isolated-auth/openbao/autotask-read-only"),
     },
     "microsoft_graph_group_write": {
         "create_only_secret": True,
@@ -587,6 +588,30 @@ def admin_login(address: str, username: str, password: str) -> str:
     return require_string(auth, "client_token", "an administrative token")
 
 
+def require_isolated_credential_custody(provider: str) -> None:
+    """Before pilot provider contact, require an independently provisioned Root path."""
+    spec = PROVIDERS[provider]
+    if spec.get("environment") != "preproduction":
+        return
+    root = Path("/opt/jason-preprod/isolated-auth")
+    path = Path(spec["credential_dir"])
+    if (path not in {root / "openbao" / "microsoft-graph-group-read",
+                     root / "openbao" / "autotask-read-only"}):
+        raise ProvisionError("Isolated pilot credential path is not exact.")
+    for directory in (*reversed(path.parents), path):
+        try:
+            info = directory.lstat()
+        except FileNotFoundError:
+            if directory == root or directory in root.parents:
+                raise ProvisionError("Isolated Root credential directory must be provisioned first.") from None
+            continue
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != 0
+                or info.st_gid != 0 or info.st_mode & 0o022):
+            raise ProvisionError("Isolated pilot credential directory lacks Root custody.")
+        if directory in {root, root.parent, path} and stat.S_IMODE(info.st_mode) != 0o700:
+            raise ProvisionError("Isolated pilot credential directory is not private.")
+
+
 def configure_read_approle(
     *,
     address: str,
@@ -601,6 +626,7 @@ def configure_read_approle(
     # The isolated acceptance identity must expire with the one-hour pilot.
     # Production provider lifetimes remain exactly as before.
     isolated = environment == "preproduction"
+    require_isolated_credential_custody(provider)
     secret_ttl = "1h" if isolated else "2160h"
     secret_ttl_seconds = 3600 if isolated else 7776000
 
@@ -837,6 +863,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     # admin login, policy edits or provider credential collection.
     try:
         require_secret_value_mutation_allowed(args.provider)
+        require_isolated_credential_custody(args.provider)
     except ProvisionError as exc:
         raise SystemExit(f"DENIED: {exc}") from None
 

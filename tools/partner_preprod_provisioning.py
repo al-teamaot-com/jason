@@ -108,7 +108,7 @@ def prepare_scope(*, origin, reviewed_origin, excluded_origins, config,
 
 # A source-only native launch specification for the independent Root reviewer.
 # This module is intentionally not an executable privileged entrypoint.
-RUNTIME_ROOT = Path("/opt/jason/preprod/isolated-auth")
+RUNTIME_ROOT = Path("/opt/jason-preprod/isolated-auth")
 CONTAINER = "jason-graph-usercount-preprod"
 NETWORK = CONTAINER
 POLICY_DIR = "/etc/jason-owner-release/coordinated-readback"
@@ -240,7 +240,7 @@ def prepare_executor_path_extension(*, before, reviewed_before_sha256):
     import re
 
     marker = b"ReadWritePaths=/run/docker.sock /var/run/docker.sock\n"
-    addition = b"ReadWritePaths=/opt/jason/preprod/isolated-auth\n"
+    addition = b"ReadWritePaths=/opt/jason-preprod/isolated-auth\n"
     entry = (b"ExecStart=/usr/bin/python3 -I -B "
              b"/usr/local/lib/jason/owner-objective/anchor/tools/"
              b"owner_objective_maintenance_anchor.py\n")
@@ -262,8 +262,8 @@ def prepare_executor_path_extension(*, before, reviewed_before_sha256):
              for path in line.split(b"=", 1)[1].split()]
     from posixpath import normpath
     cleaned = [path.lstrip(b"-+") for path in paths]
-    forbidden = {b"/", b"/opt", b"/opt/jason", b"/opt/jason/preprod",
-                 b"/opt/jason/preprod/isolated-auth"}
+    forbidden = {b"/", b"/opt", b"/opt/jason", b"/opt/jason/preprod", b"/opt/jason-preprod",
+                 b"/opt/jason/preprod/isolated-auth", b"/opt/jason-preprod/isolated-auth"}
     require(all(path.startswith(b"/") and path == normpath(path)
                 and b'"' not in path and b"'" not in path for path in cleaned)
             and not forbidden & set(cleaned), "NO_EXISTING_OR_BROAD_PILOT_WRITE_SCOPE")

@@ -389,6 +389,7 @@ def create_or_update(
     spec = base.PROVIDERS[provider]
     if spec.get("environment") == "preproduction" and spec.get("create_only_secret") and action != "create":
         raise LifecycleError("Isolated pilot credentials are create-only.")
+    base.require_isolated_credential_custody(provider)
     current = kv.current_version(
         address,
         str(spec["secret_path"]),
@@ -470,6 +471,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             base.require_secret_value_mutation_allowed(args.provider)
         except base.ProvisionError as exc:
             raise SystemExit(f"DENIED: {exc}") from None
+    try:
+        base.require_isolated_credential_custody(args.provider)
+    except base.ProvisionError as exc:
+        raise SystemExit(f"DENIED: {exc}") from None
     if args.action == "verify":
         print(json.dumps(verify(args.provider), indent=2, sort_keys=True))
         return 0

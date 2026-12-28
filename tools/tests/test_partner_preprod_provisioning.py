@@ -130,7 +130,7 @@ def test_isolated_profiles_do_not_fall_back_to_production(provider, logical):
     assert spec["secret_path"] == PARTNER_PREPROD_MAPPINGS[logical]
     assert spec["secret_path"] != DEFAULT_MAPPINGS[logical]
     assert "/preproduction/" in spec["secret_path"]
-    assert spec["credential_dir"].is_relative_to("/opt/jason/preprod/isolated-auth/openbao")
+    assert spec["credential_dir"].is_relative_to("/opt/jason-preprod/isolated-auth/openbao")
     assert provisioning.credential_permissions(provider) == (0, 0, 0o700, 0o600)
     assert spec["create_only_secret"] is True
     policy = provisioning.provider_policy_text(provider)
@@ -209,6 +209,7 @@ def test_isolated_approle_has_one_hour_lifetime(monkeypatch, tmp_path):
     provider = "autotask_readonly_preprod"
     spec = dict(base.PROVIDERS[provider], credential_dir=tmp_path/"isolated")
     monkeypatch.setitem(base.PROVIDERS, provider, spec)
+    monkeypatch.setattr(base, "require_isolated_credential_custody", lambda _: None)
     calls=[]
     def fake_api(address, path, *, method, token=None, payload=None, allow_empty=False):
         calls.append((path,payload))
@@ -334,7 +335,7 @@ def test_exact_executor_single_path_delta(executor_unit):
     from tools.partner_preprod_provisioning import prepare_executor_path_extension
     before, pin = executor_unit
     result = prepare_executor_path_extension(before=before, reviewed_before_sha256=pin)
-    added = b"ReadWritePaths=/opt/jason/preprod/isolated-auth\n"
+    added = b"ReadWritePaths=/opt/jason-preprod/isolated-auth\n"
     assert result["after"].count(added) == 1
     assert result["after"].replace(added, b"", 1) == before
     assert result["before_sha256"] == pin and result["after_sha256"] != pin
@@ -353,8 +354,9 @@ def test_exact_executor_single_path_delta(executor_unit):
     (b"User=root", b"User=al"),
     (b"ReadWritePaths=/etc/jason-owner-release", b"ReadWritePaths=/opt"),
     (b"ReadWritePaths=/etc/jason-owner-release", b"ReadWritePaths=/opt/jason/preprod"),
+    (b"ReadWritePaths=/etc/jason-owner-release", b"ReadWritePaths=/opt/jason-preprod"),
     (b"ReadWritePaths=/etc/jason-owner-release", b"ReadWritePaths=/opt/jason/preprod/."),
-    (b"ReadWritePaths=/etc/jason-owner-release", b"ReadWritePaths=/opt/jason/preprod/isolated-auth"),
+    (b"ReadWritePaths=/etc/jason-owner-release", b"ReadWritePaths=/opt/jason-preprod/isolated-auth"),
     (b"ReadWritePaths=/run/docker.sock /var/run/docker.sock", b"ReadWritePaths=/run/docker.sock"),
 ])
 def test_executor_delta_does_not_accept_changed_or_broad_baseline(executor_unit, old, new):
@@ -367,3 +369,45 @@ def test_executor_delta_does_not_accept_changed_or_broad_baseline(executor_unit,
     with pytest.raises(ValueError):
         prepare_executor_path_extension(before=changed,
                                         reviewed_before_sha256=sha256(changed).hexdigest())
+
+
+
+@pytest.mark.parametrize("fault", [None, "missing", "service_owner", "symlink", "group_write"])
+def test_isolated_credential_root_custody(monkeypatch, fault):
+    from stat import S_IFDIR, S_IFLNK
+    from types import SimpleNamespace
+    from tools import provider_secret_provision as base
+    root = Path("/opt/jason-preprod/isolated-auth")
+    def inspect(path):
+        if path == root and fault == "missing":
+            raise FileNotFoundError
+        if path == root.parent:
+            if fault == "service_owner":
+                return SimpleNamespace(st_mode=S_IFDIR|0o700, st_uid=1000, st_gid=0)
+            if fault == "symlink":
+                return SimpleNamespace(st_mode=S_IFLNK|0o777, st_uid=0, st_gid=0)
+            if fault == "group_write":
+                return SimpleNamespace(st_mode=S_IFDIR|0o770, st_uid=0, st_gid=0)
+        if root in path.parents:
+            raise FileNotFoundError
+        return SimpleNamespace(st_mode=S_IFDIR|(0o700 if path in {root, root.parent} else 0o755),
+                               st_uid=0, st_gid=0)
+    monkeypatch.setattr(Path, "lstat", inspect)
+    if fault is None:
+        base.require_isolated_credential_custody("autotask_readonly_preprod")
+    else:
+        with pytest.raises(base.ProvisionError):
+            base.require_isolated_credential_custody("autotask_readonly_preprod")
+
+
+def test_pilot_missing_custody_denies_before_provider_call(monkeypatch):
+    from tools import provider_secret_provision as base
+    def reject(_):
+        raise base.ProvisionError("Root custody absent")
+    def forbidden(*args, **kwargs):
+        pytest.fail("Unexpected provider contact")
+    monkeypatch.setattr(base, "require_isolated_credential_custody", reject)
+    monkeypatch.setattr(base, "api_request", forbidden)
+    with pytest.raises(base.ProvisionError, match="Root custody absent"):
+        base.configure_read_approle(address="http://unused.invalid", admin_token="synthetic",
+                                    provider="autotask_readonly_preprod")
