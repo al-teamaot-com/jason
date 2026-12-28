@@ -944,3 +944,22 @@ def test_legacy_direct_resolver_accepts_explicitly_named_target():
     result = resolver.resolve(text="What graphics cards does the workstation named AOT-50282 have?", principal=principal())
     assert result.capability_name == "endpoint.audit.read"
     assert result.permission_mode == "observe"
+
+
+@pytest.mark.parametrize("selectors,fact", [
+    ({"hostname": "Example-Team-2"}, "unregistered fact"),
+    ({"hostname": "Example-Team-2", "site": "SITE-1"}, "display adapters"),
+])
+def test_legacy_actor_guard_handles_unknown_facts_and_multiple_selectors(selectors, fact):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from orchestrator.semantic_fact_resolver import SemanticFactResolver
+    from orchestrator.teams_conversation_flow import ConversationGuidanceRequiredError
+    inquiry = SimpleNamespace(resource_selector=selectors, requested_facts=(fact,),
+                              execution_mode="deterministic", permission_mode="observe")
+    interpreter = SimpleNamespace(fact_resolver=SemanticFactResolver(), interpret=lambda **kwargs: inquiry)
+    planner = Mock()
+    resolver = GovernedResourceConversationIntentResolver(interpreter=interpreter, planner=planner)
+    with pytest.raises(ConversationGuidanceRequiredError, match="resource_target_ambiguous"):
+        resolver.resolve(text="What graphics cards does Example-Team-2 have at SITE-1?", principal=principal())
+    planner.plan.assert_not_called()
