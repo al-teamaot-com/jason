@@ -11,8 +11,6 @@ from __future__ import annotations
 from contextlib import contextmanager
 import json
 import os
-from pathlib import Path
-import stat
 import sys
 import time
 from typing import Protocol
@@ -35,6 +33,13 @@ class AdmittedAdministrativeTransport(Protocol):
     protocol alone grants nothing; a connector response or stdin is not proof.
     """
     def observe_direct(self, scope: TeamsScope) -> AdministrativeReadback: ...
+
+
+def administrative_record_paths():
+    """Separate fixed custody; native ledger readers never parse these records."""
+    prefix = "owner-objective-administrative-final-" + review.SOURCE
+    return (review.CONTROL / (prefix + "-intent.json"),
+            review.CONTROL / (prefix + "-terminal.json"))
 
 
 class ExactAdministrativeHost:
@@ -73,10 +78,11 @@ class ExactAdministrativeHost:
         self.install, self.p, self.anchor, self.successor = install, p, anchor, successor
         self.native = install.Host(p, review.SOURCE, review.REVIEW)
         self.pins = json.loads(scope.before_pins)
-        # A fixed per-source administrative ledger prevents alternate scopes from
-        # consuming this single-use migration twice. Never use native claim names.
-        self.intent_path = p.LEDGER / ("administrative-final-" + review.SOURCE + ".intent.json")
-        self.result_path = p.LEDGER / ("administrative-final-" + review.SOURCE + ".result.json")
+        # Distinct root-custody records in the existing control directory, NOT
+        # the native ledger. Some historical native readers glob *.intent.json
+        # and assume native schemas. Never introduce a foreign native record.
+        # A fixed per-source name prevents alternate-scope replay.
+        self.intent_path, self.result_path = administrative_record_paths()
 
     @contextmanager
     def exclusive(self):
@@ -90,7 +96,7 @@ class ExactAdministrativeHost:
 
     def _fence(self):
         require(self._locked and os.geteuid() == 0, "ADMIN_SHARED_LOCKS")
-        review.root_directory(self.p.LEDGER)
+        review.root_directory(review.CONTROL)
         require(not os.path.lexists(self.p.ANCHOR_HANDOFF)
                 and self.install.state(self.p.UNITS[0]) == "inactive",
                 "ADMIN_FOREIGN_HANDOFF_OR_EXECUTOR")
