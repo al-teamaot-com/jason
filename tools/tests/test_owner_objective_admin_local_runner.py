@@ -51,6 +51,22 @@ if __name__ == "__main__":
 
 
 class LocalScopeRunnerTests(LocalRunnerTests):
+    def setUp(self):
+        super().setUp()
+        from dataclasses import replace
+        from tools import owner_objective_admin_live_review as review
+        self.packet = replace(self.packet, reviewed_sha=self.packet.source_sha)
+        self.summary.update(administrative_scope_sha256=self.packet.fingerprint,
+                            source_sha=self.packet.source_sha, reviewed_sha=self.packet.reviewed_sha)
+        p = patch.multiple(review, BASE=json.loads(self.packet.before_pins)["source_sha"],
+                           BEFORE_HASH=review.digest(self.packet.before_pins),
+                           BOOT_HASH=self.packet.bootstrap_sha256,
+                           OBSERVER_MAP=self.packet.observer_map_sha256,
+                           FINAL_MAP=self.packet.final_map_sha256)
+        p.start(); self.addCleanup(p.stop)
+        p = patch("tools.owner_objective_admin_local_runner.EXPECTED_SCOPE", self.packet.fingerprint)
+        p.start(); self.addCleanup(p.stop)
+
     def test_local_scope_binds_exact_observation_without_a_teams_message(self):
         from dataclasses import asdict
         from tools.owner_objective_admin_local_runner import build_fresh_local_scope
@@ -59,6 +75,8 @@ class LocalScopeRunnerTests(LocalRunnerTests):
         self.assertEqual(local.packet.fingerprint, self.packet.fingerprint)
         self.assertFalse(hasattr(local, "conversation_id"))
         self.assertEqual(local.decision_expires_at - local.decision_opened_at, MAX_WINDOW)
+        with self.assertRaises(Denied):
+            build_fresh_local_scope(dict(self.summary, source_sha="a"*40), asdict(self.packet), 10)
         with self.assertRaises(Denied):
             build_fresh_local_scope(dict(self.summary, administrative_scope_sha256="0"*64),
                                     asdict(self.packet), 10)

@@ -135,7 +135,9 @@ def verify_tree(root, pins, expected, count):
     need(file_map(files) == pins, "FILE_PIN_CHANGED")
 
 
-def exact_selector_pair(before_pins, after_pins):
+def exact_selector_pair(before_pins, after_pins, *, source=None):
+    source = SOURCE if source is None else source
+    need(isinstance(source, str) and re.fullmatch(r"[0-9a-f]{40}", source), "EXACT_SOURCE_SHA")
     before, after = json.loads(before_pins), json.loads(after_pins)
     fields = {"schema_version", "source_sha", "files_sha256", "admitted_actions",
               "generation_id", "bootstrap_sha256"}
@@ -148,9 +150,9 @@ def exact_selector_pair(before_pins, after_pins):
          "EXACT_UNCHANGED_ACTIONS")
     need(digest(before_pins) == BEFORE_HASH
          and before["source_sha"] == BASE and before["generation_id"] == "bootstrap"
-         and after["source_sha"] == SOURCE
+         and after["source_sha"] == source
          and isinstance(after["generation_id"], str)
-         and re.fullmatch(re.escape(SOURCE) + r"-[0-9a-f]{24}", after["generation_id"])
+         and re.fullmatch(re.escape(source) + r"-[0-9a-f]{24}", after["generation_id"])
          and len(after["files_sha256"]) == 46
          and digest(canonical(after["files_sha256"])) == FINAL_MAP
          and before["bootstrap_sha256"] == after["bootstrap_sha256"] == BOOT_HASH,
@@ -158,7 +160,7 @@ def exact_selector_pair(before_pins, after_pins):
     return before, after
 
 
-def observe_retained_generation(before_pins, after_pins):
+def observe_retained_generation(before_pins, after_pins, *, source=None):
     """Read-only cold custody observation for a future admitted recovery Host.
 
     Its exact selector pair must come from the independently authenticated
@@ -167,7 +169,7 @@ def observe_retained_generation(before_pins, after_pins):
     Never import the selected candidate or projection to inspect custody.
     No path argument, repair, cleanup or generic recovery command is provided.
     """
-    _, after = exact_selector_pair(before_pins, after_pins)
+    _, after = exact_selector_pair(before_pins, after_pins, source=source)
     boot = read_root(BOOTSTRAP, 0o400)
     verify_original_inventory(boot, before_pins)
     active = read_root(SELECTOR, 0o400)
@@ -198,11 +200,12 @@ def observe_retained_generation(before_pins, after_pins):
                 selected_pins_sha256=digest(active), authority_created=False)
 
 
-def project_observer(install):
+def project_observer(install, *, source=None):
     # This exact protected-source, independently reviewed helper is data-only.
     # It cannot write, select, or authorize. Its resulting map independently
     # pins every projected byte before any observer import.
-    raw = install.git("show", SOURCE + ":" + PROJECTOR)
+    source = SOURCE if source is None else source
+    raw = install.git("show", source + ":" + PROJECTOR)
     need(digest(raw) == PROJECTOR_HASH, "PROJECTOR_CHANGED")
     ns = {"__name__": "_exact_readonly_projector"}
     exec(compile(raw, PROJECTOR, "exec"), ns)
@@ -211,8 +214,10 @@ def project_observer(install):
     return files
 
 
-def observe(install):
-    files = project_observer(install)
+def observe(install, *, source=None, reviewed=None):
+    source = SOURCE if source is None else source
+    reviewed = REVIEW if reviewed is None else reviewed
+    files = project_observer(install, source=source)
     root_directory(Path("/run"))
     with tempfile.TemporaryDirectory(prefix="jason-exact-admin-review-", dir="/run") as d:
         root = Path(d)
@@ -224,7 +229,7 @@ def observe(install):
             target.chmod(0o444)
         verify_tree(root, file_map(files), OBSERVER_MAP, 45)
         process = subprocess.run(
-            ["/usr/bin/python3", "-I", "-B", "-c", PROBE, str(root), SOURCE, REVIEW],
+            ["/usr/bin/python3", "-I", "-B", "-c", PROBE, str(root), source, reviewed],
             cwd="/", capture_output=True, timeout=240, check=False,
             env={"PATH": "/usr/bin:/bin:/usr/sbin", "HOME": "/root", "LANG": "C.UTF-8"})
         need(process.returncode == 0 and 0 < len(process.stdout) <= 8_000_000,
@@ -251,7 +256,7 @@ def verify_executor_custody(p, successor, install):
     return digest(unit)
 
 
-def administrative_scope_fingerprint(*, before_pins, after_pins, owner_raw, cfg, evidence):
+def administrative_scope_fingerprint(*, before_pins, after_pins, owner_raw, cfg, evidence, source=None, reviewed=None):
     """Exact read-only administrative packet digest; not a native decision.
 
     The standalone Root observation runner must not import a separate
@@ -260,11 +265,13 @@ def administrative_scope_fingerprint(*, before_pins, after_pins, owner_raw, cfg,
     them. Actual identity, policy, provenance and safety are checked by the
     surrounding installed verifiers before this function is called.
     """
-    exact_selector_pair(before_pins, after_pins)
+    source = SOURCE if source is None else source
+    reviewed = REVIEW if reviewed is None else reviewed
+    exact_selector_pair(before_pins, after_pins, source=source)
     need(bool(cfg["tenant_id"]) and bool(cfg["owner_oid"]), "ADMIN_SCOPE_OWNER")
     return digest(canonical({
         "kind": "administrative_final_generation_admission_v1",
-        "source_sha": SOURCE, "reviewed_sha": REVIEW,
+        "source_sha": source, "reviewed_sha": reviewed,
         "bootstrap_sha256": BOOT_HASH,
         "observer_map_sha256": OBSERVER_MAP, "final_map_sha256": FINAL_MAP,
         "protected_observation_sha256": digest(canonical(evidence)),
@@ -277,7 +284,29 @@ def administrative_scope_fingerprint(*, before_pins, after_pins, owner_raw, cfg,
     }))
 
 
-def inspect_packet():
+def current_protected_source(install):
+    """Resolve only the protected Main ref via the existing Root Git port.
+
+    This selects no arbitrary caller SHA. The installed verifier still
+    requires current protected-source history and Main-push CI, and the
+    independently reviewed 46-file closure must remain byte-identical.
+    """
+    need(os.geteuid() == 0 and sys.flags.isolated and sys.dont_write_bytecode,
+         "ISOLATED_ADMIN_REVIEW_REQUIRED")
+    install.root_dir(install.REPO)
+    need(install.git("remote", "get-url", "origin").strip() ==
+         b"https://github.com/al-teamaot-com/jason.git", "EXACT_PROTECTED_ORIGIN")
+    remote = install.git("ls-remote", "origin", "refs/heads/main").decode().split()
+    need(len(remote) == 2 and remote[1] == "refs/heads/main"
+         and re.fullmatch(r"[0-9a-f]{40}", remote[0]), "EXACT_PROTECTED_MAIN")
+    source = remote[0]
+    install.git("fetch", "--no-tags", "--no-write-fetch-head", "origin", source)
+    need(install.git("ls-remote", "origin", "refs/heads/main").decode().split() == remote,
+         "PROTECTED_MAIN_MOVED_DURING_FETCH")
+    return source
+
+
+def inspect_packet(*, local_current=False):
     """Return the observed scope internally; the standalone CLI prints only its summary."""
     need(os.geteuid() == 0 and sys.flags.isolated and sys.dont_write_bytecode,
          "ISOLATED_ADMIN_REVIEW_REQUIRED")
@@ -291,7 +320,10 @@ def inspect_packet():
     from tools import owner_objective_anchor_successor as successor
     need(pins == json.loads(active) and not anchor.RECOVERY_ONLY,
          "SELECTED_VERIFIER")
-    host = install.Host(p, SOURCE, REVIEW)
+    need(type(local_current) is bool, "EXACT_REVIEW_MODE")
+    source = current_protected_source(install) if local_current else SOURCE
+    reviewed = source if local_current else REVIEW
+    host = install.Host(p, source, reviewed)
     with anchor.exclusive(p), host.lock():
         need(check_original() == (boot, active), "ORIGINAL_CHANGED")
         need(not os.path.lexists(p.ANCHOR_HANDOFF) and
@@ -299,24 +331,24 @@ def inspect_packet():
              install.state(p.UNITS[1]) == "active", "NATIVE_BUSY_OR_UNAVAILABLE")
         executor_pin = verify_executor_custody(p, successor, install)
         cfg, _, _ = anchor.context(p, pins)
-        anchor.verify_review_source(p, SOURCE, REVIEW)
-        install.git("merge-base", "--is-ancestor", BASE, SOURCE)
-        _, names = successor.source_declarations(install.git("show", SOURCE + ":" + ENTRY))
-        final = {name: install.git("show", SOURCE + ":" + name) for name in names}
+        anchor.verify_review_source(p, source, reviewed)
+        install.git("merge-base", "--is-ancestor", BASE, source)
+        _, names = successor.source_declarations(install.git("show", source + ":" + ENTRY))
+        final = {name: install.git("show", source + ":" + name) for name in names}
         require_map(final, FINAL_MAP, 46)
         need(all(raw == install.git("show", CLOSURE_REVIEW + ":" + name)
                  for name, raw in final.items()), "EXACT_INDEPENDENT_CLOSURE_REVIEW")
-        evidence = observe(install)
+        evidence = observe(install, source=source, reviewed=reviewed)
         need(evidence["gates"] == host.gates(), "GATES_CHANGED")
         need(evidence["protected_files"].get(str(p.EXECUTOR_UNIT)) == executor_pin,
              "EXECUTOR_OBSERVATION_CHANGED")
-        generation = successor.generation_id_for(SOURCE, REVIEW, active, final, evidence)
+        generation = successor.generation_id_for(source, reviewed, active, final, evidence)
         target = successor.GENERATIONS / generation
         need(not os.path.lexists(target), "GENERATION_ALREADY_PRESENT")
         owner_raw = install.read(p.OWNER_POLICY, 0, 0o444)
         native_raw = install.read(p.CONFIG, 0, 0o600)
         need(json.loads(native_raw) == cfg, "OWNER_REGISTRATION_CHANGED")
-        plan = successor.build_plan(source_sha=SOURCE, reviewed_sha=REVIEW,
+        plan = successor.build_plan(source_sha=source, reviewed_sha=reviewed,
             before_pins=active, bootstrap_pins=boot, owner_policy=owner_raw,
             native_config=native_raw, source=final,
             staged_before={name: None for name in names}, evidence=evidence)
@@ -329,11 +361,11 @@ def inspect_packet():
              install.state(p.UNITS[1]) == "active", "NATIVE_BUSY_OR_UNAVAILABLE")
         administrative_digest = administrative_scope_fingerprint(
             before_pins=active, after_pins=plan.after_pins, owner_raw=owner_raw,
-            cfg=cfg, evidence=evidence)
+            cfg=cfg, evidence=evidence, source=source, reviewed=reviewed)
         # Print only scope fingerprints and sanitized copies of the selector
         # identity. The evidence is observed but does not grant authority.
         summary = dict(status="read_only_live_review", execution_eligible=False,
-            source_sha=SOURCE, reviewed_sha=REVIEW, closure_review_sha=CLOSURE_REVIEW,
+            source_sha=source, reviewed_sha=reviewed, closure_review_sha=CLOSURE_REVIEW,
             bootstrap_sha256=BOOT_HASH, before_pins_sha256=BEFORE_HASH,
             after_pins_sha256=digest(plan.after_pins),
             observer_map_sha256=OBSERVER_MAP, final_map_sha256=FINAL_MAP,
@@ -343,7 +375,7 @@ def inspect_packet():
             owner_policy_sha256=digest(owner_raw), listener_before="active",
             original_selector_preserved=True, provider_writes=False,
             native_receipt_issued=False, authority_created=False)
-        packet = dict(source_sha=SOURCE, reviewed_sha=REVIEW,
+        packet = dict(source_sha=source, reviewed_sha=reviewed,
             bootstrap_sha256=BOOT_HASH, observer_map_sha256=OBSERVER_MAP,
             final_map_sha256=FINAL_MAP, protected_observation_sha256=digest(canonical(evidence)),
             before_pins=active, after_pins=plan.after_pins, tenant=cfg["tenant_id"],

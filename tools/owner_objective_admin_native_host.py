@@ -52,11 +52,14 @@ class ExactAdministrativeHost:
         self.transport = LocalAdministratorTransport()
         self._initialize_native(teams.packet)
 
-    def _initialize_native(self, scope: Scope):
-        review.exact_selector_pair(scope.before_pins, scope.after_pins)
+    def _initialize_native(self, scope: Scope, *, local_current=False):
+        require(type(local_current) is bool, "EXACT_REVIEW_MODE")
+        source = scope.source_sha if local_current else review.SOURCE
+        reviewed = source if local_current else review.REVIEW
+        review.exact_selector_pair(scope.before_pins, scope.after_pins, source=source)
         require((scope.source_sha, scope.reviewed_sha, scope.bootstrap_sha256,
                  scope.observer_map_sha256, scope.final_map_sha256) ==
-                (review.SOURCE, review.REVIEW, review.BOOT_HASH,
+                (source, reviewed, review.BOOT_HASH,
                  review.OBSERVER_MAP, review.FINAL_MAP), "EXACT_REVIEWED_SCOPE")
         self.scope = scope
         # The caller must be an independently admitted fixed entrypoint.
@@ -67,7 +70,7 @@ class ExactAdministrativeHost:
         # Independently verify every original immutable byte before importing it.
         self._boot = review.read_root(review.BOOTSTRAP, 0o400)
         review.verify_original_inventory(self._boot, scope.before_pins)
-        review.observe_retained_generation(scope.before_pins, scope.after_pins)
+        review.observe_retained_generation(scope.before_pins, scope.after_pins, source=scope.source_sha)
         # The independently admitted executor must retain these original modules;
         # never import a proposed/selected generation to authorize this change.
         sys.path[:0] = [str(review.ROOT), str(review.NATIVE)]
@@ -76,7 +79,7 @@ class ExactAdministrativeHost:
         from tools import owner_objective_maintenance_anchor as anchor
         from tools import owner_objective_anchor_successor as successor
         self.install, self.p, self.anchor, self.successor = install, p, anchor, successor
-        self.native = install.Host(p, review.SOURCE, review.REVIEW)
+        self.native = install.Host(p, source, reviewed)
         self.pins = json.loads(scope.before_pins)
         # Distinct root-custody records in the existing control directory, NOT
         # the native ledger. Some historical native readers glob *.intent.json
@@ -112,11 +115,11 @@ class ExactAdministrativeHost:
 
     def verify_source_and_observer(self, scope: Scope):
         self._same(scope)
-        self.anchor.verify_review_source(self.p, review.SOURCE, review.REVIEW)
-        self.install.git("merge-base", "--is-ancestor", review.BASE, review.SOURCE)
+        self.anchor.verify_review_source(self.p, scope.source_sha, scope.reviewed_sha)
+        self.install.git("merge-base", "--is-ancestor", review.BASE, scope.source_sha)
         _, names = self.successor.source_declarations(
-            self.install.git("show", review.SOURCE + ":" + review.ENTRY))
-        source = {name: self.install.git("show", review.SOURCE + ":" + name)
+            self.install.git("show", scope.source_sha + ":" + review.ENTRY))
+        source = {name: self.install.git("show", scope.source_sha + ":" + name)
                   for name in names}
         review.require_map(source, review.FINAL_MAP, 46)
         require(review.file_map(source) == json.loads(scope.after_pins)["files_sha256"]
@@ -136,14 +139,14 @@ class ExactAdministrativeHost:
                 and digest(owner_raw) == scope.owner_policy_sha256,
                 "ADMIN_CURRENT_OWNER_OR_POLICY_CHANGED")
         executor_pin = review.verify_executor_custody(self.p, self.successor, self.install)
-        evidence = review.observe(self.install)
+        evidence = review.observe(self.install, source=scope.source_sha, reviewed=scope.reviewed_sha)
         require(evidence["gates"] == self.native.gates()
                 and evidence["protected_files"].get(str(self.p.EXECUTOR_UNIT)) == executor_pin
                 and digest(canonical(evidence)) == scope.protected_observation_sha256,
                 "ADMIN_NATIVE_HISTORY_OR_GATE_CHANGED")
         if self._source is not None:
             plan = self.successor.build_plan(
-                source_sha=review.SOURCE, reviewed_sha=review.REVIEW,
+                source_sha=scope.source_sha, reviewed_sha=scope.reviewed_sha,
                 before_pins=scope.before_pins, bootstrap_pins=self._boot,
                 owner_policy=owner_raw, native_config=native_raw, source=self._source,
                 staged_before={name: None for name in self._source}, evidence=evidence)
@@ -174,7 +177,7 @@ class ExactAdministrativeHost:
 
     def verify_baseline(self, scope: Scope):
         self._same(scope)
-        observed = review.observe_retained_generation(scope.before_pins, scope.after_pins)
+        observed = review.observe_retained_generation(scope.before_pins, scope.after_pins, source=scope.source_sha)
         if self.read_intent() is None:
             require(observed["selector"] == "before" and observed["staging"] == "absent"
                     and self.install.state(self.p.UNITS[1]) == scope.listener_before,
@@ -239,7 +242,7 @@ class ExactAdministrativeHost:
         self._authorized_effect()
         require(self._source is not None and self.selector() == scope.before_pins
                 and self.install.state(self.p.UNITS[1]) == "inactive", "ADMIN_STAGE_FENCE")
-        observed = review.observe_retained_generation(scope.before_pins, scope.after_pins)
+        observed = review.observe_retained_generation(scope.before_pins, scope.after_pins, source=scope.source_sha)
         require(observed["staging"] == "absent", "ADMIN_STAGE_ALREADY_PRESENT")
         target = review.GENERATIONS / observed["generation_id"]
         # Existing, pinned native writer publishes each exact file without
@@ -259,12 +262,12 @@ class ExactAdministrativeHost:
 
     def verify_staged(self, scope: Scope):
         self._same(scope)
-        require(review.observe_retained_generation(scope.before_pins, scope.after_pins)["staging"]
+        require(review.observe_retained_generation(scope.before_pins, scope.after_pins, source=scope.source_sha)["staging"]
                 == "exact", "ADMIN_EXACT_STAGE_REQUIRED")
 
     def verify_rollback_staging(self, scope: Scope):
         self._same(scope)
-        require(review.observe_retained_generation(scope.before_pins, scope.after_pins)["staging"]
+        require(review.observe_retained_generation(scope.before_pins, scope.after_pins, source=scope.source_sha)["staging"]
                 in ("absent", "exact"), "ADMIN_FOREIGN_ROLLBACK_STAGE")
 
     def compare_and_select(self, before: bytes, after: bytes):
@@ -324,7 +327,7 @@ class ExactLocalAdministrativeHost(ExactAdministrativeHost):
         require(type(local) is LocalAdminScope, "EXACT_LOCAL_ADMIN_SCOPE")
         self.local = local.validate()
         self.transport = ExactLocalAdministratorInvocation()
-        self._initialize_native(local.packet)
+        self._initialize_native(local.packet, local_current=True)
 
     def authenticate(self, scope: Scope, *, retained: Intent | None):
         self._same(scope)

@@ -242,3 +242,42 @@ class LiveReviewTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CurrentProtectedSourceTests(unittest.TestCase):
+    def test_exact_protected_origin_and_stable_main_are_mandatory(self):
+        from unittest.mock import Mock
+        source = "a" * 40
+        install = SimpleNamespace(REPO=Path("/fixture"), root_dir=Mock(), git=Mock(side_effect=[
+            b"https://github.com/al-teamaot-com/jason.git\n",
+            (source+" refs/heads/main\n").encode(), b"",
+            (source+" refs/heads/main\n").encode()]))
+        with patch.object(live.os, "geteuid", return_value=0), \
+             patch.object(live.sys, "flags", SimpleNamespace(isolated=True,dont_write_bytecode=True)), \
+             patch.object(live.sys, "dont_write_bytecode", True):
+            self.assertEqual(live.current_protected_source(install), source)
+            install.root_dir.assert_called_once_with(install.REPO)
+            install.git.assert_any_call("fetch", "--no-tags", "--no-write-fetch-head", "origin", source)
+            install.git.side_effect = [b"https://example.invalid/repo\n"]
+            with self.assertRaisesRegex(PermissionError, "EXACT_PROTECTED_ORIGIN"):
+                live.current_protected_source(install)
+            install.git.side_effect = [b"https://github.com/al-teamaot-com/jason.git\n",
+                (source+" refs/heads/main\n").encode(), b"",
+                ("b"*40+" refs/heads/main\n").encode()]
+            with self.assertRaisesRegex(PermissionError, "PROTECTED_MAIN_MOVED_DURING_FETCH"):
+                live.current_protected_source(install)
+
+    def test_fresh_selector_cannot_change_original_actions_or_reviewed_map(self):
+        scope = sample_scope()
+        src = "4"*40
+        after = json.loads(scope.after_pins)
+        after.update(source_sha=src, generation_id=src+"-"+"0"*24)
+        with patch.multiple(live, BASE=json.loads(scope.before_pins)["source_sha"],
+                            BEFORE_HASH=live.digest(scope.before_pins),
+                            BOOT_HASH=scope.bootstrap_sha256, FINAL_MAP=scope.final_map_sha256):
+            live.exact_selector_pair(scope.before_pins, live.canonical(after), source=src)
+            with self.assertRaises(PermissionError):
+                live.exact_selector_pair(scope.before_pins, live.canonical(after), source="5"*40)
+            changed = dict(after, admitted_actions=["new-action"])
+            with self.assertRaises(PermissionError):
+                live.exact_selector_pair(scope.before_pins, live.canonical(changed), source=src)

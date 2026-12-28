@@ -136,9 +136,21 @@ def run_recovery():
 
 
 def build_fresh_local_scope(summary, material, now):
-    # Reuse the original independently observed scope check, not a caller
-    # selected source or a relaxed scope hash.
-    packet = build_fresh_scope(summary, material, now).packet
+    # The fixed local entrypoint has just requested an exact fresh Root
+    # observation of protected Main. No caller-selected source, map or
+    # decision is accepted. The local invocation binds that observed scope
+    # (the old Teams entrypoint retains the original exact packet pin).
+    packet = Scope(**material).validate()
+    require(summary["status"] == "read_only_live_review"
+            and summary["execution_eligible"] is False
+            and summary["authority_created"] is False
+            and summary["administrative_scope_sha256"] == packet.fingerprint
+            and summary["source_sha"] == packet.source_sha == packet.reviewed_sha
+            and summary["reviewed_sha"] == packet.reviewed_sha
+            and type(now) is int, "EXACT_LOCAL_OBSERVED_PACKET")
+    review.exact_selector_pair(packet.before_pins, packet.after_pins, source=packet.source_sha)
+    require((packet.bootstrap_sha256, packet.observer_map_sha256, packet.final_map_sha256) ==
+            (review.BOOT_HASH, review.OBSERVER_MAP, review.FINAL_MAP), "EXACT_LOCAL_REVIEWED_CLOSURES")
     return LocalAdminScope(packet, LOCAL_ADMIN, now, now + MAX_WINDOW).validate()
 
 
@@ -150,7 +162,10 @@ def restore_local_scope(record):
         material[name] = material[name].encode("utf-8")
     packet = Scope(**material).validate()
     local = record["local_scope"]
-    require(packet.fingerprint == EXPECTED_SCOPE
+    review.exact_selector_pair(packet.before_pins, packet.after_pins, source=packet.source_sha)
+    require(packet.source_sha == packet.reviewed_sha
+            and (packet.bootstrap_sha256, packet.observer_map_sha256, packet.final_map_sha256) ==
+                (review.BOOT_HASH, review.OBSERVER_MAP, review.FINAL_MAP)
             and local["designated_local_admin"] == LOCAL_ADMIN
             and local["decision_expires_at"] - local["decision_opened_at"] == MAX_WINDOW,
             "EXACT_ORIGINAL_LOCAL_SCOPE")
@@ -168,7 +183,7 @@ def run_local_fresh():
     intent_path, terminal_path = administrative_record_paths()
     require(not os.path.lexists(intent_path) and not os.path.lexists(terminal_path),
             "ADMIN_USE_ALREADY_CONSUMED")
-    summary, material = review.inspect_packet()
+    summary, material = review.inspect_packet(local_current=True)
     local = build_fresh_local_scope(summary, material, int(time.time()))
     _local_ready(local, fresh=False)
     status = execute_trial(ExactLocalAdministrativeHost(local), local.packet)
