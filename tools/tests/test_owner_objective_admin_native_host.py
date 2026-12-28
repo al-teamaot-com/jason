@@ -11,7 +11,7 @@ from tools.owner_objective_admin_admission_contract import Denied, Intent
 from tools.owner_objective_admin_teams_handoff import (
     AdministrativeReadback, TeamsScope, validate_authenticated_admin_readback,
 )
-from tools.owner_objective_admin_native_host import ExactAdministrativeHost
+from tools.owner_objective_admin_native_host import ExactAdministrativeHost, administrative_record_paths
 
 
 class FixtureInstall:
@@ -73,6 +73,13 @@ class NativeHostFixtureTest(unittest.TestCase):
         with self.assertRaises(Denied):
             self.host.quiesce(self.scope)
         self.assertEqual(self.host.install.actions, [])
+
+    def test_administrative_records_do_not_enter_native_ledger(self):
+        intent, terminal = administrative_record_paths()
+        self.assertEqual(intent.parent, Path("/etc/jason-owner-release"))
+        self.assertEqual(terminal.parent, intent.parent)
+        self.assertFalse(intent.name.endswith(".intent.json"))
+        self.assertFalse(terminal.name.endswith(".result.json"))
 
     def test_intent_durable_readback_and_replay_denied(self):
         self.host.retain_intent_once(self.intent)
