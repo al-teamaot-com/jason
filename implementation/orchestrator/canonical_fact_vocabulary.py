@@ -673,6 +673,8 @@ DEFAULT_CANONICAL_FACT_VOCABULARY = CanonicalFactVocabulary(
                 "video boards",
                 "graphics adapter",
                 "graphics adapters",
+                "graphics card",
+                "graphics cards",
                 "video card",
                 "video cards",
                 "gpu",

@@ -21,6 +21,17 @@ def test_registry_precedes_legacy_vocabulary_for_ram():
     assert result.source == "semantic_knowledge_registry"
 
 
+def test_graphics_card_terms_use_active_governed_collection_concept():
+    resolver = SemanticFactResolver()
+    for term in ("graphics card", "graphics cards"):
+        result = resolver.resolve(term)
+        assert result is not None
+        assert result.canonical_fact == "display adapters"
+        assert result.concept_id == "graphics.adapter.collection"
+        assert result.expected_shape == "collection"
+        assert result.source == "semantic_knowledge_registry"
+
+
 def test_registry_supplies_windows_display_version_context():
     resolver = SemanticFactResolver()
     result = resolver.resolve("Windows Display Version")

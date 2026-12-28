@@ -276,7 +276,7 @@ def build_trusted_semantic_registry() -> SemanticKnowledgeRegistry:
         "firmware.bios.version": ("bios", "bios version", "firmware bios version"),
         "network.adapter.collection": ("network adapter", "network adapters", "nic", "nics", "network interfaces"),
         "storage.logical_disk.collection": ("logical disk", "logical disks", "disk", "disks", "drives"),
-        "graphics.adapter.collection": ("display adapter", "display adapters", "video board", "video boards", "graphics adapter", "graphics adapters", "gpu", "gpus"),
+        "graphics.adapter.collection": ("display adapter", "display adapters", "video board", "video boards", "graphics adapter", "graphics adapters", "graphics card", "graphics cards", "gpu", "gpus"),
         "endpoint.hostname": ("hostname", "computer name", "device name", "endpoint name", "machine name"),
         "endpoint.serial_number": ("serial number", "serial", "service tag", "device serial"),
         "endpoint.manufacturer": ("manufacturer", "vendor", "device manufacturer"),

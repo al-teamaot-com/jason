@@ -181,7 +181,12 @@ class ReasonedResourceInquiryInterpreter:
         )
         if match is None:
             return False
-        explicit = self.fact_resolver.resolve(match.group(1))
+        fact_phrase = match.group(1)
+        explicit = self.fact_resolver.resolve(fact_phrase)
+        if explicit is None:
+            qualifier = re.fullmatch(r"(?:kind|type)\s+of\s+(.+)", fact_phrase, flags=re.IGNORECASE)
+            if qualifier is not None:
+                explicit = self.fact_resolver.resolve(qualifier.group(1))
         proposed = self.fact_resolver.resolve(str(requested_facts[0]))
         return bool(
             explicit is not None

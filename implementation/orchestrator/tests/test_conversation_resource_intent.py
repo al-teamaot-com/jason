@@ -851,3 +851,56 @@ def test_scalar_fact_exception_cannot_grant_execution_authority():
     )
     with pytest.raises(PermissionError, match="read-only"):
         resolver.resolve(text="What CPU does AOT-50282 have?", principal=principal())
+
+
+@pytest.mark.parametrize("question", [
+    "What kind of CPU does AOT-50282 have?",
+    "What type of CPU does AOT-50282 have?",
+])
+def test_reasoned_fallback_accepts_explicit_scalar_fact_qualifier(question):
+    from orchestrator.semantic_fact_resolver import SemanticFactResolver
+    interpreter = ReasonedResourceInquiryInterpreter(
+        reasoner=Reasoner({"resource_type": "endpoint", "resource_selector": {"hostname": "AOT-50282"},
+                           "requested_facts": ["CPU"], "permission_mode": "observe"}),
+        fact_resolver=SemanticFactResolver(),
+    )
+    inquiry = interpreter.interpret(text=question, principal=principal())
+    assert inquiry.resource_selector == {"hostname": "AOT-50282"}
+    assert inquiry.requested_facts == ("processor model",)
+    assert inquiry.permission_mode == "observe"
+
+
+@pytest.mark.parametrize("question,expected", [
+    ("What kind of CPU does AOT-50282 have?", "processor model"),
+    ("What graphics cards does AOT-50282 have?", "display adapters"),
+    ("What graphics card does AOT-50282 have?", "display adapters"),
+])
+def test_general_named_endpoint_questions_use_existing_grounded_read(question, expected):
+    from orchestrator.canonical_fact_vocabulary import DEFAULT_CANONICAL_FACT_VOCABULARY
+    from orchestrator.grounded_semantic_resource_interpreter import GroundedSemanticResourceInquiryInterpreter
+    from orchestrator.semantic_fact_resolver import SemanticFactResolver
+
+    capabilities = CapabilityRegistryService(registry=InMemoryCapabilityRegistry())
+    providers = ExecutionProviderRegistryService(registry=InMemoryExecutionProviderRegistry())
+    register_endpoint_resource_foundation(capabilities=capabilities, providers=providers, now=NOW)
+    contracts = ({"capability_name": "endpoint.audit.read", "resource_types": ("endpoint_audit", "endpoint"),
+                  "selector_keys": ("hostname", "name", "resource_id", "site"), "selector_required": True,
+                  "fact_hints": (), "canonical_facts": ("processor model", "display adapters")},)
+
+    class NoFallback:
+        def interpret(self, **kwargs):
+            raise AssertionError("existing deterministic path should handle the request")
+
+    interpreter = GroundedSemanticResourceInquiryInterpreter(
+        contracts=contracts, fallback=NoFallback(), fact_vocabulary=DEFAULT_CANONICAL_FACT_VOCABULARY,
+        fact_resolver=SemanticFactResolver(),
+    )
+    resolver = GovernedResourceConversationIntentResolver(
+        interpreter=interpreter,
+        planner=GovernedResourceInquiryPlanner(registry=capabilities, reasoner=MetadataResourceCapabilityReasoner()),
+    )
+    intent = resolver.resolve(text=question, principal=principal())
+    assert intent.capability_name == "endpoint.audit.read"
+    assert intent.arguments["hostname"] == "AOT-50282"
+    assert intent.arguments["requested_facts"] == (expected,)
+    assert intent.permission_mode == "observe"

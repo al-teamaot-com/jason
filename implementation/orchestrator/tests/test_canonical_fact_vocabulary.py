@@ -29,6 +29,8 @@ def test_windows_display_version_is_not_graphics_display():
     assert canonical("DisplayVersion") == "operating system display version"
     assert canonical("display") == "display"
     assert canonical("GPU") == "display adapters"
+    assert canonical("graphics card") == "display adapters"
+    assert canonical("graphics cards") == "display adapters"
 
 
 def test_unknown_or_ambiguous_language_is_not_invented():
