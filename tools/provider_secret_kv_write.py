@@ -79,6 +79,8 @@ def write_provider_secret_cas(
 
     secret_path = str(spec["secret_path"])
     version = current_version(address, secret_path, admin_token)
+    if spec.get("environment") == "preproduction" and spec.get("create_only_secret") and version != 0:
+        raise base.ProvisionError("Isolated pilot credential already exists; overwrite denied.")
     base.api_request(
         address,
         secret_path,
