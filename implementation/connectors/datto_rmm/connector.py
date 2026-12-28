@@ -4,7 +4,7 @@ import re
 from typing import Any, Mapping, Sequence
 
 from connectors.core.connector_base import ConnectorBase, PreparedRequest
-from connectors.core.provider_adaptation import BoundedCollectionReadAdapter
+from connectors.core.provider_adaptation import AdaptationResult, BoundedCollectionReadAdapter
 from connectors.core.contracts import ConnectorRequest, ConnectorResult, require_capability
 from connectors.datto_rmm.auth import acquire_access_token, require_durable_credentials
 from connectors.datto_rmm.semantic_evidence import adapt_datto_device_semantic_evidence
@@ -55,6 +55,7 @@ class DattoRmmConnector(ConnectorBase):
         credentials = self._secrets.resolve(self.logical_secret, request.context)
         require_durable_credentials(credentials)
         token = acquire_access_token(credentials=credentials)
+        coverage_complete = None
         try:
             should_resolve_device = (
                 request.context.capability == "datto_rmm.device.search"
@@ -101,13 +102,16 @@ class DattoRmmConnector(ConnectorBase):
                     request.context.capability,
                     payload,
                 )
-                data = self._adapt_collection_result(
+                adapted = self._adapt_collection_result(
                     request=request,
                     initial_data=data,
                     credentials=credentials,
                     access_token=token.access_token,
                     token_type=token.token_type,
                 )
+                data = adapted.payload
+                if adapted.observation is not None:
+                    coverage_complete = adapted.observation.complete
                 if request.context.capability == "datto_rmm.device.patches.list":
                     data = self._filter_device_patch_result(
                         payload=data,
@@ -120,6 +124,7 @@ class DattoRmmConnector(ConnectorBase):
             capability=request.context.capability,
             provider=self.provider_name,
             data=data,
+            coverage_complete=coverage_complete,
         )
 
     @staticmethod
@@ -492,7 +497,7 @@ class DattoRmmConnector(ConnectorBase):
         )
 
         if not collection_key or not isinstance(initial_data, Mapping):
-            return initial_data
+            return AdaptationResult(payload=initial_data)
 
         adapter = BoundedCollectionReadAdapter(max_probes=5)
 
@@ -578,7 +583,7 @@ class DattoRmmConnector(ConnectorBase):
                 arguments=request.arguments,
             )
 
-        return payload
+        return AdaptationResult(payload=payload, observation=result.observation)
 
 
     @staticmethod

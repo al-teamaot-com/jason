@@ -213,6 +213,109 @@ def test_language_reasoner_cannot_turn_read_question_into_execute_authority():
         )
 
 
+@pytest.mark.parametrize(
+    ("question", "actor"),
+    (
+        ("Which service catalog services does Jason manage?", "Jason"),
+        ("Which devices does Example-Team monitor?", "Example-Team"),
+        ("Which backups does Example-Account host?", "Example-Account"),
+        ("What devices does Example-Team have?", "Example-Team"),
+        ("What CPU devices does Example-Team have?", "Example-Team"),
+    ),
+)
+def test_collection_actor_is_not_a_grounded_resource_name(question, actor):
+    # Mentioning the actor who manages a collection does not identify
+    # an individual resource in that collection.
+    reasoner = Reasoner(
+        {
+            "resource_type": "service",
+            "resource_selector": {"name": actor},
+            "requested_facts": ["service"],
+        }
+    )
+    interpreter = ReasonedResourceInquiryInterpreter(reasoner)
+    with pytest.raises(ValueError, match="grounded in identifiers explicitly supplied"):
+        interpreter.interpret(text=question, principal=principal())
+
+
+@pytest.mark.parametrize("question", [
+    "What CPU does AOT-50282 have?",
+    "What type of CPU does AOT-50282 have?",
+    "What kind of CPU does AOT-50282 have?",
+])
+def test_registered_scalar_have_question_grounds_exact_target(question):
+    reasoner = Reasoner({
+        "resource_type": "endpoint",
+        "resource_selector": {"hostname": "AOT-50282"},
+        "requested_facts": ["CPU"],
+    })
+    result = ReasonedResourceInquiryInterpreter(reasoner).interpret(
+        text=question, principal=principal()
+    )
+    assert result.resource_selector == {"hostname": "AOT-50282"}
+
+
+def test_scalar_question_cannot_ground_mismatched_selector():
+    reasoner = Reasoner({
+        "resource_type": "endpoint",
+        "resource_selector": {"hostname": "AOT-50282"},
+        "requested_facts": ["CPU"],
+    })
+    with pytest.raises(ValueError, match="grounded in identifiers explicitly supplied"):
+        ReasonedResourceInquiryInterpreter(reasoner).interpret(
+            text="What CPU does AOT-50282-2 have?", principal=principal()
+        )
+
+
+def test_explicit_named_resource_accepts_sentence_terminal_period():
+    reasoner = Reasoner(
+        {
+            "resource_type": "service",
+            "resource_selector": {"name": "Desktop Monitoring"},
+            "requested_facts": ["description"],
+            "result_intent": "inspect",
+        }
+    )
+    inquiry = ReasonedResourceInquiryInterpreter(reasoner).interpret(
+        text="Show details for the service named Desktop Monitoring.",
+        principal=principal(),
+    )
+    assert inquiry is not None
+    assert inquiry.resource_selector == {"name": "Desktop Monitoring"}
+    assert inquiry.requested_facts == ("description",)
+
+
+def test_explicit_named_target_can_share_the_managing_actor_name():
+    reasoner = Reasoner(
+        {
+            "resource_type": "service",
+            "resource_selector": {"name": "Jason"},
+            "requested_facts": ["description"],
+        }
+    )
+    inquiry = ReasonedResourceInquiryInterpreter(reasoner).interpret(
+        text="Does Jason manage the service named Jason?",
+        principal=principal(),
+    )
+    assert inquiry is not None
+    assert inquiry.resource_selector == {"name": "Jason"}
+
+
+def test_terminal_punctuation_does_not_make_part_of_dotted_hostname_a_target():
+    reasoner = Reasoner(
+        {
+            "resource_type": "endpoint",
+            "resource_selector": {"hostname": "AOT-50282"},
+            "requested_facts": ["operating system"],
+        }
+    )
+    with pytest.raises(ValueError, match="grounded in identifiers explicitly supplied"):
+        ReasonedResourceInquiryInterpreter(reasoner).interpret(
+            text="What OS runs on AOT-50282.branch?",
+            principal=principal(),
+        )
+
+
 def test_unrecognized_language_can_return_no_resource_inquiry():
     intent_resolver, _ = resolver(None)
 
@@ -724,3 +827,37 @@ def test_reasoned_resource_interpreter_uses_injected_registry_first_fact_resolve
     assert inquiry.evidence_contexts == {
         "processor model": ("processor", "hardware_inventory")
     }
+
+@pytest.mark.parametrize("question,facts", [
+    ("What CPU does AOT-50282 have, and what operating system is installed?", ["CPU", "operating system"]),
+    ("Does AOT-50282 have a public IP address?", ["public IP address"]),
+])
+def test_compound_and_yes_no_scalar_questions_keep_exact_resource(question, facts):
+    reasoner = Reasoner({"resource_type": "endpoint", "resource_selector": {"hostname": "AOT-50282"}, "requested_facts": facts})
+    result = ReasonedResourceInquiryInterpreter(reasoner).interpret(text=question, principal=principal())
+    assert result.resource_selector == {"hostname": "AOT-50282"}
+
+
+def test_site_selector_can_scope_a_collection_question():
+    reasoner = Reasoner({"resource_type": "endpoint", "resource_selector": {"site": "Customer-B"}, "requested_facts": ["hostname"]})
+    result = ReasonedResourceInquiryInterpreter(reasoner).interpret(
+        text="What devices does Customer-B have?", principal=principal()
+    )
+    assert result.resource_selector == {"site": "Customer-B"}
+
+
+@pytest.mark.parametrize("resource_type", ["site", "management_site", "management-site"])
+def test_site_resource_actor_does_not_become_a_target(resource_type):
+    reasoner = Reasoner({"resource_type": resource_type, "resource_selector": {"site": "Customer-B"}, "requested_facts": ["site"]})
+    with pytest.raises(ValueError, match="grounded in identifiers explicitly supplied"):
+        ReasonedResourceInquiryInterpreter(reasoner).interpret(
+            text="What sites does Customer-B have?", principal=principal()
+        )
+
+
+def test_site_scope_requires_an_exact_human_mention():
+    reasoner = Reasoner({"resource_type": "endpoint", "resource_selector": {"site": "Customer-B"}, "requested_facts": ["hostname"]})
+    with pytest.raises(ValueError, match="grounded in identifiers explicitly supplied"):
+        ReasonedResourceInquiryInterpreter(reasoner).interpret(
+            text="What devices does Customer-B-2 have?", principal=principal()
+        )

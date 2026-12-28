@@ -118,7 +118,17 @@ class ReasonedResourceInquiryInterpreter:
             value = raw_value.strip()
             if not value:
                 raise ValueError("resource selector values must be non-empty")
-            if not self._selector_value_is_grounded(text=text, value=value):
+            if not self._selector_value_is_grounded(
+                text=text,
+                value=value,
+                scalar_have_question=self._is_scalar_have_question(
+                    text=text, value=value, requested_facts=requested_facts
+                ),
+                collection_scope_selector=(
+                    key.casefold() == "site"
+                    and "site" not in resource_type.casefold().replace("-", "_").split("_")
+                ),
+            ):
                 raise ValueError(
                     "resource selector values must be grounded in identifiers explicitly supplied by the human"
                 )
@@ -164,8 +174,52 @@ class ReasonedResourceInquiryInterpreter:
         )
         return bridge.lower(semantic_request, selector=normalized_selector)
 
+    def _is_scalar_have_question(
+        self, *, text: str, value: str, requested_facts: list | tuple
+    ) -> bool:
+        """Identify a registered scalar fact asked about the named resource."""
+        # Examine the first question clause without treating the rest of a
+        # compound question as part of the fact name.
+        clause = re.split(
+            r"(?:,\s*|\s+)and\s+(?=(?:what|which|is|does|are|can)\b)",
+            text, maxsplit=1, flags=re.IGNORECASE,
+        )[0]
+        match = re.fullmatch(
+            r"\s*(?:what|which)\s+(?:(?:kind|type)\s+of\s+)?(.+?)\s+does\s+"
+            + re.escape(value)
+            + r"\s+have\s*[?.!]?\s*",
+            clause,
+            flags=re.IGNORECASE,
+        )
+        if match is None:
+            match = re.fullmatch(
+                r"\s*does\s+" + re.escape(value)
+                + r"\s+have\s+(?:(?:a|an|the)\s+)?(.+?)\s*[?.!]?\s*",
+                clause, flags=re.IGNORECASE,
+            )
+        if match is None:
+            return False
+        resolver = self.fact_resolver or (
+            SemanticFactResolver() if self.fact_vocabulary is None
+            else SemanticFactResolver(legacy_vocabulary=self.fact_vocabulary)
+        )
+        fact = resolver.resolve(match.group(1).rstrip("?.!").strip())
+        if fact is None or fact.expected_shape not in {
+            "boolean", "capacity", "descriptive_string", "integer_count",
+            "private_ip_address", "public_ip_address", "timestamp",
+        }:
+            return False
+        for requested in requested_facts:
+            resolved = resolver.resolve(str(requested).strip())
+            if resolved is not None and resolved.canonical_fact == fact.canonical_fact:
+                return True
+        return False
+
     @classmethod
-    def _selector_value_is_grounded(cls, *, text: str, value: str) -> bool:
+    def _selector_value_is_grounded(
+        cls, *, text: str, value: str, scalar_have_question: bool = False,
+        collection_scope_selector: bool = False,
+    ) -> bool:
         """Require selector values to come from the human text, not authority context.
 
         Identifier punctuation such as hyphens is treated as part of the same token.
@@ -173,9 +227,41 @@ class ReasonedResourceInquiryInterpreter:
         because the human supplied a hostname such as ``AOT-50282``.
         """
 
+        # An actor in a question about its managed collection is not itself
+        # the target resource. The actor's spelling occurring in the question
+        # is necessary lexical evidence, but not sufficient target evidence.
+        # This rule is grammar-based and independent of providers, clients, or
+        # product names; unsupported/ambiguous cases still fail closed.
+        actor_pattern = (
+            r"\b(?:does|do|can|will|could|should)\s+(?:the\s+)?"
+            + re.escape(value)
+            + r"\s+(?:manage|monitor|provide|host|own|support|contain|have)\b"
+        )
+        # An explicitly named target can happen to have the same name as
+        # the actor. Preserve that unambiguous target instead of blocking it.
+        named_target = (
+            r"\b(?:named|called|labelled|labeled)\s+"
+            + re.escape(value)
+            + r"(?=$|[\s.,?!:;])"
+        )
+        if (
+            re.search(actor_pattern, text, flags=re.IGNORECASE)
+            and not re.search(named_target, text, flags=re.IGNORECASE)
+            and not scalar_have_question
+            and not collection_scope_selector
+        ):
+            return False
+
         boundary = cls._IDENTIFIER_CHAR_CLASS
         pattern = rf"(?<![{boundary}]){re.escape(value)}(?![{boundary}])"
-        return re.search(pattern, text, flags=re.IGNORECASE) is not None
+        if re.search(pattern, text, flags=re.IGNORECASE):
+            return True
+
+        # The period ending a human sentence is punctuation, not the final
+        # byte of the named target. Do not relax dots *inside* hostnames,
+        # FQDNs, decimals, identifiers, or filename suffixes.
+        sentence_text = re.sub(r"(?<=[A-Za-z0-9])\.(?=\s*$)", "", text)
+        return re.search(pattern, sentence_text, flags=re.IGNORECASE) is not None
 
 
 @dataclass(frozen=True, slots=True)

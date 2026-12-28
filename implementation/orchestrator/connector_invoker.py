@@ -192,6 +192,7 @@ class GovernedConnectorCapabilityInvoker:
                 "data": dict(result.data),
                 "evidence_ids": result.evidence_ids,
                 "warnings": result.warnings,
+                "coverage_complete": result.coverage_complete,
             },
             attempts=1,
             telemetry=InvocationTelemetry(
