@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 TARGET = "/usr/local/sbin/jason-boot-recovery"
 _PARTS = ("usr", "local", "sbin", "jason-boot-recovery")
 _MAX_BYTES = 1024 * 1024
+_LIFECYCLE_PARTS = ("var", "lib", "jason", "runtime-secrets", "openbao", "identity-lifecycle-approle")
 
 
 class InspectionDenied(PermissionError):
@@ -103,3 +104,61 @@ def inspect_boot_controller():
         os.close(root)
     return {"target": TARGET, "observed_at": datetime.now(timezone.utc).isoformat(),
             "attested": False, **result}
+
+
+def _inspect_lifecycle_metadata_from_directory(root_fd, parts, *, uid, gid):
+    """Check fixed identity file metadata without opening or reading credentials."""
+    held = []
+    directories = []
+    try:
+        current = os.dup(root_fd)
+        held.append(current)
+        for part in (None, *parts):
+            if part is not None:
+                current = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=current)
+                held.append(current)
+            st = os.fstat(current)
+            if (not stat.S_ISDIR(st.st_mode) or st.st_uid != uid or st.st_gid != gid
+                    or stat.S_IMODE(st.st_mode) & 0o022):
+                raise InspectionDenied("untrusted identity directory")
+            directories.append(_metadata(st))
+        if stat.S_IMODE(os.fstat(current).st_mode) != 0o700:
+            raise InspectionDenied("identity directory protection invalid")
+        files = []
+        for name in ("role-id", "secret-id"):
+            st = os.stat(name, dir_fd=current, follow_symlinks=False)
+            if (not stat.S_ISREG(st.st_mode) or st.st_uid != uid or st.st_gid != gid
+                    or stat.S_IMODE(st.st_mode) != 0o600 or st.st_nlink != 1
+                    or not 0 < st.st_size <= 4096):
+                raise InspectionDenied("identity file protection invalid")
+            files.append(_metadata(st))
+        check = os.dup(root_fd)
+        held.append(check)
+        for index, part in enumerate((None, *parts)):
+            if part is not None:
+                check = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=check)
+                held.append(check)
+            if _metadata(os.fstat(check)) != directories[index]:
+                raise InspectionDenied("identity directory changed during inspection")
+        for index, name in enumerate(("role-id", "secret-id")):
+            if _metadata(os.stat(name, dir_fd=check, follow_symlinks=False)) != files[index]:
+                raise InspectionDenied("identity file changed during inspection")
+        return {"identity_files_protected": True}
+    except OSError as exc:
+        raise InspectionDenied("identity metadata unavailable") from exc
+    finally:
+        for descriptor in reversed(held):
+            os.close(descriptor)
+
+
+def inspect_lifecycle_identity_metadata():
+    """Observe protection metadata only; this does not verify OpenBao authority."""
+    if os.geteuid() != 0:
+        raise InspectionDenied("root caller required")
+    root = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        result = _inspect_lifecycle_metadata_from_directory(root, _LIFECYCLE_PARTS, uid=0, gid=0)
+    finally:
+        os.close(root)
+    return {"observed_at": datetime.now(timezone.utc).isoformat(), "attested": False,
+            "openbao_identity_verified": False, **result}

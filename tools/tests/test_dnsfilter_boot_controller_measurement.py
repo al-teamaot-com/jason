@@ -108,4 +108,67 @@ class MeasurementTests(unittest.TestCase):
                 candidate.inspect_boot_controller()
 
 
+class LifecycleMetadataTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.identity = self.root / "identity"
+        self.identity.mkdir(mode=0o700)
+        for name in ("role-id", "secret-id"):
+            path = self.identity / name
+            path.write_bytes(b"synthetic credential")
+            path.chmod(0o600)
+        self.root_fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
+
+    def tearDown(self):
+        os.close(self.root_fd)
+        self.temp.cleanup()
+
+    def inspect(self):
+        return candidate._inspect_lifecycle_metadata_from_directory(
+            self.root_fd, ("identity",), uid=os.getuid(), gid=os.getgid())
+
+    def test_checks_metadata_without_opening_or_reading_credential_files(self):
+        original_open = candidate.os.open
+        def restricted_open(path, *args, **kwargs):
+            if path in ("role-id", "secret-id"):
+                raise AssertionError("credential file was opened")
+            return original_open(path, *args, **kwargs)
+        with patch.object(candidate.os, "open", restricted_open), patch.object(candidate.os, "read", side_effect=AssertionError("credential content was read")):
+            self.assertEqual(self.inspect(), {"identity_files_protected": True})
+
+    def test_rejects_missing_symlink_hardlink_and_permissive_files(self):
+        secret = self.identity / "secret-id"
+        secret.unlink()
+        with self.assertRaises(candidate.InspectionDenied): self.inspect()
+        secret.symlink_to(self.identity / "role-id")
+        with self.assertRaises(candidate.InspectionDenied): self.inspect()
+        secret.unlink()
+        os.link(self.identity / "role-id", secret)
+        with self.assertRaises(candidate.InspectionDenied): self.inspect()
+        secret.unlink()
+        secret.write_bytes(b"synthetic")
+        secret.chmod(0o644)
+        with self.assertRaises(candidate.InspectionDenied): self.inspect()
+
+    def test_rejects_directory_replacement_during_inspection(self):
+        original = candidate.os.stat
+        replaced = False
+        def swapping_stat(path, *args, **kwargs):
+            nonlocal replaced
+            result = original(path, *args, **kwargs)
+            if path == "secret-id" and not replaced:
+                replaced = True
+                self.identity.rename(self.root / "old")
+                self.identity.mkdir(mode=0o700)
+            return result
+        with patch.object(candidate.os, "stat", swapping_stat):
+            with self.assertRaises(candidate.InspectionDenied): self.inspect()
+
+    def test_public_entry_fails_closed_for_nonroot(self):
+        with patch.object(candidate.os, "geteuid", return_value=1000):
+            with self.assertRaises(candidate.InspectionDenied):
+                candidate.inspect_lifecycle_identity_metadata()
+
+
 if __name__ == "__main__": unittest.main()
