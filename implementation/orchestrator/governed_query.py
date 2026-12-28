@@ -106,8 +106,11 @@ class VerifiedQueryDataset:
     alias: str
     resource_type: str
     records: tuple[VerifiedQueryRecord, ...]
+    coverage_complete: bool | None = None
 
     def __post_init__(self) -> None:
+        if self.coverage_complete is not None and type(self.coverage_complete) is not bool:
+            raise ValueError("coverage_complete must be a boolean or None")
         if not self.alias.strip():
             raise ValueError("query dataset alias is required")
         if not self.resource_type.strip():

@@ -202,7 +202,7 @@ def endpoint_device_read(now: datetime) -> CapabilityDefinition:
             "selector_keys": "resource_id",
             "selector_source_policy": {
                 "resource_id": (
-                    "verified_entity_only"
+                    "verified_canonical_only"
                 ),
             },
             "fact_hints": (

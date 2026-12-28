@@ -196,6 +196,23 @@ def test_unknown_operation_reference_fails_deterministically():
         )
 
 
+def test_model_cannot_select_an_excluded_operation():
+    broker = build_broker()
+    ref = endpoint_operation_ref(broker, "search")
+    client = FakeClient({
+        "decision": "inspect",
+        "operation_ref": ref,
+        "information_goal": "Inspect the endpoint.",
+    })
+
+    with pytest.raises(ValueError, match="unavailable operation"):
+        InvestigationDecisionEngine(client=client).decide(
+            human_text="Inspect this workstation.",
+            broker=broker,
+            excluded_operation_refs=(ref,),
+        )
+
+
 def test_answer_decision_cannot_smuggle_an_operation():
     broker = build_broker()
 
@@ -464,6 +481,26 @@ def test_resolution_memory_hidden_without_current_client_scope():
     item.register(build_resolution_memory_manifest())
     context = DynamicConversationContext(conversation_id="c", principal_id="p", organization_id="aot")
     assert _eligible_operation_targets(broker=item, context=context) == ()
+
+
+def test_model_cannot_select_client_isolated_operation_without_client():
+    from orchestrator.dynamic_conversation_kernel import DynamicConversationContext
+    from jason_runtime.resolution_memory_manifest import build_resolution_memory_manifest
+    from jason_runtime.resolution_memory_runtime import register_resolution_memory_runtime_foundation
+
+    capabilities = CapabilityRegistryService(registry=InMemoryCapabilityRegistry())
+    providers = ExecutionProviderRegistryService(registry=InMemoryExecutionProviderRegistry())
+    register_resolution_memory_runtime_foundation(capabilities=capabilities, providers=providers, now=datetime.now(timezone.utc))
+    broker = IntegrationBroker(capabilities=capabilities, providers=providers)
+    broker.register(build_resolution_memory_manifest())
+    ref = broker_operation_targets(broker)[0].operation_ref
+    client = FakeClient({"decision": "inspect", "operation_ref": ref, "information_goal": "Inspect records."})
+    context = DynamicConversationContext(conversation_id="c", principal_id="p", organization_id="aot")
+
+    with pytest.raises(ValueError, match="unavailable operation"):
+        InvestigationDecisionEngine(client=client).decide(
+            human_text="Inspect records.", broker=broker, context=context,
+        )
 
 
 def test_resolution_memory_available_with_current_client_scope():
