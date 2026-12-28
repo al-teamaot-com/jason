@@ -247,6 +247,21 @@ def coordinator(decision, *, registry_items=None, binding_argument="hostname"):
     )
 
 
+@pytest.mark.parametrize("question", [
+    "What kind of CPU does AOT-50282 have?",
+    "What graphics cards does AOT-50282 have?",
+])
+def test_reviewed_unambiguous_read_needs_no_target_clarification(question):
+    need = InformationNeed(target=InformationTarget(kind="endpoint", source="literal", reference="AOT-50282",
+                                                      selector="hostname"), need=question, authority="observe")
+    service, _ = coordinator(information_decision(need))
+    resolved = service.resolve(text=question, context=context())
+    assert resolved.decision.outcome == "information"
+    assert resolved.intent.capability_name == "endpoint.device.search"
+    assert resolved.intent.arguments["hostname"] == "AOT-50282"
+    assert resolved.intent.permission_mode == "observe"
+
+
 def test_information_turn_selects_one_primary_backend_resource_not_specialized_fanout():
     service, _ = coordinator(information_decision(endpoint_need()))
 

@@ -11,6 +11,7 @@ from .semantic_request_bridge import SemanticRequestBridge
 from .teams_conversation_flow import (
     BoundConversationPrincipal,
     ConversationClarificationRequiredError,
+    ConversationGuidanceRequiredError,
     ConversationIntent,
     ConversationIntentPlan,
     ConversationIntentUnresolvedError,
@@ -911,6 +912,31 @@ class GovernedResourceConversationIntentResolver:
         inquiry = self.interpreter.interpret(text=text, principal=principal)
         if inquiry is None:
             return None
+
+        # The legacy direct resolver has no reviewed Conversation Kernel target
+        # or verified entity context. A named actor in a collection question can
+        # be either the target itself or the owner of the collection; do not
+        # silently select one merely because its spelling resembles an endpoint.
+        actor_values = tuple(
+            str(value).strip() for value in inquiry.resource_selector.values()
+            if str(value).strip()
+            and _explicit_identifier_mentioned(text=text, value=str(value).strip())
+            and not ReasonedResourceInquiryInterpreter._selector_value_is_grounded(
+                text=text, value=str(value).strip()
+            )
+        )
+        if actor_values:
+            fact_resolver = getattr(self.interpreter, "fact_resolver", None)
+            resolutions = tuple(
+                fact_resolver.resolve(str(fact)) if fact_resolver is not None else None
+                for fact in inquiry.requested_facts
+            )
+            if not resolutions or any(item is None or item.expected_shape in (None, "collection") for item in resolutions):
+                raise ConversationGuidanceRequiredError(
+                    reason_code="resource_target_ambiguous",
+                    guidance_text="Do you mean the named resource itself, or resources belonging to it?",
+                    requested_facts=inquiry.requested_facts,
+                )
 
         plan = self.planner.plan(inquiry)
         intents = tuple(

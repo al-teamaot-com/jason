@@ -899,8 +899,48 @@ def test_general_named_endpoint_questions_use_existing_grounded_read(question, e
         interpreter=interpreter,
         planner=GovernedResourceInquiryPlanner(registry=capabilities, reasoner=MetadataResourceCapabilityReasoner()),
     )
+    if expected == "display adapters":
+        from orchestrator.teams_conversation_flow import ConversationGuidanceRequiredError
+        inquiry = interpreter.interpret(text=question, principal=principal())
+        assert inquiry.resource_selector == {"hostname": "AOT-50282"}
+        assert inquiry.requested_facts == (expected,)
+        with pytest.raises(ConversationGuidanceRequiredError, match="resource_target_ambiguous"):
+            resolver.resolve(text=question, principal=principal())
+        return
     intent = resolver.resolve(text=question, principal=principal())
     assert intent.capability_name == "endpoint.audit.read"
     assert intent.arguments["hostname"] == "AOT-50282"
     assert intent.arguments["requested_facts"] == (expected,)
     assert intent.permission_mode == "observe"
+
+
+@pytest.mark.parametrize("subject", ["AOT-50282", "Example-Team-2"])
+def test_legacy_direct_resolver_clarifies_actor_shaped_collection_without_read(subject):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from orchestrator.semantic_fact_resolver import SemanticFactResolver
+    from orchestrator.teams_conversation_flow import ConversationGuidanceRequiredError
+    inquiry = SimpleNamespace(resource_selector={"hostname": subject}, requested_facts=("display adapters",),
+                              execution_mode="deterministic", permission_mode="observe")
+    interpreter = SimpleNamespace(fact_resolver=SemanticFactResolver(), interpret=lambda **kwargs: inquiry)
+    planner = Mock()
+    resolver = GovernedResourceConversationIntentResolver(interpreter=interpreter, planner=planner)
+    with pytest.raises(ConversationGuidanceRequiredError, match="resource_target_ambiguous"):
+        resolver.resolve(text=f"What graphics cards does {subject} have?", principal=principal())
+    planner.plan.assert_not_called()
+
+
+def test_legacy_direct_resolver_accepts_explicitly_named_target():
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from orchestrator.semantic_fact_resolver import SemanticFactResolver
+    inquiry = SimpleNamespace(resource_selector={"hostname": "AOT-50282"}, requested_facts=("display adapters",),
+                              execution_mode="deterministic", permission_mode="observe")
+    interpreter = SimpleNamespace(fact_resolver=SemanticFactResolver(), interpret=lambda **kwargs: inquiry)
+    step = SimpleNamespace(capability_name="endpoint.audit.read", arguments={"hostname": "AOT-50282"})
+    planner = Mock()
+    planner.plan.return_value = SimpleNamespace(steps=(step,))
+    resolver = GovernedResourceConversationIntentResolver(interpreter=interpreter, planner=planner)
+    result = resolver.resolve(text="What graphics cards does the workstation named AOT-50282 have?", principal=principal())
+    assert result.capability_name == "endpoint.audit.read"
+    assert result.permission_mode == "observe"
