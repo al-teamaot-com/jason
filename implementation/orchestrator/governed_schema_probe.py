@@ -202,36 +202,15 @@ class GovernedSchemaProbe:
                 "schema probe orchestration did not succeed"
             )
 
-        provider_id = str(
-            getattr(
-                result,
-                "provider_id",
-                "",
-            )
-        ).strip()
+        provider_id = str(getattr(result, "provider_id", None) or "").strip()
+        capability_name = str(getattr(result, "capability_name", None) or "").strip()
 
-        capability_name = str(
-            getattr(
-                result,
-                "capability_name",
-                "",
-            )
-        ).strip()
-
-        if (
-            provider_id
-            and provider_id
-            != contribution.provider_id
-        ):
+        if provider_id != contribution.provider_id:
             raise GovernedSchemaProbeError(
                 "schema probe provider provenance mismatch"
             )
 
-        if (
-            capability_name
-            and capability_name
-            != contribution.capability_name
-        ):
+        if capability_name != contribution.capability_name:
             raise GovernedSchemaProbeError(
                 "schema probe capability provenance mismatch"
             )

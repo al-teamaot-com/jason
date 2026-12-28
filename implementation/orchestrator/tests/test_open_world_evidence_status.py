@@ -50,6 +50,25 @@ def test_successful_empty_collection_remains_valid():
     assert OpenWorldEvidenceMaterializer().materialize(source=source(item), resource=item, results=(empty,)).records == ()
 
 
+@pytest.mark.parametrize("field,value", [
+    ("provider_id", None), ("provider_id", "other-provider"),
+    ("capability_name", ""), ("capability_name", "other.search"), ("execution_id", ""),
+])
+def test_unattributed_or_mismatched_success_is_not_evidence(field, value):
+    item = resource()
+    observed = result(OrchestrationStatus.SUCCEEDED)
+    setattr(observed, field, value)
+    with pytest.raises(OpenWorldEvidenceError):
+        OpenWorldEvidenceMaterializer().materialize(source=source(item), resource=item, results=(observed,))
+
+
+def test_cross_provider_resource_binding_is_rejected():
+    item = resource()
+    wrong = OpenWorldQuerySource(alias="x", resource_handle="other-resource", field_paths=("name",))
+    with pytest.raises(OpenWorldEvidenceError, match="resource binding mismatch"):
+        OpenWorldEvidenceMaterializer().materialize(source=wrong, resource=item, results=(result(OrchestrationStatus.SUCCEEDED),))
+
+
 def test_schema_probe_accepts_real_success_enum_and_rejects_denial():
     contribution = QuerySourceContribution(provider_id="p", capability_name="x.search", resource_type="x",
         canonical_facts=("name",), operation="search", selector_keys=(), selector_required=False, collection_scope="test")
@@ -59,3 +78,13 @@ def test_schema_probe_accepts_real_success_enum_and_rejects_denial():
     assert "name" in {field.path for field in found.fields}
     with pytest.raises(GovernedSchemaProbeError, match="did not succeed"):
         probe.probe(contribution=contribution, executor=execute(OrchestrationStatus.DENIED))
+
+
+@pytest.mark.parametrize("field,value", [("provider_id", None), ("provider_id", "other"), ("capability_name", "")])
+def test_schema_probe_rejects_unattributed_or_mismatched_evidence(field, value):
+    contribution = QuerySourceContribution(provider_id="p", capability_name="x.search", resource_type="x",
+        canonical_facts=("name",), operation="search", selector_keys=(), selector_required=False, collection_scope="test")
+    observed = result(OrchestrationStatus.SUCCEEDED)
+    setattr(observed, field, value)
+    with pytest.raises(GovernedSchemaProbeError, match="provenance mismatch"):
+        GovernedSchemaProbe().probe(contribution=contribution, executor=SimpleNamespace(execute=lambda intent: observed))

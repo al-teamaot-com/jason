@@ -37,6 +37,9 @@ class OpenWorldEvidenceMaterializer:
         records = []
         seen = 0
 
+        if source.resource_handle != resource.resource_handle:
+            raise OpenWorldEvidenceError("governed evidence resource binding mismatch")
+
         if not results:
             raise OpenWorldEvidenceError("governed evidence result is missing")
 
@@ -51,41 +54,24 @@ class OpenWorldEvidenceMaterializer:
             }:
                 raise OpenWorldEvidenceError("governed evidence execution did not succeed")
 
-            result_provider = str(
-                getattr(
-                    result,
-                    "provider_id",
-                    "",
-                )
-            ).strip()
+            result_provider = str(getattr(result, "provider_id", None) or "").strip()
+            result_capability = str(getattr(result, "capability_name", None) or "").strip()
 
-            result_capability = str(
-                getattr(
-                    result,
-                    "capability_name",
-                    "",
-                )
-            ).strip()
-
-            if (
-                result_provider
-                and result_provider
-                != resource.provider_id
-            ):
+            if result_provider != resource.provider_id:
                 raise OpenWorldEvidenceError(
                     "governed evidence provider "
                     "provenance mismatch"
                 )
 
-            if (
-                result_capability
-                and result_capability
-                != resource.capability_name
-            ):
+            if result_capability != resource.capability_name:
                 raise OpenWorldEvidenceError(
                     "governed evidence capability "
                     "provenance mismatch"
                 )
+
+            execution_id = str(getattr(result, "execution_id", None) or "").strip()
+            if not execution_id:
+                raise OpenWorldEvidenceError("governed evidence execution identity is missing")
 
             output = getattr(
                 result,
@@ -144,14 +130,6 @@ class OpenWorldEvidenceMaterializer:
                     resource.resource_handle
                     + ":"
                     + local_id
-                )
-
-                execution_id = str(
-                    getattr(
-                        result,
-                        "execution_id",
-                        "execution",
-                    )
                 )
 
                 records.append(
