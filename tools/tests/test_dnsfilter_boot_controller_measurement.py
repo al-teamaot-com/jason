@@ -181,6 +181,18 @@ class LifecycleMetadataTests(unittest.TestCase):
             with self.assertRaisesRegex(candidate.InspectionDenied, "untrusted identity directory"):
                 self.inspect()
 
+    def test_metadata_only_result_does_not_distinguish_substituted_identity(self):
+        first = self.inspect()
+        self.identity.rename(self.root / "first")
+        self.identity.mkdir(mode=0o700)
+        for name in ("role-id", "secret-id"):
+            path = self.identity / name
+            path.write_bytes(b"different synthetic identity")
+            path.chmod(0o600)
+        second = self.inspect()
+        self.assertEqual(first, {"identity_files_protected": True})
+        self.assertEqual(second, first)
+
     def test_public_entry_fails_closed_for_nonroot(self):
         with patch.object(candidate.os, "geteuid", return_value=1000):
             with self.assertRaises(candidate.InspectionDenied):
