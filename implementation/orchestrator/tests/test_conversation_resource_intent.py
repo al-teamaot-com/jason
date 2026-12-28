@@ -827,3 +827,12 @@ def test_reasoned_resource_interpreter_uses_injected_registry_first_fact_resolve
     assert inquiry.evidence_contexts == {
         "processor model": ("processor", "hardware_inventory")
     }
+
+@pytest.mark.parametrize("question,facts", [
+    ("What CPU does AOT-50282 have, and what operating system is installed?", ["CPU", "operating system"]),
+    ("Does AOT-50282 have a public IP address?", ["public IP address"]),
+])
+def test_compound_and_yes_no_scalar_questions_keep_exact_resource(question, facts):
+    reasoner = Reasoner({"resource_type": "endpoint", "resource_selector": {"hostname": "AOT-50282"}, "requested_facts": facts})
+    result = ReasonedResourceInquiryInterpreter(reasoner).interpret(text=question, principal=principal())
+    assert result.resource_selector == {"hostname": "AOT-50282"}
