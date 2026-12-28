@@ -190,13 +190,8 @@ class GovernedSchemaProbe:
         result,
         contribution: QuerySourceContribution,
     ) -> Any:
-        status = str(
-            getattr(
-                result,
-                "status",
-                "",
-            )
-        ).strip().casefold()
+        raw_status = getattr(result, "status", "")
+        status = str(getattr(raw_status, "value", raw_status)).strip().casefold()
 
         if status not in {
             "succeeded",

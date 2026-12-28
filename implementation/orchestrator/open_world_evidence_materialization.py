@@ -37,21 +37,19 @@ class OpenWorldEvidenceMaterializer:
         records = []
         seen = 0
 
+        if not results:
+            raise OpenWorldEvidenceError("governed evidence result is missing")
+
         for result in results:
-            status = str(
-                getattr(
-                    result,
-                    "status",
-                    "",
-                )
-            ).strip().casefold()
+            raw_status = getattr(result, "status", "")
+            status = str(getattr(raw_status, "value", raw_status)).strip().casefold()
 
             if status not in {
                 "succeeded",
                 "success",
                 "completed",
             }:
-                continue
+                raise OpenWorldEvidenceError("governed evidence execution did not succeed")
 
             result_provider = str(
                 getattr(
@@ -99,7 +97,10 @@ class OpenWorldEvidenceMaterializer:
                 output,
                 Mapping,
             ):
-                continue
+                raise OpenWorldEvidenceError("governed evidence output is missing")
+
+            if "data" not in output or output["data"] is None:
+                raise OpenWorldEvidenceError("governed evidence data is missing")
 
             data = output.get(
                 "data"
