@@ -124,6 +124,14 @@ def test_certificate_matches_only_current_pinned_pair(monkeypatch):
     monkeypatch.setattr(microsoft_directory, "group_read_credentials", lambda url: NS(resolve=resolve))
     settings = NS(openbao_url="https://example.invalid")
     assert act._credential({"thumbprint":pin}, settings).generation == "fixture"
+    isolated_calls = []
+    def isolated_source(url, *, isolated_preproduction=False):
+        isolated_calls.append((url, isolated_preproduction))
+        return NS(resolve=resolve)
+    monkeypatch.setattr(microsoft_directory, "group_read_credentials", isolated_source)
+    assert act._credential({"thumbprint":pin, "credential_profile":"isolated-preproduction"},
+                           settings).generation == "fixture"
+    assert isolated_calls == [(settings.openbao_url, True)]
     with pytest.raises(ValueError):
         act._credential({"thumbprint":"0"*40}, settings)
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
@@ -140,4 +148,20 @@ def test_real_sdk_registration_and_close(activation, monkeypatch):
     act.activate(server)
     names = [tool.name for tool in asyncio.run(sdk.list_tools())]
     assert "partner_license_validation" in names
+    assert not api.posts
+
+
+@pytest.mark.parametrize("matches", [True, False])
+def test_isolated_pilot_is_bound_to_reviewed_origin(activation, matches):
+    api, cfg, tools, callbacks, events, db = activation
+    cfg.update(credential_profile="isolated-preproduction",
+               origin=ORIGIN if matches else "https://different.example.invalid")
+    if matches:
+        act.activate(server)
+        assert len(tools) == 1
+    else:
+        with pytest.raises(ValueError):
+            act.activate(server)
+        assert not tools
+        assert all(r.path != CALLBACK for r in server.app.routes)
     assert not api.posts

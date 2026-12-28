@@ -28,8 +28,10 @@ def _window(config):
 
 
 def _bindings(config, policy):
-    require(set(config) == {"home", "application", "thumbprint", "account", "clients",
-                            "approved", "start", "end"})
+    fields = {"home", "application", "thumbprint", "account", "clients",
+              "approved", "start", "end"}
+    isolated = config.get("credential_profile") == "isolated-preproduction"
+    require(set(config) == (fields | {"credential_profile", "origin"} if isolated else fields))
     require(policy.enabled and config["home"] == policy.tenant)
     require(type(config["clients"]) is list and len(config["clients"]) == 2)
     require(isinstance(config["approved"], dict) and len(config["approved"]) == 2)
@@ -63,7 +65,11 @@ def _credential(config, settings):
     from cryptography import x509
     from cryptography.hazmat.primitives import hashes, serialization
     from jason_runtime.microsoft_directory import group_read_credentials
-    value = group_read_credentials(settings.openbao_url).resolve("microsoft_graph.group_read")
+    if config.get("credential_profile") == "isolated-preproduction":
+        source = group_read_credentials(settings.openbao_url, isolated_preproduction=True)
+    else:
+        source = group_read_credentials(settings.openbao_url)
+    value = source.resolve("microsoft_graph.group_read")
     cert = x509.load_pem_x509_certificate(value.certificate_pem.encode())
     now = datetime.now(timezone.utc)
     require(cert.not_valid_before_utc <= now < cert.not_valid_after_utc)
@@ -83,6 +89,8 @@ def activate(server):
     _window(config)
     policy = server._configured_jason_owner_policy()
     bindings = _bindings(config, policy)
+    if config.get("credential_profile") == "isolated-preproduction":
+        require(config["origin"] + "/mcp" == server.JASON_RESOURCE_URL)
     settings = server.RuntimeSettings.from_env()
     _boundary(config, settings)
     pilot = server.prepare_partner_pilot(

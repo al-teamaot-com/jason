@@ -91,12 +91,12 @@ def prepare_scope(*, origin, reviewed_origin, excluded_origins, config,
     require(roots[0] != roots[1] and roots[0] not in roots[1].parents
             and roots[1] not in roots[0].parents, "DISTINCT_CREDENTIAL_ROOTS")
     for root in roots:
-        require(check(root)["ready"], "ISOLATED_CREDENTIAL_METADATA_NOT_READY")
+        require(check(root, lifecycle_artifacts=True)["ready"], "ISOLATED_CREDENTIAL_METADATA_NOT_READY")
     return {
         "resource_url": origin + "/mcp",
         "callback_url": origin + CALLBACK,
         "allowed_host": host,
-        "pilot_config": config,
+        "pilot_config": {**config, "credential_profile": "isolated-preproduction", "origin": origin},
         "provider_mutations_allowed": False,
         "production_authority": False,
         "authentication_ready": False,

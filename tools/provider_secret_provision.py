@@ -174,6 +174,29 @@ PROVIDERS: dict[str, dict[str, object]] = {
         "connector_identity": "microsoft-graph-group-read",
         "credential_dir": Path("/opt/jason/bootstrap/secrets/openbao/microsoft-graph-group-read-approle"),
     },
+    "microsoft_graph_group_read_preprod": {
+        "create_only_secret": True,
+        "logical_name": "microsoft_graph.group_read",
+        "secret_path": "secret/data/connectors/microsoft-graph/preproduction/group-read",
+        "fields": ("private_key_pem", "certificate_pem", "certificate_thumbprint", "generation"),
+        "policy_name": "jason-microsoft-graph-preprod-group-read",
+        "role_name": "jason-microsoft-graph-preprod-group-read",
+        "connector_identity": "microsoft-graph-preprod-group-read",
+        "environment": "preproduction",
+        "credential_dir": Path("/opt/jason/preprod/isolated-auth/openbao/microsoft-graph-group-read"),
+    },
+    "autotask_readonly_preprod": {
+        "create_only_secret": True,
+        "logical_name": "autotask.readonly",
+        "secret_path": "secret/data/connectors/autotask/preproduction/read-only",
+        "fields": ("username", "secret", "integration_code"),
+        "required_fields": ("username", "secret", "integration_code"),
+        "policy_name": "jason-autotask-preprod-read",
+        "role_name": "jason-autotask-preprod-read",
+        "connector_identity": "autotask-preprod-read",
+        "environment": "preproduction",
+        "credential_dir": Path("/opt/jason/preprod/isolated-auth/openbao/autotask-read-only"),
+    },
     "microsoft_graph_group_write": {
         "create_only_secret": True,
         "logical_name": "microsoft_graph.group_write",
@@ -492,7 +515,7 @@ def require_secret_value_mutation_allowed(provider: str) -> None:
 def collect_values(provider: str) -> dict[str, str]:
     require_secret_value_mutation_allowed(provider)
     if provider in {"microsoft_graph", "microsoft_graph_mail",
-                    "microsoft_graph_group_read", "microsoft_graph_group_write",
+                    "microsoft_graph_group_read", "microsoft_graph_group_read_preprod", "microsoft_graph_group_write",
                     "microsoft_graph_sharepoint_write", "microsoft_graph_sharepoint"}:
         return _collect_microsoft_graph_values()
     values: dict[str, str] = {}
@@ -575,6 +598,11 @@ def configure_read_approle(
     role_name = str(spec["role_name"])
     credential_dir = Path(spec["credential_dir"])
     environment = str(spec.get("environment", "production"))
+    # The isolated acceptance identity must expire with the one-hour pilot.
+    # Production provider lifetimes remain exactly as before.
+    isolated = environment == "preproduction"
+    secret_ttl = "1h" if isolated else "2160h"
+    secret_ttl_seconds = 3600 if isolated else 7776000
 
     api_request(
         address,
@@ -591,7 +619,7 @@ def configure_read_approle(
         token=admin_token,
         payload={
             "bind_secret_id": True,
-            "secret_id_ttl": "2160h",
+            "secret_id_ttl": secret_ttl,
             "secret_id_num_uses": 0,
             "token_policies": [policy_name],
             "token_no_default_policy": True,
@@ -639,7 +667,7 @@ def configure_read_approle(
                     "environment": environment,
                 }
             ),
-            "ttl": "2160h",
+            "ttl": secret_ttl,
             "num_uses": 0,
         },
     )
@@ -675,14 +703,14 @@ def configure_read_approle(
     now = datetime.now(timezone.utc)
     metadata = {
         "created_at_utc": now.isoformat(),
-        "expires_at_utc": (now + timedelta(days=90)).isoformat(),
+        "expires_at_utc": (now + timedelta(seconds=secret_ttl_seconds)).isoformat(),
         "policy": policy_name,
         "role_name": role_name,
         "connector_identity": str(spec["connector_identity"]),
         "environment": environment,
         "rotation_required": True,
         "secret_id_accessor": accessor,
-        "secret_id_ttl_seconds": 7776000,
+        "secret_id_ttl_seconds": secret_ttl_seconds,
         "service_token_ttl_seconds": 300,
         "service_token_explicit_max_ttl_seconds": 300,
         "service_token_num_uses": 2,
