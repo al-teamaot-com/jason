@@ -106,3 +106,18 @@ def test_schema_probe_rejects_unattributed_or_mismatched_evidence(field, value):
     setattr(observed, field, value)
     with pytest.raises(GovernedSchemaProbeError, match="provenance mismatch"):
         GovernedSchemaProbe().probe(contribution=contribution, executor=SimpleNamespace(execute=lambda intent: observed))
+
+
+@pytest.mark.parametrize("data", [7, "unexpected", {"items": [{"name": "one"}, "unexpected"]}])
+def test_nonempty_unsupported_records_do_not_look_complete(data):
+    item = resource()
+    observed = result(OrchestrationStatus.SUCCEEDED, {"data": data})
+    with pytest.raises(OpenWorldEvidenceError, match="shape is unsupported"):
+        OpenWorldEvidenceMaterializer().materialize(source=source(item), resource=item, results=(observed,))
+
+
+def test_nonempty_record_with_no_requested_fields_is_not_omitted():
+    item = resource()
+    observed = result(OrchestrationStatus.SUCCEEDED, {"data": {"items": [{"other": "value"}]}})
+    with pytest.raises(OpenWorldEvidenceError, match="no requested fields"):
+        OpenWorldEvidenceMaterializer().materialize(source=source(item), resource=item, results=(observed,))
