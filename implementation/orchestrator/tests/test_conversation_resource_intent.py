@@ -846,8 +846,9 @@ def test_site_selector_can_scope_a_collection_question():
     assert result.resource_selector == {"site": "Customer-B"}
 
 
-def test_site_resource_actor_does_not_become_a_target():
-    reasoner = Reasoner({"resource_type": "site", "resource_selector": {"site": "Customer-B"}, "requested_facts": ["site"]})
+@pytest.mark.parametrize("resource_type", ["site", "management_site", "management-site"])
+def test_site_resource_actor_does_not_become_a_target(resource_type):
+    reasoner = Reasoner({"resource_type": resource_type, "resource_selector": {"site": "Customer-B"}, "requested_facts": ["site"]})
     with pytest.raises(ValueError, match="grounded in identifiers explicitly supplied"):
         ReasonedResourceInquiryInterpreter(reasoner).interpret(
             text="What sites does Customer-B have?", principal=principal()

@@ -125,7 +125,8 @@ class ReasonedResourceInquiryInterpreter:
                     text=text, value=value, requested_facts=requested_facts
                 ),
                 collection_scope_selector=(
-                    key.casefold() == "site" and resource_type.casefold() != "site"
+                    key.casefold() == "site"
+                    and "site" not in resource_type.casefold().replace("-", "_").split("_")
                 ),
             ):
                 raise ValueError(
