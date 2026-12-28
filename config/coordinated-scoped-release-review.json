@@ -1,8 +1,8 @@
 {
-  "candidate_sha": "8108ec98aea6d80ce2b3c6fe7742b45b5e43497d",
-  "manifest_sha256": "50c4019aaa96275503e53d180970a81aa6b3edb3fcceb37ccc691d4b8cb2f9c7",
+  "candidate_sha": "a9b7d361d47a42409328eb8a977cb8c9b75b93a1",
+  "manifest_sha256": "57d4888cb2107ecf171fdd1c84c059b4250b70c4616016c3983c4579ee55999c",
   "production_authority": false,
-  "profile": "microsoft-partner-licensing-read-v1",
+  "profile": "universal-reader-runtime-v1",
   "schema_version": "3.0",
-  "scope_sha256": "984c5a66a3ee318c0461d9cb5b46de5c0c1dd281df64852bdc25377546b0d06c"
+  "scope_sha256": "d9eb0fa71c5d35d0bd1233e4ae631f3853704123af05143824006bf0900fe188"
 }
