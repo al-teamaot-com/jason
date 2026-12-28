@@ -3,6 +3,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from tools import dnsfilter_boot_controller_measurement as candidate
@@ -164,6 +165,21 @@ class LifecycleMetadataTests(unittest.TestCase):
             return result
         with patch.object(candidate.os, "stat", swapping_stat):
             with self.assertRaises(candidate.InspectionDenied): self.inspect()
+
+    def test_rejects_parent_not_owned_by_trusted_identity(self):
+        original = candidate.os.fstat
+        root = original(self.root_fd)
+        def untrusted_parent(fd):
+            st = original(fd)
+            if (st.st_dev, st.st_ino) != (root.st_dev, root.st_ino):
+                return st
+            names = ("st_dev", "st_ino", "st_mode", "st_uid", "st_gid", "st_nlink", "st_size", "st_mtime_ns", "st_ctime_ns")
+            values = {name: getattr(st, name) for name in names}
+            values["st_uid"] = os.getuid() + 1
+            return SimpleNamespace(**values)
+        with patch.object(candidate.os, "fstat", untrusted_parent):
+            with self.assertRaisesRegex(candidate.InspectionDenied, "untrusted identity directory"):
+                self.inspect()
 
     def test_public_entry_fails_closed_for_nonroot(self):
         with patch.object(candidate.os, "geteuid", return_value=1000):

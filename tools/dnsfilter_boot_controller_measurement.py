@@ -86,6 +86,8 @@ def _measure_from_directory(root_fd, parts, *, uid, gid, target_mode):
                 "device": before.st_dev, "inode": before.st_ino,
                 "uid": before.st_uid, "gid": before.st_gid,
                 "mode": stat.S_IMODE(before.st_mode)}
+    except InspectionDenied:
+        raise
     except OSError as exc:
         raise InspectionDenied("inspection unavailable") from exc
     finally:
@@ -144,6 +146,8 @@ def _inspect_lifecycle_metadata_from_directory(root_fd, parts, *, uid, gid):
             if _metadata(os.stat(name, dir_fd=check, follow_symlinks=False)) != files[index]:
                 raise InspectionDenied("identity file changed during inspection")
         return {"identity_files_protected": True}
+    except InspectionDenied:
+        raise
     except OSError as exc:
         raise InspectionDenied("identity metadata unavailable") from exc
     finally:
