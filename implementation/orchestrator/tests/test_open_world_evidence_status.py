@@ -121,3 +121,58 @@ def test_nonempty_record_with_no_requested_fields_is_not_omitted():
     observed = result(OrchestrationStatus.SUCCEEDED, {"data": {"items": [{"other": "value"}]}})
     with pytest.raises(OpenWorldEvidenceError, match="no requested fields"):
         OpenWorldEvidenceMaterializer().materialize(source=source(item), resource=item, results=(observed,))
+
+
+@pytest.mark.parametrize("signal, expected", [(True, True), (False, False), (None, None)])
+def test_coverage_is_taken_only_from_governed_result_metadata(signal, expected):
+    item = resource()
+    observed = result(OrchestrationStatus.SUCCEEDED, {
+        "data": {"items": [{"name": "one"}], "next_page": "fixture-more", "coverage_complete": True},
+        "coverage_complete": signal,
+    })
+    dataset = OpenWorldEvidenceMaterializer().materialize(source=source(item), resource=item, results=(observed,))
+    assert dataset.coverage_complete is expected
+
+
+def test_mixed_coverage_never_becomes_complete():
+    item = resource()
+    complete = result(OrchestrationStatus.SUCCEEDED, {"data": {"items": [{"name": "one"}]}, "coverage_complete": True})
+    unknown = result(OrchestrationStatus.SUCCEEDED, {"data": {"items": [{"name": "two"}]}})
+    dataset = OpenWorldEvidenceMaterializer().materialize(source=source(item), resource=item, results=(complete, unknown))
+    assert dataset.coverage_complete is None
+
+
+def test_malformed_coverage_is_rejected():
+    item = resource()
+    observed = result(OrchestrationStatus.SUCCEEDED, {"data": {"items": []}, "coverage_complete": "true"})
+    with pytest.raises(OpenWorldEvidenceError, match="coverage is invalid"):
+        OpenWorldEvidenceMaterializer().materialize(source=source(item), resource=item, results=(observed,))
+
+
+def test_bounded_page_evidence_reaches_reader_without_provider_fields_as_metadata():
+    from connectors.core.contracts import ConnectorResult
+    from connectors.core.provider_adaptation import BoundedCollectionReadAdapter
+    from orchestrator.connector_invoker import GovernedConnectorCapabilityInvoker
+
+    first = {"items": [{"name": "one"}], "pageDetails": {
+        "count": 1, "totalCount": 2, "nextPageUrl": "https://provider.example/items?max=1&page=1"
+    }}
+    last = {"items": [{"name": "two"}], "pageDetails": {
+        "count": 1, "totalCount": 2, "nextPageUrl": None
+    }}
+    adapted = BoundedCollectionReadAdapter().recover(
+        payload=first, collection_key="items", request_arguments={}, probe=lambda _: last, complete=True
+    )
+    connector_result = ConnectorResult(
+        capability="x.search", provider="p", data=adapted.payload,
+        coverage_complete=adapted.observation.complete,
+    )
+    invocation = GovernedConnectorCapabilityInvoker._invocation_result(
+        result=connector_result, connector=SimpleNamespace(provider_name="p"), provider_capability="x.search"
+    )
+    governed = SimpleNamespace(status=OrchestrationStatus.SUCCEEDED, provider_id="p",
+                               capability_name="x.search", execution_id="e", output=invocation.output)
+    item = resource()
+    dataset = OpenWorldEvidenceMaterializer().materialize(source=source(item), resource=item, results=(governed,))
+    assert dataset.coverage_complete is True
+    assert [row.facts["name"] for row in dataset.records] == ["one", "two"]

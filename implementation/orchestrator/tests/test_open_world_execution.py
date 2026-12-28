@@ -31,6 +31,9 @@ class Result:
     execution_id: str
     output: dict
 
+    def __post_init__(self):
+        self.output.setdefault("coverage_complete", True)
+
 
 class Executor:
     def __init__(self):
@@ -429,3 +432,42 @@ def test_post_query_lookup_deduplicates_identical_inputs():
     )
     assert executor.calls == 1
     assert [row["company_id"] for row in result.query_result.rows] == [5,5]
+
+
+def test_exact_lookup_rejects_unknown_coverage_even_with_one_match():
+    import pytest
+    from orchestrator.open_world_execution import OpenWorldExecutionError
+    from orchestrator.open_world_query_planning import OpenWorldLookup, OpenWorldLookupField
+
+    usage = DiscoveredResourceSchema(
+        provider_id="p1", capability_name="generic.search", resource_type="usage",
+        operation="search", collection_supported=True, selector_keys=(),
+        fields=(DiscoveredField(name="serial", path="serial"),),
+    )
+    lookup = DiscoveredResourceSchema(
+        provider_id="p2", capability_name="lookup.search", resource_type="lookup",
+        operation="search", collection_supported=True, selector_keys=("serial",),
+        fields=(DiscoveredField(name="name", path="name"),),
+        query_filter_bindings=(("serial", "eq", "serial"),),
+    )
+    plan = OpenWorldQueryPlan(
+        sources=(OpenWorldQuerySource("u", usage.resource_handle, ("serial",)),),
+        relational_plan=GovernedQueryPlan(
+            sources=("u",), projections=(QueryProjection("serial", QueryField("u", "serial")),),
+        ),
+        answer_mode="table",
+        lookups=(OpenWorldLookup("l", lookup.resource_handle, "serial", "serial",
+                                (OpenWorldLookupField("name", "name"),)),),
+    )
+    class UnknownLookup:
+        def execute(self, intent):
+            if intent.capability_name == "generic.search":
+                return Result("succeeded", "p1", intent.capability_name, "e1",
+                              {"data": {"items": [{"serial": "S"}]}})
+            return Result("succeeded", "p2", intent.capability_name, "e2",
+                          {"data": {"items": [{"name": "one"}], "next_page": "more"},
+                           "coverage_complete": None})
+    with pytest.raises(OpenWorldExecutionError, match="coverage is not verified"):
+        OpenWorldExecutionCoordinator(OpenWorldEvidenceMaterializer(), DeterministicGovernedQueryEngine()).execute(
+            plan=plan, catalog=OpenWorldResourceCatalog(resources=(usage, lookup)), executor=UnknownLookup()
+        )

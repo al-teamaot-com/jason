@@ -71,7 +71,7 @@ class BoundedCollectionReadAdapter:
         if not isinstance(page_details, Mapping):
             return AdaptationResult(payload=current)
 
-        declared_total = self._positive_int(page_details.get("totalCount"))
+        declared_total = self._declared_total(page_details.get("totalCount")) or 0
         initial_count = len(collection)
 
         observation: AdaptationObservation | None = None
@@ -162,6 +162,10 @@ class BoundedCollectionReadAdapter:
 
             if not isinstance(recovered_collection, list):
                 continue
+            recovered_details = recovered.get("pageDetails")
+            if (not isinstance(recovered_details, Mapping)
+                    or self._declared_total(recovered_details.get("totalCount")) != declared_total):
+                continue
 
             if recovered_collection:
                 return AdaptationResult(
@@ -178,13 +182,6 @@ class BoundedCollectionReadAdapter:
                         complete=False,
                     ),
                 )
-
-            recovered_details = recovered.get("pageDetails")
-            if isinstance(recovered_details, Mapping):
-                if self._positive_int(
-                    recovered_details.get("totalCount")
-                ) == 0:
-                    return AdaptationResult(payload=recovered)
 
         raise ProviderEvidenceInconsistentError(
             f"provider reported {declared_total} {collection_key} "
@@ -205,9 +202,15 @@ class BoundedCollectionReadAdapter:
         if not isinstance(first, list) or not isinstance(details, Mapping):
             return AdaptationResult(payload=payload)
 
-        declared_total = self._positive_int(details.get("totalCount"))
+        declared_total = self._declared_total(details.get("totalCount"))
+        if declared_total is None:
+            return AdaptationResult(payload=payload)
 
         if declared_total == 0:
+            if first or details.get("nextPageUrl"):
+                raise ProviderEvidenceInconsistentError(
+                    "provider reported zero records with nonempty or continuing results"
+                )
             return AdaptationResult(
                 payload=payload,
                 observation=AdaptationObservation(
@@ -275,6 +278,10 @@ class BoundedCollectionReadAdapter:
                 raise ProviderEvidenceInconsistentError(
                     "provider pagination omitted pageDetails"
                 )
+            if self._declared_total(next_details.get("totalCount")) != declared_total:
+                raise ProviderEvidenceInconsistentError(
+                    "provider pagination total changed or is missing"
+                )
 
             if not next_items:
                 raise ProviderEvidenceInconsistentError(
@@ -286,7 +293,11 @@ class BoundedCollectionReadAdapter:
             pages += 1
             current_details = next_details
 
-        # Never silently accept over-collection either.
+        # Never accept contradictory page evidence after aggregation.
+        if current_details.get("nextPageUrl"):
+            raise ProviderEvidenceInconsistentError(
+                "provider reports more pages after declared total was reached"
+            )
         if len(items) != declared_total:
             raise ProviderEvidenceInconsistentError(
                 f"provider declared {declared_total} records but aggregation "
@@ -416,6 +427,14 @@ class BoundedCollectionReadAdapter:
         except (TypeError, ValueError):
             return 0
         return parsed if parsed > 0 else 0
+
+    @staticmethod
+    def _declared_total(value: Any) -> int | None:
+        if type(value) not in (int, str) or (
+            isinstance(value, str) and not value.strip().isdigit()
+        ):
+            return None
+        return BoundedCollectionReadAdapter._nonnegative_int(value)
 
     @staticmethod
     def _nonnegative_int(value: Any) -> int | None:

@@ -299,6 +299,15 @@ class OpenWorldTeamsQueryFlow:
                     )
                 )
 
+                coverage_complete = getattr(execution, "coverage_complete", None)
+                if coverage_complete is not True:
+                    notice = (
+                        "Coverage is incomplete; additional records may exist."
+                        if coverage_complete is False
+                        else "Coverage is not verified; additional records may exist."
+                    )
+                    response_text = notice + "\n" + response_text
+
                 orchestrations = tuple(
                     execution.orchestrations
                 )

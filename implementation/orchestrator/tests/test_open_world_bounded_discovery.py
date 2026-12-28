@@ -83,7 +83,12 @@ def test_non_information_cannot_request_probe():
         mapper.map(human_text="Hello", catalog=OpenWorldResourceCatalog(resources=(item,)))
 
 
-def test_teams_flow_limits_live_enrichment_to_nominated_resource(monkeypatch):
+@pytest.mark.parametrize("coverage, notice", [
+    (True, ""),
+    (False, "Coverage is incomplete; additional records may exist.\n"),
+    (None, "Coverage is not verified; additional records may exist.\n"),
+])
+def test_teams_flow_limits_live_enrichment_to_nominated_resource(monkeypatch, coverage, notice):
     from orchestrator import open_world_teams_query_flow as module
 
     a, b = resource("widget"), resource("other")
@@ -113,8 +118,8 @@ def test_teams_flow_limits_live_enrichment_to_nominated_resource(monkeypatch):
         enricher=OpenWorldCatalogEnricher(probe=probe),
         classifier=OpenWorldSemanticMapper(client=Client({"information_request": True, "bindings": [], "candidate_resources": [a.resource_handle]})),
         selector_grounder=grounder, planner=SimpleNamespace(plan=lambda **kw: plan),
-        coordinator=SimpleNamespace(execute=lambda **kw: SimpleNamespace(query_result=query_result, orchestrations=())),
+        coordinator=SimpleNamespace(execute=lambda **kw: SimpleNamespace(query_result=query_result, orchestrations=(), coverage_complete=coverage)),
     )
     result = flow.handle(request)
-    assert result.response_text == "answer"
+    assert result.response_text == notice + "answer"
     assert probe.calls == ["widget.search"]

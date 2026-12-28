@@ -36,6 +36,7 @@ class OpenWorldEvidenceMaterializer:
     ) -> VerifiedQueryDataset:
         records = []
         seen = 0
+        coverage = []
 
         if source.resource_handle != resource.resource_handle:
             raise OpenWorldEvidenceError("governed evidence resource binding mismatch")
@@ -87,6 +88,10 @@ class OpenWorldEvidenceMaterializer:
 
             if "data" not in output or output["data"] is None:
                 raise OpenWorldEvidenceError("governed evidence data is missing")
+            complete = output.get("coverage_complete")
+            if complete is not None and type(complete) is not bool:
+                raise OpenWorldEvidenceError("governed evidence coverage is invalid")
+            coverage.append(complete)
 
             data = output.get(
                 "data"
@@ -164,6 +169,11 @@ class OpenWorldEvidenceMaterializer:
             ),
             records=tuple(
                 records
+            ),
+            coverage_complete=(
+                False if any(item is False for item in coverage)
+                else True if all(item is True for item in coverage)
+                else None
             ),
         )
 
