@@ -236,6 +236,22 @@ def test_collection_actor_is_not_a_grounded_resource_name(question, actor):
         interpreter.interpret(text=question, principal=principal())
 
 
+@pytest.mark.parametrize("question,actor,fact", [
+    ("What devices does Example-Team have?", "Example-Team", "devices"),
+    ("Which CPUs does Example-Team have?", "Example-Team", "devices"),
+    ("What CPU does Example-Team manage?", "Example-Team", "CPU"),
+    ("What CPU does Example-Team have?", "Example-Team", "operating system"),
+    ("What CPU does Example-Team have and which devices does it manage?", "Example-Team", "CPU"),
+])
+def test_scalar_fact_subject_does_not_relax_collection_or_mismatched_requests(question, actor, fact):
+    from orchestrator.semantic_fact_resolver import SemanticFactResolver
+    reasoner = Reasoner({"resource_type": "endpoint", "resource_selector": {"name": actor},
+                         "requested_facts": [fact]})
+    interpreter = ReasonedResourceInquiryInterpreter(reasoner, fact_resolver=SemanticFactResolver())
+    with pytest.raises(ValueError, match="grounded in identifiers explicitly supplied"):
+        interpreter.interpret(text=question, principal=principal())
+
+
 def test_explicit_named_resource_accepts_sentence_terminal_period():
     reasoner = Reasoner(
         {
@@ -796,3 +812,42 @@ def test_reasoned_resource_interpreter_uses_injected_registry_first_fact_resolve
     assert inquiry.evidence_contexts == {
         "processor model": ("processor", "hardware_inventory")
     }
+
+
+def test_scalar_fact_question_plans_existing_governed_read_for_named_endpoint():
+    from orchestrator.semantic_fact_resolver import SemanticFactResolver
+    capabilities = CapabilityRegistryService(registry=InMemoryCapabilityRegistry())
+    providers = ExecutionProviderRegistryService(registry=InMemoryExecutionProviderRegistry())
+    register_endpoint_resource_foundation(capabilities=capabilities, providers=providers, now=NOW)
+    interpreter = ReasonedResourceInquiryInterpreter(
+        reasoner=Reasoner({"resource_type": "endpoint", "resource_selector": {"hostname": "AOT-50282"},
+                           "requested_facts": ["CPU"], "permission_mode": "observe"}),
+        fact_resolver=SemanticFactResolver(),
+    )
+    resolver = GovernedResourceConversationIntentResolver(
+        interpreter=interpreter,
+        planner=GovernedResourceInquiryPlanner(registry=capabilities, reasoner=MetadataResourceCapabilityReasoner()),
+    )
+    intent = resolver.resolve(text="What CPU does AOT-50282 have?", principal=principal())
+    assert intent.capability_name == "endpoint.audit.read"
+    assert intent.arguments["hostname"] == "AOT-50282"
+    assert intent.arguments["requested_facts"] == ("processor model",)
+    assert intent.permission_mode == "observe"
+
+
+def test_scalar_fact_exception_cannot_grant_execution_authority():
+    from orchestrator.semantic_fact_resolver import SemanticFactResolver
+    capabilities = CapabilityRegistryService(registry=InMemoryCapabilityRegistry())
+    providers = ExecutionProviderRegistryService(registry=InMemoryExecutionProviderRegistry())
+    register_endpoint_resource_foundation(capabilities=capabilities, providers=providers, now=NOW)
+    interpreter = ReasonedResourceInquiryInterpreter(
+        reasoner=Reasoner({"resource_type": "endpoint", "resource_selector": {"hostname": "AOT-50282"},
+                           "requested_facts": ["CPU"], "permission_mode": "execute"}),
+        fact_resolver=SemanticFactResolver(),
+    )
+    resolver = GovernedResourceConversationIntentResolver(
+        interpreter=interpreter,
+        planner=GovernedResourceInquiryPlanner(registry=capabilities, reasoner=MetadataResourceCapabilityReasoner()),
+    )
+    with pytest.raises(PermissionError, match="read-only"):
+        resolver.resolve(text="What CPU does AOT-50282 have?", principal=principal())

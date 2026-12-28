@@ -473,6 +473,27 @@ def test_device_scoped_read_surface_requires_durable_identity() -> None:
             raise AssertionError(f"{capability} accepted a missing resource identity")
 
 
+@pytest.mark.parametrize("matches,expect_audit", [
+    ([{"uid": "uid-1", "hostname": "AOT-50282", "siteName": "A"}], True),
+    ([{"uid": "uid-1", "hostname": "AOT-50282", "siteName": "A"},
+      {"uid": "uid-2", "hostname": "AOT-50282", "siteName": "B"}], False),
+])
+def test_audit_read_resolves_named_endpoint_only_when_unique(monkeypatch, matches, expect_audit):
+    monkeypatch.setattr("connectors.datto_rmm.connector.acquire_access_token",
+                        lambda *, credentials: DattoRmmAccessToken("fixture-token"))
+    transport = Transport([{"devices": matches}, {"processors": []}])
+    connector = DattoRmmConnector(secrets=Secrets(), transport=transport, audit=Audit())
+    result = connector.execute(connector_request(
+        arguments={"hostname": "AOT-50282", "requested_facts": ["processor model"]},
+        capability="datto_rmm.device.audit.get"))
+    assert len(transport.calls) == (2 if expect_audit else 1)
+    if expect_audit:
+        assert transport.calls[1]["url"].endswith("/api/v2/audit/device/uid-1")
+        assert result.data["resolved_resource_id"] == "uid-1"
+    else:
+        assert "resolved_resource_id" not in result.data
+
+
 def test_datto_connector_exposes_confirmed_read_surface() -> None:
     expected = {
         "datto_rmm.device.get",

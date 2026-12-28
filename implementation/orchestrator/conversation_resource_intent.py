@@ -118,7 +118,9 @@ class ReasonedResourceInquiryInterpreter:
             value = raw_value.strip()
             if not value:
                 raise ValueError("resource selector values must be non-empty")
-            if not self._selector_value_is_grounded(text=text, value=value):
+            if not self._selector_value_is_grounded(text=text, value=value) and not self._explicit_scalar_fact_subject(
+                text=text, value=value, requested_facts=requested_facts
+            ):
                 raise ValueError(
                     "resource selector values must be grounded in identifiers explicitly supplied by the human"
                 )
@@ -163,6 +165,33 @@ class ReasonedResourceInquiryInterpreter:
             permission_mode=str(proposed.get("permission_mode", "observe")).strip(),
         )
         return bridge.lower(semantic_request, selector=normalized_selector)
+
+    def _explicit_scalar_fact_subject(self, *, text: str, value: str, requested_facts: list | tuple) -> bool:
+        """Recognize an explicit scalar fact about a named subject, not a collection owner.
+
+        Reuse active governed fact metadata; unknown facts and collection-shaped
+        concepts keep the existing conservative target rule.
+        """
+        if self.fact_resolver is None or len(requested_facts) != 1:
+            return False
+        match = re.fullmatch(
+            r"\s*(?:what|which)\s+(.+?)\s+does\s+(?:the\s+)?"
+            + re.escape(value) + r"\s+have\s*[?.!]?\s*",
+            text, flags=re.IGNORECASE,
+        )
+        if match is None:
+            return False
+        explicit = self.fact_resolver.resolve(match.group(1))
+        proposed = self.fact_resolver.resolve(str(requested_facts[0]))
+        return bool(
+            explicit is not None
+            and proposed is not None
+            and explicit.source == "semantic_knowledge_registry"
+            and proposed.source == "semantic_knowledge_registry"
+            and explicit.concept_id is not None
+            and explicit.concept_id == proposed.concept_id
+            and explicit.expected_shape in {"boolean", "capacity", "descriptive_string", "integer_count", "timestamp"}
+        )
 
     @classmethod
     def _selector_value_is_grounded(cls, *, text: str, value: str) -> bool:
