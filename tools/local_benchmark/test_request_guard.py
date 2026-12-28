@@ -2,6 +2,7 @@ import os, threading, unittest, time
 from unittest.mock import MagicMock, patch
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from request_guard import request, LocalReviewTransport
+from jason_runtime.ticket_worker_readback import process_identity
 import request_guard
 class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
@@ -50,7 +51,7 @@ class Tests(unittest.TestCase):
         self.assertEqual(self.call(timeout=3),{'ok':True})
 
     def test_review_transport_uses_verified_loopback_and_rejects_redirect(self):
-        t=LocalReviewTransport(pid=os.getpid(),port=self.s.server_port,abort=self.abort)
+        t=LocalReviewTransport(pid=os.getpid(),port=self.s.server_port,abort=self.abort,expected_identity=process_identity())
         args=dict(method='POST',url=f'http://127.0.0.1:{self.s.server_port}/api/chat',
                   headers={'Content-Type':'application/json'},json={'model':'fixture'},timeout_seconds=2)
         self.assertEqual(t.request(**args),{'message':{'content':'{}'}})
@@ -58,7 +59,7 @@ class Tests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError,'status'): t.request(**args)
 
     def test_review_transport_rejects_other_destinations_and_headers_before_connect(self):
-        t=LocalReviewTransport(pid=os.getpid(),port=self.s.server_port,abort=self.abort)
+        t=LocalReviewTransport(pid=os.getpid(),port=self.s.server_port,abort=self.abort,expected_identity=process_identity())
         args=dict(method='POST',url=f'http://127.0.0.1:{self.s.server_port}/api/chat',
                   headers={'Content-Type':'application/json'},json={'model':'fixture'},timeout_seconds=2)
         for changes in ({'url':'http://example.test/api/chat'}, {'url':args['url']+'?x=1'},
@@ -67,10 +68,19 @@ class Tests(unittest.TestCase):
         self.assertFalse(self.s.received.is_set())
 
     def test_review_transport_never_sends_to_unverified_listener(self):
-        t=LocalReviewTransport(pid=999999999,port=self.s.server_port,abort=self.abort)
+        t=LocalReviewTransport(pid=999999999,port=self.s.server_port,abort=self.abort,
+                               expected_identity={'pid':999999999,'start_ticks':1,'boot_id':'fixture'})
         with self.assertRaisesRegex(RuntimeError,'ownership not established'):
             t.request(method='POST',url=f'http://127.0.0.1:{self.s.server_port}/api/chat',
                       headers={'Content-Type':'application/json'},json={'model':'fixture'},timeout_seconds=.1)
+        self.assertFalse(self.s.received.is_set())
+
+    def test_review_transport_rejects_reused_process_generation_before_send(self):
+        identity=process_identity(); identity['start_ticks']+=1
+        t=LocalReviewTransport(pid=os.getpid(),port=self.s.server_port,abort=self.abort,expected_identity=identity)
+        with self.assertRaisesRegex(RuntimeError,'identity changed'):
+            t.request(method='POST',url=f'http://127.0.0.1:{self.s.server_port}/api/chat',
+                      headers={'Content-Type':'application/json'},json={'model':'fixture'},timeout_seconds=2)
         self.assertFalse(self.s.received.is_set())
     def test_cancel_after_connect_timeout(self):
         self.s.mode='stall'
