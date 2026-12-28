@@ -39,12 +39,14 @@ def test_fixed_argv_exact_private_finite_launch(plan):
     assert argv[-1] == "jason-mcp" and "/usr/bin/timeout" in argv
     assert int(argv[-2].removesuffix("s")) <= 3600
     assert not any("/opt/jason/bootstrap" in arg for arg in argv)
+    assert not any("autotask" in arg.lower() for arg in argv)
     assert not any(arg.startswith("type=bind,src=/run/docker.sock") for arg in argv)
     assert "com.teamaot.jason.isolated-claim=" + REFERENCE["claim_id"] in argv
 
 
 @pytest.mark.parametrize("mutator", [
     lambda m: m["mounts"].append(dict(source="/", target="/host", read_only=False)),
+    lambda m: m["mounts"].append(dict(source="/opt/jason/bootstrap/secrets/openbao/autotask-read-approle", target="/run/jason-preprod-secrets/openbao/autotask-read-only", read_only=True)),
     lambda m: m["environment"].update(DOCKER_HOST="tcp://production.invalid:2375"),
     lambda m: m.update(host_bind="0.0.0.0"),
     lambda m: m.update(image="latest"),
