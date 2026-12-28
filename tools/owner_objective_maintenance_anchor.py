@@ -69,6 +69,11 @@ MAINTENANCE_ACTION_SCOPES = (
      "title": "Activate exact bounded engineering reviewer",
      "component_id": "coordinated-release", "capability_name": "release.production.native.promote",
      "capability_version": "2.0.0"},
+    {"action_id": "RESTORE-EXACT-RUNTIME-DNSFILTER-MOUNT",
+     "scope_schema_id": "runtime-dnsfilter-mount-recovery-v1",
+     "title": "Recover one exact stale Runtime credential mount",
+     "component_id": "coordinated-release", "capability_name": "release.production.native.promote",
+     "capability_version": "2.0.0"},
     {"action_id": "RESTORE-EXACT-ROOT-BREAKER-RECOVERY-TIMER",
      "scope_schema_id": "root-breaker-recovery-timer-release-v1",
      "title": "Install exactly the approved Root breaker recovery timer pair",
@@ -107,6 +112,8 @@ ANCHOR_EXTENSION_FILES = (
     "tools/parallel_development_install.py",
     "tools/install_support_repair_host_worker.py",
     "tools/owner_objective_root_breaker_timer_release.py",
+    "tools/dnsfilter_runtime_recovery_contract.py",
+    "tools/owner_objective_root_runtime_remount.py",
     "implementation/kernel/native_release_selection.py",
 )
 
@@ -606,6 +613,10 @@ def production_handler(action, schema):
             "RESTORE-EXACT-ROOT-BREAKER-RECOVERY-TIMER",
             "root-breaker-recovery-timer-release-v1"):
         from tools import owner_objective_root_breaker_timer_release as domain
+        return domain, domain.review_activation, domain.dispatch_activation_handoff
+    if (action, schema) == ("RESTORE-EXACT-RUNTIME-DNSFILTER-MOUNT",
+                            "runtime-dnsfilter-mount-recovery-v1"):
+        from tools import owner_objective_root_runtime_remount as domain
         return domain, domain.review_activation, domain.dispatch_activation_handoff
     raise PermissionError("OBJECTIVE_EXACT_PRODUCTION_ACTION_REQUIRED")
 
