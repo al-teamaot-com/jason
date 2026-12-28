@@ -391,20 +391,34 @@ class FinancialDocumentDiscoveryMaintenance:
             return False
         if self._resume_approved_vendor(policy):
             return True
-        local = self.now().astimezone(ZoneInfo(policy["daily_scan"]["timezone"]))
+        return self._run_due(policy, immediate=False) is not None
+
+    def run_now(self) -> Mapping[str, Any] | None:
+        """Run the usual complete prior-local-day scan without waiting for 5 PM.
+
+        This is a worker entrypoint, not an authorization or remote API.
+        All provider reads still pass through the existing governed port.
+        """
+        policy = self._policy()
+        if policy["enabled"] is not True:
+            raise PermissionError("financial document discovery is disabled")
+        return self._run_due(policy, immediate=True)
+
+    def _run_due(self, policy: Mapping[str, Any], *, immediate: bool) -> Mapping[str, Any] | None:
+        now = self.now()
+        local = now.astimezone(ZoneInfo(policy["daily_scan"]["timezone"]))
         local_day = local.date().isoformat()
-        if local.hour < policy["daily_scan"]["hour"] or self._completed_day == local_day:
-            return False
-        if self._next_attempt_at is not None and self.now() < self._next_attempt_at:
-            return False
-        # The existing auxiliary ticks every 0.5 seconds. A failed provider
-        # read must not retry in a tight loop or suppress the entire next day.
-        self._next_attempt_at = self.now() + timedelta(minutes=15)
+        if (not immediate and local.hour < policy["daily_scan"]["hour"]) or self._completed_day == local_day:
+            return None
+        if self._next_attempt_at is not None and now < self._next_attempt_at:
+            return None
+        # Preserve the shared daily window and retry throttle for both callers.
+        self._next_attempt_at = now + timedelta(minutes=15)
         previous = local.date() - timedelta(days=1)
         tz = local.tzinfo
         begin = datetime(previous.year, previous.month, previous.day, tzinfo=tz)
         finish = begin + timedelta(days=1)
-        self.run_once(start=begin.astimezone(timezone.utc).isoformat(),
-                      end=finish.astimezone(timezone.utc).isoformat())
+        report = self.run_once(start=begin.astimezone(timezone.utc).isoformat(),
+                               end=finish.astimezone(timezone.utc).isoformat())
         self._completed_day = local_day
-        return True
+        return report

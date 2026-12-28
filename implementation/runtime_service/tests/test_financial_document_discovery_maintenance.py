@@ -412,3 +412,37 @@ def test_recipient_approval_poll_is_bounded_in_shared_auxiliary_loop(tmp_path):
     assert m.tick() is False
     assert m.tick() is False
     assert len(polls) == 1
+
+
+def test_immediate_scan_uses_same_window_and_no_second_daily_scan(tmp_path):
+    m, reads, state, _ = worker(tmp_path)
+    clock = [datetime(2026, 12, 9, 19, 30, tzinfo=timezone.utc)]
+    m.now = lambda: clock[0]
+    assert m.tick() is False
+    assert m.run_now()["coverage_complete"] is True
+    queries = [args for cap, args in reads.calls if cap == "communication.mail.message.search"]
+    assert len(queries) == 1
+    assert queries[0]["received_after"] == "2026-12-08T05:00:00+00:00"
+    assert state.verify_event_chain() is True
+    clock[0] = datetime(2026, 12, 9, 22, 30, tzinfo=timezone.utc)
+    assert m.tick() is False
+    assert m.run_now() is None
+    assert len([args for cap, args in reads.calls if cap == "communication.mail.message.search"]) == 1
+
+
+def test_immediate_scan_disabled_stays_denied(tmp_path):
+    m, reads, _, _ = worker(tmp_path, enabled=False)
+    with pytest.raises(PermissionError, match="disabled"):
+        m.run_now()
+    assert reads.calls == []
+
+
+def test_immediate_scan_preserves_retry_throttle(tmp_path):
+    m, _, _, _ = worker(tmp_path)
+    clock = [datetime(2026, 12, 9, 19, 30, tzinfo=timezone.utc)]
+    m.now = lambda: clock[0]
+    with patch.object(m, "run_once", side_effect=RuntimeError("controlled failure")) as run:
+        with pytest.raises(RuntimeError, match="controlled failure"):
+            m.run_now()
+        assert m.run_now() is None
+        assert run.call_count == 1
