@@ -3,7 +3,7 @@ import copy
 import unittest
 from datetime import datetime, timezone, timedelta
 
-from tools import dnsfilter_runtime_recovery_contract as c
+from tools import owner_objective_root_runtime_remount as c
 
 
 class RuntimeRemountContractTests(unittest.TestCase):

@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
+import re
 import os
 from pathlib import Path
 import stat
@@ -19,19 +20,111 @@ from tools import owner_objective_current_install_plan as p
 from tools import owner_objective_current_install as install
 from tools import owner_objective_authority_enrollment as owner
 from tools import owner_objective_ticket_core_release as release
-from tools import dnsfilter_runtime_recovery_contract as c
 from tools.pmv4_host_release_guard import PROTECTED_CONTROL, PROTECTED_DRIFT
+
+RUNTIME = "jason-runtime"
+PEERS = ("jason-mcp-pilot", "jason-teams-gateway", "jason-pmv4-ticket-core")
+SOURCE = "/var/lib/jason/runtime-secrets/openbao/dnsfilter-read-approle/secret-id"
+DEST = "/run/jason-secrets/openbao/dnsfilter/secret_id"
+PROBLEM = {"kind": "failed_user_unit", "state": "failed",
+           "unit": "jason-dnsfilter-boundary-reconcile.service"}
+HEX64 = re.compile(r"[0-9a-f]{64}\Z")
+SHA = re.compile(r"[0-9a-f]{40}\Z")
+
+
+def need(ok, code):
+    if not ok:
+        raise PermissionError("RUNTIME_REMOUNT_" + code)
+
+
+def _hex(value):
+    return type(value) is str and HEX64.fullmatch(value) is not None
+
+
+def protected_state(control, drift, *, rollback_sha, manifest_sha256, now):
+    """Permit only the observed drift-only incident, not a failed release."""
+    lkg = (control.get("last_known_good") or {}).get("manifest") or {}
+    breaker = control.get("circuit_breaker") or {}
+    need(type(rollback_sha) is str and SHA.fullmatch(rollback_sha)
+         and lkg.get("revision") == rollback_sha
+         and lkg.get("runtime_revision") == rollback_sha
+         and lkg.get("mcp_revision") == rollback_sha
+         and lkg.get("complete") is True and _hex(manifest_sha256),
+         "EXACT_LKG_REQUIRED")
+    need(breaker.get("state") == "open"
+         and breaker.get("source") == "production_drift_watchdog"
+         and breaker.get("reason") == "continuous_production_drift_detected"
+         and type(breaker.get("opened_at")) is str
+         and bool(breaker["opened_at"])
+         and breaker.get("problem_count") == 1
+         and breaker.get("problem_kinds") == ["failed_user_unit"],
+         "EXACT_DRIFT_BREAKER_REQUIRED")
+    need(drift.get("status") == "drift_detected"
+         and drift.get("problems") == [PROBLEM], "EXACT_SINGLE_DRIFT_REQUIRED")
+    observed = datetime.fromisoformat(drift["observed_at"].replace("Z", "+00:00"))
+    need(observed.tzinfo is not None and now.tzinfo is not None
+         and 0 <= (now - observed).total_seconds() <= 120, "FRESH_DRIFT_REQUIRED")
+    # Watchdog refresh timestamps change on every sample. The immutable LKG,
+    # cause, exact problem and containers/mount observations bind the incident.
+    return {"revision": rollback_sha, "lkg_manifest_sha256": manifest_sha256,
+            "state": "open", "source": breaker["source"],
+            "reason": breaker["reason"], "opened_at": breaker["opened_at"],
+            "problem": dict(PROBLEM)}
+
+
+def verify_before(before):
+    need(type(before) is dict and set(before) == {
+        "protected", "runtime", "peers", "host_inode", "mounted_inode"
+    }, "EXACT_OBSERVATION")
+    runtime = before["runtime"]
+    need(type(runtime) is dict and set(runtime) == {
+        "id", "image", "config_sha256", "started_at"
+    } and _hex(runtime["id"]) and isinstance(runtime["image"], str)
+        and runtime["image"].startswith("sha256:") and _hex(runtime["image"][7:])
+        and _hex(runtime["config_sha256"]) and isinstance(runtime["started_at"], str)
+        and bool(runtime["started_at"]), "EXACT_RUNTIME")
+    need(type(before["peers"]) is dict and set(before["peers"]) == set(PEERS),
+         "EXACT_PEERS")
+    for peer in before["peers"].values():
+        need(type(peer) is dict and set(peer) == set(runtime)
+             and _hex(peer["id"]) and isinstance(peer["image"], str)
+             and peer["image"].startswith("sha256:") and _hex(peer["image"][7:])
+             and _hex(peer["config_sha256"]) and bool(peer["started_at"]),
+             "PEER_IDENTITY")
+    for key in ("host_inode", "mounted_inode"):
+        value = before[key]
+        need(type(value) is list and len(value) == 5 and
+             all(type(v) is int and v >= 0 for v in value)
+             and value[1] > 0 and value[4] > 0, "INODE_METADATA")
+    need(before["host_inode"][:2] != before["mounted_inode"][:2], "STALE_MOUNT_REQUIRED")
+    return before
+
+
+def verify_after(before, after):
+    """One restart may change Runtime start time and its live inode only."""
+    verify_before(before)
+    need(set(after) == set(before), "EXACT_AFTER")
+    need(after["protected"] == before["protected"], "PROTECTED_STATE_CHANGED")
+    need(after["peers"] == before["peers"], "PEER_CHANGED")
+    need(after["host_inode"] == before["host_inode"]
+         and after["mounted_inode"] == before["host_inode"], "MOUNT_NOT_RESTORED")
+    old, new = before["runtime"], after["runtime"]
+    need(type(new) is dict and set(new) == set(old)
+         and all(new[k] == old[k] for k in ("id", "image", "config_sha256"))
+         and isinstance(new["started_at"], str) and new["started_at"]
+         and new["started_at"] != old["started_at"], "SAME_CONTAINER_RESTART_REQUIRED")
+    return True
+
 
 ACTION = "RESTORE-EXACT-RUNTIME-DNSFILTER-MOUNT"
 SCHEMA = "runtime-dnsfilter-mount-recovery-v1"
 COMPONENT = "coordinated-release"
 CONTRACT = ("release.production.native.promote", "2.0.0")
 IMPLEMENTATION = "tools/owner_objective_root_runtime_remount.py"
-PRIMITIVE = "tools/dnsfilter_runtime_recovery_contract.py"
 CONTROL = PROTECTED_CONTROL
 DRIFT = PROTECTED_DRIFT
 CHANNEL = Path("/etc/jason-owner-release/normal-release-policy/deployment.json")
-SOURCE = Path(c.SOURCE)
+SOURCE_PATH = Path(SOURCE)
 
 
 def digest(value):
@@ -40,7 +133,7 @@ def digest(value):
 
 def admission(pins):
     from tools.owner_objective_anchor_successor import admitted_action
-    c.need({IMPLEMENTATION, PRIMITIVE, "tools/pmv4_host_release_guard.py"}
+    need({IMPLEMENTATION, "tools/pmv4_host_release_guard.py"}
            .issubset(pins.get("files_sha256", {})), "PINNED_SOURCE_CLOSURE")
     return admitted_action(pins, ACTION, SCHEMA, contract=CONTRACT,
                            component_id=COMPONENT)
@@ -65,8 +158,8 @@ class RemountPlan:
                 "owner_policy_sha256": sha256(self.owner_policy).hexdigest(),
                 "native_config_sha256": sha256(self.native_config).hexdigest(),
                 "channel_sha256": sha256(self.channel).hexdigest(),
-                "runtime": c.RUNTIME, "source_path": c.SOURCE,
-                "mount_destination": c.DEST, "before": self.before,
+                "runtime": RUNTIME, "source_path": SOURCE,
+                "mount_destination": DEST, "before": self.before,
                 "maximum_restarts": 1, "container_replacement_allowed": False,
                 "credential_mutation_allowed": False, "provider_mutation_allowed": False,
                 "breaker_mutation_allowed": False, "standing_authority": False,
@@ -78,17 +171,17 @@ class RemountPlan:
 
 
 def validate_plan(plan):
-    c.need(type(plan) is RemountPlan
-           and all(type(v) is str and c.SHA.fullmatch(v) for v in (
+    need(type(plan) is RemountPlan
+           and all(type(v) is str and SHA.fullmatch(v) for v in (
                plan.source_sha, plan.reviewed_sha, plan.rollback_sha))
            and plan.source_sha != plan.rollback_sha, "EXACT_REVIEWED_SOURCE")
-    c.verify_before(plan.before)
-    c.need(plan.before["protected"]["revision"] == plan.rollback_sha,
+    verify_before(plan.before)
+    need(plan.before["protected"]["revision"] == plan.rollback_sha,
            "EXACT_LKG_ROLLBACK")
     policy = owner.owner_from(plan.owner_policy)
     cfg = json.loads(plan.native_config)
     channel = json.loads(plan.channel)
-    c.need(cfg.get("owner_oid") == policy.owner_oid
+    need(cfg.get("owner_oid") == policy.owner_oid
            and cfg.get("owner_identity_id") == policy.owner_principal
            and cfg.get("tenant_id") == policy.tenant
            and cfg.get("production_release_contract_version") == "2.0.0"
@@ -127,12 +220,12 @@ class SignedRemountDecision(owner.SignedAuthorityEnrollmentDecision):
 
 def _trusted_source_inode():
     """No secret read. Root leaf under an untrusted parent is NOT custody."""
-    for parent in SOURCE.parents:
+    for parent in SOURCE_PATH.parents:
         meta = parent.lstat()
-        c.need(stat.S_ISDIR(meta.st_mode) and meta.st_uid == 0
+        need(stat.S_ISDIR(meta.st_mode) and meta.st_uid == 0
                and meta.st_mode & 0o022 == 0, "UNTRUSTED_CREDENTIAL_PARENT")
-    meta = SOURCE.lstat()
-    c.need(stat.S_ISREG(meta.st_mode) and meta.st_uid == 0
+    meta = SOURCE_PATH.lstat()
+    need(stat.S_ISREG(meta.st_mode) and meta.st_uid == 0
            and meta.st_gid == 1000 and stat.S_IMODE(meta.st_mode) == 0o640
            and meta.st_nlink == 1 and meta.st_size > 0, "CREDENTIAL_SOURCE_CUSTODY")
     return [meta.st_dev, meta.st_ino, meta.st_mtime_ns, meta.st_ctime_ns, meta.st_size]
@@ -140,7 +233,7 @@ def _trusted_source_inode():
 
 def _identity(row):
     state = row["State"]
-    c.need(state.get("Running") is True
+    need(state.get("Running") is True
            and (state.get("Health") or {}).get("Status") in (None, "healthy"),
            "UNHEALTHY_PROTECTED_COMPONENT")
     # Secret-bearing environment/config stays in process; only an aggregate
@@ -156,40 +249,40 @@ class RemountHost(release.TicketCoreReleaseHost):
         from tools import owner_objective_maintenance_anchor as anchor
         pins, _ = anchor.verify_anchor()
         admission(pins)
-        c.need(not anchor.RECOVERY_ONLY, "SELECTED_GENERATION_REQUIRED")
+        need(not anchor.RECOVERY_ONLY, "SELECTED_GENERATION_REQUIRED")
         if execution:
-            c.need(anchor.state_is_own_executor(p), "FIXED_ROOT_EXECUTOR_REQUIRED")
+            need(anchor.state_is_own_executor(p), "FIXED_ROOT_EXECUTOR_REQUIRED")
         return pins
 
     def _observe(self, rollback):
         health = self.guard.core_health_evidence()
-        c.need(health["source_sha"] == rollback, "CURRENT_LKG_SOURCE")
+        need(health["source_sha"] == rollback, "CURRENT_LKG_SOURCE")
         control = json.loads(install.read(CONTROL, 0, 0o600, fixed_read=True))
         drift = json.loads(install.read(DRIFT, 0, 0o600, fixed_read=True))
-        protected = c.protected_state(
+        protected = protected_state(
             control, drift, rollback_sha=rollback,
             manifest_sha256=digest(control["last_known_good"]["manifest"]),
             now=datetime.now(timezone.utc))
-        row = self._container(c.RUNTIME)
-        mounts = [m for m in row["Mounts"] if m["Destination"] == c.DEST]
-        c.need(len(mounts) == 1 and mounts[0].get("Type") == "bind"
-               and mounts[0].get("RW") is False and mounts[0].get("Source") == c.SOURCE,
+        row = self._container(RUNTIME)
+        mounts = [m for m in row["Mounts"] if m["Destination"] == DEST]
+        need(len(mounts) == 1 and mounts[0].get("Type") == "bind"
+               and mounts[0].get("RW") is False and mounts[0].get("Source") == SOURCE,
                "EXACT_READONLY_BIND_REQUIRED")
         pid = row["State"]["Pid"]
-        c.need(type(pid) is int and pid > 0
+        need(type(pid) is int and pid > 0
                and row["State"]["Health"]["Status"] == "healthy", "RUNTIME_HEALTH")
         first = _trusted_source_inode()
-        live = Path("/proc/" + str(pid) + "/root" + c.DEST).stat()
-        c.need(stat.S_ISREG(live.st_mode) and _trusted_source_inode() == first,
+        live = Path("/proc/" + str(pid) + "/root" + DEST).stat()
+        need(stat.S_ISREG(live.st_mode) and _trusted_source_inode() == first,
                "SOURCE_CHANGED_DURING_OBSERVATION")
         return {"protected": protected, "runtime": _identity(row),
-                "peers": {name: _identity(self._container(name)) for name in c.PEERS},
+                "peers": {name: _identity(self._container(name)) for name in PEERS},
                 "host_inode": first, "mounted_inode": [live.st_dev, live.st_ino, live.st_mtime_ns, live.st_ctime_ns, live.st_size]}
 
     def inspect(self, *, rollback_sha):
         from tools import owner_objective_maintenance_anchor as anchor
         pins = self.boundary_pins()
-        c.need(os.geteuid() == 0 and pins["source_sha"] == self.candidate,
+        need(os.geteuid() == 0 and pins["source_sha"] == self.candidate,
                "ROOT_EXACT_SOURCE_REQUIRED")
         anchor.verify_review_source(p, self.candidate, self.reviewed)
         plan = RemountPlan(self.candidate, self.reviewed, rollback_sha,
@@ -209,23 +302,23 @@ class RemountHost(release.TicketCoreReleaseHost):
 
     def _assert_original(self, plan, reference):
         self.boundary_pins(execution=True)
-        c.need(self._held and self.plan == plan and self._own_reference == reference,
+        need(self._held and self.plan == plan and self._own_reference == reference,
                "ORIGINAL_LOCKED_SIGNED_CONTEXT")
-        c.need(install.read(p.OWNER_POLICY, 0, 0o444, fixed_read=True) == plan.owner_policy
+        need(install.read(p.OWNER_POLICY, 0, 0o444, fixed_read=True) == plan.owner_policy
                and install.read(p.CONFIG, 0, 0o600, fixed_read=True) == plan.native_config
                and install.read(CHANNEL, 0, 0o644, fixed_read=True) == plan.channel,
                "PROTECTED_POLICY_CHANGED")
 
     def restart_signed_once(self, plan, decision, reference):
-        c.need(type(decision) is SignedRemountDecision and self._held and self.plan == plan,
+        need(type(decision) is SignedRemountDecision and self._held and self.plan == plan,
                "EXACT_SIGNED_DECISION_REQUIRED")
         authorized = decision.authorize(plan, boundary_pins=self.boundary_pins(execution=True),
             native_preflight=lambda ref: ref == reference and
                 self.inspect(rollback_sha=plan.rollback_sha).scope() == plan.scope())
-        c.need(authorized == reference, "ORIGINAL_OWNER_CLAIM_CHANGED")
+        need(authorized == reference, "ORIGINAL_OWNER_CLAIM_CHANGED")
         self._own_reference = authorized
         self._assert_original(plan, reference)
-        c.need(not os.path.lexists(self._path(plan, "intent"))
+        need(not os.path.lexists(self._path(plan, "intent"))
                and not os.path.lexists(self._path(plan, "restart-ack"))
                and not os.path.lexists(self._path(plan, "result"))
                and self.inspect(rollback_sha=plan.rollback_sha).scope() == plan.scope(),
@@ -234,9 +327,9 @@ class RemountHost(release.TicketCoreReleaseHost):
         # The only effect, bound to the exact signed container ID. Never called
         # when an intent already exists. A CLI timeout is an uncertain effect.
         self._docker("restart", "--time", "20", plan.before["runtime"]["id"], timeout=85)
-        current = self._container(c.RUNTIME)
+        current = self._container(RUNTIME)
         started = current["State"]["StartedAt"]
-        c.need(current["Id"] == plan.before["runtime"]["id"]
+        need(current["Id"] == plan.before["runtime"]["id"]
                and current["Image"] == plan.before["runtime"]["image"]
                and started != plan.before["runtime"]["started_at"], "RESTART_ACK_IDENTITY")
         self._record(plan, "restart-ack",
@@ -245,28 +338,28 @@ class RemountHost(release.TicketCoreReleaseHost):
 
     def native_readback(self, plan, reference):
         self._assert_original(plan, reference)
-        c.need(self._read_record(plan, "intent") == self._intent(plan, reference),
+        need(self._read_record(plan, "intent") == self._intent(plan, reference),
                "ORIGINAL_INTENT_CHANGED")
-        c.need(os.path.lexists(self._path(plan, "restart-ack")),
+        need(os.path.lexists(self._path(plan, "restart-ack")),
                "UNCERTAIN_RESTART_NO_RETRY")
         ack = self._read_record(plan, "restart-ack")
-        c.need(set(ack) == {"scope_sha256", "claim_id", "started_at"}
+        need(set(ack) == {"scope_sha256", "claim_id", "started_at"}
                and ack["scope_sha256"] == plan.digest
                and ack["claim_id"] == reference["claim_id"], "SIGNED_RESTART_ACK")
         deadline = time.monotonic() + 90
         while True:
-            row = self._container(c.RUNTIME)
-            c.need(row["Id"] == plan.before["runtime"]["id"]
+            row = self._container(RUNTIME)
+            need(row["Id"] == plan.before["runtime"]["id"]
                    and row["Image"] == plan.before["runtime"]["image"]
                    and row["State"]["StartedAt"] == ack["started_at"],
                    "ACKNOWLEDGED_RUNTIME_CHANGED")
             if (row["State"].get("Health") or {}).get("Status") == "healthy":
                 break
-            c.need(time.monotonic() < deadline, "RUNTIME_HEALTH_TIMEOUT_NO_RETRY")
+            need(time.monotonic() < deadline, "RUNTIME_HEALTH_TIMEOUT_NO_RETRY")
             time.sleep(2)
         after = self._observe(plan.rollback_sha)
-        c.verify_after(plan.before, after)
-        c.need(after["runtime"]["started_at"] == ack["started_at"], "RESTART_ACK_CHANGED")
+        verify_after(plan.before, after)
+        need(after["runtime"]["started_at"] == ack["started_at"], "RESTART_ACK_CHANGED")
         self._record(plan, "result", {"scope_sha256": plan.digest,
             "claim_id": reference["claim_id"], "after": after})
         return owner.native_receipt(plan, reference)
@@ -281,7 +374,7 @@ def review_activation(candidate, reviewed, rollback):
 
 def exact_before_scope(scope, *, handoff_absent=True):
     try:
-        c.need(type(scope) is dict and scope.get("action") == ACTION
+        need(type(scope) is dict and scope.get("action") == ACTION
                and scope.get("scope_schema_id") == SCHEMA, "EXACT_REVIEWED_SCOPE")
         if os.path.lexists(p.LEDGER / (digest(scope) + ".intent.json")):
             return False
@@ -298,15 +391,15 @@ def retained_plan(scope):
         scope["rollback_sha"], install.read(p.OWNER_POLICY, 0, 0o444, fixed_read=True),
         install.read(p.CONFIG, 0, 0o600, fixed_read=True),
         install.read(CHANNEL, 0, 0o644, fixed_read=True), scope["before"]))
-    c.need(plan.scope() == scope, "ORIGINAL_SCOPE_CHANGED")
+    need(plan.scope() == scope, "ORIGINAL_SCOPE_CHANGED")
     return plan
 
 
 def dispatch_activation_handoff(pins, body):
     admission(pins)
-    c.need(type(body) is dict and set(body) == {"scope_sha256", "reference"}
+    need(type(body) is dict and set(body) == {"scope_sha256", "reference"}
            and type(body["scope_sha256"]) is str
-           and c.HEX64.fullmatch(body["scope_sha256"]), "ORIGINAL_SIGNED_HANDOFF")
+           and HEX64.fullmatch(body["scope_sha256"]), "ORIGINAL_SIGNED_HANDOFF")
     reference = owner.reference_fields(body["reference"])
     from tools import owner_objective_maintenance_anchor as anchor
     from tools import owner_objective_root_worker as worker
@@ -314,7 +407,7 @@ def dispatch_activation_handoff(pins, body):
     from tools.scoped_backport_coordinated_host import verify_installed_policy
     cfg, store, _ = anchor.context(p, pins)
     offer = store.reviewed_offer(COMPONENT)
-    c.need(offer is not None and offer["scope"].get("action") == ACTION
+    need(offer is not None and offer["scope"].get("action") == ACTION
            and offer["scope"].get("scope_schema_id") == SCHEMA
            and digest(offer["scope"]) == body["scope_sha256"],
            "EXACT_REVIEWED_OFFER")
@@ -324,7 +417,7 @@ def dispatch_activation_handoff(pins, body):
     plan = retained_plan(scope) if retained else host.inspect(rollback_sha=scope["rollback_sha"])
     host.plan = plan
     reviewed = profile(plan)
-    c.need(plan.scope() == scope and reviewed.material() == offer["profile"]
+    need(plan.scope() == scope and reviewed.material() == offer["profile"]
            and reviewed.sha256 == offer["profile_sha256"], "REVIEWED_TEAMS_SCOPE_CHANGED")
     worker.TRUSTED = Path(__file__).parents[1]
     authenticator, machines = worker.gateway_verifier(cfg, pins["files_sha256"])
@@ -342,7 +435,7 @@ def dispatch_activation_handoff(pins, body):
     with host.lock():
         if retained:
             original, prior = decision.retained(plan)
-            c.need(original == reference and (prior is None or prior.get("status") == "verified"),
+            need(original == reference and (prior is None or prior.get("status") == "verified"),
                    "ORIGINAL_RETAINED_CLAIM_CHANGED")
             host._own_reference = original
         else:
@@ -350,9 +443,9 @@ def dispatch_activation_handoff(pins, body):
         # Even on retained claims, independently observe the exact acknowledged
         # state before completing; never dispatch another restart.
         if retained and prior is not None:
-            c.need(host.native_readback(plan, reference) == prior, "TERMINAL_READBACK_CHANGED")
+            need(host.native_readback(plan, reference) == prior, "TERMINAL_READBACK_CHANGED")
         decision.complete(plan, native_readback=lambda ref: host.native_readback(plan, ref))
-    c.need(owner.document(install.read(p.ANCHOR_HANDOFF, 0, 0o400)) == body,
+    need(owner.document(install.read(p.ANCHOR_HANDOFF, 0, 0o400)) == body,
            "ORIGINAL_HANDOFF_CHANGED")
     p.ANCHOR_HANDOFF.unlink()
     install.sync(p.ANCHOR_HANDOFF.parent)

@@ -112,7 +112,6 @@ ANCHOR_EXTENSION_FILES = (
     "tools/parallel_development_install.py",
     "tools/install_support_repair_host_worker.py",
     "tools/owner_objective_root_breaker_timer_release.py",
-    "tools/dnsfilter_runtime_recovery_contract.py",
     "tools/owner_objective_root_runtime_remount.py",
     "implementation/kernel/native_release_selection.py",
 )
