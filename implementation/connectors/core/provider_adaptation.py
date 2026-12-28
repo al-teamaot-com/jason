@@ -72,6 +72,10 @@ class BoundedCollectionReadAdapter:
             return AdaptationResult(payload=current)
 
         declared_total = self._declared_total(page_details.get("totalCount")) or 0
+        if complete and declared_total > self.max_items:
+            raise ProviderEvidenceInconsistentError(
+                f"provider collection exceeds bounded limit of {self.max_items} items"
+            )
         initial_count = len(collection)
 
         observation: AdaptationObservation | None = None
