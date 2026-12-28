@@ -231,3 +231,28 @@ def test_recovery_cannot_turn_changed_total_into_complete_coverage(total, items)
             payload=initial, collection_key="sites", request_arguments={},
             probe=lambda _: recovered, complete=True,
         )
+
+
+@pytest.mark.parametrize("first_count", [0, 1, 3])
+def test_complete_read_rejects_declared_total_over_item_limit_before_probing(first_count):
+    calls = []
+    first = {"items": [{"id": n} for n in range(first_count)], "pageDetails": {
+        "totalCount": 3, "nextPageUrl": "https://provider.example/items?max=2&page=1"
+    }}
+    with pytest.raises(ProviderEvidenceInconsistentError, match="exceeds bounded limit"):
+        BoundedCollectionReadAdapter(max_items=2).recover(
+            payload=first, collection_key="items", request_arguments={},
+            probe=lambda args: calls.append(args), complete=True,
+        )
+    assert calls == []
+
+
+def test_complete_read_accepts_exact_item_limit():
+    payload = {"items": [{"id": 1}, {"id": 2}],
+               "pageDetails": {"totalCount": 2, "nextPageUrl": None}}
+    result = BoundedCollectionReadAdapter(max_items=2).recover(
+        payload=payload, collection_key="items", request_arguments={},
+        probe=lambda _: None, complete=True,
+    )
+    assert result.observation.complete is True
+    assert len(result.payload["items"]) == 2
