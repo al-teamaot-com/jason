@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Mapping
 
+from .dynamic_capability_catalog import _structural_contract
+
 from .open_world_schema import (
     DiscoveredField,
     DiscoveredResourceSchema,
@@ -24,6 +26,7 @@ class OpenWorldResourceDiscovery:
     capabilities: Any
     providers: Any
     include_pilot: bool = True
+    broker: Any = None
 
     def discover(
         self,
@@ -37,6 +40,20 @@ class OpenWorldResourceDiscovery:
         )
 
         resources = []
+        broker_contracts = {}
+        broker_capability_contracts = {}
+        if self.broker is not None:
+            for view in self.broker.list_integrations():
+                if not view.operational:
+                    continue
+                for resource in view.resources:
+                    for item in resource.operations:
+                        if item.read_only is not True:
+                            continue
+                        key = (view.provider_id, item.capability_name, resource.resource_type, item.kind.value)
+                        broker_contracts.setdefault(key, []).append((resource, item))
+                        cap_key = (view.provider_id, item.capability_name, item.kind.value)
+                        broker_capability_contracts.setdefault(cap_key, []).append((resource, item))
 
         for capability in self.capabilities.list_all():
             lifecycle = str(
@@ -60,6 +77,13 @@ class OpenWorldResourceDiscovery:
                 continue
 
             metadata = capability.metadata
+
+            # Invalid selector policies cannot be treated as an unrestricted
+            # selector. Use the same contract validation as capability offers.
+            try:
+                structural = _structural_contract(metadata)
+            except ValueError:
+                continue
 
             if not _truthy(
                 metadata.get(
@@ -117,29 +141,7 @@ class OpenWorldResourceDiscovery:
                 )
             )
 
-            raw_selector_policy = metadata.get(
-                "selector_source_policy",
-                {}
-            )
-
-            selector_source_policy = ()
-
-            if isinstance(
-                raw_selector_policy,
-                Mapping,
-            ):
-                selector_source_policy = tuple(
-                    (
-                        str(key).strip(),
-                        str(value).strip(),
-                    )
-                    for key, value
-                    in raw_selector_policy.items()
-                    if (
-                        str(key).strip()
-                        and str(value).strip()
-                    )
-                )
+            declared_policy = structural.get("selector_source_policy", {})
 
             raw_filter_bindings = metadata.get(
                 "query_filter_bindings",
@@ -157,16 +159,6 @@ class OpenWorldResourceDiscovery:
                         if field and op and argument:
                             query_filter_bindings.append((field, op, argument))
 
-            collection_supported = (
-                operation == "search"
-                and not _truthy(
-                    metadata.get(
-                        "selector_required",
-                        "true",
-                    )
-                )
-            )
-
             declared_fields = (
                 self._declared_fields(
                     metadata
@@ -175,6 +167,33 @@ class OpenWorldResourceDiscovery:
 
             for provider in backed:
                 for resource_type in resource_types:
+                    matches = broker_contracts.get(
+                        (provider.provider_id, capability.capability_name, resource_type, operation), ()
+                    )
+                    # The registered capability may explicitly require a selector.
+                    # Only fall back to a matching broker's collection contract
+                    # when the capability has no declaration at all.
+                    collection_supported = operation == "search" and (
+                        structural.get("selector_required") is False
+                        or (
+                            "selector_required" not in metadata
+                            and len(matches) == 1
+                            and matches[0][1].collection_supported is True
+                        )
+                    )
+                    policy = dict(declared_policy)
+                    # Resource aliases retain the same selector protections as
+                    # the provider/capability that actually executes them.
+                    capability_matches = broker_capability_contracts.get(
+                        (provider.provider_id, capability.capability_name, operation), ()
+                    )
+                    for broker_resource, broker_operation in capability_matches:
+                        for selector in broker_resource.selectors:
+                            if (selector.name in selector_keys
+                                and selector.name in broker_operation.selector_names
+                                and selector.verified_identity_required
+                                and policy.get(selector.name) != "verified_canonical_only"):
+                                policy[selector.name] = "verified_entity_only"
                     resources.append(
                         DiscoveredResourceSchema(
                             provider_id=(
@@ -195,7 +214,7 @@ class OpenWorldResourceDiscovery:
                             ),
                             fields=declared_fields,
                             selector_source_policy=(
-                                selector_source_policy
+                                tuple(policy.items())
                             ),
                             query_filter_bindings=tuple(
                                 query_filter_bindings
