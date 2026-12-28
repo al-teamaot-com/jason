@@ -393,3 +393,186 @@ def collect(scope, as_of, read):
     report = reconcile(scope, as_of, **evidence)
     report["read_errors"] = errors
     return report
+
+
+@dataclass(frozen=True)
+class ManagedUserScope:
+    """Exact, independently verified client and contract mapping.
+
+    The read adapter must establish these bindings before supplying evidence.
+    A scope is not an authorization or permission grant.
+    """
+    client: str
+    tenant: str
+    company: int
+    contract: int
+    tracking_product: int
+    managed_bundle: int
+
+
+def _positive_id(value):
+    require(count(value) > 0)
+    return value
+
+
+def _supported_contacts(data, scope, as_of):
+    """Count explicit effective tracking associations, not Microsoft seats.
+
+    Contacts and associations are normalized by the governed read adapter;
+    no assumption about the native ContactBillingProductAssociations schema.
+    Complete evidence includes the eligible contacts and their association
+    effective periods, with company and product ownership independently proven.
+    """
+    contacts, associations, active = {}, set(), set()
+    for row in data["contacts"]:
+        key = _positive_id(row["contact_id"])
+        require(_positive_id(row["company_id"]) == scope.company and key not in contacts
+                and type(row["active"]) is bool)
+        contacts[key] = row["active"]
+    for row in data["associations"]:
+        key = _positive_id(row["association_id"])
+        contact = _positive_id(row["contact_id"])
+        require(key not in associations and _positive_id(row["company_id"]) == scope.company
+                and _positive_id(row["product_id"]) == scope.tracking_product and contact in contacts)
+        associations.add(key)
+        start = day(row["start"])
+        end = day(row["end"]) if row["end"] is not None else date.max
+        require(start <= end)
+        if start <= as_of <= end:
+            # Conflicting or duplicate current membership must not silently
+            # become a billing change.
+            require(contact not in active and contacts[contact] is True)
+            active.add(contact)
+    return len(active)
+
+
+def _managed_bundle_units(data, scope, as_of):
+    parent = data["parent"]
+    require(_positive_id(parent["companyID"]) == scope.company
+            and _positive_id(parent["id"]) == scope.contract)
+    require(day(parent["startDate"]) <= as_of <= day(parent["endDate"]))
+    bundles = {}
+    for row in data["bundles"]:
+        key = _positive_id(row["id"])
+        require(_positive_id(row["contractID"]) == scope.contract and key not in bundles)
+        bundles[key] = _positive_id(row["serviceBundleID"])
+    matching = [key for key, bundle in bundles.items() if bundle == scope.managed_bundle]
+    require(len(matching) == 1)
+    current, future = [], []
+    for row in data["bundle_units"]:
+        key = _positive_id(row["contractServiceBundleID"])
+        require(_positive_id(row["contractID"]) == scope.contract and key in bundles
+                and _positive_id(row["serviceBundleID"]) == bundles[key])
+        start, end = day(row["startDate"]), day(row["endDate"])
+        require(start <= end)
+        quantity = count(row["units"])
+        if key != matching[0]:
+            continue
+        if start <= as_of <= end:
+            current.append(quantity)
+        elif start > as_of:
+            future.append((start.isoformat(), quantity))
+    require(len(current) == 1)
+    return current[0], sorted(future)
+
+
+def reconcile_managed_users(scope, as_of, *, microsoft=None, autotask=None):
+    """Read-only managed-user variance; never grant write authority.
+
+    Licensed directory accounts and contact-based managed-user quantities
+    are deliberately separate. The authorized caller supplies independently
+    bound, complete, same-day snapshots. Missing, stale, cross-client or
+    ambiguous evidence is unavailable, never zero. No provider is contacted.
+    """
+    require(isinstance(scope, ManagedUserScope) and type(as_of) is date)
+    identifier(scope.client)
+    require(canonical_uuid(scope.tenant) == scope.tenant)
+    for value in (scope.company, scope.contract, scope.tracking_product, scope.managed_bundle):
+        _positive_id(value)
+    issues = []
+
+    def read(source, snapshot, owner, parse):
+        if (not isinstance(snapshot, Snapshot) or snapshot.complete is not True
+                or snapshot.day != as_of or snapshot.owner != owner):
+            issues.append((source, "missing, stale, incomplete or wrong owner"))
+            return None
+        try:
+            return parse(snapshot.data)
+        except (KeyError, TypeError, ValueError, AttributeError, IndexError, OverflowError):
+            issues.append((source, "invalid or ambiguous evidence"))
+            return None
+
+    def license_counts(data):
+        _, _, people = graph(data)
+        return (len(people), sum(p["enabled"] is True and p["kind"] == "Member" for p in people))
+
+    ms = read("Microsoft", microsoft, scope.tenant, license_counts)
+    supported = read("Autotask contacts", autotask, scope.company,
+                     lambda data: _supported_contacts(data, scope, as_of))
+    units = read("Autotask bundle", autotask, scope.company,
+                 lambda data: _managed_bundle_units(data, scope, as_of))
+    desired = supported if ms is not None and supported is not None and units is not None else None
+    billed = units[0] if units is not None else None
+    if ms is not None and supported is not None and ms[1] != supported:
+        issues.append(("directory comparison", "licensed members differ from supported contacts"))
+    future = units[1] if units is not None else None
+    if future:
+        issues.append(("Autotask bundle", "review separately scheduled unit changes"))
+    return dict(client=scope.client, as_of=as_of.isoformat(),
+                licensed_accounts=ms[0] if ms is not None else None,
+                enabled_licensed_members=ms[1] if ms is not None else None,
+                supported_contacts=supported, current_units=billed,
+                desired_units=desired,
+                variance=billed - desired if desired is not None else None,
+                future_units=future, issues=issues, write_authority=False)
+
+
+def collect_managed_users(scope, as_of, read):
+    """Collect one read-only managed-user report through the existing adapter.
+
+    The adapter must be authorized independently of this function, finish
+    provider pagination, bind tenant/company ownership, confirm native
+    association metadata and normalize contacts/associations to the
+    _supported_contacts contract. Logical selectors below are not raw API
+    filters; a missing, unsupported or ambiguous native selector must deny.
+    """
+    reconcile_managed_users(scope, as_of)  # validate scope prior to any read
+    errors = []
+
+    def fetch(source, resource, **params):
+        evidence = read(scope, source, resource, params)
+        owner = {"microsoft": scope.tenant, "autotask": scope.company}[source]
+        require(isinstance(evidence, Snapshot) and evidence.complete is True
+                and evidence.day == as_of and evidence.owner == owner)
+        return evidence.data
+
+    def agreement():
+        parent = fetch("autotask", "Contracts", id=scope.contract)
+        require(_positive_id(parent["id"]) == scope.contract
+                and _positive_id(parent["companyID"]) == scope.company
+                and day(parent["startDate"]) <= as_of <= day(parent["endDate"]))
+        contacts = fetch("autotask", "Contacts", company_id=scope.company)
+        ids = set()
+        for row in contacts:
+            key = _positive_id(row["contact_id"])
+            require(_positive_id(row["company_id"]) == scope.company
+                    and key not in ids and type(row["active"]) is bool)
+            ids.add(key)
+        associations = (fetch("autotask", "ContactBillingProductAssociations",
+                              company_id=scope.company,
+                              contact_ids=tuple(sorted(ids)),
+                              product_id=scope.tracking_product) if ids else [])
+        return dict(parent=parent, contacts=contacts, associations=associations,
+                    bundles=fetch("autotask", "ContractServiceBundles", contractID=scope.contract),
+                    bundle_units=fetch("autotask", "ContractServiceBundleUnits", contractID=scope.contract))
+
+    evidence = {}
+    for source, owner, load in (("microsoft", scope.tenant, lambda: directory_pages(fetch)),
+                                ("autotask", scope.company, agreement)):
+        try:
+            evidence[source] = Snapshot(owner, as_of, True, load())
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, OverflowError) as exc:
+            errors.append((source, type(exc).__name__))
+    report = reconcile_managed_users(scope, as_of, **evidence)
+    report["read_errors"] = errors
+    return report
