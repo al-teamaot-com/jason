@@ -253,7 +253,16 @@ def maintenance_unit(before):
 
 MAINTENANCE_COMPONENT = "approval-infrastructure"
 MAINTENANCE_OPERATIONS = tuple(sorted((*SUCCESSOR_OPERATIONS,MAINTENANCE_COMPONENT)))
+# Historical signed targets always use the immutable bootstrap path.
 ANCHOR = BASE / "anchor"
+# Only the independent verified loader sets the executing generation.
+_ACTIVE_ANCHOR = None
+
+
+def active_anchor():
+    return ANCHOR if _ACTIVE_ANCHOR is None else _ACTIVE_ANCHOR
+
+
 ANCHOR_CONFIG = CONTROL / "owner-objective-maintenance-anchor.json"
 ANCHOR_HANDOFF = PRIVATE / "maintenance-handoff.json"
 ANCHOR_LOCK = PRIVATE / "maintenance-anchor.lock"

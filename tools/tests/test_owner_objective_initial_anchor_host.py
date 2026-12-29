@@ -559,3 +559,24 @@ def test_original_recovery_closes_restored_rollback_without_another_pause(initia
     assert case.units[p.UNITS[1]] == "active"
     assert case.disk.saved == retained and case.disk.events == journal_effects
     assert not any(effect[0] in {"stop", "start"} for effect in case.effects)
+
+
+def test_historical_mcp_signed_intent_rebuilds_under_successor_generation(initial_host, monkeypatch):
+    case = initial_host
+    _, envelope = case.issue()
+    row = p.initial_anchor_intent(case.plan, issuer_receipt=envelope,
+                                  accepted_at=case.now[0].isoformat())
+    original = p.ANCHOR
+    generation = p.INITIAL_ANCHOR_GENERATIONS / ("a" * 40 + "-" + "b" * 24)
+    monkeypatch.setattr(p, "_ACTIVE_ANCHOR", generation)
+    rebuilt, reference = p.restore_initial_anchor_intent(row)
+    assert rebuilt == case.plan and reference == row["reference"]
+    assert p.ANCHOR == original and p.active_anchor() == generation
+    case.host._verify_proof(rebuilt, row["signed_owner_proof"],
+                            at=datetime.fromisoformat(row["accepted_at"]), consumed_ids=())
+    altered = deepcopy(row)
+    image = next(image for image in altered["images"]
+                 if original in Path(image["path"]).parents)
+    image["path"] = str(generation / Path(image["path"]).relative_to(original))
+    with pytest.raises(PermissionError):
+        p.restore_initial_anchor_intent(altered)

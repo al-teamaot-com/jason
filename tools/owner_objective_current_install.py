@@ -1369,7 +1369,7 @@ class RefreshHost(Host):
     def _installed_original_anchor(self):
         """Load only the independently installed Root anchor for history proof."""
         import importlib.util
-        entry = self.p.ANCHOR / "tools/owner_objective_maintenance_anchor.py"
+        entry = self.p.active_anchor() / "tools/owner_objective_maintenance_anchor.py"
         # The staged Git-identical module is NOT the installed trust root.
         # Validate the existing installed directory and immutable file before
         # using the same explicit-path loader as first-trust-bootstrap-once.

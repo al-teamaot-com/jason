@@ -895,7 +895,7 @@ class AuthorityEnrollmentHost(install.RefreshHost):
         self.mutation_boundary(); self.verify_quiescent(plan)
         row = self.retained_intent(plan)
         need(row["teams_claim"] == reference, "GRANT_ORIGINAL_CLAIM")
-        code = _GRANT_CODE.replace("__PINNED_AUTHORITY_ANCHOR__", repr(str(p.ANCHOR)))
+        code = _GRANT_CODE.replace("__PINNED_AUTHORITY_ANCHOR__", repr(str(p.active_anchor())))
         install.run(*install.AL, "/usr/bin/python3", "-I", "-B", "-c", code,
             input=p.canonical(dict(intent=row, rollback=rollback)), timeout=30)
 
@@ -1057,7 +1057,7 @@ def _historical_context(plan, pins):
     policy_file = next(file for file in plan.files if file.path == p.APPROVAL_POLICY)
     need(install.read(p.APPROVAL_POLICY, 1000, 0o600) in (policy_file.before, policy_file.after),
          "HISTORICAL_POLICY_OUTSIDE_EXACT_SCOPE")
-    worker.TRUSTED = p.ANCHOR
+    worker.TRUSTED = p.active_anchor()
     authenticator, machines = worker.gateway_verifier(cfg, pins["files_sha256"])
     from tools.scoped_backport_coordinated_host import verify_installed_policy
     verify_installed_policy()

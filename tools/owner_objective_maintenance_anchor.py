@@ -208,7 +208,7 @@ def verify_anchor():
         pins,root,recovery=successor.select_verified_generation(entry_path=entry,
             active_raw=raw,bootstrap_raw=bootstrap_raw,read_bytes=pinned_bytes)
         from tools import owner_objective_current_install_plan as p
-        ANCHOR=p.ANCHOR=root;RECOVERY_ONLY=recovery
+        ANCHOR=p._ACTIVE_ANCHOR=root;RECOVERY_ONLY=recovery
         return pins,p
     need(entry==ENTRY,"INSTALLED_ROOT")
     legacy = doc.get("schema_version") == "1.0"

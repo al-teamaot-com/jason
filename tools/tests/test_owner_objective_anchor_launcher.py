@@ -159,9 +159,9 @@ def test_generation_store_path_requires_exact_independently_verified_root(monkey
     root=Path("/usr/local/lib/jason/owner-objective/anchor-generations")/("a"*40+"-"+"b"*24)
     monkeypatch.setattr(store_module,"__file__",str(root/"tools/pmv4_teams_objective_store.py"))
     monkeypatch.setattr(store_module.os,"geteuid",lambda:0)
-    monkeypatch.setattr(anchor,"verify_anchor",lambda:({},SimpleNamespace(ANCHOR=root)))
+    monkeypatch.setattr(anchor,"verify_anchor",lambda:({},SimpleNamespace(active_anchor=lambda:root)))
     store_module.require_installed_store(store_module.ROOT)
-    monkeypatch.setattr(anchor,"verify_anchor",lambda:({},SimpleNamespace(ANCHOR=root.parent/"other")))
+    monkeypatch.setattr(anchor,"verify_anchor",lambda:({},SimpleNamespace(active_anchor=lambda:root.parent/"other")))
     with pytest.raises(PermissionError,match="VERIFIED_GENERATION_STORE_REQUIRED"):
         store_module.require_installed_store(store_module.ROOT)
 
@@ -199,3 +199,25 @@ def test_preliminary_current_and_retained_generation_require_entire_closure(clos
     x["put"](prior_root/"tools/foreign.py",b"pass\n")
     with pytest.raises(PermissionError,match="EXACT_CLOSURE"):
         anchor._preliminary_generation(prior_root/s.ENTRY,active,plan.after_pins)
+
+
+def test_verified_generation_does_not_rebase_original_signed_targets(closure, monkeypatch):
+    prior = s.generation_root(closure["before"])
+    p.ANCHOR_HANDOFF.unlink()
+    original = p.ANCHOR
+    monkeypatch.setattr(anchor, "__file__", str(prior / s.ENTRY))
+    monkeypatch.setattr(anchor, "ANCHOR", anchor.ANCHOR)
+    monkeypatch.setattr(anchor, "RECOVERY_ONLY", False)
+    monkeypatch.setattr(p, "_ACTIVE_ANCHOR", None)
+    monkeypatch.setattr(anchor.os, "geteuid", lambda: 0)
+    original_flags = anchor.sys.flags
+    class Flags:
+        isolated = 1
+        def __getattr__(self, name): return getattr(original_flags, name)
+    monkeypatch.setattr(anchor.sys, "flags", Flags())
+    monkeypatch.setattr(anchor.sys, "dont_write_bytecode", True)
+    monkeypatch.setattr(anchor.sys, "path", list(anchor.sys.path))
+    pins, planner = anchor.verify_anchor()
+    assert pins == closure["before"]
+    assert planner is p and p.ANCHOR == original
+    assert p.active_anchor() == prior and anchor.ANCHOR == prior
