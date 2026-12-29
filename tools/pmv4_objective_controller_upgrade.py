@@ -69,8 +69,21 @@ def _finance_v2_scope(scope):
 
 
 def _dependency_scope(scope):
-    need(set(scope) == {"action", "candidate_sha", "rollback_sha", "files", "closure_schema",
-                       "installer_sha", "reviewed_sha", "prior_release_id", "release_policy_sha256"}
+    fields = {"action", "candidate_sha", "rollback_sha", "files", "closure_schema",
+              "installer_sha", "reviewed_sha", "prior_release_id", "release_policy_sha256"}
+    staged = scope.get("staged_baseline")
+    if "staged_baseline" in scope:
+        fields.add("staged_baseline")
+        need(isinstance(staged, dict) and set(staged) ==
+             {"prior_release_id", "offer_sha256", "receipt_sha256", "readback_sha256",
+              "administrator_history_sha256", "peer_snapshot_sha256"}
+             and isinstance(staged["prior_release_id"], str)
+             and re.fullmatch(r"release-[0-9a-f]{16}", staged["prior_release_id"])
+             and staged["prior_release_id"] == scope["prior_release_id"],
+             "CONTROLLER_MAINTENANCE_HISTORICAL_BASELINE")
+        for key in set(staged) - {"prior_release_id"}:
+            require_hash(staged[key], "CONTROLLER_MAINTENANCE_HISTORICAL_BASELINE")
+    need(set(scope) == fields
          and scope["closure_schema"] == upgrade.DEPENDENCY_CLOSURE,
          "CONTROLLER_MAINTENANCE_FIXED_CLOSURE")
     paths = [(str(upgrade.NATIVE_ROOT / name), "0444", key in upgrade.DEPENDENCY_SOURCES)
@@ -166,10 +179,14 @@ def prepare_reviewed_scope(*, installer_sha, candidate_sha, reviewed_sha, rollba
     need(not helper or contract_version == VERSION, "CONTROLLER_HELPER_VERSION")
     options = {"helper": True} if helper else {}
     native.verified_teams_source(installer_sha, reviewed_sha, candidate_sha, rollback_sha, **options)
-    host, manifest, baseline = native.review_baseline(**options)
     plan = (native.make_plan(candidate_sha, rollback_sha, **options)
             if helper or contract_version == FINANCE_VERSION
             else native.make_supported_plan(candidate_sha, rollback_sha))
+    if plan.closure_schema is not None:
+        need(contract_version == VERSION and not helper, "CONTROLLER_MAINTENANCE_CLOSURE_CONTRACT")
+        options["closure_schema"] = plan.closure_schema
+        native.verified_teams_source(installer_sha, reviewed_sha, candidate_sha, rollback_sha, **options)
+    host, manifest, baseline = native.review_baseline(**options)
     scope = native.maintenance_scope(plan, installer_sha, reviewed_sha, manifest, baseline)
     action = ControllerUpgradeObjective(scope, policy_digest, contract_version=contract_version)
     # Verify the actual installed handler, lock-independent live baseline, and
@@ -205,6 +222,9 @@ class ControllerUpgradeObjective:
         self._scope = deepcopy(scope)
         self._contract_version = contract_version
         self._options = {"helper": True} if scope.get("action") == upgrade.HELPER_ACTION else {}
+        self._baseline_options = dict(self._options)
+        if "closure_schema" in scope:
+            self._baseline_options["closure_schema"] = scope["closure_schema"]
         self.profile = profile_for(self._scope, policy_digest, contract_version=contract_version)
 
     def _verify_source(self, *, historical=False):
@@ -222,7 +242,7 @@ class ControllerUpgradeObjective:
     def _offer(self):
         self._verify_source()
         s = self._scope
-        host, manifest, baseline = native.review_baseline(**self._options)
+        host, manifest, baseline = native.review_baseline(**self._baseline_options)
         plan = native.plan_for_scope(s)
         need(native.maintenance_scope(plan, s["installer_sha"], s["reviewed_sha"], manifest, baseline)
              == s, "CONTROLLER_MAINTENANCE_SCOPE_CHANGED")

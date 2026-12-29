@@ -339,16 +339,29 @@ def _historical_helper_baseline(host, m, profile, path, current):
                          peer_snapshot_sha256=digest(peers))
 
 
-def review_baseline(*, helper=False):
-    """Only a helper repair can precede a staged, still unsigned promotion."""
-    if not helper:
+def _history_peer_snapshot(current):
+    peers = {}
+    for service, component in current["components"].items():
+        snapshot = live.peer_snapshot(live.required_container(service), service)
+        if (snapshot["id"] != component["container_id"] or snapshot["image"] != component["image_id"]
+                or snapshot["running"] is not True or snapshot["oom"] is not False):
+            deny("CONTROLLER_UPGRADE_HISTORY_COMPONENT")
+        peers[service] = snapshot
+    return peers
+
+
+def review_baseline(*, helper=False, closure_schema=None):
+    """An unsigned stage admits only the helper or exact pinned historical closure."""
+    if (helper and closure_schema is not None) or closure_schema not in (None, upgrade.DEPENDENCY_CLOSURE):
+        deny("CONTROLLER_UPGRADE_CLOSURE_SCHEMA")
+    if not helper and closure_schema is None:
         return (*terminal_offer(), None)
     host, m, profile = dispatcher.load_installed()
     path = host._journal_path(m)
     if os.path.lexists(path):
         from tools import owner_objective_root_worker as worker
         current = live.readback.verify_live()
-        if current and worker.maintenance_pair(m["release_id"], current["release_id"]):
+        if helper and current and worker.maintenance_pair(m["release_id"], current["release_id"]):
             return _historical_helper_baseline(host, m, profile, path, current)
         # Never fall back from a failed journal check to staged admission.
         return (*terminal_offer(), None)
@@ -364,9 +377,16 @@ def review_baseline(*, helper=False):
     if (not current or current["release_id"] == m["release_id"]
             or current.get("release_policy_sha256") != m["release_policy_sha256"]):
         deny("CONTROLLER_UPGRADE_STAGE_BASELINE")
-    # Resolve exactly the running release. Never select the most recent file,
-    # use a different completed journal, or treat the staged ID as completed.
-    name = current["release_id"] + ".json"
+    # Ordinary helper admission still requires the exact live native receipt.
+    # The fixed dependency closure may consume only the previously reviewed
+    # administrator lineage, not a different or caller-selected receipt.
+    history = None
+    if closure_schema is not None:
+        from tools import owner_objective_root_worker as worker
+        predecessor = worker.maintenance_history_predecessor(current)
+    else:
+        predecessor = current["release_id"]
+    name = predecessor + ".json"
     live.trusted_directory(live.PRIVATE / "offers")
     live.root_directory(live.PRIVATE / "offers")
     if not (live.PRIVATE / "offers" / name).is_file() or not (path.parent / name).is_file():
@@ -376,13 +396,19 @@ def review_baseline(*, helper=False):
     journal = live.root_json(path.parent / name)
     if (journal.get("schema_version") != "2.0"
             or prior["release_policy_sha256"] != current["release_policy_sha256"]
-            or prior["release_id"] != current["release_id"] or journal.get("release_id") != prior["release_id"]
+            or prior["release_id"] != predecessor or journal.get("release_id") != prior["release_id"]
             or journal.get("manifest_sha256") != digest(prior)
             or journal.get("scope_sha256") != prior["scope_sha256"]
             or journal.get("outcome") != "production_components_verified"):
         deny("CONTROLLER_UPGRADE_PRIOR_RECEIPT")
     _prior_decision(prior, journal)
-    verify_successful_predecessor(prior, journal)
+    if closure_schema is not None:
+        raw = worker.root_read(path.parent / name, 0o600, maximum=16384)
+        if json.loads(raw) != journal or journal.get("mutation_attempted") is not True:
+            deny("CONTROLLER_UPGRADE_PRIOR_RECEIPT")
+        history = worker.verified_maintenance_history(predecessor, sha256(raw).hexdigest(), current)
+    else:
+        verify_successful_predecessor(prior, journal)
     for target in m["targets"]:
         service = target["name"]
         item = live.required_container(service)
@@ -392,6 +418,7 @@ def review_baseline(*, helper=False):
                     revision=target["rollback_revision"], image_id=target["rollback_image"])
                 or live.inspect_container(host._rollback_name(service, m)) is not None):
             deny("CONTROLLER_UPGRADE_ORIGINAL_CHANGED")
+    peers = _history_peer_snapshot(current) if history is not None else {}
     _require_idle_release()
     requests = dispatcher.AUTH / "requests"
     approvals = dispatcher.AUTH / "owner-approvals"
@@ -400,8 +427,11 @@ def review_baseline(*, helper=False):
             or os.path.lexists(approvals / path.name) or os.path.lexists(path)
             or live.active_staged_offer() != offer or live.readback.verify_live() != current):
         deny("CONTROLLER_UPGRADE_STAGE_BUSY_OR_CHANGED")
-    return host, m, dict(prior_release_id=current["release_id"], offer_sha256=digest(offer),
-                         receipt_sha256=digest(journal), readback_sha256=digest(current))
+    baseline = dict(prior_release_id=current["release_id"], offer_sha256=digest(offer),
+                    receipt_sha256=digest(journal), readback_sha256=digest(current))
+    if history is not None:
+        baseline.update(administrator_history_sha256=history, peer_snapshot_sha256=digest(peers))
+    return host, m, baseline
 
 
 def maintenance_scope(plan, installer, reviewed, manifest, staged=None):
@@ -413,7 +443,11 @@ def maintenance_scope(plan, installer, reviewed, manifest, staged=None):
                  prior_release_id=manifest["release_id"], release_policy_sha256=mode)
     if staged is not None:
         active = live.active_staged_offer()
-        if (scope["action"] != upgrade.HELPER_ACTION or not active or active["manifest"] != manifest
+        permitted = (scope["action"] == upgrade.HELPER_ACTION or
+                     (scope["action"] == upgrade.ACTION and plan.closure_schema == upgrade.DEPENDENCY_CLOSURE
+                      and set(staged) == {"prior_release_id", "offer_sha256", "receipt_sha256", "readback_sha256",
+                                          "administrator_history_sha256", "peer_snapshot_sha256"}))
+        if (not permitted or not active or active["manifest"] != manifest
                 or digest(active) != staged["offer_sha256"] or mode != manifest["release_policy_sha256"]):
             deny("CONTROLLER_UPGRADE_STAGED_SCOPE")
         scope.update(prior_release_id=staged["prior_release_id"], staged_baseline=staged)
@@ -629,7 +663,10 @@ def _apply_native(plan, scope, host, manifest, *, authorize):
             deny("CONTROLLER_UPGRADE_UNEXPECTED_TRIGGER_BASELINE")
 
         def revalidate():
-            _, current, baseline = review_baseline(helper=source_for(scope) == HELPER_SOURCE)
+            options = {"helper": source_for(scope) == HELPER_SOURCE}
+            if "closure_schema" in scope:
+                options["closure_schema"] = scope["closure_schema"]
+            _, current, baseline = review_baseline(**options)
             current_plan = plan_for_scope(scope)
             if maintenance_scope(current_plan, scope["installer_sha"], scope["reviewed_sha"],
                                  current, baseline) != scope:
@@ -683,7 +720,12 @@ def _apply_native(plan, scope, host, manifest, *, authorize):
             set_triggers("start")
             verify_files(current, rolled_back)
             host.verify_protected_unchanged(protected)
-            live.readback.verify_live()
+            observed = live.readback.verify_live()
+            baseline = scope.get("staged_baseline")
+            if plan.closure_schema == upgrade.DEPENDENCY_CLOSURE and baseline is not None:
+                if (not observed or digest(observed) != baseline["readback_sha256"]
+                        or digest(_history_peer_snapshot(observed)) != baseline["peer_snapshot_sha256"]):
+                    deny("CONTROLLER_UPGRADE_HISTORICAL_BASELINE_CHANGED")
             if maintenance_scope(current, scope["installer_sha"], scope["reviewed_sha"],
                                  manifest, scope.get("staged_baseline")) != scope:
                 deny("CONTROLLER_UPGRADE_POLICY_CHANGED")
@@ -817,9 +859,18 @@ def maintenance_readback_report(scope_hash):
     if record != {"status": "controller_installed_verified", "scope_sha256": scope_hash}:
         deny("CONTROLLER_UPGRADE_READBACK_RESULT")
     plan = retained_plan(scope, row.get("before_images"))
-    host, manifest = terminal_offer()
+    if "staged_baseline" in scope:
+        host, manifest, _ = review_baseline(closure_schema=upgrade.DEPENDENCY_CLOSURE)
+    else:
+        host, manifest = terminal_offer()
     with host.release_lock(manifest):
-        if maintenance_scope(plan, scope["installer_sha"], scope["reviewed_sha"], manifest) != scope:
+        if "staged_baseline" in scope:
+            _, current, baseline = review_baseline(closure_schema=upgrade.DEPENDENCY_CLOSURE)
+            if current != manifest:
+                deny("CONTROLLER_UPGRADE_READBACK_SCOPE")
+        else:
+            baseline = None
+        if maintenance_scope(plan, scope["installer_sha"], scope["reviewed_sha"], manifest, baseline) != scope:
             deny("CONTROLLER_UPGRADE_READBACK_SCOPE")
         verify_files(plan, False, fresh=False)
         host.verify_protected_unchanged(row["protected_before"])
