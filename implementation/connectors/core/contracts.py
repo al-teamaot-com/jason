@@ -120,6 +120,11 @@ class ConnectorResult:
     data: Mapping[str, Any]
     evidence_ids: tuple[str, ...] = ()
     warnings: tuple[str, ...] = ()
+    coverage_complete: bool | None = None
+
+    def __post_init__(self) -> None:
+        if self.coverage_complete is not None and type(self.coverage_complete) is not bool:
+            raise ValueError("coverage_complete must be a boolean or None")
 
 
 class SecretResolver(Protocol):

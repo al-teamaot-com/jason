@@ -441,6 +441,50 @@ def test_verified_entity_can_satisfy_verified_only_selector():
     )
 
 
+@pytest.mark.parametrize(
+    "policy,source_id,expected",
+    [
+        ("verified_canonical_only", "person-1:canonical_id", "person-arnold"),
+        ("verified_entity_only", "person-1:display_name", "Arnold Heath"),
+    ],
+)
+def test_selector_policy_preserves_expected_entity_value_kind(policy, source_id, expected):
+    capability = OfferedConversationCapability(
+        capability_id="generic.resource.read", description="Read a resource",
+        input_schema={"selector_keys": ["resource_id"],
+                      "selector_source_policy": {"resource_id": policy}},
+        permission_mode="observe", risk="low",
+    )
+    client = FakeStructuredClient([{"bindings": [{"argument": "resource_id",
+        "source_type": "entity", "source_id": source_id, "literal": None}]}])
+    result = GroundedConversationIntentBuilder(client=client)._bind(
+        text="Read Arnold", context=context(), capability=capability,
+        entity_refs=("person-1",), purpose="read",
+    )
+    assert result["resource_id"] == expected
+
+
+@pytest.mark.parametrize("source_type,source_id,literal", [
+    ("entity", "person-1:display_name", None),
+    ("literal", None, "Arnold"),
+    ("entity", "unknown:canonical_id", None),
+])
+def test_canonical_only_rejects_noncanonical_sources(source_type, source_id, literal):
+    capability = OfferedConversationCapability(
+        capability_id="generic.resource.read", description="Read a resource",
+        input_schema={"selector_keys": ["resource_id"],
+                      "selector_source_policy": {"resource_id": "verified_canonical_only"}},
+        permission_mode="observe", risk="low",
+    )
+    client = FakeStructuredClient([{"bindings": [{"argument": "resource_id",
+        "source_type": source_type, "source_id": source_id, "literal": literal}]}])
+    with pytest.raises(DynamicIntentBindingError):
+        GroundedConversationIntentBuilder(client=client)._bind(
+            text="Read Arnold", context=context(), capability=capability,
+            entity_refs=("person-1",), purpose="read",
+        )
+
+
 def test_default_selector_policy_still_allows_exact_literal():
     capability = OfferedConversationCapability(
         capability_id="generic.resource.search",

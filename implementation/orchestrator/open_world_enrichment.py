@@ -33,9 +33,10 @@ class OpenWorldCatalogEnricher:
         catalog: OpenWorldResourceCatalog,
         executor,
         selector_references: dict[
-            tuple[str, str],
+            str,
             str,
         ] | None = None,
+        resource_handles: frozenset[str] | None = None,
     ) -> OpenWorldResourceCatalog:
         selectors = (
             selector_references
@@ -45,11 +46,11 @@ class OpenWorldCatalogEnricher:
         enriched = []
 
         for resource in catalog.resources:
+            if resource_handles is not None and resource.resource_handle not in resource_handles:
+                enriched.append(resource)
+                continue
             selector = selectors.get(
-                (
-                    resource.resource_type,
-                    resource.capability_name,
-                )
+                resource.resource_handle
             )
 
             # Collection resources can be structurally sampled without

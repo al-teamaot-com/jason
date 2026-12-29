@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 from typing import Any, Mapping, Sequence
 
 from connectors.core.contracts import ConnectorRequest
+from connectors.core.provider_adaptation import AdaptationResult
 from connectors.datto_rmm.connector import DattoRmmConnector
 
 
@@ -133,25 +134,25 @@ class DattoRmmAutomationReadConnector(DattoRmmConnector):
                 access_token=access_token,
                 token_type=token_type,
             )
-            return self._canonical_component_search_result(
+            return AdaptationResult(payload=self._canonical_component_search_result(
                 payload=payload,
                 arguments=request.arguments,
-            )
+            ))
 
         if (
             request.context.capability
             == "datto_rmm.job.output.read"
         ):
-            return self._canonical_job_output_result(
+            return AdaptationResult(payload=self._canonical_job_output_result(
                 payload=initial_data,
                 arguments=request.arguments,
-            )
+            ))
 
         if request.context.capability == "datto_rmm.job.read":
-            return self._canonical_job_read_result(
+            return AdaptationResult(payload=self._canonical_job_read_result(
                 payload=initial_data,
                 arguments=request.arguments,
-            )
+            ))
 
         return super()._adapt_collection_result(
             request=request,

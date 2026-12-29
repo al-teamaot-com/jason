@@ -4,6 +4,7 @@ from pathlib import Path
 import sqlite3
 from threading import Lock, Timer
 from uuid import uuid4
+from urllib.parse import urlsplit
 
 from connectors.microsoft_graph.group_reader import canonical_uuid
 from orchestrator.gdap_onboarding import DIRECTORY_READERS
@@ -27,9 +28,35 @@ def _window(config):
     return (end-now).total_seconds()
 
 
+def isolated_transport_origin(resource_url):
+    """Only a current Root-owned exact pilot config can select a separate host.
+
+    Keep the ordinary production and historical development transport policy
+    unchanged; a configured non-production HTTPS resource is fail-closed.
+    """
+    if resource_url in ("https://mcp-jason.teamaot.com/mcp",
+                        "http://127.0.0.1:8000/mcp"):
+        return None
+    config = _config()
+    require(config.get("credential_profile") == "isolated-preproduction")
+    origin = config.get("origin")
+    require(isinstance(origin, str) and resource_url == origin + "/mcp")
+    parsed = urlsplit(origin)
+    require(parsed.scheme == "https" and parsed.hostname
+            and parsed.netloc == parsed.hostname and "." in parsed.hostname
+            and parsed.hostname.isascii() and not parsed.path
+            and not parsed.query and not parsed.fragment
+            and origin == "https://" + parsed.hostname
+            and parsed.hostname != "mcp-jason.teamaot.com")
+    _window(config)
+    return origin
+
+
 def _bindings(config, policy):
-    require(set(config) == {"home", "application", "thumbprint", "account", "clients",
-                            "approved", "start", "end"})
+    fields = {"home", "application", "thumbprint", "account", "clients",
+              "approved", "start", "end"}
+    isolated = config.get("credential_profile") == "isolated-preproduction"
+    require(set(config) == (fields | {"credential_profile", "origin"} if isolated else fields))
     require(policy.enabled and config["home"] == policy.tenant)
     require(type(config["clients"]) is list and len(config["clients"]) == 2)
     require(isinstance(config["approved"], dict) and len(config["approved"]) == 2)
@@ -63,7 +90,11 @@ def _credential(config, settings):
     from cryptography import x509
     from cryptography.hazmat.primitives import hashes, serialization
     from jason_runtime.microsoft_directory import group_read_credentials
-    value = group_read_credentials(settings.openbao_url).resolve("microsoft_graph.group_read")
+    if config.get("credential_profile") == "isolated-preproduction":
+        source = group_read_credentials(settings.openbao_url, isolated_preproduction=True)
+    else:
+        source = group_read_credentials(settings.openbao_url)
+    value = source.resolve("microsoft_graph.group_read")
     cert = x509.load_pem_x509_certificate(value.certificate_pem.encode())
     now = datetime.now(timezone.utc)
     require(cert.not_valid_before_utc <= now < cert.not_valid_after_utc)
@@ -83,6 +114,10 @@ def activate(server):
     _window(config)
     policy = server._configured_jason_owner_policy()
     bindings = _bindings(config, policy)
+    if config.get("credential_profile") == "isolated-preproduction":
+        require(config["origin"] != "https://mcp-jason.teamaot.com"
+                and config["origin"] + "/mcp" == server.JASON_RESOURCE_URL
+                and server.isolated_origin == config["origin"])
     settings = server.RuntimeSettings.from_env()
     _boundary(config, settings)
     pilot = server.prepare_partner_pilot(
@@ -139,6 +174,7 @@ def activate(server):
         timer.daemon = True
         timer.start()
         server.mcp.tool()(partner_license_validation)
+        return True
     except Exception:
         pilot.close()
         raise

@@ -11,7 +11,7 @@ import pytest
 
 from jason_runtime.native_approval_boundary import (
     JSON_SELECTION_PUBLICATION, MAINTENANCE_V2, NativeApprovalBoundary,
-    MAINTENANCE_ANCHOR_SUCCESSOR, JSON_PLAYBOOK_ADMIN_ENROLLMENT,
+    MAINTENANCE_ANCHOR_SUCCESSOR, JSON_PLAYBOOK_ADMIN_ENROLLMENT, ISOLATED_PARTNER_PILOT,
     validate_reviewed_contract_arguments)
 from jason_runtime import native_objective_issuance as issuance
 from jason_runtime.owner_objective_root_client import ObjectiveRootClient, encoded
@@ -214,7 +214,7 @@ def test_existing_overall_root_transport_size_bound_is_unchanged_and_precedes_sp
     assert not client.spool.exists()
 
 
-@pytest.mark.parametrize("pair", [MAINTENANCE_ANCHOR_SUCCESSOR, JSON_PLAYBOOK_ADMIN_ENROLLMENT])
+@pytest.mark.parametrize("pair", [MAINTENANCE_ANCHOR_SUCCESSOR, JSON_PLAYBOOK_ADMIN_ENROLLMENT, ISOLATED_PARTNER_PILOT])
 @pytest.mark.parametrize("version", ["1.0.0", "2.0.0"])
 def test_payload_free_source_selectors_still_require_independently_admitted_version_and_exact_root_reply(pair, version):
     action, schema = pair
@@ -254,7 +254,7 @@ def test_same_reviewed_source_can_prepare_exact_enrollment_or_data_publication(p
     assert len(calls) == 2
 
 
-@pytest.mark.parametrize("pair", [MAINTENANCE_ANCHOR_SUCCESSOR,
+@pytest.mark.parametrize("pair", [MAINTENANCE_ANCHOR_SUCCESSOR, ISOLATED_PARTNER_PILOT,
     ("REFRESH-EXACT-NATIVE-APPROVAL-CLOSURE", "native-approval-closure-v2")])
 def test_code_replacement_still_requires_distinct_rollback_source(pair):
     args = arguments(selection())
@@ -262,3 +262,19 @@ def test_code_replacement_still_requires_distinct_rollback_source(pair):
     args.update(action_id=pair[0], scope_schema_id=pair[1], rollback_sha="a" * 40)
     with pytest.raises(PermissionError):
         validate_reviewed_contract_arguments(MAINTENANCE_V2, args)
+
+@pytest.mark.parametrize("damage", ["wrong_schema", "wrong_component", "raw_command", "raw_manifest", "same_revision", "wrong_version"])
+def test_isolated_partner_pilot_issuer_never_accepts_unbound_scope(damage):
+    args = arguments(selection())
+    args.pop("selection_policy_sha256")
+    args.update(action_id=ISOLATED_PARTNER_PILOT[0], scope_schema_id=ISOLATED_PARTNER_PILOT[1])
+    validate_reviewed_contract_arguments(MAINTENANCE_V2, args)
+    contract = MAINTENANCE_V2
+    if damage == "wrong_schema": args["scope_schema_id"] = "authority-enrollment-v1"
+    elif damage == "wrong_component": args["component_id"] = "coordinated-release"
+    elif damage == "raw_command": args["command"] = "fixture"
+    elif damage == "raw_manifest": args["runtime_manifest"] = {}
+    elif damage == "same_revision": args["rollback_sha"] = args["candidate_sha"]
+    else: contract = (MAINTENANCE_V2[0], "1.0.0")
+    with pytest.raises(PermissionError):
+        validate_reviewed_contract_arguments(contract, args)
