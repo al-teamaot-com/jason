@@ -25,6 +25,21 @@ def plan(scope, monkeypatch):
     return result, scope["now"]
 
 
+def test_runtime_scope_requires_only_effective_projection_filenames(scope):
+    root = scope["graph_credentials"]
+    # Lifecycle artifacts are valid for provisioning, not the mounted runtime.
+    with pytest.raises(ValueError, match="ISOLATED_CREDENTIAL_METADATA_NOT_READY"):
+        prepare_scope(**scope, lifecycle_artifacts=False)
+    for old, new in (("role-id", "role_id"), ("secret-id", "secret_id")):
+        (root / old).rename(root / new)
+    assert prepare_scope(**scope, lifecycle_artifacts=False)["requires_independent_root_admission"]
+    with pytest.raises(ValueError, match="ISOLATED_CREDENTIAL_METADATA_NOT_READY"):
+        prepare_scope(**scope)
+    (root / "secret_id").chmod(0o644)
+    with pytest.raises(ValueError, match="ISOLATED_CREDENTIAL_METADATA_NOT_READY"):
+        prepare_scope(**scope, lifecycle_artifacts=False)
+
+
 REFERENCE = dict(approval_id="planapproval-"+"a"*32, plan_fingerprint="b"*64,
                  step_index=0, claim_id="c"*64, owner_evidence_sha256="d"*64)
 
@@ -79,6 +94,12 @@ class Host:
     def verify_exact_before(self, plan, reference):
         self.events.append("preflight")
         return self.preflight
+    def retain_intent(self, plan, reference):
+        self.events.append("intent")
+    def run_lease(self, plan, reference, process, now):
+        return dict(process.run(now), route_verified=True, observed_id="1"*64)
+    def retain_terminal(self, plan, reference, result):
+        self.events.append("terminal")
     def native_launch_readback(self, plan, reference):
         self.events.append("readback")
         return {"status": "launch_verified"}
@@ -123,7 +144,7 @@ def test_native_transaction_never_bypasses_claim_and_cleanup(plan, monkeypatch, 
         with pytest.raises((RuntimeError, PermissionError)):
             launch.execute_finite_launch(p, pins={}, decision=decision, host=host, clock=lambda: now)
         if mode == "failure":
-            assert host.events == ["lock", "preflight", "launch", "cleanup"]
+            assert host.events == ["lock", "preflight", "intent", "launch", "cleanup", "terminal"]
         else:
             assert "launch" not in host.events
     else:
@@ -131,13 +152,14 @@ def test_native_transaction_never_bypasses_claim_and_cleanup(plan, monkeypatch, 
                                               clock=lambda: now)
         if mode == "ok":
             assert result == {"status": "launch_verified"}
-            assert host.events == ["lock", "preflight", "launch", "cleanup", "readback"]
+            assert host.events == ["lock", "preflight", "intent", "launch", "cleanup", "terminal", "readback"]
         else:
             assert result == {"status": "prior_verified"}
             assert host.events == ["lock"]
 
 
-def test_concrete_docker_lease_fixed_runner_and_id_cleanup(plan):
+@pytest.mark.parametrize("mapping",["exact","wrong_host","wrong_port","wrong_live_port"])
+def test_concrete_docker_lease_fixed_runner_and_id_cleanup(plan,mapping):
     from types import SimpleNamespace
     p, now = plan
     identity = "1"*64
@@ -159,9 +181,21 @@ def test_concrete_docker_lease_fixed_runner_and_id_cleanup(plan):
             row = dict(Id=identity, Name="/"+m["container"], Image=m["image"],
                 Config={"Labels": {"com.teamaot.jason.isolated-claim": REFERENCE["claim_id"],
                                    "com.teamaot.jason.isolated-scope": p.digest}},
-                HostConfig=dict(NetworkMode=m["network"], Privileged=False, ReadonlyRootfs=True),
+                HostConfig=dict(NetworkMode=m["network"], Privileged=False, ReadonlyRootfs=True,
+                    PortBindings={str(m["container_port"])+"/tcp":[
+                        {"HostIp":m["host_bind"],"HostPort":str(m["host_port"])}]}),
                 Mounts=[dict(Type="bind", Source=x["source"], Destination=x["target"],
                              RW=not x["read_only"]) for x in m["mounts"]])
+            from copy import deepcopy
+            published = row["HostConfig"]["PortBindings"]
+            row["State"] = {"Running":True}
+            row["NetworkSettings"] = {"Ports":deepcopy(published)}
+            if mapping == "wrong_host":
+                published[str(m["container_port"])+"/tcp"][0]["HostIp"]="0.0.0.0"
+            elif mapping == "wrong_port":
+                published[str(m["container_port"])+"/tcp"][0]["HostPort"]="1"
+            elif mapping == "wrong_live_port":
+                row["NetworkSettings"]["Ports"][str(m["container_port"])+"/tcp"][0]["HostPort"]="1"
             return SimpleNamespace(returncode=0, stdout=launch.canonical([row]))
         if argv[3:6] == ("container", "rm", "--force"):
             assert argv[-1] == identity
@@ -170,6 +204,14 @@ def test_concrete_docker_lease_fixed_runner_and_id_cleanup(plan):
         pytest.fail("Unexpected command")
     port = launch.ExactDockerLease(p, REFERENCE, runner=run)
     assert port.run(now)["process_exit_code"] == 124
+    if mapping == "exact":
+        assert port._owned_id(identity,verify_binding=True)==identity
+    else:
+        with pytest.raises(PermissionError,match="EXACT_CONTAINER_PUBLISHED_BINDING"):
+            port._owned_id(identity,verify_binding=True)
+        assert not any(a[3:6] == ("container", "rm", "--force") for a in events)
+    # Cleanup must still remove a separately verified claim-owned container,
+    # including a bad port mapping that prevents launch acceptance.
     assert port.cleanup() is True
     assert any(a[3:6] == ("container", "rm", "--force") for a in events)
 
@@ -189,3 +231,23 @@ def test_concrete_lease_refuses_foreign_container(plan):
         port.run(now)
     with pytest.raises(PermissionError, match="FOREIGN_CONTAINER_NOT_TOUCHED"):
         port.cleanup()
+
+
+def test_single_source_pilot_fits_existing_independent_anchor_bounds():
+    """Source closure fit is not dispatcher installation or live admission."""
+    from pathlib import Path
+    from tools import partner_preprod_provisioning as renderer
+    from tools import autotask_preprod_credential_gate as gate
+    from tools.owner_objective_current_scope import anchor_source_declarations, ANCHOR_FILES
+
+    assert renderer.prepare_scope is launch.prepare_scope
+    assert renderer.prepare_runtime_launch is launch.prepare_runtime_launch
+    assert gate.check is launch.check
+    source = (Path(__file__).resolve().parents[1] / "owner_objective_maintenance_anchor.py").read_text()
+    row = dict(action_id=launch.ACTION, scope_schema_id=launch.SCHEMA,
+               title="Launch exact isolated partner pilot")
+    actions, files = anchor_source_declarations(source.encode(), ANCHOR_FILES)
+    assert row in actions
+    assert "tools/partner_preprod_native_launch.py" in files
+    assert "tools/partner_preprod_provisioning.py" not in files
+    assert "tools/autotask_preprod_credential_gate.py" not in files

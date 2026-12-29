@@ -253,7 +253,16 @@ def maintenance_unit(before):
 
 MAINTENANCE_COMPONENT = "approval-infrastructure"
 MAINTENANCE_OPERATIONS = tuple(sorted((*SUCCESSOR_OPERATIONS,MAINTENANCE_COMPONENT)))
+# Historical signed targets always use the immutable bootstrap path.
 ANCHOR = BASE / "anchor"
+# Only the independent verified loader sets the executing generation.
+_ACTIVE_ANCHOR = None
+
+
+def active_anchor():
+    return ANCHOR if _ACTIVE_ANCHOR is None else _ACTIVE_ANCHOR
+
+
 ANCHOR_CONFIG = CONTROL / "owner-objective-maintenance-anchor.json"
 ANCHOR_HANDOFF = PRIVATE / "maintenance-handoff.json"
 ANCHOR_LOCK = PRIVATE / "maintenance-anchor.lock"
@@ -575,7 +584,7 @@ def build_refresh_plan(*,source_sha,reviewed_sha,observed,source,grants,evidence
              "REFRESH_EXTENSION_INDEPENDENT_MAINTENANCE_REQUIRED")
         from tools.owner_objective_journal_admission import validate_before
         validate_before(evidence["journal_admission"])
-        validate_bound_consumer_states(evidence)
+        validate_bound_consumer_states(evidence, maintenance=True)
     need(release_components_source is None or extended,"REFRESH_CONFIGURATION_CLOSURE_REQUIRED")
     need(before["schema_version"]=="2.0" and before["enabled"] is True
          and before["operations"] in (list(SUCCESSOR_OPERATIONS),list(MAINTENANCE_OPERATIONS))
@@ -1105,7 +1114,13 @@ def _initial_source_syntax(name, raw):
     compile(raw, name, "exec")
 
 
-def validate_bound_consumer_states(evidence):
+# Exact commitment returned by the existing sealed administrator-history
+# verifier for the independently reviewed original receipt bytes, ordered
+# journal prefix and live readback. Historical provenance, not authority.
+MAINTENANCE_HISTORY_COMMITMENT = "d5133d1ee87810637d025d21574ed77e812bf5d6ee27cc4e7be109cc5dbb8b1e"
+
+
+def validate_bound_consumer_states(evidence, *, maintenance=False):
     """Same immutable native receipt and consumer identity proof for exact reloads."""
     consumers = evidence["consumer_states"]
     need(isinstance(consumers, dict) and set(consumers) == set(INITIAL_ANCHOR_CONSUMERS),
@@ -1126,12 +1141,32 @@ def validate_bound_consumer_states(evidence):
          all(re.fullmatch(r"[0-9a-f]{64}", effective.get(key, ""))
              for key in ("manifest_sha256", "scope_sha256", "release_policy_sha256")),
          "INITIAL_ANCHOR_CURRENT_NATIVE_RELEASE_PROOF")
-    need(effective.get("release_id") in {
-             "release-" + consumers[name]["source_sha"][:16]
-             for name in INITIAL_ANCHOR_CONSUMERS
-             if isinstance(consumers[name], dict) and
-             re.fullmatch(r"[0-9a-f]{40}", consumers[name].get("source_sha", ""))
-         }, "INITIAL_ANCHOR_LIVE_COORDINATED_RELEASE_ID")
+    release_matches = effective.get("release_id") in {
+        "release-" + consumers[name]["source_sha"][:16]
+        for name in INITIAL_ANCHOR_CONSUMERS
+        if isinstance(consumers[name], dict) and
+        re.fullmatch(r"[0-9a-f]{40}", consumers[name].get("source_sha", ""))
+    }
+    if not release_matches and maintenance:
+        # The existing Root history verifier authenticates the exact private
+        # receipts before exposing this commitment. A policy-only historical
+        # release identifier need not be an application image source SHA.
+        # Keep the initial-trust rule unchanged; admit only the exact known
+        # pair and exact live readback, with the full proof bound to the scope.
+        from tools.owner_objective_root_worker import maintenance_pair, _HISTORY_LIVE
+        staged = native.get("staged_release")
+        predecessor = native.get("administrator_history_predecessor", staged)
+        separate_stage = "administrator_history_predecessor" in native
+        release_matches = (
+            (not separate_stage or (
+                native.get("native_intent_present") is False
+                and isinstance(staged, str) and re.fullmatch(r"release-[0-9a-f]{16}", staged)
+                and staged not in (predecessor, effective.get("release_id"))))
+            and maintenance_pair(predecessor, effective.get("release_id"))
+            and hash_bytes(canonical(effective)) == _HISTORY_LIVE
+            and native.get("administrator_history_sha256") == MAINTENANCE_HISTORY_COMMITMENT
+        )
+    need(release_matches, "INITIAL_ANCHOR_LIVE_COORDINATED_RELEASE_ID")
     for name, row in consumers.items():
         need(isinstance(row, dict) and set(row) == {"id", "image", "config_sha256", "source_sha", "running",
                                                     "started_at", "host_pid", "application_pid"}

@@ -156,3 +156,12 @@ def test_sealed_v1_first_root_admission_requires_independent_verified_bundle(
         changed=dict(expected,**{key:value})
         with pytest.raises(PermissionError):
             bridge.admission(changed)
+
+
+def test_original_teams_intent_preserves_bootstrap_targets_under_successor(test_case, monkeypatch):
+    plan, reference, row = accepted(test_case)
+    original = source.ANCHOR
+    generation = source.INITIAL_ANCHOR_GENERATIONS / ("a" * 40 + "-" + "b" * 24)
+    monkeypatch.setattr(source, "_ACTIVE_ANCHOR", generation)
+    assert bridge.restore_teams_initial_anchor_intent(row) == (plan, reference)
+    assert source.ANCHOR == original and source.active_anchor() == generation

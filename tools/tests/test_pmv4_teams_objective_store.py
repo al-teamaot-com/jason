@@ -298,7 +298,7 @@ def test_independent_store_requires_its_full_anchor_verification(monkeypatch):
     from types import SimpleNamespace
     def verified():
         calls.append("verified")
-        return {},SimpleNamespace(ANCHOR=module.ANCHOR_ENTRY.parents[1])
+        return {},SimpleNamespace(active_anchor=lambda:module.ANCHOR_ENTRY.parents[1])
     monkeypatch.setattr(anchor,"verify_anchor",verified)
     module.require_installed_store(module.ROOT)
     assert calls==["verified"]

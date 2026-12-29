@@ -559,3 +559,72 @@ def test_original_recovery_closes_restored_rollback_without_another_pause(initia
     assert case.units[p.UNITS[1]] == "active"
     assert case.disk.saved == retained and case.disk.events == journal_effects
     assert not any(effect[0] in {"stop", "start"} for effect in case.effects)
+
+
+def test_historical_mcp_signed_intent_rebuilds_under_successor_generation(initial_host, monkeypatch):
+    case = initial_host
+    _, envelope = case.issue()
+    row = p.initial_anchor_intent(case.plan, issuer_receipt=envelope,
+                                  accepted_at=case.now[0].isoformat())
+    original = p.ANCHOR
+    generation = p.INITIAL_ANCHOR_GENERATIONS / ("a" * 40 + "-" + "b" * 24)
+    monkeypatch.setattr(p, "_ACTIVE_ANCHOR", generation)
+    rebuilt, reference = p.restore_initial_anchor_intent(row)
+    assert rebuilt == case.plan and reference == row["reference"]
+    assert p.ANCHOR == original and p.active_anchor() == generation
+    case.host._verify_proof(rebuilt, row["signed_owner_proof"],
+                            at=datetime.fromisoformat(row["accepted_at"]), consumed_ids=())
+    altered = deepcopy(row)
+    image = next(image for image in altered["images"]
+                 if original in Path(image["path"]).parents)
+    image["path"] = str(generation / Path(image["path"]).relative_to(original))
+    with pytest.raises(PermissionError):
+        p.restore_initial_anchor_intent(altered)
+
+
+def test_signed_initial_predecessor_reconciles_only_pinned_policy_transition(initial_host, monkeypatch):
+    case = initial_host
+    aid, _ = case.issue()
+    assert case.host.apply_initial(case.plan, aid) == "initial_anchor_admission_verified"
+    observed = {path: path.read_bytes() for path in p.REFRESH_TARGETS}
+    prior = p.hash_bytes(p.APPROVAL_POLICY.read_bytes())
+    new_policy = b"independently authenticated subsequent policy"
+    current = p.hash_bytes(new_policy)
+    before, after = {"policy": prior}, {"policy": current}
+    for path, key in ((p.CONFIG, "native_config"), (p.REGISTRATION, "native_registration")):
+        before[key] = p.hash_bytes(observed[path])
+        assert observed[path].count(prior.encode()) == 1
+        observed[path] = observed[path].replace(prior.encode(), current.encode())
+        after[key] = p.hash_bytes(observed[path])
+    case.put(p.APPROVAL_POLICY, new_policy, 0o600, 1000)
+    receipt = p.LEDGER / "release-test-administrator-led.json"
+    body = dict(schema_version="1.0", kind="administrator-led", release_id="release-test",
+                owner_entra_id=p.OWNER_OID, owner_decision_channel="Microsoft Teams",
+                native_eligibility_not_claimed=True, native_approval_registration_verified=True,
+                status="deployed_pending_provider_write_canary",
+                original_policy_hashes=before, replacement_policy_hashes=after)
+    raw = p.canonical(body)
+    case.put(receipt, raw, 0o600)
+    monkeypatch.setattr(install, "INITIAL_POLICY_AUDIT", receipt)
+    monkeypatch.setattr(install, "INITIAL_POLICY_AUDIT_SHA256", p.hash_bytes(raw))
+    monkeypatch.setattr(install, "INITIAL_POLICY_PREDECESSOR", case.plan.digest)
+    host = install.RefreshHost(p, case.plan.source_sha, case.plan.reviewed_sha)
+    assert host.predecessor(observed) == case.plan.digest
+    assert host._verified_initial_policy_lineage_hashes == {str(receipt): p.hash_bytes(raw)}
+    foreign = dict(observed)
+    other = next(path for path in observed if path not in (p.CONFIG, p.REGISTRATION))
+    foreign[other] += b"unexpected change"
+    with pytest.raises(PermissionError, match="INITIAL_POLICY_EXACT_PREDECESSOR"):
+        host.predecessor(foreign)
+    case.put(receipt, raw + b" ", 0o600)
+    with pytest.raises(PermissionError, match="ADMIN_AUDIT_PIN"):
+        host.predecessor(observed)
+    case.put(receipt, raw, 0o600)
+    case.put(p.APPROVAL_POLICY, b"wrong current policy", 0o600, 1000)
+    with pytest.raises(PermissionError, match="ADMIN_POLICY_AFTER"):
+        host.predecessor(observed)
+    case.put(p.APPROVAL_POLICY, new_policy, 0o600, 1000)
+    consumed = case.host._consumed(aid)
+    consumed.write_bytes(consumed.read_bytes() + b" ")
+    with pytest.raises(PermissionError, match="INITIAL_PREDECESSOR_ORIGINAL_CONSUMPTION"):
+        host.predecessor(observed)

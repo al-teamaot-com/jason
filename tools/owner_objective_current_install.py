@@ -34,6 +34,11 @@ ADMIN_AUDIT = Path("/var/lib/jason/openclaw/release-manager/root-operator-approv
 ADMIN_AUDIT_SHA256 = "088a1ab1842e7d731d39f2e5db03ef38c64073cdbf9cb634f579d96c6b6a5bce"
 ADMIN_PACKET_SHA256 = "579ab8cc8d8b42158a6666ca87f33fd482ed3f92c205f3225791e87c53bcb436"
 ADMIN_MESSAGE_SHA256 = "d9c0fbba109f8d64d0a48a53d969239e1495296abcd6d0726688349dc08e1979"
+# Exact later authenticated historical policy transition after initial admission.
+# It identifies provenance only; a fresh signed refresh remains mandatory.
+INITIAL_POLICY_AUDIT = ADMIN_AUDIT.parent / "release-64f27955b5c9042f-administrator-led.json"
+INITIAL_POLICY_AUDIT_SHA256 = "8566b67bc993e353fdc718370c69efb4a70e5b622e9661024f8ac5d83205a6e4"
+INITIAL_POLICY_PREDECESSOR = "749535951e770103123eeecab5cebc592f194d3a9cb8d3fe2e52e5abe93200e6"
 REPO = Path("/var/lib/jason-scoped-backport/coordinated/source.git")
 NATIVE = Path("/usr/local/lib/jason/scoped-backport")
 AL = ("/usr/sbin/runuser","-u","al","--")
@@ -166,17 +171,25 @@ def read(path, uid, mode, maximum=1_000_000, empty=False, *, fixed_read=False):
 
 
 
-def _read_policy_audit():
+def _read_pinned_policy_audit(path, digest):
     # The release-manager ancestor is service-owned. Require the fixed Root
     # directory, private file identity and the independently reviewed byte pin.
-    directory = ADMIN_AUDIT.parent.lstat()
+    directory = path.parent.lstat()
     need(stat.S_ISDIR(directory.st_mode) and directory.st_uid == directory.st_gid == 0
          and stat.S_IMODE(directory.st_mode) == 0o700, "ADMIN_AUDIT_DIRECTORY")
-    mode = stat.S_IMODE(ADMIN_AUDIT.lstat().st_mode)
+    mode = stat.S_IMODE(path.lstat().st_mode)
     need(mode in (0o400, 0o600), "ADMIN_AUDIT_MODE")
-    raw = read(ADMIN_AUDIT, 0, mode, fixed_read=True, maximum=262144)
-    need(sha256(raw).hexdigest() == ADMIN_AUDIT_SHA256, "ADMIN_AUDIT_PIN")
+    raw = read(path, 0, mode, fixed_read=True, maximum=262144)
+    need(sha256(raw).hexdigest() == digest, "ADMIN_AUDIT_PIN")
     return raw
+
+
+def _read_policy_audit():
+    return _read_pinned_policy_audit(ADMIN_AUDIT, ADMIN_AUDIT_SHA256)
+
+
+def _read_initial_policy_audit():
+    return _read_pinned_policy_audit(INITIAL_POLICY_AUDIT, INITIAL_POLICY_AUDIT_SHA256)
 
 
 # Only the four reviewed unsigned enrollments can use the prior policy.
@@ -213,6 +226,11 @@ def _verify_policy_transition(p, observed, targets):
          and audit["native_approval_registration_verified"] is True
          and audit["status"] == "deployed_pending_provider_write_canary",
          "ADMIN_POLICY_HISTORY")
+    _verify_policy_hash_transition(p, observed, targets, audit)
+
+
+def _verify_policy_hash_transition(p, observed, targets, audit):
+    """Prove exactly two digest-only JSON transitions and the actual policy."""
     paths = (p.CONFIG, p.REGISTRATION)
     live = p.hash_bytes(read(p.APPROVAL_POLICY, 1000, 0o600))
     original = audit["original_policy_hashes"]
@@ -233,6 +251,32 @@ def _verify_policy_transition(p, observed, targets):
              and raw.count(live.encode()) == 1
              and p.hash_bytes(raw.replace(live.encode(), prior.encode())) == old,
              "ADMIN_POLICY_ONLY_DIGEST_CHANGED")
+
+
+def _verify_initial_policy_predecessor(p, observed, entries, plan):
+    """Reconcile only the original signed initial plan and pinned later audit."""
+    need(plan.digest == INITIAL_POLICY_PREDECESSOR
+         and set(observed) == set(p.REFRESH_TARGETS)
+         and {path for path, raw in observed.items()
+              if entries.get(str(path), {}).get("after_sha256") != p.hash_bytes(raw)} == {p.CONFIG, p.REGISTRATION},
+         "INITIAL_POLICY_EXACT_PREDECESSOR")
+    audit = json.loads(_read_initial_policy_audit())
+    need(INITIAL_POLICY_AUDIT.name == audit["release_id"] + "-administrator-led.json"
+         and audit["schema_version"] == "1.0" and audit["kind"] == "administrator-led"
+         and audit["owner_entra_id"] == p.OWNER_OID
+         and audit["owner_decision_channel"] == "Microsoft Teams"
+         and audit["native_eligibility_not_claimed"] is True
+         and audit["native_approval_registration_verified"] is True
+         and audit["status"] == "deployed_pending_provider_write_canary"
+         and set(audit["original_policy_hashes"]) == {"native_config", "native_registration", "policy"}
+         and audit["original_policy_hashes"]["policy"] == plan.evidence["policy_digest"]
+         and audit["original_policy_hashes"]["native_config"] == entries[str(p.CONFIG)]["after_sha256"]
+         and audit["original_policy_hashes"]["native_registration"] == entries[str(p.REGISTRATION)]["after_sha256"]
+         and audit["replacement_policy_hashes"]["native_config"] == p.hash_bytes(observed[p.CONFIG])
+         and audit["replacement_policy_hashes"]["native_registration"] == p.hash_bytes(observed[p.REGISTRATION]),
+         "INITIAL_POLICY_AUTHENTICATED_HISTORY")
+    _verify_policy_hash_transition(p, observed,
+        {path: entries[str(path)] for path in (p.CONFIG, p.REGISTRATION)}, audit)
 
 
 def sync(path):
@@ -1369,7 +1413,7 @@ class RefreshHost(Host):
     def _installed_original_anchor(self):
         """Load only the independently installed Root anchor for history proof."""
         import importlib.util
-        entry = self.p.ANCHOR / "tools/owner_objective_maintenance_anchor.py"
+        entry = self.p.active_anchor() / "tools/owner_objective_maintenance_anchor.py"
         # The staged Git-identical module is NOT the installed trust root.
         # Validate the existing installed directory and immutable file before
         # using the same explicit-path loader as first-trust-bootstrap-once.
@@ -1461,6 +1505,8 @@ class RefreshHost(Host):
         root_dir(p.LEDGER)
         config=json.loads(observed[p.CONFIG])
         matches=[]
+        historical_policy_parent = None
+        self._verified_initial_policy_lineage_hashes = {}
         for path in p.LEDGER.iterdir():
             match=re.fullmatch(r"([0-9a-f]{64}).intent.json",path.name)
             if not match:continue
@@ -1528,6 +1574,17 @@ class RefreshHost(Host):
                 if all(entries.get(str(t),{}).get("after_sha256")==p.hash_bytes(raw)
                        for t,raw in observed.items()):
                     matches.append(key)
+                elif initial_action and not original_teams and key == INITIAL_POLICY_PREDECESSOR:
+                    # Original signed intent, consumed proof and terminal
+                    # readback have already been authenticated above.
+                    historical_policy_parent = (key, entries, initial_plan)
+        # Prefer a later exact signed predecessor, if one already exists.
+        if not matches and historical_policy_parent is not None:
+            key, entries, initial_plan = historical_policy_parent
+            _verify_initial_policy_predecessor(p, observed, entries, initial_plan)
+            self._verified_initial_policy_lineage_hashes = {
+                str(INITIAL_POLICY_AUDIT): INITIAL_POLICY_AUDIT_SHA256}
+            matches.append(key)
         self._verified_emergency_lineage_hashes = {}
         if not matches and allow_emergency:
             parent, receipt_hashes = self._verified_emergency_lineage(observed)
@@ -1614,6 +1671,7 @@ class RefreshHost(Host):
         components=self._reviewed_component_configuration()
         prior=self.predecessor({path:raw for path,raw in observed.items() if raw is not None})
         unchanged,grants=self.preserved(config)
+        unchanged.update(getattr(self, "_verified_initial_policy_lineage_hashes", {}))
         from tools import owner_objective_journal_admission as journal
         expected=json.loads(observed[p.REGISTRATION])
         consumers={name:self._health(name,expected,healthy=True) for name in p.INITIAL_ANCHOR_CONSUMERS}
@@ -1671,6 +1729,9 @@ class RefreshHost(Host):
                 need(not os.path.lexists(directory),"REFRESH_DIRECTORY_ROLLBACK_READBACK")
         config=json.loads(read(p.CONFIG,0,0o600))
         unchanged,grants=self.preserved(config)
+        if str(INITIAL_POLICY_AUDIT) in plan.evidence["unchanged_files"]:
+            # Receipt stays immutable across exact apply/rollback/readback.
+            unchanged[str(INITIAL_POLICY_AUDIT)] = p.hash_bytes(_read_initial_policy_audit())
         need(unchanged==plan.evidence["unchanged_files"] and grants==plan.grants,
              "REFRESH_PROTECTED_AUTHORITY_CHANGED")
         if plan.reloads_consumers:
@@ -1717,7 +1778,7 @@ class RefreshHost(Host):
         row=dict(scope_sha256=plan.digest,status="refresh_ready_verified")
         if plan.reloads_consumers:
             loaded=getattr(self,"_refresh_loaded_readback",None)
-            p.validate_bound_consumer_states({**plan.evidence,"consumer_states":loaded})
+            p.validate_bound_consumer_states({**plan.evidence,"consumer_states":loaded}, maintenance=True)
             row["consumer_readbacks"]=loaded
         write_root(p.LEDGER/(plan.digest+".ready.json"),None,p.canonical(row),0o400)
 
@@ -1728,7 +1789,7 @@ class RefreshHost(Host):
         expected=dict(scope_sha256=plan.digest,status="refresh_ready_verified")
         if plan.reloads_consumers:
             loaded=row.get("consumer_readbacks")
-            self.p.validate_bound_consumer_states({**plan.evidence,"consumer_states":loaded})
+            self.p.validate_bound_consumer_states({**plan.evidence,"consumer_states":loaded}, maintenance=True)
             expected["consumer_readbacks"]=loaded
         need(row==expected,"REFRESH_READY_SCOPE")
         return True
@@ -2301,13 +2362,32 @@ need(_MAINTENANCE_PROBE.count("history=None") == 1 and _MAINTENANCE_PROBE.count(
 
 
 class MaintenanceRefreshHost(RefreshHost):
+    # Only closure refresh may extend the signed native observation. Anchor
+    # successors and historical verifiers must retain the prior projection.
+    _bind_unsigned_history = False
+
     def native_observation(self):
-        from tools.owner_objective_root_worker import verified_maintenance_history
+        from tools.owner_objective_root_worker import (
+            maintenance_history_predecessor, verified_maintenance_history, _HISTORY_LIVE)
         observed = self._observe_native(_MAINTENANCE_PROBE)
         history = observed.pop("history")
         if history is not None:
             observed["administrator_history_sha256"] = verified_maintenance_history(
                 observed["staged_release"], history, observed["effective"])
+        elif (self._bind_unsigned_history and observed.get("native_intent_present") is False
+                and self.p.hash_bytes(self.p.canonical(observed["effective"])) == _HISTORY_LIVE):
+            # The unsigned active stage has already passed exact-original and
+            # no-intent checks in REFRESH_PROBE. It is not the completed native
+            # predecessor of this independently pinned historical readback.
+            # Reuse the existing fixed predecessor resolver and original
+            # journal commitment; do not substitute the staged candidate ID.
+            predecessor = maintenance_history_predecessor(observed["effective"])
+            need(predecessor != observed["staged_release"], "MAINTENANCE_HISTORY_STAGE")
+            journal = REPO.parent / "transactions" / (predecessor + ".json")
+            raw = read(journal, 0, 0o600, maximum=16384)
+            observed["administrator_history_sha256"] = verified_maintenance_history(
+                predecessor, self.p.hash_bytes(raw), observed["effective"])
+            observed["administrator_history_predecessor"] = predecessor
         return observed
 
 

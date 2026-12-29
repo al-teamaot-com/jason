@@ -407,9 +407,32 @@ def test_independent_anchor_exact_before_proof_handles_only_fixed_absent_depende
 
 def test_anchor_declares_shared_parser_within_existing_bound():
     from tools import owner_objective_maintenance_anchor as anchor
-    _,names=p.anchor_source_declarations(Path(anchor.__file__).read_bytes(),p.ANCHOR_FILES)
+    actions,names=p.anchor_source_declarations(Path(anchor.__file__).read_bytes(),p.ANCHOR_FILES)
     assert "implementation/kernel/native_release_selection.py" in names
-    assert len(anchor.ANCHOR_EXTENSION_FILES)<=32
+    # The protected parser was reviewed in #3169 after the original 32-file
+    # assertion: its current unchanged ceilings are 13 actions / 33 extensions.
+    assert len(actions)<=13 and len(anchor.ANCHOR_EXTENSION_FILES)<=33
+
+    def declaration(action_rows, extension_rows):
+        return ("MAINTENANCE_ACTION_SCOPES = " + repr(tuple(action_rows)) + "\n"
+                + "ANCHOR_EXTENSION_FILES = " + repr(tuple(extension_rows)) + "\n").encode()
+    bounded_actions = list(actions)
+    while len(bounded_actions) < 13:
+        i = len(bounded_actions)
+        bounded_actions.append(dict(action_id=f"SYNTHETIC-BOUND-{i}",
+                                    scope_schema_id=f"synthetic-bound-{i}",
+                                    title="Synthetic bound fixture"))
+    bounded_files = list(anchor.ANCHOR_EXTENSION_FILES)
+    while len(bounded_files) < 33:
+        bounded_files.append(f"tools/synthetic_boundary_{len(bounded_files)}.py")
+    p.anchor_source_declarations(declaration(bounded_actions,bounded_files),p.ANCHOR_FILES)
+    with pytest.raises(PermissionError,match="ACTION_CATALOGUE"):
+        p.anchor_source_declarations(declaration(bounded_actions+[dict(
+            action_id="SYNTHETIC-OVERFLOW",scope_schema_id="synthetic-overflow",
+            title="Synthetic overflow")],bounded_files),p.ANCHOR_FILES)
+    with pytest.raises(PermissionError,match="REQUIRED_RECOVERY_ACTIONS"):
+        p.anchor_source_declarations(declaration(bounded_actions,bounded_files+[
+            "tools/synthetic_overflow.py"]),p.ANCHOR_FILES)
 
 
 @pytest.mark.parametrize("stale",["source_sha","release_components"])
@@ -455,3 +478,95 @@ def test_recovery_restarts_original_consumers_when_root_files_never_changed(priv
     assert host.private_journal.state()["barriers"]==plan.evidence["journal_admission"]["barriers"]
     assert states[p.UNITS[1]]=="active"
     assert not p.REFRESH_EXTENSION_DIRECTORIES[0].exists()
+
+
+@pytest.fixture
+def authenticated_history_args(monkeypatch):
+    """Synthetic exact historical receipt, not an additional release authority."""
+    from tools import owner_objective_root_worker as worker
+    args = extended_args()
+    native = args["evidence"]["native"]
+    native["staged_release"] = "release-" + "4"*16
+    native["effective"]["release_id"] = "release-" + "5"*16
+    native["administrator_history_sha256"] = p.MAINTENANCE_HISTORY_COMMITMENT
+    pair = native["staged_release"] + ":" + native["effective"]["release_id"]
+    monkeypatch.setattr(worker, "_HISTORY_PAIR", p.hash_bytes(pair.encode()))
+    monkeypatch.setattr(worker, "_HISTORY_LIVE", p.hash_bytes(p.canonical(native["effective"])))
+    return args
+
+
+def test_exact_maintenance_history_binds_scope_and_ready_readback(authenticated_history_args, monkeypatch, tmp_path):
+    args = authenticated_history_args
+    evidence = args["evidence"]
+    plan = p.build_refresh_plan(**args)
+    assert plan.scope()["observed"]["native"] == evidence["native"]
+    with pytest.raises(PermissionError, match="INITIAL_ANCHOR_LIVE_COORDINATED_RELEASE_ID"):
+        p.validate_bound_consumer_states(evidence)  # initial admission stays strict
+    monkeypatch.setattr(p, "LEDGER", tmp_path)
+    host = install.RefreshHost(p, plan.source_sha, plan.reviewed_sha)
+    host._refresh_loaded_readback = deepcopy(evidence["consumer_states"])
+    def write(path, before, after, mode):
+        assert before is None and mode == 0o400
+        path.write_bytes(after)
+    monkeypatch.setattr(install, "write_root", write)
+    monkeypatch.setattr(install, "read", lambda path, *a, **kw: path.read_bytes())
+    host.record_refresh_ready(plan)
+    assert host.refresh_ready_retained(plan)
+    path = tmp_path / (plan.digest + ".ready.json")
+    saved = json.loads(path.read_bytes())
+    saved["consumer_readbacks"]["jason-runtime"]["id"] = "9"*64
+    path.write_bytes(p.canonical(saved))
+    with pytest.raises(PermissionError, match="INITIAL_ANCHOR_COMPATIBLE_CONSUMER"):
+        host.refresh_ready_retained(plan)
+
+
+@pytest.mark.parametrize("fault", ["no_proof", "bad_proof", "wrong_pair", "changed_effective",
+                                  "wrong_revision", "wrong_id", "wrong_image"])
+def test_maintenance_history_does_not_admit_foreign_release_or_consumer(authenticated_history_args, fault):
+    args = authenticated_history_args
+    evidence = args["evidence"]
+    native = evidence["native"]
+    if fault == "no_proof":
+        del native["administrator_history_sha256"]
+    elif fault == "bad_proof":
+        native["administrator_history_sha256"] = "9"*64
+    elif fault == "wrong_pair":
+        native["staged_release"] = "release-" + "6"*16
+    elif fault == "changed_effective":
+        native["effective"]["scope_sha256"] = "9"*64
+    else:
+        row = evidence["consumer_states"]["jason-runtime"]
+        key = {"wrong_revision":"source_sha", "wrong_id":"id", "wrong_image":"image"}[fault]
+        row[key] = {"source_sha":"9"*40, "id":"9"*64, "image":"sha256:"+"9"*64}[key]
+    with pytest.raises(PermissionError):
+        p.build_refresh_plan(**args)
+
+
+@pytest.mark.parametrize("fault", [None, "active_intent", "missing_intent", "wrong_predecessor", "same_stage", "live_stage", "invalid_stage"])
+def test_distinct_unsigned_stage_preserves_exact_historical_predecessor(authenticated_history_args, fault):
+    args = authenticated_history_args
+    native = args["evidence"]["native"]
+    native["administrator_history_predecessor"] = native["staged_release"]
+    native["staged_release"] = "release-" + "9"*16
+    native["native_intent_present"] = False
+    if fault == "active_intent":
+        native["native_intent_present"] = True
+    elif fault == "missing_intent":
+        del native["native_intent_present"]
+    elif fault == "wrong_predecessor":
+        native["administrator_history_predecessor"] = "release-" + "6"*16
+    elif fault == "same_stage":
+        native["staged_release"] = native["administrator_history_predecessor"]
+    elif fault == "live_stage":
+        native["staged_release"] = native["effective"]["release_id"]
+    elif fault == "invalid_stage":
+        native["staged_release"] = "../not-a-release"
+    if fault is not None:
+        with pytest.raises(PermissionError, match="INITIAL_ANCHOR_LIVE_COORDINATED_RELEASE_ID"):
+            p.build_refresh_plan(**args)
+        return
+    plan = p.build_refresh_plan(**args)
+    assert plan.scope()["observed"]["native"] == native
+    p.refresh_profile(plan)
+    with pytest.raises(PermissionError, match="INITIAL_ANCHOR_LIVE_COORDINATED_RELEASE_ID"):
+        p.validate_bound_consumer_states(args["evidence"])

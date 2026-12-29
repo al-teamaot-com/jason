@@ -1759,7 +1759,7 @@ def test_historical_root_anchor_resolves_independent_installed_file(tmp_path, mo
         return entry.read_bytes()
     monkeypatch.setattr(install, "read", pinned_read)
     host = object.__new__(install.RefreshHost)
-    host.p = SimpleNamespace(ANCHOR=entry.parent.parent)
+    host.p = SimpleNamespace(active_anchor=lambda:entry.parent.parent)
     loaded = host._installed_original_anchor()
     assert loaded.__file__ == str(entry)
     assert loaded.ORIGINAL_ANCHOR_SENTINEL is True
