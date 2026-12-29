@@ -1778,7 +1778,7 @@ class RefreshHost(Host):
         row=dict(scope_sha256=plan.digest,status="refresh_ready_verified")
         if plan.reloads_consumers:
             loaded=getattr(self,"_refresh_loaded_readback",None)
-            p.validate_bound_consumer_states({**plan.evidence,"consumer_states":loaded})
+            p.validate_bound_consumer_states({**plan.evidence,"consumer_states":loaded}, maintenance=True)
             row["consumer_readbacks"]=loaded
         write_root(p.LEDGER/(plan.digest+".ready.json"),None,p.canonical(row),0o400)
 
@@ -1789,7 +1789,7 @@ class RefreshHost(Host):
         expected=dict(scope_sha256=plan.digest,status="refresh_ready_verified")
         if plan.reloads_consumers:
             loaded=row.get("consumer_readbacks")
-            self.p.validate_bound_consumer_states({**plan.evidence,"consumer_states":loaded})
+            self.p.validate_bound_consumer_states({**plan.evidence,"consumer_states":loaded}, maintenance=True)
             expected["consumer_readbacks"]=loaded
         need(row==expected,"REFRESH_READY_SCOPE")
         return True
