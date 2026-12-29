@@ -838,7 +838,7 @@ class _FixedJsonPolicyHost(a.AuthorityEnrollmentHost):
         self.mutation_boundary();self.verify_quiescent(plan)
         need(type(plan) is JsonAdminEnrollmentPlan,"PUBLICATION_NEVER_WRITES_GRANTS")
         row=self.retained_intent(plan);need(row["teams_claim"]==reference,"ORIGINAL_GRANT_CLAIM")
-        code=_JSON_GRANT_CODE.replace("__PINNED_AUTHORITY_ANCHOR__",repr(str(p.ANCHOR)))
+        code=_JSON_GRANT_CODE.replace("__PINNED_AUTHORITY_ANCHOR__",repr(str(p.active_anchor())))
         install.run(*install.AL,"/usr/bin/python3","-I","-B","-c",code,
             input=p.canonical(dict(intent=row,rollback=rollback)),timeout=30)
 
@@ -968,7 +968,7 @@ def _historical_context(plan,pins):
     shared=next((file for file in plan.files if file.path==p.APPROVAL_POLICY),None)
     allowed=(plan.baselines[p.APPROVAL_POLICY],) if shared is None else (shared.before,shared.after)
     need(install.read(p.APPROVAL_POLICY,1000,0o600) in allowed,"HISTORICAL_POLICY_OUTSIDE_ORIGINAL_SCOPE")
-    worker.TRUSTED=p.ANCHOR
+    worker.TRUSTED=p.active_anchor()
     authenticator,machines=worker.gateway_verifier(cfg,pins["files_sha256"])
     from tools.scoped_backport_coordinated_host import verify_installed_policy
     verify_installed_policy()
