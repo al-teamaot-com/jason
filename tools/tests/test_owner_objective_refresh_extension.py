@@ -478,3 +478,65 @@ def test_recovery_restarts_original_consumers_when_root_files_never_changed(priv
     assert host.private_journal.state()["barriers"]==plan.evidence["journal_admission"]["barriers"]
     assert states[p.UNITS[1]]=="active"
     assert not p.REFRESH_EXTENSION_DIRECTORIES[0].exists()
+
+
+@pytest.fixture
+def authenticated_history_args(monkeypatch):
+    """Synthetic exact historical receipt, not an additional release authority."""
+    from tools import owner_objective_root_worker as worker
+    args = extended_args()
+    native = args["evidence"]["native"]
+    native["staged_release"] = "release-" + "4"*16
+    native["effective"]["release_id"] = "release-" + "5"*16
+    native["administrator_history_sha256"] = p.MAINTENANCE_HISTORY_COMMITMENT
+    pair = native["staged_release"] + ":" + native["effective"]["release_id"]
+    monkeypatch.setattr(worker, "_HISTORY_PAIR", p.hash_bytes(pair.encode()))
+    monkeypatch.setattr(worker, "_HISTORY_LIVE", p.hash_bytes(p.canonical(native["effective"])))
+    return args
+
+
+def test_exact_maintenance_history_binds_scope_and_ready_readback(authenticated_history_args, monkeypatch, tmp_path):
+    args = authenticated_history_args
+    evidence = args["evidence"]
+    plan = p.build_refresh_plan(**args)
+    assert plan.scope()["observed"]["native"] == evidence["native"]
+    with pytest.raises(PermissionError, match="INITIAL_ANCHOR_LIVE_COORDINATED_RELEASE_ID"):
+        p.validate_bound_consumer_states(evidence)  # initial admission stays strict
+    monkeypatch.setattr(p, "LEDGER", tmp_path)
+    host = install.RefreshHost(p, plan.source_sha, plan.reviewed_sha)
+    host._refresh_loaded_readback = deepcopy(evidence["consumer_states"])
+    def write(path, before, after, mode):
+        assert before is None and mode == 0o400
+        path.write_bytes(after)
+    monkeypatch.setattr(install, "write_root", write)
+    monkeypatch.setattr(install, "read", lambda path, *a, **kw: path.read_bytes())
+    host.record_refresh_ready(plan)
+    assert host.refresh_ready_retained(plan)
+    path = tmp_path / (plan.digest + ".ready.json")
+    saved = json.loads(path.read_bytes())
+    saved["consumer_readbacks"]["jason-runtime"]["id"] = "9"*64
+    path.write_bytes(p.canonical(saved))
+    with pytest.raises(PermissionError, match="INITIAL_ANCHOR_COMPATIBLE_CONSUMER"):
+        host.refresh_ready_retained(plan)
+
+
+@pytest.mark.parametrize("fault", ["no_proof", "bad_proof", "wrong_pair", "changed_effective",
+                                  "wrong_revision", "wrong_id", "wrong_image"])
+def test_maintenance_history_does_not_admit_foreign_release_or_consumer(authenticated_history_args, fault):
+    args = authenticated_history_args
+    evidence = args["evidence"]
+    native = evidence["native"]
+    if fault == "no_proof":
+        del native["administrator_history_sha256"]
+    elif fault == "bad_proof":
+        native["administrator_history_sha256"] = "9"*64
+    elif fault == "wrong_pair":
+        native["staged_release"] = "release-" + "6"*16
+    elif fault == "changed_effective":
+        native["effective"]["scope_sha256"] = "9"*64
+    else:
+        row = evidence["consumer_states"]["jason-runtime"]
+        key = {"wrong_revision":"source_sha", "wrong_id":"id", "wrong_image":"image"}[fault]
+        row[key] = {"source_sha":"9"*40, "id":"9"*64, "image":"sha256:"+"9"*64}[key]
+    with pytest.raises(PermissionError):
+        p.build_refresh_plan(**args)
