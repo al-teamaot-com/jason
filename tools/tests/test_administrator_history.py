@@ -161,3 +161,99 @@ def test_maintenance_probe_preserves_journal_branches(mode):
     exec(prefix, env)
     assert env["history"] == (digest(journal) if mode == "history" else None)
     assert live.exact_original.call_count == int(mode in ("rollback", "failed"))
+
+
+def test_fixed_history_predecessor_is_not_caller_selected(history):
+    assert worker.maintenance_history_predecessor(history.current) == NATIVE
+    with pytest.raises(PermissionError, match="HISTORY_MISMATCH"):
+        worker.maintenance_history_predecessor(dict(history.current, release_id=IDS[0]))
+    first = json.loads(history.files[history.paths[0]])
+    first["previous_release_id"] = "release-"+"f"*16
+    history.files[history.paths[0]] = raw(first)
+    with pytest.raises(PermissionError, match="HISTORY_MISMATCH"):
+        worker.maintenance_history_predecessor(history.current)
+
+
+@pytest.mark.parametrize("fault", [None, "wrong_history", "missing_offer", "missing_journal",
+    "unverified", "signature", "pending", "active_journal", "target_drift", "peer_drift", "pointer"])
+def test_unsigned_fixed_closure_uses_original_signed_history_only(staged, monkeypatch, fault):
+    from test_controller_dependency_closure import dependency_plan
+    from tools import pmv4_objective_controller_upgrade as binding
+    s = staged
+    s.current["release_id"] = IDS[-1]
+    for item in s.items.values():
+        item["State"]["OOMKilled"] = False
+    calls = []
+    def pred(current):
+        assert current == s.current
+        if fault == "wrong_history":
+            raise PermissionError("history pair")
+        return s.prior["release_id"]
+    def history_check(native_id, sha, current):
+        assert native_id == s.prior["release_id"] and sha == fingerprint(s.path.read_bytes())
+        assert current == s.current
+        calls.append("history")
+        if fault == "unverified":
+            raise PermissionError("history mismatch")
+        return "1"*64
+    original_read = worker.root_read
+    monkeypatch.setattr(worker, "maintenance_history_predecessor", pred)
+    monkeypatch.setattr(worker, "verified_maintenance_history", history_check)
+    def read(path, *args, **kw):
+        if path == s.path:
+            return path.read_bytes()
+        return original_read(path, *args, **kw)
+    monkeypatch.setattr(worker, "root_read", read)
+    if fault == "missing_offer":
+        (root.live.PRIVATE/"offers"/s.path.name).unlink()
+    if fault == "missing_journal":
+        s.path.unlink()
+    if fault == "signature":
+        f = s.plan/"verified-decision.json"
+        row = json.loads(f.read_text()); row["signed_envelope"]["signature"] = "a"*88
+        put(f,row)
+    if fault == "pending":
+        put(s.auth/"requests"/"pending.json",{})
+    if fault == "active_journal":
+        put(s.candidate, s.journal)
+    if fault == "target_drift":
+        s.items["jason-runtime"]["Image"] = "sha256:"+"f"*64
+    if fault == "peer_drift":
+        s.items["jason-mcp-pilot"]["State"]["OOMKilled"] = True
+    if fault == "pointer":
+        s.host.active_review_sha = "f"*40
+    if fault is not None:
+        with pytest.raises((PermissionError, ScopedBackportDenied, FileNotFoundError)):
+            root.review_baseline(closure_schema=root.upgrade.DEPENDENCY_CLOSURE)
+        return
+    before = {p:p.read_bytes() for p in s.auth.rglob("*") if p.is_file()}
+    host, manifest, baseline = root.review_baseline(closure_schema=root.upgrade.DEPENDENCY_CLOSURE)
+    assert host is s.host and manifest == s.m and calls == ["history"]
+    assert baseline["administrator_history_sha256"] == "1"*64
+    assert baseline["prior_release_id"] == s.current["release_id"]
+    plan = dependency_plan()
+    scope = root.maintenance_scope(plan,"c"*40,"a"*40,manifest,baseline)
+    assert scope["staged_baseline"] == baseline
+    assert binding.profile_for(scope,"7"*64).expected_steps()[0]["arguments"]["scope_sha256"] == digest(scope)
+    assert {p:p.read_bytes() for p in s.auth.rglob("*") if p.is_file()} == before
+    with pytest.raises(ScopedBackportDenied, match="ACTIVE_RELEASE"):
+        root.review_baseline()
+    with pytest.raises(ScopedBackportDenied, match="LIVE_RECEIPT_REQUIRED"):
+        root.review_baseline(helper=True)
+
+
+@pytest.mark.parametrize("fault", ["extra", "history", "prior", "missing", "wrong_action", "finance"])
+def test_staged_closure_scope_requires_exact_historical_commitments(fault):
+    from test_controller_dependency_closure import dependency_plan, scope_for
+    from tools import pmv4_objective_controller_upgrade as binding
+    scope = scope_for(dependency_plan())
+    scope["staged_baseline"] = dict(prior_release_id=scope["prior_release_id"],
+        offer_sha256="1"*64, receipt_sha256="2"*64, readback_sha256="3"*64,
+        administrator_history_sha256="4"*64, peer_snapshot_sha256="5"*64)
+    if fault == "extra": scope["staged_baseline"]["selected_path"] = "/tmp"
+    if fault == "history": scope["staged_baseline"]["administrator_history_sha256"] = "x"
+    if fault == "prior": scope["staged_baseline"]["prior_release_id"] = IDS[-1]
+    if fault == "missing": scope["staged_baseline"].pop("peer_snapshot_sha256")
+    if fault == "wrong_action": scope["action"] = root.upgrade.HELPER_ACTION
+    with pytest.raises(PermissionError):
+        binding.profile_for(scope,"7"*64,contract_version=binding.FINANCE_VERSION if fault=="finance" else binding.VERSION)
