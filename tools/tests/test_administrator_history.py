@@ -257,3 +257,57 @@ def test_staged_closure_scope_requires_exact_historical_commitments(fault):
     if fault == "wrong_action": scope["action"] = root.upgrade.HELPER_ACTION
     with pytest.raises(PermissionError):
         binding.profile_for(scope,"7"*64,contract_version=binding.FINANCE_VERSION if fault=="finance" else binding.VERSION)
+
+
+@pytest.mark.parametrize("fault", [None, "missing_journal", "changed_journal", "wrong_live", "same_stage", "active_intent"])
+def test_unsigned_stage_binds_its_distinct_authenticated_history(history, monkeypatch, fault):
+    from tools import owner_objective_current_install_plan as plan
+    host = object.__new__(install.MaintenanceRefreshHost)
+    host.p = plan
+    host._bind_unsigned_history = True
+    staged = "release-" + "9"*16
+    current = deepcopy(history.current)
+    if fault == "wrong_live":
+        current["release_id"] = staged
+    observed = dict(staged_release=NATIVE if fault == "same_stage" else staged,
+                    effective=current, history=None,
+                    native_intent_present=fault == "active_intent")
+    monkeypatch.setattr(host, "_observe_native", lambda probe: dict(observed))
+    journal = raw(dict(release_id=NATIVE, outcome="production_components_verified", mutation_attempted=True))
+    reads = []
+    def read(path, uid, mode, maximum):
+        assert path == install.REPO.parent / "transactions" / (NATIVE + ".json")
+        assert (uid, mode, maximum) == (0, 0o600, 16384)
+        reads.append(path)
+        if fault == "missing_journal":
+            raise FileNotFoundError(path)
+        return journal + b" " if fault == "changed_journal" else journal
+    monkeypatch.setattr(install, "read", read)
+    if fault in ("missing_journal", "changed_journal", "same_stage"):
+        with pytest.raises((FileNotFoundError, PermissionError)):
+            host.native_observation()
+        return
+    result = host.native_observation()
+    if fault in ("wrong_live", "active_intent"):
+        assert not reads and "administrator_history_sha256" not in result
+        return
+    assert result["staged_release"] == staged
+    assert result["administrator_history_predecessor"] == NATIVE
+    assert result["administrator_history_sha256"] == worker.verified_maintenance_history(
+        NATIVE, history.journal_hash, current)
+    assert result["native_intent_present"] is False and len(reads) == 1
+
+
+def test_unsigned_history_preserves_successor_observation(history, monkeypatch):
+    from tools import owner_objective_anchor_successor as successor
+    from tools import owner_objective_current_install_plan as plan
+    observed = dict(staged_release="release-" + "9"*16, effective=history.current,
+                    native_intent_present=False)
+    def unexpected_read(*args, **kwargs):
+        pytest.fail("successor must not resolve separate-stage history")
+    monkeypatch.setattr(install, "read", unexpected_read)
+    for host_type in (install.MaintenanceRefreshHost, successor.AnchorSuccessorHost):
+        host = object.__new__(host_type)
+        host.p = plan
+        monkeypatch.setattr(host, "_observe_native", lambda probe: dict(observed, history=None))
+        assert host.native_observation() == observed

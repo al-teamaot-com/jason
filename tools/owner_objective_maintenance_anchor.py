@@ -330,6 +330,7 @@ def review(p,pins,candidate,reviewed,rollback):
     need(p.MAINTENANCE_COMPONENT in cfg["operations"] and cfg["source_sha"]==rollback,"NOT_ENROLLED")
     verify_review_source(p,candidate,reviewed)
     host=install.MaintenanceRefreshHost(p,candidate,reviewed)
+    host._bind_unsigned_history=True
     plan=host.inspect()
     profile=p.refresh_profile(plan)
     return dict(scope=plan.scope(),profile=profile.material(),profile_sha256=profile.sha256)
@@ -341,6 +342,8 @@ def make_host(p,scope,reference):
     # waited for its sole child. It is itself the existing systemd service;
     # waiting for the service to become inactive would deadlock.
     class AnchorHost(install.MaintenanceRefreshHost):
+        _bind_unsigned_history=True
+
         def pause_refresh(self):
             need(state_is_own_executor(p),"EXECUTOR_OWNERSHIP")
             if install.state(p.UNITS[1])=="active":install.systemctl("stop",p.UNITS[1])

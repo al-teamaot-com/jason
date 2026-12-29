@@ -2362,13 +2362,32 @@ need(_MAINTENANCE_PROBE.count("history=None") == 1 and _MAINTENANCE_PROBE.count(
 
 
 class MaintenanceRefreshHost(RefreshHost):
+    # Only closure refresh may extend the signed native observation. Anchor
+    # successors and historical verifiers must retain the prior projection.
+    _bind_unsigned_history = False
+
     def native_observation(self):
-        from tools.owner_objective_root_worker import verified_maintenance_history
+        from tools.owner_objective_root_worker import (
+            maintenance_history_predecessor, verified_maintenance_history, _HISTORY_LIVE)
         observed = self._observe_native(_MAINTENANCE_PROBE)
         history = observed.pop("history")
         if history is not None:
             observed["administrator_history_sha256"] = verified_maintenance_history(
                 observed["staged_release"], history, observed["effective"])
+        elif (self._bind_unsigned_history and observed.get("native_intent_present") is False
+                and self.p.hash_bytes(self.p.canonical(observed["effective"])) == _HISTORY_LIVE):
+            # The unsigned active stage has already passed exact-original and
+            # no-intent checks in REFRESH_PROBE. It is not the completed native
+            # predecessor of this independently pinned historical readback.
+            # Reuse the existing fixed predecessor resolver and original
+            # journal commitment; do not substitute the staged candidate ID.
+            predecessor = maintenance_history_predecessor(observed["effective"])
+            need(predecessor != observed["staged_release"], "MAINTENANCE_HISTORY_STAGE")
+            journal = REPO.parent / "transactions" / (predecessor + ".json")
+            raw = read(journal, 0, 0o600, maximum=16384)
+            observed["administrator_history_sha256"] = verified_maintenance_history(
+                predecessor, self.p.hash_bytes(raw), observed["effective"])
+            observed["administrator_history_predecessor"] = predecessor
         return observed
 
 

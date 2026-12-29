@@ -540,3 +540,33 @@ def test_maintenance_history_does_not_admit_foreign_release_or_consumer(authenti
         row[key] = {"source_sha":"9"*40, "id":"9"*64, "image":"sha256:"+"9"*64}[key]
     with pytest.raises(PermissionError):
         p.build_refresh_plan(**args)
+
+
+@pytest.mark.parametrize("fault", [None, "active_intent", "missing_intent", "wrong_predecessor", "same_stage", "live_stage", "invalid_stage"])
+def test_distinct_unsigned_stage_preserves_exact_historical_predecessor(authenticated_history_args, fault):
+    args = authenticated_history_args
+    native = args["evidence"]["native"]
+    native["administrator_history_predecessor"] = native["staged_release"]
+    native["staged_release"] = "release-" + "9"*16
+    native["native_intent_present"] = False
+    if fault == "active_intent":
+        native["native_intent_present"] = True
+    elif fault == "missing_intent":
+        del native["native_intent_present"]
+    elif fault == "wrong_predecessor":
+        native["administrator_history_predecessor"] = "release-" + "6"*16
+    elif fault == "same_stage":
+        native["staged_release"] = native["administrator_history_predecessor"]
+    elif fault == "live_stage":
+        native["staged_release"] = native["effective"]["release_id"]
+    elif fault == "invalid_stage":
+        native["staged_release"] = "../not-a-release"
+    if fault is not None:
+        with pytest.raises(PermissionError, match="INITIAL_ANCHOR_LIVE_COORDINATED_RELEASE_ID"):
+            p.build_refresh_plan(**args)
+        return
+    plan = p.build_refresh_plan(**args)
+    assert plan.scope()["observed"]["native"] == native
+    p.refresh_profile(plan)
+    with pytest.raises(PermissionError, match="INITIAL_ANCHOR_LIVE_COORDINATED_RELEASE_ID"):
+        p.validate_bound_consumer_states(args["evidence"])
