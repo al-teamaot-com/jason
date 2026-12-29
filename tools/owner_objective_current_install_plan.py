@@ -1154,8 +1154,15 @@ def validate_bound_consumer_states(evidence, *, maintenance=False):
         # Keep the initial-trust rule unchanged; admit only the exact known
         # pair and exact live readback, with the full proof bound to the scope.
         from tools.owner_objective_root_worker import maintenance_pair, _HISTORY_LIVE
+        staged = native.get("staged_release")
+        predecessor = native.get("administrator_history_predecessor", staged)
+        separate_stage = "administrator_history_predecessor" in native
         release_matches = (
-            maintenance_pair(native.get("staged_release"), effective.get("release_id"))
+            (not separate_stage or (
+                native.get("native_intent_present") is False
+                and isinstance(staged, str) and re.fullmatch(r"release-[0-9a-f]{16}", staged)
+                and staged not in (predecessor, effective.get("release_id"))))
+            and maintenance_pair(predecessor, effective.get("release_id"))
             and hash_bytes(canonical(effective)) == _HISTORY_LIVE
             and native.get("administrator_history_sha256") == MAINTENANCE_HISTORY_COMMITMENT
         )
