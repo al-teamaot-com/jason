@@ -45,6 +45,49 @@ def test_reviewed_fingerprint_binds_host_material():
     assert launch.reviewed_config_fingerprint(b"config",b"owner",review)!=observed
 
 
+def test_runtime_projection_checks_the_files_runtime_consumes(monkeypatch, tmp_path):
+    from pathlib import PurePosixPath
+    from types import SimpleNamespace
+    import stat
+
+    checked = []
+    files = []
+
+    class SyntheticPath(PurePosixPath):
+        def resolve(self, strict=False):
+            return self
+
+        def is_symlink(self):
+            return False
+
+        def lstat(self):
+            if self.name in {"role-id", "secret-id", "role_id", "secret_id"}:
+                files.append(self.name)
+                assert self.name in {"role_id", "secret_id"}
+                mode = stat.S_IFREG | 0o600
+            else:
+                mode = stat.S_IFDIR | 0o700
+            return SimpleNamespace(st_mode=mode, st_uid=1000, st_gid=1000, st_nlink=1)
+
+    root = SyntheticPath(str(tmp_path))
+    graph = root / "projection" / "graph"
+    monkeypatch.setattr(launch, "ROOT_CONFIG", root / "config")
+    monkeypatch.setattr(launch, "STATE_ROOT", root / "state")
+    monkeypatch.setattr(launch, "GRAPH_PROJECTION", graph)
+    monkeypatch.setattr(launch, "BOUNDARY_DB", root / "state" / "authority" / "boundaries.sqlite3")
+
+    def check_projection(path, *, lifecycle_artifacts=False):
+        checked.append((path, lifecycle_artifacts))
+        return {"ready": not lifecycle_artifacts}
+
+    monkeypatch.setattr(launch, "check", check_projection)
+    host = object.__new__(launch.RootPartnerHost)
+    host.install = SimpleNamespace(root_dir=lambda _path: None)
+    host._metadata_custody()
+    assert checked == [(graph, False)]
+    assert files == ["role_id", "secret_id"]
+
+
 def test_route_requires_isolated_resource_and_auth_challenge(monkeypatch):
     host=object.__new__(launch.RootPartnerHost)
     env={"JASON_MCP_RESOURCE_URL":launch.PILOT_ORIGIN+"/mcp",

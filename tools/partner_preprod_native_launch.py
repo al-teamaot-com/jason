@@ -722,8 +722,10 @@ class RootPartnerHost:
                  and stat.S_ISDIR(meta.st_mode) and meta.st_uid == meta.st_gid == 1000
                  and stat.S_IMODE(meta.st_mode) == 0o700, "ISOLATED_RUNTIME_DIRECTORY_CUSTODY")
         self.install.root_dir(GRAPH_PROJECTION.parent)
-        need(check(GRAPH_PROJECTION, lifecycle_artifacts=True)["ready"], "GRAPH_PROJECTION_ABSENT")
-        for name in ("role-id", "secret-id"):
+        # Validate the files consumed by the runtime, not the separately named
+        # credential lifecycle artifacts. The bind mount does not rename files.
+        need(check(GRAPH_PROJECTION)["ready"], "GRAPH_PROJECTION_ABSENT")
+        for name in ("role_id", "secret_id"):
             meta = (GRAPH_PROJECTION / name).lstat()
             need(meta.st_uid == meta.st_gid == 1000 and meta.st_nlink == 1
                  and stat.S_IMODE(meta.st_mode) == 0o600,
