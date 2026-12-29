@@ -502,14 +502,22 @@ def execute_finite_launch(plan, *, pins, decision, host, clock=None):
         reference = decision.authorize(plan, boundary_pins=pins,
             native_preflight=lambda r: host.verify_exact_before(plan, r) is True)
         process = ExactDockerLease(plan, reference)
+        # The original signed claim is consumed before a durable intent. A
+        # retained intent is recovered, never used to launch the pilot again.
+        host.retain_intent(plan, reference)
+        result = None
         try:
-            result = process.run(clock())
+            result = host.run_lease(plan, reference, process, clock())
             need(result["host_expiry"] is True or result["process_exit_code"] in (0, 124),
                  "PILOT_PROCESS_EXIT_NOT_VERIFIED")
+            need(result.get("route_verified") is True
+                 and re.fullmatch(r"[0-9a-f]{64}", result.get("observed_id", "")),
+                 "ACTUAL_ISOLATED_ROUTE_NOT_OBSERVED")
         finally:
             # Verify original claim label, image, network and container ID
             # before cleanup; never remove a name-only match.
             need(process.cleanup() is True, "EXACT_CLEANUP")
+            host.retain_terminal(plan, reference, result)
         return decision.complete(plan, native_readback=lambda r:
                                  host.native_launch_readback(plan, r))
 
@@ -592,3 +600,414 @@ class ExactDockerLease:
             need(result.returncode == 0 or not self._ids(), "EXACT_REMOVAL_FAILED")
         need(not self._ids(), "PILOT_CONTAINER_REMAINS")
         return True
+
+
+# Fixed host ports for the existing independently admitted Root dispatcher.
+# The reviewed configuration is not a command or approval transport. It is
+# protected launch material, bound into the original exact Owner decision.
+PILOT_ORIGIN = "https://mcp-jason-preprod.teamaot.com"
+ROOT_CONFIG = RUNTIME_ROOT / "runtime-config"
+PILOT_CONFIG = ROOT_CONFIG / "partner-validation.json"
+PILOT_OWNER = ROOT_CONFIG / "jason-owner-authorization-profile.json"
+HOST_REVIEW = ROOT_CONFIG / "partner-launch-review.json"
+STATE_ROOT = RUNTIME_ROOT / "runtime-state"
+BOUNDARY_DB = STATE_ROOT / "authority" / "client-boundaries.sqlite3"
+GRAPH_PROJECTION = RUNTIME_ROOT / "runtime-projection" / "microsoft-group-read"
+
+
+def network_fingerprint(row):
+    """Readback the exact dedicated, egress-capable bridge, never a peer."""
+    import ipaddress
+    need(isinstance(row, dict) and row.get("Name") == NETWORK
+         and re.fullmatch(r"[0-9a-f]{64}", row.get("Id", ""))
+         and row.get("Driver") == "bridge" and row.get("Scope") == "local"
+         and row.get("Internal") is False and row.get("Attachable") is False
+         and row.get("Ingress") is False and not (row.get("Containers") or {}),
+         "DEDICATED_EGRESS_NETWORK")
+    pools = row.get("IPAM", {}).get("Config")
+    need(isinstance(pools, list) and 0 < len(pools) <= 2, "EXACT_PRIVATE_NETWORK_POOL")
+    for pool in pools:
+        block = ipaddress.ip_network(pool["Subnet"], strict=True)
+        need(block.version == 4 and any(block.subnet_of(ipaddress.ip_network(parent))
+             for parent in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")),
+             "PRIVATE_NETWORK_POOL")
+        if pool.get("Gateway"):
+            need(ipaddress.ip_address(pool["Gateway"]) in block, "PRIVATE_NETWORK_GATEWAY")
+    return digest(canonical({key: row.get(key) for key in (
+        "Id", "Name", "Driver", "Scope", "Internal", "Attachable", "Ingress",
+        "IPAM", "Options", "Labels")}))
+
+
+def reviewed_config_fingerprint(config, owner_policy, review):
+    """Bind actual immutable config and reviewed network/image evidence."""
+    material = dict(review)
+    material["launch"] = dict(material["launch"])
+    material["launch"].pop("runtime_config_sha256", None)
+    return digest(canonical(dict(config_sha256=digest(config),
+        owner_policy_sha256=digest(owner_policy), reviewed_host=material)))
+
+
+def plan_from_reviewed_scope(scope, policy, native_config):
+    need(isinstance(scope, dict) and scope.get("action") == ACTION
+         and scope.get("scope_schema_id") == SCHEMA, "EXACT_RETAINED_ACTION")
+    plan = NativeLaunchPlan(scope["source_sha"], scope["reviewed_sha"],
+        scope["rollback_sha"], policy, native_config,
+        canonical(scope["runtime_manifest"]))
+    need(plan.scope() == scope and all(re.fullmatch(r"[0-9a-f]{40}", x)
+         for x in (plan.source_sha, plan.reviewed_sha, plan.rollback_sha))
+         and plan.source_sha != plan.rollback_sha, "EXACT_RETAINED_SCOPE")
+    return plan
+
+
+class RootPartnerHost:
+    """Fixed trusted host. No request-provided commands, paths or callables.
+
+    Provisioning is a separate prerequisite: this consumer never mounts a
+    production credential, changes a shared unit, creates a network, opens a
+    relay or grants access on the strength of an unreviewed input file.
+    """
+    def __init__(self, pins):
+        from tools import owner_objective_current_install as install
+        from tools import owner_objective_current_install_plan as p
+        from tools import owner_objective_maintenance_anchor as anchor
+        self.pins, self.install, self.p, self.anchor = pins, install, p, anchor
+        self._plan = None
+
+    def _docker_rows(self, *args):
+        # Fixed argv selected by the methods below, not request material.
+        import subprocess
+        result = subprocess.run(ExactDockerLease.PREFIX + args,
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            env=dict(ExactDockerLease.ENV), cwd="/", shell=False, check=False, timeout=15)
+        need(result.returncode == 0 and len(result.stdout) <= 262144, "HOST_DOCKER_READBACK")
+        rows = json.loads(result.stdout)
+        need(type(rows) is list and len(rows) == 1 and type(rows[0]) is dict,
+             "HOST_DOCKER_EXACT_ROW")
+        return rows[0]
+
+    def protected_material(self):
+        return (self.install.read(self.p.OWNER_POLICY, 0, 0o444),
+                self.install.read(self.p.CONFIG, 0, 0o600))
+
+    def _image(self, launch, acceptance, source):
+        # An accepted immutable image carries the reviewed source and timeout
+        # binary fingerprint. Do not spin up a second probe container.
+        need(type(acceptance) is dict and set(acceptance) == {
+             "source_sha", "image", "timeout_path", "timeout_sha256"}
+             and acceptance["source_sha"] == source
+             and acceptance["image"] == launch["image"]
+             and acceptance["timeout_path"] == "/usr/bin/timeout"
+             and re.fullmatch(r"[0-9a-f]{64}", acceptance["timeout_sha256"]),
+             "EXACT_IMAGE_ACCEPTANCE_REQUIRED")
+        row = self._docker_rows("image", "inspect", launch["image"])
+        labels = row.get("Config", {}).get("Labels") or {}
+        need(row.get("Id") == launch["image"]
+             and labels.get("com.aot.jason.release_sha") == source
+             and labels.get("com.teamaot.jason.timeout_sha256") == acceptance["timeout_sha256"],
+             "REVIEWED_IMAGE_AND_TIMEOUT_PROVENANCE")
+        # Exact reviewed image provenance plus the fixed entrypoint; the
+        # actual supervised process must also prove startup and route.
+        for value in row.get("Config", {}).get("Env") or []:
+            key, _, secret = value.partition("=")
+            need(not (secret and re.search(
+                r"(?:PASSWORD|SECRET|TOKEN|API_KEY|ACCESS_KEY|PRIVATE_KEY|CREDENTIAL)", key, re.I)),
+                "NO_AMBIENT_IMAGE_CREDENTIAL")
+
+    def _metadata_custody(self):
+        import os, stat
+        self.install.root_dir(ROOT_CONFIG)
+        for directory in (STATE_ROOT, STATE_ROOT / "authority", GRAPH_PROJECTION):
+            meta = directory.lstat()
+            need(directory.resolve(strict=True) == directory and not directory.is_symlink()
+                 and stat.S_ISDIR(meta.st_mode) and meta.st_uid == meta.st_gid == 1000
+                 and stat.S_IMODE(meta.st_mode) == 0o700, "ISOLATED_RUNTIME_DIRECTORY_CUSTODY")
+        self.install.root_dir(GRAPH_PROJECTION.parent)
+        need(check(GRAPH_PROJECTION, lifecycle_artifacts=True)["ready"], "GRAPH_PROJECTION_ABSENT")
+        for name in ("role-id", "secret-id"):
+            meta = (GRAPH_PROJECTION / name).lstat()
+            need(meta.st_uid == meta.st_gid == 1000 and meta.st_nlink == 1
+                 and stat.S_IMODE(meta.st_mode) == 0o600,
+                 "GRAPH_PROJECTION_EFFECTIVE_CONTAINER_CUSTODY")
+        need(not any(os.path.lexists(str(BOUNDARY_DB) + suffix)
+                 for suffix in ("-wal", "-shm", "-journal")), "ISOLATED_BOUNDARY_NOT_QUIESCENT")
+
+    def _boundary(self, config):
+        import sqlite3
+        raw = self.install.read(BOUNDARY_DB, 1000, 0o600, maximum=16_000_000)
+        with sqlite3.connect(BOUNDARY_DB.as_uri() + "?mode=ro&immutable=1", uri=True,
+                             timeout=2) as db:
+            rows = db.execute(
+                "SELECT external_tenant_id, application_id, profile, status "
+                "FROM client_boundaries WHERE client_id=? AND provider=? AND offboarded_at IS NULL",
+                (config["account"], "microsoft_graph_group_read")).fetchall()
+        need(rows == [(config["home"], config["application"], "group-read", "validated")]
+             and self.install.read(BOUNDARY_DB, 1000, 0o600, maximum=16_000_000) == raw,
+             "ISOLATED_BOUNDARY_READBACK")
+        return digest(raw)
+
+    def _unit(self):
+        paths = self.install.systemctl("show", self.p.UNITS[0], "-p", "ReadWritePaths",
+                                       "--value").decode().split()
+        need(str(RUNTIME_ROOT) in paths and not any(x in paths for x in (
+            "/", "/opt", "/opt/jason-preprod", "/opt/jason")),
+             "EXACT_ISOLATED_EXECUTOR_PATH_REQUIRED")
+        need(self.install.systemctl("show", self.p.UNITS[0], "-p", "ProtectSystem",
+             "--value").strip() == b"strict" and self.install.systemctl("show",
+             self.p.UNITS[0], "-p", "NoNewPrivileges", "--value").strip() == b"yes",
+             "EXISTING_ROOT_EXECUTOR_PROTECTION")
+
+    def _public(self, suffix):
+        from urllib.request import build_opener, HTTPRedirectHandler, Request, ProxyHandler
+        from urllib.error import HTTPError
+        class NoRedirect(HTTPRedirectHandler):
+            def redirect_request(self, *args, **kwargs):
+                return None
+        # Only the dedicated public TLS origin, no ambient proxy, credentials,
+        # provider callbacks or production origin. A redirect never qualifies.
+        opener = build_opener(ProxyHandler({}), NoRedirect())
+        try:
+            with opener.open(Request(PILOT_ORIGIN + suffix,
+                    headers={"Cache-Control": "no-cache"}), timeout=4) as response:
+                raw = response.read(8193)
+                need(len(raw) <= 8192, "PUBLIC_METADATA_BOUND")
+                return response.status, raw
+        except HTTPError as exc:
+            return exc.code, b""
+
+    def observe_route(self, manifest):
+        status, raw = self._public("/.well-known/oauth-protected-resource")
+        if status != 200:
+            return False
+        try:
+            row = json.loads(raw)
+        except ValueError:
+            return False
+        return (isinstance(row,dict) and row.get("resource") == manifest["environment"]["JASON_MCP_RESOURCE_URL"]
+            and row.get("authorization_servers") == [manifest["environment"]["JASON_MCP_OAUTH_ISSUER_URL"]]
+            and row.get("scopes_supported") == [manifest["environment"]["JASON_MCP_OAUTH_REQUEST_SCOPE"]]
+            and self._public("/mcp")[0] == 401)
+
+    def inspect(self, candidate, reviewed, rollback, *, clock=None):
+        admission(self.pins)
+        need(candidate == self.pins.get("source_sha") and candidate != rollback,
+             "ACTIVE_ADMITTED_SOURCE_ONLY")
+        self.anchor.verify_review_source(self.p, candidate, reviewed)
+        self.install.git("merge-base", "--is-ancestor", rollback, candidate)
+        policy, native = self.protected_material()
+        self._metadata_custody()
+        config_raw = self.install.read(PILOT_CONFIG, 0, 0o444, maximum=8192)
+        owner_raw = self.install.read(PILOT_OWNER, 0, 0o444, maximum=4096)
+        need(owner_raw == policy, "ISOLATED_OWNER_POLICY_EXACT")
+        config = json.loads(config_raw)
+        review = json.loads(self.install.read(HOST_REVIEW, 0, 0o400, maximum=32768))
+        need(type(review) is dict and set(review) == {
+            "schema_version", "origin", "approved_clients", "launch", "network_sha256",
+            "image_acceptance"} and review["schema_version"] == "1.0"
+            and review["origin"] == PILOT_ORIGIN and config.get("origin") == PILOT_ORIGIN
+            and config.get("credential_profile") == "isolated-preproduction"
+            and config.get("home") == owner.owner_from(policy).tenant, "EXACT_ROOT_PILOT_CONFIG")
+        launch = review["launch"]
+        need(launch["runtime_config_sha256"] == reviewed_config_fingerprint(config_raw, owner_raw, review)
+             and launch["identity_boundary_sha256"] == self._boundary(config),
+             "ACTUAL_CONFIG_AND_BOUNDARY_PINS")
+        self._image(launch, review["image_acceptance"], candidate)
+        need(network_fingerprint(self._docker_rows("network", "inspect", NETWORK))
+             == review["network_sha256"], "REVIEWED_NETWORK_READBACK")
+        self._unit()
+        need(self._public("/mcp")[0] == 503, "EXACT_FAIL_CLOSED_TLS_ROUTE_REQUIRED")
+        cfg = {k:v for k,v in config.items() if k not in ("origin", "credential_profile")}
+        now = (clock or (lambda:datetime.now(timezone.utc)))()
+        scope = prepare_scope(origin=PILOT_ORIGIN, reviewed_origin=review["origin"],
+            excluded_origins=["https://mcp-jason.teamaot.com"], config=cfg,
+            reviewed_clients=review["approved_clients"], graph_credentials=GRAPH_PROJECTION, now=now)
+        need(scope["pilot_config"] == config, "EXACT_RENDERED_CONFIG")
+        plan = build_plan(source_sha=candidate, reviewed_sha=reviewed, rollback_sha=rollback,
+            owner_policy=policy, native_config=native, scope=scope, launch=launch,
+            reviewed_launch=review["launch"], now=now)
+        need(not self._intent_exists(plan) and not self._ids(plan), "PILOT_ALREADY_PRESENT_OR_RETAINED")
+        self._plan = plan
+        return plan
+
+    def _ids(self, plan):
+        import subprocess
+        need(plan.manifest.get("container")==CONTAINER,"EXACT_CONTAINER")
+        result=subprocess.run(ExactDockerLease.PREFIX + ("container", "ls", "--all", "--no-trunc",
+            "--filter", "name=^/"+CONTAINER+"$", "--format", "{{.ID}}"),
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            env=dict(ExactDockerLease.ENV), cwd="/", shell=False, check=False, timeout=15)
+        need(result.returncode==0 and len(result.stdout)<=256,"CONTAINER_LIST_READBACK")
+        ids=result.stdout.decode("ascii").split()
+        need(len(ids)<=1 and all(re.fullmatch(r"[0-9a-f]{64}",x) for x in ids),"EXACT_CONTAINER_ID")
+        return ids
+
+    def _path(self, plan, part):
+        need(part in ("intent", "result") and re.fullmatch(r"[0-9a-f]{64}", plan.digest),
+             "EXACT_PILOT_LEDGER")
+        return self.p.LEDGER / (plan.digest + ".partner-" + part + ".json")
+
+    def _intent_exists(self, plan):
+        import os
+        return os.path.lexists(self._path(plan,"intent"))
+
+    def mutation_boundary(self):
+        active, _ = self.anchor.verify_anchor()
+        admission(active)
+        need(active == self.pins and self.anchor.state_is_own_executor(self.p)
+             and not self.anchor.RECOVERY_ONLY, "FIXED_ADMITTED_ROOT_EXECUTOR")
+
+    def lock(self):
+        from contextlib import contextmanager
+        @contextmanager
+        def held():
+            # Existing anchor exclusive lock is already held by the fixed
+            # main process in handle_handoff; never create a second queue.
+            self.mutation_boundary()
+            yield
+        return held()
+
+    def verify_exact_before(self, plan, reference):
+        owner.reference_fields(reference)
+        self.mutation_boundary()
+        return self.inspect(plan.source_sha, plan.reviewed_sha, plan.rollback_sha) == plan
+
+    def _record(self, plan, part, row):
+        self.mutation_boundary()
+        import os
+        path = self._path(plan, part)
+        raw = canonical(row)
+        if os.path.lexists(path):
+            need(self.install.read(path,0,0o400,maximum=262144)==raw, "IMMUTABLE_PILOT_LEDGER")
+        else:
+            self.install.write_root(path,None,raw,0o400)
+
+    def retain_intent(self, plan, reference):
+        need(not self._intent_exists(plan), "PILOT_RELAUNCH_FORBIDDEN")
+        self._record(plan,"intent",dict(scope_sha256=plan.digest, reference=reference))
+
+    def verify_intent(self, plan, reference):
+        need(json.loads(self.install.read(self._path(plan,"intent"),0,0o400))
+             ==dict(scope_sha256=plan.digest,reference=reference), "ORIGINAL_PILOT_INTENT")
+
+    def run_lease(self, plan, reference, process, now):
+        import time
+        from concurrent.futures import ThreadPoolExecutor
+        self.verify_intent(plan,reference)
+        observed = None
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            task = worker.submit(process.run, now)
+            try:
+                while not task.done():
+                    ids = process._ids()
+                    if ids:
+                        actual = process._owned_id(ids[0])
+                        if observed is None and self.observe_route(plan.manifest):
+                            observed = actual
+                    time.sleep(1)
+            except BaseException:
+                # Cleanup of the exact claim-owned container also ends the
+                # supervised foreground process. The host timeout remains.
+                process.cleanup()
+                raise
+            result = task.result()
+        return dict(result, observed_id=observed or "", route_verified=observed is not None)
+
+    def retain_terminal(self, plan, reference, result):
+        self.verify_intent(plan, reference)
+        need(not self._ids(plan), "PILOT_NOT_CLEANED_UP")
+        ok = (type(result) is dict and result.get("route_verified") is True
+              and re.fullmatch(r"[0-9a-f]{64}",result.get("observed_id",""))
+              and (result.get("host_expiry") is True or result.get("process_exit_code") in (0,124)))
+        self._record(plan,"result",dict(scope_sha256=plan.digest, reference=reference,
+            status="launch_verified" if ok else "launch_rollback_verified",
+            observed_id=result["observed_id"] if ok else None))
+
+    def terminal(self, plan, reference):
+        self.verify_intent(plan,reference)
+        raw=self.install.read(self._path(plan,"result"),0,0o400)
+        row=json.loads(raw)
+        need(row.get("scope_sha256")==plan.digest and row.get("reference")==reference
+            and row.get("status") in ("launch_verified","launch_rollback_verified")
+            and not self._ids(plan),"ORIGINAL_PILOT_TERMINAL_READBACK")
+        return row, digest(raw)
+
+    def native_launch_readback(self, plan, reference):
+        row,_ = self.terminal(plan,reference)
+        need(row["status"]=="launch_verified" and re.fullmatch(r"[0-9a-f]{64}",row.get("observed_id","")),
+             "LIVE_ROUTE_AND_CLEANUP_REQUIRED")
+        return owner.native_receipt(plan, reference)
+
+
+def review_partner(pins,candidate,reviewed,rollback):
+    host=RootPartnerHost(pins)
+    plan=host.inspect(candidate,reviewed,rollback)
+    reviewed_profile=profile(plan)
+    return dict(scope=plan.scope(),profile=reviewed_profile.material(),
+                profile_sha256=reviewed_profile.sha256)
+
+
+def exact_before_scope(pins,scope):
+    host=RootPartnerHost(pins)
+    try:
+        plan=host.inspect(scope["source_sha"],scope["reviewed_sha"],scope["rollback_sha"])
+        return plan.scope() == scope
+    except (PermissionError,ValueError,OSError,KeyError):
+        return False
+
+
+def dispatch_partner_handoff(pins,body):
+    """Use only the existing independently verified original Teams claim."""
+    import os
+    from tools import owner_objective_maintenance_anchor as anchor
+    from tools import owner_objective_current_install_plan as p
+    from tools import owner_objective_current_install as install
+    admission(pins)
+    need(set(body)=={"scope_sha256","reference"}
+         and re.fullmatch(r"[0-9a-f]{64}",body["scope_sha256"]), "EXACT_PILOT_HANDOFF")
+    reference=owner.reference_fields(body["reference"])
+    cfg,store,ports=anchor.context(p,pins)
+    offer=store.reviewed_offer(COMPONENT)
+    need(offer is not None and digest(canonical(offer["scope"]))==body["scope_sha256"],
+         "ORIGINAL_REVIEWED_PILOT_OFFER")
+    host=RootPartnerHost(pins)
+    plan=plan_from_reviewed_scope(offer["scope"],*host.protected_material())
+    reviewed_profile=profile(plan)
+    need(offer["profile"]==reviewed_profile.material()
+         and offer["profile_sha256"]==reviewed_profile.sha256,"EXACT_PILOT_PROFILE")
+    ports.update(registered_profiles=(reviewed_profile,),allowed_components=frozenset({COMPONENT}))
+    envelope=store._read(store._plan(reference["approval_id"])/"verified-decision.json")["signed_envelope"]
+    decision=SignedPartnerLaunchDecision(store=store,approval_id=reference["approval_id"],
+        signed_envelope=envelope,verify_ports=ports,clock=lambda:datetime.now(timezone.utc))
+    historical,outcome=decision.retained(plan)
+    need(historical==reference,"ORIGINAL_PILOT_SIGNED_CLAIM")
+    host.mutation_boundary()
+    if outcome is None:
+        if not host._intent_exists(plan):
+            try:
+                outcome=execute_finite_launch(plan,pins=pins,decision=decision,host=host)
+            except BaseException:
+                if not host._intent_exists(plan):
+                    raise
+                if not os.path.lexists(host._path(plan,"result")):
+                    raise
+        else:
+            # A crash after intent cannot authorize any replay. Clean up only
+            # the exact claim-owned container and retain rollback evidence.
+            host.verify_intent(plan,reference)
+            if not os.path.lexists(host._path(plan,"result")):
+                need(ExactDockerLease(plan,reference).cleanup(),"RECOVERY_EXACT_CLEANUP")
+                host.retain_terminal(plan,reference,None)
+        if outcome is None:
+            row,result_hash=host.terminal(plan,reference)
+            if row["status"]=="launch_verified":
+                outcome=decision.complete(plan,native_readback=lambda r:host.native_launch_readback(plan,r))
+            else:
+                outcome=store.complete_verified_rollback(approval_id=reference["approval_id"],
+                    step_index=0,at=datetime.now(timezone.utc),
+                    native_proof=lambda claim:result_hash if claim.get("claim_id")==reference["claim_id"] else None)
+    need(outcome["status"] in ("verified","verified_rolled_back","verified_not_started"),
+         "PILOT_TERMINAL_RECEIPT")
+    need(json.loads(install.read(p.ANCHOR_HANDOFF,0,0o400))==body,"PILOT_HANDOFF_CHANGED")
+    host.mutation_boundary()
+    p.ANCHOR_HANDOFF.unlink()
+    install.sync(p.ANCHOR_HANDOFF.parent)
+    return outcome

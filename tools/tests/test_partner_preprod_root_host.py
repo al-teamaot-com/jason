@@ -1,0 +1,109 @@
+"""Offline checks of fixed isolated partner host ports and dispatcher scope."""
+from copy import deepcopy
+import json
+import pytest
+from tools import partner_preprod_native_launch as launch
+from tools import owner_objective_maintenance_anchor as anchor
+
+
+def dedicated_network():
+    return dict(Name=launch.NETWORK, Id="a"*64, Driver="bridge", Scope="local",
+                Internal=False, Attachable=False, Ingress=False, Containers={},
+                IPAM={"Config":[{"Subnet":"172.30.80.0/24","Gateway":"172.30.80.1"}]},
+                Options={}, Labels={})
+
+
+def test_exact_dedicated_egress_fingerprint():
+    row=dedicated_network()
+    evidence=launch.network_fingerprint(row)
+    assert len(evidence)==64
+    other=deepcopy(row)
+    other["Id"]="b"*64
+    assert launch.network_fingerprint(other)!=evidence
+
+
+@pytest.mark.parametrize("change", [
+    {"Internal":True}, {"Attachable":True}, {"Driver":"host"},
+    {"Name":"jason-runtime"}, {"Containers":{"a":{"Name":"foreign"}}},
+    {"IPAM":{"Config":[{"Subnet":"8.8.8.0/24"}]}},
+])
+def test_foreign_or_non_egress_network_denied(change):
+    with pytest.raises(PermissionError):
+        launch.network_fingerprint(dict(dedicated_network(),**change))
+
+
+def test_reviewed_fingerprint_binds_host_material():
+    review=dict(schema_version="1.0",origin=launch.PILOT_ORIGIN,
+                approved_clients={"bds":"a","hrrad":"b"},
+                launch={"runtime_config_sha256":"a"*64,"image":"sha256:"+"b"*64},
+                network_sha256="c"*64,image_acceptance={"source_sha":"d"*40})
+    observed=launch.reviewed_config_fingerprint(b"config",b"owner",review)
+    review["launch"]["runtime_config_sha256"]=observed
+    assert launch.reviewed_config_fingerprint(b"config",b"owner",review)==observed
+    assert launch.reviewed_config_fingerprint(b"changed",b"owner",review)!=observed
+    review["network_sha256"]="e"*64
+    assert launch.reviewed_config_fingerprint(b"config",b"owner",review)!=observed
+
+
+def test_route_requires_isolated_resource_and_auth_challenge(monkeypatch):
+    host=object.__new__(launch.RootPartnerHost)
+    env={"JASON_MCP_RESOURCE_URL":launch.PILOT_ORIGIN+"/mcp",
+         "JASON_MCP_OAUTH_ISSUER_URL":launch.PILOT_ORIGIN+"/",
+         "JASON_MCP_OAUTH_REQUEST_SCOPE":"https://example.test/Jason.Read"}
+    row=dict(resource=env["JASON_MCP_RESOURCE_URL"],
+             authorization_servers=[env["JASON_MCP_OAUTH_ISSUER_URL"]],
+             scopes_supported=[env["JASON_MCP_OAUTH_REQUEST_SCOPE"]])
+    def public(suffix):
+        return (200,json.dumps(row).encode()) if suffix.startswith("/.well-known") else (401,b"")
+    monkeypatch.setattr(host,"_public",public)
+    assert host.observe_route({"environment":env})
+    row["resource"]="https://mcp-jason.teamaot.com/mcp"
+    assert not host.observe_route({"environment":env})
+    monkeypatch.setattr(host,"_public",lambda _: (503,b""))
+    assert not host.observe_route({"environment":env})
+
+
+def test_image_requires_exact_source_timeout_and_no_ambient_credential(monkeypatch):
+    host=object.__new__(launch.RootPartnerHost)
+    source="a"*40
+    image="sha256:"+"b"*64
+    acceptance=dict(source_sha=source,image=image,timeout_path="/usr/bin/timeout",timeout_sha256="c"*64)
+    row={"Id":image,"Config":{"Labels":{"com.aot.jason.release_sha":source,
+        "com.teamaot.jason.timeout_sha256":"c"*64},"Env":["PATH=/usr/bin"]}}
+    monkeypatch.setattr(host,"_docker_rows",lambda *args:row)
+    host._image({"image":image},acceptance,source)
+    row["Config"]["Labels"].pop("com.teamaot.jason.timeout_sha256")
+    with pytest.raises(PermissionError,match="TIMEOUT_PROVENANCE"):
+        host._image({"image":image},acceptance,source)
+    row["Config"]["Labels"]["com.teamaot.jason.timeout_sha256"]="c"*64
+    row["Config"]["Env"].append("PROVIDER_API_KEY=synthetic")
+    with pytest.raises(PermissionError,match="AMBIENT_IMAGE_CREDENTIAL"):
+        host._image({"image":image},acceptance,source)
+
+
+def test_typed_review_cannot_skip_independent_admission(monkeypatch):
+    called=[]
+    monkeypatch.setattr(anchor,"maintenance_catalogue",lambda _:{"actions":[]})
+    monkeypatch.setattr(launch,"review_partner",lambda *args:called.append(args))
+    with pytest.raises(PermissionError,match="ACTION_NOT_INDEPENDENTLY_ADMITTED"):
+        anchor.review_action(None,{},launch.ACTION,launch.SCHEMA,"a"*40,"b"*40,"c"*40)
+    assert not called
+    monkeypatch.setattr(anchor,"maintenance_catalogue",lambda _:{"actions":[
+        {"action_id":launch.ACTION,"scope_schema_id":launch.SCHEMA}]})
+    with pytest.raises(PermissionError,match="EXACT_PUBLICATION_PAYLOAD_ONLY"):
+        anchor.review_action(None,{},launch.ACTION,launch.SCHEMA,"a"*40,"b"*40,"c"*40,
+                            selection_policy={"unreviewed":"payload"})
+    assert not called
+    anchor.review_action(None,{},launch.ACTION,launch.SCHEMA,"a"*40,"b"*40,"c"*40)
+    assert called==[({},"a"*40,"b"*40,"c"*40)]
+
+
+def test_absent_protected_host_material_is_not_ready(monkeypatch):
+    class Absent:
+        def __init__(self,pins):
+            pass
+        def inspect(self,*args):
+            raise FileNotFoundError("synthetic isolated config absent")
+    monkeypatch.setattr(launch,"RootPartnerHost",Absent)
+    assert launch.exact_before_scope({},dict(source_sha="a"*40,reviewed_sha="b"*40,
+                                           rollback_sha="c"*40)) is False

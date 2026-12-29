@@ -79,6 +79,12 @@ class Host:
     def verify_exact_before(self, plan, reference):
         self.events.append("preflight")
         return self.preflight
+    def retain_intent(self, plan, reference):
+        self.events.append("intent")
+    def run_lease(self, plan, reference, process, now):
+        return dict(process.run(now), route_verified=True, observed_id="1"*64)
+    def retain_terminal(self, plan, reference, result):
+        self.events.append("terminal")
     def native_launch_readback(self, plan, reference):
         self.events.append("readback")
         return {"status": "launch_verified"}
@@ -123,7 +129,7 @@ def test_native_transaction_never_bypasses_claim_and_cleanup(plan, monkeypatch, 
         with pytest.raises((RuntimeError, PermissionError)):
             launch.execute_finite_launch(p, pins={}, decision=decision, host=host, clock=lambda: now)
         if mode == "failure":
-            assert host.events == ["lock", "preflight", "launch", "cleanup"]
+            assert host.events == ["lock", "preflight", "intent", "launch", "cleanup", "terminal"]
         else:
             assert "launch" not in host.events
     else:
@@ -131,7 +137,7 @@ def test_native_transaction_never_bypasses_claim_and_cleanup(plan, monkeypatch, 
                                               clock=lambda: now)
         if mode == "ok":
             assert result == {"status": "launch_verified"}
-            assert host.events == ["lock", "preflight", "launch", "cleanup", "readback"]
+            assert host.events == ["lock", "preflight", "intent", "launch", "cleanup", "terminal", "readback"]
         else:
             assert result == {"status": "prior_verified"}
             assert host.events == ["lock"]
@@ -202,14 +208,9 @@ def test_single_source_pilot_fits_existing_independent_anchor_bounds():
     assert renderer.prepare_runtime_launch is launch.prepare_runtime_launch
     assert gate.check is launch.check
     source = (Path(__file__).resolve().parents[1] / "owner_objective_maintenance_anchor.py").read_text()
-    action_marker = "MAINTENANCE_ACTION_SCOPES = (\n"
-    file_marker = "ANCHOR_EXTENSION_FILES = (\n"
     row = dict(action_id=launch.ACTION, scope_schema_id=launch.SCHEMA,
                title="Launch exact isolated partner pilot")
-    proposed = source.replace(action_marker, action_marker + "    " + repr(row) + ",\n", 1)
-    proposed = proposed.replace(file_marker, file_marker +
-                                '    "tools/partner_preprod_native_launch.py",\n', 1)
-    actions, files = anchor_source_declarations(proposed.encode(), ANCHOR_FILES)
+    actions, files = anchor_source_declarations(source.encode(), ANCHOR_FILES)
     assert row in actions
     assert "tools/partner_preprod_native_launch.py" in files
     assert "tools/partner_preprod_provisioning.py" not in files
