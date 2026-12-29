@@ -176,3 +176,52 @@ def test_absent_protected_host_material_is_not_ready(monkeypatch):
     monkeypatch.setattr(launch,"RootPartnerHost",Absent)
     assert launch.exact_before_scope({},dict(source_sha="a"*40,reviewed_sha="b"*40,
                                            rollback_sha="c"*40)) is False
+
+
+def _unit_host(writable=None, **changes):
+    from pathlib import Path
+    from types import SimpleNamespace
+    host=object.__new__(launch.RootPartnerHost)
+    host.p=SimpleNamespace(UNITS=("jason-owner-objective-executor.service",),
+        LEDGER=Path("/etc/jason-owner-release/native-objective-current-install-ledger"))
+    properties={"ReadWritePaths": writable if writable is not None else
+        "/etc/jason-owner-release /run/docker.sock /var/run/docker.sock /var/lib/jason-owner-release/objectives",
+        "ProtectSystem":"strict", "ProtectHome":"read-only", "NoNewPrivileges":"yes"}
+    properties.update(changes)
+    host.install=SimpleNamespace(systemctl=lambda *args: (properties[args[3]]+"\n").encode())
+    return host
+
+
+def test_fixed_executor_keeps_isolated_inputs_host_read_only():
+    _unit_host()._unit()
+
+
+@pytest.mark.parametrize("extra", ["/", "/opt", "/opt/jason-preprod",
+    str(launch.RUNTIME_ROOT), str(launch.RUNTIME_ROOT / "runtime-state"),
+    str(launch.RUNTIME_ROOT / "../isolated-auth"), "/opt/jason",
+    "/opt/jason/current"])
+def test_executor_denies_writable_pilot_ancestor_or_descendant(extra):
+    with pytest.raises(PermissionError):
+        _unit_host("/etc/jason-owner-release /run/docker.sock "+extra)._unit()
+
+
+@pytest.mark.parametrize("properties", [{"ProtectSystem":"full"},
+    {"ProtectHome":"no"}, {"NoNewPrivileges":"no"}])
+def test_executor_keeps_existing_sandbox_protections(properties):
+    with pytest.raises(PermissionError):
+        _unit_host(**properties)._unit()
+
+
+@pytest.mark.parametrize("paths", ["/etc/jason-owner-release", "/run/docker.sock",
+    "etc/jason-owner-release /run/docker.sock"])
+def test_executor_requires_existing_ledger_and_fixed_socket(paths):
+    with pytest.raises(PermissionError):
+        _unit_host(paths)._unit()
+
+
+def test_executor_denies_symlink_alias_to_isolated_root(monkeypatch,tmp_path):
+    isolated=tmp_path/"isolated"; isolated.mkdir()
+    alias=tmp_path/"alias"; alias.symlink_to(isolated,target_is_directory=True)
+    monkeypatch.setattr(launch,"RUNTIME_ROOT",isolated)
+    with pytest.raises(PermissionError,match="HOST_READ_ONLY"):
+        _unit_host("/etc/jason-owner-release /run/docker.sock "+str(alias))._unit()
