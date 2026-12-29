@@ -96,14 +96,40 @@ def test_route_requires_isolated_resource_and_auth_challenge(monkeypatch):
     row=dict(resource=env["JASON_MCP_RESOURCE_URL"],
              authorization_servers=[env["JASON_MCP_OAUTH_ISSUER_URL"]],
              scopes_supported=[env["JASON_MCP_OAUTH_REQUEST_SCOPE"]])
+    marker = "a"*64
     def public(suffix):
-        return (200,json.dumps(row).encode()) if suffix.startswith("/.well-known") else (401,b"")
+        return (200,json.dumps(row).encode(),marker) if suffix.startswith("/.well-known") else (401,b"",marker)
     monkeypatch.setattr(host,"_public",public)
+    monkeypatch.setattr(host,"_local",lambda _manifest,suffix: public(suffix))
     assert host.observe_route({"environment":env})
+    # Matching metadata alone never proves the relay reached this instance.
+    monkeypatch.setattr(host,"_local",lambda _manifest,suffix: (
+        public(suffix)[0],public(suffix)[1],"b"*64))
+    assert not host.observe_route({"environment":env})
+    monkeypatch.setattr(host,"_local",lambda _manifest,suffix: public(suffix))
+    monkeypatch.setattr(host,"_public",lambda suffix: public(suffix) if suffix.startswith("/.well-known")
+                        else (401,b"",None))
+    assert not host.observe_route({"environment":env})
+    monkeypatch.setattr(host,"_public",public)
     row["resource"]="https://mcp-jason.teamaot.com/mcp"
     assert not host.observe_route({"environment":env})
-    monkeypatch.setattr(host,"_public",lambda _: (503,b""))
+    monkeypatch.setattr(host,"_public",lambda _: (503,b"",None))
     assert not host.observe_route({"environment":env})
+
+
+def test_relay_readback_requires_exact_fresh_effective_upstream():
+    from datetime import datetime,timezone,timedelta
+    now=datetime.now(timezone.utc)
+    launch_row=dict(bind_ipv4="10.1.2.3",port=18000)
+    row=dict(source="aws-ssm-caddy-effective-config",command_id="10000000-0000-4000-8000-000000000001",
+             status="Success",origin=launch.PILOT_ORIGIN,upstream="http://10.1.2.3:18000",
+             route_count=1,effective_config_sha256="c"*64,observed_at=now.isoformat())
+    launch.verify_relay_readback(row,launch_row,now)
+    for change in ({"upstream":"http://10.1.2.4:18000"},{"route_count":2},
+                   {"observed_at":(now-timedelta(minutes=16)).isoformat()},
+                   {"status":"Failed"},{"origin":"https://mcp-jason.teamaot.com"}):
+        with pytest.raises(PermissionError):
+            launch.verify_relay_readback(dict(row,**change),launch_row,now)
 
 
 def test_image_requires_exact_source_timeout_and_no_ambient_credential(monkeypatch):

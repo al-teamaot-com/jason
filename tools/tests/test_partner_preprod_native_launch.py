@@ -143,7 +143,8 @@ def test_native_transaction_never_bypasses_claim_and_cleanup(plan, monkeypatch, 
             assert host.events == ["lock"]
 
 
-def test_concrete_docker_lease_fixed_runner_and_id_cleanup(plan):
+@pytest.mark.parametrize("mapping",["exact","wrong_host","wrong_port","wrong_live_port"])
+def test_concrete_docker_lease_fixed_runner_and_id_cleanup(plan,mapping):
     from types import SimpleNamespace
     p, now = plan
     identity = "1"*64
@@ -165,9 +166,21 @@ def test_concrete_docker_lease_fixed_runner_and_id_cleanup(plan):
             row = dict(Id=identity, Name="/"+m["container"], Image=m["image"],
                 Config={"Labels": {"com.teamaot.jason.isolated-claim": REFERENCE["claim_id"],
                                    "com.teamaot.jason.isolated-scope": p.digest}},
-                HostConfig=dict(NetworkMode=m["network"], Privileged=False, ReadonlyRootfs=True),
+                HostConfig=dict(NetworkMode=m["network"], Privileged=False, ReadonlyRootfs=True,
+                    PortBindings={str(m["container_port"])+"/tcp":[
+                        {"HostIp":m["host_bind"],"HostPort":str(m["host_port"])}]}),
                 Mounts=[dict(Type="bind", Source=x["source"], Destination=x["target"],
                              RW=not x["read_only"]) for x in m["mounts"]])
+            from copy import deepcopy
+            published = row["HostConfig"]["PortBindings"]
+            row["State"] = {"Running":True}
+            row["NetworkSettings"] = {"Ports":deepcopy(published)}
+            if mapping == "wrong_host":
+                published[str(m["container_port"])+"/tcp"][0]["HostIp"]="0.0.0.0"
+            elif mapping == "wrong_port":
+                published[str(m["container_port"])+"/tcp"][0]["HostPort"]="1"
+            elif mapping == "wrong_live_port":
+                row["NetworkSettings"]["Ports"][str(m["container_port"])+"/tcp"][0]["HostPort"]="1"
             return SimpleNamespace(returncode=0, stdout=launch.canonical([row]))
         if argv[3:6] == ("container", "rm", "--force"):
             assert argv[-1] == identity
@@ -176,6 +189,14 @@ def test_concrete_docker_lease_fixed_runner_and_id_cleanup(plan):
         pytest.fail("Unexpected command")
     port = launch.ExactDockerLease(p, REFERENCE, runner=run)
     assert port.run(now)["process_exit_code"] == 124
+    if mapping == "exact":
+        assert port._owned_id(identity,verify_binding=True)==identity
+    else:
+        with pytest.raises(PermissionError,match="EXACT_CONTAINER_PUBLISHED_BINDING"):
+            port._owned_id(identity,verify_binding=True)
+        assert not any(a[3:6] == ("container", "rm", "--force") for a in events)
+    # Cleanup must still remove a separately verified claim-owned container,
+    # including a bad port mapping that prevents launch acceptance.
     assert port.cleanup() is True
     assert any(a[3:6] == ("container", "rm", "--force") for a in events)
 

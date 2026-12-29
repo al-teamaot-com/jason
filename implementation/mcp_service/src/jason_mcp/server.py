@@ -9934,6 +9934,9 @@ async def entra_oidc_configuration(_request):
 # instead prove its exact, time-bounded, Root-owned configuration at startup.
 from jason_mcp.partner_activation import isolated_transport_origin
 isolated_origin = isolated_transport_origin(JASON_RESOURCE_URL)
+# Non-authorizing per-process observation marker. It only exists after the
+# isolated pilot has activated, and is never a token or credential.
+_isolated_pilot_instance = None
 transport_security = TransportSecuritySettings(
     enable_dns_rebinding_protection=True,
     allowed_hosts=([isolated_origin.removeprefix("https://")] if isolated_origin else [
@@ -10229,11 +10232,22 @@ class JasonMcpOuterTransportGuard:
                 )
                 return
 
-        await self.app(
-            scope,
-            receive,
-            send,
-        )
+        marker = (_isolated_pilot_instance if isolated_origin
+                  and scope.get("type") == "http"
+                  and scope.get("path") in {"/.well-known/oauth-protected-resource", "/mcp"}
+                  else None)
+        if marker:
+            async def instance_send(event):
+                if event.get("type") == "http.response.start":
+                    headers = [(k,v) for k,v in event.get("headers", [])
+                               if k.lower() not in (b"cache-control", b"x-jason-isolated-instance")]
+                    event = dict(event, headers=headers + [
+                        (b"cache-control", b"no-store"),
+                        (b"x-jason-isolated-instance", marker.encode("ascii"))])
+                await send(event)
+            await self.app(scope, receive, instance_send)
+        else:
+            await self.app(scope, receive, send)
 
 
 app = mcp.streamable_http_app(
@@ -10333,13 +10347,17 @@ def main() -> None:
     import uvicorn
 
     import sys
+    from secrets import token_hex
     from jason_mcp.partner_activation import activate
+    global _isolated_pilot_instance
+    _isolated_pilot_instance = None
     if isolated_origin is not None:
         # Never report a healthy isolated listener when the pilot is absent or
         # its boundary/credential validation failed. Preserve legacy behavior
         # only for the existing production/historical listener.
         if activate(sys.modules[__name__]) is not True:
             raise RuntimeError("Isolated partner pilot activation required")
+        _isolated_pilot_instance = token_hex(32)
     else:
         try:
             activate(sys.modules[__name__])

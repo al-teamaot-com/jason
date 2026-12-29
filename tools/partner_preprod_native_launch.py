@@ -556,7 +556,7 @@ class ExactDockerLease:
              "EXACT_CONTAINER_ID")
         return ids
 
-    def _owned_id(self, identity):
+    def _owned_id(self, identity, *, verify_binding=False):
         result = self._call(self.PREFIX + ("container", "inspect", identity), 15)
         need(result.returncode == 0 and len(result.stdout) <= 262144,
              "CONTAINER_INSPECT_READBACK")
@@ -568,6 +568,8 @@ class ExactDockerLease:
         config = row.get("HostConfig", {})
         mounts = row.get("Mounts", [])
         expected = {(x["source"], x["target"], not x["read_only"]) for x in m["mounts"]}
+        binding = {str(m["container_port"]) + "/tcp": [
+            {"HostIp": m["host_bind"], "HostPort": str(m["host_port"])}]}
         actual = {(x["Source"], x["Destination"], x["RW"]) for x in mounts
                   if x.get("Type") == "bind"}
         need(row.get("Id") == identity and row.get("Name") == "/" + CONTAINER
@@ -578,6 +580,13 @@ class ExactDockerLease:
              and config.get("Privileged") is False and config.get("ReadonlyRootfs") is True
              and expected == actual and len(mounts) == len(expected),
              "FOREIGN_CONTAINER_NOT_TOUCHED")
+        # Wrong publication prevents acceptance, not cleanup of a separately
+        # proven claim-owned container on the bounded failure path.
+        if verify_binding:
+            need(config.get("PortBindings") == binding
+                 and (not row.get("State", {}).get("Running") or
+                      row.get("NetworkSettings", {}).get("Ports") == binding),
+                 "EXACT_CONTAINER_PUBLISHED_BINDING")
         return identity
 
     def run(self, now):
@@ -636,6 +645,28 @@ def network_fingerprint(row):
     return digest(canonical({key: row.get(key) for key in (
         "Id", "Name", "Driver", "Scope", "Internal", "Attachable", "Ingress",
         "IPAM", "Options", "Labels")}))
+
+
+def verify_relay_readback(row, launch, now):
+    """Validate independently collected effective Caddy route evidence before launch."""
+    need(type(row) is dict and set(row) == {
+         "source", "command_id", "status", "origin", "upstream", "route_count",
+         "effective_config_sha256", "observed_at"}
+         and row["source"] == "aws-ssm-caddy-effective-config"
+         and row["status"] == "Success"
+         and row["origin"] == PILOT_ORIGIN
+         and row["upstream"] == f"http://{launch['bind_ipv4']}:{launch['port']}"
+         and type(row["route_count"]) is int and row["route_count"] == 1
+         and isinstance(row["effective_config_sha256"],str)
+         and re.fullmatch(r"[0-9a-f]{64}", row["effective_config_sha256"]),
+         "EXACT_EFFECTIVE_RELAY_READBACK_REQUIRED")
+    try:
+        _uuid(row["command_id"])
+        observed = datetime.fromisoformat(row["observed_at"])
+        age = (now - observed).total_seconds()
+    except (ValueError, TypeError):
+        need(False, "FRESH_EFFECTIVE_RELAY_READBACK")
+    need(0 <= age <= 900, "FRESH_EFFECTIVE_RELAY_READBACK")
 
 
 def reviewed_config_fingerprint(config, owner_policy, review):
@@ -758,36 +789,61 @@ class RootPartnerHost:
              self.p.UNITS[0], "-p", "NoNewPrivileges", "--value").strip() == b"yes",
              "EXISTING_ROOT_EXECUTOR_PROTECTION")
 
-    def _public(self, suffix):
+    def _probe(self, origin, suffix, *, host=None):
+        from secrets import token_hex
         from urllib.request import build_opener, HTTPRedirectHandler, Request, ProxyHandler
-        from urllib.error import HTTPError
+        from urllib.error import HTTPError, URLError
         class NoRedirect(HTTPRedirectHandler):
             def redirect_request(self, *args, **kwargs):
                 return None
-        # Only the dedicated public TLS origin, no ambient proxy, credentials,
-        # provider callbacks or production origin. A redirect never qualifies.
+        # The unique, uncached observation is proof of process identity only,
+        # never authorization, a token, or provider data.
+        def marker(headers):
+            values = headers.get_all("X-Jason-Isolated-Instance") or []
+            return values[0] if len(values) == 1 and re.fullmatch(r"[0-9a-f]{64}", values[0]) else None
+        headers = {"Cache-Control":"no-cache, no-store", "Pragma":"no-cache"}
+        if host is not None:
+            headers["Host"] = host
         opener = build_opener(ProxyHandler({}), NoRedirect())
         try:
-            with opener.open(Request(PILOT_ORIGIN + suffix,
-                    headers={"Cache-Control": "no-cache"}), timeout=4) as response:
+            with opener.open(Request(origin + suffix + "?jason_probe=" + token_hex(16),
+                    headers=headers), timeout=4) as response:
                 raw = response.read(8193)
                 need(len(raw) <= 8192, "PUBLIC_METADATA_BOUND")
-                return response.status, raw
+                return response.status, raw, marker(response.headers)
         except HTTPError as exc:
-            return exc.code, b""
+            return exc.code, b"", marker(exc.headers)
+        except (URLError, OSError, TimeoutError):
+            return 0, b"", None
+
+    def _public(self, suffix):
+        return self._probe(PILOT_ORIGIN, suffix)
+
+    def _local(self, manifest, suffix):
+        # The claim-owned Docker container inspection independently verifies
+        # this exact private published port.
+        origin = f"http://{manifest['host_bind']}:{manifest['host_port']}"
+        return self._probe(origin, suffix, host=urlsplit(PILOT_ORIGIN).hostname)
 
     def observe_route(self, manifest):
-        status, raw = self._public("/.well-known/oauth-protected-resource")
-        if status != 200:
+        metadata = "/.well-known/oauth-protected-resource"
+        ps, public, pm = self._public(metadata)
+        ls, local, lm = self._local(manifest, metadata)
+        if ps != 200 or ls != 200 or not pm or pm != lm:
             return False
         try:
-            row = json.loads(raw)
+            row = json.loads(public)
+            direct = json.loads(local)
         except ValueError:
             return False
-        return (isinstance(row,dict) and row.get("resource") == manifest["environment"]["JASON_MCP_RESOURCE_URL"]
+        if not (isinstance(row,dict) and row == direct
+            and row.get("resource") == manifest["environment"]["JASON_MCP_RESOURCE_URL"]
             and row.get("authorization_servers") == [manifest["environment"]["JASON_MCP_OAUTH_ISSUER_URL"]]
-            and row.get("scopes_supported") == [manifest["environment"]["JASON_MCP_OAUTH_REQUEST_SCOPE"]]
-            and self._public("/mcp")[0] == 401)
+            and row.get("scopes_supported") == [manifest["environment"]["JASON_MCP_OAUTH_REQUEST_SCOPE"]]):
+            return False
+        pa, _, pam = self._public("/mcp")
+        la, _, lam = self._local(manifest, "/mcp")
+        return pa == la == 401 and pm == pam == lam
 
     def inspect(self, candidate, reviewed, rollback, *, clock=None):
         admission(self.pins)
@@ -804,11 +860,15 @@ class RootPartnerHost:
         review = json.loads(self.install.read(HOST_REVIEW, 0, 0o400, maximum=32768))
         need(type(review) is dict and set(review) == {
             "schema_version", "origin", "approved_clients", "launch", "network_sha256",
-            "image_acceptance"} and review["schema_version"] == "1.0"
+            "image_acceptance", "relay_readback"} and review["schema_version"] == "1.0"
             and review["origin"] == PILOT_ORIGIN and config.get("origin") == PILOT_ORIGIN
             and config.get("credential_profile") == "isolated-preproduction"
             and config.get("home") == owner.owner_from(policy).tenant, "EXACT_ROOT_PILOT_CONFIG")
         launch = review["launch"]
+        now = (clock or (lambda:datetime.now(timezone.utc)))()
+        # Independently obtain this record from the actual relay. A configured
+        # destination or anonymous 503 alone is not effective-route evidence.
+        verify_relay_readback(review["relay_readback"], launch, now)
         need(launch["runtime_config_sha256"] == reviewed_config_fingerprint(config_raw, owner_raw, review)
              and launch["identity_boundary_sha256"] == self._boundary(config),
              "ACTUAL_CONFIG_AND_BOUNDARY_PINS")
@@ -818,7 +878,6 @@ class RootPartnerHost:
         self._unit()
         need(self._public("/mcp")[0] == 503, "EXACT_FAIL_CLOSED_TLS_ROUTE_REQUIRED")
         cfg = {k:v for k,v in config.items() if k not in ("origin", "credential_profile")}
-        now = (clock or (lambda:datetime.now(timezone.utc)))()
         scope = prepare_scope(origin=PILOT_ORIGIN, reviewed_origin=review["origin"],
             excluded_origins=["https://mcp-jason.teamaot.com"], config=cfg,
             reviewed_clients=review["approved_clients"], graph_credentials=GRAPH_PROJECTION, now=now)
@@ -901,7 +960,7 @@ class RootPartnerHost:
                 while not task.done():
                     ids = process._ids()
                     if ids:
-                        actual = process._owned_id(ids[0])
+                        actual = process._owned_id(ids[0], verify_binding=True)
                         if observed is None and self.observe_route(plan.manifest):
                             observed = actual
                     time.sleep(1)
