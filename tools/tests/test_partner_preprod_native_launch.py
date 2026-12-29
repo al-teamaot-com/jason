@@ -189,3 +189,28 @@ def test_concrete_lease_refuses_foreign_container(plan):
         port.run(now)
     with pytest.raises(PermissionError, match="FOREIGN_CONTAINER_NOT_TOUCHED"):
         port.cleanup()
+
+
+def test_single_source_pilot_fits_existing_independent_anchor_bounds():
+    """Source closure fit is not dispatcher installation or live admission."""
+    from pathlib import Path
+    from tools import partner_preprod_provisioning as renderer
+    from tools import autotask_preprod_credential_gate as gate
+    from tools.owner_objective_current_scope import anchor_source_declarations, ANCHOR_FILES
+
+    assert renderer.prepare_scope is launch.prepare_scope
+    assert renderer.prepare_runtime_launch is launch.prepare_runtime_launch
+    assert gate.check is launch.check
+    source = (Path(__file__).resolve().parents[1] / "owner_objective_maintenance_anchor.py").read_text()
+    action_marker = "MAINTENANCE_ACTION_SCOPES = (\n"
+    file_marker = "ANCHOR_EXTENSION_FILES = (\n"
+    row = dict(action_id=launch.ACTION, scope_schema_id=launch.SCHEMA,
+               title="Launch exact isolated partner pilot")
+    proposed = source.replace(action_marker, action_marker + "    " + repr(row) + ",\n", 1)
+    proposed = proposed.replace(file_marker, file_marker +
+                                '    "tools/partner_preprod_native_launch.py",\n', 1)
+    actions, files = anchor_source_declarations(proposed.encode(), ANCHOR_FILES)
+    assert row in actions
+    assert "tools/partner_preprod_native_launch.py" in files
+    assert "tools/partner_preprod_provisioning.py" not in files
+    assert "tools/autotask_preprod_credential_gate.py" not in files
