@@ -407,9 +407,32 @@ def test_independent_anchor_exact_before_proof_handles_only_fixed_absent_depende
 
 def test_anchor_declares_shared_parser_within_existing_bound():
     from tools import owner_objective_maintenance_anchor as anchor
-    _,names=p.anchor_source_declarations(Path(anchor.__file__).read_bytes(),p.ANCHOR_FILES)
+    actions,names=p.anchor_source_declarations(Path(anchor.__file__).read_bytes(),p.ANCHOR_FILES)
     assert "implementation/kernel/native_release_selection.py" in names
-    assert len(anchor.ANCHOR_EXTENSION_FILES)<=32
+    # The protected parser was reviewed in #3169 after the original 32-file
+    # assertion: its current unchanged ceilings are 13 actions / 33 extensions.
+    assert len(actions)<=13 and len(anchor.ANCHOR_EXTENSION_FILES)<=33
+
+    def declaration(action_rows, extension_rows):
+        return ("MAINTENANCE_ACTION_SCOPES = " + repr(tuple(action_rows)) + "\n"
+                + "ANCHOR_EXTENSION_FILES = " + repr(tuple(extension_rows)) + "\n").encode()
+    bounded_actions = list(actions)
+    while len(bounded_actions) < 13:
+        i = len(bounded_actions)
+        bounded_actions.append(dict(action_id=f"SYNTHETIC-BOUND-{i}",
+                                    scope_schema_id=f"synthetic-bound-{i}",
+                                    title="Synthetic bound fixture"))
+    bounded_files = list(anchor.ANCHOR_EXTENSION_FILES)
+    while len(bounded_files) < 33:
+        bounded_files.append(f"tools/synthetic_boundary_{len(bounded_files)}.py")
+    p.anchor_source_declarations(declaration(bounded_actions,bounded_files),p.ANCHOR_FILES)
+    with pytest.raises(PermissionError,match="ACTION_CATALOGUE"):
+        p.anchor_source_declarations(declaration(bounded_actions+[dict(
+            action_id="SYNTHETIC-OVERFLOW",scope_schema_id="synthetic-overflow",
+            title="Synthetic overflow")],bounded_files),p.ANCHOR_FILES)
+    with pytest.raises(PermissionError,match="REQUIRED_RECOVERY_ACTIONS"):
+        p.anchor_source_declarations(declaration(bounded_actions,bounded_files+[
+            "tools/synthetic_overflow.py"]),p.ANCHOR_FILES)
 
 
 @pytest.mark.parametrize("stale",["source_sha","release_components"])

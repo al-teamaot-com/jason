@@ -200,15 +200,19 @@ def test_isolated_transport_cannot_use_production_or_mutable_env(activation):
 def test_isolated_main_does_not_listen_without_activation(monkeypatch):
     import uvicorn
     monkeypatch.setattr(server, "isolated_origin", "https://isolated.example.test")
+    monkeypatch.setattr(server, "_isolated_pilot_instance", None)
     monkeypatch.setattr(act, "activate", lambda _: None)
     calls = []
     monkeypatch.setattr(uvicorn, "run", lambda *args, **kwargs: calls.append(args))
     with pytest.raises(RuntimeError, match="Isolated partner pilot activation required"):
         server.main()
     assert not calls
+    assert server._isolated_pilot_instance is None
     monkeypatch.setattr(act, "activate", lambda _: True)
     server.main()
     assert len(calls) == 1
+    import re
+    assert re.fullmatch(r"[0-9a-f]{64}",server._isolated_pilot_instance)
 
 
 
@@ -221,3 +225,34 @@ def test_isolated_config_cannot_activate_production_listener(activation, monkeyp
     with pytest.raises(ValueError):
         act.activate(server)
     assert not tools
+
+
+def test_instance_observation_header_isolated_exact_routes_only(monkeypatch):
+    from starlette.applications import Starlette
+    from starlette.responses import JSONResponse
+    from starlette.routing import Route
+    async def response(request):
+        return JSONResponse({"synthetic":True},status_code=401 if request.url.path=="/mcp" else 200,
+                            headers={"Cache-Control":"public, max-age=300"})
+    local=Starlette(routes=[Route("/.well-known/oauth-protected-resource",response),
+                             Route("/mcp",response),Route("/healthz",response)])
+    settings=server.TransportSecuritySettings(enable_dns_rebinding_protection=True,
+                    allowed_hosts=["isolated.example.test"],allowed_origins=["https://isolated.example.test"])
+    local.add_middleware(server.JasonMcpOuterTransportGuard,settings=settings)
+    client=TestClient(local,base_url="https://isolated.example.test")
+    monkeypatch.setattr(server,"isolated_origin","https://isolated.example.test")
+    monkeypatch.setattr(server,"_isolated_pilot_instance","a"*64)
+    result=client.get("/.well-known/oauth-protected-resource")
+    assert result.headers["X-Jason-Isolated-Instance"]=="a"*64
+    assert result.headers["Cache-Control"]=="no-store"
+    challenge=client.get("/mcp")
+    assert challenge.status_code==401
+    assert challenge.headers["X-Jason-Isolated-Instance"]==result.headers["X-Jason-Isolated-Instance"]
+    denial=client.get("/mcp",headers={"Host":"foreign.invalid"})
+    assert denial.status_code==421
+    assert "X-Jason-Isolated-Instance" not in denial.headers
+    assert "X-Jason-Isolated-Instance" not in client.get("/healthz").headers
+    monkeypatch.setattr(server,"isolated_origin",None)
+    result=client.get("/.well-known/oauth-protected-resource")
+    assert "X-Jason-Isolated-Instance" not in result.headers
+    assert result.headers["Cache-Control"]=="public, max-age=300"
