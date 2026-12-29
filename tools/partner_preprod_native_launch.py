@@ -69,8 +69,11 @@ def _uuid(value):
 
 
 def prepare_scope(*, origin, reviewed_origin, excluded_origins, config,
-                  reviewed_clients, graph_credentials, now):
+                  reviewed_clients, graph_credentials, now, lifecycle_artifacts=True):
     """Render the exact existing pilot config; metadata-only credential checks.
+
+    Root launch supplies the runtime projection, while the existing standalone
+    provisioning check continues to inspect lifecycle artifacts.
 
     The independent reviewed origin/client values are inputs from the Root plan,
     not proof of authority. This function has no execute or install entry point.
@@ -119,7 +122,8 @@ def prepare_scope(*, origin, reviewed_origin, excluded_origins, config,
     root = Path(graph_credentials)
     require(root.is_absolute() and root == root.resolve(),
             "ISOLATED_CANONICAL_CREDENTIAL_ROOT")
-    require(check(root, lifecycle_artifacts=True)["ready"], "ISOLATED_CREDENTIAL_METADATA_NOT_READY")
+    require(check(root, lifecycle_artifacts=lifecycle_artifacts)["ready"],
+            "ISOLATED_CREDENTIAL_METADATA_NOT_READY")
     return {
         "resource_url": origin + "/mcp",
         "callback_url": origin + CALLBACK,
@@ -880,7 +884,8 @@ class RootPartnerHost:
         cfg = {k:v for k,v in config.items() if k not in ("origin", "credential_profile")}
         scope = prepare_scope(origin=PILOT_ORIGIN, reviewed_origin=review["origin"],
             excluded_origins=["https://mcp-jason.teamaot.com"], config=cfg,
-            reviewed_clients=review["approved_clients"], graph_credentials=GRAPH_PROJECTION, now=now)
+            reviewed_clients=review["approved_clients"], graph_credentials=GRAPH_PROJECTION,
+            now=now, lifecycle_artifacts=False)
         need(scope["pilot_config"] == config, "EXACT_RENDERED_CONFIG")
         plan = build_plan(source_sha=candidate, reviewed_sha=reviewed, rollback_sha=rollback,
             owner_policy=policy, native_config=native, scope=scope, launch=launch,

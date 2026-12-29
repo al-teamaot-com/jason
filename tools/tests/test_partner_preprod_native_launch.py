@@ -25,6 +25,21 @@ def plan(scope, monkeypatch):
     return result, scope["now"]
 
 
+def test_runtime_scope_requires_only_effective_projection_filenames(scope):
+    root = scope["graph_credentials"]
+    # Lifecycle artifacts are valid for provisioning, not the mounted runtime.
+    with pytest.raises(ValueError, match="ISOLATED_CREDENTIAL_METADATA_NOT_READY"):
+        prepare_scope(**scope, lifecycle_artifacts=False)
+    for old, new in (("role-id", "role_id"), ("secret-id", "secret_id")):
+        (root / old).rename(root / new)
+    assert prepare_scope(**scope, lifecycle_artifacts=False)["requires_independent_root_admission"]
+    with pytest.raises(ValueError, match="ISOLATED_CREDENTIAL_METADATA_NOT_READY"):
+        prepare_scope(**scope)
+    (root / "secret_id").chmod(0o644)
+    with pytest.raises(ValueError, match="ISOLATED_CREDENTIAL_METADATA_NOT_READY"):
+        prepare_scope(**scope, lifecycle_artifacts=False)
+
+
 REFERENCE = dict(approval_id="planapproval-"+"a"*32, plan_fingerprint="b"*64,
                  step_index=0, claim_id="c"*64, owner_evidence_sha256="d"*64)
 
