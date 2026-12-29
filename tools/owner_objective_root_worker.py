@@ -79,6 +79,16 @@ def maintenance_pair(native_id, live_id):
             and sha256((native_id + ":" + live_id).encode()).hexdigest() == _HISTORY_PAIR)
 
 
+def maintenance_history_predecessor(current):
+    """Resolve only the already pinned historical pair, never a caller-selected receipt."""
+    first = json.loads(root_read(_HISTORY_ROOT / (_HISTORY_IDS[0] + "-administrator-led.json"),
+                                 0o600, maximum=262144))
+    native_id = first.get("previous_release_id")
+    if not maintenance_pair(native_id, current.get("release_id")):
+        raise PermissionError("MAINTENANCE_COMPONENT_HISTORY_MISMATCH")
+    return native_id
+
+
 def verified_maintenance_history(native_id, journal_sha256, current):
     """Read only fixed Root receipts. Never infer completion from a public mirror."""
     try:
