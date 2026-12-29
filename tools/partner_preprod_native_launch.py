@@ -259,7 +259,10 @@ def prepare_runtime_launch(*, scope, launch, reviewed_launch, now):
 
 
 def prepare_executor_path_extension(*, before, reviewed_before_sha256):
-    """Render the sole approved Root executor path delta, without installing it.
+    """Render the historical proposed executor-path extension, never install it.
+
+    The finite launch host now intentionally keeps the isolated inputs host-RO;
+    this compatibility renderer is not a launch prerequisite or authority.
 
     Mirrors the existing native installer byte-substitution contract. The
     independently admitted installer must recheck exact before bytes, create
@@ -785,13 +788,35 @@ class RootPartnerHost:
     def _unit(self):
         paths = self.install.systemctl("show", self.p.UNITS[0], "-p", "ReadWritePaths",
                                        "--value").decode().split()
-        need(str(RUNTIME_ROOT) in paths and not any(x in paths for x in (
-            "/", "/opt", "/opt/jason-preprod", "/opt/jason")),
-             "EXACT_ISOLATED_EXECUTOR_PATH_REQUIRED")
+        # The fixed native host only reads the pilot's Root-custodied inputs.
+        # Docker independently mounts the exact credential/config inputs RO and
+        # mounts only the isolated state directory RW for the non-root process.
+        # Its own durable intent/result writes are to the existing Root ledger.
+        # Requiring a direct host RW path over the entire pilot root (including
+        # the private key) would enlarge the executor's authority unnecessarily.
+        from posixpath import normpath
+        need(bool(paths) and all(x.startswith("/") and x == normpath(x)
+             for x in paths), "EXACT_EXECUTOR_CANONICAL_PATHS")
+        writable = {Path(x).resolve() for x in paths}
+        isolated = RUNTIME_ROOT.resolve()
+        need(all(x != isolated and x not in isolated.parents
+                 and isolated not in x.parents for x in writable),
+             "ISOLATED_INPUTS_MUST_REMAIN_HOST_READ_ONLY")
+        production = Path("/opt/jason").resolve()
+        need(all(x != production and x not in production.parents
+                 and production not in x.parents for x in writable),
+             "NO_PRODUCTION_TREE_EXECUTOR_WRITE_PATH")
+        # Require the existing two mutation ports used by this handler; no
+        # new unit write, filesystem capability, command, or approval is added.
+        ledger = self.p.LEDGER.resolve()
+        need(any(x == ledger or x in ledger.parents for x in writable)
+             and Path("/run/docker.sock").resolve() in writable,
+             "EXISTING_LEDGER_AND_FIXED_DOCKER_PORT_REQUIRED")
         need(self.install.systemctl("show", self.p.UNITS[0], "-p", "ProtectSystem",
              "--value").strip() == b"strict" and self.install.systemctl("show",
-             self.p.UNITS[0], "-p", "NoNewPrivileges", "--value").strip() == b"yes",
-             "EXISTING_ROOT_EXECUTOR_PROTECTION")
+             self.p.UNITS[0], "-p", "ProtectHome", "--value").strip() == b"read-only"
+             and self.install.systemctl("show", self.p.UNITS[0], "-p", "NoNewPrivileges",
+             "--value").strip() == b"yes", "EXISTING_ROOT_EXECUTOR_PROTECTION")
 
     def _probe(self, origin, suffix, *, host=None):
         from secrets import token_hex
