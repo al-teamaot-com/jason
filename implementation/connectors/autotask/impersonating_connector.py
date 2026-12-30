@@ -14,6 +14,8 @@ from .connector import AutotaskConnector
 from .dynamic_schema_read import (
     dynamic_generic_entity_eligible,
     proven_queryable_fields,
+    restricted_contract_id,
+    RestrictedContractQuery,
 )
 from .operations import APPROVED_AUTOTASK_ENTITIES
 
@@ -610,12 +612,40 @@ class AutotaskImpersonatingConnector(AutotaskConnector):
             return [AutotaskImpersonatingConnector._sanitize_attachment_metadata(value) for value in payload]
         return payload
 
+    def _verify_restricted_contract_parent(
+        self, *, contract_id: int, root: str, kwargs: Mapping[str, Any],
+    ) -> None:
+        """Require a unique readable parent through this same API identity."""
+        # This is a provider-account preflight, not a substitute for
+        # requester information-release authorization in the orchestrator.
+        payload = self._transport.request(
+            url=f"{root}/V1.0/Contracts/query",
+            params={"search": json.dumps({
+                "MaxRecords": 2,
+                "filter": [{"field": "id", "op": "eq", "value": contract_id}],
+                "IncludeFields": ["id", "companyID"],
+            })},
+            **{k: v for k, v in kwargs.items() if k != "params"},
+        )
+        rows = payload.get("items") if isinstance(payload, Mapping) else None
+        details = payload.get("pageDetails") if isinstance(payload, Mapping) else None
+        if (not isinstance(rows, list) or len(rows) != 1
+                or not isinstance(details, Mapping) or "nextPageUrl" not in details
+                or details["nextPageUrl"] is not None
+                or type(details.get("count")) is not int or details["count"] != 1
+                or not isinstance(rows[0], Mapping)
+                or type(rows[0].get("id")) is not int
+                or rows[0]["id"] != contract_id
+                or type(rows[0].get("companyID")) is not int
+                or rows[0]["companyID"] < 1):
+            raise PermissionError("AUTOTASK_RESTRICTED_CONTRACT_PARENT_UNVERIFIED")
+
     def _verify_dynamic_schema_query(
         self,
         *,
         request: ConnectorRequest,
         prepared: PreparedRequest,
-    ) -> None:
+    ) -> PreparedRequest:
         """Require actual provider query rights and field schema on EVERY read.
 
         The v13 dynamic route may never trust a public entity name, a cached
@@ -673,8 +703,18 @@ class AutotaskImpersonatingConnector(AutotaskConnector):
                 or not metadata_name[0].isalpha()
                 or not metadata_name.isalnum()
                 or actual.get("canQuery") is not True
-                or actual.get("userAccessForQuery") != "All"):
+                or (actual.get("userAccessForQuery") != "All"
+                    and restricted_contract_id(
+                        entity=entity, info=actual, query=search,
+                    ) is None)):
             raise PermissionError("AUTOTASK_DYNAMIC_PROVIDER_QUERY_NOT_AUTHORIZED")
+        restricted_parent = restricted_contract_id(
+            entity=entity, info=actual, query=search,
+        )
+        if restricted_parent is not None:
+            self._verify_restricted_contract_parent(
+                contract_id=restricted_parent, root=root, kwargs=kwargs,
+            )
         fields = self._transport.request(
             url=f"{root}/V1.0/{entity}/entityInformation/fields", **kwargs
         )
@@ -684,6 +724,11 @@ class AutotaskImpersonatingConnector(AutotaskConnector):
             entity=entity, entity_metadata=info,
             field_metadata=fields, query=search,
         )
+        if restricted_parent is not None:
+            return RestrictedContractQuery(
+                **vars(prepared), entity=entity, contract_id=restricted_parent,
+            )
+        return prepared
 
     @staticmethod
     def _project_dynamic_selection(request: ConnectorRequest, result):
@@ -792,7 +837,7 @@ class AutotaskImpersonatingConnector(AutotaskConnector):
         if request.context.capability == "autotask.entity.query":
             entity = request.arguments.get("entity")
             if request.arguments.get("jason_dynamic_schema_read") is True:
-                self._verify_dynamic_schema_query(
+                prepared = self._verify_dynamic_schema_query(
                     request=request, prepared=prepared,
                 )
             elif (isinstance(entity, str)
