@@ -347,3 +347,55 @@ def test_untrusted_socket_rejected_before_connect(monkeypatch, tmp_path, fault):
         monkeypatch.setattr(type(path), "lstat", lambda p: row if p == path else original(p))
     with pytest.raises((PermissionError, FileNotFoundError)):
         launch._engine_peer()
+
+
+@pytest.mark.parametrize("fault", ["ok", "wrong_pid", "dropin", "late", "stopped", "different_limit"])
+def test_active_service_must_outlive_pilot_and_cleanup(plan, fault, monkeypatch):
+    import subprocess, time
+    from pathlib import Path
+    from tools import owner_objective_current_install as install
+    p, _ = plan
+    unit = Path(__file__).resolve().parents[2] / "deploy/graph-preprod/jason-graph-engine.service"
+    props = dict(ActiveState="active", MainPID="345", ExecMainStartTimestampMonotonic="1000000",
+                 RuntimeMaxUSec="1h", FragmentPath="/run/systemd/system/jason-graph-engine.service",
+                 DropInPaths="", NeedDaemonReload="no")
+    props.update({"wrong_pid": dict(MainPID="346"), "dropin": dict(DropInPaths="other.conf"),
+                  "stopped": dict(ActiveState="failed"), "different_limit": dict(RuntimeMaxUSec="5min")
+                  }.get(fault, {}))
+    monkeypatch.setattr(launch, "_engine_peer", lambda: (345,))
+    monkeypatch.setattr(install, "read", lambda *a, **kw: unit.read_bytes())
+    monkeypatch.setattr(time, "monotonic", lambda: 2900 if fault == "late" else 20)
+    monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw:
+                        "\n".join(f"{k}={v}" for k, v in props.items()))
+    if fault == "ok":
+        launch._engine_window(p.manifest["expires_at"])
+    else:
+        with pytest.raises(PermissionError):
+            launch._engine_window(p.manifest["expires_at"])
+
+
+@pytest.mark.parametrize("stage", ["before", "after_failure", "after_expiry", "foreground"])
+def test_probe_timeout_never_counts_as_host_expiry(plan, monkeypatch, stage):
+    import subprocess
+    from types import SimpleNamespace
+    p, now = plan
+    calls = []
+    def probe():
+        if stage == "before" or (calls and stage != "foreground"):
+            raise subprocess.TimeoutExpired(["docker", "info"], 5)
+        return "e"*64
+    def run(argv, **kw):
+        if argv[3] == "container":
+            return SimpleNamespace(returncode=0, stdout=b"")
+        calls.append(argv)
+        if stage in ("after_expiry", "foreground"):
+            raise subprocess.TimeoutExpired(argv, kw["timeout"])
+        return SimpleNamespace(returncode=1)
+    monkeypatch.setattr(launch, "engine_fingerprint", probe)
+    port = launch.ExactDockerLease(p, REFERENCE, runner=run)
+    if stage == "foreground":
+        assert port.run(now)["host_expiry"] is True
+    else:
+        with pytest.raises(PermissionError, match="ENGINE_PROBE_TIMEOUT"):
+            port.run(now)
+        assert len(calls) == (0 if stage == "before" else 1)

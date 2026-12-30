@@ -536,6 +536,7 @@ def execute_finite_launch(plan, *, pins, decision, host, clock=None):
 ENGINE_HOME = Path("/opt/jason-preprod/engine")
 ENGINE_CONFIG = ENGINE_HOME / "daemon.json"
 ENGINE_CONFIG_SHA256 = "0b6220f99add7ea716afbad61b45ca889252058454454beedb94422c4be6377a"
+ENGINE_UNIT_SHA256 = "ef273325932e1c0813ba54804ed20ee61e44eca98e078ee8d571f67c27957a35"
 ENGINE_SOCKET = Path("/run/jason-graph-engine/docker.sock")
 ENGINE_NETWORK = Path("/run/netns/jason-graph-preprod")
 ENGINE_PREFIX = ("/usr/bin/docker", "--host", "unix://" + str(ENGINE_SOCKET))
@@ -595,16 +596,51 @@ def engine_fingerprint():
     return digest(canonical([ENGINE_CONFIG_SHA256, peer, fields]))
 
 
-def _engine_call(pin, argv, timeout, *, quiet=False, runner=None):
-    """Shared fail-closed route for review, launch, readback and crash cleanup."""
+def _engine_window(expires_at):
+    """Check the effective Root service during review and pre-claim inspection."""
+    import subprocess, time
+    from tools import owner_objective_current_install as install
+    name = "jason-graph-engine.service"
+    keys = ("ActiveState", "MainPID", "ExecMainStartTimestampMonotonic",
+            "RuntimeMaxUSec", "FragmentPath", "DropInPaths", "NeedDaemonReload")
+    data = subprocess.check_output(
+        ["/usr/bin/systemctl", "show", name, "--no-pager", "-p", ",".join(keys)],
+        cwd="/", timeout=5, env=dict(ENGINE_ENV), text=True)
+    row = dict(line.split("=", 1) for line in data.splitlines())
+    need(set(row) == set(keys) and row["ActiveState"] == "active"
+         and row["NeedDaemonReload"] == "no" and row["DropInPaths"] == ""
+         and row["RuntimeMaxUSec"] == "1h" and row["MainPID"] == str(_engine_peer()[0]),
+         "ACTIVE_ENGINE_SERVICE")
+    unit = Path(row["FragmentPath"])
+    need(unit in (Path("/run/systemd/system") / name, Path("/etc/systemd/system") / name)
+         and digest(install.read(unit, 0, 0o644, maximum=4096)) == ENGINE_UNIT_SHA256,
+         "REVIEWED_ENGINE_UNIT")
+    started = int(row["ExecMainStartTimestampMonotonic"]) / 1_000_000
+    elapsed = time.monotonic() - started
+    window = (datetime.fromisoformat(expires_at) - datetime.now(timezone.utc)).total_seconds()
+    # Allow four minutes for bounded removal, terminal proofs and clean stop.
+    need(started > 0 and elapsed >= 0 and 0 < window < 3600 - elapsed - 240,
+         "INSUFFICIENT_ENGINE_LIFETIME")
+
+
+def _check_engine(pin):
     import subprocess
-    need(isinstance(pin, str) and re.fullmatch(r"[0-9a-f]{64}", pin)
-         and argv[:3] == ENGINE_PREFIX and engine_fingerprint() == pin,
-         "REVIEWED_ENGINE_REQUIRED")
+    try:
+        need(isinstance(pin, str) and re.fullmatch(r"[0-9a-f]{64}", pin)
+             and engine_fingerprint() == pin, "REVIEWED_ENGINE_REQUIRED")
+    except (TimeoutError, subprocess.TimeoutExpired) as exc:
+        raise PermissionError("ISOLATED_NATIVE_LAUNCH_ENGINE_PROBE_TIMEOUT") from exc
+
+
+def _engine_call(pin, argv, timeout, *, runner=None):
+    """Shared fail-closed route for inspection and exact claim cleanup."""
+    import subprocess
+    need(argv[:3] == ENGINE_PREFIX, "REVIEWED_ENGINE_REQUIRED")
+    _check_engine(pin)
     result = (runner or subprocess.run)(argv, stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL if quiet else subprocess.PIPE, stderr=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         env=dict(ENGINE_ENV), cwd="/", shell=False, timeout=timeout, check=False)
-    need(engine_fingerprint() == pin, "REVIEWED_ENGINE_CHANGED")
+    _check_engine(pin)
     return result
 
 
@@ -623,9 +659,9 @@ class ExactDockerLease:
         self.reference = owner.reference_fields(reference)
         self.runner = runner or subprocess.run
 
-    def _call(self, argv, timeout, *, quiet=False):
+    def _call(self, argv, timeout):
         return _engine_call(self.plan.manifest.get("engine_sha256"), argv, timeout,
-                            quiet=quiet, runner=self.runner)
+                            runner=self.runner)
 
     def _ids(self):
         result = self._call(self.PREFIX + ("container", "ls", "--all", "--no-trunc",
@@ -677,12 +713,22 @@ class ExactDockerLease:
         """Run one foreground container with a host timeout and local cutoff."""
         import subprocess
         need(not self._ids(), "CONTAINER_ALREADY_PRESENT")
-        argv = fixed_launch_argv(self.plan, self.reference, now)
+        pin = self.plan.manifest.get("engine_sha256")
+        _check_engine(pin)
+        # Never add preflight or probe time to the signed absolute deadline.
+        start = max(now, datetime.now(timezone.utc))
+        argv = fixed_launch_argv(self.plan, self.reference, start)
+        seconds = remaining_seconds(self.plan, start)
         try:
-            result = self._call(argv, remaining_seconds(self.plan, now), quiet=True)
+            result = self.runner(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, env=dict(ENGINE_ENV), cwd="/", shell=False,
+                timeout=seconds, check=False)
             return {"process_exit_code": result.returncode, "host_expiry": False}
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as exc:
+            need(exc.cmd == argv and exc.timeout == seconds, "FOREGROUND_TIMEOUT_REQUIRED")
             return {"process_exit_code": None, "host_expiry": True}
+        finally:
+            _check_engine(pin)
 
     def cleanup(self):
         """Remove only the exact claim-owned immutable container, never by name."""
@@ -977,6 +1023,7 @@ class RootPartnerHost:
         need(launch["runtime_config_sha256"] == reviewed_config_fingerprint(config_raw, owner_raw, review)
              and launch["identity_boundary_sha256"] == self._boundary(config),
              "ACTUAL_CONFIG_AND_BOUNDARY_PINS")
+        _engine_window(config["end"])
         self._engine_pin = launch.get("engine_sha256")
         self._image(launch, review["image_acceptance"], candidate)
         need(network_fingerprint(self._docker_rows("network", "inspect", NETWORK))

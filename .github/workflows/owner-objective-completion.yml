@@ -115,14 +115,21 @@ jobs:
           unit=deploy/graph-preprod/jason-graph-engine.service
           dockerd --validate --config-file="$config"
           systemd-analyze verify "$PWD/$unit"
+          read -r uid gid mode < <(stat -c '%u %g %a' /opt)
           sudo -n ip netns add jason-graph-preprod
           cleanup_engine_fixture() {
             sudo -n systemctl stop jason-graph-engine.service || true
+            sudo -n chown "$uid:$gid" /opt
+            sudo -n chmod "$mode" /opt
             sudo -n ip netns delete jason-graph-preprod
           }
           trap cleanup_engine_fixture EXIT
           sudo -n ip -n jason-graph-preprod link set lo up
-          sudo -n install -d -m 0700 /opt/jason-preprod/engine
+          # Match Jason's Root-owned ancestors on this disposable runner only.
+          stat -c '%n %u:%g %a' /opt
+          sudo -n chown root:root /opt
+          sudo -n chmod 0755 /opt
+          sudo -n install -d -m 0700 /opt/jason-preprod /opt/jason-preprod/engine /opt/jason-preprod/engine/data
           sudo -n install -m 0400 "$config" /opt/jason-preprod/engine/daemon.json
           sudo -n install -m 0644 "$unit" /run/systemd/system/jason-graph-engine.service
           sudo -n systemctl daemon-reload
@@ -131,11 +138,14 @@ jobs:
             exit 1
           }
           sudo -n systemctl is-active jason-graph-engine.service
+          sudo -n namei -l /opt/jason-preprod/engine/data /run/jason-graph-engine/docker.sock /run/netns/jason-graph-preprod
           # Exercise the real peer, namespace, engine ID, dedicated bridge and
           # pin checks. Only the ephemeral runner has these synthetic inputs.
           sudo -n env PYTHONPATH="$PYTHONPATH" "$(command -v python)" -B - <<'PY'
           from tools import partner_preprod_native_launch as pilot
           import subprocess
+          from datetime import datetime, timezone, timedelta
+          pilot._engine_window((datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat())
           pin = pilot.engine_fingerprint()
           assert len(pin) == 64
           assert pilot.engine_fingerprint() == pin
