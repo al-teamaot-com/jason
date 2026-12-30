@@ -1,0 +1,228 @@
+"""Offline plan checks and the disconnected GitHub-hosted engine rehearsal."""
+import json
+import os
+from pathlib import Path
+import select
+import shutil
+import socket
+import subprocess
+import sys
+from contextlib import closing
+
+import pytest
+
+from tools import owner_objective_current_install as root
+from tools import partner_preprod_provisioning as deploy
+from tools.partner_preprod_provisioning import pilot, install
+
+
+def inputs():
+    source = Path(__file__).resolve().parents[2] / "deploy/graph-preprod"
+    desired = b'{"allowed_system_units":["z.service"],"required_system_units":["existing.service"],"untouched":true}'
+    binding = install.canonical(dict(schema_version="3.0", per_release_review_required=True,
+        file_sha256=dict(desired_state=install.hash_bytes(desired), other="a"*64)))
+    return dict(candidate="1"*40, reviewed="2"*40, rollback="3"*40, desired=desired, binding=binding,
+                artifacts={k: (source / k).read_bytes() for k in deploy.ARTIFACTS},
+                routes=[{"dst": "default"}, {"dst": "172.30.80.0/24"}], occupied=[])
+
+
+def test_one_change_one_pin():
+    args = inputs()
+    plan = deploy.prepare_engine_deployment(**args)
+    policy, binding, daemon, unit = plan.files
+    before = json.loads(policy.before)
+    before["allowed_system_units"].insert(0, deploy.UNIT)
+    assert policy.after == (json.dumps(before, sort_keys=True, indent=2) + "\n").encode()
+    assert binding.after == binding.before.replace(install.hash_bytes(policy.before).encode(),
+                                                   install.hash_bytes(policy.after).encode())
+    assert [f.path for f in plan.files] == [install.HOST_POLICY, install.NATIVE_POLICY,
+                                           pilot.ENGINE_CONFIG, deploy.UNIT_PATH]
+    assert [f.mode for f in plan.files] == [0o600, 0o600, 0o400, 0o644]
+    assert daemon.before is None and unit.before is None
+    payload = plan.scope()
+    assert plan.digest == install.hash_bytes(install.canonical(payload))
+    assert "file_sha256" not in repr(plan) and "untouched" not in str(payload)
+    assert payload["bridge"][:3] == list(pilot.ENGINE_PREFIX)
+    assert not any(payload[k] for k in ("launch", "credentials", "relay", "provider_access",
+                                       "default_route", "host_firewall", "production_docker"))
+    for key in ("candidate", "reviewed", "rollback"):
+        assert deploy.prepare_engine_deployment(**{**args, key:"a"*40}).digest != plan.digest
+
+
+@pytest.mark.parametrize("bad", ["native", "double", "unreviewed", "duplicate", "already", "required",
+    "daemon.json", deploy.UNIT, "extra", "absent", "link", "service", "route", "probe", "pool",
+    "unbound", "candidate", "rollback", "unknown"])
+def test_reject(bad):
+    a = inputs()
+    if bad in ("native", "double", "unreviewed"):
+        pin = install.hash_bytes(a["desired"]).encode()
+        a["binding"] = {"native": a["binding"].replace(pin, b"b"*64),
+                        "double": a["binding"].replace(b"a"*64, pin),
+                        "unreviewed": a["binding"].replace(b"true", b"false")}[bad]
+    elif bad in ("duplicate", "already", "required"):
+        a["desired"] = a["desired"].replace(
+            b"existing.service" if bad == "required" else b"z.service",
+            b'z.service","z.service' if bad == "duplicate" else deploy.UNIT.encode())
+    elif bad in deploy.ARTIFACTS or bad == "extra":
+        a["artifacts"][bad] = b"altered"
+    elif bad == "absent":
+        del a["artifacts"][deploy.UNIT]
+    elif bad in ("link", "service"):
+        a["occupied"].append(bad)
+    elif bad in ("candidate", "rollback"):
+        a[bad] = a["reviewed"]
+    else:
+        a["routes"] = {"route": [{}], "probe": [{"dst":"172.30.81.2"}],
+                       "pool":[{"dst":"172.30.82.128/25"}], "unbound":[],
+                       "unknown":[{"dst":"172.30.0.0/16"}]}[bad]
+    with pytest.raises((ValueError, PermissionError)):
+        deploy.prepare_engine_deployment(**a)
+
+
+@pytest.mark.parametrize("count", range(5))
+def test_partial_restore(count):
+    plan = deploy.prepare_engine_deployment(**inputs())
+    actual = {f.path: f.after if n < count else f.before for n, f in enumerate(plan.files)}
+    assert plan.restore(actual) == tuple((f.path, f.after, f.before, f.mode)
+                                         for f in reversed(plan.files[:count]))
+    actual[deploy.UNIT_PATH] = b"another unit"
+    with pytest.raises(ValueError, match="CHANGED_TARGET"):
+        plan.restore(actual)
+    del actual[deploy.UNIT_PATH]
+    with pytest.raises(ValueError, match="INCOMPLETE_READBACK"):
+        plan.restore(actual)
+
+
+def _run(argv, raw=None):
+    return subprocess.check_output(argv, input=raw, timeout=30, cwd="/", env=pilot.ENGINE_ENV)
+
+
+def _links():
+    def link(args, name):
+        row, = json.loads(_run([deploy.IP, *args, "-j", "-d", "link", "show", "dev", name]))
+        return row
+
+    return deploy.link_identity(link([], deploy.HOST_LINK), link(["-n", deploy.NS], deploy.PEER_LINK),
+                                pilot.ENGINE_NETWORK.stat().st_ino)
+
+
+def _probe():
+    ns, local, peer = deploy.NS, deploy.HOST, deploy.PEER
+    for family in ("-4", "-6"):
+        assert json.loads(_run([deploy.IP, "-n", ns, family, "-j", "route", "show", "default"])) == []
+    program = """
+import socket, sys
+peer, local, port = sys.argv[1:]
+allowed = socket.create_server((peer, 18000))
+blocked = socket.create_server((peer, 18001))
+allowed.settimeout(6)
+print("ready", flush=True)
+with allowed.accept()[0] as client:
+    assert client.getpeername()[0] == local
+    client.sendall(b"G")
+try:
+    socket.create_connection((local, int(port)), timeout=0.7, source_address=(peer, 0))
+except TimeoutError:
+    pass
+else:
+    raise AssertionError("unexpected outbound connection")
+"""
+    with closing(socket.create_server((local, 0))) as sink:
+        cmd = [deploy.IP, "netns", "exec", ns, sys.executable, "-I", "-B", "-c",
+               program, peer, local, str(sink.getsockname()[1])]
+        with subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True) as child:
+            try:
+                assert select.select([child.stdout], [], [], 4)[0]
+                assert child.stdout.readline().strip() == "ready"
+
+                def connect(port):
+                    return socket.create_connection((peer, port), timeout=0.7,
+                                                    source_address=(local, 0))
+
+                with pytest.raises(TimeoutError), closing(connect(18001)):
+                    pytest.fail("unexpected wrong-port ingress")
+                with closing(connect(18000)) as conn:
+                    assert conn.recv(1) == b"G"
+                assert child.wait(timeout=4) == 0
+                assert not select.select([sink], [], [], 0)[0]
+            finally:
+                if child.poll() is None:
+                    child.kill()
+
+
+@pytest.mark.skipif(os.getenv("JASON_DISPOSABLE_GRAPH_TEST") != "github-hosted",
+                    reason="only the existing disposable engine workflow")
+def test_graph_deployment_on_disposable_runner():
+    from datetime import datetime, timedelta, timezone
+    assert os.geteuid() == 0 and os.environ["RUNNER_ENVIRONMENT"] == "github-hosted"
+    assert not any(os.path.lexists(p) for p in (install.HOST_POLICY, install.NATIVE_POLICY,
+        install.CONFIG, Path("/opt/jason"), Path("/var/lib/jason"), pilot.ENGINE_HOME,
+        pilot.ENGINE_NETWORK, pilot.ENGINE_SOCKET.parent, deploy.UNIT_PATH))
+    assert not any((Path("/sys/class/net") / n).exists() for n in (deploy.HOST_LINK, deploy.PEER_LINK))
+    a = inputs()
+    a["routes"] = json.loads(_run([deploy.IP, "-4", "-j", "route", "show", "table", "all"]))
+    plan = deploy.prepare_engine_deployment(**a)
+    scope = plan.scope()
+    # Synthetic policy files only. Exercise existing write_root and its
+    # before-image checks. The real Jason policy paths must remain absent.
+    lab = Path("/run/jason-graph-fixture")
+    lab.mkdir(mode=0o700)
+    paths = {f.path: lab / f.path.name if f.before is not None else f.path for f in plan.files}
+    for f in plan.files[:2]:
+        root.write_root(paths[f.path], None, f.before, f.mode)
+    for dirname in scope["directories"]:
+        Path(dirname).mkdir(mode=0o700)
+    original = {p: (p.stat().st_dev, p.stat().st_ino) for p in map(Path, scope["directories"])}
+    for f in plan.files:
+        root.write_root(paths[f.path], f.before, f.after, f.mode)
+    for op in scope["private_link"]:
+        _run(op, deploy.PROBE_RULES if "/usr/sbin/nft" in op else None)
+    for op in scope["start"]:
+        _run(op)
+    pilot._engine_window((datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat())
+    pin = pilot.engine_fingerprint()
+    assert len(pin) == 64 and pilot.engine_fingerprint() == pin
+    nid = _run(scope["bridge"]).decode().strip()
+    host = pilot.RootPartnerHost({})
+    host._engine_pin = pin
+    row = host._docker_rows("network", "inspect", pilot.NETWORK)
+    assert row["Id"] == nid and deploy.verify_bridge(row)
+    original_ids = (pin, deploy.verify_bridge(row), _links())
+    _probe()  # Verify denial with Docker's final namespace rules installed.
+    host._engine_pin = "0" * 64
+    with pytest.raises(PermissionError, match="REVIEWED_ENGINE_REQUIRED"):
+        host._docker_rows("network", "inspect", pilot.NETWORK)
+    host._engine_pin = pin
+    live = dict(engine_pin=pilot.engine_fingerprint(), link_pin=_links(),
+                bridge=host._docker_rows("network", "inspect", pilot.NETWORK),
+                containers=_run([*pilot.ENGINE_PREFIX, "ps", "-aq"]).splitlines())
+    with pytest.raises(ValueError, match="ENGINE_REPLACED"):
+        deploy.teardown(original=original_ids, **{**live, "link_pin": "f"*64})
+    with pytest.raises(ValueError, match="ENGINE_IN_USE"):
+        deploy.teardown(original=original_ids, **{**live, "containers": ["busy"]})
+    for op in deploy.teardown(original=original_ids, **live):
+        _run(op)
+    assert not pilot.ENGINE_SOCKET.exists()
+    assert not pilot.ENGINE_NETWORK.exists()
+    assert not (Path("/sys/class/net") / deploy.HOST_LINK).exists()
+    actual = {f.path: root.read(paths[f.path], 0, f.mode) for f in plan.files}
+    for path, expected, prior, mode in plan.restore(actual):
+        root.write_root(paths[path], expected, prior, mode)
+        if path == deploy.UNIT_PATH:
+            _run([deploy.SYSTEM, "daemon-reload"])
+            assert _run([deploy.SYSTEM, "show", deploy.UNIT, "-p", "LoadState", "--value"]).strip() == b"not-found"
+        if path == pilot.ENGINE_CONFIG:
+            # Only this empty-at-start disposable fixture may discard its
+            # generated storage. Never recurse through an active mount.
+            root.root_dir(pilot.ENGINE_HOME / "data")
+            for p, key in original.items():
+                assert (p.stat().st_dev, p.stat().st_ino) == key
+            assert not any(Path(s.split()[4]).is_relative_to(pilot.ENGINE_HOME)
+                           for s in Path("/proc/self/mountinfo").read_text().splitlines())
+            assert shutil.rmtree.avoids_symlink_attacks
+            shutil.rmtree(pilot.ENGINE_HOME / "data")
+            pilot.ENGINE_HOME.rmdir()
+            assert not os.path.lexists(pilot.ENGINE_HOME)
+    for f in plan.files[:2]:
+        assert root.read(paths[f.path], 0, f.mode) == f.before
+    assert not deploy.UNIT_PATH.exists() and not pilot.ENGINE_CONFIG.exists()
