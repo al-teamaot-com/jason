@@ -13,6 +13,10 @@ class AutotaskReadRetryTransport:
     def __init__(self, transport):
         self._transport = transport
 
+    def __getattr__(self, name):
+        # Preserve the underlying transport's optional interfaces and diagnostics.
+        return getattr(self._transport, name)
+
     def _request(self, operation, kwargs):
         try:
             return operation(**kwargs)
