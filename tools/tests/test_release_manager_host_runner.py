@@ -621,7 +621,7 @@ class ReleaseManagerHostRunnerTests(unittest.TestCase):
             with (
                 patch.object(runner, "load_record", return_value=record),
                 patch.object(runner, "verify_candidate_on_main"),
-                patch.object(runner, "require_current_manual_scope_review"),
+                patch.object(runner, "require_current_manual_scope_review") as recheck,
                 patch.object(runner, "DEFAULT_STATE", state_root),
                 patch.object(runner, "CCC_MATERIAL_REVIEW", review_path),
                 patch.object(
@@ -650,6 +650,7 @@ class ReleaseManagerHostRunnerTests(unittest.TestCase):
             self.assertEqual(approved["owner_approval"]["candidate_sha"], SHA_A)
             self.assertEqual(approved["manual_scope_review"]["scope_sha256"], scope_sha)
             self.assertEqual(approved["history"][-1]["gate"], "owner_approval_recorded")
+            recheck.assert_called_once_with(ROOT, state_root, record)
             save_record.assert_called_once_with(state_root, record)
 
     def test_protected_core_approval_refuses_to_create_human_authority_without_scope(self):
@@ -5150,6 +5151,8 @@ def test_verified_owner_material_review_waiver_binds_owner_risk_and_scope():
 
 
 def test_explicit_owner_approve_can_record_one_time_material_review_waiver():
+    import pytest
+
     record = {
         "release_id": runner.record_id(SHA_A),
         "state": "production_eligible",
@@ -5174,7 +5177,7 @@ def test_explicit_owner_approve_can_record_one_time_material_review_waiver():
         patch.object(runner, "image_id", side_effect=[
             "sha256:" + "a" * 64, "sha256:" + "b" * 64,
         ]),
-        patch.object(runner, "require_current_manual_scope_review"),
+        patch.object(runner, "require_current_manual_scope_review") as recheck,
         patch.object(runner, "save_record") as save,
     ):
         result = runner.approve_release(
@@ -5193,7 +5196,24 @@ def test_explicit_owner_approve_can_record_one_time_material_review_waiver():
     assert waiver["scope_sha256"] == "d" * 64
     assert waiver["recorded_by"] == "person-al"
     assert waiver["one_time"] is True
+    recheck.assert_called_once_with(ROOT, Path("/tmp"), record)
     save.assert_called_once()
+
+    # Existing decisions never excuse a stale scope, even on an exact retry.
+    with (
+        patch.object(runner, "load_record", return_value=record),
+        patch.object(runner, "verify_candidate_on_main"),
+        patch.object(runner, "image_id", side_effect=["sha256:" + "a"*64, "sha256:" + "b"*64]),
+        patch.object(runner, "require_current_manual_scope_review",
+                     side_effect=runner.ReleaseManagerError("scope changed")) as recheck,
+        patch.object(runner, "save_record") as save,
+        pytest.raises(runner.ReleaseManagerError, match="scope changed"),
+    ):
+        runner.approve_release(ROOT, Path("/tmp"), release_id=record["release_id"],
+                               candidate_sha=SHA_A, waive_ccc_material_review=True,
+                               waiver_reason="one-time bootstrap override")
+    recheck.assert_called_once()
+    save.assert_not_called()
 
 
 def test_owner_material_review_waiver_requires_protected_core_exact_scope_and_reason():
