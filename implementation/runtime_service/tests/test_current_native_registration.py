@@ -217,11 +217,13 @@ def test_prepare_rejects_missing_or_unadmitted_scope_selector_before_root_call(v
 
 
 @pytest.mark.parametrize("same_source", [False, True])
-def test_existing_native_issue_reaches_real_shared_plan_and_original_signed_teams_callback(tmp_path, same_source):
+@pytest.mark.parametrize("select_current", [False, True])
+def test_existing_native_issue_reaches_real_shared_plan_and_original_signed_teams_callback(
+        tmp_path, same_source, select_current):
     from dataclasses import replace
     from kernel.identity_authority import AuthorityGrant, IdentityRecord, PermissionMode
     from orchestrator.teams_identity_binding import MicrosoftIdentityBinding
-    from jason_runtime.native_objective_issuance import issue
+    from jason_runtime.native_objective_issuance import issue, request_reviewed
     from jason_runtime.universal_plan_issuance import UniversalPlanIssuer
     from jason_runtime.universal_teams_approval import build_universal_teams_approval_runtime, UniversalApprovalPolicyFile
     from test_shared_native_approval_boundary import DisposableRoot
@@ -257,6 +259,8 @@ def test_existing_native_issue_reaches_real_shared_plan_and_original_signed_team
     review_result["profile_sha256"]=digest
     review_result["expected_steps"][0]["arguments"]["native_profile_sha256"]=digest
     class Root(DisposableRoot):
+        reads = 0
+
         def stage(self,*,proposal,requests,pending):
             assert pending.authorized_approver_ids==("approver-a",)
             assert [(v.capability_name,v.capability_version) for v in requests]==[(name,"2.0.0")]
@@ -267,6 +271,7 @@ def test_existing_native_issue_reaches_real_shared_plan_and_original_signed_team
         def call(self,operation,**kwargs):
             if operation=="review":
                 assert kwargs=={"component_id":"approval-infrastructure"}
+                self.reads += 1
                 return deepcopy(review_result)
             return super().call(operation,**kwargs)
     root=Root()
@@ -282,9 +287,18 @@ def test_existing_native_issue_reaches_real_shared_plan_and_original_signed_team
     issuer=UniversalPlanIssuer(h,h.policy,authority,caps,env.bindings,ordinary,clock=lambda:NOW,native_boundary=boundary)
     env.handler=replace(h,issuer=issuer)
     app=SimpleNamespace(universal_approval_handler=env.handler)
-    result=issue(app,component="approval-infrastructure",scope="c"*64,request_id="a"*32)
+    def request():
+        if select_current:
+            return request_reviewed(app, component="approval-infrastructure", candidate="a"*40)
+        return issue(app, component="approval-infrastructure", scope="c"*64, request_id="a"*32)
+
+    result = request()
+    assert root.reads == (2 if select_current else 1)
     identifier=result["approval_id"]
     assert result["status"]=="awaiting_approval" and not ordinary.requests and not env.provider.calls
+    pending = request()
+    assert pending["approval_id"] == identifier and pending["reissued"] is False
+    assert root.reads == (3 if select_current else 1) and len(root.delivered) == 1
     retained=env.handler.requests.steps(identifier)[0]
     assert retained.principal_id==SERVICE and retained.arguments["action_id"]=="ENROLL-EXACT-FINITE-CLIENT-AUTHORITY"
     proposal=env.handler.proposals.require(identifier)
@@ -294,8 +308,35 @@ def test_existing_native_issue_reaches_real_shared_plan_and_original_signed_team
     accepted=env.handler.service.teams_flow.approval_service.repository.accepted_decision(identifier)
     assert env.handler.requests.transport_evidence(accepted.authentication_evidence_hash)==envelope
     assert not env.provider.calls
-    repeat=issue(app,component="approval-infrastructure",scope="c"*64,request_id="a"*32)
+    before = root.reads
+    repeat = request()
     assert repeat["reissued"] is False and len(root.delivered)==1
+    assert root.reads - before == int(select_current)
+
+
+@pytest.mark.parametrize("retained", [False, True])
+def test_changed_review_same_scope_cannot_reserve_or_reuse_approval(retained):
+    from jason_runtime.native_objective_issuance import request_reviewed
+    boundary, _ = v2_boundary()
+    original = boundary.client.call("review")
+    changed = deepcopy(original)
+    changed["profile"]["impact"] = "Different impact under the same scope"
+    digest = hashlib.sha256(json.dumps(changed["profile"], sort_keys=True,
+        separators=(",", ":")).encode()).hexdigest()
+    changed["profile_sha256"] = digest
+    changed["expected_steps"][0]["arguments"]["native_profile_sha256"] = digest
+    reads = iter([changed] if retained else [original, changed])
+    boundary = replace(boundary, client=SimpleNamespace(call=lambda *args, **kw: next(reads)))
+    saved = SimpleNamespace(arguments=original["expected_steps"][0]["arguments"])
+    requests = SimpleNamespace(progress=lambda _: {"state": "queued"} if retained else None,
+                               steps=lambda _: [saved])
+    approvals = SimpleNamespace(repository=SimpleNamespace(get=lambda _: None))
+    handler = SimpleNamespace(issuer=SimpleNamespace(native_boundary=boundary), requests=requests,
+        service=SimpleNamespace(teams_flow=SimpleNamespace(approval_service=approvals)))
+    with pytest.raises(PermissionError, match="native review changed"):
+        request_reviewed(SimpleNamespace(universal_approval_handler=handler),
+                         component="approval-infrastructure", candidate="a"*40)
+    assert list(reads) == []
 
 def test_request_reviewed_binds_exact_candidate_and_reuses_existing_issuer(monkeypatch):
     from jason_runtime import native_objective_issuance as issuance
@@ -319,7 +360,7 @@ def test_request_reviewed_binds_exact_candidate_and_reuses_existing_issuer(monke
         return {"status":"awaiting_approval"}
     monkeypatch.setattr(issuance,"issue",issue)
     assert issuance.request_reviewed(app,component=comp,candidate="a"*40)["status"]=="awaiting_approval"
-    assert calls==[dict(component=comp,scope="c"*64,request_id="c"*32)]
+    assert calls==[dict(component=comp,scope="c"*64,request_id="c"*32,expected_profile_sha256=digest)]
     for candidate in ("e"*40,"main"):
         with pytest.raises(PermissionError):
             issuance.request_reviewed(app,component=comp,candidate=candidate)
@@ -500,7 +541,8 @@ def test_request_reviewed_preserves_independently_admitted_production_v2(monkeyp
         calls.append((actual, kwargs)) or {"status": "awaiting_approval"})
     assert issuance.request_reviewed(app, component=component,
         candidate="a"*40)["status"] == "awaiting_approval"
-    assert calls == [(app, dict(component=component, scope="c"*64, request_id="c"*32))]
+    assert calls == [(app, dict(component=component, scope="c"*64, request_id="c"*32,
+                                expected_profile_sha256=digest))]
     app.universal_approval_handler.issuer.native_boundary = replace(
         boundary, contracts=(CONTRACTS[component],))
     with pytest.raises(PermissionError):

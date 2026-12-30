@@ -380,3 +380,93 @@ def test_atomic_no_overwrite_unavailable_has_no_unsafe_fallback(case, monkeypatc
     result = case.issue()
     assert result["status"] == "rejected" and "ATOMIC_PUBLICATION_FAILED" in result["error_code"]
     assert not case.receipt().exists() and not list(case.proofs.iterdir())
+
+
+@pytest.mark.parametrize("fault", [
+    None, "partial", "admin", "client", "revoked", "inactive", "v1", "drift", "unavailable",
+    "other_action", "wrong_schema", "rollback", "manifest", "digest", "steps", "extra", "multiple",
+    "missing", "no_receipt", "denied", "wrong_id", "wrong_profile", "older_source", "moved",
+    "path", "link", "writable", "duplicate",
+])
+def test_retained_maintenance_review_is_owner_only_and_never_issues(case, monkeypatch, fault):
+    from jason_runtime.native_approval_boundary import MAINTENANCE_ANCHOR_SUCCESSOR, MAINTENANCE_V2
+
+    from jason_runtime import native_approval_boundary as native
+
+    action, schema = MAINTENANCE_ANCHOR_SUCCESSOR
+    app = server._runtime()
+    component = "approval-infrastructure"
+    calls = []
+    args = dict(action_id=action, scope_schema_id=schema, component_id=component,
+                candidate_sha="a"*40, rollback_sha="b"*40, scope_sha256="c"*64, manifest_sha256="c"*64)
+    if fault == "admin": case.token.claims["oid"] = case.owner.microsoft_admin_oid
+    if fault == "client": case.binding.client_id = "client"
+    if fault == "other_action":
+        args.update(action_id="REFRESH-EXACT-NATIVE-APPROVAL-CLOSURE", scope_schema_id="native-approval-closure-v2")
+    if fault == "wrong_schema": args["scope_schema_id"] = initial.SCHEMA
+    if fault == "rollback": args["rollback_sha"] = args["candidate_sha"]
+    if fault == "manifest": args["manifest_sha256"] = "f"*64
+    if fault == "extra": args["other"] = "private"
+    step = dict(capability_name=MAINTENANCE_V2[0], capability_version=MAINTENANCE_V2[1], arguments=args)
+    profile = dict(component_id=component, policy_digest="d"*64, maximum_lifetime_seconds=900,
+                   title="Private fixture", steps=[step] * (2 if fault == "multiple" else 1))
+    digest = initial.digest(profile)
+
+    result = dict(profile=profile, profile_sha256="0"*64 if fault == "digest" else digest,
+        expected_steps=[] if fault == "steps" else [
+            {**s, "arguments": {**args, "native_profile_sha256": digest}} for s in profile["steps"]])
+    source, request_id = "e"*40, "f"*64
+    index = dict(source_sha=source, request_id=request_id, profile_sha256=result["profile_sha256"])
+    if fault == "path": index["request_id"] = "../private"
+    if fault == "older_source": index["source_sha"] = "9"*40
+    if fault == "wrong_profile": index["profile_sha256"] = "8"*64
+    record = dict(request_id="0"*64 if fault == "wrong_id" else request_id, result=result,
+                  status="denied" if fault == "denied" else "succeeded")
+    monkeypatch.setattr(native, "RESULTS", case.root)
+    pointer, receipt = case.root / "maintenance-review.json", case.root / (request_id + ".json")
+    if fault != "missing": replace_readonly_fixture(pointer, index)
+    if fault == "link": receipt.symlink_to(pointer)
+    elif fault != "no_receipt": replace_readonly_fixture(receipt, record)
+    if fault == "writable": receipt.chmod(0o644)
+    if fault == "duplicate":
+        pointer.chmod(0o600)
+        pointer.write_bytes(b'{"source_sha":"bad",' + initial.canonical(index)[1:])
+        pointer.chmod(0o444)
+    read = initial._read_file
+    def observe(path, **kw):
+        calls.append(path)
+        assert path in (pointer, receipt) and kw["uid"] == 0 and kw["root_parents"]
+        if fault == "unavailable": raise PermissionError("private native details")
+        if path == receipt and fault == "revoked": case.binding.status = "disabled"
+        if path == receipt and fault == "moved":
+            replace_readonly_fixture(pointer, {**index, "request_id": "4"*64})
+        return read(path, **kw)
+    monkeypatch.setattr(initial, "_read_file", observe)
+
+    def readiness():
+        ready = fault != "inactive" and not (fault == "drift" and calls)
+        return dict(status="ready" if ready else "drifted", workflow_ready=ready, current_source_sha=source)
+
+    contract = (MAINTENANCE_V2[0], "1.0.0") if fault == "v1" else MAINTENANCE_V2
+    client = SimpleNamespace(call=lambda *a, **kw: pytest.fail("started the shared worker"))
+    boundary = SimpleNamespace(client=client, policy_digest=profile["policy_digest"],
+        contracts=(contract,), requester_identity_id="jason-autonomy-worker")
+    app.universal_approval_handler = SimpleNamespace(issuer=SimpleNamespace(native_boundary=boundary))
+    app.native_approval_readback = readiness
+    monkeypatch.setattr(signing, "read_service_owner_signing_key", lambda *a: pytest.fail("read signer"))
+    monkeypatch.setattr(initial, "_offer", lambda *a: pytest.fail("initial offer fallback"))
+    selector = dict(review_action_id=action, review_scope_schema_id=None if fault == "partial" else schema)
+    tool = server.mcp._tool_manager.get_tool("jason_mcp_status")
+    result = asyncio.run(tool.run(selector, context=None))
+    if fault is None:
+        assert result == dict(status="recorded_review", read_only=True, live_preflight_verified=False,
+                              profile_sha256=digest, **args)
+        assert calls == [pointer, receipt, pointer]
+        assert case.issue(action_id=action, scope_schema_id=schema)["status"] == "rejected"
+    else:
+        assert result["status"] == "rejected"
+        assert set(result) == {"status", "error_code"} and "private" not in str(result)
+        if fault in {"missing", "no_receipt"}: assert result["error_code"] == "MAINTENANCE_PROFILE_UNAVAILABLE"
+    blocked = fault in {"partial", "admin", "client", "inactive", "v1"}
+    assert (not calls) == blocked
+    assert not list(case.proofs.iterdir())
