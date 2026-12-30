@@ -687,7 +687,13 @@ class Host:
     def create_directory(self,path,uid,mode):
         need(not os.path.lexists(path),"DIRECTORY_PRESENT")
         if uid==0:
-            root_dir(path.parent);path.mkdir(mode=mode);sync(path.parent)
+            root_dir(path.parent)
+            # The root installer is single-threaded; create the signed mode
+            # atomically even under the systemd unit's restrictive umask.
+            previous=os.umask(0)
+            try:path.mkdir(mode=mode)
+            finally:os.umask(previous)
+            sync(path.parent)
         else:run(*AL,"/usr/bin/mkdir","-m",oct(mode)[2:],path)
         m=path.lstat()
         need(stat.S_ISDIR(m.st_mode) and m.st_uid==m.st_gid==uid
