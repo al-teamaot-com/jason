@@ -6,6 +6,7 @@ from urllib.parse import urljoin, urlparse
 
 from connectors.autotask.dynamic_schema_read import RestrictedContractQuery
 from connectors.autotask.operations import resolve_operation_request
+from connectors.autotask.retry_transport import AutotaskReadRetryTransport
 from connectors.core.connector_base import (
     ConnectorBase,
     PreparedRequest,
@@ -25,6 +26,9 @@ _MAX_PAGINATION_PAGES = 20
 class AutotaskConnector(ConnectorBase):
     provider_name = "autotask"
     logical_secret = "autotask.readonly"
+
+    def __init__(self, secrets, transport, audit):
+        super().__init__(secrets, AutotaskReadRetryTransport(transport), audit)
 
     # Keep the base connector deliberately read-only. Mutation capabilities are
     # exposed only by the stricter requester-impersonating mutation connector.
@@ -154,7 +158,7 @@ class AutotaskConnector(ConnectorBase):
     @staticmethod
     def _is_transient_transport_failure(error: ConnectorTransportError) -> bool:
         status = error.status_code
-        return status is None or status in {408, 429} or (500 <= status <= 599)
+        return status is None or status == 408 or (500 <= status <= 599)
 
     @staticmethod
     def _requested_record_limit(
