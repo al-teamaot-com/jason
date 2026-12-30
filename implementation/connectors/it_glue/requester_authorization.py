@@ -50,7 +50,8 @@ class ItGlueRequesterAuthorization:
             source_email = a.get("email")
             permissions = a.get("resource-authorizations")
             active = a.get("active") is True or a.get("status") == "active"
-            if a.get("active") is False or ("status" in a and a["status"] != "active"):
+            if (("active" in a and a["active"] is not True)
+                    or ("status" in a and a["status"] != "active")):
                 return False
             return bool(
                 isinstance(source_email, str) and source_email.strip().casefold() == email

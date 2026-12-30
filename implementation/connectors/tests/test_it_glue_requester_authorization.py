@@ -59,3 +59,10 @@ def test_duplicate_unbound_myglue_and_failed_provider_deny():
     c = Connector()
     c.execute = lambda request: (_ for _ in ()).throw(RuntimeError("unavailable"))
     assert not check(c)
+
+
+def test_conflicting_or_malformed_active_state_denies():
+    c = Connector()
+    attrs = c.details["data"]["attributes"]
+    attrs.update({"active": "false", "status": "active"})
+    assert not check(c)
