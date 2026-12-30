@@ -326,14 +326,27 @@ def _it_glue_document_acl_envelope(
         )
 
     authorized_refs = _relationship_data(resource, "authorized_users", "authorized-users")
+    # Until the provider organization can be reconciled against a client's
+    # validated boundary, this fallback is restricted to unscoped requesters.
+    binding = (
+        _active_trusted_binding(request=request, bindings=bindings)
+        if authorized_refs is None and bindings is not None else None
+    )
+    requested_id = request.arguments.get(
+        "document_id" if request.capability_name == DOCUMENTATION_ATTACHMENT_CONTENT_READ else "resource_id"
+    )
     if (
         authorized_refs is None
         and resource.get("type") == "documents"
         and str(resource.get("id", "")).isdigit()
         and int(resource["id"]) > 0
+        and str(requested_id) == str(resource["id"])
         and str(attributes.get("organization-id", "")).isdigit()
         and int(attributes["organization-id"]) > 0
-        and bindings is not None
+        and binding is not None
+        and getattr(binding, "client_id", "unknown") is None
+        and request.client_id is None
+        and str(getattr(binding, "email_address", "") or "").strip().casefold() == email
         and requester_access is not None
         and _jason_managed_requester_authorization_proven(request=request, bindings=bindings)
         and requester_access.permits_admin_document(
