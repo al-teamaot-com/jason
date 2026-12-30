@@ -1,6 +1,7 @@
 from copy import deepcopy
 from hashlib import sha256
 import json
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -490,9 +491,14 @@ def test_unchanged_descriptor_cannot_hide_new_host_activation(monkeypatch):
     c = make_activation_scope(monkeypatch)
     main_host = (Path(__file__).resolve().parents[2] / 'tools/scoped_backport_coordinated_host.py').read_bytes()
     assert b'it_glue_release_bindings' in main_host
-    old_host, old_policy = c.plan.files[0].before, c.plan.files[-1].before
+    repo = Path(__file__).resolve().parents[2]
+    old_host = subprocess.check_output(["git", "-C", str(repo), "show",
+        "9801571003a8004ee37741b93f2f96d8adae6984:tools/scoped_backport_coordinated_host.py"])
+    assert sha256(old_host).hexdigest() == upgrade.IT_GLUE_CONTROLLER_BEFORE_SHA256
+    policy = json.loads(c.plan.files[-1].before)
+    policy["file_sha256"]["host"] = sha256(old_host).hexdigest()
     plan = upgrade.plan_upgrade(c.plan.candidate_sha, c.plan.rollback_sha,
-                                old_host, old_host, main_host, old_policy)
+                                old_host, old_host, main_host, json.dumps(policy).encode())
     c.blobs[plan.rollback_sha] = c.descriptor
     with pytest.raises(PermissionError):
         scope = native.maintenance_scope(plan, 'c'*40, 'd'*40, c.manifest)

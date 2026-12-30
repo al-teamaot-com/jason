@@ -310,12 +310,18 @@ def test_supported_plan_selection_depends_only_on_fixed_source_and_installed_byt
 def test_closure_cannot_hide_new_host_activation(monkeypatch):
     original = dependency_plan()
     installed = {k: f.before for k, f in zip(upgrade.CLOSURE_SOURCES, original.files)}
+    repo = Path(__file__).resolve().parents[2]
+    installed['host'] = subprocess.check_output(["git", "-C", str(repo), "show",
+        "9801571003a8004ee37741b93f2f96d8adae6984:tools/scoped_backport_coordinated_host.py"])
+    assert sha256(installed['host']).hexdigest() == upgrade.IT_GLUE_CONTROLLER_BEFORE_SHA256
     rollback = {k: v for k, v in installed.items() if v is not None}
     candidate = {k: f.after for k, f in zip(upgrade.CLOSURE_SOURCES, original.files)}
-    candidate['host'] = (Path(__file__).resolve().parents[2] / 'tools/scoped_backport_coordinated_host.py').read_bytes()
+    candidate['host'] = (repo / 'tools/scoped_backport_coordinated_host.py').read_bytes()
     assert b'it_glue_release_bindings' in candidate['host']
+    policy = json.loads(original.files[-1].before)
+    policy['file_sha256']['host'] = sha256(installed['host']).hexdigest()
     plan = upgrade.plan_dependency_upgrade(original.candidate_sha, original.rollback_sha,
-        installed, rollback, candidate, original.files[-1].before)
+        installed, rollback, candidate, json.dumps(policy).encode())
     monkeypatch.setattr(native, 'read_retired_release_policy', lambda: 'e'*64)
     monkeypatch.setattr(native, 'require_normal_deployment_enabled', lambda *_: None)
     with pytest.raises(PermissionError):
