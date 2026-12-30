@@ -482,3 +482,18 @@ def test_helper_only_changes_native_pin_and_requires_matching_dependency(monkeyp
     src["a"*40+":tools/pmv4_mcp_projection.py"] = b"different"
     with pytest.raises(ScopedBackportDenied, match="PROJECTION_MISMATCH"):
         root.make_plan("a"*40, "b"*40, helper=True)
+
+
+def test_unchanged_descriptor_cannot_hide_new_host_activation(monkeypatch):
+    from tools import scoped_backport_controller_upgrade_root as native
+    from tools import pmv4_objective_controller_upgrade as binding
+    c = make_activation_scope(monkeypatch)
+    main_host = (Path(__file__).resolve().parents[2] / 'tools/scoped_backport_coordinated_host.py').read_bytes()
+    assert b'it_glue_release_bindings' in main_host
+    old_host, old_policy = c.plan.files[0].before, c.plan.files[-1].before
+    plan = upgrade.plan_upgrade(c.plan.candidate_sha, c.plan.rollback_sha,
+                                old_host, old_host, main_host, old_policy)
+    c.blobs[plan.rollback_sha] = c.descriptor
+    with pytest.raises(PermissionError):
+        scope = native.maintenance_scope(plan, 'c'*40, 'd'*40, c.manifest)
+        binding.profile_for(scope, '1'*64)

@@ -305,3 +305,19 @@ def test_supported_plan_selection_depends_only_on_fixed_source_and_installed_byt
     expected = "original" if changed == "legacy_host" else "fixed"
     assert native.make_supported_plan(plan.candidate_sha, plan.rollback_sha) == expected
     assert calls == [expected]
+
+
+def test_closure_cannot_hide_new_host_activation(monkeypatch):
+    original = dependency_plan()
+    installed = {k: f.before for k, f in zip(upgrade.CLOSURE_SOURCES, original.files)}
+    rollback = {k: v for k, v in installed.items() if v is not None}
+    candidate = {k: f.after for k, f in zip(upgrade.CLOSURE_SOURCES, original.files)}
+    candidate['host'] = (Path(__file__).resolve().parents[2] / 'tools/scoped_backport_coordinated_host.py').read_bytes()
+    assert b'it_glue_release_bindings' in candidate['host']
+    plan = upgrade.plan_dependency_upgrade(original.candidate_sha, original.rollback_sha,
+        installed, rollback, candidate, original.files[-1].before)
+    monkeypatch.setattr(native, 'read_retired_release_policy', lambda: 'e'*64)
+    monkeypatch.setattr(native, 'require_normal_deployment_enabled', lambda *_: None)
+    with pytest.raises(PermissionError):
+        scope = native.maintenance_scope(plan, 'c'*40, 'd'*40, {'release_id': 'release-'+'a'*16})
+        binding.profile_for(scope, '1'*64)
