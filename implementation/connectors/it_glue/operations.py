@@ -196,6 +196,11 @@ def resolve_operation(
                     "non-empty strings."
                 )
 
+            # IT Glue distinguishes an omitted document filter from the literal
+            # string "null"; the shared HTTP transport drops Python None values.
+            if (capability == "it_glue.document.search" and value is None
+                    and field_name in {"document_folder_id", "document_id"}):
+                value = "null"
             params[f"filter[{field_name}]"] = value
 
         page_number = arguments.get("page_number")
