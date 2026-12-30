@@ -3,6 +3,7 @@ on:
   pull_request:
     paths:
       - 'tools/partner_preprod_native_launch.py'
+      - 'tools/partner_preprod_provisioning.py'
       - 'tools/tests/test_partner_preprod_*.py'
       - 'deploy/graph-preprod/**'
       - 'tools/*objective*'
@@ -99,7 +100,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if git diff --quiet "$BASE_SHA" HEAD -- deploy/graph-preprod tools/partner_preprod_native_launch.py 'tools/tests/test_partner_preprod_*.py'; then
+          if git diff --quiet "$BASE_SHA" HEAD -- deploy/graph-preprod tools/partner_preprod_native_launch.py tools/partner_preprod_provisioning.py 'tools/tests/test_partner_preprod_*.py'; then
             exit 0
           fi
           export PYTHONPATH="$PWD:$PWD/tools:$PWD/implementation:$PWD/implementation/runtime_service/src:$PWD/implementation/mcp_service/src"
@@ -116,52 +117,28 @@ jobs:
           dockerd --validate --config-file="$config"
           systemd-analyze verify "$PWD/$unit"
           read -r uid gid mode < <(stat -c '%u %g %a' /opt)
-          sudo -n ip netns add jason-graph-preprod
+          for path in /etc/jason-owner-release /var/lib/jason /opt/jason /run/jason-graph-fixture /sys/class/net/jgprobe0; do
+            test ! -e "$path"
+          done
+          # Use only the packaged network tools on this disposable machine.
+          if ! test -x /usr/sbin/nft; then
+            sudo -n apt-get -qq update
+            sudo -n apt-get -qq install --no-install-recommends -y nftables
+          fi
           cleanup_engine_fixture() {
             sudo -n systemctl stop jason-graph-engine.service || true
+            sudo -n ip link delete jgprobe0 2>/dev/null || true
+            sudo -n ip netns delete jason-graph-preprod 2>/dev/null || true
             sudo -n chown "$uid:$gid" /opt
             sudo -n chmod "$mode" /opt
-            sudo -n ip netns delete jason-graph-preprod
           }
           trap cleanup_engine_fixture EXIT
-          sudo -n ip -n jason-graph-preprod link set lo up
-          # Match Jason's Root-owned ancestors on this disposable runner only.
-          stat -c '%n %u:%g %a' /opt
           sudo -n chown root:root /opt
           sudo -n chmod 0755 /opt
-          sudo -n install -d -m 0700 /opt/jason-preprod /opt/jason-preprod/engine /opt/jason-preprod/engine/data
-          sudo -n install -m 0400 "$config" /opt/jason-preprod/engine/daemon.json
-          sudo -n install -m 0644 "$unit" /run/systemd/system/jason-graph-engine.service
-          sudo -n systemctl daemon-reload
-          sudo -n systemctl start jason-graph-engine.service || {
-            sudo -n journalctl -u jason-graph-engine.service -n 40 --no-pager
-            exit 1
-          }
-          sudo -n systemctl is-active jason-graph-engine.service
-          sudo -n namei -l /opt/jason-preprod/engine/data /run/jason-graph-engine/docker.sock /run/netns/jason-graph-preprod
-          # Exercise the real peer, namespace, engine ID, dedicated bridge and
-          # pin checks. Only the ephemeral runner has these synthetic inputs.
-          sudo -n env PYTHONPATH="$PYTHONPATH" "$(command -v python)" -B - <<'PY'
-          from tools import partner_preprod_native_launch as pilot
-          import subprocess
-          from datetime import datetime, timezone, timedelta
-          pilot._engine_window((datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat())
-          pin = pilot.engine_fingerprint()
-          assert len(pin) == 64
-          assert pilot.engine_fingerprint() == pin
-          subprocess.run(pilot.ENGINE_PREFIX + ("network", "create", "--subnet",
-              "172.29.80.0/24", pilot.NETWORK), env=pilot.ENGINE_ENV, check=True, timeout=15)
-          host = pilot.RootPartnerHost({})
-          host._engine_pin = pin
-          assert pilot.network_fingerprint(host._docker_rows("network", "inspect", pilot.NETWORK))
-          host._engine_pin = "0" * 64
-          try:
-              host._docker_rows("network", "inspect", pilot.NETWORK)
-          except PermissionError as exc:
-              assert "REVIEWED_ENGINE_REQUIRED" in str(exc)
-          else:
-              raise AssertionError("wrong engine pin accepted")
-          PY
+          sudo -n install -d -m 0700 /opt/jason-preprod
+          sudo -n env PYTHONPATH="$PYTHONPATH" RUNNER_ENVIRONMENT="${{ runner.environment }}" \
+            JASON_DISPOSABLE_GRAPH_TEST=github-hosted "$(command -v python)" -B -m pytest -q -p no:cacheprovider \
+            tools/tests/test_partner_preprod_deployment.py::test_graph_deployment_on_disposable_runner
       - name: Disposable UID0 native receipts and path defenses
         shell: bash
         run: |
