@@ -4,6 +4,7 @@ import json
 from typing import Any, Mapping
 from urllib.parse import urljoin, urlparse
 
+from connectors.autotask.dynamic_schema_read import RestrictedContractQuery
 from connectors.autotask.operations import resolve_operation_request
 from connectors.core.connector_base import (
     ConnectorBase,
@@ -198,6 +199,8 @@ class AutotaskConnector(ConnectorBase):
         first_payload: Mapping[str, Any],
         requested_limit: int,
     ) -> tuple[Mapping[str, Any], int]:
+        if isinstance(prepared, RestrictedContractQuery):
+            first_payload = prepared.project_page(first_payload)
         first_items = first_payload.get("items")
         first_page_details = first_payload.get("pageDetails")
 
@@ -245,6 +248,12 @@ class AutotaskConnector(ConnectorBase):
             )
             page_count += 1
 
+            if isinstance(prepared, RestrictedContractQuery):
+                current_payload = prepared.project_page(
+                    current_payload, previous_id=aggregated[-1]["id"],
+                )
+                if len(current_payload["items"]) > requested_limit - len(aggregated):
+                    raise PermissionError("AUTOTASK_RESTRICTED_CONTRACT_PAGE_INVALID")
             page_items = current_payload.get("items")
             if not isinstance(page_items, list):
                 raise ConnectorTransportError(
@@ -263,6 +272,10 @@ class AutotaskConnector(ConnectorBase):
         terminal_details = current_payload.get("pageDetails")
         if isinstance(terminal_details, Mapping):
             combined["pageDetails"] = dict(terminal_details)
+
+        if isinstance(prepared, RestrictedContractQuery):
+            details = combined["pageDetails"]
+            details["hasNextPage"] = details.pop("nextPageUrl", None) is not None
 
         combined["jasonPagination"] = {
             "pagesFetched": page_count,
