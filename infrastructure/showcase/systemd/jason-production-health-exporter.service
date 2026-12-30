@@ -12,6 +12,7 @@ WorkingDirectory=/opt/jason/current
 Environment=JASON_REPO_ROOT=/opt/jason/current
 Environment=JASON_PRODUCTION_HEALTH_HOST=0.0.0.0
 Environment=JASON_PRODUCTION_HEALTH_PORT=9467
+Environment=JASON_PRODUCTION_DRIFT_REPORT_PATH=/var/lib/jason/openclaw/release-manager/protected-readback/production-drift.json
 Environment=JASON_EXPECTED_MCP_IMAGE_PREFIX=jason-mcp:
 Environment=JASON_EXPECTED_PROVIDER_PROFILE=itglue-autotask-entra-procurement-billing-reconciliation-catalog-v10
 Environment=JASON_EXPECTED_AUTOTASK_REQUESTER_MODE=jason_managed
