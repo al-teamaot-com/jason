@@ -146,3 +146,34 @@ def test_group_mismatch_or_missing_membership_does_not_match(group):
                               client_id=None, policy_ids=(), requester_kind="human")
     assert not ItGlueRequesterAuthorization(c).requester_in_group(
         request=request, email="person@example.com", group_id=8)
+
+
+def test_non_admin_can_match_group_but_matching_does_not_create_document_grant():
+    c = Connector()
+    c.details["data"]["attributes"]["role-name"] = "Read-only"
+    initial = c.execute
+    def execute(request):
+        if request.context.capability == "it_glue.group.membership.get":
+            return SimpleNamespace(data={"data": {"id": "8", "type": "groups",
+                "attributes": {"my-glue": False}, "relationships": {"users": {"data": [
+                    {"id": "7", "type": "users"}]}}}})
+        return initial(request)
+    c.execute = execute
+    request = SimpleNamespace(correlation_id="c", principal_id="p", organization_id="o",
+                              client_id=None, policy_ids=(), requester_kind="human")
+    assert ItGlueRequesterAuthorization(c).requester_in_group(
+        request=request, email="person@example.com", group_id=8)
+    c.calls.clear()
+    assert not ItGlueRequesterAuthorization(c).permits_admin_document(
+        request=request, email="person@example.com", attributes={"my-glue": False})
+
+
+def test_inactive_requester_never_queries_group():
+    c = Connector()
+    c.details["data"]["attributes"]["active"] = False
+    request = SimpleNamespace(correlation_id="c", principal_id="p", organization_id="o",
+                              client_id=None, policy_ids=(), requester_kind="human")
+    assert not ItGlueRequesterAuthorization(c).requester_in_group(
+        request=request, email="person@example.com", group_id=8)
+    assert [x.context.capability for x in c.calls] == [
+        "it_glue.user.search", "it_glue.user.document_authorization.get"]
