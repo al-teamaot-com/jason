@@ -207,8 +207,6 @@ def test_graph_deployment_on_disposable_runner(capfd):
             _run([*pilot.ENGINE_PREFIX, "container", "rm", cid])
     finally:
         _run([*pilot.ENGINE_PREFIX, "image", "rm", image])
-    with capfd.disabled():
-        _exercise_native_bridge(lab, pin)
     _probe()  # Verify denial with Docker's final namespace rules installed.
     host._engine_pin = "0" * 64
     with pytest.raises(PermissionError, match="REVIEWED_ENGINE_REQUIRED"):
@@ -247,6 +245,8 @@ def test_graph_deployment_on_disposable_runner(capfd):
     for f in plan.files[:2]:
         assert root.read(paths[f.path], 0, f.mode) == f.before
     assert not deploy.UNIT_PATH.exists() and not pilot.ENGINE_CONFIG.exists()
+    with capfd.disabled():
+        _versioned_lab(lab)
 
 
 def _observations():
@@ -386,8 +386,8 @@ def _exercise_connected_rules():
             _run([ip, "netns", "delete", name])
 
 
-def _exercise_native_bridge(lab, pin):
-    """Use only the existing disposable engine. No pulls, provider calls or host policy changes."""
+def _exercise_native_bridge(lab, host, cli):
+    """Use only the isolated disposable test engine. No pulls, provider calls or host policy changes."""
     import io
     import tarfile
     from contextlib import ExitStack
@@ -395,14 +395,14 @@ def _exercise_native_bridge(lab, pin):
 
     assert os.geteuid() == 0 and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
     assert os.environ.get("JASON_DISPOSABLE_GRAPH_TEST") == "github-hosted"
-    assert pilot.engine_fingerprint() == pin and lab == Path("/run/jason-graph-fixture")
-    host, client, outside = deploy.NS, "jgb-client", "jgb-outside"
+    assert host=="jgb-engine" and lab==Path("/run/jason-graph-fixture")
+    client, outside = "jgb-client", "jgb-outside"
     ip, option = deploy.IP, "com.docker.network.bridge.trusted_host_interfaces"
     vault, peer, subnet = "172.22.0.2", "172.22.0.3", "172.22.0.0/24"
     src, alt, other = "192.0.2.2", "192.0.2.3", "198.51.100.2"
 
     def docker(*args, raw=None):
-        return _run([*pilot.ENGINE_PREFIX,*args], raw).decode().strip()
+        return _run([*cli,*args], raw).decode().strip()
 
     def net(ns, *args):
         return _run([ip,"-n",ns,*args])
@@ -413,10 +413,17 @@ def _exercise_native_bridge(lab, pin):
     def rules(ns, data):
         inside(ns,"/usr/sbin/nft","-f","-",raw=data.encode())
 
-    def probe(ns, source, target, port=8200, kind="tcp", uid=1000):
+    def probe(ns, source, target, port=8200, kind="tcp", uid=1000, guarded=False):
         tag = "B" if target==peer or port==18200 else "A"
-        return inside(ns,sys.executable,"-I","-B","-c",PROBE,source,target,
+        output=inside(ns,sys.executable,"-I","-B","-c",PROBE,source,target,
                       str(port),kind,tag,str(uid)).decode().strip()
+
+        if output=="udp-refused":
+            assert kind=="udp" and guarded
+            print("BRIDGE_UDP_LOCAL_REFUSAL",flush=True)
+            return "drop"
+        assert output in ("ok","drop")
+        return output
 
     def health():
         for target,port in [("127.0.0.1",8200),("127.0.0.1",18200),
@@ -429,7 +436,7 @@ def _exercise_native_bridge(lab, pin):
         result = dict(primary=probe(client,src,vault),repeat=probe(client,src,vault),
             same_ip_other_uid=probe(client,src,vault,uid=1001),
             alternate=probe(client,alt,vault),other_link=probe(outside,other,vault),
-            tcp8201=probe(client,src,vault,8201),udp8200=probe(client,src,vault,8200,"udp"),
+            tcp8201=probe(client,src,vault,8201),udp8200=probe(client,src,vault,8200,"udp",guarded=stage=="guarded"),
             published_peer=probe(client,src,peer))
         health()
         print("BRIDGE_RESULT",stage,json.dumps(result,sort_keys=True),flush=True)
@@ -443,6 +450,7 @@ def _exercise_native_bridge(lab, pin):
 
     assert net(host,"route","show","default")==b""
     assert not docker("ps","-aq")
+    assert docker("version","--format","{{.Server.Version}}")=="29.6.2"
     print("BRIDGE_ENGINE",docker("version","--format","{{.Server.Version}}"),
           inside(host,"/usr/sbin/iptables","--version").decode().strip(),flush=True)
     # Two synthetic client links. The runner's regular namespace has neither link.
@@ -488,9 +496,13 @@ def _exercise_native_bridge(lab, pin):
                     row,=json.loads(docker("container","inspect",cid))
                     assert row["State"]["Running"] and row["NetworkSettings"]["Ports"]=={
                         "8200/tcp":[{"HostIp":"127.0.0.1","HostPort":str(port)}]}
+                assert ("dev br-"+nid[:12]+" ").encode() in net(host,"route","get",vault)
                 policy=inside(host,"/usr/sbin/iptables-save")
                 assert vault.encode() in policy and b"8200" in policy
                 print("BRIDGE_POLICY",stage,sha256(policy).hexdigest(),flush=True)
+                for line in policy.decode().splitlines():
+                    if line.startswith("-A PREROUTING ") and vault+"/32" in line:
+                        print("BRIDGE_SELECTOR",stage,line,flush=True)
                 native=measure(stage)
                 if stage=="trusted":
                     # Only substitute fixture addresses and interface names. Use the existing renderer.
@@ -499,8 +511,10 @@ def _exercise_native_bridge(lab, pin):
                             m.setattr(deploy,key,value)
                         filters=_review(bao=vault,bao_bridge="br-"+nid[:12])
                     rules(host,filters["host_nft"])
+                    step.callback(rules,host,"delete table inet jason_graph_connected\n")
                     rules(client,"create table inet jason_graph_probe\n")
                     rules(client,filters["namespace_nft"])
+                    step.callback(rules,client,"delete table inet jason_graph_connected\n")
                     guarded=measure("guarded")
                     for label,results in [("native",native),("filtered",guarded)]:
                         reachable=results["primary"]=="ok"
@@ -509,12 +523,96 @@ def _exercise_native_bridge(lab, pin):
                         print("BRIDGE_DECISION",label,"reachable",reachable,
                               "connector_exclusive",exclusive,flush=True)
                     assert native["primary"]==guarded["primary"]=="ok"
-            if stage=="trusted":
-                for ns in (host,client):
-                    rules(ns,"delete table inet jason_graph_connected\n")
     assert not docker("ps","-aq") and not net(host,"route","show","default")
-    assert pilot.engine_fingerprint()==pin
     print("BRIDGE_FIXTURE_REMOVED",flush=True)
+
+
+def _versioned_lab(lab):
+    """One-shot, disconnected Docker test after the stock engine has been retired."""
+    import tempfile
+    import time
+    from hashlib import sha256
+
+    assert os.geteuid()==0 and os.environ.get("RUNNER_ENVIRONMENT")=="github-hosted"
+    assert os.environ.get("JASON_DISPOSABLE_GRAPH_TEST")=="github-hosted"
+    assert not pilot.ENGINE_NETWORK.exists() and not pilot.ENGINE_SOCKET.exists()
+    # The original runner uses 28.0.4, older than interface trust (28.2).
+    # Pin test dependencies from Docker's signed Noble amd64 index. No installation.
+    packages = {
+        "docker-ce_29.6.2":"4d32ac53660446a16f3ab39b29ca3c9253568a68aefbdd0d8b6f449b3a953a0a",
+        "docker-ce-cli_29.6.2":"fcc3014d7a8c5c16abda30ce643a498f8b34aa213ad7a14ff8fb30ad07670d7d",
+        "containerd.io_2.2.6":"ad9d5ed46615d5adf0fab492101996a395776f0f15fdc37ff425c59d5c4dca02"}
+    host="jgb-engine"
+    ip=deploy.IP
+    with tempfile.TemporaryDirectory(prefix="jgb-",dir="/tmp") as tmp:
+        root=Path(tmp)
+        bins=root/"usr/bin"
+        for name,digest in packages.items():
+            deb=root/(name+"-1~ubuntu.24.04~noble_amd64.deb")
+            url="https://download.docker.com/linux/ubuntu/dists/noble/pool/stable/amd64/"+deb.name
+            subprocess.run(["/usr/bin/curl","-q","-fsS","--proto","=https","--retry","2","--max-time","45",
+                            "-o",str(deb),url],env=pilot.ENGINE_ENV,check=True,timeout=145)
+            assert sha256(deb.read_bytes()).hexdigest()==digest
+            _run(["/usr/bin/dpkg-deb","--extract",str(deb),tmp])
+            deb.unlink()
+        endpoint="unix://"+tmp+"/engine.sock"
+        cli=(str(bins/"docker"),"--host",endpoint)
+        assert b"29.6.2" in _run([str(bins/"dockerd"),"--version"])
+        env=dict(pilot.ENGINE_ENV,PATH=str(bins)+":/usr/sbin:/usr/bin:/sbin:/bin")
+        # Private mount and network namespaces. Never use a runner control socket.
+        isolated="""
+import os,sys,subprocess
+assert not os.path.samefile('/proc/self/ns/net','/proc/1/ns/net')
+assert not os.path.samefile('/proc/self/ns/mnt','/proc/1/ns/mnt')
+for path in ('/run/containerd','/run/docker'):
+    if os.path.isdir(path):
+        subprocess.run(['/usr/bin/mount','-t','tmpfs','tmpfs',path],check=True)
+os.execv(sys.argv[1],sys.argv[1:])
+"""
+        cfg=root/"test.json"
+        cfg.write_text(json.dumps({"hosts":[endpoint],"group":"root","bridge":"none","live-restore":False,
+            "data-root":tmp+"/data","exec-root":tmp+"/exec","pidfile":tmp+"/engine.pid",
+            "containerd-namespace":"jgb-test","containerd-plugins-namespace":"jgb-plugins"}))
+        _run([ip,"netns","add",host])
+        try:
+            _run([ip,"-n",host,"link","set","lo","up"])
+            assert not _run([ip,"-n",host,"route","show","default"])
+            cmd=[ip,"netns","exec",host,"/usr/bin/unshare","--mount","--propagation","private",
+                 "/usr/bin/python3","-IB","-c",isolated,str(bins/"dockerd"),"--config-file",str(cfg)]
+            with (root/"engine.log").open("wb") as log:
+                proc=subprocess.Popen(cmd,env=env,cwd=tmp,stdout=log,stderr=log)
+                try:
+                    for _ in range(160):
+                        if proc.poll() is not None:
+                            raise AssertionError((root/"engine.log").read_text()[-1200:])
+                        if (root/"engine.sock").is_socket():
+                            ready=subprocess.run([*cli,"info","--format","{{.DockerRootDir}}"],env=env,
+                                cwd=tmp,timeout=6,capture_output=True)
+                            if ready.returncode==0:
+                                assert ready.stdout.decode().strip()==tmp+"/data"
+                                break
+                        time.sleep(.15)
+                    else:
+                        raise AssertionError("disposable engine did not start")
+                    assert (root/"engine.pid").read_text().strip()==str(proc.pid)
+                    assert os.path.samefile(f"/proc/{proc.pid}/ns/net","/run/netns/"+host)
+                    assert os.path.samefile(f"/proc/{proc.pid}/exe",bins/"dockerd")
+                    _exercise_native_bridge(lab,host,cli)
+                finally:
+                    if proc.poll() is None:
+                        proc.terminate()
+                    try:
+                        code=proc.wait(timeout=30)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=5)
+                        raise
+                    if sys.exc_info()[0] is None:
+                        assert code==0
+        finally:
+            _run([ip,"netns","delete",host])
+    assert not root.exists() and not Path("/run/netns",host).exists()
+    print("BRIDGE_VERSIONED_CLEANUP_OK",flush=True)
 
 
 LISTENER = r"""#include <arpa/inet.h>
@@ -558,7 +656,13 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM if kind=="udp" else socket.
     try:
         s.connect((dst,int(port)))
         if kind=="udp":
-            s.send(b"?")
+            try:
+                s.send(b"?")
+            except PermissionError as error:
+                import errno
+                assert error.errno==errno.EPERM
+                print("udp-refused")
+                sys.exit(0)
             data=s.recv(8)
     except TimeoutError:
         print("drop")
