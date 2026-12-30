@@ -711,7 +711,7 @@ class ExactDockerLease:
 
     def run(self, now):
         """Run one foreground container with a host timeout and local cutoff."""
-        import subprocess
+        import subprocess, time
         need(not self._ids(), "CONTAINER_ALREADY_PRESENT")
         pin = self.plan.manifest.get("engine_sha256")
         _check_engine(pin)
@@ -719,13 +719,15 @@ class ExactDockerLease:
         start = max(now, datetime.now(timezone.utc))
         argv = fixed_launch_argv(self.plan, self.reference, start)
         seconds = remaining_seconds(self.plan, start)
+        deadline = time.monotonic() + seconds
         try:
             result = self.runner(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL, env=dict(ENGINE_ENV), cwd="/", shell=False,
                 timeout=seconds, check=False)
             return {"process_exit_code": result.returncode, "host_expiry": False}
         except subprocess.TimeoutExpired as exc:
-            need(exc.cmd == argv and exc.timeout == seconds, "FOREGROUND_TIMEOUT_REQUIRED")
+            # CPython can report the fractional time remaining at wait().
+            need(exc.cmd == argv and time.monotonic() >= deadline, "FOREGROUND_TIMEOUT_REQUIRED")
             return {"process_exit_code": None, "host_expiry": True}
         finally:
             _check_engine(pin)

@@ -374,27 +374,35 @@ def test_active_service_must_outlive_pilot_and_cleanup(plan, fault, monkeypatch)
             launch._engine_window(p.manifest["expires_at"])
 
 
-@pytest.mark.parametrize("stage", ["before", "after_failure", "after_expiry", "foreground"])
+@pytest.mark.parametrize("stage", ["before", "after_failure", "after_expiry", "foreground", "early"])
 def test_probe_timeout_never_counts_as_host_expiry(plan, monkeypatch, stage):
     import subprocess
     from types import SimpleNamespace
     p, now = plan
+    import time
+    clock = [100.0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
     calls = []
     def probe():
-        if stage == "before" or (calls and stage != "foreground"):
+        if stage == "before" or (calls and stage in ("after_failure", "after_expiry")):
             raise subprocess.TimeoutExpired(["docker", "info"], 5)
         return "e"*64
     def run(argv, **kw):
         if argv[3] == "container":
             return SimpleNamespace(returncode=0, stdout=b"")
         calls.append(argv)
-        if stage in ("after_expiry", "foreground"):
-            raise subprocess.TimeoutExpired(argv, kw["timeout"])
+        if stage in ("after_expiry", "foreground", "early"):
+            if stage != "early":
+                clock[0] += kw["timeout"]
+            raise subprocess.TimeoutExpired(argv, kw["timeout"] - 0.0001)
         return SimpleNamespace(returncode=1)
     monkeypatch.setattr(launch, "engine_fingerprint", probe)
     port = launch.ExactDockerLease(p, REFERENCE, runner=run)
     if stage == "foreground":
         assert port.run(now)["host_expiry"] is True
+    elif stage == "early":
+        with pytest.raises(PermissionError, match="FOREGROUND_TIMEOUT_REQUIRED"):
+            port.run(now)
     else:
         with pytest.raises(PermissionError, match="ENGINE_PROBE_TIMEOUT"):
             port.run(now)
