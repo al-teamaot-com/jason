@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import select
+import shutil
 import socket
 import subprocess
 import sys
@@ -96,6 +97,15 @@ def _run(argv, raw=None):
     return subprocess.check_output(argv, input=raw, timeout=30, cwd="/", env=pilot.ENGINE_ENV)
 
 
+def _links():
+    def link(args, name):
+        row, = json.loads(_run([deploy.IP, *args, "-j", "-d", "link", "show", "dev", name]))
+        return row
+
+    return deploy.link_identity(link([], deploy.HOST_LINK), link(["-n", deploy.NS], deploy.PEER_LINK),
+                                pilot.ENGINE_NETWORK.stat().st_ino)
+
+
 def _probe():
     ns, local, peer = deploy.NS, deploy.HOST, deploy.PEER
     for family in ("-4", "-6"):
@@ -162,11 +172,11 @@ def test_graph_deployment_on_disposable_runner():
         root.write_root(paths[f.path], None, f.before, f.mode)
     for dirname in scope["directories"]:
         Path(dirname).mkdir(mode=0o700)
+    original = {p: (p.stat().st_dev, p.stat().st_ino) for p in map(Path, scope["directories"])}
     for f in plan.files:
         root.write_root(paths[f.path], f.before, f.after, f.mode)
     for op in scope["private_link"]:
         _run(op, deploy.PROBE_RULES if "/usr/sbin/nft" in op else None)
-    _probe()
     for op in scope["start"]:
         _run(op)
     pilot._engine_window((datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat())
@@ -177,17 +187,22 @@ def test_graph_deployment_on_disposable_runner():
     host._engine_pin = pin
     row = host._docker_rows("network", "inspect", pilot.NETWORK)
     assert row["Id"] == nid and deploy.verify_bridge(row)
+    original_ids = (pin, deploy.verify_bridge(row), _links())
+    _probe()  # Verify denial with Docker's final namespace rules installed.
     host._engine_pin = "0" * 64
     with pytest.raises(PermissionError, match="REVIEWED_ENGINE_REQUIRED"):
         host._docker_rows("network", "inspect", pilot.NETWORK)
     host._engine_pin = pin
-    assert deploy.verify_bridge(host._docker_rows("network", "inspect", pilot.NETWORK)) == deploy.verify_bridge(row)
-    assert pilot.engine_fingerprint() == pin
-    _run([*pilot.ENGINE_PREFIX, "network", "rm", nid])
-    _run([deploy.SYSTEM, "stop", deploy.UNIT])
+    live = dict(engine_pin=pilot.engine_fingerprint(), link_pin=_links(),
+                bridge=host._docker_rows("network", "inspect", pilot.NETWORK),
+                containers=_run([*pilot.ENGINE_PREFIX, "ps", "-aq"]).splitlines())
+    with pytest.raises(ValueError, match="ENGINE_REPLACED"):
+        deploy.teardown(original=original_ids, **{**live, "link_pin": "f"*64})
+    with pytest.raises(ValueError, match="ENGINE_IN_USE"):
+        deploy.teardown(original=original_ids, **{**live, "containers": ["busy"]})
+    for op in deploy.teardown(original=original_ids, **live):
+        _run(op)
     assert not pilot.ENGINE_SOCKET.exists()
-    _run([deploy.IP, "link", "delete", deploy.HOST_LINK])
-    _run([deploy.IP, "netns", "delete", deploy.NS])
     assert not pilot.ENGINE_NETWORK.exists()
     assert not (Path("/sys/class/net") / deploy.HOST_LINK).exists()
     actual = {f.path: root.read(paths[f.path], 0, f.mode) for f in plan.files}
@@ -196,6 +211,18 @@ def test_graph_deployment_on_disposable_runner():
         if path == deploy.UNIT_PATH:
             _run([deploy.SYSTEM, "daemon-reload"])
             assert _run([deploy.SYSTEM, "show", deploy.UNIT, "-p", "LoadState", "--value"]).strip() == b"not-found"
+        if path == pilot.ENGINE_CONFIG:
+            # Only this empty-at-start disposable fixture may discard its
+            # generated storage. Never recurse through an active mount.
+            root.root_dir(pilot.ENGINE_HOME / "data")
+            for p, key in original.items():
+                assert (p.stat().st_dev, p.stat().st_ino) == key
+            assert not any(Path(s.split()[4]).is_relative_to(pilot.ENGINE_HOME)
+                           for s in Path("/proc/self/mountinfo").read_text().splitlines())
+            assert shutil.rmtree.avoids_symlink_attacks
+            shutil.rmtree(pilot.ENGINE_HOME / "data")
+            pilot.ENGINE_HOME.rmdir()
+            assert not os.path.lexists(pilot.ENGINE_HOME)
     for f in plan.files[:2]:
         assert root.read(paths[f.path], 0, f.mode) == f.before
     assert not deploy.UNIT_PATH.exists() and not pilot.ENGINE_CONFIG.exists()

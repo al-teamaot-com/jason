@@ -103,6 +103,30 @@ def verify_bridge(row):
     return actual
 
 
+def link_identity(host, peer, namespace_inode):
+    """Retain observed kernel identities rather than relying on interface names."""
+    require(type(namespace_inode) is int and namespace_inode > 0, "NAMESPACE_IDENTITY")
+    for link, other, name in ((host, peer, HOST_LINK), (peer, host, PEER_LINK)):
+        require(link["ifname"] == name and link["linkinfo"]["info_kind"] == "veth"
+                and type(link["ifindex"]) is int and link["ifindex"] > 0
+                and link["link_index"] == other["ifindex"]
+                and re.fullmatch(r"[a-f0-9]{2}(:[a-f0-9]{2}){5}", link["address"]),
+                "PRIVATE_LINK_IDENTITY")
+    return install.hash_bytes(install.canonical([namespace_inode, host["ifindex"], host["address"],
+                                               peer["ifindex"], peer["address"]]))
+
+
+def teardown(*, original, engine_pin, bridge, link_pin, containers):
+    """Render inverses only for the unchanged, empty, recorded installation."""
+    require(type(containers) is list and not containers, "ENGINE_IN_USE")
+    require(all(isinstance(v, str) and re.fullmatch("[a-f0-9]{64}", v)
+                for v in (engine_pin, link_pin)), "EXACT_IDENTITIES")
+    require(original == (engine_pin, verify_bridge(bridge), link_pin), "ENGINE_REPLACED")
+    return (pilot.ENGINE_PREFIX + ("network", "rm", bridge["Id"]),
+            (SYSTEM, "stop", UNIT), (IP, "link", "delete", HOST_LINK),
+            (IP, "netns", "delete", NS))
+
+
 @dataclass(frozen=True)
 class EngineDeployment:
     candidate: str
