@@ -5,6 +5,7 @@ tests never instantiate a production application, send a card, or grant access.
 """
 from copy import deepcopy
 import json
+import os
 from pathlib import Path
 import subprocess
 from types import SimpleNamespace
@@ -98,6 +99,42 @@ def test_existing_prepare_retains_exact_private_policy_and_review_only(prepared)
     assert {path.name for path in f.store.root.iterdir()} == {
         "review-approval-infrastructure.json",
         "review-approval-infrastructure-" + result["profile_sha256"] + ".json"}
+
+
+def test_maintenance_receipt_index_follows_retention_and_never_replays(prepared, tmp_path, monkeypatch):
+    f = prepared
+    requests, results = tmp_path / "requests", tmp_path / "results"
+    for directory, mode in ((requests, 0o700), (results, 0o755), (tmp_path / "processed", 0o700)):
+        directory.mkdir()
+        directory.chmod(mode)
+    monkeypatch.setattr(worker, "CURRENT_RESULTS", results)
+    pointer = results / "maintenance-review.json"
+
+    def submit(observation):
+        raw = p.canonical({**f.message, "observation_id": observation * 32})
+        name = p.hash_bytes(raw) + ".json"
+        (requests / name).write_bytes(raw)
+        (requests / name).chmod(0o600)
+        assert worker.drain_one(f.cfg, f.context, spool=tmp_path, private=f.store.root,
+            request_uid=os.geteuid(), result_uid=os.geteuid(), results_directory=results)
+        return json.loads((results / name).read_bytes())
+
+    first = submit("1")
+    assert first["status"] == "succeeded"
+    assert pointer.stat().st_mode & 0o777 == 0o444
+    assert json.loads(pointer.read_bytes()) == dict(source_sha=f.cfg["source_sha"],
+        request_id=first["request_id"], profile_sha256=first["result"]["profile_sha256"])
+    second = submit("2")
+    assert json.loads(pointer.read_bytes())["request_id"] == second["request_id"]
+    assert submit("1") == first
+    assert json.loads(pointer.read_bytes())["request_id"] == second["request_id"]
+
+    def interrupted(**kwargs):
+        assert not pointer.exists()
+        raise OSError("interrupted replacement")
+    monkeypatch.setattr(f.store, "retain_reviewed_offer", interrupted)
+    assert submit("3")["status"] == "denied"
+    assert not pointer.exists() and not list(f.store.root.glob("planapproval-*"))
 
 
 def test_prepared_owner_profile_names_complete_exact_selection_change(prepared):

@@ -111,6 +111,51 @@ def _read_file(path: Path, *, uid: int, mode: int, maximum: int, root_parents: b
         os.close(fd)
 
 
+def review_maintenance_anchor(app):
+    """Read one indexed Root receipt. No queue, directory search or live preflight."""
+    from jason_runtime.native_approval_boundary import (
+        MAINTENANCE_ANCHOR_SUCCESSOR, MAINTENANCE_V2, RESULTS, admitted_component_contract,
+    )
+    from jason_runtime.native_objective_issuance import validate_native_review
+
+    component = "approval-infrastructure"
+    handler = getattr(app, "universal_approval_handler", None)
+    boundary = getattr(getattr(handler, "issuer", None), "native_boundary", None)
+    readback = getattr(app, "native_approval_readback", None)
+    if (boundary is None or not callable(readback)
+            or boundary.requester_identity_id != "jason-autonomy-worker"
+            or admitted_component_contract(boundary, component) != MAINTENANCE_V2):
+        raise PermissionError("MAINTENANCE_V2_NOT_REGISTERED")
+    before = readback()
+    if before.get("status") != "ready" or before.get("workflow_ready") is not True:
+        raise PermissionError("MAINTENANCE_V2_NOT_READY")
+
+    def read(name, limit):
+        return _document(_read_file(RESULTS / name, uid=0, mode=0o444, maximum=limit, root_parents=True))
+
+    index = read("maintenance-review.json", 1024)
+    if (set(index) != {"source_sha", "request_id", "profile_sha256"}
+            or not DIGEST.fullmatch(index["request_id"])
+            or index["source_sha"] != before["current_source_sha"]):
+        raise PermissionError("MAINTENANCE_ANCHOR_REVIEW_CHANGED")
+    record = read(index["request_id"] + ".json", 196608)
+    result = record["result"]
+    if (record["status"] != "succeeded" or record["request_id"] != index["request_id"]
+            or result["profile_sha256"] != index["profile_sha256"]):
+        raise PermissionError("MAINTENANCE_ANCHOR_REVIEW_CHANGED")
+    step, = result["profile"]["steps"]
+    args = step["arguments"]
+    scope = args["scope_sha256"]
+    _, digest, _ = validate_native_review(boundary, component, MAINTENANCE_V2, scope, result)
+    if ((args["action_id"], args["scope_schema_id"]) != MAINTENANCE_ANCHOR_SUCCESSOR
+            or args["manifest_sha256"] != scope
+            or read("maintenance-review.json", 1024) != index or readback() != before):
+        raise PermissionError("MAINTENANCE_ANCHOR_REVIEW_CHANGED")
+    return {"status": "recorded_review", "read_only": True, "live_preflight_verified": False,
+            "profile_sha256": digest, **{key: args[key] for key in ("action_id", "scope_schema_id",
+                "component_id", "candidate_sha", "rollback_sha", "scope_sha256", "manifest_sha256")}}
+
+
 def _owner():
     policy = owner_policy.read_policy(OWNER_POLICY)
     raw = _read_file(OWNER_POLICY, uid=0, mode=0o444, maximum=4096, root_parents=True)

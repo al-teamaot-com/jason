@@ -7523,14 +7523,14 @@ def jason_mcp_status(
 ) -> dict[str, object]:
     """Return governed state or inspect an exact Owner-only anchor review.
 
-    Initial setup reads the existing offer. Only the explicit maintenance
-    selector requests a native review of an already retained profile. It
-    never prepares a proposal, issues a card or supplies approval arguments.
+    Initial setup reads the existing offer. The maintenance selector reads
+    an existing Root receipt only. It never starts the worker, refreshes
+    a preflight, prepares a proposal or supplies approval arguments.
     """
     if review_action_id is not None or review_scope_schema_id is not None:
         from jason_runtime.native_approval_boundary import MAINTENANCE_ANCHOR_SUCCESSOR
         if (review_action_id, review_scope_schema_id) == MAINTENANCE_ANCHOR_SUCCESSOR:
-            from jason_runtime.native_objective_issuance import review_maintenance_anchor
+            from jason_mcp.initial_anchor_release_approval import review_maintenance_anchor
             try:
                 owner = _licensed_jason_owner()
                 result = review_maintenance_anchor(_runtime())
@@ -7540,9 +7540,7 @@ def jason_mcp_status(
             except (OSError, ValueError, LookupError, AttributeError, TypeError, RuntimeError) as exc:
                 # Never expose native diagnostics, paths or another operation's profile.
                 code = str(exc)
-                if isinstance(exc, TimeoutError):
-                    code = "MAINTENANCE_REVIEW_TIMEOUT"
-                elif getattr(exc, "reason_code", None) == "OBJECTIVE_CURRENT_PROFILE_UNAVAILABLE":
+                if isinstance(exc, FileNotFoundError):
                     code = "MAINTENANCE_PROFILE_UNAVAILABLE"
                 elif code not in {"JASON_LICENSED_OWNER_REQUIRED", "JASON_OWNER_BINDING_NOT_VERIFIED",
                                   "MAINTENANCE_V2_NOT_REGISTERED", "MAINTENANCE_V2_NOT_READY",
