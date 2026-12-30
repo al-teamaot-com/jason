@@ -48,11 +48,15 @@ def require_installed_signed_teams_only_channel() -> str:
 
 def reviewed_profile(plan: plan_source.InitialAnchorPlan) -> ReviewedNativeProfile:
     """Exact one-card review only; no authority to add an unregistered action."""
-    plan_source.validate_initial_anchor_plan(plan)
+    return _reviewed_profile_and_offer(plan)[0]
+
+
+def _reviewed_profile_and_offer(plan):
+    offer = plan_source.initial_anchor_offer(plan)
     before = next(file.before for file in plan.files
                   if file.path == plan_source.CONFIG)
     config = plan_source.json.loads(before)
-    scope = plan.scope()
+    scope = offer["scope"]
     need(config.get("maintenance_contract_version","1.0.0") == "1.0.0"
          and config.get("production_release_contract_version","1.0.0") == "1.0.0"
          and scope["native_contracts_before"]
@@ -65,8 +69,7 @@ def reviewed_profile(plan: plan_source.InitialAnchorPlan) -> ReviewedNativeProfi
          "ORIGINAL_UNCHANGED_V1_AND_SCOPE")
     args = dict(component_id=COMPONENT, candidate_sha=plan.source_sha,
         rollback_sha=config["source_sha"],
-        scope_sha256=plan.digest, manifest_sha256=plan_source.hash_bytes(
-            plan_source.canonical(plan_source.initial_anchor_offer(plan)["manifest"])),
+        scope_sha256=offer["scope_sha256"], manifest_sha256=offer["manifest_sha256"],
         action_id=plan_source.INITIAL_ANCHOR_ACTION,
         scope_schema_id=plan_source.INITIAL_ANCHOR_SCHEMA)
     result = ReviewedNativeProfile(
@@ -82,7 +85,7 @@ def reviewed_profile(plan: plan_source.InitialAnchorPlan) -> ReviewedNativeProfi
         (dict(capability_name=CONTRACT[0],capability_version=CONTRACT[1],
               arguments=args),), maximum_lifetime_seconds=900)
     result.material()  # Require the existing exact native profile validator.
-    return result
+    return result, offer
 
 
 def retained_original_claim(*, plan: plan_source.InitialAnchorPlan,
@@ -331,7 +334,6 @@ def teams_initial_anchor_intent(*, plan, reference, accepted_at):
     from datetime import datetime
     import base64
     from tools.owner_objective_authority_enrollment import reference_fields
-    plan_source.validate_initial_anchor_plan(plan)
     verified=reference_fields(reference)
     need(type(accepted_at) is str and 20<=len(accepted_at)<=80,
          "ACCEPTANCE_TIME")
@@ -341,15 +343,13 @@ def teams_initial_anchor_intent(*, plan, reference, accepted_at):
         raise PermissionError("INITIAL_ANCHOR_TEAMS_TIME") from exc
     need(at.tzinfo is not None and at.utcoffset() is not None,
          "ACCEPTANCE_TIME_AWARE")
-    profile=reviewed_profile(plan)
-    from tools.owner_objective_authority_enrollment import owner_from
-    offer=plan_source.initial_anchor_offer(plan)
+    profile,offer=_reviewed_profile_and_offer(plan)
     encoded=lambda raw: None if raw is None else base64.b64encode(raw).decode("ascii")
     row={
         "schema_version":"1.0",
         "authority_kind":"verified_original_teams_initial_anchor",
-        "scope":plan.scope(),
-        "scope_sha256":plan.digest,
+        "scope":offer["scope"],
+        "scope_sha256":offer["scope_sha256"],
         "source_sha":plan.source_sha,
         "profile_sha256":profile.sha256,
         "manifest_sha256":offer["manifest_sha256"],
@@ -428,11 +428,8 @@ def restore_teams_initial_anchor_intent(row):
         observed=observed,source=source,anchor_source=anchor,
         grants=tuple(scope["grants_preserved"]),evidence=scope["observed"])
     ref=reference_fields(row["original_claim"])
-    need(plan.scope()==scope and plan.digest==row["scope_sha256"]
-         and reviewed_profile(plan).sha256==row["profile_sha256"]
-         and plan_source.initial_anchor_offer(plan)["manifest_sha256"]
-             ==row["manifest_sha256"]
-         and row==teams_initial_anchor_intent(
+    # Compare the entire rebuilt record, including scope, profile, manifest and images.
+    need(row==teams_initial_anchor_intent(
              plan=plan,reference=ref,accepted_at=row["accepted_at"]),
          "ORIGINAL_ROOT_INTENT_RECONSTRUCTION")
     return plan,ref

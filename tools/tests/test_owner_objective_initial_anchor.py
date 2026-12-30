@@ -319,3 +319,17 @@ def test_distinct_native_release_receipt_denied_when_not_exactly_bound(mutation)
         effective['manifest_sha256'] = 'bad'
     with pytest.raises(PermissionError):
         p.build_initial_anchor_plan(**args)
+
+
+def test_successor_reuses_only_identical_syntax_and_rebuilds_current_evidence():
+    from test_owner_objective_anchor_successor import plan_args
+    args = plan_args()
+    first = successor.build_plan(**args)
+    prior = p._initial_source_syntax.cache_info()
+    args["evidence"]["native"]["service_started_at"] = "2026-12-01T10:00:00+00:00"
+    changed = successor.build_plan(**args)
+    assert p._initial_source_syntax.cache_info().hits > prior.hits
+    assert changed.digest != first.digest and changed.target != first.target
+    args["source"][successor.IMPLEMENTATION] += b"\nmalformed = (\n"
+    with pytest.raises(SyntaxError):
+        successor.build_plan(**args)
