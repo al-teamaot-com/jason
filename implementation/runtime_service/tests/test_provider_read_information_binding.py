@@ -260,3 +260,37 @@ def test_missing_trusted_binding_denies_even_when_request_email_matches_acl() ->
     release = invocation.information_authorization.require_allowed(InformationAction.RELEASE)
     assert release.allowed is False
     assert release.reason_code == "SOURCE_PRINCIPAL_EMAIL_REQUIRED"
+
+
+def test_restricted_document_admin_fallback_requires_trusted_binding_and_missing_acl():
+    class Access:
+        def __init__(self):
+            self.calls = []
+        def permits_admin_document(self, **kwargs):
+            self.calls.append(kwargs)
+            return True
+    payload = _document_payload()
+    resource = payload["data"]["data"]
+    resource["relationships"] = {}
+    resource["attributes"]["my-glue"] = False
+    access = Access()
+    result = ProviderReadInformationAuthorizingInvoker(
+        delegate=_Delegate(payload), bindings=_BindingResolver(_binding()), requester_access=access,
+    ).invoke(request=_request(email="attacker@example.com"), resolution=_resolution())
+    assert result.information_authorization.require_allowed(InformationAction.RELEASE).allowed
+    assert access.calls[0]["email"] == "al@example.com"
+
+    resource["relationships"] = {"authorized-users": {"data": []}}
+    access.calls.clear()
+    result = ProviderReadInformationAuthorizingInvoker(
+        delegate=_Delegate(payload), bindings=_BindingResolver(_binding()), requester_access=access,
+    ).invoke(request=_request(), resolution=_resolution())
+    assert not result.information_authorization.require_allowed(InformationAction.RELEASE).allowed
+    assert not access.calls
+
+    resource["relationships"] = {}
+    result = ProviderReadInformationAuthorizingInvoker(
+        delegate=_Delegate(payload), bindings=_BindingResolver(None), requester_access=access,
+    ).invoke(request=_request(email="al@example.com"), resolution=_resolution())
+    assert not result.information_authorization.require_allowed(InformationAction.RELEASE).allowed
+    assert not access.calls

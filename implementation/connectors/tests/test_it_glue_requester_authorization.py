@@ -1,0 +1,61 @@
+from types import SimpleNamespace
+
+import pytest
+
+from connectors.it_glue.requester_authorization import ItGlueRequesterAuthorization
+
+
+class Connector:
+    def __init__(self):
+        self.found = {"data": [{"id": "7", "type": "users"}], "meta": {"total-count": 1}}
+        self.details = {"data": {"id": "7", "type": "users", "attributes": {
+            "email": "person@example.com", "role-name": "Administrator", "my-glue": False,
+            "active": True, "resource-authorizations": {"document": True},
+        }}}
+        self.calls = []
+
+    def execute(self, request):
+        self.calls.append(request)
+        return SimpleNamespace(data=self.found if len(self.calls) == 1 else self.details)
+
+
+def check(connector, attributes=None):
+    request = SimpleNamespace(correlation_id="c", principal_id="p", organization_id="o",
+                              client_id="i", policy_ids=(), requester_kind="human")
+    return ItGlueRequesterAuthorization(connector).permits_admin_document(
+        request=request, email="person@example.com", attributes=attributes or {"my-glue": False})
+
+
+def test_exact_active_administrator_and_document_permission():
+    c = Connector()
+    assert check(c)
+    assert [x.context.capability for x in c.calls] == [
+        "it_glue.user.search", "it_glue.user.document_authorization.get"]
+    assert c.calls[0].arguments == {"email": "person@example.com"}
+    assert c.calls[1].arguments == {"user_id": "7"}
+
+
+@pytest.mark.parametrize("key,value", [
+    ("role-name", "Editor"), ("my-glue", True), ("email", "other@example.com"),
+    ("active", False), ("active", None), ("resource-authorizations", {"document": False}),
+    ("resource-authorizations", {}), ("status", "disabled"),
+])
+def test_user_must_have_positive_authorization(key, value):
+    c = Connector()
+    c.details["data"]["attributes"][key] = value
+    assert not check(c)
+
+
+def test_duplicate_unbound_myglue_and_failed_provider_deny():
+    c = Connector()
+    c.found["meta"]["total-count"] = 2
+    assert not check(c)
+    assert len(c.calls) == 1
+    assert not check(Connector(), {"my-glue": True})
+    assert not check(Connector(), {"my-glue": None})
+    c = Connector()
+    c.details["data"]["id"] = "8"
+    assert not check(c)
+    c = Connector()
+    c.execute = lambda request: (_ for _ in ()).throw(RuntimeError("unavailable"))
+    assert not check(c)

@@ -275,6 +275,7 @@ def _it_glue_document_acl_envelope(
     request: OrchestrationRequest,
     payload: Mapping[str, Any],
     bindings: TrustedPrincipalBindingResolver | None,
+    requester_access=None,
 ) -> InformationAuthorizationEnvelope:
     resolved_principal = _trusted_principal_email(request=request, bindings=bindings)
     if resolved_principal is None:
@@ -325,6 +326,34 @@ def _it_glue_document_acl_envelope(
         )
 
     authorized_refs = _relationship_data(resource, "authorized_users", "authorized-users")
+    if (
+        authorized_refs is None
+        and bindings is not None
+        and requester_access is not None
+        and _jason_managed_requester_authorization_proven(request=request, bindings=bindings)
+        and requester_access.permits_admin_document(
+            request=request, email=email, attributes=attributes,
+        )
+    ):
+        sensitivity = assess_sensitive_evidence(attributes)
+        handling_class = (
+            InformationHandlingClass.DERIVED_OUTPUT_ONLY
+            if sensitivity.sensitive else InformationHandlingClass.RELEASABLE
+        )
+        sensitivity_basis = tuple(
+            sorted({f"sensitivity:{finding.kind.value}" for finding in sensitivity.findings})
+        )
+        return _authorized_envelope(
+            provider_id=IT_GLUE_PROVIDER,
+            resource_type="document",
+            handling_class=handling_class,
+            basis=(
+                SourceAuthorizationMode.ACL_MIRRORED.value,
+                "it_glue_active_administrator",
+                principal_basis,
+                "provider_document_type_authorization",
+            ) + sensitivity_basis,
+        )
     if authorized_refs is None:
         return _service_only_envelope(
             provider_id=IT_GLUE_PROVIDER,
@@ -509,6 +538,7 @@ class ProviderReadInformationAuthorizingInvoker:
 
     delegate: CapabilityInvoker
     bindings: TrustedPrincipalBindingResolver | None = None
+    requester_access: Any = None
 
     def invoke(
         self,
@@ -527,6 +557,7 @@ class ProviderReadInformationAuthorizingInvoker:
                     request=request,
                     payload=parent_document,
                     bindings=self.bindings,
+                    requester_access=self.requester_access,
                 )
                 if isinstance(parent_document, Mapping)
                 else _service_only_envelope(
@@ -543,6 +574,7 @@ class ProviderReadInformationAuthorizingInvoker:
                     request=request,
                     payload=payload,
                     bindings=self.bindings,
+                    requester_access=self.requester_access,
                 )
                 if isinstance(payload, Mapping)
                 else _service_only_envelope(
