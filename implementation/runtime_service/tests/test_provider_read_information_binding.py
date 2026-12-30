@@ -273,6 +273,7 @@ def test_restricted_document_admin_fallback_requires_trusted_binding_and_missing
     resource = payload["data"]["data"]
     resource["relationships"] = {}
     resource["attributes"]["my-glue"] = False
+    resource["attributes"]["organization-id"] = 42
     access = Access()
     result = ProviderReadInformationAuthorizingInvoker(
         delegate=_Delegate(payload), bindings=_BindingResolver(_binding()), requester_access=access,
@@ -294,3 +295,22 @@ def test_restricted_document_admin_fallback_requires_trusted_binding_and_missing
     ).invoke(request=_request(email="al@example.com"), resolution=_resolution())
     assert not result.information_authorization.require_allowed(InformationAction.RELEASE).allowed
     assert not access.calls
+
+
+def test_restricted_admin_fallback_denies_unidentified_document_or_organization():
+    class Access:
+        def permits_admin_document(self, **kwargs):
+            raise AssertionError("must not query without exact document scope")
+    for key in ("type", "id", "organization-id"):
+        payload = _document_payload()
+        resource = payload["data"]["data"]
+        resource["relationships"] = {}
+        resource["attributes"].update({"my-glue": False, "organization-id": 42})
+        if key == "organization-id":
+            del resource["attributes"][key]
+        else:
+            del resource[key]
+        result = ProviderReadInformationAuthorizingInvoker(
+            delegate=_Delegate(payload), bindings=_BindingResolver(_binding()), requester_access=Access(),
+        ).invoke(request=_request(), resolution=_resolution())
+        assert not result.information_authorization.require_allowed(InformationAction.RELEASE).allowed

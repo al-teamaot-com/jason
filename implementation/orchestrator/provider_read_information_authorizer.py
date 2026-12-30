@@ -328,6 +328,11 @@ def _it_glue_document_acl_envelope(
     authorized_refs = _relationship_data(resource, "authorized_users", "authorized-users")
     if (
         authorized_refs is None
+        and resource.get("type") == "documents"
+        and str(resource.get("id", "")).isdigit()
+        and int(resource["id"]) > 0
+        and str(attributes.get("organization-id", "")).isdigit()
+        and int(attributes["organization-id"]) > 0
         and bindings is not None
         and requester_access is not None
         and _jason_managed_requester_authorization_proven(request=request, bindings=bindings)
