@@ -564,6 +564,7 @@ def _versioned_lab(lab):
 import os,sys,subprocess
 assert not os.path.samefile('/proc/self/ns/net','/proc/1/ns/net')
 assert not os.path.samefile('/proc/self/ns/mnt','/proc/1/ns/mnt')
+assert os.path.isfile('/sys/fs/cgroup/cgroup.controllers')
 for path in ('/run/containerd','/run/docker'):
     if os.path.isdir(path):
         subprocess.run(['/usr/bin/mount','-t','tmpfs','tmpfs',path],check=True)
@@ -577,7 +578,10 @@ os.execv(sys.argv[1],sys.argv[1:])
         try:
             _run([ip,"-n",host,"link","set","lo","up"])
             assert not _run([ip,"-n",host,"route","show","default"])
-            cmd=[ip,"netns","exec",host,"/usr/bin/unshare","--mount","--propagation","private",
+            # Preserve the disposable runner's cgroup2 mount. ip netns exec
+            # replaces sysfs, hiding it from the engine.
+            cmd=["/usr/bin/nsenter","--net=/run/netns/"+host,"--no-fork",
+                 "/usr/bin/unshare","--mount","--propagation","private",
                  "/usr/bin/python3","-IB","-c",isolated,str(bins/"dockerd"),"--config-file",str(cfg)]
             with (root/"engine.log").open("wb") as log:
                 proc=subprocess.Popen(cmd,env=env,cwd=tmp,stdout=log,stderr=log)
