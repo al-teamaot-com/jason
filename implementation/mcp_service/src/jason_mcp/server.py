@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -293,6 +294,9 @@ class EntraTokenVerifier(TokenVerifier):
     """Validate AOT Entra access tokens for the Jason MCP resource."""
 
     def __init__(self) -> None:
+        # A cache miss can block on network I/O. Allow a second verification
+        # without exhausting the event loop's shared workers during a burst.
+        self._verification_pool = ThreadPoolExecutor(max_workers=2)
         self._jwks = PyJWKClient(
             JASON_ENTRA_JWKS_URL,
             cache_keys=True,
@@ -313,7 +317,9 @@ class EntraTokenVerifier(TokenVerifier):
         )
 
     async def verify_token(self, token: str) -> AccessToken | None:
-        claims = self.verify_signed_claims(token)
+        claims = await asyncio.get_running_loop().run_in_executor(
+            self._verification_pool, self.verify_signed_claims, token
+        )
         if claims is None:
             return None
         tenant_id = str(
