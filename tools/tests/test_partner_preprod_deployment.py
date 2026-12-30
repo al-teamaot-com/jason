@@ -153,7 +153,7 @@ else:
 
 @pytest.mark.skipif(os.getenv("JASON_DISPOSABLE_GRAPH_TEST") != "github-hosted",
                     reason="only the existing disposable engine workflow")
-def test_graph_deployment_on_disposable_runner():
+def test_graph_deployment_on_disposable_runner(capfd):
     from datetime import datetime, timedelta, timezone
     assert os.geteuid() == 0 and os.environ["RUNNER_ENVIRONMENT"] == "github-hosted"
     assert not any(os.path.lexists(p) for p in (install.HOST_POLICY, install.NATIVE_POLICY,
@@ -207,6 +207,8 @@ def test_graph_deployment_on_disposable_runner():
             _run([*pilot.ENGINE_PREFIX, "container", "rm", cid])
     finally:
         _run([*pilot.ENGINE_PREFIX, "image", "rm", image])
+    with capfd.disabled():
+        _exercise_native_bridge(lab, pin)
     _probe()  # Verify denial with Docker's final namespace rules installed.
     host._engine_pin = "0" * 64
     with pytest.raises(PermissionError, match="REVIEWED_ENGINE_REQUIRED"):
@@ -382,3 +384,187 @@ def _exercise_connected_rules():
     finally:
         for name in reversed(created):
             _run([ip, "netns", "delete", name])
+
+
+def _exercise_native_bridge(lab, pin):
+    """Use only the existing disposable engine. No pulls, provider calls or host policy changes."""
+    import io
+    import tarfile
+    from contextlib import ExitStack
+    from hashlib import sha256
+
+    assert os.geteuid() == 0 and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+    assert os.environ.get("JASON_DISPOSABLE_GRAPH_TEST") == "github-hosted"
+    assert pilot.engine_fingerprint() == pin and lab == Path("/run/jason-graph-fixture")
+    host, client, outside = deploy.NS, "jgb-client", "jgb-outside"
+    ip, option = deploy.IP, "com.docker.network.bridge.trusted_host_interfaces"
+    vault, peer, subnet = "172.22.0.2", "172.22.0.3", "172.22.0.0/24"
+    src, alt, other = "192.0.2.2", "192.0.2.3", "198.51.100.2"
+
+    def docker(*args, raw=None):
+        return _run([*pilot.ENGINE_PREFIX,*args], raw).decode().strip()
+
+    def net(ns, *args):
+        return _run([ip,"-n",ns,*args])
+
+    def inside(ns, *args, raw=None):
+        return _run([ip,"netns","exec",ns,*args],raw)
+
+    def rules(ns, data):
+        inside(ns,"/usr/sbin/nft","-f","-",raw=data.encode())
+
+    def probe(ns, source, target, port=8200, kind="tcp", uid=1000):
+        tag = "B" if target==peer or port==18200 else "A"
+        return inside(ns,sys.executable,"-I","-B","-c",PROBE,source,target,
+                      str(port),kind,tag,str(uid)).decode().strip()
+
+    def health():
+        for target,port in [("127.0.0.1",8200),("127.0.0.1",18200),
+                            (vault,8200),(vault,8201),(peer,8200)]:
+            assert probe(host,"0.0.0.0",target,port)=="ok"
+        assert probe(host,"0.0.0.0",vault,8200,"udp")=="ok"
+
+    def measure(stage):
+        health()
+        result = dict(primary=probe(client,src,vault),repeat=probe(client,src,vault),
+            same_ip_other_uid=probe(client,src,vault,uid=1001),
+            alternate=probe(client,alt,vault),other_link=probe(outside,other,vault),
+            tcp8201=probe(client,src,vault,8201),udp8200=probe(client,src,vault,8200,"udp"),
+            published_peer=probe(client,src,peer))
+        health()
+        print("BRIDGE_RESULT",stage,json.dumps(result,sort_keys=True),flush=True)
+        assert result["primary"]==result["repeat"]==result["same_ip_other_uid"]
+        assert result["tcp8201"]==result["udp8200"]==result["other_link"]=="drop"
+        if stage in ("baseline","restored"):
+            assert set(result.values())=={"drop"}
+        elif stage=="guarded":
+            assert result["alternate"]==result["published_peer"]=="drop"
+        return result
+
+    assert net(host,"route","show","default")==b""
+    assert not docker("ps","-aq")
+    print("BRIDGE_ENGINE",docker("version","--format","{{.Server.Version}}"),
+          inside(host,"/usr/sbin/iptables","--version").decode().strip(),flush=True)
+    # Two synthetic client links. The runner's regular namespace has neither link.
+    with ExitStack() as cleanup:
+        for ns,dev,gateway,address in [(client,"jgb-in","192.0.2.1",src),
+                                       (outside,"jgb-out","198.51.100.1",other)]:
+            _run([ip,"netns","add",ns])
+            cleanup.callback(_run,[ip,"netns","delete",ns])
+            net(host,"link","add",dev,"type","veth","peer","name","test0","netns",ns)
+            net(host,"addr","add",gateway+"/29","dev",dev)
+            net(host,"link","set",dev,"up")
+            net(ns,"link","set","lo","up")
+            net(ns,"addr","add",address+"/29","dev","test0")
+            net(ns,"link","set","test0","up")
+            net(ns,"route","add",subnet,"via",gateway)
+            assert not net(ns,"route","show","default")
+        net(client,"addr","add",alt+"/29","dev","test0")
+        for address,dev in [(src,"jgb-in"),(alt,"jgb-in"),(other,"jgb-out")]:
+            assert ("dev "+dev+" ").encode() in net(host,"route","get",address)
+        binary=lab/"listener"
+        _run(["/usr/bin/cc","-static","-O2","-Wall","-Werror","-x","c","-","-o",str(binary)],LISTENER.encode())
+        buf=io.BytesIO()
+        with tarfile.open(mode="w",fileobj=buf) as tar:
+            tar.add(binary,arcname="listener")
+        binary.unlink()
+        image=docker("image","import","-",raw=buf.getvalue())
+        cleanup.callback(docker,"image","rm",image)
+        for stage in ("baseline","trusted","restored"):
+            with ExitStack() as step:
+                flags=["--opt",option+"=jgb-in"] if stage=="trusted" else []
+                name="jgb-"+stage
+                nid=docker("network","create","--driver","bridge","--subnet",subnet,*flags,name)
+                step.callback(docker,"network","rm",nid)
+                network,=json.loads(docker("network","inspect",nid))
+                assert network["Id"]==nid and network["Driver"]=="bridge"
+                assert (network["Options"] or {}).get(option)==("jgb-in" if flags else None)
+                for addr,port,tag in [(vault,8200,"A"),(peer,18200,"B")]:
+                    cid=docker("run","-d","--pull=never","--network",name,"--ip",addr,
+                        "--read-only","--user","1000:1000","--cap-drop=ALL",
+                        "--security-opt","no-new-privileges","--publish",f"127.0.0.1:{port}:8200/tcp",
+                        image,"/listener",tag)
+                    step.callback(docker,"rm","-f",cid)
+                    row,=json.loads(docker("container","inspect",cid))
+                    assert row["State"]["Running"] and row["NetworkSettings"]["Ports"]=={
+                        "8200/tcp":[{"HostIp":"127.0.0.1","HostPort":str(port)}]}
+                policy=inside(host,"/usr/sbin/iptables-save")
+                assert vault.encode() in policy and b"8200" in policy
+                print("BRIDGE_POLICY",stage,sha256(policy).hexdigest(),flush=True)
+                native=measure(stage)
+                if stage=="trusted":
+                    # Only substitute fixture addresses and interface names. Use the existing renderer.
+                    with pytest.MonkeyPatch.context() as m:
+                        for key,value in dict(HOST="192.0.2.1",PEER=src,HOST_LINK="jgb-in",PEER_LINK="test0").items():
+                            m.setattr(deploy,key,value)
+                        filters=_review(bao=vault,bao_bridge="br-"+nid[:12])
+                    rules(host,filters["host_nft"])
+                    rules(client,"create table inet jason_graph_probe\n")
+                    rules(client,filters["namespace_nft"])
+                    guarded=measure("guarded")
+                    for label,results in [("native",native),("filtered",guarded)]:
+                        reachable=results["primary"]=="ok"
+                        exclusive=reachable and all(v=="drop" for k,v in results.items()
+                                                   if k not in {"primary","repeat"})
+                        print("BRIDGE_DECISION",label,"reachable",reachable,
+                              "connector_exclusive",exclusive,flush=True)
+                    assert native["primary"]==guarded["primary"]=="ok"
+            if stage=="trusted":
+                for ns in (host,client):
+                    rules(ns,"delete table inet jason_graph_connected\n")
+    assert not docker("ps","-aq") and not net(host,"route","show","default")
+    assert pilot.engine_fingerprint()==pin
+    print("BRIDGE_FIXTURE_REMOVED",flush=True)
+
+
+LISTENER = r"""#include <arpa/inet.h>
+#include <poll.h>
+#include <unistd.h>
+#include <sys/socket.h>
+int main(int argc, char **argv) {
+    struct pollfd f[3];
+    if (argc!=2) return 1;
+    for (int i=0; i<3; i++) {
+        struct sockaddr_in a={.sin_family=AF_INET,.sin_port=htons(i==1 ? 8201 : 8200)};
+        int s=socket(AF_INET,i==2 ? SOCK_DGRAM : SOCK_STREAM,0);
+        if (s<0 || bind(s,(void *)&a,sizeof(a)) || (i!=2 && listen(s,16))) return 2;
+        f[i]=(struct pollfd){.fd=s,.events=POLLIN};
+    }
+    while (poll(f,3,90000)>0) for (int i=0;i<3;i++) if (f[i].revents & POLLIN) {
+        struct sockaddr_in src;
+        socklen_t len=sizeof(src);
+        char tag=argv[1][0], b;
+        if (i==2) {
+            if (recvfrom(f[i].fd,&b,1,0,(void *)&src,&len)==1)
+                sendto(f[i].fd,&tag,1,0,(void *)&src,len);
+        } else {
+            int s=accept(f[i].fd,(void *)&src,&len);
+            if (s<0 || send(s,&tag,1,MSG_NOSIGNAL)!=1) return 3;
+            close(s);
+        }
+    }
+    return 0;
+}
+"""
+
+PROBE = r"""import os, socket, sys
+src, dst, port, kind, tag, uid = sys.argv[1:]
+os.setgroups([])
+os.setgid(int(uid))
+os.setuid(int(uid))
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM if kind=="udp" else socket.SOCK_STREAM) as s:
+    s.settimeout(0.65)
+    s.bind((src,0))
+    try:
+        s.connect((dst,int(port)))
+        if kind=="udp":
+            s.send(b"?")
+            data=s.recv(8)
+    except TimeoutError:
+        print("drop")
+    else:
+        if kind=="tcp":
+            data=s.recv(8)  # A working TCP connection with a silent peer is a test error.
+        assert data==tag.encode()
+        print("ok")
+"""
