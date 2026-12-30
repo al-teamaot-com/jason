@@ -233,11 +233,10 @@ def connected_review(engine, *, relay, gateway, overlay, relay_dev, uplink, bao,
         for t in (valid_from, valid_until, window_start)) and
         valid_from <= window_start and window_start + timedelta(hours=1) < valid_until,
         "CERTIFICATE_WINDOW_OR_GENERATION")
-    require(type(microsoft) is dict and set(microsoft) == {
-        "login.microsoftonline.com", "graph.microsoft.com"}, "EXACT_MICROSOFT_HOSTS")
+    pilot.microsoft_hosts(microsoft)
     dns = public(resolvers)
     require(len(dns) <= 3, "RESOLVER_LIMIT")
-    ms = {k: public(v) for k, v in microsoft.items()}
+    ms = microsoft
     https = sorted(set().union(*ms.values()))
     require(not set(dns).intersection(https), "DISTINCT_DESTINATIONS")
 
@@ -291,7 +290,7 @@ def connected_review(engine, *, relay, gateway, overlay, relay_dev, uplink, bao,
     require(prior_acl in ("absent", install.hash_bytes(acl.encode())), "CONFLICTING_ACL")
     routes = [[IP, "-n", NS, "route", "add", dest+"/32", "via", HOST, "dev", PEER_LINK]
               for dest in sorted([relay, bao, *dns, *https])]
-    return dict(engine_probe_stage_sha256=engine.digest, image=image, microsoft=ms, resolvers=dns,
+    return dict(engine_probe_stage_sha256=engine.digest, image=image, microsoft_ipv4=ms, resolvers=dns,
         host_nft=host, namespace_nft=namespace, routes=routes,
         relay_source=relay, relay_route=[IP, "route", "add", PEER+"/32", "via", gateway,
                                          "dev", relay_dev, "src", relay],

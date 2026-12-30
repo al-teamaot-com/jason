@@ -17,6 +17,8 @@ def plan(scope, monkeypatch):
                   openbao_url="https://isolated-bao.example.test:8200",
                   oauth_scope="https://existing.example.test/mcp/Jason.Read", network=NETWORK,
                   runtime_config_sha256="b"*64, identity_boundary_sha256="c"*64,
+                  microsoft_ipv4={"graph.microsoft.com":["1.1.1.1","8.8.8.8"],
+                                  "login.microsoftonline.com":["9.9.9.9"]},
                   engine_sha256="e"*64)
     result = launch.build_plan(source_sha="d"*40, reviewed_sha="d"*40,
         rollback_sha="e"*40, owner_policy=b"synthetic-owner",
@@ -49,6 +51,8 @@ def test_fixed_argv_exact_private_finite_launch(plan):
     p, now = plan
     argv = launch.fixed_launch_argv(p, REFERENCE, now)
     assert argv[:4] == ("/usr/bin/docker", "--host", "unix:///run/jason-graph-engine/docker.sock", "run")
+    assert [argv[i+1] for i, item in enumerate(argv) if item == "--add-host"] == [
+        "graph.microsoft.com:1.1.1.1", "graph.microsoft.com:8.8.8.8", "login.microsoftonline.com:9.9.9.9"]
     assert "--rm" in argv and "--init" in argv and "--read-only" in argv
     assert "--detach" not in argv and "--privileged" not in argv
     assert "10.12.0.7:18080:8000" in argv
@@ -68,6 +72,10 @@ def test_fixed_argv_exact_private_finite_launch(plan):
     lambda m: m.update(image="latest"),
     lambda m: m.update(container="jason-runtime"),
     lambda m: m.update(network="host"),
+    lambda m: m["microsoft_ipv4"].update({"other.example":["1.1.1.1"]}),
+    lambda m: m["microsoft_ipv4"].update({"graph.microsoft.com":["169.254.169.254"]}),
+    lambda m: m["microsoft_ipv4"].update({"graph.microsoft.com":["8.8.8.8","8.8.8.8"]}),
+    lambda m: m["microsoft_ipv4"].update({"graph.microsoft.com":["host-gateway"]}),
 ])
 def test_argv_rejects_nonisolated_manifest(plan, mutator):
     p, now = plan
@@ -159,7 +167,7 @@ def test_native_transaction_never_bypasses_claim_and_cleanup(plan, monkeypatch, 
             assert host.events == ["lock"]
 
 
-@pytest.mark.parametrize("mapping",["exact","wrong_host","wrong_port","wrong_live_port"])
+@pytest.mark.parametrize("mapping",["exact","wrong_host","wrong_port","wrong_live_port","wrong_pin"])
 def test_concrete_docker_lease_fixed_runner_and_id_cleanup(plan, mapping, monkeypatch):
     monkeypatch.setattr(launch, "engine_fingerprint", lambda: "e"*64)
     from types import SimpleNamespace
@@ -190,6 +198,9 @@ def test_concrete_docker_lease_fixed_runner_and_id_cleanup(plan, mapping, monkey
                 Mounts=[dict(Type="bind", Source=x["source"], Destination=x["target"],
                              RW=not x["read_only"]) for x in m["mounts"]])
             from copy import deepcopy
+            row["HostConfig"]["ExtraHosts"] = launch.microsoft_hosts(m["microsoft_ipv4"])
+            if mapping == "wrong_pin":
+                row["HostConfig"]["ExtraHosts"].pop()
             published = row["HostConfig"]["PortBindings"]
             row["State"] = {"Running":True}
             row["NetworkSettings"] = {"Ports":deepcopy(published), "Networks":{launch.NETWORK:{}}}
@@ -210,7 +221,8 @@ def test_concrete_docker_lease_fixed_runner_and_id_cleanup(plan, mapping, monkey
     if mapping == "exact":
         assert port._owned_id(identity,verify_binding=True)==identity
     else:
-        with pytest.raises(PermissionError,match="EXACT_CONTAINER_PUBLISHED_BINDING"):
+        code = "EXACT_MICROSOFT_HOST_READBACK" if mapping == "wrong_pin" else "EXACT_CONTAINER_PUBLISHED_BINDING"
+        with pytest.raises(PermissionError,match=code):
             port._owned_id(identity,verify_binding=True)
         assert not any(a[3:6] == ("container", "rm", "--force") for a in events)
     # Cleanup must still remove a separately verified claim-owned container,

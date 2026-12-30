@@ -190,6 +190,23 @@ def test_graph_deployment_on_disposable_runner():
     row = host._docker_rows("network", "inspect", pilot.NETWORK)
     assert row["Id"] == nid and deploy.verify_bridge(row)
     original_ids = (pin, deploy.verify_bridge(row), _links())
+    # Verify Docker preserves both addresses for a single name. Import only
+    # an empty tar and inspect a stopped, networkless fixture. No code runs.
+    image = _run([*pilot.ENGINE_PREFIX, "image", "import", "-"], bytes(10240)).decode().strip()
+    names = pilot.microsoft_hosts(_review(microsoft={"graph.microsoft.com":["1.1.1.1","8.8.8.8"],
+        "login.microsoftonline.com":["8.8.4.4"]})["microsoft_ipv4"])
+    flags = [v for name in names for v in ("--add-host", name)]
+    try:
+        cid = _run([*pilot.ENGINE_PREFIX, "create", "--network", "none", "--pull", "never",
+                    *flags, image, "/never-run"]).decode().strip()
+        try:
+            actual, = json.loads(_run([*pilot.ENGINE_PREFIX, "container", "inspect", cid]))
+            assert actual["Id"] == cid and not actual["State"]["Running"]
+            assert sorted(actual["HostConfig"]["ExtraHosts"]) == sorted(names)
+        finally:
+            _run([*pilot.ENGINE_PREFIX, "container", "rm", cid])
+    finally:
+        _run([*pilot.ENGINE_PREFIX, "image", "rm", image])
     _probe()  # Verify denial with Docker's final namespace rules installed.
     host._engine_pin = "0" * 64
     with pytest.raises(PermissionError, match="REVIEWED_ENGINE_REQUIRED"):

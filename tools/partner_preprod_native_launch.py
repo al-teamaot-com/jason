@@ -147,6 +147,23 @@ POLICY_DIR = "/etc/jason-owner-release/coordinated-readback"
 SECRET_ROOT = "/run/jason-preprod-secrets/openbao"
 
 
+def microsoft_hosts(pins):
+    """Use only the two signed HTTPS names for this finite Graph window."""
+    import ipaddress
+    require(type(pins) is dict and set(pins) == {
+        "login.microsoftonline.com", "graph.microsoft.com"}, "EXACT_MICROSOFT_HOSTS")
+    entries = []
+    for host, ips in sorted(pins.items()):
+        require(type(ips) is list and 1 <= len(ips) <= 16 and all(
+            type(ip) is str for ip in ips) and ips == sorted(set(ips)), "EXACT_MICROSOFT_IPS")
+        for ip in ips:
+            addr = ipaddress.IPv4Address(ip)
+            require(ip == str(addr) and addr.is_global and not addr.is_reserved
+                    and not addr.is_multicast, "PUBLIC_MICROSOFT_ADDRESS")
+            entries.append(host + ":" + ip)
+    return entries
+
+
 def prepare_runtime_launch(*, scope, launch, reviewed_launch, now):
     """Bind the isolated runtime image, network and mounts to an exact review.
 
@@ -160,7 +177,7 @@ def prepare_runtime_launch(*, scope, launch, reviewed_launch, now):
     from hashlib import sha256
 
     require(type(launch) is dict and launch == reviewed_launch
-            and set(launch) == {"image", "bind_ipv4", "port", "openbao_url",
+            and set(launch) - {"microsoft_ipv4"} == {"image", "bind_ipv4", "port", "openbao_url",
                                 "oauth_scope", "network", "runtime_config_sha256",
                                 "identity_boundary_sha256", "engine_sha256"},
             "EXACT_REVIEWED_RUNTIME_REQUIRED")
@@ -254,6 +271,9 @@ def prepare_runtime_launch(*, scope, launch, reviewed_launch, now):
         "requires_verified_tls_route": True,
         "requires_host_enforced_expiry": True,
     }
+    if "microsoft_ipv4" in launch:
+        microsoft_hosts(launch["microsoft_ipv4"])
+        manifest["microsoft_ipv4"] = launch["microsoft_ipv4"]
     digest = fingerprint(manifest)
     return {"manifest": manifest, "manifest_sha256": digest,
             "execution_eligible": False}
@@ -478,6 +498,9 @@ def fixed_launch_argv(plan, reference, now):
             "--user", "1000:1000", "--read-only", "--cap-drop", "ALL",
             "--security-opt", "no-new-privileges",
             "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,mode=1777"]
+    if "microsoft_ipv4" in m:
+        for entry in microsoft_hosts(m["microsoft_ipv4"]):
+            args += ["--add-host", entry]
     for mount in m["mounts"]:
         args += ["--mount", "type=bind,src=" + mount["source"] +
                  ",dst=" + mount["target"] + (",readonly" if mount["read_only"] else "")]
@@ -703,6 +726,9 @@ class ExactDockerLease:
             if row.get("State", {}).get("Running"):
                 need(set(row.get("NetworkSettings", {}).get("Networks", {})) == {NETWORK},
                      "EXACT_CONTAINER_NETWORK")
+            hosts = microsoft_hosts(m["microsoft_ipv4"]) if "microsoft_ipv4" in m else []
+            need(sorted(config.get("ExtraHosts") or []) == sorted(hosts),
+                 "EXACT_MICROSOFT_HOST_READBACK")
             need(config.get("PortBindings") == binding
                  and (not row.get("State", {}).get("Running") or
                       row.get("NetworkSettings", {}).get("Ports") == binding),
