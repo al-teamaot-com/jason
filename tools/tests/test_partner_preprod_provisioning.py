@@ -413,3 +413,114 @@ def test_pilot_missing_custody_denies_before_provider_call(monkeypatch):
     with pytest.raises(base.ProvisionError, match="Root custody absent"):
         base.configure_read_approle(address="http://unused.invalid", admin_token="synthetic",
                                     provider="autotask_readonly_preprod")
+
+
+@pytest.mark.parametrize("outcome", ["ok", "denied", "redirect", "incomplete", "revoke_denied", "cas_lost"])
+def test_isolated_graph_provision_to_revoke(tmp_path, monkeypatch, outcome):
+    """Existing provisioning and HTTP resolver. No real key, account or provider."""
+    import json
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from tools import provider_secret_provision as base
+    from tools import provider_secret_lifecycle as lifecycle
+    from tools.partner_preprod_native_launch import check
+    from connectors.core.contracts import ConnectorContext
+    from connectors.core.openbao_secrets import (
+        OpenBaoSecretResolutionError, partner_preprod_secret_resolver)
+
+    provider = "microsoft_graph_group_read_preprod"
+    source = tmp_path / "custody"
+    projected = tmp_path / "projection"
+    spec = dict(base.PROVIDERS[provider], credential_dir=source)
+    monkeypatch.setitem(base.PROVIDERS, provider, spec)
+    monkeypatch.setattr(base, "require_isolated_credential_custody", lambda _: None)
+    monkeypatch.setattr(base.os, "chown", lambda *a: None)
+    issued = []
+    def api(address, path, *, method, token=None, payload=None, allow_empty=False):
+        issued.append((path, payload))
+        if path.endswith("/role-id"):
+            return {"data":{"role_id":"test-role"}}
+        if path.endswith("/secret-id"):
+            return {"data":{"secret_id":"test-secret","secret_id_accessor":"test-accessor"}}
+        return {}
+    monkeypatch.setattr(base, "api_request", api)
+    kwargs = dict(address="http://unused.invalid", admin_token="fixture", provider=provider)
+    values = {k:"test-"+k for k in spec["fields"]}
+    versions = iter([0, 1 if outcome == "cas_lost" else 0])
+    monkeypatch.setattr(lifecycle.kv, "current_version", lambda *a: next(versions))
+    monkeypatch.setattr(base, "collect_values", lambda _: dict(values))
+    if outcome == "cas_lost":
+        with pytest.raises(base.ProvisionError, match="overwrite denied"):
+            lifecycle.create_or_update(**kwargs, action="create")
+        assert source.exists() and not projected.exists()
+        assert all(path != spec["secret_path"] for path, payload in issued)
+        # Only this fixture owns the newly created identity. Deactivation
+        # preserves KV and does not undo the ACL. Review that separately.
+        result = lifecycle.deactivate(**kwargs)
+        assert result["kv_history_preserved"] and not source.exists()
+        assert issued[-2][0].endswith("/secret-id-accessor/destroy")
+        assert issued[-1][0] == "auth/approle/role/"+spec["role_name"]
+        assert sum(path.startswith("sys/policies/") for path, _ in issued) == 1
+        return
+    assert lifecycle.create_or_update(**kwargs, action="create")["kv_version_written"] == 1
+    assert issued[-1] == (spec["secret_path"], {"data":values, "options":{"cas":0}})
+    assert issued[0][1]["policy"] == base.provider_policy_text(provider)
+    role = issued[1][1]
+    assert role["token_policies"] == [spec["policy_name"]] and role["token_no_default_policy"]
+    assert role["token_num_uses"] == 2 and role["token_explicit_max_ttl"] == "5m"
+    assert role["secret_id_ttl"] == issued[-2][1]["ttl"] == "1h"
+    assert check(source, lifecycle_artifacts=True)["ready"]
+    projected.mkdir(mode=0o700)
+    for name in ("role-id", "secret-id"):
+        target = projected / name.replace("-", "_")
+        target.write_bytes((source / name).read_bytes())
+        target.chmod(0o600)
+    assert check(projected)["ready"] and len(list(projected.iterdir())) == 2
+    events = []
+    login, kv, revoke = "/v1/auth/approle/login", "/v1/"+spec["secret_path"], "/v1/auth/token/revoke-self"
+    class Fixture(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+        def do_GET(self):
+            body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            events.append((self.command, self.path, self.headers.get("X-Vault-Token"), body))
+            code, data = 200, {}
+            if self.path == login:
+                data = {"auth":{"client_token":"test-token"}}
+            elif self.path == kv:
+                code = {"denied":403, "redirect":302}.get(outcome, 200)
+                data = {"data":{"data": {} if outcome == "incomplete" else values}}
+            elif self.path == revoke:
+                code = 403 if outcome == "revoke_denied" else 204
+            else:
+                code = 404
+            self.send_response(code)
+            if code == 302:
+                self.send_header("Location", "/forbidden")
+            self.end_headers()
+            if code != 204:
+                self.wfile.write(json.dumps(data).encode())
+        do_POST = do_GET
+
+    with HTTPServer(("127.0.0.1", 0), Fixture) as server:
+        worker = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
+        worker.start()
+        try:
+            name = spec["logical_name"]
+            client = partner_preprod_secret_resolver(
+                base_url=f"http://127.0.0.1:{server.server_port}", logical_name=name
+            ).with_credential_paths(role_id_path=projected/"role_id", secret_id_path=projected/"secret_id")
+            context = ConnectorContext("fixture", "test", "test", "test", "test")
+            if outcome == "ok":
+                assert client.resolve(name, context) == values
+            else:
+                with pytest.raises(OpenBaoSecretResolutionError):
+                    client.resolve(name, context)
+            with pytest.raises(OpenBaoSecretResolutionError):
+                client.resolve("autotask.readonly", context)
+        finally:
+            server.shutdown()
+            worker.join(timeout=2)
+    assert [e[:3] for e in events] == [("POST",login,None), ("GET",kv,"test-token"),
+                                       ("POST",revoke,"test-token")]
+    assert json.loads(events[0][3]) == dict(role_id="test-role",secret_id="test-secret")

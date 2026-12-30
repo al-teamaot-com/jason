@@ -436,8 +436,15 @@ def partner_preprod_secret_resolver(*, base_url: str, logical_name: str) -> Open
     if logical_name not in projections:
         raise OpenBaoSecretResolutionError("Unsupported isolated partner credential profile.")
     directory = Path("/run/jason-preprod-secrets/openbao") / projections[logical_name]
+    # Neither ambient proxy settings nor a redirect may move the isolated
+    # Graph AppRole or its token away from the reviewed endpoint.
+    opener = urllib.request.urlopen
+    if logical_name == "microsoft_graph.group_read":
+        from .http_transport import _NoRedirect
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect).open
     return OpenBaoSecretResolver(
         base_url=base_url,
+        opener=opener,
         role_id_path=directory / "role_id",
         secret_id_path=directory / "secret_id",
         mappings={logical_name: PARTNER_PREPROD_MAPPINGS[logical_name]},

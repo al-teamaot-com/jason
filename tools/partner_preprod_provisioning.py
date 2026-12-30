@@ -191,3 +191,122 @@ def prepare_engine_deployment(*, candidate, reviewed, rollback, desired, binding
         install.FileChange(pilot.ENGINE_CONFIG, 0, 0o400, None, artifacts["daemon.json"]),
         install.FileChange(UNIT_PATH, 0, 0o644, None, artifacts[UNIT]))
     return EngineDeployment(candidate, reviewed, rollback, files)
+
+
+# This is an administrator-led *review*, not a launch or a provider client.
+# Never infer trust from a private address. The caller must separately pin
+# the effective relay, local OpenBao mapping and DNS answers in the decision.
+def connected_review(engine, *, relay, gateway, overlay, relay_dev, uplink, bao, bao_bridge,
+                     resolvers, microsoft, certificate, image, prior_acl,
+                     generation, valid_from, valid_until, window_start):
+    from datetime import datetime, timedelta
+    from ipaddress import IPv4Address
+    from tools import provider_secret_provision as secrets
+
+    def address(x):
+        require(isinstance(x, str) and str(IPv4Address(x)) == x, "CANONICAL_IPV4")
+        return IPv4Address(x)
+
+    def public(xs):
+        require(type(xs) is list and 1 <= len(xs) <= 64 and len(set(xs)) == len(xs),
+                "EXACT_PUBLIC_ADDRESSES")
+        require(all(address(x).is_global and not address(x).is_multicast
+                    and not address(x).is_reserved for x in xs), "PUBLIC_UNICAST_ONLY")
+        return sorted(xs)
+
+    require(isinstance(engine, EngineDeployment), "ENGINE_PLAN")
+    require(len({overlay, uplink, bao_bridge, HOST_LINK, PEER_LINK}) == 5
+            and all(re.fullmatch(r"zt[a-z0-9]{8}", device) for device in (overlay, relay_dev))
+            and re.fullmatch(r"en[a-z0-9]{1,13}", uplink)
+            and re.fullmatch(r"br-[a-f0-9]{12}", bao_bridge), "REVIEWED_INTERFACES")
+    require(len({relay, gateway, bao}) == 3 and all(
+        address(x) in IPv4Network("10.0.0.0/8") for x in (relay, gateway))
+        and address(relay) in IPv4Network(gateway + "/24", strict=False)
+        and not any(x.endswith((".0", ".255")) for x in (gateway, relay))
+        and address(bao) in IPv4Network("172.16.0.0/12")
+        and address(bao) not in SUBNET and address(bao) not in BRIDGE, "PRIVATE_PEERS")
+    require(re.fullmatch(r"[0-9A-F]{40}", certificate) and certificate != "0"*40
+            and re.fullmatch(r"sha256:[0-9a-f]{64}", image) and image != "sha256:"+"0"*64,
+            "CERTIFICATE_AND_IMAGE")
+    require(generation == "sha1:" + certificate and all(
+        isinstance(t, datetime) and t.utcoffset() == timedelta(0)
+        for t in (valid_from, valid_until, window_start)) and
+        valid_from <= window_start and window_start + timedelta(hours=1) < valid_until,
+        "CERTIFICATE_WINDOW_OR_GENERATION")
+    pilot.microsoft_hosts(microsoft)
+    dns = public(resolvers)
+    require(len(dns) <= 3, "RESOLVER_LIMIT")
+    ms = microsoft
+    https = sorted(set().union(*ms.values()))
+    require(not set(dns).intersection(https), "DISTINCT_DESTINATIONS")
+
+    def group(addrs):
+        return "{ " + ", ".join(addrs) + " }"
+
+    # Conntrack before DNAT and after masquerading. No default, no reverse
+    # initiation from a provider and no arbitrary peer/host traffic.
+    services = [(group(https), "tcp", 443, uplink), (bao, "tcp", 8200, bao_bridge),
+                (group(dns), "udp", 53, uplink), (group(dns), "tcp", 53, uplink)]
+    ingress = group([HOST, relay])
+    incoming = [f'ip saddr {ingress} ip daddr {PEER} tcp dport 18000 ct direction original ct state new,established accept']
+    outgoing = [f'ip saddr {PEER} ip daddr {ingress} tcp sport 18000 ct direction reply ct state established accept']
+    forward = [f'iifname "{overlay}" oifname "{HOST_LINK}" ip saddr {relay} ip daddr {PEER} tcp dport 18000 ct direction original ct state new,established accept',
+               f'iifname "{HOST_LINK}" oifname "{overlay}" ip saddr {PEER} ip daddr {relay} tcp sport 18000 ct direction reply ct state established accept']
+    nat = []
+    for ips, proto, port, iface in services:
+        request = f'ip saddr {PEER} ip daddr {ips} {proto} dport {port}'
+        reply = f'ip saddr {ips} ip daddr {PEER} {proto} sport {port}'
+        outgoing.append(request + " ct direction original ct state new,established accept")
+        incoming.append(reply + " ct direction reply ct state established accept")
+        forward.append(f'iifname "{HOST_LINK}" oifname "{iface}" ' + outgoing[-1])
+        forward.append(f'iifname "{iface}" oifname "{HOST_LINK}" ' + incoming[-1])
+        if iface == uplink:
+            nat.append(f'iifname "{HOST_LINK}" oifname "{iface}" {request} masquerade')
+
+    def rules(name, hook, priority, rows, prefix="", kind="filter"):
+        return (f" chain {name} {{\n  type {kind} hook {hook} priority {priority}; policy accept;\n"
+                + "".join(f"  {prefix}{row}\n" for row in rows) + " }\n")
+
+    namespace = ("delete table inet jason_graph_probe\ncreate table inet jason_graph_connected\n"
+        "table inet jason_graph_connected {\n"
+        + rules("inbound", "prerouting", -150, incoming + ["drop"], f'iifname "{PEER_LINK}" ')
+        + rules("outbound", "postrouting", 150, outgoing + ["drop"], f'oifname "{PEER_LINK}" ')
+        + "}\n")
+    host = ("create table inet jason_graph_connected\ntable inet jason_graph_connected {\n"
+        + rules("transit", "forward", -10, forward + [
+            f'iifname "{HOST_LINK}" drop', f'oifname "{HOST_LINK}" drop'])
+        + rules("local", "input", -10, [
+            f'iifname "{HOST_LINK}" ip saddr {PEER} ip daddr {HOST} tcp sport 18000 ct direction reply ct state established accept',
+            f'iifname "{HOST_LINK}" drop'])
+        + rules("out", "postrouting", 99, nat, kind="nat") + "}\n")
+    provider = "microsoft_graph_group_read_preprod"
+    spec = secrets.PROVIDERS[provider]
+    require(spec.get("environment") == "preproduction" and spec.get("create_only_secret") is True
+            and spec["credential_dir"] == RUNTIME_ROOT / "openbao/microsoft-graph-group-read"
+            and spec["secret_path"] == "secret/data/connectors/microsoft-graph/preproduction/group-read"
+            and spec["role_name"] == spec["policy_name"] == "jason-microsoft-graph-preprod-group-read"
+            and secrets.credential_permissions(provider) == (0, 0, 0o700, 0o600), "ISOLATED_PROFILE")
+    acl = secrets.provider_policy_text(provider)
+    require(prior_acl in ("absent", install.hash_bytes(acl.encode())), "CONFLICTING_ACL")
+    routes = [[IP, "-n", NS, "route", "add", dest+"/32", "via", HOST, "dev", PEER_LINK]
+              for dest in sorted([relay, bao, *dns, *https])]
+    return dict(engine_probe_stage_sha256=engine.digest, image=image, microsoft_ipv4=ms, resolvers=dns,
+        host_nft=host, namespace_nft=namespace, routes=routes,
+        relay_source=relay, relay_route=[IP, "route", "add", PEER+"/32", "via", gateway,
+                                         "dev", relay_dev, "src", relay],
+        origin=pilot.PILOT_ORIGIN, upstream=f"http://{PEER}:18000",
+        openbao_url=f"http://{bao}:8200", provider=provider, role=spec["role_name"],
+        acl=acl, prior_acl=prior_acl, certificate_thumbprint=certificate,
+        generation=generation, valid_from=valid_from.isoformat(), valid_until=valid_until.isoformat(),
+        window_start=window_start.isoformat(),
+        on_failed_create=["verify-originally-absent-role-and-owned-issuance",
+                          "revoke-owned-accessor-and-deactivate-new-role-without-kv-deletion",
+                          "compare-acl-and-remove-only-if-new" if prior_acl == "absent" else "verify-unchanged-acl"],
+        create_only=True, source=str(spec["credential_dir"]), projection=str(pilot.GRAPH_PROJECTION),
+        readonly_files={"role-id": "role_id", "secret-id": "secret_id"},
+        target_uid_gid=[1000, 1000], directory_mode="0700", file_mode="0600",
+        secret_id_seconds=3600, token_seconds=300, token_uses=2, default_policy=False,
+        launch=False, admin_login=False, production_docker=False, grant=False,
+        rollback=["close-relay-and-verify-503", "retire-only-owned-projection-and-role",
+                  "remove-exact-relay-and-namespace-routes", "restore-probe-rules-atomically",
+                  "remove-original-host-table", "verify-original-engine-teardown"])
