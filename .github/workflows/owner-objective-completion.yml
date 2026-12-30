@@ -2,6 +2,9 @@ name: Owner Objective Completion
 on:
   pull_request:
     paths:
+      - 'tools/partner_preprod_native_launch.py'
+      - 'tools/tests/test_partner_preprod_*.py'
+      - 'deploy/graph-preprod/**'
       - 'tools/*objective*'
       - 'tools/tests/test_*objective*'
       - 'tools/tests/prior_verifier_cases.py'
@@ -89,6 +92,76 @@ jobs:
         run: |
           python -B -m pytest -q implementation/runtime_service/tests/test_universal*.py implementation/runtime_service/tests/test_owner_objective*.py implementation/runtime_service/tests/test_native_objective_executor.py implementation/runtime_service/tests/test_shared_native_approval_boundary.py implementation/runtime_service/tests/test_current_native_registration.py implementation/runtime_service/tests/test_native_approval_readback.py implementation/runtime_service/tests/test_authority_grant*.py implementation/runtime_service/tests/test_native_ticket_core_release.py implementation/runtime_service/tests/test_native_production_profiles.py implementation/runtime_service/tests/test_ticket_worker_policy_readback.py implementation/runtime_service/tests/test_json_external_selection_validation.py
           node --test infrastructure/jason-teams-gateway/test/objective-approval-route.test.mjs
+      - name: Verify isolated Graph engine on the disposable runner
+        if: github.event_name == 'pull_request' && runner.environment == 'github-hosted'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if git diff --quiet "$BASE_SHA" HEAD -- deploy/graph-preprod tools/partner_preprod_native_launch.py 'tools/tests/test_partner_preprod_*.py'; then
+            exit 0
+          fi
+          export PYTHONPATH="$PWD:$PWD/tools:$PWD/implementation:$PWD/implementation/runtime_service/src:$PWD/implementation/mcp_service/src"
+          python -B -m pytest -q tools/tests/test_partner_preprod_*.py
+          # A fresh, disconnected network namespace. No provider access,
+          # application image, credentials, approval or live Jason deployment.
+          test "$RUNNER_OS" = Linux
+          test ! -e /opt/jason-preprod
+          test ! -e /run/jason-graph-engine
+          test ! -e /run/netns/jason-graph-preprod
+          test ! -e /run/systemd/system/jason-graph-engine.service
+          config=deploy/graph-preprod/daemon.json
+          unit=deploy/graph-preprod/jason-graph-engine.service
+          dockerd --validate --config-file="$config"
+          systemd-analyze verify "$PWD/$unit"
+          read -r uid gid mode < <(stat -c '%u %g %a' /opt)
+          sudo -n ip netns add jason-graph-preprod
+          cleanup_engine_fixture() {
+            sudo -n systemctl stop jason-graph-engine.service || true
+            sudo -n chown "$uid:$gid" /opt
+            sudo -n chmod "$mode" /opt
+            sudo -n ip netns delete jason-graph-preprod
+          }
+          trap cleanup_engine_fixture EXIT
+          sudo -n ip -n jason-graph-preprod link set lo up
+          # Match Jason's Root-owned ancestors on this disposable runner only.
+          stat -c '%n %u:%g %a' /opt
+          sudo -n chown root:root /opt
+          sudo -n chmod 0755 /opt
+          sudo -n install -d -m 0700 /opt/jason-preprod /opt/jason-preprod/engine /opt/jason-preprod/engine/data
+          sudo -n install -m 0400 "$config" /opt/jason-preprod/engine/daemon.json
+          sudo -n install -m 0644 "$unit" /run/systemd/system/jason-graph-engine.service
+          sudo -n systemctl daemon-reload
+          sudo -n systemctl start jason-graph-engine.service || {
+            sudo -n journalctl -u jason-graph-engine.service -n 40 --no-pager
+            exit 1
+          }
+          sudo -n systemctl is-active jason-graph-engine.service
+          sudo -n namei -l /opt/jason-preprod/engine/data /run/jason-graph-engine/docker.sock /run/netns/jason-graph-preprod
+          # Exercise the real peer, namespace, engine ID, dedicated bridge and
+          # pin checks. Only the ephemeral runner has these synthetic inputs.
+          sudo -n env PYTHONPATH="$PYTHONPATH" "$(command -v python)" -B - <<'PY'
+          from tools import partner_preprod_native_launch as pilot
+          import subprocess
+          from datetime import datetime, timezone, timedelta
+          pilot._engine_window((datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat())
+          pin = pilot.engine_fingerprint()
+          assert len(pin) == 64
+          assert pilot.engine_fingerprint() == pin
+          subprocess.run(pilot.ENGINE_PREFIX + ("network", "create", "--subnet",
+              "172.29.80.0/24", pilot.NETWORK), env=pilot.ENGINE_ENV, check=True, timeout=15)
+          host = pilot.RootPartnerHost({})
+          host._engine_pin = pin
+          assert pilot.network_fingerprint(host._docker_rows("network", "inspect", pilot.NETWORK))
+          host._engine_pin = "0" * 64
+          try:
+              host._docker_rows("network", "inspect", pilot.NETWORK)
+          except PermissionError as exc:
+              assert "REVIEWED_ENGINE_REQUIRED" in str(exc)
+          else:
+              raise AssertionError("wrong engine pin accepted")
+          PY
       - name: Disposable UID0 native receipts and path defenses
         shell: bash
         run: |

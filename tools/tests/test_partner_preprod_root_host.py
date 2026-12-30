@@ -194,6 +194,7 @@ def _unit_host(writable=None, **changes):
 
 def test_fixed_executor_keeps_isolated_inputs_host_read_only():
     _unit_host()._unit()
+    _unit_host("/etc/jason-owner-release")._unit()
 
 
 @pytest.mark.parametrize("extra", ["/", "/opt", "/opt/jason-preprod",
@@ -212,9 +213,10 @@ def test_executor_keeps_existing_sandbox_protections(properties):
         _unit_host(**properties)._unit()
 
 
-@pytest.mark.parametrize("paths", ["/etc/jason-owner-release", "/run/docker.sock",
+@pytest.mark.parametrize("paths", ["/etc/jason-owner-release /run/jason-graph-engine",
+    "/etc/jason-owner-release /opt/jason-preprod/engine", "/run/docker.sock",
     "etc/jason-owner-release /run/docker.sock"])
-def test_executor_requires_existing_ledger_and_fixed_socket(paths):
+def test_executor_requires_ledger_and_no_engine_writes(paths):
     with pytest.raises(PermissionError):
         _unit_host(paths)._unit()
 
