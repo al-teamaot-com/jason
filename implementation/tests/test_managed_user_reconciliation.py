@@ -1,6 +1,7 @@
 """Synthetic same-day Graph and Autotask reconciliation; no provider access."""
 from dataclasses import replace
 from datetime import date
+from uuid import UUID
 from copy import deepcopy
 import pytest
 
@@ -38,6 +39,8 @@ def test_optional_contact_review_never_infers_billing_or_exposes_addresses(evide
     contacts[1]["email"] = "absent@example.invalid"
     contacts[2]["email"] = "u1@example.invalid"
     users = evidence["microsoft"].data["users"][0]["value"]
+    for index, user in enumerate(users, start=1):
+        user["id"] = str(UUID(int=index))
     users[4]["assignedLicenses"] = []
     evidence["microsoft"].data["subscribedSkus"][0]["value"][0]["consumedUnits"] = 4
     summary = reconcile_managed_users(SCOPE, DAY, **evidence)
@@ -46,17 +49,22 @@ def test_optional_contact_review_never_infers_billing_or_exposes_addresses(evide
     review = r.pop("contact_review")
     assert summary == r and r["desired_units"] == 2 and r["write_authority"] is False
     assert "@example" not in repr(review)
-    assert dict(user_ids=["4"], contact_ids=[10], supported_ids=[10],
+    assert dict(user_ids=[users[4]["id"]], contact_ids=[10], supported_ids=[10],
                 flags=["disabled", "unlicensed"]) in review
     assert dict(user_ids=[], contact_ids=[20], supported_ids=[20], flags=["no_matching_upn"]) in review
-    assert any(x["user_ids"] == ["1"] and "licensed_member_without_support_link" in x["flags"]
+    assert any(x["user_ids"] == [users[1]["id"]] and "licensed_member_without_support_link" in x["flags"]
                for x in review)
     contacts[1]["email"] = contacts[0]["email"].lower()
     ambiguous = reconcile_managed_users(SCOPE, DAY, compare_contacts=True, **evidence)["contact_review"]
-    assert dict(user_ids=["4"], contact_ids=[10, 20], supported_ids=[10, 20],
+    assert dict(user_ids=[users[4]["id"]], contact_ids=[10, 20], supported_ids=[10, 20],
                 flags=["ambiguous_address"]) in ambiguous
     contacts[0]["company_id"] = 99
     assert reconcile_managed_users(SCOPE, DAY, compare_contacts=True, **evidence)["contact_review"] is None
+    contacts[0]["company_id"] = SCOPE.company
+    users[0]["id"] = "invalid@example.invalid"
+    denied = reconcile_managed_users(SCOPE, DAY, compare_contacts=True, **evidence)
+    assert denied["contact_review"] is None and denied["desired_units"] is None
+    assert "@example" not in repr(denied)
 
 
 def test_contact_association_drives_proposal_not_licensed_seats(evidence):

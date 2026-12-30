@@ -550,6 +550,10 @@ def reconcile_managed_users(scope, as_of, *, microsoft=None, autotask=None, comp
 
     def license_counts(data):
         _, _, people = graph(data, include_unlicensed=compare_contacts)
+        if compare_contacts:
+            # The optional ID-only report cannot trust arbitrary adapter strings.
+            for person in people:
+                require(canonical_uuid(person["id"]) == person["id"])
         licensed = [p for p in people if p["skus"]]
         return len(licensed), sum(p["enabled"] and p["kind"] == "Member" for p in licensed), people
 
