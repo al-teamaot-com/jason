@@ -122,6 +122,7 @@ def test_registry_matches_connector_capabilities() -> None:
         "it_glue.entity.query",
         "it_glue.user.search",
         "it_glue.user.document_authorization.get",
+        "it_glue.group.membership.get",
         "it_glue.organization.get",
         "it_glue.configuration.search",
         "it_glue.flexible_asset.search",
@@ -425,3 +426,15 @@ def test_internal_user_search_requires_email(email):
 def test_internal_user_authorization_requires_positive_id(user_id):
     with pytest.raises(ValueError):
         resolve_operation("it_glue.user.document_authorization.get", {"user_id": user_id})
+
+
+def test_internal_it_glue_group_membership_read():
+    assert resolve_operation("it_glue.group.membership.get", {"group_id": 8}) == (
+        "GET", "/groups/8", {"include": "users,organizations,resource_type_restrictions"}
+    )
+
+
+@pytest.mark.parametrize("group_id", [0, -1, True, None, "invalid"])
+def test_group_membership_requires_positive_group_id(group_id):
+    with pytest.raises(ValueError):
+        resolve_operation("it_glue.group.membership.get", {"group_id": group_id})

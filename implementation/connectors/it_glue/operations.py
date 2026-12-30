@@ -46,6 +46,11 @@ IT_GLUE_OPERATIONS: Mapping[str, OperationDefinition] = {
         path_arguments=("user_id",),
         static_parameters={"check_authorization": "Document"},
     ),
+    "it_glue.group.membership.get": OperationDefinition(
+        method="GET", path_template="/groups/{group_id}",
+        path_arguments=("group_id",),
+        static_parameters={"include": "users,organizations,resource_type_restrictions"},
+    ),
     "it_glue.organization.get": OperationDefinition(
         method="GET",
         path_template="/organizations/{organization_id}",
@@ -117,6 +122,10 @@ def resolve_operation(
         email = arguments.get("email")
         if not isinstance(email, str) or not email.strip() or "@" not in email:
             raise ValueError("A valid requester email is required")
+    if capability == "it_glue.group.membership.get":
+        group_id = arguments.get("group_id")
+        if isinstance(group_id, bool) or not str(group_id).isdigit() or int(group_id) < 1:
+            raise ValueError("A valid IT Glue group ID is required")
     if capability == "it_glue.user.document_authorization.get":
         user_id = arguments.get("user_id")
         if isinstance(user_id, bool) or not str(user_id).isdigit() or int(user_id) < 1:
