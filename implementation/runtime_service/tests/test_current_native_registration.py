@@ -216,10 +216,7 @@ def test_prepare_rejects_missing_or_unadmitted_scope_selector_before_root_call(v
     assert not calls
 
 
-@pytest.mark.parametrize("same_source", [False, True])
-@pytest.mark.parametrize("select_current", [False, True])
-def test_existing_native_issue_reaches_real_shared_plan_and_original_signed_teams_callback(
-        tmp_path, same_source, select_current):
+def native_issue_case(tmp_path, same_source=False, select_current=True):
     from dataclasses import replace
     from kernel.identity_authority import AuthorityGrant, IdentityRecord, PermissionMode
     from orchestrator.teams_identity_binding import MicrosoftIdentityBinding
@@ -228,8 +225,9 @@ def test_existing_native_issue_reaches_real_shared_plan_and_original_signed_team
     from jason_runtime.universal_teams_approval import build_universal_teams_approval_runtime, UniversalApprovalPolicyFile
     from test_shared_native_approval_boundary import DisposableRoot
     from test_universal_plan_issuance import Delivery
-    from test_universal_teams_approval_runtime import setup, NOW, signed, click
+    from test_universal_teams_approval_runtime import setup, NOW
 
+    now = [NOW]
     env=setup(tmp_path)
     name="release.approval.maintenance.refresh"
     env.identities.put(IdentityRecord(SERVICE,"service","aot"))
@@ -275,16 +273,16 @@ def test_existing_native_issue_reaches_real_shared_plan_and_original_signed_team
                 return deepcopy(review_result)
             return super().call(operation,**kwargs)
     root=Root()
-    boundary=NativeApprovalBoundary(root,lambda:NOW,((name,"2.0.0"),),SERVICE,policy.digest())
+    boundary=NativeApprovalBoundary(root,lambda:now[0],((name,"2.0.0"),),SERVICE,policy.digest())
     authority=env.handler.service.teams_flow.resume_bridge.authority
     h=build_universal_teams_approval_runtime(mode="enforced",database_path=tmp_path/"plans.db",
         policy_path=env.policy,bindings=env.bindings,identities=env.identities,grants=env.grants,
         formal_approvals=env.approvals,authority=authority,authenticator=env.handler.evidence_verifier.authenticator,
         allowed_machine_identities=frozenset({"registered-gateway"}),orchestrator=env.provider,
-        governed_execution_ledger=env.execution_ledger,clock=lambda:NOW,capabilities=caps)
+        governed_execution_ledger=env.execution_ledger,clock=lambda:now[0],capabilities=caps)
     h=replace(h,native_boundary=boundary)
     ordinary=Delivery()
-    issuer=UniversalPlanIssuer(h,h.policy,authority,caps,env.bindings,ordinary,clock=lambda:NOW,native_boundary=boundary)
+    issuer=UniversalPlanIssuer(h,h.policy,authority,caps,env.bindings,ordinary,clock=lambda:now[0],native_boundary=boundary)
     env.handler=replace(h,issuer=issuer)
     app=SimpleNamespace(universal_approval_handler=env.handler)
     def request():
@@ -292,6 +290,15 @@ def test_existing_native_issue_reaches_real_shared_plan_and_original_signed_team
             return request_reviewed(app, component="approval-infrastructure", candidate="a"*40)
         return issue(app, component="approval-infrastructure", scope="c"*64, request_id="a"*32)
 
+    return request, env, root, ordinary, now
+
+
+@pytest.mark.parametrize("same_source", [False, True])
+@pytest.mark.parametrize("select_current", [False, True])
+def test_existing_native_issue_reaches_real_shared_plan_and_original_signed_teams_callback(
+        tmp_path, same_source, select_current):
+    from test_universal_teams_approval_runtime import signed, click
+    request, env, root, ordinary, _ = native_issue_case(tmp_path, same_source, select_current)
     result = request()
     assert root.reads == (2 if select_current else 1)
     identifier=result["approval_id"]
@@ -590,3 +597,52 @@ def test_original_v1_signed_first_trust_requires_distinct_protected_source_sha()
     foreign_action = dict(args, action_id="UNREGISTERED-ROOT-MUTATION")
     with pytest.raises(PermissionError):
         validate_reviewed_contract_arguments(contract, foreign_action)
+
+
+@pytest.mark.parametrize("during_stage", [False, True])
+def test_native_deadline_never_moves_and_expired_cards_are_not_sent(tmp_path, during_stage):
+    from datetime import timedelta
+    from jason_runtime.native_objective_issuance import TTL
+    request, env, root, ordinary, now = native_issue_case(tmp_path)
+    deadline = now[0] + timedelta(seconds=TTL)
+    if during_stage:
+        stage = root.stage
+        def delayed_stage(**kwargs):
+            result = stage(**kwargs)
+            now[0] = deadline
+            return result
+        root.stage = delayed_stage
+        with pytest.raises(ValueError, match="already expired"):
+            request()
+    else:
+        first = request()
+        now[0] = deadline - timedelta(microseconds=1)
+        assert request()["status"] == "awaiting_approval"
+        now[0] = deadline
+        assert first["approval_id"] in root.delivered
+    retry = request()
+    assert retry["status"] == "expired" and retry["reissued"] is False
+    assert env.handler.proposals.require(retry["approval_id"]).scope.expires_at == deadline
+    assert len(root.delivered) == int(not during_stage)
+    assert not root.admitted and not ordinary.requests and not env.provider.calls
+
+
+def test_same_native_request_racing_for_delivery_keeps_one_card(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    request, env, root, ordinary, _ = native_issue_case(tmp_path)
+    # Both issuers have persisted identical material and seen no pending card.
+    barrier = Barrier(2)
+    record = env.handler.requests.record_progress
+    def simultaneous(*args, **kwargs):
+        if kwargs["state"] == "awaiting_approval":
+            barrier.wait(timeout=10)
+        return record(*args, **kwargs)
+    monkeypatch.setattr(env.handler.requests, "record_progress", simultaneous)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: request(), range(2)))
+    assert len({r["approval_id"] for r in results}) == 1
+    assert sum(r.get("delivered") is True for r in results) == 1
+    assert sum(r.get("reissued") is False for r in results) == 1
+    assert len(root.delivered) == 1 and request()["reissued"] is False
+    assert not root.admitted and not ordinary.requests and not env.provider.calls

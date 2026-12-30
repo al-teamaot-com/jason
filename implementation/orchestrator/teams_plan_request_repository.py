@@ -165,18 +165,21 @@ class PlanRequestRepository:
         return self.steps(approval_id)[0]
 
     def steps(self, approval_id: str) -> tuple[OrchestrationRequest, ...]:
-        payload = self._payload(approval_id)
+        return self._restore_steps(self._payload(approval_id))
+
+    def _restore_steps(self, payload: dict) -> tuple[OrchestrationRequest, ...]:
         if payload['scope']['policy_digest'] != self.current_policy_digest:
             raise PermissionError('approval policy changed')
         return tuple(_restore(m) for m in payload['requests'])
 
-    def verify_proposal(self, proposal: ServerOwnedPlanProposal) -> None:
+    def verify_proposal(self, proposal: ServerOwnedPlanProposal) -> tuple[OrchestrationRequest, ...]:
+        """Verify scope and steps from the same read and return those exact steps."""
         payload = self._payload(proposal.approval_id)
-        requests = self.steps(proposal.approval_id)
+        requests = self._restore_steps(payload)
         if (payload['scope'] != scope_material(proposal.scope)
                 or plan_fingerprint(requests, proposal.scope) != proposal.plan_fingerprint):
             raise PermissionError('stored plan material changed after proposal')
-
+        return requests
 
     def record_closeout(self, approval_id, execution_id, *, binding, state, now):
         """An idempotent local-effect receipt, never an execution authorization."""
@@ -402,7 +405,8 @@ class PlanRequestRepository:
 
     def record_progress(self, approval_id: str, *, state: str, now: datetime,
                         completed_steps: int = 0, current_execution_id: str | None = None,
-                        reason_code: str | None = None, preserve_completed: bool = False) -> None:
+                        reason_code: str | None = None, preserve_completed: bool = False,
+                        only_if_absent: bool = False) -> bool | None:
         if state not in {'awaiting_approval','approved','running','completed','denied','blocked','indeterminate'}:
             raise ValueError('invalid approval progress state')
         if now.tzinfo is None:
@@ -412,10 +416,20 @@ class PlanRequestRepository:
             reason_code=reason_code),sort_keys=True)
         with sqlite3.connect(self.path) as db:
             db.execute('BEGIN IMMEDIATE')
-            if preserve_completed:
+            if only_if_absent:
+                # One initial delivery attempt per ID, including across processes.
+                return db.execute('INSERT INTO universal_plan_progress VALUES (?,?,?) '
+                                  'ON CONFLICT(approval_id) DO NOTHING',
+                                  (approval_id,state,payload)).rowcount == 1
+            delivery_failure = (state == 'blocked' and isinstance(reason_code, str)
+                                and reason_code.startswith('approval_delivery_'))
+            if preserve_completed or delivery_failure:
                 prior = db.execute('SELECT state FROM universal_plan_progress WHERE approval_id=?',
                                    (approval_id,)).fetchone()
-                if prior is not None and prior[0] == 'completed':
+                # A late transport error cannot erase a terminal result or
+                # relabel an uncertain effect as a delivery-only failure.
+                if prior and (prior[0] == 'completed' or (
+                        delivery_failure and prior[0] in {'denied','indeterminate','blocked'})):
                     return
             if state == 'approved':
                 prior = db.execute(

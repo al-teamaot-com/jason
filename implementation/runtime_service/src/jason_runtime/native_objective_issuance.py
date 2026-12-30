@@ -348,8 +348,9 @@ def issue(app, *, component, scope, request_id, expected_profile_sha256=None):
         raise PermissionError("exact native component and scope required")
     admitted_component_contract(boundary, component)
     progress = handler.requests.progress(approval_id)
-    pending = (handler.service.teams_flow.approval_service.repository.get(approval_id)
-               if progress is None else None)
+    delivery_pending = (progress is None or progress["state"] == "awaiting_approval" or (
+        progress["state"] == "blocked" and str(progress.get("reason_code")).startswith("approval_delivery_")))
+    pending = handler.service.teams_flow.approval_service.repository.get(approval_id) if delivery_pending else None
     if progress is not None or pending is not None:
         retained = handler.requests.steps(approval_id)
         if not retained or any(s.arguments.get("component_id") != component
@@ -359,6 +360,13 @@ def issue(app, *, component, scope, request_id, expected_profile_sha256=None):
                 s.arguments.get("native_profile_sha256") != expected_profile_sha256 for s in retained):
             raise PermissionError("retained native review changed")
         status = progress["state"] if progress is not None else pending.status.value
+        if delivery_pending:
+            if pending is not None and pending.status.value in {"denied", "expired", "cancelled", "changes_requested"}:
+                status = pending.status.value
+            elif pending is None or pending.status.value == "pending":
+                deadline = pending.expires_at if pending else handler.proposals.require(approval_id).scope.expires_at
+                if issuer.clock() >= deadline:
+                    status = "expired"
         return {"approval_id": approval_id, "status": status, "reissued": False}
     # Never issue from the selection read. Recheck the whole profile before reserving a request.
     profile, digest, steps = review(boundary, component, scope)

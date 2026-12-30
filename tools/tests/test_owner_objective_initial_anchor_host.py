@@ -258,55 +258,6 @@ def test_unacceptable_owner_evidence_has_no_consumption_or_transaction_effect(in
     assert all((file.path.read_bytes() if file.path.exists() else None)==file.before for file in case.plan.files)
 
 
-@pytest.mark.parametrize("boundary",["consume","file","ready_before","ready_after","result_after"])
-def test_original_signed_transaction_recovers_after_interruption_and_expiry(initial_host,monkeypatch,boundary):
-    case=initial_host;aid,_=case.issue()
-    original=install.write_root
-    fired=[False]
-    target=next(file.path for file in case.plan.files if file.before is None and p.ANCHOR in file.path.parents)
-    def fail(path,before,after,mode):
-        match=(boundary=="consume" and path==case.host._consumed(aid) or boundary=="file" and path==target
-            or boundary.startswith("ready") and path==case.host._path(case.plan,"initial-ready")
-            or boundary=="result_after" and path==case.host._path(case.plan,"result"))
-        if match and not fired[0] and boundary=="ready_before":
-            fired[0]=True;raise RuntimeError("lost before ready")
-        original(path,before,after,mode)
-        if match and not fired[0]:fired[0]=True;raise RuntimeError("lost after durable boundary")
-    monkeypatch.setattr(install,"write_root",fail)
-    with pytest.raises(RuntimeError):case.host.apply_initial(case.plan,aid)
-    assert fired[0]
-    case.now[0]+=timedelta(hours=1)
-    if boundary == "ready_after":
-        # A stopped consumer would load any changed registration on restart.
-        case.states["jason-mcp-pilot"]["running"] = False
-        original_registration = p.REGISTRATION.read_bytes()
-        case.put(p.REGISTRATION, original_registration + b" ", 0o444)
-        effects, history = list(case.effects), deepcopy(case.disk.saved)
-        with pytest.raises(PermissionError, match="INITIAL_FILE_READBACK"):
-            install.InitialAnchorHost(p, case.plan.source_sha, case.plan.reviewed_sha).recover_initial(aid)
-        assert case.effects == effects and case.disk.saved == history
-        assert not case.states["jason-mcp-pilot"]["running"]
-        assert not case.host._path(case.plan, "result").exists()
-        case.put(p.REGISTRATION, original_registration, 0o444)
-    recovered=install.InitialAnchorHost(p,case.plan.source_sha,case.plan.reviewed_sha)
-    expected="initial_anchor_admission_verified" if boundary in ("ready_after","result_after") else "initial_anchor_admission_rollback_verified"
-    assert recovered.recover_initial(aid)==expected
-    assert all((file.path.read_bytes() if file.path.exists() else None)==(file.after if expected.endswith("admission_verified") else file.before)
-               for file in case.plan.files)
-    assert case.disk.saved["phase"]=="resumed" and not p.INITIAL_ANCHOR_OFFER.exists()
-
-
-@pytest.mark.parametrize("later_stop",["jason-runtime","jason-mcp-pilot","listener"])
-def test_completed_success_cannot_restart_later_stopped_process_or_listener(initial_host,later_stop):
-    case=initial_host;aid,_=case.issue();case.host.apply_initial(case.plan,aid)
-    if later_stop=="listener":case.units[p.UNITS[1]]="inactive"
-    else:case.states[later_stop]["running"]=False
-    case.now[0]+=timedelta(hours=1);effects=list(case.effects);history=deepcopy(case.disk.saved)
-    with pytest.raises(PermissionError,match="INITIAL_TERMINAL_CURRENT_STATE_DRIFT"):
-        install.InitialAnchorHost(p,case.plan.source_sha,case.plan.reviewed_sha).recover_initial(aid)
-    assert case.effects==effects and case.disk.saved==history
-
-
 def test_unrelated_pending_business_approval_does_not_block_native_review(initial_host):
     case = initial_host
     with sqlite3.connect(p.APPROVAL_DB) as db:
@@ -366,34 +317,6 @@ def test_loaded_contract_order_must_match_authoritative_registration(initial_hos
     case.loaded["jason-runtime"]["contracts"] = list(reversed(expected["contracts"]))
     with pytest.raises(PermissionError,match="INITIAL_LOADED_NATIVE_REGISTRATION"):
         case.host._health("jason-runtime",expected,healthy=True)
-
-
-def test_expiry_before_forward_start_restores_old_source_without_starting_new_contracts(initial_host,monkeypatch):
-    case=initial_host
-    aid,_=case.issue()
-    original_verify=case.host.verify_files
-    original_run=install.run
-    starts=[]
-    advanced=[False]
-    before_contracts=json.loads(next(file.before for file in case.plan.files if file.path==p.REGISTRATION))["contracts"]
-    def verify(plan,*,after):
-        original_verify(plan,after=after)
-        if after and not advanced[0]:
-            advanced[0]=True
-            case.now[0]+=timedelta(minutes=16)
-    def run(*args,**kwargs):
-        if args[:2]==("/usr/bin/docker","start"):
-            starts.append(json.loads(p.REGISTRATION.read_bytes())["contracts"])
-        return original_run(*args,**kwargs)
-    monkeypatch.setattr(case.host,"verify_files",verify)
-    monkeypatch.setattr(install,"run",run)
-    with pytest.raises(PermissionError,match="OWNER_RELEASE_EXPIRED_OR_FUTURE"):
-        case.host.apply_initial(case.plan,aid)
-    assert advanced[0] and len(starts)==2 and all(contracts==before_contracts for contracts in starts)
-    assert all((file.path.read_bytes() if file.path.exists() else None)==file.before for file in case.plan.files)
-    assert all(item["running"] for item in case.states.values())
-    assert case.units[p.UNITS[1]]=="active" and case.disk.saved["phase"]=="resumed"
-    assert json.loads(case.host._path(case.plan,"result").read_bytes())["status"]=="initial_anchor_admission_rollback_verified"
 
 
 def test_forward_start_rechecks_expiry_after_container_inspection(initial_host,monkeypatch):

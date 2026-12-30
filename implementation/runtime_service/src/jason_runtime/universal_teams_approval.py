@@ -251,11 +251,13 @@ class UniversalTeamsApprovalInteractionFlow:
                 and isinstance(progress.get('reason_code'), str)
                 and progress['reason_code'].startswith('approval_delivery_')):
             raise PermissionError('Teams card delivery remains unverified; plan authorization blocked')
-        original = self.requests.require(approval_id)
         proposal = self.proposals.require(approval_id)
+        if proposal.approval_id != approval_id:
+            raise PermissionError('stored proposal does not match the issued card')
         now = self.clock()
-        # Require exact immutable, server-owned request fingerprint before consumption.
-        self.requests.verify_proposal(proposal)
+        # Use exactly the steps covered by the verified fingerprint.
+        steps = self.requests.verify_proposal(proposal)
+        original = steps[0]
         principal = self.evidence_verifier.verify(token)
         response = self.service.teams_flow.ingress.accept_verified_interaction(
             principal=principal, payload={'approval_id': approval_id, 'decision': decision,
@@ -269,7 +271,7 @@ class UniversalTeamsApprovalInteractionFlow:
             if (self.policy is None or not self.policy.is_registry_policy()
                     or original.requester_kind != 'human'
                     or original.permission_mode != 'execute'
-                    or len(self.requests.steps(approval_id)) != 1
+                    or len(steps) != 1
                     or response.approver_identity_id not in self.policy.candidates(
                         organization_id=original.organization_id,
                         capability=original.capability_name,
@@ -277,7 +279,7 @@ class UniversalTeamsApprovalInteractionFlow:
                         requested_mode=original.permission_mode)):
                 raise PermissionError('requester cannot approve their own universal plan')
         # The human must be authorized for every reviewed step, not just the first.
-        for step in self.requests.steps(approval_id):
+        for step in steps:
             if self.policy is not None:
                 self.policy.assert_request_allowed(step, required=step.requester_kind == 'service', pinned=True)
             elif step.requester_kind == 'service':
@@ -289,10 +291,9 @@ class UniversalTeamsApprovalInteractionFlow:
                 raise PermissionError('approver lacks current authority for a reviewed plan step')
         # Check the same immutable policy and request again after the live
         # checks. An atomic config replacement cannot silently authorize a vote.
-        self.requests.verify_proposal(proposal)
+        checked_steps = self.requests.verify_proposal(proposal)
         from .native_approval_boundary import requires_native_enrollment
-        native = requires_native_enrollment(self.requests.steps(approval_id),
-                    getattr(self.policy, "capabilities", None))
+        native = requires_native_enrollment(checked_steps, getattr(self.policy, "capabilities", None))
         if native and self.native_boundary is None:
             raise PermissionError("native approval enrollment is not installed")
         if native and decision == "approve":
