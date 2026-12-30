@@ -64,7 +64,7 @@ from connectors.it_glue.operations import (
             },
             "/organizations/42/relationships/documents",
             {
-                "filter[document_folder_id]": None,
+                "filter[document_folder_id]": "null",
                 "page[number]": 2,
                 "page[size]": 25,
             },
@@ -364,3 +364,37 @@ def test_generic_query_rejects_invalid_page_number(
                 "page_number": page_number,
             },
         )
+
+
+def test_document_null_folder_filter_reaches_http_request(monkeypatch):
+    from urllib.parse import parse_qs, urlsplit
+    from connectors.core import http_transport
+    from connectors.core.http_transport import UrlLibJsonHttpTransport
+
+    observed = []
+    class Response:
+        headers = {}
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        def read(self):
+            return b'{"data": []}'
+
+    def send(request, timeout):
+        observed.append(parse_qs(urlsplit(request.full_url).query))
+        return Response()
+
+    monkeypatch.setattr(http_transport, "urlopen", send)
+    transport = UrlLibJsonHttpTransport()
+    for filters in ({"document_folder_id": None}, {"document_folder_id": 0}, {}):
+        method, path, params = resolve_operation(
+            "it_glue.document.search", {"organization_id": 42, "filters": filters}
+        )
+        transport.request(method=method, url="https://example.invalid" + path,
+                          headers={}, params=params)
+    assert observed == [
+        {"filter[document_folder_id]": ["null"]},
+        {"filter[document_folder_id]": ["0"]},
+        {},
+    ]
