@@ -196,8 +196,10 @@ def prepare_engine_deployment(*, candidate, reviewed, rollback, desired, binding
 # This is an administrator-led *review*, not a launch or a provider client.
 # Never infer trust from a private address. The caller must separately pin
 # the effective relay, local OpenBao mapping and DNS answers in the decision.
-def connected_review(engine, *, relay, gateway, overlay, uplink, bao, bao_bridge,
-                     resolvers, microsoft, certificate, image):
+def connected_review(engine, *, relay, gateway, overlay, relay_dev, uplink, bao, bao_bridge,
+                     resolvers, microsoft, certificate, image, prior_acl,
+                     generation, valid_from, valid_until, window_start):
+    from datetime import datetime, timedelta
     from ipaddress import IPv4Address
     from tools import provider_secret_provision as secrets
 
@@ -214,17 +216,23 @@ def connected_review(engine, *, relay, gateway, overlay, uplink, bao, bao_bridge
 
     require(isinstance(engine, EngineDeployment), "ENGINE_PLAN")
     require(len({overlay, uplink, bao_bridge, HOST_LINK, PEER_LINK}) == 5
-            and re.fullmatch(r"zt[a-z0-9]{8}", overlay)
+            and all(re.fullmatch(r"zt[a-z0-9]{8}", device) for device in (overlay, relay_dev))
             and re.fullmatch(r"en[a-z0-9]{1,13}", uplink)
             and re.fullmatch(r"br-[a-f0-9]{12}", bao_bridge), "REVIEWED_INTERFACES")
     require(len({relay, gateway, bao}) == 3 and all(
         address(x) in IPv4Network("10.0.0.0/8") for x in (relay, gateway))
         and address(relay) in IPv4Network(gateway + "/24", strict=False)
+        and not any(x.endswith((".0", ".255")) for x in (gateway, relay))
         and address(bao) in IPv4Network("172.16.0.0/12")
         and address(bao) not in SUBNET and address(bao) not in BRIDGE, "PRIVATE_PEERS")
     require(re.fullmatch(r"[0-9A-F]{40}", certificate) and certificate != "0"*40
             and re.fullmatch(r"sha256:[0-9a-f]{64}", image) and image != "sha256:"+"0"*64,
             "CERTIFICATE_AND_IMAGE")
+    require(generation == "sha1:" + certificate and all(
+        isinstance(t, datetime) and t.utcoffset() == timedelta(0)
+        for t in (valid_from, valid_until, window_start)) and
+        valid_from <= window_start and window_start + timedelta(hours=1) < valid_until,
+        "CERTIFICATE_WINDOW_OR_GENERATION")
     require(type(microsoft) is dict and set(microsoft) == {
         "login.microsoftonline.com", "graph.microsoft.com"}, "EXACT_MICROSOFT_HOSTS")
     dns = public(resolvers)
@@ -279,14 +287,22 @@ def connected_review(engine, *, relay, gateway, overlay, uplink, bao, bao_bridge
             and spec["secret_path"] == "secret/data/connectors/microsoft-graph/preproduction/group-read"
             and spec["role_name"] == spec["policy_name"] == "jason-microsoft-graph-preprod-group-read"
             and secrets.credential_permissions(provider) == (0, 0, 0o700, 0o600), "ISOLATED_PROFILE")
+    acl = secrets.provider_policy_text(provider)
+    require(prior_acl in ("absent", install.hash_bytes(acl.encode())), "CONFLICTING_ACL")
     routes = [[IP, "-n", NS, "route", "add", dest+"/32", "via", HOST, "dev", PEER_LINK]
               for dest in sorted([relay, bao, *dns, *https])]
     return dict(engine_probe_stage_sha256=engine.digest, image=image, microsoft=ms, resolvers=dns,
         host_nft=host, namespace_nft=namespace, routes=routes,
-        relay_source=relay, relay_route=[IP, "route", "add", PEER+"/32", "via", gateway],
+        relay_source=relay, relay_route=[IP, "route", "add", PEER+"/32", "via", gateway,
+                                         "dev", relay_dev, "src", relay],
         origin=pilot.PILOT_ORIGIN, upstream=f"http://{PEER}:18000",
         openbao_url=f"http://{bao}:8200", provider=provider, role=spec["role_name"],
-        acl=secrets.provider_policy_text(provider), certificate_thumbprint=certificate,
+        acl=acl, prior_acl=prior_acl, certificate_thumbprint=certificate,
+        generation=generation, valid_from=valid_from.isoformat(), valid_until=valid_until.isoformat(),
+        window_start=window_start.isoformat(),
+        on_failed_create=["verify-originally-absent-role-and-owned-issuance",
+                          "revoke-owned-accessor-and-deactivate-new-role-without-kv-deletion",
+                          "compare-acl-and-remove-only-if-new" if prior_acl == "absent" else "verify-unchanged-acl"],
         create_only=True, source=str(spec["credential_dir"]), projection=str(pilot.GRAPH_PROJECTION),
         readonly_files={"role-id": "role_id", "secret-id": "secret_id"},
         target_uid_gid=[1000, 1000], directory_mode="0700", file_mode="0600",

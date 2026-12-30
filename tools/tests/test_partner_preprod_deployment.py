@@ -8,6 +8,7 @@ import socket
 import subprocess
 import sys
 from contextlib import closing
+from datetime import datetime, timezone
 
 import pytest
 
@@ -231,7 +232,11 @@ def test_graph_deployment_on_disposable_runner():
 
 def _observations():
     # Only assigned to a disconnected simulated provider inside the runner.
-    return dict(relay="10.11.12.13", gateway="10.11.12.14", overlay="zt00000001",
+    return dict(generation="sha1:"+"B"*40, valid_from=datetime(2026,1,1,tzinfo=timezone.utc),
+                window_start=datetime(2026,1,2,tzinfo=timezone.utc),
+                valid_until=datetime(2026,1,3,tzinfo=timezone.utc),
+                relay="10.11.12.13", gateway="10.11.12.14", overlay="zt00000001",
+                relay_dev="zt00000002", prior_acl="absent",
                 uplink="enp1s1", bao="172.22.0.2", bao_bridge="br-000000000000",
                 resolvers=["9.9.9.9"], microsoft={"login.microsoftonline.com": ["1.1.1.1"],
                 "graph.microsoft.com": ["8.8.8.8"]}, certificate="B"*40, image="sha256:"+"a"*64)
@@ -245,6 +250,10 @@ def _review(**updates):
 def test_connected_scope():
     result = _review()
     assert all(not result[k] for k in ("grant", "admin_login", "production_docker", "launch"))
+    assert result["relay_route"][-4:] == ["dev", "zt00000002", "src", "10.11.12.13"]
+    existing = _review(prior_acl=install.hash_bytes(result["acl"].encode()))
+    assert existing["on_failed_create"][-1] == "verify-unchanged-acl"
+    assert result["on_failed_create"][-1] == "compare-acl-and-remove-only-if-new"
     assert len(result["routes"]) == 5 and all(row[5].endswith("/32") for row in result["routes"])
     assert "default" not in str(result["routes"]) and "flush" not in str(result)
     assert result["upstream"] == "http://172.30.81.2:18000"
@@ -257,7 +266,11 @@ def test_connected_scope():
 
 
 @pytest.mark.parametrize("bad", [
-    dict(overlay='zt12345678" drop'), dict(uplink="docker0"), dict(bao_bridge="lo"),
+    dict(window_start=datetime(2026,1,2)), dict(generation="wrong"),
+    dict(valid_until=datetime(2026,1,2,0,0,45,tzinfo=timezone.utc)),
+    dict(valid_from=datetime(2026,1,2,0,1,tzinfo=timezone.utc)),
+    dict(relay_dev="eth0"), dict(relay="10.11.12.255"), dict(gateway="10.11.12.0"),
+    dict(prior_acl="f"*64), dict(overlay='zt12345678" drop'), dict(uplink="docker0"), dict(bao_bridge="lo"),
     dict(bao="127.0.0.1"), dict(bao=deploy.HOST), dict(bao="172.30.82.2"),
     dict(relay="10.11.12.14"), dict(gateway="10.2.0.1"), dict(relay="10.11.12.0/24"),
     dict(resolvers=[]), dict(resolvers=["169.254.169.254"]), dict(resolvers=["1.1.1.1"]),
@@ -293,10 +306,10 @@ def _exercise_connected_rules():
             created.append(name)
             net(name, "link", "set", "lo", "up")
         wire(p, deploy.HOST_LINK, deploy.PEER_LINK, deploy.HOST, deploy.PEER, "/30")
-        wire(r, obs["overlay"], "relay0", obs["gateway"], obs["relay"], "/24")
+        wire(r, obs["overlay"], obs["relay_dev"], obs["gateway"], obs["relay"], "/24")
         wire(b, obs["bao_bridge"], "bao0", "172.22.0.1", obs["bao"], "/24")
         wire(w, obs["uplink"], "wan0", "192.0.2.1", "192.0.2.2", "/30")
-        net(r, "address", "add", "10.11.12.12/32", "dev", "relay0")
+        net(r, "address", "add", "10.11.12.12/32", "dev", obs["relay_dev"])
         for dest in ("1.1.1.1", "8.8.8.8", "9.9.9.9"):
             net(w, "address", "add", dest+"/32", "dev", "lo")
             net(h, "route", "add", dest+"/32", "via", "192.0.2.2")
@@ -310,6 +323,7 @@ def _exercise_connected_rules():
         for op in plan["routes"]:
             net(p, *op[3:])
         net(r, *plan["relay_route"][1:])
+        assert f'src {obs["relay"]}' in net(r, "route", "get", deploy.PEER).decode()
         for name in created:
             assert not net(name, "route", "show", "default").strip()
         def probe(server, client, dest, port, allowed, source="0.0.0.0", udp=False):

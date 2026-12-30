@@ -415,13 +415,14 @@ def test_pilot_missing_custody_denies_before_provider_call(monkeypatch):
                                     provider="autotask_readonly_preprod")
 
 
-@pytest.mark.parametrize("outcome", ["ok", "denied", "redirect", "incomplete", "revoke_denied"])
+@pytest.mark.parametrize("outcome", ["ok", "denied", "redirect", "incomplete", "revoke_denied", "cas_lost"])
 def test_isolated_graph_provision_to_revoke(tmp_path, monkeypatch, outcome):
     """Existing provisioning and HTTP resolver. No real key, account or provider."""
     import json
     import threading
     from http.server import BaseHTTPRequestHandler, HTTPServer
     from tools import provider_secret_provision as base
+    from tools import provider_secret_lifecycle as lifecycle
     from tools.partner_preprod_native_launch import check
     from connectors.core.contracts import ConnectorContext
     from connectors.core.openbao_secrets import (
@@ -445,14 +446,29 @@ def test_isolated_graph_provision_to_revoke(tmp_path, monkeypatch, outcome):
     monkeypatch.setattr(base, "api_request", api)
     kwargs = dict(address="http://unused.invalid", admin_token="fixture", provider=provider)
     values = {k:"test-"+k for k in spec["fields"]}
-    base.write_provider_secret(**kwargs, values=values)
-    assert issued[0] == (spec["secret_path"], {"data":values, "options":{"cas":0}})
-    assert base.configure_read_approle(**kwargs)["credentials_created"]
-    assert issued[1][1]["policy"] == base.provider_policy_text(provider)
-    role = issued[2][1]
+    versions = iter([0, 1 if outcome == "cas_lost" else 0])
+    monkeypatch.setattr(lifecycle.kv, "current_version", lambda *a: next(versions))
+    monkeypatch.setattr(base, "collect_values", lambda _: dict(values))
+    if outcome == "cas_lost":
+        with pytest.raises(base.ProvisionError, match="overwrite denied"):
+            lifecycle.create_or_update(**kwargs, action="create")
+        assert source.exists() and not projected.exists()
+        assert all(path != spec["secret_path"] for path, payload in issued)
+        # Only this fixture owns the newly created identity. Deactivation
+        # preserves KV and does not undo the ACL. Review that separately.
+        result = lifecycle.deactivate(**kwargs)
+        assert result["kv_history_preserved"] and not source.exists()
+        assert issued[-2][0].endswith("/secret-id-accessor/destroy")
+        assert issued[-1][0] == "auth/approle/role/"+spec["role_name"]
+        assert sum(path.startswith("sys/policies/") for path, _ in issued) == 1
+        return
+    assert lifecycle.create_or_update(**kwargs, action="create")["kv_version_written"] == 1
+    assert issued[-1] == (spec["secret_path"], {"data":values, "options":{"cas":0}})
+    assert issued[0][1]["policy"] == base.provider_policy_text(provider)
+    role = issued[1][1]
     assert role["token_policies"] == [spec["policy_name"]] and role["token_no_default_policy"]
     assert role["token_num_uses"] == 2 and role["token_explicit_max_ttl"] == "5m"
-    assert role["secret_id_ttl"] == issued[-1][1]["ttl"] == "1h"
+    assert role["secret_id_ttl"] == issued[-2][1]["ttl"] == "1h"
     assert check(source, lifecycle_artifacts=True)["ready"]
     projected.mkdir(mode=0o700)
     for name in ("role-id", "secret-id"):
