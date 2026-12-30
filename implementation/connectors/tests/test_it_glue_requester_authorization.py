@@ -66,3 +66,33 @@ def test_conflicting_or_malformed_active_state_denies():
     attrs = c.details["data"]["attributes"]
     attrs.update({"active": "false", "status": "active"})
     assert not check(c)
+
+
+def test_access_check_uses_existing_connector_and_read_only_routes():
+    from connectors.it_glue.connector import ItGlueConnector
+
+    fixture = Connector()
+
+    class Secrets:
+        def resolve(self, logical_name, context):
+            assert logical_name == "it_glue.readonly"
+            return {"api_key": "fixture"}
+
+    class Transport:
+        def __init__(self):
+            self.calls = []
+        def request(self, **kwargs):
+            self.calls.append(kwargs)
+            return fixture.found if len(self.calls) == 1 else fixture.details
+
+    class Audit:
+        def record(self, *args):
+            pass
+
+    transport = Transport()
+    connector = ItGlueConnector(secrets=Secrets(), transport=transport, audit=Audit())
+    assert check(connector)
+    assert [(c["method"], c["url"], c["params"]) for c in transport.calls] == [
+        ("GET", "https://api.itglue.com/users", {"filter[email]": "person@example.com"}),
+        ("GET", "https://api.itglue.com/users/7", {"check_authorization": "Document"}),
+    ]
