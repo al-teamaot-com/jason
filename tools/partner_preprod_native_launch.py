@@ -162,7 +162,7 @@ def prepare_runtime_launch(*, scope, launch, reviewed_launch, now):
     require(type(launch) is dict and launch == reviewed_launch
             and set(launch) == {"image", "bind_ipv4", "port", "openbao_url",
                                 "oauth_scope", "network", "runtime_config_sha256",
-                                "identity_boundary_sha256"},
+                                "identity_boundary_sha256", "engine_sha256"},
             "EXACT_REVIEWED_RUNTIME_REQUIRED")
     require(type(scope) is dict and scope.get("production_authority") is False
             and scope.get("provider_mutations_allowed") is False
@@ -204,7 +204,7 @@ def prepare_runtime_launch(*, scope, launch, reviewed_launch, now):
             "EXACT_EXISTING_OWNER_OAUTH_SCOPE_REQUIRED")
 
     require(all(isinstance(launch[k], str) and re.fullmatch(r"[0-9a-f]{64}", launch[k])
-                for k in ("runtime_config_sha256", "identity_boundary_sha256")),
+                for k in ("runtime_config_sha256", "identity_boundary_sha256", "engine_sha256")),
             "EXACT_CONFIG_AND_BOUNDARY_PINS_REQUIRED")
     def fingerprint(value):
         return sha256(json.dumps(value, sort_keys=True, separators=(",", ":"),
@@ -231,6 +231,7 @@ def prepare_runtime_launch(*, scope, launch, reviewed_launch, now):
     manifest = {
         "schema_version": "1.0", "action": "LAUNCH-EXACT-ISOLATED-PARTNER-PILOT",
         "scope_schema_id": "isolated-partner-pilot-launch-v1",
+        "engine_sha256": launch["engine_sha256"],
         "container": CONTAINER, "image": launch["image"], "pull": "never",
         "network": NETWORK, "host_bind": str(bind), "host_port": launch["port"],
         "container_port": 8000, "user": "1000:1000", "read_only": True,
@@ -401,7 +402,7 @@ def profile(plan):
     return ReviewedNativeProfile(
         COMPONENT, cfg["policy_digest"], "Launch exact isolated partner pilot",
         "One bounded read-only isolated Graph pilot, with exact "
-        "image, private relay bind, dedicated mounts and expiry. Scope=" + plan.digest,
+        "engine, image, private relay bind, dedicated mounts and expiry. Scope=" + plan.digest,
         "No production mount, provider write, standing credential, service restart "
         "or another container. On failure or expiry remove only the verified "
         "one-use pilot container bearing the original signed claim.",
@@ -467,7 +468,8 @@ def fixed_launch_argv(plan, reference, now):
          and m["container_port"] == 8000
          and re.fullmatch(r"sha256:[0-9a-f]{64}", m["image"]), "EXACT_ISOLATED_ORIGIN_IMAGE_BIND")
     seconds = remaining_seconds(plan, now)
-    args = ["/usr/bin/docker", "--host", "unix:///run/docker.sock", "run",
+    need(re.fullmatch(r"[0-9a-f]{64}", m.get("engine_sha256", "")), "ENGINE_PIN")
+    args = [*ENGINE_PREFIX, "run",
             "--rm", "--init", "--pull=never", "--name", m["container"],
             "--label", "com.teamaot.jason.isolated-claim=" + reference["claim_id"],
             "--label", "com.teamaot.jason.isolated-scope=" + plan.digest,
@@ -529,6 +531,83 @@ def execute_finite_launch(plan, *, pins, decision, host, clock=None):
                                  host.native_launch_readback(plan, r))
 
 
+# One fixed, privately provisioned endpoint. The signer binds the actual
+# engine instance, not just a pathname. Never start, configure or repair it.
+ENGINE_HOME = Path("/opt/jason-preprod/engine")
+ENGINE_CONFIG = ENGINE_HOME / "daemon.json"
+ENGINE_CONFIG_SHA256 = "0b6220f99add7ea716afbad61b45ca889252058454454beedb94422c4be6377a"
+ENGINE_SOCKET = Path("/run/jason-graph-engine/docker.sock")
+ENGINE_NETWORK = Path("/run/netns/jason-graph-preprod")
+ENGINE_PREFIX = ("/usr/bin/docker", "--host", "unix://" + str(ENGINE_SOCKET))
+ENGINE_ENV = {"PATH": "/usr/bin:/bin", "LANG": "C", "HOME": "/nonexistent"}
+
+
+def _engine_peer():
+    """Attest the socket and its Root peer before sending any Docker request."""
+    import socket, stat, struct
+    from tools import owner_objective_current_install as install
+
+    install.root_dir(ENGINE_SOCKET.parent)
+    install.root_dir(ENGINE_HOME / "data")
+    install.root_dir(ENGINE_NETWORK.parent)
+    need(stat.S_IMODE(ENGINE_SOCKET.parent.stat().st_mode) == 0o700
+         and digest(install.read(ENGINE_CONFIG, 0, 0o400, maximum=4096)) == ENGINE_CONFIG_SHA256,
+         "PRIVATE_ENGINE_CONFIGURATION")
+    meta = ENGINE_SOCKET.lstat()
+    need(stat.S_ISSOCK(meta.st_mode) and meta.st_uid == meta.st_gid == 0
+         and meta.st_nlink == 1 and stat.S_IMODE(meta.st_mode) in (0o600, 0o660),
+         "PRIVATE_ENGINE_SOCKET")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
+        peer.settimeout(2)
+        peer.connect(str(ENGINE_SOCKET))
+        pid, uid, gid = struct.unpack("3i", peer.getsockopt(
+            socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
+        need(uid == gid == 0 and pid > 1, "PRIVATE_ENGINE_OWNER")
+        proc = Path("/proc") / str(pid)
+        need((proc / "exe").samefile("/usr/bin/dockerd")
+             and (proc / "cmdline").read_bytes() == (
+                 "/usr/bin/dockerd\0--config-file=" + str(ENGINE_CONFIG) + "\0").encode(),
+             "PRIVATE_ENGINE_PROCESS")
+        net = proc / "ns/net"
+        need(not ENGINE_NETWORK.is_symlink() and net.samefile(ENGINE_NETWORK)
+             and not net.samefile("/proc/1/ns/net") and not net.samefile("/proc/self/ns/net")
+             and not (proc / "ns/mnt").samefile("/proc/1/ns/mnt")
+             and not (proc / "root/run/containerd").samefile("/run/containerd"),
+             "PRIVATE_ENGINE_NAMESPACES")
+        current = ENGINE_SOCKET.lstat()
+        need((current.st_dev, current.st_ino, current.st_ctime_ns) ==
+             (meta.st_dev, meta.st_ino, meta.st_ctime_ns), "PRIVATE_ENGINE_REPLACED")
+        return (pid, meta.st_dev, meta.st_ino, meta.st_ctime_ns, net.stat().st_ino)
+
+
+def engine_fingerprint():
+    """Read-only Root observation for the existing reviewed launch document."""
+    import subprocess
+    peer = _engine_peer()
+    info = subprocess.run(ENGINE_PREFIX + ("info", "--format", "{{.ID}} {{.DockerRootDir}}"),
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        env=dict(ENGINE_ENV), cwd="/", shell=False, check=False, timeout=5)
+    fields = info.stdout.decode("ascii").split()
+    need(info.returncode == 0 and len(fields) == 2
+         and re.fullmatch(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", fields[0])
+         and fields[1] == str(ENGINE_HOME / "data") and _engine_peer() == peer,
+         "PRIVATE_ENGINE_READBACK")
+    return digest(canonical([ENGINE_CONFIG_SHA256, peer, fields]))
+
+
+def _engine_call(pin, argv, timeout, *, quiet=False, runner=None):
+    """Shared fail-closed route for review, launch, readback and crash cleanup."""
+    import subprocess
+    need(isinstance(pin, str) and re.fullmatch(r"[0-9a-f]{64}", pin)
+         and argv[:3] == ENGINE_PREFIX and engine_fingerprint() == pin,
+         "REVIEWED_ENGINE_REQUIRED")
+    result = (runner or subprocess.run)(argv, stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL if quiet else subprocess.PIPE, stderr=subprocess.DEVNULL,
+        env=dict(ENGINE_ENV), cwd="/", shell=False, timeout=timeout, check=False)
+    need(engine_fingerprint() == pin, "REVIEWED_ENGINE_CHANGED")
+    return result
+
+
 class ExactDockerLease:
     """Concrete fixed Root process port. No CLI or authority of its own.
 
@@ -536,8 +615,7 @@ class ExactDockerLease:
     after the original signed decision and exact preflight. Tests inject an
     offline process runner; a checkout must never be executed as Root.
     """
-    PREFIX = ("/usr/bin/docker", "--host", "unix:///run/docker.sock")
-    ENV = {"PATH": "/usr/bin:/bin", "LANG": "C", "HOME": "/root"}
+    PREFIX = ENGINE_PREFIX
 
     def __init__(self, plan, reference, *, runner=None):
         import subprocess
@@ -546,12 +624,8 @@ class ExactDockerLease:
         self.runner = runner or subprocess.run
 
     def _call(self, argv, timeout, *, quiet=False):
-        import subprocess
-        output = subprocess.DEVNULL if quiet else subprocess.PIPE
-        return self.runner(tuple(argv), stdin=subprocess.DEVNULL,
-                           stdout=output, stderr=output,
-                           env=dict(self.ENV), cwd="/", shell=False,
-                           timeout=timeout, check=False)
+        return _engine_call(self.plan.manifest.get("engine_sha256"), argv, timeout,
+                            quiet=quiet, runner=self.runner)
 
     def _ids(self):
         result = self._call(self.PREFIX + ("container", "ls", "--all", "--no-trunc",
@@ -590,6 +664,9 @@ class ExactDockerLease:
         # Wrong publication prevents acceptance, not cleanup of a separately
         # proven claim-owned container on the bounded failure path.
         if verify_binding:
+            if row.get("State", {}).get("Running"):
+                need(set(row.get("NetworkSettings", {}).get("Networks", {})) == {NETWORK},
+                     "EXACT_CONTAINER_NETWORK")
             need(config.get("PortBindings") == binding
                  and (not row.get("State", {}).get("Running") or
                       row.get("NetworkSettings", {}).get("Ports") == binding),
@@ -710,13 +787,11 @@ class RootPartnerHost:
         from tools import owner_objective_maintenance_anchor as anchor
         self.pins, self.install, self.p, self.anchor = pins, install, p, anchor
         self._plan = None
+        self._engine_pin = None
 
     def _docker_rows(self, *args):
         # Fixed argv selected by the methods below, not request material.
-        import subprocess
-        result = subprocess.run(ExactDockerLease.PREFIX + args,
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            env=dict(ExactDockerLease.ENV), cwd="/", shell=False, check=False, timeout=15)
+        result = _engine_call(self._engine_pin, ENGINE_PREFIX + args, 15)
         need(result.returncode == 0 and len(result.stdout) <= 262144, "HOST_DOCKER_READBACK")
         rows = json.loads(result.stdout)
         need(type(rows) is list and len(rows) == 1 and type(rows[0]) is dict,
@@ -806,12 +881,13 @@ class RootPartnerHost:
         need(all(x != production and x not in production.parents
                  and production not in x.parents for x in writable),
              "NO_PRODUCTION_TREE_EXECUTOR_WRITE_PATH")
-        # Require the existing two mutation ports used by this handler; no
-        # new unit write, filesystem capability, command, or approval is added.
+        # AF_UNIX connection needs no writable mount. Never widen the fixed
+        # executor to give it write access to daemon state or configuration.
+        for private in (ENGINE_HOME, ENGINE_SOCKET.parent, ENGINE_NETWORK):
+            need(all(x != private and x not in private.parents and private not in x.parents
+                     for x in writable), "ENGINE_MUST_REMAIN_HOST_READ_ONLY")
         ledger = self.p.LEDGER.resolve()
-        need(any(x == ledger or x in ledger.parents for x in writable)
-             and Path("/run/docker.sock").resolve() in writable,
-             "EXISTING_LEDGER_AND_FIXED_DOCKER_PORT_REQUIRED")
+        need(any(x == ledger or x in ledger.parents for x in writable), "EXISTING_LEDGER_REQUIRED")
         need(self.install.systemctl("show", self.p.UNITS[0], "-p", "ProtectSystem",
              "--value").strip() == b"strict" and self.install.systemctl("show",
              self.p.UNITS[0], "-p", "ProtectHome", "--value").strip() == b"read-only"
@@ -901,6 +977,7 @@ class RootPartnerHost:
         need(launch["runtime_config_sha256"] == reviewed_config_fingerprint(config_raw, owner_raw, review)
              and launch["identity_boundary_sha256"] == self._boundary(config),
              "ACTUAL_CONFIG_AND_BOUNDARY_PINS")
+        self._engine_pin = launch.get("engine_sha256")
         self._image(launch, review["image_acceptance"], candidate)
         need(network_fingerprint(self._docker_rows("network", "inspect", NETWORK))
              == review["network_sha256"], "REVIEWED_NETWORK_READBACK")
@@ -920,12 +997,10 @@ class RootPartnerHost:
         return plan
 
     def _ids(self, plan):
-        import subprocess
         need(plan.manifest.get("container")==CONTAINER,"EXACT_CONTAINER")
-        result=subprocess.run(ExactDockerLease.PREFIX + ("container", "ls", "--all", "--no-trunc",
-            "--filter", "name=^/"+CONTAINER+"$", "--format", "{{.ID}}"),
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            env=dict(ExactDockerLease.ENV), cwd="/", shell=False, check=False, timeout=15)
+        result = _engine_call(plan.manifest.get("engine_sha256"), ENGINE_PREFIX + (
+            "container", "ls", "--all", "--no-trunc", "--filter",
+            "name=^/"+CONTAINER+"$", "--format", "{{.ID}}"), 15)
         need(result.returncode==0 and len(result.stdout)<=256,"CONTAINER_LIST_READBACK")
         ids=result.stdout.decode("ascii").split()
         need(len(ids)<=1 and all(re.fullmatch(r"[0-9a-f]{64}",x) for x in ids),"EXACT_CONTAINER_ID")

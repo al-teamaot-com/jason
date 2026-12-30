@@ -1,0 +1,24 @@
+[Unit]
+Description=Isolated Docker engine for the signed Jason Graph pilot
+ConditionPathExists=/run/netns/jason-graph-preprod
+ConditionPathExists=/opt/jason-preprod/engine/daemon.json
+
+[Service]
+Type=notify
+User=root
+Group=root
+RuntimeDirectory=jason-graph-engine
+RuntimeDirectoryMode=0700
+NetworkNamespacePath=/run/netns/jason-graph-preprod
+PrivateMounts=yes
+PrivateTmp=yes
+TemporaryFileSystem=/run/containerd /run/docker
+InaccessiblePaths=-/run/docker.sock -/var/lib/docker -/var/lib/containerd -/var/lib/jason -/opt/jason
+ProtectHome=yes
+ExecCondition=/usr/bin/test ! /proc/self/ns/net -ef /proc/1/ns/net
+ExecStart=/usr/bin/dockerd --config-file=/opt/jason-preprod/engine/daemon.json
+Delegate=yes
+Restart=no
+TimeoutStartSec=90
+TimeoutStopSec=90
+RuntimeMaxSec=1h

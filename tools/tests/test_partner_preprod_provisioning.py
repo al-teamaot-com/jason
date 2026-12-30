@@ -249,7 +249,8 @@ def test_runtime_launch_has_only_dedicated_mounts(scope):
     launch = dict(image="sha256:" + "a"*64, bind_ipv4="10.12.0.7", port=18080,
                   openbao_url="https://isolated-bao.example.test:8200",
                   oauth_scope="https://existing.example.test/mcp/Jason.Read", network=NETWORK,
-                  runtime_config_sha256="b"*64, identity_boundary_sha256="c"*64)
+                  runtime_config_sha256="b"*64, identity_boundary_sha256="c"*64,
+                  engine_sha256="e"*64)
     plan = prepare_runtime_launch(scope=prepare_scope(**scope), launch=launch,
                                   reviewed_launch=deepcopy(launch), now=scope["now"])
     assert not plan["execution_eligible"]
@@ -277,7 +278,8 @@ def test_runtime_launch_rejects_unsafe_exact_review(scope, field, value):
     launch = dict(image="sha256:"+"a"*64, bind_ipv4="10.12.0.7", port=18080,
                   openbao_url="https://isolated-bao.example.test:8200",
                   oauth_scope="https://existing.example.test/mcp/Jason.Read", network=NETWORK,
-                  runtime_config_sha256="b"*64, identity_boundary_sha256="c"*64)
+                  runtime_config_sha256="b"*64, identity_boundary_sha256="c"*64,
+                  engine_sha256="e"*64)
     launch[field] = value
     with pytest.raises(ValueError):
         prepare_runtime_launch(scope=prepare_scope(**scope), launch=launch,
@@ -289,7 +291,8 @@ def test_runtime_launch_rejects_unreviewed_change(scope):
     launch = dict(image="sha256:"+"a"*64, bind_ipv4="10.12.0.7", port=18080,
                   openbao_url="https://isolated-bao.example.test:8200",
                   oauth_scope="https://existing.example.test/mcp/Jason.Read", network=NETWORK,
-                  runtime_config_sha256="b"*64, identity_boundary_sha256="c"*64)
+                  runtime_config_sha256="b"*64, identity_boundary_sha256="c"*64,
+                  engine_sha256="e"*64)
     reviewed = deepcopy(launch)
     launch["port"] = 18081
     with pytest.raises(ValueError, match="EXACT_REVIEWED_RUNTIME_REQUIRED"):
@@ -302,7 +305,8 @@ def test_runtime_launch_digest_pins_exact_scope_and_is_time_stable(scope):
     launch = dict(image="sha256:"+"a"*64, bind_ipv4="10.12.0.7", port=18080,
                   openbao_url="https://isolated-bao.example.test:8200",
                   oauth_scope="https://existing.example.test/mcp/Jason.Read", network=NETWORK,
-                  runtime_config_sha256="b"*64, identity_boundary_sha256="c"*64)
+                  runtime_config_sha256="b"*64, identity_boundary_sha256="c"*64,
+                  engine_sha256="e"*64)
     rendered = prepare_scope(**scope)
     plan = prepare_runtime_launch(scope=rendered, launch=launch,
                                   reviewed_launch=deepcopy(launch), now=scope["now"])
