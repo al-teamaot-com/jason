@@ -175,12 +175,14 @@ class RestrictedContractQuery(PreparedRequest):
                             max_num_fields=2)
             if (target.scheme != start.scheme or target.netloc != start.netloc
                     or target.path.lower() != start.path.lower() + "/next"
-                    or target.fragment or not self.params or set(args) != {"paging", "search"}
+                    or target.fragment or not self.params
+                    or set(args) not in ({"paging"}, {"paging", "search"})
+                    or any(len(values) != 1 for values in args.values())
                     or not args["paging"][0]):
                 raise ValueError
             # Reuse only the paging parameter. Send the original verified search.
             original = self.params["search"]
-            if json.dumps(json.loads(args["search"][0]), sort_keys=True) != json.dumps(
+            if "search" in args and json.dumps(json.loads(args["search"][0]), sort_keys=True) != json.dumps(
                     json.loads(original), sort_keys=True):
                 raise ValueError
             return self.url + "/next?" + urlencode({"paging": args["paging"][0], "search": original})

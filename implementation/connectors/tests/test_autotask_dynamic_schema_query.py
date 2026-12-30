@@ -453,9 +453,10 @@ class ContractPages(ContractScopedTransport):
                     url = url.replace("ContractServices", "Companies")
                 if self.alter == "host":
                     url = url.replace("webservices3.autotask.net", "invalid.example")
-                self.first["pageDetails"]["nextPageUrl"] = url + "/next?" + urlencode({
-                    "search": json.dumps(search), "paging": '{"nextIds":[9]}',
-                })
+                params = {"paging": '{"nextIds":[9]}'}
+                if self.alter != "paging_only":
+                    params["search"] = json.dumps(search)
+                self.first["pageDetails"]["nextPageUrl"] = url + "/next?" + urlencode(params)
             return self.first
         return super().request(**kwargs)
 
@@ -490,8 +491,19 @@ def test_restricted_contract_pagination_preserves_bounded_counts_without_provide
     assert t.requests[-1][1] is None
 
 
-def test_restricted_contract_bounded_page_signals_more_without_returning_cursor():
-    t = ContractPages(_page(9), _page(10))
+def test_restricted_contract_paging_only_continuation_reuses_verified_search():
+    from urllib.parse import parse_qs, urlsplit
+    t = ContractPages(_page(9), _page(10), alter="paging_only")
+    result = connector(t).execute(request("ContractServices", filters={"contractID": 42}, page_size=2))
+    assert [row["id"] for row in result.data["items"]] == [9, 10]
+    query = parse_qs(urlsplit(t.requests[-1][0]).query)
+    assert json.loads(query["search"][0])["filter"] == [{"field": "contractID", "op": "eq", "value": 42}]
+    assert query["paging"] == ['{"nextIds":[9]}']
+
+
+@pytest.mark.parametrize("alter", [None, "paging_only"])
+def test_restricted_contract_bounded_page_signals_more_without_returning_cursor(alter):
+    t = ContractPages(_page(9), _page(10), alter=alter)
     result = connector(t).execute(request("ContractServices", filters={"contractID": 42}, page_size=1))
     assert result.data["pageDetails"] == {"count": 1, "requestCount": 2, "hasNextPage": True}
     assert not any("/query/next?" in url for url, _ in t.requests)
