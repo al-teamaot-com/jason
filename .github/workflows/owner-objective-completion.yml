@@ -192,12 +192,12 @@ jobs:
               tools/tests/test_owner_objective_initial_anchor_teams_legacy_denial.py
               tools/tests/test_owner_objective_initial_teams_native_routing.py
               tools/tests/test_owner_objective_initial_teams_offline_recovery.py
+              tools/tests/test_initial_anchor_issuer_interop.py
           - suite: anchor-host-and-recovery
             files: |-
               tools/tests/test_owner_objective_initial_anchor_host.py
               tools/tests/test_owner_objective_initial_anchor_boundary.py
               tools/tests/test_owner_objective_initial_anchor_journal.py
-              tools/tests/test_initial_anchor_issuer_interop.py
           - suite: enrollment-and-policy
             files: |-
               tools/tests/test_owner_objective_authority_enrollment.py

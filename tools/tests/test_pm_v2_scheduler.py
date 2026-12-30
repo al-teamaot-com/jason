@@ -106,24 +106,29 @@ class PMV2SchedulerTests(unittest.TestCase):
     def test_independent_work_dispatches_in_parallel(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            config = self._config(root)
+            # Each real worker must see its peer before it can exit. Serial
+            # execution times out under the existing worker deadline.
+            command = ["python3", "-c", """
+from pathlib import Path
+import sys, time
+Path(sys.argv[1]).touch()
+while not (Path("a1").exists() and Path("a2").exists()):
+    time.sleep(0.01)
+""", "{assignment_id}"]
+            config = self._config(root, command)
             store = PMV2Store(config.database_path)
             store.initialize()
             self._add(store, 1)
             self._add(store, 2)
             scheduler = Scheduler(config=config, store=store, repo=root)
             try:
-                started = time.monotonic()
                 self.assertEqual(scheduler.dispatch_available(), 2)
-                time.sleep(0.25)
-                results = scheduler.reap()
-                elapsed = time.monotonic() - started
-                self.assertEqual(len(results), 2)
-                self.assertLess(elapsed, 0.6)
-                states = {r.state for r in store.list_assignments()}
-                self.assertEqual(states, {"validation_ready"})
             finally:
                 scheduler.shutdown()
+            results = scheduler.reap()
+            self.assertCountEqual([r.assignment_id for r in results], ["a1", "a2"])
+            self.assertEqual([r.return_code for r in results], [0, 0])
+            self.assertEqual({r.state for r in store.list_assignments()}, {"validation_ready"})
 
     def test_worker_success_does_not_claim_assignment_complete(self):
         with tempfile.TemporaryDirectory() as td:
