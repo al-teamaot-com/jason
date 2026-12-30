@@ -19,7 +19,7 @@ import sys
 from kernel.capabilities import CapabilityLifecycle
 
 from .native_approval_boundary import (
-    CONTRACTS, MAINTENANCE_V2, MAINTENANCE_V2_SCOPES, JSON_SELECTION_PUBLICATION,
+    CONTRACTS, MAINTENANCE_V2, MAINTENANCE_V2_SCOPES, MAINTENANCE_ANCHOR_SUCCESSOR, JSON_SELECTION_PUBLICATION,
     PRODUCTION_V2, PRODUCTION_V2_SCOPES, EXTERNAL_JSON_SELECTION_PUBLICATION,
     ROOT_JSON_POLICY_PUBLICATION,
     admitted_component_contract, admitted_component_selector, read_registration,
@@ -108,6 +108,10 @@ def review(boundary, component, scope):
     if not isinstance(scope, str) or not re.fullmatch(r"[0-9a-f]{64}", scope):
         raise PermissionError("exact registered native objective scope required")
     result = boundary.client.call("review", component_id=component)
+    return _validate_review(boundary, component, contract, scope, result)
+
+
+def _validate_review(boundary, component, contract, scope, result):
     p = result["profile"]
     digest = sha256(json.dumps(p, sort_keys=True, separators=(",", ":"),
                               allow_nan=False).encode()).hexdigest()
@@ -130,6 +134,34 @@ def review(boundary, component, scope):
     if result["expected_steps"] != expected:
         raise PermissionError("native profile step bindings changed")
     return p, digest, expected
+
+
+def review_maintenance_anchor(app):
+    """Observe the retained successor profile once. Never prepare or issue it."""
+    component = "approval-infrastructure"
+    handler = getattr(app, "universal_approval_handler", None)
+    boundary = getattr(getattr(handler, "issuer", None), "native_boundary", None)
+    readback = getattr(app, "native_approval_readback", None)
+    if (boundary is None or not callable(readback)
+            or boundary.requester_identity_id != "jason-autonomy-worker"
+            or admitted_component_contract(boundary, component) != MAINTENANCE_V2):
+        raise PermissionError("MAINTENANCE_V2_NOT_REGISTERED")
+    before = readback()
+    if before.get("status") != "ready" or before.get("workflow_ready") is not True:
+        raise PermissionError("MAINTENANCE_V2_NOT_READY")
+    # Root resolves its own current profile and runs its existing preflight.
+    # No caller-selected scope, command, approval request or fallback.
+    result = boundary.client.call("review", component_id=component)
+    step, = result["profile"]["steps"]
+    args = step["arguments"]
+    scope = args["scope_sha256"]
+    _, digest, _ = _validate_review(boundary, component, MAINTENANCE_V2, scope, result)
+    if ((args["action_id"], args["scope_schema_id"]) != MAINTENANCE_ANCHOR_SUCCESSOR
+            or args["manifest_sha256"] != scope or readback() != before):
+        raise PermissionError("MAINTENANCE_ANCHOR_REVIEW_CHANGED")
+    return {"status": "reviewed_not_approved", "read_only": True, "profile_sha256": digest,
+            **{key: args[key] for key in ("action_id", "scope_schema_id", "component_id",
+                                          "candidate_sha", "rollback_sha", "scope_sha256", "manifest_sha256")}}
 
 
 def _selection_policy_material(value):

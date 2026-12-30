@@ -380,3 +380,69 @@ def test_atomic_no_overwrite_unavailable_has_no_unsafe_fallback(case, monkeypatc
     result = case.issue()
     assert result["status"] == "rejected" and "ATOMIC_PUBLICATION_FAILED" in result["error_code"]
     assert not case.receipt().exists() and not list(case.proofs.iterdir())
+
+
+@pytest.mark.parametrize("fault", [
+    None, "partial", "admin", "client", "revoked", "inactive", "v1", "drift", "unavailable",
+    "other_action", "wrong_schema", "rollback", "manifest", "digest", "steps", "extra", "multiple",
+    "missing", "timeout",
+])
+def test_retained_maintenance_review_is_owner_only_and_never_issues(case, monkeypatch, fault):
+    from jason_runtime.native_approval_boundary import MAINTENANCE_ANCHOR_SUCCESSOR, MAINTENANCE_V2
+
+    action, schema = MAINTENANCE_ANCHOR_SUCCESSOR
+    app = server._runtime()
+    component = "approval-infrastructure"
+    calls = []
+    args = dict(action_id=action, scope_schema_id=schema, component_id=component,
+                candidate_sha="a"*40, rollback_sha="b"*40, scope_sha256="c"*64, manifest_sha256="c"*64)
+    if fault == "admin": case.token.claims["oid"] = case.owner.microsoft_admin_oid
+    if fault == "client": case.binding.client_id = "client"
+    if fault == "other_action":
+        args.update(action_id="REFRESH-EXACT-NATIVE-APPROVAL-CLOSURE", scope_schema_id="native-approval-closure-v2")
+    if fault == "wrong_schema": args["scope_schema_id"] = initial.SCHEMA
+    if fault == "rollback": args["rollback_sha"] = args["candidate_sha"]
+    if fault == "manifest": args["manifest_sha256"] = "f"*64
+    if fault == "extra": args["other"] = "private"
+    step = dict(capability_name=MAINTENANCE_V2[0], capability_version=MAINTENANCE_V2[1], arguments=args)
+    profile = dict(component_id=component, policy_digest="d"*64, maximum_lifetime_seconds=900,
+                   title="Private fixture", steps=[step] * (2 if fault == "multiple" else 1))
+    digest = initial.digest(profile)
+
+    def observe(operation, **kw):
+        calls.append((operation, kw))
+        if fault == "timeout": raise TimeoutError("private timeout context")
+        if fault == "missing":
+            from jason_runtime.owner_objective_root_client import ObjectiveRootRequestDenied
+            raise ObjectiveRootRequestDenied("OBJECTIVE_CURRENT_PROFILE_UNAVAILABLE", "not_started")
+        if fault == "unavailable": raise PermissionError("private native details")
+        if fault == "revoked": case.binding.status = "disabled"
+        return dict(profile=profile, profile_sha256="0"*64 if fault == "digest" else digest,
+                    expected_steps=[] if fault == "steps" else [
+                        {**s, "arguments": {**args, "native_profile_sha256": digest}} for s in profile["steps"]])
+
+    def readiness():
+        ready = fault != "inactive" and not (fault == "drift" and calls)
+        return dict(status="ready" if ready else "drifted", workflow_ready=ready)
+
+    contract = (MAINTENANCE_V2[0], "1.0.0") if fault == "v1" else MAINTENANCE_V2
+    boundary = SimpleNamespace(client=SimpleNamespace(call=observe), policy_digest=profile["policy_digest"],
+        contracts=(contract,), requester_identity_id="jason-autonomy-worker")
+    app.universal_approval_handler = SimpleNamespace(issuer=SimpleNamespace(native_boundary=boundary))
+    app.native_approval_readback = readiness
+    monkeypatch.setattr(signing, "read_service_owner_signing_key", lambda *a: pytest.fail("read signer"))
+    monkeypatch.setattr(initial, "_offer", lambda *a: pytest.fail("initial offer fallback"))
+    selector = dict(review_action_id=action, review_scope_schema_id=None if fault == "partial" else schema)
+    tool = server.mcp._tool_manager.get_tool("jason_mcp_status")
+    result = asyncio.run(tool.run(selector, context=None))
+    if fault is None:
+        assert result == dict(status="reviewed_not_approved", read_only=True, profile_sha256=digest, **args)
+        assert case.issue(action_id=action, scope_schema_id=schema)["status"] == "rejected"
+    else:
+        assert result["status"] == "rejected"
+        assert set(result) == {"status", "error_code"} and "private" not in str(result)
+        if fault == "timeout": assert result["error_code"] == "MAINTENANCE_REVIEW_TIMEOUT"
+        if fault == "missing": assert result["error_code"] == "MAINTENANCE_PROFILE_UNAVAILABLE"
+    blocked = fault in {"partial", "admin", "client", "inactive", "v1"}
+    assert calls == ([] if blocked else [("review", {"component_id": component})])
+    assert not list(case.proofs.iterdir())

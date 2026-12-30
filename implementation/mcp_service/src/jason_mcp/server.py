@@ -7521,12 +7521,34 @@ def jason_mcp_status(
     review_action_id: str | None = None,
     review_scope_schema_id: str | None = None,
 ) -> dict[str, object]:
-    """Return governed state, or explicitly review one fixed Root initial offer.
+    """Return governed state or inspect an exact Owner-only anchor review.
 
-    The typed review is read-only and regular-Owner-only. It exposes the complete
-    bounded scope and exact approval arguments without reading the signing key.
+    Initial setup reads the existing offer. Only the explicit maintenance
+    selector requests a native review of an already retained profile. It
+    never prepares a proposal, issues a card or supplies approval arguments.
     """
     if review_action_id is not None or review_scope_schema_id is not None:
+        from jason_runtime.native_approval_boundary import MAINTENANCE_ANCHOR_SUCCESSOR
+        if (review_action_id, review_scope_schema_id) == MAINTENANCE_ANCHOR_SUCCESSOR:
+            from jason_runtime.native_objective_issuance import review_maintenance_anchor
+            try:
+                owner = _licensed_jason_owner()
+                result = review_maintenance_anchor(_runtime())
+                if _licensed_jason_owner() != owner:
+                    raise PermissionError("JASON_OWNER_BINDING_NOT_VERIFIED")
+                return result
+            except (OSError, ValueError, LookupError, AttributeError, TypeError, RuntimeError) as exc:
+                # Never expose native diagnostics, paths or another operation's profile.
+                code = str(exc)
+                if isinstance(exc, TimeoutError):
+                    code = "MAINTENANCE_REVIEW_TIMEOUT"
+                elif getattr(exc, "reason_code", None) == "OBJECTIVE_CURRENT_PROFILE_UNAVAILABLE":
+                    code = "MAINTENANCE_PROFILE_UNAVAILABLE"
+                elif code not in {"JASON_LICENSED_OWNER_REQUIRED", "JASON_OWNER_BINDING_NOT_VERIFIED",
+                                  "MAINTENANCE_V2_NOT_REGISTERED", "MAINTENANCE_V2_NOT_READY",
+                                  "MAINTENANCE_ANCHOR_REVIEW_CHANGED"}:
+                    code = "MAINTENANCE_ANCHOR_REVIEW_UNAVAILABLE"
+                return {"status": "rejected", "error_code": code}
         try:
             from jason_mcp.initial_anchor_release_approval import require_selector, review_initial_anchor_offer
             require_selector(review_action_id, review_scope_schema_id)
