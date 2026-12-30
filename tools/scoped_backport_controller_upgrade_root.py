@@ -460,7 +460,10 @@ def maintenance_scope(plan, installer, reviewed, manifest, staged=None):
         known_after = any(scope["files"][0]["after_sha256"] == target
                           for _, target in upgrade.IT_GLUE_CONTROLLER_TRANSITIONS)
         if before != after or known_after:
-            if before is not None or after != upgrade.IT_GLUE_ACTIVATION_SHA256:
+            # Protected main may already contain the inert descriptor. Its
+            # unchanged presence is not activation; exact ordered host pins,
+            # scope disclosure and original Teams claim remain mandatory.
+            if after != upgrade.IT_GLUE_ACTIVATION_SHA256 or before not in (None, after):
                 deny("CONTROLLER_ACTIVATION_SOURCE_DENIED")
             scope.update(maintenance_case=upgrade.IT_GLUE_ACTIVATION_CASE,
                          activation_descriptor_sha256=after)

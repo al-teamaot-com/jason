@@ -145,11 +145,21 @@ def test_native_planner_rejects_declaration_or_code_drift(monkeypatch, change):
     plan = c.plan
     if change == "missing": c.blobs[plan.candidate_sha] = None
     elif change == "changed": c.blobs[plan.candidate_sha] += b"\n"
-    elif change == "preexisting": c.blobs[plan.rollback_sha] = c.descriptor
+    elif change == "preexisting": c.blobs[plan.rollback_sha] = c.descriptor + b"\n"
     elif change == "host": plan = replace(plan, files=(replace(plan.files[0], after=plan.files[0].after+b"!"), plan.files[1]))
     else: plan = replace(plan, files=(replace(plan.files[0], before=plan.files[0].before+b"!"), plan.files[1]))
     with pytest.raises(ScopedBackportDenied, match="CONTROLLER_ACTIVATION"):
         native.maintenance_scope(plan, "c"*40, "d"*40, c.manifest)
+
+
+@pytest.mark.parametrize("transition", ["original", "finance"])
+def test_exact_activation_allows_unchanged_inert_descriptor_on_main(monkeypatch, transition):
+    from tools import scoped_backport_controller_upgrade_root as native
+    c = make_activation_scope(monkeypatch, transition=transition)
+    c.blobs[c.plan.rollback_sha] = c.descriptor
+    scope = native.maintenance_scope(c.plan, "c"*40, "d"*40, c.manifest)
+    assert scope == c.scope
+    assert upgrade.activation_extension(scope) is True
 
 
 def test_legacy_repair_scope_is_not_extended_when_declaration_is_unchanged(monkeypatch):
