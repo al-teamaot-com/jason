@@ -7,6 +7,7 @@ import subprocess
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 HOST = os.environ.get("JASON_PRODUCTION_HEALTH_HOST", "0.0.0.0")
@@ -283,6 +284,18 @@ def _production_drift_report() -> dict:
     if not isinstance(payload, dict) or payload.get("schema_version") != "1.0":
         return {}
     if not isinstance(payload.get("problems"), list):
+        return {}
+    try:
+        max_age = int(os.environ.get("JASON_PRODUCTION_DRIFT_MAX_AGE_SECONDS", "300"))
+        if not 1 <= max_age <= 3600:
+            return {}
+        observed = datetime.fromisoformat(str(payload["observed_at"]).replace("Z", "+00:00"))
+        if observed.tzinfo is None or observed.utcoffset() is None:
+            return {}
+        age = time.time() - observed.timestamp()
+        if age < -30 or age > max_age:
+            return {}
+    except (KeyError, TypeError, ValueError, OverflowError, OSError):
         return {}
     return payload
 
