@@ -5,7 +5,7 @@ from dataclasses import replace
 import pytest
 
 from orchestrator.gdap_onboarding import DIRECTORY_READERS as READ, RELATIONS, onboard
-from test_partner_authorization import ROLE, NOW, TARGETS, Pilot
+from test_partner_authorization import GRAPH, ROLE, NOW, TARGETS, Pilot
 from test_partner_callback import Browser
 from test_partner_directory import populate
 
@@ -42,6 +42,42 @@ def run(monkeypatch):
     return api, first, rows, assignment, reader
 
 
+def test_full_directory_by_tenant_across_pages(run):
+    api, client, _, _, _ = run
+    table = api.records[TARGETS[0][0].tenant]
+    users = table["users"]["value"]
+    guest = dict(users[0], userPrincipalName="guest@example.invalid", assignedLicenses=[],
+                 userType="Guest", accountEnabled=False)
+    populate(table, users + [guest], client)
+    table["users"]["@odata.nextLink"] = GRAPH + "users?$skiptoken=2"
+    table["users?$skiptoken=2"] = dict(value=[guest])
+    for path in ("subscribedSkus", f'users/{guest["id"]}/memberOf',
+                 f'users/{guest["id"]}/transitiveMemberOf'):
+        key = path + "?$skiptoken=2"
+        table[key] = table[path]
+        table[path] = {"value": [], "@odata.nextLink": GRAPH + key}
+    report = onboard(api.auth, client, include_users=True)
+    assert report["status"] == "verified" and report["licensed_accounts"] == 5
+    assert report["counts"] == dict(total=6, enabled=5, disabled=1, members=5, guests=1,
+                                    other=0, licensed=5, unlicensed=1)
+    assert report["pages"] == dict(users=2, subscribedSkus=2, memberOf=7, transitiveMemberOf=7)
+    assert report["skus"] == {"sku": dict(part_number="EXAMPLE", assigned=5, consumed=5)}
+    only, = report["unlicensed_users"]
+    assert only["id"] == guest["id"] and not only["skus"]
+    assert only["direct_groups"][0]["name"] == client and only["nested_groups"][0]["name"] == "Parent"
+    other = onboard(api.auth, TARGETS[1][0].client, include_users=True)
+    assert other["unlicensed_users"] == [] and other["counts"]["total"] == 5
+    assert onboard(api.auth, client, include_users=True) == report
+    assert api.codes == 1 and api.posts == [TARGETS[i][0].tenant for i in (0, 1, 0)]
+
+
+def test_missing_sku_description_never_returns_verified_detail(run):
+    api, client, _, _, _ = run
+    del api.records[TARGETS[0][0].tenant]["subscribedSkus"]["value"][0]["skuPartNumber"]
+    with pytest.raises(KeyError):
+        onboard(api.auth, client, include_users=True)
+
+
 def test_unbound_scoped_read(run):
     api, client, rows, _, reader = run
     with pytest.raises(PermissionError):
@@ -51,6 +87,7 @@ def test_unbound_scoped_read(run):
         assert result["status"] == "verified" and result["licensed_accounts"] == 5
         assert result["tenant"] == scope.tenant and not result["additional_group_roles"]
         assert api.auth.bindings[scope.client].relationship_id is None
+        assert not {"licensed_users", "unlicensed_users", "skus", "counts", "pages"} & result.keys()
     assert api.codes == 1 and len(api.posts) == 2
     with pytest.raises(PermissionError):
         reader.read(client)

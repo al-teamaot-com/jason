@@ -154,7 +154,7 @@ def example_graph(scope, domain, enabled=8, assigned=5):
     users = [dict(id=str(i), displayName="Example", userPrincipalName=f"u{i}@example.invalid",
                   accountEnabled=True, userType="Member", assignedLicenses=[dict(skuId="sku")])
              for i in range(assigned)]
-    sku = dict(id="item", skuId="sku", consumedUnits=assigned, capabilityStatus="Enabled",
+    sku = dict(id="item", skuId="sku", skuPartNumber="EXAMPLE", consumedUnits=assigned, capabilityStatus="Enabled",
                prepaidUnits=dict(enabled=enabled, warning=0, suspended=0, lockedOut=0))
     return dict(organization=dict(value=[dict(id=scope.tenant, verifiedDomains=[dict(name=domain)])]),
                 users=dict(value=users), subscribedSkus=dict(value=[sku]))

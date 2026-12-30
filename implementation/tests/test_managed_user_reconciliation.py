@@ -32,6 +32,33 @@ def evidence():
                 autotask=Snapshot(2, DAY, True, at))
 
 
+def test_optional_contact_review_never_infers_billing_or_exposes_addresses(evidence):
+    contacts = evidence["autotask"].data["contacts"]
+    contacts[0]["email"] = "U4@EXAMPLE.INVALID"
+    contacts[1]["email"] = "absent@example.invalid"
+    contacts[2]["email"] = "u1@example.invalid"
+    users = evidence["microsoft"].data["users"][0]["value"]
+    users[4]["assignedLicenses"] = []
+    evidence["microsoft"].data["subscribedSkus"][0]["value"][0]["consumedUnits"] = 4
+    summary = reconcile_managed_users(SCOPE, DAY, **evidence)
+    assert "contact_review" not in summary
+    r = reconcile_managed_users(SCOPE, DAY, compare_contacts=True, **evidence)
+    review = r.pop("contact_review")
+    assert summary == r and r["desired_units"] == 2 and r["write_authority"] is False
+    assert "@example" not in repr(review)
+    assert dict(user_ids=["4"], contact_ids=[10], supported_ids=[10],
+                flags=["disabled", "unlicensed"]) in review
+    assert dict(user_ids=[], contact_ids=[20], supported_ids=[20], flags=["no_matching_upn"]) in review
+    assert any(x["user_ids"] == ["1"] and "licensed_member_without_support_link" in x["flags"]
+               for x in review)
+    contacts[1]["email"] = contacts[0]["email"].lower()
+    ambiguous = reconcile_managed_users(SCOPE, DAY, compare_contacts=True, **evidence)["contact_review"]
+    assert dict(user_ids=["4"], contact_ids=[10, 20], supported_ids=[10, 20],
+                flags=["ambiguous_address"]) in ambiguous
+    contacts[0]["company_id"] = 99
+    assert reconcile_managed_users(SCOPE, DAY, compare_contacts=True, **evidence)["contact_review"] is None
+
+
 def test_contact_association_drives_proposal_not_licensed_seats(evidence):
     r = reconcile_managed_users(SCOPE, DAY, **evidence)
     assert (r["licensed_accounts"], r["enabled_licensed_members"]) == (5, 4)
