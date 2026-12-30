@@ -39,6 +39,14 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+# Only first attempts on the same PR share a group. Keep main, dispatches
+# and explicit reruns independent, even when rerunning an older commit.
+concurrency:
+  group: >-
+    ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.run_attempt == '1'
+    && github.ref || format('run-{0}-{1}', github.run_id, github.run_attempt) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == '1' }}
+
 permissions:
   contents: read
 jobs:
