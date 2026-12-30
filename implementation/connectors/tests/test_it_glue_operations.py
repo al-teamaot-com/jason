@@ -120,6 +120,8 @@ def test_registry_matches_connector_capabilities() -> None:
     assert set(IT_GLUE_OPERATIONS) == {
         "it_glue.entity.get",
         "it_glue.entity.query",
+        "it_glue.user.search",
+        "it_glue.user.document_authorization.get",
         "it_glue.organization.get",
         "it_glue.configuration.search",
         "it_glue.flexible_asset.search",
@@ -398,3 +400,28 @@ def test_document_null_folder_filter_reaches_http_request(monkeypatch):
         {"filter[document_folder_id]": ["0"]},
         {},
     ]
+
+
+def test_internal_it_glue_user_access_queries_are_read_only():
+    assert resolve_operation("it_glue.user.search", {"email": "user@example.com"}) == (
+        "GET", "/users", {"filter[email]": "user@example.com"}
+    )
+    assert resolve_operation("it_glue.user.document_authorization.get", {"user_id": 12}) == (
+        "GET", "/users/12", {"check_authorization": "Document"}
+    )
+    with pytest.raises(ValueError):
+        resolve_operation("it_glue.user.search", {})
+    with pytest.raises(ValueError):
+        resolve_operation("it_glue.user.document_authorization.get", {"user_id": "bad"})
+
+
+@pytest.mark.parametrize("email", ["", "   ", None, "invalid"])
+def test_internal_user_search_requires_email(email):
+    with pytest.raises(ValueError):
+        resolve_operation("it_glue.user.search", {"email": email})
+
+
+@pytest.mark.parametrize("user_id", [0, -1, True, None])
+def test_internal_user_authorization_requires_positive_id(user_id):
+    with pytest.raises(ValueError):
+        resolve_operation("it_glue.user.document_authorization.get", {"user_id": user_id})

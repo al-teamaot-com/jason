@@ -41,6 +41,8 @@ class ItGlueConnector(ConnectorBase):
         {
             "it_glue.entity.get",
             "it_glue.entity.query",
+            "it_glue.user.search",
+            "it_glue.user.document_authorization.get",
             "it_glue.organization.get",
             "it_glue.configuration.search",
             "it_glue.flexible_asset.search",

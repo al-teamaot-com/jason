@@ -35,6 +35,17 @@ IT_GLUE_OPERATIONS: Mapping[str, OperationDefinition] = {
         path_template="/{entity_path}",
         path_arguments=("entity_path",),
     ),
+    # Internal building blocks for a future requester access check. They are not
+    # registered as public Jason capabilities and do not grant document access.
+    "it_glue.user.search": OperationDefinition(
+        method="GET", path_template="/users",
+        parameter_mappings={"email": "filter[email]"},
+    ),
+    "it_glue.user.document_authorization.get": OperationDefinition(
+        method="GET", path_template="/users/{user_id}",
+        path_arguments=("user_id",),
+        static_parameters={"check_authorization": "Document"},
+    ),
     "it_glue.organization.get": OperationDefinition(
         method="GET",
         path_template="/organizations/{organization_id}",
@@ -102,6 +113,15 @@ def resolve_operation(
     capability: str,
     arguments: Mapping[str, Any],
 ) -> tuple[str, str, Mapping[str, Any] | None]:
+    if capability == "it_glue.user.search":
+        email = arguments.get("email")
+        if not isinstance(email, str) or not email.strip() or "@" not in email:
+            raise ValueError("A valid requester email is required")
+    if capability == "it_glue.user.document_authorization.get":
+        user_id = arguments.get("user_id")
+        if isinstance(user_id, bool) or not str(user_id).isdigit() or int(user_id) < 1:
+            raise ValueError("A valid IT Glue user ID is required")
+
     definition = IT_GLUE_OPERATIONS.get(capability)
 
     if definition is None:
