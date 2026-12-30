@@ -1,0 +1,11 @@
+{
+  "hosts": ["unix:///run/jason-graph-engine/docker.sock"],
+  "group": "root",
+  "data-root": "/opt/jason-preprod/engine/data",
+  "exec-root": "/run/jason-graph-engine/exec",
+  "pidfile": "/run/jason-graph-engine/docker.pid",
+  "containerd-namespace": "jason-graph",
+  "containerd-plugins-namespace": "jason-graph-plugins",
+  "bridge": "none",
+  "live-restore": false
+}

@@ -89,9 +89,10 @@ class Pilot(Offline):
 def test_one_session_two_customers():
     api = Pilot()
     reader = api.login()
-    for scope, _ in TARGETS:
+    cycle = [*TARGETS, TARGETS[0]]
+    for scope, _ in cycle:
         assert reader.read(scope.client).owner == scope.tenant
-    assert api.codes == 1 and api.posts == [s.tenant for s, _ in TARGETS]
+    assert api.codes == 1 and api.posts == [s.tenant for s, _ in cycle]
 
 
 @pytest.mark.parametrize("claims", [dict(amr=[]), dict(amr="mfa"), dict(oid=GROUP), dict(tid=GROUP),
