@@ -288,7 +288,7 @@ class AutotaskQueueSource:
         assert self._ticket_source_ids is not None
         if value is None or value == "":
             return False
-        return self._positive_int(value, "ticket source") in self._ticket_source_ids
+        return self._integer(value, "ticket source") in self._ticket_source_ids
 
     def _required_queue_id(self, label: str) -> int:
         assert self._queue_ids is not None
