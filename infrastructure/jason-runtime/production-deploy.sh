@@ -116,6 +116,14 @@ else
   fi
 fi
 
+# Reject caller assignments before passing through any deployment arguments.
+for argument in "$@"; do
+  if [[ "$argument" == *JASON_UNIVERSAL_QUERY_ENABLED=* ]]; then
+    echo "DENIED: universal query activation is source-bound" >&2
+    exit 2
+  fi
+done
+
 # Source-bound universal/open-world query activation. The candidate source is
 # authoritative; there is no host-only enable override. Rollback always disables
 # the capability because the prior production revision did not carry this profile.
@@ -129,9 +137,9 @@ try:
     d=json.loads(p.read_text(encoding="utf-8"))
 except (OSError,ValueError):
     raise SystemExit("DENIED: invalid universal-query activation profile")
-if (not isinstance(d,dict) or set(d)!={"schema_version","profile"}
-        or d.get("schema_version")!="1.0"
-        or d.get("profile") not in ("off","aot-internal-read-v1")):
+if d not in ({"schema_version":"1.0","profile":"off"},
+             {"schema_version":"1.1","profile":"aot-internal-read-v1",
+              "provider_ids":["autotask","datto_rmm"]}):
     raise SystemExit("DENIED: unreviewed universal-query activation profile declaration")
 print(d["profile"])
 PY_UNIVERSAL

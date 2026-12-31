@@ -25,6 +25,7 @@ from .governed_query import (
 )
 from .open_world_schema import (
     OpenWorldResourceCatalog,
+    SelectorReference,
 )
 
 
@@ -53,7 +54,7 @@ class OpenWorldQuerySource:
     alias: str
     resource_handle: str
     field_paths: tuple[str, ...]
-    selector_reference: str | None = None
+    selector_reference: SelectorReference | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -1,0 +1,8 @@
+{
+  "schema_version": "1.0",
+  "profile": "ticket-core-code-repair-v1",
+  "candidate_sha": "1fb3c3df33c4ee477241fc6ea74635af0628b70f",
+  "rollback_sha": "13917410bb0ea1d5d37a314b3a3f131d416bf154",
+  "offer_sha256": "b497ad0e232d564596a004ab01654bece714b24e8c8a7b2a6f7e1e5cb6a3db4e",
+  "production_authority": false
+}

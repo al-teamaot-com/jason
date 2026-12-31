@@ -905,6 +905,7 @@ def _capability_definitions(now: datetime) -> tuple[CapabilityDefinition, ...]:
             fact_hints="service bundle,bundle,recurring service bundle,catalog",
             authoritative_change_sources=at,
             collection_fact="service bundles",
+            resource_schema={"id": 0, "name": ""},
         ),
         _read_capability(
             now=now,

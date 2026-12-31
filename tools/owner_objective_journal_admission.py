@@ -50,6 +50,15 @@ SOURCE_FILES = (
 )
 
 
+def exact_container_absent(stderr, name):
+    """Accept only Docker's exact missing-container diagnostic, not daemon errors."""
+    return re.fullmatch(
+        rb"(?:error(?::| response from daemon:)[ \t]*)?no such (?:object|container):[ \t]*"
+        + re.escape(name.encode("ascii")),
+        stderr.strip(), flags=re.IGNORECASE,
+    ) is not None
+
+
 def need(value, code):
     if not value:
         raise PermissionError("OWNER_JOURNAL_" + code)
@@ -84,11 +93,20 @@ def _journal():
 # the second is the reviewed policy-consumer successor. The third adds only
 # the existing synchronous local source-admission callback to that dispatcher
 # (c984d42f); initial-read failure and local completion ordering are unchanged.
-# Unknown semantics deny.
+# The fourth and fifth are the reviewed bounded waiting-device rechecks on
+# protected source and the exact legacy Core projection, respectively. Both
+# preserve synchronous dispatch, initial-read failure and completion ordering.
+# The sixth and seventh add reviewed per-ticket denial isolation and
+# paced completion reconciliation, retaining the same synchronous initial-read
+# failure gate and truthful complete scan boundary. Unknown semantics deny.
 LOOP_CONTRACTS = frozenset({
     "f3f7f29617f23df951dcab6fe353c9dd807f1b8d87377b65f97c6708a10a5a19",
     "21ceaddae1bd8a648c071b76453e77e4d321c6aa6f27fcfe7cf9e3482128e6a5",
     "0f736b062a10c72ceda687f799985062ceb1ecaac7b48ab088822f54a13d597a",
+    "cafa39baefdbafd4ab957e3eaf6ae7fa4804c394343db8b43ab38b0078ec12c7",
+    "1a5700deb9bc0b6a4680f851677c879a5af13f68171fccc8b2a1c7c9f761c786",
+    "e8834c747ec81b2f691b2a449d2c87cb23941ab9acf0a9352c367c18fe216f6b",
+    "2f4ca9b26a50dee945b3429be1970dc00b562c57cd42c845da3b6c5dd0036884",
 })
 # Adopted and source-successor journal bundles have identical reservation/terminal
 # semantics; their only difference is sealed archive cursor/connection lifetime.
@@ -475,7 +493,7 @@ class _JournalHost:
         for role in consumers.ROLES:
             process = subprocess.run(["/usr/bin/docker", "inspect", role], capture_output=True, timeout=20)
             if process.returncode:
-                need(not require_running and b"No such" in process.stderr, "PRODUCER_INSPECTION_FAILED")
+                need(not require_running and exact_container_absent(process.stderr, role), "PRODUCER_INSPECTION_FAILED")
                 result[role] = {"running": False, "absent": True}
                 continue
             rows = json.loads(process.stdout)

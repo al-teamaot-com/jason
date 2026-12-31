@@ -579,23 +579,31 @@ def test_source_fence_contract_matches_the_actual_successor_loop_and_denies_drif
         j.validate_ticket_loop(changed)
 
 
-def test_local_source_admission_successor_preserves_exact_reviewed_predecessor_loop():
+def test_failure_isolation_successor_preserves_exact_reviewed_predecessor_contracts():
     source = current_loop_source()
     assert j.validate_ticket_loop(source)["contract_sha256"] == (
-        "0f736b062a10c72ceda687f799985062ceb1ecaac7b48ab088822f54a13d597a")
+        "e8834c747ec81b2f691b2a449d2c87cb23941ab9acf0a9352c367c18fe216f6b")
+    assert j.LOOP_CONTRACTS == frozenset({
+        "f3f7f29617f23df951dcab6fe353c9dd807f1b8d87377b65f97c6708a10a5a19",
+        "21ceaddae1bd8a648c071b76453e77e4d321c6aa6f27fcfe7cf9e3482128e6a5",
+        "0f736b062a10c72ceda687f799985062ceb1ecaac7b48ab088822f54a13d597a",
+        "cafa39baefdbafd4ab957e3eaf6ae7fa4804c394343db8b43ab38b0078ec12c7",
+        "1a5700deb9bc0b6a4680f851677c879a5af13f68171fccc8b2a1c7c9f761c786",
+        "e8834c747ec81b2f691b2a449d2c87cb23941ab9acf0a9352c367c18fe216f6b",
+        "2f4ca9b26a50dee945b3429be1970dc00b562c57cd42c845da3b6c5dd0036884",
+    })
+    # A missing local callback is no longer the exact earlier dispatcher:
+    # the new wait scheduler must not be admitted in an unreviewed hybrid.
     previous = deepcopy(source)
     row = previous["autonomy_worker_runtime.py"]["functions"]
     line = '                        "source_admission": self._registered_source_admission,\n'
     assert row["OperationalAutonomyMaintenance.tick"].count(line) == 1
     row["OperationalAutonomyMaintenance.tick"] = row["OperationalAutonomyMaintenance.tick"].replace(line, "", 1)
-    # Reversing only that local synchronous callback recreates the entire
-    # previously reviewed four-function contract, without a Git test dependency.
-    assert j.validate_ticket_loop(previous)["contract_sha256"] == (
-        "21ceaddae1bd8a648c071b76453e77e4d321c6aa6f27fcfe7cf9e3482128e6a5")
-    assert "f3f7f29617f23df951dcab6fe353c9dd807f1b8d87377b65f97c6708a10a5a19" in j.LOOP_CONTRACTS
+    with pytest.raises(PermissionError, match="UNREVIEWED_TICKET_LOOP"):
+        j.validate_ticket_loop(previous)
 
 
-@pytest.mark.parametrize("fault", ["foreign_callback", "asynchronous_tick", "successful_failure"])
+@pytest.mark.parametrize("fault", ["foreign_callback", "asynchronous_tick", "successful_failure", "unbounded_waiting_rechecks", "unisolated_denial"])
 def test_local_source_admission_successor_keeps_unknown_loop_semantics_denied(fault):
     source = current_loop_source()
     functions = source["autonomy_worker_runtime.py"]["functions"]
@@ -604,6 +612,10 @@ def test_local_source_admission_successor_keeps_unknown_loop_semantics_denied(fa
         before, after = "self._registered_source_admission", "self._unreviewed_source_admission"
     elif fault == "asynchronous_tick":
         before, after = "def tick(", "async def tick("
+    elif fault == "unbounded_waiting_rechecks":
+        before, after = ":min(8, self.max_candidate_evaluations_per_scan)", ":200"
+    elif fault == "unisolated_denial":
+        before, after = "except (OperationalAutonomyError, PermissionError, TimeoutError, ConnectionError) as exc:", "except TimeoutError as exc:"
     else:
         key = "SQLiteOperationalWorkStore.mark_scan_failed"
         before, after = "state='failed'", "state='completed'"
@@ -1011,3 +1023,16 @@ def test_rollover_never_relaxes_teams_retained_journal(private):
     rollover_private(host)
     with pytest.raises(PermissionError, match="CONTROL_OR_EPOCH_DRIFT"):
         adapter.restored_rollback(resume=True)
+
+
+@pytest.mark.parametrize("stderr,expected", [
+    (b"error: no such object: jason-pmv4-ticket-core\n", True),
+    (b"Error: No such object: jason-pmv4-ticket-core\n", True),
+    (b"Error response from daemon: No such container: jason-pmv4-ticket-core\n", True),
+    (b"error: no such object: unrelated-container\n", False),
+    (b"permission denied connecting to Docker socket\n", False),
+    (b"error: no such object: jason-pmv4-ticket-core-other\n", False),
+    (b"error: no such object: jason-pmv4-ticket-core\nother failure", False),
+])
+def test_exact_container_absence(stderr, expected):
+    assert j.exact_container_absent(stderr, "jason-pmv4-ticket-core") is expected

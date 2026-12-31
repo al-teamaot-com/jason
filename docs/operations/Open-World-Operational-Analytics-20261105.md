@@ -54,7 +54,11 @@ Automated acceptance also proves the same raw `print_usage` resource can answer 
 
 ## Production boundary
 
-The existing `JASON_UNIVERSAL_QUERY_ENABLED` rollout gate remains authoritative. Runtime compose passes that variable through with a default of `false`. Production activation is source-bound by `config/universal-query-activation.json`: the reviewed `aot-internal-read-v1` profile makes the canonical runtime deploy inject `JASON_UNIVERSAL_QUERY_ENABLED=true`; `off` injects `false`; rollback always injects `false`. There is no host-only enable override. The controlled production rollout must verify the resulting AOT internal conversation path end to end.
+The source-bound rollout gate remains `JASON_UNIVERSAL_QUERY_ENABLED`. Only the canonical deploy with the reviewed `config/universal-query-activation.json` v1.1 profile should activate the internal reader. The off profile and rollback disable it. An image-only scoped release retains the existing switch and cannot establish activation.
+
+The automatic route uses the existing local Ollama structured client for AOT internal turns. Only unambiguous governed Autotask and Datto RMM read resources enter classification. Only nominated resources proceed to grounding, probing and planning. Ordinary conversation and client-scoped turns keep the prior experience. Invalid selections fail closed. The Central Orchestrator still evaluates every read.
+
+For acceptance, verify the exact running revision, the active switch and disabled hosted settings. Exercise ordinary matching and absent-name requests for a service bundle and a management site through the actual conversation flow. Compare records, coverage and execution IDs with governed evidence. Check unrelated conversation, denial and rollback. A direct reader call or a simulated model reply alone does not prove routing.
 
 Production deployment requires normal PMV3 exact-revision authorization, rollback verification, provider-backed acceptance, and post-deployment health validation.
 
