@@ -560,7 +560,7 @@ def management_site_search(now: datetime) -> CapabilityDefinition:
         planning_guidance=(
             "Use for questions about managed Datto RMM sites or site discovery."
         ),
-        canonical_facts="sites",
+        canonical_facts="sites,id,name",
         collection_fact="sites",
         inquiry_hints=(
             "site,sites,client site,managed site,site name,site identifier,site details"
