@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import os
+import json
 from orchestrator.dynamic_conversation_intent import GroundedConversationIntentBuilder
 from orchestrator.investigation_answer import InvestigationAnswerer
 from orchestrator.investigation_decision import InvestigationDecisionEngine
@@ -62,20 +63,12 @@ from orchestrator.information_need_intent import InformationNeedIntentBuilder
 from orchestrator.model_runtime_adapter import (
     ModelRuntimeAdapter,
     ollama_grammar_compatible_schema,
+    ollama_extended_generation_schema,
+    validate_extended_local_result,
 )
 from orchestrator.ollama_reasoning import OllamaStructuredJsonClient
 from orchestrator.progressive_conversation_read import ProgressiveConversationReadEngine
-from orchestrator.deterministic_query_evidence import DeterministicOnlyEvidenceLocator
 from orchestrator.governed_query import DeterministicGovernedQueryEngine
-from orchestrator.governed_query_execution import GovernedQueryExecutionCoordinator
-from orchestrator.query_evidence_materialization import GovernedQueryEvidenceMaterializer
-from orchestrator.query_source_discovery import (
-    GovernedQuerySourceDiscovery,
-    RuntimeSemanticQueryUniverseBuilder,
-)
-from orchestrator.resource_evidence import GovernedResourceEvidenceInterpreter
-from orchestrator.semantic_query_planning import UniversalSemanticQueryResolver
-from orchestrator.universal_teams_query_flow import UniversalTeamsQueryFlow
 from orchestrator.governed_schema_probe import GovernedSchemaProbe
 from orchestrator.open_world_discovery import OpenWorldResourceDiscovery
 from orchestrator.open_world_enrichment import OpenWorldCatalogEnricher
@@ -143,6 +136,7 @@ def select_conversation_experience_flow(
     structured_client=None,
     integration_broker=None,
     investigation_client=None,
+    query_structured_client=None,
 ):
     """Return the existing flow or a fully composed model-independent Teams experience.
 
@@ -473,144 +467,72 @@ def select_conversation_experience_flow(
         )
 
     query_client = _universal_query_client(
-        structured_client
+        query_structured_client if query_structured_client is not None else structured_client
     )
 
-    universe_builder = RuntimeSemanticQueryUniverseBuilder(
-        capabilities=capabilities,
-        providers=runtime_providers,
-    )
-
-    discovery = GovernedQuerySourceDiscovery(
-        capabilities=capabilities,
-        providers=runtime_providers,
-    )
-
-    materializer = GovernedQueryEvidenceMaterializer(
-        interpreter=GovernedResourceEvidenceInterpreter(
-            reasoner=DeterministicOnlyEvidenceLocator(),
-            fact_vocabulary=DEFAULT_CANONICAL_FACT_VOCABULARY,
-        )
-    )
-
-    # V8.12 replaces the closed-world universal information implementation.
-    # The existing universal-query rollout flag remains the production rollout
-    # authority, so no container/environment recreation is required.
-    if (
-        os.getenv(
-            "JASON_OPEN_WORLD_QUERY_ENABLED",
-            "",
-        ).strip().casefold() == "true"
-        or os.getenv(
-            "JASON_UNIVERSAL_QUERY_ENABLED",
-            "",
-        ).strip().casefold() == "true"
-    ):
-        return OpenWorldTeamsQueryFlow(
-            fallback=fallback_flow,
-            context_store=context_store,
-            discovery=OpenWorldResourceDiscovery(
-                capabilities=capabilities,
-                providers=runtime_providers,
-                broker=integration_broker,
-            ),
-            enricher=OpenWorldCatalogEnricher(
-                probe=GovernedSchemaProbe(),
-            ),
-            classifier=OpenWorldSemanticMapper(
-                client=query_client,
-            ),
-            selector_grounder=OpenWorldGroundedSelectorResolver(
-                builder=GroundedConversationIntentBuilder(
-                    client=query_client,
-                ),
-            ),
-            planner=OpenWorldQueryPlanner(
-                client=query_client,
-            ),
-            coordinator=OpenWorldExecutionCoordinator(
-                materializer=OpenWorldEvidenceMaterializer(),
-                query_engine=DeterministicGovernedQueryEngine(),
-            ),
-        )
-
-    return UniversalTeamsQueryFlow(
+    return OpenWorldTeamsQueryFlow(
         fallback=base_flow,
-        resolver=UniversalSemanticQueryResolver(
-            client=query_client
+        provider_ids=_reader_provider_ids(),
+        context_store=context_store,
+        discovery=OpenWorldResourceDiscovery(
+            capabilities=capabilities,
+            providers=runtime_providers,
+            broker=integration_broker,
         ),
-        universe_builder=universe_builder,
-        coordinator=GovernedQueryExecutionCoordinator(
-            discovery=discovery,
-            intent_builder=intent_builder,
-            materializer=materializer,
+        enricher=OpenWorldCatalogEnricher(
+            probe=GovernedSchemaProbe(),
+        ),
+        classifier=OpenWorldSemanticMapper(
+            client=query_client,
+        ),
+        selector_grounder=OpenWorldGroundedSelectorResolver(
+            builder=GroundedConversationIntentBuilder(
+                client=query_client,
+            ),
+        ),
+        planner=OpenWorldQueryPlanner(
+            client=query_client,
+        ),
+        coordinator=OpenWorldExecutionCoordinator(
+            materializer=OpenWorldEvidenceMaterializer(),
             query_engine=DeterministicGovernedQueryEngine(),
         ),
     )
 
 
-def _universal_query_client(
-    structured_client,
-):
-    """Clone the hosted OpenAI structured client onto the lowest-cost model."""
+def _reader_provider_ids() -> frozenset[str]:
+    """Load the reviewed scope from the image. Environment can only disable it."""
+    path = Path(__file__).resolve().parents[4] / "config" / "universal-query-activation.json"
+    if path.is_symlink() or not path.is_file():
+        raise RuntimeError("Missing universal reader profile")
+    profile = json.loads(path.read_text(encoding="utf-8"))
+    if profile != {
+        "schema_version": "1.1",
+        "profile": "aot-internal-read-v1",
+        "provider_ids": ["autotask", "datto_rmm"],
+    }:
+        raise RuntimeError("Unreviewed universal reader profile")
+    return frozenset(profile["provider_ids"])
 
-    if structured_client is None:
-        raise RuntimeError(
-            "Universal query planning requires "
-            "the hosted OpenAI structured client"
+
+def _universal_query_client(structured_client):
+    """Use the composed non-metered structured route, without provider/model cloning.
+
+    The existing deterministic query planner, execution broker, authorization,
+    evidence and schema validators remain the authority. A local client has no
+    provider credentials or tool access. Explicitly deny the retired hosted
+    API route, including an adapter wrapping it.
+    """
+    if isinstance(structured_client, ModelRuntimeAdapter):
+        if isinstance(structured_client.client, OllamaStructuredJsonClient):
+            return structured_client
+    elif isinstance(structured_client, OllamaStructuredJsonClient):
+        return ModelRuntimeAdapter(
+            client=structured_client,
+            schema_adapter=ollama_extended_generation_schema,
+            result_adapter=validate_extended_local_result,
         )
-
-    from dataclasses import replace
-
-    from orchestrator.model_runtime_adapter import (
-        ModelRuntimeAdapter,
-    )
-    from orchestrator.openai_reasoning import (
-        OpenAIStructuredJsonClient,
-    )
-
-    if isinstance(
-        structured_client,
-        ModelRuntimeAdapter,
-    ):
-        inner = structured_client.client
-
-        if not isinstance(
-            inner,
-            OpenAIStructuredJsonClient,
-        ):
-            raise RuntimeError(
-                "Universal query planning requires "
-                "OpenAI structured reasoning"
-            )
-
-        return replace(
-            structured_client,
-            client=replace(
-                inner,
-                model="gpt-5-nano",
-                response_format_name=(
-                    "jason_universal_query"
-                ),
-            ),
-        )
-
-    if isinstance(
-        structured_client,
-        OpenAIStructuredJsonClient,
-    ):
-        return replace(
-            structured_client,
-            model="gpt-5-nano",
-            response_format_name=(
-                "jason_universal_query"
-            ),
-        )
-
-    raise RuntimeError(
-        "Universal query planning requires "
-        "OpenAI structured reasoning"
-    )
+    raise RuntimeError("Universal query planning requires the governed local structured client")
 
 
 def _primary_resource_kinds(
