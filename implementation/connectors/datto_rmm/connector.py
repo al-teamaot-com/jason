@@ -1351,7 +1351,7 @@ class DattoRmmConnector(ConnectorBase):
 
         if capability == "datto_rmm.account.alerts.open":
             params = {
-                "page": max(int(arguments.get("page", 1)), 1),
+                "page": max(int(arguments.get("page", 0)), 0),
                 "max": max(1, min(int(arguments.get("max", 250)), 250)),
             }
             site_uid = str(

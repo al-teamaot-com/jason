@@ -1019,3 +1019,12 @@ def test_device_patch_filter_matches_exact_kb_and_preserves_ambiguity() -> None:
     )
     assert single["match_count"] == 1
     assert single["exact_selector_match"] is True
+
+
+def test_account_open_alerts_use_zero_based_pagination() -> None:
+    for arguments, expected_page in (({}, 0), ({"page": 0}, 0), ({"page": 1}, 1), ({"page": -1}, 0)):
+        path, params = DattoRmmConnector._resolve_operation(
+            "datto_rmm.account.alerts.open", arguments
+        )
+        assert path == "/api/v2/account/alerts/open"
+        assert params["page"] == expected_page
