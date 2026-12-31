@@ -444,7 +444,7 @@ class TicketCoreReleaseHost:
         if result.returncode:
             # An unavailable Docker daemon is not proof of absence.
             self._docker("info", "--format", "{{.ID}}", timeout=20)
-            need(b"No such" in result.stderr, "CONTAINER_LOOKUP_UNCERTAIN")
+            need(journal.exact_container_absent(result.stderr, name), "CONTAINER_LOOKUP_UNCERTAIN")
             return None
         rows = json.loads(result.stdout)
         need(len(rows) == 1 and rows[0]["Name"] == "/" + name, "EXACT_CONTAINER")

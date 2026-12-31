@@ -1019,3 +1019,16 @@ def test_rollover_never_relaxes_teams_retained_journal(private):
     rollover_private(host)
     with pytest.raises(PermissionError, match="CONTROL_OR_EPOCH_DRIFT"):
         adapter.restored_rollback(resume=True)
+
+
+@pytest.mark.parametrize("stderr,expected", [
+    (b"error: no such object: jason-pmv4-ticket-core\n", True),
+    (b"Error: No such object: jason-pmv4-ticket-core\n", True),
+    (b"Error response from daemon: No such container: jason-pmv4-ticket-core\n", True),
+    (b"error: no such object: unrelated-container\n", False),
+    (b"permission denied connecting to Docker socket\n", False),
+    (b"error: no such object: jason-pmv4-ticket-core-other\n", False),
+    (b"error: no such object: jason-pmv4-ticket-core\nother failure", False),
+])
+def test_exact_container_absence(stderr, expected):
+    assert j.exact_container_absent(stderr, "jason-pmv4-ticket-core") is expected
