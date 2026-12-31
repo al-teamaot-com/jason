@@ -75,16 +75,26 @@ class Api:
         with urllib.request.urlopen(request, timeout=30) as response:
             return json.loads(response.read().decode("utf-8"))
 
-    def paged(self, path: str) -> list[dict[str, Any]]:
+    def paged(self, path: str, *, key: str | None = None) -> list[dict[str, Any]]:
         page = 1
         results: list[dict[str, Any]] = []
+        total = None
         while True:
             sep = "&" if "?" in path else "?"
             payload = self.request(f"{path}{sep}per_page=100&page={page}")
+            if key is not None:
+                # Check runs are wrapped in an object. Never certify a partial response.
+                count = payload.get("total_count") if isinstance(payload, dict) else None
+                if type(count) is not int or count < 0 or (total is not None and total != count):
+                    raise RuntimeError(f"Invalid or changing total for {path}")
+                total = count
+                payload = payload.get(key)
             if not isinstance(payload, list):
                 raise RuntimeError(f"Expected list response from {path}")
             results.extend(payload)
-            if len(payload) < 100:
+            if len(payload) < 100 or (total is not None and len(results) >= total):
+                if total is not None and (len(results) != total or len({r["id"] for r in results}) != total):
+                    raise RuntimeError(f"Incomplete or overlapping pages from {path}")
                 return results
             page += 1
 
@@ -705,10 +715,8 @@ def collect(api: Api, config: dict[str, Any]) -> dict[str, Any]:
         if recent:
             head_sha = str(pr["head"]["sha"])
             compare = api.request(f"/compare/{main_sha}...{head_sha}")
-            checks_payload = api.request(f"/commits/{head_sha}/check-runs")
-            check_state, check_count, _ = summarize_required_checks(
-                required, list(checks_payload.get("check_runs", []))
-            )
+            checks = api.paged(f"/commits/{head_sha}/check-runs", key="check_runs")
+            check_state, check_count, _ = summarize_required_checks(required, checks)
             state = classify_pr(
                 pr, compare, check_state,
                 bool(config.get("preproduction", {}).get("configured", False)),
