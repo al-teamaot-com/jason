@@ -437,7 +437,8 @@ class SQLiteOperationalWorkStore:
         repair_attempts INTEGER NOT NULL DEFAULT 0,
         last_reason TEXT NOT NULL DEFAULT '',
         source_version TEXT,
-        updated_at TEXT NOT NULL
+        updated_at TEXT NOT NULL,
+        last_waiting_recheck_at TEXT
     );
 
     CREATE TABLE IF NOT EXISTS autonomy_ticket_worker_heartbeat (
@@ -601,6 +602,10 @@ class SQLiteOperationalWorkStore:
             self._connection.execute(
                 "ALTER TABLE autonomy_operational_work ADD COLUMN source_version TEXT"
             )
+        if "last_waiting_recheck_at" not in columns:
+            self._connection.execute(
+                "ALTER TABLE autonomy_operational_work ADD COLUMN last_waiting_recheck_at TEXT"
+            )
         scan_columns = {
             str(row["name"])
             for row in self._connection.execute(
@@ -662,11 +667,13 @@ class SQLiteOperationalWorkStore:
         # No endpoint or PSA mutations are permitted in this recovery.
         rows = self._connection.execute(
             "SELECT * FROM autonomy_operational_work WHERE "
-            "(phase='blocked' AND last_reason LIKE "
+            "((phase='blocked' AND last_reason LIKE "
             "'%autonomous completion Teams notification failed%') "
-            "OR phase LIKE 'waiting_recheck:%' "
-            "ORDER BY updated_at,ticket_id LIMIT ?",
-            (min(8, max(1, int(limit))),),
+            "OR phase LIKE 'waiting_recheck:%') "
+            "AND (last_waiting_recheck_at IS NULL OR last_waiting_recheck_at<=?) "
+            "ORDER BY MAX(COALESCE(last_waiting_recheck_at,updated_at),updated_at),ticket_id LIMIT ?",
+            ((datetime.now(timezone.utc)-timedelta(minutes=5)).isoformat(),
+             min(8, max(1, int(limit)))),
         ).fetchall()
         return tuple(self._row(row) for row in rows)
 
@@ -726,9 +733,19 @@ class SQLiteOperationalWorkStore:
         rows = self._connection.execute(
             "SELECT * FROM autonomy_operational_work "
             "WHERE phase LIKE 'waiting_device_access:%' "
-            "ORDER BY updated_at,ticket_id"
+            "ORDER BY MAX(COALESCE(last_waiting_recheck_at, updated_at), updated_at),ticket_id"
         ).fetchall()
         return tuple(self._row(row) for row in rows)
+
+    def mark_waiting_rechecked(self, work: OperationalWork) -> None:
+        """Record a recheck attempt without creating a state-change event."""
+        with self._connection:
+            self._connection.execute(
+                "UPDATE autonomy_operational_work SET last_waiting_recheck_at=? "
+                "WHERE ticket_id=? AND phase=? AND updated_at=?",
+                (datetime.now(timezone.utc).isoformat(), work.ticket_id,
+                 work.phase, work.updated_at),
+            )
 
     def put(self, work: OperationalWork) -> None:
         value = work.updated_at or datetime.now(timezone.utc).isoformat()
@@ -755,6 +772,10 @@ class SQLiteOperationalWorkStore:
                     repair_attempts=excluded.repair_attempts,
                     last_reason=excluded.last_reason,
                     source_version=excluded.source_version,
+                    last_waiting_recheck_at=CASE
+                        WHEN autonomy_operational_work.phase=excluded.phase
+                        THEN autonomy_operational_work.last_waiting_recheck_at
+                        ELSE NULL END,
                     updated_at=excluded.updated_at
                 """,
                 (
@@ -1562,6 +1583,7 @@ class OperationalAutonomyMaintenance:
         if not callable(selector):
             return
         for work in selector(limit=4):
+            self.store.mark_waiting_rechecked(work)
             try:
                 data = self._read_data("service.ticket.search", {
                     "resource_id": work.ticket_id, "page_size": 2,
@@ -1610,8 +1632,10 @@ class OperationalAutonomyMaintenance:
                     else "ticket_waiting_recheck_completion_reconciled",
                     {"ticket_id": work.ticket_id},
                 )
+            except sqlite3.Error:
+                raise
             except Exception as exc:
-                self._audit_diagnostic("ticket_teams_block_reconcile_failed", {
+                self._ticket_cycle_diagnostic("ticket_teams_block_reconcile_failed", {
                     "ticket_id": work.ticket_id,
                     "error_type": type(exc).__name__,
                 })
@@ -1725,6 +1749,8 @@ class OperationalAutonomyMaintenance:
         if observed.casefold() == desired.casefold():
             self._ticket_status_cache[work.ticket_id] = desired
             return
+        # The current queue observation overrides a cached prior status.
+        self._ticket_status_cache.pop(work.ticket_id, None)
         self._update_ticket_status_verified(work, desired)
 
     def request_reconcile(self, reason: str) -> None:
@@ -1751,14 +1777,25 @@ class OperationalAutonomyMaintenance:
             },
         )
 
+    def _ticket_cycle_diagnostic(self, event_type: str, payload: Mapping[str, Any]) -> None:
+        # The provider action boundary remains authoritative. A failed diagnostic
+        # append cannot turn a denied ticket into permitted work, or abort
+        # classification of unrelated tickets.
+        try:
+            self._audit_diagnostic(event_type, payload)
+        except Exception:
+            pass
+
     def _reconcile_orphaned_waiting_device_rows(
         self,
         candidates_by_id: Mapping[int, Any],
+        recheck_ids: set[int],
     ) -> None:
         """Stop stale waiting rows without overriding authoritative PSA changes."""
         for work in self.store.list_waiting_device_access():
-            if work.ticket_id in candidates_by_id:
+            if work.ticket_id in candidates_by_id or work.ticket_id not in recheck_ids:
                 continue
+            self.store.mark_waiting_rechecked(work)
             try:
                 data = self._read_data(
                     "service.ticket.search",
@@ -1806,7 +1843,7 @@ class OperationalAutonomyMaintenance:
                 )
             except Exception as exc:
                 if self.audit is not None:
-                    self._audit_diagnostic(
+                    self._ticket_cycle_diagnostic(
                         "autonomy.waiting_device_reverse_reconcile.failed",
                         {
                             "ticket_id": work.ticket_id,
@@ -2417,7 +2454,15 @@ class OperationalAutonomyMaintenance:
             )
             return
         by_id = {int(item.resource_id): item for item in candidates}
-        self._reconcile_orphaned_waiting_device_rows(by_id)
+        # A complete queue scan is distinct from attempting every expensive
+        # waiting-device check. Share one bounded oldest-first batch across
+        # orphan and current candidates, including after a process restart.
+        waiting_recheck_ids = {
+            work.ticket_id for work in self.store.list_waiting_device_access()[
+                :min(8, self.max_candidate_evaluations_per_scan)
+            ]
+        }
+        self._reconcile_orphaned_waiting_device_rows(by_id, waiting_recheck_ids)
         self._reconcile_completed_notification_blocks()
         if self.client_questions is not None and self._scope_is_promoted(CLIENT_QUESTION_SCOPE):
             # Only a fresh client-created ticket with a truly missing
@@ -2426,7 +2471,7 @@ class OperationalAutonomyMaintenance:
                 try:
                     self._maybe_request_missing_client_description(item)
                 except Exception as exc:
-                    self._audit_diagnostic(
+                    self._ticket_cycle_diagnostic(
                         "client_question.initial_intake.failed",
                         {"ticket_id": int(item.resource_id), "error_type": type(exc).__name__},
                     )
@@ -2445,7 +2490,7 @@ class OperationalAutonomyMaintenance:
                 try:
                     self._maybe_write_gpt_insights(item)
                 except Exception as exc:
-                    self._audit_diagnostic(
+                    self._ticket_cycle_diagnostic(
                         "gpt_insights.review.failed",
                         {"ticket_id": int(item.resource_id), "error_type": type(exc).__name__},
                     )
@@ -2459,7 +2504,7 @@ class OperationalAutonomyMaintenance:
                     self._augment_offline_ticket_context(item)
                 except Exception as exc:
                     if self.audit is not None:
-                        self._audit_diagnostic(
+                        self._ticket_cycle_diagnostic(
                             "autonomy.offline_ticket_augmentation.failed",
                             {
                                 "ticket_id": int(item.resource_id),
@@ -2556,247 +2601,167 @@ class OperationalAutonomyMaintenance:
 
         for item in candidates:
             ticket_id = int(item.resource_id)
-            if ticket_id in backupiq_queue_blocked:
-                governance_blocked += 1
-                continue
-            existing = self.store.get(ticket_id)
-            if (
-                existing is not None
-                and existing.playbook_id == BACKUPIQ_SCOPE.playbook_id
-                and existing.phase == "escalated"
-                and "inactive/offline endpoint"
-                in str(existing.last_reason or "").casefold()
-            ):
-                endpoint_online = self._endpoint_is_online(existing.device_uid)
-                desired_status = "In Progress" if endpoint_online else "Waiting Device Access"
-                status_label = str(
-                    item.context.get("_jason_source_status_label") or ""
-                ).strip()
-                if status_label.casefold() != desired_status.casefold():
-                    self.actions.execute(
-                        self._scope_for_work(existing),
-                        "service.ticket.update",
-                        {
-                            "payload": {
-                                "id": existing.ticket_id,
-                                "status": desired_status,
-                            }
-                        },
+            try:
+                if ticket_id in backupiq_queue_blocked:
+                    governance_blocked += 1
+                    continue
+                existing = self.store.get(ticket_id)
+                if existing is not None and existing.phase == "blocked" and existing.job_uid:
+                    # A provider job with an unresolved outcome is not a new
+                    # admission candidate, even when PSA source version changes.
+                    classifications[ticket_id] = (
+                        "governance_blocked", "retained_job_requires_review",
+                        item.source_version, False,
                     )
-                existing = self._replace(
-                    existing,
-                    phase=(
-                        "backupiq_investigate"
-                        if endpoint_online
-                        else "waiting_device_access:backupiq_investigate"
-                    ),
-                    last_reason=(
-                        "Migrated legacy BackupIQ offline escalation into the "
-                        "resumable waiting-device lifecycle."
-                        if not endpoint_online
-                        else "Legacy BackupIQ offline escalation is online again; "
-                        "resuming backupiq_investigate."
-                    ),
-                )
-                self.store.put(existing)
-            if existing is not None and existing.phase in TERMINAL_PHASES:
-                observed_version = str(item.source_version or "").strip() or None
+                    continue
                 if (
-                    existing.phase == "blocked"
-                    and observed_version
-                    and observed_version != existing.source_version
+                    existing is not None
+                    and existing.playbook_id == BACKUPIQ_SCOPE.playbook_id
+                    and existing.phase == "escalated"
+                    and "inactive/offline endpoint"
+                    in str(existing.last_reason or "").casefold()
                 ):
-                    # New PSA/provider evidence gets a fresh admission decision
-                    # before any automatic Human Review disposition.
-                    self.store.delete(ticket_id)
-                    existing = None
-                elif (
-                    existing.phase == "blocked"
-                    and self._recoverable_block_retry_due(existing)
-                ):
-                    self.store.delete(ticket_id)
-                    existing = None
-                elif existing.phase == "blocked":
-                    try:
-                        self._synchronize_blocked_ticket_lifecycle(existing, item)
-                    except Exception as exc:
-                        if self.audit is not None:
-                            self._audit_diagnostic(
-                                "autonomy.blocked_ticket_lifecycle_sync.failed",
-                                {
-                                    "ticket_id": ticket_id,
-                                    "error_type": type(exc).__name__,
-                                },
-                            )
-                    existing = self.store.get(ticket_id)
-            if existing is not None and existing.phase in TERMINAL_PHASES:
-                observed_version = str(item.source_version or "").strip() or None
-                # A human-review handoff remains terminal while it stays outside
-                # the Jason queue. The worker must not immediately reselect its
-                # own Help Desk handoff merely because that governed update
-                # changed the Autotask source-version marker.
-                human_handoff = (
-                    existing.phase == "escalated"
-                    and (
-                        existing.playbook_id == BACKUPIQ_SCOPE.playbook_id
-                        or str(item.source_queue).strip().casefold() != "jason"
+                    endpoint_online = self._endpoint_is_online(existing.device_uid)
+                    desired_status = "In Progress" if endpoint_online else "Waiting Device Access"
+                    status_label = str(
+                        item.context.get("_jason_source_status_label") or ""
+                    ).strip()
+                    if status_label.casefold() != desired_status.casefold():
+                        self._ticket_status_cache.pop(existing.ticket_id, None)
+                        self._update_ticket_status_verified(existing, desired_status)
+                    existing = self._replace(
+                        existing,
+                        phase=(
+                            "backupiq_investigate"
+                            if endpoint_online
+                            else "waiting_device_access:backupiq_investigate"
+                        ),
+                        last_reason=(
+                            "Migrated legacy BackupIQ offline escalation into the "
+                            "resumable waiting-device lifecycle."
+                            if not endpoint_online
+                            else "Legacy BackupIQ offline escalation is online again; "
+                            "resuming backupiq_investigate."
+                        ),
                     )
-                )
-                if (
-                    not human_handoff
-                    and observed_version
-                    and observed_version != existing.source_version
-                ):
-                    self.store.delete(ticket_id)
-                    existing = None
-            if ticket_id in processed:
-                continue
-            if existing is not None:
-                if existing.phase == "waiting_client_notification_authority":
-                    if self._scope_is_promoted(VULSCAN_CLIENT_DISPOSITION_SCOPE):
-                        if len(self.store.list_open()) < self.max_active_work_items:
-                            existing = self._replace(
-                                existing,
-                                phase="vulscan_investigate",
-                                last_reason=(
-                                    "Exact VulScan client-disposition authority is active; "
-                                    "resuming preserved work."
-                                ),
-                            )
-                            self.store.put(existing)
-                            try:
-                                self._advance(existing, item.context)
-                            except Exception as exc:
-                                self._block(
-                                    existing,
-                                    "Execution failed closed after VulScan client-disposition "
-                                    "authority resume: "
-                                    f"{type(exc).__name__}: {str(exc)[:350]}",
+                    self.store.put(existing)
+                if existing is not None and existing.phase in TERMINAL_PHASES:
+                    observed_version = str(item.source_version or "").strip() or None
+                    if (
+                        existing.phase == "blocked"
+                        and observed_version
+                        and observed_version != existing.source_version
+                    ):
+                        # New PSA/provider evidence gets a fresh admission decision
+                        # before any automatic Human Review disposition.
+                        self.store.delete(ticket_id)
+                        existing = None
+                    elif (
+                        existing.phase == "blocked"
+                        and self._recoverable_block_retry_due(existing)
+                    ):
+                        self.store.delete(ticket_id)
+                        existing = None
+                    elif existing.phase == "blocked":
+                        try:
+                            self._synchronize_blocked_ticket_lifecycle(existing, item)
+                        except Exception as exc:
+                            if self.audit is not None:
+                                self._ticket_cycle_diagnostic(
+                                    "autonomy.blocked_ticket_lifecycle_sync.failed",
+                                    {
+                                        "ticket_id": ticket_id,
+                                        "error_type": type(exc).__name__,
+                                    },
                                 )
-                            state, reason_code = self._classify_persisted_work(ticket_id)
-                            classifications[ticket_id] = (
-                                state,
-                                reason_code,
-                                item.source_version,
-                                state == "eligible_now",
-                            )
+                        existing = self.store.get(ticket_id)
+                if existing is not None and existing.phase in TERMINAL_PHASES:
+                    observed_version = str(item.source_version or "").strip() or None
+                    # A human-review handoff remains terminal while it stays outside
+                    # the Jason queue. The worker must not immediately reselect its
+                    # own Help Desk handoff merely because that governed update
+                    # changed the Autotask source-version marker.
+                    human_handoff = (
+                        existing.phase == "escalated"
+                        and (
+                            existing.playbook_id == BACKUPIQ_SCOPE.playbook_id
+                            or str(item.source_queue).strip().casefold() != "jason"
+                        )
+                    )
+                    if (
+                        not human_handoff
+                        and observed_version
+                        and observed_version != existing.source_version
+                    ):
+                        self.store.delete(ticket_id)
+                        existing = None
+                if ticket_id in processed:
+                    continue
+                if existing is not None:
+                    if existing.phase == "waiting_client_notification_authority":
+                        if self._scope_is_promoted(VULSCAN_CLIENT_DISPOSITION_SCOPE):
+                            if len(self.store.list_open()) < self.max_active_work_items:
+                                existing = self._replace(
+                                    existing,
+                                    phase="vulscan_investigate",
+                                    last_reason=(
+                                        "Exact VulScan client-disposition authority is active; "
+                                        "resuming preserved work."
+                                    ),
+                                )
+                                self.store.put(existing)
+                                try:
+                                    self._advance(existing, item.context)
+                                except Exception as exc:
+                                    self._block(
+                                        existing,
+                                        "Execution failed closed after VulScan client-disposition "
+                                        "authority resume: "
+                                        f"{type(exc).__name__}: {str(exc)[:350]}",
+                                    )
+                                state, reason_code = self._classify_persisted_work(ticket_id)
+                                classifications[ticket_id] = (
+                                    state,
+                                    reason_code,
+                                    item.source_version,
+                                    state == "eligible_now",
+                                )
+                            else:
+                                classifications[ticket_id] = (
+                                    "waiting_dependency",
+                                    "active_capacity_full",
+                                    item.source_version,
+                                    False,
+                                )
                         else:
                             classifications[ticket_id] = (
                                 "waiting_dependency",
-                                "active_capacity_full",
+                                "client_notification_authority_pending",
                                 item.source_version,
                                 False,
                             )
-                    else:
-                        classifications[ticket_id] = (
-                            "waiting_dependency",
-                            "client_notification_authority_pending",
-                            item.source_version,
-                            False,
-                        )
-                    continue
-                if existing.phase in {"waiting_patch_approval", "waiting_patch_window"}:
-                    self._reconcile_ticket_status_for_phase(
-                        existing,
-                        item.context.get("_jason_source_status_label"),
-                    )
-                    interval = (
-                        VULSCAN_APPROVAL_RECHECK_SECONDS
-                        if existing.phase == "waiting_patch_approval"
-                        else VULSCAN_PATCH_WINDOW_RECHECK_SECONDS
-                    )
-                    updated = self._parse_iso_timestamp(existing.updated_at)
-                    due = (
-                        updated is None
-                        or (datetime.now(timezone.utc) - updated).total_seconds() >= interval
-                    )
-                    if due:
-                        self._update_ticket_status_verified(existing, "In Progress")
-                        existing = self._replace(
+                        continue
+                    if existing.phase in {"waiting_patch_approval", "waiting_patch_window"}:
+                        self._reconcile_ticket_status_for_phase(
                             existing,
-                            phase="vulscan_investigate",
-                            last_reason=existing.last_reason,
+                            item.context.get("_jason_source_status_label"),
                         )
-                        self.store.put(existing)
-                        try:
-                            self._advance(existing, item.context)
-                        except Exception as exc:
-                            self._block(
-                                existing,
-                                "Execution failed closed during VulScan waiting-state recheck: "
-                                f"{type(exc).__name__}: {str(exc)[:350]}",
-                            )
-                    state, reason_code = self._classify_persisted_work(ticket_id)
-                    classifications[ticket_id] = (
-                        state,
-                        reason_code,
-                        item.source_version,
-                        False,
-                    )
-                    continue
-                if existing.phase.startswith("waiting_device_access:"):
-                    self._reconcile_ticket_status_for_phase(
-                        existing,
-                        item.context.get("_jason_source_status_label"),
-                    )
-                    waiting_phase = existing.phase
-                    try:
-                        access_state, deb = self._device_access_state(existing)
-                    except Exception:
-                        access_state = "drmm_offline_unconfirmed"
-                        deb = DebAssetSelection(
-                            state=DebAvailabilityState.UNAVAILABLE,
-                            hostname=existing.hostname,
-                            exact_match_count=0,
-                            asset=None,
-                            selected_asset_id=None,
-                            selected_status=None,
-                            activity_at=None,
-                            reason="Availability recheck failed closed.",
+                        interval = (
+                            VULSCAN_APPROVAL_RECHECK_SECONDS
+                            if existing.phase == "waiting_patch_approval"
+                            else VULSCAN_PATCH_WINDOW_RECHECK_SECONDS
                         )
-
-                    resume_phase = waiting_phase.split(":", 1)[1]
-                    safe_deb_resume = (
-                        access_state == "deb_online_drmm_offline"
-                        and bool(existing.job_uid)
-                        and resume_phase.endswith("_wait")
-                    )
-                    may_resume = access_state == "drmm_online" or safe_deb_resume
-
-                    if access_state == "deb_online_drmm_offline":
-                        self._document_deb_drmm_conflict(existing, deb)
-
-                    if may_resume:
-                        if len(self.store.list_open()) < self.max_active_work_items:
-                            scope = self._scope_for_work(existing)
-                            self.actions.execute(
-                                scope,
-                                "service.ticket.update",
-                                {
-                                    "payload": {
-                                        "id": existing.ticket_id,
-                                        "status": "In Progress",
-                                    }
-                                },
-                            )
-                            resume_reason = (
-                                existing.last_reason
-                                if (
-                                    existing.playbook_id == BACKUPIQ_SCOPE.playbook_id
-                                    and resume_phase == "backupiq_verify_reinstall"
-                                )
-                                else (
-                                    "DEB independently reports the endpoint online while "
-                                    "DRMM is offline; resuming only the already-dispatched "
-                                    "job polling phase."
-                                    if safe_deb_resume
-                                    else "Exact endpoint is online again; resuming preserved work."
-                                )
-                            )
+                        updated = self._parse_iso_timestamp(existing.updated_at)
+                        due = (
+                            updated is None
+                            or (datetime.now(timezone.utc) - updated).total_seconds() >= interval
+                        )
+                        if due:
+                            self._update_ticket_status_verified(existing, "In Progress")
                             existing = self._replace(
                                 existing,
-                                phase=resume_phase,
-                                last_reason=resume_reason,
+                                phase="vulscan_investigate",
+                                last_reason=existing.last_reason,
                             )
                             self.store.put(existing)
                             try:
@@ -2804,198 +2769,321 @@ class OperationalAutonomyMaintenance:
                             except Exception as exc:
                                 self._block(
                                     existing,
-                                    "Execution failed closed after device-access resume: "
+                                    "Execution failed closed during VulScan waiting-state recheck: "
                                     f"{type(exc).__name__}: {str(exc)[:350]}",
                                 )
-                            state, reason_code = self._classify_persisted_work(ticket_id)
-                            classifications[ticket_id] = (
-                                state,
-                                reason_code,
-                                item.source_version,
-                                state == "eligible_now",
-                            )
-                        else:
-                            classifications[ticket_id] = (
-                                "waiting_device_access",
-                                "active_capacity_full",
-                                item.source_version,
-                                False,
-                            )
-                    else:
-                        reason = self._device_wait_reason(access_state, deb)
-                        prior_reason = str(existing.last_reason or "").strip()
-                        prior_prefix = (
-                            prior_reason.split("availability=", 1)[0].strip(" ;")
-                            if "availability=" in prior_reason
-                            else prior_reason
-                        )
-                        combined_reason = (
-                            f"{prior_prefix}; {reason}"
-                            if prior_prefix
-                            else reason
-                        )
-                        if combined_reason != existing.last_reason:
-                            existing = self._replace(
-                                existing,
-                                last_reason=combined_reason,
-                            )
-                            self.store.put(existing)
-                        reason_code = (
-                            "drmm_access_unavailable_device_online_deb"
-                            if access_state == "deb_online_drmm_offline"
-                            else "endpoint_offline_corroborated_deb"
-                            if access_state == "offline_corroborated"
-                            else "endpoint_offline_deb_unconfirmed"
-                        )
-                        classifications[ticket_id] = (
-                            "waiting_device_access",
-                            reason_code,
-                            item.source_version,
-                            False,
-                        )
-                    continue
-                if existing.phase.startswith("waiting_recheck:"):
-                    self._reconcile_ticket_status_for_phase(
-                        existing,
-                        item.context.get("_jason_source_status_label"),
-                    )
-                    if len(self.store.list_open()) < self.max_active_work_items:
-                        self._update_ticket_status_verified(existing, "In Progress")
-                        waiting_phase = existing.phase
-                        resume_phase = waiting_phase.split(":", 1)[1]
-                        waiting_since = existing.updated_at
-                        resume_reason = (
-                            existing.last_reason
-                            if (
-                                (
-                                    existing.playbook_id == BACKUPIQ_SCOPE.playbook_id
-                                    and resume_phase == "backupiq_verify_reinstall"
-                                )
-                                or existing.playbook_id == LOW_DISK_SCOPE.playbook_id
-                            )
-                            else "Scheduled recheck due; resuming preserved work."
-                        )
-                        existing = self._replace(
-                            existing,
-                            phase=resume_phase,
-                            last_reason=resume_reason,
-                            updated_at=waiting_since,
-                        )
-                        self.store.put(existing)
-                        try:
-                            self._advance(existing, item.context)
-                        except Exception as exc:
-                            self._block(
-                                existing,
-                                "Execution failed closed after scheduled recheck resume: "
-                                f"{type(exc).__name__}: {str(exc)[:350]}",
-                            )
                         state, reason_code = self._classify_persisted_work(ticket_id)
                         classifications[ticket_id] = (
                             state,
                             reason_code,
                             item.source_version,
-                            state == "eligible_now",
-                        )
-                    else:
-                        classifications[ticket_id] = (
-                            "waiting_recheck",
-                            "active_capacity_full",
-                            item.source_version,
                             False,
                         )
-                    continue
-                if existing.phase == "escalated":
-                    human_review += 1
-                    if existing.playbook_id == BACKUPIQ_SCOPE.playbook_id:
-                        state, reason_code = (
-                            "waiting_human_review",
-                            "technician_review_required",
-                        )
-                    elif str(item.source_queue).strip().casefold() == "jason":
+                        continue
+                    if existing.phase.startswith("waiting_device_access:"):
+                        if ticket_id not in waiting_recheck_ids:
+                            classifications[ticket_id] = (
+                                "waiting_device_access", "waiting_device_recheck_deferred",
+                                item.source_version, False,
+                            )
+                            continue
+                        self.store.mark_waiting_rechecked(existing)
                         try:
-                            self._handoff_to_helpdesk(existing)
+                            self._reconcile_ticket_status_for_phase(
+                                existing,
+                                item.context.get("_jason_source_status_label"),
+                            )
+                        except Exception as exc:
+                            self._ticket_cycle_diagnostic(
+                                "autonomy.waiting_device_status_reconcile.failed",
+                                {"ticket_id": ticket_id, "error_type": type(exc).__name__},
+                            )
+                            classifications[ticket_id] = (
+                                "waiting_device_access", "waiting_device_status_reconcile_failed",
+                                item.source_version, False,
+                            )
+                            continue
+                        waiting_phase = existing.phase
+                        try:
+                            access_state, deb = self._device_access_state(existing)
+                        except Exception:
+                            access_state = "drmm_offline_unconfirmed"
+                            deb = DebAssetSelection(
+                                state=DebAvailabilityState.UNAVAILABLE,
+                                hostname=existing.hostname,
+                                exact_match_count=0,
+                                asset=None,
+                                selected_asset_id=None,
+                                selected_status=None,
+                                activity_at=None,
+                                reason="Availability recheck failed closed.",
+                            )
+
+                        resume_phase = waiting_phase.split(":", 1)[1]
+                        safe_deb_resume = (
+                            access_state == "deb_online_drmm_offline"
+                            and bool(existing.job_uid)
+                            and resume_phase.endswith("_wait")
+                        )
+                        may_resume = access_state == "drmm_online" or safe_deb_resume
+
+                        if access_state == "deb_online_drmm_offline":
+                            try:
+                                self._document_deb_drmm_conflict(existing, deb)
+                            except Exception as exc:
+                                self._ticket_cycle_diagnostic(
+                                    "autonomy.waiting_device_conflict_note.failed",
+                                    {"ticket_id": ticket_id, "error_type": type(exc).__name__},
+                                )
+                                classifications[ticket_id] = (
+                                    "waiting_device_access", "waiting_device_conflict_note_failed",
+                                    item.source_version, False,
+                                )
+                                continue
+
+                        if may_resume:
+                            if len(self.store.list_open()) < self.max_active_work_items:
+                                try:
+                                    self._update_ticket_status_verified(existing, "In Progress")
+                                except Exception as exc:
+                                    self._ticket_cycle_diagnostic(
+                                        "autonomy.waiting_device_resume_status.failed",
+                                        {"ticket_id": ticket_id, "error_type": type(exc).__name__},
+                                    )
+                                    classifications[ticket_id] = (
+                                        "waiting_device_access", "waiting_device_resume_status_failed",
+                                        item.source_version, False,
+                                    )
+                                    continue
+                                resume_reason = (
+                                    existing.last_reason
+                                    if (
+                                        existing.playbook_id == BACKUPIQ_SCOPE.playbook_id
+                                        and resume_phase == "backupiq_verify_reinstall"
+                                    )
+                                    else (
+                                        "DEB independently reports the endpoint online while "
+                                        "DRMM is offline; resuming only the already-dispatched "
+                                        "job polling phase."
+                                        if safe_deb_resume
+                                        else "Exact endpoint is online again; resuming preserved work."
+                                    )
+                                )
+                                existing = self._replace(
+                                    existing,
+                                    phase=resume_phase,
+                                    last_reason=resume_reason,
+                                )
+                                self.store.put(existing)
+                                try:
+                                    self._advance(existing, item.context)
+                                except Exception as exc:
+                                    self._block(
+                                        existing,
+                                        "Execution failed closed after device-access resume: "
+                                        f"{type(exc).__name__}: {str(exc)[:350]}",
+                                    )
+                                state, reason_code = self._classify_persisted_work(ticket_id)
+                                classifications[ticket_id] = (
+                                    state,
+                                    reason_code,
+                                    item.source_version,
+                                    state == "eligible_now",
+                                )
+                            else:
+                                classifications[ticket_id] = (
+                                    "waiting_device_access",
+                                    "active_capacity_full",
+                                    item.source_version,
+                                    False,
+                                )
+                        else:
+                            reason = self._device_wait_reason(access_state, deb)
+                            prior_reason = str(existing.last_reason or "").strip()
+                            prior_prefix = (
+                                prior_reason.split("availability=", 1)[0].strip(" ;")
+                                if "availability=" in prior_reason
+                                else prior_reason
+                            )
+                            combined_reason = (
+                                f"{prior_prefix}; {reason}"
+                                if prior_prefix
+                                else reason
+                            )
+                            if combined_reason != existing.last_reason:
+                                existing = self._replace(
+                                    existing,
+                                    last_reason=combined_reason,
+                                )
+                                self.store.put(existing)
+                            reason_code = (
+                                "drmm_access_unavailable_device_online_deb"
+                                if access_state == "deb_online_drmm_offline"
+                                else "endpoint_offline_corroborated_deb"
+                                if access_state == "offline_corroborated"
+                                else "endpoint_offline_deb_unconfirmed"
+                            )
+                            classifications[ticket_id] = (
+                                "waiting_device_access",
+                                reason_code,
+                                item.source_version,
+                                False,
+                            )
+                        continue
+                    if existing.phase.startswith("waiting_recheck:"):
+                        self._reconcile_ticket_status_for_phase(
+                            existing,
+                            item.context.get("_jason_source_status_label"),
+                        )
+                        if len(self.store.list_open()) < self.max_active_work_items:
+                            self._update_ticket_status_verified(existing, "In Progress")
+                            waiting_phase = existing.phase
+                            resume_phase = waiting_phase.split(":", 1)[1]
+                            waiting_since = existing.updated_at
+                            resume_reason = (
+                                existing.last_reason
+                                if (
+                                    (
+                                        existing.playbook_id == BACKUPIQ_SCOPE.playbook_id
+                                        and resume_phase == "backupiq_verify_reinstall"
+                                    )
+                                    or existing.playbook_id == LOW_DISK_SCOPE.playbook_id
+                                )
+                                else "Scheduled recheck due; resuming preserved work."
+                            )
+                            existing = self._replace(
+                                existing,
+                                phase=resume_phase,
+                                last_reason=resume_reason,
+                                updated_at=waiting_since,
+                            )
+                            self.store.put(existing)
+                            try:
+                                self._advance(existing, item.context)
+                            except Exception as exc:
+                                self._block(
+                                    existing,
+                                    "Execution failed closed after scheduled recheck resume: "
+                                    f"{type(exc).__name__}: {str(exc)[:350]}",
+                                )
+                            state, reason_code = self._classify_persisted_work(ticket_id)
+                            classifications[ticket_id] = (
+                                state,
+                                reason_code,
+                                item.source_version,
+                                state == "eligible_now",
+                            )
+                        else:
+                            classifications[ticket_id] = (
+                                "waiting_recheck",
+                                "active_capacity_full",
+                                item.source_version,
+                                False,
+                            )
+                        continue
+                    if existing.phase == "escalated":
+                        human_review += 1
+                        if existing.playbook_id == BACKUPIQ_SCOPE.playbook_id:
                             state, reason_code = (
                                 "waiting_human_review",
                                 "technician_review_required",
                             )
-                        except Exception:
-                            governance_blocked += 1
+                        elif str(item.source_queue).strip().casefold() == "jason":
+                            try:
+                                self._handoff_to_helpdesk(existing)
+                                state, reason_code = (
+                                    "waiting_human_review",
+                                    "technician_review_required",
+                                )
+                            except Exception:
+                                governance_blocked += 1
+                                state, reason_code = (
+                                    "governance_blocked",
+                                    "human_review_handoff_failed",
+                                )
+                        else:
                             state, reason_code = (
-                                "governance_blocked",
-                                "human_review_handoff_failed",
+                                "waiting_human_review",
+                                "technician_review_required",
                             )
+                    elif existing.phase == "approval_pending":
+                        state, reason_code = "waiting_human_review", "approval_required"
+                    elif existing.phase == "blocked":
+                        state, reason_code = "governance_blocked", "worker_blocked"
+                    elif existing.phase == "complete":
+                        state, reason_code = "not_actionable", "already_complete"
                     else:
-                        state, reason_code = (
-                            "waiting_human_review",
-                            "technician_review_required",
-                        )
-                elif existing.phase == "approval_pending":
-                    state, reason_code = "waiting_human_review", "approval_required"
-                elif existing.phase == "blocked":
-                    state, reason_code = "governance_blocked", "worker_blocked"
-                elif existing.phase == "complete":
-                    state, reason_code = "not_actionable", "already_complete"
-                else:
-                    state, reason_code = "eligible_now", "existing_active_work"
-                classifications[ticket_id] = (
-                    state, reason_code, item.source_version, state == "eligible_now"
-                )
-                continue
-            # Classify already-active technician tickets before playbook coverage.
-            # These are discovery-only, not actionable admission candidates; a
-            # missing playbook here is not an autonomous coverage failure.
-            source_status = str(
-                item.context.get("_jason_source_status_label") or ""
-            ).strip().casefold()
-            if (
-                str(item.source_queue).strip().casefold() != "jason"
-                and source_status not in {"new", "emergency"}
-            ):
-                classifications[ticket_id] = (
-                    "not_actionable", "discovery_status_not_admissible",
-                    item.source_version, False,
-                )
-                continue
-            scope = self._match_scope(item.context)
-            if scope is None:
-                unsupported += 1
-                unsupported_reason = self._unsupported_capability_reason(item.context)
-                classifications[ticket_id] = (
-                    "unsupported_capability",
-                    unsupported_reason,
-                    item.source_version, False,
-                )
-                # Read-only investigation is separate from remediation admission:
-                # a technician-owned New ticket still benefits from durable
-                # evidence without being claimed, updated or requeued. The
-                # note publisher separately blocks writes to human-owned work.
-                unsupported_triage_candidates.append((item, unsupported_reason))
-                continue
-            if not self._scope_is_promoted(scope):
-                governance_blocked += 1
-                classifications[ticket_id] = (
-                    "governance_blocked", "playbook_not_promoted",
-                    item.source_version, False,
-                )
-                # An unpromoted remediation scope is NOT a reason to skip
-                # governed read-only investigation. No playbook approval is
-                # inferred; persist what can be learned without executing it.
-                unsupported_triage_candidates.append((item, "playbook_not_promoted"))
-                continue
-            if item.context.get("_jason_assigned_elsewhere") is True:
-                assigned_elsewhere += 1
-                if not self._assigned_new_ticket_is_unworked(item):
+                        state, reason_code = "eligible_now", "existing_active_work"
                     classifications[ticket_id] = (
-                        "not_actionable", "existing_technician_activity",
+                        state, reason_code, item.source_version, state == "eligible_now"
+                    )
+                    continue
+                # Classify already-active technician tickets before playbook coverage.
+                # These are discovery-only, not actionable admission candidates; a
+                # missing playbook here is not an autonomous coverage failure.
+                source_status = str(
+                    item.context.get("_jason_source_status_label") or ""
+                ).strip().casefold()
+                if (
+                    str(item.source_queue).strip().casefold() != "jason"
+                    and source_status not in {"new", "emergency"}
+                ):
+                    classifications[ticket_id] = (
+                        "not_actionable", "discovery_status_not_admissible",
                         item.source_version, False,
                     )
                     continue
-            eligible.append((item, scope))
-            classifications[ticket_id] = (
-                "eligible_now", "promoted_safe_branch_available",
-                item.source_version, False,
-            )
+                scope = self._match_scope(item.context)
+                if scope is None:
+                    unsupported += 1
+                    unsupported_reason = self._unsupported_capability_reason(item.context)
+                    classifications[ticket_id] = (
+                        "unsupported_capability",
+                        unsupported_reason,
+                        item.source_version, False,
+                    )
+                    # Read-only investigation is separate from remediation admission:
+                    # a technician-owned New ticket still benefits from durable
+                    # evidence without being claimed, updated or requeued. The
+                    # note publisher separately blocks writes to human-owned work.
+                    unsupported_triage_candidates.append((item, unsupported_reason))
+                    continue
+                if not self._scope_is_promoted(scope):
+                    governance_blocked += 1
+                    classifications[ticket_id] = (
+                        "governance_blocked", "playbook_not_promoted",
+                        item.source_version, False,
+                    )
+                    # An unpromoted remediation scope is NOT a reason to skip
+                    # governed read-only investigation. No playbook approval is
+                    # inferred; persist what can be learned without executing it.
+                    unsupported_triage_candidates.append((item, "playbook_not_promoted"))
+                    continue
+                if item.context.get("_jason_assigned_elsewhere") is True:
+                    assigned_elsewhere += 1
+                    if not self._assigned_new_ticket_is_unworked(item):
+                        classifications[ticket_id] = (
+                            "not_actionable", "existing_technician_activity",
+                            item.source_version, False,
+                        )
+                        continue
+                eligible.append((item, scope))
+                classifications[ticket_id] = (
+                    "eligible_now", "promoted_safe_branch_available",
+                    item.source_version, False,
+                )
+            except (OperationalAutonomyError, PermissionError, TimeoutError, ConnectionError) as exc:
+                # A denied/unverified action is local to this exact ticket. Do
+                # not change the prior phase/job or make a second provider attempt.
+                self._ticket_cycle_diagnostic(
+                    "autonomy.ticket_scan_item.failed",
+                    {"ticket_id": ticket_id, "error_type": type(exc).__name__},
+                )
+                classifications[ticket_id] = (
+                    "governance_blocked", "per_ticket_reconciliation_failed",
+                    item.source_version, False,
+                )
+                continue
 
         # Keep prioritization deliberately simple and auditable: urgent first,
         # then PSA priority, then already-owned work, then oldest ticket ID.
@@ -3061,7 +3149,11 @@ class OperationalAutonomyMaintenance:
                         "waiting_device_access", reason_code,
                         candidate.source_version, False,
                     )
-                    self._record_admission_failure(candidate, scope, exc)
+                    if not self._record_admission_failure_isolated(candidate, scope, exc):
+                        classifications[int(candidate.resource_id)] = (
+                            "governance_blocked", "admission_failure_record_denied",
+                            candidate.source_version, False,
+                        )
                     # Endpoint/management-path availability is local to this ticket.
                     # Defer it and keep searching for unrelated eligible work.
                     continue
@@ -3072,7 +3164,7 @@ class OperationalAutonomyMaintenance:
                 )
                 # Non-offline admission failures consume the bounded admission
                 # budget because they can involve expensive identity/governance work.
-                self._record_admission_failure(candidate, scope, exc)
+                self._record_admission_failure_isolated(candidate, scope, exc)
                 continue
             admission_attempts += 1
             started += 1
@@ -3110,7 +3202,7 @@ class OperationalAutonomyMaintenance:
                 try:
                     self._maybe_sync_jason_activity(work)
                 except Exception as exc:
-                    self._audit_diagnostic(
+                    self._ticket_cycle_diagnostic(
                         "jason_activity.sync.failed",
                         {
                             "ticket_id": work.ticket_id,
@@ -3199,6 +3291,13 @@ class OperationalAutonomyMaintenance:
         "active_capacity_full",
     })
     _OWNER_ACTION_BY_REASON = {
+        "retained_job_requires_review": (
+            "Technician: verify the retained provider job outcome before any retry."
+        ),
+        "per_ticket_reconciliation_failed": (
+            "Technician: review the denied or unverified ticket status transition; "
+            "the worker preserved its existing lifecycle."
+        ),
         "no_applicable_promoted_playbook": (
             "Technician: identify the issue and approve an applicable playbook "
             "or take ownership of the investigation."
@@ -3274,6 +3373,10 @@ class OperationalAutonomyMaintenance:
             if disposition is None:
                 continue
             state, reason_code = disposition[0], disposition[1]
+            # Scheduled deferral is intentional, not fresh evidence of an
+            # endpoint failure or a reason to generate a new owner alert.
+            if reason_code == "waiting_device_recheck_deferred":
+                continue
             if (
                 state not in self._OWNER_ATTENTION_STATES
                 and not (
@@ -9047,16 +9150,52 @@ class OperationalAutonomyMaintenance:
                 "Jason autonomous work blocked safely. " + reason,
                 "Jason - Autonomous Work Blocked",
             )
+        except (OperationalAutonomyError, PermissionError, TimeoutError, ConnectionError) as exc:
+            self._ticket_cycle_diagnostic(
+                "autonomy.ticket_block_note.failed",
+                {"ticket_id": work.ticket_id, "error_type": type(exc).__name__},
+            )
         finally:
             self.store.put(
                 self._replace(
                     work,
                     phase="blocked",
-                    job_uid=None,
-                    component_uid=None,
+                    # A blocked job may still be running or have an unknown
+                    # outcome. Preserve its identity for verification, never
+                    # infer that a successful explanatory note retired it.
+                    job_uid=work.job_uid,
+                    component_uid=work.component_uid,
                     last_reason=reason,
                 )
             )
+
+    @staticmethod
+    def _exact_deferred_identity(candidate, scope, error: Exception) -> bool:
+        if not isinstance(error, DeviceAccessDeferred) or not isinstance(error.work, OperationalWork):
+            return False
+        return (
+            error.work.ticket_id == int(candidate.resource_id)
+            and error.work.playbook_id == scope.playbook_id
+            and str(candidate.context.get("ticketNumber") or error.work.ticket_number) == error.work.ticket_number
+        )
+
+    def _record_admission_failure_isolated(self, candidate, scope, error: Exception) -> bool:
+        try:
+            self._record_admission_failure(candidate, scope, error)
+            return True
+        except (OperationalAutonomyError, PermissionError, TimeoutError, ConnectionError) as exc:
+            if self._exact_deferred_identity(candidate, scope, error):
+                # Preserve exact local identity; a later recheck must still
+                # verify PSA status before it can resume any provider work.
+                self.store.put(self._replace(
+                    error.work, phase="waiting_device_access:claim",
+                    last_reason=str(error)[:500],
+                ))
+            self._ticket_cycle_diagnostic(
+                "autonomy.ticket_admission_failure_record.failed",
+                {"ticket_id": int(candidate.resource_id), "error_type": type(exc).__name__},
+            )
+            return False
 
     def _record_admission_failure(
         self, candidate, scope: PlaybookScope, error: Exception
@@ -9067,6 +9206,8 @@ class OperationalAutonomyMaintenance:
         # Waiting Device Access tickets, so the normal claim path restores In
         # Progress automatically as soon as the exact DRMM endpoint is online.
         message = str(error).casefold()
+        if isinstance(error, DeviceAccessDeferred) and not self._exact_deferred_identity(candidate, scope, error):
+            raise OperationalAutonomyError("deferred ticket identity does not match candidate")
         if isinstance(error, BackupIQManagedEndpointMissing):
             ticket_id = int(candidate.resource_id)
             context = candidate.context
@@ -9117,16 +9258,10 @@ class OperationalAutonomyMaintenance:
                 and candidate.owned_by_jason
                 and status_label.casefold() != "waiting device access"
             ):
-                self.actions.execute(
-                    scope,
-                    "service.ticket.update",
-                    {
-                        "payload": {
-                            "id": int(candidate.resource_id),
-                            "status": "Waiting Device Access",
-                        }
-                    },
-                )
+                if not self._exact_deferred_identity(candidate, scope, error):
+                    raise OperationalAutonomyError("waiting device status requires exact deferred work identity")
+                self._ticket_status_cache.pop(error.work.ticket_id, None)
+                self._update_ticket_status_verified(error.work, "Waiting Device Access")
             if isinstance(error, DeviceAccessDeferred):
                 waiting_work = self._replace(
                     error.work,
@@ -9176,7 +9311,7 @@ class OperationalAutonomyMaintenance:
             self._synchronize_blocked_ticket_lifecycle(work, candidate)
         except Exception as exc:
             if self.audit is not None:
-                self._audit_diagnostic(
+                self._ticket_cycle_diagnostic(
                     "autonomy.blocked_ticket_lifecycle_sync.failed",
                     {
                         "ticket_id": ticket_id,
