@@ -427,7 +427,7 @@ class OpenBaoSecretResolver(SecretResolver):
         return parsed
 
 
-def partner_preprod_secret_resolver(*, base_url: str, logical_name: str) -> OpenBaoSecretResolver:
+def partner_preprod_secret_resolver(*, base_url: str, logical_name: str, opener=None) -> OpenBaoSecretResolver:
     """Explicit two-profile isolated resolver; no default production mapping."""
     projections = {
         "microsoft_graph.group_read": "microsoft-group-read",
@@ -438,10 +438,13 @@ def partner_preprod_secret_resolver(*, base_url: str, logical_name: str) -> Open
     directory = Path("/run/jason-preprod-secrets/openbao") / projections[logical_name]
     # Neither ambient proxy settings nor a redirect may move the isolated
     # Graph AppRole or its token away from the reviewed endpoint.
-    opener = urllib.request.urlopen
-    if logical_name == "microsoft_graph.group_read":
-        from .http_transport import _NoRedirect
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect).open
+    if opener is not None and logical_name != "microsoft_graph.group_read":
+        raise OpenBaoSecretResolutionError("Unsupported isolated partner transport.")
+    if opener is None:
+        opener = urllib.request.urlopen
+        if logical_name == "microsoft_graph.group_read":
+            from .http_transport import _NoRedirect
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect).open
     return OpenBaoSecretResolver(
         base_url=base_url,
         opener=opener,

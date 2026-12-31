@@ -56,6 +56,10 @@ def _bindings(config, policy):
     fields = {"home", "application", "thumbprint", "account", "clients",
               "approved", "start", "end"}
     isolated = config.get("credential_profile") == "isolated-preproduction"
+    if "openbao_transport" in config:
+        from .partner_bao_relay import PROFILE
+        require(isolated and config["openbao_transport"] == PROFILE)
+        fields.add("openbao_transport")
     require(set(config) == (fields | {"credential_profile", "origin"} if isolated else fields))
     require(policy.enabled and config["home"] == policy.tenant)
     require(type(config["clients"]) is list and len(config["clients"]) == 2)
@@ -90,14 +94,28 @@ def _credential(config, settings):
     from cryptography import x509
     from cryptography.hazmat.primitives import hashes, serialization
     from jason_runtime.microsoft_directory import group_read_credentials
-    if config.get("credential_profile") == "isolated-preproduction":
-        source = group_read_credentials(settings.openbao_url, isolated_preproduction=True)
+    if "openbao_transport" in config:
+        from .partner_bao_relay import PROFILE, ORIGIN, isolated_opener
+        from connectors.core.openbao_secrets import partner_preprod_secret_resolver
+        from connectors.microsoft_graph.openbao_credentials import OpenBaoMicrosoftCredentialSource
+        require(config.get("credential_profile") == "isolated-preproduction"
+                and config["openbao_transport"] == PROFILE and settings.openbao_url == ORIGIN)
+        with isolated_opener(config, _window(config)) as opener:
+            source = OpenBaoMicrosoftCredentialSource(secrets=partner_preprod_secret_resolver(
+                base_url=ORIGIN, logical_name="microsoft_graph.group_read", opener=opener))
+            value = source.resolve("microsoft_graph.group_read")
     else:
-        source = group_read_credentials(settings.openbao_url)
-    value = source.resolve("microsoft_graph.group_read")
+        if config.get("credential_profile") == "isolated-preproduction":
+            source = group_read_credentials(settings.openbao_url, isolated_preproduction=True)
+        else:
+            source = group_read_credentials(settings.openbao_url)
+        value = source.resolve("microsoft_graph.group_read")
     cert = x509.load_pem_x509_certificate(value.certificate_pem.encode())
     now = datetime.now(timezone.utc)
     require(cert.not_valid_before_utc <= now < cert.not_valid_after_utc)
+    if "openbao_transport" in config:
+        require(value.generation == "sha1:" + config["thumbprint"]
+                and datetime.fromisoformat(config["end"]) < cert.not_valid_after_utc)
     # Compare the app's registered certificate identifier, never a signature policy.
     require(cert.fingerprint(hashes.SHA1()).hex().upper() == value.certificate_thumbprint
             == config["thumbprint"])
