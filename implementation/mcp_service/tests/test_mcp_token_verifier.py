@@ -50,3 +50,36 @@ def test_slow_lookup_is_isolated_and_every_token_is_verified(monkeypatch):
             assert await verifier.verify_token(invalid) is None
 
     asyncio.run(run())
+
+
+def test_saturation_and_cancellation_do_not_queue_more_tokens(monkeypatch):
+    verifier = server.EntraTokenVerifier()
+    release = Event()
+    calls = []
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        started = [asyncio.Event(), asyncio.Event()]
+
+        def verify(token):
+            calls.append(token)
+            if token in ("0", "1"):
+                loop.call_soon_threadsafe(started[int(token)].set)
+                assert release.wait(5)
+            return None
+
+        monkeypatch.setattr(verifier, "verify_signed_claims", verify)
+        active = [asyncio.create_task(verifier.verify_token(str(i))) for i in range(2)]
+        try:
+            await asyncio.wait_for(asyncio.gather(*(s.wait() for s in started)), 5)
+            active[0].cancel()
+            await asyncio.gather(active[0], return_exceptions=True)
+            assert active[0].cancelled()
+            assert await asyncio.wait_for(verifier.verify_token("excess"), 1) is None
+        finally:
+            release.set()
+        assert await active[1] is None
+        assert await verifier.verify_token("next") is None
+        assert sorted(calls) == ["0", "1", "next"]
+
+    asyncio.run(run())
