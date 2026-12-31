@@ -176,3 +176,51 @@ def test_bounded_page_evidence_reaches_reader_without_provider_fields_as_metadat
     dataset = OpenWorldEvidenceMaterializer().materialize(source=source(item), resource=item, results=(governed,))
     assert dataset.coverage_complete is True
     assert [row.facts["name"] for row in dataset.records] == ["one", "two"]
+
+
+def _probe_paths(data, *, limit=3):
+    contribution = QuerySourceContribution(
+        provider_id="p", capability_name="x.search", resource_type="x",
+        canonical_facts=("name",), operation="search", selector_keys=(),
+        selector_required=False, collection_scope="test",
+    )
+    observed = result(OrchestrationStatus.SUCCEEDED, {"data": data})
+    fields = GovernedSchemaProbe(max_records=limit).probe(
+        contribution=contribution, executor=SimpleNamespace(execute=lambda intent: observed)
+    ).fields
+    return {field.path for field in fields}
+
+
+@pytest.mark.parametrize("key", ["sites", "unfamiliar", "items", "resource_matches", "results", "records"])
+def test_discovery_and_reader_use_the_same_record_paths(key):
+    data = {
+        "pageDetails": {"count": 2, "nextPageUrl": None},
+        key: [{"id": 1, "name": "Alpha"}, {"id": 2, "name": "Beta", "extra": True}],
+        "discovery_complete": True,
+    }
+    paths = _probe_paths(data, limit=1)
+    assert paths == {"id", "name"}
+    item = resource()
+    query = OpenWorldQuerySource(alias="x", resource_handle=item.resource_handle,
+                                 field_paths=tuple(sorted(paths)))
+    observed = result(OrchestrationStatus.SUCCEEDED, {"data": data, "coverage_complete": False})
+    dataset = OpenWorldEvidenceMaterializer().materialize(
+        source=query, resource=item, results=(observed,)
+    )
+    assert [row.facts for row in dataset.records] == [
+        {"id": 1, "name": "Alpha"}, {"id": 2, "name": "Beta"}
+    ]
+    assert dataset.coverage_complete is False
+
+
+def test_probe_preserves_collection_precedence_and_ambiguous_envelopes():
+    data = {"sites": [{"name": "Alpha"}], "other": [{"code": 2}]}
+    assert _probe_paths({**data, "items": [{"id": 1}]}) == {"id"}
+    paths = _probe_paths(data)
+    assert {"sites[].name", "other[].code"} <= paths
+    assert "name" not in paths and "code" not in paths
+
+
+def test_empty_collection_does_not_promote_page_metadata_to_record_fields():
+    with pytest.raises(GovernedSchemaProbeError, match="no discoverable fields"):
+        _probe_paths({"sites": [], "pageDetails": {"count": 0}})
