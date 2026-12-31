@@ -110,7 +110,9 @@ class OpenWorldGroundedSelectorResolver:
                     ),
                     description=(
                         "Ground one selector for governed "
-                        f"resource type {resource_type}."
+                        f"resource type {resource_type}. Bind only an explicitly identified record, "
+                        "not the provider name or collection type. For an unfiltered collection "
+                        "request, leave all selectors empty."
                     ),
                     provider=None,
                     input_schema={
@@ -157,7 +159,8 @@ class OpenWorldGroundedSelectorResolver:
                 # A candidate resource whose selector cannot be safely
                 # grounded is simply ineligible for this turn. One rejected
                 # candidate must not abort other independently executable
-                # governed resources.
+                # governed resources. Remove any provisionally eligible collections too.
+                eligible = [item for item in eligible if item not in resources]
                 continue
 
             if not isinstance(

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+import re
 from typing import Any, Iterable, Mapping, Sequence
 
 from .provider_read_capability_catalog import SERVICE_SERVICE_BUNDLE_SEARCH
@@ -89,6 +90,10 @@ class DiscoveredResourceSchema:
         ...
     ] = ()
 
+    collection_aliases: tuple[str, ...] = ()
+    count_collection_key: str = ""
+    count_identity_fields: tuple[str, ...] = ()
+
     @property
     def resource_handle(self) -> str:
         raw = "|".join(
@@ -127,6 +132,39 @@ class DiscoveredResourceSchema:
             raise ValueError(
                 "unsupported discovered operation"
             )
+
+
+def explicit_collection_request(text: str, resource: DiscoveredResourceSchema, *, count: bool) -> bool:
+    """A full-turn, registry-grounded admission proof; no model omission can widen it."""
+    if not resource.collection_supported or not resource.collection_aliases:
+        return False
+    text = " ".join(text.casefold().split()).rstrip("?.!")
+    provider = " ".join(resource.provider_id.casefold().replace("_", " ").split())
+    aliases = tuple(" ".join(alias.casefold().split()) for alias in resource.collection_aliases)
+    names = "(?:" + "|".join(re.escape(alias) for alias in aliases if alias) + ")"
+    target = rf"(?:{re.escape(provider)} )?{names}"
+    if count:
+        if not resource.count_collection_key or not resource.count_identity_fields:
+            return False
+        return re.fullmatch(
+            rf"(?:how many {target}(?: are there| do we have| exist)?|"
+            rf"count (?:all )?{target}|(?:what is|what's) the (?:total )?number of {target})", text,
+        ) is not None
+    # Explicit unfiltered whole-list wording; direct field projections must
+    # be composed solely of registered field labels, never a predicate.
+    if re.fullmatch(rf"(?:show|list|display|get) (?:all |the )?{target}", text):
+        return True
+    fields = set()
+    for field in resource.fields:
+        name = field.name.casefold()
+        if re.fullmatch(r"[a-z][a-z0-9_]*", name):
+            fields.update((name, name + "s"))
+    if not fields:
+        return False
+    field_pattern = "(?:" + "|".join(map(re.escape, sorted(fields))) + ")"
+    return re.fullmatch(
+        rf"(?:show|list|display) {field_pattern}(?:(?:, ?| and ){field_pattern})* of all {target}", text,
+    ) is not None
 
 
 @dataclass(frozen=True, slots=True)

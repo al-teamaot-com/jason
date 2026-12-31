@@ -484,11 +484,11 @@ def select_conversation_experience_flow(
             probe=GovernedSchemaProbe(),
         ),
         classifier=OpenWorldSemanticMapper(
-            client=query_client,
+            client=query_client, nominations_only=True,
         ),
         selector_grounder=OpenWorldGroundedSelectorResolver(
             builder=GroundedConversationIntentBuilder(
-                client=query_client,
+                client=query_client, single_selector=True,
             ),
         ),
         planner=OpenWorldQueryPlanner(

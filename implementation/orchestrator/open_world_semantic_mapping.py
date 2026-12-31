@@ -7,6 +7,7 @@ from typing import Any, Mapping, Protocol
 
 from .open_world_schema import (
     OpenWorldResourceCatalog,
+    SEARCH_FIELDS,
 )
 
 
@@ -39,11 +40,83 @@ class OpenWorldSemanticResolution:
         ...
     ]
     candidate_resources: tuple[str, ...] = ()
+    request_kind: str = "other"
 
 
 @dataclass(frozen=True, slots=True)
 class OpenWorldSemanticMapper:
     client: StructuredOpenWorldClient
+    # The local Teams flow uses only nominations. Send field schemas later,
+    # after discovery and grounding, to the existing relational planner.
+    nominations_only: bool = False
+
+    def _nominate(self, human_text, catalog):
+        import json
+
+        offers = {
+            f"{item.resource_type}.{item.operation}.{index}": item.resource_handle
+            for index, item in enumerate(catalog.resources)
+        }
+        # Only the already-approved scalar searches can serve a plain lookup.
+        searches = {
+            label: [key for key in item.selector_keys if key in SEARCH_FIELDS[item.capability_name]]
+            for label, item in zip(offers, catalog.resources)
+            if item.capability_name in SEARCH_FIELDS
+        }
+        collections = [label for label, item in zip(offers, catalog.resources)
+                       if item.collection_supported]
+        countable = [label for label, item in zip(offers, catalog.resources)
+                     if item.collection_supported and item.count_collection_key and item.count_identity_fields]
+        schema = {
+            "type": "object", "additionalProperties": False,
+            "required": ["information_request", "candidate_resources", "request_kind"],
+            "properties": {
+                "information_request": {"type": "boolean"},
+                "candidate_resources": {
+                    "type": "array", "maxItems": 4,
+                    "items": {"type": "string", "enum": list(offers)},
+                },
+                "request_kind": {"type": "string", "enum": ["lookup_table", "whole_collection", "collection_count", "other"]},
+            },
+        }
+        answer = self.client.complete(
+            system=(
+                "Choose the most specific relevant resources for a governed operational query. "
+                "The supplied resource labels contain type, operation and index. Prefer search "
+                "for a name or a collection and read for one known ID. Use only supplied labels. "
+                "Return the minimum sources required. Set information_request to true for "
+                "operational data even when there is no match. For ordinary chat set it false "
+                "and select none. Select nothing when unsure. Do not answer the question. "
+                "For one named record, choose the matching label from scalar_searches. "
+                "Only use lookup_table for direct fields selected by one listed search key. "
+                "Use whole_collection only for explicit unfiltered lists from collections. "
+                "Use collection_count only for the total number of records of one countable_collections label, "
+                "without named records, identifiers, conditions, comparisons or other sources. "
+                "Provider and resource type names are not record filters. "
+                "Use other for filtered counts, calculations, additional conditions, multiple sources, "
+                "sorting, rankings, comparisons, ordinary chat and uncertainty."
+            ),
+            user=json.dumps({"resources": {"resources": list(offers)}, "scalar_searches": searches,
+                             "collections": collections, "countable_collections": countable, "question": human_text},
+                            separators=(",", ":")),
+            schema=schema, max_output_tokens=160,
+        )
+        if answer["request_kind"] == "lookup_table" and any(
+            not searches.get(label) for label in answer["candidate_resources"]
+        ):
+            raise ValueError("unsupported scalar search")
+        allowed_collections = countable if answer["request_kind"] == "collection_count" else collections
+        if answer["request_kind"] in {"whole_collection", "collection_count"} and any(
+            label not in allowed_collections for label in answer["candidate_resources"]
+        ):
+            raise ValueError("unsupported collection")
+        # Resolve only this catalog's labels. The usual handle, count and
+        # non-information checks below still apply to the resolved result.
+        return {
+            "information_request": answer["information_request"],
+            "request_kind": answer["request_kind"],
+            "candidate_resources": [offers[label] for label in answer["candidate_resources"]],
+        }
 
     def map(
         self,
@@ -53,21 +126,24 @@ class OpenWorldSemanticMapper:
     ) -> OpenWorldSemanticResolution:
         import json
 
-        result = self.client.complete(
-            system=_SYSTEM,
-            user=json.dumps(
-                {
-                    "question": human_text,
-                    "resources": (
-                        catalog.model_context()
-                    ),
-                },
-                ensure_ascii=False,
-                separators=(",", ":"),
-            ),
-            schema=_SCHEMA,
-            max_output_tokens=1600,
-        )
+        if self.nominations_only and catalog.resources:
+            result = self._nominate(human_text, catalog)
+        else:
+            result = self.client.complete(
+                system=_SYSTEM,
+                user=json.dumps(
+                    {
+                        "question": human_text,
+                        "resources": (
+                            catalog.model_context()
+                        ),
+                    },
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                ),
+                schema=_SCHEMA,
+                max_output_tokens=1600,
+            )
 
         if not isinstance(
             result,
@@ -143,6 +219,7 @@ class OpenWorldSemanticMapper:
             ),
             bindings=bindings,
             candidate_resources=candidates,
+            request_kind=result.get("request_kind", "other") if self.nominations_only else "other",
         )
 
 

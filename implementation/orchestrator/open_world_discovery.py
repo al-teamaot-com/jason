@@ -213,6 +213,9 @@ class OpenWorldResourceDiscovery:
                                 selector_keys
                             ),
                             fields=declared_fields,
+                            collection_aliases=_csv(metadata.get("collection_fact", "")),
+                            count_collection_key=str(metadata.get("count_collection_key", "")),
+                            count_identity_fields=_csv(metadata.get("count_identity_fields", "")),
                             selector_source_policy=(
                                 tuple(policy.items())
                             ),

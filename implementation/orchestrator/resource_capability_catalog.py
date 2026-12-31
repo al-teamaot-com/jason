@@ -240,6 +240,9 @@ def _read_resource_capability(
     planning_guidance: str,
     canonical_facts: str = "",
     collection_fact: str | None = None,
+    collection_supported: bool = False,
+    count_collection_key: str = "",
+    count_identity_fields: str = "",
     inquiry_hints: str | None = None,
     authoritative_change_sources: tuple[str, ...] = (
         "Datto RMM API documentation",
@@ -305,6 +308,9 @@ def _read_resource_capability(
                 else {}
             ),
             **({"collection_fact": collection_fact} if collection_fact else {}),
+            **({"selector_required": "false"} if collection_supported else {}),
+            **({"count_collection_key": count_collection_key,
+                "count_identity_fields": count_identity_fields} if count_collection_key else {}),
             "planning_guidance": planning_guidance,
         },
     )
@@ -560,8 +566,11 @@ def management_site_search(now: datetime) -> CapabilityDefinition:
         planning_guidance=(
             "Use for questions about managed Datto RMM sites or site discovery."
         ),
-        canonical_facts="sites,id,name",
+        canonical_facts="sites,id,uid,name",
         collection_fact="sites",
+        collection_supported=True,
+        count_collection_key="sites",
+        count_identity_fields="uid,id",
         inquiry_hints=(
             "site,sites,client site,managed site,site name,site identifier,site details"
         ),
