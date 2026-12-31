@@ -41,6 +41,7 @@ from .open_world_execution import (
 from .open_world_query_planning import (
     OpenWorldQueryPlanner,
 )
+from .open_world_schema import GroundedSearchFilter
 from .open_world_selector_grounding import (
     OpenWorldGroundedSelectorResolver,
 )
@@ -222,6 +223,8 @@ class OpenWorldTeamsQueryFlow:
                 selected = frozenset(classification.candidate_resources)
                 if not selected:
                     raise OpenWorldUnsupportedInformation("Missing reader candidates")
+                if classification.request_kind in {"lookup_table", "whole_collection"} and len(selected) != 1:
+                    raise OpenWorldUnsupportedInformation("Expected one resource")
                 base_catalog = replace(base_catalog, resources=tuple(
                     item for item in base_catalog.resources if item.resource_handle in selected
                 ))
@@ -272,6 +275,21 @@ class OpenWorldTeamsQueryFlow:
                     )
                 )
 
+                plain_lookup = False
+                if self.provider_ids is not None:
+                    grounded = grounding.selectors_by_handle
+                    if {item.resource_handle for item in grounding.catalog.resources} != selected:
+                        raise OpenWorldUnsupportedInformation("Partial grounding")
+                    kind = classification.request_kind
+                    if kind == "whole_collection":
+                        if grounded or not all(item.collection_supported for item in grounding.catalog.resources):
+                            raise OpenWorldUnsupportedInformation("Conflicting collection request")
+                    elif not selected.issubset(grounded):
+                        raise OpenWorldUnsupportedInformation("Missing search filter")
+                    plain_lookup = kind == "lookup_table"
+                    if plain_lookup and not isinstance(grounded.get(next(iter(selected))), GroundedSearchFilter):
+                        raise OpenWorldUnsupportedInformation("Lookup requires a supported scalar filter")
+
                 stage = "structural_enrichment"
 
                 catalog = self.enricher.enrich(
@@ -290,6 +308,7 @@ class OpenWorldTeamsQueryFlow:
                 plan = self.planner.plan(
                     human_text=question,
                     catalog=catalog,
+                    **({"compact_columns": True} if plain_lookup else {}),
                 )
 
                 stage = "selector_binding"
