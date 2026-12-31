@@ -27,6 +27,8 @@ def resource(provider, capability, kind):
         selector_keys=("name",), collection_supported=provider in {"autotask", "datto_rmm"},
         fields=tuple(DiscoveredField(key, key, "string") for key in ("id", "name")),
         collection_aliases=("sites",) if capability == MANAGEMENT_SITE_SEARCH else ("service bundles",) if capability == SERVICE_SERVICE_BUNDLE_SEARCH else (kind + "s",),
+        named_lookup_aliases=("site", "managed site", "management site") if capability == MANAGEMENT_SITE_SEARCH
+            else ("service bundle", "bundle", "recurring service bundle") if capability == SERVICE_SERVICE_BUNDLE_SEARCH else (),
         count_collection_key="sites" if capability == MANAGEMENT_SITE_SEARCH else "",
         count_identity_fields=("uid", "id") if capability == MANAGEMENT_SITE_SEARCH else (),
     )
@@ -107,6 +109,8 @@ def conversation(tmp_path, monkeypatch, *, enabled="true", principal=BoundConver
                 "selector_keys": "name", "selector_required": "false" if r.collection_supported else "true",
                 "resource_types": r.resource_type, "field_paths": "id,name,uid" if r == SITE else "id,name",
                 "collection_fact": ",".join(r.collection_aliases),
+                "named_lookup_aliases": {r.resource_type: ",".join(r.named_lookup_aliases)},
+                "selector_source_policy": dict(r.selector_source_policy),
                 "count_collection_key": r.count_collection_key,
                 "count_identity_fields": ",".join(r.count_identity_fields),
             }) for r in trace.capabilities)
@@ -139,7 +143,7 @@ def bind(value):
     return {"bindings": [{"argument": "name", "source_type": "literal", "source_id": None, "literal": value}]}
 
 
-@pytest.mark.parametrize("item,wording", [(SITE, "Which site is named"), (BUNDLE, "Find service bundle")])
+@pytest.mark.parametrize("item,wording", [(SITE, "Show the name and ID of site named"), (BUNDLE, "Show the name and ID of service bundle named")])
 @pytest.mark.parametrize("value", ["North Point", "Absent"])
 def test_turn_reaches_only_grounded_reader(tmp_path, monkeypatch, item, wording, value):
     flow, tr = conversation(tmp_path, monkeypatch)
@@ -155,6 +159,9 @@ def test_turn_reaches_only_grounded_reader(tmp_path, monkeypatch, item, wording,
     assert "could not establish" not in result.response_text
     assert tr.inputs[0]["resources"]["resources"] == ["management_site.search.0", "service_bundle.search.1"]
     assert tr.inputs[0]["scalar_searches"] == {"management_site.search.0": ["name"], "service_bundle.search.1": ["name"]}
+    # The deterministic count path must not alter the reviewed named-model contract.
+    assert set(tr.inputs[0]) == {"resources", "scalar_searches", "question"}
+    assert tr.inputs[1]["capability"]["description"] == f"Ground one selector for governed resource type {item.resource_type}."
     assert [x["resource_type"] for x in tr.inputs[-1]["resources"]["resources"]] == [item.resource_type]
 
 
@@ -170,7 +177,7 @@ def test_invalid_route_cannot_broaden_or_retry(tmp_path, monkeypatch, fault):
     if fault == "planner":
         tr.replies.insert(2, {"field_paths": []})
         tr.results = [dict(provider_id=BUNDLE.provider_id, output={"data": {"items": []}, "coverage_complete": True})]
-    answer = flow.handle(turn("Find service bundle North"))
+    answer = flow.handle(turn("Show the name of service bundle North"))
     assert "could not establish" in answer.response_text
     assert tr.calls == ([(BUNDLE.capability_name, {"name": "North"})] if fault == "planner" else [])
     assert not tr.fallback
@@ -244,7 +251,7 @@ def test_full_plan_is_available_when_plain_columns_are_insufficient(tmp_path, mo
     tr.results = [dict(provider_id=SITE.provider_id, output={
         "data": {"sites": [{"id": 28, "name": "Sample Hill"}]}, "coverage_complete": True,
     }) for _ in range(2)]
-    result = flow.handle(turn("Find the site named Sample Hill and display its ID and name."))
+    result = flow.handle(turn("Show the ID and name of site named Sample Hill."))
     assert not tr.replies and len(tr.inputs) == 4
     assert tr.calls == [(SITE.capability_name, {"name": "Sample Hill"})] * 2
     assert "Sample Hill" in result.response_text and not tr.fallback
@@ -254,7 +261,7 @@ def test_full_plan_is_available_when_plain_columns_are_insufficient(tmp_path, mo
 def test_missing_search_filter_cannot_become_collection(tmp_path, monkeypatch, kind):
     flow, tr = conversation(tmp_path, monkeypatch)
     tr.replies = [dict(classify(BUNDLE), request_kind=kind), {"bindings": []}]
-    result = flow.handle(turn("Find service bundle North"))
+    result = flow.handle(turn("Show the name of service bundle North"))
     assert "could not establish" in result.response_text
     assert len(tr.inputs) == 2 and not tr.calls and not tr.fallback
 
@@ -292,7 +299,7 @@ def test_plain_lookup_cannot_nominate_several_sources(tmp_path, monkeypatch):
     flow, tr = conversation(tmp_path, monkeypatch)
     labels = classify(SITE)["candidate_resources"] + classify(BUNDLE)["candidate_resources"]
     tr.replies = [dict(classify(SITE), candidate_resources=labels)]
-    result = flow.handle(turn("Which site is named North?"))
+    result = flow.handle(turn("Show the name of site North?"))
     assert "could not establish" in result.response_text
     assert len(tr.inputs) == 1 and not tr.calls and not tr.fallback
 
@@ -336,13 +343,13 @@ def test_standalone_gratitude_bypasses_provider_and_models(tmp_path, monkeypatch
 
 def test_thanks_and_a_request_still_reaches_governed_reader(tmp_path, monkeypatch):
     flow, tr = conversation(tmp_path, monkeypatch)
-    tr.replies = [classify(SITE), bind("North"), {"field_paths": ["name"]}]
+    tr.replies = []  # No model needed for an explicit single named lookup.
     tr.results = [dict(provider_id=SITE.provider_id, output={
         "data": {"sites": [{"id": 28, "name": "North"}]}, "coverage_complete": True,
-    }) for _ in range(2)]
+    })]
     result = flow.handle(turn("Thanks for the help! Which site is named North?"))
-    assert tr.calls == [(SITE.capability_name, {"name": "North"})] * 2
-    assert "North" in result.response_text and not tr.fallback
+    assert tr.calls == [(SITE.capability_name, {"name": "North"})]
+    assert "North" in result.response_text and not tr.fallback and not tr.inputs
 
 
 @pytest.mark.parametrize("size,coverage", [(0,True), (2,True), (2,False), (2,None)])
@@ -394,6 +401,7 @@ def test_real_site_capability_metadata_matches_complete_connector_contract():
     site, = catalog.resources
     assert site.collection_supported and site.selector_keys == ("name", "site", "site_id")
     assert "uid" in {f.path for f in site.fields}
+    assert "site" in site.named_lookup_aliases
     assert site.collection_aliases == ("sites",) and site.count_collection_key == "sites"
     assert site.count_identity_fields == ("uid", "id")
 
@@ -475,3 +483,131 @@ def test_positive_named_compound_retains_governed_relational_planner(tmp_path, m
     assert "North" in answer.response_text and not tr.fallback and not tr.replies
     assert tr.calls == [(SITE.capability_name, {"name": "North"}),
                         (BUNDLE.capability_name, {"name": "North"})] * 2
+
+
+@pytest.mark.parametrize("item,wording", [(SITE, "Which site is named"), (BUNDLE, "Find service bundle"),
+    (SITE, "Look up the Datto RMM managed site"), (BUNDLE, "Find the Autotask recurring service bundle called")])
+@pytest.mark.parametrize("value", ["North Point", "Absent"])
+def test_explicit_named_lookup_needs_no_model(tmp_path, monkeypatch, item, wording, value):
+    flow, tr = conversation(tmp_path, monkeypatch)
+    # A real local-model failure previously chose the site label for a service
+    # bundle. An explicit unique alias must not ask or allow the model to override.
+    nomination=classify(SITE)
+    if item==BUNDLE and value=="Absent":
+        nomination["candidate_resources"]+=classify(BUNDLE)["candidate_resources"]
+    tr.replies = [nomination, bind("North Point"), {"field_paths": ["name"]}]
+    rows=[{"id": 19, "name": value}] if value=="North Point" else []
+    tr.results=[dict(provider_id=item.provider_id,output={
+        "data":{"sites" if item==SITE else "items":rows}, "coverage_complete":True})]
+    answer=flow.handle(turn(f"{wording} {value}?"))
+    assert tr.calls==[(item.capability_name,{"name":value})]
+    assert len(tr.replies)==3 and not tr.inputs and not tr.fallback
+    assert "could not establish" not in answer.response_text
+    assert ("North Point" in answer.response_text)==bool(rows)
+
+
+@pytest.mark.parametrize("question,name", [('Find service bundle "North and South"', "North and South"),
+    ("Locate the service bundle called 'O’Brien & Co.'?", "O’Brien & Co."),
+    ('Which site is called "North?"?', "North?")])
+def test_quoted_name_preserves_verbatim_selector(tmp_path, monkeypatch, question, name):
+    flow,tr=conversation(tmp_path,monkeypatch)
+    item=SITE if question.startswith("Which site") else BUNDLE
+    tr.results=[dict(provider_id=item.provider_id,output={
+        "data":{"sites" if item==SITE else "items":[{"name":name}]}, "coverage_complete":True})]
+    answer=flow.handle(turn(question))
+    assert tr.calls==[(item.capability_name,{"name":name})] and not tr.inputs
+    assert name in answer.response_text
+
+
+def test_ambiguous_named_alias_denies_before_model_or_provider(tmp_path, monkeypatch):
+    flow,tr=conversation(tmp_path,monkeypatch)
+    other=replace(BUNDLE,capability_name="other.search",resource_type="other_site",named_lookup_aliases=("site",))
+    tr.capabilities=tr.resources=(SITE,other)
+    answer=flow.handle(turn("Find site North"))
+    assert "could not establish" in answer.response_text and not tr.inputs and not tr.calls
+
+
+def test_named_lookup_never_bypasses_verified_entity_only_selector(tmp_path, monkeypatch):
+    flow,tr=conversation(tmp_path,monkeypatch)
+    restricted=replace(BUNDLE,selector_source_policy=(("name","verified_entity_only"),))
+    tr.capabilities=tr.resources=(restricted,SITE)
+    answer=flow.handle(turn("Find service bundle North"))
+    assert "could not establish" in answer.response_text and not tr.inputs and not tr.calls
+
+
+@pytest.mark.parametrize("question", ["Find service bundle North and site South",
+    "Find service bundle North where ID is over 5", 'Find service bundle "North" and show prices'])
+def test_filtered_or_compound_named_question_does_not_enter_plain_route(tmp_path, monkeypatch, question):
+    flow,tr=conversation(tmp_path,monkeypatch)
+    tr.replies=[dict(classify(BUNDLE),request_kind="other"),{"bindings":[]}]
+    answer=flow.handle(turn(question))
+    assert "could not establish" in answer.response_text and not tr.calls and tr.inputs
+
+
+def test_actual_bundle_alias_is_bound_to_canonical_resource_type():
+    from datetime import datetime, timezone
+    from orchestrator.provider_read_capability_catalog import _capability_definitions
+    cap=next(c for c in _capability_definitions(datetime.now(timezone.utc))
+             if c.capability_name==SERVICE_SERVICE_BUNDLE_SEARCH)
+    providers=NS(list_all=lambda:(NS(provider_id="autotask",capabilities={cap.capability_name},
+        lifecycle_status="available",health_status="healthy",approval_status="approved"),))
+    catalog=OpenWorldResourceDiscovery(capabilities=NS(list_all=lambda:(cap,)),providers=providers).discover()
+    by_kind={r.resource_type:r for r in catalog.resources}
+    assert "service bundle" in by_kind["service_bundle"].named_lookup_aliases
+    assert not by_kind["catalog_item"].named_lookup_aliases
+
+
+def test_unavailable_registered_explicit_target_cannot_substitute_site(tmp_path, monkeypatch):
+    flow,tr=conversation(tmp_path,monkeypatch)
+    # Service bundle remains registered but no Autotask execution provider is available.
+    tr.resources=(SITE,OTHER)
+    tr.replies=[classify(SITE),bind("North"),{"field_paths":["name"]}]
+    answer=flow.handle(turn("Find service bundle North"))
+    assert "could not establish" in answer.response_text and not tr.calls and not tr.inputs
+
+
+def test_ambiguous_registered_target_remains_denied_when_one_provider_missing(tmp_path, monkeypatch):
+    flow,tr=conversation(tmp_path,monkeypatch)
+    other=replace(BUNDLE,capability_name="other.site.search",resource_type="other_site",named_lookup_aliases=("site",))
+    tr.capabilities=(SITE,other)
+    tr.resources=(SITE,)
+    answer=flow.handle(turn("Find site North"))
+    assert "could not establish" in answer.response_text and not tr.calls and not tr.inputs
+
+
+def test_excluded_registered_explicit_target_cannot_substitute_site(tmp_path, monkeypatch):
+    flow,tr=conversation(tmp_path,monkeypatch)
+    tr.resources=(SITE,replace(BUNDLE,provider_id="outside"))
+    tr.replies=[classify(SITE),bind("North"),{"field_paths":["name"]}]
+    answer=flow.handle(turn("Find service bundle North"))
+    assert "could not establish" in answer.response_text and not tr.calls and not tr.inputs
+
+
+@pytest.mark.parametrize("question", ["Find service bundle North for client A",
+    "Find service bundle North and site South", 'Find service bundle "North" and show prices',
+    "Find service bundle North in Virginia", "Find service bundle 123"])
+def test_ambiguous_tail_cannot_be_reclassified_as_plain_lookup(tmp_path, monkeypatch, question):
+    flow,tr=conversation(tmp_path,monkeypatch)
+    tr.replies=[classify(BUNDLE),bind("North"),{"field_paths":["name"]}]
+    answer=flow.handle(turn(question))
+    assert "could not establish" in answer.response_text and not tr.calls and len(tr.inputs)==1
+
+
+def test_qualified_named_lookup_uses_full_relational_plan(tmp_path, monkeypatch):
+    flow,tr=conversation(tmp_path,monkeypatch)
+    tr.replies=[dict(classify(SITE),request_kind="other"),bind("Sample Hill"),proposal(SITE)]
+    tr.results=[dict(provider_id=SITE.provider_id,output={
+        "data":{"sites":[{"id":28,"name":"Sample Hill"}]},"coverage_complete":True}) for _ in range(2)]
+    answer=flow.handle(turn("Find the site named Sample Hill and display its ID and name."))
+    assert "Sample Hill" in answer.response_text and not tr.fallback and not tr.replies
+    assert tr.calls==[(SITE.capability_name,{"name":"Sample Hill"})]*2
+
+
+@pytest.mark.parametrize("coverage", [False,None])
+def test_named_no_match_retains_unverified_coverage_warning(tmp_path, monkeypatch, coverage):
+    flow,tr=conversation(tmp_path,monkeypatch)
+    tr.results=[dict(provider_id=BUNDLE.provider_id,output={
+        "data":{"items":[]},"coverage_complete":coverage})]
+    answer=flow.handle(turn("Find service bundle Absent"))
+    assert tr.calls==[(BUNDLE.capability_name,{"name":"Absent"})] and not tr.inputs
+    assert "additional records may exist" in answer.response_text

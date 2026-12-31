@@ -63,10 +63,6 @@ class OpenWorldSemanticMapper:
             for label, item in zip(offers, catalog.resources)
             if item.capability_name in SEARCH_FIELDS
         }
-        collections = [label for label, item in zip(offers, catalog.resources)
-                       if item.collection_supported]
-        countable = [label for label, item in zip(offers, catalog.resources)
-                     if item.collection_supported and item.count_collection_key and item.count_identity_fields]
         schema = {
             "type": "object", "additionalProperties": False,
             "required": ["information_request", "candidate_resources", "request_kind"],
@@ -76,7 +72,7 @@ class OpenWorldSemanticMapper:
                     "type": "array", "maxItems": 4,
                     "items": {"type": "string", "enum": list(offers)},
                 },
-                "request_kind": {"type": "string", "enum": ["lookup_table", "whole_collection", "collection_count", "other"]},
+                "request_kind": {"type": "string", "enum": ["lookup_table", "whole_collection", "other"]},
             },
         }
         answer = self.client.complete(
@@ -89,15 +85,12 @@ class OpenWorldSemanticMapper:
                 "and select none. Select nothing when unsure. Do not answer the question. "
                 "For one named record, choose the matching label from scalar_searches. "
                 "Only use lookup_table for direct fields selected by one listed search key. "
-                "Use whole_collection only for explicit unfiltered lists from collections. "
-                "Use collection_count only for the total number of records of one countable_collections label, "
-                "without named records, identifiers, conditions, comparisons or other sources. "
-                "Provider and resource type names are not record filters. "
-                "Use other for filtered counts, calculations, additional conditions, multiple sources, "
+                "Use whole_collection only for explicit unfiltered lists. "
+                "Use other for counts, calculations, additional conditions, multiple sources, "
                 "sorting, rankings, comparisons, ordinary chat and uncertainty."
             ),
             user=json.dumps({"resources": {"resources": list(offers)}, "scalar_searches": searches,
-                             "collections": collections, "countable_collections": countable, "question": human_text},
+                             "question": human_text},
                             separators=(",", ":")),
             schema=schema, max_output_tokens=160,
         )
@@ -105,11 +98,6 @@ class OpenWorldSemanticMapper:
             not searches.get(label) for label in answer["candidate_resources"]
         ):
             raise ValueError("unsupported scalar search")
-        allowed_collections = countable if answer["request_kind"] == "collection_count" else collections
-        if answer["request_kind"] in {"whole_collection", "collection_count"} and any(
-            label not in allowed_collections for label in answer["candidate_resources"]
-        ):
-            raise ValueError("unsupported collection")
         # Resolve only this catalog's labels. The usual handle, count and
         # non-information checks below still apply to the resolved result.
         return {

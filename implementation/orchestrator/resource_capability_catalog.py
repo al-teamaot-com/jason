@@ -243,6 +243,7 @@ def _read_resource_capability(
     collection_supported: bool = False,
     count_collection_key: str = "",
     count_identity_fields: str = "",
+    named_lookup_aliases: dict | None = None,
     inquiry_hints: str | None = None,
     authoritative_change_sources: tuple[str, ...] = (
         "Datto RMM API documentation",
@@ -309,6 +310,7 @@ def _read_resource_capability(
             ),
             **({"collection_fact": collection_fact} if collection_fact else {}),
             **({"selector_required": "false"} if collection_supported else {}),
+            **({"named_lookup_aliases": named_lookup_aliases} if named_lookup_aliases else {}),
             **({"count_collection_key": count_collection_key,
                 "count_identity_fields": count_identity_fields} if count_collection_key else {}),
             "planning_guidance": planning_guidance,
@@ -571,6 +573,7 @@ def management_site_search(now: datetime) -> CapabilityDefinition:
         collection_supported=True,
         count_collection_key="sites",
         count_identity_fields="uid,id",
+        named_lookup_aliases={"management_site": "site,managed site,management site"},
         inquiry_hints=(
             "site,sites,client site,managed site,site name,site identifier,site details"
         ),

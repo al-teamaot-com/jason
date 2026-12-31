@@ -110,9 +110,7 @@ class OpenWorldGroundedSelectorResolver:
                     ),
                     description=(
                         "Ground one selector for governed "
-                        f"resource type {resource_type}. Bind only an explicitly identified record, "
-                        "not the provider name or collection type. For an unfiltered collection "
-                        "request, leave all selectors empty."
+                        f"resource type {resource_type}."
                     ),
                     provider=None,
                     input_schema={

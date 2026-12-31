@@ -42,7 +42,8 @@ from .open_world_execution import (
 from .open_world_query_planning import (
     OpenWorldQueryPlanner,
 )
-from .open_world_schema import GroundedSearchFilter, explicit_collection_request
+from .open_world_schema import (GroundedSearchFilter, SEARCH_FIELDS, explicit_collection_request,
+                                explicit_named_lookup)
 from .open_world_selector_grounding import (
     OpenWorldGroundedSelectorResolver,
     OpenWorldSelectorGrounding,
@@ -211,7 +212,41 @@ class OpenWorldTeamsQueryFlow:
                                      if explicit_collection_request(question, item, count=True))
                                if self.provider_ids is not None else ())
             deterministic_count = len(explicit_counts) == 1
-            if deterministic_count:
+            lookup_question = question
+            prefix = _PURE_ACKNOWLEDGMENT.match(question)
+            if prefix and prefix.end() < len(question) and prefix.group()[-1:] in (".", "!"):
+                if question[prefix.end():prefix.end()+1].isspace():
+                    lookup_question = question[prefix.end():].lstrip()
+            named_requests = (tuple((item, literal) for item in base_catalog.resources
+                                    if (literal := explicit_named_lookup(lookup_question, item)) is not None)
+                              if self.provider_ids is not None else ())
+            registered_named = (self.discovery.registered_named_intents(lookup_question, provider_ids=self.provider_ids)
+                                if self.provider_ids is not None else frozenset())
+            unsafe_registered = {entry[:3] for entry in registered_named if entry[3] is None}
+            deterministic_named = bool(named_requests or any(entry[3] is not None for entry in registered_named))
+            required_relational_resource = None
+            if unsafe_registered and not deterministic_named:
+                eligible = {item.resource_handle for item in base_catalog.resources
+                            if (item.provider_id, item.capability_name, item.resource_type) in unsafe_registered}
+                if len(unsafe_registered) != 1 or len(eligible) != 1:
+                    raise OpenWorldUnsupportedInformation("Ambiguous or unavailable registered named lookup")
+                required_relational_resource = next(iter(eligible))
+            named_filter = None
+            if deterministic_named:
+                if len(named_requests) != 1 or deterministic_count:
+                    raise OpenWorldUnsupportedInformation("Ambiguous named lookup")
+                resource, literal = named_requests[0]
+                if registered_named != {(resource.provider_id, resource.capability_name, resource.resource_type, literal)}:
+                    raise OpenWorldUnsupportedInformation("Ambiguous or unavailable registered named lookup")
+                if (resource.operation != "search" or "name" not in resource.selector_keys
+                    or "name" not in SEARCH_FIELDS.get(resource.capability_name, ())
+                    or dict(resource.selector_source_policy).get("name", "literal_or_verified") != "literal_or_verified"):
+                    raise OpenWorldUnsupportedInformation("Named lookup has no authorized literal selector")
+                named_filter = GroundedSearchFilter("name", literal)
+                classification = OpenWorldSemanticResolution(
+                    True, (), (resource.resource_handle,), "lookup_table",
+                )
+            elif deterministic_count:
                 classification = OpenWorldSemanticResolution(
                     True, (), explicit_counts, "collection_count",
                 )
@@ -220,6 +255,11 @@ class OpenWorldTeamsQueryFlow:
                     classification = self.classifier.map(
                         human_text=question, catalog=base_catalog,
                     )
+
+            if required_relational_resource is not None:
+                if (not classification.information_request or classification.request_kind != "other"
+                    or required_relational_resource not in classification.candidate_resources):
+                    raise OpenWorldUnsupportedInformation("Qualified named lookup requires the relational planner")
 
             if not classification.information_request:
                 print(
@@ -299,7 +339,10 @@ class OpenWorldTeamsQueryFlow:
             with bind_attribution_context(attribution):
                 stage = "selector_grounding"
 
-                if deterministic_count:
+                if deterministic_named:
+                    selectors = {next(iter(selected)): named_filter}
+                    grounding = OpenWorldSelectorGrounding(base_catalog, selectors, selectors)
+                elif deterministic_count:
                     grounding = OpenWorldSelectorGrounding(base_catalog, {}, {})
                 else:
                     context = _load_or_create_context(
@@ -333,7 +376,11 @@ class OpenWorldTeamsQueryFlow:
                     if plain_lookup and not isinstance(grounded.get(next(iter(selected))), GroundedSearchFilter):
                         raise OpenWorldUnsupportedInformation("Lookup requires a supported scalar filter")
 
-                if collection_count:
+                if deterministic_named:
+                    catalog = grounding.catalog
+                    stage = "query_planning"
+                    plan = self.planner.named_lookup(catalog=catalog)
+                elif collection_count:
                     # The count needs no schema probe or additional model plan.
                     # The same authorized collection executor and coverage evidence apply.
                     catalog = grounding.catalog

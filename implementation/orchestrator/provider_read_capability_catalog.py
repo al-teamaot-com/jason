@@ -221,6 +221,7 @@ def _read_capability(
     resource_schema: dict | None = None,
     query_filter_bindings: dict | None = None,
     field_descriptions: dict | None = None,
+    named_lookup_aliases: dict | None = None,
 ) -> CapabilityDefinition:
     """Build a provider-neutral, read-only capability awaiting live acceptance.
 
@@ -245,6 +246,8 @@ def _read_capability(
     }
     if collection_fact:
         metadata["collection_fact"] = collection_fact
+    if named_lookup_aliases:
+        metadata["named_lookup_aliases"] = named_lookup_aliases
     if canonical_facts:
         metadata["canonical_facts"] = canonical_facts
     if resource_schema:
@@ -905,6 +908,7 @@ def _capability_definitions(now: datetime) -> tuple[CapabilityDefinition, ...]:
             fact_hints="service bundle,bundle,recurring service bundle,catalog",
             authoritative_change_sources=at,
             collection_fact="service bundles",
+            named_lookup_aliases={"service_bundle": "service bundle,bundle,recurring service bundle"},
             resource_schema={"id": 0, "name": ""},
         ),
         _read_capability(

@@ -13,6 +13,8 @@ from .open_world_schema import (
     OpenWorldResourceCatalog,
     OpenWorldSchemaError,
     flatten_schema_fields,
+    explicit_named_literal,
+    named_lookup_tail,
 )
 from .query_source_discovery import (
     _csv,
@@ -27,6 +29,30 @@ class OpenWorldResourceDiscovery:
     providers: Any
     include_pilot: bool = True
     broker: Any = None
+
+    def registered_named_intents(self, text: str, *, provider_ids: frozenset[str]):
+        """Identify explicit registered aliases, even when their destination is unavailable.
+
+        This guard grants no authority: executable resources still come only from
+        the ordinary scoped discovery result. A missing or ambiguous destination
+        must not let a model substitute another resource type.
+        """
+        owners: dict[str, set[str]] = {}
+        for provider in self.providers.list_all():
+            for capability in provider.capabilities:
+                owners.setdefault(capability, set()).add(provider.provider_id)
+        matches = set()
+        for capability in self.capabilities.list_all():
+            aliases = capability.metadata.get("named_lookup_aliases", {})
+            if not isinstance(aliases, Mapping):
+                continue
+            for resource_type, labels in aliases.items():
+                for provider_id in owners.get(capability.capability_name, provider_ids):
+                    names = _csv(labels)
+                    if named_lookup_tail(text, provider_id=provider_id, aliases=names) is not None:
+                        literal = explicit_named_literal(text, provider_id=provider_id, aliases=names)
+                        matches.add((provider_id, capability.capability_name, resource_type, literal))
+        return frozenset(matches)
 
     def discover(
         self,
@@ -194,6 +220,7 @@ class OpenWorldResourceDiscovery:
                                 and selector.verified_identity_required
                                 and policy.get(selector.name) != "verified_canonical_only"):
                                 policy[selector.name] = "verified_entity_only"
+                    named_lookup_aliases = metadata.get("named_lookup_aliases", {})
                     resources.append(
                         DiscoveredResourceSchema(
                             provider_id=(
@@ -214,6 +241,8 @@ class OpenWorldResourceDiscovery:
                             ),
                             fields=declared_fields,
                             collection_aliases=_csv(metadata.get("collection_fact", "")),
+                            named_lookup_aliases=_csv(named_lookup_aliases.get(resource_type, ""))
+                                if isinstance(named_lookup_aliases, Mapping) else (),
                             count_collection_key=str(metadata.get("count_collection_key", "")),
                             count_identity_fields=_csv(metadata.get("count_identity_fields", "")),
                             selector_source_policy=(

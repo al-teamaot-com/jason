@@ -124,6 +124,20 @@ class OpenWorldQueryPlanner:
             "answer_mode": "table",
         }
 
+    def named_lookup(self, *, catalog: OpenWorldResourceCatalog) -> OpenWorldQueryPlan:
+        """Plain named search: project the already registered display name only."""
+        if len(catalog.resources) != 1 or "name" not in {f.path for f in catalog.resources[0].fields}:
+            raise OpenWorldQueryPlanningError("named lookup requires one declared name resource")
+        resource = catalog.resources[0]
+        proposal = {
+            "sources": [{"alias": "rows", "resource_handle": resource.resource_handle, "field_paths": ["name"]}],
+            "projections": [{"name": "name", "expression": {"kind": "field", "source": "rows", "field_path": "name"}}],
+            "answer_mode": "table",
+        }
+        lowered = _minimize_query_sources(_lower(proposal=proposal, catalog=catalog))
+        _validate_relational_topology(lowered)
+        return lowered
+
     def collection_count(self, *, catalog: OpenWorldResourceCatalog) -> OpenWorldQueryPlan:
         """Reuse the governed scalar aggregator for one authorized unfiltered collection."""
         if len(catalog.resources) != 1 or not catalog.resources[0].collection_supported:

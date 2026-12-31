@@ -157,6 +157,7 @@ class OpenWorldCatalogEnricher:
                         resource.query_filter_bindings
                     ),
                     collection_aliases=resource.collection_aliases,
+                    named_lookup_aliases=resource.named_lookup_aliases,
                     count_collection_key=resource.count_collection_key,
                     count_identity_fields=resource.count_identity_fields,
                 )
