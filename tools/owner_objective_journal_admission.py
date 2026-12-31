@@ -84,11 +84,16 @@ def _journal():
 # the second is the reviewed policy-consumer successor. The third adds only
 # the existing synchronous local source-admission callback to that dispatcher
 # (c984d42f); initial-read failure and local completion ordering are unchanged.
+# The fourth and fifth are the reviewed bounded waiting-device rechecks on
+# protected source and the exact legacy Core projection, respectively. Both
+# preserve synchronous dispatch, initial-read failure and completion ordering.
 # Unknown semantics deny.
 LOOP_CONTRACTS = frozenset({
     "f3f7f29617f23df951dcab6fe353c9dd807f1b8d87377b65f97c6708a10a5a19",
     "21ceaddae1bd8a648c071b76453e77e4d321c6aa6f27fcfe7cf9e3482128e6a5",
     "0f736b062a10c72ceda687f799985062ceb1ecaac7b48ab088822f54a13d597a",
+    "cafa39baefdbafd4ab957e3eaf6ae7fa4804c394343db8b43ab38b0078ec12c7",
+    "1a5700deb9bc0b6a4680f851677c879a5af13f68171fccc8b2a1c7c9f761c786",
 })
 # Adopted and source-successor journal bundles have identical reservation/terminal
 # semantics; their only difference is sealed archive cursor/connection lifetime.
