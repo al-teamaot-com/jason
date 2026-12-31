@@ -1,0 +1,36 @@
+{
+  "schema_version": "2.0",
+  "profile": "ticket-core-code-repair-v2",
+  "candidate_sha": "9f047f99c4c7e7aa7ce6ed57749219ac414927ab",
+  "rollback_sha": "13917410bb0ea1d5d37a314b3a3f131d416bf154",
+  "offer_sha256": "795f5ddc40bd915b09b34cddbdc8361dacce0e572caf5ff1e07493adfc3f03fc",
+  "production_authority": false,
+  "reviewed_projection": {
+    "reviewed_feature_sha": "5aae238da411a8f5c9ecba3d69be1f3cede3d83e",
+    "feature_patch_sha256": "7ff5c03c004c5f38ec0467d92e26a2fe36cf03b448a2f0417aac334bd58d48cd",
+    "patch_sha256": "ffd96b21a14ac7b3ee200107e4b3176c325462b261256275b90ce440a1a38cc0",
+    "queue_projection_sha": "1fb3c3df33c4ee477241fc6ea74635af0628b70f",
+    "queue_projection_patch_sha256": "646ffff938cb8aceccbb9b36ac4a3351029e93cb3aba9920abff745c4abdb5a9",
+    "bounded_feature_sha": "fe271bf9eeebe198bab80c6044d03fe0fed6b513",
+    "bounded_feature_patch_sha256": "8b55e3c3aa1d0f180b0fe94f9ef484f9339c3e1be6da0f028526c879268457fe",
+    "bounded_projection_patch_sha256": "064c33cc728e37657e072f6e548437377c23cb0e7bc16b570582ac37cd60fea3"
+  },
+  "reviewed_files": {
+    "implementation/autonomous_remediation/autotask_queue_source.py": {
+      "before_sha256": "c3deb8a6e73968c33c6806701c7a7b637b856e816e584ba6ff1111865c7093e9",
+      "after_sha256": "0275f99f3e849f9c5bcc396070404b4c174dcfe8527f52fcb558cd2509d658e5"
+    },
+    "implementation/autonomous_remediation/test_autotask_queue_source.py": {
+      "before_sha256": "d31ebe6db6b50ab361a2d187f403df775222ac4672b040e290ff4ae52e1b8bf1",
+      "after_sha256": "bc9a1799c1e383e7e5d9fb7dff15b0ef8e9b31205f407432d1b4ed2aac3dbfb6"
+    },
+    "implementation/runtime_service/src/jason_runtime/autonomy_worker_runtime.py": {
+      "before_sha256": "f92812936a0d100932008cd72dc43fc5ad381fe3654f32457d7e20f281947776",
+      "after_sha256": "83d7c41148a9b4b21eaf07e543de7b805d256b622c8dec507e4bbce58e64e500"
+    },
+    "implementation/runtime_service/tests/test_autonomy_worker_runtime.py": {
+      "before_sha256": "8f6d5235b9455d3f37a467844f8ca8b735820ba81bf6327790d6055838f0c75f",
+      "after_sha256": "8bdc367baf7253895e948a869e11ee2cccbffc65a5235591eebd88485ff55185"
+    }
+  }
+}
