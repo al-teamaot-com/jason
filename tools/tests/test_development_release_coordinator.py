@@ -33,7 +33,7 @@ class DevelopmentReleaseCoordinatorTests(unittest.TestCase):
         overlap_only = pull(102, "b" * 40, 5)
         old = pull(103, "c" * 40, 30)
 
-        class FakeApi:
+        class FakeApi(coordinator.Api):
             def __init__(self):
                 self.paths = []
 
@@ -43,13 +43,16 @@ class DevelopmentReleaseCoordinatorTests(unittest.TestCase):
                     return {"commit": {"sha": "d" * 40}}
                 if path == "/compare/" + "d" * 40 + "..." + "a" * 40:
                     return {"behind_by": 0}
-                if path == "/commits/" + "a" * 40 + "/check-runs":
-                    return {"check_runs": [
+                if path == "/commits/" + "a" * 40 + "/check-runs?per_page=100&page=1":
+                    return {"total_count": 31, "check_runs": [
+                        *({"name": "other", "id": n} for n in range(2, 32)),
                         {"name": "ci", "status": "completed", "conclusion": "success", "id": 1},
                     ]}
                 raise AssertionError("Unexpected stale API call: " + path)
 
-            def paged(self, path):
+            def paged(self, path, **kwargs):
+                if path.endswith("/check-runs"):
+                    return super().paged(path, **kwargs)
                 self.paths.append(path)
                 if path.startswith("/pulls?state=open"):
                     return [recent, overlap_only, old]
@@ -100,9 +103,37 @@ class DevelopmentReleaseCoordinatorTests(unittest.TestCase):
             len([path for path in api.paths if path.startswith("/compare/")]), 1,
         )
         self.assertEqual(
-            len([path for path in api.paths if path.endswith("/check-runs")]), 1,
+            len([path for path in api.paths if "/check-runs" in path]), 1,
         )
         self.assertFalse(any("/pulls/103/files" in path for path in api.paths))
+
+    def test_check_pages_include_late_results_and_newer_failures(self):
+        from unittest.mock import patch
+
+        api = coordinator.Api("test", "")
+        passed = {"name": "ci", "status": "completed", "conclusion": "success"}
+        first = [{"id": n, **passed} for n in range(100)]
+        last = [dict(passed, id=100, name="late"), dict(passed, id=101, conclusion="failure")]
+        with patch.object(api, "request", side_effect=[
+            {"total_count": 102, "check_runs": first},
+            {"total_count": 102, "check_runs": last},
+        ]) as request:
+            rows = api.paged("/check-runs", key="check_runs")
+        request.assert_called_with("/check-runs?per_page=100&page=2")
+        self.assertEqual(coordinator.summarize_required_checks(["ci", "late"], rows),
+                         ("failing", "1/2", ["ci"]))
+
+    def test_incomplete_check_pages_fail_closed(self):
+        from unittest.mock import patch
+
+        api = coordinator.Api("test", "")
+        for response in (
+            [], {"total_count": 0}, {"total_count": 2, "check_runs": [{"id": 1}]},
+            {"total_count": 2, "check_runs": [{"id": 1}, {"id": 1}]},
+        ):
+            with self.subTest(response=response), patch.object(api, "request", return_value=response):
+                with self.assertRaises(RuntimeError):
+                    api.paged("/check-runs", key="check_runs")
 
     def test_recent_pr_check_error_fails_closed(self):
         from datetime import datetime, timezone
