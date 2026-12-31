@@ -74,6 +74,9 @@ MAINTENANCE_ACTION_SCOPES = (
      "title": "Install exactly the approved Root breaker recovery timer pair",
      "component_id": "coordinated-release", "capability_name": "release.production.native.promote",
      "capability_version": "2.0.0"},
+    {"action_id": "LAUNCH-EXACT-ISOLATED-PARTNER-PILOT",
+     "scope_schema_id": "isolated-partner-pilot-launch-v1",
+     "title": "Launch exact isolated partner pilot"},
 )
 ANCHOR_EXTENSION_FILES = (
     "tools/owner_objective_authority_enrollment.py",
@@ -108,6 +111,7 @@ ANCHOR_EXTENSION_FILES = (
     "tools/install_support_repair_host_worker.py",
     "tools/owner_objective_root_breaker_timer_release.py",
     "implementation/kernel/native_release_selection.py",
+    "tools/partner_preprod_native_launch.py",
 )
 
 
@@ -208,7 +212,7 @@ def verify_anchor():
         pins,root,recovery=successor.select_verified_generation(entry_path=entry,
             active_raw=raw,bootstrap_raw=bootstrap_raw,read_bytes=pinned_bytes)
         from tools import owner_objective_current_install_plan as p
-        ANCHOR=p.ANCHOR=root;RECOVERY_ONLY=recovery
+        ANCHOR=p._ACTIVE_ANCHOR=root;RECOVERY_ONLY=recovery
         return pins,p
     need(entry==ENTRY,"INSTALLED_ROOT")
     legacy = doc.get("schema_version") == "1.0"
@@ -326,6 +330,7 @@ def review(p,pins,candidate,reviewed,rollback):
     need(p.MAINTENANCE_COMPONENT in cfg["operations"] and cfg["source_sha"]==rollback,"NOT_ENROLLED")
     verify_review_source(p,candidate,reviewed)
     host=install.MaintenanceRefreshHost(p,candidate,reviewed)
+    host._bind_unsigned_history=True
     plan=host.inspect()
     profile=p.refresh_profile(plan)
     return dict(scope=plan.scope(),profile=profile.material(),profile_sha256=profile.sha256)
@@ -337,6 +342,8 @@ def make_host(p,scope,reference):
     # waited for its sole child. It is itself the existing systemd service;
     # waiting for the service to become inactive would deadlock.
     class AnchorHost(install.MaintenanceRefreshHost):
+        _bind_unsigned_history=True
+
         def pause_refresh(self):
             need(state_is_own_executor(p),"EXECUTOR_OWNERSHIP")
             if install.state(p.UNITS[1])=="active":install.systemctl("stop",p.UNITS[1])
@@ -414,6 +421,12 @@ def handle_handoff(p,pins):
                 and p.hash_bytes(p.canonical(offered["scope"]))==body["scope_sha256"]):
             from tools.owner_objective_anchor_successor import dispatch_successor_handoff
             return dispatch_successor_handoff(pins,body)
+        if (pins.get("schema_version")=="3.0" and offered is not None
+                and (offered["scope"].get("action"), offered["scope"].get("scope_schema_id")) ==
+                ("LAUNCH-EXACT-ISOLATED-PARTNER-PILOT", "isolated-partner-pilot-launch-v1")
+                and p.hash_bytes(p.canonical(offered["scope"]))==body["scope_sha256"]):
+            from tools.partner_preprod_native_launch import dispatch_partner_handoff
+            return dispatch_partner_handoff(pins,body)
         if (offered is not None and offered["scope"].get("action") == ACTION
                 and p.hash_bytes(p.canonical(offered["scope"])) == body["scope_sha256"]):
             return dispatch_authority_handoff(pins, body)
@@ -538,6 +551,9 @@ def review_action(p,pins,action,schema,candidate,reviewed,rollback,*,selection_p
     if (action,schema)==("UPGRADE-EXACT-INDEPENDENT-MAINTENANCE-ANCHOR","maintenance-anchor-successor-v1"):
         from tools.owner_objective_anchor_successor import review_successor
         return review_successor(candidate,reviewed,rollback)
+    if (action,schema)==("LAUNCH-EXACT-ISOLATED-PARTNER-PILOT","isolated-partner-pilot-launch-v1"):
+        from tools.partner_preprod_native_launch import review_partner
+        return review_partner(pins,candidate,reviewed,rollback)
     raise PermissionError("MAINTENANCE_ANCHOR_TYPED_HANDLER_UNAVAILABLE")
 
 
@@ -696,6 +712,10 @@ def main():
                     "ENROLL-EXACT-JSON-PLAYBOOK-ADMINISTRATION"):
                 from tools.owner_objective_json_policy import exact_before_scope
                 ready=exact_before_scope(offer["scope"])
+            elif (offer["scope"].get("action"),offer["scope"].get("scope_schema_id")) == (
+                    "LAUNCH-EXACT-ISOLATED-PARTNER-PILOT","isolated-partner-pilot-launch-v1"):
+                from tools.partner_preprod_native_launch import exact_before_scope
+                ready=exact_before_scope(pins,offer["scope"])
             else:
                 ready=exact_before(p,offer["scope"])
         print(json.dumps({"ready":ready}));return

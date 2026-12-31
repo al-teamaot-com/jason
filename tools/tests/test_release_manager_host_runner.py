@@ -88,6 +88,11 @@ def test_native_worker_admission_guard_restores_on_deploy_exception(tmp_path, mo
 
 
 
+# The unit tests below use synthetic releases. Only the retention tests
+# supply container listings, and no fixture needs access to a Docker host.
+empty_rollback_inventory = patch.object(runner, "reconcile_stopped_rollback_retention", new=lambda: 0)
+
+
 class ReleaseManagerHostRunnerTests(unittest.TestCase):
     def test_manual_scope_reviewer_is_protected_production_control_core(self):
         import fnmatch
@@ -621,7 +626,7 @@ class ReleaseManagerHostRunnerTests(unittest.TestCase):
             with (
                 patch.object(runner, "load_record", return_value=record),
                 patch.object(runner, "verify_candidate_on_main"),
-                patch.object(runner, "require_current_manual_scope_review"),
+                patch.object(runner, "require_current_manual_scope_review") as recheck,
                 patch.object(runner, "DEFAULT_STATE", state_root),
                 patch.object(runner, "CCC_MATERIAL_REVIEW", review_path),
                 patch.object(
@@ -650,6 +655,7 @@ class ReleaseManagerHostRunnerTests(unittest.TestCase):
             self.assertEqual(approved["owner_approval"]["candidate_sha"], SHA_A)
             self.assertEqual(approved["manual_scope_review"]["scope_sha256"], scope_sha)
             self.assertEqual(approved["history"][-1]["gate"], "owner_approval_recorded")
+            recheck.assert_called_once_with(ROOT, state_root, record)
             save_record.assert_called_once_with(state_root, record)
 
     def test_protected_core_approval_refuses_to_create_human_authority_without_scope(self):
@@ -913,6 +919,7 @@ class ReleaseManagerHostRunnerTests(unittest.TestCase):
             window.assert_not_called()
             deploy.assert_not_called()
 
+    @empty_rollback_inventory
     def test_promote_eligible_treats_busy_transaction_as_queued(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -945,6 +952,7 @@ class ReleaseManagerHostRunnerTests(unittest.TestCase):
             ):
                 self.assertFalse(runner.promote_eligible(ROOT, root))
 
+    @empty_rollback_inventory
     def test_promote_eligible_serializes_to_one_release(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -1023,6 +1031,7 @@ class ReleaseManagerHostRunnerTests(unittest.TestCase):
                 "c" * 40,
             )
 
+    @empty_rollback_inventory
     def test_prepare_release_rebuilds_stale_demoted_candidate(self):
         with tempfile.TemporaryDirectory() as td:
             state_root = Path(td)
@@ -1069,6 +1078,7 @@ class ReleaseManagerHostRunnerTests(unittest.TestCase):
             self.assertTrue(create.call_args.kwargs["owner_approved"])
             preprod.assert_called_once()
 
+    @empty_rollback_inventory
     def test_promote_eligible_skips_superseded_and_selects_only_main(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -1119,6 +1129,7 @@ class ReleaseManagerHostRunnerTests(unittest.TestCase):
             self.assertEqual(promoted, [runner.record_id(second_sha)])
 
 
+    @empty_rollback_inventory
     def test_worktree_failure_does_not_strand_false_production_state(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -1554,7 +1565,10 @@ class ReleaseManagerHostRunnerTests(unittest.TestCase):
                     "NetworkSettings": {"Networks": {}},
                 }
             }
-            with self.assertRaisesRegex(runner.ReleaseManagerError, "nested under live state source"):
+            # Exercise the actual path guard without removing a host container.
+            with patch.object(runner.subprocess, "run") as cleanup, self.assertRaisesRegex(
+                runner.ReleaseManagerError, "nested under live state source"
+            ):
                 runner.create_preprod_container(
                     live=live,
                     candidate_image="jason-runtime:test",
@@ -1562,6 +1576,11 @@ class ReleaseManagerHostRunnerTests(unittest.TestCase):
                     state_root=state_root,
                     release_id="release-test",
                 )
+
+            cleanup.assert_called_once()
+            self.assertEqual(cleanup.call_args.args[0], [
+                "docker", "rm", "-f", "jason-runtime-preprod-" + SHA_A[:12],
+            ])
 
     def test_postcutover_verifier_waits_for_healthy_runtime(self):
         with patch.object(
@@ -1580,6 +1599,7 @@ class ReleaseManagerHostRunnerTests(unittest.TestCase):
             result = runner.wait_live_runtime(attempts=2, interval_seconds=0)
         self.assertEqual(result["revision"], SHA_A)
 
+    @empty_rollback_inventory
     def test_prepare_release_discovers_live_rollback_and_runs_preprod(self):
         with tempfile.TemporaryDirectory() as td:
             state_root = Path(td)
@@ -1652,6 +1672,7 @@ class ReleaseManagerHostRunnerTests(unittest.TestCase):
             live.assert_not_called()
             self.assertEqual(create_record.call_args.kwargs["rollback_sha"], SHA_B)
 
+    @empty_rollback_inventory
     def test_prepare_release_is_idempotent_after_production_eligible(self):
         with tempfile.TemporaryDirectory() as td:
             state_root = Path(td)
@@ -2197,6 +2218,7 @@ def test_missing_lkg_recovery_rejects_stale_clean_drift(tmp_path):
     selfcheck = json.loads((tmp_path / 'production-control-state.json').read_text())
     assert selfcheck == original
 
+@empty_rollback_inventory
 class GovernedReleaseReissueTests(unittest.TestCase):
     def test_verified_rollback_creates_new_attempt_and_preserves_history(self):
         with tempfile.TemporaryDirectory() as td:
@@ -2426,6 +2448,7 @@ class GovernedReleaseReissueTests(unittest.TestCase):
                     runner.prepare_release(ROOT, root, SHA_A, 'release_blocker', reissue_rolled_back=True)
 
 
+@empty_rollback_inventory
 def test_governed_reissue_rejects_concurrent_pending_attempt():
     import pytest
     with tempfile.TemporaryDirectory() as td:
@@ -5150,6 +5173,8 @@ def test_verified_owner_material_review_waiver_binds_owner_risk_and_scope():
 
 
 def test_explicit_owner_approve_can_record_one_time_material_review_waiver():
+    import pytest
+
     record = {
         "release_id": runner.record_id(SHA_A),
         "state": "production_eligible",
@@ -5174,7 +5199,7 @@ def test_explicit_owner_approve_can_record_one_time_material_review_waiver():
         patch.object(runner, "image_id", side_effect=[
             "sha256:" + "a" * 64, "sha256:" + "b" * 64,
         ]),
-        patch.object(runner, "require_current_manual_scope_review"),
+        patch.object(runner, "require_current_manual_scope_review") as recheck,
         patch.object(runner, "save_record") as save,
     ):
         result = runner.approve_release(
@@ -5193,7 +5218,24 @@ def test_explicit_owner_approve_can_record_one_time_material_review_waiver():
     assert waiver["scope_sha256"] == "d" * 64
     assert waiver["recorded_by"] == "person-al"
     assert waiver["one_time"] is True
+    recheck.assert_called_once_with(ROOT, Path("/tmp"), record)
     save.assert_called_once()
+
+    # Existing decisions never excuse a stale scope, even on an exact retry.
+    with (
+        patch.object(runner, "load_record", return_value=record),
+        patch.object(runner, "verify_candidate_on_main"),
+        patch.object(runner, "image_id", side_effect=["sha256:" + "a"*64, "sha256:" + "b"*64]),
+        patch.object(runner, "require_current_manual_scope_review",
+                     side_effect=runner.ReleaseManagerError("scope changed")) as recheck,
+        patch.object(runner, "save_record") as save,
+        pytest.raises(runner.ReleaseManagerError, match="scope changed"),
+    ):
+        runner.approve_release(ROOT, Path("/tmp"), release_id=record["release_id"],
+                               candidate_sha=SHA_A, waive_ccc_material_review=True,
+                               waiver_reason="one-time bootstrap override")
+    recheck.assert_called_once()
+    save.assert_not_called()
 
 
 def test_owner_material_review_waiver_requires_protected_core_exact_scope_and_reason():

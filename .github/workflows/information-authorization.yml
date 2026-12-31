@@ -8,6 +8,7 @@ on:
       - 'implementation/orchestrator/provider_read_information_authorizer.py'
       - 'implementation/orchestrator/autotask_information_authorizer.py'
       - 'implementation/orchestrator/teams_identity_binding_sqlite.py'
+      - 'implementation/orchestrator/tests/test_teams_identity_binding_sqlite.py'
       - 'implementation/orchestrator/tests/test_information_authorization.py'
       - 'implementation/orchestrator/tests/test_information_sensitivity.py'
       - 'implementation/orchestrator/tests/test_information_release_boundary.py'
@@ -36,6 +37,7 @@ on:
       - 'implementation/orchestrator/provider_read_information_authorizer.py'
       - 'implementation/orchestrator/autotask_information_authorizer.py'
       - 'implementation/orchestrator/teams_identity_binding_sqlite.py'
+      - 'implementation/orchestrator/tests/test_teams_identity_binding_sqlite.py'
       - 'implementation/orchestrator/tests/test_information_authorization.py'
       - 'implementation/orchestrator/tests/test_information_sensitivity.py'
       - 'implementation/orchestrator/tests/test_information_release_boundary.py'
@@ -86,6 +88,7 @@ jobs:
             implementation/connectors/it_glue/operations.py \
             implementation/connectors/autotask/impersonating_connector.py \
             implementation/runtime_service/src/jason_runtime/provider_reads.py \
+            implementation/orchestrator/tests/test_teams_identity_binding_sqlite.py \
             implementation/orchestrator/tests/test_information_authorization.py \
             implementation/orchestrator/tests/test_information_sensitivity.py \
             implementation/orchestrator/tests/test_information_release_boundary.py \
@@ -100,6 +103,7 @@ jobs:
       - name: Test fail-closed information authorization contract
         run: |
           python -m pytest -q \
+            implementation/orchestrator/tests/test_teams_identity_binding_sqlite.py \
             implementation/orchestrator/tests/test_information_authorization.py \
             implementation/orchestrator/tests/test_information_sensitivity.py \
             implementation/orchestrator/tests/test_information_release_boundary.py \

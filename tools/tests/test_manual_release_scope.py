@@ -45,8 +45,30 @@ def repo(tmp_path):
     return root, base, candidate, tmp_path
 
 
-def reader(prs):
-    return lambda unused: json.dumps(prs)
+def pr(number, *paths):
+    return {"number": number, "headRefName": f"fix/other-{number}", "changedFiles": len(paths),
+            "files": {"nodes": [{"path": path} for path in paths[:100]]}}
+
+
+def inventory(prs):
+    for offset in range(0, len(prs) or 1, 100):
+        end = min(offset + 100, len(prs))
+        yield {"data": {"repository": {"pullRequests": {
+            "totalCount": len(prs), "nodes": prs[offset:end],
+            "pageInfo": {"hasNextPage": end < len(prs), "endCursor": str(end)}}}}}
+
+
+def reader(prs, file_pages=None):
+    def read(args):
+        assert "--paginate" in args
+        if args[2] == "graphql":
+            assert "owner=test" in args and "name=repo" in args
+            return "\n".join(map(json.dumps, inventory(prs)))
+        assert args[2] == "repos/test/repo/pulls/209/files?per_page=100"
+        if file_pages is None:
+            raise m.ScopeBlocked("required read-only evidence incomplete")
+        return "\n".join(map(json.dumps, file_pages))
+    return read
 
 
 def test_single_selected_fix_is_ready_without_mutation(repo):
@@ -85,8 +107,7 @@ def test_dirty_concurrent_developer_worktree_is_preserved_and_blocks(repo):
 
 def test_open_pull_request_overlap_requires_explicit_acknowledgement(repo):
     root, base, candidate, _ = repo
-    prs = [{"number": 209, "headRefName": "fix/another-developer",
-            "files": [{"path": "shared.py"}]}]
+    prs = [pr(209, "shared.py")]
     blocked = m.review(root, "test/repo", base, candidate,
                        allowed_prs=[101], pr_reader=reader(prs))
     assert blocked["unreviewed_open_prs"] == [209]
@@ -195,27 +216,84 @@ def test_unknown_or_false_acknowledgements_never_authorize_release(repo):
     assert invalid["acknowledgments_valid"] is False
 
 
-def test_truncated_pr_list_fails_closed_if_pagination_fails(repo, monkeypatch):
-    prs = [{"number": 209, "headRefName": "large", "files": [
-        {"path": "other.py"} for i in range(100)
-    ]}]
-    def fail(_args, cwd=None):
-        raise m.ScopeBlocked("required read-only evidence incomplete")
-    monkeypatch.setattr(m, "command", fail)
-    with pytest.raises(m.ScopeBlocked, match="evidence"):
+@pytest.mark.parametrize("size", [238, 249, 250, 251, 277])
+def test_complete_inventory_includes_final_conflict_at_and_beyond_old_limit(repo, size):
+    root, base, candidate, _ = repo
+    prs = [pr(i, "other.py") for i in range(1, size)] + [pr(size, "shared.py")]
+    result = m.review(root, "test/repo", base, candidate, allowed_prs=[101], pr_reader=reader(prs))
+    assert result["open_prs_inspected"] == size
+    assert result["unreviewed_open_prs"] == [size]
+    assert result["status"] == "BLOCKED_SCOPE" and not result["deployment_authorized"]
+    acknowledged = m.review(root, "test/repo", base, candidate, allowed_prs=[101],
+                            acknowledged_prs=[size], pr_reader=reader(prs))
+    assert acknowledged["status"] == "SCOPE_REVIEWED_NOT_DEPLOYMENT_APPROVED"
+    assert not acknowledged["deployment_authorized"]
+
+
+@pytest.mark.parametrize("fault", ["empty", "missing", "duplicate", "count", "error", "early",
+                                   "extra", "short", "invalid", "files"])
+def test_failed_or_inconsistent_open_pr_pages_block(fault):
+    pages = list(inventory([pr(i, "other.py") for i in range(1, 102)]))
+    first, last = [page["data"]["repository"]["pullRequests"] for page in pages]
+    if fault == "empty":
+        pages.clear()
+    elif fault == "missing":
+        pages.pop()
+    elif fault == "duplicate":
+        last["nodes"][0]["number"] = 1
+    elif fault == "count":
+        last["totalCount"] = 102
+    elif fault == "error":
+        pages[-1]["errors"] = [{"message": "partial results"}]
+    elif fault == "early":
+        first["pageInfo"]["hasNextPage"] = False
+    elif fault == "extra":
+        pages.append(pages[-1])
+    elif fault == "short":
+        first["nodes"].pop()
+    elif fault == "invalid":
+        last["nodes"][0]["number"] = True
+    else:
+        last["nodes"][0]["files"]["nodes"] = []
+    with pytest.raises(m.ScopeBlocked):
+        m.open_pr_overlaps("test/repo", {"shared.py"},
+                           reader=lambda _: "\n".join(map(json.dumps, pages)))
+
+
+def test_paged_pr_file_list_detects_overlap_and_rejects_incomplete_or_changed_evidence():
+    paths = [f"other-{i}.py" for i in range(100)]
+    assert m.open_pr_overlaps("test/repo", {"shared.py"}, reader=reader([pr(209, *paths)])) == ([], 1)
+    prs = [pr(209, *paths, "shared.py")]
+    result = m.open_pr_overlaps("test/repo", {"shared.py"}, reader=reader(prs, [paths, ["shared.py"]]))
+    assert result == ([{"number": 209, "branch": "fix/other-209", "changed_files": ["shared.py"]}], 1)
+    for incomplete in (None, [], [paths], [paths, [paths[0]]], [paths, [None]],
+                       [paths[1:] + ["changed.py"], ["shared.py"]]):
+        with pytest.raises(m.ScopeBlocked):
+            m.open_pr_overlaps("test/repo", {"shared.py"}, reader=reader(prs, incomplete))
+    prs[0]["changedFiles"] = 3000
+    with pytest.raises(m.ScopeBlocked, match="summary incomplete"):
         m.open_pr_overlaps("test/repo", {"shared.py"}, reader=reader(prs))
 
 
-def test_paged_pr_file_list_detects_overlap(repo, monkeypatch):
-    prs = [{"number": 209, "headRefName": "large", "files": [
-        {"path": "other.py"} for i in range(100)
-    ]}]
-    paged = [[{"filename": "other.py"} for i in range(100)],
-             [{"filename": "shared.py"}]]
-    monkeypatch.setattr(m, "command", lambda _args, cwd=None: json.dumps(paged))
-    items, count = m.open_pr_overlaps("test/repo", {"shared.py"}, reader=reader(prs))
-    assert count == 1
-    assert items[0]["changed_files"] == ["shared.py"]
+def test_git_status_failure_and_registry_order_are_preserved(tmp_path, monkeypatch):
+    paths = [tmp_path / str(i) for i in (3, 2, 4, 1, 5)]
+    for path in paths:
+        path.mkdir()
+    fail_last = False
+
+    def read(args, cwd):
+        if args[1] == "worktree":
+            return "\n\n".join(f"worktree {p}" for p in paths)
+        if fail_last and cwd == paths[-1]:
+            raise m.ScopeBlocked("status failed")
+        return " M shared.py\n"
+
+    monkeypatch.setattr(m, "command", read)
+    rows, *_ = m.dirty_worktrees(tmp_path, {"shared.py"})
+    assert [row["path"] for row in rows] == list(map(str, paths))
+    fail_last = True
+    with pytest.raises(m.ScopeBlocked, match="status failed"):
+        m.dirty_worktrees(tmp_path, {"shared.py"})
 
 
 def test_all_1020_registered_worktrees_including_last_dirty_overlap_are_checked(

@@ -9,7 +9,7 @@ from datetime import datetime
 import re
 
 from connectors.microsoft_graph.group_reader import canonical_uuid
-from .license_reconciliation import graph, identifier, require
+from .license_reconciliation import graph, graph_rows, identifier, require
 from .partner_authorization import GRAPH, _roles
 from .partner_licensing import ConsentRequired
 
@@ -139,7 +139,26 @@ def onboard(auth, client, *, prefix="AOT - Directory Read", include_users=False)
         return dict(result, status="consent_required")
     except PermissionError:
         return dict(result, status="access_unverified")
-    _, _, people = graph(snapshot.data)
+    require(snapshot.complete is True and snapshot.owner == tenant)
+    data = snapshot.data
+    capacity, assigned, people = graph(data, include_unlicensed=True)
+    licensed = [p for p in people if p["skus"]]
     if include_users is True:
-        result["licensed_users"] = people
-    return dict(result, status="verified", licensed_accounts=len(people))
+        # Keep the existing licensed-only field and disclose each person once.
+        result["licensed_users"] = licensed
+        result["unlicensed_users"] = [p for p in people if not p["skus"]]
+        enabled = sum(p["enabled"] for p in people)
+        members = sum(p["kind"] == "Member" for p in people)
+        guests = sum(p["kind"] == "Guest" for p in people)
+        result["counts"] = dict(total=len(people), enabled=enabled, disabled=len(people) - enabled,
+                                members=members, guests=guests, other=len(people) - members - guests,
+                                licensed=len(licensed), unlicensed=len(people) - len(licensed))
+        result["skus"] = {}
+        for row in graph_rows(data["subscribedSkus"]):
+            sku = row["skuId"].lower()
+            result["skus"][sku] = dict(part_number=identifier(row["skuPartNumber"]),
+                                        assigned=assigned[sku], consumed=capacity[sku][1])
+        result["pages"] = {key: len(data[key]) for key in ("users", "subscribedSkus")}
+        for relation in ("memberOf", "transitiveMemberOf"):
+            result["pages"][relation] = sum(len(m[relation]) for m in data["memberships"].values())
+    return dict(result, status="verified", licensed_accounts=len(licensed))

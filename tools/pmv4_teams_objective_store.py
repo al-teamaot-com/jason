@@ -61,7 +61,7 @@ def require_installed_store(root):
         # root-owned closure verification. A second path alone is not trust.
         from tools.owner_objective_maintenance_anchor import verify_anchor
         _,p=verify_anchor()
-        need(entry==p.ANCHOR/"tools/pmv4_teams_objective_store.py","VERIFIED_GENERATION_STORE_REQUIRED")
+        need(entry==p.active_anchor()/"tools/pmv4_teams_objective_store.py","VERIFIED_GENERATION_STORE_REQUIRED")
 _ID = re.compile(r"planapproval-(?:objective-)?[0-9a-f]{32}\Z")
 
 

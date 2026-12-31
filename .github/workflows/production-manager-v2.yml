@@ -7,6 +7,7 @@ on:
       - 'tools/tests/test_pm_v2_*.py'
       - 'tools/owner_approved_development_worker.py'
       - 'tools/release_manager_host_runner.py'
+      - 'tools/tests/test_release_approval_transaction_serialization.py'
       - 'implementation/runtime_service/src/jason_runtime/autonomous_completion_notification.py'
       - 'implementation/runtime_service/tests/test_autonomous_completion_notification.py'
       - 'config/pm-v2*.json'
@@ -19,6 +20,7 @@ on:
       - 'tools/tests/test_pm_v2_*.py'
       - 'tools/owner_approved_development_worker.py'
       - 'tools/release_manager_host_runner.py'
+      - 'tools/tests/test_release_approval_transaction_serialization.py'
       - 'implementation/runtime_service/src/jason_runtime/autonomous_completion_notification.py'
       - 'implementation/runtime_service/tests/test_autonomous_completion_notification.py'
       - 'config/pm-v2*.json'
@@ -68,6 +70,6 @@ jobs:
         env:
           PYTHONPATH: tools:implementation:implementation/runtime_service/src
         run: |
-          python -m pytest -q tools/tests/test_release_manager_host_runner.py
+          python -m pytest -q tools/tests/test_release_manager_host_runner.py tools/tests/test_release_approval_transaction_serialization.py
           python -m pytest -q tools/tests/test_release_manager_atomic_surfaces.py
           python -m pytest -q implementation/runtime_service/tests/test_autonomous_completion_notification.py

@@ -1,8 +1,0 @@
-{
-  "release_components": [
-    {
-      "component_id": "runtime-delivery",
-      "operation_type": "coordinated-components"
-    }
-  ]
-}

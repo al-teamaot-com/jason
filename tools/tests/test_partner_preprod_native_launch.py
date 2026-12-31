@@ -16,13 +16,31 @@ def plan(scope, monkeypatch):
     config = dict(image="sha256:" + "a"*64, bind_ipv4="10.12.0.7", port=18080,
                   openbao_url="https://isolated-bao.example.test:8200",
                   oauth_scope="https://existing.example.test/mcp/Jason.Read", network=NETWORK,
-                  runtime_config_sha256="b"*64, identity_boundary_sha256="c"*64)
+                  runtime_config_sha256="b"*64, identity_boundary_sha256="c"*64,
+                  microsoft_ipv4={"graph.microsoft.com":["1.1.1.1","8.8.8.8"],
+                                  "login.microsoftonline.com":["9.9.9.9"]},
+                  engine_sha256="e"*64)
     result = launch.build_plan(source_sha="d"*40, reviewed_sha="d"*40,
         rollback_sha="e"*40, owner_policy=b"synthetic-owner",
         native_config=launch.canonical(dict(policy_digest="f"*64, maintenance_contract_version="2.0.0")),
         scope=prepare_scope(**scope), launch=config, reviewed_launch=deepcopy(config),
         now=scope["now"])
     return result, scope["now"]
+
+
+def test_runtime_scope_requires_only_effective_projection_filenames(scope):
+    root = scope["graph_credentials"]
+    # Lifecycle artifacts are valid for provisioning, not the mounted runtime.
+    with pytest.raises(ValueError, match="ISOLATED_CREDENTIAL_METADATA_NOT_READY"):
+        prepare_scope(**scope, lifecycle_artifacts=False)
+    for old, new in (("role-id", "role_id"), ("secret-id", "secret_id")):
+        (root / old).rename(root / new)
+    assert prepare_scope(**scope, lifecycle_artifacts=False)["requires_independent_root_admission"]
+    with pytest.raises(ValueError, match="ISOLATED_CREDENTIAL_METADATA_NOT_READY"):
+        prepare_scope(**scope)
+    (root / "secret_id").chmod(0o644)
+    with pytest.raises(ValueError, match="ISOLATED_CREDENTIAL_METADATA_NOT_READY"):
+        prepare_scope(**scope, lifecycle_artifacts=False)
 
 
 REFERENCE = dict(approval_id="planapproval-"+"a"*32, plan_fingerprint="b"*64,
@@ -32,7 +50,9 @@ REFERENCE = dict(approval_id="planapproval-"+"a"*32, plan_fingerprint="b"*64,
 def test_fixed_argv_exact_private_finite_launch(plan):
     p, now = plan
     argv = launch.fixed_launch_argv(p, REFERENCE, now)
-    assert argv[:4] == ("/usr/bin/docker", "--host", "unix:///run/docker.sock", "run")
+    assert argv[:4] == ("/usr/bin/docker", "--host", "unix:///run/jason-graph-engine/docker.sock", "run")
+    assert [argv[i+1] for i, item in enumerate(argv) if item == "--add-host"] == [
+        "graph.microsoft.com:1.1.1.1", "graph.microsoft.com:8.8.8.8", "login.microsoftonline.com:9.9.9.9"]
     assert "--rm" in argv and "--init" in argv and "--read-only" in argv
     assert "--detach" not in argv and "--privileged" not in argv
     assert "10.12.0.7:18080:8000" in argv
@@ -52,6 +72,10 @@ def test_fixed_argv_exact_private_finite_launch(plan):
     lambda m: m.update(image="latest"),
     lambda m: m.update(container="jason-runtime"),
     lambda m: m.update(network="host"),
+    lambda m: m["microsoft_ipv4"].update({"other.example":["1.1.1.1"]}),
+    lambda m: m["microsoft_ipv4"].update({"graph.microsoft.com":["169.254.169.254"]}),
+    lambda m: m["microsoft_ipv4"].update({"graph.microsoft.com":["8.8.8.8","8.8.8.8"]}),
+    lambda m: m["microsoft_ipv4"].update({"graph.microsoft.com":["host-gateway"]}),
 ])
 def test_argv_rejects_nonisolated_manifest(plan, mutator):
     p, now = plan
@@ -79,6 +103,12 @@ class Host:
     def verify_exact_before(self, plan, reference):
         self.events.append("preflight")
         return self.preflight
+    def retain_intent(self, plan, reference):
+        self.events.append("intent")
+    def run_lease(self, plan, reference, process, now):
+        return dict(process.run(now), route_verified=True, observed_id="1"*64)
+    def retain_terminal(self, plan, reference, result):
+        self.events.append("terminal")
     def native_launch_readback(self, plan, reference):
         self.events.append("readback")
         return {"status": "launch_verified"}
@@ -123,7 +153,7 @@ def test_native_transaction_never_bypasses_claim_and_cleanup(plan, monkeypatch, 
         with pytest.raises((RuntimeError, PermissionError)):
             launch.execute_finite_launch(p, pins={}, decision=decision, host=host, clock=lambda: now)
         if mode == "failure":
-            assert host.events == ["lock", "preflight", "launch", "cleanup"]
+            assert host.events == ["lock", "preflight", "intent", "launch", "cleanup", "terminal"]
         else:
             assert "launch" not in host.events
     else:
@@ -131,13 +161,15 @@ def test_native_transaction_never_bypasses_claim_and_cleanup(plan, monkeypatch, 
                                               clock=lambda: now)
         if mode == "ok":
             assert result == {"status": "launch_verified"}
-            assert host.events == ["lock", "preflight", "launch", "cleanup", "readback"]
+            assert host.events == ["lock", "preflight", "intent", "launch", "cleanup", "terminal", "readback"]
         else:
             assert result == {"status": "prior_verified"}
             assert host.events == ["lock"]
 
 
-def test_concrete_docker_lease_fixed_runner_and_id_cleanup(plan):
+@pytest.mark.parametrize("mapping",["exact","wrong_host","wrong_port","wrong_live_port","wrong_pin"])
+def test_concrete_docker_lease_fixed_runner_and_id_cleanup(plan, mapping, monkeypatch):
+    monkeypatch.setattr(launch, "engine_fingerprint", lambda: "e"*64)
     from types import SimpleNamespace
     p, now = plan
     identity = "1"*64
@@ -145,6 +177,7 @@ def test_concrete_docker_lease_fixed_runner_and_id_cleanup(plan):
     present = False
     def run(argv, **kwargs):
         nonlocal present
+        assert argv[:3] == ("/usr/bin/docker", "--host", "unix:///run/jason-graph-engine/docker.sock")
         events.append(argv)
         assert kwargs["shell"] is False and kwargs["cwd"] == "/"
         assert set(kwargs["env"]) == {"PATH", "LANG", "HOME"}
@@ -159,9 +192,24 @@ def test_concrete_docker_lease_fixed_runner_and_id_cleanup(plan):
             row = dict(Id=identity, Name="/"+m["container"], Image=m["image"],
                 Config={"Labels": {"com.teamaot.jason.isolated-claim": REFERENCE["claim_id"],
                                    "com.teamaot.jason.isolated-scope": p.digest}},
-                HostConfig=dict(NetworkMode=m["network"], Privileged=False, ReadonlyRootfs=True),
+                HostConfig=dict(NetworkMode=m["network"], Privileged=False, ReadonlyRootfs=True,
+                    PortBindings={str(m["container_port"])+"/tcp":[
+                        {"HostIp":m["host_bind"],"HostPort":str(m["host_port"])}]}),
                 Mounts=[dict(Type="bind", Source=x["source"], Destination=x["target"],
                              RW=not x["read_only"]) for x in m["mounts"]])
+            from copy import deepcopy
+            row["HostConfig"]["ExtraHosts"] = launch.microsoft_hosts(m["microsoft_ipv4"])
+            if mapping == "wrong_pin":
+                row["HostConfig"]["ExtraHosts"].pop()
+            published = row["HostConfig"]["PortBindings"]
+            row["State"] = {"Running":True}
+            row["NetworkSettings"] = {"Ports":deepcopy(published), "Networks":{launch.NETWORK:{}}}
+            if mapping == "wrong_host":
+                published[str(m["container_port"])+"/tcp"][0]["HostIp"]="0.0.0.0"
+            elif mapping == "wrong_port":
+                published[str(m["container_port"])+"/tcp"][0]["HostPort"]="1"
+            elif mapping == "wrong_live_port":
+                row["NetworkSettings"]["Ports"][str(m["container_port"])+"/tcp"][0]["HostPort"]="1"
             return SimpleNamespace(returncode=0, stdout=launch.canonical([row]))
         if argv[3:6] == ("container", "rm", "--force"):
             assert argv[-1] == identity
@@ -170,11 +218,21 @@ def test_concrete_docker_lease_fixed_runner_and_id_cleanup(plan):
         pytest.fail("Unexpected command")
     port = launch.ExactDockerLease(p, REFERENCE, runner=run)
     assert port.run(now)["process_exit_code"] == 124
+    if mapping == "exact":
+        assert port._owned_id(identity,verify_binding=True)==identity
+    else:
+        code = "EXACT_MICROSOFT_HOST_READBACK" if mapping == "wrong_pin" else "EXACT_CONTAINER_PUBLISHED_BINDING"
+        with pytest.raises(PermissionError,match=code):
+            port._owned_id(identity,verify_binding=True)
+        assert not any(a[3:6] == ("container", "rm", "--force") for a in events)
+    # Cleanup must still remove a separately verified claim-owned container,
+    # including a bad port mapping that prevents launch acceptance.
     assert port.cleanup() is True
     assert any(a[3:6] == ("container", "rm", "--force") for a in events)
 
 
-def test_concrete_lease_refuses_foreign_container(plan):
+def test_concrete_lease_refuses_foreign_container(plan, monkeypatch):
+    monkeypatch.setattr(launch, "engine_fingerprint", lambda: "e"*64)
     from types import SimpleNamespace
     p, now = plan
     identity = "2"*64
@@ -189,3 +247,175 @@ def test_concrete_lease_refuses_foreign_container(plan):
         port.run(now)
     with pytest.raises(PermissionError, match="FOREIGN_CONTAINER_NOT_TOUCHED"):
         port.cleanup()
+
+
+def test_single_source_pilot_fits_existing_independent_anchor_bounds():
+    """Source closure fit is not dispatcher installation or live admission."""
+    from pathlib import Path
+    from tools import partner_preprod_provisioning as renderer
+    from tools import autotask_preprod_credential_gate as gate
+    from tools.owner_objective_current_scope import anchor_source_declarations, ANCHOR_FILES
+
+    assert renderer.prepare_scope is launch.prepare_scope
+    assert renderer.prepare_runtime_launch is launch.prepare_runtime_launch
+    assert gate.check is launch.check
+    source = (Path(__file__).resolve().parents[1] / "owner_objective_maintenance_anchor.py").read_text()
+    row = dict(action_id=launch.ACTION, scope_schema_id=launch.SCHEMA,
+               title="Launch exact isolated partner pilot")
+    actions, files = anchor_source_declarations(source.encode(), ANCHOR_FILES)
+    assert row in actions
+    assert "tools/partner_preprod_native_launch.py" in files
+    assert "tools/partner_preprod_provisioning.py" not in files
+    assert "tools/autotask_preprod_credential_gate.py" not in files
+
+
+@pytest.mark.parametrize("mode", ["missing", "changed", "changed_after", "other_endpoint"])
+def test_replacement_denies_run_and_recovery(monkeypatch, plan, mode):
+    """Crash cleanup can run without inspect(). Never switch or guess its engine."""
+    p, now = plan
+    calls = []
+    if mode == "missing":
+        m = p.manifest
+        del m["engine_sha256"]
+        p = replace(p, manifest_bytes=launch.canonical(m))
+    values = iter(["e"*64, "d"*64] if mode == "changed_after" else ["d"*64]*5)
+    monkeypatch.setattr(launch, "engine_fingerprint", lambda: next(values))
+    port = launch.ExactDockerLease(p, REFERENCE, runner=lambda a, **kw: calls.append(a))
+    with pytest.raises(PermissionError, match="REVIEWED_ENGINE"):
+        if mode == "other_endpoint":
+            port._call(("/usr/bin/docker", "--host", "unix:///run/docker.sock", "info"), 1)
+        else:
+            port.cleanup()
+    if mode == "changed_after":
+        assert len(calls) == 1 and calls[0][3:5] == ("container", "ls")
+    else:
+        assert not calls
+        with pytest.raises(PermissionError, match="REVIEWED_ENGINE"):
+            port.run(now)
+        assert not calls
+
+
+def test_private_engine_config_and_unit():
+    from pathlib import Path
+    import json
+    root = Path(__file__).resolve().parents[2] / "deploy/graph-preprod"
+    config = (root / "daemon.json").read_bytes()
+    assert launch.digest(config) == launch.ENGINE_CONFIG_SHA256
+    row = json.loads(config)
+    assert row["hosts"] == [launch.ENGINE_PREFIX[2]] and row["group"] == "root"
+    assert row["data-root"] == str(launch.ENGINE_HOME / "data")
+    assert row["bridge"] == "none" and "containerd" not in row
+    for key in ("exec-root", "pidfile"):
+        assert Path(row[key]).parent == launch.ENGINE_SOCKET.parent
+    unit = (root / "jason-graph-engine.service").read_text().splitlines()
+    assert "NetworkNamespacePath=" + str(launch.ENGINE_NETWORK) in unit
+    assert "ExecStart=/usr/bin/dockerd --config-file=" + str(launch.ENGINE_CONFIG) in unit
+    assert "Restart=no" in unit and "[Install]" not in unit
+
+
+@pytest.mark.parametrize("fault", ["ok", "production", "builder", "other_id", "swapped"])
+def test_engine_id_root_and_stable_socket(monkeypatch, fault):
+    from types import SimpleNamespace
+    import subprocess
+    peer = (23, 10, 123, 811, 72)
+    observed = iter([peer, peer if fault != "swapped" else (24,) + peer[1:]])
+    monkeypatch.setattr(launch, "_engine_peer", lambda: next(observed))
+    def read(argv, **kwargs):
+        assert argv[:4] == launch.ENGINE_PREFIX + ("info",)
+        assert not any(k.startswith("DOCKER") for k in kwargs["env"])
+        root = {"production": "/var/lib/docker", "builder": "/home/al/.local/share/docker"}.get(
+            fault, str(launch.ENGINE_HOME / "data"))
+        identifier = "bad" if fault == "other_id" else "11111111-2222-3333-4444-555555555555"
+        return SimpleNamespace(returncode=0, stdout=(identifier + " " + root + "\n").encode())
+    monkeypatch.setattr(subprocess, "run", read)
+    if fault == "ok":
+        assert len(launch.engine_fingerprint()) == 64
+    else:
+        with pytest.raises(PermissionError, match="PRIVATE_ENGINE_READBACK"):
+            launch.engine_fingerprint()
+
+
+@pytest.mark.parametrize("fault", ["absent", "symlink", "file", "writable", "wrong_group", "foreign_uid"])
+def test_untrusted_socket_rejected_before_connect(monkeypatch, tmp_path, fault):
+    import socket, stat
+    from types import SimpleNamespace
+    from tools import owner_objective_current_install as install
+    path = tmp_path / "engine.sock"
+    tmp_path.chmod(0o700)
+    monkeypatch.setattr(launch, "ENGINE_SOCKET", path)
+    monkeypatch.setattr(install, "root_dir", lambda *_: None)
+    monkeypatch.setattr(install, "read", lambda *a, **kw: b"fixture")
+    monkeypatch.setattr(launch, "ENGINE_CONFIG_SHA256", launch.digest(b"fixture"))
+    monkeypatch.setattr(socket, "socket", lambda *a: pytest.fail("unexpected connection"))
+    if fault == "symlink":
+        path.symlink_to(tmp_path / "alias")
+    elif fault == "file":
+        path.touch()
+    elif fault != "absent":
+        row = SimpleNamespace(st_mode=stat.S_IFSOCK | (0o666 if fault == "writable" else 0o660),
+            st_uid=1000 if fault == "foreign_uid" else 0,
+            st_gid=999 if fault == "wrong_group" else 0, st_nlink=1)
+        original = type(path).lstat
+        monkeypatch.setattr(type(path), "lstat", lambda p: row if p == path else original(p))
+    with pytest.raises((PermissionError, FileNotFoundError)):
+        launch._engine_peer()
+
+
+@pytest.mark.parametrize("fault", ["ok", "wrong_pid", "dropin", "late", "stopped", "different_limit"])
+def test_active_service_must_outlive_pilot_and_cleanup(plan, fault, monkeypatch):
+    import subprocess, time
+    from pathlib import Path
+    from tools import owner_objective_current_install as install
+    p, _ = plan
+    unit = Path(__file__).resolve().parents[2] / "deploy/graph-preprod/jason-graph-engine.service"
+    props = dict(ActiveState="active", MainPID="345", ExecMainStartTimestampMonotonic="1000000",
+                 RuntimeMaxUSec="1h", FragmentPath="/run/systemd/system/jason-graph-engine.service",
+                 DropInPaths="", NeedDaemonReload="no")
+    props.update({"wrong_pid": dict(MainPID="346"), "dropin": dict(DropInPaths="other.conf"),
+                  "stopped": dict(ActiveState="failed"), "different_limit": dict(RuntimeMaxUSec="5min")
+                  }.get(fault, {}))
+    monkeypatch.setattr(launch, "_engine_peer", lambda: (345,))
+    monkeypatch.setattr(install, "read", lambda *a, **kw: unit.read_bytes())
+    monkeypatch.setattr(time, "monotonic", lambda: 2900 if fault == "late" else 20)
+    monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw:
+                        "\n".join(f"{k}={v}" for k, v in props.items()))
+    if fault == "ok":
+        launch._engine_window(p.manifest["expires_at"])
+    else:
+        with pytest.raises(PermissionError):
+            launch._engine_window(p.manifest["expires_at"])
+
+
+@pytest.mark.parametrize("stage", ["before", "after_failure", "after_expiry", "foreground", "early"])
+def test_probe_timeout_never_counts_as_host_expiry(plan, monkeypatch, stage):
+    import subprocess
+    from types import SimpleNamespace
+    p, now = plan
+    import time
+    clock = [100.0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    calls = []
+    def probe():
+        if stage == "before" or (calls and stage in ("after_failure", "after_expiry")):
+            raise subprocess.TimeoutExpired(["docker", "info"], 5)
+        return "e"*64
+    def run(argv, **kw):
+        if argv[3] == "container":
+            return SimpleNamespace(returncode=0, stdout=b"")
+        calls.append(argv)
+        if stage in ("after_expiry", "foreground", "early"):
+            if stage != "early":
+                clock[0] += kw["timeout"]
+            raise subprocess.TimeoutExpired(argv, kw["timeout"] - 0.0001)
+        return SimpleNamespace(returncode=1)
+    monkeypatch.setattr(launch, "engine_fingerprint", probe)
+    port = launch.ExactDockerLease(p, REFERENCE, runner=run)
+    if stage == "foreground":
+        assert port.run(now)["host_expiry"] is True
+    elif stage == "early":
+        with pytest.raises(PermissionError, match="FOREGROUND_TIMEOUT_REQUIRED"):
+            port.run(now)
+    else:
+        with pytest.raises(PermissionError, match="ENGINE_PROBE_TIMEOUT"):
+            port.run(now)
+        assert len(calls) == (0 if stage == "before" else 1)

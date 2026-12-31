@@ -341,3 +341,32 @@ def test_provider_canary_metrics_are_bounded_and_secret_safe(monkeypatch):
     assert 'error_class="provider_unavailable"' in metrics
     assert "corr_secret_not_exported" not in metrics
     assert "__jason_provider_canary_nonexistent__" not in metrics
+
+
+def test_service_reads_the_protected_drift_readback(tmp_path, monkeypatch):
+    import json
+    from datetime import datetime, timedelta, timezone
+
+    unit = (Path(__file__).resolve().parents[1] / "systemd" / "jason-production-health-exporter.service").read_text()
+    assert "Environment=JASON_PRODUCTION_DRIFT_REPORT_PATH=/var/lib/jason/openclaw/release-manager/protected-readback/production-drift.json" in unit.splitlines()
+    report = tmp_path / "production-drift.json"
+    def write_report(observed):
+        report.write_text(json.dumps({"schema_version": "1.0", "status": "pass", "problems": [], "observed_at": observed}))
+
+    write_report(datetime.now(timezone.utc).isoformat())
+    monkeypatch.setenv("JASON_PRODUCTION_DRIFT_REPORT_PATH", str(report))
+    module = load_exporter()
+    assert module._production_drift_report()["status"] == "pass"
+    write_report((datetime.now(timezone.utc) - timedelta(minutes=6)).isoformat())
+    assert module._production_drift_report() == {}
+    write_report((datetime.now(timezone.utc) + timedelta(minutes=1)).isoformat())
+    assert module._production_drift_report() == {}
+    write_report("not-a-timestamp")
+    assert module._production_drift_report() == {}
+    write_report(datetime.now(timezone.utc).isoformat())
+    monkeypatch.setenv("JASON_PRODUCTION_DRIFT_MAX_AGE_SECONDS", "invalid")
+    assert module._production_drift_report() == {}
+    report.write_text("invalid")
+    assert module._production_drift_report() == {}
+    report.unlink()
+    assert module._production_drift_report() == {}

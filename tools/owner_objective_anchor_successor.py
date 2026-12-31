@@ -113,18 +113,19 @@ class AnchorSuccessorPlan:
 
     def scope(self):
         before, after = json.loads(self.before_pins), json.loads(self.after_pins)
+        target = GENERATIONS / after["generation_id"]
         return dict(action=ACTION, scope_schema_id=SCHEMA, capability_name=CONTRACT[0], capability_version=CONTRACT[1],
             source_sha=self.source_sha, reviewed_sha=self.reviewed_sha,
             active_pins_path=str(p.ANCHOR_CONFIG), active_pins_before_sha256=p.hash_bytes(self.before_pins),
             active_pins_after_sha256=p.hash_bytes(self.after_pins),
             immutable_bootstrap_path=str(BOOTSTRAP_PINS), immutable_bootstrap_sha256=p.hash_bytes(self.bootstrap_pins),
-            old_generation=str(generation_root(before)), new_generation=str(self.target),
-            files=[dict(path=str(self.target/name), mode="0o444", uid=0,
+            old_generation=str(generation_root(before)), new_generation=str(target),
+            files=[dict(path=str(target/name), mode="0o444", uid=0,
                         before_sha256=None if self.staged_before[name] is None else p.hash_bytes(self.staged_before[name]),
                         after_sha256=p.hash_bytes(raw)) for name,raw in sorted(self.source.items())],
             directories=[dict(path=str(path),uid=0,mode="0o755") for path in sorted({
-                parent for name in self.source for parent in (self.target/name).parents
-                if parent==self.target or self.target in parent.parents},key=str)],
+                parent for name in self.source for parent in (target/name).parents
+                if parent.is_relative_to(target)},key=str)],
             admitted_actions_before=before["admitted_actions"], admitted_actions_after=after["admitted_actions"],
             owner_policy_sha256=p.hash_bytes(self.owner_policy), native_config_sha256=p.hash_bytes(self.native_config),
             observed=self.evidence, activation_ledger=str(p.LEDGER),
@@ -150,7 +151,9 @@ def build_plan(*, source_sha, reviewed_sha, before_pins, bootstrap_pins, owner_p
          and all(isinstance(raw,bytes) and 0 < len(raw) <= 1_000_000 for raw in source.values())
          and sum(map(len,source.values())) <= MAX_CLOSURE_BYTES
          and all(staged_before[name] in (None,raw) for name,raw in source.items()), "EXACT_IMMUTABLE_CLOSURE")
-    for name, raw in source.items():compile(raw,name,"exec")
+    # Only reuse syntax for identical names and bytes. Rebuild all pins and evidence.
+    for name, raw in source.items():
+        p._initial_source_syntax(name, raw)
     old_actions = {(row["action_id"],row["scope_schema_id"]):row for row in before["admitted_actions"]}
     new_actions = {(row["action_id"],row["scope_schema_id"]):row for row in actions}
     need(all(new_actions.get(pair)==row for pair,row in old_actions.items()), "PRESERVE_EXISTING_ACTION_CONTRACTS")
@@ -185,6 +188,7 @@ def profile(plan):
            if "component_id" in row else "") for row in after["admitted_actions"]
            if (row["action_id"],row["scope_schema_id"]) not in prior]
     summary=", ".join(added) if added else "no additional administrative action types"
+    digest = plan.digest
     return ReviewedNativeProfile("approval-infrastructure",cfg["policy_digest"],
         "Update the independently verified maintenance implementation",
         "Stage the exact reviewed Root maintenance code as an immutable generation and select it atomically. "
@@ -194,7 +198,7 @@ def profile(plan):
         "or replacement of the independent bootstrap. Every later action still requires its own exact signed Teams scope.",
         ({"capability_name":CONTRACT[0],"capability_version":CONTRACT[1],"arguments":dict(
             component_id="approval-infrastructure",candidate_sha=plan.source_sha,rollback_sha=before["source_sha"],
-            scope_sha256=plan.digest,manifest_sha256=plan.digest,action_id=ACTION,scope_schema_id=SCHEMA)},),
+            scope_sha256=digest,manifest_sha256=digest,action_id=ACTION,scope_schema_id=SCHEMA)},),
         maximum_lifetime_seconds=900)
 
 
@@ -202,7 +206,8 @@ def retained_intent(plan,reference):
     from tools.owner_objective_authority_enrollment import reference_fields,owner_from
     validate_plan(plan);reference_fields(reference)
     encode=lambda raw:None if raw is None else base64.b64encode(raw).decode()
-    return dict(scope=plan.scope(),scope_sha256=plan.digest,owner_oid=owner_from(plan.owner_policy).owner_oid,
+    scope = plan.scope()
+    return dict(scope=scope,scope_sha256=p.hash_bytes(p.canonical(scope)),owner_oid=owner_from(plan.owner_policy).owner_oid,
         authority_kind="verified_original_teams_plan",teams_claim=reference,
         before_pins=encode(plan.before_pins),after_pins=encode(plan.after_pins),bootstrap_pins=encode(plan.bootstrap_pins),
         owner_policy=encode(plan.owner_policy),native_config=encode(plan.native_config),

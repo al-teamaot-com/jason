@@ -314,6 +314,7 @@ def directory_pages(fetch, *, include_groups=False):
     }
     if include_groups:
         fields["users"] += ",licenseAssignmentStates"
+        fields["subscribedSkus"] += ",skuPartNumber"
     for resource, select in fields.items():
         data[resource] = _pages(fetch, resource, select)
     if include_groups:
@@ -443,7 +444,52 @@ def _supported_contacts(data, scope, as_of):
             # become a billing change.
             require(contact not in active and contacts[contact] is True)
             active.add(contact)
-    return len(active)
+    return active
+
+
+def _contact_review(people, contacts, supported):
+    """Flag exact UPN/email comparisons for review. Never infer support from a license."""
+    users, records = defaultdict(list), defaultdict(list)
+    for person in people:
+        users[person["upn"].casefold()].append(person)
+    missing_email = []
+    for row in contacts:
+        email = row.get("email")
+        if not isinstance(email, str) or not email.strip() or email.count("@") != 1:
+            missing_email.append(row["contact_id"])
+            continue
+        records[email.strip().casefold()].append(row)
+    review = []
+    for key in sorted(users.keys() | records.keys()):
+        accounts, matches = users[key], records[key]
+        flags = []
+        if len(accounts) > 1 or len(matches) > 1:
+            flags.append("ambiguous_address")
+        elif not accounts:
+            flags.append("no_matching_upn")
+        else:
+            person = accounts[0]
+            if not matches:
+                flags.append("no_matching_contact")
+            elif not matches[0]["active"]:
+                flags.append("inactive_contact")
+            if not person["enabled"]:
+                flags.append("disabled")
+            if not person["skus"]:
+                flags.append("unlicensed")
+            if person["kind"] != "Member":
+                flags.append("non_member")
+            if (person["enabled"] and person["skus"] and person["kind"] == "Member"
+                    and (not matches or matches[0]["contact_id"] not in supported)):
+                flags.append("licensed_member_without_support_link")
+        if flags:
+            ids = sorted(row["contact_id"] for row in matches)
+            review.append(dict(user_ids=sorted(p["id"] for p in accounts), contact_ids=ids,
+                               supported_ids=sorted(supported.intersection(ids)), flags=flags))
+    for cid in sorted(missing_email):
+        review.append(dict(user_ids=[], contact_ids=[cid], supported_ids=[cid] if cid in supported else [],
+                           flags=["contact_email_unavailable"]))
+    return review
 
 
 def _managed_bundle_units(data, scope, as_of):
@@ -476,7 +522,7 @@ def _managed_bundle_units(data, scope, as_of):
     return current[0], sorted(future)
 
 
-def reconcile_managed_users(scope, as_of, *, microsoft=None, autotask=None):
+def reconcile_managed_users(scope, as_of, *, microsoft=None, autotask=None, compare_contacts=False):
     """Read-only managed-user variance; never grant write authority.
 
     Licensed directory accounts and contact-based managed-user quantities
@@ -503,12 +549,19 @@ def reconcile_managed_users(scope, as_of, *, microsoft=None, autotask=None):
             return None
 
     def license_counts(data):
-        _, _, people = graph(data)
-        return (len(people), sum(p["enabled"] is True and p["kind"] == "Member" for p in people))
+        _, _, people = graph(data, include_unlicensed=compare_contacts)
+        if compare_contacts:
+            # The optional ID-only report cannot trust arbitrary adapter strings.
+            for person in people:
+                require(canonical_uuid(person["id"]) == person["id"])
+        licensed = [p for p in people if p["skus"]]
+        return len(licensed), sum(p["enabled"] and p["kind"] == "Member" for p in licensed), people
 
+    require(type(compare_contacts) is bool)
     ms = read("Microsoft", microsoft, scope.tenant, license_counts)
-    supported = read("Autotask contacts", autotask, scope.company,
-                     lambda data: _supported_contacts(data, scope, as_of))
+    links = read("Autotask contacts", autotask, scope.company,
+                 lambda data: _supported_contacts(data, scope, as_of))
+    supported = len(links) if links is not None else None
     units = read("Autotask bundle", autotask, scope.company,
                  lambda data: _managed_bundle_units(data, scope, as_of))
     desired = supported if ms is not None and supported is not None and units is not None else None
@@ -518,7 +571,11 @@ def reconcile_managed_users(scope, as_of, *, microsoft=None, autotask=None):
     future = units[1] if units is not None else None
     if future:
         issues.append(("Autotask bundle", "review separately scheduled unit changes"))
-    return dict(client=scope.client, as_of=as_of.isoformat(),
+    detail = {}
+    if compare_contacts:
+        detail["contact_review"] = (None if desired is None else
+                                    _contact_review(ms[2], autotask.data["contacts"], links))
+    return dict(client=scope.client, as_of=as_of.isoformat(), **detail,
                 licensed_accounts=ms[0] if ms is not None else None,
                 enabled_licensed_members=ms[1] if ms is not None else None,
                 supported_contacts=supported, current_units=billed,
@@ -527,7 +584,7 @@ def reconcile_managed_users(scope, as_of, *, microsoft=None, autotask=None):
                 future_units=future, issues=issues, write_authority=False)
 
 
-def collect_managed_users(scope, as_of, read):
+def collect_managed_users(scope, as_of, read, *, compare_contacts=False):
     """Collect one read-only managed-user report through the existing adapter.
 
     The adapter must be authorized independently of this function, finish
@@ -536,7 +593,7 @@ def collect_managed_users(scope, as_of, read):
     _supported_contacts contract. Logical selectors below are not raw API
     filters; a missing, unsupported or ambiguous native selector must deny.
     """
-    reconcile_managed_users(scope, as_of)  # validate scope prior to any read
+    reconcile_managed_users(scope, as_of, compare_contacts=compare_contacts)  # validate before reads
     errors = []
 
     def fetch(source, resource, **params):
@@ -573,6 +630,6 @@ def collect_managed_users(scope, as_of, read):
             evidence[source] = Snapshot(owner, as_of, True, load())
         except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, OverflowError) as exc:
             errors.append((source, type(exc).__name__))
-    report = reconcile_managed_users(scope, as_of, **evidence)
+    report = reconcile_managed_users(scope, as_of, compare_contacts=compare_contacts, **evidence)
     report["read_errors"] = errors
     return report

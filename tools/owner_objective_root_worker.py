@@ -28,6 +28,7 @@ CURRENT_AUTHORITY = Path("/var/lib/jason/authority/authority.sqlite3")
 CURRENT_BINDINGS = Path("/var/lib/jason/governed-ticket-shared/teams-identity-bindings.sqlite3")
 CURRENT_SPOOL = Path("/var/lib/jason/authority/owner-objective-inbox")
 CURRENT_RESULTS = Path("/etc/jason-owner-release/coordinated-readback/owner-objective-results")
+MAINTENANCE_INDEX = "maintenance-review.json"
 CURRENT_REGISTRATION = CURRENT_RESULTS.parent / "owner-objective-registration.json"
 CURRENT_PROCESSED = PRIVATE / "processed"
 CURRENT_CONTRACTS = {
@@ -77,6 +78,16 @@ _HISTORY_IDS = ("release-53dc118dd77b76ac", "release-d81b7d2c66974408", "release
 def maintenance_pair(native_id, live_id):
     return (all(isinstance(v, str) and re.fullmatch(r"release-[0-9a-f]{16}", v) for v in (native_id, live_id))
             and sha256((native_id + ":" + live_id).encode()).hexdigest() == _HISTORY_PAIR)
+
+
+def maintenance_history_predecessor(current):
+    """Resolve only the already pinned historical pair, never a caller-selected receipt."""
+    first = json.loads(root_read(_HISTORY_ROOT / (_HISTORY_IDS[0] + "-administrator-led.json"),
+                                 0o600, maximum=262144))
+    native_id = first.get("previous_release_id")
+    if not maintenance_pair(native_id, current.get("release_id")):
+        raise PermissionError("MAINTENANCE_COMPONENT_HISTORY_MISMATCH")
+    return native_id
 
 
 def verified_maintenance_history(native_id, journal_sha256, current):
@@ -1143,7 +1154,15 @@ class RegisteredNativeOperations:
                     if binding.profile.sha256 == profile.sha256)
 
 
-def process(message: dict, config: dict, context) -> dict:
+def _clear_maintenance_index(results):
+    try:
+        os.unlink(MAINTENANCE_INDEX, dir_fd=results)
+    except FileNotFoundError:
+        pass
+    os.fsync(results)
+
+
+def process(message: dict, config: dict, context, *, maintenance_results=None) -> dict:
     store, actions, ports, native, canonical = context
     registered = isinstance(actions, RegisteredNativeOperations)
     profiles = actions.profiles if registered else None
@@ -1219,6 +1238,10 @@ def process(message: dict, config: dict, context) -> dict:
                 raw=json.dumps(message["selection_policy"],sort_keys=True,separators=(",",":"),ensure_ascii=False,allow_nan=False).encode()
                 if actual_args.get("selection_policy_sha256")!=sha256(raw).hexdigest():
                     raise PermissionError("OBJECTIVE_PREPARE_SELECTION_CHANGED")
+            if maintenance_results is not None:
+                # Invalidate before the private pointer can move. An interrupted
+                # replacement must leave no reference to the previous offer.
+                _clear_maintenance_index(maintenance_results)
             retained=store.retain_reviewed_offer(scope=row["scope"],profile=profile,at=now)
             return {"profile":retained["profile"],"profile_sha256":retained["profile_sha256"],
                     "expected_steps":list(profile.expected_steps())}
@@ -1581,11 +1604,18 @@ def drain_one(config, context, *, spool=SPOOL, private=PRIVATE,
                         raise PermissionError("OBJECTIVE_ROOT_PRIOR_RESULT_IDENTITY")
                 else:
                     message = None
+                    maintenance = False
                     try:
                         message = json.loads(raw)
                         if not isinstance(message, dict):
                             raise PermissionError("OBJECTIVE_REQUEST_OBJECT_REQUIRED")
-                        result = dispatch(message, config, context)
+                        maintenance = (receipt is None and results_directory == CURRENT_RESULTS
+                            and config.get("schema_version") == "2.0"
+                            and message.get("component_id") == "approval-infrastructure"
+                            and message.get("operation") in ("prepare", "review"))
+                        options = ({"maintenance_results": results}
+                                   if maintenance and message["operation"] == "prepare" else {})
+                        result = dispatch(message, config, context, **options)
                         record = {"request_id": identifier, "status": "succeeded", "result": result}
                     except Exception as exc:
                         raw_reason = str(exc).split(":", 1)[0]
@@ -1608,6 +1638,20 @@ def drain_one(config, context, *, spool=SPOOL, private=PRIVATE,
                         record = {"request_id": identifier, "status": "denied", "reason_code": reason,
                                   "execution_state": "indeterminate" if claimed and not first_attempt else "not_started"}
                     put_at(results, name, context[4](record), 0o444)
+                    if record["status"] == "succeeded" and maintenance:
+                        # The worker can drain multiple requests against one
+                        # startup context. Never re-index a superseded profile.
+                        try:
+                            retained = context[0].reviewed_offer("approval-infrastructure")
+                            if retained and retained["profile_sha256"] == result["profile_sha256"]:
+                                index = dict(source_sha=config["source_sha"], request_id=identifier,
+                                             profile_sha256=result["profile_sha256"])
+                                if message["operation"] == "review":
+                                    _clear_maintenance_index(results)
+                                put_at(results, MAINTENANCE_INDEX, context[4](index), 0o444)
+                        except (OSError, ValueError):
+                            # An optional readback cannot strand other queued work.
+                            print(json.dumps({"request_id": identifier, "status": "maintenance_index_unavailable"}))
                 try:
                     put_at(processed, name, raw, 0o400)
                 except FileExistsError:

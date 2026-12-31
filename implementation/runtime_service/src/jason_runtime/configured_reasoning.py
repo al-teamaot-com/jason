@@ -27,6 +27,10 @@ from orchestrator.model_runtime_adapter import (
 from jason_runtime.support_repair_reasoning import ReasoningDeferred, _atomic_json
 
 
+_SHORT_WINDOW_MINUTES = 300
+_WEEKLY_WINDOW_MINUTES = 10080
+
+
 @dataclass(frozen=True)
 class WeeklyAllowanceReservation:
     """Trusted, atomically committed upper bounds in provider allowance basis points.
@@ -64,8 +68,8 @@ class WeeklyAllowanceReservation:
             and 10 <= emergency_reserve_percent <= 100 - autonomous_percent
             and 1 <= daily_autonomous_bps <= autonomous_percent * 100
             and 0 <= now - self.observed_at <= 60
-            and self.observed_at < self.weekly_resets_at
-            and self.observed_at < self.short_resets_at
+            and self.observed_at < self.weekly_resets_at <= self.observed_at + _WEEKLY_WINDOW_MINUTES * 60
+            and self.observed_at < self.short_resets_at <= self.observed_at + _SHORT_WINDOW_MINUTES * 60
             and self.observed_at < self.daily_resets_at <= self.observed_at + 86400
             and now < min(self.weekly_resets_at, self.short_resets_at, self.daily_resets_at)
             and self.request_weekly_bps <= self.daily_autonomous_committed_bps <= daily_autonomous_bps
@@ -242,14 +246,14 @@ def _codex_allowance_readback(result: Mapping[str, Any], *, now: int):
             duration = window["windowDurationMins"]
             used = window["usedPercent"]
             resets = window["resetsAt"]
-            if (type(duration) is not int or duration not in (300, 10080)
+            if (type(duration) is not int or duration not in (_SHORT_WINDOW_MINUTES, _WEEKLY_WINDOW_MINUTES)
                     or duration in windows or type(used) is not int
                     or not 0 <= used <= 100 or type(resets) is not int
                     or not now < resets <= now + duration * 60):
                 raise ValueError("invalid allowance window")
             windows[duration] = (used, resets)
-        short_used, short_reset = windows[300]
-        weekly_used, weekly_reset = windows[10080]
+        short_used, short_reset = windows[_SHORT_WINDOW_MINUTES]
+        weekly_used, weekly_reset = windows[_WEEKLY_WINDOW_MINUTES]
         credits = bucket.get("credits")
         credit_status = "unknown"
         if isinstance(credits, dict):

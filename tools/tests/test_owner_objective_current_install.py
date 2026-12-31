@@ -186,6 +186,31 @@ def test_foreign_owner_and_scope_have_no_effect():
     assert not host.intent and not host.log and host.files==host.before
 
 
+def test_root_created_directory_exact_mode_under_restrictive_umask(tmp_path,monkeypatch):
+    import os
+    import stat
+    from tools import owner_objective_current_install as installer
+    if os.geteuid()!=0:
+        pytest.skip("Disposable UID0 directory test runs in existing CI root job")
+    monkeypatch.setattr(installer,"root_dir",lambda path: (
+        path==tmp_path or (_ for _ in ()).throw(PermissionError("outside fixture"))))
+    path=tmp_path/"kernel"
+    previous=os.umask(0o077)
+    try:
+        installer.Host.create_directory(None,path,0,0o755)
+        assert stat.S_IMODE(path.stat().st_mode)==0o755
+        assert os.umask(0o077)==0o077
+        path.rmdir()
+        def fail(*args,**kwargs):
+            raise OSError("injected mkdir failure")
+        monkeypatch.setattr(Path,"mkdir",fail)
+        with pytest.raises(OSError,match="injected mkdir failure"):
+            installer.Host.create_directory(None,path,0,0o755)
+        assert os.umask(0o077)==0o077
+        assert not path.exists()
+    finally:os.umask(previous)
+
+
 def test_root_file_compare_replace_and_exact_restore(tmp_path,monkeypatch):
     import os
     from tools import owner_objective_current_install as installer
