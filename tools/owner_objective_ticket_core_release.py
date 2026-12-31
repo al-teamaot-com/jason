@@ -904,7 +904,7 @@ def review_release(candidate, reviewed, rollback):
 
 
 def exact_before_scope(scope, *, handoff_absent=True):
-    if isinstance(scope, dict) and scope.get("release_kind") == repair_artifact.PROFILE:
+    if isinstance(scope, dict) and scope.get("release_kind") in REPAIR_ARTIFACT_PROFILES:
         return repair_exact_before_scope(scope, handoff_absent=handoff_absent)
     need(isinstance(scope, dict) and "release_kind" not in scope, "UNKNOWN_CORE_RELEASE_KIND")
     need(isinstance(scope, dict) and scope.get("action") == ACTION
@@ -966,7 +966,7 @@ def dispatch_release_handoff(pins, body, *, host_factory=None, context_factory=N
         scope = offer["scope"]
     need(_hash(scope) == body["scope_sha256"] and scope.get("action") == ACTION
          and scope.get("scope_schema_id") == SCHEMA, "EXACT_RETAINED_ACTION_SCOPE")
-    if scope.get("release_kind") == repair_artifact.PROFILE:
+    if scope.get("release_kind") in REPAIR_ARTIFACT_PROFILES:
         return repair_dispatch_release_handoff(pins, body, host_factory=host_factory,
                                                context_factory=context_factory)
     need("release_kind" not in scope, "UNKNOWN_CORE_RELEASE_KIND")
@@ -1067,6 +1067,22 @@ REPAIR_ARTIFACT_TEST = "implementation/autonomous_remediation/test_autotask_queu
 # Initial narrow reviewed repair scope, not permission to replace arbitrary
 # Ticket Core source, Runtime, JSON registry, configuration or credentials.
 REPAIR_ARTIFACT_PATHS = (REPAIR_ARTIFACT_SOURCE, REPAIR_ARTIFACT_TEST)
+REPAIR_ARTIFACT_V2_PROFILE = "ticket-core-code-repair-v2"
+REPAIR_ARTIFACT_WORKER_PATHS = (
+    "implementation/runtime_service/src/jason_runtime/autonomy_worker_runtime.py",
+    "implementation/runtime_service/tests/test_autonomy_worker_runtime.py",
+)
+REPAIR_ARTIFACT_V2_PATHS = REPAIR_ARTIFACT_PATHS + REPAIR_ARTIFACT_WORKER_PATHS
+REPAIR_ARTIFACT_PROFILES = (REPAIR_ARTIFACT_PROFILE, REPAIR_ARTIFACT_V2_PROFILE)
+REPAIR_V2_FEATURE_PATHS = REPAIR_ARTIFACT_WORKER_PATHS + (
+    "tools/owner_objective_journal_admission.py",
+    "tools/tests/test_owner_objective_journal_admission.py",
+)
+REPAIR_V2_PROVENANCE = (
+    "queue_projection_sha", "queue_projection_patch_sha256",
+    "bounded_feature_sha", "bounded_feature_patch_sha256",
+    "bounded_projection_patch_sha256",
+)
 REPAIR_ARTIFACT_MAX_LAYER_BYTES = 2_000_000
 REPAIR_ARTIFACT_LABELS = ("org.opencontainers.image.revision", "com.teamaot.jason.source_revision")
 
@@ -1074,6 +1090,19 @@ REPAIR_ARTIFACT_LABELS = ("org.opencontainers.image.revision", "com.teamaot.jaso
 def repair_artifact_need(value, code):
     if not value:
         raise PermissionError("TICKET_CORE_CODE_REPAIR_" + code)
+
+
+def repair_artifact_paths(profile):
+    repair_artifact_need(profile in REPAIR_ARTIFACT_PROFILES, "UNKNOWN_REPAIR_PROFILE")
+    return REPAIR_ARTIFACT_V2_PATHS if profile == REPAIR_ARTIFACT_V2_PROFILE else REPAIR_ARTIFACT_PATHS
+
+
+def repair_artifact_parent_paths(paths):
+    parents = set()
+    for path in paths:
+        parts = ("app/" + path).split("/")[:-1]
+        parents.update("/".join(parts[:i]) for i in range(1, len(parts) + 1))
+    return parents
 
 
 def repair_artifact_digest(raw: bytes) -> str:
@@ -1089,7 +1118,7 @@ def repair_artifact__image(value):
 
 
 def repair_artifact_check_source_files(before: Mapping[str, bytes], after: Mapping[str, bytes],
-                       expected: Mapping[str, Mapping]) -> dict:
+                       expected: Mapping[str, Mapping], *, profile=REPAIR_ARTIFACT_PROFILE) -> dict:
     """Check the actual Core projection against exact protected review hashes.
 
     The protected review authorizes the exact two source blob pairs, not a
@@ -1097,9 +1126,10 @@ def repair_artifact_check_source_files(before: Mapping[str, bytes], after: Mappi
     phase also independently validates the exact projection commit, ancestry,
     complete changed-file list, and the original merged feature's patch.
     """
-    repair_artifact_need(set(before) == set(after) == set(expected) == set(REPAIR_ARTIFACT_PATHS), "EXACT_SOURCE_SCOPE")
+    paths = repair_artifact_paths(profile)
+    repair_artifact_need(set(before) == set(after) == set(expected) == set(paths), "EXACT_SOURCE_SCOPE")
     verified = {}
-    for path in REPAIR_ARTIFACT_PATHS:
+    for path in paths:
         a, b, row = before[path], after[path], expected[path]
         repair_artifact_need(type(a) is bytes and type(b) is bytes and
              0 < len(a) <= REPAIR_ARTIFACT_MAX_LAYER_BYTES and 0 < len(b) <= REPAIR_ARTIFACT_MAX_LAYER_BYTES, "SOURCE_BOUND")
@@ -1150,7 +1180,8 @@ def repair_artifact_verify_image_configuration(original: Mapping, candidate: Map
 
 
 def repair_artifact_verify_layer(raw: bytes, *, layer_diff_id: str, files: Mapping[str, Mapping],
-                 original_directories: Mapping[str, Mapping] | None = None) -> dict:
+                 original_directories: Mapping[str, Mapping] | None = None,
+                 profile=REPAIR_ARTIFACT_PROFILE) -> dict:
     """Verify the uncompressed OCI/Docker layer, without extracting anything.
 
     No whiteouts, links, extended attributes, arbitrary paths, additional
@@ -1160,7 +1191,8 @@ def repair_artifact_verify_layer(raw: bytes, *, layer_diff_id: str, files: Mappi
     """
     repair_artifact_need(type(raw) is bytes and 0 < len(raw) <= REPAIR_ARTIFACT_MAX_LAYER_BYTES
          and repair_artifact__image(layer_diff_id) and repair_artifact_digest(raw) == layer_diff_id[7:], "LAYER_DIGEST")
-    repair_artifact_need(set(files) == set(REPAIR_ARTIFACT_PATHS), "EXACT_LAYER_SCOPE")
+    paths = repair_artifact_paths(profile)
+    repair_artifact_need(set(files) == set(paths), "EXACT_LAYER_SCOPE")
     wanted = {"app/" + path: row for path, row in files.items()}
     parents = set()
     for name in wanted:
@@ -1209,7 +1241,7 @@ def repair_artifact_verify_layer(raw: bytes, *, layer_diff_id: str, files: Mappi
                 actual[name[4:]] = repair_artifact_digest(data)
     except (tarfile.TarError, OSError, ValueError) as exc:
         raise PermissionError("TICKET_CORE_CODE_REPAIR_LAYER_INVALID") from exc
-    repair_artifact_need(set(actual) == set(REPAIR_ARTIFACT_PATHS), "MISSING_LAYER_FILE")
+    repair_artifact_need(set(actual) == set(paths), "MISSING_LAYER_FILE")
     repair_artifact_need(len(raw)-last_payload_end >= 1024 and not any(raw[last_payload_end:]), "UNREVIEWED_LAYER_TRAILING_DATA")
     return actual
 
@@ -1280,9 +1312,14 @@ def repair_artifact_validate_offer(value: Mapping) -> dict:
             "reviewed_feature_sha","projection_ref","patch_sha256","feature_patch_sha256",
             "base_image","candidate_image","layer_diff_id","files","original_directories",
             "production_authority"}
-    repair_artifact_need(isinstance(value, Mapping) and set(value)==fields, "OFFER_SCHEMA")
+    repair_artifact_need(isinstance(value, Mapping), "OFFER_SCHEMA")
+    paths = repair_artifact_paths(value.get("profile"))
+    v2 = value.get("profile") == REPAIR_ARTIFACT_V2_PROFILE
+    if v2:
+        fields.update(REPAIR_V2_PROVENANCE)
+    repair_artifact_need(set(value)==fields, "OFFER_SCHEMA")
     v=dict(value)
-    repair_artifact_need(v["schema_version"]=="1.0" and v["profile"]==REPAIR_ARTIFACT_PROFILE and v["target"]==REPAIR_ARTIFACT_TARGET
+    repair_artifact_need(v["schema_version"]==("2.0" if v2 else "1.0") and v["target"]==REPAIR_ARTIFACT_TARGET
          and v["production_authority"] is False and
          all(repair_artifact__sha(v[k],40) for k in ("candidate_sha","rollback_sha","reviewed_feature_sha"))
          and v["candidate_sha"]!=v["rollback_sha"]
@@ -1291,7 +1328,15 @@ def repair_artifact_validate_offer(value: Mapping) -> dict:
          and v["base_image"]!=v["candidate_image"]
          and isinstance(v["projection_ref"],str)
          and re.fullmatch(r"refs/heads/prep/[a-z0-9-]{5,100}",v["projection_ref"]), "EXACT_OFFER")
-    repair_artifact_need(isinstance(v["files"],Mapping) and set(v["files"])==set(REPAIR_ARTIFACT_PATHS), "EXACT_OFFER_FILES")
+    if v2:
+        repair_artifact_need(all(repair_artifact__sha(v[k],40) for k in
+            ("queue_projection_sha","bounded_feature_sha"))
+            and all(repair_artifact__sha(v[k]) for k in REPAIR_V2_PROVENANCE
+                if k.endswith("_sha256"))
+            and len({v[k] for k in ("rollback_sha","queue_projection_sha","candidate_sha",
+                                   "reviewed_feature_sha","bounded_feature_sha")})==5,
+            "EXACT_V2_PROVENANCE")
+    repair_artifact_need(isinstance(v["files"],Mapping) and set(v["files"])==set(paths), "EXACT_OFFER_FILES")
     # Full reviewed file hashes and metadata are validated again by the root
     # source and layer validators, from actual Git and image data.
     for row in v["files"].values():
@@ -1302,7 +1347,7 @@ def repair_artifact_validate_offer(value: Mapping) -> dict:
              and type(row["gid"]) is int and row["gid"] in (0,1000)
              and type(row["mode"]) is int and row["mode"] in (0o644,0o640,0o444,0o440),
              "OFFER_FILE_METADATA")
-    parents={"app","app/implementation","app/implementation/autonomous_remediation"}
+    parents=repair_artifact_parent_paths(paths)
     repair_artifact_need(isinstance(v["original_directories"],Mapping)
          and set(v["original_directories"])==parents, "ORIGINAL_PARENT_METADATA")
     for row in v["original_directories"].values():
@@ -1314,7 +1359,7 @@ def repair_artifact_validate_offer(value: Mapping) -> dict:
     return v
 
 
-def repair_artifact_patch_edits(raw: bytes) -> tuple[tuple[bytes, tuple[bytes,...]], ...]:
+def repair_artifact_patch_edits(raw: bytes, *, paths=REPAIR_ARTIFACT_PATHS) -> tuple[tuple[bytes, tuple[bytes,...]], ...]:
     """Compare exact changed lines per file; ignore only hunk locations.
 
     Both full binary patch SHA256 values are independently bound in the offer.
@@ -1333,7 +1378,7 @@ def repair_artifact_patch_edits(raw: bytes) -> tuple[tuple[bytes, tuple[bytes,..
         else:
             repair_artifact_need(entries and (line.startswith(b"+") or line.startswith(b"-")), "PATCH_NON_TEXT_CHANGE")
             entries[-1][1].append(line)
-    repair_artifact_need(tuple(path.decode("ascii") for path,_ in entries)==REPAIR_ARTIFACT_PATHS and all(lines for _,lines in entries),
+    repair_artifact_need(tuple(path.decode("ascii") for path,_ in entries)==paths and all(lines for _,lines in entries),
          "PATCH_EXACT_FILES")
     return tuple((path,tuple(lines)) for path,lines in entries)
 
@@ -1347,6 +1392,7 @@ COMPONENT, CONTRACT = COMPONENT, CONTRACT
 REPAIR_IMPLEMENTATION = IMPLEMENTATION
 REPAIR_ARTIFACT_CONTRACT = IMPLEMENTATION
 REPAIR_REVIEW = "config/ticket-core-code-repair-review.json"
+REPAIR_V2_REVIEW = "config/ticket-core-code-repair-v2-review.json"
 REPAIR_CONTAINER = CONTAINER
 REPAIR_VERIFY_SECONDS = 300
 
@@ -1370,7 +1416,7 @@ class CoreRepairPlan:
     evidence: dict
 
     def scope(self):
-        return dict(action=REPAIR_ACTION, scope_schema_id=REPAIR_SCHEMA, release_kind=artifact.PROFILE, component_id=COMPONENT,
+        return dict(action=REPAIR_ACTION, scope_schema_id=REPAIR_SCHEMA, release_kind=self.evidence["offer"]["profile"], component_id=COMPONENT,
             capability_name=CONTRACT[0], capability_version=CONTRACT[1],
             source_sha=self.source_sha, reviewed_sha=self.reviewed_sha, rollback_sha=self.rollback_sha,
             owner_policy_sha256=sha256(self.owner_policy).hexdigest(),
@@ -1437,10 +1483,16 @@ def repair_validate_plan(plan):
 def repair_profile(plan):
     from tools.pmv4_teams_objective_admission import ReviewedNativeProfile
     repair_validate_plan(plan); e=plan.evidence
+    impact = (
+        ". Exact source overlay for signed Autotask ticket source handling and bounded waiting-device rechecks; "
+        "retain canonical database files with additive compatible recheck timestamp; unchanged container configuration. "
+        if e["offer"]["profile"] == REPAIR_ARTIFACT_V2_PROFILE else
+        ". Exact source overlay for signed Autotask ticket source handling; unchanged configuration and databases. "
+    )
     return ReviewedNativeProfile(COMPONENT,a.document(plan.native_config)["policy_digest"],
         "Release the exact Ticket Core code repair",
         "Replace only "+REPAIR_CONTAINER+" from "+e["original_image"]+" to "+e["candidate_image"]+
-        ". Exact source overlay for signed Autotask ticket source handling; unchanged configuration and databases. "
+        impact +
         "Pause ALL new governed requests; drain and fence the same exclusive worker (300s each), "
         "replace and restore admission, verify two fresh scans. Rollback pauses/drains again, restores "
         "the retained original and exact admission. No provider replay.",
@@ -1510,6 +1562,60 @@ def repair_original_revision(row):
     return legacy
 
 
+def repair_v2_fingerprint(offer):
+    """Independent protected review binds both projection stages, not only an offer digest."""
+    offer = artifact.validate_offer(offer)
+    need(offer["profile"] == REPAIR_ARTIFACT_V2_PROFILE, "EXACT_V2_PROFILE")
+    return dict(schema_version="2.0", profile=REPAIR_ARTIFACT_V2_PROFILE,
+        candidate_sha=offer["candidate_sha"], rollback_sha=offer["rollback_sha"],
+        offer_sha256=_hash(offer), production_authority=False,
+        reviewed_projection={key:offer[key] for key in (
+            "reviewed_feature_sha","feature_patch_sha256","patch_sha256",*REPAIR_V2_PROVENANCE)},
+        reviewed_files={path:{key:row[key] for key in ("before_sha256","after_sha256")}
+            for path,row in offer["files"].items()})
+
+
+def repair_v2_source_proof(git, offer, reviewed):
+    """Verify two exact linked projections with independently protected legacy-specific review.
+
+    The queue patch retains V1's exact changed-line parity with its merged feature.
+    The bounded worker projection intentionally differs from the newer held-ticket
+    mainline worker. Both immutable patch digests and exact before/after file hashes
+    must match protected review, not an automatically stripped or caller-chosen patch.
+    """
+    v=artifact.validate_offer(offer)
+    need(v["profile"]==REPAIR_ARTIFACT_V2_PROFILE and _hex(reviewed,40),"EXACT_V2_REVIEW")
+    need(json.loads(git("show",reviewed+":"+REPAIR_V2_REVIEW))==repair_v2_fingerprint(v),
+         "PROTECTED_V2_REPAIR_FINGERPRINT")
+    rollback, queue, candidate = (v[key] for key in
+        ("rollback_sha","queue_projection_sha","candidate_sha"))
+    first, second = v["reviewed_feature_sha"],v["bounded_feature_sha"]
+    git("fetch","--no-tags","--no-write-fetch-head","origin",candidate,rollback,queue,first,second)
+    ref=v["projection_ref"]
+    need(git("ls-remote","origin",ref).decode().split()==[candidate,ref],"PROJECTION_REF_MOVED")
+    for child,parent in ((queue,rollback),(candidate,queue)):
+        need(git("rev-list","--parents","-n","1",child).decode().split()==[child,parent],
+             "EXACT_V2_PROJECTION_PARENT")
+    for feature in (first,second):
+        git("merge-base","--is-ancestor",feature,reviewed)
+    def patch(base,tip,paths,digest):
+        actual=git("diff","--no-renames","--name-only",base,tip).decode().splitlines()
+        need(actual==list(paths),"EXACT_V2_PATCH_SCOPE")
+        raw=git("diff","--binary","--full-index",base,tip)
+        need(artifact.digest(raw)==digest,"EXACT_V2_PATCH_DIGEST")
+        return repair_artifact_patch_edits(raw,paths=paths)
+    queue_edits=patch(rollback,queue,REPAIR_ARTIFACT_PATHS,v["queue_projection_patch_sha256"])
+    need(patch(first+"^1",first,REPAIR_ARTIFACT_PATHS,v["feature_patch_sha256"])==queue_edits,
+         "EXACT_REVIEWED_QUEUE_PATCH_EDITS")
+    patch(queue,candidate,REPAIR_ARTIFACT_WORKER_PATHS,v["bounded_projection_patch_sha256"])
+    patch(second+"^1",second,REPAIR_V2_FEATURE_PATHS,v["bounded_feature_patch_sha256"])
+    patch(rollback,candidate,REPAIR_ARTIFACT_V2_PATHS,v["patch_sha256"])
+    return artifact.check_source_files(
+        {x:git("show",rollback+":"+x) for x in REPAIR_ARTIFACT_V2_PATHS},
+        {x:git("show",candidate+":"+x) for x in REPAIR_ARTIFACT_V2_PATHS},
+        v["files"],profile=v["profile"])
+
+
 class CoreRepairHost(TicketCoreReleaseHost):
     """Existing Core lifecycle with *only* the image source overlay changed."""
     def boundary_pins(self,*,execution=False):
@@ -1547,6 +1653,8 @@ class CoreRepairHost(TicketCoreReleaseHost):
         # The independent protected review owns the exact private offer digest;
         # the repair projection is not pretended to be the tree of main.
         anchor.verify_review_source(p,self.reviewed,self.reviewed)
+        if offer["profile"] == REPAIR_ARTIFACT_V2_PROFILE:
+            return repair_v2_source_proof(install.git, offer, self.reviewed)
         fp=dict(schema_version="1.0",profile=artifact.PROFILE,candidate_sha=self.candidate,
                 rollback_sha=rollback,offer_sha256=_hash(offer),production_authority=False)
         need(json.loads(install.git("show",self.reviewed+":"+REPAIR_REVIEW))==fp,"PROTECTED_REPAIR_FINGERPRINT")
@@ -1597,7 +1705,7 @@ class CoreRepairHost(TicketCoreReleaseHost):
                 self._image_inspect(offer["candidate_image"]),candidate_sha=self.candidate)
         need(diff==offer["layer_diff_id"],"EXACT_LOCAL_OVERLAY_LAYER")
         artifact.verify_layer(layer,layer_diff_id=diff,files=files,
-                              original_directories=offer["original_directories"])
+                              original_directories=offer["original_directories"],profile=offer["profile"])
         return offer
 
     def inspect(self):
@@ -1752,7 +1860,7 @@ def repair_review_release(candidate,reviewed,rollback):
 
 
 def repair_exact_before_scope(scope,*,handoff_absent=True):
-    need(isinstance(scope,dict) and scope.get("action")==REPAIR_ACTION and scope.get("scope_schema_id")==REPAIR_SCHEMA and scope.get("release_kind")==artifact.PROFILE,
+    need(isinstance(scope,dict) and scope.get("action")==REPAIR_ACTION and scope.get("scope_schema_id")==REPAIR_SCHEMA and scope.get("release_kind") in REPAIR_ARTIFACT_PROFILES,
          "EXACT_REPAIR_SCOPE")
     if os.path.lexists(p.LEDGER/(_hash(scope)+".intent.json")): return False
     if handoff_absent and os.path.lexists(p.ANCHOR_HANDOFF): return False
