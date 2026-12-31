@@ -281,6 +281,8 @@ def _universal_query_source_preflight(lab, *, declared="aot-internal-read-v1",
     profile = root / "config/universal-query-activation.json"
     if missing:
         profile.unlink(missing_ok=True)
+    elif declared == "aot-internal-read-v1" and not malformed:
+        profile.write_bytes((ROOT / "config/universal-query-activation.json").read_bytes())
     else:
         profile.write_text(
             "not-json" if malformed else json.dumps({"schema_version": "1.0", "profile": declared})
