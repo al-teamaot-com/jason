@@ -50,6 +50,15 @@ SOURCE_FILES = (
 )
 
 
+def exact_container_absent(stderr, name):
+    """Accept only Docker's exact missing-container diagnostic, not daemon errors."""
+    return re.fullmatch(
+        rb"(?:error(?::| response from daemon:)[ \t]*)?no such (?:object|container):[ \t]*"
+        + re.escape(name.encode("ascii")),
+        stderr.strip(), flags=re.IGNORECASE,
+    ) is not None
+
+
 def need(value, code):
     if not value:
         raise PermissionError("OWNER_JOURNAL_" + code)
@@ -475,7 +484,7 @@ class _JournalHost:
         for role in consumers.ROLES:
             process = subprocess.run(["/usr/bin/docker", "inspect", role], capture_output=True, timeout=20)
             if process.returncode:
-                need(not require_running and b"No such" in process.stderr, "PRODUCER_INSPECTION_FAILED")
+                need(not require_running and exact_container_absent(process.stderr, role), "PRODUCER_INSPECTION_FAILED")
                 result[role] = {"running": False, "absent": True}
                 continue
             rows = json.loads(process.stdout)
