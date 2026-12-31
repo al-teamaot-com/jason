@@ -87,7 +87,7 @@ class ExternalJsonSelectionPlan:
             promotion_db=str(ticket.PROMOTION_DB), work_db=str(ticket.WORK_DB),
             changes_images=False, changes_authority=False, changes_active_versions=False,
             changes_promotions=False, provider_calls_by_publisher=False, operational_acceptance=False,
-            global_freeze="preserved-active-exact-owner-scope-exception",
+            global_freeze=ticket.release_boundary_scope(self.evidence),
             rollback="re-drain-and-restore-exact-before-policy-retaining-disabled-holds")
 
     @property
@@ -178,13 +178,13 @@ def build_plan(*, source_sha, reviewed_sha, rollback_sha, owner_policy, native_c
     need(0 < len(after) <= 131072 and after != before, "EXACT_CHANGED_POLICY")
     fields = {"consumers", "canonical_files", "protected_peers", "freeze_sha256", "journal_admission",
               "validation", "baseline_health", "baseline_worker", "owner_lock_inode", "consumer_processes"}
-    need(isinstance(evidence, dict) and set(evidence) == fields, "EXACT_OBSERVATION")
+    need(ticket.release_boundary_valid(evidence, fields), "EXACT_OBSERVATION")
     validate_before(evidence["journal_admission"])
     need(set(evidence["consumer_processes"]) == set(CONSUMERS) and all(
         set(value) == {"pid", "started_at"} and type(value["pid"]) is int and value["pid"] > 0
         and isinstance(value["started_at"], str) and value["started_at"]
         for value in evidence["consumer_processes"].values()), "ACTUAL_CONSUMER_PROCESSES")
-    need(_hex(evidence["freeze_sha256"]) and type(evidence["owner_lock_inode"]) is int
+    need(type(evidence["owner_lock_inode"]) is int
          and evidence["owner_lock_inode"] > 0, "FIXED_RELEASE_STATE")
     for field, names in (("consumers", CONSUMERS), ("protected_peers", PEERS)):
         need(set(evidence[field]) == set(names), "EXACT_CONTAINERS")
@@ -228,7 +228,8 @@ def profile(plan):
     # including client/target, read capabilities and explicit hold context.
     proxy = type("SelectionDiff", (), {"evidence": plan.evidence["validation"]})()
     impact = ("Pause/drain; publish/reload same Runtime/MCP/Ticket Core. "
-              + selection._selection_diff(proxy))
+              + selection._selection_diff(proxy)
+              + (" Normal release policy remains unchanged." if "release_policy_sha256" in plan.evidence else ""))
     exclusions = ("No image, grant, activation or promotion change; no provider calls by this publisher or acceptance claim. "
                   "New holds are disabled first. Rollback re-drains and restores the exact prior policy, retaining disabled holds.")
     need(len(impact) <= 800 and len(exclusions) <= 800 and len(p.canonical(plan.scope())) <= 160000,
@@ -341,13 +342,13 @@ def transact(plan, *, host, decision):
         host.bind_original(decision, reference)
         host.retain_intent(retained_intent(plan, reference))
         try:
-            host.arm_and_drain(plan, reference)
+            host.arm_and_drain(plan, reference, forward=True)
             host.revalidate_quiescent(plan, reference)
-            host.pause_consumers(plan, reference)
+            host.pause_consumers(plan, reference, forward=True)
             host.apply_policy(plan, reference)
             host.retain_applied(plan, reference)
-            host.resume_consumers(plan, reference)
-            host.restore_admission(plan, reference)
+            host.resume_consumers(plan, reference, forward=True)
+            host.restore_admission(plan, reference, forward=True)
             proof = host.verify_loaded(plan, reference, after=True)
             host.record_result(plan, reference, RESULT, proof)
         except BaseException:
@@ -546,7 +547,7 @@ class ExternalJsonSelectionHost(ticket.TicketCoreReleaseHost):
         proof, owner_lock = self._loaded()
         evidence = dict(consumers=consumers, consumer_processes=processes,
             canonical_files=self._files(str(REGISTRY)), protected_peers=self._peers(),
-            freeze_sha256=self._freeze(), journal_admission=inspect_before(),
+            **ticket.observe_release_boundary(self), journal_admission=inspect_before(),
             validation=self._validation(before, selection.policy_bytes(selection_policy)),
             baseline_health={name: self._health(name) for name in CONSUMERS[:2]},
             baseline_worker=_worker_baseline(proof, owner_lock), owner_lock_inode=owner_lock["lock_inode"])
@@ -590,7 +591,7 @@ class ExternalJsonSelectionHost(ticket.TicketCoreReleaseHost):
         need(restore_intent(original) == (plan, reference), "EXACT_RETAINED_POLICY_AND_CLAIM")
         actual, outcome = self._decision.retained(plan)
         need(actual == reference and outcome is None, "ORIGINAL_UNRESOLVED_SIGNED_CLAIM")
-        need(self._freeze() == plan.evidence["freeze_sha256"]
+        need(ticket.verify_release_boundary(self, plan.evidence)
              and self._files(str(REGISTRY)) == plan.evidence["canonical_files"]
              and self._peers() == plan.evidence["protected_peers"], "PROTECTED_BASELINE_CHANGED")
         need(install.read(p.CONFIG, 0, 0o600) == plan.native_config
@@ -671,8 +672,10 @@ class ExternalJsonSelectionHost(ticket.TicketCoreReleaseHost):
             dict(scope_sha256=plan.digest, teams_claim=reference, restart_intent_sha256=_hash(value), process=process))
         return value["local_fence"]
 
-    def arm_and_drain(self, plan, reference):
+    def arm_and_drain(self, plan, reference, *, forward=False):
         self._retained(plan, reference)
+        if forward:
+            ticket.require_forward_release_boundary(self, plan)
         barrier = self._journal(plan, reference)
         barrier.arm_and_drain()
         row = self._consumer(ticket.CONTAINER)
@@ -695,14 +698,19 @@ class ExternalJsonSelectionHost(ticket.TicketCoreReleaseHost):
 
     def revalidate_quiescent(self, plan, reference):
         self._retained(plan, reference)
+        ticket.require_forward_release_boundary(self, plan)
         need(self._validation(plan.before, plan.after) == plan.evidence["validation"],
              "QUIESCENT_AUTHORITY_OR_CLAIM_CHANGED")
 
-    def pause_consumers(self, plan, reference):
+    def pause_consumers(self, plan, reference, *, forward=False):
         self._retained(plan, reference)
+        if forward:
+            ticket.require_forward_release_boundary(self, plan)
         # Core first: the exact failed scan has completed after this barrier arm.
         for name in (ticket.CONTAINER, *CONSUMERS[:2]):
             self._retained(plan, reference)
+            if forward:
+                ticket.require_forward_release_boundary(self, plan)
             row = self._consumer(name)
             if row["State"]["Running"]:
                 self._docker("stop", "--time", "30", row["Id"], timeout=90)
@@ -710,6 +718,7 @@ class ExternalJsonSelectionHost(ticket.TicketCoreReleaseHost):
 
     def apply_policy(self, plan, reference):
         self._retained(plan, reference)
+        ticket.require_forward_release_boundary(self, plan)
         self._same_consumers(plan, running=False)
         need(install.read(POLICY, 0, 0o444, maximum=131072) == plan.before, "BEFORE_POLICY_CHANGED")
         install.write_root(POLICY, plan.before, plan.after, 0o444)
@@ -736,9 +745,12 @@ class ExternalJsonSelectionHost(ticket.TicketCoreReleaseHost):
              selection_policy_sha256=sha256(plan.after).hexdigest()), "APPLIED_RECEIPT_BINDING")
         return True
 
-    def resume_consumers(self, plan, reference):
+    def resume_consumers(self, plan, reference, *, forward=False):
         for name in CONSUMERS:
             self._retained(plan, reference)
+            promoting = forward or install.read(POLICY, 0, 0o444, maximum=131072) == plan.after
+            if promoting:
+                ticket.require_forward_release_boundary(self, plan)
             row = self._consumer(name)
             if not row["State"]["Running"]:
                 if name == ticket.CONTAINER:
@@ -760,6 +772,8 @@ class ExternalJsonSelectionHost(ticket.TicketCoreReleaseHost):
                             local_fence=fence)
                         self._record(plan, "restart-intent-" + _hash(original), intent)
                     self._journal(plan, reference).continuously_blocked_since(fence)
+                if promoting:
+                    ticket.require_forward_release_boundary(self, plan)
                 self._docker("start", row["Id"], timeout=60)
                 if name == ticket.CONTAINER:
                     current = self._consumer(name)
@@ -771,8 +785,10 @@ class ExternalJsonSelectionHost(ticket.TicketCoreReleaseHost):
                              restart_intent_sha256=_hash(intent), process=observed))
         self._same_consumers(plan, running=True, fresh=True)
 
-    def restore_admission(self, plan, reference):
+    def restore_admission(self, plan, reference, *, forward=False):
         self._retained(plan, reference)
+        if forward or install.read(POLICY, 0, 0o444, maximum=131072) == plan.after:
+            ticket.require_forward_release_boundary(self, plan)
         self._journal(plan, reference).resume()
         self._journal(plan, reference).assert_restored()
 

@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from test_owner_objective_ticket_core_release import plan_args
+from test_owner_objective_ticket_core_release import plan_args, make_signed, private_retired_boundary, pins, case
 from test_deploy_live_container_extensions import _live
 from tools import owner_objective_ticket_core_release as t
 from tools import pmv4_e_ticket_owner_readback as ownership
@@ -14,12 +14,20 @@ from tools import deploy_live_container as clone
 
 
 @pytest.fixture
-def host_case(tmp_path, monkeypatch):
+def host_case(tmp_path, monkeypatch, request, case):
     from test_owner_objective_journal_admission import PrivateJournal
     private = PrivateJournal(tmp_path / "private-journal")
     monkeypatch.setattr(t.journal, "_JournalHost", lambda: private)
     monkeypatch.setattr(clone, "_health", lambda *args: None)
     args = plan_args()
+    retired = None
+    if getattr(request, "param", False):
+        from tools import owner_objective_json_registry_alignment as alignment
+        retired = private_retired_boundary(monkeypatch, tmp_path)
+        args["source_sha"] = args["reviewed_sha"]
+        args["rollback_sha"] = alignment.LEGACY_REPAIRED_TICKET_SOURCE
+        args["evidence"].pop("freeze_sha256")
+        args["evidence"]["release_policy_sha256"] = "d"*64
     args["evidence"]["journal_admission"] = t.journal.inspect_before()
     original = _live(tmp_path / "private-state")
     original.update(Id=args["evidence"]["original_id"], Image=args["evidence"]["original_image"],
@@ -36,7 +44,11 @@ def host_case(tmp_path, monkeypatch):
     env.update(e["environment_delta"], JASON_SOURCE_REVISION=args["source_sha"])
     candidate["Config"]["Env"] = [key + "=" + value for key, value in env.items()]
     e["candidate_config_sha256"] = t.config_fingerprint(candidate)
-    plan = t.build_plan(**args)
+    decision = None
+    if retired is not None:
+        plan, decision, _, _ = make_signed(case, tmp_path, args)
+    else:
+        plan = t.build_plan(**args)
     candidate["Config"]["Labels"].update({"com.teamaot.jason.source_revision": plan.source_sha,
                                          "com.teamaot.jason.release-scope": plan.digest})
     original["State"]["Running"] = False
@@ -47,14 +59,39 @@ def host_case(tmp_path, monkeypatch):
     host.guard = SimpleNamespace(host_mutation_quiescent=lambda: True)
     ref = dict(approval_id="planapproval-"+"a"*32, plan_fingerprint="b"*64,
                step_index=0, claim_id="c"*64, owner_evidence_sha256="d"*64)
-    host._retained = lambda current, claim: (current == plan and claim == ref) or pytest.fail("wrong original claim")
+    if retired is None:
+        host._retained = lambda current, claim: (current == plan and claim == ref) or pytest.fail("wrong original claim")
+    else:
+        ref, outcome = decision.retained(plan)
+        assert outcome is None
+        host._own_reference = ref
+        host.boundary_pins = lambda **kwargs: pins()
+        host._files = lambda registry: deepcopy(e["canonical_files"])
+        host._peers = lambda: deepcopy(e["protected_peers"])
+        from contextlib import contextmanager
+        @contextmanager
+        def lock():
+            yield
+        host.lock = lock
     receipts = tmp_path / "native-receipts"
     receipts.mkdir()
     host._path = lambda current,suffix: receipts / (suffix + ".json")
     host._record = lambda current,suffix,value: host._path(current,suffix).write_bytes(t.p.canonical(value))
     original_read = t.install.read
-    monkeypatch.setattr(t.install, "read", lambda path,*a,**kw: path.read_bytes()
-                        if path.parent == receipts else original_read(path,*a,**kw))
+    private_files = {}
+    if retired is not None:
+        private_files = {t.POLICY: t.p.canonical(dict(schema_version="1.0", organization_id="aot", entries=[])),
+            t.p.CONFIG: plan.native_config, t.p.OWNER_POLICY: plan.owner_policy}
+        host.retain_intent(t.retained_intent(plan, ref))
+    def read(path, *args, **kwargs):
+        if path in private_files:
+            return private_files[path]
+        if path.parent == receipts:
+            return path.read_bytes()
+        if retired is not None:
+            pytest.fail("unexpected nonprivate read")
+        return original_read(path, *args, **kwargs)
+    monkeypatch.setattr(t.install, "read", read)
     containers = {t.CONTAINER: candidate, host.rollback_name(plan): original}
     host._container = lambda name=t.CONTAINER: deepcopy(containers[name])
     host._optional_container = lambda name: deepcopy(containers.get(name))
@@ -82,6 +119,8 @@ def host_case(tmp_path, monkeypatch):
         effective_selection_path=str(t.POLICY), selection_status="ready",
         selection_bindings_sha256=e["policy_state"]["selection_bindings_sha256"],
         selection_count=e["policy_state"]["selection_count"])
+    if retired is not None:
+        proof.update(ticket_holds=[], held_ticket_count=0, ticket_holds_sha256=t._hash([]))
     owner = dict(lock_inode=e["owner_lock_inode"], container_id=candidate["Id"])
     host._loaded = lambda: (deepcopy(proof), deepcopy(owner))
     # This fixture starts after an exact original stop and candidate start.
@@ -96,7 +135,7 @@ def host_case(tmp_path, monkeypatch):
     private.ticket_owner = lambda: dict(original_owner, container_id=containers[t.CONTAINER]["Id"],
         container_started_at=containers[t.CONTAINER]["State"]["StartedAt"])
     yield SimpleNamespace(journal=private, host=host, plan=plan, ref=ref, original=original, candidate=candidate,
-                           containers=containers, proof=proof, owner=owner, commands=commands)
+                           containers=containers, proof=proof, owner=owner, commands=commands, retired=retired, decision=decision)
     private.close()
 
 
@@ -286,3 +325,29 @@ def test_running_candidate_with_lost_start_response_is_refenced_before_rollback(
                for proof in proofs)
     assert c.containers[t.CONTAINER]["Id"] == c.original["Id"]
     assert barrier.assert_restored()["status"] == "original_admission_restored"
+
+
+@pytest.mark.parametrize("host_case", [True], indirect=True)
+def test_retired_core_recovery_restores_original_under_configured_emergency_freeze(host_case, monkeypatch):
+    c = host_case
+    barrier = blocked_new_candidate(c)
+    c.retired["frozen"] = True
+    with pytest.raises(PermissionError, match="CONFIGURED_FREEZE_ACTIVE"):
+        c.host._candidate_admission(c.plan, c.ref)
+    monkeypatch.setattr(ownership, "inspect", lambda: dict(container_id=c.original["Id"],
+        lock_inode=c.plan.evidence["owner_lock_inode"]))
+    outcome = t.recover(t.retained_intent(c.plan, c.ref), host=c.host, decision=c.decision)
+    assert outcome["status"] == "ticket_core_rollback_verified"
+    assert c.host.terminal_result(c.plan, c.ref) == "ticket_core_rollback_verified"
+    assert c.containers[t.CONTAINER]["Id"] == c.original["Id"] and c.containers[t.CONTAINER]["State"]["Running"]
+    assert barrier.assert_restored()["status"] == "original_admission_restored"
+    assert c.retired["frozen"] is True
+
+
+@pytest.mark.parametrize("host_case", [True], indirect=True)
+def test_retired_core_candidate_readback_after_completed_resume_allowed_during_freeze(host_case):
+    c = host_case
+    c.retired["frozen"] = True
+    c.host.verify_candidate(c.plan, c.ref)
+    assert c.host._verified_child["container_id"] == c.candidate["Id"]
+    assert c.commands == []

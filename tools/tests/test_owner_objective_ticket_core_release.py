@@ -330,3 +330,234 @@ def test_root_production_registration_requires_exact_independent_admission(monke
     monkeypatch.setattr(worker, "anchor_call", lambda *args: {})
     with pytest.raises(PermissionError):
         worker.current_registration(cfg)
+
+
+def test_retired_core_signed_plan_and_recovery_preserve_original_identity(case, tmp_path):
+    args = plan_args()
+    prior = t.build_plan(**args)
+    from tools import owner_objective_json_registry_alignment as alignment
+    args["source_sha"] = args["reviewed_sha"]
+    args["rollback_sha"] = alignment.LEGACY_REPAIRED_TICKET_SOURCE
+    args["evidence"].pop("freeze_sha256")
+    args["evidence"]["release_policy_sha256"] = "a"*64
+    plan, decision, _, _ = make_signed(case, tmp_path, args)
+    assert prior.digest != plan.digest
+    assert prior.scope()["global_freeze"] == "preserved-active-exact-owner-scope-exception"
+    assert plan.scope()["global_freeze"] == "retired-normal-release-policy-preserved"
+    assert "normal release policy" in t.profile(plan).impact
+    host = PrivateHost(tmp_path, plan)
+    host.broken_readback = True
+    with pytest.raises(PermissionError):
+        t.transact(plan, host=host, decision=decision)
+    assert host.result == "ticket_core_rollback_verified" and host.state == "original"
+    assert t.restore_intent(host.row)[0] == plan
+
+
+@pytest.mark.parametrize("damage", ["missing", "both", "invalid"])
+def test_retired_policy_plan_requires_exact_one_valid_boundary(damage):
+    args = plan_args()
+    args["evidence"]["release_policy_sha256"] = "a"*64
+    if damage != "both":
+        args["evidence"].pop("freeze_sha256")
+    if damage == "missing":
+        args["evidence"].pop("release_policy_sha256")
+    if damage == "invalid":
+        args["evidence"]["release_policy_sha256"] = "x"
+    with pytest.raises(PermissionError):
+        t.build_plan(**args)
+
+
+def private_retired_boundary(monkeypatch, directory, digest="d"*64):
+    from implementation.kernel import signed_owner_release_v2 as policy
+    from tools import scoped_backport_coordinated_host as coordinated
+    from tools import scoped_backport_native_host as native
+    freeze = directory/"production-deployment-freeze"
+    state = {"digest": digest, "frozen": False, "legacy_marker": freeze}
+    monkeypatch.setattr(native, "FREEZE", freeze)
+    monkeypatch.setattr(policy, "read_retired_release_policy", lambda: state["digest"])
+    monkeypatch.setattr(coordinated, "read_retired_release_policy", lambda: state["digest"])
+    monkeypatch.setattr(policy, "read_normal_deployment_freeze", lambda: state["frozen"])
+    return state
+
+
+def test_retired_policy_boundary_checks_native_freeze_and_mismatch(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    state = private_retired_boundary(monkeypatch, tmp_path, digest="a"*64)
+    host = SimpleNamespace(_freeze=lambda: pytest.fail("retired path may never invoke active freeze"))
+    evidence = {"release_policy_sha256": "a"*64}
+    assert t.observe_release_boundary(host) == evidence
+    assert not t.verify_release_boundary(host, {"release_policy_sha256": "b"*64})
+    assert not t.verify_release_boundary(host, {"freeze_sha256": "a"*64})
+    state["legacy_marker"].write_bytes(b"fixture")
+    with pytest.raises(PermissionError, match="RETIREMENT_MODE_CONFLICT"):
+        t.observe_release_boundary(host)
+    with pytest.raises(PermissionError, match="RETIREMENT_MODE_CONFLICT"):
+        t.verify_release_boundary(host, evidence)
+    state["legacy_marker"].unlink()
+    state["frozen"] = True
+    with pytest.raises(PermissionError, match="CONFIGURED_FREEZE_ACTIVE"):
+        t.observe_release_boundary(host)
+    with pytest.raises(PermissionError, match="CONFIGURED_FREEZE_ACTIVE"):
+        t.verify_release_boundary(host, evidence, forward=True)
+    assert t.verify_release_boundary(host, evidence)
+    state["digest"] = "b"*64
+    assert not t.verify_release_boundary(host, evidence)
+
+
+@pytest.mark.parametrize("damage", [None, "rollback", "protected_feature", "review_tree", "installed_source"])
+def test_policy_consumer_binds_repaired_projection_and_protected_integrated_features(damage):
+    from hashlib import sha256
+    import subprocess
+    from tools import owner_objective_json_registry_alignment as alignment
+    root = Path(__file__).resolve().parents[2]
+    review_path = alignment.LEGACY_REPAIRED_TICKET_REVIEW + ":" + alignment.LEGACY_REPAIRED_TICKET_REVIEW_PATH
+    raw_review = subprocess.check_output(["git", "-C", str(root), "show", review_path])
+    source = subprocess.check_output(["git", "-C", str(root), "show",
+        alignment.LEGACY_TICKET_SOURCE + ":" + alignment.LEGACY_TICKET_MODULE])
+    review = json.loads(raw_review)
+    assert sha256(raw_review).hexdigest() == alignment.LEGACY_REPAIRED_TICKET_REVIEW_SHA256
+    candidate = "b2d01815228535911069f39a08b63141afa9339e"
+    reviewed = candidate
+    revision = alignment.LEGACY_REPAIRED_TICKET_SOURCE
+    original = {"Id": "1"*64, "Config": {"Env": ["JASON_SOURCE_REVISION="+(
+        "f"*40 if damage == "rollback" else revision)]}}
+    checked, files = [], []
+    # Actual immutable source bytes above; ancestry fixture models remotely
+    # verified GitHub comparisons unavailable in the shallow local clone.
+    def git(*args):
+        checked.append(args)
+        if args[0] == "merge-base":
+            if damage == "protected_feature" and args[2] == review["reviewed_projection"]["bounded_feature_sha"]:
+                raise subprocess.CalledProcessError(1, ["git", *args])
+            return b""
+        if args == ("show", review_path):
+            return raw_review
+        if args == ("show", revision + ":" + alignment.LEGACY_TICKET_MODULE):
+            return source
+        if args[0] == "rev-parse":
+            # Deliberately fail the repeated tree equality port for tamper.
+            return b"changed" if damage == "review_tree" and checked.count(args) > 1 else b"same tree"
+        raise AssertionError(args)
+    def read_hash(cid, path):
+        assert cid == original["Id"]
+        files.append(path)
+        return "e"*64 if damage == "installed_source" else review["reviewed_files"][path]["after_sha256"]
+    if damage:
+        with pytest.raises((PermissionError, subprocess.CalledProcessError)):
+            t._verify_repaired_core_policy_source(git, original, candidate, reviewed, read_hash)
+    else:
+        t._verify_repaired_core_policy_source(git, original, candidate, reviewed, read_hash)
+        assert len(files) == 2
+        for key in ("reviewed_feature_sha", "bounded_feature_sha"):
+            assert ("merge-base", "--is-ancestor", review["reviewed_projection"][key], reviewed) in checked
+
+
+@pytest.mark.parametrize("damage", [None, "wrong_policy", "wrong_source", "wrong_image"])
+def test_retired_policy_consumer_requires_exact_root_staged_candidate(monkeypatch, damage):
+    from tools import scoped_backport_coordinated_host as staged
+    candidate = "1"*40
+    image = "sha256:"+"2"*64
+    manifest = dict(schema_version="3.0", release_policy_sha256="a"*64,
+        targets=[dict(name="jason-runtime", projection="runtime", candidate_image=image)],
+        projections={"runtime": {"candidate_sha": candidate}})
+    if damage == "wrong_policy":
+        manifest["release_policy_sha256"] = "b"*64
+    elif damage == "wrong_source":
+        manifest["projections"]["runtime"]["candidate_sha"] = "b"*40
+    monkeypatch.setattr(staged, "active_staged_offer", lambda: {"manifest": manifest})
+    host = object.__new__(t.TicketCoreReleaseHost)
+    host.candidate = host.reviewed = candidate
+    host._docker = lambda *args, **kw: json.dumps([dict(
+        Id="sha256:"+"3"*64 if damage == "wrong_image" else image,
+        Config={"Labels":{"org.opencontainers.image.revision":candidate}})]).encode()
+    if damage:
+        with pytest.raises(PermissionError):
+            host._candidate({"release_policy_sha256":"a"*64})
+    else:
+        assert host._candidate({"release_policy_sha256":"a"*64})[0] == image
+
+
+def test_retired_review_exact_protected_candidate_uses_policy_consumer_not_repair(monkeypatch):
+    from types import SimpleNamespace
+    from implementation.kernel import signed_owner_release_v2 as policy
+    monkeypatch.setattr(policy, "read_retired_release_policy", lambda: "a"*64)
+    args = plan_args()
+    from tools import owner_objective_json_registry_alignment as alignment
+    args["source_sha"] = args["reviewed_sha"]
+    args["rollback_sha"] = alignment.LEGACY_REPAIRED_TICKET_SOURCE
+    args["evidence"]["release_policy_sha256"] = args["evidence"].pop("freeze_sha256")
+    plan = t.build_plan(**args)
+    monkeypatch.setattr(t, "TicketCoreReleaseHost", lambda *_: SimpleNamespace(inspect=lambda: plan))
+    monkeypatch.setattr(t, "repair_review_release", lambda *args: pytest.fail("wrong native domain"))
+    result = t.review_release(plan.source_sha, plan.reviewed_sha, plan.rollback_sha)
+    assert result["scope"] == plan.scope() and "release_kind" not in result["scope"]
+
+
+@pytest.mark.parametrize("damage", ["distinct_review", "unreviewed_rollback"])
+def test_retired_core_plan_cannot_change_provenance(damage):
+    from tools import owner_objective_json_registry_alignment as alignment
+    args = plan_args()
+    args["source_sha"] = args["reviewed_sha"]
+    args["rollback_sha"] = alignment.LEGACY_REPAIRED_TICKET_SOURCE
+    args["evidence"]["release_policy_sha256"] = args["evidence"].pop("freeze_sha256")
+    if damage == "distinct_review":
+        args["reviewed_sha"] = "a"*40
+    else:
+        args["rollback_sha"] = "b"*40
+    with pytest.raises(PermissionError, match="EXACT_NORMAL_POLICY_CONSUMER_SOURCE"):
+        t.build_plan(**args)
+
+
+@pytest.mark.parametrize("damage", [None, "missing", "wrong_client", "count", "digest", "duplicate"])
+def test_exact_disabled_policy_core_holds_are_read_back(damage):
+    policy = dict(schema_version="1.0", organization_id="aot", entries=[dict(playbook_id="fixture",
+        version="1.0.0", fingerprint="a"*64, client_id="10", target_id="99",
+        allowed_read_capabilities=["service.ticket.search"], enabled=False,
+        selector_context={"target_type":"ticket", "legacy_ticket_hold":"true"})])
+    holds = [[99,10],[101,12]]
+    if damage == "missing":
+        holds = [[101,12]]
+    elif damage == "wrong_client":
+        holds[0][1] = 11
+    elif damage == "duplicate":
+        holds.insert(1,[99,10])
+    proof = dict(ticket_holds=holds, held_ticket_count=len(holds), ticket_holds_sha256=t._hash(holds))
+    if damage == "count":
+        proof["held_ticket_count"] += 1
+    if damage == "digest":
+        proof["ticket_holds_sha256"] = "f"*64
+    if damage:
+        with pytest.raises(PermissionError, match="ACTUAL_POLICY_CONSUMER_HOLDS"):
+            t.verify_policy_consumer_holds(p.canonical(policy), proof)
+    else:
+        t.verify_policy_consumer_holds(p.canonical(policy), proof)
+
+
+def test_retired_core_new_preflight_denies_emergency_freeze(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from tools import owner_objective_json_registry_alignment as alignment
+    state = private_retired_boundary(monkeypatch, tmp_path)
+    args = plan_args()
+    args["source_sha"] = args["reviewed_sha"]
+    args["rollback_sha"] = alignment.LEGACY_REPAIRED_TICKET_SOURCE
+    args["evidence"].pop("freeze_sha256")
+    args["evidence"]["release_policy_sha256"] = state["digest"]
+    plan = t.build_plan(**args)
+    evidence = plan.evidence
+    fake = SimpleNamespace(boundary_pins=lambda: pins(),
+        _container=lambda: {"Id":evidence["original_id"], "Image":evidence["original_image"]},
+        rollback_name=lambda plan: "exact-rollback",
+        _optional_container=lambda name: None,
+        _files=lambda path: evidence["canonical_files"],
+        _peers=lambda: evidence["protected_peers"])
+    monkeypatch.setattr(t, "TicketCoreReleaseHost", lambda *_: fake)
+    monkeypatch.setattr(t, "config_fingerprint", lambda _: evidence["original_config_sha256"])
+    monkeypatch.setattr(p, "LEDGER", tmp_path)
+    monkeypatch.setattr(p, "ANCHOR_HANDOFF", tmp_path/"handoff")
+    private = {p.OWNER_POLICY: plan.owner_policy, p.CONFIG: plan.native_config,
+        t.POLICY: p.canonical(dict(schema_version="1.0", organization_id="aot", entries=[]))}
+    monkeypatch.setattr(t.install, "read", lambda path, *a, **kw: private[path])
+    assert t.exact_before_scope(plan.scope()) is True
+    state["frozen"] = True
+    with pytest.raises(PermissionError, match="CONFIGURED_FREEZE_ACTIVE"):
+        t.exact_before_scope(plan.scope())

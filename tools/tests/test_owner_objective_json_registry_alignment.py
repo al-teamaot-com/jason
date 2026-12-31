@@ -65,7 +65,7 @@ def private_registry(monkeypatch):
 
 
 @pytest.fixture
-def host_case(private_registry, case, monkeypatch):
+def host_case(private_registry, case, monkeypatch, request):
     source, source_store, root = private_registry
     seed = ticket_args()
     native = json.loads(seed["native_config"]); native["source_sha"] = "3"*40
@@ -274,6 +274,12 @@ def host_case(private_registry, case, monkeypatch):
             consumers=consumers, canonical_files=host._canonical(), protected_peers=host._peers(),
             protected_files=host._protected(), freeze_sha256=host._freeze(), owner_lock_inode=500,
             journal_admission=before, boundary_sha256=m._hash(boundary), root_ledger_device=ledger.stat().st_dev))
+    retired = None
+    if getattr(request, "param", False):
+        from test_owner_objective_ticket_core_release import private_retired_boundary
+        retired = private_retired_boundary(monkeypatch, root)
+        args["evidence"].pop("freeze_sha256")
+        args["evidence"]["release_policy_sha256"] = "d"*64
     plan = m.build_plan(**args); holder.plan = plan
     decision, clock, ports = signed_plan(case, root / "signed-root", plan)
     monkeypatch.setattr(m,"datetime",SimpleNamespace(now=lambda tz:clock[0]))
@@ -286,7 +292,7 @@ def host_case(private_registry, case, monkeypatch):
     yield SimpleNamespace(host=host, plan=plan, args=args, decision=decision, clock=clock,
         ports=ports, ref=ref, root=root, source=source, destination=destination,
         containers=containers, events=events, journal=private_journal, boundary=boundary,
-        holder=holder, store=source_store)
+        holder=holder, store=source_store, retired=retired)
     private_journal.close()
 
 
@@ -472,9 +478,12 @@ def test_actual_process_environment_and_filesystem_proof(host_case,monkeypatch,s
     env = {"PATH":"/usr/bin:/bin","PYTHONDONTWRITEBYTECODE":"1"}
     if setting != "absent":
         env[m.REGISTRY_ENV] = str(c.destination) if setting == "exact" else "/foreign/registry.sqlite3"
-    child = subprocess.Popen([sys.executable,"-B","-c","import sys;sys.stdin.buffer.read(1)"],
+    child = subprocess.Popen([sys.executable,"-B","-c",
+                              "import sys;sys.stdout.buffer.write(b\"R\");sys.stdout.buffer.flush();sys.stdin.buffer.read(1)"],
                              stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=env)
     try:
+        import select
+        assert select.select([child.stdout], [], [], 10)[0] and child.stdout.read(1) == b"R"
         row = deepcopy(c.containers["jason-runtime"])
         row["State"]["Pid"] = child.pid
         c.host._container = lambda name: deepcopy(row)
@@ -729,3 +738,54 @@ def test_mcp_fixed_http_probe_checks_status_and_bounded_body(monkeypatch, status
                 exec(m.a.MCP_HEALTH_PROGRAM, {})
     assert calls == ["http://127.0.0.1:8000/healthz"]
     assert output.getvalue() == (body if allowed else b"")
+
+
+@pytest.mark.parametrize("host_case", [True], indirect=True)
+def test_retired_alignment_uses_same_signed_storage_transaction(host_case, monkeypatch):
+    c = host_case
+    assert c.plan.scope()["global_freeze"] == "retired-normal-release-policy-preserved"
+    assert "freeze_sha256" not in c.plan.evidence
+    assert dispatch(c, monkeypatch)["status"] == "verified"
+    assert m.database_evidence(c.destination)["logical"] == c.plan.evidence["source_registry"]["logical"]
+    assert m.restore_intent(m.retained_intent(c.plan, c.ref)) == (c.plan, c.ref)
+
+
+@pytest.mark.parametrize("host_case", [True], indirect=True)
+def test_retired_alignment_policy_drift_fails_before_mutation(host_case, monkeypatch):
+    c = host_case
+    begin(c)
+    c.retired["digest"] = "e"*64
+    prior = list(c.events)
+    with c.host.lock(), pytest.raises(PermissionError, match="PROTECTED_STATE_CHANGED"):
+        c.host.align(c.plan, c.ref)
+    assert not c.destination.exists()
+    assert c.events == prior + ["lock", "unlock"]
+
+
+@pytest.mark.parametrize("host_case", [True], indirect=True)
+def test_retired_alignment_recovers_latest_writes_under_configured_emergency_freeze(host_case):
+    c = host_case
+    begin(c)
+    with c.host.lock():
+        c.host.align(c.plan, c.ref)
+    latest_write(c)
+    c.retired["frozen"] = True
+    c.host.verify_aligned = lambda *args: (_ for _ in ()).throw(PermissionError("lost readiness"))
+    c.clock[0] += timedelta(days=1)
+    result = m.recover(m.retained_intent(c.plan, c.ref), host=c.host, decision=c.decision)
+    assert result["status"] == "json_registry_alignment_rollback_verified"
+    with sqlite3.connect(c.source) as db:
+        assert db.execute("SELECT text_value FROM retained_extra ORDER BY id DESC LIMIT 1").fetchone()[0] == "post-cutover-lifecycle"
+    assert c.retired["frozen"] is True and not c.destination.exists()
+    assert all(c.containers[name]["Id"] == c.plan.evidence["consumers"][name]["container_id"] for name in m.CONSUMERS)
+
+
+@pytest.mark.parametrize("host_case", [True], indirect=True)
+def test_retired_alignment_freeze_blocks_new_forward_cutover(host_case):
+    c = host_case
+    begin(c)
+    c.retired["frozen"] = True
+    prior = list(c.events)
+    with c.host.lock(), pytest.raises(PermissionError, match="CONFIGURED_FREEZE_ACTIVE"):
+        c.host.align(c.plan, c.ref)
+    assert not c.destination.exists() and c.events == prior + ["lock", "unlock"]
