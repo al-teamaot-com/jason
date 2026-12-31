@@ -24,6 +24,8 @@ from .open_world_query_planning import (
 from .open_world_schema import (
     DiscoveredResourceSchema,
     OpenWorldResourceCatalog,
+    SelectorReference,
+    selector_arguments,
 )
 from .teams_conversation_flow import (
     ConversationIntent,
@@ -226,7 +228,7 @@ class OpenWorldExecutionCoordinator:
         self,
         *,
         resource: DiscoveredResourceSchema,
-        selector_reference: str | None,
+        selector_reference: SelectorReference | None,
         source_alias: str,
         plan: OpenWorldQueryPlan,
         now: datetime,
@@ -238,17 +240,17 @@ class OpenWorldExecutionCoordinator:
             now=now,
         )
 
-        reference = (selector_reference or "").strip()
-
-        if resource.collection_supported:
-            if reference:
-                arguments["selector"] = reference
-        else:
-            if not reference:
-                raise OpenWorldExecutionError(
-                    "selector-only resource requires a grounded selector"
-                )
-            arguments["selector"] = reference
+        grounded = selector_arguments(
+            resource.capability_name, resource.selector_keys, selector_reference,
+        )
+        if not resource.collection_supported and not grounded:
+            raise OpenWorldExecutionError(
+                "selector-only resource requires a grounded selector"
+            )
+        for key, value in grounded.items():
+            if key in arguments and arguments[key] != value:
+                raise OpenWorldExecutionError("grounded selector conflicts with query filter")
+            arguments[key] = value
 
         return ConversationIntent(
             capability_name=resource.capability_name,
