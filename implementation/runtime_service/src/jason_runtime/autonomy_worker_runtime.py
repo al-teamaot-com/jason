@@ -437,7 +437,8 @@ class SQLiteOperationalWorkStore:
         repair_attempts INTEGER NOT NULL DEFAULT 0,
         last_reason TEXT NOT NULL DEFAULT '',
         source_version TEXT,
-        updated_at TEXT NOT NULL
+        updated_at TEXT NOT NULL,
+        last_waiting_recheck_at TEXT
     );
 
     CREATE TABLE IF NOT EXISTS autonomy_ticket_worker_heartbeat (
@@ -602,6 +603,10 @@ class SQLiteOperationalWorkStore:
             self._connection.execute(
                 "ALTER TABLE autonomy_operational_work ADD COLUMN source_version TEXT"
             )
+        if "last_waiting_recheck_at" not in columns:
+            self._connection.execute(
+                "ALTER TABLE autonomy_operational_work ADD COLUMN last_waiting_recheck_at TEXT"
+            )
         scan_columns = {
             str(row["name"])
             for row in self._connection.execute(
@@ -748,9 +753,19 @@ class SQLiteOperationalWorkStore:
         rows = self._connection.execute(
             "SELECT * FROM autonomy_operational_work "
             "WHERE phase LIKE 'waiting_device_access:%' "
-            "ORDER BY updated_at,ticket_id"
+            "ORDER BY MAX(COALESCE(last_waiting_recheck_at, updated_at), updated_at),ticket_id"
         ).fetchall()
         return tuple(self._row(row) for row in rows)
+
+    def mark_waiting_device_rechecked(self, work: OperationalWork) -> None:
+        """Rotate attempted waits fairly without creating a state-change event."""
+        with self._connection:
+            self._connection.execute(
+                "UPDATE autonomy_operational_work SET last_waiting_recheck_at=? "
+                "WHERE ticket_id=? AND phase=? AND updated_at=?",
+                (datetime.now(timezone.utc).isoformat(), work.ticket_id,
+                 work.phase, work.updated_at),
+            )
 
     def put(self, work: OperationalWork) -> None:
         value = work.updated_at or datetime.now(timezone.utc).isoformat()
@@ -777,6 +792,10 @@ class SQLiteOperationalWorkStore:
                     repair_attempts=excluded.repair_attempts,
                     last_reason=excluded.last_reason,
                     source_version=excluded.source_version,
+                    last_waiting_recheck_at=CASE
+                        WHEN autonomy_operational_work.phase=excluded.phase
+                        THEN autonomy_operational_work.last_waiting_recheck_at
+                        ELSE NULL END,
                     updated_at=excluded.updated_at
                 """,
                 (
@@ -1841,15 +1860,27 @@ class OperationalAutonomyMaintenance:
             },
         )
 
+    def _waiting_device_diagnostic(self, event_type: str, payload: Mapping[str, Any]) -> None:
+        # The provider action boundary remains authoritative. A failed diagnostic
+        # append cannot turn a denied waiting ticket into permitted work, or
+        # abort classification of unrelated tickets.
+        try:
+            self._audit_diagnostic(event_type, payload)
+        except Exception:
+            pass
+
     def _reconcile_orphaned_waiting_device_rows(
         self,
         candidates_by_id: Mapping[int, Any],
+        recheck_ids: set[int],
         held_ticket_ids: frozenset[int] = frozenset(),
     ) -> None:
         """Stop stale waiting rows without overriding authoritative PSA changes."""
         for work in self.store.list_waiting_device_access():
-            if work.ticket_id in candidates_by_id or work.ticket_id in held_ticket_ids:
+            if (work.ticket_id in candidates_by_id or work.ticket_id in held_ticket_ids
+                    or work.ticket_id not in recheck_ids):
                 continue
+            self.store.mark_waiting_device_rechecked(work)
             try:
                 data = self._read_data(
                     "service.ticket.search",
@@ -1897,7 +1928,7 @@ class OperationalAutonomyMaintenance:
                 )
             except Exception as exc:
                 if self.audit is not None:
-                    self._audit_diagnostic(
+                    self._waiting_device_diagnostic(
                         "autonomy.waiting_device_reverse_reconcile.failed",
                         {
                             "ticket_id": work.ticket_id,
@@ -2557,7 +2588,17 @@ class OperationalAutonomyMaintenance:
                           for ident in sorted(held_ids)],
             })
         by_id = {int(item.resource_id): item for item in candidates}
-        self._reconcile_orphaned_waiting_device_rows(by_id, held_ids)
+        # A complete queue scan is distinct from attempting every expensive
+        # waiting-device check. Share one bounded oldest-first batch across
+        # orphan and current candidates, including after a process restart.
+        waiting_rows = [work for work in self.store.list_waiting_device_access()
+                        if work.ticket_id not in held_ids]
+        waiting_recheck_ids = {
+            work.ticket_id for work in waiting_rows[
+                :min(8, self.max_candidate_evaluations_per_scan)
+            ]
+        }
+        self._reconcile_orphaned_waiting_device_rows(by_id, waiting_recheck_ids, held_ids)
         self._reconcile_completed_notification_blocks(held_ids)
         if self.client_questions is not None and self._scope_is_promoted(CLIENT_QUESTION_SCOPE):
             # Only a fresh client-created ticket with a truly missing
@@ -2886,10 +2927,28 @@ class OperationalAutonomyMaintenance:
                     )
                     continue
                 if existing.phase.startswith("waiting_device_access:"):
-                    self._reconcile_ticket_status_for_phase(
-                        existing,
-                        item.context.get("_jason_source_status_label"),
-                    )
+                    if ticket_id not in waiting_recheck_ids:
+                        classifications[ticket_id] = (
+                            "waiting_device_access", "waiting_device_recheck_deferred",
+                            item.source_version, False,
+                        )
+                        continue
+                    self.store.mark_waiting_device_rechecked(existing)
+                    try:
+                        self._reconcile_ticket_status_for_phase(
+                            existing,
+                            item.context.get("_jason_source_status_label"),
+                        )
+                    except Exception as exc:
+                        self._waiting_device_diagnostic(
+                            "autonomy.waiting_device_status_reconcile.failed",
+                            {"ticket_id": ticket_id, "error_type": type(exc).__name__},
+                        )
+                        classifications[ticket_id] = (
+                            "waiting_device_access", "waiting_device_status_reconcile_failed",
+                            item.source_version, False,
+                        )
+                        continue
                     waiting_phase = existing.phase
                     try:
                         access_state, deb = self._device_access_state(existing)
@@ -2915,21 +2974,33 @@ class OperationalAutonomyMaintenance:
                     may_resume = access_state == "drmm_online" or safe_deb_resume
 
                     if access_state == "deb_online_drmm_offline":
-                        self._document_deb_drmm_conflict(existing, deb)
+                        try:
+                            self._document_deb_drmm_conflict(existing, deb)
+                        except Exception as exc:
+                            self._waiting_device_diagnostic(
+                                "autonomy.waiting_device_conflict_note.failed",
+                                {"ticket_id": ticket_id, "error_type": type(exc).__name__},
+                            )
+                            classifications[ticket_id] = (
+                                "waiting_device_access", "waiting_device_conflict_note_failed",
+                                item.source_version, False,
+                            )
+                            continue
 
                     if may_resume:
                         if len(self.store.list_open()) < self.max_active_work_items:
-                            scope = self._scope_for_work(existing)
-                            self.actions.execute(
-                                scope,
-                                "service.ticket.update",
-                                {
-                                    "payload": {
-                                        "id": existing.ticket_id,
-                                        "status": "In Progress",
-                                    }
-                                },
-                            )
+                            try:
+                                self._update_ticket_status_verified(existing, "In Progress")
+                            except Exception as exc:
+                                self._waiting_device_diagnostic(
+                                    "autonomy.waiting_device_resume_status.failed",
+                                    {"ticket_id": ticket_id, "error_type": type(exc).__name__},
+                                )
+                                classifications[ticket_id] = (
+                                    "waiting_device_access", "waiting_device_resume_status_failed",
+                                    item.source_version, False,
+                                )
+                                continue
                             resume_reason = (
                                 existing.last_reason
                                 if (
@@ -3459,6 +3530,10 @@ class OperationalAutonomyMaintenance:
             if disposition is None:
                 continue
             state, reason_code = disposition[0], disposition[1]
+            # Scheduled deferral is intentional, not fresh evidence of an
+            # endpoint failure or a reason to generate a new owner alert.
+            if reason_code == "waiting_device_recheck_deferred":
+                continue
             if (
                 state not in self._OWNER_ATTENTION_STATES
                 and not (
