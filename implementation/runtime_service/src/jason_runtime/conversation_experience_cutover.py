@@ -512,6 +512,7 @@ def select_conversation_experience_flow(
             discovery=OpenWorldResourceDiscovery(
                 capabilities=capabilities,
                 providers=runtime_providers,
+                broker=integration_broker,
             ),
             enricher=OpenWorldCatalogEnricher(
                 probe=GovernedSchemaProbe(),

@@ -4,7 +4,11 @@ import re
 from typing import Any, Mapping, Sequence
 
 from connectors.core.connector_base import ConnectorBase, PreparedRequest
-from connectors.core.provider_adaptation import BoundedCollectionReadAdapter
+from connectors.core.provider_adaptation import (
+    AdaptationResult,
+    BoundedCollectionReadAdapter,
+    ProviderEvidenceInconsistentError,
+)
 from connectors.core.contracts import ConnectorRequest, ConnectorResult, require_capability
 from connectors.datto_rmm.auth import acquire_access_token, require_durable_credentials
 from connectors.datto_rmm.semantic_evidence import adapt_datto_device_semantic_evidence
@@ -55,6 +59,7 @@ class DattoRmmConnector(ConnectorBase):
         credentials = self._secrets.resolve(self.logical_secret, request.context)
         require_durable_credentials(credentials)
         token = acquire_access_token(credentials=credentials)
+        coverage_complete = None
         try:
             should_resolve_device = (
                 request.context.capability == "datto_rmm.device.search"
@@ -101,13 +106,16 @@ class DattoRmmConnector(ConnectorBase):
                     request.context.capability,
                     payload,
                 )
-                data = self._adapt_collection_result(
+                adapted = self._adapt_collection_result(
                     request=request,
                     initial_data=data,
                     credentials=credentials,
                     access_token=token.access_token,
                     token_type=token.token_type,
                 )
+                data = adapted.payload
+                if adapted.observation is not None:
+                    coverage_complete = adapted.observation.complete
                 if request.context.capability == "datto_rmm.device.patches.list":
                     data = self._filter_device_patch_result(
                         payload=data,
@@ -120,6 +128,7 @@ class DattoRmmConnector(ConnectorBase):
             capability=request.context.capability,
             provider=self.provider_name,
             data=data,
+            coverage_complete=coverage_complete,
         )
 
     @staticmethod
@@ -492,12 +501,14 @@ class DattoRmmConnector(ConnectorBase):
         )
 
         if not collection_key or not isinstance(initial_data, Mapping):
-            return initial_data
+            return AdaptationResult(payload=initial_data)
 
         adapter = BoundedCollectionReadAdapter(max_probes=5)
 
         def probe(arguments: Mapping[str, Any]) -> Mapping[str, Any]:
-            merged_arguments = dict(request.arguments)
+            # Site selectors apply locally after collection. Reusing them here
+            # resets every continuation to page zero in _resolve_operation.
+            merged_arguments = {} if collection_key == "sites" else dict(request.arguments)
             merged_arguments.update(arguments)
 
             prepared = self._prepare_provider_request(
@@ -546,6 +557,8 @@ class DattoRmmConnector(ConnectorBase):
 
         if result.observation is not None:
             observation = result.observation
+            if collection_key == "sites" and observation.complete:
+                self._validate_site_identities(result.payload["sites"])
 
             self._audit.record(
                 "connector.adaptation_observed",
@@ -576,9 +589,10 @@ class DattoRmmConnector(ConnectorBase):
             payload = self._filter_site_search_result(
                 payload=payload,
                 arguments=request.arguments,
+                complete=result.observation is not None and result.observation.complete,
             )
 
-        return payload
+        return AdaptationResult(payload=payload, observation=result.observation)
 
 
     @staticmethod
@@ -596,12 +610,34 @@ class DattoRmmConnector(ConnectorBase):
         )
 
 
+    @staticmethod
+    def _validate_site_identities(sites: list[Any]) -> None:
+        # Equal page totals can hide a repeated site and a missing one.
+        # Require at least one common identifier across all returned sites.
+        common = {"uid", "id"}
+        seen = set()
+        for site in sites:
+            present = set()
+            for key in ("uid", "id"):
+                value = site.get(key) if isinstance(site, Mapping) else None
+                if type(value) not in (str, int) or not str(value).strip():
+                    continue
+                identity = (key, str(value).strip().casefold())
+                if identity in seen:
+                    raise ProviderEvidenceInconsistentError("repeated site identity")
+                seen.add(identity)
+                present.add(key)
+            common.intersection_update(present)
+            if not common:
+                raise ProviderEvidenceInconsistentError("no common site identifier")
+
     @classmethod
     def _filter_site_search_result(
         cls,
         *,
         payload: Any,
         arguments: Mapping[str, Any],
+        complete: bool,
     ) -> Any:
         """Apply canonical site selectors to complete provider evidence.
 
@@ -663,7 +699,7 @@ class DattoRmmConnector(ConnectorBase):
 
         details = result.get("pageDetails")
 
-        if isinstance(details, Mapping):
+        if complete and isinstance(details, Mapping):
             result["pageDetails"] = {
                 **dict(details),
                 "count": len(matches),
@@ -672,7 +708,7 @@ class DattoRmmConnector(ConnectorBase):
                 "nextPageUrl": None,
             }
 
-        result["discovery_complete"] = True
+        result["discovery_complete"] = complete
 
         return result
 
@@ -1346,7 +1382,7 @@ class DattoRmmConnector(ConnectorBase):
 
         if capability == "datto_rmm.account.alerts.open":
             params = {
-                "page": max(int(arguments.get("page", 1)), 1),
+                "page": max(int(arguments.get("page", 0)), 0),
                 "max": max(1, min(int(arguments.get("max", 250)), 250)),
             }
             site_uid = str(
@@ -1357,15 +1393,7 @@ class DattoRmmConnector(ConnectorBase):
             return "/api/v2/account/alerts/open", params
 
         if capability == "datto_rmm.site.search":
-            selector_present = any(
-                str(arguments.get(key) or "").strip()
-                for key in (
-                    "name",
-                    "site",
-                    "site_id",
-                    "site_uid",
-                )
-            )
+            selector_present = cls._site_selector_present(arguments)
 
             # Datto site pagination is zero-based. A selector-driven discovery
             # must begin at the first provider page so completeness can be

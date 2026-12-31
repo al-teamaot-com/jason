@@ -129,3 +129,21 @@ def test_invoker_fails_closed_when_resolution_selects_unknown_provider() -> None
             request=request(),
             resolution=Resolution(selected_provider_id="other_provider"),  # type: ignore[arg-type]
         )
+
+
+@pytest.mark.parametrize("coverage", [True, False, None])
+def test_bound_connector_coverage_metadata_is_preserved(coverage):
+    connector = FakeConnector()
+    result = ConnectorResult(
+        capability="datto_rmm.device.search", provider="datto_rmm",
+        data={"items": []}, coverage_complete=coverage,
+    )
+    invocation = GovernedConnectorCapabilityInvoker._invocation_result(
+        result=result, connector=connector, provider_capability="datto_rmm.device.search"
+    )
+    assert invocation.output["coverage_complete"] is coverage
+
+
+def test_connector_coverage_rejects_non_boolean_values():
+    with pytest.raises(ValueError, match="coverage_complete"):
+        ConnectorResult(capability="x", provider="p", data={}, coverage_complete="true")

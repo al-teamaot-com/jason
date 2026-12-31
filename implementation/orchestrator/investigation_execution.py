@@ -253,9 +253,10 @@ class GovernedInvestigationExecutor:
                     "selector_keys": tuple(
                         selectors_requiring_grounding
                     ),
-                    "selector_source_policy": (
-                        selector_source_policy
-                    ),
+                    "selector_source_policy": {
+                        key: value for key, value in selector_source_policy.items()
+                        if key in selectors_requiring_grounding
+                    },
                 },
                 output_schema={},
                 permission_mode="observe",

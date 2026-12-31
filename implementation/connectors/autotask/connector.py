@@ -91,10 +91,11 @@ class AutotaskConnector(ConnectorBase):
         )
 
         page_count = 1
+        coverage_complete = None
         limit = self._requested_record_limit(prepared)
 
         if limit is not None:
-            payload, page_count = self._complete_bounded_search(
+            payload, page_count, coverage_complete = self._complete_bounded_search(
                 prepared=prepared,
                 first_payload=payload,
                 requested_limit=limit,
@@ -113,6 +114,7 @@ class AutotaskConnector(ConnectorBase):
             capability=request.context.capability,
             provider=self.provider_name,
             data=payload,
+            coverage_complete=coverage_complete,
         )
 
 
@@ -197,15 +199,16 @@ class AutotaskConnector(ConnectorBase):
         prepared: PreparedRequest,
         first_payload: Mapping[str, Any],
         requested_limit: int,
-    ) -> tuple[Mapping[str, Any], int]:
+    ) -> tuple[Mapping[str, Any], int, bool | None]:
         first_items = first_payload.get("items")
         first_page_details = first_payload.get("pageDetails")
 
         if not isinstance(first_items, list):
-            return first_payload, 1
+            return first_payload, 1, None
         if not isinstance(first_page_details, Mapping):
-            return first_payload, 1
+            return first_payload, 1, None
 
+        truncated = len(first_items) > requested_limit
         aggregated = list(first_items[:requested_limit])
         page_count = 1
         current_payload: Mapping[str, Any] = first_payload
@@ -252,7 +255,19 @@ class AutotaskConnector(ConnectorBase):
                 )
 
             remaining = requested_limit - len(aggregated)
+            truncated = truncated or len(page_items) > remaining
             aggregated.extend(page_items[:remaining])
+
+        details = current_payload.get("pageDetails")
+        complete = None
+        if truncated:
+            complete = False
+        elif isinstance(details, Mapping) and "nextPageUrl" in details:
+            continuation = details["nextPageUrl"]
+            if continuation is None and len(aggregated) < requested_limit:
+                complete = True
+            elif isinstance(continuation, str) and continuation.strip():
+                complete = False
 
         combined = dict(first_payload)
         combined["items"] = aggregated
@@ -271,7 +286,7 @@ class AutotaskConnector(ConnectorBase):
             "requestedLimitSatisfied": len(aggregated) >= requested_limit,
         }
 
-        return combined, page_count
+        return combined, page_count, complete
 
     @staticmethod
     def _validated_continuation_url(

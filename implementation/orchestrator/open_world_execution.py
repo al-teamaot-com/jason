@@ -40,6 +40,7 @@ class OpenWorldExecutionError(
 class OpenWorldExecutionResult:
     query_result: GovernedQueryResult
     orchestrations: tuple[Any, ...]
+    coverage_complete: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,6 +62,7 @@ class OpenWorldExecutionCoordinator:
 
         datasets = []
         orchestrations = []
+        coverage = []
         execution_now = datetime.now(timezone.utc)
 
         for source in plan.sources:
@@ -92,15 +94,13 @@ class OpenWorldExecutionCoordinator:
                 result
             )
 
-            datasets.append(
-                self.materializer.materialize(
-                    source=source,
-                    resource=resource,
-                    results=(
-                        result,
-                    ),
-                )
+            dataset = self.materializer.materialize(
+                source=source,
+                resource=resource,
+                results=(result,),
             )
+            datasets.append(dataset)
+            coverage.append(dataset.coverage_complete)
 
         result = self.query_engine.execute(
             plan=plan.relational_plan,
@@ -117,12 +117,18 @@ class OpenWorldExecutionCoordinator:
                 resources=resources,
                 executor=executor,
                 orchestrations=orchestrations,
+                coverage=coverage,
             )
 
         return OpenWorldExecutionResult(
             query_result=result,
             orchestrations=tuple(
                 orchestrations
+            ),
+            coverage_complete=(
+                False if any(item is False for item in coverage)
+                else True if coverage and all(item is True for item in coverage)
+                else None
             ),
         )
 
@@ -134,6 +140,7 @@ class OpenWorldExecutionCoordinator:
         resources: Mapping[str, DiscoveredResourceSchema],
         executor,
         orchestrations: list[Any],
+        coverage: list[bool | None],
     ) -> GovernedQueryResult:
         if len(result.rows) > 50:
             raise OpenWorldExecutionError(
@@ -185,6 +192,11 @@ class OpenWorldExecutionCoordinator:
                         dataset = self.materializer.materialize(
                             source=source, resource=resource, results=(governed,),
                         )
+                        coverage.append(dataset.coverage_complete)
+                        if dataset.coverage_complete is not True:
+                            raise OpenWorldExecutionError(
+                                "exact lookup coverage is not verified"
+                            )
                         if len(dataset.records) > 1:
                             raise OpenWorldExecutionError(
                                 "exact lookup returned multiple governed matches"
