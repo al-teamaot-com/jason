@@ -1066,6 +1066,8 @@ class TicketCoreProductionObjective(ApprovalInfrastructureObjective):
     def __init__(self, offer, config):
         from tools.pmv4_teams_objective_admission import ReviewedNativeProfile
         from tools.scoped_backport_release import digest
+        # Production uses the existing signed handoff, never the first-trust maintenance exception.
+        self._initial_teams_first_root = False
         self.offer = offer
         self.profile = ReviewedNativeProfile(**{**offer["profile"], "steps": tuple(offer["profile"]["steps"])})
         pair = (offer["scope"].get("action"), offer["scope"].get("scope_schema_id"))
