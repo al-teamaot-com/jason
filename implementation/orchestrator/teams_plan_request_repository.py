@@ -10,10 +10,12 @@ import json
 import os
 import re
 import sqlite3
+from contextlib import contextmanager
 from dataclasses import asdict
 from datetime import datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from threading import Lock
 from typing import Callable, Mapping
 
 from kernel.execution_policy import DataHandlingPolicy, ExecutionBudget
@@ -90,6 +92,8 @@ class PlanRequestRepository:
     def __init__(self, path: str | Path, *, current_policy_digest: str | Callable[[], str]):
         self.path = str(path)
         self._policy_digest_source = current_policy_digest
+        self._handoff_lock = Lock()
+        self._active_handoffs = {}
         if not current_policy_digest:
             raise ValueError('current approval policy digest required')
         Path(self.path).parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -495,6 +499,7 @@ class PlanRequestRepository:
         if len(encoded.encode('utf-8'))>65536:
             raise ValueError('signed approval evidence exceeds retention bound')
         with sqlite3.connect(self.path) as db:
+            db.execute('BEGIN IMMEDIATE')
             row=db.execute('SELECT signed_envelope_json FROM universal_approval_transport_evidence WHERE evidence_hash=?',
                            (evidence_hash,)).fetchone()
             if row is not None:
@@ -502,6 +507,31 @@ class PlanRequestRepository:
                     raise PermissionError('immutable signed evidence was changed')
                 return
             db.execute('INSERT INTO universal_approval_transport_evidence VALUES (?,?)',(evidence_hash,encoded))
+
+    def objective_handoff_active(self, approval_id: str) -> bool:
+        with self._handoff_lock:
+            return approval_id in self._active_handoffs
+
+    @contextmanager
+    def objective_handoff(self, approval_id, evidence_hash, envelope, *, now):
+        """Coalesce overlapping callback and recovery work in this runtime only.
+
+        Keep the durable pointer, current authorization and Root checks authoritative.
+        Never hold a database transaction or a shared mutex across admission.
+        """
+        with self._handoff_lock:
+            active = self._active_handoffs.get(approval_id)
+            if active is None:
+                self.retain_objective_handoff(approval_id, evidence_hash, envelope, now=now)
+                self._active_handoffs[approval_id] = (evidence_hash, envelope)
+            elif active != (evidence_hash, envelope):
+                raise PermissionError('objective handoff changed')
+        try:
+            yield active is None
+        finally:
+            if active is None:
+                with self._handoff_lock:
+                    del self._active_handoffs[approval_id]
 
     def retain_objective_handoff(self, approval_id: str, evidence_hash: str,
                                  envelope: Mapping, *, now: datetime) -> None:

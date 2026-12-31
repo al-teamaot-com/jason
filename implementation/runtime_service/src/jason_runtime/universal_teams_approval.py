@@ -11,12 +11,13 @@ import hashlib
 import hmac
 import re
 import sqlite3
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping
 
 from connectors.microsoft_graph.teams_approval_ingress import VerifiedMicrosoftPrincipal
-from connectors.src.jason_connectors.approval_requests import ApprovalDecision, ApprovalResponse
+from connectors.src.jason_connectors.approval_requests import ApprovalDecision, ApprovalRequestStatus, ApprovalResponse
 from jason_openclaw.conversation_ingress import OpenClawTeamsConversationEnvelope
 from orchestrator.teams_plan_approval_service import UniversalTeamsPlanApprovalService
 
@@ -44,13 +45,7 @@ class SignedTeamsApprovalEvidenceVerifier:
             parsed = OpenClawTeamsConversationEnvelope.from_mapping(raw)
         except Exception as exc:
             raise PermissionError('Teams approval signature or envelope is invalid') from exc
-        now = self.clock()
-        if now.tzinfo is None:
-            raise ValueError('approval evidence clock must be timezone-aware')
-        age = (now - parsed.issued_at).total_seconds()
-        if (age < -self.max_clock_skew_seconds or age > self.max_age_seconds
-                or parsed.expires_at <= parsed.issued_at or now >= parsed.expires_at):
-            raise PermissionError('Teams approval evidence expired or not yet valid')
+        self.require_fresh(parsed)
         if (parsed.approval_submit is None or not any(
                 parsed.approval_submit.approval_id.startswith(prefix)
                 for prefix in self.allowed_approval_prefixes
@@ -60,6 +55,15 @@ class SignedTeamsApprovalEvidenceVerifier:
                 or parsed.documents):
             raise PermissionError('signed approval response contains unreviewed card data')
         return machine, parsed
+
+    def require_fresh(self, parsed: OpenClawTeamsConversationEnvelope) -> None:
+        now = self.clock()
+        if now.tzinfo is None:
+            raise ValueError('approval evidence clock must be timezone-aware')
+        age = (now - parsed.issued_at).total_seconds()
+        if (age < -self.max_clock_skew_seconds or age > self.max_age_seconds
+                or parsed.expires_at <= parsed.issued_at or now >= parsed.expires_at):
+            raise PermissionError('Teams approval evidence expired or not yet valid')
 
     def verify(self, token: str) -> VerifiedMicrosoftPrincipal:
         import hashlib
@@ -146,6 +150,8 @@ class UniversalTeamsApprovalInteractionFlow:
         from .native_approval_boundary import requires_native_enrollment
         for approval_id, evidence_hash in self.requests.pending_objective_handoffs(
                 prefix="planapproval-", limit=8):
+            if self.requests.objective_handoff_active(approval_id):
+                continue
             steps = self.requests.steps(approval_id)
             # Legacy isolated objective records are not adopted here.
             if not any("native_profile_sha256" in step.arguments for step in steps):
@@ -230,7 +236,8 @@ class UniversalTeamsApprovalInteractionFlow:
         # consuming any approval or retaining an executable grant. The gateway
         # signature authenticates the transport, not arbitrary client values.
         signed_selections = dict(interaction.selections)
-        pending = self.service.teams_flow.approval_service.repository.get(approval_id)
+        approvals = self.service.teams_flow.approval_service.repository
+        pending = approvals.get(approval_id)
         if pending is None or not approval_id.startswith('planapproval-'):
             raise PermissionError('universal plan has no original issued approval card')
         challenge = pending.metadata.get('card_instance_challenge')
@@ -296,50 +303,70 @@ class UniversalTeamsApprovalInteractionFlow:
         native = requires_native_enrollment(checked_steps, getattr(self.policy, "capabilities", None))
         if native and self.native_boundary is None:
             raise PermissionError("native approval enrollment is not installed")
-        if native and decision == "approve":
-            # Keep the same canonical DB and immutable original signed
-            # evidence. This scheduling pointer is NOT authority. Root must
-            # independently accept the original card and current exact scope.
-            self.requests.retain_objective_handoff(approval_id,
-                principal.authentication_evidence_hash, signed_envelope, now=now)
-            try:
-                self.native_boundary.admit(proposal=proposal, signed_envelope=signed_envelope)
-            except PermissionError:
-                self.requests.finish_objective_handoff(approval_id,
-                    principal.authentication_evidence_hash, state="rejected", now=self.clock())
-                raise
-            except (OSError, TimeoutError, sqlite3.OperationalError):
+        handoff = native and decision == "approve"
+        if handoff and pending.status is not ApprovalRequestStatus.PENDING:
+            raise PermissionError("native approval is no longer pending")
+        digest = principal.authentication_evidence_hash
+        # Keep the original signed snapshot separate from mutable callback data.
+        evidence = json.loads(token)
+        with (self.requests.objective_handoff(approval_id, digest, evidence, now=now)
+              if handoff else nullcontext(True)) as claimed:
+            if not claimed:
                 return self._native_handoff_pending(approval_id)
-        # Store the actual non-bearer signed decision as well as its digest, so a
-        # restarted worker re-verifies cryptography instead of trusting an audit label.
-        self.requests.store_transport_evidence(principal.authentication_evidence_hash, signed_envelope)
-        try:
-            result = self.service.handle_response(
-                token=token, payload={'approval_id': approval_id, 'decision': decision,
-                    'organization_id': original.organization_id,
-                    'channel_response_id': channel_response_id},
-                original_request=original, proposal=proposal, decided_at=now, now=now,
-            )
-        except (PermissionError, OSError, TimeoutError, sqlite3.OperationalError) as exc:
-            if not native or decision != "approve":
+            if handoff:
+                try:
+                    if approvals.get(approval_id) != pending:
+                        raise PermissionError("native approval changed before admission")
+                    self.evidence_verifier.require_fresh(parsed)
+                    if self.clock() >= min(pending.expires_at, proposal.scope.expires_at):
+                        raise PermissionError("native approval scope expired")
+                    self.native_boundary.admit(proposal=proposal, signed_envelope=json.loads(token))
+                    if self.requests.transport_evidence(digest) != evidence:
+                        raise PermissionError("retained native evidence changed during admission")
+                    if self.clock() >= proposal.scope.expires_at:
+                        raise PermissionError("native approval scope expired")
+                except PermissionError:
+                    self.requests.finish_objective_handoff(approval_id, digest, state="rejected", now=self.clock())
+                    raise
+                except (OSError, TimeoutError, sqlite3.OperationalError):
+                    return self._native_handoff_pending(approval_id)
+            else:
+                self.requests.store_transport_evidence(digest, evidence)
+            try:
+                result = self.service.handle_response(
+                    token=token, payload={'approval_id': approval_id, 'decision': decision,
+                        'organization_id': original.organization_id,
+                        'channel_response_id': channel_response_id},
+                    original_request=original, proposal=proposal, decided_at=now, now=self.clock(),
+                )
+            except ValueError:
+                # A concurrent denial or expiry may win the canonical compare-and-set.
+                # Close only this scheduling pointer. Never infer success from an error.
+                current = approvals.get(approval_id) if handoff else None
+                if current is not None and current.status in (
+                        ApprovalRequestStatus.DENIED, ApprovalRequestStatus.CHANGES_REQUESTED,
+                        ApprovalRequestStatus.CANCELLED, ApprovalRequestStatus.EXPIRED):
+                    self.requests.finish_objective_handoff(approval_id, digest, state="rejected", now=self.clock())
                 raise
-            recovered = self._recover_native_recorded_decision(
-                approval_id, principal.authentication_evidence_hash)
-            if recovered is not None:
-                return recovered
-            if isinstance(exc, PermissionError):
+            except (PermissionError, OSError, TimeoutError, sqlite3.OperationalError) as exc:
+                if not handoff:
+                    raise
+                recovered = self._recover_native_recorded_decision(approval_id, digest)
+                if recovered is not None:
+                    return recovered
+                if isinstance(exc, PermissionError):
+                    self.requests.finish_objective_handoff(approval_id,
+                        digest, state="rejected", now=self.clock())
+                    raise
+                return self._native_handoff_pending(approval_id)
+            accepted = result.accepted_approval
+            if handoff:
+                if accepted.status != "approved":
+                    self.requests.finish_objective_handoff(approval_id,
+                        digest, state="rejected", now=self.clock())
+                    raise PermissionError("native canonical approval was not accepted")
                 self.requests.finish_objective_handoff(approval_id,
-                    principal.authentication_evidence_hash, state="rejected", now=self.clock())
-                raise
-            return self._native_handoff_pending(approval_id)
-        accepted = result.accepted_approval
-        if native and decision == "approve":
-            if accepted.status != "approved":
-                self.requests.finish_objective_handoff(approval_id,
-                    principal.authentication_evidence_hash, state="rejected", now=self.clock())
-                raise PermissionError("native canonical approval was not accepted")
-            self.requests.finish_objective_handoff(approval_id,
-                principal.authentication_evidence_hash, state="recorded", now=self.clock())
+                    digest, state="recorded", now=self.clock())
         if accepted.status != 'approved':
             text = ('Changes requested. The plan was not executed.'
                     if accepted.status == 'changes_requested' else 'Denied. The plan was not executed.')
