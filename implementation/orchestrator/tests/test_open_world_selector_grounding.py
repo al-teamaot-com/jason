@@ -1,17 +1,26 @@
 import json
+from datetime import datetime, timezone
 from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 
+from connectors.autotask.capability_manifest import build_autotask_manifest
+from connectors.datto_rmm.capability_manifest import build_datto_rmm_manifest
 from connectors.datto_rmm.connector import DattoRmmConnector
+from kernel.capabilities import CapabilityRegistryService, InMemoryCapabilityRegistry
+from kernel.execution_providers import (
+    ExecutionProviderRegistryService, InMemoryExecutionProviderRegistry,
+    ProviderApproval, ProviderHealth, ProviderLifecycle,
+)
+from orchestrator.open_world_discovery import OpenWorldResourceDiscovery
 from orchestrator.governed_schema_probe import GovernedSchemaProbe
 from orchestrator.open_world_enrichment import OpenWorldCatalogEnricher
 from orchestrator.open_world_evidence_materialization import OpenWorldEvidenceMaterializer
 from orchestrator.open_world_execution import OpenWorldExecutionCoordinator, OpenWorldExecutionError
 from orchestrator.provider_read_argument_adapter import adapt_autotask_arguments
-from orchestrator.provider_read_capability_catalog import SERVICE_SERVICE_BUNDLE_SEARCH
-from orchestrator.resource_capability_catalog import MANAGEMENT_SITE_SEARCH
+from orchestrator.provider_read_capability_catalog import SERVICE_SERVICE_BUNDLE_SEARCH, register_provider_read_foundation
+from orchestrator.resource_capability_catalog import MANAGEMENT_SITE_SEARCH, register_endpoint_resource_foundation
 
 from orchestrator.dynamic_conversation_intent import (
     GroundedConversationIntentBuilder,
@@ -24,7 +33,7 @@ from orchestrator.governed_query import (
     DeterministicGovernedQueryEngine, GovernedQueryPlan, QueryField, QueryLiteral, QueryPredicate, QueryProjection,
 )
 from orchestrator.open_world_query_planning import (
-    OpenWorldQueryPlan,
+    OpenWorldQueryPlan, OpenWorldQueryPlanner,
     OpenWorldQuerySource,
 )
 from orchestrator.open_world_schema import (
@@ -645,28 +654,43 @@ def test_rejected_only_candidate_still_fails_closed():
         )
 
 
-def search_resource(capability):
+def search_resources(capability):
+    caps = CapabilityRegistryService(registry=InMemoryCapabilityRegistry())
+    providers = ExecutionProviderRegistryService(registry=InMemoryExecutionProviderRegistry())
     site = capability == MANAGEMENT_SITE_SEARCH
-    return replace(
-        resource(collection_supported=not site),
-        provider_id="datto_rmm" if site else "autotask",
-        resource_type="management_site" if site else "service_bundle",
-        capability_name=capability,
-        selector_keys=("name", "site", "site_id") if site else
-                      ("name", "resource_id", "filters", "page_size", "after_resource_id"),
-        fields=(),
-    )
+    register = register_endpoint_resource_foundation if site else register_provider_read_foundation
+    register(capabilities=caps, providers=providers, now=datetime.now(timezone.utc))
+    manifest = build_datto_rmm_manifest() if site else build_autotask_manifest()
+    provider = replace(providers.get(manifest.provider_id), lifecycle_status=ProviderLifecycle.AVAILABLE,
+                       approval_status=ProviderApproval.APPROVED, health_status=ProviderHealth.HEALTHY)
+    broker = SimpleNamespace(list_integrations=lambda: (SimpleNamespace(
+        operational=True, provider_id=provider.provider_id, resources=manifest.resources),))
+    catalog = OpenWorldResourceDiscovery(
+        capabilities=caps, providers=SimpleNamespace(list_all=lambda: (provider,)), broker=broker,
+    ).discover()
+    return tuple(r for r in catalog.resources if r.capability_name == capability)
 
 
-def ground_search(item, *pairs):
+def search_resource(capability):
+    return next(r for r in search_resources(capability) if r.resource_type in ("service_bundle", "management_site"))
+
+
+def ground_search(item, *pairs, verified=False):
     client = BindingClient({"bindings": [
         {"argument": key, "source_type": "literal", "source_id": None, "literal": value}
         for key, value in pairs
     ]})
+    ctx = context()
+    if verified:
+        entity = ConversationEntity(ref="bundle-1", kind="service_bundle", canonical_id="17",
+                                    display_name="North", provenance="verified evidence")
+        ctx = replace(ctx, entities=(entity,), active_entity_refs={"service_bundle": entity.ref})
+        client.proposal = {"bindings": [{"argument": "resource_id", "source_type": "entity",
+                                         "source_id": "bundle-1:canonical_id", "literal": None}]}
     resolver = OpenWorldGroundedSelectorResolver(GroundedConversationIntentBuilder(client=client))
     grounded = resolver.ground(
         human_text="Find North or Missing or 17",
-        context=context(), catalog=OpenWorldResourceCatalog(resources=(item,)),
+        context=ctx, catalog=OpenWorldResourceCatalog(resources=(item,)),
     )
     return resolver, grounded
 
@@ -685,6 +709,7 @@ def search_plan(item):
 @pytest.mark.parametrize("capability,key,value,expected", [
     (MANAGEMENT_SITE_SEARCH, "name", "North", [17]),
     (MANAGEMENT_SITE_SEARCH, "name", "Missing", []),
+    (MANAGEMENT_SITE_SEARCH, "site", "North", [17]),
     (MANAGEMENT_SITE_SEARCH, "site_id", "17", [17]),
     (SERVICE_SERVICE_BUNDLE_SEARCH, "name", "North", [17]),
     (SERVICE_SERVICE_BUNDLE_SEARCH, "name", "Missing", []),
@@ -692,7 +717,7 @@ def search_plan(item):
 ])
 def test_grounded_filter_reaches_probe_and_query_unchanged(capability, key, value, expected):
     item = search_resource(capability)
-    resolver, grounded = ground_search(item, (key, value))
+    resolver, grounded = ground_search(item, (key, value), verified=key == "resource_id")
     calls = []
     rows = [{"id": 17, "name": "North"}, {"id": 28, "name": "South"}]
 
@@ -718,10 +743,20 @@ def test_grounded_filter_reaches_probe_and_query_unchanged(capability, key, valu
     catalog = OpenWorldCatalogEnricher(GovernedSchemaProbe()).enrich(
         catalog=grounded.catalog, executor=executor, selector_references=grounded.enrichment_selectors,
     )
-    if expected:
-        assert {f.path for f in catalog.resources[0].fields} >= {"id", "name"}
+    # A successful empty probe must still be plannable. Only the model response is a fixture.
+    fields = ("id", "name")
+    proposal = {
+        "sources": [{"alias": "rows", "resource_handle": item.resource_handle,
+                     "field_paths": list(fields), "selector_reference": None}],
+        "projections": [{"name": field, "expression": {"kind": "field", "source": "rows",
+                                                        "field_path": field}} for field in fields],
+        "answer_mode": "table",
+    }
+    planned = OpenWorldQueryPlanner(client=BindingClient(proposal)).plan(
+        human_text=f"Find {value}", catalog=catalog,
+    )
     plan = resolver.bind_plan(
-        plan=search_plan(item), catalog=catalog, selectors_by_handle=grounded.selectors_by_handle,
+        plan=planned, catalog=catalog, selectors_by_handle=grounded.selectors_by_handle,
     )
     result = OpenWorldExecutionCoordinator(
         OpenWorldEvidenceMaterializer(), DeterministicGovernedQueryEngine(),
@@ -741,6 +776,24 @@ def test_grounded_filter_reaches_probe_and_query_unchanged(capability, key, valu
 def test_rejected_bundle_filter_cannot_become_a_broad_read(pairs):
     with pytest.raises(OpenWorldSelectorGroundingError):
         ground_search(search_resource(SERVICE_SERVICE_BUNDLE_SEARCH), *pairs)
+
+
+def test_rejected_id_cannot_be_retried_as_an_unfiltered_alias():
+    aliases = search_resources(SERVICE_SERVICE_BUNDLE_SEARCH)
+    assert {r.resource_type for r in aliases} == {"catalog_item", "service_bundle"}
+    assert all(dict(r.selector_source_policy)["resource_id"] == "verified_entity_only" for r in aliases)
+    client = BindingClient({"bindings": [{"argument": "resource_id", "source_type": "literal",
+                                          "source_id": None, "literal": "17"}]})
+
+    def bind(**kw):
+        return client.complete(**kw) if not client.calls else {"bindings": []}
+
+    resolver = OpenWorldGroundedSelectorResolver(GroundedConversationIntentBuilder(
+        client=SimpleNamespace(complete=bind),
+    ))
+    with pytest.raises(OpenWorldSelectorGroundingError):
+        resolver.ground(human_text="find 17", context=context(),
+                        catalog=OpenWorldResourceCatalog(resources=aliases))
 
 
 def test_unfiltered_bundle_catalog_still_available():
