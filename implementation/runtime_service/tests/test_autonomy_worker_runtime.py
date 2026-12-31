@@ -7302,3 +7302,278 @@ def test_retiring_four_gai_notification_slots_allows_new_ticket_admission(
     )
     assert reads.notification_history_reads == 0
     store.close()
+
+
+@pytest.mark.parametrize("deny", [False, True])
+def test_waiting_device_rechecks_are_bounded_fair_and_failure_isolated(tmp_path, monkeypatch, deny):
+    store = SQLiteOperationalWorkStore(tmp_path / "worker.sqlite3")
+    base = _owned_device_candidate(status_label="Waiting Device Access")
+    rows = []
+    for i in range(5):
+        ticket_id = 140933 + i
+        context = dict(base.context, id=ticket_id, ticketNumber=f"T20260925.{i:04}")
+        if deny and i == 0:
+            context["_jason_source_status_label"] = "In Progress"
+        rows.append(replace(base, resource_id=str(ticket_id), context=context))
+        store.put(OperationalWork(
+            ticket_id=ticket_id, ticket_number=context["ticketNumber"],
+            title=context["title"], playbook_id="datto_edr_av", source_queue="Jason",
+            company_id=507, configuration_item_id=1583, device_uid=f"device-{i}",
+            hostname=f"PC-{i}", phase="waiting_device_access:health_wait",
+            last_reason="endpoint offline", updated_at=f"2026-09-25T00:00:0{i}+00:00",
+        ))
+
+    class DeniedActions(Actions):
+        def execute(self, scope, capability, arguments):
+            if deny and capability == "service.ticket.update":
+                raise PermissionError("synthetic governance denial")
+            return super().execute(scope, capability, arguments)
+
+    checked = []
+    worker = OperationalAutonomyMaintenance(
+        queue_source=SimpleNamespace(reconcile_candidates=lambda: tuple(reversed(rows))),
+        reads=OfflineReads(), actions=DeniedActions(), store=store,
+        promotion_store=PromotionStore(), max_active_work_items=2,
+        interval_seconds=30, max_candidate_evaluations_per_scan=2,
+        monotonic=iter((0.,31.,62.)).__next__,
+    )
+    original = worker._device_access_state
+    monkeypatch.setattr(worker, "_device_access_state",
+                        lambda work: (checked.append(work.ticket_id), original(work))[1])
+    worker.tick()
+    assert checked == ([140934] if deny else [140934,140933])
+    assert store.latest_scan().evaluated == 5
+    assert store.latest_scan().waiting_device == 5
+    assert store.get(140937).updated_at == "2026-09-25T00:00:04+00:00"
+    activity_before = {i: store.ticket_activity(i) for i in range(140933,140938)}
+    store.close()
+    store = SQLiteOperationalWorkStore(tmp_path / "worker.sqlite3")
+    worker.store = store
+    assert {i: store.ticket_activity(i) for i in range(140933,140938)} == activity_before
+    checked.clear()
+    worker.tick()
+    assert set(checked) == {140935,140936}
+    assert store.latest_scan().evaluated == 5
+    checked.clear()
+    worker.tick()
+    assert 140937 in checked and len(checked) <= 2
+    assert all(store.classification_state(i) == "waiting_device_access" for i in range(140933,140938))
+    store.close()
+
+
+@pytest.mark.parametrize("result", ["denied", "unverified"])
+def test_waiting_device_resume_requires_verified_status_and_keeps_scan_alive(tmp_path, result):
+    store = SQLiteOperationalWorkStore(tmp_path / "worker.sqlite3")
+    item = _owned_device_candidate(status_label="Waiting Device Access")
+    store.put(OperationalWork(
+        ticket_id=140933, ticket_number=item.context["ticketNumber"],
+        title=item.context["title"], playbook_id="datto_edr_av", source_queue="Jason",
+        company_id=507, configuration_item_id=1583, device_uid="device-uid-1",
+        hostname="PC-1", phase="waiting_device_access:health_wait",
+        job_uid="retained-job", last_reason="offline",
+    ))
+
+    class FailResume(Actions):
+        def execute(self, scope, capability, arguments):
+            if capability == "service.ticket.update":
+                assert arguments["payload"] == {"id": 140933, "status": "In Progress"}
+                if result == "denied":
+                    raise PermissionError("synthetic denial")
+                return {"data": {"jasonVerification": {"readbackVerified": False}}}
+            pytest.fail(f"Unexpected action {capability}")
+
+    worker = OperationalAutonomyMaintenance(
+        queue_source=QueueSource(item), reads=Reads(), actions=FailResume(), store=store,
+        promotion_store=PromotionStore(), max_active_work_items=2, interval_seconds=30,
+    )
+    worker.tick()
+    current = store.get(140933)
+    assert current.phase == "waiting_device_access:health_wait"
+    assert current.job_uid == "retained-job"
+    assert store.latest_scan().evaluated == 1
+    assert store.latest_scan().waiting_device == 1
+    store.close()
+
+
+@pytest.mark.parametrize("result", ["denied", "unverified"])
+def test_multiple_denied_waiting_and_legacy_statuses_do_not_abort_other_ticket(tmp_path, result):
+    store = SQLiteOperationalWorkStore(tmp_path / "worker.sqlite3")
+    base = _owned_device_candidate()
+    waits = [
+        ("waiting_patch_approval", "In Progress", "vulscan", "pending owner"),
+        ("waiting_patch_window", "In Progress", "vulscan", "pending window"),
+        ("waiting_recheck:health_wait", "On Hold", "datto_edr_av", "scheduled check"),
+        ("escalated", "Human Review", BACKUPIQ_SCOPE.playbook_id, "inactive/offline endpoint"),
+    ]
+    rows = []
+    for index, (phase, status, playbook, reason) in enumerate(waits, start=1):
+        tid = 140933 + index
+        ctx = dict(base.context, id=tid, ticketNumber=f"T20260925.{index:04}",
+                   _jason_source_status_label=status)
+        rows.append(replace(base, resource_id=str(tid), context=ctx))
+        store.put(OperationalWork(
+            ticket_id=tid, ticket_number=ctx["ticketNumber"], title=ctx["title"],
+            playbook_id=playbook, source_queue="Jason", company_id=507,
+            configuration_item_id=1583, device_uid="device-uid-1", hostname="PC-1",
+            phase=phase, job_uid=f"retained-{index}", component_uid="retained-component",
+            last_reason=reason, updated_at="2026-09-25T00:00:00+00:00",
+        ))
+    rows.append(candidate())
+    denied_ids = {140934,140935,140936,140937}
+    class SelectiveActions(Actions):
+        def execute(self, scope, capability, arguments):
+            if capability == "service.ticket.update" and arguments["payload"]["id"] in denied_ids:
+                if result == "denied":
+                    raise PermissionError("synthetic per-ticket denial")
+                return {"data": {"jasonVerification": {"readbackVerified": False}}}
+            return super().execute(scope, capability, arguments)
+    actions=SelectiveActions()
+    worker=OperationalAutonomyMaintenance(
+        queue_source=SimpleNamespace(reconcile_candidates=lambda: tuple(rows)),
+        reads=Reads(), actions=actions, store=store, promotion_store=PromotionStore(),
+        max_active_work_items=2, interval_seconds=30, monotonic=iter((0.,31.)).__next__,
+    )
+    # Previous verified status cache may disagree with the fresh PSA row.
+    # It must never allow a phase transition after a denied/unverified write.
+    worker._ticket_status_cache.update({140934:"Waiting Patch Approval",140935:"On Hold",
+                                        140936:"In Progress",140937:"In Progress"})
+    worker.tick()
+    scan=store.latest_scan()
+    assert scan.evaluated==5 and scan.governance_blocked==4 and scan.selected==1
+    assert actions.jobs==1 and store.get(140933).phase=="health_wait"
+    for index,(phase,_,_,_) in enumerate(waits,start=1):
+        tid=140933+index
+        work=store.get(tid)
+        assert work.phase==phase and work.job_uid==f"retained-{index}"
+        assert work.component_uid=="retained-component"
+        assert store.classification_state(tid)=="governance_blocked"
+    store.close()
+
+
+def test_notification_reconciliation_failure_cools_down_and_preserves_history(tmp_path, monkeypatch):
+    store=SQLiteOperationalWorkStore(tmp_path / "worker.sqlite3")
+    item=_owned_device_candidate(status_label="On Hold")
+    work=OperationalWork(
+        ticket_id=140933,ticket_number=item.context["ticketNumber"],title=item.context["title"],
+        playbook_id="datto_edr_av",source_queue="Jason",company_id=507,
+        configuration_item_id=1583,device_uid="device-uid-1",hostname="PC-1",
+        phase="waiting_recheck:health_wait",job_uid="retained",last_reason="scheduled",
+        updated_at="2026-09-25T00:00:00+00:00",
+    )
+    store.put(work)
+    attempts=[]
+    class FailedRead(Reads):
+        def execute(self, capability, arguments):
+            if capability == "service.ticket.search":
+                attempts.append(int(arguments["resource_id"]))
+                raise PermissionError("synthetic read denial")
+            return super().execute(capability,arguments)
+    worker=OperationalAutonomyMaintenance(queue_source=QueueSource(item),reads=FailedRead(),
+        actions=Actions(),store=store,promotion_store=PromotionStore(),interval_seconds=30)
+    def failed_diagnostics(*args,**kwargs):raise RuntimeError("synthetic diagnostic append failure")
+    monkeypatch.setattr(worker,"_audit_diagnostic",failed_diagnostics)
+    before=store.ticket_activity(140933)
+    worker._reconcile_completed_notification_blocks()
+    assert attempts==[140933] and store.get(140933)==work
+    store.close()
+    store=SQLiteOperationalWorkStore(tmp_path / "worker.sqlite3")
+    worker.store=store
+    worker._reconcile_completed_notification_blocks()
+    assert attempts==[140933] and store.ticket_activity(140933)==before
+    # Explicitly age only the scheduler observation; do not alter last state evidence.
+    with store._connection:
+        store._connection.execute("UPDATE autonomy_operational_work SET last_waiting_recheck_at=? WHERE ticket_id=?",
+                                  ("2026-09-25T00:00:00+00:00",140933))
+    worker._reconcile_completed_notification_blocks()
+    assert attempts==[140933,140933] and store.get(140933)==work
+    store.close()
+
+
+@pytest.mark.parametrize("result", ["denied", "unverified"])
+def test_denied_admission_status_preserves_deferred_identity_and_other_work(tmp_path, monkeypatch, result):
+    from jason_runtime.autonomy_worker_runtime import DeviceAccessDeferred
+    store=SQLiteOperationalWorkStore(tmp_path / "worker.sqlite3")
+    item=_owned_device_candidate()
+    ctx=dict(item.context,id=140934,ticketNumber="T20260925.9998")
+    deferred=replace(item,resource_id="140934",context=ctx,urgent=True)
+    work=OperationalWork(ticket_id=140934,ticket_number=ctx["ticketNumber"],title=ctx["title"],
+        playbook_id="datto_edr_av",source_queue="Jason",company_id=507,configuration_item_id=1583,
+        device_uid="device-uid-1",hostname="PC-1",phase="claim",last_reason="offline")
+    class SelectiveActions(Actions):
+        def execute(self, scope, capability, arguments):
+            if capability=="service.ticket.update" and arguments["payload"]["id"]==140934:
+                if result=="denied":raise PermissionError("synthetic waiting status denial")
+                return {"data":{"jasonVerification":{"readbackVerified":False}}}
+            return super().execute(scope,capability,arguments)
+    actions=SelectiveActions()
+    worker=OperationalAutonomyMaintenance(
+        queue_source=SimpleNamespace(reconcile_candidates=lambda:(deferred,candidate())),
+        reads=Reads(),actions=actions,store=store,promotion_store=PromotionStore(),
+        max_active_work_items=2,interval_seconds=30)
+    original=worker._admit
+    def selective(item,scope):
+        if item.resource_id=="140934":
+            raise DeviceAccessDeferred(work=work,reason="Endpoint is not currently online")
+        return original(item,scope)
+    monkeypatch.setattr(worker,"_admit",selective)
+    worker.tick()
+    assert store.get(140934).phase=="waiting_device_access:claim"
+    assert store.get(140934).device_uid==work.device_uid
+    assert store.classification_state(140934)=="governance_blocked"
+    assert store.latest_scan().evaluated==2 and store.latest_scan().selected==1
+    assert actions.jobs==1 and store.get(140933).phase=="health_wait"
+    store.close()
+
+
+@pytest.mark.parametrize("deny_note", [False, True])
+def test_block_preserves_unverified_job_evidence_regardless_of_note(tmp_path, deny_note):
+    store=SQLiteOperationalWorkStore(tmp_path / "worker.sqlite3")
+    item=_owned_device_candidate()
+    work=OperationalWork(ticket_id=140933,ticket_number=item.context["ticketNumber"],
+        title=item.context["title"],playbook_id="datto_edr_av",source_queue="Jason",
+        company_id=507,configuration_item_id=1583,device_uid="device-uid-1",
+        hostname="PC-1",phase="health_wait",job_uid="retained",component_uid="component")
+    class DeniedNote(Actions):
+        def execute(self,scope,capability,arguments):
+            if capability=="service.ticket.note.create" and deny_note:raise PermissionError("synthetic note denial")
+            return super().execute(scope,capability,arguments)
+    worker=OperationalAutonomyMaintenance(queue_source=QueueSource(item),reads=Reads(),
+        actions=DeniedNote(),store=store,promotion_store=PromotionStore(),interval_seconds=30)
+    store.put(work)
+    # An existing job requires a verified outcome. A denied read cannot
+    # be treated as terminal even when the explanatory note succeeds.
+    def denied_job_advance(*args):raise PermissionError("synthetic job read denied")
+    worker._advance=denied_job_advance
+    worker.tick()
+    current=store.get(140933)
+    assert current.phase=="blocked" and current.job_uid=="retained"
+    assert current.component_uid=="component"
+    # Fresh source-version changes cannot release a retained job for re-admission.
+    worker.queue_source=QueueSource(replace(item,source_version="new-psa-version"))
+    worker.request_reconcile("synthetic source changed")
+    worker.tick()
+    assert store.get(140933).phase=="blocked" and store.get(140933).job_uid=="retained"
+    assert store.classification_state(140933)=="governance_blocked"
+    assert worker.actions.jobs==0
+    assert store.latest_scan().evaluated==1
+    store.close()
+
+
+@pytest.mark.parametrize("status", ["In Progress", "Waiting Device Access"])
+def test_mismatched_deferred_work_never_writes_other_ticket(tmp_path, status):
+    from jason_runtime.autonomy_worker_runtime import DeviceAccessDeferred, EDR_SCOPE
+    store=SQLiteOperationalWorkStore(tmp_path / "worker.sqlite3")
+    item=_owned_device_candidate(status_label=status)
+    other=OperationalWork(ticket_id=140999,ticket_number="T20260925.9998",title="Other",
+        playbook_id="datto_edr_av",source_queue="Jason",company_id=507,configuration_item_id=1583,
+        device_uid="device-uid-1",hostname="PC-1",phase="health_wait",job_uid="other-job",
+        updated_at="2026-09-25T00:00:00+00:00")
+    store.put(other)
+    actions=Actions()
+    worker=OperationalAutonomyMaintenance(queue_source=QueueSource(item),reads=Reads(),
+        actions=actions,store=store,promotion_store=PromotionStore(),interval_seconds=30)
+    error=DeviceAccessDeferred(work=other,reason="endpoint is not currently online")
+    assert worker._record_admission_failure_isolated(item,EDR_SCOPE,error) is False
+    assert store.get(140933) is None and store.get(140999)==other
+    assert actions.calls==[]
+    store.close()
