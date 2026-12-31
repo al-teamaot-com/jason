@@ -579,16 +579,18 @@ def test_source_fence_contract_matches_the_actual_successor_loop_and_denies_drif
         j.validate_ticket_loop(changed)
 
 
-def test_bounded_waiting_successor_preserves_exact_reviewed_predecessor_contracts():
+def test_failure_isolation_successor_preserves_exact_reviewed_predecessor_contracts():
     source = current_loop_source()
     assert j.validate_ticket_loop(source)["contract_sha256"] == (
-        "cafa39baefdbafd4ab957e3eaf6ae7fa4804c394343db8b43ab38b0078ec12c7")
+        "e8834c747ec81b2f691b2a449d2c87cb23941ab9acf0a9352c367c18fe216f6b")
     assert j.LOOP_CONTRACTS == frozenset({
         "f3f7f29617f23df951dcab6fe353c9dd807f1b8d87377b65f97c6708a10a5a19",
         "21ceaddae1bd8a648c071b76453e77e4d321c6aa6f27fcfe7cf9e3482128e6a5",
         "0f736b062a10c72ceda687f799985062ceb1ecaac7b48ab088822f54a13d597a",
         "cafa39baefdbafd4ab957e3eaf6ae7fa4804c394343db8b43ab38b0078ec12c7",
         "1a5700deb9bc0b6a4680f851677c879a5af13f68171fccc8b2a1c7c9f761c786",
+        "e8834c747ec81b2f691b2a449d2c87cb23941ab9acf0a9352c367c18fe216f6b",
+        "2f4ca9b26a50dee945b3429be1970dc00b562c57cd42c845da3b6c5dd0036884",
     })
     # A missing local callback is no longer the exact earlier dispatcher:
     # the new wait scheduler must not be admitted in an unreviewed hybrid.
@@ -601,7 +603,7 @@ def test_bounded_waiting_successor_preserves_exact_reviewed_predecessor_contract
         j.validate_ticket_loop(previous)
 
 
-@pytest.mark.parametrize("fault", ["foreign_callback", "asynchronous_tick", "successful_failure", "unbounded_waiting_rechecks"])
+@pytest.mark.parametrize("fault", ["foreign_callback", "asynchronous_tick", "successful_failure", "unbounded_waiting_rechecks", "unisolated_denial"])
 def test_local_source_admission_successor_keeps_unknown_loop_semantics_denied(fault):
     source = current_loop_source()
     functions = source["autonomy_worker_runtime.py"]["functions"]
@@ -612,6 +614,8 @@ def test_local_source_admission_successor_keeps_unknown_loop_semantics_denied(fa
         before, after = "def tick(", "async def tick("
     elif fault == "unbounded_waiting_rechecks":
         before, after = ":min(8, self.max_candidate_evaluations_per_scan)", ":200"
+    elif fault == "unisolated_denial":
+        before, after = "except (OperationalAutonomyError, PermissionError, TimeoutError, ConnectionError) as exc:", "except TimeoutError as exc:"
     else:
         key = "SQLiteOperationalWorkStore.mark_scan_failed"
         before, after = "state='failed'", "state='completed'"
