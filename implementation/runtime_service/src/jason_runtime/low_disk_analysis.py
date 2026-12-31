@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import math
+import re
 from typing import Any, Mapping, Sequence
 
 LOW_DISK_GRACE_SECONDS = 15 * 60
@@ -66,6 +68,82 @@ SOFTWARE_DISTRIBUTION_COMMAND = (
     "(Get-ChildItem $_.FullName -File -Recurse -Force -ErrorAction SilentlyContinue | "
     "Measure-Object Length -Sum).Sum}},LastWriteTime | ConvertTo-Json -Compress"
 )
+
+
+
+def disk_trigger(title: str) -> tuple[str | None, float | None]:
+    """Extract an exact drive and configured used-space threshold from the alert."""
+    match = re.match(r"^([A-Z]:)\s+Drive\b", title, re.IGNORECASE)
+    if not match:
+        match = re.search(r"\blow disk space\b[^\r\n]*?\b([A-Z]:)(?![A-Za-z])", title, re.IGNORECASE)
+    threshold = re.search(r"\bhas passed\s+(\d+(?:\.\d+)?)\s*%\s+Used\b", title, re.IGNORECASE)
+    used = float(threshold.group(1)) if threshold else None
+    if used is not None and not 0 < used < 100:
+        used = None
+    return (match.group(1).upper() if match else None, used)
+
+
+def volume_bytes(volume: Mapping[str, Any]) -> tuple[float, float]:
+    values = (volume.get("size"), volume.get("freespace"))
+    if any(isinstance(value, bool) or not isinstance(value, (int, float)) for value in values):
+        raise ValueError("Disk capacity evidence is not numeric")
+    size, free = map(float, values)
+    if not (math.isfinite(size) and math.isfinite(free) and size > 0 and 0 <= free <= size):
+        raise ValueError("Disk capacity evidence is invalid")
+    return size, free
+
+
+def exact_open_disk_alerts(data: Mapping[str, Any], device_uid: str, drive: str) -> list[Mapping[str, Any]]:
+    """Classify an exhaustive, device-scoped Datto open-alert response.
+
+    Datto supplies perf_disk_usage_ctx, diskName and alertSourceInfo, not a
+    display title containing 'low disk'. Missing or incomplete evidence is
+    unknown, never an empty (healthy) alert set.
+    """
+    items = data.get("items", data.get("alerts"))
+    if not isinstance(items, list):
+        raise ValueError("Open-alert response has no valid collection")
+    if "bounded" in data and data["bounded"] is not False:
+        raise ValueError("Open-alert response is bounded or has invalid completeness evidence")
+    for key in ("totalCount", "count", "item_count_returned"):
+        if key in data and (type(data[key]) is not int or data[key] != len(items)):
+            raise ValueError("Open-alert counts conflict")
+    page = data.get("pageDetails")
+    if "pageDetails" in data and not isinstance(page, Mapping):
+        raise ValueError("Open-alert pagination metadata is malformed")
+    if isinstance(page, Mapping):
+        total = page.get("totalCount")
+        if (type(total) is not int or total != len(items)
+            or page.get("nextPageUrl") or page.get("prevPageUrl")
+            or ("count" in page and (type(page["count"]) is not int or page["count"] != len(items)))):
+            raise ValueError("Open-alert response is incomplete")
+    elif data.get("bounded") is not False:
+        raise ValueError("Open-alert completeness is not established")
+    result = []
+    identities = set()
+    for item in items:
+        if not isinstance(item, Mapping):
+            raise ValueError("Malformed open-alert record")
+        context = item.get("alertContext")
+        if (not isinstance(context, Mapping) or not isinstance(context.get("@class"), str)
+            or not context["@class"].strip()):
+            raise ValueError("Open-alert context is missing or malformed")
+        source = item.get("alertSourceInfo")
+        if not isinstance(source, Mapping) or source.get("deviceUid") != device_uid:
+            raise ValueError("Open-alert device identity does not match")
+        if item.get("resolved") is not False or not isinstance(item.get("alertUid"), str) or not item["alertUid"].strip():
+            raise ValueError("Open-alert identity or state is invalid")
+        if item["alertUid"] in identities:
+            raise ValueError("Open-alert collection contains a duplicate alert identity")
+        identities.add(item["alertUid"])
+        if context["@class"] != "perf_disk_usage_ctx":
+            continue
+        volume = context.get("diskName")
+        if not isinstance(volume, str) or not re.fullmatch(r"[A-Za-z]:", volume):
+            raise ValueError("Disk alert volume is missing or malformed")
+        if volume.upper() == drive.upper():
+            result.append(item)
+    return result
 
 
 def parse_json_records(stdout: Any) -> list[dict[str, Any]]:
