@@ -116,6 +116,14 @@ else
   fi
 fi
 
+# Reject caller assignments before passing through any deployment arguments.
+for argument in "$@"; do
+  if [[ "$argument" == *JASON_UNIVERSAL_QUERY_ENABLED=* ]]; then
+    echo "DENIED: universal query activation is source-bound" >&2
+    exit 2
+  fi
+done
+
 # Source-bound universal/open-world query activation. The candidate source is
 # authoritative; there is no host-only enable override. Rollback always disables
 # the capability because the prior production revision did not carry this profile.

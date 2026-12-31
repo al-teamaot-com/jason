@@ -155,18 +155,17 @@ class OpenWorldTeamsQueryFlow:
             base_catalog = self.discovery.discover()
 
             if self.provider_ids is not None:
-                # The orchestrator resolves capabilities, not model-selected
-                # providers. Exclude any capability with multiple destinations.
+                # Discovery hides pilot providers that resolution may still use.
+                # Require a unique registered destination before any probe.
                 owners: dict[str, set[str]] = {}
-                for item in base_catalog.resources:
-                    owners.setdefault(item.capability_name, set()).add(item.provider_id)
+                for provider in self.discovery.providers.list_all():
+                    for capability in provider.capabilities:
+                        owners.setdefault(capability, set()).add(provider.provider_id)
                 base_catalog = replace(base_catalog, resources=tuple(
                     item for item in base_catalog.resources
                     if item.provider_id in self.provider_ids
-                    and len(owners[item.capability_name]) == 1
+                    and owners.get(item.capability_name) == {item.provider_id}
                 ))
-                if not base_catalog.resources:
-                    raise OpenWorldUnsupportedInformation("No eligible reader resources")
 
             stage = "classification"
 

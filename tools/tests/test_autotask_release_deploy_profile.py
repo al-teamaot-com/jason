@@ -266,7 +266,7 @@ def test_staff_note_source_activation_preflight(lab,path,_,__):
 
 
 def _universal_query_source_preflight(lab, *, declared="aot-internal-read-v1",
-                                      rollback=False, malformed=False, missing=False):
+                                      rollback=False, malformed=False, missing=False, arguments=()):
     """Execute the real runtime deployment preflight only; never deploy."""
     root, bins = lab
     path = "infrastructure/jason-runtime/production-deploy.sh"
@@ -300,7 +300,7 @@ def _universal_query_source_preflight(lab, *, declared="aot-internal-read-v1",
     if rollback:
         env["JASON_RUNTIME_PRODUCTION_IMAGE"] = "jason-runtime:rollback-current"
     return subprocess.run(
-        ["bash", str(script)], cwd=root, env=env, text=True,
+        ["bash", str(script), *arguments], cwd=root, env=env, text=True,
         capture_output=True, check=False, timeout=12,
     )
 
@@ -333,3 +333,13 @@ def test_universal_query_activation_profile_fails_closed(lab):
 def test_runtime_deploy_injects_reviewed_universal_query_state():
     source = (ROOT / "infrastructure/jason-runtime/production-deploy.sh").read_text()
     assert '--set-env "JASON_UNIVERSAL_QUERY_ENABLED=$UNIVERSAL_QUERY_ENABLED"' in source
+
+
+@pytest.mark.parametrize("rollback", [False, True])
+@pytest.mark.parametrize("option", ["--set-env", "--set-env=", "--set-e="])
+def test_query_switch_cannot_be_reassigned_by_caller(lab, rollback, option):
+    value = "JASON_UNIVERSAL_QUERY_ENABLED=" + ("true" if rollback else "false")
+    args = [option + value] if option.endswith("=") else [option, value]
+    result = _universal_query_source_preflight(lab, rollback=rollback, arguments=args)
+    assert result.returncode != 0 and "source-bound" in result.stderr
+    assert "UNIVERSAL_QUERY_RESULT=" not in result.stdout
