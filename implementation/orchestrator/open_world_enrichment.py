@@ -17,6 +17,7 @@ from .governed_schema_probe import (
 from .open_world_schema import (
     DiscoveredResourceSchema,
     OpenWorldResourceCatalog,
+    SelectorReference,
 )
 from .query_source_discovery import (
     QuerySourceContribution,
@@ -32,10 +33,7 @@ class OpenWorldCatalogEnricher:
         *,
         catalog: OpenWorldResourceCatalog,
         executor,
-        selector_references: dict[
-            str,
-            str,
-        ] | None = None,
+        selector_references: dict[str, SelectorReference] | None = None,
         resource_handles: frozenset[str] | None = None,
     ) -> OpenWorldResourceCatalog:
         selectors = (

@@ -1,3 +1,18 @@
+import json
+from dataclasses import replace
+from types import SimpleNamespace
+
+import pytest
+
+from connectors.datto_rmm.connector import DattoRmmConnector
+from orchestrator.governed_schema_probe import GovernedSchemaProbe
+from orchestrator.open_world_enrichment import OpenWorldCatalogEnricher
+from orchestrator.open_world_evidence_materialization import OpenWorldEvidenceMaterializer
+from orchestrator.open_world_execution import OpenWorldExecutionCoordinator, OpenWorldExecutionError
+from orchestrator.provider_read_argument_adapter import adapt_autotask_arguments
+from orchestrator.provider_read_capability_catalog import SERVICE_SERVICE_BUNDLE_SEARCH
+from orchestrator.resource_capability_catalog import MANAGEMENT_SITE_SEARCH
+
 from orchestrator.dynamic_conversation_intent import (
     GroundedConversationIntentBuilder,
 )
@@ -6,7 +21,7 @@ from orchestrator.dynamic_conversation_kernel import (
     DynamicConversationContext,
 )
 from orchestrator.governed_query import (
-    GovernedQueryPlan,
+    DeterministicGovernedQueryEngine, GovernedQueryPlan, QueryField, QueryLiteral, QueryPredicate, QueryProjection,
 )
 from orchestrator.open_world_query_planning import (
     OpenWorldQueryPlan,
@@ -15,10 +30,10 @@ from orchestrator.open_world_query_planning import (
 from orchestrator.open_world_schema import (
     DiscoveredField,
     DiscoveredResourceSchema,
-    OpenWorldResourceCatalog,
+    OpenWorldResourceCatalog, OpenWorldSchemaError,
 )
 from orchestrator.open_world_selector_grounding import (
-    OpenWorldGroundedSelectorResolver,
+    OpenWorldGroundedSelectorResolver, OpenWorldSelectorGroundingError,
 )
 
 
@@ -628,3 +643,142 @@ def test_rejected_only_candidate_still_fails_closed():
         raise AssertionError(
             "a rejected sole candidate must fail closed"
         )
+
+
+def search_resource(capability):
+    site = capability == MANAGEMENT_SITE_SEARCH
+    return replace(
+        resource(collection_supported=not site),
+        provider_id="datto_rmm" if site else "autotask",
+        resource_type="management_site" if site else "service_bundle",
+        capability_name=capability,
+        selector_keys=("name", "site", "site_id") if site else
+                      ("name", "resource_id", "filters", "page_size", "after_resource_id"),
+        fields=(),
+    )
+
+
+def ground_search(item, *pairs):
+    client = BindingClient({"bindings": [
+        {"argument": key, "source_type": "literal", "source_id": None, "literal": value}
+        for key, value in pairs
+    ]})
+    resolver = OpenWorldGroundedSelectorResolver(GroundedConversationIntentBuilder(client=client))
+    grounded = resolver.ground(
+        human_text="Find North or Missing or 17",
+        context=context(), catalog=OpenWorldResourceCatalog(resources=(item,)),
+    )
+    return resolver, grounded
+
+
+def search_plan(item):
+    return OpenWorldQueryPlan(
+        sources=(OpenWorldQuerySource("rows", item.resource_handle, ("id", "name")),),
+        relational_plan=GovernedQueryPlan(
+            sources=("rows",),
+            projections=tuple(QueryProjection(k, QueryField("rows", k)) for k in ("id", "name")),
+        ),
+        answer_mode="table",
+    )
+
+
+@pytest.mark.parametrize("capability,key,value,expected", [
+    (MANAGEMENT_SITE_SEARCH, "name", "North", [17]),
+    (MANAGEMENT_SITE_SEARCH, "name", "Missing", []),
+    (MANAGEMENT_SITE_SEARCH, "site_id", "17", [17]),
+    (SERVICE_SERVICE_BUNDLE_SEARCH, "name", "North", [17]),
+    (SERVICE_SERVICE_BUNDLE_SEARCH, "name", "Missing", []),
+    (SERVICE_SERVICE_BUNDLE_SEARCH, "resource_id", "17", [17]),
+])
+def test_grounded_filter_reaches_probe_and_query_unchanged(capability, key, value, expected):
+    item = search_resource(capability)
+    resolver, grounded = ground_search(item, (key, value))
+    calls = []
+    rows = [{"id": 17, "name": "North"}, {"id": 28, "name": "South"}]
+
+    def execute(intent):
+        assert intent.capability_name == capability and intent.permission_mode == "observe"
+        calls.append(dict(intent.arguments))
+        if capability == MANAGEMENT_SITE_SEARCH:
+            data = DattoRmmConnector._filter_site_search_result(
+                payload={"sites": rows}, arguments=intent.arguments, complete=True,
+            )
+        else:
+            args = adapt_autotask_arguments(capability, intent.arguments)
+            filters = json.loads(args["search"])["filter"]
+            field = "id" if key == "resource_id" else key
+            assert filters == [{"field": field, "op": "eq", "value": value}]
+            data = {"items": [row for row in rows if str(row[field]) == value]}
+        return SimpleNamespace(
+            provider_id=item.provider_id, capability_name=capability, status="succeeded",
+            execution_id=f"offline-{len(calls)}", output={"data": data, "coverage_complete": True},
+        )
+
+    executor = SimpleNamespace(execute=execute)
+    catalog = OpenWorldCatalogEnricher(GovernedSchemaProbe()).enrich(
+        catalog=grounded.catalog, executor=executor, selector_references=grounded.enrichment_selectors,
+    )
+    if expected:
+        assert {f.path for f in catalog.resources[0].fields} >= {"id", "name"}
+    plan = resolver.bind_plan(
+        plan=search_plan(item), catalog=catalog, selectors_by_handle=grounded.selectors_by_handle,
+    )
+    result = OpenWorldExecutionCoordinator(
+        OpenWorldEvidenceMaterializer(), DeterministicGovernedQueryEngine(),
+    ).execute(plan=plan, catalog=catalog, executor=executor)
+    assert calls == [{key: value}, {key: value}]
+    assert [row["id"] for row in result.query_result.rows] == expected
+    assert result.coverage_complete is True
+
+
+@pytest.mark.parametrize("pairs", [
+    (("name", "North"), ("resource_id", "17")),
+    (("name", "17"), ("resource_id", "17")),
+    (("name", "invented"),),
+    (("page_size", "17"),),
+    (("filters", "North"),),
+])
+def test_rejected_bundle_filter_cannot_become_a_broad_read(pairs):
+    with pytest.raises(OpenWorldSelectorGroundingError):
+        ground_search(search_resource(SERVICE_SERVICE_BUNDLE_SEARCH), *pairs)
+
+
+def test_unfiltered_bundle_catalog_still_available():
+    item = search_resource(SERVICE_SERVICE_BUNDLE_SEARCH)
+    _, grounded = ground_search(item)
+    assert grounded.catalog.resources == (item,)
+    assert not grounded.selectors_by_handle
+
+
+def test_site_filter_respects_verified_entity_policy():
+    item = replace(search_resource(MANAGEMENT_SITE_SEARCH),
+                   selector_source_policy=(("site_id", "verified_entity_only"),))
+    with pytest.raises(OpenWorldSelectorGroundingError):
+        ground_search(item, ("site_id", "17"))
+
+
+def test_filter_conflict_is_denied_before_execution():
+    item = replace(search_resource(SERVICE_SERVICE_BUNDLE_SEARCH),
+                   query_filter_bindings=(("name", "eq", "name"),))
+    resolver, grounded = ground_search(item, ("name", "North"))
+    plan = search_plan(item)
+    predicate = QueryPredicate(QueryField("rows", "name"), "eq", QueryLiteral("South"))
+    bound = resolver.bind_plan(
+        plan=replace(plan, relational_plan=replace(plan.relational_plan, filters=(predicate,))),
+        catalog=grounded.catalog, selectors_by_handle=grounded.selectors_by_handle,
+    )
+    coordinator = OpenWorldExecutionCoordinator(OpenWorldEvidenceMaterializer(), DeterministicGovernedQueryEngine())
+    with pytest.raises(OpenWorldExecutionError, match="conflicts"):
+        coordinator.execute(plan=bound, catalog=grounded.catalog, executor=None)
+
+
+def test_missing_or_changed_search_key_cannot_be_guessed():
+    item = search_resource(MANAGEMENT_SITE_SEARCH)
+    _, grounded = ground_search(item, ("name", "North"))
+    source = search_plan(item).sources[0]
+    catalog = OpenWorldResourceCatalog(resources=(replace(item, selector_keys=("site_id",)),))
+    coordinator = OpenWorldExecutionCoordinator(OpenWorldEvidenceMaterializer(), DeterministicGovernedQueryEngine())
+    for ref in ("North", grounded.selectors_by_handle[item.resource_handle]):
+        plan = replace(search_plan(item), sources=(replace(source, selector_reference=ref),))
+        with pytest.raises(OpenWorldSchemaError):
+            coordinator.execute(plan=plan, catalog=catalog, executor=None)

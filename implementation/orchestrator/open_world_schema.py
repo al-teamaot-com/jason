@@ -12,9 +12,45 @@ from dataclasses import dataclass
 import hashlib
 from typing import Any, Iterable, Mapping, Sequence
 
+from .provider_read_capability_catalog import SERVICE_SERVICE_BUNDLE_SEARCH
+from .resource_capability_catalog import MANAGEMENT_SITE_SEARCH
+
 
 class OpenWorldSchemaError(RuntimeError):
     pass
+
+
+# Only scalar search fields are eligible. Pagination and raw filter controls
+# are never forwarded from the conversation binder.
+SEARCH_FIELDS = {
+    MANAGEMENT_SITE_SEARCH: ("name", "site", "site_id"),
+    SERVICE_SERVICE_BUNDLE_SEARCH: ("name", "resource_id"),
+}
+
+
+@dataclass(frozen=True, slots=True)
+class GroundedSearchFilter:
+    key: str
+    value: str
+
+
+SelectorReference = str | GroundedSearchFilter
+
+
+def selector_arguments(
+    capability: str, keys: tuple[str, ...], reference: SelectorReference | None,
+) -> dict[str, str]:
+    """Use the same grounded argument for schema sampling and execution."""
+    if reference is None:
+        return {}
+    if isinstance(reference, GroundedSearchFilter):
+        if (reference.key not in keys or reference.key not in SEARCH_FIELDS.get(capability, ())
+                or not isinstance(reference.value, str) or not reference.value.strip()):
+            raise OpenWorldSchemaError("invalid grounded search filter")
+        return {reference.key: reference.value}
+    if capability in SEARCH_FIELDS or not isinstance(reference, str):
+        raise OpenWorldSchemaError("search filter requires a grounded field")
+    return {"selector": reference.strip()} if reference.strip() else {}
 
 
 @dataclass(frozen=True, slots=True)
