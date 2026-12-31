@@ -210,6 +210,7 @@ class BoundedCollectionReadAdapter:
         if declared_total is None:
             return AdaptationResult(payload=payload)
 
+        self._check_page_count(details, len(first))
         if declared_total == 0:
             if first or details.get("nextPageUrl"):
                 raise ProviderEvidenceInconsistentError(
@@ -287,6 +288,7 @@ class BoundedCollectionReadAdapter:
                     "provider pagination total changed or is missing"
                 )
 
+            self._check_page_count(next_details, len(next_items))
             if not next_items:
                 raise ProviderEvidenceInconsistentError(
                     f"provider pagination returned an empty page before "
@@ -330,6 +332,13 @@ class BoundedCollectionReadAdapter:
                 complete=True,
             ),
         )
+
+    @classmethod
+    def _check_page_count(cls, details: Mapping[str, Any], actual: int) -> None:
+        if "count" in details and cls._declared_total(details["count"]) != actual:
+            raise ProviderEvidenceInconsistentError(
+                "provider page count does not match the returned collection"
+            )
 
     def _candidate_probes(
         self,

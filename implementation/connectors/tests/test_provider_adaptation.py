@@ -256,3 +256,19 @@ def test_complete_read_accepts_exact_item_limit():
     )
     assert result.observation.complete is True
     assert len(result.payload["items"]) == 2
+
+
+@pytest.mark.parametrize("page, count", [(0, 0), (0, True), (1, 3), (1, "bad")])
+def test_complete_read_rejects_inconsistent_page_count(page, count):
+    pages = [
+        {"items": [{"id": 1}], "pageDetails": {
+            "totalCount": 2, "count": 1, "nextPageUrl": "https://provider.example/items?max=1&page=1",
+        }},
+        {"items": [{"id": 2}], "pageDetails": {"totalCount": 2, "count": 1}},
+    ]
+    pages[page]["pageDetails"]["count"] = count
+    with pytest.raises(ProviderEvidenceInconsistentError, match="page count"):
+        BoundedCollectionReadAdapter().recover(
+            payload=pages[0], collection_key="items", request_arguments={},
+            probe=lambda _: pages[1], complete=True,
+        )
