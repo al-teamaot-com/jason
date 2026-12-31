@@ -98,9 +98,7 @@ class OpenWorldEvidenceMaterializer:
             )
 
             for index, item in enumerate(
-                _records(
-                    data
-                )
+                tuple(evidence_records(data))
             ):
                 if not isinstance(
                     item,
@@ -178,9 +176,8 @@ class OpenWorldEvidenceMaterializer:
         )
 
 
-def _records(
-    data: Any,
-) -> tuple[Any, ...]:
+def evidence_records(data: Any) -> Sequence[Any]:
+    """Select the same record root for schema sampling and query execution."""
     if isinstance(
         data,
         Mapping,
@@ -206,9 +203,7 @@ def _records(
                     bytearray,
                 ),
             ):
-                return tuple(
-                    value
-                )
+                return value
 
         structural_collections = []
         for value in data.values():
@@ -217,7 +212,7 @@ def _records(
                 and not isinstance(value, (str, bytes, bytearray))
                 and all(isinstance(item, Mapping) for item in value)
             ):
-                structural_collections.append(tuple(value))
+                structural_collections.append(value)
 
         # Generic fallback for a governed response that exposes exactly one
         # collection of record mappings under a provider-specific key. This
@@ -240,9 +235,7 @@ def _records(
             bytearray,
         ),
     ):
-        return tuple(
-            data
-        )
+        return data
 
     raise OpenWorldEvidenceError("governed evidence data shape is unsupported")
 
