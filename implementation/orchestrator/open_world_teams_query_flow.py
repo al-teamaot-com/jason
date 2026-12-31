@@ -18,10 +18,9 @@ Ordinary conversation falls through unchanged.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import os
 import sys
-import traceback
 from typing import Any
 
 from usage_attribution.factories import human_attribution, unknown_attribution
@@ -116,6 +115,7 @@ class OpenWorldTeamsQueryFlow:
     selector_grounder: OpenWorldGroundedSelectorResolver
     planner: OpenWorldQueryPlanner
     coordinator: OpenWorldExecutionCoordinator
+    provider_ids: frozenset[str] | None = None
 
     def handle(
         self,
@@ -142,9 +142,31 @@ class OpenWorldTeamsQueryFlow:
                 .new_correlation_id()
             )
 
-            base_catalog = (
-                self.discovery.discover()
-            )
+            principal = None
+            if self.provider_ids is not None:
+                stage = "identity_binding"
+                principal = self.fallback.identity_binder.bind(request.identity)
+                if principal is None:
+                    raise PermissionError("Missing governed Teams identity")
+                if principal.organization_id != "aot" or principal.client_id is not None:
+                    return self.fallback.handle(request)
+
+            stage = "resource_discovery"
+            base_catalog = self.discovery.discover()
+
+            if self.provider_ids is not None:
+                # The orchestrator resolves capabilities, not model-selected
+                # providers. Exclude any capability with multiple destinations.
+                owners: dict[str, set[str]] = {}
+                for item in base_catalog.resources:
+                    owners.setdefault(item.capability_name, set()).add(item.provider_id)
+                base_catalog = replace(base_catalog, resources=tuple(
+                    item for item in base_catalog.resources
+                    if item.provider_id in self.provider_ids
+                    and len(owners[item.capability_name]) == 1
+                ))
+                if not base_catalog.resources:
+                    raise OpenWorldUnsupportedInformation("No eligible reader resources")
 
             stage = "classification"
 
@@ -186,17 +208,24 @@ class OpenWorldTeamsQueryFlow:
             # failures must never fall back into the old closed-world kernel.
             stage = "identity_binding"
 
-            principal = (
-                self.fallback.identity_binder.bind(
-                    request.identity
-                )
-            )
+            if principal is None:
+                principal = self.fallback.identity_binder.bind(request.identity)
 
             if principal is None:
                 raise PermissionError(
                     "Teams identity is not bound to "
                     "a governed Jason principal"
                 )
+
+            if self.provider_ids is not None:
+                # Bound every stage, not just the schema probe. An empty or
+                # unrelated nomination must never result in a catalog-wide read.
+                selected = frozenset(classification.candidate_resources)
+                if not selected:
+                    raise OpenWorldUnsupportedInformation("Missing reader candidates")
+                base_catalog = replace(base_catalog, resources=tuple(
+                    item for item in base_catalog.resources if item.resource_handle in selected
+                ))
 
             executor = (
                 BoundTeamsConversationIntentExecutor(
@@ -362,9 +391,6 @@ class OpenWorldTeamsQueryFlow:
                 flush=True,
             )
 
-            traceback.print_exc(
-                file=sys.stderr,
-            )
 
             response_text = (
                 "Jason could not establish that information "

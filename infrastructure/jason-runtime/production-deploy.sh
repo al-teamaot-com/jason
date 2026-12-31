@@ -129,9 +129,9 @@ try:
     d=json.loads(p.read_text(encoding="utf-8"))
 except (OSError,ValueError):
     raise SystemExit("DENIED: invalid universal-query activation profile")
-if (not isinstance(d,dict) or set(d)!={"schema_version","profile"}
-        or d.get("schema_version")!="1.0"
-        or d.get("profile") not in ("off","aot-internal-read-v1")):
+if d not in ({"schema_version":"1.0","profile":"off"},
+             {"schema_version":"1.1","profile":"aot-internal-read-v1",
+              "provider_ids":["autotask","datto_rmm"]}):
     raise SystemExit("DENIED: unreviewed universal-query activation profile declaration")
 print(d["profile"])
 PY_UNIVERSAL
