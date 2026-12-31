@@ -12,6 +12,7 @@ import hashlib
 import json
 import re
 import secrets
+import sqlite3
 from typing import Any, Callable
 from uuid import uuid4
 
@@ -377,22 +378,33 @@ class UniversalPlanIssuer:
             self.handler.requests.record_progress(approval_id,state='blocked',now=self.clock(),
                 reason_code='request_expired_before_delivery')
             return self._retained_request_result(approval_id,now=self.clock())
-        if enrollment is not None and self.handler.requests.contains(approval_id):
-            self.handler.requests.verify_proposal(proposal)
-        else:
+        # Competing issuers can both finish staging. Only an exact immutable
+        # duplicate is recoverable. Other database errors must still propagate.
+        try:
             self.handler.requests.store(proposal,pinned,now=now)
-        if enrollment is not None and self.handler.proposals.contains(approval_id):
-            if self.handler.proposals.require(approval_id) != proposal:
-                raise PermissionError("retained objective proposal changed during recovery")
-        else:
+        except sqlite3.IntegrityError as exc:
+            if enrollment is None or getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY:
+                raise
+            self.handler.requests.verify_proposal(proposal)
+        try:
             self.handler.proposals.store(proposal)
+        except sqlite3.IntegrityError as exc:
+            if enrollment is None or getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY:
+                raise
+            if self.handler.proposals.require(approval_id) != proposal:
+                raise PermissionError("retained objective proposal changed during recovery") from exc
         existing = self.handler.service.teams_flow.approval_service.repository.get(approval_id)
         if enrollment is not None and existing is not None:
             # A pending row exists before any delivery call. Its presence means
             # a send may already have happened; never resend after restart.
             return {"approval_id": approval_id, "status": existing.status.value,
                     "reissued": False, "plan_fingerprint": fingerprint}
-        self.handler.requests.record_progress(approval_id,state='awaiting_approval',now=now)
+        if native:
+            if not self.handler.requests.record_progress(
+                    approval_id,state='awaiting_approval',now=now,only_if_absent=True):
+                return self._retained_request_result(approval_id,now=enrollment.clock())
+        else:
+            self.handler.requests.record_progress(approval_id,state='awaiting_approval',now=now)
         coordinator=ApprovalRequestDeliveryCoordinator(self.handler.service.teams_flow.approval_service,
             self.handler.service.teams_flow.audit,delivery)
         try:
@@ -400,7 +412,8 @@ class UniversalPlanIssuer:
                 self.handler.requests.record_progress(approval_id,state='blocked',now=self.clock(),
                     reason_code='request_expired_before_delivery')
                 return self._retained_request_result(approval_id,now=self.clock())
-            receipt=coordinator.create_and_deliver(pending,now=now)
+            # An original issuance timestamp pins the deadline, never the delivery clock.
+            receipt=coordinator.create_and_deliver(pending,now=enrollment.clock() if native else now)
             if enrollment is not None:
                 enrollment.record_delivery(
                     approval_id=approval_id, receipt=receipt)

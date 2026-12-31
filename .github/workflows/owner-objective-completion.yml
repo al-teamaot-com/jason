@@ -39,10 +39,18 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+# Only first attempts on the same PR share a group. Keep main, dispatches
+# and explicit reruns independent, even when rerunning an older commit.
+concurrency:
+  group: >-
+    ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.run_attempt == '1'
+    && github.ref || format('run-{0}-{1}', github.run_id, github.run_attempt) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == '1' }}
+
 permissions:
   contents: read
 jobs:
-  signed-objective-and-root-recovery:
+  verify-source-and-framework:
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
@@ -139,10 +147,107 @@ jobs:
           sudo -n env PYTHONPATH="$PYTHONPATH" RUNNER_ENVIRONMENT="${{ runner.environment }}" \
             JASON_DISPOSABLE_GRAPH_TEST=github-hosted "$(command -v python)" -B -m pytest -q -p no:cacheprovider \
             tools/tests/test_partner_preprod_deployment.py::test_graph_deployment_on_disposable_runner
+
+  signed-objective-and-root-recovery:
+    name: signed-objective-and-root-recovery (${{ matrix.suite }})
+    needs: verify-source-and-framework
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        # Split by observed runtime. Each group has its own filesystem and systemd.
+        include:
+          - suite: release-and-bootstrap
+            files: |-
+              tools/tests/test_pmv4_teams_objective_admission.py
+              tools/tests/test_pmv4_teams_objective_store.py
+              tools/tests/test_owner_objective_root_io.py
+              tools/tests/test_registered_native_root_worker.py
+              tools/tests/test_registered_native_release_selection.py
+              tools/tests/test_independent_component_normal_release.py
+              tools/tests/test_pmv4_objective_documentation.py
+              tools/tests/test_pmv4_objective_controller_upgrade.py
+              tools/tests/test_administrator_history.py
+              tools/tests/test_staged_helper_review.py
+              tools/tests/test_pmv4_objective_coordinated_release.py
+              tools/tests/test_scoped_backport_controller_upgrade.py
+              tools/tests/test_controller_dependency_closure.py
+              tools/tests/test_scoped_backport_coordinated.py
+              tools/tests/test_scoped_backport_coordinated_host.py
+              tools/tests/test_scoped_backport_boot_readback_reconcile.py
+              tools/tests/test_owner_objective_teams_delivery.py
+              tools/tests/test_owner_objective_live_authority.py
+              tools/tests/test_owner_objective_source_verifier.py
+              tools/tests/test_owner_objective_install_scope.py
+              tools/tests/test_owner_objective_current_install.py
+              tools/tests/test_owner_objective_refresh_extension.py
+              tools/tests/test_owner_objective_emergency_lineage.py
+              tools/tests/test_owner_objective_initial_anchor.py
+              tools/tests/test_owner_objective_initial_anchor_rotation_history.py
+              tools/tests/test_owner_objective_initial_anchor_signed_teams_review.py
+              tools/tests/test_owner_objective_first_trust_bootstrap_once.py
+              tools/tests/test_owner_objective_initial_anchor_teams_intent.py
+              tools/tests/test_owner_objective_initial_anchor_teams_host.py
+              tools/tests/test_owner_objective_initial_anchor_teams_legacy_denial.py
+              tools/tests/test_owner_objective_initial_teams_native_routing.py
+              tools/tests/test_owner_objective_initial_teams_offline_recovery.py
+              tools/tests/test_initial_anchor_issuer_interop.py
+              tools/tests/test_owner_objective_initial_anchor_journal.py
+          - suite: anchor-host-and-recovery
+            files: |-
+              tools/tests/test_owner_objective_initial_anchor_host.py
+          - suite: enrollment-and-policy
+            files: |-
+              tools/tests/test_owner_objective_authority_enrollment.py
+              tools/tests/test_owner_objective_anchor_launcher.py
+              tools/tests/test_owner_objective_anchor_successor.py
+              tools/tests/test_owner_objective_initial_anchor_boundary.py
+              tools/tests/test_owner_objective_json_policy.py
+              tools/tests/test_autotask_owner_root_json_publication.py
+              tools/tests/test_owner_objective_json_prepare.py
+              tools/tests/test_owner_objective_json_binding_probe.py
+              tools/tests/test_owner_objective_json_ticket_hosting.py
+              tools/tests/test_owner_objective_ticket_core_release.py
+              tools/tests/test_owner_objective_production_prepare.py
+              tools/tests/test_owner_objective_journal_admission.py
+              tools/tests/test_owner_objective_journal_producers.py
+              tools/tests/test_deploy_retained_lifecycle.py
+              tools/tests/test_ticket_core_signed_journal_recovery.py
+              tools/tests/test_owner_objective_json_registry_alignment.py
+              tools/tests/test_json_registry_preservation.py
+              tools/tests/test_json_registry_legacy_ticket_core.py
+              tools/tests/test_owner_objective_external_json_policy.py
+              tools/tests/test_ticket_core_release_host.py
+              tools/tests/test_ticket_core_deploy_projection.py
+              tools/tests/test_owner_objective_enrollment_rebind.py
+              tools/tests/test_owner_objective_manual_revalidation.py
+              tools/tests/test_owner_objective_ci.py
+              tools/tests/test_owner_objective_install.py
+              tools/tests/test_owner_objective_journal_policy.py
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install disposable test dependencies
+        run: |
+          python -m pip install -q pytest PyYAML jsonschema
+          python -m pip install -q ./implementation ./implementation/connectors/openclaw ./implementation/runtime_service
       - name: Disposable UID0 native receipts and path defenses
         shell: bash
+        env:
+          NATIVE_TEST_FILES: ${{ matrix.files }}
         run: |
           set -euo pipefail
+          mapfile -t tests <<< "$NATIVE_TEST_FILES"
+          test -n "$NATIVE_TEST_FILES"
           python_exe="$(command -v python)"
           # UID1000 subprocesses must read exact source without traversing the
           # runner's private home. Keep that home and every custody check intact.
@@ -156,67 +261,6 @@ jobs:
           sudo -n chown -R 0:0 "$native_test_dir/source"
           cd "$native_test_dir/source"
           sudo -n env JASON_TEST_REAL_SYSTEMD_SANDBOX=1 PYTHONPATH="$PWD:$PWD/tools:$PWD/implementation:$PWD/implementation/runtime_service/src:$PWD/implementation/mcp_service/src:$PWD/implementation/connectors/openclaw/src:$PWD/implementation/cap-007/src" \
-            "$python_exe" -B -m pytest -q \
-              tools/tests/test_pmv4_teams_objective_admission.py \
-              tools/tests/test_pmv4_teams_objective_store.py \
-              tools/tests/test_owner_objective_root_io.py \
-              tools/tests/test_registered_native_root_worker.py \
-              tools/tests/test_registered_native_release_selection.py \
-              tools/tests/test_independent_component_normal_release.py \
-              tools/tests/test_pmv4_objective_documentation.py \
-              tools/tests/test_pmv4_objective_controller_upgrade.py \
-              tools/tests/test_administrator_history.py \
-              tools/tests/test_staged_helper_review.py \
-              tools/tests/test_pmv4_objective_coordinated_release.py \
-              tools/tests/test_scoped_backport_controller_upgrade.py \
-              tools/tests/test_controller_dependency_closure.py \
-              tools/tests/test_scoped_backport_coordinated.py \
-              tools/tests/test_scoped_backport_coordinated_host.py \
-              tools/tests/test_scoped_backport_boot_readback_reconcile.py \
-              tools/tests/test_owner_objective_teams_delivery.py \
-              tools/tests/test_owner_objective_live_authority.py \
-              tools/tests/test_owner_objective_source_verifier.py \
-              tools/tests/test_owner_objective_install_scope.py \
-              tools/tests/test_owner_objective_current_install.py \
-              tools/tests/test_owner_objective_refresh_extension.py \
-              tools/tests/test_owner_objective_emergency_lineage.py \
-              tools/tests/test_owner_objective_initial_anchor.py \
-              tools/tests/test_owner_objective_initial_anchor_rotation_history.py \
-              tools/tests/test_owner_objective_initial_anchor_signed_teams_review.py \
-              tools/tests/test_owner_objective_first_trust_bootstrap_once.py \
-              tools/tests/test_owner_objective_initial_anchor_teams_intent.py \
-              tools/tests/test_owner_objective_initial_anchor_teams_host.py \
-              tools/tests/test_owner_objective_initial_anchor_teams_legacy_denial.py \
-              tools/tests/test_owner_objective_initial_teams_native_routing.py \
-              tools/tests/test_owner_objective_initial_teams_offline_recovery.py \
-              tools/tests/test_owner_objective_initial_anchor_host.py \
-              tools/tests/test_owner_objective_initial_anchor_boundary.py \
-              tools/tests/test_owner_objective_initial_anchor_journal.py \
-              tools/tests/test_initial_anchor_issuer_interop.py \
-              tools/tests/test_owner_objective_authority_enrollment.py \
-              tools/tests/test_owner_objective_anchor_launcher.py \
-              tools/tests/test_owner_objective_anchor_successor.py \
-              tools/tests/test_owner_objective_json_policy.py \
-              tools/tests/test_autotask_owner_root_json_publication.py \
-              tools/tests/test_owner_objective_json_prepare.py \
-              tools/tests/test_owner_objective_json_binding_probe.py \
-              tools/tests/test_owner_objective_json_ticket_hosting.py \
-              tools/tests/test_owner_objective_ticket_core_release.py \
-              tools/tests/test_owner_objective_production_prepare.py \
-              tools/tests/test_owner_objective_journal_admission.py \
-              tools/tests/test_owner_objective_journal_producers.py \
-              tools/tests/test_deploy_retained_lifecycle.py \
-              tools/tests/test_ticket_core_signed_journal_recovery.py \
-              tools/tests/test_owner_objective_json_registry_alignment.py \
-              tools/tests/test_json_registry_preservation.py \
-              tools/tests/test_json_registry_legacy_ticket_core.py \
-              tools/tests/test_owner_objective_external_json_policy.py \
-              tools/tests/test_ticket_core_release_host.py \
-              tools/tests/test_ticket_core_deploy_projection.py \
-              tools/tests/test_owner_objective_enrollment_rebind.py \
-              tools/tests/test_owner_objective_manual_revalidation.py \
-              tools/tests/test_owner_objective_ci.py \
-              tools/tests/test_owner_objective_install.py \
-              tools/tests/test_owner_objective_journal_policy.py
+            "$python_exe" -B -m pytest -q --durations=5 "${tests[@]}"
           test ! -e /var/lib/jason-owner-release/owner-objective-inbox
           test ! -e /etc/jason-owner-release/owner-objective.json

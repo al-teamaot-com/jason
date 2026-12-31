@@ -1,7 +1,6 @@
 from pathlib import Path
 import json
 import tempfile
-import time
 import unittest
 
 from pm_v2.config import load_config
@@ -135,7 +134,11 @@ class PMV2RunningControlTests(unittest.TestCase):
                     "enabled": True, "max_concurrency": 1,
                     "max_attempts": 2, "retry_delay_seconds": 1,
                     "timeout_seconds": 5,
-                    "command": ["python3", "-c", "import time; time.sleep(0.2)"]
+                    "command": ["python3", "-c", (
+                        "from pathlib import Path\n"
+                        "import time\n"
+                        "while not Path('finish').exists(): time.sleep(0.01)"
+                    )]
                 }},
                 "components": {},
                 "paths": {"legacy_spool": str(root / "legacy"),
@@ -172,8 +175,9 @@ class PMV2RunningControlTests(unittest.TestCase):
                     principal_id="owner", request_id="pause-1",
                 )
                 self.assertEqual(store.get_assignment("a1").state, "pause_requested")
-                time.sleep(0.3)
-                scheduler.reap()
-                self.assertEqual(store.get_assignment("a1").state, "paused")
             finally:
+                (root / "finish").touch()
                 scheduler.shutdown()
+            result, = scheduler.reap()
+            self.assertEqual((result.return_code, result.outcome), (0, "paused"))
+            self.assertEqual(store.get_assignment("a1").state, "paused")

@@ -5,6 +5,7 @@ import os
 import re
 import sqlite3
 from pathlib import Path
+from threading import Lock
 from typing import Protocol
 
 from connectors.core.contracts import ConnectorTransportError
@@ -135,6 +136,9 @@ class SQLiteMicrosoftIdentityBindingStore:
     """
 
     def __init__(self, path: str | Path, *, read_only: bool = False) -> None:
+        # MCP workers share this connection. Keep each fetch and the full
+        # commit or rollback under one per-store lock, including read-only mode.
+        self._lock = Lock()
         self._path = Path(path)
         if type(read_only) is not bool:
             raise TypeError("read_only must be a boolean")
@@ -188,15 +192,16 @@ class SQLiteMicrosoftIdentityBindingStore:
         microsoft_tenant_id: str,
         microsoft_object_id: str,
     ) -> MicrosoftIdentityBinding | None:
-        row = self._connection.execute(
-            """
-            SELECT microsoft_tenant_id, microsoft_object_id, jason_identity_id,
-                   client_id, email_address, status
-            FROM microsoft_identity_bindings
-            WHERE microsoft_tenant_id = ? AND microsoft_object_id = ?
-            """,
-            (microsoft_tenant_id, microsoft_object_id),
-        ).fetchone()
+        with self._lock:
+            row = self._connection.execute(
+                """
+                SELECT microsoft_tenant_id, microsoft_object_id, jason_identity_id,
+                       client_id, email_address, status
+                FROM microsoft_identity_bindings
+                WHERE microsoft_tenant_id = ? AND microsoft_object_id = ?
+                """,
+                (microsoft_tenant_id, microsoft_object_id),
+            ).fetchone()
         if row is None:
             return None
         return self._from_row(row)
@@ -209,17 +214,18 @@ class SQLiteMicrosoftIdentityBindingStore:
         normalized = str(email_address or "").strip().casefold()
         if not normalized or "@" not in normalized:
             return None
-        rows = self._connection.execute(
-            """
-            SELECT microsoft_tenant_id, microsoft_object_id, jason_identity_id,
-                   client_id, email_address, status
-            FROM microsoft_identity_bindings
-            WHERE lower(email_address) = ? AND status = 'active'
-            ORDER BY microsoft_tenant_id, microsoft_object_id
-            LIMIT 2
-            """,
-            (normalized,),
-        ).fetchall()
+        with self._lock:
+            rows = self._connection.execute(
+                """
+                SELECT microsoft_tenant_id, microsoft_object_id, jason_identity_id,
+                       client_id, email_address, status
+                FROM microsoft_identity_bindings
+                WHERE lower(email_address) = ? AND status = 'active'
+                ORDER BY microsoft_tenant_id, microsoft_object_id
+                LIMIT 2
+                """,
+                (normalized,),
+            ).fetchall()
         if len(rows) != 1:
             return None
         return self._from_row(rows[0])
@@ -236,23 +242,24 @@ class SQLiteMicrosoftIdentityBindingStore:
         and causes the downstream information-release policy to fail closed.
         """
 
-        rows = self._connection.execute(
-            """
-            SELECT microsoft_tenant_id, microsoft_object_id, jason_identity_id,
-                   client_id, email_address, status
-            FROM microsoft_identity_bindings
-            WHERE jason_identity_id = ? AND status = 'active'
-            ORDER BY microsoft_tenant_id, microsoft_object_id
-            LIMIT 2
-            """,
-            (jason_identity_id,),
-        ).fetchall()
+        with self._lock:
+            rows = self._connection.execute(
+                """
+                SELECT microsoft_tenant_id, microsoft_object_id, jason_identity_id,
+                       client_id, email_address, status
+                FROM microsoft_identity_bindings
+                WHERE jason_identity_id = ? AND status = 'active'
+                ORDER BY microsoft_tenant_id, microsoft_object_id
+                LIMIT 2
+                """,
+                (jason_identity_id,),
+            ).fetchall()
         if len(rows) != 1:
             return None
         return self._from_row(rows[0])
 
     def put(self, binding: MicrosoftIdentityBinding) -> None:
-        with self._connection:
+        with self._lock, self._connection:
             self._connection.execute(
                 """
                 INSERT INTO microsoft_identity_bindings(
@@ -276,7 +283,8 @@ class SQLiteMicrosoftIdentityBindingStore:
             )
 
     def close(self) -> None:
-        self._connection.close()
+        with self._lock:
+            self._connection.close()
 
 
 @dataclass(frozen=True, slots=True)

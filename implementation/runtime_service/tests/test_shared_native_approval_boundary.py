@@ -172,11 +172,16 @@ def test_transient_native_admission_reuses_original_signed_decision(tmp_path):
     assert not env.handler.requests.pending_objective_handoffs(prefix=identifier)
 
 
-def test_native_denial_does_not_admit_or_execute(tmp_path):
+@pytest.mark.parametrize("decision, status", [("deny", "denied"), ("request_changes", "changes_requested")])
+def test_native_denial_does_not_admit_or_execute(tmp_path, decision, status):
     env,root,_,request,issuer,_=native_env(tmp_path)
     identifier=issue(issuer,request)["approval_id"]
-    result=click(env,signed(env,env.handler.proposals.require(identifier),decision="deny"))
-    assert result["approval_status"]=="denied"
+    proposal = env.handler.proposals.require(identifier)
+    result = click(env, signed(env, proposal, decision=decision))
+    assert result["approval_status"] == status
+    with pytest.raises(PermissionError, match="no longer pending"):
+        click(env, signed(env, proposal, nonce="later-approval"))
+    assert not env.handler.requests.pending_objective_handoffs(prefix=identifier)
     assert root.admit_attempts==0
     env.handler.plan_runner.tick()
     assert not env.provider.calls
@@ -409,3 +414,160 @@ def test_native_pending_handoff_result_persists_distinct_nonretry_reason(tmp_pat
         assert runner.tick() is False
     assert len(invoked) == 1
     assert len(root.delivered) == 1
+
+
+@pytest.mark.parametrize("decision, terminal", [("approve", "completed"), ("deny", "denied")])
+def test_late_delivery_error_does_not_erase_terminal_result(tmp_path, decision, terminal):
+    env, root, ordinary, request, issuer, _ = native_env(tmp_path)
+    def lost_ack(*, approval_id, receipt):
+        proposal = env.handler.proposals.require(approval_id)
+        click(env, signed(env, proposal, decision=decision))
+        env.handler.plan_runner.tick()
+        assert env.handler.requests.progress(approval_id)["state"] == terminal
+        raise TimeoutError("lost delivery acknowledgement")
+    root.record_delivery = lost_ack
+    with pytest.raises(TimeoutError):
+        issue(issuer, request)
+    identifier, = root.delivered
+    assert env.handler.requests.progress(identifier)["state"] == terminal
+    assert len(env.provider.calls) == int(decision == "approve") and not ordinary.requests
+
+
+def test_same_native_identifier_cannot_replace_stored_material(tmp_path):
+    env, root, _, request, issuer, _ = native_env(tmp_path)
+    identifier = issue(issuer, request)["approval_id"]
+    with pytest.raises(PermissionError, match="stored plan material changed"):
+        issue(issuer, replace(request, execution_id="different-step"))
+    assert env.handler.requests.require(identifier).execution_id == request.execution_id
+    assert len(root.delivered) == 1 and not env.provider.calls
+
+
+@pytest.mark.parametrize("fault", ["none", "changed_step", "wrong_card"])
+def test_callback_checks_one_snapshot_on_each_side_of_live_authorization(tmp_path, monkeypatch, fault):
+    env, root, _, request, issuer, _ = native_env(tmp_path)
+    identifier = issue(issuer, request)["approval_id"]
+    proposal = env.handler.proposals.require(identifier)
+    envelope = signed(env, proposal)
+    reads = []
+    original = env.handler.requests._payload
+    def read(approval_id):
+        reads.append(approval_id)
+        data = original(approval_id)
+        if fault == "changed_step" and len(reads) == 2:
+            data["requests"][0]["arguments"]["component_id"] = "different-component"
+        return data
+    monkeypatch.setattr(env.handler.requests, "_payload", read)
+    if fault == "wrong_card":
+        monkeypatch.setattr(env.handler.proposals, "require",
+                            lambda _: replace(proposal, approval_id="planapproval-different"))
+    if fault == "none":
+        assert click(env, envelope)["plan_status"] == "queued"
+        assert root.admit_attempts == 1
+    else:
+        with pytest.raises(PermissionError):
+            click(env, envelope)
+        assert root.admit_attempts == 0
+        assert env.handler.service.teams_flow.approval_service.repository.accepted_decision(identifier) is None
+    assert reads == ([] if fault == "wrong_card" else [identifier, identifier])
+    assert not env.provider.calls
+
+
+def test_identical_callback_and_recovery_share_one_pending_admission(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    env, root, _, request, issuer, _ = native_env(tmp_path)
+    identifier = issue(issuer, request)["approval_id"]
+    proposal = env.handler.proposals.require(identifier)
+    envelope = signed(env, proposal)
+    entered, release = Event(), Event()
+    original = root.call
+
+    def pause(operation, **kwargs):
+        if operation == "admit":
+            assert not entered.is_set(), "duplicate admission"
+            entered.set()
+            assert release.wait(10)
+        return original(operation, **kwargs)
+
+    monkeypatch.setattr(root, "call", pause)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(click, env, envelope)
+        try:
+            assert entered.wait(5)
+            duplicate = click(env, envelope)
+            assert duplicate["plan_status"] == "decision_handoff_pending"
+            assert not duplicate["executed"]
+            assert not env.handler.recover_native_handoffs()
+            with pytest.raises(PermissionError, match="handoff changed"):
+                click(env, signed(env, proposal, nonce="different-signed-nonce"))
+            assert not env.provider.calls and not root.admitted
+        finally:
+            release.set()
+        assert first.result(5)["plan_status"] == "queued"
+    with pytest.raises(PermissionError):
+        click(env, envelope)
+    assert root.admit_attempts == 1 and len(root.delivered) == 1
+    assert env.handler.plan_runner.tick()
+    assert len(env.provider.calls) == 1
+
+
+def test_retained_evidence_must_still_match_after_admission(tmp_path, monkeypatch):
+    env, root, _, request, issuer, _ = native_env(tmp_path)
+    identifier = issue(issuer, request)["approval_id"]
+    proposal = env.handler.proposals.require(identifier)
+    envelope = signed(env, proposal)
+    monkeypatch.setattr(env.handler.requests, "transport_evidence", lambda _: {**envelope, "nonce": "changed"})
+    with pytest.raises(PermissionError, match="evidence changed"):
+        click(env, envelope)
+    assert root.admit_attempts == 1
+    assert env.handler.service.teams_flow.approval_service.repository.accepted_decision(identifier) is None
+    assert not env.handler.requests.pending_objective_handoffs(prefix=identifier)
+    assert not env.provider.calls
+
+
+@pytest.mark.parametrize("delay", ["before_admission", "during_admission"])
+def test_callback_expiring_during_handoff_cannot_grant_a_plan(tmp_path, monkeypatch, delay):
+    env, root, _, request, issuer, _ = native_env(tmp_path)
+    identifier = issue(issuer, request)["approval_id"]
+    envelope = signed(env, env.handler.proposals.require(identifier))
+    now = [NOW]
+    verifier = replace(env.handler.evidence_verifier, clock=lambda: now[0])
+    service = replace(env.handler.service, teams_flow=replace(
+        env.handler.service.teams_flow, token_verifier=verifier))
+    env.handler = replace(env.handler, service=service, evidence_verifier=verifier, clock=lambda: now[0])
+    target, method = ((env.handler.requests, "retain_objective_handoff")
+                      if delay == "before_admission" else (root, "call"))
+    original = getattr(target, method)
+
+    def delayed(*args, **kwargs):
+        result = original(*args, **kwargs)
+        now[0] += timedelta(seconds=90)
+        return result
+
+    monkeypatch.setattr(target, method, delayed)
+    with pytest.raises(PermissionError, match="expired"):
+        click(env, envelope)
+    assert root.admit_attempts == (0 if delay == "before_admission" else 1)
+    assert service.teams_flow.approval_service.repository.accepted_decision(identifier) is None
+    assert not env.handler.requests.pending_objective_handoffs(prefix=identifier)
+    assert not env.provider.calls
+
+
+def test_denial_during_admission_ends_recovery(tmp_path, monkeypatch):
+    env, root, _, request, issuer, _ = native_env(tmp_path)
+    identifier = issue(issuer, request)["approval_id"]
+    proposal = env.handler.proposals.require(identifier)
+    original = root.call
+
+    def deny_while_waiting(*args, **kwargs):
+        denial = signed(env, proposal, decision="deny", nonce="other-decision")
+        assert click(env, denial)["approval_status"] == "denied"
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(root, "call", deny_while_waiting)
+    with pytest.raises(ValueError, match="no longer pending"):
+        click(env, signed(env, proposal))
+    assert not env.handler.requests.pending_objective_handoffs(prefix=identifier)
+    assert not env.handler.recover_native_handoffs()
+    assert root.admit_attempts == 1 and not env.provider.calls

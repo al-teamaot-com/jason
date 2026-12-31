@@ -95,34 +95,28 @@ class ChangeIntegrationGateTests(unittest.TestCase):
         self.assertEqual(send.call_count, 1)
         wait.assert_not_called()
 
+    def test_shared_premerge_validation_runs_once_per_pr_and_on_protected_main_push(self):
+        # af264ce0 permits manual recovery of missed check runs on exactly
+        # three read-only workflows. Never add automatic feature-branch pushes.
+        workflows = MODULE_PATH.parents[1] / ".github" / "workflows"
+        manual = {"validate.yml", "conversation-experience.yml", "jason-teams-gateway.yml"}
+        for name in sorted(manual | {"security-regressions.yml", "jason-licensed-owner-authorization.yml"}):
+            with self.subTest(workflow=name):
+                text = (workflows / name).read_text()
+                header, _, jobs = text.partition("\njobs:")
+                expected = ["  push:", "    branches: [main]", "  pull_request:"]
+                if name in manual:
+                    expected.append("  workflow_dispatch:")
+                # The hygiene job runs with the standard library before installs.
+                events, _, permissions = header.partition("\npermissions:")
+                self.assertNotIn("pull_request_target:", header)
+                self.assertEqual(events.splitlines().count("on:"), 1)
+                self.assertEqual(events.partition("\non:\n")[2].rstrip().splitlines(), expected)
+                self.assertEqual(permissions.strip(), "contents: read")
+                if name == "validate.yml":
+                    self.assertIn("\n  repository-hygiene:\n", jobs)
+                    self.assertIn("Replay full normal-release native preflight before merge", jobs)
+
 
 if __name__ == "__main__":
     unittest.main()
-
-
-
-def test_shared_premerge_validation_runs_once_per_pr_and_on_protected_main_push():
-    # Keep all current suites and their required check contexts; remove only
-    # duplicated feature-branch push events once a PR exists.
-    from pathlib import Path
-    import re
-    root = Path(__file__).resolve().parents[2]
-    names = (
-        "validate.yml",
-        "security-regressions.yml",
-        "conversation-experience.yml",
-        "jason-teams-gateway.yml",
-        "jason-licensed-owner-authorization.yml",
-    )
-    for name in names:
-        raw = (root / ".github" / "workflows" / name).read_text()
-        header = raw.split("permissions:", 1)[0]
-        assert re.search(
-            r"(?m)^on:\n  push:\n    branches: \[main\]\n  pull_request:\n",
-            header,
-        ), name
-        assert "pull_request_target:" not in header, name
-        assert "workflow_dispatch:" not in header, name
-    raw = (root / ".github" / "workflows" / "validate.yml").read_text()
-    assert re.search(r"(?m)^  repository-hygiene:\n", raw)
-    assert "Replay full normal-release native preflight before merge" in raw

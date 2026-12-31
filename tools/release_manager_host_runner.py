@@ -4801,17 +4801,12 @@ def approve_release(
         )
         approval_changed = True
 
-    # The authenticated exact-SHA approval and native scope review are the
-    # only human approvals. Do not create a second CCC material-review receipt.
-    if str(record.get("risk_profile") or "") == "production_control_core":
-        require_current_manual_scope_review(repo, state_root, record)
-    material_review_changed = False
-
+    protected_core = str(record.get("risk_profile") or "") == "production_control_core"
     if waive_ccc_material_review:
         # This is a one-release Owner constitutional exception to the separate
         # human material-review artifact ONLY. It never waives CCC technical
         # checks, scope review, rollback, freeze, drift or post-deploy evidence.
-        if str(record.get("risk_profile") or "") != "production_control_core":
+        if not protected_core:
             raise ReleaseManagerError(
                 "owner CCC material-review waiver is limited to production_control_core"
             )
@@ -4828,9 +4823,11 @@ def approve_release(
             raise ReleaseManagerError(
                 "owner CCC material-review waiver requires exact recorded scope review"
             )
-        # Re-evaluate the recorded scope against current protected source and
-        # parallel work before minting the waiver. A stale scope cannot inherit it.
+    # Both paths need one fresh full review before recording either decision.
+    # The separate under-lock check at promotion still runs independently.
+    if protected_core:
         require_current_manual_scope_review(repo, state_root, record)
+    if waive_ccc_material_review:
         expected = {
             "schema_version": "1.0",
             "status": "waived_by_owner",
@@ -4858,7 +4855,7 @@ def approve_release(
                 "gate": "owner_ccc_material_review_waiver_recorded",
                 "scope_sha256": str(scope["scope_sha256"]),
             })
-    if approval_changed or material_review_changed or waive_ccc_material_review:
+    if approval_changed or waive_ccc_material_review:
         save_record(state_root, record)
     return record
 
