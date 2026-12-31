@@ -209,6 +209,7 @@ jobs:
               tools/tests/test_owner_objective_json_binding_probe.py
               tools/tests/test_owner_objective_json_ticket_hosting.py
               tools/tests/test_owner_objective_ticket_core_release.py
+              tools/tests/test_owner_objective_ticket_core_repair_contract.py
               tools/tests/test_owner_objective_production_prepare.py
               tools/tests/test_owner_objective_journal_admission.py
               tools/tests/test_owner_objective_journal_producers.py
