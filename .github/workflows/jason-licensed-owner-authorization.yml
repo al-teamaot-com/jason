@@ -12,6 +12,9 @@ jobs:
       PYTHONPATH: implementation:implementation/cap-001/src:implementation/cap-003/src:implementation/cap-007/src:implementation/connectors/openclaw/src:implementation/runtime_service/src:implementation/mcp_service/src
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -19,6 +22,43 @@ jobs:
         run: |
           python -m pip install --upgrade pip pytest
           python -m pip install ./implementation ./implementation/connectors/openclaw ./implementation/runtime_service ./implementation/mcp_service
+      - name: Verify seven file custody cases and the UID 1000 socket without skips
+        if: github.event_name == 'pull_request' && runner.environment == 'github-hosted'
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set -euo pipefail
+          if git diff --quiet HEAD^1 HEAD -- implementation/runtime_service/src/jason_runtime/{native_objective_issuance,owner_objective_submission}.py \
+              implementation/mcp_service/{src/jason_mcp,tests}/'*owner_policy.py' \
+              implementation/mcp_service/{src/jason_mcp,tests}/'*initial_anchor_release_approval.py' \
+              implementation/kernel/owner_authorization_policy.py tools/{manual_release_scope,release_manager_host_runner,submit_owner_objective}.py \
+              implementation/runtime_service/tests/test_owner_objective_submission.py .github/workflows/jason-licensed-owner-authorization.yml; then
+            exit 0
+          fi
+          src=$(mktemp -d)
+          git archive HEAD implementation config tools | tar -x -C "$src"
+          chmod 755 "$src"
+          deps=$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+          run_cases() {
+            local uid=$1 expected=$2
+            shift 2
+            # Two corrupt-file fixtures overwrite a mode-0444 file on private tmpfs.
+            local caps=()
+            if [[ "$uid" == 0 ]]; then caps=(--cap-add=DAC_OVERRIDE); fi
+            docker run --rm --network=none --read-only --security-opt=no-new-privileges --cap-drop=ALL \
+              --user="$uid:$uid" --tmpfs "/tmp:rw,nosuid,nodev,noexec,size=128m,mode=0700,uid=$uid,gid=$uid" \
+              -v "$src:/src:ro" -v "$deps:/deps:ro" -w /src -e HOME=/tmp -e "PYTHONPATH=.:$PYTHONPATH:/deps" \
+              "${caps[@]}" python:3.12-slim python -B -m pytest -o addopts= -p no:cacheprovider \
+              --basetemp=/tmp/tests --color=no -vv --tb=short "$@" | tee "$RUNNER_TEMP/custody-$uid.log"
+            test "$(grep -cE '::test_[^ ]+ PASSED' "$RUNNER_TEMP/custody-$uid.log")" -eq "$expected"
+          }
+          anchor=implementation/mcp_service/tests/test_initial_anchor_release_approval.py
+          run_cases 0 8 \
+            "$anchor::test_explicit_review_never_reads_signing_key_or_issues_evidence" \
+            "$anchor::test_actual_root_offer_custody_and_bounded_read" \
+            implementation/mcp_service/tests/test_configured_owner_policy.py::test_root_file_is_reloaded_and_untrusted_or_duplicate_config_denied
+          run_cases 1000 1 \
+            implementation/runtime_service/tests/test_owner_objective_submission.py::test_real_unix_socket_reuses_installed_request_and_preserves_active_listener
       - name: Exact licensed Owner and release-source negative tests (no service / provider calls)
         run: |
           python -m pytest -q \
@@ -27,6 +67,7 @@ jobs:
             tools/tests/test_admin_separated_deploy_contract.py \
             tools/tests/test_foundation_regular_owner_teams_candidate.py \
             implementation/mcp_service/tests/test_jason_licensed_owner_profile.py \
+            implementation/mcp_service/tests/test_initial_anchor_release_approval.py \
             implementation/mcp_service/tests/test_configured_owner_policy.py \
             implementation/mcp_service/tests/test_preprod_owner_readonly_status.py \
             implementation/mcp_service/tests/test_authority_grant_admin.py \

@@ -1,5 +1,6 @@
 """Cold sealed-source admission and durable immutable record boundaries."""
 from copy import deepcopy
+from datetime import timedelta
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,7 @@ import pytest
 
 from tools import owner_objective_current_install as install
 from tools import owner_objective_current_install_plan as p
+from test_owner_objective_initial_anchor_host import initial_host  # noqa: F401
 from test_pmv4_teams_objective_admission import case as gateway_case
 
 
@@ -1668,3 +1670,42 @@ def test_retained_normal_release_checks_exact_components_during_pause(
             host._retained_normal_release(reader, retained_plan)
     else:
         assert host._retained_normal_release(reader, retained_plan) == readback
+
+
+@pytest.mark.parametrize("later_stop",["jason-runtime","jason-mcp-pilot","listener"])
+def test_completed_success_cannot_restart_later_stopped_process_or_listener(initial_host,later_stop):
+    case=initial_host;aid,_=case.issue();case.host.apply_initial(case.plan,aid)
+    if later_stop=="listener":case.units[p.UNITS[1]]="inactive"
+    else:case.states[later_stop]["running"]=False
+    case.now[0]+=timedelta(hours=1);effects=list(case.effects);history=deepcopy(case.disk.saved)
+    with pytest.raises(PermissionError,match="INITIAL_TERMINAL_CURRENT_STATE_DRIFT"):
+        install.InitialAnchorHost(p,case.plan.source_sha,case.plan.reviewed_sha).recover_initial(aid)
+    assert case.effects==effects and case.disk.saved==history
+
+
+def test_expiry_before_forward_start_restores_old_source_without_starting_new_contracts(initial_host,monkeypatch):
+    case=initial_host
+    aid,_=case.issue()
+    original_verify=case.host.verify_files
+    original_run=install.run
+    starts=[]
+    advanced=[False]
+    before_contracts=json.loads(next(file.before for file in case.plan.files if file.path==p.REGISTRATION))["contracts"]
+    def verify(plan,*,after):
+        original_verify(plan,after=after)
+        if after and not advanced[0]:
+            advanced[0]=True
+            case.now[0]+=timedelta(minutes=16)
+    def run(*args,**kwargs):
+        if args[:2]==("/usr/bin/docker","start"):
+            starts.append(json.loads(p.REGISTRATION.read_bytes())["contracts"])
+        return original_run(*args,**kwargs)
+    monkeypatch.setattr(case.host,"verify_files",verify)
+    monkeypatch.setattr(install,"run",run)
+    with pytest.raises(PermissionError,match="OWNER_RELEASE_EXPIRED_OR_FUTURE"):
+        case.host.apply_initial(case.plan,aid)
+    assert advanced[0] and len(starts)==2 and all(contracts==before_contracts for contracts in starts)
+    assert all((file.path.read_bytes() if file.path.exists() else None)==file.before for file in case.plan.files)
+    assert all(item["running"] for item in case.states.values())
+    assert case.units[p.UNITS[1]]=="active" and case.disk.saved["phase"]=="resumed"
+    assert json.loads(case.host._path(case.plan,"result").read_bytes())["status"]=="initial_anchor_admission_rollback_verified"

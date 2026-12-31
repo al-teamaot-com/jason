@@ -50,3 +50,10 @@ The installed ordinary native release and approval-maintenance handlers retain
 their original signed Teams proof contract until an independently reviewed
 and authorized deployment changes it. A source policy amendment cannot
 change that verifier or reuse the consumed initial enrollment.
+
+## Review and CI timing
+
+- Batch related edits and run focused checks first. Reconcile with protected `main` before requesting final review. Avoid refreshing idle drafts on every push to `main`.
+- Apply [risk-based independent review](docs/operations/Jason-Risk-Based-Independent-Review-20261110.md) and any stricter applicable requirements. Material changes to protected boundaries and ambiguous cases require independent review. A filename alone does not decide risk.
+- Once the candidate is stable, start each authorized, required review alongside CI. Check existing requests and results for the exact commit, scope and review type first. Follow a pending request and reuse a valid completed review. Never substitute self-review, passing CI or an unresolved finding for independent clearance.
+- Before integration, recheck the head, current protected base, overlaps, review findings and all required checks. If the branch is behind, reconcile and validate the new commit under [J-CHANGE-001](docs/engineering/Jason-Change-Integration-and-Release-Standard.md). Never transfer approvals or test results to a different candidate or scope. A cancelled run cannot establish success.

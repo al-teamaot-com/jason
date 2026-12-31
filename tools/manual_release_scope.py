@@ -5,6 +5,7 @@ A reviewed scope is NOT an Owner's exact-SHA deployment authorization.
 """
 from __future__ import annotations
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import fnmatch
 import hashlib
 import json
@@ -211,19 +212,18 @@ def dirty_worktrees(repo, changed, candidate_sha=None):
     records = [part.splitlines() for part in raw.strip().split("\n\n") if part.strip()]
     if not 1 <= len(records) <= MAX_REGISTERED_WORKTREES:
         raise ScopeBlocked("incomplete registered worktree set")
-    paths = []
+    paths = {}
     for record in records:
         if not record or not record[0].startswith("worktree "):
             raise ScopeBlocked("unparseable registered worktree")
         p = Path(record[0][9:])
         if not p.is_absolute() or p in paths:
             raise ScopeBlocked("duplicated or relative worktree path")
-        paths.append(p)
-    overlaps = []
+        paths[p] = record
+    checkouts = []
     stale = []
-    inspected = 0
     verified_internal = 0
-    for path, record in zip(paths, records):
+    for path, record in paths.items():
         if _verified_ephemeral_release_worktree(path, record, candidate_sha):
             # This exact-SHA pristine internal worktree was created BY the
             # transaction under review. Deduct it from the digest-bearing
@@ -241,9 +241,12 @@ def dirty_worktrees(repo, changed, candidate_sha=None):
             continue
         if prune_markers:
             raise ScopeBlocked("Git worktree unexpectedly marked prunable while present")
-        inspected += 1
-        status = command(["git", "status", "--porcelain=v1", "--untracked-files=normal",
-                          "--", *sorted(changed)], path)
+        checkouts.append(path)
+
+    args = ["git", "status", "--porcelain=v1", "--untracked-files=normal", "--", *sorted(changed)]
+
+    def inspect(path):
+        status = command(args, path)
         dirty = set()
         for line in status.splitlines():
             if len(line) < 4 or line[2] != " ":
@@ -254,49 +257,93 @@ def dirty_worktrees(repo, changed, candidate_sha=None):
             dirty.add(filename)
         common = sorted(changed.intersection(dirty))
         if common:
-            overlaps.append({"path": str(path), "changed_files": common})
-    return overlaps, inspected, stale, len(paths) - verified_internal
+            return {"path": str(path), "changed_files": common}
+
+    # Keep Git reads bounded. map preserves registry order for the signed digest
+    # and propagates failures even for the last checkout.
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        overlaps = [row for row in pool.map(inspect, checkouts) if row is not None]
+    return overlaps, len(checkouts), stale, len(paths) - verified_internal
+
+
+# Ask GitHub for the inventory count and every page in the same read. Only
+# the outer connection has pageInfo, so gh follows PRs, not nested files.
+OPEN_PRS = """
+query($owner: String!, $name: String!, $endCursor: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(states: [OPEN], first: 100, after: $endCursor,
+                 orderBy: {field: CREATED_AT, direction: ASC}) {
+      totalCount
+      pageInfo { hasNextPage endCursor }
+      nodes { number headRefName changedFiles files(first: 100) { nodes { path } } }
+    }
+  }
+}
+"""
+
+
+def _pr_paths(repository, row, reader):
+    count = row["changedFiles"]
+    if not isinstance(row["files"]["nodes"], list):
+        raise ScopeBlocked("unverifiable open PR changed files")
+    summary = [item["path"] for item in row["files"]["nodes"]]
+    if (type(count) is not int or not 0 <= count < 3000
+            or len(summary) != min(count, 100) or len(set(summary)) != len(summary)):
+        raise ScopeBlocked("open PR file summary incomplete")
+    paths = summary
+    if count > 100:
+        # Keep the existing REST safety bound. Fetch just the names and
+        # prove pagination completed against the independent change count.
+        raw = reader(["gh", "api", f"repos/{repository}/pulls/{row['number']}/files?per_page=100",
+                      "--paginate", "--jq", "map(.filename) | @json"])
+        pages = [json.loads(line) for line in raw.splitlines()]
+        if not all(isinstance(page, list) and 1 <= len(page) <= 100 for page in pages):
+            raise ScopeBlocked("invalid open PR file page")
+        paths = [name for page in pages for name in page]
+    if (len(paths) != count or len(set(paths)) != count or not set(summary).issubset(paths)
+            or not all(isinstance(path, str) and path for path in paths)):
+        raise ScopeBlocked("open PR full file list incomplete")
+    return paths
 
 
 def open_pr_overlaps(repository, changed, reader=command):
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
         raise ScopeBlocked("exact repository required")
-    raw = reader(["gh", "pr", "list", "--repo", repository, "--state", "open",
-                  "--limit", "250", "--json", "number,headRefName,files"])
-    try:
-        rows = json.loads(raw)
-    except (ValueError, TypeError) as exc:
-        raise ScopeBlocked("unverifiable open PR inventory") from exc
-    if not isinstance(rows, list) or len(rows) >= 250:
-        raise ScopeBlocked("open PR listing truncated")
+    owner, name = repository.split("/")
+    raw = reader(["gh", "api", "graphql", "--paginate", "--jq", "@json",
+                  "-f", "owner=" + owner, "-f", "name=" + name, "-f", "query=" + OPEN_PRS])
     overlaps = []
-    for row in rows:
-        files = row.get("files")
-        if not isinstance(files, list):
-            raise ScopeBlocked("unverifiable open PR changed files")
-        if len(files) >= 100:
-            # GitHub's GraphQL PR summary caps the file list. Retrieve every
-            # page instead of silently trusting its first 100 filenames.
-            number = row.get("number")
-            if not isinstance(number, int) or number < 1:
-                raise ScopeBlocked("invalid open PR identifier")
-            raw_pages = command([
-                "gh", "api", "--paginate", "--slurp",
-                "repos/" + repository + "/pulls/" + str(number) + "/files?per_page=100",
-            ])
-            try:
-                pages = json.loads(raw_pages)
-                full = [file for page in pages for file in page]
-                if not isinstance(pages, list) or not 100 <= len(full) < 3000:
-                    raise ScopeBlocked("open PR full file list incomplete")
-                files = [{"path": item["filename"]} for item in full]
-            except (TypeError, KeyError, ValueError) as exc:
-                raise ScopeBlocked("open PR full file list unverified") from exc
-        common = sorted(changed.intersection(x["path"] for x in files))
-        if common:
-            overlaps.append({"number": row["number"], "branch": row["headRefName"],
-                             "changed_files": common})
-    return sorted(overlaps, key=lambda x: x["number"]), len(rows)
+    seen = set()
+    total = None
+    more = True
+    try:
+        for line in raw.splitlines():
+            response = json.loads(line)
+            page = response["data"]["repository"]["pullRequests"]
+            rows = page["nodes"]
+            if total is None:
+                total = page["totalCount"]
+            if (not more or response.get("errors") or type(page["totalCount"]) is not int
+                    or page["totalCount"] != total or not isinstance(rows, list)
+                    or len(rows) != min(100, total - len(seen))):
+                raise ScopeBlocked("incomplete or changing open PR inventory")
+            more = page["pageInfo"]["hasNextPage"]
+            if more is not (len(seen) + len(rows) < total):
+                raise ScopeBlocked("open PR pagination inconsistent")
+            for row in rows:
+                number, branch = row["number"], row["headRefName"]
+                if (type(number) is not int or number < 1 or number in seen
+                        or not isinstance(branch, str) or not branch):
+                    raise ScopeBlocked("invalid or duplicate open PR")
+                seen.add(number)
+                common = sorted(changed.intersection(_pr_paths(repository, row, reader)))
+                if common:
+                    overlaps.append({"number": number, "branch": branch, "changed_files": common})
+    except (KeyError, TypeError, json.JSONDecodeError) as exc:
+        raise ScopeBlocked("unverifiable open PR inventory") from exc
+    if more or len(seen) != total:
+        raise ScopeBlocked("open PR listing truncated")
+    return sorted(overlaps, key=lambda x: x["number"]), len(seen)
 
 
 def review(repo, repository, baseline, candidate, allowed_prs=(),

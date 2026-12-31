@@ -4,9 +4,12 @@ import json
 import os
 import sqlite3
 import time
+from contextlib import closing
 from dataclasses import asdict, dataclass
 from datetime import datetime
+from functools import wraps
 from pathlib import Path
+from threading import RLock
 from typing import Any
 
 from .contracts import (
@@ -83,10 +86,23 @@ def _dt(value: str | None) -> datetime | None:
     return None if value is None else datetime.fromisoformat(value)
 
 
+def _serialized(method):
+    """Keep each operation, including cursor fetch or rollback, on its own turn."""
+    @wraps(method)
+    def locked(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+
+    return locked
+
+
 class SQLiteIdentityAuthorityStore:
     """Durable local pilot store for JKD-001 state and authority audit."""
 
     def __init__(self, path: str | Path, *, read_only: bool = False) -> None:
+        # check_same_thread=False allows worker handoff but transactions still
+        # belong to the connection. revoke_grant also calls get_grant.
+        self._lock = RLock()
         self.path = Path(path)
         if type(read_only) is not bool:
             raise TypeError("read_only must be a boolean")
@@ -111,9 +127,11 @@ class SQLiteIdentityAuthorityStore:
         self.connection.commit()
         os.chmod(self.path, 0o600)
 
+    @_serialized
     def close(self) -> None:
         self.connection.close()
 
+    @_serialized
     def put_identity(self, record: IdentityRecord) -> None:
         with self.connection:
             self.connection.execute(
@@ -128,9 +146,11 @@ class SQLiteIdentityAuthorityStore:
         # non-contention database failures still propagate fail-closed.
         for attempt in range(3):
             try:
-                row = self.connection.execute(
-                    "SELECT payload FROM identities WHERE identity_id=?", (identity_id,)
-                ).fetchone()
+                # Release the connection before sleeping between busy retries.
+                with self._lock:
+                    row = self.connection.execute(
+                        "SELECT payload FROM identities WHERE identity_id=?", (identity_id,)
+                    ).fetchone()
                 return None if row is None else IdentityRecord(**json.loads(row["payload"]))
             except sqlite3.OperationalError as exc:
                 # Extended SQLite codes share the low eight bits of BUSY/LOCKED.
@@ -143,6 +163,7 @@ class SQLiteIdentityAuthorityStore:
                 time.sleep((0.1, 0.25)[attempt])
         raise AssertionError("unreachable identity read retry state")
 
+    @_serialized
     def put_grant(self, record: AuthorityGrant) -> None:
         with self.connection:
             self.connection.execute(
@@ -150,6 +171,7 @@ class SQLiteIdentityAuthorityStore:
                 (record.grant_id, record.subject_id, _encode(record)),
             )
 
+    @_serialized
     def compare_and_set_grant(self, *, expected: AuthorityGrant | None,
                               record: AuthorityGrant, audit_event: dict) -> bool:
         """Atomically create/revoke one exact grant and its existing authority audit.
@@ -176,7 +198,7 @@ class SQLiteIdentityAuthorityStore:
             raise ValueError("exact authority audit evidence is required")
         # A separate short transaction avoids reusing a shared threaded connection.
         # It uses the same existing DB/schema, never a second grant store.
-        with sqlite3.connect(str(self.path), timeout=10) as db:
+        with closing(sqlite3.connect(str(self.path), timeout=10)) as db, db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT payload FROM authority_grants WHERE grant_id=?",
                              (record.grant_id,)).fetchone()
@@ -207,6 +229,7 @@ class SQLiteIdentityAuthorityStore:
                        (json.dumps(audit_event["reason_codes"]),))
         return not idempotent
 
+    @_serialized
     def contains_authority_audit(self, audit_event: dict) -> bool:
         rows = self.connection.execute(
             "SELECT reason_codes FROM authority_audit WHERE event_type=? AND correlation_id=? "
@@ -215,6 +238,7 @@ class SQLiteIdentityAuthorityStore:
                   "organization_id", "capability", "outcome"))).fetchall()
         return any(json.loads(row[0]) == list(audit_event["reason_codes"]) for row in rows)
 
+    @_serialized
     def list_grants_for_subject(self, subject_id: str) -> tuple[AuthorityGrant, ...]:
         rows = self.connection.execute(
             "SELECT payload FROM authority_grants WHERE subject_id=? ORDER BY grant_id",
@@ -229,6 +253,7 @@ class SQLiteIdentityAuthorityStore:
             result.append(AuthorityGrant(**p))
         return tuple(result)
 
+    @_serialized
     def get_grant(self, grant_id: str) -> AuthorityGrant | None:
         row = self.connection.execute(
             "SELECT payload FROM authority_grants WHERE grant_id=?", (grant_id,)
@@ -241,6 +266,7 @@ class SQLiteIdentityAuthorityStore:
         p["effective_until"] = _dt(p.get("effective_until"))
         return AuthorityGrant(**p)
 
+    @_serialized
     def revoke_grant(self, grant_id: str) -> AuthorityGrant | None:
         current = self.get_grant(grant_id)
         if current is None:
@@ -257,6 +283,7 @@ class SQLiteIdentityAuthorityStore:
             )
         return revoked
 
+    @_serialized
     def put_approval(self, record: ApprovalRecord) -> None:
         """Persist a formal approval once; identical retries are idempotent.
 
@@ -290,6 +317,7 @@ class SQLiteIdentityAuthorityStore:
                     return
                 raise ValueError("conflicting JKD-001 approval_id reuse is not permitted") from exc
 
+    @_serialized
     def get_approval(self, approval_id: str) -> ApprovalRecord | None:
         row = self.connection.execute(
             "SELECT payload FROM approvals WHERE approval_id=?", (approval_id,)
@@ -301,6 +329,7 @@ class SQLiteIdentityAuthorityStore:
         p["expires_at"] = _dt(p.get("expires_at"))
         return ApprovalRecord(**p)
 
+    @_serialized
     def put_delegation(self, record: DelegationRecord) -> None:
         with self.connection:
             self.connection.execute(
@@ -310,6 +339,7 @@ class SQLiteIdentityAuthorityStore:
                 (record.delegation_id, record.delegator_id, record.delegate_id, _encode(record)),
             )
 
+    @_serialized
     def get_delegation(self, delegation_id: str) -> DelegationRecord | None:
         row = self.connection.execute(
             "SELECT payload,revoked_at FROM delegations WHERE delegation_id=?",
@@ -325,6 +355,7 @@ class SQLiteIdentityAuthorityStore:
             p["status"] = "revoked"
         return DelegationRecord(**p)
 
+    @_serialized
     def revoke_delegation(self, delegation_id: str, *, revoked_at: datetime, reason: str) -> bool:
         if revoked_at.tzinfo is None or not reason.strip():
             raise ValueError("delegation revocation requires timezone-aware time and reason")
@@ -335,6 +366,7 @@ class SQLiteIdentityAuthorityStore:
             )
         return cursor.rowcount == 1
 
+    @_serialized
     def put_context(self, context: ExecutionContext) -> None:
         with self.connection:
             self.connection.execute(
@@ -342,6 +374,7 @@ class SQLiteIdentityAuthorityStore:
                 (context.context_id, _encode(context)),
             )
 
+    @_serialized
     def get_context(self, context_id: str) -> ExecutionContext | None:
         row = self.connection.execute(
             "SELECT payload FROM execution_contexts WHERE context_id=?", (context_id,)
@@ -357,6 +390,7 @@ class SQLiteIdentityAuthorityStore:
         p["expires_at"] = datetime.fromisoformat(p["expires_at"])
         return ExecutionContext(**p)
 
+    @_serialized
     def revoke_context(self, context_id: str, *, revoked_at: datetime, reason: str) -> bool:
         if revoked_at.tzinfo is None or not reason.strip():
             raise ValueError("revocation requires timezone-aware time and reason")
@@ -367,6 +401,7 @@ class SQLiteIdentityAuthorityStore:
             )
         return cursor.rowcount == 1
 
+    @_serialized
     def context_revocation(self, context_id: str) -> tuple[datetime, str] | None:
         row = self.connection.execute(
             "SELECT revoked_at,revoked_reason FROM execution_contexts WHERE context_id=?",
@@ -376,6 +411,7 @@ class SQLiteIdentityAuthorityStore:
             return None
         return datetime.fromisoformat(row["revoked_at"]), str(row["revoked_reason"])
 
+    @_serialized
     def append_authority_audit(
         self,
         *,

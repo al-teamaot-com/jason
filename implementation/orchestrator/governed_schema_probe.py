@@ -14,11 +14,14 @@ possible fact to have been predeclared by Jason developers.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Mapping, Protocol, Sequence
+from typing import Any, Mapping, Protocol
 
+from .open_world_evidence_materialization import OpenWorldEvidenceError, evidence_records
 from .open_world_schema import (
     DiscoveredField,
+    SelectorReference,
     flatten_schema_fields,
+    selector_arguments,
 )
 from .query_source_discovery import (
     QuerySourceContribution,
@@ -66,7 +69,7 @@ class GovernedSchemaProbe:
         *,
         contribution: QuerySourceContribution,
         executor: GovernedSchemaProbeExecutor,
-        selector_reference: str | None = None,
+        selector_reference: SelectorReference | None = None,
     ) -> GovernedSchemaProbeResult:
         if (
             contribution.permission_mode
@@ -84,34 +87,13 @@ class GovernedSchemaProbe:
                 "schema probing requires read/search capability"
             )
 
-        # Structural discovery uses the provider's ordinary governed
-        # read/search contract. Providers do not need to implement a special
-        # Jason-specific schema-probe argument or workflow.
-        arguments: dict[
-            str,
-            Any,
-        ] = {}
-
-        selector = (
-            selector_reference
-            or ""
-        ).strip()
-
-        if contribution.selector_required:
-            if not selector:
-                raise GovernedSchemaProbeError(
-                    "selector-required schema probe "
-                    "requires a grounded reference"
-                )
-
-            arguments[
-                "selector"
-            ] = selector
-
-        elif selector:
-            arguments[
-                "selector"
-            ] = selector
+        arguments = selector_arguments(
+            contribution.capability_name, contribution.selector_keys, selector_reference,
+        )
+        if contribution.selector_required and not arguments:
+            raise GovernedSchemaProbeError(
+                "selector-required schema probe requires a grounded reference"
+            )
 
         intent = ConversationIntent(
             capability_name=(
@@ -245,73 +227,9 @@ class GovernedSchemaProbe:
         Any,
         ...
     ]:
-        if isinstance(
-            data,
-            Mapping,
-        ):
-            matches = data.get(
-                "resource_matches"
-            )
-
-            if isinstance(
-                matches,
-                Sequence,
-            ) and not isinstance(
-                matches,
-                (
-                    str,
-                    bytes,
-                    bytearray,
-                ),
-            ):
-                return tuple(
-                    matches[
-                        : self.max_records
-                    ]
-                )
-
-            items = data.get(
-                "items"
-            )
-
-            if isinstance(
-                items,
-                Sequence,
-            ) and not isinstance(
-                items,
-                (
-                    str,
-                    bytes,
-                    bytearray,
-                ),
-            ):
-                return tuple(
-                    items[
-                        : self.max_records
-                    ]
-                )
-
-            return (
-                data,
-            )
-
-        if isinstance(
-            data,
-            Sequence,
-        ) and not isinstance(
-            data,
-            (
-                str,
-                bytes,
-                bytearray,
-            ),
-        ):
-            return tuple(
-                data[
-                    : self.max_records
-                ]
-            )
-
-        raise GovernedSchemaProbeError(
-            "schema probe data is not structurally inspectable"
-        )
+        try:
+            return tuple(evidence_records(data)[:self.max_records])
+        except OpenWorldEvidenceError as exc:
+            raise GovernedSchemaProbeError(
+                "schema probe data is not structurally inspectable"
+            ) from exc

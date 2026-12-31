@@ -14,6 +14,7 @@ from tools.pmv4_teams_objective_admission import ReviewedNativeProfile
 from tools.pmv4_teams_objective_store import RootObjectiveStore
 from tools.scoped_backport_release import digest
 
+CORE = ("RELEASE-EXACT-TICKET-CORE-POLICY-CONSUMER", "ticket-core-policy-consumer-release-v1")
 ALIGN = ("ALIGN-EXACT-JSON-REGISTRY-CONSUMERS", "json-registry-consumer-alignment-v1")
 PUBLISH = worker.PRODUCTION_PUBLICATION
 POLICY = {"schema_version": "1.0", "organization_id": "aot", "entries": []}
@@ -22,9 +23,10 @@ POLICY = {"schema_version": "1.0", "organization_id": "aot", "entries": []}
 def fixture(tmp_path, monkeypatch, pair=PUBLISH):
     cfg = json.loads(plan_args()["native_config"])
     cfg["source_sha"] = "9"*40
+    rollback = "3"*40 if pair == CORE else "1"*40
     scope = dict(action=pair[0], scope_schema_id=pair[1], source_sha="1"*40,
-                 reviewed_sha="2"*40, rollback_sha="1"*40)
-    args = dict(component_id="coordinated-release", candidate_sha="1"*40, rollback_sha="1"*40,
+                 reviewed_sha="2"*40, rollback_sha=rollback)
+    args = dict(component_id="coordinated-release", candidate_sha="1"*40, rollback_sha=rollback,
                 action_id=pair[0], scope_schema_id=pair[1])
     if pair == PUBLISH:
         scope["selection_policy"] = deepcopy(POLICY)
@@ -143,3 +145,34 @@ def test_prepared_policy_digest_must_equal_the_requested_private_payload(tmp_pat
 def test_fixed_anchor_rejects_unknown_or_crossed_module_selector(pair):
     with pytest.raises(PermissionError):
         anchor.production_handler(*pair)
+
+
+@pytest.mark.parametrize("pair", (CORE, ALIGN, PUBLISH))
+def test_exact_production_handler_reauthorizes_and_retains_one_handoff(tmp_path, monkeypatch, pair):
+    """Exercise the real inherited execute path, not a stub production handler."""
+    f = fixture(tmp_path, monkeypatch, pair)
+    retained = f.state["offer"]
+    handler = worker.TicketCoreProductionObjective(retained, f.cfg)
+    monkeypatch.setattr(worker, "PRIVATE", f.store.root)
+    handoff = f.store.root / "maintenance-handoff.json"
+    reference = dict(approval_id="planapproval-objective-"+"a"*32, step_index=0,
+        plan_fingerprint="b"*64, claim_id="c"*64, owner_evidence_sha256="d"*64)
+    claim = dict(reference, step_material=f.profile.expected_steps()[0])
+    calls = []
+    def reauthorize():
+        calls.append(claim["claim_id"])
+        return claim
+    with pytest.raises(PermissionError, match="CLAIM_CHANGED"):
+        handler.execute(dict(claim, claim_id="e"*64), reauthorize=reauthorize)
+    assert not handoff.exists()
+    with pytest.raises(PermissionError, match="HANDOFF_PENDING"):
+        handler.execute(claim, reauthorize=reauthorize)
+    expected = dict(scope_sha256=f.profile.steps[0]["arguments"]["scope_sha256"], reference=reference)
+    assert json.loads(handoff.read_bytes()) == expected
+    assert handoff.stat().st_mode & 0o777 == 0o400
+    original_inode = handoff.stat().st_ino
+    monkeypatch.setattr(worker, "root_read", lambda path, mode: path.read_bytes())
+    with pytest.raises(PermissionError, match="HANDOFF_PENDING"):
+        handler.execute(claim, reauthorize=reauthorize)
+    assert json.loads(handoff.read_bytes()) == expected and handoff.stat().st_ino == original_inode
+    assert calls == ["c"*64]*3

@@ -12,6 +12,14 @@ import pytest
 from test_release_manager_host_runner import ROOT, SHA_A, SHA_B, runner
 
 
+@pytest.fixture(autouse=True)
+def legacy_timer_policy(monkeypatch):
+    # These cases exercise the pre-retirement timer. Never load host policy.
+    policy = Mock(spec=["read_retired_release_policy"])
+    policy.read_retired_release_policy.return_value = None
+    monkeypatch.setattr(runner, "_normal_owner_proof", lambda _: policy)
+
+
 def make_hold(root: Path) -> Path:
     hold = root / "auto-promotion-incident-hold"
     hold.touch()

@@ -275,3 +275,61 @@ def test_other_organization_policy_subject_does_not_grant_authority() -> None:
 
     assert result.outcome is AuthorityOutcome.DENIED
     assert result.reason_codes == ("NO_MATCHING_AUTHORITY_GRANT",)
+
+
+def test_shared_store_rollback_isolated_from_other_workers(tmp_path):
+    """A second worker can neither read nor commit a pending identity."""
+    import pytest
+    from concurrent.futures import ThreadPoolExecutor, wait
+    from contextlib import closing
+    from threading import Event
+
+    path = tmp_path / "shared.db"
+    pending, resume, reading, writing = Event(), Event(), Event(), Event()
+    doomed = IdentityRecord("pending", "person", "test")
+    kept = IdentityRecord("kept", "person", "test")
+
+    with closing(SQLiteIdentityAuthorityStore(path)) as store:
+        connection = store.connection
+
+        class RollbackFirstWrite:
+            def __getattr__(self, name):
+                return getattr(connection, name)
+
+            def __enter__(self):
+                return connection.__enter__()
+
+            def __exit__(self, *args):
+                if not pending.is_set():
+                    pending.set()
+                    try:
+                        assert resume.wait(5)
+                    finally:
+                        connection.rollback()
+                    raise RuntimeError("synthetic rollback")
+                return connection.__exit__(*args)
+
+        store.connection = RollbackFirstWrite()
+
+        def attempt(start, method, arg):
+            start.set()
+            return method(arg)
+
+        with ThreadPoolExecutor(max_workers=3) as workers:
+            first = workers.submit(store.put_identity, doomed)
+            try:
+                assert pending.wait(5)
+                read = workers.submit(attempt, reading, store.get_identity, "pending")
+                write = workers.submit(attempt, writing, store.put_identity, kept)
+                assert reading.wait(5) and writing.wait(5)
+                assert not wait([read, write], timeout=0.1).done
+            finally:
+                resume.set()
+            with pytest.raises(RuntimeError, match="synthetic rollback"):
+                first.result(5)
+            assert read.result(5) is None
+            write.result(5)
+
+    with closing(SQLiteIdentityAuthorityStore(path, read_only=True)) as check:
+        assert check.get_identity("pending") is None
+        assert check.get_identity("kept") == kept

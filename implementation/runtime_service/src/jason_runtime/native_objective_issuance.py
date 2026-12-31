@@ -108,6 +108,10 @@ def review(boundary, component, scope):
     if not isinstance(scope, str) or not re.fullmatch(r"[0-9a-f]{64}", scope):
         raise PermissionError("exact registered native objective scope required")
     result = boundary.client.call("review", component_id=component)
+    return validate_native_review(boundary, component, contract, scope, result)
+
+
+def validate_native_review(boundary, component, contract, scope, result):
     p = result["profile"]
     digest = sha256(json.dumps(p, sort_keys=True, separators=(",", ":"),
                               allow_nan=False).encode()).hexdigest()
@@ -310,24 +314,24 @@ def request_reviewed(app, *, component, candidate):
     if (boundary is None
             or not isinstance(candidate,str) or not re.fullmatch(r"[0-9a-f]{40}",candidate)):
         raise PermissionError("exact registered reviewed native candidate required")
-    admitted_component_contract(boundary, component)
-    observed = boundary.client.call("review",component_id=component)
+    contract = admitted_component_contract(boundary, component)
+    observed = boundary.client.call("review", component_id=component)
     try:
-        profile = observed["profile"]
-        scope = profile["steps"][0]["arguments"]["scope_sha256"]
-    except (KeyError,IndexError,TypeError) as exc:
+        scope = observed["profile"]["steps"][0]["arguments"]["scope_sha256"]
+        if not isinstance(scope, str) or not re.fullmatch(r"[0-9a-f]{64}", scope):
+            raise PermissionError("exact registered native objective scope required")
+        _, digest, steps = validate_native_review(boundary, component, contract, scope, observed)
+    except (KeyError, IndexError, TypeError, ValueError) as exc:
         raise PermissionError("exact native review missing") from exc
-    actual,digest,steps = review(boundary,component,scope)
-    if (actual != profile or observed["profile_sha256"] != digest
-            or observed["expected_steps"] != steps
-            or any(s["arguments"]["candidate_sha"] != candidate for s in steps)):
+    if any(s["arguments"]["candidate_sha"] != candidate for s in steps):
         raise PermissionError("requested candidate does not match current Root review")
     # Repeated requests for the exact same scope return the retained status.
     # An expired/unknown effect is not a reason to mint another approval ID.
-    return issue(app,component=component,scope=scope,request_id=scope[:32])
+    return issue(app, component=component, scope=scope, request_id=scope[:32],
+                 expected_profile_sha256=digest)
 
 
-def issue(app, *, component, scope, request_id):
+def issue(app, *, component, scope, request_id, expected_profile_sha256=None):
     from autonomous_remediation.autonomous_principal import AutonomousPrincipal
     from kernel.execution_policy import DataHandlingPolicy, ExecutionBudget
     from orchestrator.contracts import OrchestrationMode, OrchestrationRequest
@@ -344,20 +348,30 @@ def issue(app, *, component, scope, request_id):
         raise PermissionError("exact native component and scope required")
     admitted_component_contract(boundary, component)
     progress = handler.requests.progress(approval_id)
-    if progress is not None:
+    delivery_pending = (progress is None or progress["state"] == "awaiting_approval" or (
+        progress["state"] == "blocked" and str(progress.get("reason_code")).startswith("approval_delivery_")))
+    pending = handler.service.teams_flow.approval_service.repository.get(approval_id) if delivery_pending else None
+    if progress is not None or pending is not None:
         retained = handler.requests.steps(approval_id)
         if not retained or any(s.arguments.get("component_id") != component
                                or s.arguments.get("scope_sha256") != scope for s in retained):
             raise PermissionError("native objective request ID belongs to a different scope")
-        return {"approval_id": approval_id, "status": progress["state"], "reissued": False}
-    pending = handler.service.teams_flow.approval_service.repository.get(approval_id)
-    if pending is not None:
-        retained = handler.requests.steps(approval_id)
-        if not retained or any(s.arguments.get("component_id") != component
-                               or s.arguments.get("scope_sha256") != scope for s in retained):
-            raise PermissionError("native objective request ID belongs to a different scope")
-        return {"approval_id": approval_id, "status": pending.status.value, "reissued": False}
+        if expected_profile_sha256 is not None and any(
+                s.arguments.get("native_profile_sha256") != expected_profile_sha256 for s in retained):
+            raise PermissionError("retained native review changed")
+        status = progress["state"] if progress is not None else pending.status.value
+        if delivery_pending:
+            if pending is not None and pending.status.value in {"denied", "expired", "cancelled", "changes_requested"}:
+                status = pending.status.value
+            elif pending is None or pending.status.value == "pending":
+                deadline = pending.expires_at if pending else handler.proposals.require(approval_id).scope.expires_at
+                if issuer.clock() >= deadline:
+                    status = "expired"
+        return {"approval_id": approval_id, "status": status, "reissued": False}
+    # Never issue from the selection read. Recheck the whole profile before reserving a request.
     profile, digest, steps = review(boundary, component, scope)
+    if expected_profile_sha256 is not None and digest != expected_profile_sha256:
+        raise PermissionError("selected native review changed")
     now = issuer.clock()
     issued = handler.requests.objective_submission(
         approval_id=approval_id, template_id=component + ":" + digest, now=now,

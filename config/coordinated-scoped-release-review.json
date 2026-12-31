@@ -1,8 +1,8 @@
 {
-  "candidate_sha": "a9b7d361d47a42409328eb8a977cb8c9b75b93a1",
-  "manifest_sha256": "1a06a5cccd34141f37f1e54d1da2801509bf187484e23d61de550d015c70198c",
+  "candidate_sha": "b99d83fe8845f31089cb4a7f027cad8369dd5af8",
+  "manifest_sha256": "e9f8942e9cca542066fd2b23d0ba7e909a34dae1dc107c0998f15482f73e3d60",
   "production_authority": false,
-  "profile": "universal-reader-runtime-v1",
+  "profile": "ticket-worker-runtime-v1",
   "schema_version": "3.0",
-  "scope_sha256": "39ed233e4e2c1f4102f9e8a78bd30c3422df02c4d1b536f479a4fb80986ef78d"
+  "scope_sha256": "9c357f563ad07283e590c04d3df5fd9bf4be6d93810b4629d8e8c46560c590b6"
 }

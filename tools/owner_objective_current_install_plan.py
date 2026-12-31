@@ -1046,7 +1046,7 @@ def initial_anchor_targets(anchor_source):
 def initial_anchor_directories(anchor_source):
     existing = set(ENROLLMENT_DIRS)
     requested = {parent for name in anchor_source for parent in (ANCHOR / name).parents
-                 if parent == ANCHOR or ANCHOR in parent.parents}
+                 if parent.is_relative_to(ANCHOR)}
     return tuple(sorted((requested - existing) | {INITIAL_ANCHOR_GENERATIONS},
                         key=lambda path: (len(path.parts), str(path))))
 
@@ -1320,17 +1320,19 @@ def initial_anchor_offer(plan):
     owner_digest = plan.evidence["unchanged_files"].get(str(OWNER_POLICY))
     need(isinstance(owner_digest, str) and re.fullmatch(r"[0-9a-f]{64}", owner_digest),
          "INITIAL_ANCHOR_OWNER_POLICY_PIN")
+    scope = plan.scope()
+    digest = hash_bytes(canonical(scope))
     manifest = dict(schema_version="1.0", action_id=INITIAL_ANCHOR_ACTION,
         scope_schema_id=INITIAL_ANCHOR_SCHEMA, candidate_sha=plan.source_sha,
         reviewed_sha=plan.reviewed_sha, rollback_sha=before["source_sha"],
-        scope_sha256=plan.digest, owner_policy_sha256=owner_digest)
+        scope_sha256=digest, owner_policy_sha256=owner_digest)
     offer = dict(schema_version="1.0", offer_kind="initial-independent-anchor-admission",
         action_id=INITIAL_ANCHOR_ACTION, scope_schema_id=INITIAL_ANCHOR_SCHEMA,
         release_id="release-" + plan.source_sha[:16], candidate_sha=plan.source_sha,
         reviewed_sha=plan.reviewed_sha, rollback_sha=before["source_sha"],
-        scope_sha256=plan.digest, manifest_sha256=hash_bytes(canonical(manifest)),
+        scope_sha256=digest, manifest_sha256=hash_bytes(canonical(manifest)),
         freeze_sha256=plan.evidence["freeze_sha256"], owner_policy_sha256=owner_digest,
-        scope=plan.scope(), manifest=manifest)
+        scope=scope, manifest=manifest)
     need(len(canonical(offer)) <= INITIAL_ANCHOR_OFFER_MAX_BYTES, "INITIAL_ANCHOR_REVIEW_BOUND")
     return offer
 
@@ -1339,18 +1341,17 @@ def initial_anchor_intent(plan, *, issuer_receipt, accepted_at):
     """Serialize a proof that the independent installer has already verified."""
     import base64
     from datetime import datetime
-    offer = initial_anchor_offer(plan)
-    signed_owner_proof = validate_initial_anchor_receipt(plan, issuer_receipt)
+    offer, signed_owner_proof = _initial_anchor_receipt(plan, issuer_receipt)
     need(isinstance(signed_owner_proof, dict) and set(signed_owner_proof) == {"payload", "signature_base64url"},
          "INITIAL_ANCHOR_SIGNED_OWNER_ENVELOPE")
     at = datetime.fromisoformat(accepted_at)
     need(at.tzinfo is not None, "INITIAL_ANCHOR_ACCEPTED_TIME")
     reference = initial_anchor_reference(dict(authority_kind="authenticated_owner_exact_release",
         approval_id=signed_owner_proof["payload"]["approval_id"], action_id=INITIAL_ANCHOR_ACTION,
-        scope_schema_id=INITIAL_ANCHOR_SCHEMA, scope_sha256=plan.digest,
+        scope_schema_id=INITIAL_ANCHOR_SCHEMA, scope_sha256=offer["scope_sha256"],
         manifest_sha256=offer["manifest_sha256"], owner_evidence_sha256=hash_bytes(canonical(signed_owner_proof))))
     encode = lambda raw: None if raw is None else base64.b64encode(raw).decode()
-    return dict(scope=plan.scope(), scope_sha256=plan.digest, owner_oid=OWNER_OID,
+    return dict(scope=plan.scope(), scope_sha256=offer["scope_sha256"], owner_oid=OWNER_OID,
         authority_kind="verified_initial_owner_exact_release", accepted_at=accepted_at,
         reference=reference, signed_owner_proof=signed_owner_proof, issuer_receipt=issuer_receipt, offer=offer,
         images=[dict(path=str(file.path), before=encode(file.before), after=encode(file.after)) for file in plan.files])
@@ -1399,6 +1400,10 @@ def initial_anchor_receipt_path(scope, approval_id):
 
 
 def validate_initial_anchor_receipt(plan, envelope):
+    return _initial_anchor_receipt(plan, envelope)[1]
+
+
+def _initial_anchor_receipt(plan, envelope):
     offer = initial_anchor_offer(plan)
     keys = {"schema_version", "offer_kind", "action_id", "scope_schema_id", "release_id", "candidate_sha",
             "reviewed_sha", "rollback_sha", "scope_sha256", "manifest_sha256", "freeze_sha256", "owner_policy_sha256"}
@@ -1412,7 +1417,7 @@ def validate_initial_anchor_receipt(plan, envelope):
          and isinstance(envelope["signed_owner_proof"]["payload"], dict), "INITIAL_EXACT_ISSUER_RECEIPT")
     proof = envelope["signed_owner_proof"]
     approval_id = proof["payload"].get("approval_id")
-    initial_anchor_receipt_path(plan.digest, approval_id)
+    initial_anchor_receipt_path(offer["scope_sha256"], approval_id)
     need(envelope["source"] == "authenticated_jason_mcp_owner:" + approval_id
          and len(canonical(envelope)) <= 32768, "INITIAL_EXACT_ISSUER_SOURCE")
-    return proof
+    return offer, proof

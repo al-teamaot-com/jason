@@ -25,7 +25,10 @@ from .open_world_query_planning import (
 )
 from .open_world_schema import (
     DiscoveredResourceSchema,
+    GroundedSearchFilter,
     OpenWorldResourceCatalog,
+    SEARCH_FIELDS,
+    SelectorReference,
 )
 from .teams_conversation_flow import (
     ConversationIntent,
@@ -41,14 +44,8 @@ class OpenWorldSelectorGroundingError(
 @dataclass(frozen=True, slots=True)
 class OpenWorldSelectorGrounding:
     catalog: OpenWorldResourceCatalog
-    enrichment_selectors: Mapping[
-        str,
-        str,
-    ]
-    selectors_by_handle: Mapping[
-        str,
-        str,
-    ]
+    enrichment_selectors: Mapping[str, SelectorReference]
+    selectors_by_handle: Mapping[str, SelectorReference]
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,19 +75,17 @@ class OpenWorldGroundedSelectorResolver:
         grouped = {}
 
         for resource in catalog.resources:
-            # Collection resources are always executable. If they also expose
-            # selector keys, they participate in the same safe grounding pass
-            # so an explicit human selector can narrow the governed search.
-            if resource.collection_supported:
-                eligible.append(
-                    resource
-                )
+            # A rejected filter must not leave a collection eligible for
+            # an unfiltered read. Admit these collections after grounding.
+            if resource.collection_supported and resource.capability_name not in SEARCH_FIELDS:
+                eligible.append(resource)
 
+            # Aliases for one search must share a single grounding decision.
+            # Keep different providers, key sets and identity policies isolated.
             key = (
-                resource.resource_type,
-                tuple(
-                    resource.selector_keys
-                ),
+                (resource.provider_id, resource.capability_name)
+                if resource.capability_name in SEARCH_FIELDS else resource.resource_type,
+                tuple(resource.selector_keys),
                 tuple(sorted(resource.selector_source_policy)),
             )
 
@@ -104,15 +99,9 @@ class OpenWorldGroundedSelectorResolver:
                 resource
             )
 
-        for (
-            resource_type,
-            selector_keys,
-            source_policy,
-        ), resources in grouped.items():
-            if not selector_keys:
-                continue
-
+        for (_, selector_keys, _), resources in grouped.items():
             representative = resources[0]
+            resource_type = ", ".join(dict.fromkeys(r.resource_type for r in resources))
 
             capability = (
                 OfferedConversationCapability(
@@ -177,47 +166,32 @@ class OpenWorldGroundedSelectorResolver:
             ):
                 continue
 
-            grounded_values = tuple(
-                dict.fromkeys(
-                    str(
-                        intent.arguments[
-                            key
-                        ]
-                    ).strip()
-                    for key in selector_keys
-                    if (
-                        key in intent.arguments
-                        and str(
-                            intent.arguments[
-                                key
-                            ]
-                        ).strip()
-                    )
-                )
-            )
-
-            # The current open-world read contract carries one provider-neutral
-            # selector reference. Multiple grounded values are therefore
-            # ambiguous and must fail closed rather than being combined.
-            if len(
-                grounded_values
-            ) != 1:
-                continue
-
-            selector = (
-                grounded_values[0]
-            )
-
+            bindings = [
+                (key, str(intent.arguments[key]).strip())
+                for key in selector_keys if key in intent.arguments
+            ]
             for resource in resources:
-                if not resource.collection_supported:
-                    eligible.append(
-                        resource
-                    )
+                allowed = SEARCH_FIELDS.get(resource.capability_name)
+                if allowed is not None:
+                    if not bindings and resource.collection_supported:
+                        eligible.append(resource)
+                        continue
+                    if len(bindings) != 1:
+                        continue
+                    key, value = bindings[0]
+                    if key not in allowed or not value:
+                        continue
+                    selector = GroundedSearchFilter(key, value)
+                    eligible.append(resource)
+                else:
+                    values = {value for _, value in bindings if value}
+                    if len(values) != 1:
+                        continue
+                    selector = values.pop()
+                    if not resource.collection_supported:
+                        eligible.append(resource)
 
-                selectors_by_handle[
-                    resource.resource_handle
-                ] = selector
-
+                selectors_by_handle[resource.resource_handle] = selector
                 enrichment_selectors[resource.resource_handle] = selector
 
         if not eligible:
@@ -245,10 +219,7 @@ class OpenWorldGroundedSelectorResolver:
         *,
         plan: OpenWorldQueryPlan,
         catalog: OpenWorldResourceCatalog,
-        selectors_by_handle: Mapping[
-            str,
-            str,
-        ],
+        selectors_by_handle: Mapping[str, SelectorReference],
     ) -> OpenWorldQueryPlan:
         resources = {
             resource.resource_handle: resource
@@ -274,12 +245,8 @@ class OpenWorldGroundedSelectorResolver:
                 )
             )
 
-            if (
-                not resource.collection_supported
-                and not (
-                    selector
-                    or ""
-                ).strip()
+            if not resource.collection_supported and (
+                not selector or (isinstance(selector, str) and not selector.strip())
             ):
                 raise OpenWorldSelectorGroundingError(
                     "selector-only planned resource "
