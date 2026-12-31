@@ -82,6 +82,25 @@ def test_live_metadata_drives_queue_ids_and_priority_order():
     assert by_id["20"].source_queue == "Help Desk I"
 
 
+def test_signed_ticket_sources_do_not_abort_discovery_or_bypass_exclusions():
+    class SignedSourceReads(Reads):
+        def execute(self, capability, arguments):
+            result = super().execute(capability, arguments)
+            if capability == "service.ticket.search" and arguments["filters"]["queueID"] == 200 and arguments["status"] == "New":
+                result["evidence"]["data"]["items"].extend([
+                    {"id": 22, "priority": 1, "queueID": 200, "status": 1, "source": -2, "assignedResourceID": None},
+                    {"id": 23, "priority": 1, "queueID": 200, "status": 1, "source": "-1", "assignedResourceID": None},
+                    {"id": 24, "priority": 1, "queueID": 200, "status": 1, "source": 13, "assignedResourceID": None},
+                    {"id": 25, "priority": 1, "queueID": 200, "status": 1, "source": -2, "assignedResourceID": 123},
+                ])
+            return result
+
+    source = AutotaskQueueSource(reads=SignedSourceReads(), config=config())
+    candidates = {item.resource_id for item in source.reconcile_candidates()}
+    assert candidates == {"10", "11", "20", "22", "23"}
+    assert source.last_trace.excluded_ticket_source == 1
+
+
 def test_non_jason_assigned_ticket_is_not_stolen_by_default():
     source = AutotaskQueueSource(reads=Reads(), config=config())
     found = source.reconcile_candidates()
