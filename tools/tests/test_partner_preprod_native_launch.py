@@ -491,10 +491,11 @@ def test_root_relay_rejects_unreviewed_request_and_cleans_its_token(fault):
     assert calls.count(launch.BAO_READ)==(1 if fault=="revoke_denied" else 0)
 
 
+@pytest.mark.parametrize("runner_uid", [0, 1000])
 @pytest.mark.parametrize("fault", [None,"foreign_namespace","socket_after_login","config_mismatch","wrong_role","generation_mismatch","expires_before_window"])
-def test_actual_isolated_credential_via_finite_root_launch_relay(monkeypatch, tmp_path, fault):
+def test_actual_isolated_credential_via_finite_root_launch_relay(monkeypatch, tmp_path, fault, runner_uid):
     """Real Unix framing, resolver, key/cert verification; synthetic Docker/peer/network."""
-    import os, threading, socket, stat
+    import os, threading, socket, stat, struct
     from pathlib import Path
     from datetime import datetime, timezone
     from types import SimpleNamespace as NS
@@ -524,17 +525,24 @@ def test_actual_isolated_credential_via_finite_root_launch_relay(monkeypatch, tm
     path = state/"partner-openbao.sock"
     monkeypatch.setattr(relay,"SOCKET",path)
     monkeypatch.setattr(launch,"BAO_RELAY_SOCKET",path)
-    # Cloud seccomp permits socketpair but denies creating a pathname socket.
-    # Keep real connected AF_UNIX framing and SO_PEERCRED; model only the
-    # bind/listen/connect path and its inode using a private marker file.
+    # CI may invoke this synthetic (same-process) fixture as Root while the
+    # real connector runs as UID/GID 1000. Model the isolated process UID and
+    # its state/socket custody explicitly, regardless of the runner's UID.
+    # Keep the actual socketpair and kernel peer PID/pidfd; only the modeled
+    # container's numeric UID/GID and pathname bind/listen/connect are faked.
+    monkeypatch.setattr(os,"geteuid",lambda:runner_uid)
+    monkeypatch.setattr(os,"getegid",lambda:runner_uid)
+    monkeypatch.setattr(relay,"os",NS(geteuid=lambda:1000,getegid=lambda:1000,
+        umask=os.umask,path=os.path))
     client, root_peer = socket.socketpair()
     connected = threading.Event()
     real_lstat = Path.lstat
     def lstat(value):
         row = real_lstat(value)
-        if value == path:
-            return NS(st_mode=stat.S_IFSOCK | stat.S_IMODE(row.st_mode),
-                st_uid=row.st_uid,st_gid=row.st_gid,st_dev=row.st_dev,st_ino=row.st_ino,st_nlink=row.st_nlink)
+        if value in (state,path):
+            mode=stat.S_IFSOCK | stat.S_IMODE(row.st_mode) if value==path else row.st_mode
+            return NS(st_mode=mode,st_uid=1000,st_gid=1000,
+                st_dev=row.st_dev,st_ino=row.st_ino,st_nlink=row.st_nlink)
         return row
     monkeypatch.setattr(Path,"lstat",lstat)
     class Listener:
@@ -548,6 +556,12 @@ def test_actual_isolated_credential_via_finite_root_launch_relay(monkeypatch, tm
         def __enter__(self):return self
         def __exit__(self,*_):root_peer.close();return False
         def connect(self,value):assert value==str(path);connected.set()
+        def getsockopt(self, level, option, *args):
+            actual=root_peer.getsockopt(level,option,*args)
+            if (level,option)==(socket.SOL_SOCKET,socket.SO_PEERCRED):
+                pid,_,_=struct.unpack("3i",actual)
+                return struct.pack("3i",pid,1000,1000)
+            return actual
         def __getattr__(self,name):return getattr(root_peer,name)
     def socket_factory(family, kind):
         assert (family,kind)==(socket.AF_UNIX,socket.SOCK_STREAM)
