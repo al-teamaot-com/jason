@@ -13,7 +13,8 @@ from orchestrator.model_runtime_adapter import (
     ModelRuntimeAdapter, ollama_extended_generation_schema, validate_extended_local_result,
 )
 from orchestrator.ollama_reasoning import OllamaStructuredJsonClient
-from orchestrator.open_world_schema import DiscoveredField, DiscoveredResourceSchema, OpenWorldResourceCatalog
+from orchestrator.open_world_discovery import OpenWorldResourceDiscovery
+from orchestrator.open_world_schema import DiscoveredField, DiscoveredResourceSchema
 from orchestrator.open_world_teams_query_flow import OpenWorldTeamsQueryFlow
 from orchestrator.provider_read_capability_catalog import SERVICE_SERVICE_BUNDLE_SEARCH
 from orchestrator.resource_capability_catalog import MANAGEMENT_SITE_SEARCH
@@ -90,7 +91,22 @@ def conversation(tmp_path, monkeypatch, *, enabled="true", principal=BoundConver
     if isinstance(flow, OpenWorldTeamsQueryFlow):
         assert flow.classifier.client is flow.selector_grounder.builder.client is flow.planner.client is local
         original = flow.fallback
-        flow = replace(flow, discovery=NS(discover=lambda: OpenWorldResourceCatalog(trace.resources)),
+        def registered():
+            return tuple(NS(provider_id=r.provider_id, capabilities={r.capability_name},
+                            lifecycle_status="available", health_status="healthy",
+                            approval_status="pilot" if r.provider_id == "pilot" else "approved")
+                         for r in trace.resources)
+
+        def capabilities():
+            return tuple(NS(capability_name=r.capability_name, lifecycle_status="pilot", metadata={
+                "provider_neutral": "true", "read_only": "true", "operation": "search",
+                "selector_keys": "name", "selector_required": "false" if r == BUNDLE else "true",
+                "resource_types": r.resource_type, "field_paths": "id,name",
+            }) for r in (SITE, BUNDLE, OTHER))
+
+        discovery = OpenWorldResourceDiscovery(capabilities=NS(list_all=capabilities),
+                                               providers=NS(list_all=registered))
+        flow = replace(flow, discovery=discovery,
                        fallback=NS(identity_binder=original.identity_binder, transport=original.transport,
                                    orchestrator=original.orchestrator, request_factory=original.request_factory,
                                    handle=lambda request: trace.fallback.append(request) or "ordinary"))
@@ -133,11 +149,11 @@ def test_turn_reaches_only_grounded_reader(tmp_path, monkeypatch, item, wording,
     assert [x["resource_type"] for x in tr.inputs[-1]["resources"]["resources"]] == [item.resource_type]
 
 
-@pytest.mark.parametrize("fault", ["unknown", "ambiguous", "empty", "unbound", "fabricated", "planner"])
+@pytest.mark.parametrize("fault", ["unknown", "ambiguous", "pilot", "empty", "unbound", "fabricated", "planner"])
 def test_invalid_route_cannot_broaden_or_retry(tmp_path, monkeypatch, fault):
     flow, tr = conversation(tmp_path, monkeypatch, principal=None if fault == "unbound" else BoundConversationPrincipal("tech", "aot"))
-    if fault == "ambiguous":
-        tr.resources += (replace(BUNDLE, provider_id="outside"),)
+    if fault in ("ambiguous", "pilot"):
+        tr.resources += (replace(BUNDLE, provider_id="pilot" if fault == "pilot" else "outside"),)
     classification = classify(OTHER if fault == "unknown" else BUNDLE)
     if fault == "empty":
         classification["candidate_resources"] = []
@@ -178,3 +194,16 @@ def test_altered_reader_profile_cannot_start(tmp_path, monkeypatch, providers):
     }))
     with pytest.raises(RuntimeError, match="Unreviewed"):
         conversation(tmp_path, monkeypatch)
+
+
+@pytest.mark.parametrize("operational", [True, False])
+def test_no_scoped_resources_preserves_chat_but_cannot_read(tmp_path, monkeypatch, operational):
+    flow, tr = conversation(tmp_path, monkeypatch)
+    tr.resources = (OTHER,)
+    tr.replies = [{"information_request": operational, "bindings": [], "candidate_resources": []}]
+    result = flow.handle(turn("List sites" if operational else "Thanks"))
+    assert tr.inputs[0]["resources"]["resources"] == [] and not tr.calls
+    if operational:
+        assert "could not establish" in result.response_text and not tr.fallback
+    else:
+        assert result == "ordinary"
