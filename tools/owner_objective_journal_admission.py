@@ -96,13 +96,17 @@ def _journal():
 # The fourth and fifth are the reviewed bounded waiting-device rechecks on
 # protected source and the exact legacy Core projection, respectively. Both
 # preserve synchronous dispatch, initial-read failure and completion ordering.
-# Unknown semantics deny.
+# The sixth and seventh add reviewed per-ticket denial isolation and
+# paced completion reconciliation, retaining the same synchronous initial-read
+# failure gate and truthful complete scan boundary. Unknown semantics deny.
 LOOP_CONTRACTS = frozenset({
     "f3f7f29617f23df951dcab6fe353c9dd807f1b8d87377b65f97c6708a10a5a19",
     "21ceaddae1bd8a648c071b76453e77e4d321c6aa6f27fcfe7cf9e3482128e6a5",
     "0f736b062a10c72ceda687f799985062ceb1ecaac7b48ab088822f54a13d597a",
     "cafa39baefdbafd4ab957e3eaf6ae7fa4804c394343db8b43ab38b0078ec12c7",
     "1a5700deb9bc0b6a4680f851677c879a5af13f68171fccc8b2a1c7c9f761c786",
+    "e8834c747ec81b2f691b2a449d2c87cb23941ab9acf0a9352c367c18fe216f6b",
+    "2f4ca9b26a50dee945b3429be1970dc00b562c57cd42c845da3b6c5dd0036884",
 })
 # Adopted and source-successor journal bundles have identical reservation/terminal
 # semantics; their only difference is sealed archive cursor/connection lifetime.
