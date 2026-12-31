@@ -80,11 +80,12 @@ class OpenWorldGroundedSelectorResolver:
             if resource.collection_supported and resource.capability_name not in SEARCH_FIELDS:
                 eligible.append(resource)
 
+            # Aliases for one search must share a single grounding decision.
+            # Keep different providers, key sets and identity policies isolated.
             key = (
-                resource.resource_type,
-                tuple(
-                    resource.selector_keys
-                ),
+                (resource.provider_id, resource.capability_name)
+                if resource.capability_name in SEARCH_FIELDS else resource.resource_type,
+                tuple(resource.selector_keys),
                 tuple(sorted(resource.selector_source_policy)),
             )
 
@@ -98,15 +99,9 @@ class OpenWorldGroundedSelectorResolver:
                 resource
             )
 
-        for (
-            resource_type,
-            selector_keys,
-            source_policy,
-        ), resources in grouped.items():
-            if not selector_keys:
-                continue
-
+        for (_, selector_keys, _), resources in grouped.items():
             representative = resources[0]
+            resource_type = ", ".join(dict.fromkeys(r.resource_type for r in resources))
 
             capability = (
                 OfferedConversationCapability(
