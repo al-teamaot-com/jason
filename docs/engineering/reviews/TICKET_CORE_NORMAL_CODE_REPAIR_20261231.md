@@ -58,7 +58,10 @@ inodes and exclusive owner-lock inode are preserved. No registry is initialized
 or copied. The unchanged actual old process receives no caller command; the
 existing clone helper retains the old container and preserves the exact process
 and resource controls. The two fresh scans must follow new container start and
-the same exclusive dispatch owner; selection is not proof of completed tickets.
+the same exclusive dispatch owner. A quiet queue is valid, but two scans with
+eligible work and no selection deny verification; selection is not proof of
+completed tickets. SQLite evidence failure is a verification denial handled
+by the exact retained rollback, including during interrupted-release recovery.
 Release coordination verifies actual dispositions separately.
 
 ## Remaining before production

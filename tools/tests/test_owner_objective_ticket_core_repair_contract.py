@@ -350,3 +350,49 @@ def test_same_existing_action_selects_only_hash_bound_repair_scope(monkeypatch):
     assert native.exact_before_scope(plan.scope()) is True
     bad=dict(plan.scope(),release_kind="unknown")
     with pytest.raises(PermissionError):native.exact_before_scope(bad)
+
+
+def test_two_scans_with_stuck_eligible_work_cannot_be_certified():
+    kwargs=scan_args()
+    kwargs["scans"][0]["selected"]=0
+    kwargs["scans"][1]["eligible"]=1
+    with pytest.raises(PermissionError, match="ELIGIBLE_WORK_NOT_SELECTED"):
+        c.verify_live_scans(**kwargs)
+
+
+def test_two_fresh_quiet_scans_can_be_certified_without_invented_work():
+    kwargs=scan_args()
+    kwargs["scans"][0]["eligible"]=kwargs["scans"][0]["selected"]=0
+    result=c.verify_live_scans(**kwargs)
+    assert result["quiet_queue"] and not result["selected_work_observed"]
+
+
+def test_core_recovery_ledger_failure_restores_exact_original(case,tmp_path,monkeypatch):
+    import sqlite3
+    from tools import pmv4_e_ticket_owner_readback as ownership
+    plan,decision,clock=signed_repair(case,tmp_path)
+    host=RepairPrivateHost(tmp_path,plan)
+    with host.lock():
+        ref=decision.authorize(plan,boundary_pins=host.boundary_pins(),native_preflight=lambda _:True)
+        host.retain_intent(native.repair_retained_intent(plan,ref))
+        host.deploy(plan,ref)
+    monkeypatch.setattr(ownership,"inspect",lambda:{"container_id":"f"*64,"lock_inode":500})
+    original_connect=sqlite3.connect
+    def failed_read(path,*args,**kwargs):
+        if str(path)=="file:"+str(native.WORK_DB)+"?mode=ro":
+            raise sqlite3.OperationalError("disposable ledger read failure")
+        return original_connect(path,*args,**kwargs)
+    monkeypatch.setattr(native.sqlite3,"connect",failed_read)
+    # The real candidate-scan read adapter converts SQLite errors only for
+    # the bounded evidence path. Recovery is the actual existing signed
+    # transaction engine, not a test-only retry or forced success.
+    core_host=object.__new__(native.CoreRepairHost)
+    host.verify_candidate=lambda *_:core_host._fresh_scans(plan,{"Id":"f"*64,
+        "State":{"StartedAt":NOW.isoformat()}})
+    # Limit monkeypatch to the evidence SQLite call; signed store uses other
+    # existing file-backed paths and must still verify the original claim.
+    clock[0]=NOW+timedelta(minutes=20)
+    result=native.repair_recover(host.row,host=host,decision=decision)
+    assert result["status"]=="ticket_core_rollback_verified"
+    assert host.state=="original" and host.effects.count("replace")==1
+    assert host.effects.count("restore_original")==1

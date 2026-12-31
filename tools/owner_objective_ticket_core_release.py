@@ -1259,10 +1259,15 @@ def repair_artifact_verify_live_scans(*, started_at: str, observed_at: str, scan
              row["selected"] <= row["eligible"] <= row["evaluated"], "INCOMPLETE_SCAN")
         times.append(t)
     repair_artifact_need(times[0] < times[1], "DUPLICATE_OR_UNORDERED_SCANS")
+    selected = any(row["selected"] > 0 for row in scans)
+    quiet = all(row["eligible"] == 0 for row in scans)
+    # Two complete scans prove the queue reader is running, not that eligible
+    # work is admitted. This narrow release has no independently corroborated
+    # disposition input; fail closed if eligible work never gets selected.
+    repair_artifact_need(quiet or selected, "ELIGIBLE_WORK_NOT_SELECTED")
     return {"status":"verified_candidate_scans","scans":[dict(x) for x in scans],
             "exclusive_owner":dict(after_owner),
-            "selected_work_observed":any(row["selected"] > 0 for row in scans),
-            "quiet_queue":all(row["eligible"] == 0 for row in scans)}
+            "selected_work_observed":selected, "quiet_queue":quiet}
 
 
 def repair_artifact_validate_offer(value: Mapping) -> dict:
@@ -1668,11 +1673,17 @@ class CoreRepairHost(TicketCoreReleaseHost):
         start=row["State"]["StartedAt"]; deadline=time.monotonic()+REPAIR_VERIFY_SECONDS
         while True:
             before=owner_lock.inspect()
-            with sqlite3.connect("file:"+str(WORK_DB)+"?mode=ro",uri=True,timeout=2) as db:
-                db.execute("PRAGMA query_only=ON");db.row_factory=sqlite3.Row
-                observed=[dict(x) for x in db.execute(
-                    "SELECT scanned_at,pages_traversed,evaluated,eligible,selected "
-                    "FROM autonomy_ticket_scan_cycle ORDER BY scanned_at DESC LIMIT 2")][::-1]
+            try:
+                with sqlite3.connect("file:"+str(WORK_DB)+"?mode=ro",uri=True,timeout=2) as db:
+                    db.execute("PRAGMA query_only=ON");db.row_factory=sqlite3.Row
+                    observed=[dict(x) for x in db.execute(
+                        "SELECT scanned_at,pages_traversed,evaluated,eligible,selected "
+                        "FROM autonomy_ticket_scan_cycle ORDER BY scanned_at DESC LIMIT 2")][::-1]
+            except sqlite3.Error as exc:
+                # Normalize read failures to the retained recovery contract:
+                # a candidate without ledger evidence must trigger the exact
+                # original rollback, including after an interrupted release.
+                raise PermissionError("TICKET_CORE_RELEASE_REPAIR_SCAN_READ_FAILED") from exc
             after=owner_lock.inspect()
             # Only recent timestamps qualify. Malformed current evidence or an
             # ownership change is not a transient 'wait' condition.
