@@ -1,8 +1,8 @@
 {
-  "candidate_sha": "a9b7d361d47a42409328eb8a977cb8c9b75b93a1",
-  "manifest_sha256": "1a06a5cccd34141f37f1e54d1da2801509bf187484e23d61de550d015c70198c",
+  "candidate_sha": "596f9656578537674fe77a667ec84a342de57e3e",
+  "manifest_sha256": "b436d9cc4fe1f47b871f66da0d661316366fa49dde15a4f33233bee85458f79e",
   "production_authority": false,
   "profile": "universal-reader-runtime-v1",
   "schema_version": "3.0",
-  "scope_sha256": "39ed233e4e2c1f4102f9e8a78bd30c3422df02c4d1b536f479a4fb80986ef78d"
+  "scope_sha256": "c204c6014989ad12d84a1e036343fc703c0ad9ec8a8939f36267fafc4b6a001e"
 }
