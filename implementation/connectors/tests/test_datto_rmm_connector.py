@@ -1037,3 +1037,76 @@ def test_account_open_alerts_use_zero_based_pagination() -> None:
         )
         assert path == "/api/v2/account/alerts/open"
         assert params["page"] == expected_page
+
+
+@pytest.mark.parametrize("second", [
+    {"uid": " FIRST ", "name": "Renamed"},
+    {"id": "1", "uid": "second"},
+    {"name": "Missing identity"},
+])
+def test_site_overlap_cannot_hide_behind_total_or_selector(monkeypatch, second):
+    from connectors.core.provider_adaptation import ProviderEvidenceInconsistentError
+
+    monkeypatch.setattr(
+        "connectors.datto_rmm.connector.acquire_access_token",
+        lambda *, credentials: DattoRmmAccessToken("fixture"),
+    )
+    transport = Transport([
+        {"sites": [{"uid": "first", "id": 1, "name": "Selected"}], "pageDetails": {
+            "count": 1, "totalCount": 2, "nextPageUrl": "https://provider.example/sites?max=1&page=1",
+        }},
+        {"sites": [second], "pageDetails": {"count": 1, "totalCount": 2}},
+    ])
+    audit = Audit()
+    connector = DattoRmmConnector(secrets=Secrets(), transport=transport, audit=audit)
+    with pytest.raises(ProviderEvidenceInconsistentError, match="site ident"):
+        connector.execute(connector_request(
+            capability="datto_rmm.site.search", arguments={"name": "Selected"},
+        ))
+    assert [call["params"]["page"] for call in transport.calls] == [0, 1]
+    assert not any(data.get("complete") for _, data in audit.events)
+
+
+@pytest.mark.parametrize("total, expected", [(None, None), (2, True)])
+def test_same_site_name_is_not_identity_or_proof_of_coverage(monkeypatch, total, expected):
+    monkeypatch.setattr(
+        "connectors.datto_rmm.connector.acquire_access_token",
+        lambda *, credentials: DattoRmmAccessToken("fixture"),
+    )
+    transport = Transport([{
+        "sites": [{"name": "Shared", "id": 1}, {"name": "Shared", "id": 2}],
+        "pageDetails": {"count": 2, "totalCount": total},
+    }])
+    connector = DattoRmmConnector(secrets=Secrets(), transport=transport, audit=Audit())
+    result = connector.execute(connector_request(capability="datto_rmm.site.search", arguments={}))
+    assert len(result.data["sites"]) == 2
+    assert result.coverage_complete is expected
+    assert result.data["discovery_complete"] is (expected is True)
+    assert result.data["pageDetails"]["totalCount"] == total
+
+
+@pytest.mark.parametrize("selector", [
+    {"name": "Last"}, {"site": "Last"}, {"site_id": "3"}, {"site_uid": "third"},
+])
+def test_site_selector_reaches_match_on_later_page(monkeypatch, selector):
+    monkeypatch.setattr(
+        "connectors.datto_rmm.connector.acquire_access_token",
+        lambda *, credentials: DattoRmmAccessToken("fixture"),
+    )
+    last = {"uid": "third", "id": 3, "name": "Last"}
+    transport = Transport([
+        {"sites": [{"uid": "first"}, {"uid": "second"}], "pageDetails": {
+            "count": 2, "totalCount": 3, "nextPageUrl": "https://provider.example/sites?max=2&page=1",
+        }},
+        {"sites": [last], "pageDetails": {"count": 1, "totalCount": 3}},
+    ])
+    connector = DattoRmmConnector(secrets=Secrets(), transport=transport, audit=Audit())
+    result = connector.execute(connector_request(
+        capability="datto_rmm.site.search", arguments={**selector, "page": 9},
+    ))
+    assert [call["params"] for call in transport.calls] == [
+        {"page": 0, "max": 250}, {"page": 1, "max": 2},
+    ]
+    assert all(call["method"] == "GET" for call in transport.calls)
+    assert result.data["sites"] == [last]
+    assert result.coverage_complete is True
