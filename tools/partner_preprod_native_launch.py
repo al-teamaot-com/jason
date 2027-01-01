@@ -567,8 +567,16 @@ def execute_finite_launch(plan, *, pins, decision, host, clock=None):
         finally:
             # Verify original claim label, image, network and container ID
             # before cleanup; never remove a name-only match.
-            need(process.cleanup() is True, "EXACT_CLEANUP")
-            host.retain_terminal(plan, reference, result)
+            try:
+                need(process.cleanup() is True, "EXACT_CLEANUP")
+                host.retain_terminal(plan, reference, result)
+            except BaseException as exc:
+                # An unresolved claim remains unresolved. Best-effort
+                # diagnostic receipt is not a terminal or cleanup proof.
+                if isinstance(host, RootPartnerHost):
+                    host.retain_failure_diagnostic(plan, reference, result,
+                        terminal_verified=False, cleanup_error=exc)
+                raise
         return decision.complete(plan, native_readback=lambda r:
                                  host.native_launch_readback(plan, r))
 
@@ -748,9 +756,18 @@ class ExactDockerLease:
             hosts = microsoft_hosts(m["microsoft_ipv4"]) if "microsoft_ipv4" in m else []
             need(sorted(config.get("ExtraHosts") or []) == sorted(hosts),
                  "EXACT_MICROSOFT_HOST_READBACK")
+            # Docker includes image-declared, unpublished EXPOSE entries as
+            # null in live Ports. The reviewed MCP image also declares
+            # 8080/tcp; it is NOT an approved host publication. Preserve the
+            # exact requested and effective binding and tolerate only this
+            # one explicit null entry for the exact image exposure shape.
+            live = row.get("NetworkSettings", {}).get("Ports")
+            exposed = row.get("Config", {}).get("ExposedPorts")
+            allowed_live = (live == binding or (
+                exposed == {"8000/tcp": {}, "8080/tcp": {}}
+                and live == {**binding, "8080/tcp": None}))
             need(config.get("PortBindings") == binding
-                 and (not row.get("State", {}).get("Running") or
-                      row.get("NetworkSettings", {}).get("Ports") == binding),
+                 and (not row.get("State", {}).get("Running") or allowed_live),
                  "EXACT_CONTAINER_PUBLISHED_BINDING")
         return row if return_row else identity
 
@@ -1149,6 +1166,74 @@ def _run_claim_bao_relay(host, plan, reference, process, identity, deadline):
         os.close(init_fd)
 
 
+# Closed, non-secret diagnostic vocabulary. This is observational only: no
+# exception messages, Docker output, provider HTTP body, credential, token,
+# PID, host path or peer identity is copied into the retained child receipt.
+_LAUNCH_PHASES = frozenset({"intent", "foreground_start", "container_list",
+    "container_binding", "relay_socket", "relay_exchange", "relay_wait",
+    "route_probe", "foreground_result", "recovery"})
+_LAUNCH_NATIVE_CODES = frozenset({
+    "ORIGINAL_PILOT_INTENT", "REVIEWED_ENGINE_REQUIRED", "ENGINE_PROBE_TIMEOUT",
+    "CONTAINER_LIST_READBACK", "EXACT_CONTAINER_ID", "CONTAINER_INSPECT_READBACK",
+    "EXACT_CONTAINER_INSPECT", "FOREIGN_CONTAINER_NOT_TOUCHED",
+    "EXACT_CONTAINER_NETWORK", "EXACT_MICROSOFT_HOST_READBACK",
+    "EXACT_CONTAINER_PUBLISHED_BINDING", "CONTAINER_ALREADY_PRESENT",
+    "FOREGROUND_TIMEOUT_REQUIRED", "FINITE_WINDOW", "PUBLIC_METADATA_BOUND",
+    "EXACT_CLEANUP", "EXACT_REMOVAL_FAILED", "PILOT_CONTAINER_REMAINS", "PILOT_NOT_CLEANED_UP",
+    "FOREIGN_BAO_RELAY_SOCKET", "BAO_RELAY_STARTUP_EXPIRED",
+    "BAO_RELAY_SOCKET_CUSTODY", "BAO_RELAY_PID", "BAO_RELAY_ACTUAL_PROCESS",
+    "BAO_RELAY_RUNNING_INIT", "BAO_RELAY_ACTUAL_CONTAINER_INIT",
+    "BAO_RELAY_SOCKET_CHANGED_BEFORE_CONNECT", "BAO_RELAY_ACTUAL_PEER",
+    "BAO_RELAY_PEER_PIDFD", "BAO_RELAY_PEER_OUTSIDE_CLAIM",
+    "BAO_RELAY_PEER_OR_SOCKET_CHANGED", "BAO_RELAY_APPROLE_PROJECTION_CHANGED",
+    "BAO_RELAY_APPROLE_ENCODING", "BAO_RELAY_APPROLE_BOUND",
+    "BAO_RELAY_EXPIRED", "BAO_RELAY_DISCONNECTED", "BAO_RELAY_FRAME_BOUND",
+    "BAO_RELAY_DUPLICATE_FIELD", "BAO_RELAY_INVALID_JSON",
+    "BAO_RELAY_FIXED_REQUEST", "BAO_RELAY_FIXED_LOGIN", "BAO_RELAY_FIXED_TOKEN",
+    "BAO_RELAY_HTTP_HEADER_OR_BODY_BOUND", "BAO_RELAY_HTTP_MODE",
+    "BAO_RELAY_HTTP_BOUND", "BAO_RELAY_LOCAL_HTTP_FAILED", "BAO_RELAY_SEQUENCE",
+    "BAO_RELAY_EXACT_APPROLE", "BAO_RELAY_LOGIN_RESPONSE",
+    "BAO_RELAY_EXACT_TOKEN", "BAO_RELAY_FIXED_SECRET_FIELDS",
+    "BAO_RELAY_NOT_VERIFIED", "BAO_RELAY_REVOCATION_UNVERIFIED",
+})
+_LAUNCH_GENERIC_CODES = frozenset({"TIMEOUT", "PERMISSION_DENIED", "OS_ERROR",
+    "INVALID_VALUE", "UNCLASSIFIED_ERROR", "PROCESS_EXIT_NOT_VERIFIED",
+    "RELAY_NOT_COMPLETED", "ROUTE_NOT_VERIFIED", "RETAINED_FAILURE_UNKNOWN"})
+
+
+def _launch_error_code(exc):
+    import subprocess
+    # Never stringify or interpolate an exception: raw args may contain
+    # secrets from a lower layer. Only exact, fixed known codes can survive.
+    if isinstance(exc, PermissionError) and len(exc.args) == 1 and type(exc.args[0]) is str:
+        code = exc.args[0].removeprefix("ISOLATED_NATIVE_LAUNCH_")
+        if code in _LAUNCH_NATIVE_CODES:
+            return code
+    if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):
+        return "TIMEOUT"
+    if isinstance(exc, PermissionError):
+        return "PERMISSION_DENIED"
+    if isinstance(exc, OSError):
+        return "OS_ERROR"
+    if isinstance(exc, ValueError):
+        return "INVALID_VALUE"
+    return "UNCLASSIFIED_ERROR"
+
+
+def _launch_diagnostic(phase, code, *, elapsed_ms, result=None):
+    # Bounded scalar output only. Unknown process status (including after a
+    # forced cleanup) is null, not a fabricated application exit code.
+    if (type(phase) is not str or type(code) is not str or phase not in _LAUNCH_PHASES
+            or code not in _LAUNCH_NATIVE_CODES | _LAUNCH_GENERIC_CODES):
+        phase, code = "recovery", "RETAINED_FAILURE_UNKNOWN"
+    code_value = result.get("process_exit_code") if type(result) is dict else None
+    expiry = result.get("host_expiry") if type(result) is dict else None
+    return dict(phase=phase, code=code,
+        elapsed_ms=min(max(elapsed_ms, 0), 3_700_000) if type(elapsed_ms) is int else None,
+        process_exit_code=code_value if type(code_value) is int and -255 <= code_value <= 255 else None,
+        host_expiry=expiry if type(expiry) is bool else None)
+
+
 class RootPartnerHost:
     """Fixed trusted host. No request-provided commands, paths or callables.
 
@@ -1163,6 +1248,7 @@ class RootPartnerHost:
         self.pins, self.install, self.p, self.anchor = pins, install, p, anchor
         self._plan = None
         self._engine_pin = None
+        self._launch_failure = None
 
     def _docker_rows(self, *args):
         # Fixed argv selected by the methods below, not request material.
@@ -1387,7 +1473,7 @@ class RootPartnerHost:
         return ids
 
     def _path(self, plan, part):
-        need(part in ("intent", "result") and re.fullmatch(r"[0-9a-f]{64}", plan.digest),
+        need(part in ("intent", "result", "diagnostic") and re.fullmatch(r"[0-9a-f]{64}", plan.digest),
              "EXACT_PILOT_LEDGER")
         return self.p.LEDGER / (plan.digest + ".partner-" + part + ".json")
 
@@ -1437,38 +1523,72 @@ class RootPartnerHost:
     def run_lease(self, plan, reference, process, now):
         import os, stat, time
         from concurrent.futures import ThreadPoolExecutor
-        self.verify_intent(plan,reference)
-        observed = None
-        relay_required = plan.manifest.get("openbao_transport") == BAO_RELAY_PROFILE
-        relay_done = not relay_required
-        relay_deadline = time.monotonic() + min(90, remaining_seconds(plan, max(now, datetime.now(timezone.utc)))) if relay_required else None
-        with ThreadPoolExecutor(max_workers=1) as worker:
-            task = worker.submit(process.run, now)
-            try:
-                while not task.done():
-                    ids = process._ids()
-                    if ids:
-                        actual = process._owned_id(ids[0], verify_binding=True)
+        started = time.monotonic()
+        phase = "intent"
+        self._launch_failure = None
+        def failure(code, result=None):
+            self._launch_failure = _launch_diagnostic(phase, code,
+                elapsed_ms=int((time.monotonic() - started) * 1000), result=result)
+        try:
+            self.verify_intent(plan,reference)
+            observed = None
+            relay_required = plan.manifest.get("openbao_transport") == BAO_RELAY_PROFILE
+            relay_done = not relay_required
+            relay_deadline = time.monotonic() + min(90, remaining_seconds(plan, max(now, datetime.now(timezone.utc)))) if relay_required else None
+            phase = "foreground_start"
+            with ThreadPoolExecutor(max_workers=1) as worker:
+                task = worker.submit(process.run, now)
+                try:
+                    while not task.done():
+                        phase = "container_list"
+                        ids = process._ids()
+                        if ids:
+                            phase = "container_binding"
+                            actual = process._owned_id(ids[0], verify_binding=True)
+                            if not relay_done:
+                                phase = "relay_socket"
+                                need(time.monotonic() < relay_deadline, "BAO_RELAY_STARTUP_EXPIRED")
+                                if os.path.lexists(BAO_RELAY_SOCKET):
+                                    meta = BAO_RELAY_SOCKET.lstat()
+                                    need(stat.S_ISSOCK(meta.st_mode) and meta.st_uid == meta.st_gid == 1000,
+                                         "FOREIGN_BAO_RELAY_SOCKET")
+                                    if stat.S_IMODE(meta.st_mode) == 0o600:
+                                        phase = "relay_exchange"
+                                        relay_done = _run_claim_bao_relay(self, plan, reference, process, actual, relay_deadline)
+                            if relay_done and observed is None:
+                                phase = "route_probe"
+                                if self.observe_route(plan.manifest):
+                                    observed = actual
                         if not relay_done:
+                            phase = "relay_wait"
                             need(time.monotonic() < relay_deadline, "BAO_RELAY_STARTUP_EXPIRED")
-                            if os.path.lexists(BAO_RELAY_SOCKET):
-                                meta = BAO_RELAY_SOCKET.lstat()
-                                need(stat.S_ISSOCK(meta.st_mode) and meta.st_uid == meta.st_gid == 1000,
-                                     "FOREIGN_BAO_RELAY_SOCKET")
-                                if stat.S_IMODE(meta.st_mode) == 0o600:
-                                    relay_done = _run_claim_bao_relay(self, plan, reference, process, actual, relay_deadline)
-                        if relay_done and observed is None and self.observe_route(plan.manifest):
-                            observed = actual
-                    if not relay_done:
-                        need(time.monotonic() < relay_deadline, "BAO_RELAY_STARTUP_EXPIRED")
-                    time.sleep(1)
-            except BaseException:
-                # Cleanup of the exact claim-owned container also ends the
-                # supervised foreground process. The host timeout remains.
-                process.cleanup()
-                raise
-            result = task.result()
-        return dict(result, observed_id=observed or "", route_verified=observed is not None)
+                        time.sleep(1)
+                except BaseException as exc:
+                    # Capture pre-cleanup evidence, not a forced-kill exit
+                    # caused by our own compensation. Never wait for or retry
+                    # a foreground process just to collect diagnostics.
+                    known = None
+                    if task.done():
+                        try:
+                            known = task.result()
+                        except BaseException:
+                            pass
+                    failure(_launch_error_code(exc), known)
+                    # Existing exact claim cleanup also ends the foreground
+                    # process. The host timeout remains.
+                    process.cleanup()
+                    raise
+                phase = "foreground_result"
+                result = task.result()
+            if not (result.get("host_expiry") is True or result.get("process_exit_code") in (0,124)):
+                failure("PROCESS_EXIT_NOT_VERIFIED", result)
+            elif observed is None:
+                failure("RELAY_NOT_COMPLETED" if not relay_done else "ROUTE_NOT_VERIFIED", result)
+            return dict(result, observed_id=observed or "", route_verified=observed is not None)
+        except BaseException as exc:
+            if self._launch_failure is None:
+                failure(_launch_error_code(exc))
+            raise
 
     def retain_terminal(self, plan, reference, result):
         self.verify_intent(plan, reference)
@@ -1479,6 +1599,32 @@ class RootPartnerHost:
         self._record(plan,"result",dict(scope_sha256=plan.digest, reference=reference,
             status="launch_verified" if ok else "launch_rollback_verified",
             observed_id=result["observed_id"] if ok else None))
+        if not ok:
+            self.retain_failure_diagnostic(plan, reference, result, terminal_verified=True)
+
+    def retain_failure_diagnostic(self, plan, reference, result, *, terminal_verified, cleanup_error=None):
+        # Preserve historical terminal-result bytes and verification contract
+        # verbatim. The child receipt is advisory, including when cleanup
+        # could not be confirmed: it must never become a terminal or replay
+        # proof. An immutable unverified receipt remains historical if a
+        # later exact recovery independently verifies rollback.
+        try:
+            self.verify_intent(plan, reference)
+            failure = getattr(self, "_launch_failure", None)
+            if type(failure) is dict:
+                diagnostic = _launch_diagnostic(failure.get("phase"), failure.get("code"),
+                    elapsed_ms=failure.get("elapsed_ms"), result=failure)
+            else:
+                diagnostic = _launch_diagnostic("recovery", "RETAINED_FAILURE_UNKNOWN",
+                    elapsed_ms=None, result=result)
+            self._record(plan,"diagnostic",dict(scope_sha256=plan.digest, reference=reference,
+                status="launch_failure_diagnostic", terminal_verified=terminal_verified is True,
+                cleanup_error_code=_launch_error_code(cleanup_error) if cleanup_error is not None else None,
+                **diagnostic))
+        except Exception:
+            # Failure to record advisory evidence cannot invalidate an
+            # exact terminal rollback or authorize another launch.
+            pass
 
     def terminal(self, plan, reference):
         self.verify_intent(plan,reference)
