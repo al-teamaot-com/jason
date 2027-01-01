@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+import re
 from typing import Any, Iterable, Mapping, Sequence
 
 from .provider_read_capability_catalog import SERVICE_SERVICE_BUNDLE_SEARCH
@@ -89,6 +90,11 @@ class DiscoveredResourceSchema:
         ...
     ] = ()
 
+    collection_aliases: tuple[str, ...] = ()
+    named_lookup_aliases: tuple[str, ...] = ()
+    count_collection_key: str = ""
+    count_identity_fields: tuple[str, ...] = ()
+
     @property
     def resource_handle(self) -> str:
         raw = "|".join(
@@ -127,6 +133,94 @@ class DiscoveredResourceSchema:
             raise ValueError(
                 "unsupported discovered operation"
             )
+
+
+def explicit_named_lookup(text: str, resource: DiscoveredResourceSchema) -> str | None:
+    return explicit_named_literal(text, provider_id=resource.provider_id, aliases=resource.named_lookup_aliases)
+
+
+def named_lookup_tail(text: str, *, provider_id: str, aliases: tuple[str, ...]) -> str | None:
+    """Recognize the exact registered named-resource prefix, including ambiguous tails."""
+    if not aliases:
+        return None
+    # Ignore terminal sentence punctuation, never punctuation inside a quoted name.
+    text = text.strip()
+    if text[-1:] in ("?", ".", "!"):
+        text = text[:-1].rstrip()
+    provider = " ".join(provider_id.replace("_", " ").split())
+    aliases = sorted({alias.strip() for alias in aliases if alias.strip()},
+                     key=lambda item: (-len(item), item.casefold()))
+    if not aliases:
+        return None
+    target = rf"(?:{re.escape(provider)} )?(?:{'|'.join(map(re.escape, aliases))})"
+    match = re.fullmatch(
+        rf"(?:(?:find|show|locate|look up) (?:the )?{target}(?: (?:named|called))? |"
+        rf"which {target} (?:is named|is called) )(.+)", text, re.IGNORECASE,
+    )
+    if match is None:
+        return None
+    return match.group(1)
+
+
+def explicit_named_literal(text: str, *, provider_id: str, aliases: tuple[str, ...]) -> str | None:
+    """Return one verbatim named-record selector only for a complete, plain lookup."""
+    literal = named_lookup_tail(text, provider_id=provider_id, aliases=aliases)
+    if literal is None:
+        return None
+    if len(literal) >= 2 and literal[0] in ("'", '"') and literal[-1] == literal[0]:
+        # A quoted value can legitimately contain words or punctuation otherwise
+        # ambiguous with a condition. Reject interior quote/control characters.
+        quoted = literal[0]
+        literal = literal[1:-1]
+        if quoted in literal:
+            return None
+    else:
+        if not re.fullmatch(r"[\w][\w .'-]*", literal):
+            return None
+        if re.search(r"\b(?:and|or|with|where|whose|which|that|except|including|only|count|"
+                     r"compare|after|before|over|under|all|any|every|each|for|from|in|on|at|by|has|have|is|are|not|without|"
+                     r"near|between|when|during|plus|versus|vs|excluding|exclude|greater|less|equals|equal|matching|containing|contains|starts|ends)\b", literal, re.IGNORECASE):
+            return None
+        if literal.casefold() in {"it", "them", "this", "that", "those", "these", "none",
+                                  "named", "called", "name", "id", "uid", "details", "prices",
+                                  "price", "information", "status", "records", "record"} or literal.isdecimal():
+            return None
+    if not literal or literal != literal.strip() or len(literal) > 128 or not literal.isprintable():
+        return None
+    return literal
+
+
+def explicit_collection_request(text: str, resource: DiscoveredResourceSchema, *, count: bool) -> bool:
+    """A full-turn, registry-grounded admission proof; no model omission can widen it."""
+    if not resource.collection_supported or not resource.collection_aliases:
+        return False
+    text = " ".join(text.casefold().split()).rstrip("?.!")
+    provider = " ".join(resource.provider_id.casefold().replace("_", " ").split())
+    aliases = tuple(" ".join(alias.casefold().split()) for alias in resource.collection_aliases)
+    names = "(?:" + "|".join(re.escape(alias) for alias in aliases if alias) + ")"
+    target = rf"(?:{re.escape(provider)} )?{names}"
+    if count:
+        if not resource.count_collection_key or not resource.count_identity_fields:
+            return False
+        return re.fullmatch(
+            rf"(?:how many {target}(?: are there| do we have| exist)?|"
+            rf"count (?:all )?{target}|(?:what is|what's) the (?:total )?number of {target})", text,
+        ) is not None
+    # Explicit unfiltered whole-list wording; direct field projections must
+    # be composed solely of registered field labels, never a predicate.
+    if re.fullmatch(rf"(?:show|list|display|get) (?:all |the )?{target}", text):
+        return True
+    fields = set()
+    for field in resource.fields:
+        name = field.name.casefold()
+        if re.fullmatch(r"[a-z][a-z0-9_]*", name):
+            fields.update((name, name + "s"))
+    if not fields:
+        return False
+    field_pattern = "(?:" + "|".join(map(re.escape, sorted(fields))) + ")"
+    return re.fullmatch(
+        rf"(?:show|list|display) {field_pattern}(?:(?:, ?| and ){field_pattern})* of all {target}", text,
+    ) is not None
 
 
 @dataclass(frozen=True, slots=True)

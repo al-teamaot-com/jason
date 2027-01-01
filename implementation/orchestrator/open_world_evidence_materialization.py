@@ -44,6 +44,8 @@ class OpenWorldEvidenceMaterializer:
         if not results:
             raise OpenWorldEvidenceError("governed evidence result is missing")
 
+        if source.collection_only and len(results) != 1:
+            raise OpenWorldEvidenceError("count requires one complete collection result")
         for result in results:
             raw_status = getattr(result, "status", "")
             status = str(getattr(raw_status, "value", raw_status)).strip().casefold()
@@ -97,9 +99,8 @@ class OpenWorldEvidenceMaterializer:
                 "data"
             )
 
-            for index, item in enumerate(
-                tuple(evidence_records(data))
-            ):
+            items = (_count_records(data, resource) if source.collection_only else evidence_records(data))
+            for index, item in enumerate(tuple(items)):
                 if not isinstance(
                     item,
                     Mapping,
@@ -174,6 +175,38 @@ class OpenWorldEvidenceMaterializer:
                 else None
             ),
         )
+
+
+def _count_records(data: Any, resource: DiscoveredResourceSchema) -> Sequence[Any]:
+    # Exact registered connector collection key and common stable identity.
+    fields = set(resource.count_identity_fields)
+    if not resource.count_collection_key or not fields or not isinstance(data, Mapping):
+        raise OpenWorldEvidenceError("count requires a registered record collection")
+    rows = data.get(resource.count_collection_key)
+    if not isinstance(rows, list):
+        raise OpenWorldEvidenceError("count record collection missing or malformed")
+    if any(key != resource.count_collection_key and isinstance(value, list)
+           and all(isinstance(item, Mapping) for item in value) for key, value in data.items()):
+        raise OpenWorldEvidenceError("ambiguous count record collection")
+    seen = set()
+    common = set(fields)
+    for row in rows:
+        if not isinstance(row, Mapping):
+            raise OpenWorldEvidenceError("invalid record in count collection")
+        present = set()
+        for key in fields:
+            value = row.get(key)
+            if type(value) not in (int, str) or not str(value).strip():
+                continue
+            identity = (key, str(value).strip().casefold())
+            if identity in seen:
+                raise OpenWorldEvidenceError("duplicate count record identity")
+            seen.add(identity)
+            present.add(key)
+        common.intersection_update(present)
+        if not common:
+            raise OpenWorldEvidenceError("count records lack a common stable identity")
+    return rows
 
 
 def evidence_records(data: Any) -> Sequence[Any]:
