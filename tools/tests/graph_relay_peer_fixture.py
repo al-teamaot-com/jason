@@ -104,7 +104,12 @@ def exercise_peer_relay(run, engine_pin):
         owner=lab/"jason-owner-authorization-profile.json";owner.write_bytes(b"synthetic");owner.chmod(0o444)
         # Private isolated engine only. The tar is built locally from the
         # runner's Python and the exact source modules, no network/image pull.
-        image=run([*pilot.ENGINE_PREFIX,"image","import","-"],_python_rootfs()).decode().strip()
+        # Reproduce the actual deployed dual EXPOSE image shape. Metadata
+        # only; never bind/expose 8080 on the host or contact a public IP.
+        image=run([*pilot.ENGINE_PREFIX,"image","import","--change","EXPOSE 8000/tcp",
+                   "--change","EXPOSE 8080/tcp","-"],_python_rootfs()).decode().strip()
+        pins={"graph.microsoft.com":["1.1.1.1","8.8.8.8"],
+              "login.microsoftonline.com":["1.0.0.1","9.9.9.9"]}
         mounts=[dict(source=str(config),target=pilot.POLICY_DIR+"/partner-validation.json",read_only=True),
                 dict(source=str(owner),target=pilot.POLICY_DIR+"/jason-owner-authorization-profile.json",read_only=True),
                 dict(source=str(state),target="/var/lib/jason",read_only=False),
@@ -112,7 +117,7 @@ def exercise_peer_relay(run, engine_pin):
         manifest=dict(container=pilot.CONTAINER,image=image,network=pilot.NETWORK,host_bind="172.30.81.2",
             host_port=18000,container_port=8000,engine_sha256=engine_pin,mounts=mounts,
             pilot_config_sha256=pilot.digest(pilot.canonical(cfg)),openbao_transport=pilot.BAO_RELAY_PROFILE,
-            action=pilot.ACTION,scope_schema_id=pilot.SCHEMA,
+            action=pilot.ACTION,scope_schema_id=pilot.SCHEMA,microsoft_ipv4=pins,
             expires_at=cfg["end"],runtime_max_seconds=600)
         plan=pilot.NativeLaunchPlan("a"*40,"a"*40,"b"*40,b"fixture-owner",b"fixture-config",
                                    pilot.canonical(manifest))
@@ -141,12 +146,25 @@ def exercise_peer_relay(run, engine_pin):
                 "--publish","172.30.81.2:18000:8000","--user","1000:1000","--read-only","--cap-drop","ALL",
                 "--security-opt","no-new-privileges","--env","PYTHONHOME=/fixture-python",
                 "--env","LD_LIBRARY_PATH=/fixture-python/lib"]
+            for entry in pilot.microsoft_hosts(pins):
+                args.extend(["--add-host",entry])
             for mount in mounts:
                 args.extend(["--mount","type=bind,src="+mount["source"]+",dst="+mount["target"]+
                              (",readonly" if mount["read_only"] else "")])
             cid=run(args+["--entrypoint","/fixture-python/bin/python",image,"-B","/fixture/program.py",mode]).decode().strip()
             assert lease._owned_id(cid,verify_binding=True)==cid
             run([*pilot.ENGINE_PREFIX,"start",cid])
+            row=lease._owned_id(cid,verify_binding=True,return_row=True)
+            binding={"8000/tcp":[{"HostIp":"172.30.81.2","HostPort":"18000"}]}
+            assert row["State"]["Running"] is True
+            assert row["Config"]["ExposedPorts"]=={"8000/tcp":{},"8080/tcp":{}}
+            assert row["NetworkSettings"]["Ports"]=={**binding,"8080/tcp":None}
+            assert row["HostConfig"]["PortBindings"]==binding
+            assert sorted(row["HostConfig"]["ExtraHosts"])==sorted(pilot.microsoft_hosts(pins))
+            assert row["Config"]["User"]=="1000:1000" and row["HostConfig"]["Init"] is True
+            assert row["HostConfig"]["ReadonlyRootfs"] is True
+            assert row["HostConfig"]["CapDrop"]==["ALL"]
+            assert row["HostConfig"]["SecurityOpt"] in (["no-new-privileges"],["no-new-privileges:true"])
             return cid
         def wait_socket():
             deadline=time.monotonic()+20
